@@ -743,6 +743,10 @@ fn numbers_past_arithmetic() {
     let rounding = "(list (floor 2.5) (ceiling 2.5) (truncate -2.5) (round 2.5) (round 3.5) (round -2.5) (floor -7/2) (ceiling -7/2)
                           (round 7/2) (round 5/2) (floor 3))";
     assert_eq!(eval(rounding), "(2.0 3.0 -2.0 2.0 4.0 -2.0 -4 -3 4 2 3)");
+    // `number->integer` drops the fraction and gives an exact integer, whatever kind of real number it gets.
+    let integers = "(list (number->integer 2.0) (number->integer 2.7) (number->integer -2.7) (number->integer 7/2) (number->integer -7/2)
+                          (number->integer 5) (number->integer 1e20) (number->integer (expt 2 70)) (exact? (number->integer 2.0)))";
+    assert_eq!(eval(integers), "(2 2 -2 3 -3 5 100000000000000000000 1180591620717411303424 #t)");
     let division = "(list (call-with-values (lambda () (floor/ -7 2)) list) (call-with-values (lambda () (truncate/ -7 2)) list)
                           (floor-quotient 7 -2) (floor-remainder 7 -2) (truncate-quotient 7 -2) (truncate-remainder 7 -2)
                           (floor-quotient -7.0 2) (floor-quotient (expt 2 70) -3))";

@@ -97,6 +97,7 @@
 (%define inexact (%lambda (z) (%intrinsic inexact z)))
 (%define inexact->exact (%lambda (z) (%intrinsic exact z)))
 (%define exact->inexact (%lambda (z) (%intrinsic inexact z)))
+(%define number->integer (%lambda (x) (%intrinsic exact (%intrinsic truncate x))))
 (%define string->number (%lambda (s . radix) (%apply-intrinsic string->number s radix)))
 (%define exp (%lambda (z) (%intrinsic exp z)))
 (%define log (%lambda (z . base) (%apply-intrinsic log z base)))
