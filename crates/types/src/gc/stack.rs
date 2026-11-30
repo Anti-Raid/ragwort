@@ -263,7 +263,15 @@ impl Stack {
     /// while the frame can still write without a barrier.
     #[inline]
     pub fn frame<'s, 'gc: 's>(&'s self, mc: &Mutation<'gc>, fp: usize) -> Option<Frame<'s, 'gc>> {
-        Some(Frame { slots: self.live(mc, fp, WINDOW)?.first_chunk()?, _brand: PhantomData })
+        let slots = self.live(mc, fp, WINDOW)?.first_chunk()?;
+        #[cfg(debug_assertions)]
+        let place = Place { record: &self.record, segment: self.record.segment.get(), fp };
+        Some(Frame {
+            slots,
+            #[cfg(debug_assertions)]
+            place,
+            _brand: PhantomData,
+        })
     }
 
     /// Returns `count` slots from `at`, for writing without a barrier. Returns `None` if `at` is below `base` or the slots do not fit in the segment. Also unparks the stack.
@@ -314,6 +322,16 @@ impl Stack {
     /// and `base` moves up to `at`. Returns the captured range, or `None` if `at` is below
     /// `base` or past the end of the segment.
     pub fn capture<'gc>(&mut self, mc: &Mutation<'gc>, at: usize) -> Option<Range<usize>> {
+        self.capture_running(mc, at)
+    }
+
+    /// Does what [`Stack::capture`] does, through a shared borrow. An interpreter loop uses it while it holds [`Frame`]s.
+    ///
+    /// The borrow no longer proves that the frames below `at` stay unwritten. The caller must not write them through a frame it
+    /// held before the call. A frame at `at` or above stays writable. A write below `at` would change frames that a continuation
+    /// owns, and it would miss the write barrier that those frames now need. A minor collection could then free a value that they
+    /// still hold.
+    pub fn capture_running<'gc>(&self, mc: &Mutation<'gc>, at: usize) -> Option<Range<usize>> {
         self.check(mc);
         let record = &*self.record;
         let (base, segment) = (record.base.get() as usize, record.segment.get());
@@ -331,6 +349,14 @@ impl Stack {
     /// `base` moves down to `at`, so the stack writes those frames in place. Use it when the continuation is resumed and nothing else holds
     /// it. Returns whether `at` was at or below `base`.
     pub fn reclaim(&mut self, mc: &Mutation<'_>, at: usize) -> bool {
+        self.reclaim_running(mc, at)
+    }
+
+    /// Does what [`Stack::reclaim`] does, through a shared borrow. An interpreter loop uses it while it holds [`Frame`]s.
+    ///
+    /// The frames from `at` up become the stack's again. The caller must have taken them from the continuation that held them,
+    /// and nothing else may hold that continuation.
+    pub fn reclaim_running(&self, mc: &Mutation<'_>, at: usize) -> bool {
         self.check(mc);
         let record = &*self.record;
         let old_base = record.base.get();
@@ -423,10 +449,24 @@ impl fmt::Debug for Stack {
 ///     frame.set(0, Value::NULL);
 /// });
 /// ```
+///
+/// In debug builds, [`Frame::set`] also checks that the frame is still on the stack. A frame held across
+/// [`Stack::capture_running`] could otherwise write frames that a continuation owns, without the write barrier that they need.
 #[derive(Clone, Copy)]
 pub struct Frame<'s, 'gc> {
     slots: &'s [Cell<u64>; WINDOW],
+    #[cfg(debug_assertions)]
+    place: Place<'s>,
     _brand: Brand<'gc>,
+}
+
+/// Where a [`Frame`] was on its stack when it was made. Debug builds only.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy)]
+struct Place<'s> {
+    record: &'s StackRecord,
+    segment: u32,
+    fp: usize,
 }
 
 impl<'gc> Frame<'_, 'gc> {
@@ -435,8 +475,22 @@ impl<'gc> Frame<'_, 'gc> {
         Value::from_bits(self.slots[usize::from(register) % WINDOW].get())
     }
 
+    /// Writes `value` to `register`. The write has no barrier, because the frame is on the stack.
+    ///
+    /// In debug builds, panics if the frame is no longer on the stack: the slot is below the stack's base, or the stack has moved
+    /// to another segment.
     #[inline]
     pub fn set(self, register: u8, value: Value<'gc>) {
+        #[cfg(debug_assertions)]
+        self.check_on_stack(register);
         self.slots[usize::from(register) % WINDOW].set(value.word);
+    }
+
+    #[cfg(debug_assertions)]
+    fn check_on_stack(self, register: u8) {
+        let Place { record, segment, fp } = self.place;
+        let slot = fp + usize::from(register) % WINDOW;
+        assert!(record.segment.get() == segment, "a frame wrote slot {slot} of a segment that its stack has left");
+        assert!(slot >= record.base.get() as usize, "a frame wrote slot {slot}, below its stack's base {}: a continuation owns that slot", record.base.get());
     }
 }

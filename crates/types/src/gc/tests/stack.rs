@@ -631,3 +631,20 @@ fn resuming_a_segment_keeps_its_retired_written_bound() {
     assert_eq!(values[..5], expected(5, 100)[..]);
     assert!(values[5..].iter().all(Option::is_none), "slots 5..20 were not voided after resume");
 }
+
+/// A frame held across [`Stack::capture_running`] cannot write the captured slots in a debug build. The slots at the new base and
+/// above stay writable.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "below its stack's base")]
+fn a_frame_cannot_write_captured_slots_in_debug_builds() {
+    let mut arena = arena();
+    let stack = new_stack(&mut arena, 512);
+    arena.mutate(|mc| {
+        let frame = stack.frame(mc, 0).unwrap();
+        stack.capture_running(mc, 8).unwrap();
+        stack.frame(mc, 8).unwrap().set(0, Value::NULL);
+        frame.set(8, Value::NULL);
+        frame.set(7, Value::NULL);
+    });
+}

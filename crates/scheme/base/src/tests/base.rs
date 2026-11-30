@@ -238,6 +238,23 @@ fn prelude_procedures() {
     assert_eq!(eval(find), "(2 #f 1)");
     assert_eq!(eval("(call-with-values (lambda () (call/cc (lambda (k) (k 1)))) list)"), "(1)");
     assert_eq!(eval("(let ([k (call/cc (lambda (k) (when #f (k 1)) 2))]) k)"), "2");
+    // The inner loop captures a continuation and returns into its frames itself. A deep capture is copied back in chunks.
+    assert_eq!(eval("(define (deep n) (if (= n 0) (call/cc (lambda (k) (+ 0 (k 0)))) (+ 1 (deep (- n 1))))) (deep 3000)"), "3000");
+    // An escape that has winders to run, prompts to remove, or several values to return takes the outer loop's path.
+    let wound = "(let ([log '()])
+                   (call/cc (lambda (k) (dynamic-wind (lambda () (set! log (cons 'in log))) (lambda () (+ 0 (k 1))) (lambda () (set! log (cons 'out log))))))
+                   (reverse log))";
+    assert_eq!(eval(wound), "(in out)");
+    let tag = "(let ([tag (make-continuation-prompt-tag 'inner)])
+                 (+ 1 (call/cc (lambda (k) (call-with-continuation-prompt (lambda () (+ 0 (k 10))) tag (lambda (x) x))))))";
+    assert_eq!(eval(tag), "11");
+    assert_eq!(eval("(call-with-values (lambda () (call/cc (lambda (k) (+ 0 (k 1 2))))) list)"), "(1 2)");
+    // A continuation captured by the inner loop can be entered again after its `call/cc` returned.
+    let again = "(let ([n 0] [saved #f])
+                   (let ([v (call/cc (lambda (k) (set! saved k) 0))])
+                     (set! n (+ n 1))
+                     (if (< v 3) (saved (+ v 1)) (list v n))))";
+    assert_eq!(eval(again), "(3 4)");
     let pausable = "
         (let ()
           (define out '())
@@ -1557,6 +1574,46 @@ fn coroutines_survive_collections_between_steps() {
     };
     assert_eq!(done, "(449985000 1 29999)");
     assert!(runs > 1, "expected the run to pause for collections");
+}
+
+/// Frames that a `call/cc` captured become heap memory that the collector traces through the continuation. The inner loop captures
+/// them and copies them back itself, so collections between steps check that their values survive: the vector below each capture is
+/// read after the return, and some continuations are kept for good. The body allocates, so the run pauses inside it, while the frames
+/// are captured. A capture that skipped the write barrier for its frames fails this test.
+#[test]
+fn captured_frames_survive_collections_between_steps() {
+    let mut arena = arena();
+    let text = "(let ()
+                  (define saved '())
+                  (define (probe i)
+                    (let ([v (vector i (list i))])
+                      (let ([r (call/cc (lambda (k)
+                                          (when (eqv? (modulo i 100) 0) (set! saved (cons k saved)))
+                                          (let fill ([j 0] [garbage '()]) (when (< j 20) (fill (+ j 1) (cons (vector j) garbage))))
+                                          (+ 0 (if (odd? i) (k (vector-ref v 0)) i))))])
+                        (+ r (car (vector-ref v 1)) (- i)))))
+                  (let loop ([i 0] [sum 0])
+                    (if (eqv? i 20000) (list sum (length saved)) (loop (+ i 1) (+ sum (probe i))))))";
+    let mut machine = machine(&mut arena, text);
+    let mut runs = 0;
+    let done = loop {
+        runs += 1;
+        if runs % 16 == 0 {
+            arena.collect();
+        } else {
+            arena.collect_minor();
+        }
+        let outcome = arena.step(|mc| match machine.run(mc).unwrap() {
+            Outcome::Paused => None,
+            Outcome::Done(v) => Some(show(mc, v)),
+            other => panic!("{other:?}"),
+        });
+        if let Some(done) = outcome.unwrap() {
+            break done;
+        }
+    };
+    assert_eq!(done, "(199990000 200)");
+    assert!(runs > 16, "expected the run to pause for collections, ran {runs} times");
 }
 
 #[test]

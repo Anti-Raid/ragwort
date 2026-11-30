@@ -121,6 +121,23 @@ pub(crate) fn clear_to_default<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> 
     Ok(())
 }
 
+/// Jumps to `continuation`, an escape continuation, if that needs nothing but installing its chain, marks and winders. Returns
+/// whether it did. The jump is that simple when no prompt is above the nearest default prompt, in the task or in the continuation,
+/// and the task has the continuation's winders. Then no winder runs and no prompt changes, as [`clear_to_default`] and
+/// [`compose`] would find.
+pub(crate) fn try_escape<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuation: Gc<'gc, Continuation>) -> Result<bool, Fault> {
+    if !continuation.escape(mc) || continuation.prompts(mc) != Value::NULL || continuation.winders(mc) != task.winders(mc) {
+        return Ok(false);
+    }
+    if let Some(cell) = Pair::of(task.prompts(mc))
+        && prompt(mc, cell.head(mc))?.tag(mc) != default_tag()
+    {
+        return Ok(false);
+    }
+    install(mc, task, continuation.chain(mc), continuation.attachments(mc), continuation.winders(mc));
+    Ok(true)
+}
+
 /// Retrieves the value of the nearest continuation mark associated with `key` across all prompt
 /// segments, returning `default` if no matching mark is found.
 pub(crate) fn mark<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, key: Value<'gc>, default: Value<'gc>) -> Result<Value<'gc>, Fault> {

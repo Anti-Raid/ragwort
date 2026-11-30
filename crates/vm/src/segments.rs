@@ -135,63 +135,18 @@ impl<'gc> Segments<'_, 'gc> {
                 return Ok(Some(Resume { fp: top, pc: link.pc }));
             }
         }
-        let slots = segment.slots(mc);
-        if end > slots.len() {
-            return Err(Fault::Malformed);
-        }
-        let (mut split, mut marks) = (top, record.attachments(mc));
-        let rest = loop {
-            if split <= start {
-                break record.next(mc);
-            }
-            let link = frame::link_at(mc, slots, split)?;
-            let under = below(start, split, link.base)?;
-            let caller_marks = if link.marks {
-                slots.get(Kept::under(split, start)?.marks)
-            } else {
-                marks
-            };
-            if end - under > CHUNK {
-                let (link, one_shot) = (link.value().ok_or(Fault::Malformed)?, record.one_shot(mc));
-                // The frames below the split stay behind in a record. A few frames get a segment of their own size. Sharing the record's segment would keep all of it alive for them, and a program that captures a continuation at every level of a deep recursion would then hold a chunk of stack for each level.
-                let remainder = if split - start <= CHUNK {
-                    let held = Segment::holding(mc, slots.slice(start..split).ok_or(Fault::Malformed)?)?;
-                    Frames::new(mc, Some(held), 0, slot(split - start)?, link, caller_marks, one_shot, false, record.next(mc))?
-                } else {
-                    Frames::new(mc, Some(segment), slot(start)?, slot(split)?, link, caller_marks, one_shot, false, record.next(mc))?
-                };
-                break Value::object(mc, remainder);
-            }
-            (split, marks) = (under, caller_marks);
-        };
-        let at = self.bottom(end - split)?;
-        if !self.stack.write(mc, at, slots.slice(split..end).ok_or(Fault::Malformed)?) {
-            return Err(Fault::Malformed);
-        }
-        self.own_spills(at..at + (end - split))?;
-        frame::set_link(mc, self.frame(at)?, Link::BOTTOM)?;
-        task.set_chain(mc, rest);
-        Ok(Some(Resume { fp: at + (top - split), pc: link.pc }))
-    }
-
-    /// Duplicates spill tables for frames copied into `slots`, ensuring newly active frames have
-    /// independent spill storage while preserving original spills in multi-shot continuation records for
-    /// future resumptions.
-    fn own_spills(&self, slots: std::ops::Range<usize>) -> Result<(), Fault> {
-        let mc = self.mc;
-        for i in slots {
-            let Some(spill) = self.stack.get(mc, i).and_then(|value| value.downcast::<Spill>(mc)) else { continue };
-            let items = spill.items(mc);
-            let copy = Spill::new(mc, items.len(), Value::VOID)?;
-            let copied = copy.items(mc);
-            for slot in 0..items.len() {
-                copied.set(mc, slot, items.get(slot));
-            }
-            if !self.stack.set(mc, i, Value::object(mc, copy)) {
-                return Err(Fault::Malformed);
+        match copy_back(mc, self.stack, task, record)? {
+            Copied::Done(resume) => Ok(Some(resume)),
+            Copied::NoRoom(need) => {
+                let base = self.stack.base();
+                self.stack.set_top(base);
+                self.move_to(need + WINDOW)?;
+                match copy_back(mc, self.stack, task, record)? {
+                    Copied::Done(resume) => Ok(Some(resume)),
+                    Copied::NoRoom(_) => Err(Fault::Malformed),
+                }
             }
         }
-        Ok(())
     }
 
     /// Returns whether a base frame with `len` underlying slots can fit within the current stack segment.
@@ -273,6 +228,149 @@ impl<'gc> Segments<'_, 'gc> {
         task.set_chain(mc, Value::object(mc, record));
         Ok(())
     }
+}
+
+/// Does what [`Segments::reify`] does, through a shared borrow of the stack, for the inner loop. See [`Stack::capture_running`]: the
+/// inner loop must not write the frames below `end` afterwards. Those frames are heap memory then, and a frame's writes skip the
+/// write barrier that heap memory needs.
+pub(crate) fn reify_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, end: usize, link: Link) -> Result<(), Fault> {
+    let start = stack.base();
+    if end <= start {
+        return Ok(());
+    }
+    let segment = stack.segment(mc);
+    let marks = if link.marks {
+        stack.get(mc, Kept::under(end, start)?.marks).ok_or(Fault::Malformed)?
+    } else {
+        task.attachments(mc)
+    };
+    stack.capture_running(mc, end).ok_or(Fault::Malformed)?;
+    let record = Frames::new(mc, Some(segment), slot(start)?, slot(end)?, link.value().ok_or(Fault::Malformed)?, marks, true, false, task.chain(mc))?;
+    task.set_chain(mc, Value::object(mc, record));
+    Ok(())
+}
+
+/// Returns whether [`Segments::underflow`] takes the frames of `record`, the head of the chain, back in place. Only a one-shot record
+/// can be taken back: either it ends at the stack's base on the current segment, or it owns another segment. The frames of any other
+/// record are copied back with [`copy_back`].
+pub(crate) fn in_place<'gc>(mc: &Mutation<'gc>, stack: &Stack, record: Gc<'gc, Frames>) -> bool {
+    if !record.one_shot(mc) {
+        return false;
+    }
+    let (segment, current) = (record.segment(mc), stack.segment(mc));
+    if segment == Some(current) {
+        record.end(mc) as usize == stack.base()
+    } else {
+        record.owns(mc)
+    }
+}
+
+/// Takes the frames of `record`, the head of the task's chain, back in place, for the inner loop. Does it only when the record ends
+/// at the stack's base on the current segment, and returns `None` otherwise. See [`Stack::reclaim_running`].
+pub(crate) fn reclaim_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, record: Gc<'gc, Frames>) -> Result<Option<Resume>, Fault> {
+    let (start, end) = (record.start(mc) as usize, record.end(mc) as usize);
+    if record.segment(mc) != Some(stack.segment(mc)) || end != stack.base() {
+        return Ok(None);
+    }
+    let link = Link::of(record.link(mc)).ok_or(Fault::Malformed)?;
+    let top = end.checked_sub(usize::from(link.base)).filter(|&top| top >= start && link.base > 0).ok_or(Fault::Malformed)?;
+    if !stack.reclaim_running(mc, start) {
+        return Err(Fault::Malformed);
+    }
+    task.set_attachments(mc, record.attachments(mc));
+    task.set_chain(mc, record.next(mc));
+    Ok(Some(Resume { fp: top, pc: link.pc }))
+}
+
+/// The result of [`copy_back`].
+pub(crate) enum Copied {
+    /// The frames were copied. The stack resumes in the top one.
+    Done(Resume),
+    /// The frames need this many slots, more than the current segment has above the stack's base. Nothing was changed.
+    NoRoom(usize),
+}
+
+/// Copies the frames of `record`, the head of the task's chain, back onto the stack at its base, and removes the record from the chain.
+/// A record of more than [`CHUNK`] slots is split. The frames below the split stay behind in a new record.
+///
+/// It only writes the stack above its base, as calls do. So the inner loop can call it while it holds a frame.
+pub(crate) fn copy_back<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, record: Gc<'gc, Frames>) -> Result<Copied, Fault> {
+    /// Returns the position `base` slots below `at`. Fails if `base` is zero or the position is before `start`.
+    #[inline(always)]
+    fn below(start: usize, at: usize, base: u8) -> Result<usize, Fault> {
+        at.checked_sub(usize::from(base)).filter(|&lower| lower >= start && base > 0).ok_or(Fault::Malformed)
+    }
+    let segment = record.segment(mc).ok_or(Fault::Malformed)?;
+    let (start, end) = (record.start(mc) as usize, record.end(mc) as usize);
+    let link = Link::of(record.link(mc)).ok_or(Fault::Malformed)?;
+    let top = below(start, end, link.base)?;
+    let slots = segment.slots(mc);
+    if end > slots.len() {
+        return Err(Fault::Malformed);
+    }
+    // Finds the frame to split at. `kept` is the link and the marks of the frames that stay behind, if any do.
+    let (mut split, mut marks, mut kept) = (top, record.attachments(mc), None);
+    while split > start {
+        let link = frame::link_at(mc, slots, split)?;
+        let under = below(start, split, link.base)?;
+        let caller_marks = if link.marks {
+            slots.get(Kept::under(split, start)?.marks)
+        } else {
+            marks
+        };
+        if end - under > CHUNK {
+            kept = Some((link.value().ok_or(Fault::Malformed)?, caller_marks));
+            break;
+        }
+        (split, marks) = (under, caller_marks);
+    }
+    let need = end - split;
+    let base = stack.base();
+    if base + need + WINDOW > stack.segment(mc).len(mc) {
+        return Ok(Copied::NoRoom(need));
+    }
+    let rest = match kept {
+        None => record.next(mc),
+        Some((link, caller_marks)) => {
+            let one_shot = record.one_shot(mc);
+            // The frames below the split stay behind in a record. A few frames get a segment of their own size. Sharing the record's segment would keep all of it alive for them, and a program that captures a continuation at every level of a deep recursion would then hold a chunk of stack for each level.
+            let remainder = if split - start <= CHUNK {
+                let held = Segment::holding(mc, slots.slice(start..split).ok_or(Fault::Malformed)?)?;
+                Frames::new(mc, Some(held), 0, slot(split - start)?, link, caller_marks, one_shot, false, record.next(mc))?
+            } else {
+                Frames::new(mc, Some(segment), slot(start)?, slot(split)?, link, caller_marks, one_shot, false, record.next(mc))?
+            };
+            Value::object(mc, remainder)
+        }
+    };
+    if !stack.write(mc, base, slots.slice(split..end).ok_or(Fault::Malformed)?) {
+        return Err(Fault::Malformed);
+    }
+    own_spills(mc, stack, base..base + need)?;
+    frame::set_link(mc, stack.frame(mc, base).ok_or(Fault::Malformed)?, Link::BOTTOM)?;
+    task.set_attachments(mc, record.attachments(mc));
+    task.set_chain(mc, rest);
+    Ok(Copied::Done(Resume { fp: base + (top - split), pc: link.pc }))
+}
+
+/// Duplicates spill tables for frames copied into `slots`, ensuring newly active frames have
+/// independent spill storage while preserving original spills in multi-shot continuation records for
+/// future resumptions.
+fn own_spills<'gc>(mc: &Mutation<'gc>, stack: &Stack, slots: std::ops::Range<usize>) -> Result<(), Fault> {
+    let copied = stack.segment(mc).slots(mc).slice(slots.clone()).ok_or(Fault::Malformed)?;
+    for (offset, at) in slots.enumerate() {
+        let Some(spill) = copied.get(offset).downcast::<Spill>(mc) else { continue };
+        let items = spill.items(mc);
+        let copy = Spill::new(mc, items.len(), Value::VOID)?;
+        let copied_items = copy.items(mc);
+        for slot in 0..items.len() {
+            copied_items.set(mc, slot, items.get(slot));
+        }
+        if !stack.set(mc, at, Value::object(mc, copy)) {
+            return Err(Fault::Malformed);
+        }
+    }
+    Ok(())
 }
 
 /// Returns the marks `attachments` with `key` marked `value` on the frame that owns the marks above `under`. `under` is the tail of `attachments` that belongs to the frame's caller. A mark the frame already has for `key` is replaced, so a loop that sets a mark in tail position runs in constant space.

@@ -12,7 +12,7 @@ use ragwort_types::pair::{Pair, Pairs};
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
 use crate::op::{Fuel, absent, remembered};
 use crate::module::{Deferred, HostArgs, HostContext, HostDef, Reply};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Guard, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Task, TaskFields};
+use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, Frames, Guard, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Task, TaskFields};
 use crate::prompts::{self, handler_key};
 use crate::segments;
 use crate::{Context, Control, Fault, Op, Request, coroutine};
@@ -164,7 +164,19 @@ pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, stack: &'s Stack, task: Gc<'g
         Ok(run) => run,
         Err(fault) => return Exit::Fault(fault),
     };
-    let Err(exit) = run.go();
+    // A return from the bottom frame, and a call of an escape continuation, can often be handled without leaving. The loop then
+    // goes on with the same state. Testing for them inside the instruction loop made every call and return slower.
+    let exit = loop {
+        let Err(exit) = run.go();
+        let handled = match exit {
+            Exit::Underflow => run.underflow(),
+            Exit::Call { base, argc: 1, rest: Value::NULL, .. } => run.escape(base, exit),
+            exit => break exit,
+        };
+        if let Err(exit) = handled {
+            break exit;
+        }
+    };
     (regs.fp, regs.pc, regs.acc, regs.values, *fuel) = (run.fp, run.pc, run.cx.acc, run.cx.values, run.cx.fuel);
     regs.code = Some(run.cx.code);
     exit
@@ -325,6 +337,21 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
     }
 
+    /// Jumps to the escape continuation in register `base`, called with the value in the next register. Only a jump that
+    /// [`prompts::try_escape`] can make is made here. The call exited the loop before it changed anything, so `exit` is
+    /// returned for any other call. [`exec`] calls it after [`Run::go`] stopped with `exit`.
+    #[inline(never)]
+    fn escape(&mut self, base: u8, exit: Exit<'gc>) -> Result<(), Exit<'gc>> {
+        let (mc, frame) = (self.cx.mc, self.cx.frame);
+        let Some(continuation) = frame.get(base).downcast::<Continuation>(mc) else { return Err(exit) };
+        if !prompts::try_escape(mc, self.cx.task, continuation)? {
+            return Err(exit);
+        }
+        // The continuation replaces the frames of the loop. The value returns to it, as from the bottom frame.
+        self.cx.acc = frame.get(base + 1);
+        self.underflow()
+    }
+
     /// Resolves a `call` whose target is a keyword procedure to the procedure's plain closure. The
     /// plain closure replaces the keyword procedure in the frame, because a frame's closure register
     /// must hold the closure that runs in it.
@@ -398,6 +425,38 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(())
     }
 
+    /// Returns from the bottom frame into the head record of the task's chain. The record's frames are taken back in place when
+    /// they end at the stack's base, and copied back onto the stack otherwise. Exits with `Exit::Underflow` in every other case: the
+    /// chain holds no frames, the task is parked, the record owns another segment, or its frames need another segment. See
+    /// [`segments::reclaim_running`] and [`segments::copy_back`]. [`exec`] calls it after [`Run::go`] stopped with `Exit::Underflow`.
+    #[inline(never)]
+    fn underflow(&mut self) -> Result<(), Exit<'gc>> {
+        let (mc, task) = (self.cx.mc, self.cx.task);
+        let Some(record) = task.chain(mc).downcast::<Frames>(mc) else { return Err(Exit::Underflow) };
+        if task.park_base(mc) != 0 {
+            return Err(Exit::Underflow);
+        }
+        if segments::in_place(mc, self.stack, record) {
+            let Some(resume) = segments::reclaim_running(mc, self.stack, task, record)? else { return Err(Exit::Underflow) };
+            return self.resume_at(resume.fp, resume.pc);
+        }
+        let segments::Copied::Done(resume) = segments::copy_back(mc, self.stack, task, record)? else { return Err(Exit::Underflow) };
+        if mc.step_due() {
+            self.cx.fuel.pause();
+        }
+        self.resume_at(resume.fp, resume.pc)
+    }
+
+    /// Continues in the frame at `fp`, at instruction `pc` of its code.
+    fn resume_at(&mut self, fp: usize, pc: usize) -> Result<(), Exit<'gc>> {
+        let mc = self.cx.mc;
+        let frame = self.stack.frame(mc, fp).ok_or(Fault::Malformed)?;
+        let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
+        self.switch(closure, closure.code(mc).ok_or(Fault::Malformed)?)?;
+        (self.cx.frame, self.fp, self.pc) = (frame, fp, pc);
+        Ok(())
+    }
+
     /// Invokes module host function `host` using `args` registers starting at `base`, handling its reply.
     /// Marked `#[inline(never)]` because the indirect function call dominates execution cost.
     #[inline(never)]
@@ -453,6 +512,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// - A `with-mark` or `with-exception-handler` in tail position sets its mark on the current
     ///   frame, if that frame can hold marks.
     /// - A close or reset of a coroutine that has ended completes here.
+    /// - `(call/cc f)` with a closure `f` captures the continuation and calls `f`. See [`Run::capture`].
     ///
     /// Kept out of line. Inlined into the instruction loop, it made every plain call measurably slower.
     #[inline(never)]
@@ -479,6 +539,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 None => return Err(Exit::Request { base, args, request, spread, tail }),
             },
             Request::WithHandler | Request::Guard | Request::GuardQuiet if !spread && !tail && args == 2 => return self.marked_call(base, args, request),
+            Request::CallCc if !spread && args == 1 => return self.capture(base, tail),
             Request::Close | Request::Reset if !spread => match self.ended(base, args, request) {
                 Some(value) => {
                     self.cx.acc = value;
@@ -497,6 +558,42 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else {
             self.call(call, false)
         }
+    }
+
+    /// Runs `(call/cc f)` with `f` in register `base`, without leaving the loop. The frames below the call go to the task's chain, as
+    /// the outer loop saves them for a request. `f` is then called with the continuation as the new bottom frame. A procedure that is
+    /// not a closure, or a call frame that does not fit in the segment, exits to the outer loop before anything changes.
+    ///
+    /// The frames below the call belong to the continuation afterwards. They are heap memory now, and the collector expects every
+    /// write to them to go through a write barrier. A frame of the loop writes without one, so the loop must never write them: it
+    /// runs only in the callee's frame from here, which is at the stack's new base. A stray write could let the collector free a
+    /// value that the continuation still holds. See [`Stack::capture_running`].
+    #[inline(never)]
+    fn capture(&mut self, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
+        let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
+        let exit = Exit::Request { base, args: 1, request: Request::CallCc, spread: false, tail };
+        let procedure = frame.get(base);
+        let Some(closure) = procedure.downcast::<Closure>(mc) else { return Err(exit) };
+        let (end, link) = if tail {
+            (self.fp, Link::of(frame.get(self.link)).ok_or(Fault::Malformed)?)
+        } else if base > self.link {
+            (self.fp + usize::from(base), Link::to(self.pc, base))
+        } else {
+            return Err(Fault::Malformed.into());
+        };
+        if end > self.limit {
+            return Err(exit);
+        }
+        segments::reify_running(mc, self.stack, task, end, link)?;
+        let continuation = prompts::capture(mc, task, prompts::default_tag(), true)?;
+        let callee = self.stack.frame(mc, end).ok_or(Fault::Malformed)?;
+        callee.set(CLOSURE, procedure);
+        callee.set(ARGS, continuation);
+        if mc.step_due() {
+            self.cx.fuel.pause();
+        }
+        let bottom = Link::BOTTOM.value().ok_or(Fault::Malformed)?;
+        self.enter(callee, end, closure, Call { base, argc: 1, rest: Value::NULL }, bottom)
     }
 
     /// Returns the hint slots of the running code and the index of the first slot of hint `hint`. Fails with [`Fault::Malformed`] if the code has no such hint. See [`crate::objects::Hints`].
