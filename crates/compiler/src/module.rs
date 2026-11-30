@@ -12,7 +12,7 @@
 //! for small lambdas capturing only parameters and other immutable module slots, inline their call sites directly.
 //! Mutable exports are accessed dynamically at runtime via `module-ref`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::hash::{HashMap, HashSet};
 
@@ -552,9 +552,18 @@ struct Lines<'x, 'gc> {
     sites: &'x Sites<'gc>,
     /// The source file that defines the procedure. Lines stored in the template refer to this file.
     source: Option<Value<'gc>>,
+    /// Whether the body holds code of an inlined call that has a traceback entry. A template keeps no such entry.
+    traced: Cell<bool>,
 }
 
 impl Lines<'_, '_> {
+    /// Notes whether the code at `site` belongs to an inlined call that has a traceback entry.
+    fn note(&self, site: u32) {
+        if self.sites.get(site).is_some_and(|site| site.inlined != 0) {
+            self.traced.set(true);
+        }
+    }
+
     /// Returns the line of the code at `site`, or 0 if the line is unknown. The line is unknown for code that has no position, and for code from another source: code written by a macro, or code expanded from another procedure's template.
     fn of(&self, site: u32) -> u32 {
         self.known(site).unwrap_or(0)
@@ -614,14 +623,21 @@ impl Inline {
     /// Builds an [`Inline`] template from the lowered lambda `fun`. Returns `None` if the body is too large, or if it contains a form that a template cannot hold. `at` is the position of the lambda's definition.
     ///
     /// The template is built after lowering. By then calls of imports are expanded, calls of the module's struct and keyword procedures are resolved, and each default value is a `let` around the body.
-    pub(crate) fn of_function<'id, 'gc>(mc: &Mutation<'gc>, tree: &L1<'id, 'gc>, sites: &Sites<'gc>, fun: Fun<'id>, at: Option<Position<'gc>>) -> Option<Self> {
+    ///
+    /// `plain` maps each inlined call of the module's own procedures in the body to the plain call that it stands for. The template keeps
+    /// the plain call. See [`Unit::own_inline`].
+    ///
+    /// The flag returned with the template says whether the template keeps every traceback entry of the body. It does not if the body
+    /// holds a call inlined from an import's template that has an entry.
+    pub(crate) fn of_function<'id, 'gc>(mc: &Mutation<'gc>, tree: &L1<'id, 'gc>, sites: &Sites<'gc>, fun: Fun<'id>, at: Option<Position<'gc>>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<(Self, bool)> {
         let fun = tree[fun];
         let params: Vec<Var> = tree[fun.params].iter().copied().chain(fun.rest).collect();
         let (mut left, mut locals) = (MAX_INLINE, Vec::new());
-        let lines = Lines { mc, sites, source: at.map(|at| at.source) };
-        let body = Template::of(tree, fun.body, &params, &mut locals, &mut left, &lines)?;
+        let lines = Lines { mc, sites, source: at.map(|at| at.source), traced: Cell::new(false) };
+        let body = Template::of(tree, fun.body, &params, &mut locals, &mut left, &lines, plain)?;
         let (params, locals) = (u32::try_from(tree[fun.params].len()).ok()?, u32::try_from(locals.len()).ok()?);
-        Some(Self::new(params, fun.optional, fun.rest.is_some(), locals, body).defined_at(mc, at))
+        let template = Self::new(params, fun.optional, fun.rest.is_some(), locals, body).defined_at(mc, at);
+        Some((template, !lines.traced.get()))
     }
 
     /// Records the file and line of `at`, which is the position of the procedure's definition.
@@ -693,6 +709,15 @@ impl Inline {
     /// Returns an iterator over all module slot indices referenced by the inline template.
     pub fn slots(&self) -> impl Iterator<Item = u32> {
         self.slots.iter().copied()
+    }
+
+    /// Returns the request that the template applies to its one parameter, if that is all the procedure does. The template of
+    /// `call/cc` is such a template.
+    pub(crate) fn request(&self) -> Option<Request> {
+        match &self.body {
+            Template::Prim(Prim::Request(request), args, _) if self.params == 1 && !self.rest && matches!(args.as_slice(), [Template::Param(0)]) => Some(*request),
+            _ => None,
+        }
     }
 
     pub fn takes(&self, count: usize) -> bool {
@@ -793,8 +818,14 @@ fn takes(prim: Prim, count: usize) -> bool {
 
 impl Template {
     /// Converts node `id` of `tree` into a `Template`. `params` are the lambda's parameters, and `locals` are the variables bound so far. Returns `None` if the node cannot be part of a template, or if the template would exceed the remaining size budget `left`.
-    fn of<'id, 'gc>(tree: &L1<'id, 'gc>, id: Id<'id>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'gc>) -> Option<Self> {
+    fn of<'id, 'gc>(tree: &L1<'id, 'gc>, id: Id<'id>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Self> {
         *left = left.checked_sub(1)?;
+        // An inlined call of an own procedure becomes the plain call again. A guarded call holds the procedure's closure, which a template
+        // cannot hold. A template also keeps no trace entry for a call inlined into its body.
+        if let Some(&call) = plain.get(&id) {
+            return Self::of(tree, call, params, locals, left, lines, plain);
+        }
+        lines.note(tree.site(id));
         // Host functions are transitively propagated into the host table of any requiring module, so they may be safely inlined.
         fn closed(prim: Prim) -> bool {
             !matches!(prim, Prim::Slot(..))
@@ -809,37 +840,37 @@ impl Template {
             Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), _) => Self::Slot(slot),
             Node::App(function, args) => {
                 let mut parts = Vec::with_capacity(tree[args].len() + 1);
-                parts.push(Self::of(tree, function, params, locals, left, lines)?);
+                parts.push(Self::of(tree, function, params, locals, left, lines, plain)?);
                 for &arg in &tree[args] {
-                    parts.push(Self::of(tree, arg, params, locals, left, lines)?);
+                    parts.push(Self::of(tree, arg, params, locals, left, lines, plain)?);
                 }
                 Self::Call(parts, line)
             }
             Node::Quote(value) => Self::Immediate(value.immediate()?),
             Node::If(test, consequent, other) => {
-                let (test, consequent) = (Self::of(tree, test, params, locals, left, lines)?, Self::of(tree, consequent, params, locals, left, lines)?);
-                Self::If(Box::new([test, consequent, Self::of(tree, other, params, locals, left, lines)?]))
+                let (test, consequent) = (Self::of(tree, test, params, locals, left, lines, plain)?, Self::of(tree, consequent, params, locals, left, lines, plain)?);
+                Self::If(Box::new([test, consequent, Self::of(tree, other, params, locals, left, lines, plain)?]))
             }
-            Node::Intrinsic(prim, args) if closed(prim) => Self::Prim(prim, Self::of_all(tree, args, params, locals, left, lines)?, line),
-            Node::ApplyIntrinsic(prim, args) if closed(prim) => Self::Apply(prim, Self::of_all(tree, args, params, locals, left, lines)?, line),
+            Node::Intrinsic(prim, args) if closed(prim) => Self::Prim(prim, Self::of_all(tree, args, params, locals, left, lines, plain)?, line),
+            Node::ApplyIntrinsic(prim, args) if closed(prim) => Self::Apply(prim, Self::of_all(tree, args, params, locals, left, lines, plain)?, line),
             Node::Let(binds, body) => {
                 let mut values = Vec::with_capacity(tree[binds].len());
                 for &(_, value) in &tree[binds] {
-                    values.push(Self::of(tree, value, params, locals, left, lines)?);
+                    values.push(Self::of(tree, value, params, locals, left, lines, plain)?);
                 }
                 let first = u32::try_from(locals.len()).ok()?;
                 locals.extend(tree[binds].iter().map(|&(var, _)| var));
-                Self::Let(first, values, Box::new(Self::of(tree, body, params, locals, left, lines)?))
+                Self::Let(first, values, Box::new(Self::of(tree, body, params, locals, left, lines, plain)?))
             }
             _ => return None,
         })
     }
 
     /// Converts each node of `ids` into a `Template`, as [`Template::of`] does. Returns `None` if any of them cannot be converted.
-    fn of_all<'id, 'gc>(tree: &L1<'id, 'gc>, ids: Span<'id, Id<'id>>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'gc>) -> Option<Vec<Self>> {
+    fn of_all<'id, 'gc>(tree: &L1<'id, 'gc>, ids: Span<'id, Id<'id>>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Vec<Self>> {
         let mut parts = Vec::with_capacity(tree[ids].len());
         for &id in &tree[ids] {
-            parts.push(Self::of(tree, id, params, locals, left, lines)?);
+            parts.push(Self::of(tree, id, params, locals, left, lines, plain)?);
         }
         Some(parts)
     }
@@ -1249,6 +1280,28 @@ impl<'gc> Unit<'_, 'gc> {
         }
     }
 
+    /// Returns the template for a call of the module's own procedure in variable `slot` with `args` arguments, if the call can be inlined.
+    /// The template is that of the lambda that an earlier form defines the variable with.
+    ///
+    /// The procedure in the variable is that lambda's unless the variable is assigned. The closure that the definition stores is returned
+    /// with the template, so that an inlined call can check that the variable still holds it. It is `None` if no check is needed: every
+    /// assignment of the module is known, and none is of this variable. A call is not inlined if the variable is known to be assigned, or
+    /// if no check can be made because the closure is not known.
+    ///
+    /// A procedure whose template lost a traceback entry is not inlined in its own module. See [`Inline::of_function`].
+    pub(crate) fn own_inline(&self, slot: u32, args: usize) -> Option<(&Inline, Option<Value<'gc>>)> {
+        let builder = self.builder;
+        if builder.assigned.contains(&slot) || builder.defined_by.get(slot as usize).is_none_or(|&form| form >= self.form) {
+            return None;
+        }
+        let closure = builder.own_inlines.get(&slot)?;
+        let inline = builder.inlines.get(&slot).filter(|inline| inline.inlines(args))?;
+        if builder.settled {
+            return Some((inline, None));
+        }
+        Some((inline, Some((*closure)?)))
+    }
+
     /// Records that the form assigns variable `slot`. Returns `false` if the variable is immutable.
     pub(crate) fn assign(&self, slot: u32) -> bool {
         let assignable = self.builder.assignable(slot);
@@ -1344,6 +1397,19 @@ pub struct ModuleBuilder<'gc> {
     settled: bool,
     /// The variables that are defined as a frozen table of constants, by slot. See [`FrozenTable`].
     frozen_tables: HashMap<u32, FrozenTable<'gc>>,
+    /// The procedures that the module's own forms can inline, by slot, with the closure that each definition stores if it is known. See
+    /// [`Unit::own_inline`].
+    own_inlines: HashMap<u32, Option<Value<'gc>>>,
+}
+
+/// What compiling a definition of a procedure tells about it. See [`Unit::own_inline`].
+pub(crate) struct Defined<'gc> {
+    /// The procedure's inline template.
+    pub(crate) inline: Inline,
+    /// Whether the template keeps every traceback entry of the procedure's body. See [`Inline::of_function`].
+    pub(crate) whole: bool,
+    /// The closure that the definition stores in the variable, if the compiler made it in advance.
+    pub(crate) closure: Option<Value<'gc>>,
 }
 
 /// A module variable whose definition is a frozen table of constant keys and values, such as `(define colors (table-freeze! {'red 1 'blue 2}))`.
@@ -1391,6 +1457,7 @@ impl<'gc> ModuleBuilder<'gc> {
             module: None,
             settled: false,
             frozen_tables: HashMap::default(),
+            own_inlines: HashMap::default(),
         }
     }
 
@@ -1906,8 +1973,11 @@ impl<'gc> ModuleBuilder<'gc> {
         let (assigned, frozen) = (unit.assigned.into_inner(), unit.frozen.into_inner());
         self.assigned.extend(assigned);
         self.frozen_tables.extend(frozen);
-        if let (Some(slot), Some(inline)) = (defining, inline) {
-            self.inlines.insert(slot, inline);
+        if let (Some(slot), Some(defined)) = (defining, inline) {
+            self.inlines.insert(slot, defined.inline);
+            if defined.whole {
+                self.own_inlines.insert(slot, defined.closure);
+            }
         }
         Ok(thunk)
     }

@@ -226,6 +226,18 @@ fn prelude_procedures() {
         "20"
     );
     assert_eq!(eval("(call-with-values (lambda () (call/cc (lambda (k) (k 1 2 3)))) list)"), "(1 2 3)");
+    // A continuation that is only called where a `break` could be makes the `call/cc` a block. These give the same answers as before.
+    let find = "(define (find-neg v)
+                  (call/cc (lambda (return)
+                    (let loop ([i 0])
+                      (when (< i (vector-length v))
+                        (when (< (vector-ref v i) 0) (return i))
+                        (loop (+ i 1))))
+                    #f)))
+                (list (find-neg (vector 1 2 -3 4)) (find-neg (vector 1 2)) (+ 1 (find-neg (vector -1))))";
+    assert_eq!(eval(find), "(2 #f 1)");
+    assert_eq!(eval("(call-with-values (lambda () (call/cc (lambda (k) (k 1)))) list)"), "(1)");
+    assert_eq!(eval("(let ([k (call/cc (lambda (k) (when #f (k 1)) 2))]) k)"), "2");
     let pausable = "
         (let ()
           (define out '())
@@ -2208,10 +2220,10 @@ fn switches_keep_their_place_in_call_traces() {
     let names = "(define (names e) (map car (error-object-traceback e))) (define (body) (+ 1 (error \"bad\")))";
     // The frames of a task that waits for a coroutine follow the coroutine's own in the trace.
     let waiting = "(define (runner co) (+ 1 (co/resume co))) (define (outer co) (+ 1 (runner co)))";
-    assert_eq!(eval(&format!("{names} {waiting} (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body runner outer #f)");
-    assert_eq!(eval(&format!("{names} {waiting} (define (late) (co/yield 1) (+ 1 (error \"late\"))) (define co (make-coroutine late)) (co/resume co) (guard (e (#t (names e))) (outer co))")), "(late runner outer #f)");
+    assert_eq!(eval(&format!("{names} {waiting} (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body runner outer #f #f)");
+    assert_eq!(eval(&format!("{names} {waiting} (define (late) (co/yield 1) (+ 1 (error \"late\"))) (define co (make-coroutine late)) (co/resume co) (guard (e (#t (names e))) (outer co))")), "(late runner outer #f #f)");
     // A resume in tail position leaves no entry, as a call in tail position leaves none.
-    assert_eq!(eval(&format!("{names} (define (runner co) (co/resume co)) (define (outer co) (+ 1 (runner co))) (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body outer #f)");
+    assert_eq!(eval(&format!("{names} (define (runner co) (co/resume co)) (define (outer co) (+ 1 (runner co))) (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body outer #f #f)");
     // `co/try-resume` returns the condition with the trace it had where it was raised. That holds too when the resume itself fails.
     let tried = "(define (try co) (call-with-values (lambda () (co/try-resume co)) (lambda (ok e) (list ok (names e))))) (define (outer co) (cons 'x (try co)))";
     assert_eq!(eval(&format!("{names} {tried} (outer (make-coroutine body))")), "(x #f (body try outer))");
@@ -3064,22 +3076,24 @@ fn errors_record_the_calls_in_progress() {
         eval_in(&mut arena(), &text)
     }
     let fault = "(define (inner x) (vector-ref x 9)) (define (middle x) (+ 1 (inner x))) (define (outer x) (+ 1 (middle x)))";
-    assert_eq!(traced(format!("{fault} {names} (outer (vector 1)))")), Ok(Ok("(inner middle outer #f)".into())));
+    // `outer` is inlined into the guard's body, so that body has an entry of its own.
+    assert_eq!(traced(format!("{fault} {names} (outer (vector 1)))")), Ok(Ok("(inner middle outer #f #f)".into())));
     let raised = "(define (inner x) (+ 1 (error \"bad\" x))) (define (outer x) (+ 1 (inner x)))";
-    assert_eq!(traced(format!("{raised} {names} (outer 5))")), Ok(Ok("(inner outer #f)".into())));
+    assert_eq!(traced(format!("{raised} {names} (outer 5))")), Ok(Ok("(inner outer #f #f)".into())));
     // Each entry is `(name file line)`: the line is that of the call or operation in progress in the procedure, and the file is `#f` for source without a name. A call in tail position leaves no entry.
     assert_eq!(traced("(error-object-traceback (guard (e (#t e)) (car 1)))".into()), Ok(Ok("((#f #f 1) (#f #f 1))".into())));
     let lines = "(define (inner x)\n  (car x))\n\n(define (outer x)\n  (+ 1 (inner x)))\n(guard (e (#t (error-object-traceback e)))\n  (outer 5))";
-    assert_eq!(traced(lines.into()), Ok(Ok("((inner #f 2) (outer #f 5) (#f #f 6))".into())));
+    // `outer` is inlined into the guard's body. A template keeps lines by file name, and this source has none, so its entry has the line of the call.
+    assert_eq!(traced(lines.into()), Ok(Ok("((inner #f 2) (outer #f 7) (#f #f 7) (#f #f 6))".into())));
     assert_eq!(traced(format!("(define (inner x) (car x)) (define (outer x) (inner x)) {names} (outer 5))")), Ok(Ok("(inner #f)".into())));
     // A guard that matches no clause raises the condition again, which keeps the trace of where it was first raised.
     let again = "(define (inner x) (car x)) (define (outer x) (+ 1 (inner x)))";
-    assert_eq!(traced(format!("{again} {names} (guard (e2 ((string? e2) 'no)) (outer 5)))")), Ok(Ok("(inner outer #f #f)".into())));
+    assert_eq!(traced(format!("{again} {names} (guard (e2 ((string? e2) 'no)) (outer 5)))")), Ok(Ok("(inner outer #f #f #f)".into())));
     // The trace continues through `dynamic-wind` and into the procedure that resumed a coroutine.
     let wound = "(define (work x) (+ 1 (car x))) (define (via) (+ 1 (dynamic-wind (lambda () 1) (lambda () (+ 1 (work 5))) (lambda () 2))))";
     assert_eq!(traced(format!("{wound} {names} (via))")), Ok(Ok("(work #f dynamic-wind via #f)".into())));
     let resumed = "(define (work x) (+ 1 (car x))) (define (step) (+ 1 (work 5))) (define (drive co) (+ 1 (co/resume co)))";
-    assert_eq!(traced(format!("{resumed} {names} (drive (make-coroutine step)))")), Ok(Ok("(work step drive #f)".into())));
+    assert_eq!(traced(format!("{resumed} {names} (drive (make-coroutine step)))")), Ok(Ok("(work step drive #f #f)".into())));
     assert_eq!(uncaught("(error-object-traceback 5)"), "#<error error-object-traceback: wrong type of argument 5>");
 }
 
@@ -3203,7 +3217,8 @@ fn a_host_matches_on_what_was_raised() {
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "uncaught: plain");
     });
     reported("(define (f x) (+ 1 (car x))) (define (g x) (+ 1 (f x))) (+ 1 (g 5))", |mc, report| {
-        assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: car: wrong type of argument: 5\n  in f\n  in g");
+        // `g` is inlined into the top level. Its template keeps the call of `f`.
+        assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: car: wrong type of argument: 5\n  in f\n  in g [inlined]");
     });
 }
 
@@ -3280,8 +3295,9 @@ fn tables_built_in_different_ways_share_a_shape() {
                 (define (computed n) (table (car keys) n (cadr keys) \"x\"))
                 (define (grown n) (let ((t (table 'id n))) (table-set! t 'name \"x\") t))
                 (define (updated n) (let ((t (literal 0))) (table-update! t 'id (lambda (old) (+ old n))) (table-set! t 'name \"x\") t))
-                (define (mapped n) (let ((t (make-table))) (table-set! t (string-append \"i\" \"d\") n) (table-set! t 'name \"x\") t))
-                (define (numbered n) (let ((t (make-table))) (table-set! t n n) t))
+                (define parts (vector \"i\" \"d\" 0))
+                (define (mapped n) (let ((t (make-table))) (table-set! t (string-append (vector-ref parts 0) (vector-ref parts 1)) n) (table-set! t 'name \"x\") t))
+                (define (numbered n) (let ((t (make-table))) (table-set! t (+ n (vector-ref parts 2)) n) t))
                 (define (reordered n) (let ((t (make-table))) (table-set! t 'name \"x\") (table-set! t 'id n) t))
                 (list (literal 1) (stepwise 2) (through-a-helper 3) (from-a-list 4) (copied 5) (computed 6) (grown 7) (updated 8) (mapped 9) (numbered 10) (reordered 11))";
     let mut arena = arena();

@@ -18,8 +18,8 @@
 //! (%intrinsic name arg ...)
 //! (%apply-intrinsic name arg ... list)
 //! (%call-host name arg ...)
-//! (%loop name body ...)
-//! (%break name)   (%continue name)
+//! (%loop name body ...)   (%block name body ...)
+//! (%break name)   (%break name value)   (%continue name)
 //! (%begin form ...)
 //! (%define-syntax name transformer)
 //! (%syntax-rules (literal ...) (pattern template) ...)
@@ -73,6 +73,19 @@
 //!
 //! They cannot be where a value is needed, such as an argument of a call, and not in a `%lambda`
 //! inside the loop. A loop name is apart from the variables: a loop and a variable can have the same name.
+//!
+//! `(%break name value)` ends the loop with that value instead of `#<void>`.
+//!
+//! `%block` evaluates its body once, and has the value of its body. A `%break` of the block ends it early
+//! with the value of the `%break`. A `%break` of a block can be in the same places as a `%break` of a loop.
+//! A `%continue` cannot name a block. An early return is a block around the body of a procedure:
+//!
+//! ```text
+//! (%lambda (items)
+//!   (%block return
+//!     (%if (%intrinsic null? items) (%break return 'empty) #f)
+//!     (%intrinsic car items)))
+//! ```
 //!
 //! `%call-host` calls one of the [`HostDef`]s that the code was loaded with. Only native ragwort
 //! can call a host function directly. Other code calls a native procedure that wraps the host call.

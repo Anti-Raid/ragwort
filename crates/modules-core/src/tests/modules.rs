@@ -323,6 +323,29 @@ fn constant_keys_compile_to_hinted_table_instructions() {
 /// A module variable defined as a frozen table of constants is read at compile time by later forms, and by a module that imports it.
 /// Nothing is folded where the table could change or the variable could be assigned.
 #[test]
+fn calls_of_the_module_s_own_procedures_are_inlined() {
+    let mut arena = arena();
+    // The call is inlined behind a check that the variable still holds the procedure that its definition stored.
+    let ops = closure_ops(&mut arena, "own", "(provide f) (define (sq x) (* x x)) (define (f y) (sq y))");
+    assert_eq!((count(&ops, "Mul"), count(&ops, "Eq"), calls(&ops)), (2, 1, 1), "{ops}");
+    // A later assignment makes the check fail, and the call goes ahead.
+    let reassigned = "(define (sq x) (* x x)) (define (f y) (sq y)) (define before (f 5)) (set! sq (lambda (x) (+ x 1))) (list before (f 5))";
+    assert_eq!(module_in(&mut arena, "reassigned", &[(Scheme, reassigned)]), Ok(Ok("(25 6)".into())));
+    // A form that waits until every assignment is known needs no check. A form that reads a frozen table waits.
+    let waiting = "(provide f) (define colors (table-freeze! {'a 3})) (define (sq x) (* x x)) (define (f) (sq (table-ref colors 'a)))";
+    let ops = closure_ops(&mut arena, "settled", waiting);
+    assert_eq!((count(&ops, "Eq"), calls(&ops)), (0, 0), "{ops}");
+    // Such a form calls a procedure that is assigned.
+    let ops = closure_ops(&mut arena, "assigned", &format!("{waiting} (set! sq (lambda (x) x))"));
+    assert_eq!((count(&ops, "Eq"), calls(&ops)), (0, 1), "{ops}");
+    // The template of `f` keeps the plain call of `sq`, so a module that requires it inlines `f` and calls `sq`.
+    assert_eq!(module_in(&mut arena, "own", &[(Scheme, "(provide f) (define (sq x) (* x x)) (define (f y) (sq y))")]), Ok(Ok("#<void>".into())));
+    let user = closure_ops(&mut arena, "own-user", "(require own) (provide g) (define (g) (+ 1 (f 4)))");
+    assert_eq!((count(&user, "Eq"), calls(&user)), (0, 1), "{user}");
+    assert_eq!(module_in(&mut arena, "own-result", &[(Scheme, "(require own) (f 4)")]), Ok(Ok("16".into())));
+}
+
+#[test]
 fn reads_of_frozen_tables_of_constants_are_folded() {
     fn reads(ops: &str) -> usize {
         let names = ["TableRefHinted", "TableRefOrHinted", "TableHasHinted", "TableRef", "TableHas", "TableLength", "IsTableFrozen"];

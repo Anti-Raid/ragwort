@@ -245,7 +245,7 @@ pub enum Core<'gc> {
     Global(Value<'gc>, SyntaxSpan<'gc>),
     /// An assignment to a module variable by name. The fields are the variable's name (a symbol), the new value, and the span of the name.
     SetGlobal(Value<'gc>, Box<Core<'gc>>, SyntaxSpan<'gc>),
-    /// A loop. The body is evaluated again and again, until a [`Core::Break`] of the loop is evaluated. The loop then evaluates to `#<void>`.
+    /// A loop. The body is evaluated again and again, until a [`Core::Break`] of the loop is evaluated. The loop then evaluates to the value of the `Break`.
     ///
     /// The variable is the label of the loop. It is a variable of its own, which no other form binds and no [`Core::Ref`] reads. [`Core::Break`] and [`Core::Continue`] name the loop by it, so they can leave or restart an outer loop from inside an inner one.
     ///
@@ -257,23 +257,38 @@ pub enum Core<'gc> {
     /// - a branch of an `If` that is in such a place;
     /// - the body of a `Let` or `Letrec` that is in such a place;
     /// - the initial value of a `Let` binding, if the `Let` is in such a place. A sequence of statements is a `Let` that binds each statement to a variable nobody reads, so this is how a statement before the end of a block can leave the loop;
-    /// - the body of an inner `Loop` that is in such a place.
+    /// - the body of an inner `Loop` or [`Core::Block`] that is in such a place;
+    /// - the value of a `Break` that is in such a place.
     ///
     /// It cannot be in the test of an `If`, in an argument of a call, in an assigned value, or in a lambda inside the loop. The compiler rejects those with [`CompileError::Jump`].
     ///
     /// The loop runs in the frame of the procedure that contains it. Variables that the body assigns stay in registers, unless a closure captures them.
     Loop(Var, Box<Core<'gc>>),
-    /// Leaves the loop with this label. See [`Core::Loop`].
-    Break(Var),
+    /// Leaves the loop or block with this label. The loop or block evaluates to the value. A front end that has no value for it passes
+    /// `#<void>`. See [`Core::Loop`].
+    ///
+    /// The value is evaluated where the loop or block would leave its value. If that is the tail position of a procedure, the value is in
+    /// tail position too, and several values pass through.
+    Break(Var, Box<Core<'gc>>),
     /// Starts the next round of the loop with this label. See [`Core::Loop`].
     Continue(Var),
+    /// A block. The body is evaluated once. The block evaluates to the value of the body, or to the value of a [`Core::Break`] of the
+    /// block.
+    ///
+    /// The variable is the label of the block, as for [`Core::Loop`]. A `Break` of the block can be in the same places as a `Break` of a
+    /// loop. A [`Core::Continue`] cannot name a block. The block runs in the frame of the procedure that contains it, and a `Break` of it
+    /// is a jump.
+    ///
+    /// A front end writes an early `return` as a block around the body of the procedure, and a `Break` of the block. The compiler also
+    /// turns a `call/cc` whose continuation is only called, and only where a `Break` could be, into a block.
+    Block(Var, Box<Core<'gc>>),
     /// A reference to a binding imported from another module. The compiler reads the value from that module. A call of an imported procedure is inlined if the procedure has an inline template.
     Import(module::Import<'gc>),
 }
 
 impl Core<'_> {
     fn is_leaf(&self) -> bool {
-        matches!(self, Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Break(_) | Core::Continue(_))
+        matches!(self, Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_))
     }
 
     /// Extracts non-leaf child expressions from `self` and pushes them onto `out`, replacing them with leaf placeholder nodes.
@@ -284,8 +299,8 @@ impl Core<'_> {
             }
         }
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Break(_) | Core::Continue(_) => {}
-            Core::Loop(_, body) => take(body, out),
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
+            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body) => take(body, out),
             Core::If(test, consequent, other) => [test, consequent, other].into_iter().for_each(|part| take(part, out)),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 binds.iter_mut().for_each(|(_, init)| take(init, out));
@@ -316,8 +331,8 @@ impl<'gc> Core<'gc> {
     /// Pushes the child expressions of `self` onto `out`. Leaves are pushed too. See [`Core::assigned_names`].
     pub(crate) fn parts<'c>(&'c self, out: &mut std::vec::Vec<&'c Self>) {
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Break(_) | Core::Continue(_) => {}
-            Core::Loop(_, body) => out.push(body),
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
+            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body) => out.push(body),
             Core::If(test, consequent, other) => out.extend([&**test, &**consequent, &**other]),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 out.extend(binds.iter().map(|(_, init)| init));
@@ -396,7 +411,7 @@ pub enum CompileError {
     Import(module::Unusable),
     /// A module-level name is used incorrectly. The name is at bytes `start..end` of its source.
     Global { kind: GlobalError, start: u32, end: u32 },
-    /// A [`Core::Break`] or [`Core::Continue`] of the loop with this label is in a place where it cannot be. Either no loop with the label encloses it in the same procedure, or it is in a part of the loop body that is evaluated for its value. See [`Core::Loop`].
+    /// A [`Core::Break`] or [`Core::Continue`] of the loop or block with this label is in a place where it cannot be. Either no loop or block with the label encloses it in the same procedure, it is in a part of the body that is evaluated for its value, or it is a `Continue` of a block. See [`Core::Loop`].
     Jump(Var),
     OutOfMemory,
 }
@@ -464,12 +479,13 @@ pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &
 /// Compiles `core` like [`compile`], with an optional module context `unit`.
 ///
 /// With a `unit`, the compiler resolves module-level names, and calls of the module's struct and keyword procedures. If the form defines a procedure that has an inline template, the template is returned with the thunk.
+/// So is the closure that the form stores in the procedure's variable, if the compiler made it in advance.
 pub(crate) fn compile_in<'gc>(
     mc: &Mutation<'gc>,
     module: Option<Gc<'gc, Module>>,
     core: &Core<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
-) -> Result<(Value<'gc>, Option<module::Inline>), CompileError> {
+) -> Result<(Value<'gc>, Option<module::Defined<'gc>>), CompileError> {
     let arena = Arena::new();
     let mut inline = None;
     let mut names = ir::Origins::default();
@@ -478,7 +494,10 @@ pub(crate) fn compile_in<'gc>(
     merge::merge(mc, &mut l5);
     #[cfg(debug_assertions)]
     l5::check(&l5);
-    Ok((emit::emit(mc, module, &l5, &names)?, inline))
+    let emitted = emit::emit(mc, module, &l5, &names)?;
+    let defining = unit.and_then(|unit| unit.defining());
+    let closure = emitted.stored.iter().rev().find(|&&(slot, _)| Some(slot) == defining).map(|&(_, closure)| closure);
+    Ok((emitted.thunk, inline.map(|(inline, whole)| module::Defined { inline, whole, closure })))
 }
 
 /// Transforms `core` through the lowering, fixing, optimization, assignment conversion, and closure conversion passes to produce an L5 SSA program.
@@ -489,13 +508,13 @@ fn to_l5<'a, 'gc>(
     names: &mut ir::Origins<'gc>,
     slot_names: Option<AnyVector<'gc>>,
     unit: Option<&module::Unit<'_, 'gc>>,
-    inline: &mut Option<module::Inline>,
+    inline: &mut Option<(module::Inline, bool)>,
 ) -> Result<l5::Program<'a, 'gc>, CompileError> {
     // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
     ir::l1::scope(|mut l1| {
-        let (root, supply) = lower::lower(mc, &mut l1, core, names, slot_names, unit)?;
+        let (root, supply, plain) = lower::lower(mc, &mut l1, core, names, slot_names, unit)?;
         if let Some(fun) = unit.and_then(|unit| unit.defining()).and_then(|slot| lower::defined(&l1, root, slot)) {
-            *inline = module::Inline::of_function(mc, &l1, &names.sites, fun, names.get(l1[fun].id).at);
+            *inline = module::Inline::of_function(mc, &l1, &names.sites, fun, names.get(l1[fun].id).at, &plain);
         }
         ir::l2::scope(move |mut src| {
             let (root, supply) = letrec::fix_letrec(mc, &l1, root, &mut src, supply);

@@ -220,11 +220,13 @@ fn an_uncaught_error_lists_the_calls_in_progress() {
     let root = scratch("trace");
     let main = file(&root, "main.rg", "(define (inner x) (vector-ref x 9))\n(define (middle x) (+ 1 (inner x)))\n(define (main) (+ 1 (middle (vector 1))))\n(main)");
     let at = main.display();
-    let report = format!("error: vector-ref: value out of range: #(1) 9\n  in inner ({at}:1)\n  in middle ({at}:2)\n  in main ({at}:3)");
+    // A procedure of the module is inlined into the forms after it. Its template keeps its own calls plain, so `middle` has a frame.
+    let report = format!("error: vector-ref: value out of range: #(1) 9\n  in inner [inlined] ({at}:1)\n  in middle ({at}:2)\n  in main [inlined] ({at}:3)\n  at {at}:4");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&main, true), Err(vec![report]));
-    let anonymous = file(&root, "anonymous.rg", "(define (apply-it f) (+ 1 (f 5)))\n(apply-it (lambda (x) (+ 1 (car x))))");
+    // `go` calls `apply-it` before it is defined, so the call is not inlined, and the lambda stays a procedure of its own.
+    let anonymous = file(&root, "anonymous.rg", "(define (go) (apply-it (lambda (x) (+ 1 (car x)))))\n(define (apply-it f) (+ 1 (f 5)))\n(go)");
     let at = anonymous.display();
-    let report = format!("error: car: wrong type of argument: 5\n  in (anonymous) ({at}:2)\n  in apply-it ({at}:1)");
+    let report = format!("error: car: wrong type of argument: 5\n  in (anonymous) ({at}:1)\n  in apply-it ({at}:2)");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&anonymous, true), Err(vec![report]));
 }
 
@@ -251,11 +253,11 @@ fn native_code_and_keyword_calls_report_their_lines() {
     let root = scratch("positions");
     let native = file(&root, "main.rgn", "(%define inner (%lambda (x)\n  (%intrinsic car x)))\n(%define outer (%lambda (x)\n  (%intrinsic + 1 (%app inner x))))\n(%intrinsic + 1 (%app outer 5))");
     let at = native.display();
-    let report = format!("error: car: wrong type of argument: 5\n  in inner ({at}:2)\n  in outer ({at}:4)\n  at {at}:5");
+    let report = format!("error: car: wrong type of argument: 5\n  in inner ({at}:2)\n  in outer [inlined] ({at}:4)\n  at {at}:5");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&native, true), Err(vec![report]));
     let keyword = file(&root, "keyword.rg", "(define (pick xs #:from [from 0])\n  (vector-ref xs from))\n(define (use xs)\n  (+ 1\n     (pick xs #:from 9)))\n(+ 1 (use (vector 1)))");
     let at = keyword.display();
-    let report = format!("error: vector-ref: value out of range: #(1) 9\n  in pick ({at}:2)\n  in use ({at}:5)\n  at {at}:6");
+    let report = format!("error: vector-ref: value out of range: #(1) 9\n  in pick ({at}:2)\n  in use [inlined] ({at}:5)\n  at {at}:6");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&keyword, true), Err(vec![report]));
 }
 

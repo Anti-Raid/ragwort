@@ -36,6 +36,7 @@ pub enum CoreForm {
     /// A table of keys and values, which the reader writes for `{key value ...}`.
     Table,
     Loop,
+    Block,
     Break,
     Continue,
     Begin,
@@ -58,7 +59,7 @@ pub enum CoreForm {
 
 impl CoreForm {
     /// The names of the core forms. `quote` and `syntax` are the forms that the reader's `'` and `#'` stand for.
-    pub const NAMED: [(&'static str, CoreForm); 35] = [
+    pub const NAMED: [(&'static str, CoreForm); 36] = [
         ("%struct", CoreForm::Struct),
         ("%quote", CoreForm::Quote),
         ("%if", CoreForm::If),
@@ -75,6 +76,7 @@ impl CoreForm {
         ("%apply-intrinsic", CoreForm::ApplyIntrinsic),
         ("%call-host", CoreForm::CallHost),
         ("%loop", CoreForm::Loop),
+        ("%block", CoreForm::Block),
         ("%break", CoreForm::Break),
         ("%continue", CoreForm::Continue),
         ("%begin", CoreForm::Begin),
@@ -143,7 +145,8 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
             (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true),
             (CoreForm::CallHost, &[name, ref args @ ..]) => call_host(self, stx, name, args.to_vec()),
             // `(%loop name body ...)` runs its body again and again. `(%break name)` leaves the loop of that name, and `(%continue name)` starts its next round.
-            (CoreForm::Loop, &[name, ref body @ ..]) if !body.is_empty() => {
+            // `(%block name body ...)` evaluates its body once. `(%break name value)` leaves the block of that name with the value.
+            (CoreForm::Loop | CoreForm::Block, &[name, ref body @ ..]) if !body.is_empty() => {
                 if !self.is_id(name) {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
                 }
@@ -152,19 +155,23 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 let name = self.tree.with(name, scope, Op::Add)?;
                 self.bind_label(name, label)?;
                 let body = self.scoped(body, scope)?;
-                sequence(self, body, Wrap::Loop(label))
+                let wrap = if form == CoreForm::Loop {
+                    Wrap::Loop(label)
+                } else {
+                    Wrap::Block(label)
+                };
+                sequence(self, body, wrap)
             }
-            (CoreForm::Break | CoreForm::Continue, &[name]) => {
+            (CoreForm::Break | CoreForm::Continue, &[name, ref value @ ..]) if value.len() <= usize::from(form == CoreForm::Break) => {
                 if !self.is_id(name) {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
                 }
                 let Some(label) = self.label(name)? else { return Err(self.error(ExpandErrorKind::Label, name)) };
-                let jump = if form == CoreForm::Break {
-                    Core::Break(label)
-                } else {
-                    Core::Continue(label)
-                };
-                Ok(Step::Done(jump))
+                match *value {
+                    [value] => Self::expr(value, move |_, value| Ok(Step::Done(Core::Break(label, Box::new(value))))),
+                    _ if form == CoreForm::Break => Ok(Step::Done(Core::Break(label, Box::new(Core::Quote(Value::VOID))))),
+                    _ => Ok(Step::Done(Core::Continue(label))),
+                }
             }
             (CoreForm::Begin, &[_, ..]) => sequence(self, items[1..].to_vec(), Wrap::None),
             (CoreForm::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
@@ -217,6 +224,7 @@ impl<'a, 'gc: 'a, H: Host<'a, 'gc>> Forms<'a, 'gc> for H {}
 enum Wrap<'gc> {
     None,
     Loop(Var),
+    Block(Var),
     /// A `%let` of the bindings, or a `%letrec` if the flag is set.
     Let(Vec<(Var, Core<'gc>)>, bool),
     /// Nested `%let`s of one binding each, outermost first.
@@ -243,6 +251,7 @@ fn sequence<'a, 'gc: 'a, H: Host<'a, 'gc>>(_: &mut H, stxs: Vec<Stx>, wrap: Wrap
         Ok(Step::Done(match wrap {
             Wrap::None => body,
             Wrap::Loop(label) => Core::Loop(label, Box::new(body)),
+            Wrap::Block(label) => Core::Block(label, Box::new(body)),
             Wrap::Let(binds, true) => Core::Letrec(binds, Box::new(body)),
             Wrap::Let(binds, false) => Core::Let(binds, Box::new(body)),
             Wrap::Lets(mut lets) => {

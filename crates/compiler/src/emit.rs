@@ -27,9 +27,20 @@ use crate::l6::{self, End, Inst, Kind};
 use crate::select;
 use crate::{CompileError, Prim, SlotOp};
 
-pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, program: &Program<'_, 'gc>, names: &Origins<'gc>) -> Result<Value<'gc>, CompileError> {
-    let mut module = Module { mc, owner, names, lines: Vec::new(), items: Vec::new(), item_index: HashMap::default(), constants: Vec::new(), index: HashMap::default(), codes: Vec::new(), pending: Vec::new() };
+/// The code that [`emit`] makes for a program.
+pub(crate) struct Emitted<'gc> {
+    /// The procedure of no parameters that runs the program.
+    pub(crate) thunk: Value<'gc>,
+    /// The constant closures that the program's top level stores in module variables, as pairs of a slot and a closure. A later pair for
+    /// the same slot replaces an earlier one.
+    pub(crate) stored: Vec<(u32, Value<'gc>)>,
+}
+
+pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, program: &Program<'_, 'gc>, names: &Origins<'gc>) -> Result<Emitted<'gc>, CompileError> {
+    let mut module = Module { mc, owner, names, lines: Vec::new(), items: Vec::new(), item_index: HashMap::default(), constants: Vec::new(), index: HashMap::default(), codes: Vec::new(), pending: Vec::new(), stored: Vec::new() };
     let code = module.function(program.root(), &[])?;
+    // Only the top level's stores are kept. The stores of the functions inside it are recorded as they are emitted below.
+    let stored_at = std::mem::take(&mut module.stored);
     while let Some(Pending { slot, function, captures, closure }) = module.pending.pop() {
         let bytecode = module.function(&program.functions[function as usize], &captures)?;
         let value = if closure {
@@ -50,7 +61,9 @@ pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Modul
             bytecode.set_sites(mc, sites);
         }
     }
-    Ok(Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID)?))
+    let thunk = Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID)?);
+    let stored = stored_at.into_iter().map(|(slot, index)| (slot, module.constants[index as usize])).collect();
+    Ok(Emitted { thunk, stored })
 }
 
 /// A deferred closure compilation job: function `function` in the program to be emitted into constant pool
@@ -77,6 +90,8 @@ struct Module<'a, 'gc> {
     codes: Vec<Gc<'gc, Bytecode>>,
     /// Deferred closure functions awaiting bytecode emission, organized as a work stack.
     pending: Vec<Pending>,
+    /// The stores of constant closures in module variables, as pairs of a slot and the closure's index in `constants`. See [`Emitted::stored`].
+    stored: Vec<(u32, u32)>,
 }
 
 impl<'a, 'gc> Module<'a, 'gc> {
@@ -184,6 +199,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
             fence: 0,
             starts: arena.vec_of(0, selected.blocks.len()),
             jumps: arena.vec(),
+            closure_constants: HashMap::default(),
         };
         if let Some(dst) = places.spill {
             emitter.ops.push(Op::NewSpill { dst, count: places.slots });
@@ -288,6 +304,8 @@ struct Emitter<'m, 'a, 't, 'gc> {
     starts: AVec<'t, usize>,
     /// Jump instructions with unresolved target offsets, patched once all block start positions are determined.
     jumps: AVec<'t, (usize, Block)>,
+    /// The values that hold constant closures, with the index of each closure in the constant pool.
+    closure_constants: HashMap<Val, u32>,
 }
 
 impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
@@ -482,6 +500,9 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.store(dst);
             }
             (SlotOp::Store | SlotOp::StoreChecked, &[value]) => {
+                if let Some(&index) = self.closure_constants.get(&value) {
+                    self.module.stored.push((slot, index));
+                }
                 let src = self.read(value, 0);
                 let store = if op == SlotOp::Store {
                     Op::StoreSlot { src, slot }
@@ -508,6 +529,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             for (&dst, code) in dsts.iter().zip(codes) {
                 if self.used(dst) {
                     let index = self.module.defer(code.function, Vec::new(), true)?;
+                    self.closure_constants.insert(dst, index);
                     let target = self.target(dst);
                     self.ops.push(Op::LoadConst { dst: target, index });
                     self.store(dst);

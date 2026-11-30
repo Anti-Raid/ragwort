@@ -2136,7 +2136,7 @@ fn loop_<'gc>(label: u32, body: Core<'gc>) -> Core<'gc> {
 }
 
 fn break_<'gc>(label: u32) -> Core<'gc> {
-    Core::Break(Var(label))
+    Core::Break(Var(label), Box::new(Core::Quote(Value::VOID)))
 }
 
 fn continue_<'gc>(label: u32) -> Core<'gc> {
@@ -2277,6 +2277,76 @@ fn misplaced_jumps_dont_compile() {
     // A label is a variable of its own.
     assert_eq!(error(|_| loop_(10, loop_(10, break_(10)))), CompileError::Rebound(Var(10)));
     assert_eq!(error(|_| let_(vec![(10, q(0))], loop_(10, break_(10)))), CompileError::Rebound(Var(10)));
+}
+
+fn block_<'gc>(label: u32, body: Core<'gc>) -> Core<'gc> {
+    Core::Block(Var(label), Box::new(body))
+}
+
+fn break_with<'gc>(label: u32, value: Core<'gc>) -> Core<'gc> {
+    Core::Break(Var(label), Box::new(value))
+}
+
+fn call_cc<'gc>(procedure: Core<'gc>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Request(Request::CallCc), vec![procedure], None)
+}
+
+/// A block evaluates to the value of its body, or to the value of a break of the block. A break of a loop gives the loop its value.
+#[test]
+fn blocks_evaluate_to_the_value_of_a_break() {
+    // `(block b (when (eq? x 1) (break b 7)) 8)` with `x` as variable 0.
+    fn leave<'gc>(x: i64) -> Core<'gc> {
+        let_(vec![(0, q(x))], block_(10, seq(1, when(eq(var(0), q(1)), break_with(10, q(7)), void()), q(8))))
+    }
+    assert_eq!(number(|_| leave(1)), Ok(7));
+    assert_eq!(number(|_| leave(2)), Ok(8));
+    assert_eq!(number(|_| add(q(100), leave(1))), Ok(107));
+    assert_eq!(number(|_| add(q(100), leave(2))), Ok(108));
+    assert_eq!(number(|_| loop_(10, break_with(10, q(5)))), Ok(5));
+    // A break of a block from a loop inside it leaves both.
+    assert_eq!(number(|_| block_(20, seq(1, loop_(10, break_with(20, q(3))), q(4)))), Ok(3));
+    // The value of a break is in tail position, and can itself break.
+    assert_eq!(number(|_| block_(20, seq(1, block_(10, break_with(10, when(eq(q(1), q(1)), break_with(20, q(6)), q(2)))), q(4)))), Ok(6));
+    // A continue cannot name a block, and a loop or block used as a value hides the loops around it.
+    assert_eq!(error(|_| loop_(11, block_(10, continue_(10)))), CompileError::Jump(Var(10)));
+    assert_eq!(error(|_| loop_(10, add(q(100), loop_(11, break_(10))))), CompileError::Jump(Var(10)));
+    assert_eq!(error(|_| block_(10, add(q(100), block_(11, break_with(10, q(1)))))), CompileError::Jump(Var(10)));
+}
+
+/// A `call/cc` whose continuation is only called where a break could be becomes a block. Other uses keep the `call/cc`.
+#[test]
+fn escape_only_call_cc_becomes_a_block() {
+    fn check(name: &str, build: impl for<'gc> Fn(&Mutation<'gc>) -> Core<'gc>, expect: i64, becomes_a_block: bool) {
+        let mut arena = Arena::new(1 << 24, 0);
+        arena.mutate(|mc| {
+            let thunk = compile(mc, Some(hosting(mc)), &build(mc)).unwrap();
+            let ops = all_ops(mc, thunk);
+            let requests = ops.iter().any(|op| matches!(op, Op::CallRequest { request: Request::CallCc, .. } | Op::TailCallRequest { request: Request::CallCc, .. }));
+            assert_eq!(requests, !becomes_a_block, "{name}: {ops:?}");
+        });
+        assert_eq!(number(build), Ok(expect), "{name}");
+    }
+    // `(call/cc (lambda (k) (when (< x 0) (k x)) 9))` with `x` as variable 0.
+    fn early<'gc>(x: i64) -> Core<'gc> {
+        let_(vec![(0, q(x))], call_cc(lambda(&[5], None, seq(1, when(less(var(0), q(0)), app(var(5), vec![var(0)]), void()), q(9)))))
+    }
+    check("escapes", |_| early(-3), -3, true);
+    check("falls through", |_| early(3), 9, true);
+    check("as a value", |_| add(q(100), early(-3)), 97, true);
+    // `(call/cc (lambda (k) (let loop ((i 0)) (when (< i 5) (when (eq? i 3) (k i)) (loop (+ i 1)))) -1))`: the named `let` is carried,
+    // so its lambda is code of the frame.
+    fn named_let<'gc>(limit: i64) -> Core<'gc> {
+        let round = seq(2, when(eq(var(0), q(3)), app(var(5), vec![var(0)]), void()), app(var(9), vec![add(var(0), q(1))]));
+        let named = app(letrec(vec![(9, lambda(&[0], None, when(less(var(0), q(limit)), round, void())))], var(9)), vec![q(0)]);
+        call_cc(lambda(&[5], None, seq(1, named, q(-1))))
+    }
+    check("named let", |_| named_let(5), 3, true);
+    check("named let that ends", |_| named_let(2), -1, true);
+    check("loop in tail position", |_| call_cc(lambda(&[5], None, app(letrec(vec![(9, lambda(&[0], None, when(eq(var(0), q(4)), app(var(5), vec![q(40)]), app(var(9), vec![add(var(0), q(1))]))))], var(9)), vec![q(0)]))), 40, true);
+    // The continuation in an argument, in a lambda, or in a loop whose procedure is also used as a value keeps the `call/cc`.
+    check("argument", |_| call_cc(lambda(&[5], None, add(q(1), app(var(5), vec![q(2)])))), 2, false);
+    check("lambda", |_| call_cc(lambda(&[5], None, app(lambda(&[6], None, app(var(5), vec![q(4)])), vec![q(0)]))), 4, false);
+    check("used loop", |_| call_cc(lambda(&[5], None, letrec(vec![(9, lambda(&[0], None, app(var(5), vec![var(0)])))], seq(2, var(9), app(var(9), vec![q(6)]))))), 6, false);
 }
 
 /// A loop body of thousands of statements, each of which can leave the loop, compiles without deep recursion.

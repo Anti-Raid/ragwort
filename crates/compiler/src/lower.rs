@@ -26,6 +26,29 @@
 //! turns the procedures into code of the enclosing frame, and the calls into jumps. No closure is
 //! made and no frame is pushed. A front end could write the same `letrec` forms itself. The loop
 //! forms spare it from that.
+//!
+//! # Blocks
+//!
+//! A [`Core::Block`] needs no procedure of its own. Its body is lowered in the place of the block,
+//! and a `Break` of the block goes where the value of the block goes:
+//!
+//! ```text
+//! (+ 1 (block B (let ((x (if c (break B 5) 1))) rest)))
+//!     =>   (+ 1 (let ((j (lambda (x) rest'))) (if c 5 (j 1))))
+//! ```
+//!
+//! A call of `call/cc` with a lambda becomes a block if the lambda's parameter, the continuation,
+//! is only called with one argument where a `Break` could be, and never in a lambda inside it. Each
+//! such call is a `Break` of the block:
+//!
+//! ```text
+//! (call/cc (lambda (k) (when (bad? x) (k #f)) (work x)))
+//!     =>   (block k (when (bad? x) (break k #f)) (work x))
+//! ```
+//!
+//! The block can also carry a `letrec` of lambdas that are only called where a `Break` could be, such as
+//! a named `let` that loops. A call of `k` in such a lambda is a `Break` too. The lambdas are lowered as
+//! the body of a loop is, so their calls become jumps. See [`Escapes`].
 
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::pair::Pairs;
@@ -56,7 +79,7 @@ pub(crate) fn lower<'id, 'gc>(
     names: &mut Origins<'gc>,
     slot_names: Option<AnyVector<'gc>>,
     unit: Option<&Unit<'_, 'gc>>,
-) -> Result<(Id<'id>, Supply), CompileError> {
+) -> Result<(Id<'id>, Supply, HashMap<Id<'id>, Id<'id>>), CompileError> {
     let mut pass = Lower {
         mc,
         root: core,
@@ -74,6 +97,12 @@ pub(crate) fn lower<'id, 'gc>(
         keyword_cores: HashSet::default(),
         loops: HashMap::default(),
         hidden: Vec::new(),
+        plain: HashMap::default(),
+        blocks: HashSet::default(),
+        escapes: HashSet::default(),
+        escape_blocks: HashMap::default(),
+        carriers: HashSet::default(),
+        carried: HashSet::default(),
     };
     let mut vals = Vec::new();
     // Each task carries the source site of the expression it belongs to. The nodes that the task adds are recorded with that site.
@@ -99,6 +128,10 @@ pub(crate) fn lower<'id, 'gc>(
             Task::Inline(import, inline, args) => {
                 let args = vals.split_off(vals.len() - args);
                 vals.push(pass.expand(import, inline, args)?);
+            }
+            Task::Own(slot, closure, args) => {
+                let id = pass.own_call(slot, closure, args, &mut vals)?;
+                vals.push(id);
             }
             Task::Optional(lambda) => {
                 let id = pass.optional(lambda, &mut vals)?;
@@ -166,12 +199,21 @@ pub(crate) fn lower<'id, 'gc>(
                 let binds = pass.tree.list([(label, code)]);
                 vals.push(pass.tree.add(Node::Letrec(binds, start)));
             }
+            Task::Carry(init, exit) => {
+                pass.carry(init, exit, &mut then)?;
+                todo.extend(then.drain(..).rev().map(|task| (task, site)));
+            }
+            Task::Blocked(label) => {
+                pass.loops.remove(&label);
+                pass.blocks.remove(&label);
+                pass.escapes.remove(&label);
+            }
             Task::Frame(true) => pass.hidden.push(std::mem::take(&mut pass.loops)),
             Task::Frame(false) => pass.loops = pass.hidden.pop().expect("a lambda in a loop hid the loops"),
         }
     }
     let supply = Supply { next_var: pass.max_var, next_lambda: pass.max_lambda };
-    Ok((vals.pop().expect("the root's lowered"), supply))
+    Ok((vals.pop().expect("the root's lowered"), supply, pass.plain))
 }
 
 /// Returns the lambda that the lowered form `root` stores in module variable `slot`, or `None` if `root` does not define `slot` as a lambda.
@@ -197,6 +239,10 @@ enum Task<'c, 'gc> {
     Expr(&'c Core<'gc>),
     /// Expands a call of an import from its inline template. Runs after the given number of arguments are lowered.
     Inline(Import<'gc>, &'gc Inline, usize),
+    /// Expands a call of the module's own procedure in the given slot from its inline template. Runs after the given number of arguments
+    /// are lowered. If the call is guarded, the callee is lowered before them, and the value is the closure that the guard expects. See
+    /// [`Unit::own_inline`].
+    Own(u32, Option<Value<'gc>>, usize),
     /// Introduces the bindings of a `let` expression into the active lexical scope for its body.
     Scope(&'c [(Var, Core<'gc>)]),
     /// Expands a call of a struct procedure of this module. Runs after the given number of arguments are lowered.
@@ -228,6 +274,10 @@ enum Task<'c, 'gc> {
     Leave(Exit),
     /// Builds the loop with this label. Runs after its body is lowered.
     Looped(Var),
+    /// Ends the block with this label. Runs after its body is lowered. The body is the block's value.
+    Blocked(Var),
+    /// Lowers a carried lambda. Its body goes on as the exit says. See [`Escapes`].
+    Carry(&'c Core<'gc>, Exit),
     /// Hides the loops being lowered while a lambda inside one of them is lowered, if the field is `true`. Brings them back if it is `false`. A lambda runs in a frame of its own, so it cannot jump to a loop outside it.
     Frame(bool),
 }
@@ -243,9 +293,190 @@ enum Exit {
     Again(Var),
 }
 
-/// Returns whether `core` is a form that can hold a `Break` or a `Continue` as a statement. See [`Core::Loop`].
-fn jumps(core: &Core<'_>) -> bool {
-    matches!(core, Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Break(_) | Core::Continue(_))
+/// Where a part of an expression is, for [`Escapes`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    /// A place where a `Break` can be. See [`Core::Loop`]. Places with the same number go on the same way when they end with a value.
+    Statement(u32),
+    /// A place whose value is used.
+    Value,
+    /// A place inside a lambda.
+    Lambda,
+}
+
+impl Spot {
+    /// Returns the spot of a part of a whole at `self` whose value is used. A part of a lambda stays in the lambda.
+    fn value(self) -> Spot {
+        if self == Spot::Lambda {
+            Spot::Lambda
+        } else {
+            Spot::Value
+        }
+    }
+}
+
+/// Checks whether a `call/cc` can become a block. See [`Lower::escape_block`].
+///
+/// The body of the `call/cc`'s lambda may call the continuation, `escape`, only with one argument and only where a `Break` could be.
+/// It may also do so inside the lambdas of a `letrec` that the block can carry. Such a `letrec` is in a place where a `Break` could be.
+/// It binds only lambdas with plain parameters, and the program only calls its variables, each time where the `letrec` itself goes on
+/// the same way as the call. A named `let` that loops is such a `letrec`. The lambdas then run in the frame, as the body of a loop does.
+struct Escapes {
+    escape: Var,
+    /// The `letrec` groups that cannot be carried, by the ID of their first lambda.
+    refused: HashSet<u32>,
+    /// The variables of the `letrec` groups being carried, each with its group and the way the group goes on.
+    members: HashMap<Var, (u32, u32)>,
+    /// The groups refused in this pass. The next pass scans their lambdas as lambdas.
+    newly_refused: Vec<u32>,
+    /// The IDs of the lambdas of the carried groups.
+    carried: Vec<u32>,
+    /// The number of ways to go on handed out so far. The body of the block goes on as way 0.
+    ways: u32,
+}
+
+impl Escapes {
+    /// Returns the IDs of the lambdas that the block carries, or `None` if the `call/cc` cannot become a block.
+    fn check(escape: Var, body: &Core<'_>) -> Option<Vec<u32>> {
+        let mut refused = HashSet::default();
+        loop {
+            let mut pass = Escapes { escape, refused, members: HashMap::default(), newly_refused: Vec::new(), carried: Vec::new(), ways: 1 };
+            if !pass.scan(body) {
+                return None;
+            }
+            if pass.newly_refused.is_empty() {
+                return Some(pass.carried);
+            }
+            refused = pass.refused;
+            refused.extend(pass.newly_refused);
+        }
+    }
+
+    /// Returns a new way to go on.
+    fn fresh(&mut self) -> Spot {
+        self.ways += 1;
+        Spot::Statement(self.ways)
+    }
+
+    /// Returns the group of `binds` if it can be carried in a place at `spot`.
+    fn group(&self, binds: &[(Var, Core<'_>)], spot: Spot) -> Option<u32> {
+        let Spot::Statement(_) = spot else { return None };
+        let mut first = None;
+        for (_, init) in binds {
+            let Core::Lambda(lambda) = init else { return None };
+            if lambda.optional != 0 || lambda.rest.is_some() {
+                return None;
+            }
+            first = first.or(Some(lambda.id));
+        }
+        first.filter(|id| !self.refused.contains(id))
+    }
+
+    /// Starts carrying the group `group` of `binds`. Pushes its lambdas' bodies onto `todo`.
+    fn carry<'c, 'gc>(&mut self, group: u32, binds: &'c [(Var, Core<'gc>)], spot: Spot, todo: &mut Vec<(&'c Core<'gc>, Spot)>) {
+        let Spot::Statement(way) = spot else { unreachable!("a carried group is in a statement") };
+        for (var, init) in binds {
+            let Core::Lambda(lambda) = init else { unreachable!("a carried group binds lambdas") };
+            self.members.insert(*var, (group, way));
+            self.carried.push(lambda.id);
+            todo.push((&lambda.body, spot));
+        }
+    }
+
+    /// Refuses the group of member `var`.
+    fn refuse(&mut self, var: Var) {
+        if let Some(&(group, _)) = self.members.get(&var)
+            && !self.newly_refused.contains(&group)
+        {
+            self.newly_refused.push(group);
+        }
+    }
+
+    /// Returns whether an initial value of a `let` is lowered as a statement. This mirrors [`Lower::jumps`], or answers `false` where
+    /// that one may answer `true`.
+    fn jumps(&self, init: &Core<'_>, spot: Spot) -> bool {
+        match init {
+            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => true,
+            Core::App(function, ..) => match &**function {
+                Core::Ref(Place::Local(var)) => *var == self.escape,
+                Core::Letrec(binds, _) => self.group(binds, spot).is_some(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Scans `body` once. Returns `false` if the continuation is used where no `Break` can be.
+    fn scan(&mut self, body: &Core<'_>) -> bool {
+        let mut parts = Vec::new();
+        let mut todo = vec![(body, Spot::Statement(0))];
+        while let Some((core, spot)) = todo.pop() {
+            match core {
+                Core::Ref(Place::Local(var)) | Core::Set(Place::Local(var), _) if *var == self.escape => return false,
+                Core::Ref(Place::Local(var)) => self.refuse(*var),
+                Core::App(function, args, _) if let Core::Ref(Place::Local(var)) = &**function && *var == self.escape => {
+                    if !matches!(spot, Spot::Statement(_)) || args.len() != 1 {
+                        return false;
+                    }
+                    // The value of the `Break` goes on as the block does.
+                    todo.push((&args[0], Spot::Statement(0)));
+                }
+                Core::App(function, args, _) if let Core::Ref(Place::Local(var)) = &**function && let Some(&(_, way)) = self.members.get(var) => {
+                    if spot != Spot::Statement(way) {
+                        self.refuse(*var);
+                    }
+                    todo.extend(args.iter().map(|arg| (arg, spot.value())));
+                }
+                // A named `let` calls its `letrec`.
+                Core::App(function, args, _) if let Core::Letrec(binds, call) = &**function
+                    && let Core::Ref(Place::Local(var)) = &**call
+                    && binds.iter().any(|(bound, _)| bound == var)
+                    && let Some(group) = self.group(binds, spot) =>
+                {
+                    self.carry(group, binds, spot, &mut todo);
+                    todo.extend(args.iter().map(|arg| (arg, spot.value())));
+                }
+                Core::Letrec(binds, body) if let Some(group) = self.group(binds, spot) => {
+                    self.carry(group, binds, spot, &mut todo);
+                    todo.push((body, spot));
+                }
+                Core::If(test, consequent, other) => todo.extend([(&**test, spot.value()), (&**consequent, spot), (&**other, spot)]),
+                Core::Let(binds, body) => {
+                    for (_, init) in binds {
+                        let init_spot = if matches!(spot, Spot::Statement(_)) && self.jumps(init, spot) {
+                            self.fresh()
+                        } else {
+                            spot.value()
+                        };
+                        todo.push((init, init_spot));
+                    }
+                    todo.push((body, spot));
+                }
+                Core::Letrec(binds, body) => {
+                    todo.extend(binds.iter().map(|(_, init)| (init, spot.value())));
+                    todo.push((body, spot));
+                }
+                Core::Block(_, body) => todo.push((body, spot)),
+                Core::Loop(_, body) | Core::Break(_, body) => {
+                    let inner = if matches!(spot, Spot::Statement(_)) {
+                        self.fresh()
+                    } else {
+                        spot.value()
+                    };
+                    todo.push((body, inner));
+                }
+                Core::Lambda(_) | Core::CaseLambda(_) | Core::OptionalLambda(_) => {
+                    core.parts(&mut parts);
+                    todo.extend(parts.drain(..).map(|part| (part, Spot::Lambda)));
+                }
+                _ => {
+                    core.parts(&mut parts);
+                    todo.extend(parts.drain(..).map(|part| (part, spot.value())));
+                }
+            }
+        }
+        true
+    }
 }
 
 /// The module-level meaning of the callee expression of a call.
@@ -304,6 +535,20 @@ struct Lower<'t, 'id, 'gc> {
     loops: HashMap<Var, Exit>,
     /// The values of `loops` set aside while lambdas inside loops are lowered, innermost last. See [`Task::Frame`].
     hidden: Vec<HashMap<Var, Exit>>,
+    /// The inlined calls of the module's own procedures, each with the plain call that it stands for. The plain call is in no tree. An
+    /// inline template is built with the plain calls. See [`Lower::own_call`].
+    plain: HashMap<Id<'id>, Id<'id>>,
+    /// The labels in `loops` that are blocks. A `Continue` cannot name them.
+    blocks: HashSet<Var>,
+    /// The labels of the blocks made from `call/cc`. A call of such a label is a `Break`. See [`Lower::escape_block`].
+    escapes: HashSet<Var>,
+    /// For each lambda passed to `call/cc` that has been checked, by lambda ID: the lambdas that its block carries, if it becomes a
+    /// block. See [`Lower::escape_block`].
+    escape_blocks: HashMap<u32, Option<Vec<u32>>>,
+    /// The lambdas that the blocks made from `call/cc` carry. Each is lowered as the body of a loop is. See [`Escapes`].
+    carriers: HashSet<u32>,
+    /// The variables of the carried lambdas. A call of one is a jump.
+    carried: HashSet<Var>,
 }
 
 impl<'id, 'gc> Lower<'_, 'id, 'gc> {
@@ -327,13 +572,18 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 };
                 return Ok(Some(Node::Intrinsic(Prim::Slot(op, *slot), self.tree.list([]))));
             }
-            // A loop is a statement of its own body, and ends with `#<void>` as its value.
-            Core::Loop(..) => {
-                then.push(Task::Tail(core, Exit::Return));
+            // A loop or a block is a statement of its own body. So is a call of `call/cc` that becomes a block. Its value is used, so
+            // no jump inside it can leave an outer loop or block.
+            Core::Loop(..) | Core::Block(..) => {
+                self.statement(core, then);
+                return Ok(None);
+            }
+            Core::App(..) | Core::Intrinsic(..) if self.escape_block(core).is_some() => {
+                self.statement(core, then);
                 return Ok(None);
             }
             // A jump that is reached here is in a part that is evaluated for its value, or in no loop at all.
-            Core::Break(label) | Core::Continue(label) => return Err(CompileError::Jump(*label)),
+            Core::Break(label, _) | Core::Continue(label) => return Err(CompileError::Jump(*label)),
             Core::If(test, consequent, other) => then.extend([Task::Expr(test), Task::Expr(consequent), Task::Expr(other)]),
             Core::Let(binds, body) => {
                 for &(var, _) in binds {
@@ -394,6 +644,17 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 {
                     all(args, then);
                     then.push(Task::Inline(import, inline, args.len()));
+                    return Ok(None);
+                }
+                // A call of the module's own procedure is inlined too. A guarded call evaluates the callee for its check.
+                if let (Callee::Slot(slot), Some(unit)) = (callee, self.unit)
+                    && let Some((_, closure)) = unit.own_inline(slot, args.len())
+                {
+                    if closure.is_some() {
+                        then.push(Task::Expr(function));
+                    }
+                    all(args, then);
+                    then.push(Task::Own(slot, closure, args.len()));
                     return Ok(None);
                 }
                 then.push(Task::Expr(function));
@@ -646,7 +907,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             }
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => unreachable!("leaves are lowered as they're reached"),
             Core::OptionalLambda(_) | Core::KeywordApp(..) | Core::CaseLambda(_) => unreachable!("optional lambdas, case lambdas and keyword calls have tasks of their own"),
-            Core::Loop(..) | Core::Break(_) | Core::Continue(_) => unreachable!("loops and jumps have tasks of their own"),
+            Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => unreachable!("loops, blocks and jumps have tasks of their own"),
         })
     }
 
@@ -668,14 +929,43 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     /// Starts lowering `core`, a part of a loop body in a place where a `Break` or a `Continue` can be. Pushes the tasks for it onto `then`, or its lowered node onto `vals`. See [`Task::Tail`].
     fn tail<'c>(&mut self, core: &'c Core<'gc>, exit: Exit, vals: &mut Vec<Id<'id>>, then: &mut Vec<Task<'c, 'gc>>) -> Result<(), CompileError> {
         match core {
-            Core::Break(label) => {
+            // The value of a `Break` goes on as the loop or block itself goes on.
+            Core::Break(label, value) => {
                 let out = *self.loops.get(label).ok_or(CompileError::Jump(*label))?;
-                let void = self.tree.add(Node::Quote(Value::VOID));
-                let left = self.leave(out, void);
-                vals.push(left);
+                then.push(Task::Tail(value, out));
             }
+            // A call of the continuation of a `call/cc` that became a block is a `Break` of the block.
+            Core::App(function, args, _) if matches!(**function, Core::Ref(Place::Local(var)) if self.escapes.contains(&var)) => {
+                let (Core::Ref(Place::Local(label)), [value]) = (&**function, args.as_slice()) else { unreachable!("a continuation that became a block is called with one argument") };
+                let out = *self.loops.get(label).ok_or(CompileError::Jump(*label))?;
+                then.push(Task::Tail(value, out));
+            }
+            Core::App(..) | Core::Intrinsic(..) if let Some(lambda) = self.escape_block(core) => {
+                let label = lambda.params[0];
+                self.escapes.insert(label);
+                if let Some(Some(carried)) = self.escape_blocks.get(&lambda.id) {
+                    self.carriers.extend(carried.iter().copied());
+                }
+                self.block(label, &lambda.body, exit, then)?;
+            }
+            // A call of a carried lambda is a jump. The lambda goes on as the call would.
+            Core::App(function, ..) if matches!(**function, Core::Ref(Place::Local(var)) if self.carried.contains(&var)) => then.push(Task::Expr(core)),
+            // A named `let` whose lambda is carried.
+            Core::App(function, args, _) if let Core::Letrec(binds, call) = &**function && self.is_carried(binds) => {
+                self.carry_group(binds)?;
+                then.extend(binds.iter().map(|(_, init)| Task::Carry(init, exit)));
+                then.push(Task::Expr(call));
+                then.extend(args.iter().map(Task::Expr));
+                then.extend([Task::Make(core), Task::Make(function)]);
+            }
+            Core::Letrec(binds, body) if self.is_carried(binds) => {
+                self.carry_group(binds)?;
+                then.extend(binds.iter().map(|(_, init)| Task::Carry(init, exit)));
+                then.extend([Task::Tail(body, exit), Task::Make(core)]);
+            }
+            Core::Block(label, body) => self.block(*label, body, exit, then)?,
             Core::Continue(label) => {
-                if !self.loops.contains_key(label) {
+                if !self.loops.contains_key(label) || self.blocks.contains(label) {
                     return Err(CompileError::Jump(*label));
                 }
                 let again = self.again(*label);
@@ -686,7 +976,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 for &(var, _) in binds {
                     self.reserve_var(var)?;
                 }
-                if binds.iter().any(|(_, init)| jumps(init)) {
+                if binds.iter().any(|(_, init)| self.jumps(init)) {
                     then.push(Task::Bindings(binds, body, exit));
                 } else {
                     then.extend(binds.iter().map(|(_, init)| Task::Expr(init)));
@@ -723,13 +1013,107 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             then.push(Task::Tail(body, exit));
             return;
         };
-        if jumps(init) {
+        if self.jumps(init) {
             // The initial value can hold a jump. The rest of the `let` becomes a join that the initial value calls where it ends with a value.
             let join = self.fresh_var();
             then.extend([Task::Tail(init, Exit::Call(join)), Task::Bind(*var), Task::Bindings(rest, body, exit), Task::Joined { join, param: *var }]);
         } else {
             then.extend([Task::Expr(init), Task::Bind(*var), Task::Bindings(rest, body, exit), Task::Bound(*var, init)]);
         }
+    }
+
+    /// Starts lowering the block with label `label` and body `body`, in a place where it goes on as `exit` says. A `Break` of the block
+    /// goes on the same way.
+    fn block<'c>(&mut self, label: Var, body: &'c Core<'gc>, exit: Exit, then: &mut Vec<Task<'c, 'gc>>) -> Result<(), CompileError> {
+        self.reserve_var(label)?;
+        self.loops.insert(label, exit);
+        self.blocks.insert(label);
+        then.extend([Task::Tail(body, exit), Task::Blocked(label)]);
+        Ok(())
+    }
+
+    /// Returns whether `core` is a form that can hold a `Break` or a `Continue` as a statement. See [`Core::Loop`]. A call of the
+    /// continuation of a `call/cc` that became a block is such a form, since it is a `Break`.
+    fn jumps(&self, core: &Core<'_>) -> bool {
+        match core {
+            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => true,
+            Core::App(function, ..) => match &**function {
+                Core::Ref(Place::Local(var)) => self.escapes.contains(var),
+                Core::Letrec(binds, _) => self.is_carried(binds),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Lowers `core`, a loop or a block whose value is used. The loops and blocks around it are hidden while it is lowered.
+    fn statement<'c>(&mut self, core: &'c Core<'gc>, then: &mut Vec<Task<'c, 'gc>>) {
+        if self.loops.is_empty() {
+            then.push(Task::Tail(core, Exit::Return));
+        } else {
+            then.extend([Task::Frame(true), Task::Tail(core, Exit::Return), Task::Frame(false)]);
+        }
+    }
+
+    /// Returns whether the lambdas of `binds` are carried by a block. See [`Escapes`].
+    fn is_carried(&self, binds: &[(Var, Core<'_>)]) -> bool {
+        matches!(binds.first(), Some((_, Core::Lambda(lambda))) if self.carriers.contains(&lambda.id))
+    }
+
+    /// Brings the variables of a carried group into scope.
+    fn carry_group(&mut self, binds: &[(Var, Core<'gc>)]) -> Result<(), CompileError> {
+        for &(var, _) in binds {
+            self.reserve_var(var)?;
+            self.scope.insert(var);
+            self.carried.insert(var);
+        }
+        Ok(())
+    }
+
+    /// Starts lowering `init`, a carried lambda. Its body is lowered as a statement that goes on as `exit` says.
+    fn carry<'c>(&mut self, init: &'c Core<'gc>, exit: Exit, then: &mut Vec<Task<'c, 'gc>>) -> Result<(), CompileError> {
+        let Core::Lambda(lambda) = init else { unreachable!("a carried group binds lambdas") };
+        if !self.lambdas.insert(lambda.id) {
+            return Err(CompileError::SameLambda(lambda.id));
+        }
+        self.max_lambda = self.max_lambda.max(lambda.id.saturating_add(1));
+        for &var in &lambda.params {
+            self.reserve_var(var)?;
+            self.scope.insert(var);
+        }
+        then.extend([Task::Tail(&lambda.body, exit), Task::Make(init)]);
+        Ok(())
+    }
+
+    /// Returns the lambda of `core` if `core` is a call of `call/cc` that becomes a block. The call passes a lambda of one parameter, the
+    /// continuation. The lambda's body only calls the continuation with one argument, where a `Break` of a block around the body could
+    /// be. See [`Escapes`].
+    ///
+    /// The block is the same program. The continuation is used only while the body runs, and only to leave it with a value. Nothing
+    /// between the call and its body adds marks, handlers or winders: they would need a lambda.
+    fn escape_block<'c>(&mut self, core: &'c Core<'gc>) -> Option<&'c Lambda<'gc>> {
+        let arg = match core {
+            Core::Intrinsic(Prim::Request(Request::CallCc), args, _) => args.as_slice(),
+            Core::App(function, args, _) if self.is_call_cc(function) => args.as_slice(),
+            _ => return None,
+        };
+        let [Core::Lambda(lambda)] = arg else { return None };
+        if lambda.params.len() != 1 || lambda.optional != 0 || lambda.rest.is_some() {
+            return None;
+        }
+        let escape = lambda.params[0];
+        let checked = self.escape_blocks.entry(lambda.id).or_insert_with(|| Escapes::check(escape, &lambda.body));
+        if checked.is_some() {
+            Some(lambda)
+        } else {
+            None
+        }
+    }
+
+    /// Returns whether `function` is an import whose procedure only passes its argument to the `call/cc` request.
+    fn is_call_cc(&self, function: &Core<'gc>) -> bool {
+        let Ok(Callee::Import(import)) = self.callee(function) else { return false };
+        import.inlined(self.mc, 1).is_some_and(|inline| inline.request() == Some(Request::CallCc))
     }
 
     /// Returns the node that makes the lowered `value` go on as `exit` says.
@@ -1240,11 +1624,12 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         let mut todo = vec![self.root];
         while let Some(core) = todo.pop() {
             match core {
-                Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Break(_) | Core::Continue(_) => {}
-                Core::Loop(label, body) => {
+                Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
+                Core::Loop(label, body) | Core::Block(label, body) => {
                     vars = vars.max(label.0.saturating_add(1));
                     todo.push(body);
                 }
+                Core::Break(_, value) => todo.push(value),
                 Core::SetGlobal(_, value, _) => todo.push(value),
                 Core::If(test, then, other) => todo.extend([&**test, &**then, &**other]),
                 Core::Let(binds, body) | Core::Letrec(binds, body) => {
@@ -1339,15 +1724,78 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     ///
     /// Unless the template is a thin wrapper, the call is recorded as an inlined call. An error in the expansion then has a traceback entry with the imported procedure's name. The entry shows the line of the failing operation if the template knows it, and the position of the call otherwise.
     fn expand(&mut self, import: Import<'gc>, inline: &'gc Inline, args: Vec<Id<'id>>) -> Result<Id<'id>, CompileError> {
+        let strings = Strings::new(self.mc);
+        let name = Symbols::of_arena(self.mc)?.intern_str(&strings, import.name).map_err(|_| CompileError::OutOfMemory)?.value(self.mc);
+        self.expand_from(Some(name), Slots::Of(import), inline, args)
+    }
+
+    /// Inlines a call of the module's own procedure in variable `slot`, which has `count` lowered arguments on top of `vals`.
+    ///
+    /// Without `closure`, the call is the template's expansion. With it, the callee is lowered below the arguments, and the expansion runs
+    /// only if the callee is that closure. Otherwise the variable was assigned, and the call goes ahead:
+    ///
+    /// ```text
+    /// (f a)   =>   (let ((g f) (x a)) (if (eq? g 'closure) body[x] (g x)))
+    /// ```
+    ///
+    /// The expansion is recorded with the plain call in `plain`.
+    fn own_call(&mut self, slot: u32, closure: Option<Value<'gc>>, count: usize, vals: &mut Vec<Id<'id>>) -> Result<Id<'id>, CompileError> {
+        let unit = self.unit.expect("a call of an own procedure is in a module");
+        let (inline, _) = unit.own_inline(slot, count).expect("the call could be inlined when its tasks were made");
+        let reads = inline.slots().map(|read| (read, unit.place(read))).collect();
+        let args = vals.split_off(vals.len() - count);
+        let name = self.slot_name(slot);
+        let Some(closure) = closure else {
+            // The plain call shares the argument nodes with the expansion. Only a template reads it.
+            let callee = self.read_node(unit.place(slot));
+            let callee = self.tree.add(callee);
+            let call_args = self.tree.list(args.iter().copied());
+            let call = self.tree.add(Node::App(callee, call_args));
+            let expansion = self.expand_from(name, Slots::Own(reads), inline, args)?;
+            self.plain.insert(expansion, call);
+            return Ok(expansion);
+        };
+        let callee = vals.pop().expect("the callee of a guarded call is lowered");
+        let callee_var = self.fresh_var();
+        let mut binds = vec![(callee_var, callee)];
+        let mut held = Vec::with_capacity(args.len());
+        for arg in args {
+            let var = self.fresh_var();
+            binds.push((var, arg));
+            held.push(var);
+        }
+        let expansion_args = held.iter().map(|&var| self.tree.add(Node::Ref(var))).collect();
+        let expansion = self.expand_from(name, Slots::Own(reads), inline, expansion_args)?;
+        let function = self.tree.add(Node::Ref(callee_var));
+        let expected = self.tree.add(Node::Quote(closure));
+        let operands = self.tree.list([function, expected]);
+        let test = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Eq), operands));
+        let function = self.tree.add(Node::Ref(callee_var));
+        let call_args: Vec<Id<'id>> = held.iter().map(|&var| self.tree.add(Node::Ref(var))).collect();
+        let call_args = self.tree.list(call_args);
+        let call = self.tree.add(Node::App(function, call_args));
+        let guard = self.tree.add(Node::If(test, expansion, call));
+        self.plain.insert(guard, call);
+        let binds = self.tree.list(binds);
+        Ok(self.tree.add(Node::Let(binds, guard)))
+    }
+
+    /// Expands `inline` for a call with the lowered arguments `args`. `slots` says how the template's reads of module variables are built.
+    /// The call is recorded as an inlined call of the procedure `name`, so that a traceback shows it. A call of an import's thin wrapper is
+    /// not recorded, and neither is a call without a name. A procedure of the module itself is always recorded, so that none of the
+    /// program's own procedures goes missing from a traceback.
+    fn expand_from(&mut self, name: Option<Value<'gc>>, slots: Slots<'gc>, inline: &Inline, args: Vec<Id<'id>>) -> Result<Id<'id>, CompileError> {
         let mc = self.mc;
         if inline.needs_vars() {
             self.scan();
         }
         let call = self.tree.current();
         let mut lines = None;
-        if !inline.is_wrapper() {
+        let recorded = matches!(slots, Slots::Own(_)) || !inline.is_wrapper();
+        if recorded
+            && let Some(name) = name
+        {
             let strings = Strings::new(mc);
-            let name = Symbols::of_arena(mc)?.intern_str(&strings, import.name).map_err(|_| CompileError::OutOfMemory)?.value(mc);
             let inlined = self.names.sites.inline(name, call);
             let (site, file) = match inline.origin() {
                 // A position whose source is a string holds a line number in `offset`, not a byte offset.
@@ -1363,7 +1811,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             self.tree.at(site);
             lines = file.map(|file| Lines { sites: &mut self.names.sites, file, inlined, definition: site, last: (0, site) });
         }
-        let mut build = Build { mc, slots: Slots::Of(import), tree: self.tree, bound: &mut self.bound, max_var: &mut self.max_var, lines };
+        let mut build = Build { mc, slots, tree: self.tree, bound: &mut self.bound, max_var: &mut self.max_var, lines };
         let id = inline.expand(&mut build, args);
         self.tree.at(call);
         Ok(id)
@@ -1414,6 +1862,8 @@ enum Slots<'gc> {
     Of(Import<'gc>),
     /// The struct's type object. It is the only module variable that the template of a struct procedure reads.
     Kind(Value<'gc>),
+    /// A read of the variable of the module being compiled, through the place given for each slot that the template reads.
+    Own(Vec<(u32, Place)>),
 }
 
 /// Builds the expansion of an inline template as `L1` nodes.
@@ -1476,6 +1926,16 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
         let value = match self.slots {
             Slots::Of(import) => import.variable(self.mc, slot).expect("a template expands only when its module's variables are defined"),
             Slots::Kind(kind) => kind,
+            Slots::Own(ref reads) => {
+                let checked = reads.iter().any(|&(read, place)| read == slot && matches!(place, Place::Slot { checked: true, .. }));
+                let op = if checked {
+                    SlotOp::LoadChecked
+                } else {
+                    SlotOp::Load
+                };
+                let none = self.tree.list([]);
+                return self.tree.add(Node::Intrinsic(Prim::Slot(op, slot), none));
+            }
         };
         self.tree.add(Node::Quote(value))
     }

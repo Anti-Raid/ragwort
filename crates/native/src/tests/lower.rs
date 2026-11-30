@@ -728,6 +728,29 @@ fn loops_break_and_continue() {
     assert_eq!(eval(made), "(2 . 1)");
 }
 
+/// A `%block` has the value of its body, or the value of a `%break` of it. A `%break` with a value gives a loop that value.
+#[test]
+fn blocks_and_breaks_with_values() {
+    let first = "(%let ((first (%lambda (items)
+                                  (%block return
+                                    (%if (%intrinsic null? items) (%break return 'empty) #f)
+                                    (%intrinsic car items)))))
+                   (%intrinsic cons (%app first '()) (%app first '(1 2))))";
+    assert_eq!(eval(first), "(empty . 1)");
+    // A `%break` of a block from inside a loop leaves both. The block's value is used by the call around it.
+    let found = "(%let ((i 0))
+                   (%intrinsic cons 'found
+                     (%block search
+                       (%loop top
+                         (%set! i (%intrinsic + i 1))
+                         (%if (%intrinsic eq? i 4) (%break search i) #f))
+                       'never)))";
+    assert_eq!(eval(found), "(found . 4)");
+    assert_eq!(eval("(%intrinsic cons (%loop once (%break once 5)) 'after)"), "(5 . after)");
+    // A `%continue` of a block is found by the compiler.
+    assert!(matches!(eval_in(&mut arena(), "(%block top (%continue top))"), Err(Error::Compile(ragwort_compiler::CompileError::Jump(_)))));
+}
+
 #[test]
 fn bad_loops_and_jumps() {
     assert_eq!(error("(%break nowhere)"), (Label, "nowhere"));
@@ -736,6 +759,8 @@ fn bad_loops_and_jumps() {
     assert_eq!(error("(%loop top)"), (BadShape, "(%loop top)"));
     assert_eq!(error("(%loop 5 'a)"), (BadShape, "5"));
     assert_eq!(error("(%break)"), (BadShape, "(%break)"));
+    assert_eq!(error("(%break top 1 2)"), (BadShape, "(%break top 1 2)"));
+    assert_eq!(error("(%loop top (%continue top 1))"), (BadShape, "(%continue top 1)"));
     // A jump where a value is needed, or in a lambda inside the loop, is found by the compiler.
     for text in ["(%loop top (%intrinsic cons 'a (%break top)))", "(%loop top (%if (%break top) 'a 'b))", "(%loop top (%app (%lambda () (%break top))) (%break top))"] {
         assert!(matches!(eval_in(&mut arena(), text), Err(Error::Compile(ragwort_compiler::CompileError::Jump(_)))), "{text}");
