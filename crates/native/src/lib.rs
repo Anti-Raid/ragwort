@@ -197,6 +197,7 @@ pub fn load<'gc>(
     }
     builder.provide_items(mc).map_err(BuildError::from)?;
     builder.start(mc).map_err(CompileError::from)?;
+    builder.settle(items.iter().filter_map(Item::core));
     let mut thunks = Vec::with_capacity(items.len());
     for (position, item) in items.into_iter().enumerate() {
         thunks.extend(builder.compile_item(mc, index(position)?, item)?);

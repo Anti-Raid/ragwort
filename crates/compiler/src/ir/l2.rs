@@ -2,6 +2,7 @@
 //! [`L3`](super::l3), but without joins; assignment lowering converts it to L3.
 
 use ragwort_types::gc::{Gc, Mutation, Value};
+use ragwort_types::table::Shape;
 use ragwort_vm::objects::{StructType, StructTypeFields};
 use ragwort_vm::{Intrinsic, Purity};
 
@@ -95,6 +96,27 @@ impl<'id, 'gc> L2<'id, 'gc> {
         }
     }
 
+    /// Returns whether `id` makes a new table from a shape, and the arguments that make it: `(make-shaped-table shape value ...)` with a
+    /// constant shape and one value for each of its keys. The first argument is the shape. The table can also be frozen at once, as
+    /// `(table-freeze! (make-shaped-table ...))`; the flag says so. Making such a table cannot fault, and freezing a table that nothing
+    /// else holds changes nothing that a program can see.
+    pub(crate) fn made_table(&self, mc: &Mutation<'gc>, id: Id<'id>) -> Option<(bool, Span<'id, Id<'id>>)> {
+        let (frozen, made) = match self[id] {
+            Node::Intrinsic(Prim::Intrinsic(Intrinsic::TableFreeze), args) => match self[args] {
+                [made] => (true, made),
+                _ => return None,
+            },
+            _ => (false, id),
+        };
+        let Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeShapedTable), args) = self[made] else { return None };
+        let (&shape, values) = self[args].split_first()?;
+        let Node::Quote(shape) = self[shape] else { return None };
+        if Shape::of(shape)?.len(mc) != values.len() {
+            return None;
+        }
+        Some((frozen, args))
+    }
+
     /// Returns whether evaluating `id` cannot fault or cause side effects.
     pub(crate) fn is_pure(&self, mc: &Mutation<'gc>, id: Id<'id>) -> bool {
         let mut todo = vec![id];
@@ -116,6 +138,8 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 Node::Intrinsic(Prim::Intrinsic(intrinsic), args) if intrinsic.is_discardable() => args,
                 Node::Intrinsic(Prim::Host(host), args) if host.purity == Purity::Discardable => args,
                 Node::Intrinsic(_, args) if self.made_struct(mc, id).is_some() => args,
+                // A new table from a shape, frozen or not. Its values are the arguments that remain to check.
+                Node::Intrinsic(..) if let Some((_, args)) = self.made_table(mc, id) => args,
                 Node::Set(..) | Node::App(..) | Node::Intrinsic(..) | Node::ApplyIntrinsic(..) => return false,
             };
             todo.extend(&self[args]);

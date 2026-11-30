@@ -83,6 +83,8 @@ named! {
         TableRefOrHinted { dst: u8, table: u8, default: u8, hint: u16 } = "table-ref-or-hinted",
         /// `(table-set! table key value)` for a key of the kind that `TableRefHinted` takes. Sets the value of the key in the table in register `table`, and writes `#<void>` into `dst`. The hint is used as in `TableRefHinted`.
         TableSetHinted { dst: u8, table: u8, value: u8, hint: u16 } = "table-set-hinted",
+        /// `(table-has? table key)` for a key of the kind that `TableRefHinted` takes. Writes `#t` into `dst` if the table in register `table` has the key, and `#f` otherwise. The hint is used as in `TableRefHinted`: a table that has the key at a remembered place is not searched.
+        TableHasHinted { dst: u8, table: u8, hint: u16 } = "table-has-hinted",
         /// Executes `intrinsic` on the argument registers and immediately returns the result to the caller. Built-in procedures referenced as first-class values compile to a closure wrapping this single instruction.
         TailCallIntrinsic { base: u8, args: u8, intrinsic: Intrinsic } = "tail-call-intrinsic",
         /// Dispatches runtime control operation `request` to the execution loop with `args` argument registers starting at `base`. For requests that invoke procedures (such as `call/cc`), execution resumes after this instruction when the procedure returns. So `base` must be past the current frame's link slot.
@@ -167,6 +169,24 @@ impl<'gc> Context<'_, 'gc> {
         let (hints, slot) = self.hint(hint)?;
         let table = Table::of(self.frame.get(table))?;
         table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot))
+    }
+
+    /// Tells whether the table in register `table` has the key of hint `hint`, from the first place that the hint remembers. Returns `#t` if
+    /// the table has the key at that place. Returns `#f` if the place says that tables of its shape lack the key, and the table has that
+    /// shape. See [`absent`]. Returns `None` if the place does not tell. The instruction then leaves the loop.
+    #[inline(always)]
+    fn has_hinted(&self, table: u8, hint: u16) -> Option<Value<'gc>> {
+        let (hints, slot) = self.hint(hint)?;
+        let table = Table::of(self.frame.get(table))?;
+        let (shape, position) = (hints.get(slot), hints.get(slot + 1));
+        if position == absent() {
+            return if table.is_shaped(self.mc, shape) {
+                Some(Value::FALSE)
+            } else {
+                None
+            };
+        }
+        table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(position), shape).map(|_| Value::TRUE)
     }
 
     /// Sets the value of the key of hint `hint` in the table in register `table`, at the first place that the hint remembers. Returns whether the value was set. If it was not, the instruction leaves the loop, as for [`Context::read_hinted`].
@@ -268,6 +288,8 @@ pub enum Control {
     TableRef { dst: u8, table: u8, default: Option<u8>, hint: u16 },
     /// Finishes a hinted table write whose first remembered place did not have the key. See [`Op::TableSetHinted`].
     TableSet { dst: u8, table: u8, value: u8, hint: u16 },
+    /// Finishes a hinted test for a key whose first remembered place did not have the key. See [`Op::TableHasHinted`].
+    TableHas { dst: u8, table: u8, hint: u16 },
 }
 
 /// Represents virtual machine runtime faults and errors. Non-fatal faults are raised within the Scheme program as [`crate::objects::Condition`] objects and terminate execution only if unhandled.
@@ -624,6 +646,10 @@ impl Op {
                 Some(value) => frame.set(dst, value),
                 None => return Ok(Control::TableRef { dst, table, default: Some(default), hint }),
             },
+            Op::TableHasHinted { dst, table, hint } => match cx.has_hinted(table, hint) {
+                Some(has) => frame.set(dst, has),
+                None => return Ok(Control::TableHas { dst, table, hint }),
+            },
             Op::TableSetHinted { dst, table, value, hint } => {
                 if !cx.write_hinted(table, value, hint) {
                     return Ok(Control::TableSet { dst, table, value, hint });
@@ -719,6 +745,13 @@ fn list<'gc>(mc: &Mutation<'gc>, mut list: Value<'gc>) -> Result<Vec<Value<'gc>>
         return Err(Fault::WrongType);
     }
     Ok(items)
+}
+
+/// Returns what the position slot of a place holds when the place remembers that its shape does not have the key. Only a `table-has?`
+/// remembers that. Read as a position, it is one that no table has. See [`remembered`].
+#[inline(always)]
+pub(crate) fn absent<'gc>() -> Value<'gc> {
+    Value::TRUE
 }
 
 /// Returns the position that a hint slot holds. A slot that is not used yet holds no fixnum. It reads as a position that no table has, so an unused place never has the key.

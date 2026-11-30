@@ -653,7 +653,7 @@ named! {
         MakeShapedTable = ("make-shaped-table", any(TRUTHY | INTERNAL)),
         /// `(table-ref t key default)`: returns the value of `key` in table `t`, or `default` if `t` has
         /// no such key.
-        TableRef = ("table-ref", takes(3, 0)),
+        TableRef = ("table-ref", takes(3, REORDER)),
         /// `(table-set! t key value)`: sets the value of `key` in table `t`, returning `#<void>`. A key
         /// that `t` does not have yet becomes its last entry.
         TableSet = ("table-set!", takes(3, TRUTHY)),
@@ -661,11 +661,15 @@ named! {
         /// one, and `#f` otherwise.
         TableDelete = ("table-delete!", takes(2, 0)),
         /// `(table-has? t key)`: returns `#t` if table `t` has an entry for `key`, and `#f` otherwise.
-        TableHas = ("table-has?", takes(2, 0)),
+        TableHas = ("table-has?", takes(2, REORDER)),
         /// `(table-length t)`: returns the number of entries in table `t`.
-        TableLength = ("table-length", takes(1, TRUTHY)),
+        TableLength = ("table-length", takes(1, REORDER | TRUTHY)),
         /// `(table-clear! t)`: removes every entry from table `t`, returning `#<void>`.
         TableClear = ("table-clear!", takes(1, TRUTHY)),
+        /// `(table-freeze! t)`: freezes table `t` and returns it. A frozen table rejects every change, and stays frozen.
+        TableFreeze = ("table-freeze!", takes(1, TRUTHY)),
+        /// `(table-frozen? t)`: returns `#t` if table `t` is frozen, and `#f` otherwise.
+        IsTableFrozen = ("table-frozen?", takes(1, REORDER)),
         /// `(table->vector t)`: allocates a mutable vector of the keys and values of table `t`: each key
         /// followed by its value, in the order the entries were added.
         TableToVector = ("table->vector", takes(1, TRUTHY)),
@@ -822,6 +826,10 @@ const FOLD: u16 = 1 << 0;
 const DISCARD: u16 = 1 << 1;
 /// Flag indicating that calls have no observable side effects and can be evaluated in any
 /// order, even if a call may fault on invalid operands; see [`Intrinsic::is_reorderable`].
+///
+/// A read of something that can change has the flag too, such as a read of a table. Two reads can change places, because neither changes
+/// what the other reads. The flag does not say that a read can move past a write: the compiler reorders an operation only among
+/// operations that all have the flag, and no write has it.
 const REORDER: u16 = 1 << 2;
 /// Flag indicating that the intrinsic is a unary type predicate that inspects a value's type and
 /// never faults; see [`Intrinsic::is_type_predicate`].
@@ -1522,6 +1530,9 @@ impl Intrinsic {
             | Intrinsic::BytevectorRef
             | Intrinsic::BytevectorSet => self.bytevector(mc, operands, fuel)?,
             Intrinsic::IsTable => boolean(Table::of(operands.get(0)).is_some()),
+            // The two reads that take a table and nothing else are short, and do not go through the handler of the other table operations.
+            Intrinsic::TableLength => tables::length(mc, operands.get(0))?,
+            Intrinsic::IsTableFrozen => tables::frozen(mc, operands.get(0))?,
             Intrinsic::MakeTable
             | Intrinsic::MakeTableOf
             | Intrinsic::MakeShapedTable
@@ -1529,8 +1540,8 @@ impl Intrinsic {
             | Intrinsic::TableSet
             | Intrinsic::TableDelete
             | Intrinsic::TableHas
-            | Intrinsic::TableLength
             | Intrinsic::TableClear
+            | Intrinsic::TableFreeze
             | Intrinsic::TableToVector
             | Intrinsic::TableCopy => self.table(mc, operands, fuel)?,
             Intrinsic::IsVector => boolean(EveryVector::of(operands.get(0)).is_some()),

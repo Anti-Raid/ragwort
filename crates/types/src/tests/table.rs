@@ -90,6 +90,58 @@ fn a_table_holds_what_is_set_until_it_is_removed() {
     });
 }
 
+/// A frozen table rejects every change and still reads as before. The mark is in the table's count of entries, so the count is checked too.
+#[test]
+fn a_frozen_table_rejects_every_change() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        // A table with a shape, a table with keys of its own, and a table that left its shape for a key that is no field name.
+        let fields = tables.make().unwrap();
+        fields.set(mc, symbol(mc, "x"), fix(1)).unwrap();
+        fields.set(mc, symbol(mc, "y"), fix(2)).unwrap();
+        let map = tables.make().unwrap();
+        map.set(mc, fix(10), fix(1)).unwrap();
+        map.set(mc, text(mc, "a longer key than a short string holds"), fix(2)).unwrap();
+        let mixed = tables.make().unwrap();
+        mixed.set(mc, symbol(mc, "x"), fix(1)).unwrap();
+        mixed.set(mc, fix(10), fix(2)).unwrap();
+        for table in [fields, map, mixed] {
+            let (key, value) = entries(mc, table)[0];
+            assert!(!table.is_frozen(mc));
+            // A write remembers where the key is while the table can still change.
+            let (place, _) = table.find(mc, key).unwrap().unwrap();
+            let shape = place.shape.map_or(Value::FALSE, |shape| shape.value(mc));
+            assert!(table.set_hinted(mc, key, place.position, shape, value));
+            table.freeze(mc).unwrap();
+            assert!(table.is_frozen(mc));
+            assert_eq!((table.len(mc), table.get(mc, key)), (2, Ok(Some(value))));
+            assert_eq!(table.set(mc, key, fix(9)), Err(TableError::Immutable));
+            assert_eq!(table.set(mc, symbol(mc, "new"), fix(9)), Err(TableError::Immutable));
+            assert_eq!(table.set_field(mc, key, fix(9)).map(drop), Err(TableError::Immutable));
+            assert_eq!(table.delete(mc, key), Err(TableError::Immutable));
+            assert_eq!(table.clear(mc), Err(TableError::Immutable));
+            // The remembered write fails now, and leaves the value.
+            assert!(!table.set_at(mc, key, place.position, fix(9)));
+            assert!(!table.set_hinted(mc, key, place.position, shape, fix(9)));
+            // A read of the frozen table gives a place too. A read through it works, and a write through it is refused like any other:
+            // the place names the shape of the keys, never the shape that the frozen table has inside.
+            let (read, found) = table.find(mc, key).unwrap().unwrap();
+            let read_shape = read.shape.map_or(Value::FALSE, |shape| shape.value(mc));
+            assert_eq!((found, read_shape, read.position), (value, shape, place.position));
+            assert_eq!(table.get_hinted(mc, key, read.position, read_shape), Some(value));
+            assert!(!table.set_hinted(mc, key, read.position, read_shape, fix(9)));
+            assert!(!table.set_at(mc, key, read.position, fix(9)));
+            assert_eq!(table.shape(mc).map(|shape| shape.value(mc)), place.shape.map(|shape| shape.value(mc)));
+            assert_eq!((table.len(mc), table.get(mc, key), entries(mc, table).len()), (2, Ok(Some(value)), 2));
+            // A copy is a table of its own, and is not frozen.
+            let copy = table.copy(mc).unwrap();
+            assert!(!copy.is_frozen(mc));
+            copy.set(mc, key, fix(9)).unwrap();
+            assert_eq!((copy.get(mc, key), table.get(mc, key)), (Ok(Some(fix(9))), Ok(Some(value))));
+        }
+    });
+}
+
 #[test]
 fn entries_stay_in_the_order_they_were_added() {
     arena().mutate(|mc| {

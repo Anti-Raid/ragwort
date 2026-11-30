@@ -50,6 +50,8 @@ pub enum Bracket {
     Round,
     /// `[` and `]`.
     Square,
+    /// `{` and `}`, around the keys and values of a table.
+    Curly,
 }
 
 /// An abbreviation prefix. The prefix and the datum after it stand for a two-element list: `'x` stands for `(quote x)`.
@@ -193,6 +195,8 @@ impl<'a> Lexer<'a> {
                 b'[' => Token::Open(Bracket::Square),
                 b')' => Token::Close(Bracket::Round),
                 b']' => Token::Close(Bracket::Square),
+                b'{' => Token::Open(Bracket::Curly),
+                b'}' => Token::Close(Bracket::Curly),
                 b'\'' | b'`' | b',' => Token::Prefix(self.prefix(byte, [Prefix::Quote, Prefix::Quasiquote, Prefix::Unquote, Prefix::UnquoteSplicing])),
                 b'"' => Token::String(self.quoted(start, '"')?),
                 b'|' => Token::Identifier(self.quoted(start, '|')?),
@@ -200,7 +204,6 @@ impl<'a> Lexer<'a> {
                     Some(token) => token,
                     None => continue,
                 },
-                b'{' | b'}' => return Err(self.error(ErrorKind::Unsupported, start, start + 1)),
                 _ => {
                     self.at = self.name_end(start);
                     self.atom(start)

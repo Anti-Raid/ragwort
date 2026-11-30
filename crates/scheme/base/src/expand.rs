@@ -32,6 +32,8 @@ pub enum Form {
     If,
     Lambda,
     CaseLambda,
+    /// A table of keys and values, which the reader writes for `{key value ...}`.
+    Table,
     Define,
     Set,
     Begin,
@@ -97,13 +99,14 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 46] = [
+const KEYWORDS: [(&str, Keyword); 47] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("quote", Keyword::Form(Form::Quote)),
     ("if", Keyword::Form(Form::If)),
     ("lambda", Keyword::Form(Form::Lambda)),
     ("case-lambda", Keyword::Form(Form::CaseLambda)),
+    ("%table", Keyword::Form(Form::Table)),
     ("define", Keyword::Form(Form::Define)),
     ("set!", Keyword::Form(Form::Set)),
     ("begin", Keyword::Form(Form::Begin)),
@@ -544,6 +547,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Ok(Step::Done(Core::If(Box::new(test), Box::new(then), Box::new(other))))
             }),
             (Form::Lambda, &[formals, ref body @ ..]) => self.lambda(stx, formals, body.to_vec()),
+            (Form::Table, _) => self.core_form(CoreForm::Table, stx, items, None),
             (Form::CaseLambda, clauses) => {
                 let lambda = self.introduce("lambda", stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)

@@ -59,6 +59,8 @@ enum Shape {
     List,
     Vector,
     Bytevector,
+    /// The keys and values between `{` and `}`.
+    Table,
 }
 
 /// The reason the datum of a list, vector or bytevector could not be built. `Item` is a bytevector item that is not a byte. `Arena` is an error from the arena.
@@ -163,6 +165,10 @@ impl<'a, 'gc> Reader<'a, 'gc> {
             let start = lexeme.start;
             self.at = lexeme.end;
             let node = match lexeme.token {
+                Token::Open(Bracket::Curly) => {
+                    self.open_list(start, Bracket::Curly, Shape::Table)?;
+                    continue;
+                }
                 Token::Open(close) => {
                     self.open_list(start, close, Shape::List)?;
                     continue;
@@ -278,7 +284,7 @@ impl<'a, 'gc> Reader<'a, 'gc> {
                 };
                 let items = &self.items[first..];
                 let (datum, meta) = match shape {
-                    Shape::List => (self.pairs.list_with_tail(items.iter().copied(), tail).map_err(Grow::from), self.list),
+                    Shape::List | Shape::Table => (self.pairs.list_with_tail(items.iter().copied(), tail).map_err(Grow::from), self.list),
                     Shape::Vector => (Vectors::new(self.mc).immutable_from_slice(items).map(|vector| vector.value(self.mc)).map_err(Grow::from), self.vector),
                     Shape::Bytevector => (self.bytes(items).and_then(|bytes| Ok(Bytevectors::new(self.mc).immutable_from_slice(&bytes)?.value(self.mc))), self.literal),
                 };
@@ -287,7 +293,12 @@ impl<'a, 'gc> Reader<'a, 'gc> {
                     Grow::Arena(error) => ReadError::new(error, open, self.at),
                 })?;
                 self.items.truncate(first);
-                self.node(datum, meta, open)
+                let node = self.node(datum, meta, open)?;
+                if shape == Shape::Table {
+                    // The list of the keys and values is the datum of an abbreviation, as the datum after a `'` is.
+                    return self.node(node.value(self.mc), self.abbreviations[Abbreviation::Table as usize], open);
+                }
+                Ok(node)
             }
             Some(Open::List { start: open, .. }) => {
                 Err(ReadError::new(ErrorKind::Mismatched { open: open as u32 }, start, start + 1))

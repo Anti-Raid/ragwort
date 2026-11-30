@@ -33,6 +33,8 @@ pub enum CoreForm {
     Intrinsic,
     ApplyIntrinsic,
     CallHost,
+    /// A table of keys and values, which the reader writes for `{key value ...}`.
+    Table,
     Loop,
     Break,
     Continue,
@@ -56,7 +58,7 @@ pub enum CoreForm {
 
 impl CoreForm {
     /// The names of the core forms. `quote` and `syntax` are the forms that the reader's `'` and `#'` stand for.
-    pub const NAMED: [(&'static str, CoreForm); 34] = [
+    pub const NAMED: [(&'static str, CoreForm); 35] = [
         ("%struct", CoreForm::Struct),
         ("%quote", CoreForm::Quote),
         ("%if", CoreForm::If),
@@ -76,6 +78,7 @@ impl CoreForm {
         ("%break", CoreForm::Break),
         ("%continue", CoreForm::Continue),
         ("%begin", CoreForm::Begin),
+        ("%table", CoreForm::Table),
         ("%case-lambda", CoreForm::CaseLambda),
         ("%define-syntax", CoreForm::DefineSyntax),
         ("%syntax-case", CoreForm::SyntaxCase),
@@ -129,6 +132,14 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 Self::expr(callee, move |_, callee| Self::exprs(args, move |this, args| Ok(Step::Done(Core::App(Box::new(callee), args, this.position(stx))))))
             }
             (CoreForm::Intrinsic, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false),
+            // `(%table (key value ...))` makes a table of the keys and values, each of which is an expression. The reader writes it for `{key value ...}`.
+            (CoreForm::Table, &[entries]) => {
+                let entries = self.proper(entries)?;
+                if entries.len() % 2 != 0 {
+                    return Err(self.error(ExpandErrorKind::BadSyntax, stx));
+                }
+                Self::exprs(entries, move |this, entries| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(ragwort_vm::Intrinsic::MakeTableOf), entries, this.position(stx)))))
+            }
             (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true),
             (CoreForm::CallHost, &[name, ref args @ ..]) => call_host(self, stx, name, args.to_vec()),
             // `(%loop name body ...)` runs its body again and again. `(%break name)` leaves the loop of that name, and `(%continue name)` starts its next round.

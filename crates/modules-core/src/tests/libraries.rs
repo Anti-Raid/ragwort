@@ -61,6 +61,27 @@ static LARGE: Library = Library {
     internals: false,
 };
 
+/// A library that makes tables of two fields.
+static POINTS: Library = Library {
+    name: "lib/points",
+    implicit: &[],
+    files: &[LibraryFile::scheme("points.rg", "(provide point) (define (point x y) {'x x 'y y})")],
+    hosts: &[],
+    requires: &[],
+    internals: false,
+};
+
+/// A library that freezes a table whose shape another library made. The frozen twin of that shape is in this library's image, and the
+/// shape itself is in the image of `lib/points`.
+static ORIGIN: Library = Library {
+    name: "lib/origin",
+    implicit: &[],
+    files: &[LibraryFile::scheme("origin.rg", "(require lib/points scheme/table) (provide origin) (define origin (table-freeze! (point 0 0)))")],
+    hosts: &[],
+    requires: &[&POINTS, scheme::library("scheme/table")],
+    internals: false,
+};
+
 /// Starts an arena from `libraries`. Root 0 holds the shelf.
 fn started(libraries: &Libraries) -> Arena {
     let mut arena = Arena::new(1 << 24, 1);
@@ -100,6 +121,24 @@ fn program(arena: &mut Arena, libraries: &Libraries, allowed: Option<&[&str]>, t
 
 fn loaded(arena: &mut Arena) -> usize {
     arena.mutate(|mc| Shelf::of(mc, mc.root(0)).unwrap().loaded(mc))
+}
+
+/// A frozen table stays frozen in every arena that loads its library, also when its shape came from another library's image. Tables that an
+/// arena makes with the same keys are not frozen.
+#[test]
+fn a_frozen_table_of_a_library_stays_frozen() {
+    let libraries = Libraries::build(&[&ORIGIN, scheme::library("scheme/error"), scheme::library("scheme/core"), scheme::library("scheme/list")], 64 << 20).unwrap();
+    let text = "(require lib/origin lib/points scheme/table scheme/error scheme/core scheme/list)
+                (define made (point 1 2))
+                (table-set! made 'x 10)
+                (list (table-frozen? origin) (guard (e (#t (error-object-kind e))) (table-set! origin 'x 9)) (table->list origin)
+                      (table-frozen? made) (table->list made) (table-frozen? (table-freeze! (point 3 4))) (equal? origin (point 0 0)))";
+    for _ in 0..2 {
+        let mut arena = started(&libraries);
+        assert_eq!(program(&mut arena, &libraries, None, text).unwrap(), "(#t immutable ((x . 0) (y . 0)) #f ((x . 10) (y . 2)) #t #t)");
+        // A second program of the arena uses the shapes that the first one left.
+        assert_eq!(program(&mut arena, &libraries, None, text).unwrap(), "(#t immutable ((x . 0) (y . 0)) #f ((x . 10) (y . 2)) #t #t)");
+    }
 }
 
 /// An arena gets a library when its code first requires it, together with the libraries that the library needs. Each arena has its own

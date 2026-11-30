@@ -675,5 +675,7 @@ fn prefix(abbreviation: Abbreviation) -> &'static str {
         Abbreviation::Quasisyntax => "#`",
         Abbreviation::Unsyntax => "#,",
         Abbreviation::UnsyntaxSplicing => "#,@",
+        // The keys and values follow as a list.
+        Abbreviation::Table => "#table",
     }
 }

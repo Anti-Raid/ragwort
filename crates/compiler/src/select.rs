@@ -8,7 +8,7 @@
 //!
 //! - **Immediate operands.** `(+ x 1)` and struct field reads with a constant index take the constant
 //!   inside the instruction. The constant is then no longer read.
-//! - **Table hints.** A `table-ref` or `table-set!` with a constant key gets a hint number.
+//! - **Table hints.** A `table-ref`, `table-has?` or `table-set!` with a constant key gets a hint number.
 //! - **Fused tests.** A test of one or two arguments whose only use is the branch at the end of its
 //!   block becomes [`l6::End::BranchPrim`]. A fused branch reaches only a nearby target, so the caller
 //!   turns fusing off with `near` when a function is too long for it.
@@ -50,7 +50,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
         block.end.each_use(|value| uses[value.0 as usize] += 1);
     }
     let returned: AVec<'_, bool> = function.blocks.iter().map(|block| fused_return(block, &uses, &imms, &hinted)).collect_in(arena);
-    let fusable: AVec<'_, bool> = function.blocks.iter().map(|block| near && fused_test(block, &uses, &imms)).collect_in(arena);
+    let fusable: AVec<'_, bool> = function.blocks.iter().map(|block| near && fused_test(block, &uses, &imms, &hinted)).collect_in(arena);
     // The value that held the result of a fused instruction no longer exists, so the branch or return no longer reads it.
     for (index, block) in function.blocks.iter().enumerate() {
         if (returned[index] || fusable[index])
@@ -126,6 +126,7 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
                 };
                 (Kind::TableRef(hint), Some(args[0]), extra)
             }
+            (None, Some(hint), Prim::Intrinsic(Intrinsic::TableHas)) => (Kind::TableHas(hint), Some(args[0]), &[][..]),
             (None, Some(hint), _) => (Kind::TableSet(hint), Some(args[0]), &args[2..]),
             (None, None, _) => (Kind::Prim { prim: *prim, spread: *spread }, None, args.as_slice()),
         },
@@ -159,7 +160,8 @@ struct Operands<'t, 'gc> {
 #[derive(Clone, Copy)]
 struct Hinted<'gc> {
     key: Value<'gc>,
-    /// Whether the instruction is a `table-ref` whose default is the constant `#f`. Such a read needs no register for its default.
+    /// Whether the instruction reads its table and nothing else: a `table-ref` whose default is the constant `#f`, which needs no register for
+    /// its default, or a `table-has?`.
     plain: bool,
 }
 
@@ -188,6 +190,13 @@ fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>) -> 
                     // The default has to be `#f` itself. Another false value, such as `#nil`, is a default like any other.
                     let plain = *intrinsic == Intrinsic::TableRef && constants[last.0 as usize] == Some(Value::FALSE);
                     hinted[dst.0 as usize] = Some(Hinted { key, plain });
+                    hints += 1;
+                }
+                if let (Intrinsic::TableHas, [_, key]) = (intrinsic, args.as_slice())
+                    && let Some(key) = constants[key.0 as usize]
+                    && hints < u16::MAX
+                {
+                    hinted[dst.0 as usize] = Some(Hinted { key, plain: true });
                     hints += 1;
                 }
             }
@@ -230,11 +239,13 @@ fn fused_return(block: &l5::BlockData<'_, '_>, uses: &[u32], imms: &[Option<Imm<
 }
 
 /// Returns whether `block` ends by branching on the result of an intrinsic test of one or two arguments, and nothing else reads that result.
-fn fused_test(block: &l5::BlockData<'_, '_>, uses: &[u32], imms: &[Option<Imm<'_>>]) -> bool {
+///
+/// A test with a table hint is not fused: the branch form of an intrinsic has no hint, and would search the table each time.
+fn fused_test(block: &l5::BlockData<'_, '_>, uses: &[u32], imms: &[Option<Imm<'_>>], hinted: &[Option<Hinted<'_>>]) -> bool {
     let (Some(l5::Inst::Prim { dst, prim: Prim::Intrinsic(_), args, spread: false }), l5::End::Branch { test, .. }) = (block.insts.last(), &block.end) else {
         return false;
     };
-    dst == test && uses[dst.0 as usize] == 1 && (1..=2).contains(&args.len()) && imms[dst.0 as usize].is_none()
+    dst == test && uses[dst.0 as usize] == 1 && (1..=2).contains(&args.len()) && imms[dst.0 as usize].is_none() && hinted[dst.0 as usize].is_none()
 }
 
 /// Computes basic block layout order via depth-first traversal, arranging fall-through jumps along hot edges

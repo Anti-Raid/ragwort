@@ -143,6 +143,10 @@
 //!   number of keys that `keys` yields.
 //! - `keys` yields each key once, in the same order on every call while the table is unchanged.
 //! - Two different keys never refer to the same entry.
+//! - A table that programs cannot modify never changes: it keeps the same keys and values while the
+//!   arena holds it. That holds for a type that is not writable, and for a writable table after
+//!   `table-freeze!`. Such a table is frozen. The arena caches its values for good, and the
+//!   compiler can read a frozen table that is a constant when it compiles the code.
 //! - The value that `get` returns for a key never changes, except through the table's own
 //!   `set`, `delete` and `clear`. For a type that is not writable it never changes at all.
 //! - No method calls back into the table it is called on.
@@ -314,6 +318,40 @@ impl<'gc> Shape<'gc> {
         self.0.parent(mc).map(Self)
     }
 
+    /// Returns whether this is the frozen twin of another shape: the shape that a frozen table has inside. See [`Table::freeze`].
+    ///
+    /// A twin never leaves this module. Every method that gives a shape to a caller gives the shape that the twin stands for. So no
+    /// caller can pass a twin to a write that compares shapes, and such a write cannot match a frozen table.
+    fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
+        self.0.thawed(mc).is_some()
+    }
+
+    /// Returns the shape that tables with these keys have before they are frozen. That is this shape, unless it is a frozen twin.
+    fn thawed(self, mc: &Mutation<'gc>) -> Self {
+        self.0.thawed(mc).map_or(self, Self)
+    }
+
+    /// Returns whether this shape is the frozen twin of the shape whose value is `shape`. It is kept out of line: only a frozen table asks.
+    #[inline(never)]
+    fn stands_for(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
+        self.0.thawed(mc).is_some_and(|thawed| Value::object(mc, thawed) == shape)
+    }
+
+    /// Returns the frozen twin of this shape, and makes it if this is its first use. The twin has the keys of this shape at the same
+    /// positions, and shares its arrays. So a read works on it as on this shape.
+    fn frozen(self, mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
+        if self.is_frozen(mc) {
+            return Ok(self);
+        }
+        if let Some(twin) = self.0.frozen(mc) {
+            return Ok(Self(twin));
+        }
+        let shape = self.0;
+        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.seed(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape))?;
+        shape.set_frozen(mc, Some(twin));
+        Ok(Self(twin))
+    }
+
     /// Returns the shape with the keys of this shape and then `key`. There is one such shape in the arena, so two tables that get the same keys in the same order have the same shape.
     ///
     /// A string or a number is the same key as an equal one here, as it is in a table. The shape keeps the key that it was given first, and every table of the shape lists that key. So a table can list a string that is equal to the string it was given, and is another object. Strings and numbers cannot be changed, so the two differ in nothing else.
@@ -322,6 +360,10 @@ impl<'gc> Shape<'gc> {
     ///
     /// Fails with the position that `key` would have if the shape cannot take it. See [`ShapeError`].
     pub fn child(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Self, ShapeError> {
+        // A frozen twin has no children. The shape with one more key is a child of the shape that the twin stands for.
+        if let Some(thawed) = self.0.thawed(mc) {
+            return Self(thawed).child(mc, key);
+        }
         let key = stored(mc, key)?;
         let hashed = hash(mc, self.0.seed(mc), key)?;
         if self.position_hashed(mc, key, hashed.hash)?.is_some() {
@@ -445,7 +487,7 @@ impl<'gc> Shape<'gc> {
     fn extended(self, mc: &Mutation<'gc>, key: Value<'gc>, hash_of_key: u64) -> Result<Self, Error> {
         let count = self.len(mc);
         let (index, pairs) = self.arrays_with(mc, key, hash_of_key)?;
-        Ok(Self(objects::TableShape::new(mc, index, pairs, self.0.seed(mc), count as u64 + 1, Some(self.0), key, None, None, 0)?))
+        Ok(Self(objects::TableShape::new(mc, index, pairs, self.0.seed(mc), count as u64 + 1, Some(self.0), key, None, None, 0, None, None)?))
     }
 
     /// Returns the index and the key array for the shape with the keys of this shape and then `key`. They are the arrays of this shape
@@ -550,11 +592,32 @@ impl<'gc> Table<'gc> {
     /// The shape tells an instruction where to find a key in the next table of the same shape. See [`Table::get_hinted`].
     #[inline]
     pub fn shape(self, mc: &Mutation<'gc>) -> Option<Shape<'gc>> {
+        // A frozen table reports the shape of its keys, as a table that is not frozen does. See `Shape::is_frozen`.
         match self.0 {
-            Kept::Inside(table) => table.0.shape(mc).map(Shape),
-            Kept::Record(table) => table.shape(mc),
+            Kept::Inside(table) => table.0.shape(mc).map(|shape| Shape(shape).thawed(mc)),
+            Kept::Record(table) => table.shape(mc).map(|shape| shape.thawed(mc)),
             Kept::Outside(table) => table.shape(mc),
         }
+    }
+
+    /// Returns whether the table takes its keys from the shape `shape`, which is a shape's value. Such a table has no key that the shape
+    /// lacks. So an instruction that remembers "this shape does not have my key" knows that the table does not have it, without a search.
+    ///
+    /// Returns `false` for a table with keys of its own, and for an external table.
+    #[inline(always)]
+    pub fn is_shaped(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
+        match self.0 {
+            Kept::Inside(table) => table.is_shaped(mc, shape),
+            Kept::Record(table) => table.is_shaped(mc, shape),
+            Kept::Outside(_) => false,
+        }
+    }
+
+    /// Returns `found` as a caller gets it: with the shape of the table's keys in its place, also when the table is frozen. See [`Table::shape`].
+    fn shown(mc: &Mutation<'gc>, found: Option<(Place<'gc>, Value<'gc>)>) -> Option<(Place<'gc>, Value<'gc>)> {
+        let (place, value) = found?;
+        let shape = place.shape.map(|shape| shape.thawed(mc));
+        Some((Place { shape, position: place.position }, value))
     }
 
     pub fn is_empty(self, mc: &Mutation<'gc>) -> bool {
@@ -611,8 +674,8 @@ impl<'gc> Table<'gc> {
     /// For an external table with a shape, this is the cheap way to read a key for the first time. If `key` is the key at `position` of the shape, the value is read from the host and cached at that position.
     pub fn find_from(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
         match self.0 {
-            Kept::Inside(table) => table.find_from(mc, key, position),
-            Kept::Record(table) => table.find_from(mc, key, position),
+            Kept::Inside(table) => Ok(Self::shown(mc, table.find_from(mc, key, position)?)),
+            Kept::Record(table) => Ok(Self::shown(mc, table.find_from(mc, key, position)?)),
             Kept::Outside(table) => match table.find_at(mc, key, position)? {
                 AtPosition::Found(place, value) => Ok(Some((place, value))),
                 AtPosition::Absent => Ok(None),
@@ -628,8 +691,8 @@ impl<'gc> Table<'gc> {
     /// For an external table, the place is one of the cached values.
     pub fn find(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
         match self.0 {
-            Kept::Inside(table) => table.find(mc, key),
-            Kept::Record(table) => table.find(mc, key),
+            Kept::Inside(table) => Ok(Self::shown(mc, table.find(mc, key)?)),
+            Kept::Record(table) => Ok(Self::shown(mc, table.find(mc, key)?)),
             Kept::Outside(table) => table.find(mc, key),
         }
     }
@@ -649,12 +712,63 @@ impl<'gc> Table<'gc> {
     }
 
     /// Works like [`Table::set_at`] for an instruction that also remembers the shape of the table in which it found `key`. See [`Table::get_hinted`].
+    ///
+    /// A frozen table never matches `shape`, and so this path does not look for the frozen mark. Inside, a frozen table has a shape of
+    /// its own, which no method gives to a caller: [`Table::shape`] and every place report the shape of the table's keys. A write with
+    /// that shape goes the slower way, which refuses a frozen table.
     #[inline(always)]
     pub fn set_hinted(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>, value: Value<'gc>) -> bool {
         match self.0 {
             Kept::Inside(table) => table.set_hinted(mc, key, position, shape, value),
             Kept::Record(table) => table.set_hinted(mc, key, position, shape, value),
             Kept::Outside(_) => false,
+        }
+    }
+
+    /// Returns whether the table is frozen. A frozen table rejects every change with [`TableError::Immutable`]: a set, a delete and a clear. Reads
+    /// work as before.
+    ///
+    /// An external table that is not writable is frozen from the start.
+    pub fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
+        match self.0 {
+            Kept::Inside(table) => table.is_frozen(mc),
+            Kept::Record(table) => table.is_frozen(mc),
+            Kept::Outside(table) => !table.0.writable(mc),
+        }
+    }
+
+    /// Freezes the table. See [`Table::is_frozen`]. A table stays frozen: nothing thaws it. [`Table::copy`] gives a table that is not frozen.
+    ///
+    /// Only the table itself is frozen. A table that is one of its values can still change.
+    ///
+    /// # How a table is marked
+    ///
+    /// - A table with a shape moves to the frozen twin of its shape: a shape with the same keys that is another object. A write that remembers a shape then
+    ///   does not match the table, and only the slower paths look for the mark. So freezing costs a write to a table of fields nothing.
+    /// - A table with keys of its own has a bit in its count of entries.
+    /// - An external table stops being writable.
+    pub fn freeze(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
+        match self.0 {
+            Kept::Inside(table) => table.freeze(mc),
+            Kept::Record(table) => table.freeze(mc),
+            Kept::Outside(table) => {
+                table.0.set_writable(mc, false);
+                Ok(())
+            }
+        }
+    }
+
+    /// Fails with [`TableError::Immutable`] if a table that the arena owns is frozen. An external table checks for itself on each write.
+    fn thawed(self, mc: &Mutation<'gc>) -> Result<(), TableError> {
+        let frozen = match self.0 {
+            Kept::Inside(table) => table.is_frozen(mc),
+            Kept::Record(table) => table.is_frozen(mc),
+            Kept::Outside(_) => false,
+        };
+        if frozen {
+            Err(TableError::Immutable)
+        } else {
+            Ok(())
         }
     }
 
@@ -694,6 +808,7 @@ impl<'gc> Table<'gc> {
     /// Sets the value of `key` as [`Table::set`] does. Returns the place of the entry, as
     /// [`Table::find`] does. Returns `None` for an external table.
     pub fn set_finding(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Option<Place<'gc>>, TableError> {
+        self.thawed(mc)?;
         let key = stored(mc, key)?;
         match self.0 {
             Kept::Inside(table) => Ok(Some(table.set(mc, key, value)?)),
@@ -710,6 +825,7 @@ impl<'gc> Table<'gc> {
     ///
     /// The table gets keys of its own, as it does in [`Table::set`], if a shape cannot take the key. See [`ShapeError`].
     pub fn set_field(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Option<Place<'gc>>, TableError> {
+        self.thawed(mc)?;
         let key = stored(mc, key)?;
         match self.0 {
             Kept::Inside(table) => Ok(Some(table.set_field(mc, key, value)?)),
@@ -720,6 +836,7 @@ impl<'gc> Table<'gc> {
 
     /// Removes the entry of `key`. Returns whether the table had one.
     pub fn delete(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<bool, TableError> {
+        self.thawed(mc)?;
         match self.0 {
             Kept::Inside(table) => Ok(table.delete(mc, key)?),
             Kept::Record(table) => Ok(table.delete(mc, key)?),
@@ -728,6 +845,7 @@ impl<'gc> Table<'gc> {
     }
 
     pub fn clear(self, mc: &Mutation<'gc>) -> Result<(), TableError> {
+        self.thawed(mc)?;
         match self.0 {
             Kept::Inside(table) => {
                 table.clear(mc);
@@ -743,6 +861,7 @@ impl<'gc> Table<'gc> {
     /// The copy of a table with a shape has that shape, and is as small as a table from [`Tables::shaped`]. The copy of an external table with a shape gets its keys as fields, in the host's order. See [`Table::set_field`].
     pub fn copy(self, mc: &Mutation<'gc>) -> Result<Self, Error> {
         let tables = Tables::new(mc);
+        // The copy of a frozen table is not frozen. `shape` is the shape of the keys, which is the shape that the table had before.
         let shape = self.shape(mc);
         if let Some(shape) = shape
             && !self.is_external()
@@ -819,12 +938,44 @@ impl<'gc> Table<'gc> {
 }
 
 /// A table whose entries are stored in the arena.
+/// The bit of a table's count of entries that marks a table with keys of its own as frozen. A table with a shape is marked by its shape
+/// instead. See [`Table::freeze`].
+///
+/// The count has room for the bit, and so a frozen table takes no more memory than another. No write reaches a frozen table, so only a read of
+/// the count has to take the bit out: [`Inside::len`].
+const FROZEN: u64 = 1 << 63;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Inside<'gc>(Gc<'gc, objects::Table>);
 
 impl<'gc> Inside<'gc> {
     fn len(self, mc: &Mutation<'gc>) -> usize {
-        self.0.live(mc) as usize
+        (self.0.live(mc) & !FROZEN) as usize
+    }
+
+    fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
+        match self.0.shape(mc) {
+            Some(shape) => Shape(shape).is_frozen(mc),
+            None => self.0.live(mc) & FROZEN != 0,
+        }
+    }
+
+    /// See [`Table::is_shaped`].
+    #[inline(always)]
+    fn is_shaped(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
+        match self.0.shape(mc) {
+            Some(own) if Value::object(mc, own) == shape => true,
+            Some(own) => Shape(own).stands_for(mc, shape),
+            None => false,
+        }
+    }
+
+    fn freeze(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
+        match self.0.shape(mc) {
+            Some(shape) => self.0.set_shape(mc, Some(Shape(shape).frozen(mc)?.0)),
+            None => self.0.set_live(mc, self.0.live(mc) | FROZEN),
+        }
+        Ok(())
     }
 
     /// Returns the value at `position` of a table in shape mode, or `None` if the table does not have the key at that position. The slots past the keys of the shape are unused, so a position past them has no value either.
@@ -897,18 +1048,34 @@ impl<'gc> Inside<'gc> {
     fn get_hinted(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>) -> Option<Value<'gc>> {
         match self.0.shape(mc) {
             Some(own) if Value::object(mc, own) == shape => self.value_at(mc, position),
-            Some(own) => self.get_at_shaped(mc, Shape(own), key, position),
+            Some(own) => self.get_hinted_other(mc, Shape(own), key, position, shape),
             None => self.get_at_own(mc, key, position),
         }
+    }
+
+    /// Finishes [`Inside::get_hinted`] for a table in shape mode whose shape `own` is not the object `shape`. A frozen table comes here: its
+    /// shape is the frozen twin of the shape of its keys, and a caller remembers the shape of the keys. If `shape` is that shape, the
+    /// key is at `position`, and no key is read.
+    #[inline(never)]
+    fn get_hinted_other(self, mc: &Mutation<'gc>, own: Shape<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>) -> Option<Value<'gc>> {
+        if own.0.thawed(mc).is_some_and(|thawed| Value::object(mc, thawed) == shape) {
+            return self.value_at(mc, position);
+        }
+        self.get_at_shaped(mc, own, key, position)
     }
 
     #[inline]
     fn set_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, value: Value<'gc>) -> bool {
         if let Some(shape) = self.0.shape(mc) {
-            return Shape(shape).key(mc, position) == Some(key) && self.replace(mc, position, value);
+            let shape = Shape(shape);
+            return shape.key(mc, position) == Some(key) && !shape.is_frozen(mc) && self.replace(mc, position, value);
         }
         let Some(entries) = self.0.pairs(mc).map(|pairs| pairs.items(mc)) else { return false };
         let Some(place) = position.checked_mul(2).filter(|&place| place < entries.len() && entries.get(place) == key) else { return false };
+        // The mark of a table with keys of its own is read last, where a value would be stored. A write that finds no place for its key does not read it.
+        if self.0.live(mc) & FROZEN != 0 {
+            return false;
+        }
         entries.set(mc, place + 1, value);
         true
     }
@@ -926,6 +1093,10 @@ impl<'gc> Inside<'gc> {
     /// Finishes [`Inside::set_hinted`] for a table in shape mode whose shape `own` is not the remembered shape.
     #[inline(never)]
     fn set_extending(self, mc: &Mutation<'gc>, own: Shape<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>, value: Value<'gc>) -> bool {
+        // A frozen table comes here, because the shape of a frozen table is not one that a write remembers.
+        if own.is_frozen(mc) {
+            return false;
+        }
         // The remembered shape has `key` as its last key, at `position`. If the rest of it is this table's shape, the table lacks only that key, and gets it by moving to the remembered shape. If the values array cannot be made longer, the caller's search reports the failure.
         if let Some(hinted) = Shape::of(shape)
             && hinted.parent(mc) == Some(own)
@@ -1314,6 +1485,40 @@ impl<'gc> Record<'gc> {
         }
     }
 
+    /// A record that has grown is frozen if the table that holds its entries is.
+    /// See [`Table::is_shaped`].
+    #[inline(always)]
+    fn is_shaped(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
+        match self.0.shape(mc) {
+            Some(own) if Value::object(mc, own) == shape => true,
+            Some(own) => Shape(own).stands_for(mc, shape),
+            None => self.is_shaped_grown(mc, shape),
+        }
+    }
+
+    /// Does the work of [`Record::is_shaped`] for a record that has grown.
+    #[inline(never)]
+    fn is_shaped_grown(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
+        self.own(mc).is_some_and(|own| own.is_shaped(mc, shape))
+    }
+
+    fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
+        // The shape is read first, and the table of a grown record only for a record without one. Most records have a shape.
+        if let Some(shape) = self.0.shape(mc) {
+            return Shape(shape).is_frozen(mc);
+        }
+        self.own(mc).is_some_and(|own| own.is_frozen(mc))
+    }
+
+    fn freeze(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
+        match (self.0.shape(mc), self.own(mc)) {
+            (Some(shape), _) => self.0.set_shape(mc, Some(Shape(shape).frozen(mc)?.0)),
+            (None, Some(own)) => own.freeze(mc)?,
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     fn get(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<Value<'gc>>, Error> {
         Ok(self.find(mc, key)?.map(|(_, value)| value))
     }
@@ -1354,9 +1559,18 @@ impl<'gc> Record<'gc> {
     fn get_hinted(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>) -> Option<Value<'gc>> {
         match self.0.shape(mc) {
             Some(own) if Value::object(mc, own) == shape => self.value_at(mc, position),
-            Some(_) => self.get_at(mc, key, position),
+            Some(own) => self.get_hinted_other(mc, Shape(own), key, position, shape),
             None => self.get_hinted_grown(mc, key, position, shape),
         }
+    }
+
+    /// Finishes [`Record::get_hinted`] for a record whose shape `own` is not the object `shape`, as [`Inside::get_hinted_other`] does for a table.
+    #[inline(never)]
+    fn get_hinted_other(self, mc: &Mutation<'gc>, own: Shape<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>) -> Option<Value<'gc>> {
+        if own.0.thawed(mc).is_some_and(|thawed| Value::object(mc, thawed) == shape) {
+            return self.value_at(mc, position);
+        }
+        self.get_at(mc, key, position)
     }
 
     /// Does the work of [`Record::get_hinted`] for a record that has grown. It is kept out of line, so that the read of a record that has not grown stays short.
@@ -1411,7 +1625,7 @@ impl<'gc> Record<'gc> {
     #[inline(never)]
     fn set_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, value: Value<'gc>) -> bool {
         match self.0.shape(mc) {
-            Some(shape) if Shape(shape).key(mc, position) == Some(key) => self.replace(mc, position, value),
+            Some(shape) if Shape(shape).key(mc, position) == Some(key) => !Shape(shape).is_frozen(mc) && self.replace(mc, position, value),
             Some(_) => false,
             None => self.own(mc).is_some_and(|own| own.set_at(mc, key, position, value)),
         }
@@ -1643,7 +1857,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         if let Some(root) = symbols.shapes(mc) {
             return Ok(Shape(root));
         }
-        let root = objects::TableShape::new(mc, None, None, symbols.seed(mc), 0, None, Value::BROKEN, None, None, 0)?;
+        let root = objects::TableShape::new(mc, None, None, symbols.seed(mc), 0, None, Value::BROKEN, None, None, 0, None, None)?;
         symbols.set_shapes(mc, root);
         Ok(Shape(root))
     }
@@ -2316,6 +2530,23 @@ pub(crate) fn reshare_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::Tab
     Ok(())
 }
 
+/// Returns whether a loaded table shape is the frozen twin of another. See [`Shape::is_frozen`].
+pub(crate) fn shape_is_twin<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> bool {
+    shape.thawed(mc).is_some()
+}
+
+/// Gives a loaded frozen twin the arrays of the shape that it stands for, once that shape has its own. A twin shares them and has none of
+/// its own to rebuild. The shape learns of the twin if it does not know one: it can belong to an image that was saved before the twin was made.
+pub(crate) fn retwin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) {
+    let Some(thawed) = shape.thawed(mc) else { return };
+    shape.set_index(mc, thawed.index(mc));
+    shape.set_pairs(mc, thawed.pairs(mc));
+    shape.set_seed(mc, thawed.seed(mc));
+    if thawed.frozen(mc).is_none() {
+        thawed.set_frozen(mc, Some(shape));
+    }
+}
+
 /// Returns the number of keys of a loaded table shape, for the order in which [`reshare_shape`] is called.
 pub(crate) fn shape_keys<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> u64 {
     shape.count(mc)
@@ -2331,6 +2562,10 @@ pub(crate) fn shape_array<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::Table
 /// shapes have their seed.
 pub(crate) fn rejoin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> Result<(), Error> {
     let shape = Shape(shape);
+    // A frozen twin is no child of its parent. If the parent listed it, every table that got the twin's key would be made frozen.
+    if shape.is_frozen(mc) {
+        return Ok(());
+    }
     let Some(parent) = shape.parent(mc) else { return Ok(()) };
     let key = shape.0.key(mc);
     let hashed = hash(mc, parent.0.seed(mc), key)?;

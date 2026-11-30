@@ -74,10 +74,13 @@ impl Intrinsic {
                 // Each of these operations can allocate. A table rebuilds a stale index, and an external table caches the values it reads from its host.
                 made(mc, fuel, result)
             }
-            Intrinsic::TableLength => Value::fixnum(table_of(operands.get(0))?.len(mc) as i64).expect("lengths are fixnums"),
             Intrinsic::TableClear => {
                 table_of(operands.get(0))?.clear(mc)?;
                 Value::VOID
+            }
+            Intrinsic::TableFreeze => {
+                table_of(operands.get(0))?.freeze(mc)?;
+                operands.get(0)
             }
             Intrinsic::TableToVector => {
                 let table = table_of(operands.get(0))?;
@@ -118,6 +121,18 @@ impl Intrinsic {
 
 fn table_of(value: Value<'_>) -> Result<Table<'_>, Fault> {
     Table::of(value).ok_or(Fault::WrongType)
+}
+
+/// Returns the number of entries of the table `value`, for `table-length`.
+#[inline(never)]
+pub(super) fn length<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    Ok(Value::fixnum(table_of(value)?.len(mc) as i64).expect("lengths are fixnums"))
+}
+
+/// Returns whether the table `value` is frozen, for `table-frozen?`.
+#[inline(never)]
+pub(super) fn frozen<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    Ok(boolean(table_of(value)?.is_frozen(mc)))
 }
 
 /// Spends the fuel that a lookup of `key` in `table` costs beyond one step. Hashing and comparing

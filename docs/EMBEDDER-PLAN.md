@@ -10,7 +10,8 @@ The plan was agreed on 2026-11-28. It merges the embedding work with the five po
 - **State arrives as an argument.** A host function gets its state as an external reference, made with `ExternalRefs::make` and read with `ExternalRef::data::<T>`.
 - **A task is a coroutine.** A runtime has one machine. A task that waits yields, and the machine is free for the next task.
 - **Waiting inside a script's own coroutine behaves as in Roblox.** The wait suspends that coroutine. Its resumer gets control back at once, and the scheduler resumes the coroutine later.
-- **Scheduling is cooperative.** A task runs until it waits, finishes, or runs out of fuel.
+- **Scheduling is cooperative.** A task runs until it waits, finishes, or runs out of fuel. No other task runs in between, so the code between two waits runs as one piece, as it does in `mlua_scheduler` and in Roblox. Tasks share the tables of their modules, and a program can rely on this when it changes them.
+- **A host function suspends its caller with a reply.** It returns a yield, as it returns a value. No wrapper is needed for a function that waits.
 - **No async runtime is chosen for embedders.** The base API hands the embedder a request. An optional driver uses `std::future` only. The command line is an embedder like any other, and it chooses tokio.
 - **Libraries can be built at compile time.** A build script builds a set of libraries and saves it. The program includes the saved set and starts without compiling them. Building a set when the process starts stays possible.
 - **There is one mechanism for prebuilt libraries.** `ragwort-prebuilt-scheme` becomes a prebuilt set that holds only Scheme's libraries. It stops being one image that an arena loads whole.
@@ -37,7 +38,7 @@ Every step follows the same routine.
 | 2 | Cancelling a running program | `vm` |
 | 3 | Conversions between Rust and arena values | `ragwort` |
 | 4 | The `Runtime` type, tasks and timers | `ragwort`, `std/task`, `cli` |
-| 5 | The `hosts!` macro, and host functions registered at run time | `ragwort`, `vm` |
+| 5 | The `hosts!` macro, and host functions registered at run time | `ragwort`, `native`, `vm` |
 | 6 | An async driver | `ragwort` |
 | 7 | Bytecode verification | `vm`, `modules-core` |
 | 8 | Hot reload | `modules-core`, `compiler`, `ragwort` |
@@ -208,11 +209,16 @@ loop {
   - A second form of `eval` returns the value at once. It fails with an error if the source waits. A REPL, a test and a loader of settings use it.
   - The top level of a module may not wait. A required module runs while the module that requires it is compiled, and a compile cannot stop halfway. The second form of `eval` follows the same rule.
 - **Tasks.** `spawn` makes a coroutine and queues it. `turn` runs ready tasks until one needs the embedder or none can run.
+- **Turns.** A task gives the others a turn only where it waits. A task that must run long without a request of its own calls `task/wait` to let the others go on. A task that never waits holds the machine until its fuel is gone.
 - **Host state.** A host function can reach state of the embedder that is not one of its arguments. A function such as `task/wait` or a logger has no object to take its state from.
   - The arena holds one value for each Rust type that the embedder sets, and a host function reads the value of a type through the step that it already has. The VM's loops do not change.
   - The state is plain Rust data. The collector does not look inside it, so it holds no value of the arena. A value of the arena that host functions share goes in a root slot instead.
   - The embedder sets the state between steps, through the runtime. A host function gets a shared reference, and changes the state through a `Cell` or a `RefCell` inside it.
-- **Requests.** A waiting host function records a request for the running coroutine in a root slot that the runtime owns. Its wrapper then yields. `reply` resumes the coroutine with a value. `fail` resumes it with `co/resume-error`, so the call raises at the script's own line.
+- **A yield as a reply.** A host function can reply with a yield, as it replies with a value or a call today. This is new in the VM.
+  - The coroutine that made the call is suspended, and its resumer gets the values of the yield.
+  - The values that the coroutine is resumed with are the value of the call. An error that is raised into it is raised at the call.
+  - Outside any coroutine that can yield, the reply is an error.
+- **Requests.** A host function that waits does two things: it records a request for the running coroutine with the scheduler, and it replies with a yield of no values. `reply` resumes the coroutine with a value. `fail` resumes it with `co/resume-error`, so the call raises at the script's own line. The request is recorded and not yielded, because the resumer can be the program's own code, which must not get it.
 - **Timers.** The runtime keeps them. The embedder passes the time to `turn` and gets the next deadline back, so a test can use a clock of its own.
 - **What a library can ask of the scheduler.** The runtime keeps the queue of ready tasks and the timers, because `turn` needs them. It offers host functions three public functions of the `ragwort` crate. Each takes the step of the call. They follow the scheduler that the owner wrote for mluau (`mlua_scheduler`), whose interface is: wait, defer, delay, run an async call, cancel.
   - Resume a coroutine with some values, at a time or as soon as the scheduler can. This one function covers a wait (the running coroutine, at a time), a delay (a new coroutine, at a time) and a defer (a new coroutine, soon).
@@ -239,7 +245,7 @@ loop {
 
 - The names of the public types, apart from `Runtime`.
 
-**Done when.** The command line's tests pass on the runtime, and `program.rs` is a fraction of its size. A test runs many tasks that wait on timers and on requests, with a clock of its own. A test saves a set with a library that has a host function and requires a library of Scheme, loads it from the bytes, and runs a program on it. The memory of an empty runtime and of each waiting task is measured and written down, and so is the start time from a prebuilt set.
+**Done when.** The command line's tests pass on the runtime, and `program.rs` is a fraction of its size. A test runs many tasks that wait on timers and on requests, with a clock of its own. A test shows that a task which changes a shared table in several steps is never seen halfway by another task. A test saves a set with a library that has a host function and requires a library of Scheme, loads it from the bytes, and runs a program on it. The memory of an empty runtime and of each waiting task is measured and written down, and so is the start time from a prebuilt set.
 
 ---
 
@@ -270,7 +276,13 @@ hosts! {
 - For the whole block: the `Library` static.
 - Arguments are unpacked with the conversions of step 3. A parameter of type `&T` reads an external reference.
 - A last parameter of type `MultiValue` takes the arguments that are left, and the function's arity says "this many or more". There is no other form for an argument that a call may leave out, and no keyword argument in the first version.
-- A `waiting` function returns a request. Its wrapper records the request and yields, as step 4 describes.
+- A `waiting` function records a request and replies with a yield, as step 4 describes. Its wrapper is the same as that of any function.
+- The wrappers are not written out by the macro. The native language gets a form that defines a procedure around a host function and takes the parameters from the host table. The macro writes one such line for each function, and so does the builder for functions that are registered at run time.
+- A host function can call a procedure and then go on. It replies with the procedure, its arguments, a host function of the same library to go on with, and one value of the arena as its state. This is new in the VM.
+  - The procedure runs as an ordinary call, so it can wait, raise, and be captured in a continuation. The call sits on a record of the VM, which tracebacks leave out.
+  - When the procedure returns, the VM calls the second host function with the state and the results. Its reply can be a value, or another reply of this kind: a sort calls its comparator as often as it needs.
+  - A continuation that is entered again inside the procedure runs the second host function again. So what it needs is in the state value, which the collector sees, and not in Rust data that it changes.
+  - Each call of the procedure leaves the instruction loop and comes back. A loop that is written in native code is faster, where one will do.
 - The macro also writes a small table that describes the library: for each function its name, the names of its parameters, and its doc comment. An embedder makes a reference for the writers of programs from it.
 - A plain `macro_rules` macro first. A procedural macro only if the declarations need more than it can do.
 
@@ -290,7 +302,7 @@ Host functions that are registered at run time use the same parts, made when the
 
 **Open.** Nothing so far.
 
-**Done when.** The `repl` module and the `task` library are declared with the macro, and a test library shows each kind of parameter and a waiting function. A test registers functions under names that are made at run time, with one Rust function behind several names, and checks a call, an error message, and that a call is compiled to a direct host call.
+**Done when.** The `repl` module and the `task` library are declared with the macro, and a test library shows each kind of parameter, a waiting function, and a function that calls a procedure many times and goes on after each call, also when the procedure waits. A test registers functions under names that are made at run time, with one Rust function behind several names, and checks a call, an error message, and that a call is compiled to a direct host call.
 
 ---
 
@@ -379,6 +391,7 @@ Host functions that are registered at run time use the same parts, made when the
 
 ## Not in this plan
 
+- **Tasks that take turns without waiting.** A scheduler could put a task aside after a slice and run another. That was in the plan for a day and was taken out. A task could then be stopped halfway through a change to a table that another task reads, at a point that the program did not choose, and programs written for `mlua_scheduler` rely on that not happening. It would also need the VM to suspend a task with every coroutine that it has resumed. If it returns, it is a choice that a program makes for itself, and not what every program gets.
 - **`#[derive(ExternalTable)]`.** It follows step 5, when the shape of host data is clearer.
 - **Host procedures made of closures.** See "Decisions already made". If they return, host state gives them a simpler form than the prototype had:
   - The closures live in a registry that is host state. A procedure is an ordinary closure of the VM over a number that names its entry. There is no new kind of object, no value that the embedder must keep alive, and nothing that is frozen in the arena.

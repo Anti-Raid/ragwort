@@ -312,6 +312,48 @@ impl Core<'_> {
     }
 }
 
+impl<'gc> Core<'gc> {
+    /// Pushes the child expressions of `self` onto `out`. Leaves are pushed too. See [`Core::assigned_names`].
+    pub(crate) fn parts<'c>(&'c self, out: &mut std::vec::Vec<&'c Self>) {
+        match self {
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Break(_) | Core::Continue(_) => {}
+            Core::Loop(_, body) => out.push(body),
+            Core::If(test, consequent, other) => out.extend([&**test, &**consequent, &**other]),
+            Core::Let(binds, body) | Core::Letrec(binds, body) => {
+                out.extend(binds.iter().map(|(_, init)| init));
+                out.push(body);
+            }
+            Core::Set(_, value) | Core::SetGlobal(_, value, _) => out.push(value),
+            Core::App(function, args, _) => {
+                out.push(function);
+                out.extend(args.iter());
+            }
+            Core::Lambda(lambda) => out.push(&lambda.body),
+            Core::CaseLambda(case) => out.extend(case.clauses.iter().map(|clause| &*clause.body)),
+            Core::OptionalLambda(lambda) => {
+                out.extend(lambda.params.iter().filter_map(|formal| formal.default.as_ref()));
+                out.push(&lambda.body);
+            }
+            Core::KeywordApp(function, args, _) => {
+                out.push(function);
+                out.extend(args.iter().map(|arg| &arg.value));
+            }
+            Core::Intrinsic(_, args, _) | Core::ApplyIntrinsic(_, args, _) => out.extend(args.iter()),
+        }
+    }
+
+    /// Pushes onto `out` the name of each module variable that `self` assigns by name, with [`Core::SetGlobal`].
+    pub(crate) fn assigned_names(&self, out: &mut std::vec::Vec<Value<'gc>>) {
+        let mut todo = vec![self];
+        while let Some(core) = todo.pop() {
+            if let Core::SetGlobal(name, ..) = core {
+                out.push(*name);
+            }
+            core.parts(&mut todo);
+        }
+    }
+}
+
 /// Iteratively drops child subexpressions using an explicit heap stack, preventing call stack overflow
 /// when deallocating deeply nested AST structures.
 impl Drop for Core<'_> {
@@ -461,7 +503,7 @@ fn to_l5<'a, 'gc>(
             #[cfg(debug_assertions)]
             src.check(root);
             ir::l2::scope(move |mut l2| {
-                let (root, mut supply) = cp0::optimize(mc, &mut src, root, &mut l2, supply, names);
+                let (root, mut supply) = cp0::optimize(mc, &mut src, root, &mut l2, supply, names, unit);
                 drop(src);
                 locals::replace(mc, &mut l2, root, &mut supply);
                 letrec::prune(mc, &mut l2, root);

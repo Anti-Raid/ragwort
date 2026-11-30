@@ -71,7 +71,7 @@ mod tests;
 use ragwort_compiler::CompileError;
 use ragwort_compiler::module::{Loaded, Resolver};
 use ragwort_reader_scheme::{ReadError, Reader};
-use ragwort_types::gc::{Gc, Mutation, OutOfMemory};
+use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
 use ragwort_vm::objects::Module;
@@ -145,12 +145,25 @@ pub fn load<'gc>(
     }
     expander.provide()?;
     expander.builder().start(mc)?;
-    let mut thunks = Vec::with_capacity(tops.len());
+    // A form that reads a variable defined as a frozen table waits until every form is lowered, so that its reads can be folded. See
+    // `ModuleBuilder::settle`.
+    let mut compiled = Vec::with_capacity(tops.len());
+    let mut waiting = Vec::new();
     for (i, top) in tops.into_iter().enumerate() {
-        let i = u32::try_from(i).map_err(|_| OutOfMemory)?;
-        let form = expander.lower(top, i)?;
-        thunks.push(expander.builder().compile(mc, i, form)?);
+        let index = u32::try_from(i).map_err(|_| OutOfMemory)?;
+        let form = expander.lower(top, index)?;
+        if expander.builder().reads_frozen_table(form.core()) {
+            waiting.push((index, form));
+            compiled.push(None);
+        } else {
+            compiled.push(Some(expander.builder().compile(mc, index, form)?));
+        }
     }
+    expander.builder().settle(waiting.iter().map(|(_, form)| form.core()));
+    for (index, form) in waiting {
+        compiled[index as usize] = Some(expander.builder().compile(mc, index, form)?);
+    }
+    let thunks: Vec<Value<'gc>> = compiled.into_iter().flatten().collect();
     let module = expander.finish()?;
     Ok(Loaded { module, thunks })
 }

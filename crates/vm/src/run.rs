@@ -10,7 +10,7 @@ use ragwort_types::table::{Place, Table};
 use ragwort_types::pair::{Pair, Pairs};
 
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
-use crate::op::{Fuel, remembered};
+use crate::op::{Fuel, absent, remembered};
 use crate::module::{Deferred, HostArgs, HostContext, HostDef, Reply};
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Guard, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Task, TaskFields};
 use crate::prompts::{self, handler_key};
@@ -267,6 +267,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 }
                 Control::TableRef { dst, table, default, hint } => self.table_ref(dst, table, default, hint)?,
                 Control::TableSet { dst, table, value, hint } => self.table_set(dst, table, value, hint)?,
+                Control::TableHas { dst, table, hint } => self.table_has(dst, table, hint)?,
             }
         }
     }
@@ -510,6 +511,13 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let mc = self.cx.mc;
         let shape = found.shape.map_or(Value::FALSE, |shape| shape.value(mc));
         let position = Value::fixnum(found.position as i64).unwrap_or(Value::FALSE);
+        self.note(hints, slot, shape, position);
+    }
+
+    /// Makes `shape` and `position` the first place of the hint at `slot`, as [`Run::remember`] describes. `position` is a position, or
+    /// [`absent`] for a shape that does not have the key.
+    fn note(&self, hints: Slots<'gc>, slot: usize, shape: Value<'gc>, position: Value<'gc>) {
+        let mc = self.cx.mc;
         // Nothing is written if the first place already holds this shape and position.
         if hints.get(slot) == shape && hints.get(slot + 1) == position {
             return;
@@ -584,6 +592,68 @@ impl<'s, 'gc> Run<'s, 'gc> {
             self.cx.fuel.pause();
         }
         frame.set(dst, value);
+        Ok(())
+    }
+
+    /// Finishes a test for a key for [`Op::TableHasHinted`]. The instruction tried the first place of its hint in the loop, and that place did not have the key.
+    ///
+    /// The other places of the hint are tried, then the table is searched. The hint is set to where the key was found. For a table that
+    /// lacks the key because its shape does, the hint is set to say so, and the next table of that shape is not searched. A table with keys of
+    /// its own that lacks the key is searched each time. An external table is asked whether it has the key, so that its value is not read
+    /// from the host.
+    #[inline(never)]
+    fn table_has(&mut self, dst: u8, table: u8, hint: u16) -> Result<(), Fault> {
+        let (mc, frame) = (self.cx.mc, self.cx.frame);
+        let table = Table::of(frame.get(table)).ok_or(Fault::WrongType)?;
+        let (hints, slot) = self.hints(hint)?;
+        let key = hints.get(slot + HINT_KEY);
+        for way in 1..HINT_WAYS {
+            let place = slot + 2 * way;
+            // Places are filled from the first on, so the places after an unused one are unused too.
+            if hints.get(place + 1) == Value::FALSE {
+                break;
+            }
+            if hints.get(place + 1) == absent() {
+                if table.is_shaped(mc, hints.get(place)) {
+                    frame.set(dst, Value::FALSE);
+                    return Ok(());
+                }
+            } else if table.get_hinted(mc, key, remembered(hints.get(place + 1)), hints.get(place)).is_some() {
+                frame.set(dst, Value::TRUE);
+                return Ok(());
+            }
+        }
+        self.charge_rebuild(table)?;
+        let has = if table.is_external() {
+            table.has(mc, key)?
+        } else {
+            match table.find(mc, key)? {
+                Some((found, _)) => {
+                    self.remember(hints, slot, found);
+                    true
+                }
+                None => {
+                    // A table can lack a key that its shape has: the key was removed from the table. Only a key that the shape itself lacks is
+                    // remembered as absent, because that holds for every table of the shape.
+                    if let Some(shape) = table.shape(mc)
+                        && shape.position(mc, key)?.is_none()
+                    {
+                        self.note(hints, slot, shape.value(mc), absent());
+                    }
+                    false
+                }
+            }
+        };
+        // The search can allocate: a table rebuilds a stale index.
+        if mc.step_due() {
+            self.cx.fuel.pause();
+        }
+        let result = if has {
+            Value::TRUE
+        } else {
+            Value::FALSE
+        };
+        frame.set(dst, result);
         Ok(())
     }
 

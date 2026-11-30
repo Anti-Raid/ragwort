@@ -297,22 +297,64 @@ fn a_test_of_a_variable_known_to_be_false_is_compiled_away() {
 #[test]
 fn constant_keys_compile_to_hinted_table_instructions() {
     let mut arena = arena();
-    let hinted = "(provide a b c d e)
+    let hinted = "(provide a b c d e f)
                   (define (a t) (table-ref t 'name))
                   (define (b t) (list (table-ref t \"id\") (table-ref t 7 0) (table-ref t #\\x)))
                   (define (c t v) (table-set! t 'name v))
                   (define (d t v) (begin (table-set! t \"n\" v) (table-ref t 'name)))
-                  (define (e t) (if (table-ref t 'on) (table-ref t 'a) (table-ref t 'b)))";
+                  (define (e t) (if (table-ref t 'on) (table-ref t 'a) (table-ref t 'b)))
+                  (define (f t) (if (table-has? t 'on) (table-has? t 7) (table-has? t \"id\")))";
     let ops = closure_ops(&mut arena, "hinted", hinted);
+    // A test for a constant key is hinted too, also where an `if` branches on it.
+    assert_eq!((count(&ops, "TableHasHinted"), count(&ops, "TableHas")), (3, 0), "{ops}");
     // The read with the default 0 keeps a register for its default. The others have the default `#f`.
     assert_eq!((count(&ops, "TableRefHinted"), count(&ops, "TableRefOrHinted"), count(&ops, "TableSetHinted"), count(&ops, "TableRef"), count(&ops, "TableSet")), (7, 1, 2, 0, 0), "{ops}");
     // A long string, a large float and a bignum are objects. As constant keys they are hinted too. Only the keys read from a variable are not.
-    let plain = "(provide a b c)
+    let plain = "(provide a b c d)
                  (define (a t k) (table-ref t k))
                  (define (b t) (list (table-ref t \"a key that is too long to fit in a word\") (table-ref t 1.5e300) (table-ref t (expt 2 100))))
-                 (define (c t k v) (table-set! t k v))";
+                 (define (c t k v) (table-set! t k v))
+                 (define (d t k) (table-has? t k))";
     let ops = closure_ops(&mut arena, "plain", plain);
+    assert_eq!((count(&ops, "TableHasHinted"), count(&ops, "TableHas")), (0, 1), "{ops}");
     assert_eq!((count(&ops, "TableRefHinted"), count(&ops, "TableRefOrHinted"), count(&ops, "TableSetHinted"), count(&ops, "TableRef"), count(&ops, "TableSet")), (3, 0, 0, 1, 1), "{ops}");
+}
+
+/// A module variable defined as a frozen table of constants is read at compile time by later forms, and by a module that imports it.
+/// Nothing is folded where the table could change or the variable could be assigned.
+#[test]
+fn reads_of_frozen_tables_of_constants_are_folded() {
+    fn reads(ops: &str) -> usize {
+        let names = ["TableRefHinted", "TableRefOrHinted", "TableHasHinted", "TableRef", "TableHas", "TableLength", "IsTableFrozen"];
+        names.iter().map(|name| count(ops, name)).sum()
+    }
+    let mut arena = arena();
+    let read = "(list (table-ref colors 'red) (table-ref colors 'green 0) (table-has? colors 'blue) (table-has? colors 'green) (table-length colors) (table-frozen? colors))";
+    let defined = format!("(provide colors read) (define colors (table-freeze! {{'red 1 'blue 2}})) (define (read) {read})");
+    let ops = closure_ops(&mut arena, "colors-here", &defined);
+    assert_eq!(reads(&ops), 0, "{ops}");
+    assert_eq!(module_in(&mut arena, "colors", &[(Scheme, &format!("{defined} (read)"))]), Ok(Ok("(1 0 #t #f 2 #t)".into())));
+    let ops = closure_ops(&mut arena, "user", &format!("(require colors) (provide look) (define (look) {read})"));
+    assert_eq!(reads(&ops), 0, "{ops}");
+    // Each of these reads stays. The variable is assigned by a later form; the table is not frozen, or is frozen later; a value is not a
+    // constant; or the read comes before the definition.
+    for kept in [
+        "(define colors (table-freeze! {'red 1})) (define (f) (table-ref colors 'red)) (set! colors (table-freeze! {'red 2}))",
+        "(define colors {'red 1}) (define (f) (table-ref colors 'red))",
+        "(define colors {'red 1}) (table-freeze! colors) (define (f) (table-ref colors 'red))",
+        "(define colors (table-freeze! {'red (vector 1)})) (define (f) (table-ref colors 'red))",
+        "(define (f) (table-ref colors 'red)) (define colors (table-freeze! {'red 1}))",
+    ] {
+        let ops = closure_ops(&mut arena, "kept", &format!("(provide f) {kept}"));
+        assert_eq!(reads(&ops), 1, "{kept}\n{ops}");
+    }
+    // A new table that nothing reads, after the reads of it are folded, is not made at all.
+    let unused = "(provide f g) (define (f) (let ([c (table-freeze! {'a 1 'b 2})]) (+ (table-ref c 'a) (table-ref c 'b)))) (define (g) (let ([c {'a 1}]) 5))";
+    let ops = closure_ops(&mut arena, "unused", unused);
+    assert_eq!((count(&ops, "MakeShapedTable"), count(&ops, "TableFreeze"), reads(&ops)), (0, 0, 0), "{ops}");
+    // Native code assigns a variable by name. The compiler finds that assignment before it compiles the Scheme form that reads the variable.
+    let scheme = "(define colors (table-freeze! {'red 1})) (define (red) (table-ref colors 'red)) (define (other) (table-freeze! {'red 2}))";
+    assert_eq!(module_in(&mut arena, "mixed", &[(Scheme, scheme), (Native, "(%set! colors (%app other)) (%app red)")]), Ok(Ok("2".into())));
 }
 
 /// Host-owned data exposed as external tables: an event that the host received, which programs read, and a set of counters, which programs also modify.
@@ -508,6 +550,17 @@ fn programs_use_tables_the_host_holds() {
                    (list (kind (lambda () (table-set! msg 'id 8))) (kind (lambda () (table-delete! msg 'id))) (kind (lambda () (table-clear! msg))) (kind (lambda () (table-update! msg 'id (lambda (id) (+ id 1)))))
                          (table-ref msg 'id) (table-length msg))";
     assert_eq!(module_in(&mut arena, "refused", &[(Scheme, refused)]), Ok(Ok("((immutable table-set!) (immutable table-delete!) (immutable table-clear!) (immutable table-set!) 7 6)".into())));
+    // A table that programs cannot modify is frozen, and its host promises that it never changes. A module that imports one reads it when it
+    // is compiled. A writable table is read when the code runs.
+    let exported = "(require \"events\") (provide msg counted) (define msg (message)) (define counted (counters))";
+    assert_eq!(module_in(&mut arena, "event-data", &[(Scheme, exported)]), Ok(Ok("#<void>".into())));
+    let folded = "(require \"event-data\") (provide f) (define (f) (list (table-ref msg 'id) (table-has? msg 'missing) (table-length msg) (table-frozen? msg) (table-ref msg 'author)))";
+    let ops = closure_ops(&mut arena, "folded", folded);
+    assert_eq!((count(&ops, "TableRefHinted"), count(&ops, "TableHasHinted"), count(&ops, "TableLength"), count(&ops, "IsTableFrozen")), (0, 0, 0, 0), "{ops}");
+    let same = "(require \"event-data\") (define (f) (list (table-ref msg 'id) (table-has? msg 'missing) (table-length msg) (table-frozen? msg) (eq? (table-ref msg 'author) (car (list (table-ref msg 'author))))))";
+    assert_eq!(module_in(&mut arena, "same", &[(Scheme, &format!("{same} (f)"))]), Ok(Ok("(7 #f 6 #t #t)".into())));
+    let ops = closure_ops(&mut arena, "writable", "(require \"event-data\") (provide f) (define (f) (table-ref counted 'x))");
+    assert_eq!(count(&ops, "TableRefHinted"), 1, "{ops}");
     // An array of the payload is a host-owned vector. A vector that the program can modify is host-owned too.
     let arrays = "(require \"events\")
                   (define msg (message))
@@ -1013,6 +1066,42 @@ fn a_table_call_with_constant_keys_takes_its_keys_from_a_shape() {
 }
 
 /// A shape is a constant of the code that uses it. An image keeps it, and the code makes working tables from it in another arena.
+/// A frozen table of fields has a shape of its own, the frozen twin of the shape of its keys. An arena that loads the image keeps the
+/// table frozen, and the tables that it makes with the same keys are not.
+#[test]
+fn an_image_keeps_frozen_tables_frozen() {
+    let library = "(provide fresh fields keyed grown)
+                   (define (fresh n) {'id n 'name \"a name\"})
+                   (define fields (table-freeze! (fresh 1)))
+                   (define keyed (let ([t (make-table)]) (table-set! t 10 'ten) (table-set! t \"a key that is too long to fit in a word\" 'long) (table-freeze! t)))
+                   (define grown (let ([t (fresh 2)]) (table-set! t 7 'seven) (table-freeze! t)))";
+    let user = "(require library)
+                (define (refused thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+                (define made (fresh 3))
+                (table-set! made 'id 30)
+                (table-set! made 'more #t)
+                (list (table-frozen? fields) (table-frozen? keyed) (table-frozen? grown) (table-frozen? made)
+                      (refused (lambda () (table-set! fields 'id 9))) (refused (lambda () (table-set! fields 'more 9)))
+                      (refused (lambda () (table-set! keyed 10 9))) (refused (lambda () (table-delete! grown 7)))
+                      (table->list fields) (table-ref keyed 10) (table-ref grown 7) (table->list made)
+                      (table-frozen? (table-copy fields)) (table-frozen? (table-freeze! (fresh 4))) (equal? fields (fresh 1)))";
+    let expected = "(#t #t #t #f immutable immutable immutable immutable ((id . 1) (name . \"a name\")) ten seven ((id . 30) (name . \"a name\") (more . #t)) #f #t #t)";
+    let mut arena = arena();
+    assert_eq!(module_in(&mut arena, "library", &[(Scheme, library)]).map(|ran| ran.is_ok()), Ok(true));
+    arena.collect();
+    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    assert_eq!(module_in(&mut arena, "user", &[(Scheme, user)]), Ok(Ok(expected.into())));
+    for _ in 0..2 {
+        let mut other = Arena::new(1 << 24, 3);
+        other.mutate(|mc| {
+            let roots = image::load(mc, &bytes, HOSTS.iter()).unwrap();
+            roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
+        });
+        other.collect();
+        assert_eq!(module_in(&mut other, "user", &[(Scheme, user)]), Ok(Ok(expected.into())));
+    }
+}
+
 #[test]
 fn an_image_keeps_the_shapes_of_table_calls() {
     let library = "(provide fresh kept)

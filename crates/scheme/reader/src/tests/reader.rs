@@ -126,7 +126,7 @@ fn malformed_text_is_an_error_where_it_goes_wrong() {
     assert_eq!(error("(a . b c)"), (ErrorKind::BadDot, 7, 8));
     assert_eq!(error("(a . b . c)"), (ErrorKind::BadDot, 7, 8));
     assert_eq!(error("'. a"), (ErrorKind::BadDot, 1, 2));
-    for (text, start, end) in [("{a}", 0, 1), ("#&a", 0, 3), ("#!eof", 0, 5)] {
+    for (text, start, end) in [("#&a", 0, 3), ("#!eof", 0, 5)] {
         assert_eq!(error(text), (ErrorKind::Unsupported, start, end), "{text}");
     }
     assert_eq!(error("#(a . b)"), (ErrorKind::BadDot, 4, 5));
@@ -162,6 +162,16 @@ fn reads_booleans_numbers_strings_and_characters() {
     assert_eq!(read(strings).unwrap(), [r#""a\nb""#, r#""A\t""#, r#""q\"\\""#, r#""λ""#, r#""line continued""#, r#""""#]);
     let chars = r"#\a #\space #\newline #\x41 #\λ #\( #\) #\x #\nul";
     assert_eq!(read(chars).unwrap(), ["#\\a", "#\\space", "#\\newline", "#\\A", "#\\λ", "#\\(", "#\\)", "#\\x", "#\\null"]);
+}
+
+#[test]
+fn reads_the_keys_and_values_of_a_table_between_braces() {
+    assert_eq!(read("{a 1 \"b\" {c 2}} {}").unwrap(), ["#table(a 1 \"b\" #table(c 2))", "#table()"]);
+    // A brace closes a brace only, and a table has no tail.
+    assert_eq!(error("{a 1)"), (ErrorKind::Mismatched { open: 0 }, 4, 5));
+    assert_eq!(error("(a 1}"), (ErrorKind::Mismatched { open: 0 }, 4, 5));
+    assert_eq!(error("{a . 1}"), (ErrorKind::BadDot, 3, 4));
+    assert_eq!(error("}"), (ErrorKind::UnexpectedClose, 0, 1));
 }
 
 #[test]

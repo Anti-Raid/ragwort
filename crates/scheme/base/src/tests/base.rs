@@ -2333,6 +2333,107 @@ fn a_host_that_answers_yields_at_once_still_lets_the_collector_run() {
 }
 
 #[test]
+fn braces_make_a_table_of_keys_and_values() {
+    // Each key and each value is an expression. A name between the braces is a variable, and a quoted name is a symbol.
+    assert_eq!(eval("(define k 'b) {'a 1 k (+ 1 1) \"c\" {'d 4}}"), "#table((a . 1) (b . 2) (\"c\" . #table((d . 4))))");
+    assert_eq!(eval("(list {} (table-length {1 2 3 4}) (table-ref {'x 5} 'x) (table? {}))"), "(#table() 2 5 #t)");
+    // Each evaluation makes a new table.
+    assert_eq!(eval("(define (make) {'n 0}) (define a (make)) (table-set! a 'n 1) (list a (make) (eq? (make) (make)))"), "(#table((n . 1)) #table((n . 0)) #f)");
+    // The braces mean a table whatever the names around them are bound to.
+    assert_eq!(eval("(let ([table 5] [list 6]) {'x table 'y list})"), "#table((x . 5) (y . 6))");
+    // A table has a value for each key.
+    assert_eq!(error("{1 2 3}"), (BadSyntax, "{1 2 3}"));
+    assert_eq!(error("(car {'a})"), (BadSyntax, "{'a}"));
+}
+
+/// `table-has?` with a constant key remembers where it found the key, and which shapes of table lack it. What it remembers must never change its answer.
+#[test]
+fn table_has_with_a_constant_key_gives_the_same_answers_as_a_search() {
+    // One instruction sees every table, three times over, so each answer after the first round comes from what the instruction remembers.
+    let tables = "(define keyed (make-table)) (table-set! keyed 5 'five) (table-set! keyed \"s\" 1)
+                  (define grown {'x 1}) (table-set! grown 5 2)
+                  (define record {'x 1 'y 2}) (define other {'y 1}) (define off {'x #f})
+                  (define all (list record other keyed grown (table-freeze! {'x #f}) (table-freeze! {'y 1}) {} {'a 1 'b 2} {'x 1 'y 2} off))
+                  (define (rounds has?) (list (map has? all) (map has? all) (map has? all)))";
+    let fields = "(#t #f #f #t #t #f #f #f #t #t)";
+    assert_eq!(eval(&format!("{tables} (rounds (lambda (t) (table-has? t 'x)))")), format!("({fields} {fields} {fields})"));
+    let numbers = "(#f #f #t #t #f #f #f #f #f #f)";
+    assert_eq!(eval(&format!("{tables} (rounds (lambda (t) (table-has? t 5)))")), format!("({numbers} {numbers} {numbers})"));
+    // A key that leaves a table, and a key that a table gets, change the answer for that table only.
+    let changes = "(define (has? t) (table-has? t 'x))
+                   (define before (map has? all))
+                   (table-delete! record 'x) (table-set! other 'x #f) (table-delete! off 'x)
+                   (define after (map has? all))
+                   (table-set! record 'x 0)
+                   (list before after (map has? all))";
+    assert_eq!(eval(&format!("{tables} {changes}")), format!("({fields} (#f #t #f #t #t #f #f #f #t #f) (#t #t #f #t #t #f #f #f #t #f))"));
+    // A table of a shape that lacks the key gets the key: its shape changes, and the instruction's note about the old shape still holds for the others.
+    let gains = "(define (has? t) (table-has? t 'z))
+                 (define (make) {'x 1 'y 2})
+                 (define first (make)) (define second (make))
+                 (define before (list (has? first) (has? second)))
+                 (table-set! first 'z 3)
+                 (list before (has? first) (has? second) (has? (make)) (begin (table-delete! first 'z) (has? first)))";
+    assert_eq!(eval(gains), "((#f #f) #t #f #f #f)");
+    // The test is also right as the condition of an `if`, and the error names the operation and its key.
+    assert_eq!(eval("(define (pick t) (if (table-has? t 'x) 'yes 'no)) (map pick (list {'x 1} {'y 1} {'x 1} {'y 1}))"), "(yes no yes no)");
+    let failure = "(define (has? t) (table-has? t 'x)) (guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e)))) (has? 5))";
+    assert_eq!(eval(failure), "(wrong-type table-has? (5 x))");
+}
+
+/// The compiler folds reads of a frozen table whose entries it knows. The answers must be those of the reads at run time.
+#[test]
+fn folded_reads_of_frozen_tables_give_the_same_answers() {
+    // A table in a variable of the module, read by later forms.
+    let module = "(define colors (table-freeze! {'red 1 'blue 2}))
+                  (define misses 0)
+                  (define (miss) (set! misses (+ misses 1)) 'none)
+                  (define (read) (list (table-ref colors 'red) (table-ref colors 'green (miss)) (table-has? colors 'blue) (table-has? colors 'green)
+                                       (table-length colors) (table-frozen? colors)))
+                  (list (read) misses)";
+    assert_eq!(eval(module), "((1 none #t #f 2 #t) 1)");
+    // A read before the definition raises, after it succeeds.
+    let early = "(define (early) (table-ref colors 'red))
+                 (define before (guard (e (#t (error-object-kind e))) (early)))
+                 (define colors (table-freeze! {'red 1}))
+                 (list before (early))";
+    assert_eq!(eval(early), "(unbound 1)");
+    // A variable assigned later, and a table frozen later.
+    assert_eq!(eval("(define colors (table-freeze! {'red 1})) (define (red) (table-ref colors 'red)) (set! colors (table-freeze! {'red 2})) (red)"), "2");
+    assert_eq!(eval("(define t {'a 1}) (define (f) (list (table-frozen? t) (table-ref t 'a))) (define before (f)) (table-set! t 'a 2) (table-freeze! t) (list before (f))"), "((#f 1) (#t 2))");
+    // A table in a local variable. Its values are computed in order, once, and a read gives the same object each time.
+    let local = "(define log '())
+                 (define (note x) (set! log (cons x log)) x)
+                 (let ([c (table-freeze! {'a (note (list 1)) 'b (note 2)})])
+                   (list (eq? (table-ref c 'a) (table-ref c 'a)) (table-ref c 'b) (table-ref c 'z 0) (table-has? c 'b) (table-length c) (reverse log)))";
+    assert_eq!(eval(local), "(#t 2 0 #t 2 ((1) 2))");
+}
+
+#[test]
+fn a_frozen_table_cannot_be_changed() {
+    let checks = "(define (try thunk) (guard (e (#t (list (error-object-kind e) (error-object-who e)))) (thunk)))
+                  (define (check t key)
+                    (list (table-frozen? t) (eq? (table-freeze! t) t) (table-frozen? t)
+                          (try (lambda () (table-set! t key 9))) (try (lambda () (table-set! t 'new 9)))
+                          (try (lambda () (table-delete! t key))) (try (lambda () (table-clear! t)))
+                          (try (lambda () (table-update! t key (lambda (v) 9))))
+                          (table-length t) (table-ref t key) (table-frozen? (table-copy t))))";
+    let frozen = "(#f #t #t (immutable table-set!) (immutable table-set!) (immutable table-delete!) (immutable table-clear!) (immutable table-set!) 2 1 #f)";
+    // A table of fields, a table with keys of other kinds, and a table of fields that got such a key.
+    assert_eq!(eval(&format!("{checks} (check {{'x 1 'y 2}} 'x)")), frozen);
+    assert_eq!(eval(&format!("{checks} (define t (make-table)) (table-set! t \"k\" 1) (table-set! t 5 2) (check t \"k\")")), frozen);
+    assert_eq!(eval(&format!("{checks} (define t {{'a 1}}) (table-set! t \"extra\" 2) (check t 'a)")), frozen);
+    // One piece of code writes a field of tables that are frozen and of tables that are not. The instruction remembers where the field is, and still refuses the frozen ones.
+    let turns = "(define (write-x t) (table-set! t 'x 100) (table-ref t 'x))
+                 (define a {'x 1 'y 2}) (define b (table-freeze! {'x 1 'y 2}))
+                 (list (write-x a) (try (lambda () (write-x b))) (write-x a) (try (lambda () (write-x b))) b (equal? b {'x 1 'y 2}))";
+    assert_eq!(eval(&format!("{checks} {turns}")), "(100 (immutable table-set!) 100 (immutable table-set!) #table((x . 1) (y . 2)) #t)");
+    // Only the table itself is frozen: a table that it holds can still change.
+    assert_eq!(eval("(define outer (table-freeze! {'inner {'n 1}})) (table-set! (table-ref outer 'inner) 'n 2) outer"), "#table((inner . #table((n . 2))))");
+    assert_eq!(eval_in(&mut arena(), "(table-freeze! 5)"), Ok(Err(Fault::WrongType)));
+}
+
+#[test]
 fn tables_map_keys_to_values_in_the_order_they_were_added() {
     assert_eq!(eval("(define t (make-table)) (list (table? t) (table? '()) (table? (vector)) (table-length t) (table-ref t 'a) (table-ref t 'a 'none) (table-has? t 'a) (table-delete! t 'a))"), "(#t #f #f 0 #f none #f #f)");
     let filled = "(define t (make-table)) (table-set! t 'b 2) (table-set! t 'a 1) (table-set! t 'c 3)";

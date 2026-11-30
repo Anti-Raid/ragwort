@@ -13,6 +13,8 @@
 //!   - Type predicates and field reads determine struct types (or non-types), enabling subsequent
 //!     predicate folding and unchecked field reads.
 //!   - Variables bound to newly allocated structs propagate values for immutable fields.
+//! - Reads of frozen tables whose entries are known: `table-ref` and `table-has?` with a constant key, `table-length`
+//!   and `table-frozen?` become constants. See [`Cp0::frozen_rules`].
 //!
 //! The optimizer reads from the input `src` AST table and writes optimized nodes into the `out` table.
 //! When inlining small functions, cloned bodies are alpha-renamed and pushed back into the source table
@@ -24,11 +26,12 @@
 use crate::hash::{HashMap, HashSet};
 
 use ragwort_types::gc::{Gc, Mutation, Value};
-use ragwort_types::table::Tables;
+use ragwort_types::table::{Shape, Table, Tables};
 use ragwort_vm::objects::{StructType, StructTypeFields};
 use ragwort_vm::{Fuel, Intrinsic, Purity, Request, structs};
 
 use crate::ir::{Origins, Supply};
+use crate::module::Unit;
 use crate::ir::l2::{Bind, Fun, Function, Id, L2, Node, Span};
 use crate::{Prim, SlotOp, Var};
 
@@ -43,7 +46,9 @@ const MAX_INLINE_DEPTH: usize = 4;
 
 /// Optimizes the L2 expression rooted at `root` in `src`, writing the optimized AST into `out`
 /// and returning the new root expression ID. Cloned functions during inlining are temporarily added to `src`.
-pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, root: Id<'s>, out: &mut L2<'d, 'gc>, supply: Supply, names: &mut Origins<'gc>) -> (Id<'d>, Supply) {
+///
+/// `unit` is the module context of the form, if it has one. It tells which module variables hold frozen tables of constants.
+pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, root: Id<'s>, out: &mut L2<'d, 'gc>, supply: Supply, names: &mut Origins<'gc>, unit: Option<&Unit<'_, 'gc>>) -> (Id<'d>, Supply) {
     let (mut uses, mut used, mut assigned) = (HashMap::<Var, UseStats>::default(), HashSet::default(), HashSet::default());
     for id in src.deep(root) {
         match src[id] {
@@ -85,6 +90,8 @@ pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, r
         lone_funcs: HashMap::default(),
         known_pairs: HashMap::default(),
         known_structs: HashMap::default(),
+        known_tables: HashMap::default(),
+        unit,
         derived: HashMap::default(),
         slot_derived: HashMap::default(),
         hidden: Vec::new(),
@@ -117,6 +124,14 @@ enum Subject {
 struct Known<'gc> {
     is: Vec<Gc<'gc, StructType>>,
     isnt: Vec<Gc<'gc, StructType>>,
+}
+
+/// A frozen table whose entries the optimizer knows. See [`Cp0::frozen_rules`].
+enum Frozen<'d, 'gc> {
+    /// A table that is a constant, such as an immutable variable imported from another module.
+    Table(Table<'gc>),
+    /// A table made from a shape and frozen at once, with the value of each key of the shape, in order.
+    Made(Value<'gc>, Vec<Node<'d, 'gc>>),
 }
 
 /// A branch of an `if` expression tracked in [`Cp0::arms`]: either an unoptimized source node,
@@ -245,6 +260,11 @@ struct Cp0<'m, 't, 's, 'd, 'gc> {
     /// Unassigned variables bound to `(make-struct 'type part ...)` where each field is a constant or unassigned variable.
     /// Immutable field reads on these variables resolve directly to the corresponding field value throughout their scope.
     known_structs: HashMap<Var, (Gc<'gc, StructType>, Vec<Node<'d, 'gc>>)>,
+    /// Unassigned variables bound to `(table-freeze! (make-shaped-table shape part ...))` where each part is a constant or unassigned variable.
+    /// The table never changes, so reads of it resolve to the parts throughout the variable's scope. See [`Cp0::frozen_rules`].
+    known_tables: HashMap<Var, (Value<'gc>, Vec<Node<'d, 'gc>>)>,
+    /// The module context of the form being optimized, if it has one.
+    unit: Option<&'t Unit<'t, 'gc>>,
     /// Struct type facts inferred for unassigned variables (e.g. established via type predicates or successful field reads).
     /// Because values are immutable, these facts hold indefinitely along dominated control-flow paths.
     derived: HashMap<Var, Known<'gc>>,
@@ -743,6 +763,30 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 self.known_structs.insert(var, (kind, parts));
                 init = self.make(Prim::Intrinsic(Intrinsic::MakeStruct), args);
             }
+            if let Some((shape, values)) = self.frozen_literal(init) {
+                // Each part becomes a constant or a variable, as for a struct above, so that a read can copy it.
+                let mut parts = Vec::with_capacity(values.len() + 1);
+                parts.push(self.quote(shape));
+                for value in values {
+                    if self.copyable(value) {
+                        parts.push(value);
+                    } else {
+                        let part = self.supply.fresh_var();
+                        self.frame().kept.push(Bind::Val(part, value));
+                        parts.push(self.out.add(Node::Ref(part)));
+                    }
+                }
+                let known = parts[1..].iter().map(|&part| self.out[part]).collect();
+                self.known_tables.insert(var, (shape, known));
+                let made = self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), parts);
+                init = self.make(Prim::Intrinsic(Intrinsic::TableFreeze), vec![made]);
+            }
+            // A variable bound to a read of a module variable that holds a frozen table of constants, as an inlined procedure binds its parameter.
+            if let Node::Intrinsic(Prim::Slot(..), _) = self.out[init]
+                && let Some(Frozen::Made(shape, parts)) = self.frozen(init)
+            {
+                self.known_tables.insert(var, (shape, parts));
+            }
             match self.out[init] {
                 Node::Quote(val) => {
                     self.subst.insert(var, Subst::Quote(val));
@@ -1090,6 +1134,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return self.receive(args);
         }
         let Prim::Intrinsic(intrinsic) = prim else {
+            if let (Prim::Slot(SlotOp::Store, slot), &[stored]) = (prim, args.as_slice()) {
+                self.stored(slot, stored);
+            }
             let args = self.out.list(args);
             self.ran(prim);
             return self.out.add(Node::Intrinsic(prim, args));
@@ -1284,6 +1331,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let operand = args.pop().expect("checked 2 eq args");
                 return self.opt_intrinsic(Prim::Intrinsic(predicate), vec![operand]);
             }
+        }
+
+        // Rule 6b: A read of a frozen table whose entries are known is a constant. See `Cp0::frozen_rules`.
+        if let Some(made) = self.frozen_rules(intrinsic, &args) {
+            return made;
         }
 
         // Rule 7: Struct optimizations: folds type tests or field accessors using known struct type information and constructor values.
@@ -1541,6 +1593,110 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
                 let binds = self.out.list(binds);
                 Some(self.out.add(Node::Let(binds, field)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the shape and the value expressions of `expr` if it makes a table with constant keys and freezes it at once:
+    /// `(table-freeze! (make-shaped-table shape value ...))`. The values are in the order of the shape's keys.
+    fn frozen_literal(&self, expr: Id<'d>) -> Option<(Value<'gc>, Vec<Id<'d>>)> {
+        let (true, args) = self.out.made_table(self.mc, expr)? else { return None };
+        let (&shape, values) = self.out[args].split_first()?;
+        let Node::Quote(shape) = self.out[shape] else { return None };
+        Some((shape, values.to_vec()))
+    }
+
+    /// Tells the module that this form stores `stored` in variable `slot`. If `stored` is a frozen table of constants, the module records it,
+    /// and later forms fold reads of the variable. See [`Unit::defines_frozen_table`].
+    fn stored(&mut self, slot: u32, stored: Id<'d>) {
+        let Some(unit) = self.unit else { return };
+        let Some((shape, values)) = self.frozen_literal(stored) else { return };
+        let mut constants = Vec::with_capacity(values.len());
+        for value in values {
+            let Node::Quote(constant) = self.out[value] else { return };
+            constants.push(constant);
+        }
+        unit.defines_frozen_table(slot, shape, constants);
+    }
+
+    /// Returns what is known of the frozen table that `expr` evaluates to, if `expr` is one of these:
+    /// - a constant table that is frozen. That includes an external table that programs cannot modify: its host promises that it never
+    ///   changes. See [`ragwort_types::table`];
+    /// - an unassigned variable bound to a frozen table literal, as recorded in [`Cp0::known_tables`];
+    /// - a read of a module variable that an earlier form defined as a frozen table of constants. Only an unchecked read counts, so a read that
+    ///   would raise an unbound-variable error keeps that error.
+    ///
+    /// Evaluating such an expression has no effect, so a rule can drop it.
+    fn frozen(&self, expr: Id<'d>) -> Option<Frozen<'d, 'gc>> {
+        match self.out[expr] {
+            Node::Quote(value) => {
+                let table = Table::of(value)?;
+                if !table.is_frozen(self.mc) {
+                    return None;
+                }
+                Some(Frozen::Table(table))
+            }
+            Node::Ref(var) => {
+                let (shape, parts) = self.known_tables.get(&var)?;
+                Some(Frozen::Made(*shape, parts.clone()))
+            }
+            Node::Intrinsic(Prim::Slot(SlotOp::Load, slot), _) => {
+                let table = self.unit?.frozen_table(slot)?;
+                Some(Frozen::Made(table.shape, table.values.iter().map(|&value| Node::Quote(value)).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Looks up the constant `key` in the frozen table `known`. Returns the expression of its value, or `None` inside if the table has no
+    /// such key. Returns `None` if the lookup fails.
+    fn entry(&self, known: &Frozen<'d, 'gc>, key: Value<'gc>) -> Option<Option<Node<'d, 'gc>>> {
+        match known {
+            Frozen::Table(table) => Some(table.get(self.mc, key).ok()?.map(Node::Quote)),
+            Frozen::Made(shape, parts) => {
+                let position = Shape::of(*shape)?.position(self.mc, key).ok()?;
+                Some(position.and_then(|position| parts.get(position).copied()))
+            }
+        }
+    }
+
+    /// Folds a read of a frozen table whose entries are known. See [`Cp0::frozen`] for when they are.
+    ///
+    /// A frozen table never changes again, so the read has the same answer each time:
+    /// - `(table-ref t 'k default)` is the value of `k`, or `default` if the table has no such key. The default is still evaluated;
+    /// - `(table-has? t 'k)` is `#t` or `#f`;
+    /// - `(table-length t)` is the number of entries;
+    /// - `(table-frozen? t)` is `#t`.
+    fn frozen_rules(&mut self, intrinsic: Intrinsic, args: &[Id<'d>]) -> Option<Id<'d>> {
+        if !matches!(intrinsic, Intrinsic::TableRef | Intrinsic::TableHas | Intrinsic::TableLength | Intrinsic::IsTableFrozen) {
+            return None;
+        }
+        let known = self.frozen(*args.first()?)?;
+        match (intrinsic, args) {
+            (Intrinsic::IsTableFrozen, [_]) => Some(self.truth(true)),
+            (Intrinsic::TableLength, [_]) => {
+                let length = match &known {
+                    Frozen::Table(table) => table.len(self.mc),
+                    Frozen::Made(_, parts) => parts.len(),
+                };
+                let length = Value::fixnum(i64::try_from(length).ok()?)?;
+                Some(self.quote(length))
+            }
+            (Intrinsic::TableHas, &[_, key]) => {
+                let Node::Quote(key) = self.out[key] else { return None };
+                let found = self.entry(&known, key)?;
+                Some(self.truth(found.is_some()))
+            }
+            (Intrinsic::TableRef, &[_, key, default]) => {
+                let Node::Quote(key) = self.out[key] else { return None };
+                match self.entry(&known, key)? {
+                    Some(value) => {
+                        let value = self.out.add(value);
+                        Some(self.seq(default, value))
+                    }
+                    None => Some(default),
+                }
             }
             _ => None,
         }

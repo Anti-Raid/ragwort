@@ -275,6 +275,8 @@ crate::named! {
         Unsyntax = "unsyntax",
         /// `#,@`
         UnsyntaxSplicing = "unsyntax-splicing",
+        /// `{` and `}` around the keys and values of a table. The datum is the list of them: `{a 1}` stands for `(%table (a 1))`.
+        Table = "%table",
     }
 }
 
@@ -309,6 +311,7 @@ impl SyntaxKind {
             Self::Abbreviation(Abbreviation::Quasisyntax) => 9,
             Self::Abbreviation(Abbreviation::Unsyntax) => 10,
             Self::Abbreviation(Abbreviation::UnsyntaxSplicing) => 11,
+            Self::Abbreviation(Abbreviation::Table) => 12,
         }
     }
 
@@ -326,6 +329,7 @@ impl SyntaxKind {
             9 => Self::Abbreviation(Abbreviation::Quasisyntax),
             10 => Self::Abbreviation(Abbreviation::Unsyntax),
             11 => Self::Abbreviation(Abbreviation::UnsyntaxSplicing),
+            12 => Self::Abbreviation(Abbreviation::Table),
             _ => return None,
         })
     }

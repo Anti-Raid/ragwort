@@ -794,7 +794,8 @@ fn build<'gc>(mc: &Mutation<'gc>, moved: u64, frozen: &[u64], rest: &[u8], descs
             let shape: Gc<'gc, TableShape> = Gc::new(loader.indices[place]);
             let borrows = crate::table::shape_array(mc, shape).is_some_and(|array| imported.contains(&index_of(array)));
             crate::table::reseed_shape(mc, shape, seed, borrows, &mut rebuilt)?;
-            if borrows {
+            // A frozen twin gets its arrays from the shape that it stands for, further down.
+            if borrows && !crate::table::shape_is_twin(mc, shape) {
                 borrowed.push((crate::table::shape_keys(mc, shape), shape));
             }
             shapes.push(shape);
@@ -803,6 +804,9 @@ fn build<'gc>(mc: &Mutation<'gc>, moved: u64, frozen: &[u64], rest: &[u8], descs
     borrowed.sort_by_key(|&(keys, _)| keys);
     for (_, shape) in borrowed {
         crate::table::reshare_shape(mc, shape)?;
+    }
+    for &shape in &shapes {
+        crate::table::retwin_shape(mc, shape);
     }
     for shape in shapes {
         crate::table::rejoin_shape(mc, shape)?;

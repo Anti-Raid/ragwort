@@ -371,6 +371,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 }
                 self.store(dst);
             }
+            Kind::TableHas(hint) => {
+                let table = self.read(inst.head.expect("a table instruction has a table"), 0);
+                let target = self.target(dst);
+                self.ops.push(Op::TableHasHinted { dst: target, table, hint });
+                self.store(dst);
+            }
             Kind::TableSet(hint) => {
                 let (table, value) = (self.read(inst.head.expect("a table instruction has a table"), 0), self.read(args[0], 1));
                 let target = self.target(dst);

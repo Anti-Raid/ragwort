@@ -15,6 +15,8 @@
 (%define table-has? (%lambda (t key) (%intrinsic table-has? t key)))
 (%define table-length (%lambda (t) (%intrinsic table-length t)))
 (%define table-clear! (%lambda (t) (%intrinsic table-clear! t)))
+(%define table-freeze! (%lambda (t) (%intrinsic table-freeze! t)))
+(%define table-frozen? (%lambda (t) (%intrinsic table-frozen? t)))
 (%define table->vector (%lambda (t) (%intrinsic table->vector t)))
 (%define table-copy (%lambda (t) (%intrinsic table-copy t)))
 (%define table-update!

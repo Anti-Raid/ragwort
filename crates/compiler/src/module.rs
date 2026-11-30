@@ -1057,6 +1057,15 @@ pub enum Form<'gc> {
     Expr(Core<'gc>),
 }
 
+impl<'gc> Form<'gc> {
+    /// Returns the expression of the form.
+    pub fn core(&self) -> &Core<'gc> {
+        match self {
+            Form::Define(_, core) | Form::Expr(core) => core,
+        }
+    }
+}
+
 /// A top-level form that refers to module-level bindings by name. The compiler resolves the names.
 ///
 /// A front end lowers each top-level form to one item. Inside an item, every name that is not a local variable is a [`Core::Global`], so the front end needs no table of the module's bindings.
@@ -1069,6 +1078,7 @@ pub enum Form<'gc> {
 /// for each form:  builder.declare(mc, resolver, index, &item)
 /// builder.provide_items(mc)
 /// builder.start(mc)
+/// builder.settle(the expressions of all items)   (optional; see the method)
 /// for each form:  builder.compile_item(mc, index, item)
 /// builder.finish(mc)
 /// ```
@@ -1083,6 +1093,16 @@ pub enum Item<'gc> {
     Require(Vec<Require<'gc>>),
     /// Exports module variables. A name may be defined by any form of the module, including a later one.
     Provide(Vec<Provide<'gc>>),
+}
+
+impl<'gc> Item<'gc> {
+    /// Returns the expression of the item, or `None` for an item without one: a struct, a require or a provide.
+    pub fn core(&self) -> Option<&Core<'gc>> {
+        match self {
+            Item::Define(_, _, core) | Item::Expr(core) => Some(core),
+            Item::Struct(_) | Item::Require(_) | Item::Provide(_) => None,
+        }
+    }
 }
 
 /// One entry of an [`Item::Require`]. `spec` names the module and the filters on its exports. `span` covers the whole entry in the source.
@@ -1157,6 +1177,7 @@ impl<'gc> Description<'gc> {
         }
         builder.provide_items(mc)?;
         builder.start(mc).map_err(CompileError::from)?;
+        builder.settle(self.items.iter().filter_map(Item::core));
         let mut thunks = Vec::with_capacity(self.items.len());
         for (i, item) in self.items.into_iter().enumerate() {
             thunks.extend(builder.compile_item(mc, index(i)?, item)?);
@@ -1173,6 +1194,8 @@ pub(crate) struct Unit<'b, 'gc> {
     defining: Option<u32>,
     /// Slots that the form assigns with [`Core::SetGlobal`]. The builder marks them as assigned after the form is compiled.
     assigned: RefCell<Vec<u32>>,
+    /// The variables that the form defines as frozen tables of constants. The builder records them after the form is compiled.
+    frozen: RefCell<Vec<(u32, FrozenTable<'gc>)>>,
 }
 
 impl<'gc> Unit<'_, 'gc> {
@@ -1206,6 +1229,24 @@ impl<'gc> Unit<'_, 'gc> {
     /// Returns the place for reading or writing variable `slot` in this form. The access is checked unless the variable is certainly defined when the form runs.
     pub(crate) fn place(&self, slot: u32) -> Place {
         self.builder.place(slot, self.form, self.defining)
+    }
+
+    /// Returns what is known of variable `slot` if an earlier form defined it as a frozen table of constants, and the variable is never
+    /// assigned. Returns `None` until every assignment of the module is known. See [`FrozenTable`].
+    pub(crate) fn frozen_table(&self, slot: u32) -> Option<&FrozenTable<'gc>> {
+        let builder = self.builder;
+        if !builder.settled || builder.assigned.contains(&slot) {
+            return None;
+        }
+        builder.frozen_tables.get(&slot).filter(|table| table.form < self.form)
+    }
+
+    /// Records that the form stores a frozen table of constants in variable `slot`. The table has the keys of `shape`, with `values`.
+    /// Nothing is recorded unless this form defines the variable.
+    pub(crate) fn defines_frozen_table(&self, slot: u32, shape: Value<'gc>, values: Vec<Value<'gc>>) {
+        if self.builder.defined_by.get(slot as usize) == Some(&self.form) {
+            self.frozen.borrow_mut().push((slot, FrozenTable { form: self.form, shape, values }));
+        }
     }
 
     /// Records that the form assigns variable `slot`. Returns `false` if the variable is immutable.
@@ -1299,6 +1340,23 @@ pub struct ModuleBuilder<'gc> {
     referenced_slots: Vec<u32>,
     locals: Locals<'gc>,
     module: Option<Gc<'gc, Module>>,
+    /// Whether `assigned` holds every variable that the module assigns. See [`ModuleBuilder::settle`].
+    settled: bool,
+    /// The variables that are defined as a frozen table of constants, by slot. See [`FrozenTable`].
+    frozen_tables: HashMap<u32, FrozenTable<'gc>>,
+}
+
+/// A module variable whose definition is a frozen table of constant keys and values, such as `(define colors (table-freeze! {'red 1 'blue 2}))`.
+///
+/// The table never changes. If the variable is never assigned either, a later form that reads the table with a constant key gets the value
+/// at compile time. Whether it is assigned is known only once every form is lowered. See [`ModuleBuilder::settle`].
+pub(crate) struct FrozenTable<'gc> {
+    /// The form that defines the variable. The table exists once that form has run, so only later forms can use what is known about it.
+    form: u32,
+    /// The shape that holds the table's keys.
+    pub(crate) shape: Value<'gc>,
+    /// The value of each key, in the order of the shape.
+    pub(crate) values: Vec<Value<'gc>>,
 }
 
 impl<'gc> ModuleBuilder<'gc> {
@@ -1331,7 +1389,64 @@ impl<'gc> ModuleBuilder<'gc> {
             referenced_slots: Vec::new(),
             locals: Locals::default(),
             module: None,
+            settled: false,
+            frozen_tables: HashMap::default(),
         }
+    }
+
+    /// Records the variables that `forms` assign, and that every assignment of the module is now known. `forms` are the expressions of the
+    /// forms that are not compiled yet.
+    ///
+    /// A front end records most assignments as it lowers a form. A [`Core::SetGlobal`] is resolved when its form is compiled, so it is
+    /// found here for a form that waits. Call this once every form is lowered, before the waiting forms are compiled.
+    ///
+    /// A variable that is never assigned keeps the value of its definition. The forms compiled after this call fold reads of a variable
+    /// defined as a frozen table of constants, such as `(define colors (table-freeze! {'red 1 'blue 2}))`. Without this call, no read is
+    /// folded. See [`ModuleBuilder::reads_frozen_table`].
+    ///
+    /// A driver that has every form at hand calls this before it compiles any. A driver that lowers forms one at a time compiles a form at
+    /// once unless [`ModuleBuilder::reads_frozen_table`] says it should wait. Only the waiting forms then stay in memory.
+    pub fn settle<'c>(&mut self, forms: impl IntoIterator<Item = &'c Core<'gc>>)
+    where
+        'gc: 'c,
+    {
+        let mut names = Vec::new();
+        for core in forms {
+            core.assigned_names(&mut names);
+        }
+        for name in names {
+            // A variable that cannot be assigned stays out of the set. Compiling the assignment reports the error.
+            if let Some(Binding::Slot(slot)) = self.binding(name)
+                && self.assignable(slot)
+            {
+                self.assigned.insert(slot);
+            }
+        }
+        self.settled = true;
+    }
+
+    /// Returns whether `core` reads a variable that a compiled form defined as a frozen table of constants. A driver lets such a form wait
+    /// until every form is lowered, so that its reads can be folded. See [`ModuleBuilder::settle`].
+    pub fn reads_frozen_table(&self, core: &Core<'gc>) -> bool {
+        if self.frozen_tables.is_empty() {
+            return false;
+        }
+        let mut todo = vec![core];
+        while let Some(core) = todo.pop() {
+            let slot = match core {
+                Core::Ref(Place::Slot { slot, .. }) => Some(*slot),
+                Core::Global(name, _) => match self.binding(*name) {
+                    Some(Binding::Slot(slot)) => Some(slot),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if slot.is_some_and(|slot| self.frozen_tables.contains_key(&slot)) {
+                return true;
+            }
+            core.parts(&mut todo);
+        }
+        false
     }
 
     pub fn name(&self) -> Value<'gc> {
@@ -1786,10 +1901,11 @@ impl<'gc> ModuleBuilder<'gc> {
                 (Core::Set(Place::Slot { slot, checked: false }, Box::new(value)), defining)
             }
         };
-        let unit = Unit { builder: self, form, defining, assigned: RefCell::default() };
+        let unit = Unit { builder: self, form, defining, assigned: RefCell::default(), frozen: RefCell::default() };
         let (thunk, inline) = compile_in(mc, self.module, &core, Some(&unit))?;
-        let assigned = unit.assigned.into_inner();
+        let (assigned, frozen) = (unit.assigned.into_inner(), unit.frozen.into_inner());
         self.assigned.extend(assigned);
+        self.frozen_tables.extend(frozen);
         if let (Some(slot), Some(inline)) = (defining, inline) {
             self.inlines.insert(slot, inline);
         }

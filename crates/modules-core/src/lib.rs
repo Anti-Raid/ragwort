@@ -15,8 +15,8 @@ pub mod libraries;
 #[path = "tests/modules.rs"]
 mod tests;
 
-use ragwort_compiler::CompileError;
-use ragwort_compiler::module::{Item, Loaded, NoModules, Resolver};
+use ragwort_compiler::{CompileError, Core};
+use ragwort_compiler::module::{self, Item, Loaded, ModuleBuilder, NoModules, Resolver};
 use ragwort_types::gc::Value;
 use ragwort_native::{LowerError, Lowerer};
 use ragwort_reader_scheme::{ReadError, Reader};
@@ -176,6 +176,29 @@ enum Form<'gc> {
     Native(Item<'gc>),
 }
 
+/// A top-level form of a module after lowering, ready to compile.
+enum Lowered<'gc> {
+    Scheme(module::Form<'gc>),
+    Native(Item<'gc>),
+}
+
+impl<'gc> Lowered<'gc> {
+    fn core(&self) -> Option<&Core<'gc>> {
+        match self {
+            Lowered::Scheme(form) => Some(form.core()),
+            Lowered::Native(item) => item.core(),
+        }
+    }
+
+    /// Compiles the form, which is top-level form number `index`. Returns its thunk, or `None` for a form with no code.
+    fn compile(self, mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'gc>, index: u32) -> Result<Option<Value<'gc>>, CompileError> {
+        match self {
+            Lowered::Scheme(form) => builder.compile(mc, index, form).map(Some),
+            Lowered::Native(item) => builder.compile_item(mc, index, item),
+        }
+    }
+}
+
 /// The error of a failed [`load`], and the file that the error is in. `file` is an index into
 /// [`Source::files`]. It is `None` for an error that belongs to no single file, such as an error in the module's exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,18 +267,31 @@ fn load_from<'gc>(
     expander.provide()?;
     expander.builder().provide_items(mc).map_err(|(error, span)| LowerError::declared(error, span))?;
     expander.builder().start(mc)?;
-    let mut thunks = Vec::with_capacity(forms.len());
+    // A form is compiled as soon as it is lowered, unless it reads a variable defined as a frozen table. Such a form waits until every form is
+    // lowered and every assignment is known, so that its reads can be folded. See `ModuleBuilder::settle`.
+    let mut compiled = Vec::with_capacity(forms.len());
+    let mut waiting = Vec::new();
     for (i, (file_index, form)) in forms.into_iter().enumerate() {
         *at = Some(file_index);
-        let i = u32::try_from(i).map_err(|_| OutOfMemory)?;
-        match form {
-            Form::Scheme(top) => {
-                let form = expander.lower(top, i)?;
-                thunks.push(expander.builder().compile(mc, i, form)?);
-            }
-            Form::Native(item) => thunks.extend(expander.builder().compile_item(mc, i, item)?),
+        let index = u32::try_from(i).map_err(|_| OutOfMemory)?;
+        let form = match form {
+            Form::Scheme(top) => Lowered::Scheme(expander.lower(top, index)?),
+            Form::Native(item) => Lowered::Native(item),
+        };
+        if form.core().is_some_and(|core| expander.builder().reads_frozen_table(core)) {
+            waiting.push((index, file_index, form));
+            compiled.push(None);
+        } else {
+            compiled.push(form.compile(mc, expander.builder(), index)?);
         }
     }
+    *at = None;
+    expander.builder().settle(waiting.iter().filter_map(|(_, _, form)| form.core()));
+    for (index, file_index, form) in waiting {
+        *at = Some(file_index);
+        compiled[index as usize] = form.compile(mc, expander.builder(), index)?;
+    }
+    let thunks: Vec<Value<'gc>> = compiled.into_iter().flatten().collect();
     *at = None;
     let sealed = lowerer.as_mut().map(|lowerer| lowerer.seal(expander.builder()));
     let module = expander.finish()?;

@@ -100,7 +100,11 @@ crate::gc::objects! {
     ///
     /// The first `listed` slots of `children` are in use. A long list of children has `links`, a
     /// hash index over the keys of the children. Its entry numbers are slots of `children`.
-    pub(crate) struct TableShape { index: Member<TableIndex>, pairs: Member<TableEntries>, seed: u64, count: u64, parent: Member<TableShape>, key: Value, children: Member<ShapeChildren>, links: Member<TableIndex>, listed: u64 }
+    ///
+    /// A shape can have a frozen twin, in `frozen`. The twin has the same keys, arrays, parent and key, and is another object. A frozen
+    /// table has the twin as its shape, so a write that remembers the shape itself does not match it. The twin refers back to the shape
+    /// in `thawed`, and that is how a twin is told from a shape. A twin is no child of any shape and has no children.
+    pub(crate) struct TableShape { index: Member<TableIndex>, pairs: Member<TableEntries>, seed: u64, count: u64, parent: Member<TableShape>, key: Value, children: Member<ShapeChildren>, links: Member<TableIndex>, listed: u64, frozen: Member<TableShape>, thawed: Member<TableShape> }
     /// The shapes that were made from one shape by adding a key. The items are weak, so a shape that nothing else uses is collected. A slot whose shape was collected stays unused until the list is rebuilt.
     pub(crate) struct ShapeChildren {} items Weak<TableShape>
     /// A table's index, a hash table with linear probing. A slot is 0 if it was never used.

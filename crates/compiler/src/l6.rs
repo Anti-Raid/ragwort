@@ -77,6 +77,8 @@ pub(crate) enum Kind<'t, 'gc> {
     TableRef(u16),
     /// `(table-set! table key value)` with a constant key, emitted as `Op::TableSetHinted` with this hint number. The table is `head`, the hint holds the key, and `args` holds the value.
     TableSet(u16),
+    /// `(table-has? table key)` with a constant key, emitted as `Op::TableHasHinted` with this hint number. The table is `head`, the hint holds the key, and `args` is empty.
+    TableHas(u16),
     /// A read or write of a module variable.
     Slot(SlotOp, u32),
     /// An intrinsic, request or host call in its general form. If `spread` is true, the last argument is a list whose elements are passed as arguments.
@@ -204,6 +206,7 @@ impl std::fmt::Display for Function<'_, '_> {
                     Kind::FieldOf(kind, field) => write!(formatter, "field-of-imm{} {} {field}", args(inst.args), Constant(&kind))?,
                     Kind::TableRef(hint) => write!(formatter, "table-ref-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::TableSet(hint) => write!(formatter, "table-set-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::TableHas(hint) => write!(formatter, "table-has-hinted {} key {} hint {hint}", inst.head.expect("a table instruction has a table"), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Slot(op, slot) => write!(formatter, "{}{}", PrimName(Prim::Slot(op, slot)), args(inst.args))?,
                     Kind::Prim { prim, spread: applied } => write!(formatter, "{}{}{}", spread(applied), PrimName(prim), args(inst.args))?,
                     Kind::Call => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,

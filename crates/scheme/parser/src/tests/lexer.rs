@@ -26,6 +26,8 @@ fn brackets_prefixes_and_atoms_are_tokens() {
             DatumComment, id("q"), Label(1), LabelRef(1), Boolean(true), Boolean(false), Char('a'), Char(' '),
         ]
     );
+    // A brace is a bracket of its own, and it ends a name as the others do.
+    assert_eq!(tokens("{a}b").unwrap(), [Open(Bracket::Curly), id("a"), Close(Bracket::Curly), id("b")]);
 }
 
 #[test]
@@ -81,7 +83,6 @@ fn fold_case_lowers_names_till_it_ends() {
 fn malformed_tokens_are_errors_where_they_go_wrong() {
     assert_eq!(error("\"abc"), (ErrorKind::Unclosed, 0, 1));
     assert_eq!(error("x #| a #| b |#"), (ErrorKind::Unclosed, 2, 4));
-    assert_eq!(error("{"), (ErrorKind::Unsupported, 0, 1));
     assert_eq!(error("#!other"), (ErrorKind::Unsupported, 0, 7));
     assert_eq!(error("#\\nope"), (ErrorKind::BadChar, 0, 6));
     assert_eq!(error(r#""\q""#), (ErrorKind::BadEscape, 1, 3));
