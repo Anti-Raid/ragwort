@@ -21,6 +21,8 @@ language! {
         Ref(var: VarRef),
         If(test: Id<'id>, then: Id<'id>, other: Id<'id>),
         Seq(first: Id<'id>, second: Id<'id>),
+        /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced. The variable is a local of the frame.
+        Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),
         Let(binds: Span<'id, Bind<'id>>, body: Id<'id>),
         /// A scope and its join definitions. [`Node::Jump`] can target these joins from the scope or from
         /// any join body in the group.
@@ -36,7 +38,7 @@ language! {
     }
     functions closures: Closure<'id>, Fun, closure, body body;
     lists { ids: Id<'id>, binds: Bind<'id>, joins: JoinCode<'id>, groups: (Var, Fun<'id>), vars: Var, captures: UpvalSource }
-    leaves { Value<'gc>, VarRef, Var, Prim }
+    leaves { Value<'gc>, VarRef, Var, Prim, bool }
 }
 
 /// A [`Node::Let`] binding, visible to subsequent bindings and the body.
@@ -231,6 +233,7 @@ impl<'id, 'gc> L4<'id, 'gc> {
                             then.push(Task::Unjoin(codes));
                         }
                         Node::Lambda(fun) => then.push(Task::Closure(fun)),
+                        Node::Guard(var, _, body, handler) => then.extend([Task::Expr(body), Task::Bind(var), Task::Expr(handler), Task::Unbind(var)]),
                         _ => self.children(id, |child| then.push(Task::Expr(child))),
                     }
                     todo.extend(then.drain(..).rev());

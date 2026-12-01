@@ -5,7 +5,7 @@ use ragwort_types::gc::{Arena, Gc, Mutation, Value, WINDOW};
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_vm::Intrinsic::{Add, Car, Cons, Eq, FrameMarks, MakeBox, MakePromptTag, MarkValue, ModuleRef, Not, Running, SetBox, SetWinders, Unbox};
 use ragwort_vm::frame::{ARGS, MAX_PARAMS};
-use ragwort_vm::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields};
+use ragwort_vm::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, GuardTableFields};
 use ragwort_vm::{Fault, HostDef, Intrinsic, MIN_SEGMENT, Machine, Op, Outcome, Purity, Request};
 
 use ragwort_types::string::Strings;
@@ -2382,3 +2382,70 @@ fn long_loop_bodies_compile() {
     assert_eq!(number(long), Ok(i64::from(STATEMENTS) + 1));
 }
 
+
+fn guard<'gc>(v: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
+    Core::Guard(Box::new(crate::Guard { var: Var(v), body, handler, traced: true }))
+}
+
+fn raise<'gc>(value: Core<'gc>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Request(Request::Raise), vec![value], None)
+}
+
+/// `(letrec ((deep (lambda (n) (if (eq? n 0) (raise 7) (+ 1 (deep (+ n -1))))))) body)`, with `deep` as variable 20.
+fn deep_raise<'gc>(body: Core<'gc>) -> Core<'gc> {
+    let deep = lambda(&[21], None, when(eq(var(21), q(0)), raise(q(7)), add(q(1), app(var(20), vec![add(var(21), q(-1))]))));
+    letrec(vec![(20, deep)], body)
+}
+
+#[test]
+fn guards_catch_raises_and_faults() {
+    // A fault in the guarding frame itself: `(+ 1 (guard (e) (car 5) 7))`.
+    assert_eq!(number(|_| add(q(1), guard(0, prim(Car, vec![q(5)]), q(7)))), Ok(8));
+    // The handler gets the condition: `(guard (e) (car 5) e)`.
+    eval(|_| guard(0, prim(Car, vec![q(5)]), var(0)), |mc, result| {
+        let condition = result.expect("caught").downcast::<Condition>(mc).expect("a condition");
+        assert_eq!(condition.failure(mc).expect("a failure").fault, Fault::WrongType);
+    });
+    // A raise in a callee: `(letrec ((f (lambda (x) (+ 1 (raise x))))) (+ 1 (guard (e) (f 5) (+ e 10))))`.
+    assert_eq!(number(|_| letrec(vec![(1, lambda(&[2], None, add(q(1), raise(var(2)))))], add(q(1), guard(0, app(var(1), vec![q(5)]), add(var(0), q(10)))))), Ok(16));
+    // A raise 20 frames deep: `(guard (e) (deep 20) (+ e 100))`.
+    assert_eq!(number(|_| deep_raise(guard(0, app(var(20), vec![q(20)]), add(var(0), q(100))))), Ok(107));
+    // A raise in a handler goes to the guard around it: `(guard (e) (+ 1 (guard (f) (raise 5) (raise (+ f 1)))) (+ e 1000))`.
+    assert_eq!(number(|_| guard(0, add(q(1), guard(1, raise(q(5)), raise(add(var(1), q(1))))), add(var(0), q(1000)))), Ok(1006));
+    // A body that returns: `(+ 1 (guard (e) (deep 0) e))` would raise, so `(+ 1 (guard (e) (+ 2 3) e))`, with the body made of a call.
+    assert_eq!(number(|_| letrec(vec![(1, lambda(&[2], None, add(var(2), q(3))))], add(q(1), guard(0, app(var(1), vec![q(2)]), var(0))))), Ok(6));
+    // A variable assigned in the body has its new value in the handler and after the guard:
+    // `(let ((x 1)) (+ (guard (e) (begin (set! x 2) (car 5)) x) (* 10 x)))`.
+    fn assigned<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+        let body = seq(2, set(0, q(2)), prim(Car, vec![q(5)]));
+        let_(vec![(0, q(1))], add(guard(1, body, var(0)), prim(Intrinsic::Mul, vec![q(10), var(0)])))
+    }
+    assert_eq!(number(assigned), Ok(22));
+}
+
+#[test]
+fn guard_handlers_read_values_that_spilled() {
+    // `(let ((v0 (same 0 1)) ... (v299 (same 299 1))) (guard (e) (deep 3) (+ e v0 ... v299)))`, where
+    // `(same n k)` is `(if (eq? k 0) n (same n (+ k -1)))`. The values that the handler reads stay live across the body, and so does the
+    // `dynamic-wind` state that the guard saved. More of them are live than the frame has registers for.
+    fn spilled<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+        let count = 300u32;
+        let mut sum = var(0);
+        for index in 0..count {
+            sum = add(sum, var(100 + index));
+        }
+        let binds = (0..count).map(|index| (100 + index, app(var(22), vec![q(i64::from(index)), q(1)]))).collect();
+        let same = lambda(&[23, 24], None, when(eq(var(24), q(0)), var(23), app(var(22), vec![var(23), add(var(24), q(-1))])));
+        deep_raise(letrec(vec![(22, same)], let_(binds, guard(0, app(var(20), vec![q(3)]), sum))))
+    }
+    assert_eq!(number(spilled), Ok(7 + 299 * 300 / 2));
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let thunk = compile(mc, None, &spilled(mc)).unwrap();
+        let code = thunk.downcast::<Closure>(mc).unwrap().code(mc).unwrap();
+        let ranges = code.guards(mc).unwrap().ranges(mc).unwrap();
+        assert!(matches!(ranges[0].winders, Some(ragwort_vm::Capture::Spill { .. })), "{ranges:?}");
+        // The guard saves the `dynamic-wind` state with an instruction of its own.
+        assert!(all_ops(mc, thunk).iter().any(|op| matches!(op, Op::LoadWinders { .. })));
+    });
+}

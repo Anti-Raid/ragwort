@@ -182,6 +182,8 @@ enum Task<'s, 'd, 'gc> {
     /// Wraps the most recently constructed expression in a `let` binding `binds`.
     Within(Span<'d, Bind<'d>>),
     Seq,
+    /// Builds a guard of the variable once its body and its handler have been constructed. The flag says whether the guard is traced.
+    Guard(Var, bool),
     Set(Var),
     /// Handles the `else` branch of `(if v ...)`, where `v` is known to be false (`#f`, `#nil` or `#none`), after finishing the `then` branch where `v` was truthy.
     VarElse { v: Var, newly: bool, other: usize, test: Id<'d> },
@@ -375,6 +377,15 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let (second, first) = (self.pop(), self.pop());
                 self.seq(first, second)
             }
+            // A body that cannot fault raises nothing, so the guard is not needed.
+            Task::Guard(var, traced) => {
+                let (handler, body) = (self.pop(), self.pop());
+                if self.out.is_pure(self.mc, body) {
+                    body
+                } else {
+                    self.out.add(Node::Guard(var, traced, body, handler))
+                }
+            }
             Task::Set(var) => {
                 let value = self.pop();
                 let target = match self.subst.get(&var).copied() {
@@ -525,6 +536,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return then.extend([Task::Expr(test), Task::Test(consequent, other)]);
             }
             Node::Seq(first, second) => return then.extend([Task::Expr(first), Task::Expr(second), Task::Seq]),
+            // The body can stop anywhere, so what it taught holds neither in the handler nor after the guard. Nor does what the handler taught.
+            Node::Guard(var, traced, body, handler) => {
+                let mark = self.learned.len();
+                return then.extend([Task::Expr(body), Task::Forget(mark), Task::Expr(handler), Task::Forget(mark), Task::Guard(var, traced)]);
+            }
             Node::Let(binds, body) => {
                 let binds = self.src[binds]
                     .iter()
@@ -1752,6 +1768,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let first = self.rename(first, map);
                 Node::Seq(first, self.rename(second, map))
             }
+            Node::Guard(var, traced, body, handler) => {
+                let body = self.rename(body, map);
+                let fresh = self.supply.fresh_var();
+                map.insert(var, fresh);
+                Node::Guard(fresh, traced, body, self.rename(handler, map))
+            }
             Node::Let(binds, body) => {
                 let mut renamed = Vec::with_capacity(self.out[binds].len());
                 for i in 0..self.out[binds].len() {
@@ -1796,7 +1818,7 @@ fn small<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, expr: Id<'x>, size: &mu
         Node::Let(binds, body) => {
             tree[binds].iter().all(|&bind| matches!(bind, Bind::Val(var, init) if !assigned.contains(&var) && small(tree, assigned, init, size))) && small(tree, assigned, body, size)
         }
-        Node::Set(..) | Node::Lambda(_) => false,
+        Node::Set(..) | Node::Lambda(_) | Node::Guard(..) => false,
         Node::App(function, args) => small(tree, assigned, function, size) && tree[args].iter().all(|&arg| small(tree, assigned, arg, size)),
         Node::Intrinsic(_, args) | Node::ApplyIntrinsic(_, args) => tree[args].iter().all(|&arg| small(tree, assigned, arg, size)),
     }

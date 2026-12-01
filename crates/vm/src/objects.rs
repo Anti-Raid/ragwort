@@ -38,7 +38,12 @@ objects! {
         lines_len: u32,
         /// [`HINT_SLOTS`] slots for each hinted table instruction of the code, or none if it has no such instruction. See [`Hints`].
         hints: Member<Hints>,
+        /// The runs of instructions that guards cover, or none if the code has no guard.
+        guards: Member<GuardTable>,
     }
+    /// The runs of instructions of one [`Bytecode`] that guards cover, ordered by their first instruction. The runs do not overlap. An
+    /// instruction is in the run of the innermost guard around it.
+    pub struct GuardTable { ranges: Frozen<std::boxed::Box<[crate::GuardRange]>> }
     /// The hints of the hinted table instructions of one [`Bytecode`]. Each instruction has [`HINT_WAYS`] places where it found its key before, the most recent first. A place is two slots:
     ///
     /// - The shape of the table in which the key was found, or `#f` if that table had no shape.
@@ -87,7 +92,7 @@ objects! {
     pub struct Condition { failure: Frozen<crate::report::Failure>, message: Value, irritants: Value, trace: Value }
     /// Represents a `dynamic-wind` guard holding `before` and `after` thunks executed when entering or exiting a dynamic extent. Maintained innermost-first in task and prompt winders lists.
     pub struct Winder { before: Value, after: Value }
-    /// An exception handler record installed by `guard` or `co/try-resume` in continuation marks. When a raised value reaches this guard, execution unwinds to the point where the guard was installed and restores `winders`, the winders that were active at that point. It then calls `handler` with the raised value. If `handler` is `#f`, it returns `#f` and the value instead. `traced` is false for `guard/no-traceback`, and a condition that such a guard catches records no call trace. The guard is stored in a register beneath the protected thunk's frame, or in an outer [`Native`] continuation record.
+    /// The guard of a `co/try-resume`, held by a [`Native`] continuation record. When a raised value reaches it, execution unwinds to the record and restores `winders`, the winders that were active when it was made. It then calls `handler` with the raised value. If `handler` is `#f`, it returns `#f` and the value instead. `traced` is false if a condition that the guard catches records no call trace.
     pub struct Guard { handler: Value, winders: Value, traced: bool }
     /// A continuation boundary record representing an internal VM control point on the stack chain. When overlying frames return, `kind` specifies the next VM action using operands `a` and `b`. `attachments` and `next` function like those in [`Frames`]. Immutable once constructed, allowing a continuation to resume from it repeatedly.
     pub struct Native { kind: u32, a: Value, b: Value, attachments: Value, next: Value }

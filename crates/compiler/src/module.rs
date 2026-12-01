@@ -696,7 +696,7 @@ impl Inline {
             matches!(part, Template::Param(_) | Template::Immediate(_) | Template::Slot(_))
         }
         match &self.body {
-            Template::Prim(Prim::Request(Request::Raise | Request::RaiseContinuable), ..) => true,
+            Template::Prim(Prim::Request(Request::Raise), ..) => true,
             Template::Prim(_, args, _) | Template::Apply(_, args, _) => args.iter().all(simple),
             _ => false,
         }

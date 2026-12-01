@@ -3,31 +3,28 @@
 //! the continuation chain before calling a procedure; upon return, the record's [`Kind`] determines
 //! the subsequent action (such as executing additional thunks or completing an unwind).
 //!
-//! The handler stack is maintained in a continuation mark as an association list (innermost first)
-//! containing handler procedures and [`Guard`] frames. Raising an exception invokes handlers with the
-//! mark updated to reflect outer handlers, or unwinds to an enclosing guard. `dynamic-wind`
+//! A raise walks the continuation chain to the first frame whose code has a guard around the
+//! instruction the frame runs (see [`GuardRange`](crate::GuardRange)), or to the [`Guard`] record of a
+//! `co/try-resume`. It runs the `after` thunks in between, cuts the chain there, and goes on at the
+//! guard's handler in that frame. `dynamic-wind`
 //! establishes [`Winder`](crate::objects::Winder) records around its thunk; non-local jumps out of its
 //! dynamic extent run its `after` thunks, and jumps into its extent run its `before` thunks, each
 //! executed with the task's active winders restricted to those enclosing the winder.
 
 use ragwort_types::gc::{Gc, Value};
 use ragwort_types::pair::{Pair, Pairs};
-use ragwort_types::string::{self, Strings};
 
 use crate::{Fault, coroutine};
 use crate::passed::Passed;
-use crate::machine::{Outer, Then, condition};
+use crate::machine::{Outer, Then};
 use crate::objects::{Bytecode, Continuation, ContinuationFields, FramesFields, Guard, GuardFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
-use crate::prompts::{self, Wind, default_tag, handler_key};
-use crate::segments::{Cut, cut_at};
+use crate::prompts::{self, Wind, default_tag};
+use crate::segments::{Catcher, Cut, catcher_in};
 
 /// Specifies the action to execute when a [`Native`] continuation frame returns, parameterized by
 /// stored values `a` and `b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// The exception handler invoked for `raise(a)` returned; raises a non-continuable exception error in
-    /// its place.
-    Handled,
     /// The guarded thunk for [`Guard`] `a` returned normally; returns its result, or returns `(#t .
     /// result)` if `b` indicates it was wrapped by `co/try-resume`.
     Guarded,
@@ -43,7 +40,7 @@ pub(crate) enum Kind {
     Compose,
     /// Value `a` was raised without a handler, and all intervening `after` thunks have finished running.
     Uncaught,
-    /// Value `b` was raised within [`Guard`] `a`; unwinds the stack to where the guard was established.
+    /// Value `b` was raised, and the `after` thunks up to the guard that catches it have run. Cuts the chain at that guard.
     Catch,
     /// The producer of a `receive` request returned. Calls consumer `a` with the values it returned.
     Receive,
@@ -56,8 +53,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 11] = [
-        Kind::Handled,
+    const ALL: [Kind; 10] = [
         Kind::Guarded,
         Kind::Winds,
         Kind::Abort,
@@ -94,10 +90,6 @@ impl<'gc> Outer<'_, 'gc> {
     fn step(&mut self, kind: Kind, first: Value<'gc>, second: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         Ok(match kind {
-            Kind::Handled => {
-                let message = string::from_str(&Strings::new(mc), "exception handler returned")?.value();
-                Then::Raise(condition(mc, Fault::Error, message, Pairs::new(mc).cons(first, Value::NULL)?.value(mc))?, false)
-            }
             Kind::Guarded if second == Value::FALSE => Then::Forward,
             Kind::Guarded => Then::ReturnValues(Pairs::new(mc).cons(Value::TRUE, self.regs.list(mc)?)?.value(mc)),
             Kind::Winds => match Pair::of(first) {
@@ -113,27 +105,8 @@ impl<'gc> Outer<'_, 'gc> {
             Kind::Escape | Kind::Compose => self.go_now(first, kind == Kind::Escape, Passed::list(second))?,
             Kind::Uncaught => Then::Uncaught(first, true),
             Kind::Catch => {
-                let guard = first.downcast::<Guard>(mc).ok_or(Fault::Malformed)?;
-                let (part, Cut { chain, marks, free, split }, under) = self.back_to(first)?;
-                if let Some(record) = split {
-                    record.set_one_shot(mc, false);
-                }
-                let stack = &mut self.segments.stack;
-                // `free` is set when the head record of the remaining chain is one-shot. The frames above the cut are discarded, so the stack takes back their slots from `at` up, if they are on its current segment.
-                // This is done only when the guard was in the task's own chain (`part == 0`). In one chain, every record above a one-shot record is also one-shot, so no continuation holds those slots. A record in an enclosing prompt's chain can be one-shot while a captured continuation still holds frames above it.
-                if let Some((segment, at)) = free
-                    && part == 0
-                    && segment == stack.segment(mc)
-                    && !stack.reclaim(mc, at)
-                {
-                    return Err(Fault::Malformed);
-                }
-                task.set_prompts(mc, under);
-                prompts::install(mc, task, chain, marks, guard.winders(mc));
-                match guard.handler(mc) {
-                    Value::FALSE => Then::ReturnValues(Pairs::new(mc).list(&[Value::FALSE, second])?),
-                    handler => Then::Call(handler, self.pass(&[second])?),
-                }
+                let found = self.catcher()?.ok_or(Fault::Malformed)?;
+                self.catch(found, second)?
             }
             Kind::Receive => {
                 let received = if self.regs.acc == Value::VALUES {
@@ -163,29 +136,79 @@ impl<'gc> Outer<'_, 'gc> {
         self.step(Kind::Winds, todo, Value::object(mc, then))
     }
 
-    /// Dispatches exception `obj`: invokes the innermost handler procedure (with active handlers updated
-    /// to enclosing ones), unwinds to the innermost guard, or returns [`Then::Uncaught`] if no handler or
-    /// guard exists.
-    pub(crate) fn raising(&mut self, obj: Value<'gc>, continuable: bool, first: Option<(Gc<'gc, Bytecode>, usize)>) -> Result<Then<'gc>, Fault> {
+    /// Dispatches exception `obj`: unwinds to the innermost guard, or returns [`Then::Uncaught`] if no guard exists.
+    pub(crate) fn raising(&mut self, obj: Value<'gc>, first: Option<(Gc<'gc, Bytecode>, usize)>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
-        let handlers = prompts::mark(mc, task, handler_key(), Value::NULL)?;
-        let handler = Pair::of(handlers).map(|cell| cell.head(mc));
+        let found = self.catcher()?;
         // The call trace is recorded before any unwinding, unless the guard that catches the condition opted out of it.
-        let quiet = handler.and_then(|handler| handler.downcast::<Guard>(mc)).is_some_and(|guard| !guard.traced(mc));
-        if !quiet {
+        let traced = match &found {
+            Some(Found { catcher: Catcher::Frame { traced, .. }, .. }) => *traced,
+            Some(Found { catcher: Catcher::Record(guard), .. }) => guard.traced(mc),
+            None => true,
+        };
+        if traced {
             self.record(obj, first)?;
         }
-        let Some(cell) = Pair::of(handlers) else { return Ok(Then::Uncaught(obj, false)) };
-        let handler = cell.head(mc);
-        if let Some(guard) = handler.downcast::<Guard>(mc) {
-            let winds = prompts::winds_above(mc, task, self.back_to(handler)?.0, guard.winders(mc))?;
-            return self.unwind(winds_todo(mc, &winds, &[])?, Kind::Catch, handler, obj);
+        let Some(found) = found else { return Ok(Then::Uncaught(obj, false)) };
+        let winds = prompts::winds_above(mc, task, found.part, found.winders)?;
+        let todo = winds_todo(mc, &winds, &[])?;
+        if todo == Value::NULL {
+            return self.catch(found, obj);
         }
-        self.segments.set_mark(handler_key(), cell.tail(mc))?;
-        if !continuable {
-            self.push(Kind::Handled, obj, Value::VOID)?;
+        // The `after` thunks run on top of the chain. Once they are done, the chain is the same again, and `Kind::Catch` finds the catcher anew.
+        self.unwind(todo, Kind::Catch, Value::VOID, obj)
+    }
+
+    /// Finds what catches a raise: the first catcher in the task's chain, or else in the chains of its prompts, innermost first.
+    fn catcher(&self) -> Result<Option<Found<'gc>>, Fault> {
+        let (mc, task) = (self.mc(), self.task());
+        let (mut chain, mut under, mut winders) = (task.chain(mc), task.prompts(mc), task.winders(mc));
+        let mut prompts = prompts::each(mc, task.prompts(mc));
+        let mut part = 0;
+        loop {
+            if let Some((catcher, cut)) = catcher_in(mc, chain)? {
+                // A guard whose body makes no call saved no state: the state of its part of the task is unchanged.
+                let winders = match catcher {
+                    Catcher::Frame { winders: Some(saved), .. } => saved,
+                    Catcher::Frame { winders: None, .. } => winders,
+                    Catcher::Record(guard) => guard.winders(mc),
+                };
+                return Ok(Some(Found { catcher, cut, part, under, winders }));
+            }
+            let Some(entry) = prompts.next() else { return Ok(None) };
+            let (prompt, below) = entry?;
+            (chain, under, winders) = (prompt.chain(mc), below, prompt.winders(mc));
+            part += 1;
         }
-        Ok(Then::Call(handler, self.pass(&[obj])?))
+    }
+
+    /// Cuts the chain at the catcher `found`, and passes it `obj`. A frame goes on at its guard's handler, which takes `obj` as a
+    /// returned value. The record of a `co/try-resume` calls its handler with `obj`, or returns `#f` and `obj` if it has none.
+    fn catch(&mut self, found: Found<'gc>, obj: Value<'gc>) -> Result<Then<'gc>, Fault> {
+        let (mc, task) = (self.mc(), self.task());
+        let Found { catcher, cut: Cut { chain, marks, free, split }, part, under, winders } = found;
+        if let Some(record) = split {
+            record.set_one_shot(mc, false);
+        }
+        let stack = &mut self.segments.stack;
+        // `free` is set when the head record of the remaining chain is one-shot. The frames above the cut are discarded, so the stack takes back their slots from `at` up, if they are on its current segment.
+        // This is done only when the catcher was in the task's own chain (`part == 0`). In one chain, every record above a one-shot record is also one-shot, so no continuation holds those slots. A record in an enclosing prompt's chain can be one-shot while a captured continuation still holds frames above it.
+        if let Some((segment, at)) = free
+            && part == 0
+            && segment == stack.segment(mc)
+            && !stack.reclaim(mc, at)
+        {
+            return Err(Fault::Malformed);
+        }
+        task.set_prompts(mc, under);
+        prompts::install(mc, task, chain, marks, winders);
+        Ok(match catcher {
+            Catcher::Frame { .. } => Then::Return(obj),
+            Catcher::Record(guard) => match guard.handler(mc) {
+                Value::FALSE => Then::ReturnValues(Pairs::new(mc).list(&[Value::FALSE, obj])?),
+                handler => Then::Call(handler, self.pass(&[obj])?),
+            },
+        })
     }
 
     /// Executes all remaining `after` winders for an unhandled exception `obj`, then transitions to
@@ -207,45 +230,12 @@ impl<'gc> Outer<'_, 'gc> {
         self.unwind(todo, Kind::Closed, Value::VOID, Value::VOID)
     }
 
-    /// Invokes `thunk` with `handler` installed as the innermost entry in the exception handlers
-    /// continuation mark.
-    pub(crate) fn with_handler(&mut self, handler: Value<'gc>, thunk: Value<'gc>) -> Result<Then<'gc>, Fault> {
+    /// Pushes the [`Guard`] record of a `co/try-resume` onto the chain, for the coroutine switch that follows. It catches every value
+    /// raised into the task that resumed the coroutine, and returns `#f` and the value.
+    pub(crate) fn try_guard(&mut self) -> Result<(), Fault> {
         let (mc, task) = (self.mc(), self.task());
-        self.segments.set_mark(handler_key(), prompts::handlers_with(mc, task, handler)?)?;
-        Ok(Then::Call(thunk, Passed::none()))
-    }
-
-    /// Pushes a new [`Guard`] record wrapping `handler` onto the chain (flagged as `co/try-resume` if
-    /// `tried` is true) and installs it as the innermost handler mark for the subsequent call.
-    pub(crate) fn guard(&mut self, handler: Value<'gc>, tried: bool, traced: bool) -> Result<(), Fault> {
-        let (mc, task) = (self.mc(), self.task());
-        let guard = Value::object(mc, Guard::new(mc, handler, task.winders(mc), traced)?);
-        let flag = if tried {
-            Value::TRUE
-        } else {
-            Value::FALSE
-        };
-        self.push(Kind::Guarded, guard, flag)?;
-        let pairs = Pairs::new(mc);
-        let mark = pairs.cons(handler_key(), prompts::handlers_with(mc, task, guard)?)?.value(mc);
-        task.set_attachments(mc, pairs.cons(mark, task.attachments(mc))?.value(mc));
-        Ok(())
-    }
-
-    /// Locates the target return boundary for [`Guard`] `guard`: returns the prompt segment index
-    /// (counting from the active segment), the continuation cut, and the underlying prompt list.
-    fn back_to(&self, guard: Value<'gc>) -> Result<(usize, Cut<'gc>, Value<'gc>), Fault> {
-        let (mc, task) = (self.mc(), self.task());
-        if let Some(cut) = cut_at(mc, task.chain(mc), guard)? {
-            return Ok((0, cut, task.prompts(mc)));
-        }
-        for (part, entry) in prompts::each(mc, task.prompts(mc)).enumerate() {
-            let (prompt, under) = entry?;
-            if let Some(cut) = cut_at(mc, prompt.chain(mc), guard)? {
-                return Ok((part + 1, cut, under));
-            }
-        }
-        Err(Fault::Malformed)
+        let guard = Value::object(mc, Guard::new(mc, Value::FALSE, task.winders(mc), true)?);
+        self.push(Kind::Guarded, guard, Value::TRUE)
     }
 
     /// Aborts to the nearest prompt matching `tag` with `args`, after unwinding all `after` winders up to
@@ -322,6 +312,16 @@ impl<'gc> Outer<'_, 'gc> {
         prompts::compose(mc, task, continuation.downcast::<Continuation>(mc).ok_or(Fault::Malformed)?)?;
         args.returned(mc)
     }
+}
+
+/// What catches a raise, as [`Outer::catcher`] finds it. `part` is the number of the prompt whose chain holds the catcher, counted
+/// from 0 for the task's own chain, and `under` holds the prompts below that chain. `winders` is the `dynamic-wind` state to restore.
+struct Found<'gc> {
+    catcher: Catcher<'gc>,
+    cut: Cut<'gc>,
+    part: usize,
+    under: Value<'gc>,
+    winders: Value<'gc>,
 }
 
 /// Builds a list of `(thunk . winders)` pairs containing the `after` thunks of `leaving` winders

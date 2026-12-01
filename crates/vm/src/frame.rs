@@ -34,6 +34,17 @@
 //! A link with `marks` set belongs to a call that changed the continuation marks. The caller's own
 //! marks are saved [`SAVED_MARKS`] registers below the callee's base, and the return restores them.
 //!
+//! # Guards
+//!
+//! A guard's body and handler are code of the procedure that holds the guard. The procedure's
+//! bytecode lists the runs of instructions that guards cover (see [`GuardRange`](crate::GuardRange)).
+//! A raise looks for the first frame whose instruction is in such a run. The instruction is the one
+//! before the frame's `pc`: the call that the frame waits for, or the instruction that faulted.
+//!
+//! The raise cuts the stack at that frame and resumes it at the handler. The handler's first
+//! instruction takes the raised value from the accumulator, as if a call had returned it. A fault in
+//! the guarding frame itself goes to the handler at once, without the cut.
+//!
 //! # Arguments
 //!
 //! A call passes a number of arguments in registers, optionally followed by the elements of one
@@ -244,7 +255,7 @@ impl Shape {
     }
 }
 
-/// Represents a frame's return address and restoration metadata: specifies that the caller resumes at instruction `pc` within its frame located `base` slots below this frame. If `marks` is true (set by a non-tail `with-mark`), returning restores the caller's continuation marks and guard, which are preserved [`SAVED_MARKS`] slots beneath the frame. Corresponds to the return address record in Chez Scheme.
+/// Represents a frame's return address and restoration metadata: specifies that the caller resumes at instruction `pc` within its frame located `base` slots below this frame. If `marks` is true (set by a non-tail `with-mark`), returning restores the caller's continuation marks, which are preserved [`SAVED_MARKS`] slots beneath the frame. Corresponds to the return address record in Chez Scheme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub pc: usize,
@@ -252,21 +263,20 @@ pub struct Link {
     pub marks: bool,
 }
 
-/// The number of slots below a frame whose link has `marks` where the caller stores its own continuation marks, with any active [`crate::objects::Guard`] stored immediately above them.
+/// The number of slots below a frame whose link has `marks`. They held the key and the value of the mark. The caller stores its own continuation marks in the lower one.
 pub const SAVED_MARKS: u8 = 2;
 
-/// Slot offsets beneath a callee frame where a caller that established continuation marks saves its own marks and any exception [`Guard`](crate::objects::Guard) installed for the call.
+/// The slot beneath a callee frame where a caller that established continuation marks saves its own marks.
 #[derive(Clone, Copy)]
 pub(crate) struct Kept {
     pub(crate) marks: usize,
-    pub(crate) guard: usize,
 }
 
 impl Kept {
-    /// Computes the slot locations for saved marks and guards stored below frame pointer `fp`, returning [`Fault::Malformed`] if the slots fall below `floor`.
+    /// Computes the slot location for the saved marks stored below frame pointer `fp`, returning [`Fault::Malformed`] if the slot falls below `floor`.
     pub(crate) fn under(fp: usize, floor: usize) -> Result<Kept, Fault> {
         let marks = fp.checked_sub(usize::from(SAVED_MARKS)).filter(|&at| at >= floor).ok_or(Fault::Malformed)?;
-        Ok(Kept { marks, guard: marks + 1 })
+        Ok(Kept { marks })
     }
 }
 

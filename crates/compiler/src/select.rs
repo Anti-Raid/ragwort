@@ -95,6 +95,8 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
             (_, l5::End::Return(value)) => End::Return(*value),
             (_, l5::End::TailCall { f: callee, args }) => End::TailCall { f: *callee, args },
             (_, l5::End::TailPrim { prim, args, spread }) => End::TailPrim { prim: *prim, args, spread: *spread },
+            // The VM finds the handler in the guard table. The block only goes on to the body.
+            (_, l5::End::Guard { body, .. }) => End::Jump(*body, &[]),
         };
         // An instruction fused into the end of the block keeps its own site.
         let end_site = if fused {
@@ -135,6 +137,7 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
         },
         l5::Inst::Call { f: callee, args, .. } => (Kind::Call, Some(*callee), args.as_slice()),
         l5::Inst::Closures { codes, .. } => (Kind::Closures(codes), None, &[][..]),
+        l5::Inst::Caught { winders, .. } => (Kind::Caught, None, winders.as_slice()),
     };
     Inst { kind, defs, head, args, site }
 }
@@ -313,6 +316,8 @@ fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], f
                 };
                 stack.extend(branches);
             }
+            // The body follows the block, and the handler comes later.
+            l5::End::Guard { body, handler } => stack.extend([handler.0 as usize, body.0 as usize]),
             l5::End::Return(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => {}
         }
     }
@@ -336,6 +341,7 @@ fn recurs(arena: &Arena, function: &l5::Function<'_, '_>, to: &[usize], placed: 
         match &function.blocks[block].end {
             l5::End::Jump(next, _) => ways.push(next.0 as usize),
             l5::End::Branch { then, other, .. } => ways.extend([then.0 as usize, other.0 as usize]),
+            l5::End::Guard { body, handler } => ways.extend([body.0 as usize, handler.0 as usize]),
             l5::End::Return(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => return false,
         }
     }

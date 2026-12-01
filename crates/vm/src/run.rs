@@ -12,8 +12,8 @@ use ragwort_types::pair::{Pair, Pairs};
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
 use crate::op::{Fuel, absent, remembered};
 use crate::module::{Deferred, HostArgs, HostContext, HostDef, Reply};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, Guard, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Task, TaskFields};
-use crate::prompts::{self, handler_key};
+use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Task, TaskFields};
+use crate::prompts;
 use crate::segments;
 use crate::{Context, Control, Fault, Op, Request, coroutine};
 
@@ -520,10 +520,10 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// the outer loop.
     ///
     /// - `apply` and `keyword-apply` are laid out as a direct call.
-    /// - A non-tail `with-mark`, `with-exception-handler` or `guard` sets its continuation mark and
-    ///   calls its procedure in a frame above the saved marks. The return restores the saved marks.
-    /// - A `with-mark` or `with-exception-handler` in tail position sets its mark on the current
-    ///   frame, if that frame can hold marks.
+    /// - A non-tail `with-mark` sets its continuation mark and calls its procedure in a
+    ///   frame above the saved marks. The return restores the saved marks.
+    /// - A `with-mark` in tail position sets its mark on the current frame, if that frame can hold
+    ///   marks.
     /// - A close or reset of a coroutine that has ended completes here.
     /// - `(call/cc f)`, `(call/ec f)` and `(call/1cc f)` with a closure `f` capture the continuation and call `f`. See
     ///   [`Run::capture`].
@@ -548,11 +548,10 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 None => return Err(Exit::Request { base, args, request, spread, tail }),
             },
             Request::WithMark if !spread && !tail && args >= 3 => return self.marked_call(base, args, request),
-            Request::WithMark | Request::WithHandler if !spread && tail => match self.tail_mark(base, args, request)? {
+            Request::WithMark if !spread && tail => match self.tail_mark(base, args)? {
                 Some(call) => call,
                 None => return Err(Exit::Request { base, args, request, spread, tail }),
             },
-            Request::WithHandler | Request::Guard | Request::GuardQuiet if !spread && !tail && args == 2 => return self.marked_call(base, args, request),
             Request::CallCc | Request::CallEc | Request::CallOneShot if !spread && args == 1 => return self.capture(base, request, tail),
             Request::Resume | Request::Yield if !spread => return self.switch_task(base, args, request, tail),
             Request::Close | Request::Reset if !spread => match self.ended(base, args, request) {
@@ -976,7 +975,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
     }
 
-    /// Sets the mark of a `with-mark` or `with-exception-handler` in tail position on the current frame. Returns the call that replaces the request.
+    /// Sets the mark of a `with-mark` in tail position on the current frame. Returns the call that replaces the request.
     ///
     /// The frame must be able to hold marks of its own. Two kinds of frame can:
     ///
@@ -985,7 +984,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     ///
     /// Returns `None` for any other frame. The outer loop then saves the caller's frames, which makes this frame the bottom frame.
     #[inline(never)]
-    fn tail_mark(&mut self, base: u8, args: u8, request: Request) -> Result<Option<Call<'gc>>, Fault> {
+    fn tail_mark(&mut self, base: u8, args: u8) -> Result<Option<Call<'gc>>, Fault> {
         let (mc, frame, task) = (self.cx.mc, self.cx.frame, self.cx.task);
         let link = Link::of(frame.get(self.link)).ok_or(Fault::Malformed)?;
         let under = if link.is_bottom() {
@@ -996,10 +995,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else {
             return Ok(None);
         };
-        let (key, value, call) = match request {
-            Request::WithMark => (frame.get(base), frame.get(base + 1), Call { base: base + 2, argc: args - 3, rest: Value::NULL }),
-            _ => (handler_key(), prompts::handlers_with(mc, task, frame.get(base))?, Call { base: base + 1, argc: 0, rest: Value::NULL }),
-        };
+        let (key, value, call) = (frame.get(base), frame.get(base + 1), Call { base: base + 2, argc: args - 3, rest: Value::NULL });
         task.set_attachments(mc, segments::marked(mc, task.attachments(mc), under, key, value)?);
         if mc.step_due() {
             self.cx.fuel.pause();
@@ -1103,17 +1099,12 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(Some(rest))
     }
 
-    /// Performs a non-tail marked call for `with-mark`, `with-exception-handler`, or `guard`. Sets the
-    /// active mark, offsets the new frame by `SAVED_MARKS` past `base` to save previous marks, and stores
-    /// guard state below the frame. Marked `#[inline(never)]` to prevent bloat in the common call path.
+    /// Performs a non-tail marked call for `with-mark`. Sets the active mark, and offsets the new frame by `SAVED_MARKS` past `base`
+    /// to save the previous marks below it. Marked `#[inline(never)]` to prevent bloat in the common call path.
     #[inline(never)]
     fn marked_call(&mut self, base: u8, args: u8, request: Request) -> Result<(), Exit<'gc>> {
         let (mc, frame, task) = (self.cx.mc, self.cx.frame, self.cx.task);
-        let (procedure, argc) = match request {
-            Request::WithMark => (frame.get(base + 2), args - 3),
-            Request::Guard | Request::GuardQuiet => (frame.get(base), 0),
-            _ => (frame.get(base + 1), 0),
-        };
+        let (procedure, argc) = (frame.get(base + 2), args - 3);
         let call = Call { base: base + SAVED_MARKS, argc, rest: Value::NULL };
         fits(call)?;
         let takes = procedure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)).is_some_and(|code| code.arity(mc) == i64::from(argc));
@@ -1121,31 +1112,12 @@ impl<'s, 'gc> Run<'s, 'gc> {
             return Err(Exit::Request { base, args, request, spread: false, tail: false });
         }
         let (pairs, saved) = (Pairs::new(mc), task.attachments(mc));
-        let (key, value, guard) = match request {
-            Request::WithMark => (frame.get(base), frame.get(base + 1), None),
-            _ => {
-                let guarding = matches!(request, Request::Guard | Request::GuardQuiet);
-                let handler = if guarding {
-                    Value::object(mc, Guard::new(mc, frame.get(base + 1), task.winders(mc), request == Request::Guard).map_err(Fault::from)?)
-                } else {
-                    frame.get(base)
-                };
-                let guard = if guarding {
-                    Some(handler)
-                } else {
-                    None
-                };
-                (handler_key(), prompts::handlers_with(mc, task, handler)?, guard)
-            }
-        };
+        let (key, value) = (frame.get(base), frame.get(base + 1));
         let mark = pairs.cons(key, value).map_err(Fault::from)?.value(mc);
         let marks = pairs.cons(mark, saved).map_err(Fault::from)?.value(mc);
         let kept = Kept::under(usize::from(call.base), 0)?;
         frame.set(call.base, procedure);
         frame.set(kept.marks as u8, saved);
-        if let Some(guard) = guard {
-            frame.set(kept.guard as u8, guard);
-        }
         task.set_attachments(mc, marks);
         if mc.step_due() {
             self.cx.fuel.pause();

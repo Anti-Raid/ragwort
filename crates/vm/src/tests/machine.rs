@@ -4,10 +4,10 @@ use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::vector::Vectors;
 
 use super::*;
-use crate::Intrinsic::{Add, Car, Cons, Eq, MakeBox, MakePromptTag, MarkValue, SetBox, Unbox};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, Tag};
+use crate::Intrinsic::{Add, Car, Cons, Eq, MakeBox, MakePromptTag, MarkValue, SetBox, Unbox, Winders};
+use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, GuardTable, Tag};
 use crate::objects::Module;
-use crate::{Capture, Fault, HostArgs, HostContext, HostDef, Op, Purity, Reply, Request};
+use crate::{Capture, Fault, GuardRange, HostArgs, HostContext, HostDef, Op, Purity, Reply, Request};
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).unwrap()
@@ -32,7 +32,7 @@ fn module_in<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, Module>>, constants:
         .iter()
         .map(|&(arity, captures, ops)| {
             let (ops, captures) = (mc.frozen(Box::from(ops)).unwrap(), mc.frozen(Box::from(captures)).unwrap());
-            Bytecode::new(mc, ops, Value::VOID, captures, arity, owner, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None).unwrap()
+            Bytecode::new(mc, ops, Value::VOID, captures, arity, owner, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None).unwrap()
         })
         .collect();
     let mut table = constants.to_vec();
@@ -40,6 +40,11 @@ fn module_in<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, Module>>, constants:
     let table = Vectors::new(mc).immutable_from_slice(&table).unwrap().value(mc);
     codes.iter().for_each(|c| c.set_constants(mc, table));
     codes
+}
+
+/// Gives `code` a guard table of `ranges`.
+fn with_guards<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, ranges: &[GuardRange]) {
+    code.set_guards(mc, Some(GuardTable::new(mc, mc.frozen(Box::from(ranges)).unwrap()).unwrap()));
 }
 
 /// Sentinel constant value (`i64::MIN`) that [`call`] and [`outcome`] map to a consistent, shared prompt tag object in the constant table.
@@ -394,9 +399,8 @@ fn a_consumer_receives_what_a_producer_returns() {
 
 /// Upvalue indices provided to function 0 when executing under the prelude, exposing core prelude procedures and the default prompt tag.
 const CALL_CC: u32 = 0;
-const WITH_HANDLER: u32 = 1;
-const RAISE_CONTINUABLE: u32 = 2;
-const RAISE: u32 = 3;
+const GUARD: u32 = 1;
+const RAISE: u32 = 2;
 /// Bytecode implementation of runtime prelude primitives that Ragwort delegates to native code:
 /// sets up a delimited prompt with Racket's default abort handler (which re-invokes an aborted thunk under the prompt),
 /// implements `call/cc` via delimited capture and abort, and wraps exception-handling requests.
@@ -433,36 +437,47 @@ fn prelude<'gc>(mc: &Mutation<'gc>) -> (Value<'gc>, Vec<Value<'gc>>) {
         Op::TailCallRequest { base: 3, args: 2, request: Request::Abort },
     ];
     let call_upvalue = [Op::LoadUpvalue { dst: 2, index: 0 }, Op::LoadUpvalue { dst: 3, index: 1 }, Op::TailCall { base: 2, args: 1 }];
-    let with_handler = [
-        Op::Move { dst: 4, src: 1 },
+    // `(guard thunk handler)` calls `thunk` under a guard of its own code. It saves the `dynamic-wind` state in register 4.
+    let guard = [
+        Op::CallIntrinsic { base: 4, args: 0, intrinsic: Winders },
+        Op::LoadAcc { dst: 4 },
+        Op::Move { dst: 5, src: 1 },
+        Op::Call { base: 5, args: 0 },
+        Op::ReturnReceived,
+        Op::LoadAcc { dst: 6 },
         Op::Move { dst: 5, src: 2 },
-        Op::TailCallRequest { base: 4, args: 2, request: Request::WithHandler },
+        Op::TailCall { base: 5, args: 1 },
     ];
-    let (raise_continuable, raise) = (raising(Request::RaiseContinuable), raising(Request::Raise));
+    let raise = raising(Request::Raise);
     use Capture::{Register, Upvalue};
-    let funcs: [Func<'_>; 9] = [
+    let funcs: [Func<'_>; 8] = [
         (1, &[], &default_handler),
         (1, &[], &run),
         (1, &[], &call_cc),
         (1, &[Register(1)], &receiver),
         (1, &[Register(1)], &escape),
         (0, &[Upvalue(0), Register(1)], &call_upvalue),
-        (2, &[], &with_handler),
-        (1, &[], &raise_continuable),
+        (2, &[], &guard),
         (1, &[], &raise),
     ];
     let codes = module(mc, &[tag], &funcs);
-    (closure(mc, codes[1]), vec![closure(mc, codes[2]), closure(mc, codes[6]), closure(mc, codes[7]), closure(mc, codes[8]), tag])
+    with_guards(mc, codes[6], &[GuardRange { start: 3, end: 4, handler: 5, winders: Some(Register(4)), traced: true }]);
+    (closure(mc, codes[1]), vec![closure(mc, codes[2]), closure(mc, codes[6]), closure(mc, codes[7]), tag])
 }
 
-/// Executes `thunk` with `handler` installed as the exception handler for raises.
-fn with_raise_handler<'gc>(mc: &Mutation<'gc>, handler: Value<'gc>, thunk: Value<'gc>) -> Value<'gc> {
+/// Returns a procedure that calls `thunk` under a guard. If `thunk` raises, the guard calls `handler` with the raised value in place of `thunk`.
+fn guarded<'gc>(mc: &Mutation<'gc>, handler: Value<'gc>, thunk: Value<'gc>) -> Value<'gc> {
     let code = [
         Op::LoadConst { dst: 2, index: 0 },
-        Op::LoadConst { dst: 3, index: 1 },
-        Op::TailCallRequest { base: 2, args: 2, request: Request::WithHandler },
+        Op::Call { base: 2, args: 0 },
+        Op::ReturnReceived,
+        Op::LoadAcc { dst: 3 },
+        Op::LoadConst { dst: 2, index: 1 },
+        Op::TailCall { base: 2, args: 1 },
     ];
-    closure(mc, module(mc, &[handler, thunk], &[(0, &[], &code)])[0])
+    let code = module(mc, &[thunk, handler], &[(0, &[], &code)])[0];
+    with_guards(mc, code, &[GuardRange { start: 1, end: 2, handler: 3, winders: None, traced: true }]);
+    closure(mc, code)
 }
 
 /// Returns the prelude's `run` procedure and function 0 of `funcs` closed over the prelude's procedures, which `run` takes as its thunk.
@@ -839,10 +854,9 @@ fn call_cc_from_the_prelude() {
 #[test]
 fn exceptions_from_the_prelude() {
     use Capture::Upvalue;
-    // Tests continuable exception handling:
-    // `(+ 1 (with-exception-handler (lambda (e) (+ e 10)) (lambda () (+ 100 (raise-continuable 5)))))` returns 116, resuming the thunk after the handler returns.
+    // `(+ 1 (guard (lambda () (+ 100 (raise 5))) (lambda (e) (+ e 10))))` returns 16. The guard leaves the thunk, and the handler's value takes its place.
     let main = [
-        Op::LoadUpvalue { dst: 4, index: WITH_HANDLER },
+        Op::LoadUpvalue { dst: 4, index: GUARD },
         Op::NewClosure { dst: 5, count: 2, code: 5 },
         Op::Call { base: 4, args: 2 },
         Op::LoadAcc { dst: 3 },
@@ -851,7 +865,6 @@ fn exceptions_from_the_prelude() {
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
-    let handler = [Op::Move { dst: 3, src: 1 }, Op::LoadConst { dst: 4, index: 1 }, Op::TailCallIntrinsic { base: 3, args: 2, intrinsic: Add }];
     let thunk = [
         Op::LoadUpvalue { dst: 4, index: 0 },
         Op::LoadConst { dst: 5, index: 0 },
@@ -862,14 +875,13 @@ fn exceptions_from_the_prelude() {
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
-    let funcs = [(0, &[][..], &main[..]), (1, &[], &handler), (0, &[Upvalue(RAISE_CONTINUABLE)], &thunk)];
-    assert_eq!(prelude_call(&[5, 10, 100, 1], &funcs), [116]);
+    let handler = [Op::Move { dst: 3, src: 1 }, Op::LoadConst { dst: 4, index: 1 }, Op::TailCallIntrinsic { base: 3, args: 2, intrinsic: Add }];
+    let funcs = [(0, &[][..], &main[..]), (0, &[Upvalue(RAISE)], &thunk), (1, &[], &handler)];
+    assert_eq!(prelude_call(&[5, 10, 100, 1], &funcs), [16]);
 
-    // Tests cascading exception handling across nested handlers:
-    // `(with-exception-handler (lambda (e) 1000) (lambda () (+ 1 (with-exception-handler (lambda (e) (+ 1 (raise-continuable (+ e 1)))) (lambda () (+ 1 (raise-continuable 5)))))))`.
-    // Verifies that a `raise-continuable` issued within an active exception handler is intercepted by the enclosing outer handler.
-    let main = [Op::LoadUpvalue { dst: 2, index: WITH_HANDLER }, Op::NewClosure { dst: 3, count: 2, code: 4 }, Op::TailCall { base: 2, args: 2 }];
-    let outer = [Op::LoadConst { dst: 3, index: 0 }, Op::Return { src: 3 }];
+    // `(guard (lambda () (+ 1 (guard (lambda () (+ 1 (raise 5))) (lambda (e) (raise (+ e 1)))))) (lambda (e) (+ e 1000)))` returns 1006.
+    // A raise in the handler of a guard goes to the guard outside it.
+    let main = [Op::LoadUpvalue { dst: 2, index: GUARD }, Op::NewClosure { dst: 3, count: 2, code: 4 }, Op::TailCall { base: 2, args: 2 }];
     let outer_thunk = [
         Op::LoadUpvalue { dst: 3, index: 0 },
         Op::NewClosure { dst: 4, count: 2, code: 6 },
@@ -880,19 +892,7 @@ fn exceptions_from_the_prelude() {
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
-    let inner = [
-        Op::Move { dst: 4, src: 1 },
-        Op::LoadConst { dst: 5, index: 1 },
-        Op::CallIntrinsic { base: 4, args: 2, intrinsic: Add },
-        Op::LoadAcc { dst: 5 },
-        Op::LoadUpvalue { dst: 4, index: 0 },
-        Op::Call { base: 4, args: 1 },
-        Op::LoadAcc { dst: 4 },
-        Op::LoadConst { dst: 3, index: 1 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: Add },
-        Op::LoadAcc { dst: 3 },
-        Op::Return { src: 3 },
-    ];
+    let outer_handler = [Op::Move { dst: 3, src: 1 }, Op::LoadConst { dst: 4, index: 0 }, Op::TailCallIntrinsic { base: 3, args: 2, intrinsic: Add }];
     let inner_thunk = [
         Op::LoadUpvalue { dst: 3, index: 0 },
         Op::LoadConst { dst: 4, index: 2 },
@@ -903,55 +903,39 @@ fn exceptions_from_the_prelude() {
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
+    let inner_handler = [
+        Op::Move { dst: 4, src: 1 },
+        Op::LoadConst { dst: 5, index: 1 },
+        Op::CallIntrinsic { base: 4, args: 2, intrinsic: Add },
+        Op::LoadAcc { dst: 5 },
+        Op::LoadUpvalue { dst: 4, index: 0 },
+        Op::TailCall { base: 4, args: 1 },
+    ];
     let funcs = [
         (0, &[][..], &main[..]),
-        (1, &[], &outer),
-        (0, &[Upvalue(WITH_HANDLER), Upvalue(RAISE_CONTINUABLE)], &outer_thunk),
-        (1, &[Upvalue(1)], &inner),
+        (0, &[Upvalue(GUARD), Upvalue(RAISE)], &outer_thunk),
+        (1, &[], &outer_handler),
         (0, &[Upvalue(1)], &inner_thunk),
+        (1, &[Upvalue(1)], &inner_handler),
     ];
-    assert_eq!(prelude_call(&[1000, 1, 5], &funcs), [1003]);
+    assert_eq!(prelude_call(&[1000, 1, 5], &funcs), [1006]);
 
-    // Tests returning from a non-continuable exception handler:
-    // `(call/cc (lambda (k) (with-exception-handler k (lambda () (with-exception-handler (lambda (e) 0) (lambda () (raise 5)))))))`.
-    // Because returning from a non-continuable `raise` is prohibited, the VM raises a secondary error condition, which is captured by outer handler `k`.
-    let main = [Op::LoadUpvalue { dst: 2, index: CALL_CC }, Op::NewClosure { dst: 3, count: 1, code: 3 }, Op::TailCall { base: 2, args: 1 }];
+    // A VM fault, such as `(car 5)` on a non-pair, becomes a condition object, and the guard passes it to its handler:
+    // `(call/cc (lambda (k) (guard (lambda () (car 5)) k)))`.
     let f = [
         Op::LoadUpvalue { dst: 3, index: 0 },
-        Op::Move { dst: 4, src: 1 },
-        Op::NewClosure { dst: 5, count: 1, code: 4 },
-        Op::TailCall { base: 3, args: 2 },
-    ];
-    let thunk = [Op::LoadUpvalue { dst: 2, index: 0 }, Op::NewClosure { dst: 3, count: 2, code: 5 }, Op::TailCall { base: 2, args: 2 }];
-    let returns = [Op::LoadConst { dst: 3, index: 0 }, Op::Return { src: 3 }];
-    let raise = [Op::LoadUpvalue { dst: 2, index: 0 }, Op::LoadConst { dst: 3, index: 1 }, Op::TailCall { base: 2, args: 1 }];
-    let funcs = [
-        (0, &[][..], &main[..]),
-        (1, &[Upvalue(WITH_HANDLER), Upvalue(RAISE)], &f),
-        (0, &[Upvalue(0), Upvalue(1)], &thunk),
-        (1, &[], &returns),
-        (0, &[Upvalue(1)], &raise),
-    ];
-    prelude_outcome(&[0, 5], &funcs, |mc, outcome| {
-        let Outcome::Done(value) = outcome else { panic!("{outcome:?}") };
-        assert_eq!(fault(mc, value), Fault::Error);
-    });
-
-    // Verifies that internal VM faults (such as executing `(car 5)` on a non-pair) are promoted into condition objects and dispatched to the installed exception handler.
-    let f = [
-        Op::LoadUpvalue { dst: 3, index: 0 },
-        Op::Move { dst: 4, src: 1 },
-        Op::NewClosure { dst: 5, count: 1, code: 3 },
+        Op::NewClosure { dst: 4, count: 1, code: 3 },
+        Op::Move { dst: 5, src: 1 },
         Op::TailCall { base: 3, args: 2 },
     ];
     let body = [Op::LoadConst { dst: 2, index: 0 }, Op::TailCallIntrinsic { base: 2, args: 1, intrinsic: Car }];
     let main = [Op::LoadUpvalue { dst: 2, index: CALL_CC }, Op::NewClosure { dst: 3, count: 1, code: 2 }, Op::TailCall { base: 2, args: 1 }];
-    prelude_outcome(&[5], &[(0, &[], &main), (1, &[Upvalue(WITH_HANDLER)], &f), (0, &[], &body)], |mc, outcome| {
+    prelude_outcome(&[5], &[(0, &[], &main), (1, &[Upvalue(GUARD)], &f), (0, &[], &body)], |mc, outcome| {
         let Outcome::Done(value) = outcome else { panic!("{outcome:?}") };
         assert_eq!(fault(mc, value), Fault::WrongType);
     });
 
-    // Executing `(raise 5)` with no active exception handler terminates the run and returns `Outcome::Raised(5)`.
+    // Executing `(raise 5)` with no guard terminates the run and returns `Outcome::Raised(5)`.
     let main = [Op::LoadUpvalue { dst: 2, index: RAISE }, Op::LoadConst { dst: 3, index: 0 }, Op::TailCall { base: 2, args: 1 }];
     prelude_outcome(&[5], &[(0, &[], &main)], |_, outcome| assert_eq!(outcome, Outcome::Raised(fix(5))));
 }
@@ -965,18 +949,17 @@ fn faults_go_to_the_raise_handler() {
         assert_eq!(fault(mc, value), Fault::WrongType);
     });
 
-    // Attempting to invoke an exception handler that is not a procedure causes the task to fault with `Fault::NotProcedure`.
+    // A guard whose handler is not a procedure faults with `Fault::NotProcedure` when it catches.
     let mut arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let constants = table(mc, &[5]);
-        let thunk = with_raise_handler(mc, fix(3), closure(mc, module(mc, &constants, &[(0, &[], &main)])[0]));
+        let thunk = guarded(mc, fix(3), closure(mc, module(mc, &constants, &[(0, &[], &main)])[0]));
         let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
         let Outcome::Raised(value) = to_end(mc, &mut machine).unwrap() else { panic!() };
         assert_eq!(fault(mc, value), Fault::NotProcedure);
     });
 
-    // When a fault occurs within a nested call frame, the exception handler replaces the faulting frame on the stack.
-    // Because VM faults cannot be resumed, if the handler returns normally, the VM raises a secondary error condition containing the original fault.
+    // When a fault occurs within a nested call frame, the guard leaves the faulting frames, and the handler's value takes the place of the thunk's.
     let caller = [
         Op::NewClosure { dst: 3, count: 1, code: 4 },
         Op::Call { base: 3, args: 0 },
@@ -988,12 +971,9 @@ fn faults_go_to_the_raise_handler() {
     arena.mutate(|mc| {
         let constants = table(mc, &[5, 10, 32]);
         let codes = module(mc, &constants, &[(0, &[], &caller), (0, &[], &main), (1, &[], &handler)]);
-        let thunk = with_raise_handler(mc, closure(mc, codes[2]), closure(mc, codes[0]));
+        let thunk = guarded(mc, closure(mc, codes[2]), closure(mc, codes[0]));
         let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
-        let Outcome::Raised(value) = to_end(mc, &mut machine).unwrap() else { panic!() };
-        assert_eq!(fault(mc, value), Fault::Error);
-        let irritants = value.downcast::<Condition>(mc).unwrap().irritants(mc);
-        assert_eq!(fault(mc, Pair::of(irritants).unwrap().head(mc)), Fault::WrongType);
+        assert_eq!(to_end(mc, &mut machine).unwrap(), Outcome::Done(fix(32)));
     });
 }
 
@@ -1429,18 +1409,15 @@ fn what_the_host_raises_goes_to_the_raise_handler() {
         let (raising, deferring) = (call(2), call(DEFER));
         let handler = [Op::Return { src: 1 }];
         let codes = module_calling(mc, &[fix(1)], &HOSTS, &[(0, &[], &raising), (0, &[], &deferring), (1, &[], &handler)]);
-        // Because host raises are non-continuable, an exception handler returning normally raises a secondary error condition containing the originally raised value.
+        // The guard's handler returns the raised value.
         for (code, raised) in [(codes[0], fix(1)), (codes[1], fix(7))] {
-            let thunk = with_raise_handler(mc, closure(mc, codes[2]), closure(mc, code));
+            let thunk = guarded(mc, closure(mc, codes[2]), closure(mc, code));
             let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
             let mut outcome = to_end(mc, &mut machine).unwrap();
             if let Outcome::Deferred(_) = outcome {
                 outcome = machine.raise(mc, raised).unwrap();
             }
-            let Outcome::Raised(value) = outcome else { panic!("{outcome:?}") };
-            assert_eq!(fault(mc, value), Fault::Error);
-            let irritants = value.downcast::<Condition>(mc).unwrap().irritants(mc);
-            assert_eq!(Pair::of(irritants).unwrap().head(mc), raised);
+            assert_eq!(outcome, Outcome::Done(raised));
         }
     });
 }
@@ -1456,7 +1433,7 @@ fn hinted<'gc>(mc: &Mutation<'gc>, constants: &[Value<'gc>], ops: &[Op], keys: O
         }
         hints
     });
-    let code = Bytecode::new(mc, frozen_ops, Value::VOID, captures, 0, None, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, hints).unwrap();
+    let code = Bytecode::new(mc, frozen_ops, Value::VOID, captures, 0, None, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, hints, None).unwrap();
     code.set_constants(mc, Vectors::new(mc).immutable_from_slice(constants).unwrap().value(mc));
     code
 }

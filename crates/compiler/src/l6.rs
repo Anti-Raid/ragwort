@@ -87,6 +87,9 @@ pub(crate) enum Kind<'t, 'gc> {
     Call,
     /// Makes one closure for each entry, and defines the values in `defs` in the same order.
     Closures(&'t [Code<'t>]),
+    /// Receives the value that a guard caught, emitted as `Op::LoadAcc`. `args` holds the value of the guard's `dynamic-wind` state,
+    /// if it has one. The VM reads that value from its place, so the instruction only keeps it alive.
+    Caught,
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +213,7 @@ impl std::fmt::Display for Function<'_, '_> {
                     Kind::Slot(op, slot) => write!(formatter, "{}{}", PrimName(Prim::Slot(op, slot)), args(inst.args))?,
                     Kind::Prim { prim, spread: applied } => write!(formatter, "{}{}{}", spread(applied), PrimName(prim), args(inst.args))?,
                     Kind::Call => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
+                    Kind::Caught => write!(formatter, "caught{}", args(inst.args))?,
                     Kind::Closures(codes) => {
                         write!(formatter, "closures")?;
                         for code in codes {

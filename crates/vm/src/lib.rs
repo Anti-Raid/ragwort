@@ -27,6 +27,6 @@ pub use segments::CHUNK;
 pub use intrinsic::{Intrinsic, is_procedure};
 pub use machine::{MIN_SEGMENT, Machine, Outcome, SEGMENT};
 pub use module::{Deferred, HostArgs, HostContext, HostDef, HostFn, Purity, Reply};
-pub use op::{Capture, Context, Control, Fault, Fuel, Op};
+pub use op::{Capture, Context, Control, Fault, Fuel, GuardRange, Op};
 pub use printer::PrinterDef;
 pub use request::Request;

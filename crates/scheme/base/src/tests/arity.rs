@@ -32,7 +32,7 @@ fn a_procedure_that_another_procedure_calls_reports_its_arguments() {
     assert_eq!(raised(&format!("{g} (call-with-values (lambda () (values 1 2)) g)")), "g: wrong number of arguments (expected 1, got 2)");
     assert_eq!(raised(&format!("{g} (call-with-values (lambda () (values)) g)")), "g: wrong number of arguments (expected 1, got 0)");
     assert_eq!(raised(&format!("{g} (dynamic-wind g (lambda () 1) (lambda () 2))")), "g: wrong number of arguments (expected 1, got 0)");
-    assert_eq!(raised("(with-exception-handler (lambda () 1) (lambda () (raise-continuable 5)))"), "wrong number of arguments (expected 0, got 1)");
+    assert_eq!(raised("(call-with-exception-handler (lambda () 1) (lambda () (raise 5)))"), "wrong number of arguments (expected 0, got 1)");
 }
 
 #[test]

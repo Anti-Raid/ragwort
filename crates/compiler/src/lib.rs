@@ -216,6 +216,17 @@ pub struct CaseLambda<'gc> {
     pub at: Option<Position<'gc>>,
 }
 
+/// The parts of a [`Core::Guard`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guard<'gc> {
+    /// The variable that holds the raised value in the handler.
+    pub var: Var,
+    pub body: Core<'gc>,
+    pub handler: Core<'gc>,
+    /// Whether a value that this guard catches gets a traceback when it is raised. `#:no-traceback` clears it.
+    pub traced: bool,
+}
+
 /// A call of an imported procedure that the compiler replaced with the body of the procedure's template. See [`Core::Unfolded`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unfolded<'gc> {
@@ -299,6 +310,13 @@ pub enum Core<'gc> {
     /// A front end writes an early `return` as a block around the body of the procedure, and a `Break` of the block. The compiler also
     /// turns a `call/cc` whose continuation is only called, and only where a `Break` could be, into a block.
     Block(Var, Box<Core<'gc>>),
+    /// Evaluates the body. If a value is raised while the body runs, in this procedure or in a procedure that it calls, the stack goes
+    /// back to this procedure. Then the handler is evaluated, with the raised value in the guard's variable. The guard's value is the
+    /// value of the body, or the value of the handler.
+    ///
+    /// The body and the handler are code of the procedure that contains the guard. So entering a guard costs almost nothing. The
+    /// body is not in tail position. A [`Core::Break`] or a [`Core::Continue`] in the body cannot leave the guard.
+    Guard(Box<Guard<'gc>>),
     /// A reference to a binding imported from another module. The compiler reads the value from that module. A call of an imported procedure is inlined if the procedure has an inline template.
     Import(module::Import<'gc>),
     /// The body of an inlined call. The body is evaluated in the place of the call. Front ends do not make it. The compiler makes it
@@ -325,6 +343,10 @@ impl Core<'_> {
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
             Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body, _) => take(body, out),
             Core::Unfolded(unfolded) => take(&mut unfolded.body, out),
+            Core::Guard(guard) => {
+                take(&mut guard.body, out);
+                take(&mut guard.handler, out);
+            }
             Core::If(test, consequent, other) => [test, consequent, other].into_iter().for_each(|part| take(part, out)),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 binds.iter_mut().for_each(|(_, init)| take(init, out));
@@ -358,6 +380,7 @@ impl<'gc> Core<'gc> {
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
             Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body, _) => out.push(body),
             Core::Unfolded(unfolded) => out.push(&unfolded.body),
+            Core::Guard(guard) => out.extend([&guard.body, &guard.handler]),
             Core::If(test, consequent, other) => out.extend([&**test, &**consequent, &**other]),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 out.extend(binds.iter().map(|(_, init)| init));
@@ -388,6 +411,7 @@ impl<'gc> Core<'gc> {
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
             Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body, _) => out.push(body),
             Core::Unfolded(unfolded) => out.push(&mut unfolded.body),
+            Core::Guard(guard) => out.extend([&mut guard.body, &mut guard.handler]),
             Core::If(test, consequent, other) => out.extend([&mut **test, &mut **consequent, &mut **other]),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 out.extend(binds.iter_mut().map(|(_, init)| init));
@@ -449,6 +473,7 @@ impl<'gc> Core<'gc> {
             Core::Block(label, _) => Core::Block(*label, void()),
             Core::Break(label, _, span) => Core::Break(*label, void(), *span),
             Core::Unfolded(unfolded) => Core::Unfolded(Unfolded { name: unfolded.name, origin: unfolded.origin, body: void(), at: unfolded.at }),
+            Core::Guard(guard) => Core::Guard(Box::new(Guard { var: guard.var, body: Core::Quote(Value::VOID), handler: Core::Quote(Value::VOID), traced: guard.traced })),
             Core::If(..) => Core::If(void(), void(), void()),
             Core::Let(binds, _) => Core::Let(binds.iter().map(|&(var, _)| (var, Core::Quote(Value::VOID))).collect(), void()),
             Core::Letrec(binds, _) => Core::Letrec(binds.iter().map(|&(var, _)| (var, Core::Quote(Value::VOID))).collect(), void()),
@@ -484,6 +509,7 @@ impl<'gc> Core<'gc> {
         while let Some(core) = todo.pop() {
             match core {
                 Core::Loop(label, _) | Core::Block(label, _) => vars = vars.max(above(*label)),
+                Core::Guard(guard) => vars = vars.max(above(guard.var)),
                 Core::Let(binds, _) | Core::Letrec(binds, _) => vars = binds.iter().fold(vars, |most, &(var, _)| most.max(above(var))),
                 Core::Lambda(lambda) => {
                     lambdas = lambdas.max(lambda.id.saturating_add(1));

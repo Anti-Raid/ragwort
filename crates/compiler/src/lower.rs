@@ -613,6 +613,13 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             // A jump that is reached here is in a part that is evaluated for its value, or in no loop at all.
             Core::Break(label, _, span) | Core::Continue(label, span) => return Err(jump(*label, *span)),
             Core::Unfolded(_) => unreachable!("the lowering loop lowers an unfolded call as its body"),
+            // The body and the handler are lowered for their values. So a jump in either cannot leave the guard. The expander binds the
+            // guard's variable only in the handler, so the variable is in scope for both.
+            Core::Guard(guard) => {
+                self.reserve_var(guard.var)?;
+                self.scope.insert(guard.var);
+                then.extend([Task::Expr(&guard.body), Task::Expr(&guard.handler)]);
+            }
             Core::If(test, consequent, other) => then.extend([Task::Expr(test), Task::Expr(consequent), Task::Expr(other)]),
             Core::Let(binds, body) => {
                 for &(var, _) in binds {
@@ -857,6 +864,17 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             Core::If(..) => {
                 let [test, consequent, other] = last(vals, 3)[..] else { unreachable!("an if has three parts") };
                 Node::If(test, consequent, other)
+            }
+            // The guard catches into a variable of its own, and the handler binds the guard's variable to it. So the variable that
+            // the guard itself binds is never assigned, and a later pass never has to box it.
+            Core::Guard(guard) => {
+                let [body, handler] = last(vals, 2)[..] else { unreachable!("a guard has two parts") };
+                self.scope.remove(&guard.var);
+                let raised = self.fresh_var();
+                let reference = self.tree.add(Node::Ref(raised));
+                let binds = self.tree.list([(guard.var, reference)]);
+                let handler = self.tree.add(Node::Let(binds, handler));
+                Node::Guard(raised, guard.traced, body, handler)
             }
             Core::Let(binds, _) | Core::Letrec(binds, _) => {
                 let mut ids = last(vals, binds.len() + 1);
@@ -1664,6 +1682,10 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 }
                 Core::Break(_, value, _) => todo.push(value),
                 Core::Unfolded(unfolded) => todo.push(&unfolded.body),
+                Core::Guard(guard) => {
+                    vars = vars.max(guard.var.0.saturating_add(1));
+                    todo.extend([&guard.body, &guard.handler]);
+                }
                 Core::SetGlobal(_, value, _) => todo.push(value),
                 Core::If(test, then, other) => todo.extend([&**test, &**then, &**other]),
                 Core::Let(binds, body) | Core::Letrec(binds, body) => {

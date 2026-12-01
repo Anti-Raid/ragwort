@@ -3,9 +3,7 @@
 
 (%provide (all-var-defined-out))
 
-(%define with-exception-handler (%lambda (handler thunk) (%intrinsic with-exception-handler handler thunk)))
 (%define raise (%lambda (obj) (%intrinsic raise obj)))
-(%define raise-continuable (%lambda (obj) (%intrinsic raise-continuable obj)))
 (%define error (%lambda (message . irritants) (%intrinsic raise (%apply-intrinsic make-error message irritants))))
 (%define error-object? (%lambda (x) (%intrinsic error-object? x)))
 (%define error-object-message (%lambda (c) (%intrinsic error-object-message c)))
@@ -14,8 +12,8 @@
 (%define error-object-traceback (%lambda (c) (%intrinsic error-object-traceback c)))
 (%define error-object-who (%lambda (c) (%intrinsic error-object-who c)))
 
-; The `guard` form expands to a call of `%guard`. `%guard` calls `thunk`. If `thunk` raises, `%guard` calls
-; `handler` with the raised value, in place of `thunk`. `%guard/no-traceback` does the same, except that a
-; condition it catches records no traceback when it is raised.
-(%define %guard (%lambda (thunk handler) (%intrinsic guard thunk handler)))
-(%define %guard/no-traceback (%lambda (thunk handler) (%intrinsic guard/no-traceback thunk handler)))
+; `call-with-exception-handler` calls `thunk`. If `thunk` raises, it calls `handler` with the raised value and then raises
+; the value again, with its original traceback. So a handler that only logs does not hide the error. Unlike Racket, the
+; stack has already unwound when `handler` runs. Use `guard` to catch an error.
+(%define call-with-exception-handler
+  (%lambda (handler thunk) (%guard e (%app thunk) (%begin (%app handler e) (%intrinsic raise e)))))

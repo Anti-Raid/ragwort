@@ -72,24 +72,10 @@ named! {
         /// A call with no frames of its own, as in tail position at the bottom of the stack, gives `k` of kind `prompts::ONCE`. Then
         /// only a second call of `k` fails, not a call after a return.
         CallOneShot = "call/1cc",
-        /// `(with-exception-handler handler thunk)`: executes `thunk` with `handler` pushed as the innermost
-        /// exception handler on the continuation marks stack.
-        WithHandler = "with-exception-handler",
-        /// `(raise obj)`: raises a non-continuable exception, invoking the innermost handler with `obj` while
-        /// masking that handler from nested raises. If the handler returns, a non-continuable error is raised
-        /// at the return point. If unhandled, executes all dynamic-wind `after` thunks; for coroutines, fails
-        /// the coroutine and reraises in its resumer; for the root task, terminates with
+        /// `(raise obj)`: raises `obj`. The innermost guard catches it. If no guard does, executes all dynamic-wind `after` thunks;
+        /// for coroutines, fails the coroutine and reraises in its resumer; for the root task, terminates with
         /// [`Outcome::Raised`](crate::Outcome::Raised).
         Raise = "raise",
-        /// `(raise-continuable obj)`: raises a continuable exception, behaving like `raise` but returning the
-        /// value produced by the handler to the raise site if the handler returns.
-        RaiseContinuable = "raise-continuable",
-        /// `(guard thunk handler)`: executes `thunk`; if an exception is raised, unwinds the stack to this
-        /// point (running intervening `after` winders) and calls `handler` with the raised condition in place
-        /// of `thunk`.
-        Guard = "guard",
-        /// `(guard/no-traceback thunk handler)`: behaves as `guard`, but a condition that this guard catches does not record a call trace when it is raised. Intended for guards that use errors as control flow.
-        GuardQuiet = "guard/no-traceback",
         /// `(co/resume co arg ...)`: resumes pending coroutine `co` until it yields, finishes, or raises an
         /// unhandled exception. Passes `arg ...` to initialize the coroutine procedure or as the return values
         /// of its suspended `co/yield`. Returns the yielded or returned values; if the coroutine fails,
@@ -133,8 +119,8 @@ impl Request {
         match self {
             Request::Apply | Request::Receive => AtLeast(2),
             Request::WithMark | Request::CallWithPrompt => AtLeast(3),
-            Request::Capture | Request::WithHandler | Request::Guard | Request::GuardQuiet | Request::ResumeError | Request::Reset => Exactly(2),
-            Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::RaiseContinuable | Request::Close => Exactly(1),
+            Request::Capture | Request::ResumeError | Request::Reset => Exactly(2),
+            Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::Close => Exactly(1),
             Request::Abort | Request::Resume | Request::TryResume | Request::Compose | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
             Request::KeywordApply => AtLeast(4),
@@ -159,11 +145,10 @@ impl Request {
             | Request::CallEc
             | Request::CallOneShot
             | Request::Raise
-            | Request::RaiseContinuable
             | Request::Resume
             | Request::TryResume
             | Request::Close => 1,
-            Request::Receive | Request::Capture | Request::WithHandler | Request::Guard | Request::GuardQuiet | Request::ResumeError | Request::Reset => 2,
+            Request::Receive | Request::Capture | Request::ResumeError | Request::Reset => 2,
             Request::WithMark | Request::CallWithPrompt | Request::KeywordApply => 3,
         }
     }
@@ -218,13 +203,7 @@ impl Request {
                 prompts::compose(mc, task, args.get(mc, 0)?.downcast::<Continuation>(mc).ok_or(Fault::WrongType)?)?;
                 args.skip(mc, 1)?.returned(mc)?
             }
-            Request::WithHandler => outer.with_handler(args.get(mc, 0)?, args.get(mc, 1)?)?,
-            Request::Raise => Then::Raise(args.get(mc, 0)?, false),
-            Request::RaiseContinuable => Then::Raise(args.get(mc, 0)?, true),
-            Request::Guard | Request::GuardQuiet => {
-                outer.guard(args.get(mc, 1)?, false, self == Request::Guard)?;
-                Then::Call(args.get(mc, 0)?, Passed::none())
-            }
+            Request::Raise => Then::Raise(args.get(mc, 0)?),
             // `Outer::request` performs these coroutine switches itself, so they never reach this function.
             Request::Resume | Request::TryResume | Request::Yield => return Err(Fault::Malformed),
             Request::ResumeError => Then::ResumeError(args.get(mc, 0)?, args.get(mc, 1)?),

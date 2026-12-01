@@ -162,7 +162,7 @@ impl<'gc> Outer<'_, 'gc> {
         self.switch_to(co, RUNNING)?;
         // The value is raised on top of the coroutine's frames, so they are saved first.
         self.settle()?;
-        self.then(Then::Raise(raised, false))
+        self.then(Then::Raise(raised))
     }
 
     /// Closes coroutine `co` (implementing `co/close`). If `renew` is a procedure, the coroutine is then

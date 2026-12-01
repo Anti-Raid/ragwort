@@ -9,7 +9,7 @@ use ragwort_types::string::StrError;
 use ragwort_types::table::{Table, TableError};
 use ragwort_types::vector::VectorError;
 
-use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, Task};
+use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, Task, TaskFields};
 use crate::{Intrinsic, Request, structs};
 
 #[cfg(test)]
@@ -48,6 +48,8 @@ named! {
         LoadAcc { dst: u8 } = "load-acc",
         /// Loads the values in the accumulator into register `dst` as a list, however many there are. Emitted after the call to the producer of a `collect`.
         LoadValues { dst: u8 } = "load-values",
+        /// Loads the task's `dynamic-wind` state into register `dst`. This is the intrinsic `winders`. A guard whose body makes a call saves the state with it.
+        LoadWinders { dst: u8 } = "load-winders",
         /// Returns to the caller and leaves the accumulator unchanged. The caller receives the values that the last call or operation returned, whatever their number.
         ReturnReceived = "return-received",
         /// Returns the values in `count` registers starting at `src` to the caller. This is `(values x ...)` in tail position. Any number of values other than one is returned as the marker [`Value::VALUES`] in the accumulator, with a list of the values. Only a receiving call or another return accepts the marker.
@@ -127,6 +129,25 @@ pub enum Capture {
     Upvalue(u32),
     /// Captures index `slot` from the spill buffer residing in register `spill` of the enclosing frame.
     Spill { spill: u8, slot: u32 },
+}
+
+/// A run of instructions of a [`Bytecode`](crate::objects::Bytecode) that the body of a guard covers. A raise in the run goes on
+/// at `handler` in the same frame. The handler starts by loading the raised value from the accumulator.
+///
+/// A frame's instruction is the one before its `pc`. That is the call for a frame that waits for a call to return, and the
+/// faulting instruction for the frame that faulted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+pub struct GuardRange {
+    /// The first instruction of the run.
+    pub start: u32,
+    /// The instruction after the run.
+    pub end: u32,
+    pub handler: u32,
+    /// Where the frame holds the `dynamic-wind` state of the start of the guard: a register or a spill slot, never an upvalue. It is
+    /// `None` if the body makes no call, as the state then stays the same.
+    pub winders: Option<Capture>,
+    /// Whether a value that the guard catches gets a traceback when it is raised.
+    pub traced: bool,
 }
 
 /// Execution context provided to instruction execution, encapsulating VM registers, stack frame, constant pool, upvalues, and fuel.
@@ -542,6 +563,7 @@ impl Op {
                 frame.set(dst, cx.acc);
             }
             Op::LoadValues { dst } => cx.load_values(dst)?,
+            Op::LoadWinders { dst } => frame.set(dst, cx.task.winders(mc)),
             Op::ReturnReceived => return Ok(Control::Return),
             Op::ReturnValues { src, count } => {
                 if usize::from(src) + usize::from(count) > WINDOW {

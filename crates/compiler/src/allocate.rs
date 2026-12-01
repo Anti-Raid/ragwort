@@ -6,7 +6,8 @@
 //! The steps:
 //!
 //! 1. **Fixed registers.** The closure and the parameters are where the calling convention puts them.
-//! 2. **Liveness.** [`liveness`] finds the values that are live at the end of each block.
+//! 2. **Liveness.** [`liveness`] finds the values that are live at the end of each block. The handler of a guard counts as a
+//!    successor of every block of the guard's body.
 //! 3. **Colouring.** [`colour`] walks the blocks in dominator-tree order and gives each value the lowest
 //!    colour that no value live at the same time holds. Colours that do not fit in the frame's
 //!    registers become slots of a spill array. A block parameter takes the colour of a value that a
@@ -191,6 +192,12 @@ fn liveness<'t>(arena: &'t Arena, function: &Function<'_, '_>) -> Live<'t> {
     for (index, block) in source.blocks.iter().enumerate() {
         for to in block.end.successors() {
             preds[to.0 as usize].push(index);
+        }
+        // A raise in the body of a guard goes on at its handler. So every block of the body counts as a predecessor of the handler.
+        // The values that the handler reads then stay live, in their places, across the whole body. The dominators do not change,
+        // as the block that starts the guard dominates the body.
+        if let Some(handler) = source.handler_of(index) {
+            preds[handler.0 as usize].push(index);
         }
     }
     let mut home = arena.vec_of(NOWHERE, values);

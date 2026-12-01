@@ -7,11 +7,11 @@ use crate::passed::{Passed, Taken};
 use crate::frame::{self, ARGS, CLOSURE, Link};
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, Continuation, KeywordProcedure, Native, NativeFields, Task, TaskFields};
 use crate::run::{self, Exit, HostThen, MAX_ARGS, Refused, Regs, bind};
-use crate::segments::{CHUNK, Resume, Segments};
+use crate::segments::{self, CHUNK, Resume, Segments};
 use crate::wind::Kind;
 use crate::module::Deferred;
 use crate::report::{self, Failure, Origin};
-use crate::{Fault, Fuel, Request, coroutine, keyword, prompts};
+use crate::{Fault, Fuel, GuardRange, Request, coroutine, keyword, prompts};
 
 #[cfg(test)]
 #[path = "tests/machine.rs"]
@@ -271,7 +271,7 @@ impl Machine {
         if waiting != Waiting::No {
             let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, self.segment, self.idle);
             let step = if waiting == Waiting::Raise {
-                outer.raise(outer.regs.acc, false)
+                outer.raise(outer.regs.acc)
             } else {
                 outer.resume()
             };
@@ -326,9 +326,8 @@ pub(crate) enum Then<'gc> {
     ResumeError(Value<'gc>, Value<'gc>),
     /// Closes the specified coroutine. Then, unless the second value is `#f`, makes it pending again with that procedure as its body.
     Close(Value<'gc>, Value<'gc>),
-    /// Raises an exception value, indicating whether execution resumes with the handler's return value
-    /// (continuable).
-    Raise(Value<'gc>, bool),
+    /// Raises an exception value.
+    Raise(Value<'gc>),
     /// An uncaught exception value, indicating whether all `dynamic-wind` `after` thunks have already
     /// run.
     Uncaught(Value<'gc>, bool),
@@ -431,7 +430,8 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     /// occurred. `blame` selects the operation and irritants that the condition reports.
     fn fault(&mut self, fault: Fault, blame: Blame<'gc>) -> Step<'gc> {
         let mc = self.mc();
-        let first = if matches!(blame, Blame::Instruction) {
+        let instruction = matches!(blame, Blame::Instruction);
+        let first = if instruction {
             self.regs.code.map(|code| (code, self.regs.pc))
         } else {
             None
@@ -443,6 +443,19 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         // A request can park its task and then fail. The condition is raised on top of the task's frames, so they are saved first.
         self.settle()?;
         let task = self.task();
+        // A fault at an instruction that a guard of the frame's own code covers goes on at the guard's handler, in the same frame.
+        // Nothing unwinds.
+        if instruction
+            && !coroutine::is_parked(mc, task)
+            && let Some(range) = self.guarded_here()?
+        {
+            if range.traced {
+                self.record(raised, first)?;
+            }
+            self.regs.acc = raised;
+            self.regs.pc = range.handler as usize;
+            return Ok(None);
+        }
         if coroutine::is_parked(mc, task) {
             // A `co/try-resume` that failed stays parked, and its guard catches the condition. The call trace reads the parked frames through the task's `segment` and `base` fields, as it does for a suspended task.
             task.set_segment(mc, Some(self.segments.stack.segment(mc)));
@@ -453,8 +466,28 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         {
             let _ = self.segments.reify(self.regs.fp, link);
         }
-        let then = self.raising(raised, false, first)?;
+        let then = self.raising(raised, first)?;
         self.then(then)
+    }
+
+    /// Returns the guard of the running frame's code that covers the instruction before `pc`, if the frame is still on the stack. The
+    /// `dynamic-wind` state must be the one the guard saved. It is, unless the frame itself changed it.
+    fn guarded_here(&self) -> Result<Option<GuardRange>, Fault> {
+        let (mc, task) = (self.mc(), self.task());
+        if self.regs.fp < self.segments.stack.base() {
+            return Ok(None);
+        }
+        let Ok(frame) = self.segments.frame(self.regs.fp) else { return Ok(None) };
+        if frame.get(CLOSURE).downcast::<Closure>(mc).is_none() {
+            return Ok(None);
+        }
+        let Some(range) = segments::covering(mc, frame.get(CLOSURE), self.regs.pc)? else { return Ok(None) };
+        if let Some(place) = range.winders
+            && segments::saved(mc, place, frame.get(segments::register(place)?))? != task.winders(mc)
+        {
+            return Ok(None);
+        }
+        Ok(Some(range))
     }
 
     /// Records the call trace in `obj` if it is a condition that has not been raised before. `first` is the function that raised a fault, as [`report::capture`] takes it.
@@ -465,10 +498,9 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         Ok(())
     }
 
-    /// Raises `obj`, behaving as `raise` (non-continuable) or `raise-continuable` depending on the
-    /// `continuable` flag.
-    fn raise(&mut self, obj: Value<'gc>, continuable: bool) -> Step<'gc> {
-        let then = self.raising(obj, continuable, None)?;
+    /// Raises `obj`.
+    fn raise(&mut self, obj: Value<'gc>) -> Step<'gc> {
+        let then = self.raising(obj, None)?;
         self.then(then)
     }
 
@@ -495,33 +527,21 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         }
         // The value is raised on top of the resumer's frames, so they are saved first.
         self.settle()?;
-        self.raise(obj, false)
+        self.raise(obj)
     }
 
     /// Executes `request` using arguments starting at register `base` (spreading the final argument as a
     /// list if `spread` is set), while preserving registers beyond the retained continuation.
     fn request(&mut self, base: u8, args: u8, request: Request, spread: bool, tail: bool) -> Step<'gc> {
         let mc = self.mc();
-        let (mut count, mut rest) = (args, Value::NULL);
-        if spread {
-            // The last register holds a list of the operands that follow the operands in registers.
-            count -= 1;
-            rest = self.registers(base, args)?.get(usize::from(count));
-            let listed = Pairs::new(mc).list_len(rest).ok_or(Fault::WrongType)?;
-            if !usize::try_from(listed).is_ok_and(|listed| request.takes(usize::from(count) + listed)) {
-                return Err(Fault::Arity);
+        let (count, rest) = match self.operands(base, args, request, spread) {
+            Ok(operands) => operands,
+            // The frame is saved before the fault is raised, so that a guard around the request in it catches the fault.
+            Err(fault) => {
+                self.keep(base, tail)?;
+                return Err(fault);
             }
-            // The request reads its own operands from registers. Any of those operands that are in the list are moved into registers.
-            let frame = self.segments.frame(self.regs.fp)?;
-            while usize::from(count) < request.fixed() {
-                let cell = Pair::of(rest).ok_or(Fault::Malformed)?;
-                if usize::from(base) + usize::from(count) >= WINDOW {
-                    return Err(Fault::Malformed);
-                }
-                frame.set(base + count, cell.head(mc));
-                (count, rest) = (count + 1, cell.tail(mc));
-            }
-        }
+        };
         let args = Passed::slots(self.registers(base, count)?, rest);
         // A switch to another coroutine, or a yield to the host, returns to this frame. So the frame is parked and not saved. The switch is made directly here, because it is the only work a coroutine does between two runs of the inner loop.
         if matches!(request, Request::Resume | Request::TryResume | Request::Yield) {
@@ -530,7 +550,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 return self.yield_coroutine(args);
             }
             if request == Request::TryResume {
-                self.guard(Value::FALSE, true, true)?;
+                self.try_guard()?;
             }
             return self.resume_coroutine(args.get(mc, 0)?, args.skip(mc, 1)?);
         } else if request != Request::Abort {
@@ -539,6 +559,32 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         }
         let then = request.run(self, args, base, tail)?;
         self.then(then)
+    }
+
+    /// Lays out the `args` operands of `request` in registers from `base`, and returns the number of operands in registers and the list
+    /// of the rest. If `spread` is set, the last register holds a list of the operands that follow the operands in registers.
+    fn operands(&mut self, base: u8, args: u8, request: Request, spread: bool) -> Result<(u8, Value<'gc>), Fault> {
+        let mc = self.mc();
+        if !spread {
+            return Ok((args, Value::NULL));
+        }
+        let mut count = args - 1;
+        let mut rest = self.registers(base, args)?.get(usize::from(count));
+        let listed = Pairs::new(mc).list_len(rest).ok_or(Fault::WrongType)?;
+        if !usize::try_from(listed).is_ok_and(|listed| request.takes(usize::from(count) + listed)) {
+            return Err(Fault::Arity);
+        }
+        // The request reads its own operands from registers. Any of those operands that are in the list are moved into registers.
+        let frame = self.segments.frame(self.regs.fp)?;
+        while usize::from(count) < request.fixed() {
+            let cell = Pair::of(rest).ok_or(Fault::Malformed)?;
+            if usize::from(base) + usize::from(count) >= WINDOW {
+                return Err(Fault::Malformed);
+            }
+            frame.set(base + count, cell.head(mc));
+            (count, rest) = (count + 1, cell.tail(mc));
+        }
+        Ok((count, rest))
     }
 
     /// Invokes a non-closure procedure located in register `base`, passing `argc` following registers
@@ -582,7 +628,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             Then::Forward => self.resume(),
             Then::ResumeError(co, raised) => self.resume_error(co, raised),
             Then::Close(co, renew) => self.close_coroutine(co, renew),
-            Then::Raise(obj, continuable) => self.raise(obj, continuable),
+            Then::Raise(obj) => self.raise(obj),
             Then::Uncaught(obj, unwound) => self.uncaught(obj, unwound),
         }
     }
@@ -606,7 +652,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     /// current continuation.
     fn host_then(&mut self, then: HostThen<'gc>, deferred: Option<Deferred>) -> Step<'gc> {
         match then {
-            HostThen::Raise(raised) => self.raise(raised, false),
+            HostThen::Raise(raised) => self.raise(raised),
             HostThen::Defer => {
                 self.regs.acc = Value::VOID;
                 Ok(Some(Outcome::Deferred(deferred.ok_or(Fault::Malformed)?)))

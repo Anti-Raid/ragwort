@@ -15,12 +15,12 @@
 //! callee's frame, ensuring stack cuts preserve mark state across delimited extents.
 
 use ragwort_types::gc::raw::Raw;
-use ragwort_types::gc::{Frame, Gc, Mutation, Segment, Slots, Stack, Value, WINDOW};
+use ragwort_types::gc::{Frame, Gc, Mutation, Segment, Stack, Value, WINDOW};
 use ragwort_types::pair::{Pair, Pairs};
 
-use crate::Fault;
+use crate::{Capture, Fault, GuardRange};
 use crate::frame::{self, Caller, Kept, Link};
-use crate::objects::{Frames, FramesFields, Native, NativeFields, Spill, SpillFields, Task, TaskFields};
+use crate::objects::{BytecodeFields, Closure, ClosureFields, Frames, FramesFields, Guard, GuardTableFields, Native, NativeFields, Spill, SpillFields, Task, TaskFields};
 use crate::wind::Kind;
 
 /// The maximum number of stack slots copied from a multi-shot continuation record at one time. The
@@ -544,24 +544,31 @@ impl<'gc> Iterator for Records<'_, 'gc> {
     }
 }
 
-/// Slices `chain` down to the continuation where `guard` was established, returning `None` if `guard`
-/// is not present in `chain`. Unwinds either to the caller of the guarded frame (stored below its
-/// frame) or below the [`Kind::Guarded`] native record. Discards intervening records while sharing
-/// underlying records without copying.
-pub(crate) fn cut_at<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>, guard: Value<'gc>) -> Result<Option<Cut<'gc>>, Fault> {
-    /// Returns the slots kept under the frame at `at` if that frame established `guard`. `start` is where the record's frames begin in `slots`.
-    #[inline(always)]
-    fn set_for<'gc>(slots: Slots<'gc>, start: usize, guard: Value<'gc>, at: usize, link: Link) -> Option<Kept> {
-        match Kept::under(at, start) {
-            Ok(kept) if link.marks && slots.get(kept.guard) == guard => Some(kept),
-            _ => None,
-        }
-    }
+/// What catches a raise in a continuation chain. See [`catcher_in`].
+pub(crate) enum Catcher<'gc> {
+    /// A guard in the code of a frame. The cut resumes the frame at the guard's handler, which takes the raised value as a returned
+    /// value. `winders` is the `dynamic-wind` state that the frame saved at the start of the guard. It is `None` if the guard's body
+    /// makes no call.
+    Frame { winders: Option<Value<'gc>>, traced: bool },
+    /// The guard record of a `co/try-resume`.
+    Record(Gc<'gc, Guard>),
+}
+
+/// Finds what catches a raise in `chain`, and cuts the chain there. The catcher is the innermost frame whose code has a guard around
+/// the instruction that the frame runs, or the guard record of a `co/try-resume`, whichever comes first. Returns `None` if nothing in
+/// `chain` catches.
+///
+/// The cut for a frame ends at the frame, and resumes it at the guard's handler with the marks the frame had. A frame's marks are the
+/// marks of the frame above it, unless the link of that frame has `marks` set. They were then saved under that frame. The records
+/// under the cut are shared, not copied.
+pub(crate) fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>) -> Result<Option<(Catcher<'gc>, Cut<'gc>)>, Fault> {
     loop {
         if let Some(native) = chain.downcast::<Native>(mc) {
-            if native.kind(mc) == Kind::Guarded as u32 && native.a(mc) == guard {
+            if native.kind(mc) == Kind::Guarded as u32 {
+                let guard = native.a(mc).downcast::<Guard>(mc).ok_or(Fault::Malformed)?;
                 let chain = native.next(mc);
-                return Ok(Some(Cut { chain, marks: native.attachments(mc), free: free(mc, chain, None), split: owning(mc, chain) }));
+                let cut = Cut { chain, marks: native.attachments(mc), free: free(mc, chain, None), split: owning(mc, chain) };
+                return Ok(Some((Catcher::Record(guard), cut)));
             }
             chain = native.next(mc);
             continue;
@@ -578,22 +585,70 @@ pub(crate) fn cut_at<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>, guard: Valu
             return Err(Fault::Malformed);
         }
         let link = Link::of(record.link(mc)).ok_or(Fault::Malformed)?;
-        if set_for(slots, start, guard, end, link).is_some() {
-            return Ok(Some(Cut { chain, marks: record.attachments(mc), free: free(mc, chain, None), split: owning(mc, chain) }));
-        }
+        // The start and the link of the frame above the frame looked at, and the marks of the frame looked at.
+        let (mut above, mut above_link, mut marks) = (end, link, record.attachments(mc));
         for caller in frame::callers(mc, slots, start, end, link) {
-            let Caller { at, link, .. } = caller?;
-            if let Some(kept) = set_for(slots, start, guard, at, link) {
-                let (marks, value) = (slots.get(kept.marks), link.value().ok_or(Fault::Malformed)?);
-                let cut = Frames::new(mc, Some(segment), slot(start)?, slot(at)?, value, marks, record.one_shot(mc), false, record.next(mc))?;
-                return Ok(Some(Cut { chain: Value::object(mc, cut), marks, free: free(mc, chain, Some(at)), split: owning(mc, chain) }));
+            let Caller { at, pc, link: own } = caller?;
+            if let Some(range) = covering(mc, slots.get(at), pc)? {
+                let winders = match range.winders {
+                    Some(place) => {
+                        let index = at + usize::from(register(place)?);
+                        if index >= slots.len() {
+                            return Err(Fault::Malformed);
+                        }
+                        Some(saved(mc, place, slots.get(index))?)
+                    }
+                    None => None,
+                };
+                let resume = Link { pc: range.handler as usize, base: above_link.base, marks: false };
+                let cut = Frames::new(mc, Some(segment), slot(start)?, slot(above)?, resume.value().ok_or(Fault::Malformed)?, marks, record.one_shot(mc), false, record.next(mc))?;
+                let cut = Cut { chain: Value::object(mc, cut), marks, free: free(mc, chain, Some(above)), split: owning(mc, chain) };
+                return Ok(Some((Catcher::Frame { winders, traced: range.traced }, cut)));
             }
+            if own.marks {
+                marks = slots.get(Kept::under(at, start)?.marks);
+            }
+            (above, above_link) = (at, own);
         }
         chain = record.next(mc);
     }
 }
 
-/// Represents a continuation sliced at a guard boundary via [`cut_at`]: contains the resumed
+/// Returns the range of the innermost guard around the instruction before `pc` in the code of `closure`, if there is one. That
+/// instruction is the call that a waiting frame made, or the instruction that faulted.
+pub(crate) fn covering<'gc>(mc: &Mutation<'gc>, closure: Value<'gc>, pc: usize) -> Result<Option<GuardRange>, Fault> {
+    let code = closure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)).ok_or(Fault::Malformed)?;
+    let Some(table) = code.guards(mc) else { return Ok(None) };
+    let ranges = table.ranges(mc).ok_or(Fault::Malformed)?;
+    let Some(at) = pc.checked_sub(1).and_then(|at| u32::try_from(at).ok()) else { return Ok(None) };
+    let index = ranges.partition_point(|range| range.end <= at);
+    Ok(ranges.get(index).filter(|range| range.start <= at).copied())
+}
+
+/// Returns the register of a frame that holds the value a guard saved at `place`: the value itself, or the frame's spill array.
+pub(crate) fn register(place: Capture) -> Result<u8, Fault> {
+    match place {
+        Capture::Register(register) => Ok(register),
+        Capture::Spill { spill, .. } => Ok(spill),
+        Capture::Upvalue(_) => Err(Fault::Malformed),
+    }
+}
+
+/// Returns the value a guard saved at `place`, given `held`, the value of [`register`] for `place`.
+pub(crate) fn saved<'gc>(mc: &Mutation<'gc>, place: Capture, held: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    match place {
+        Capture::Spill { slot, .. } => {
+            let items = held.downcast::<Spill>(mc).ok_or(Fault::Malformed)?.items(mc);
+            if slot as usize >= items.len() {
+                return Err(Fault::Malformed);
+            }
+            Ok(items.get(slot as usize))
+        }
+        _ => Ok(held),
+    }
+}
+
+/// Represents a continuation sliced at a guard boundary via [`catcher_in`]: contains the resumed
 /// continuation chain, active marks, and, if the topmost record was one-shot, its segment bounds so
 /// the stack can reclaim the freed segment space.
 pub(crate) struct Cut<'gc> {

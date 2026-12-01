@@ -38,7 +38,7 @@ fn clauses_share_the_variables_around_them() {
     assert_eq!(eval(&format!("{looping} (count 300000)")), "300000");
     // A coroutine's body and a handler can be such procedures.
     let coroutine = "(define co (make-coroutine (case-lambda [() 'none] [(a) (co/yield (list 'got a)) 'done])))
-                     (list (co/resume co 5) (co/resume co) (with-exception-handler (case-lambda [(e) (list 'handled e)] [(e more) 'no]) (lambda () (raise-continuable 'oops))))";
+                     (list (co/resume co 5) (co/resume co) (let/ec k (call-with-exception-handler (case-lambda [(e) (k (list 'handled e))] [(e more) 'no]) (lambda () (raise 'oops)))))";
     assert_eq!(eval(coroutine), "((got 5) done (handled oops))");
 }
 

@@ -335,7 +335,7 @@ fn main() {
     each("try-resume a finishing coro:", "(co/try-resume (make-coroutine (lambda () n)))");
     each("make, suspend and close a coro:", "(let ((co (make-coroutine (lambda () (co/yield n))))) (co/resume co) (co/close co))");
     each("the same, closing in a wind:", "(let ((co (make-coroutine (lambda () (dynamic-wind (lambda () 1) (lambda () (co/yield n)) (lambda () 2)))))) (co/resume co) (co/close co))");
-    each("raise-continuable to handler:", "(with-exception-handler (lambda (e) e) (lambda () (raise-continuable n)))");
+    each("guard catching a deep raise:", "(guard (e (#t e)) (let down ((d 20)) (if (eqv? d 0) (raise n) (+ 1 (down (- d 1))))))");
     each("guard catching a raise:", "(guard (e (#t e)) (raise n))");
     each("guard, nothing raised:", "(guard (e (#t e)) n)");
     each("guard catching a VM fault:", "(guard (e (#t e)) (car n))");

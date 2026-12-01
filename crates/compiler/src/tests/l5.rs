@@ -1,5 +1,5 @@
 use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_vm::Intrinsic::{Add, Cons, Eq};
+use ragwort_vm::Intrinsic::{Add, Car, Cons, Eq};
 use ragwort_vm::Request;
 
 use std::vec::Vec;
@@ -249,12 +249,12 @@ b0:
 
 fn function<'a, 'gc>(arena: &'a Trees, values: u32, blocks: Vec<BlockData<'a, 'gc>>) -> Function<'a, 'gc> {
     let blocks = blocks.into_iter().collect_in(arena);
-    Function { id: None, this: Val(0), params: arena.vec(), optional: 0, refused: 0, rest: None, upvalues: 0, blocks, values }
+    Function { id: None, this: Val(0), params: arena.vec(), optional: 0, refused: 0, rest: None, upvalues: 0, blocks, values, guards: arena.vec() }
 }
 
 fn block<'a, 'gc>(arena: &'a Trees, params: &[u32], insts: Vec<Inst<'a, 'gc>>, end: End<'a>) -> BlockData<'a, 'gc> {
     let sites = vec![0; insts.len()];
-    BlockData { params: params.iter().map(|&v| Val(v)).collect_in(arena), insts: insts.into_iter().collect_in(arena), sites, end, end_site: 0 }
+    BlockData { params: params.iter().map(|&v| Val(v)).collect_in(arena), insts: insts.into_iter().collect_in(arena), sites, end, end_site: 0, guard: None }
 }
 
 #[test]
@@ -371,4 +371,97 @@ fn deep_code_needs_no_stack() {
     // Run the VM separately: its debug-build stack requirements exceed this test's deliberately small
     // compiler stack.
     compile(true);
+}
+
+fn guard<'gc>(v: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
+    Core::Guard(Box::new(crate::Guard { var: Var(v), body, handler, traced: true }))
+}
+
+/// (+ 1 (guard (e) (s0 5) e))
+fn guarded_call<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    add(q(1), guard(0, app(slot(0), vec![q(5)]), var(0)))
+}
+
+/// (guard (e) (car s0) 7), in tail position.
+fn guarded_tail<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    guard(0, prim(Prim::Intrinsic(Car), vec![slot(0)]), q(7))
+}
+
+/// (guard (e) (cons s0 s1) 7)
+fn guarded_pure<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    guard(0, prim(Prim::Intrinsic(Cons), vec![slot(0), slot(1)]), q(7))
+}
+
+/// (let ((x 1)) (guard (e) (begin (set! x 2) (s0)) x) x)
+fn assigned_in_guard<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    let body = seq(2, set(0, q(2)), app(slot(0), vec![]));
+    let_(vec![(0, q(1))], seq(3, guard(1, body, var(0)), var(0)))
+}
+
+#[test]
+fn guards_become_blocks_with_a_handler() {
+    // The handler is reached only from the block that starts the guard. The `dynamic-wind` state is saved because the body calls.
+    assert_eq!(l5_of(guarded_call), "\
+function () closure v0:
+b0:
+  v1 = winders
+  guard b2 catch b1
+b1:
+  v5 = caught v1
+  jump b3(v5)
+b2: guard 0
+  v2 = load-slot 0
+  v3 = 5
+  v4 = call v2 v3
+  jump b3(v4)
+b3(v6):
+  v7 = 1
+  v8 = + v6 v7
+  return v8
+");
+    // A body without calls saves no state. In tail position, the body returns its value, and the handler returns its own.
+    assert_eq!(l5_of(guarded_tail), "\
+function () closure v0:
+b0:
+  guard b2 catch b1
+b1:
+  v3 = caught
+  v4 = 7
+  return v4
+b2: guard 0
+  v1 = load-slot 0
+  v2 = car v1
+  return v2
+");
+    // A body that cannot fault needs no guard.
+    assert_eq!(l5_of(guarded_pure), "\
+function () closure v0:
+b0:
+  v1 = load-slot 0
+  v2 = load-slot 1
+  v3 = cons v1 v2
+  return v3
+");
+    // A variable assigned in the body is boxed, so the handler and the code after the guard see the value it had at the raise.
+    assert_eq!(l5_of(assigned_in_guard), "\
+function () closure v0:
+b0:
+  v1 = 1
+  v2 = box v1
+  v3 = winders
+  guard b2 catch b1
+b1:
+  v8 = caught v3
+  v9 = unbox v2
+  jump b3(v9)
+b2: guard 0
+  v4 = 2
+  v5 = set-box! v2 v4
+  v6 = load-slot 0
+  v7 = call v6
+  jump b3(v7)
+b3(v10):
+  v11 = unbox v2
+  return v11
+");
 }

@@ -20,7 +20,7 @@ use ragwort_vm::objects::{StructType, StructTypeFields};
 use ragwort_vm::{Intrinsic, structs};
 
 use crate::hash::HashMap;
-use crate::l5::{Function, Inst, Program, Val, dominators};
+use crate::l5::{End, Function, Inst, Program, Val, dominators};
 use crate::{Prim, SlotOp};
 
 /// Maximum number of cached reads per category.
@@ -84,7 +84,16 @@ fn slots_into(function: &Function<'_, '_>) -> Vec<Option<Slots>> {
         for inst in &function.blocks[block].insts {
             slot_step(&mut slots, inst);
         }
-        for to in function.blocks[block].end.successors() {
+        let end = &function.blocks[block].end;
+        for to in end.successors() {
+            // The body of a guard may store into a slot before it raises, so nothing is known at the start of the handler.
+            if let End::Guard { handler, .. } = end
+                && *handler == to
+            {
+                into[to.0 as usize] = Some(Slots::default());
+                todo.push(to.0 as usize);
+                continue;
+            }
             let to = to.0 as usize;
             let Some(known) = &mut into[to] else {
                 into[to] = Some(slots.clone());

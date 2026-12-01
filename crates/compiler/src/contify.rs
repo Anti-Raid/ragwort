@@ -220,6 +220,8 @@ impl<'id> Survey<'_, 'id, '_> {
             }
             Node::If(test, then, other) => todo.extend([Task::Fresh(test), Task::Tail(then), Task::Tail(other)]),
             Node::Seq(first, second) => todo.extend([Task::Fresh(first), Task::Tail(second)]),
+            // The body is not in tail position, so a call in it never shares a join with a call outside it.
+            Node::Guard(_, _, body, handler) => todo.extend([Task::Fresh(body), Task::Tail(handler)]),
             Node::Let(binds, body) => {
                 self.mine.push(Vec::new());
                 todo.extend(tree[binds].iter().map(|&bind| Task::Bind(id, bind)));

@@ -49,7 +49,7 @@
 //! - `scheme/list`: pairs and lists
 //! - `scheme/string`: strings, characters and string cursors
 //! - `scheme/vector`, `scheme/bytevector`, `scheme/table`
-//! - `scheme/error`: `raise`, `error`, `with-exception-handler` and the parts of an error object
+//! - `scheme/error`: `raise`, `error`, `call-with-exception-handler` and the parts of an error object
 //! - `scheme/cont`: `call/cc`, prompts and continuation marks
 //! - `scheme/dynamic-wind`, `scheme/coro` (coroutines), `scheme/syntax` (syntax objects)
 //! - `scheme`: all of the above. See [`SCHEME`].

@@ -59,7 +59,7 @@ fn refuse<'gc>(mc: &Mutation<'gc>, callee: Gc<'gc, KeywordProcedure>, given: u64
     let pairs = Pairs::new(mc);
     let given = i64::try_from(given).ok().and_then(Value::fixnum).unwrap_or(Value::VOID);
     let irritants = pairs.cons(Value::object(mc, callee), pairs.cons(given, Value::NULL)?.value(mc))?.value(mc);
-    Ok(Then::Raise(condition(mc, Fault::Arity, Value::VOID, irritants)?, false))
+    Ok(Then::Raise(condition(mc, Fault::Arity, Value::VOID, irritants)?))
 }
 
 /// Implements `(keyword-apply f kws vals arg ...)`: invokes `callee` with keyword arguments `kws` (which must be sorted and distinct) and corresponding values `vals`, followed by positional arguments `args`. Raises a keyword fault if an unexpected keyword is supplied or if a required keyword is missing.
@@ -107,5 +107,5 @@ pub(crate) fn apply<'gc>(mc: &Mutation<'gc>, callee: Value<'gc>, kws: Value<'gc>
 fn raise<'gc>(mc: &Mutation<'gc>, message: &str, kw: Value<'gc>) -> Result<Then<'gc>, Fault> {
     let message = string::from_str(&Strings::new(mc), message)?.value();
     let irritants = Pairs::new(mc).cons(kw, Value::NULL)?.value(mc);
-    Ok(Then::Raise(condition(mc, Fault::Keyword, message, irritants)?, false))
+    Ok(Then::Raise(condition(mc, Fault::Keyword, message, irritants)?))
 }

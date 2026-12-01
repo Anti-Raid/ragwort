@@ -45,7 +45,7 @@ enum Part {
 }
 
 /// The procedures that the built-in macros call, each with the intrinsic or the request that does its work with the same arguments.
-const PRIMITIVES: [(&str, &str); 23] = [
+const PRIMITIVES: [(&str, &str); 21] = [
     ("equal?", "equal?"),
     ("eqv?", "eqv?"),
     ("cons", "cons"),
@@ -62,10 +62,8 @@ const PRIMITIVES: [(&str, &str); 23] = [
     ("vector-length", "vector-length"),
     ("struct-derived-from?", "struct-derived-from?"),
     ("void", "void"),
-    ("raise-continuable", "raise-continuable"),
+    ("raise", "raise"),
     ("call-with-mark", "with-mark"),
-    ("%guard", "guard"),
-    ("%guard/no-traceback", "guard/no-traceback"),
     ("call/cc", "call/cc"),
     ("call/ec", "call/ec"),
     ("call/1cc", "call/1cc"),
@@ -416,11 +414,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.build(stx, "lambda", &[&[formals, case]])
     }
 
-    /// Expands `guard` to `(%intrinsic guard (lambda () body ...) (lambda (var) (cond clause ... (else (raise-continuable
-    /// var)))))`. The `else` clause is added only if the clauses have none. The `guard` request calls the
-    /// handler after it has left the body, so the clauses run in the context of the `guard` form.
+    /// Expands `guard` to the core form `(%guard var (let () body ...) (cond clause ... (else (raise var))))`. The `else` clause is added only if the clauses have
+    /// none. The handler runs after the body has been left, so the clauses run in the context of the `guard` form.
     ///
-    /// `(guard (var #:no-traceback clause ...) body ...)` expands to the `guard/no-traceback` request instead, so a condition this guard catches records no call trace when it is raised.
+    /// `(guard (var #:no-traceback clause ...) body ...)` expands to `%guard/no-traceback` instead, so a condition this guard catches records no call trace when it is raised.
     fn guard(&mut self, stx: Stx, spec: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
         let parts = self.proper(spec)?;
         let Some((&var, clauses)) = parts.split_first().filter(|(var, _)| self.is_id(**var)) else {
@@ -441,20 +438,19 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         };
         if !has_else {
             let otherwise = self.introduce("else", stx)?;
-            let again = self.build(stx, "raise-continuable", &[&[var]])?;
+            let again = self.build(stx, "raise", &[&[var]])?;
             clauses.push(self.list(&[otherwise, again], stx)?);
         }
         let none = self.list(&[], stx)?;
-        let thunk = self.build(stx, "lambda", &[&[none], body])?;
+        let body = self.build(stx, "let", &[&[none], body])?;
         let cond = self.build(stx, "cond", &[&clauses])?;
-        let formals = self.list(&[var], stx)?;
-        let handler = self.build(stx, "lambda", &[&[formals, cond]])?;
-        let guard = if quiet {
+        let name = if quiet {
             "%guard/no-traceback"
         } else {
             "%guard"
         };
-        self.build(stx, guard, &[&[thunk, handler]])
+        let form = self.core_id(name, stx)?;
+        self.list(&[form, var, body, cond], stx)
     }
 
     /// Expands `case` to `(let ((t key)) (cond ((memv t '(datum ...)) body ...) ...))`. A clause body `=> f` becomes `(f t)`.

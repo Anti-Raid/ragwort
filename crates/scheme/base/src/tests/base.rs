@@ -1634,21 +1634,26 @@ fn a_suspended_coroutine_keeps_little_memory() {
     assert!(each < 384, "{each} bytes per suspended coroutine");
 }
 
+/// `call-with-exception-handler` calls its handler with what the thunk raised, and then raises it again. A handler that only
+/// looks at the error does not hide it.
 #[test]
-fn handlers_run_in_the_raise_under_the_handlers_outside_them() {
-    assert_eq!(eval("(with-exception-handler (lambda (e) (* e 10)) (lambda () (+ 1 (raise-continuable 5))))"), "51");
-    let nested = "(with-exception-handler (lambda (e) (list 'outer e))
-                    (lambda () (with-exception-handler (lambda (e) (raise-continuable (list 'inner e)))
-                                 (lambda () (raise-continuable 1)))))";
-    assert_eq!(eval(nested), "(outer (inner 1))");
-    // If the handler of a `raise` returns, an error is raised under the handlers outside that handler.
-    let returned = "(guard (e ((error-object? e) (list (error-object-message e) (error-object-irritants e))))
-                      (with-exception-handler (lambda (e) 'ignored) (lambda () (raise 'boom))))";
-    assert_eq!(eval(returned), r#"("exception handler returned" (boom))"#);
-    // A handler that is not a procedure is a fault. The fault is raised under the handlers outside that handler.
-    assert_eq!(eval("(guard (e (#t (error-object-kind e))) (with-exception-handler 5 (lambda () (raise 'x))))"), "not-procedure");
+fn exception_handlers_see_the_error_and_raise_it_again() {
+    let logged = "(let ((seen '()))
+                    (list (guard (e (#t (list 'outer e)))
+                            (call-with-exception-handler (lambda (e) (set! seen (cons e seen)) 'ignored) (lambda () (raise 'boom))))
+                          seen))";
+    assert_eq!(eval(logged), "((outer boom) (boom))");
+    assert_eq!(eval("(call-with-exception-handler (lambda (e) 0) (lambda () 5))"), "5");
+    assert_eq!(eval("(let/ec k (call-with-exception-handler (lambda (e) (k (list 'escaped e))) (lambda () (raise 1))))"), "(escaped 1)");
+    // The error raised again keeps the trace of the first raise.
+    let names = "(define (names e) (map car (error-object-traceback e))) (define (fail) (+ 1 (error \"bad\"))) (define (outer) (+ 1 (fail)))";
+    let handled = eval(&format!("{names} (guard (e (#t (names e))) (call-with-exception-handler (lambda (e) 0) outer))"));
+    assert!(handled.starts_with("(fail outer "), "{handled}");
+    // A handler that is not a procedure is a fault, raised outside the handler.
+    assert_eq!(eval("(guard (e (#t (error-object-kind e))) (call-with-exception-handler 5 (lambda () (raise 'x))))"), "not-procedure");
     assert_eq!(uncaught("(raise 'nobody)"), "nobody");
-    assert_eq!(uncaught("(with-exception-handler (lambda (e) (raise (list 'again e))) (lambda () (raise 1)))"), "(again 1)");
+    assert_eq!(uncaught("(call-with-exception-handler (lambda (e) (raise (list 'again e))) (lambda () (raise 1)))"), "(again 1)");
+    assert_eq!(uncaught("(call-with-exception-handler (lambda (e) 0) (lambda () (raise 1)))"), "1");
 }
 
 #[test]
@@ -1658,8 +1663,10 @@ fn guard_takes_what_its_clauses_match_and_raises_the_rest_again() {
     assert_eq!(eval("(guard (e ((assq 'a e) => cdr) ((assq 'b e))) (raise (list (cons 'b 23))))"), "(b . 23)");
     assert_eq!(eval("(guard (e ((eq? e 'x) 'no) (else (list 'else e))) (raise 'y))"), "(else y)");
     assert_eq!(eval("(guard (e (#t (list 'outer e))) (guard (e ((eq? e 'other) 'no)) (raise 'x)))"), "(outer x)");
-    // If no clause matches, the guard raises the value again with `raise-continuable`.
-    assert_eq!(eval("(with-exception-handler (lambda (e) 42) (lambda () (+ 1 (guard (e ((eq? e 'other) 'no)) (raise 'x)))))"), "43");
+    // If no clause matches, the guard raises the value again. It keeps the trace of the first raise.
+    let names = "(define (names e) (map car (error-object-traceback e))) (define (fail) (+ 1 (error \"bad\"))) (define (outer) (+ 1 (fail)))";
+    let again = eval(&format!("{names} (guard (e (#t (names e))) (+ 1 (guard (e ((eq? e 'other) 'no)) (outer))))"));
+    assert!(again.starts_with("(fail outer "), "{again}");
     assert_eq!(eval("(guard (e (#t 'caught)) (define x 1) (+ x 1))"), "2");
     assert_eq!(eval("(let ((e 'outer)) (guard (e (#f e)) e))"), "outer");
     assert_eq!(error("(guard (1 (#t 2)) 3)").0, BadSyntax);
@@ -1788,9 +1795,8 @@ fn multiple_values_pass_through_control_forms() {
     // The body and a clause of `guard`.
     assert_eq!(received("(guard (e (#t 'caught)) (values 1 2))"), "(1 2)");
     assert_eq!(received("(guard (e (#t (values 'a 'b))) (raise 'x))"), "(a b)");
-    // A handler's thunk, and the handler of a continuable raise.
-    assert_eq!(received("(with-exception-handler (lambda (e) 0) (lambda () (values 1 2)))"), "(1 2)");
-    assert_eq!(received("(with-exception-handler (lambda (e) (values 5 6)) (lambda () (raise-continuable 'x)))"), "(5 6)");
+    // The thunk of `call-with-exception-handler`.
+    assert_eq!(received("(call-with-exception-handler (lambda (e) 0) (lambda () (values 1 2)))"), "(1 2)");
     // A marked thunk, a prompt's thunk and a prompt's handler.
     assert_eq!(received("(call-with-mark 'key 1 (lambda () (values 1 2)))"), "(1 2)");
     assert_eq!(received("(call-with-continuation-prompt (lambda () (values 1 2)))"), "(1 2)");
@@ -1944,9 +1950,6 @@ fn marks_set_in_tail_position_stay_on_their_frame() {
     assert_eq!(eval(&format!("{inner} (with-continuation-mark 'b 1 (list (with-continuation-mark 'a 5 (inner)) (mark-value 'a 0) (mark-value 'b 0)))")), "(2 0 1)");
     // A different key in tail position adds to the frame's marks.
     assert_eq!(eval("(define (both) (with-continuation-mark 'a 1 (with-continuation-mark 'b 2 (list (mark-value 'a 0) (mark-value 'b 0))))) (both)"), "(1 2)");
-    // A handler installed in tail position works the same way.
-    let handled = "(define (handled) (with-exception-handler (lambda (e) (list 'inner e)) (lambda () (raise-continuable 'x))))";
-    assert_eq!(eval(&format!("{handled} (with-exception-handler (lambda (e) (list 'outer e)) (lambda () (list (with-continuation-mark 'a 1 (handled)) (raise-continuable 'y))))")), "((inner x) (outer y))");
 }
 
 /// A continuation from `call/ec` returns from its `call/ec`, with any number of values, after the `after` winders in between run. It
@@ -2065,11 +2068,16 @@ fn rg_loops_and_blocks_jump_by_name() {
     assert_eq!(eval("(rg/loop l ((lambda () (rg/block b (rg/break b 1)))) (rg/break l 2))"), "2");
     assert_eq!(error("(rg/block b (for-each (lambda (x) (rg/break b x)) (list 1)))"), (LabelInLambda, "b"));
     assert_eq!(error("(rg/loop l (let lp ([i 0]) (rg/break l i)))"), (LabelInLambda, "l"));
-    assert_eq!(error("(rg/loop l (guard (e (#t 1)) (rg/break l 2)))"), (LabelInLambda, "l"));
     assert_eq!(error("(rg/break nowhere 1)"), (Label, "nowhere"));
     assert_eq!(error("(rg/loop l)"), (BadSyntax, "(rg/loop l)"));
     assert_eq!(error("(rg/break l 1 2)"), (BadSyntax, "(rg/break l 1 2)"));
-    for (text, jump) in [("(rg/block b (+ 1 (rg/break b 2)))", "(rg/break b 2)"), ("(rg/block b (rg/continue b))", "(rg/continue b)")] {
+    // A jump out of a guard's body is an error too.
+    let jumps = [
+        ("(rg/block b (+ 1 (rg/break b 2)))", "(rg/break b 2)"),
+        ("(rg/block b (rg/continue b))", "(rg/continue b)"),
+        ("(rg/loop l (guard (e (#t 1)) (rg/break l 2)))", "(rg/break l 2)"),
+    ];
+    for (text, jump) in jumps {
         match eval_in(&mut arena(), text) {
             Err(Error::Compile(CompileError::Jump { start, end, .. })) => assert_eq!(&text[start as usize..end as usize], jump),
             other => panic!("{text}: {other:?}"),
@@ -2087,7 +2095,7 @@ fn calls_the_vm_builds_work_at_any_stack_depth() {
                         0
                         (+ (call/cc (lambda (k) (k 1)))
                            (call/cc (lambda (k) (dynamic-wind (lambda () 0) (lambda () (k 1)) (lambda () 0))))
-                           (with-exception-handler (lambda (e) e) (lambda () (raise-continuable 1)))
+                           (guard (e (#t e)) (call-with-exception-handler (lambda (e) 0) (lambda () (raise 1))))
                            (guard (e (#t e)) (raise 1))
                            (guard (e (#t 1)) (car n))
                            (car (call-with-continuation-prompt (lambda () (abort-current-continuation tag 1 2)) tag list))
@@ -2254,9 +2262,9 @@ fn a_coroutine_resumed_with_an_error_raises_it_at_its_yield() {
     assert_eq!(coroutine_case("(let ((co (winding))) (co/resume co) (list (guard (e (#t (list 'raised e))) (co/resume-error co 'bad)) (co/status co) (reverse log)))"), "((raised bad) error (in1 in2 out2 out1))");
     // A coroutine that has not started fails without running its body.
     assert_eq!(coroutine_case("(let ((co (make-coroutine (lambda () (note 'ran))))) (list (guard (e (#t (list 'raised e))) (co/resume-error co 'bad)) (co/status co) (reverse log)))"), "((raised bad) error ())");
-    // An error object keeps its identity, and a handler in the coroutine sees it.
+    // An error object keeps its identity, and a guard in the coroutine sees it.
     let handled = "(let* ((problem (guard (e (#t e)) (error \"bad input\" 7)))
-                          (co (make-coroutine (lambda () (with-exception-handler (lambda (e) (co/yield (eq? e problem)) 0) (lambda () (co/yield 'ready)))))))
+                          (co (make-coroutine (lambda () (guard (e (#t (co/yield (eq? e problem)) 0)) (co/yield 'ready))))))
                      (list (co/resume co) (co/resume-error co problem)))";
     assert_eq!(coroutine_case(handled), "(ready #t)");
     // Only a pending coroutine can be resumed this way.
@@ -2323,7 +2331,7 @@ fn a_waiting_resumer_takes_errors_and_closes_like_any_task() {
     // The resumer waits in a frame that holds a value. A failing coroutine raises into that frame, and a guard or a handler there sees it.
     let failing = "(define co (make-coroutine (lambda () (co/yield 1) (raise 'boom))))";
     assert_eq!(eval(&format!("{failing} (co/resume co) (let ((kept (list 1 2))) (list (guard (e (#t (list 'caught e))) (+ 1 (co/resume co))) kept (co/status co)))")), "((caught boom) (1 2) error)");
-    assert_eq!(eval(&format!("{failing} (co/resume co) (let ((kept (list 1 2))) (list (with-exception-handler (lambda (e) 5) (lambda () (guard (e (#f 0)) (+ 1 (guard (e ((eq? e 'boom) 41)) (co/resume co)))))) kept))")), "(42 (1 2))");
+    assert_eq!(eval(&format!("{failing} (co/resume co) (let ((kept (list 1 2))) (list (guard (e (#t 5)) (guard (e (#f 0)) (+ 1 (guard (e ((eq? e 'boom) 41)) (co/resume co))))) kept))")), "(42 (1 2))");
     // A fault in the request itself, here a resume of something that is not a coroutine, is raised in the frame that made it.
     assert_eq!(eval("(let ((kept (list 1 2))) (list (guard (e (#t (error-object-kind e))) (+ 1 (co/resume 5))) kept))"), "(wrong-type (1 2))");
     assert_eq!(eval("(define co (make-coroutine (lambda () 1))) (co/resume co) (let ((kept (list 1 2))) (list (guard (e (#t (error-object-kind e))) (+ 1 (co/resume co))) kept))"), "(not-pending (1 2))");
@@ -2409,10 +2417,10 @@ fn switches_keep_their_place_in_call_traces() {
     let names = "(define (names e) (map car (error-object-traceback e))) (define (body) (+ 1 (error \"bad\")))";
     // The frames of a task that waits for a coroutine follow the coroutine's own in the trace.
     let waiting = "(define (runner co) (+ 1 (co/resume co))) (define (outer co) (+ 1 (runner co)))";
-    assert_eq!(eval(&format!("{names} {waiting} (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body runner outer #f #f)");
-    assert_eq!(eval(&format!("{names} {waiting} (define (late) (co/yield 1) (+ 1 (error \"late\"))) (define co (make-coroutine late)) (co/resume co) (guard (e (#t (names e))) (outer co))")), "(late runner outer #f #f)");
+    assert_eq!(eval(&format!("{names} {waiting} (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body runner outer #f)");
+    assert_eq!(eval(&format!("{names} {waiting} (define (late) (co/yield 1) (+ 1 (error \"late\"))) (define co (make-coroutine late)) (co/resume co) (guard (e (#t (names e))) (outer co))")), "(late runner outer #f)");
     // A resume in tail position leaves no entry, as a call in tail position leaves none.
-    assert_eq!(eval(&format!("{names} (define (runner co) (co/resume co)) (define (outer co) (+ 1 (runner co))) (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body outer #f #f)");
+    assert_eq!(eval(&format!("{names} (define (runner co) (co/resume co)) (define (outer co) (+ 1 (runner co))) (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body outer #f)");
     // `co/try-resume` returns the condition with the trace it had where it was raised. That holds too when the resume itself fails.
     let tried = "(define (try co) (call-with-values (lambda () (co/try-resume co)) (lambda (ok e) (list ok (names e))))) (define (outer co) (cons 'x (try co)))";
     assert_eq!(eval(&format!("{names} {tried} (outer (make-coroutine body))")), "(x #f (body try outer))");
@@ -2582,7 +2590,7 @@ fn marks_and_guards_hold_across_switches() {
                    (define (deep n co) (if (eqv? n 0) (guarded co) (let ((got (deep (- n 1) co))) (if (pair? got) got #f))))
                    (define (outer co) (call-with-mark 'k 'outer (lambda () (let ((got (deep 40 co))) (list got (mark-value 'k 'none))))))";
     assert_eq!(eval(&format!("{counter} {guarded} (define co (gen)) (list (guarded co) (outer co) (outer co) (outer co))")), "((ok (0 none) none) ((ok (1 none) outer) outer) ((ok (2 none) outer) outer) ((caught boom outer) outer))");
-    let handled = "(with-exception-handler (lambda (e) 'handled) (lambda () (let* ((first (co/resume co)) (second (co/resume co))) (list first second (guard (e (#t (list 'guarded e))) (co/resume co))))))";
+    let handled = "(guard (e (#t 'handled)) (let* ((first (co/resume co)) (second (co/resume co))) (list first second (guard (e (#t (list 'guarded e))) (co/resume co)))))";
     assert_eq!(eval(&format!("{counter} (define co (gen)) (define (tail-marked co) (call-with-mark 'k 'tail (lambda () (co/resume co)))) (list (tail-marked co) (mark-value 'k 'none) {handled})")), "((0 none) none ((1 none) (2 none) (guarded boom)))");
     let worker = "(define log '())
                   (define (worker) (call-with-mark 'k 'w (lambda () (dynamic-wind (lambda () 0) (lambda () (let dig ((n 40)) (if (eqv? n 0) (list (co/yield (mark-value 'k 'none)) (mark-value 'k 'none)) (cons n (dig (- n 1)))))) (lambda () (set! log (cons (mark-value 'k 'none) log)))))))
@@ -3126,40 +3134,68 @@ fn marks_are_seen_inside_and_dropped_after() {
 }
 
 #[test]
-fn handlers_set_for_a_call_are_put_back_when_it_returns() {
-    // After the `with-exception-handler` call of a level returns, a raise in that level goes to the handler of the level outside it. The recursion is deep, so frames
+fn guards_come_back_with_a_continuation() {
+    // Each level catches what the level below it raises, adds its number and raises the sum. The recursion is deep, so frames
     // overflow stack segments and are copied back. All of this happens again each time the continuation captured at the bottom is called.
     let text = "(define saved #f) (define count 0)
                 (define (down n)
                   (if (eqv? n 0)
-                      (+ (call/cc (lambda (k) (set! saved k) 0)) (raise-continuable 0))
-                      (let ((r (with-exception-handler (lambda (e) n) (lambda () (down (- n 1))))))
-                        (+ r (raise-continuable 0)))))
-                (let ((r (with-exception-handler (lambda (e) 0) (lambda () (down 2000)))))
+                      (raise (call/cc (lambda (k) (set! saved k) 0)))
+                      (let ((r (guard (e (#t (+ e n))) (down (- n 1)))))
+                        (raise r))))
+                (let ((r (guard (e (#t e)) (down 2000))))
                   (set! count (+ count 1))
                   (if (eqv? count 3) (list r count) (saved 0)))";
     assert_eq!(eval(text), "(2001000 3)");
 }
 
 #[test]
-fn guards_the_loop_cant_keep_in_a_frame_go_back_to_their_records() {
-    // The inner loop installs a guard in the calling frame only when the request is a plain call
-    // and the thunk is a closure that takes exactly no arguments. A thunk with a rest parameter, or
-    // a guard installed through `apply`, is left to the outer loop, which keeps the guard in a
-    // record on the continuation chain.
+fn guards_catch_through_winds_marks_and_loops() {
+    // A raise 3,000 frames deep leaves a `dynamic-wind` extent on its way to the guard. A guard catches a fault in its own frame. The handler
+    // sees the marks of the `guard` form. A loop enters 20,000 guards, and each catches a fault.
     let text = "(define log '()) (define (note x) (set! log (cons x log)))
                 (define (f n) (if (eqv? n 0) (raise 'deep) (+ 1 (f (- n 1)))))
                 (define (through-wind)
-                  (%guard (lambda args (dynamic-wind (lambda () (note 'in)) (lambda () (f 3000)) (lambda () (note 'out))))
-                          (lambda (e) (list 'caught e))))
+                  (guard (e (#t (list 'caught e)))
+                    (dynamic-wind (lambda () (note 'in)) (lambda () (f 3000)) (lambda () (note 'out)))))
                 (list (through-wind)
-                      (+ 1 (%guard (lambda args 5) (lambda (e) 'no)))
-                      (apply %guard (list (lambda args (car 1)) (lambda (e) (error-object-kind e))))
-                      (with-continuation-mark 'k 'v (list (%guard (lambda args (raise 1)) (lambda (e) (mark-value 'k e)))))
-                      (let loop ((n 0)) (if (eqv? n 20000) n (loop (+ 1 (%guard (lambda args (car n)) (lambda (e) n))))))
+                      (+ 1 (guard (e (#t 'no)) 5))
+                      (guard (e (#t (error-object-kind e))) (car 1))
+                      (with-continuation-mark 'k 'v (list (guard (e (#t (mark-value 'k e))) (raise 1))))
+                      (let loop ((n 0)) (if (eqv? n 20000) n (loop (+ 1 (guard (e (#t n)) (car n))))))
                       (reverse log))";
-    // The program runs in one step, so nothing is collected. It allocates about 10 MB, which the default arena only just held.
     assert_eq!(eval_in(&mut arena_of(1 << 25), text).unwrap().unwrap(), "((caught deep) 6 wrong-type (v) 20000 (in out))");
+}
+
+#[test]
+fn guards_are_code_of_their_procedure() {
+    // The `after` thunk of a `dynamic-wind` in the body runs before the handler.
+    let wound = "(let ([log '()])
+                   (guard (e (#t (reverse (cons 'handler log))))
+                     (dynamic-wind (lambda () (set! log (cons 'in log))) (lambda () (raise 'x)) (lambda () (set! log (cons 'out log))))))";
+    assert_eq!(eval(wound), "(in out handler)");
+    // A variable assigned in the body has its new value in the handler and after the guard.
+    assert_eq!(eval("(let ([x 1]) (let ([r (guard (e (#t (list 'h x))) (set! x 2) (car 5))]) (list r x)))"), "((h 2) 2)");
+    // The handler can capture the raised value, and can jump to a loop.
+    assert_eq!(eval("((guard (e (#t (lambda () e))) (raise 5)))"), "5");
+    assert_eq!(eval("(let loop ([i 0]) (if (< i 3) (guard (e (#t (loop (+ i 1)))) (car i)) i))"), "3");
+    // A continuation captured in the body and used after the guard returned goes back into the body, which is still guarded.
+    let again = "(define (test)
+                   (let ([k #f] [n 0] [results '()])
+                     (let ([r (guard (e (#t (list 'caught (error-object? e)))) (+ 1 (call/cc (lambda (c) (set! k c) 1))))])
+                       (set! results (cons r results))
+                       (set! n (+ n 1))
+                       (if (= n 1) (k 'x) (reverse results)))))
+                 (test)";
+    assert_eq!(eval(again), "(2 (caught #t))");
+    // A raise under a one-shot continuation, before and after it is used.
+    let deep = "(define (f n) (if (= n 0) (raise 'deep) (+ 1 (f (- n 1)))))";
+    assert_eq!(eval(&format!("{deep} (guard (e (#t (list 'c e))) (+ 1 (call/1cc (lambda (k) (f 100)))))")), "(c deep)");
+    assert_eq!(eval("(guard (e (#t (list 'c e))) (let ([v (call/1cc (lambda (k) (+ 1 (k 2))))]) (raise v)))"), "(c 2)");
+    // A coroutine that yields inside a guard is still guarded when it is resumed.
+    let resumed = "(define co (make-coroutine (lambda () (guard (e (#t (list 'caught e))) (co/yield 1) (raise 'late)))))
+                   (let* ([first (co/resume co)] [second (co/resume co)]) (list first second))";
+    assert_eq!(eval(resumed), "(1 (caught late))");
 }
 
 #[test]
@@ -3280,7 +3316,7 @@ fn raising_in_a_loop_runs_in_constant_space() {
                         (loop (+ i 1)
                               (+ sum (guard (e ((null? e) 0) ((pair? e) (car e)))
                                        (dynamic-wind (lambda () #f)
-                                                     (lambda () (+ (with-exception-handler (lambda (e) 1) (lambda () (raise-continuable i)))
+                                                     (lambda () (+ (guard (e (#t 1)) (raise i))
                                                                    (raise (list (vector-ref (vector 1) 0)))))
                                                      (lambda () (set! log (+ log 1))))))))))"
         )
@@ -3366,24 +3402,24 @@ fn errors_record_the_calls_in_progress() {
         eval_in(&mut arena(), &text)
     }
     let fault = "(define (inner x) (vector-ref x 9)) (define (middle x) (+ 1 (inner x))) (define (outer x) (+ 1 (middle x)))";
-    // `outer` is inlined into the guard's body, so that body has an entry of its own.
-    assert_eq!(traced(format!("{fault} {names} (outer (vector 1)))")), Ok(Ok("(inner middle outer #f #f)".into())));
+    // `outer` is inlined into the guard's body. The body is part of the top-level code, so they share one entry.
+    assert_eq!(traced(format!("{fault} {names} (outer (vector 1)))")), Ok(Ok("(inner middle outer #f)".into())));
     let raised = "(define (inner x) (+ 1 (error \"bad\" x))) (define (outer x) (+ 1 (inner x)))";
-    assert_eq!(traced(format!("{raised} {names} (outer 5))")), Ok(Ok("(inner outer #f #f)".into())));
+    assert_eq!(traced(format!("{raised} {names} (outer 5))")), Ok(Ok("(inner outer #f)".into())));
     // Each entry is `(name file line)`: the line is that of the call or operation in progress in the procedure, and the file is `#f` for source without a name. A call in tail position leaves no entry.
-    assert_eq!(traced("(error-object-traceback (guard (e (#t e)) (car 1)))".into()), Ok(Ok("((#f #f 1) (#f #f 1))".into())));
+    assert_eq!(traced("(error-object-traceback (guard (e (#t e)) (car 1)))".into()), Ok(Ok("((#f #f 1))".into())));
     let lines = "(define (inner x)\n  (car x))\n\n(define (outer x)\n  (+ 1 (inner x)))\n(guard (e (#t (error-object-traceback e)))\n  (outer 5))";
     // `outer` is inlined into the guard's body. A template keeps lines by file name, and this source has none, so its entry has the line of the call.
-    assert_eq!(traced(lines.into()), Ok(Ok("((inner #f 2) (outer #f 7) (#f #f 7) (#f #f 6))".into())));
-    assert_eq!(traced(format!("(define (inner x) (car x)) (define (outer x) (inner x)) {names} (outer 5))")), Ok(Ok("(inner #f)".into())));
+    assert_eq!(traced(lines.into()), Ok(Ok("((inner #f 2) (outer #f 7) (#f #f 7))".into())));
+    assert_eq!(traced(format!("(define (inner x) (car x)) (define (outer x) (inner x)) {names} (outer 5))")), Ok(Ok("(inner outer #f)".into())));
     // A guard that matches no clause raises the condition again, which keeps the trace of where it was first raised.
     let again = "(define (inner x) (car x)) (define (outer x) (+ 1 (inner x)))";
-    assert_eq!(traced(format!("{again} {names} (guard (e2 ((string? e2) 'no)) (outer 5)))")), Ok(Ok("(inner outer #f #f #f)".into())));
+    assert_eq!(traced(format!("{again} {names} (guard (e2 ((string? e2) 'no)) (outer 5)))")), Ok(Ok("(inner outer #f)".into())));
     // The trace continues through `dynamic-wind` and into the procedure that resumed a coroutine.
     let wound = "(define (work x) (+ 1 (car x))) (define (via) (+ 1 (dynamic-wind (lambda () 1) (lambda () (+ 1 (work 5))) (lambda () 2))))";
     assert_eq!(traced(format!("{wound} {names} (via))")), Ok(Ok("(work #f dynamic-wind via #f)".into())));
     let resumed = "(define (work x) (+ 1 (car x))) (define (step) (+ 1 (work 5))) (define (drive co) (+ 1 (co/resume co)))";
-    assert_eq!(traced(format!("{resumed} {names} (drive (make-coroutine step)))")), Ok(Ok("(work step drive #f #f)".into())));
+    assert_eq!(traced(format!("{resumed} {names} (drive (make-coroutine step)))")), Ok(Ok("(work step drive #f)".into())));
     assert_eq!(uncaught("(error-object-traceback 5)"), "#<error error-object-traceback: wrong type of argument 5>");
 }
 
@@ -3417,11 +3453,11 @@ fn a_guard_can_opt_out_of_call_traces() {
     let quiet = format!("{inner} (guard (e #:no-traceback (#t (list (error-object-message e) (error-object-traceback e)))) (+ 1 (inner 5)))");
     assert_eq!(eval_in(&mut arena(), &quiet), Ok(Ok("(\"wrong type of argument\" ())".into())));
     let traced = format!("{inner} (guard (e (#t (map car (error-object-traceback e)))) (+ 1 (inner 5)))");
-    assert_eq!(eval_in(&mut arena(), &traced), Ok(Ok("(inner #f #f)".into())));
+    assert_eq!(eval_in(&mut arena(), &traced), Ok(Ok("(inner #f)".into())));
     // A quiet guard that matches no clause raises the condition again from its own context, so the trace an outer guard sees starts there.
     let mid = "(define (mid) (+ 1 (guard (e2 #:no-traceback ((string? e2) 'no)) (+ 1 (inner 5)))))";
     let outer = format!("{inner} {mid} (guard (e (#t (map car (error-object-traceback e)))) (+ 1 (mid)))");
-    assert_eq!(eval_in(&mut arena(), &outer), Ok(Ok("(mid #f #f)".into())));
+    assert_eq!(eval_in(&mut arena(), &outer), Ok(Ok("(mid #f)".into())));
     assert_eq!(eval_in(&mut arena(), "(guard (e #:no-traceback) (car 1))"), Ok(Err(Fault::WrongType)));
     assert_eq!(eval("(guard (e #:no-traceback ((symbol? e) (list 'caught e))) (raise 'boom))"), "(caught boom)");
     assert_eq!(eval("(let loop ([i 0] [acc 0]) (if (< i 1000) (loop (+ i 1) (+ acc (guard (e #:no-traceback (#t 1)) (car i)))) acc))"), "1000");
@@ -3592,15 +3628,15 @@ fn inlined_procedures_keep_their_place_in_a_trace() {
     }
     // A local procedure called once is inlined into its caller, and still gets an entry with the line of the failed operation.
     let once = "(define (outer x)\n  (define (helper y)\n    (car y))\n  (+ 1 (helper x)))";
-    assert_eq!(traced(format!("{once}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((helper #f 3) (outer #f 4) (#f #f 6) (#f #f 5))".into())));
+    assert_eq!(traced(format!("{once}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((helper #f 3) (outer #f 4) (#f #f 6))".into())));
     // So does a small procedure copied into each of its calls, and a procedure inlined inside another inlined one.
     let small = "(define (outer x)\n  (define (first y) (car y))\n  (+ (first x)\n     (first x)))";
-    assert_eq!(traced(format!("{small}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((first #f 2) (outer #f 3) (#f #f 6) (#f #f 5))".into())));
+    assert_eq!(traced(format!("{small}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((first #f 2) (outer #f 3) (#f #f 6))".into())));
     let nested = "(define (outer x)\n  (define (a y)\n    (define (b z)\n      (car z))\n    (+ 1 (b y)))\n  (+ 1 (a x)))";
-    assert_eq!(traced(format!("{nested}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((b #f 4) (a #f 5) (outer #f 6) (#f #f 8) (#f #f 7))".into())));
+    assert_eq!(traced(format!("{nested}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((b #f 4) (a #f 5) (outer #f 6) (#f #f 8))".into())));
     // A loop runs in its procedure's frame and reports that procedure, at the line that failed.
     let looped = "(define (outer x)\n  (let loop ([i 0])\n    (if (< i 2)\n        (loop (+ i 1))\n        (car x))))";
-    assert_eq!(traced(format!("{looped}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((outer #f 5) (#f #f 7) (#f #f 6))".into())));
+    assert_eq!(traced(format!("{looped}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((outer #f 5) (#f #f 7))".into())));
     // A host sees which entries were inlined, and the rendered report marks them.
     reported(&format!("{once}\n(+ 1 (outer 5))"), |mc, report| {
         let seen: Vec<_> = report.trace.contexts.iter().map(|context| (context.procedure.as_deref(), context.inlined, context.top_level, context.line)).collect();

@@ -40,6 +40,10 @@ enum Task<'s> {
     At(u32),
     If,
     Seq,
+    /// Brings the variable of a guard into scope before its handler is converted.
+    Catch(Var),
+    /// Builds a guard of the variable once its body and its handler are converted. The flag says whether the guard is traced.
+    Guard(Var, bool),
     Set(Var),
     App(usize),
     Jump(Var, usize),
@@ -135,6 +139,11 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
             Task::Seq => {
                 let (second, first) = (self.pop(), self.pop());
                 self.make(Node::Seq(first, second));
+            }
+            Task::Catch(var) => _ = self.env().locals.insert(var),
+            Task::Guard(var, traced) => {
+                let (handler, body) = (self.pop(), self.pop());
+                self.make(Node::Guard(var, traced, body, handler));
             }
             Task::Set(var) => {
                 let value = self.pop();
@@ -247,6 +256,7 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
             }
             l3::Node::If(test, then, other) => todo.extend([Task::Expr(test), Task::Expr(then), Task::Expr(other), Task::If]),
             l3::Node::Seq(first, second) => todo.extend([Task::Expr(first), Task::Expr(second), Task::Seq]),
+            l3::Node::Guard(var, traced, body, handler) => todo.extend([Task::Expr(body), Task::Catch(var), Task::Expr(handler), Task::Guard(var, traced)]),
             l3::Node::Set(var, value) => {
                 let VarRef::Local(var) = self.env().resolve(var) else {
                     unreachable!("assignment conversion boxes what closures assign")

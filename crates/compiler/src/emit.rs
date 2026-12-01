@@ -16,14 +16,14 @@ use ragwort_alloc::{Arena, CollectIn, Vec as AVec};
 use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_types::vector::Vectors;
 use ragwort_vm::frame::{self, ARGS, MAX_PARAMS, Shape};
-use ragwort_vm::objects::{self, Bytecode, BytecodeFields, Closure, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
+use ragwort_vm::objects::{self, Bytecode, BytecodeFields, Closure, GuardTable, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
 use ragwort_vm::report::{Line, Scope, Table};
-use ragwort_vm::{Capture, HostDef, Intrinsic, Op, Request};
+use ragwort_vm::{Capture, GuardRange, HostDef, Intrinsic, Op, Request};
 
 use crate::allocate::{self, LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
 use crate::ir::{Inlined, Origins, Site};
-use crate::l5::{Block, Captured, Code, Function, Program, Val};
+use crate::l5::{self, Block, Captured, Code, Function, Program, Val};
 use crate::l6::{self, End, Inst, Kind};
 use crate::select;
 use crate::{CompileError, Prim, SlotOp};
@@ -248,6 +248,10 @@ impl<'a, 'gc> Module<'a, 'gc> {
             for &(_, to) in jumps.iter() {
                 targeted[starts[to.0 as usize]] = true;
             }
+            // The VM goes to a guard's handler when it catches a raise.
+            for guard in &function.guards {
+                targeted[starts[guard.handler.0 as usize]] = true;
+            }
             let mut removed = 0;
             for &(at, to) in jumps.iter() {
                 let next = starts[to.0 as usize] == at + 1 && matches!(ops[at], Op::Jump { .. } | Op::JumpIfFalse { .. });
@@ -310,10 +314,52 @@ impl<'a, 'gc> Module<'a, 'gc> {
             }
             Some(hints)
         };
-        let code = Bytecode::new(mc, mc.frozen(Box::from(ops))?, Value::VOID, mc.frozen(Box::from(captures))?, arity, self.owner, name, source, start, Value::FALSE, lines_start, lines_len, hints)?;
+        let ranges = guard_ranges(function, &selected.order, &starts, ops.len(), &places);
+        let guards = if ranges.is_empty() {
+            None
+        } else {
+            Some(GuardTable::new(mc, mc.frozen(ranges.into_boxed_slice())?)?)
+        };
+        let code = Bytecode::new(mc, mc.frozen(Box::from(ops))?, Value::VOID, mc.frozen(Box::from(captures))?, arity, self.owner, name, source, start, Value::FALSE, lines_start, lines_len, hints, guards)?;
         self.codes.push(code);
         Ok(Some(code))
     }
+}
+
+/// Returns the guard table of `function`: for each guard, the runs of emitted instructions of the blocks in its body. `order` is the
+/// order the blocks were emitted in, `starts` holds where each block starts, and `len` is the number of instructions.
+fn guard_ranges(function: &Function<'_, '_>, order: &[usize], starts: &[usize], len: usize, places: &Places<'_>) -> Vec<GuardRange> {
+    let mut ranges: Vec<GuardRange> = Vec::new();
+    let mut last = None;
+    for (i, &block) in order.iter().enumerate() {
+        let Some(index) = function.blocks[block].guard else { continue };
+        let start = starts[block] as u32;
+        let end = order.get(i + 1).map_or(len, |&next| starts[next]) as u32;
+        if start == end {
+            continue;
+        }
+        // A run that goes on from the run before it in the same guard joins it.
+        if let Some(range) = ranges.last_mut()
+            && last == Some(index)
+            && range.end == start
+        {
+            range.end = end;
+            continue;
+        }
+        let guard = function.guards[index as usize];
+        let handler = guard.handler.0 as usize;
+        let winders = match function.blocks[handler].insts.first() {
+            Some(l5::Inst::Caught { winders: Some(winders), .. }) => places.loc(*winders),
+            _ => None,
+        };
+        let winders = winders.map(|loc| match loc {
+            Loc::Reg(register) => Capture::Register(register),
+            Loc::Slot(slot) => Capture::Spill { spill: places.spill.expect("a function with a spilled value has a spill array"), slot },
+        });
+        ranges.push(GuardRange { start, end, handler: starts[handler] as u32, winders, traced: guard.traced });
+        last = Some(index);
+    }
+    ranges
 }
 
 struct Emitter<'m, 'a, 't, 'gc> {
@@ -443,12 +489,26 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.take(dst);
             }
             Kind::Closures(_) => unreachable!("a closure group is emitted by `closures`"),
+            Kind::Caught => {
+                if self.used(dst) {
+                    let target = self.target(dst);
+                    self.ops.push(Op::LoadAcc { dst: target });
+                    self.store(dst);
+                }
+            }
         }
         Ok(())
     }
 
     /// Emits an intrinsic, request or host call in its general form.
     fn prim(&mut self, dst: Val, prim: Prim, args: &[Val], spread: bool, base: u8) -> Result<(), CompileError> {
+        // `winders` has an instruction of its own, because a guard reads it.
+        if !spread && args.is_empty() && prim == Prim::Intrinsic(Intrinsic::Winders) {
+            let target = self.target(dst);
+            self.ops.push(Op::LoadWinders { dst: target });
+            self.store(dst);
+            return Ok(());
+        }
         if !spread && let Prim::Intrinsic(intrinsic) = prim {
             // An intrinsic with up to three arguments reads them from any registers.
             let op = match *args {
@@ -674,9 +734,6 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             End::TailPrim { prim: Prim::Request(request), args, spread } => {
                 let count = args.len() as u8;
                 match (self.stage(self.places.first, None, args, false), spread) {
-                    // A guard continuation retains its caller frame; invoking it from that frame allows the VM
-                    // to reuse the existing handler in place without creating a new prompt.
-                    (Some(base), false) if matches!(request, Request::Guard | Request::GuardQuiet) => self.ops.extend([Op::CallRequest { base, args: count, request }, Op::ReturnReceived]),
                     (Some(base), false) if request == Request::Collect => self.ops.extend([Op::Call { base, args: count - 1 }, Op::LoadValues { dst: SCRATCH }, Op::Return { src: SCRATCH }]),
                     (Some(base), false) if request == Request::Receive => self.ops.extend([Op::Call { base: base + 1, args: count - 2 }, Op::TailCallReceived { base }]),
                     (Some(base), false) => self.ops.push(Op::TailCallRequest { base, args: count, request }),

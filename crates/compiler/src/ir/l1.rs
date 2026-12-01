@@ -11,6 +11,8 @@ language! {
         Quote(value: Value<'gc>),
         Ref(var: Var),
         If(test: Id<'id>, then: Id<'id>, other: Id<'id>),
+        /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced.
+        Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),
         Let(binds: Span<'id, (Var, Id<'id>)>, body: Id<'id>),
         Letrec(binds: Span<'id, (Var, Id<'id>)>, body: Id<'id>),
         Set(var: Var, value: Id<'id>),
@@ -21,7 +23,7 @@ language! {
     }
     functions functions: Function<'id>, Fun, function, body body;
     lists { ids: Id<'id>, binds: (Var, Id<'id>), vars: Var }
-    leaves { Value<'gc>, Var, Prim }
+    leaves { Value<'gc>, Var, Prim, bool }
 }
 
 impl<'id, 'gc> Children<'id, 'gc> for (Var, Id<'id>) {

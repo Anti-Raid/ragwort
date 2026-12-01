@@ -11,6 +11,12 @@
 //! continuation marks (such as a function call, VM request, or host call) remains a tail call when in tail
 //! position. In contrast, intrinsics and memory reads cannot capture continuations; in tail position, they
 //! are lowered into an instruction followed by an explicit [`End::Return`].
+//!
+//! A guard becomes blocks of its own. The block before it ends with [`End::Guard`], which goes on to the first block of the body.
+//! Every block that the body's code is in is marked with the guard (see [`BlockData::guard`]). The handler is a block that only the
+//! block before the guard goes to. It starts with [`Inst::Caught`], which receives the raised value. The VM goes there when a raise
+//! in the body is caught. So the handler can read only values made before the guard, and the register allocator keeps those values
+//! in place across the whole body.
 
 use std::fmt;
 use std::iter;
@@ -23,6 +29,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::ir::l4::{Bind, Fun, Id, JoinCode, L4, Node, Span};
 use crate::ir::{UpvalSource, VarRef};
 use crate::{CompileError, Prim, SlotOp, Var};
+use ragwort_vm::Intrinsic;
 
 #[cfg(test)]
 #[path = "tests/l5.rs"]
@@ -72,6 +79,25 @@ pub(crate) struct Function<'a, 'gc> {
     pub(crate) blocks: Vec<'a, BlockData<'a, 'gc>>,
     /// The total number of SSA values allocated in this function. All valid `Val` IDs are strictly less than this.
     pub(crate) values: u32,
+    /// The guards of the function. [`BlockData::guard`] numbers them.
+    pub(crate) guards: Vec<'a, Guard>,
+}
+
+/// A guard of a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Guard {
+    /// The block that catches a raise in the guard's body. It starts with [`Inst::Caught`].
+    pub(crate) handler: Block,
+    /// Whether a value that the guard catches gets a traceback when it is raised.
+    pub(crate) traced: bool,
+}
+
+impl Function<'_, '_> {
+    /// Returns the handler that catches a raise in block `block`, if the block is in the body of a guard.
+    pub(crate) fn handler_of(&self, block: usize) -> Option<Block> {
+        let guard = self.blocks[block].guard?;
+        Some(self.guards[guard as usize].handler)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +109,8 @@ pub(crate) struct BlockData<'a, 'gc> {
     pub(crate) end: End<'a>,
     /// The source site of `end`.
     pub(crate) end_site: u32,
+    /// The innermost guard whose body the block is in, as an index of [`Function::guards`].
+    pub(crate) guard: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +124,9 @@ pub(crate) enum Inst<'a, 'gc> {
     /// Instantiates closures for each entry in `codes` and binds them to `dsts`. All closure objects
     /// are allocated before environment captures are resolved, enabling mutual recursion.
     Closures { dsts: Vec<'a, Val>, codes: Vec<'a, Code<'a>> },
+    /// Receives the value that a guard caught. It is the first instruction of the guard's handler. `winders` holds the
+    /// `dynamic-wind` state at the start of the guard. It is `None` if the body makes no call, as then the state cannot change.
+    Caught { dst: Val, winders: Option<Val> },
 }
 
 /// The specification for instantiating a closure: the index of its underlying [`Function`] in the
@@ -121,12 +152,15 @@ pub(crate) enum End<'a> {
     TailCall { f: Val, args: Vec<'a, Val> },
     /// A VM request or host function invocation occurring in tail position.
     TailPrim { prim: Prim, args: Vec<'a, Val>, spread: bool },
+    /// Starts a guard: goes on to `body`, the first block of its body. `handler` is the guard's handler. It is a successor of
+    /// this block only.
+    Guard { body: Block, handler: Block },
 }
 
 impl Inst<'_, '_> {
     pub(crate) fn defs(&self) -> &[Val] {
         match self {
-            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } => std::slice::from_ref(dst),
+            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } => std::slice::from_ref(dst),
             Inst::Closures { dsts, .. } => dsts,
         }
     }
@@ -141,6 +175,7 @@ impl Inst<'_, '_> {
     pub(crate) fn each_use(&self, mut visit: impl FnMut(Val)) {
         match self {
             Inst::Const(..) | Inst::Upvalue(..) => {}
+            Inst::Caught { winders, .. } => winders.iter().for_each(|&value| visit(value)),
             Inst::Prim { args, .. } => args.iter().for_each(|&value| visit(value)),
             Inst::Call { f: callee, args, .. } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
             Inst::Closures { codes, .. } => {
@@ -157,6 +192,7 @@ impl Inst<'_, '_> {
     pub(crate) fn each_use_mut(&mut self, mut visit: impl FnMut(&mut Val)) {
         match self {
             Inst::Const(..) | Inst::Upvalue(..) => {}
+            Inst::Caught { winders, .. } => winders.iter_mut().for_each(visit),
             Inst::Prim { args, .. } => args.iter_mut().for_each(visit),
             Inst::Call { f: callee, args, .. } => iter::once(callee).chain(args).for_each(visit),
             Inst::Closures { codes, .. } => {
@@ -175,6 +211,7 @@ impl End<'_> {
         let to = match self {
             End::Jump(to, _) => [Some(*to), None],
             End::Branch { then, other, .. } => [Some(*then), Some(*other)],
+            End::Guard { body, handler } => [Some(*body), Some(*handler)],
             End::Return(_) | End::TailCall { .. } | End::TailPrim { .. } => [None, None],
         };
         to.into_iter().flatten()
@@ -192,6 +229,7 @@ impl End<'_> {
             End::Jump(_, args) | End::TailPrim { args, .. } => args.iter().for_each(|&value| visit(value)),
             End::Branch { test, .. } | End::Return(test) => visit(*test),
             End::TailCall { f: callee, args } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
+            End::Guard { .. } => {}
         }
     }
 
@@ -201,6 +239,7 @@ impl End<'_> {
             End::Jump(_, args) | End::TailPrim { args, .. } => args.iter_mut().for_each(visit),
             End::Branch { test, .. } | End::Return(test) => visit(test),
             End::TailCall { f: callee, args } => iter::once(callee).chain(args).for_each(visit),
+            End::Guard { .. } => {}
         }
     }
 }
@@ -261,6 +300,7 @@ struct Building<'a, 'gc> {
     sites: std::vec::Vec<u32>,
     end: Option<End<'a>>,
     end_site: u32,
+    guard: Option<u32>,
 }
 
 /// The continuation context for an expression's result: either continuing sequentially within the
@@ -312,6 +352,9 @@ struct Builder<'a, 't, 'id, 'gc> {
     /// The SSA value produced by the most recently lowered expression, or `None` if control diverged
     /// (e.g. jumped or returned). This value is consumed by the subsequent task on the work stack.
     ret: Option<Val>,
+    guards: std::vec::Vec<Guard>,
+    /// The innermost guard whose body is being lowered. New blocks are in it.
+    guard: Option<u32>,
 }
 
 /// A step in lowering a function: either initiating lowering of an expression or continuing execution
@@ -326,6 +369,9 @@ enum Task<'a, 'id> {
     /// Merges the control flow of both arms of an `if` expression, reconciling their return values
     /// and any updated local variable bindings.
     Else { x: Option<Val>, end_a: Block, env_a: std::vec::Vec<Val>, vars: std::vec::Vec<Var> },
+    /// Lowers the handler of a guard once its body is lowered. `block` is the handler's block, and `outer` the guard around the
+    /// guard. `vars` and `before` are the mutated variables and their values at the start of the guard, as for [`Task::Then`].
+    Caught { var: Var, winders: Option<Val>, handler: Id<'id>, block: Block, outer: Option<u32>, ctx: Ctx, vars: std::vec::Vec<Var>, before: std::vec::Vec<Val> },
     /// Lowers the trailing expression of a sequence (`Seq`) after evaluating the leading expression.
     Seq(Id<'id>, Ctx),
     Bind(Rest<'id>),
@@ -380,7 +426,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
 
     fn block(&mut self, params: Vec<'a, Val>) -> Block {
         let block = Block(u32::try_from(self.blocks.len()).expect("fewer than 2^32 blocks"));
-        self.blocks.push(Building { params, insts: self.arena.vec(), sites: std::vec::Vec::new(), end: None, end_site: 0 });
+        self.blocks.push(Building { params, insts: self.arena.vec(), sites: std::vec::Vec::new(), end: None, end_site: 0, guard: self.guard });
         block
     }
 
@@ -452,7 +498,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             refused: formals.refused,
             rest: None,
             upvalues,
-            blocks: vec![Building { params: arena.vec(), insts: arena.vec(), sites: std::vec::Vec::new(), end: None, end_site: 0 }],
+            blocks: vec![Building { params: arena.vec(), insts: arena.vec(), sites: std::vec::Vec::new(), end: None, end_site: 0, guard: None }],
             site: 0,
             cur: Block(0),
             next: 0,
@@ -465,6 +511,8 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             this: Val(0),
             todo: vec![Task::Expr(body, Ctx::Tail)],
             ret: None,
+            guards: std::vec::Vec::new(),
+            guard: None,
         };
         builder.this = builder.fresh();
         builder.params = formals.params.iter().map(|&param| builder.bind(param)).collect_in(arena);
@@ -479,9 +527,11 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             sites: block.sites,
             end: block.end.expect("every block made ends"),
             end_site: block.end_site,
+            guard: block.guard,
         });
         let (id, this, params, optional, refused, rest, upvalues) = (self.id, self.this, self.params, self.optional, self.refused, self.rest, self.upvalues);
-        Function { id, this, params, optional, refused, rest, upvalues, blocks: blocks.collect_in(self.arena), values: self.next }
+        let guards = self.guards.into_iter().collect_in(self.arena);
+        Function { id, this, params, optional, refused, rest, upvalues, blocks: blocks.collect_in(self.arena), values: self.next, guards }
     }
 
     /// Drives lowering until the function is complete, or until compilation pauses because the code
@@ -512,6 +562,16 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                     self.todo.push(Task::Expr(other, ctx));
                 }
                 Task::Else { x: value_a, end_a, env_a, vars } => self.meet(value_a, end_a, &env_a, &vars),
+                Task::Caught { var, winders, handler, block, outer, ctx, vars, before } => {
+                    self.guard = outer;
+                    let (value_a, end_a, env_a) = (self.ret, self.cur, self.snapshot(vars.len()));
+                    self.restore(&vars, &before);
+                    self.cur = block;
+                    let caught = self.def(|dst| Inst::Caught { dst, winders });
+                    self.bind_to(var, caught);
+                    self.todo.push(Task::Else { x: value_a, end_a, env_a, vars });
+                    self.todo.push(Task::Expr(handler, ctx));
+                }
                 Task::Seq(trailing, ctx) => {
                     if self.ret.is_some() {
                         self.todo.push(Task::Expr(trailing, ctx));
@@ -624,6 +684,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             }
             (Node::Join(scope, codes), _) => self.join(codes, scope, ctx),
             (Node::Jump(id, args), _) => self.jump(id, args)?,
+            (Node::Guard(var, traced, body, handler), _) => self.guard(var, traced, body, handler, ctx),
             (Node::App(callee, args), _) => {
                 self.todo.push(Task::Callee { args, tail: ctx == Ctx::Tail, site: self.site });
                 self.todo.push(Task::Expr(callee, Ctx::Value));
@@ -648,6 +709,34 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             (Node::ApplyIntrinsic(prim, args), Ctx::Value) => self.args(args, None, Use::Prim(prim, true)),
         }
         Ok(())
+    }
+
+    /// Lowers a guard. The current block ends with [`End::Guard`]. The body is lowered for its value, in blocks of the new guard. In
+    /// tail position, the body's value is returned. The handler is lowered in `ctx`, after the body.
+    fn guard(&mut self, var: Var, traced: bool, body: Id<'id>, handler: Id<'id>, ctx: Ctx) {
+        let arena = self.arena;
+        // Only a call can change the `dynamic-wind` state. The VM restores the state from this value when it catches a raise.
+        let winders = if makes_calls(self.tree, body) {
+            let args = arena.vec();
+            Some(self.def(|dst| Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::Winders), args, spread: false }))
+        } else {
+            None
+        };
+        let outer = self.guard;
+        let block = self.block(arena.vec());
+        let index = u32::try_from(self.guards.len()).expect("fewer than 2^32 guards");
+        self.guards.push(Guard { handler: block, traced });
+        self.guard = Some(index);
+        let first = self.block(arena.vec());
+        self.end(End::Guard { body: first, handler: block });
+        let vars = self.assigned.clone();
+        let before = self.snapshot(vars.len());
+        self.cur = first;
+        self.todo.push(Task::Caught { var, winders, handler, block, outer, ctx, vars, before });
+        if ctx == Ctx::Tail {
+            self.todo.push(Task::Return);
+        }
+        self.todo.push(Task::Expr(body, Ctx::Value));
     }
 
     /// Lowers `expr` strictly for its side effects, discarding its value before continuing with the next task.
@@ -918,6 +1007,11 @@ fn order<'a, 'id>(arena: &'a Arena, tree: &L4<'id, '_>, args: &[Id<'id>], params
     Some(order)
 }
 
+/// Returns whether `expr` calls a procedure, a request or a host procedure in its own frame.
+fn makes_calls<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
+    tree.frame(expr).any(|id| matches!(tree[id], Node::App(..) | Node::Intrinsic(Prim::Request(_) | Prim::Host(_), _) | Node::ApplyIntrinsic(Prim::Request(_) | Prim::Host(_), _)))
+}
+
 /// Determines whether `expr` is pure and side-effect free, allowing its evaluation order to be reordered
 /// relative to other pure expressions.
 pub(crate) fn reorderable<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
@@ -1052,11 +1146,12 @@ pub(crate) fn verify_function(checked: &Function<'_, '_>, before: &[Function<'_,
                 End::Jump(_, args) if args.len() != target.params.len() => {
                     return Err(format!("b{block_index} jumps to {to} with {} values, not {}", args.len(), target.params.len()));
                 }
-                End::Branch { .. } if !target.params.is_empty() => return Err(format!("b{block_index} branches to {to}, which takes parameters")),
+                End::Branch { .. } | End::Guard { .. } if !target.params.is_empty() => return Err(format!("b{block_index} branches to {to}, which takes parameters")),
                 _ => {}
             }
         }
     }
+    verify_guards(checked, &preds)?;
     let idom = dominators(&checked.blocks, &preds)?;
     // The register allocator processes blocks in topological/dominator order; every block must appear
     // after its immediate dominator (`idom[b] < b`).
@@ -1097,6 +1192,40 @@ pub(crate) fn verify_function(checked: &Function<'_, '_>, before: &[Function<'_,
         }
         for value in block.end.uses() {
             defs.check(&idom, value, block_index, block.insts.len() + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks the guards of `checked`. A guard's handler starts with [`Inst::Caught`], and only the block that starts the guard goes
+/// to it. The body is in the guard, and the handler in the guard around it. `Caught` is nowhere else.
+#[cfg(any(debug_assertions, test))]
+fn verify_guards(checked: &Function<'_, '_>, preds: &[std::vec::Vec<usize>]) -> Result<(), String> {
+    let mut handlers = vec![false; checked.blocks.len()];
+    for (block_index, block) in checked.blocks.iter().enumerate() {
+        let End::Guard { body, handler } = block.end else { continue };
+        let (body, handler) = (body.0 as usize, handler.0 as usize);
+        let Some(guard) = checked.blocks[body].guard else {
+            return Err(format!("b{block_index} starts a guard at b{body}, which is in none"));
+        };
+        if checked.guards.get(guard as usize).map(|guard| guard.handler.0 as usize) != Some(handler) {
+            return Err(format!("b{block_index} starts a guard whose handler isn't b{handler}"));
+        }
+        if checked.blocks[handler].guard != block.guard {
+            return Err(format!("the handler b{handler} isn't in the guard of b{block_index}"));
+        }
+        if preds[handler] != [block_index] {
+            return Err(format!("the handler b{handler} is reached from more than b{block_index}"));
+        }
+        if !matches!(checked.blocks[handler].insts.first(), Some(Inst::Caught { .. })) {
+            return Err(format!("the handler b{handler} doesn't start with caught"));
+        }
+        handlers[handler] = true;
+    }
+    for (block_index, block) in checked.blocks.iter().enumerate() {
+        let start = usize::from(handlers[block_index]);
+        if block.insts.iter().skip(start).any(|inst| matches!(inst, Inst::Caught { .. })) {
+            return Err(format!("b{block_index} has caught where no handler starts"));
         }
     }
     Ok(())
@@ -1300,9 +1429,13 @@ impl<'a, 'gc> Function<'a, 'gc> {
         writeln!(formatter, ") closure {}:", self.this)?;
         for (block_index, block) in self.blocks.iter().enumerate() {
             if block.params.is_empty() {
-                writeln!(formatter, "b{block_index}:")?;
+                write!(formatter, "b{block_index}:")?;
             } else {
-                writeln!(formatter, "b{block_index}({}):", Vals(&block.params))?;
+                write!(formatter, "b{block_index}({}):", Vals(&block.params))?;
+            }
+            match block.guard {
+                Some(guard) => writeln!(formatter, " guard {guard}")?,
+                None => writeln!(formatter)?,
             }
             for inst in &block.insts {
                 match inst {
@@ -1310,6 +1443,8 @@ impl<'a, 'gc> Function<'a, 'gc> {
                     Inst::Upvalue(dst, index) => writeln!(formatter, "  {dst} = upvalue {index}")?,
                     Inst::Prim { dst, prim, args: operands, spread: applied } => writeln!(formatter, "  {dst} = {}{}{}", spread(*applied), PrimName(*prim), args(operands))?,
                     Inst::Call { dst, f: callee, args: operands } => writeln!(formatter, "  {dst} = call {callee}{}", args(operands))?,
+                    Inst::Caught { dst, winders: Some(winders) } => writeln!(formatter, "  {dst} = caught {winders}")?,
+                    Inst::Caught { dst, winders: None } => writeln!(formatter, "  {dst} = caught")?,
                     Inst::Closures { dsts, codes } => {
                         write!(formatter, "  {} = closures", Vals(dsts))?;
                         for code in codes {
@@ -1334,6 +1469,15 @@ impl<'a, 'gc> Function<'a, 'gc> {
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
                 End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", args(operands))?,
                 End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", spread(*applied), PrimName(*prim), args(operands))?,
+                End::Guard { body, handler } => {
+                    let traced = self.guards.iter().find(|guard| guard.handler == *handler).is_some_and(|guard| guard.traced);
+                    let untraced = if traced {
+                        ""
+                    } else {
+                        " no-traceback"
+                    };
+                    writeln!(formatter, "  guard {body} catch {handler}{untraced}")?;
+                }
             }
         }
         Ok(())

@@ -600,8 +600,6 @@ impl<'gc> Value<'gc> {
     pub const NIL: Self = Self::constant(8);
     /// The default continuation prompt tag. A program can hold it like any other value.
     pub const DEFAULT_TAG: Self = Self::constant(9);
-    /// The continuation mark key under which the VM keeps the installed exception handlers. A program never holds it.
-    pub const HANDLER_KEY: Self = Self::constant(10);
     /// `#none`: a value that is present and means "none". For example, a host returns it for a `null`. It is false in
     /// a conditional. See [`Value::is_false`].
     pub const NONE: Self = Self::constant(16);

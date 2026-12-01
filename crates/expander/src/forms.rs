@@ -8,7 +8,7 @@
 //! core form only if a macro from native ragwort introduced it.
 
 use ragwort_compiler::steps::Step;
-use ragwort_compiler::{Arg, CaseLambda, Core, Formal, Lambda, OptionalLambda, Prim, Var, keyword};
+use ragwort_compiler::{Arg, CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var, keyword};
 use ragwort_types::gc::Value;
 use ragwort_types::symbol::Keyword;
 use ragwort_vm::HostDef;
@@ -41,6 +41,9 @@ pub enum CoreForm {
     Block,
     Break,
     Continue,
+    Guard,
+    /// `%guard/no-traceback`.
+    GuardQuiet,
     Begin,
     CaseLambda,
     Define,
@@ -61,7 +64,7 @@ pub enum CoreForm {
 
 impl CoreForm {
     /// The names of the core forms. `quote` and `syntax` are the forms that the reader's `'` and `#'` stand for.
-    pub const NAMED: [(&'static str, CoreForm); 37] = [
+    pub const NAMED: [(&'static str, CoreForm); 39] = [
         ("%struct", CoreForm::Struct),
         ("%quote", CoreForm::Quote),
         ("%if", CoreForm::If),
@@ -81,6 +84,8 @@ impl CoreForm {
         ("%block", CoreForm::Block),
         ("%break", CoreForm::Break),
         ("%continue", CoreForm::Continue),
+        ("%guard", CoreForm::Guard),
+        ("%guard/no-traceback", CoreForm::GuardQuiet),
         ("%begin", CoreForm::Begin),
         ("%table", CoreForm::Table),
         ("%string-interpolate", CoreForm::Interpolate),
@@ -187,6 +192,21 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     _ if form == CoreForm::Break => Ok(Step::Done(Core::Break(label, Box::new(Core::Quote(Value::VOID)), span))),
                     _ => Ok(Step::Done(Core::Continue(label, span))),
                 }
+            }
+            // `(%guard name body handler)` evaluates `body`. If `body` raises a value, the guard evaluates `handler` instead, with `name` bound to the value.
+            // `(%guard/no-traceback name body handler)` does not record a traceback for a value it catches.
+            (CoreForm::Guard | CoreForm::GuardQuiet, &[name, body, handler]) => {
+                if !self.is_id(name) {
+                    return Err(self.error(ExpandErrorKind::BadSyntax, name));
+                }
+                let scope = self.tree.scopes.fresh()?;
+                let name = self.tree.with(name, scope, Op::Add)?;
+                let [handler] = <[Stx; 1]>::try_from(self.scoped(&[handler], scope)?).expect("one handler");
+                let traced = form == CoreForm::Guard;
+                Self::expr(body, move |this, body| {
+                    let var = this.local(name)?;
+                    Self::expr(handler, move |_, handler| Ok(Step::Done(Core::Guard(Box::new(Guard { var, body, handler, traced })))))
+                })
             }
             (CoreForm::Begin, &[_, ..]) => sequence(self, items[1..].to_vec(), Wrap::None),
             (CoreForm::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),

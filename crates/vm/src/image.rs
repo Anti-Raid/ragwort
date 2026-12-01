@@ -14,7 +14,7 @@ use ragwort_types::wire::{Malformed, Reader, Wire, Writer, mix, shape_of};
 use crate::objects::Vm;
 use crate::syntax_case::{Item, Pattern, PatternShape, Repeat, Template, TemplateShape};
 use crate::report::{Failure, Table};
-use crate::{Capture, HostDef, Intrinsic, Op, PrinterDef, Request};
+use crate::{Capture, GuardRange, HostDef, Intrinsic, Op, PrinterDef, Request};
 
 /// A combined hash of the serialized layout (wire shape) of all VM structures, used as a schema stamp to validate image compatibility upon loading.
 pub const SHAPE: u64 = {
@@ -23,6 +23,7 @@ pub const SHAPE: u64 = {
         Intrinsic::SHAPE,
         Request::SHAPE,
         Capture::SHAPE,
+        GuardRange::SHAPE,
         Failure::SHAPE,
         Table::SHAPE,
         <&'static HostDef>::SHAPE,
@@ -133,6 +134,7 @@ pub fn kinds() -> Vec<Kind> {
     vec![
         Kind::of::<Box<[Op]>>(),
         Kind::of::<Box<[Capture]>>(),
+        Kind::of::<Box<[GuardRange]>>(),
         Kind::of::<Box<[&'static HostDef]>>(),
         Kind::of::<&'static PrinterDef>(),
         Kind::of::<Failure>(),

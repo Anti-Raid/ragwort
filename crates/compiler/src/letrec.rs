@@ -82,6 +82,10 @@ pub(crate) fn fix_letrec<'s, 'id, 'gc>(mc: &Mutation<'gc>, from: &L1<'s, 'gc>, r
                         let [test, consequent, other] = last(&mut vals, 3)[..] else { unreachable!() };
                         Node::If(test, consequent, other)
                     }
+                    l1::Node::Guard(var, traced, ..) => {
+                        let [body, handler] = last(&mut vals, 2)[..] else { unreachable!() };
+                        Node::Guard(var, traced, body, handler)
+                    }
                     l1::Node::Set(var, _) => Node::Set(var, last(&mut vals, 1)[0]),
                     l1::Node::App(_, args) => {
                         let mut all = last(&mut vals, from[args].len() + 1);
