@@ -2076,6 +2076,7 @@ fn rg_loops_and_blocks_jump_by_name() {
         ("(rg/block b (+ 1 (rg/break b 2)))", "(rg/break b 2)"),
         ("(rg/block b (rg/continue b))", "(rg/continue b)"),
         ("(rg/loop l (guard (e (#t 1)) (rg/break l 2)))", "(rg/break l 2)"),
+        ("(rg/loop l (rg/guard e (rg/break l 2) 1))", "(rg/break l 2)"),
     ];
     for (text, jump) in jumps {
         match eval_in(&mut arena(), text) {
@@ -3196,6 +3197,21 @@ fn guards_are_code_of_their_procedure() {
     let resumed = "(define co (make-coroutine (lambda () (guard (e (#t (list 'caught e))) (co/yield 1) (raise 'late)))))
                    (let* ([first (co/resume co)] [second (co/resume co)]) (list first second))";
     assert_eq!(eval(resumed), "(1 (caught late))");
+}
+
+#[test]
+fn rg_guard_is_the_core_form() {
+    assert_eq!(eval("(rg/guard e (car 5) (error-object-kind e))"), "wrong-type");
+    assert_eq!(eval("(rg/guard e 5 'no)"), "5");
+    // The handler's value is the guard's value. Nothing is raised again.
+    assert_eq!(eval("(rg/guard e (raise 'x) (list 'got e))"), "(got x)");
+    // A raise in the handler goes to the guard outside it.
+    assert_eq!(eval("(rg/guard a (rg/guard b (raise 1) (raise (+ b 1))) (list 'outer a))"), "(outer 2)");
+    assert_eq!(eval("(rg/guard e (car 5) (null? (error-object-traceback e)))"), "#f");
+    assert_eq!(eval("(rg/guard e #:no-traceback (car 5) (error-object-traceback e))"), "()");
+    assert_eq!(error("(rg/guard e 1)"), (BadSyntax, "(rg/guard e 1)"));
+    assert_eq!(error("(rg/guard e #:other 1 2)"), (BadSyntax, "(rg/guard e #:other 1 2)"));
+    assert_eq!(error("(rg/guard 5 1 2)").0, BadSyntax);
 }
 
 #[test]

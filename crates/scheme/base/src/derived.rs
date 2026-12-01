@@ -177,6 +177,16 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let head = self.core_id(form, stx)?;
                 self.list(&[&[head], args].concat(), stx)
             }
+            // `(rg/guard var body handler)` evaluates `body`. If `body` raises a value, it evaluates `handler` instead, with `var` bound to the value.
+            // Unlike `guard`, it has no clauses and raises nothing again. `(rg/guard var #:no-traceback body handler)` records no traceback.
+            (Macro::RgGuard, &[var, body, handler]) => {
+                let head = self.core_id("%guard", stx)?;
+                self.list(&[head, var, body, handler], stx)
+            }
+            (Macro::RgGuard, &[var, option, body, handler]) if self.keyword_name(option).as_deref() == Some("no-traceback") => {
+                let head = self.core_id("%guard/no-traceback", stx)?;
+                self.list(&[head, var, body, handler], stx)
+            }
             (Macro::Quasiquote, &[template]) => match steps::run(self, (template, 0), Self::quasi)? {
                 Some(built) => Ok(built),
                 None => self.quoted(template, stx),

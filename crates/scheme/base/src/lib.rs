@@ -4,7 +4,7 @@
 //! The expander handles `quote`, `if`, `lambda`, `case-lambda`, `define`, `set!`, `begin`, `let`, `letrec` and
 //! `letrec*` directly. Named `let`, `let*`, `and`, `or`, `when`, `unless`, `cond`, `case`, `do`,
 //! `quasiquote`, `guard`, `match`, `struct-copy`, `with-continuation-mark`, `let/cc`, `let/ec`, `let/1cc`, `rg/block`,
-//! `rg/loop`, `rg/break`, `rg/continue`, `syntax-rules` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
+//! `rg/loop`, `rg/break`, `rg/continue`, `rg/guard`, `syntax-rules` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
 //! in the same way as the macros that a program defines.
 //!
 //! `case-lambda` makes a procedure with several clauses, as in R7RS: `(case-lambda [(a) ...] [(a b . more) ...])`. A call runs the first
