@@ -158,6 +158,27 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 };
                 self.build(stx, procedure, &[&[lambda]])
             }
+            // `(rg/loop name body ...)` runs its body again and again. `(rg/block name body ...)` runs it once. `(rg/break name)` or
+            // `(rg/break name value)` leaves the loop or block of that name, and `(rg/continue name)` starts the loop's next round. Each is
+            // the core form of the same name, so a jump is always a jump. A break inside a lambda within its loop is an error.
+            (Macro::Block | Macro::Loop, &[name, ref body @ ..]) if !body.is_empty() => {
+                let form = if kind == Macro::Loop {
+                    "%loop"
+                } else {
+                    "%block"
+                };
+                let head = self.core_id(form, stx)?;
+                self.list(&[&[head, name], body].concat(), stx)
+            }
+            (Macro::Break, &[_]) | (Macro::Break, &[_, _]) | (Macro::Continue, &[_]) => {
+                let form = if kind == Macro::Break {
+                    "%break"
+                } else {
+                    "%continue"
+                };
+                let head = self.core_id(form, stx)?;
+                self.list(&[&[head], args].concat(), stx)
+            }
             (Macro::Quasiquote, &[template]) => match steps::run(self, (template, 0), Self::quasi)? {
                 Some(built) => Ok(built),
                 None => self.quoted(template, stx),

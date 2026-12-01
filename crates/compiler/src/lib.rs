@@ -281,13 +281,14 @@ pub enum Core<'gc> {
     /// The loop runs in the frame of the procedure that contains it. Variables that the body assigns stay in registers, unless a closure captures them.
     Loop(Var, Box<Core<'gc>>),
     /// Leaves the loop or block with this label. The loop or block evaluates to the value. A front end that has no value for it passes
-    /// `#<void>`. See [`Core::Loop`].
+    /// `#<void>`. See [`Core::Loop`]. The span covers the form in the source, and locates the error if the `Break` is in a place where it
+    /// cannot be.
     ///
     /// The value is evaluated where the loop or block would leave its value. If that is the tail position of a procedure, the value is in
     /// tail position too, and several values pass through.
-    Break(Var, Box<Core<'gc>>),
-    /// Starts the next round of the loop with this label. See [`Core::Loop`].
-    Continue(Var),
+    Break(Var, Box<Core<'gc>>, SyntaxSpan<'gc>),
+    /// Starts the next round of the loop with this label. See [`Core::Loop`]. The span is as for [`Core::Break`].
+    Continue(Var, SyntaxSpan<'gc>),
     /// A block. The body is evaluated once. The block evaluates to the value of the body, or to the value of a [`Core::Break`] of the
     /// block.
     ///
@@ -310,7 +311,7 @@ pub enum Core<'gc> {
 
 impl Core<'_> {
     fn is_leaf(&self) -> bool {
-        matches!(self, Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_))
+        matches!(self, Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..))
     }
 
     /// Extracts non-leaf child expressions from `self` and pushes them onto `out`, replacing them with leaf placeholder nodes.
@@ -321,8 +322,8 @@ impl Core<'_> {
             }
         }
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
-            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body) => take(body, out),
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
+            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body, _) => take(body, out),
             Core::Unfolded(unfolded) => take(&mut unfolded.body, out),
             Core::If(test, consequent, other) => [test, consequent, other].into_iter().for_each(|part| take(part, out)),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
@@ -354,8 +355,8 @@ impl<'gc> Core<'gc> {
     /// Pushes the child expressions of `self` onto `out`. Leaves are pushed too. See [`Core::assigned_names`].
     pub(crate) fn parts<'c>(&'c self, out: &mut std::vec::Vec<&'c Self>) {
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
-            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body) => out.push(body),
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
+            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body, _) => out.push(body),
             Core::Unfolded(unfolded) => out.push(&unfolded.body),
             Core::If(test, consequent, other) => out.extend([&**test, &**consequent, &**other]),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
@@ -384,8 +385,8 @@ impl<'gc> Core<'gc> {
     /// Pushes the child expressions of `self` onto `out`, in the order of [`Core::parts`].
     pub(crate) fn parts_mut<'c>(&'c mut self, out: &mut std::vec::Vec<&'c mut Self>) {
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
-            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body) => out.push(body),
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
+            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body, _) => out.push(body),
             Core::Unfolded(unfolded) => out.push(&mut unfolded.body),
             Core::If(test, consequent, other) => out.extend([&mut **test, &mut **consequent, &mut **other]),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
@@ -443,10 +444,10 @@ impl<'gc> Core<'gc> {
             Core::Ref(place) => Core::Ref(*place),
             Core::Import(import) => Core::Import(*import),
             Core::Global(name, span) => Core::Global(*name, *span),
-            Core::Continue(label) => Core::Continue(*label),
+            Core::Continue(label, span) => Core::Continue(*label, *span),
             Core::Loop(label, _) => Core::Loop(*label, void()),
             Core::Block(label, _) => Core::Block(*label, void()),
-            Core::Break(label, _) => Core::Break(*label, void()),
+            Core::Break(label, _, span) => Core::Break(*label, void(), *span),
             Core::Unfolded(unfolded) => Core::Unfolded(Unfolded { name: unfolded.name, origin: unfolded.origin, body: void(), at: unfolded.at }),
             Core::If(..) => Core::If(void(), void(), void()),
             Core::Let(binds, _) => Core::Let(binds.iter().map(|&(var, _)| (var, Core::Quote(Value::VOID))).collect(), void()),
@@ -560,8 +561,8 @@ pub enum CompileError {
     Import(module::Unusable),
     /// A module-level name is used incorrectly. The name is at bytes `start..end` of its source.
     Global { kind: GlobalError, start: u32, end: u32 },
-    /// A [`Core::Break`] or [`Core::Continue`] of the loop or block with this label is in a place where it cannot be. Either no loop or block with the label encloses it in the same procedure, it is in a part of the body that is evaluated for its value, or it is a `Continue` of a block. See [`Core::Loop`].
-    Jump(Var),
+    /// A [`Core::Break`] or [`Core::Continue`] of the loop or block with this label is in a place where it cannot be. Either no loop or block with the label encloses it in the same procedure, it is in a part of the body that is evaluated for its value, or it is a `Continue` of a block. See [`Core::Loop`]. The form is at bytes `start..end` of its source.
+    Jump { label: Var, start: u32, end: u32 },
     OutOfMemory,
 }
 
@@ -602,7 +603,7 @@ impl fmt::Display for CompileError {
             Self::TooManyOptional(id) => write!(formatter, "lambda {id} has more optional parameters than parameters"),
             Self::Formals(id) => write!(formatter, "lambda {id} repeats a keyword, or has a required parameter after an optional one"),
             Self::SameKeyword => write!(formatter, "duplicate keyword argument in call"),
-            Self::Jump(label) => write!(formatter, "break or continue for loop {} outside loop or in value position", label.0),
+            Self::Jump { .. } => write!(formatter, "break or continue where a value is needed, or continue of a block"),
             Self::Arity { prim: Prim::Intrinsic(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),
             Self::Arity { prim: Prim::Request(request), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", request.name()),
             Self::Arity { prim: Prim::Host(host), expected, got } => write!(formatter, "wrong number of arguments to host function {} ({expected}, got {got})", host.name),

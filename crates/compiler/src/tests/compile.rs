@@ -2152,11 +2152,11 @@ fn loop_<'gc>(label: u32, body: Core<'gc>) -> Core<'gc> {
 }
 
 fn break_<'gc>(label: u32) -> Core<'gc> {
-    Core::Break(Var(label), Box::new(Core::Quote(Value::VOID)))
+    Core::Break(Var(label), Box::new(Core::Quote(Value::VOID)), SyntaxSpan::default())
 }
 
 fn continue_<'gc>(label: u32) -> Core<'gc> {
-    Core::Continue(Var(label))
+    Core::Continue(Var(label), SyntaxSpan::default())
 }
 
 fn less<'gc>(a: Core<'gc>, b: Core<'gc>) -> Core<'gc> {
@@ -2276,20 +2276,20 @@ fn lambdas_in_a_loop_capture_and_cannot_jump() {
         let_(vec![(0, q(0)), (1, Core::Quote(Value::NULL))], seq(2, loop_(10, body), sum))
     }
     assert_eq!(number(capturing), Ok(210));
-    assert_eq!(error(|_| loop_(10, seq(1, app(lambda(&[], None, break_(10)), vec![]), break_(10)))), CompileError::Jump(Var(10)));
-    assert_eq!(error(|_| loop_(10, seq(1, lambda(&[], None, loop_(11, continue_(10))), break_(10)))), CompileError::Jump(Var(10)));
+    assert_eq!(error(|_| loop_(10, seq(1, app(lambda(&[], None, break_(10)), vec![]), break_(10)))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
+    assert_eq!(error(|_| loop_(10, seq(1, lambda(&[], None, loop_(11, continue_(10))), break_(10)))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
 }
 
 /// A break or a continue outside its loop, or in a part that is evaluated for its value, does not compile.
 #[test]
 fn misplaced_jumps_dont_compile() {
-    assert_eq!(error(|_| break_(10)), CompileError::Jump(Var(10)));
-    assert_eq!(error(|_| seq(1, loop_(10, break_(10)), continue_(10))), CompileError::Jump(Var(10)));
-    assert_eq!(error(|_| loop_(10, continue_(11))), CompileError::Jump(Var(11)));
-    assert_eq!(error(|_| loop_(10, add(q(1), break_(10)))), CompileError::Jump(Var(10)));
-    assert_eq!(error(|_| loop_(10, when(continue_(10), q(1), break_(10)))), CompileError::Jump(Var(10)));
-    assert_eq!(error(|_| let_(vec![(0, q(0))], loop_(10, set(0, break_(10))))), CompileError::Jump(Var(10)));
-    assert_eq!(error(|_| let_(vec![(0, q(0))], loop_(10, app(var(0), vec![break_(10)])))), CompileError::Jump(Var(10)));
+    assert_eq!(error(|_| break_(10)), CompileError::Jump { label: Var(10), start: 0, end: 0 });
+    assert_eq!(error(|_| seq(1, loop_(10, break_(10)), continue_(10))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
+    assert_eq!(error(|_| loop_(10, continue_(11))), CompileError::Jump { label: Var(11), start: 0, end: 0 });
+    assert_eq!(error(|_| loop_(10, add(q(1), break_(10)))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
+    assert_eq!(error(|_| loop_(10, when(continue_(10), q(1), break_(10)))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
+    assert_eq!(error(|_| let_(vec![(0, q(0))], loop_(10, set(0, break_(10))))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
+    assert_eq!(error(|_| let_(vec![(0, q(0))], loop_(10, app(var(0), vec![break_(10)])))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
     // A label is a variable of its own.
     assert_eq!(error(|_| loop_(10, loop_(10, break_(10)))), CompileError::Rebound(Var(10)));
     assert_eq!(error(|_| let_(vec![(10, q(0))], loop_(10, break_(10)))), CompileError::Rebound(Var(10)));
@@ -2300,7 +2300,7 @@ fn block_<'gc>(label: u32, body: Core<'gc>) -> Core<'gc> {
 }
 
 fn break_with<'gc>(label: u32, value: Core<'gc>) -> Core<'gc> {
-    Core::Break(Var(label), Box::new(value))
+    Core::Break(Var(label), Box::new(value), SyntaxSpan::default())
 }
 
 fn call_cc<'gc>(procedure: Core<'gc>) -> Core<'gc> {
@@ -2324,9 +2324,9 @@ fn blocks_evaluate_to_the_value_of_a_break() {
     // The value of a break is in tail position, and can itself break.
     assert_eq!(number(|_| block_(20, seq(1, block_(10, break_with(10, when(eq(q(1), q(1)), break_with(20, q(6)), q(2)))), q(4)))), Ok(6));
     // A continue cannot name a block, and a loop or block used as a value hides the loops around it.
-    assert_eq!(error(|_| loop_(11, block_(10, continue_(10)))), CompileError::Jump(Var(10)));
-    assert_eq!(error(|_| loop_(10, add(q(100), loop_(11, break_(10))))), CompileError::Jump(Var(10)));
-    assert_eq!(error(|_| block_(10, add(q(100), block_(11, break_with(10, q(1)))))), CompileError::Jump(Var(10)));
+    assert_eq!(error(|_| loop_(11, block_(10, continue_(10)))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
+    assert_eq!(error(|_| loop_(10, add(q(100), loop_(11, break_(10))))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
+    assert_eq!(error(|_| block_(10, add(q(100), block_(11, break_with(10, q(1)))))), CompileError::Jump { label: Var(10), start: 0, end: 0 });
 }
 
 /// A `call/cc` whose continuation is only called where a break could be becomes a block. Other uses keep the `call/cc`.

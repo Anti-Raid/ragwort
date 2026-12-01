@@ -51,6 +51,10 @@ pub enum LowerErrorKind {
     Arity { expected: ragwort_vm::ExpectedArity, got: u32 },
     /// A `%break` or `%continue` named a loop that is not around it.
     Label,
+    /// A `%break` or `%continue` names a loop around a lambda that it is in. A jump cannot leave a procedure.
+    LabelInLambda,
+    /// A `%break` or `%continue` is where a value is needed, as in an argument, or a `%continue` names a block. The compiler finds it.
+    Jump,
     /// The code used syntax that native ragwort does not have, such as a quasiquote outside a quoted datum.
     Unsupported,
     /// An identifier had two candidate bindings, and neither binding's scope set was a subset of the other's.
@@ -102,10 +106,15 @@ impl LowerError {
         Self { kind, start: span.start(), end: span.end() }
     }
 
-    /// Converts `error` into a lowering error if `error` is a [`CompileError::Global`], and returns `None` otherwise.
+    /// Converts `error` into a lowering error if `error` is a [`CompileError::Global`] or a [`CompileError::Jump`], and returns `None`
+    /// otherwise.
     ///
     /// The lowerer does not resolve module-level names. The compiler does, so the compiler is where an unbound or immutable name is found. The error carries the span that the lowerer gave the name.
+    /// The compiler is also where a jump in the wrong place is found.
     pub fn located(error: CompileError) -> Option<Self> {
+        if let CompileError::Jump { start, end, .. } = error {
+            return Some(Self { kind: LowerErrorKind::Jump, start, end });
+        }
         let CompileError::Global { kind, start, end } = error else { return None };
         let kind = match kind {
             GlobalError::Unbound => LowerErrorKind::Unbound,
@@ -139,6 +148,8 @@ impl fmt::Display for LowerErrorKind {
             LowerErrorKind::UnknownHost => "unknown host function",
             LowerErrorKind::Arity { .. } => unreachable!(),
             LowerErrorKind::Label => "break or continue outside enclosing loop",
+            LowerErrorKind::LabelInLambda => "break or continue inside a lambda within its loop",
+            LowerErrorKind::Jump => "break or continue where a value is needed, or continue of a block",
             LowerErrorKind::Unsupported => "unsupported syntax in native ragwort",
             LowerErrorKind::Ambiguous => "ambiguous identifier binding",
             LowerErrorKind::Transformer => "macro transformer failed",
@@ -189,6 +200,7 @@ impl From<ExpandError> for LowerError {
             ExpandErrorKind::UnknownHost => LowerErrorKind::UnknownHost,
             ExpandErrorKind::Arity { expected, got } => LowerErrorKind::Arity { expected, got },
             ExpandErrorKind::Label => LowerErrorKind::Label,
+            ExpandErrorKind::LabelInLambda => LowerErrorKind::LabelInLambda,
             ExpandErrorKind::Language => LowerErrorKind::Language,
             ExpandErrorKind::Arena(error) => LowerErrorKind::Arena(error),
         };

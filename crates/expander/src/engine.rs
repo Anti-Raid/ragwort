@@ -87,8 +87,10 @@ pub struct Engine<'a, 'gc, K> {
     pub internals: bool,
     /// The intrinsics and the requests, keyed by the raw bits of the name's symbol. The table is filled when the first `%intrinsic` is expanded.
     prims: Map<u64, Prim>,
-    /// The labels of loops. Loop names are apart from the names of variables.
-    labels: Table<Var>,
+    /// The labels of loops, each with the scope set of the name that it is bound to. Loop names are apart from the names of variables.
+    labels: Table<(Var, Set)>,
+    /// The scopes of the lambda bodies. A `%break` or `%continue` cannot leave a lambda. See [`Engine::label`].
+    lambda_scopes: Map<Scope, ()>,
     /// The builder of the module being expanded. An identifier that has no binding in `bindings` and
     /// lacks the `BASE` scope is looked up in it by name.
     pub module: ModuleBuilder<'gc>,
@@ -223,6 +225,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             internals: false,
             prims: Map::default(),
             labels: Table::default(),
+            lambda_scopes: Map::default(),
             module,
             base_cells,
             bindings: Table::default(),
@@ -718,14 +721,31 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     pub fn bind_label(&mut self, id: Stx, label: Var) -> Result<(), ExpandError> {
         let symbol = self.tree.symbol(id).expect("only identifiers name loops");
         let set = self.tree.scopes_of(id)?;
-        Ok(self.labels.bind(&mut self.tree.scopes, key(symbol, self.mc), set, label)?)
+        Ok(self.labels.bind(&mut self.tree.scopes, key(symbol, self.mc), set, (label, set))?)
     }
 
     /// Returns the label of the loop that the identifier `id` names, or `None` if no loop of that name is around `id`.
+    ///
+    /// Fails with [`ExpandErrorKind::LabelInLambda`] if a lambda inside the loop is around `id`. A jump cannot leave a procedure. The body
+    /// of such a lambda has a scope that the loop's name lacks. See [`Engine::lambda_scope`].
     pub fn label(&mut self, id: Stx) -> Result<Option<Var>, ExpandError> {
         let symbol = self.tree.symbol(id).expect("only identifiers name loops");
         let set = self.tree.scopes_of(id)?;
-        self.labels.resolve(&self.tree.scopes, key(symbol, self.mc), set).map_err(|Ambiguous| self.error(ExpandErrorKind::Ambiguous, id))
+        let found = self.labels.resolve(&self.tree.scopes, key(symbol, self.mc), set).map_err(|Ambiguous| self.error(ExpandErrorKind::Ambiguous, id))?;
+        let Some((label, bound)) = found else { return Ok(None) };
+        let scopes = &self.tree.scopes;
+        if scopes.scopes(set).iter().any(|&scope| self.lambda_scopes.contains_key(&scope) && !scopes.contains(bound, scope)) {
+            return Err(self.error(ExpandErrorKind::LabelInLambda, id));
+        }
+        Ok(Some(label))
+    }
+
+    /// Returns a fresh scope for the parameters and the body of a lambda. A `%break` or `%continue` inside the body cannot name a loop
+    /// outside it. See [`Engine::label`].
+    pub fn lambda_scope(&mut self) -> Result<Scope, OutOfMemory> {
+        let scope = self.tree.scopes.fresh()?;
+        self.lambda_scopes.insert(scope, ());
+        Ok(scope)
     }
 
     /// Returns the intrinsic or the request that the identifier `id` names.

@@ -330,6 +330,11 @@ impl Spot {
     }
 }
 
+/// Returns the error for a jump to `label` at `span` that is in a place where it cannot be.
+fn jump<'gc>(label: Var, span: SyntaxSpan<'gc>) -> CompileError {
+    CompileError::Jump { label, start: span.start(), end: span.end() }
+}
+
 /// Returns whether `request` calls a procedure with the continuation of the call: `call/cc`, `call/ec` or `call/1cc`. Such a call can
 /// become a block. See [`Lower::escape_block`].
 fn captures(request: Request) -> bool {
@@ -418,7 +423,7 @@ impl Escapes {
     fn jumps(&self, init: &Core<'_>, spot: Spot) -> bool {
         match init {
             Core::Unfolded(unfolded) => self.jumps(&unfolded.body, spot),
-            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => true,
+            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) => true,
             Core::App(function, ..) => match &**function {
                 Core::Ref(Place::Local(var)) => *var == self.escape,
                 Core::Letrec(binds, _) => self.group(binds, spot).is_some(),
@@ -480,7 +485,7 @@ impl Escapes {
                 }
                 Core::Block(_, body) => todo.push((body, spot)),
                 Core::Unfolded(unfolded) => todo.push((&unfolded.body, spot)),
-                Core::Loop(_, body) | Core::Break(_, body) => {
+                Core::Loop(_, body) | Core::Break(_, body, _) => {
                     let inner = if matches!(spot, Spot::Statement(_)) {
                         self.fresh()
                     } else {
@@ -606,7 +611,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 return Ok(None);
             }
             // A jump that is reached here is in a part that is evaluated for its value, or in no loop at all.
-            Core::Break(label, _) | Core::Continue(label) => return Err(CompileError::Jump(*label)),
+            Core::Break(label, _, span) | Core::Continue(label, span) => return Err(jump(*label, *span)),
             Core::Unfolded(_) => unreachable!("the lowering loop lowers an unfolded call as its body"),
             Core::If(test, consequent, other) => then.extend([Task::Expr(test), Task::Expr(consequent), Task::Expr(other)]),
             Core::Let(binds, body) => {
@@ -931,7 +936,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             }
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => unreachable!("leaves are lowered as they're reached"),
             Core::OptionalLambda(_) | Core::KeywordApp(..) | Core::CaseLambda(_) => unreachable!("optional lambdas, case lambdas and keyword calls have tasks of their own"),
-            Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => unreachable!("loops, blocks and jumps have tasks of their own"),
+            Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) => unreachable!("loops, blocks and jumps have tasks of their own"),
             Core::Unfolded(_) => unreachable!("an unfolded call is lowered as its body"),
         })
     }
@@ -955,14 +960,14 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     fn tail<'c>(&mut self, core: &'c Core<'gc>, exit: Exit, vals: &mut Vec<Id<'id>>, then: &mut Vec<Task<'c, 'gc>>) -> Result<(), CompileError> {
         match core {
             // The value of a `Break` goes on as the loop or block itself goes on.
-            Core::Break(label, value) => {
-                let out = *self.loops.get(label).ok_or(CompileError::Jump(*label))?;
+            Core::Break(label, value, span) => {
+                let out = *self.loops.get(label).ok_or(jump(*label, *span))?;
                 then.push(Task::Tail(value, out));
             }
             // A call of the continuation of a `call/cc` that became a block is a `Break` of the block.
             Core::App(function, args, _) if matches!(**function, Core::Ref(Place::Local(var)) if self.escapes.contains(&var)) => {
                 let (Core::Ref(Place::Local(label)), [value]) = (&**function, args.as_slice()) else { unreachable!("a continuation that became a block is called with one argument") };
-                let out = *self.loops.get(label).ok_or(CompileError::Jump(*label))?;
+                let out = *self.loops.get(label).ok_or(jump(*label, SyntaxSpan::default()))?;
                 then.push(Task::Tail(value, out));
             }
             Core::App(..) | Core::Intrinsic(..) if let Some(lambda) = self.escape_block(core) => {
@@ -989,9 +994,9 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 then.extend([Task::Tail(body, exit), Task::Make(core)]);
             }
             Core::Block(label, body) => self.block(*label, body, exit, then)?,
-            Core::Continue(label) => {
+            Core::Continue(label, span) => {
                 if !self.loops.contains_key(label) || self.blocks.contains(label) {
-                    return Err(CompileError::Jump(*label));
+                    return Err(jump(*label, *span));
                 }
                 let again = self.again(*label);
                 vals.push(again);
@@ -1062,7 +1067,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     fn jumps(&self, core: &Core<'_>) -> bool {
         match core {
             Core::Unfolded(unfolded) => self.jumps(&unfolded.body),
-            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => true,
+            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) => true,
             Core::App(function, ..) => match &**function {
                 Core::Ref(Place::Local(var)) => self.escapes.contains(var),
                 Core::Letrec(binds, _) => self.is_carried(binds),
@@ -1652,12 +1657,12 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         let mut todo = vec![self.root];
         while let Some(core) = todo.pop() {
             match core {
-                Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
+                Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
                 Core::Loop(label, body) | Core::Block(label, body) => {
                     vars = vars.max(label.0.saturating_add(1));
                     todo.push(body);
                 }
-                Core::Break(_, value) => todo.push(value),
+                Core::Break(_, value, _) => todo.push(value),
                 Core::Unfolded(unfolded) => todo.push(&unfolded.body),
                 Core::SetGlobal(_, value, _) => todo.push(value),
                 Core::If(test, then, other) => todo.extend([&**test, &**then, &**other]),

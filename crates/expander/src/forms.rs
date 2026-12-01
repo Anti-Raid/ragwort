@@ -181,10 +181,11 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
                 }
                 let Some(label) = self.label(name)? else { return Err(self.error(ExpandErrorKind::Label, name)) };
+                let span = self.tree.span(stx);
                 match *value {
-                    [value] => Self::expr(value, move |_, value| Ok(Step::Done(Core::Break(label, Box::new(value))))),
-                    _ if form == CoreForm::Break => Ok(Step::Done(Core::Break(label, Box::new(Core::Quote(Value::VOID))))),
-                    _ => Ok(Step::Done(Core::Continue(label))),
+                    [value] => Self::expr(value, move |_, value| Ok(Step::Done(Core::Break(label, Box::new(value), span)))),
+                    _ if form == CoreForm::Break => Ok(Step::Done(Core::Break(label, Box::new(Core::Quote(Value::VOID)), span))),
+                    _ => Ok(Step::Done(Core::Continue(label, span))),
                 }
             }
             (CoreForm::Begin, &[_, ..]) => sequence(self, items[1..].to_vec(), Wrap::None),
@@ -444,7 +445,7 @@ fn lambda<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, written: Stx, b
     if body.is_empty() {
         return Err(this.error(ExpandErrorKind::BadSyntax, stx));
     }
-    let scope = this.tree.scopes.fresh()?;
+    let scope = this.lambda_scope()?;
     let written = this.tree.with(written, scope, Op::Add)?;
     let parsed = formals(this, written)?;
     let mut ids = parsed.names.clone();

@@ -79,6 +79,12 @@ pub enum Macro {
     LetCc,
     LetEc,
     LetOneShot,
+    /// `rg/block`, `rg/loop`, `rg/break` and `rg/continue`, which are the core forms `%block`, `%loop`, `%break` and `%continue`. See
+    /// [`crate::derived`].
+    Block,
+    Loop,
+    Break,
+    Continue,
     SyntaxRules,
     WithSyntax,
     Match,
@@ -105,7 +111,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 51] = [
+const KEYWORDS: [(&str, Keyword); 55] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("quote", Keyword::Form(Form::Quote)),
@@ -151,6 +157,10 @@ const KEYWORDS: [(&str, Keyword); 51] = [
     ("let/cc", Keyword::Macro(Macro::LetCc)),
     ("let/ec", Keyword::Macro(Macro::LetEc)),
     ("let/1cc", Keyword::Macro(Macro::LetOneShot)),
+    ("rg/block", Keyword::Macro(Macro::Block)),
+    ("rg/loop", Keyword::Macro(Macro::Loop)),
+    ("rg/break", Keyword::Macro(Macro::Break)),
+    ("rg/continue", Keyword::Macro(Macro::Continue)),
     ("else", Keyword::Aux(Aux::Else)),
     ("=>", Keyword::Aux(Aux::Arrow)),
     ("unquote", Keyword::Aux(Aux::Unquote)),
@@ -642,7 +652,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     fn lambda(&mut self, stx: Stx, formals: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
-        let scope = self.engine.tree.scopes.fresh()?;
+        let scope = self.engine.lambda_scope()?;
         let formals = self.engine.tree.with(formals, scope, Op::Add)?;
         if !self.plain_formals(formals)? {
             return self.lambda_with(stx, formals, body, scope);

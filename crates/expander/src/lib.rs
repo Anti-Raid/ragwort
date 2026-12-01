@@ -103,6 +103,8 @@ pub enum ExpandErrorKind {
     Arity { expected: ragwort_vm::ExpectedArity, got: u32 },
     /// A `%break` or `%continue` names a loop that is not around it.
     Label,
+    /// A `%break` or `%continue` names a loop around a lambda that it is in. A jump cannot leave a procedure.
+    LabelInLambda,
     /// The code uses a macro of another language. The macro's output is not made of core forms, so only its own language can expand it.
     Language,
     /// An arena operation that expansion needed failed, for example because the arena ran out of memory.
@@ -167,6 +169,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::UnknownHost => "unknown host function",
             ExpandErrorKind::Arity { .. } => unreachable!(),
             ExpandErrorKind::Label => "break or continue outside enclosing loop",
+            ExpandErrorKind::LabelInLambda => "break or continue inside a lambda within its loop",
             ExpandErrorKind::Language => "macro from incompatible language",
             ExpandErrorKind::Arena(ragwort_types::Error::OutOfMemory) => "out of memory",
             ExpandErrorKind::Arena(other) => ragwort_vm::Fault::from(*other).message(),

@@ -2044,6 +2044,39 @@ fn let_forms_bind_a_continuation_around_a_body() {
     assert_eq!(bare, "4");
 }
 
+/// `rg/loop`, `rg/block`, `rg/break` and `rg/continue` are the core loop forms, with named labels. A jump is always a jump: one inside a
+/// lambda within its loop, or where a value is needed, is an error.
+#[test]
+fn rg_loops_and_blocks_jump_by_name() {
+    assert_eq!(eval("(rg/block b (when #t (rg/break b 1)) 2)"), "1");
+    assert_eq!(eval("(rg/block b 2)"), "2");
+    let odds = "(define (odds-to n)
+                  (let ([i 0] [odds '()])
+                    (rg/loop next
+                      (set! i (+ i 1))
+                      (when (> i n) (rg/break next (reverse odds)))
+                      (when (even? i) (rg/continue next))
+                      (set! odds (cons i odds)))))
+                (odds-to 9)";
+    assert_eq!(eval(odds), "(1 3 5 7 9)");
+    assert_eq!(eval("(let ([i 0]) (rg/loop outer (set! i (+ i 1)) (rg/block inner (when (= i 5) (rg/break outer i)) 0)))"), "5");
+    assert_eq!(eval("(rg/loop l (rg/break l))"), "#<void>");
+    // A loop or block inside a lambda inside a loop is fine.
+    assert_eq!(eval("(rg/loop l ((lambda () (rg/block b (rg/break b 1)))) (rg/break l 2))"), "2");
+    assert_eq!(error("(rg/block b (for-each (lambda (x) (rg/break b x)) (list 1)))"), (LabelInLambda, "b"));
+    assert_eq!(error("(rg/loop l (let lp ([i 0]) (rg/break l i)))"), (LabelInLambda, "l"));
+    assert_eq!(error("(rg/loop l (guard (e (#t 1)) (rg/break l 2)))"), (LabelInLambda, "l"));
+    assert_eq!(error("(rg/break nowhere 1)"), (Label, "nowhere"));
+    assert_eq!(error("(rg/loop l)"), (BadSyntax, "(rg/loop l)"));
+    assert_eq!(error("(rg/break l 1 2)"), (BadSyntax, "(rg/break l 1 2)"));
+    for (text, jump) in [("(rg/block b (+ 1 (rg/break b 2)))", "(rg/break b 2)"), ("(rg/block b (rg/continue b))", "(rg/continue b)")] {
+        match eval_in(&mut arena(), text) {
+            Err(Error::Compile(CompileError::Jump { start, end, .. })) => assert_eq!(&text[start as usize..end as usize], jump),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
 /// Each level makes one call of every kind the VM builds itself, and then recurses without a tail call. The stack segments are the smallest size, so over the levels each kind of call starts at every distance from the end of a segment, including the ones that need a new segment.
 #[test]
 fn calls_the_vm_builds_work_at_any_stack_depth() {
