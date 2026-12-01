@@ -75,7 +75,7 @@ fn module_from(arena: &mut Arena, name: &str, hosts: &'static [HostDef], interna
         let prelude = mc.root(1).downcast::<Module>(mc).unwrap();
         let sessions: Vec<SyntaxSession> = files.iter().map(|(_, text)| SyntaxSession::new(mc, text).unwrap()).collect();
         let files: Vec<File> = files.iter().zip(&sessions).map(|(&(language, _), session)| File { language, session }).collect();
-        let loaded = load(mc, symbols, &Source { name, hosts, files: &files, implicit: &[prelude], internals }, &mut Registry)?;
+        let loaded = load(mc, symbols, &Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude], internals }, &mut Registry)?;
         let mut last = Value::VOID;
         for thunk in loaded.thunks {
             match run(mc, thunk) {
@@ -148,7 +148,7 @@ fn keyword_procedures_are_called_across_languages() {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
         let sessions = [SyntaxSession::new(mc, scheme).unwrap(), SyntaxSession::new(mc, native).unwrap()];
         let files = [File { language: Scheme, session: &sessions[0] }, File { language: Native, session: &sessions[1] }];
-        let loaded = load(mc, symbols, &Source { name: "main", hosts: &[], files: &files, implicit: &[prelude], internals: false }, &mut Registry).unwrap();
+        let loaded = load(mc, symbols, &Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude], internals: false }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
         }
@@ -167,7 +167,7 @@ fn closure_ops(arena: &mut Arena, name: &str, text: &str) -> String {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [File { language: Scheme, session: &session }];
-        let loaded = load(mc, symbols, &Source { name, hosts: &[], files: &files, implicit: &[prelude], internals: false }, &mut Registry).unwrap();
+        let loaded = load(mc, symbols, &Source { name, hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude], internals: false }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
         }
@@ -218,7 +218,7 @@ fn an_image_holds_modules_for_another_arena() {
     fn restored(bytes: &[u8]) -> Arena {
         let mut arena = Arena::new(1 << 24, 3);
         arena.mutate(|mc| {
-            let roots = image::load(mc, bytes, HOSTS.iter()).unwrap();
+            let roots = image::load(mc, bytes, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).unwrap();
             assert_eq!(roots.len(), 3);
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
@@ -238,11 +238,11 @@ fn an_image_holds_modules_for_another_arena() {
     assert_eq!(module_in(&mut third, "last", &[(Scheme, "(require library again) (next!)")]), Ok(Ok("5".into())));
 
     // An image identifies the host functions that its code calls. Loading fails if one of them is not supplied.
-    let hostless = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, &bytes, []).map(|roots| roots.len()));
+    let hostless = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, &bytes, [], [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()));
     assert_eq!(hostless, Err(image::ImageError::Host("add".into())));
     let mut cut = bytes.clone();
     cut.truncate(bytes.len() / 2);
-    let cut = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, &cut, HOSTS.iter()).map(|roots| roots.len()));
+    let cut = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, &cut, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()));
     assert_eq!(cut, Err(image::ImageError::Load(ragwort_types::gc::image::LoadError::Malformed)));
 }
 
@@ -271,7 +271,7 @@ fn an_image_keeps_tables_and_their_keys() {
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, HOSTS.iter()).unwrap();
+            let roots = image::load(mc, &bytes, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();
@@ -694,13 +694,13 @@ fn an_image_names_each_host_function_by_where_it_is() {
     for hosts in [[&sums::HOSTS[0], &products::HOSTS[0]], [&products::HOSTS[0], &sums::HOSTS[0]]] {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, hosts).unwrap();
+            let roots = image::load(mc, &bytes, hosts, [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         assert_eq!(module_in(&mut other, "after", &[(Scheme, user)]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
     }
     fn load(bytes: &[u8], hosts: Vec<&'static HostDef>) -> Result<usize, image::ImageError> {
-        Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, bytes, hosts).map(|roots| roots.len()))
+        Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, bytes, hosts, [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()))
     }
     // A host function that is supplied twice counts once. A host function that is not supplied is reported by its name.
     assert_eq!(load(&bytes, vec![&sums::HOSTS[0], &products::HOSTS[0], &sums::HOSTS[0]]), Ok(3));
@@ -1146,7 +1146,7 @@ fn an_image_keeps_frozen_tables_frozen() {
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, HOSTS.iter()).unwrap();
+            let roots = image::load(mc, &bytes, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();
@@ -1172,7 +1172,7 @@ fn an_image_keeps_the_shapes_of_table_calls() {
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, HOSTS.iter()).unwrap();
+            let roots = image::load(mc, &bytes, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();

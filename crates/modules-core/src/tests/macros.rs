@@ -350,7 +350,7 @@ fn bare(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String, Faul
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [File { language: Scheme, session: &session }];
-        let loaded = load(mc, symbols, &Source { name, hosts: &[], files: &files, implicit: &[], internals: false }, &mut Registry)?;
+        let loaded = load(mc, symbols, &Source { name, hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[], internals: false }, &mut Registry)?;
         let mut last = Value::VOID;
         for thunk in loaded.thunks {
             match run(mc, thunk) {

@@ -88,3 +88,28 @@ fn malformed_tokens_are_errors_where_they_go_wrong() {
     assert_eq!(error(r#""\q""#), (ErrorKind::BadEscape, 1, 3));
     assert_eq!(error("#99999999999999999999="), (ErrorKind::BadLabel, 0, 22));
 }
+
+#[test]
+fn an_interpolated_string_is_read_in_pieces() {
+    let mut lexer = Lexer::new(r#"#~"a {x} b{{c}}\n" y"#);
+    assert_eq!(lexer.next_token().unwrap().unwrap().token, Token::OpenInterpolation);
+    assert_eq!(lexer.piece(0).unwrap(), Piece { text: Cow::Borrowed("a "), end: PieceEnd::Hole });
+    assert_eq!(lexer.next_token().unwrap().unwrap().token, Token::Identifier(Cow::Borrowed("x")));
+    assert_eq!(lexer.next_token().unwrap().unwrap().token, Token::Close(Bracket::Curly));
+    // Doubled braces stand for one brace, and escapes are decoded as in a string.
+    assert_eq!(lexer.piece(0).unwrap(), Piece { text: Cow::Owned(" b{c}\n".to_string()), end: PieceEnd::Close });
+    assert_eq!(lexer.next_token().unwrap().unwrap().token, Token::Identifier(Cow::Borrowed("y")));
+    // `#f"x"` is false and then a string, as in R7RS. A `#~` that no `"` follows is not a token.
+    assert_eq!(tokens(r#"#f"x""#).unwrap(), [Token::Boolean(false), Token::String(Cow::Borrowed("x"))]);
+    assert_eq!(error("#~ x"), (ErrorKind::Unsupported, 0, 2));
+}
+
+#[test]
+fn a_lone_brace_or_a_missing_quote_in_an_interpolated_string_is_an_error() {
+    for (text, want) in [(r#"#~"a } b""#, (ErrorKind::LoneBrace, 5, 6)), (r#"#~"a }"#, (ErrorKind::LoneBrace, 5, 6)), (r#"#~"abc"#, (ErrorKind::Unclosed, 0, 3))] {
+        let mut lexer = Lexer::new(text);
+        lexer.next_token().unwrap();
+        let error = lexer.piece(0).unwrap_err();
+        assert_eq!((error.kind, error.start, error.end), want, "{text}");
+    }
+}

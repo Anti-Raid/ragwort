@@ -256,6 +256,16 @@ impl Fuel {
         (self.run, self.rest) = (0, self.left());
     }
 
+    /// Returns the bytes of text that the remaining fuel pays for. One unit pays for 1,024 bytes, as for copying text.
+    pub fn bytes_left(self) -> u64 {
+        self.left().saturating_mul(crate::equal::PER_FUEL)
+    }
+
+    /// Deducts the fuel for writing `bytes` bytes of text.
+    pub fn spend_bytes(&mut self, bytes: usize) -> Result<(), Fault> {
+        self.spend(bytes as u64 / crate::equal::PER_FUEL)
+    }
+
     /// Deducts `units` of fuel, consuming from `run` first and then `rest`. Returns [`Fault::OutOfFuel`] if the total remaining fuel is insufficient.
     pub fn spend(&mut self, units: u64) -> Result<(), Fault> {
         let past = units.saturating_sub(self.run);

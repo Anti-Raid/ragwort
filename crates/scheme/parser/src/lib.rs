@@ -7,6 +7,8 @@
 //! - The `#!fold-case` and `#!no-fold-case` directives are skipped. After `#!fold-case`,
 //!   identifiers, keywords and character names are returned in lower case.
 //! - [`number`] parses number tokens. It works with any `ragwort-num` host.
+//! - `#~"` opens an interpolated string, such as `#~"hello {name}"`. The reader reads its text in pieces with [`Lexer::piece`], and the datum in
+//!   each `{}` as usual. In the text, `{{` and `}}` stand for one brace each.
 //!
 //! The lexer does not build data from the tokens and does not check that brackets match. The
 //! reader that consumes the tokens does both.
@@ -82,6 +84,8 @@ pub enum Token<'a> {
     OpenVector,
     /// `#u8(`, closed by `)`.
     OpenBytevector,
+    /// `#~"`, which opens an interpolated string. Its text is read with [`Lexer::piece`].
+    OpenInterpolation,
     Close(Bracket),
     Prefix(Prefix),
     /// `#;`, which comments out the datum after it.
@@ -130,6 +134,25 @@ pub enum ErrorKind {
     BadEscape,
     /// The number `n` of a `#n=` or `#n#` was too large for a label, which is a `u64`.
     BadLabel,
+    /// An interpolated string had a `}` that was not doubled and closed no hole.
+    LoneBrace,
+}
+
+/// A piece of an interpolated string's text, read by [`Lexer::piece`].
+#[derive(Clone, PartialEq, Debug)]
+pub struct Piece<'a> {
+    /// The text, with escapes decoded and doubled braces made single.
+    pub text: Cow<'a, str>,
+    pub end: PieceEnd,
+}
+
+/// What ends a [`Piece`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PieceEnd {
+    /// A `{`, which opens a hole. The datum in the hole comes next, then a `}`.
+    Hole,
+    /// The `"` that closes the string.
+    Close,
 }
 
 /// A lexical error: its kind, and the byte range `start..end` of the text where it occurred.
@@ -148,6 +171,7 @@ impl fmt::Display for LexError {
             ErrorKind::BadChar => "unknown character name",
             ErrorKind::BadEscape => "unknown escape sequence",
             ErrorKind::BadLabel => "datum label out of range",
+            ErrorKind::LoneBrace => "unmatched } in interpolated string (write }} for a brace)",
         };
         write!(formatter, "{what} at bytes {}..{}", self.start, self.end)
     }
@@ -282,6 +306,7 @@ impl<'a> Lexer<'a> {
                 return Ok(Some(Token::Prefix(self.prefix(byte, [Prefix::Syntax, Prefix::Quasisyntax, Prefix::Unsyntax, Prefix::UnsyntaxSplicing]))));
             }
             [b'(', ..] => (Token::OpenVector, 1),
+            [b'~', b'"', ..] => (Token::OpenInterpolation, 2),
             [b'u' | b'U', b'8', b'(', ..] => (Token::OpenBytevector, 3),
             [b';', ..] => (Token::DatumComment, 1),
             [b'\\', ..] => return self.character(start).map(Some),
@@ -383,22 +408,59 @@ impl<'a> Lexer<'a> {
     /// Returns the characters between the opening `quote` at `start` and the closing `quote`, with escapes decoded.
     /// A string also allows line continuations. The result borrows from the text if the text has no escapes.
     fn quoted(&mut self, start: usize, quote: char) -> Result<Cow<'a, str>, LexError> {
+        Ok(self.text_until(start, quote, false)?.text)
+    }
+
+    /// Reads the next piece of an interpolated string's text. It starts after the `#~"` or after the `}` of a hole. It ends at a `{` that opens a
+    /// hole, or at the closing `"`. Escapes are decoded as in a string, and `{{` and `}}` stand for one brace each. `start` is where the
+    /// string opened. An error that the string is unclosed points there.
+    pub fn piece(&mut self, start: usize) -> Result<Piece<'a>, LexError> {
+        self.text_until(start, '"', true)
+    }
+
+    /// Reads quoted text up to the closing `quote`, as [`Lexer::quoted`] does. If `holes` is true, the text also ends at a `{` that opens a
+    /// hole, as [`Lexer::piece`] reads it.
+    fn text_until(&mut self, start: usize, quote: char, holes: bool) -> Result<Piece<'a>, LexError> {
         let text = self.text;
+        let bytes = text.as_bytes();
         let from = self.at;
-        let plain = text.as_bytes()[from..].iter().position(|&byte| byte == quote as u8 || byte == b'\\');
-        if let Some(length) = plain
-            && text.as_bytes()[from + length] == quote as u8
-        {
-            self.at = from + length + 1;
-            return Ok(Cow::Borrowed(&text[from..from + length]));
+        let plain = bytes[from..].iter().position(|&byte| byte == quote as u8 || byte == b'\\' || (holes && (byte == b'{' || byte == b'}')));
+        if let Some(length) = plain {
+            let end = match (bytes[from + length], bytes.get(from + length + 1)) {
+                (byte, _) if byte == quote as u8 => Some(PieceEnd::Close),
+                (b'{', next) if next != Some(&b'{') => Some(PieceEnd::Hole),
+                _ => None,
+            };
+            if let Some(end) = end {
+                self.at = from + length + 1;
+                return Ok(Piece { text: Cow::Borrowed(&text[from..from + length]), end });
+            }
         }
-        let unclosed = LexError { kind: ErrorKind::Unclosed, start, end: start + 1 };
+        // The error that the text is unclosed covers the opening: `"` or `|`, or the `#~"` of an interpolated string.
+        let opening = if holes {
+            3
+        } else {
+            1
+        };
+        let unclosed = LexError { kind: ErrorKind::Unclosed, start, end: start + opening };
         let mut out = String::new();
         let mut chars = text[from..].char_indices().map(|(offset, character)| (from + offset, character)).peekable();
-        let end = loop {
+        let (end, stop) = loop {
             let Some((at, character)) = chars.next() else { return Err(unclosed) };
             match character {
-                _ if character == quote => break at + 1,
+                _ if character == quote => break (at + 1, PieceEnd::Close),
+                '{' if holes => {
+                    if chars.next_if(|&(_, character)| character == '{').is_none() {
+                        break (at + 1, PieceEnd::Hole);
+                    }
+                    out.push('{');
+                }
+                '}' if holes => {
+                    if chars.next_if(|&(_, character)| character == '}').is_none() {
+                        return Err(self.error(ErrorKind::LoneBrace, at, at + 1));
+                    }
+                    out.push('}');
+                }
                 '\\' => {
                     let Some((next, escape)) = chars.next() else { return Err(unclosed) };
                     match escape {
@@ -442,7 +504,7 @@ impl<'a> Lexer<'a> {
             }
         };
         self.at = end;
-        Ok(Cow::Owned(out))
+        Ok(Piece { text: Cow::Owned(out), end: stop })
     }
 
     /// Returns the token for the text from `start` to the lexer's position: a dot, an identifier or a number.

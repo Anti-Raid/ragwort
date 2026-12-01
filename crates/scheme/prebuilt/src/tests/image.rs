@@ -35,7 +35,7 @@ fn program(text: &str) -> String {
         assert!(libraries.thunks.is_empty());
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [File { language: Language::Scheme, session: &session }];
-        let source = Source { name: "main", hosts: &[], files: &files, implicit: &[], internals: false };
+        let source = Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[], internals: false };
         let mut resolver = Loaded(&libraries.modules);
         let loaded = ragwort_modules_core::load(mc, symbols, &source, &mut resolver).unwrap();
         let mut last = Value::VOID;

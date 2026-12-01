@@ -50,7 +50,8 @@ pub fn load<'gc>(mc: &Mutation<'gc>) -> Result<(Symbols<'gc>, Scheme<'gc>), Imag
 
 /// Puts the libraries of the image `bytes` into the arena, as [`load`] does for [`IMAGE`]. The image holds the symbol table, then each module in the order of [`Scheme::modules`].
 fn read<'gc>(mc: &Mutation<'gc>, bytes: &[u8]) -> Result<(Symbols<'gc>, Scheme<'gc>), ImageError> {
-    let roots = image::load(mc, bytes, std::iter::empty())?;
+    let printers = ragwort_modules_core::libraries::scheme::LIBRARIES.iter().filter_map(|library| library.printer);
+    let roots = image::load(mc, bytes, std::iter::empty(), printers)?;
     let names: Vec<&'static str> = ragwort_modules_core::libraries::scheme::LIBRARIES.iter().map(|library| library.name).chain(["scheme"]).collect();
     let [symbols, saved @ ..] = roots.as_slice() else { return Err(ImageError::Load(LoadError::Malformed)) };
     let symbols = Symbols::of(*symbols).ok_or(ImageError::Load(LoadError::Malformed))?;

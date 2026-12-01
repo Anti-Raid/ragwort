@@ -79,7 +79,7 @@ fn module_in(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String,
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
-        let loaded = load(mc, symbols, name, &HOSTS, &[&session], &mut Registry)?;
+        let loaded = load(mc, symbols, name, &HOSTS, Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut Registry)?;
         let mut last = Value::VOID;
         for thunk in loaded.thunks {
             match run(mc, thunk) {
@@ -326,7 +326,7 @@ fn keyword_procedures_of_other_modules_are_called_directly() {
     let ops = arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, main).unwrap();
-        let loaded = load(mc, symbols, "main", &HOSTS, &[&session], &mut Registry).unwrap();
+        let loaded = load(mc, symbols, "main", &HOSTS, Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut Registry).unwrap();
         for &thunk in &loaded.thunks {
             run(mc, thunk).unwrap();
         }
@@ -352,7 +352,7 @@ fn calls_of_imported_wrappers_inline() {
     let ops = arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, main).unwrap();
-        let loaded = load(mc, symbols, "main", &HOSTS, &[&session], &mut Registry).unwrap();
+        let loaded = load(mc, symbols, "main", &HOSTS, Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut Registry).unwrap();
         for &thunk in &loaded.thunks {
             run(mc, thunk).unwrap();
         }
@@ -372,7 +372,7 @@ fn a_module_reads_its_variables_unchecked_once_theyre_defined() {
         arena.mutate(|mc| {
             let symbols = Symbols::of(mc.root(0)).unwrap();
             let session = SyntaxSession::new(mc, text).unwrap();
-            let loaded = load(mc, symbols, "main", &HOSTS, &[&session], &mut Registry).unwrap();
+            let loaded = load(mc, symbols, "main", &HOSTS, Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut Registry).unwrap();
             let mut ops = Vec::new();
             for thunk in loaded.thunks {
                 let thunk = thunk.downcast::<ragwort_vm::objects::Closure>(mc).unwrap();
@@ -608,7 +608,7 @@ fn deferred_host_calls_go_to_what_runs_the_machine() {
     let asked = arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
-        let [thunk] = load(mc, symbols, "main", &HOSTS, &[&session], &mut Registry).unwrap().thunks[..] else { panic!("one form") };
+        let [thunk] = load(mc, symbols, "main", &HOSTS, Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut Registry).unwrap().thunks[..] else { panic!("one form") };
         let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
         let mut asked = Vec::new();
         let mut outcome = machine.run(mc);

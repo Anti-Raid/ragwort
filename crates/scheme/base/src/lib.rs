@@ -74,6 +74,7 @@ use ragwort_reader_scheme::{ReadError, Reader};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
+use ragwort_vm::PrinterDef;
 use ragwort_vm::objects::Module;
 
 pub use ragwort_expander::{ExpandError, ExpandErrorKind};
@@ -124,16 +125,18 @@ impl From<CompileError> for Error {
 /// Builds the module named `name` from the Scheme source in `files`, and expands and compiles each
 /// of its forms. The files form one body. Names are interned in `symbols`. The module implicitly
 /// requires each module of `implicit` in order, which must have run. An export of a later
-/// module shadows the same name from an earlier one. `resolver` finds the modules that `require` forms name.
+/// module shadows the same name from an earlier one. `resolver` finds the modules that `require` forms name. `printer` writes the values in the
+/// module's interpolated strings.
 pub fn load<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
     name: &str,
+    printer: Option<&'static PrinterDef>,
     files: &[&SyntaxSession],
     implicit: &[Gc<'gc, Module>],
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, name, &[], implicit)?;
+    let mut expander = Expander::new(mc, symbols, name, &[], printer, implicit)?;
     let mut tops = Vec::new();
     let mut declared = Vec::new();
     for session in files {

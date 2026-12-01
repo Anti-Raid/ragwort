@@ -19,7 +19,7 @@ fn arena() -> Arena {
         let mut libraries = gc::Value::NULL;
         for (name, source) in LIBRARIES {
             let session = SyntaxSession::named(mc, name, source).unwrap();
-            let loaded = ragwort_native::load(mc, symbols, name, &[], &[&session], &mut NoModules).unwrap();
+            let loaded = ragwort_native::load(mc, symbols, name, &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut NoModules).unwrap();
             for thunk in loaded.thunks {
                 run(mc, thunk);
             }
@@ -46,7 +46,7 @@ fn eval<'gc>(mc: &Mutation<'gc>, text: &str) -> gc::Value<'gc> {
     let symbols = Symbols::of(mc.root(0)).unwrap();
     let libraries: Vec<_> = ragwort_types::pair::Pairs::new(mc).elements(mc.root(1)).map(|module| module.downcast::<Module>(mc).unwrap()).collect();
     let session = SyntaxSession::new(mc, text).unwrap();
-    let loaded = ragwort_scheme::load(mc, symbols, "main", &[&session], &libraries, &mut NoModules).unwrap();
+    let loaded = ragwort_scheme::load(mc, symbols, "main", Some(&ragwort_printer_scheme::PRINTER), &[&session], &libraries, &mut NoModules).unwrap();
     let mut last = gc::Value::VOID;
     for thunk in loaded.thunks {
         last = run(mc, thunk);

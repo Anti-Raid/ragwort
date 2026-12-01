@@ -34,12 +34,12 @@ use ragwort_types::external::ExternalRef;
 use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_types::num::{Nums, complex};
 use ragwort_types::pair::Pair;
-use ragwort_types::string::{self, Strings};
+use ragwort_types::string::{self, StrError, Strings};
 use ragwort_types::symbol::{Keyword, Symbol};
 use ragwort_types::syntax::{Abbreviation, Syntax, SyntaxKind};
 use ragwort_types::table::Table;
 use ragwort_types::vector::{EveryVector, ExternVector, Vector};
-use ragwort_vm::Fault;
+use ragwort_vm::{Fault, Fuel, PrinterDef};
 use ragwort_vm::report::{Failure, Raised, Report, decode, procedure_name};
 use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, KeywordProcedure, Tag, Task};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
@@ -125,6 +125,16 @@ pub fn render<'gc>(mc: &Mutation<'gc>, report: &Report<'gc>, limit: usize) -> St
         text.push_str("\n  ...");
     }
     text
+}
+
+/// The printer of Scheme, for interpolated strings. It writes a value as `display` does. See [`ragwort_vm::printer`].
+pub static PRINTER: PrinterDef = PrinterDef { name: "scheme", display: display_part };
+
+fn display_part<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, limit: usize, _: &mut Fuel, out: &mut String) -> Result<(), Fault> {
+    print(mc, value, Mode::Display, limit, out).map_err(|error| match error {
+        PrintError::TooLong => Fault::Str(StrError::TooLong),
+        PrintError::Arena(error) => Fault::from(error),
+    })
 }
 
 /// Returns `value` written as text in `mode`. Fails with [`PrintError::TooLong`] if the text is longer than `limit` bytes.
@@ -677,5 +687,6 @@ fn prefix(abbreviation: Abbreviation) -> &'static str {
         Abbreviation::UnsyntaxSplicing => "#,@",
         // The keys and values follow as a list.
         Abbreviation::Table => "#table",
+        Abbreviation::Interpolate => "#~",
     }
 }

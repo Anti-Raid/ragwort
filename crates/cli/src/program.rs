@@ -311,7 +311,7 @@ fn load_module<'gc>(
     for (file, session) in files.iter().zip(&sessions) {
         parts.push(File { language: file.language, session });
     }
-    let source = Source { name, hosts, files: &parts, implicit, internals: false };
+    let source = Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &parts, implicit, internals: false };
     modules.wanted = None;
     match load_located(mc, symbols, &source, &mut Finder { modules }) {
         Ok(loaded) => {
@@ -398,8 +398,9 @@ fn restore<'gc>(mc: &Mutation<'gc>, bytes: &[u8], modules: &mut Modules) -> Resu
     fn damaged() -> String {
         "image does not contain valid module data".to_string()
     }
-    let roots = image::load(mc, bytes, hosts::HOSTS.iter()).map_err(|error| match error {
+    let roots = image::load(mc, bytes, hosts::HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).map_err(|error| match error {
         ImageError::Host(name) => format!("image requires unknown host function `{name}`"),
+        ImageError::Printer(name) => format!("image requires unknown printer `{name}`"),
         ImageError::SameHost(path) => format!("duplicate host function `{path}`"),
         ImageError::Load(LoadError::Stamp) => "image was created by a different build of ragwort".to_string(),
         ImageError::Load(LoadError::OutOfMemory) => OUT_OF_MEMORY.to_string(),

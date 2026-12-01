@@ -25,7 +25,7 @@ fn arena_of(bytes: usize) -> Arena {
         let mut libraries = Value::NULL;
         for (name, source) in LIBRARIES {
             let session = SyntaxSession::named(mc, name, source).unwrap();
-            let loaded = ragwort_native::load(mc, symbols, name, &[], &[&session], &mut NoModules).unwrap();
+            let loaded = ragwort_native::load(mc, symbols, name, &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut NoModules).unwrap();
             for thunk in loaded.thunks {
                 run(mc, thunk).unwrap();
             }
@@ -45,7 +45,7 @@ fn load_text<'gc>(mc: &Mutation<'gc>, text: &str) -> Result<Vec<Value<'gc>>, Err
     // The module requires every library of the language, then the modules loaded before it.
     let mut earlier: Vec<Gc<Module>> = Pairs::new(mc).elements(mc.root(1)).chain(Pairs::new(mc).elements(mc.root(2))).map(|m| m.downcast::<Module>(mc).unwrap()).collect();
     earlier.reverse();
-    let loaded = load(mc, symbols, "main", &[&session, &all], &earlier, &mut NoModules)?;
+    let loaded = load(mc, symbols, "main", Some(&ragwort_printer_scheme::PRINTER), &[&session, &all], &earlier, &mut NoModules)?;
     let modules = Pairs::new(mc).cons(Value::object(mc, loaded.module), mc.root(1)).unwrap();
     mc.set_root(1, modules.value(mc));
     Ok(loaded.thunks)
@@ -3541,3 +3541,54 @@ fn string_cursors() {
     }
 }
 
+
+#[test]
+fn interpolated_strings_display_their_values() {
+    let text = r#"(define name "bot") (define n 3) #~"hi {name}: {n} {'sym} {#\c} {(list 1 "s" #\c)} {#t} {{x}}""#;
+    assert_eq!(eval(text), r#""hi bot: 3 sym c (1 s c) #t {x}""#);
+    // Holes may be next to each other, and a string without holes is a plain string.
+    assert_eq!(eval(r#"(define (two a b) #~"{a}{b}") (two 1 "x")"#), r#""1x""#);
+    assert_eq!(eval(r#"#~"plain""#), r#""plain""#);
+    // A cycle is labelled, as `display` does.
+    assert_eq!(eval(r#"(define v (vector 1 2)) (vector-set! v 1 v) #~"{v}""#), r##""#0=#(1 #0#)""##);
+}
+
+/// A module without a printer can join strings only.
+#[test]
+fn without_a_printer_only_strings_can_be_interpolated() {
+    arena().mutate(|mc| {
+        let symbols = Symbols::of(mc.root(0)).unwrap();
+        let session = SyntaxSession::new(mc, r#"(define s "x") #~"a {s}" #~"b {1}""#).unwrap();
+        let loaded = load(mc, symbols, "main", None, &[&session], &[], &mut NoModules).unwrap();
+        let [define, strings, number] = loaded.thunks[..] else { panic!("three forms") };
+        run(mc, define).unwrap();
+        assert_eq!(show(mc, run(mc, strings).unwrap()), r#""a x""#);
+        assert_eq!(run(mc, number), Err(Fault::WrongType));
+    });
+}
+
+/// The vector holds one long string many times. So it is small, but its text would be about 100 MB. Printing it stops when the text
+/// would need more fuel than the task has, or more room than the arena has left.
+#[test]
+fn printing_a_value_into_a_string_is_limited_by_fuel_and_room() {
+    for (fuel, want) in [(Some(1_000), Fault::OutOfFuel), (None, Fault::OutOfMemory)] {
+        arena().mutate(|mc| {
+            let thunks = load_text(mc, r#"(define s (make-string 100000 #\a)) (define v (make-vector 1000 s)) #~"{v}""#).unwrap();
+            let (&last, before) = thunks.split_last().unwrap();
+            for &thunk in before {
+                run(mc, thunk).unwrap();
+            }
+            let mut machine = Machine::new(mc, MIN_SEGMENT, last, &[]).unwrap();
+            if let Some(fuel) = fuel {
+                machine.set_fuel(fuel);
+            }
+            let stopped = loop {
+                match machine.run(mc) {
+                    Ok(Outcome::Paused) => {}
+                    other => break other.err(),
+                }
+            };
+            assert_eq!(stopped, Some(want));
+        });
+    }
+}

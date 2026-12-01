@@ -39,6 +39,12 @@ pub enum ErrorKind {
     InvalidUtf8,
     /// The session belongs to another arena.
     ForeignSession,
+    /// An interpolated string had a `}` that was not doubled and closed no hole.
+    LoneBrace,
+    /// A hole of an interpolated string held no datum, as in `#~"{}"`.
+    EmptyHole,
+    /// A hole of an interpolated string held more than one datum, or its datum was not followed by `}`.
+    UnclosedHole,
     /// The arena could not create a value that the reader needed. Either it ran out of memory, or a name was too
     /// long for a string.
     Arena(Error),
@@ -53,6 +59,7 @@ impl From<ragwort_parser_scheme::ErrorKind> for ErrorKind {
             Lex::BadChar => Self::BadChar,
             Lex::BadEscape => Self::BadEscape,
             Lex::BadLabel => Self::BadLabel,
+            Lex::LoneBrace => Self::LoneBrace,
         }
     }
 }
@@ -107,6 +114,9 @@ impl fmt::Display for ErrorKind {
             ErrorKind::DuplicateLabel => "duplicate datum label",
             ErrorKind::InvalidUtf8 => "invalid UTF-8",
             ErrorKind::ForeignSession => "syntax session belongs to another arena",
+            ErrorKind::LoneBrace => "unmatched } in interpolated string (write }} for a brace)",
+            ErrorKind::EmptyHole => "empty {} in interpolated string",
+            ErrorKind::UnclosedHole => "expected } after the datum in interpolated string",
             ErrorKind::Arena(Error::OutOfMemory) => "out of memory",
             ErrorKind::Arena(_) => "failed to allocate value in arena",
         })

@@ -77,6 +77,8 @@ objects! {
     pub struct Prompt { tag: Value, handler: Value, chain: Value, attachments: Value, winders: Value }
     /// A continuation prompt tag used for delimited control. `name` holds the optional name passed to `make-continuation-prompt-tag`, or void.
     pub struct Tag { name: Value }
+    /// A language's printer, held as a constant by the code of an interpolated string. See [`crate::printer`].
+    pub struct Printer { printer: Frozen<&'static crate::printer::PrinterDef> }
     /// A first-class, callable continuation object: encapsulates the continuation record chain (`chain`) and delimited prompts (`prompts`) delimited by an enclosing prompt. `attachments` preserves continuation marks present at capture time (including any tail-position marks from the capturing frame), and `winders` records the dynamic-wind stack. A composable continuation splices on top of the calling continuation; an `escape` continuation (created by `call/cc`) aborts and replaces the current continuation up to the nearest default prompt.
     pub struct Continuation { chain: Value, attachments: Value, winders: Value, prompts: Value, escape: bool }
     /// An exception condition object: `failure` classifies the error type and names the operation that raised it, while `message` and `irritants` hold the error message and detail values passed to `error`. For a fault raised by the VM, `message` is void and `irritants` holds the values the failed operation was given. `trace` is `#f` until the condition is first raised, and then holds the call trace recorded by [`crate::report`].

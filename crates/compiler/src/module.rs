@@ -24,7 +24,7 @@ use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_vm::objects::{Module, ModuleFields};
-use ragwort_vm::{HostDef, Intrinsic, Request};
+use ragwort_vm::{HostDef, Intrinsic, PrinterDef, Request};
 
 use crate::ir::Sites;
 use crate::ir::l1::{Fun, Id, L1, Node, Span};
@@ -1463,6 +1463,11 @@ struct Reached<'gc> {
 pub struct ModuleBuilder<'gc> {
     name: Value<'gc>,
     hosts: &'static [HostDef],
+    /// The printer for the module's interpolated strings. `None` if the module has none.
+    printer: Option<&'static PrinterDef>,
+    /// The [`Printer`](ragwort_vm::objects::Printer) object of `printer`, once an interpolated string has asked for it. The module's
+    /// interpolated strings share it.
+    printer_object: Option<Value<'gc>>,
     /// Names of module variables and the index of the top-level form that defines each.
     names: Vec<Value<'gc>>,
     defined_by: Vec<u32>,
@@ -1543,6 +1548,8 @@ impl<'gc> ModuleBuilder<'gc> {
         Self {
             name,
             hosts,
+            printer: None,
+            printer_object: None,
             names: Vec::new(),
             defined_by: Vec::new(),
             bindings: HashMap::default(),
@@ -1634,6 +1641,23 @@ impl<'gc> ModuleBuilder<'gc> {
 
     pub fn hosts(&self) -> &'static [HostDef] {
         self.hosts
+    }
+
+    /// Sets the printer that the module's interpolated strings write values with. `None` means none: then every part must be a string.
+    pub fn set_printer(&mut self, printer: Option<&'static PrinterDef>) {
+        self.printer = printer;
+    }
+
+    /// Returns the value that the module's interpolated strings pass as their printer: a
+    /// [`Printer`](ragwort_vm::objects::Printer) object, or `#f` if the module has no printer.
+    pub fn printer(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, OutOfMemory> {
+        let Some(printer) = self.printer else { return Ok(Value::FALSE) };
+        if let Some(object) = self.printer_object {
+            return Ok(object);
+        }
+        let object = ragwort_vm::printer::new(mc, printer)?;
+        self.printer_object = Some(object);
+        Ok(object)
     }
 
     /// Returns the allocator of local variables and lambda IDs for this module.

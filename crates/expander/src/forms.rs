@@ -35,6 +35,8 @@ pub enum CoreForm {
     CallHost,
     /// A table of keys and values, which the reader writes for `{key value ...}`.
     Table,
+    /// A string joined from parts, which the reader writes for `#~"text {part}"`.
+    Interpolate,
     Loop,
     Block,
     Break,
@@ -59,7 +61,7 @@ pub enum CoreForm {
 
 impl CoreForm {
     /// The names of the core forms. `quote` and `syntax` are the forms that the reader's `'` and `#'` stand for.
-    pub const NAMED: [(&'static str, CoreForm); 36] = [
+    pub const NAMED: [(&'static str, CoreForm); 37] = [
         ("%struct", CoreForm::Struct),
         ("%quote", CoreForm::Quote),
         ("%if", CoreForm::If),
@@ -81,6 +83,7 @@ impl CoreForm {
         ("%continue", CoreForm::Continue),
         ("%begin", CoreForm::Begin),
         ("%table", CoreForm::Table),
+        ("%string-interpolate", CoreForm::Interpolate),
         ("%case-lambda", CoreForm::CaseLambda),
         ("%define-syntax", CoreForm::DefineSyntax),
         ("%syntax-case", CoreForm::SyntaxCase),
@@ -141,6 +144,17 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     return Err(self.error(ExpandErrorKind::BadSyntax, stx));
                 }
                 Self::exprs(entries, move |this, entries| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(ragwort_vm::Intrinsic::MakeTableOf), entries, this.position(stx)))))
+            }
+            // `(%string-interpolate (part ...))` joins the parts into a string. Each part is an expression. The printer of the module's language writes
+            // a part that is not a string. The reader writes it for `#~"text {part}"`.
+            (CoreForm::Interpolate, &[parts]) => {
+                let parts = self.proper(parts)?;
+                let mc = self.mc;
+                let printer = self.module.printer(mc)?;
+                Self::exprs(parts, move |this, parts| {
+                    let operands = std::iter::once(Core::Quote(printer)).chain(parts).collect();
+                    Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(ragwort_vm::Intrinsic::StringInterpolate), operands, this.position(stx))))
+                })
             }
             (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true),
             (CoreForm::CallHost, &[name, ref args @ ..]) => call_host(self, stx, name, args.to_vec()),

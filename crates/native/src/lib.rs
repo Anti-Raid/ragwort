@@ -148,7 +148,7 @@ use ragwort_types::gc::Mutation;
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::HostDef;
+use ragwort_vm::{HostDef, PrinterDef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -189,17 +189,19 @@ impl From<CompileError> for Error {
 
 /// Builds the module named `name` from the native ragwort source in `files`. The forms of all the
 /// files make up one body. Names are interned in `symbols`. The code can call the host functions in
-/// `hosts`, and `resolver` finds the modules that the code requires.
+/// `hosts`, and `resolver` finds the modules that the code requires. `printer` writes the values in the module's interpolated strings.
 pub fn load<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
     name: &str,
     hosts: &'static [HostDef],
+    printer: Option<&'static PrinterDef>,
     files: &[&SyntaxSession],
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Error> {
     let name = symbols.intern_str(&Strings::new(mc), name).map_err(LowerError::from)?;
     let mut builder = ModuleBuilder::new(name.value(mc), hosts);
+    builder.set_printer(printer);
     let mut lowerer = Lowerer::new(mc, symbols, false)?;
     let mut items: Vec<Item<'gc>> = Vec::new();
     for session in files {

@@ -19,7 +19,7 @@ mod vectors;
 pub(crate) use self::operands::{Operands, Registers};
 use self::lists::{append, car, cdr, find, list_tail, reverse};
 use self::numeric::{arith, charge_power, compare, divide, exact_bits, fixnum_to_string};
-use self::text::{compare_chars, compare_strings, string_append, string_join};
+use self::text::{compare_chars, compare_strings, string_append, string_interpolate, string_join};
 
 use ragwort_types::Wire;
 use ragwort_types::external::ExternalRef;
@@ -340,6 +340,10 @@ named! {
         /// `(string-append s ...)`: concatenates string arguments into a newly constructed string, using
         /// shared immutable representations for long strings to avoid copying.
         StringAppend = ("string-append", any(TRUTHY)),
+        /// `(string-interpolate printer part ...)`: joins the parts into one string. A part that is a string is used as it is. The
+        /// printer writes any other part as text, as `display` does. `printer` is `#f` for a language without one. Then every part
+        /// must be a string. The expander writes it for an interpolated string. See [`crate::printer`].
+        StringInterpolate = ("string-interpolate", any(TRUTHY)),
         /// `(substring s start [end])`: extracts a substring of `s` over index range `[start, end)`
         /// (defaulting `end` to the length of `s`). `start` and `end` are character indices or string cursors.
         Substring = ("substring", any(TRUTHY)),
@@ -1347,6 +1351,8 @@ impl Intrinsic {
                 fixnum(string::len(&strings, strings.string(operands.get(0)).ok_or(Fault::WrongType)?) as i64)
             }
             Intrinsic::StringAppend => string_append(mc, operands.from(0), fuel)?,
+            Intrinsic::StringInterpolate if operands.count() == 0 => return Err(Fault::Arity),
+            Intrinsic::StringInterpolate => string_interpolate(mc, operands.get(0), operands.from(1), fuel)?,
             Intrinsic::Substring | Intrinsic::StringToList if !(1..=3).contains(&operands.count()) || self == Intrinsic::Substring && operands.count() == 1 => {
                 return Err(Fault::Arity);
             }

@@ -25,7 +25,7 @@ use ragwort_scheme::{ExpandError, Expander, Top};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::HostDef;
+use ragwort_vm::{HostDef, PrinterDef};
 use ragwort_vm::objects::Module;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,13 +125,13 @@ pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'
     let mut built = Scheme { modules: Vec::with_capacity(ragwort_scheme::LIBRARIES.len() + 1), thunks: Vec::new() };
     for (name, source) in ragwort_scheme::LIBRARIES {
         let session = SyntaxSession::named(mc, name, source).map_err(|error| LowerError::from(ragwort_types::Error::from(error)))?;
-        let loaded = ragwort_native::load(mc, symbols, name, &[], &[&session], &mut NoModules)?;
+        let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut NoModules)?;
         built.modules.push((name, loaded.module));
         built.thunks.extend(loaded.thunks);
     }
     let (name, source) = ragwort_scheme::SCHEME;
     let session = SyntaxSession::named(mc, name, source).map_err(|error| LowerError::from(ragwort_types::Error::from(error)))?;
-    let loaded = ragwort_native::load(mc, symbols, name, &[], &[&session], &mut Built(&built.modules))?;
+    let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut Built(&built.modules))?;
     built.modules.push((name, loaded.module));
     built.thunks.extend(loaded.thunks);
     Ok(built)
@@ -155,6 +155,8 @@ pub struct File<'s> {
 ///
 /// - `name`: the module's name.
 /// - `hosts`: the host functions that its native files can call.
+/// - `printer`: the printer that writes the values in its interpolated strings, such as `ragwort_printer_scheme::PRINTER`. With `None`,
+///   every value in one must be a string.
 /// - `files`: its files, in order.
 /// - `implicit`: the modules that it requires implicitly. They must have run. Without any, the module starts with no procedure. The exports of each
 ///   module shadow the exports of the modules before it. The module's own definitions and
@@ -165,6 +167,7 @@ pub struct File<'s> {
 pub struct Source<'a, 'gc> {
     pub name: &'a str,
     pub hosts: &'static [HostDef],
+    pub printer: Option<&'static PrinterDef>,
     pub files: &'a [File<'a>],
     pub implicit: &'a [Gc<'gc, Module>],
     pub internals: bool,
@@ -238,7 +241,7 @@ fn load_from<'gc>(
     resolver: &mut dyn Resolver<'gc>,
     at: &mut Option<usize>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, source.name, source.hosts, source.implicit)?;
+    let mut expander = Expander::new(mc, symbols, source.name, source.hosts, source.printer, source.implicit)?;
     let mut lowerer = None;
     let mut forms = Vec::new();
     let mut tops = Vec::new();

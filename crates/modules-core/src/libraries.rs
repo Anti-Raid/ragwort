@@ -5,7 +5,7 @@
 //! and pays nothing for a library that it never needs.
 //!
 //! ```text
-//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], requires: &[], internals: false };
+//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
 //!
 //! // Once, when the program starts:
 //! let libraries = Libraries::build(&[&QUEUE], 64 << 20)?;
@@ -56,7 +56,7 @@ use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
 use ragwort_types::vector::{ImmutableVector, Vector, Vectors};
 use ragwort_vm::objects::{Condition, ConditionFields, Module};
-use ragwort_vm::{Fault, HostDef, Machine, Outcome, SEGMENT};
+use ragwort_vm::{Fault, HostDef, Machine, Outcome, PrinterDef, SEGMENT};
 
 use crate::image::{self, ImageError, Template};
 use crate::{File, Language, Located, Source, load_located};
@@ -90,6 +90,7 @@ impl LibraryFile {
 ///   one. They are built before it, and are part of every set that it is part of.
 /// - `files`: its files, in order. They make up one body.
 /// - `hosts`: the host functions that its native files can call.
+/// - `printer`: the printer that writes the values in its interpolated strings. See [`Source::printer`].
 /// - `requires`: the libraries that its code requires. They are built before it, and are part of every set that it is part of.
 /// - `internals`: whether its native files can name internal intrinsics. See [`Source::internals`].
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +99,7 @@ pub struct Library {
     pub implicit: &'static [&'static Library],
     pub files: &'static [LibraryFile],
     pub hosts: &'static [HostDef],
+    pub printer: Option<&'static PrinterDef>,
     pub requires: &'static [&'static Library],
     pub internals: bool,
 }
@@ -108,6 +110,8 @@ pub struct Library {
 /// ```text
 /// static QUEUE: Library = Library { name: "std/queue", requires: &[scheme::library("scheme/list"), scheme::library("scheme/number")], ... };
 /// ```
+///
+/// The libraries have no printer. None of them uses an interpolated string.
 pub mod scheme {
     use super::{Library, LibraryFile};
 
@@ -129,7 +133,7 @@ pub mod scheme {
     }
 
     const fn libraries() -> [Library; COUNT] {
-        let mut libraries = [Library { name: "", implicit: &[], files: &[], hosts: &[], requires: &[], internals: false }; COUNT];
+        let mut libraries = [Library { name: "", implicit: &[], files: &[], hosts: &[], printer: None, requires: &[], internals: false }; COUNT];
         let mut index = 0;
         while index < COUNT {
             libraries[index].name = ragwort_scheme::LIBRARIES[index].0;
@@ -192,6 +196,7 @@ pub static SCHEME: Library = Library {
     implicit: &[],
     files: &[LibraryFile::native(ragwort_scheme::SCHEME.0, ragwort_scheme::SCHEME.1)],
     hosts: &[],
+    printer: None,
     requires: &scheme::ALL,
     internals: false,
 };
@@ -257,6 +262,7 @@ impl Libraries {
     pub fn build(libraries: &[&'static Library], limit: usize) -> Result<Self, BuildError> {
         let order = ordered(libraries)?;
         let hosts: Vec<&'static HostDef> = order.iter().flat_map(|library| library.hosts.iter()).collect();
+        let printers: Vec<&'static PrinterDef> = order.iter().filter_map(|library| library.printer).collect();
         let mut arena = Arena::new(limit, ROOTS);
         arena.mutate(|mc| {
             mc.set_root(SYMBOLS, Symbols::of_arena(mc)?.value(mc));
@@ -277,7 +283,7 @@ impl Libraries {
             let mut exports: Vec<u32> = imports.iter().flatten().filter(|&&(image, _)| image as usize == position).map(|&(_, place)| place).collect();
             exports.sort_unstable();
             exports.dedup();
-            let image = Linked { template: Template::new(&saved[position], hosts.iter().copied()).map_err(BuildError::Image)?, exports };
+            let image = Linked { template: Template::new(&saved[position], hosts.iter().copied(), printers.iter().copied()).map_err(BuildError::Image)?, exports };
             // The libraries that this one refers to, and those that they need. An earlier library's needs are complete already.
             let mut needs: Vec<usize> = imports[position].iter().map(|&(image, _)| image as usize).collect();
             for required in library.requires.iter().chain(library.implicit.iter()) {
@@ -481,7 +487,7 @@ fn compile<'gc>(mc: &Mutation<'gc>, library: &'static Library, built: &[&'static
         implicit.push(module_of(mc, built, used.name).expect("a library is built after the libraries that it uses"));
     }
     let files: Vec<File> = library.files.iter().zip(&sessions).map(|(file, session)| File { language: file.language, session }).collect();
-    let source = Source { name: library.name, hosts: library.hosts, files: &files, implicit: &implicit, internals: library.internals };
+    let source = Source { name: library.name, hosts: library.hosts, printer: library.printer, files: &files, implicit: &implicit, internals: library.internals };
     let loaded = load_located(mc, symbols, &source, &mut resolver).map_err(|error| BuildError::Load { library: library.name, error })?;
     let pairs = ragwort_types::pair::Pairs::new(mc);
     mc.set_root(MODULES, pairs.cons(Value::object(mc, loaded.module), mc.root(MODULES))?.value(mc));

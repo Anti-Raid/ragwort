@@ -4,11 +4,12 @@ use ragwort_types::bytevector::AnyBytevector;
 use ragwort_types::external::ExternalRef;
 use ragwort_types::gc::{Mutation, ScratchVec, Value};
 use ragwort_types::pair::Pairs;
-use ragwort_types::string::{self, Str, Strings};
+use ragwort_types::string::{self, Str, StrError, Strings};
 use ragwort_types::symbol::{Keyword, Symbol, Symbols};
 use ragwort_types::vector::{EveryVector, Vectors};
 
 use crate::op::Fuel;
+use crate::printer::PrinterDef;
 use crate::{Fault, equal};
 
 use super::{Intrinsic, Operands, boolean, fixnum, index, made, range};
@@ -551,6 +552,48 @@ pub(super) fn compare_strings<'gc>(mc: &Mutation<'gc>, op: Intrinsic, xs: impl I
         before = Some(string);
     }
     Ok(so_far)
+}
+
+/// Joins `parts` into one string. A part that is not a string is written as text by the printer that `printer` holds. See
+/// [`crate::printer`].
+pub(super) fn string_interpolate<'gc>(mc: &Mutation<'gc>, printer: Value<'gc>, parts: impl ExactSizeIterator<Item = Value<'gc>>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+    let printer = if printer.is_false() {
+        None
+    } else {
+        Some(crate::printer::of(mc, printer).ok_or(Fault::WrongType)?)
+    };
+    let strings = Strings::new(mc);
+    fuel.spend(parts.len() as u64 / equal::PER_FUEL)?;
+    let mut joined = ScratchVec::new(mc);
+    let mut text = String::new();
+    for part in parts {
+        let piece = match strings.string(part) {
+            Some(piece) => piece,
+            None => {
+                let printer = printer.ok_or(Fault::WrongType)?;
+                text.clear();
+                print_part(mc, printer, part, fuel, &mut text)?;
+                string::from_str(&strings, &text)?
+            }
+        };
+        joined.push(piece)?;
+    }
+    Ok(made(mc, fuel, string::concat_all(&strings, &joined)?.value()))
+}
+
+/// Appends `part` to `text` as `printer` writes it, and charges fuel for the bytes. The text is limited to the longest string, the room
+/// left in the arena's budget, and what the fuel pays for. If it grows past that, the error says which limit it hit.
+fn print_part<'gc>(mc: &Mutation<'gc>, printer: &PrinterDef, part: Value<'gc>, fuel: &mut Fuel, text: &mut String) -> Result<(), Fault> {
+    let room = mc.limit().saturating_sub(mc.used());
+    let paid = usize::try_from(fuel.bytes_left()).unwrap_or(usize::MAX);
+    let limit = string::FLAT_MAX.min(room).min(paid);
+    let printed = (printer.display)(mc, part, limit, fuel, text);
+    fuel.spend_bytes(text.len())?;
+    match printed {
+        Err(Fault::Str(StrError::TooLong)) if limit == paid => Err(Fault::OutOfFuel),
+        Err(Fault::Str(StrError::TooLong)) if limit == room => Err(Fault::OutOfMemory),
+        printed => printed,
+    }
 }
 
 pub(super) fn string_append<'gc>(mc: &Mutation<'gc>, args: impl ExactSizeIterator<Item = Value<'gc>>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {

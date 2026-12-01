@@ -8,7 +8,7 @@
 //! ```text
 //! let bytes = arena.mutate(|mc| image::save(mc, &[symbols, scheme, library]))?;
 //! // In another arena, or another run of the program:
-//! let roots = arena.mutate(|mc| image::load(mc, &bytes, HOSTS.iter()))?;
+//! let roots = arena.mutate(|mc| image::load(mc, &bytes, HOSTS.iter(), PRINTERS.iter().copied()))?;
 //! ```
 //!
 //! # Many arenas
@@ -17,7 +17,7 @@
 //! The arenas then share the instructions and the other read-only data of the modules, and each holds only its own objects.
 //!
 //! ```text
-//! let template = image::Template::new(&bytes, HOSTS.iter())?;
+//! let template = image::Template::new(&bytes, HOSTS.iter(), PRINTERS.iter().copied())?;
 //! let roots = arena.mutate(|mc| template.load(mc))?;
 //! ```
 //!
@@ -34,7 +34,7 @@ use ragwort_compiler::module::INTERFACE;
 use ragwort_types::gc::image::{self, Exports, Kind, Known, LoadError, Loaded, SaveError, Saved};
 use ragwort_types::gc::{Desc, Mutation, Value};
 use ragwort_types::wire::{mix, shape_of};
-use ragwort_vm::HostDef;
+use ragwort_vm::{HostDef, PrinterDef};
 use ragwort_vm::image::Hosts;
 
 /// The reason an image could not be loaded.
@@ -43,6 +43,8 @@ pub enum ImageError {
     Load(LoadError),
     /// The image's code calls a host function with this name, and that function is not among the host functions given to [`load`].
     Host(String),
+    /// The image's code uses the printer with this name, and that printer is not among the printers given to [`load`].
+    Printer(String),
     /// Two different host functions given to [`load`] have this same [`HostDef::path`],
     /// so an image could not identify which of them it means.
     SameHost(&'static str),
@@ -88,16 +90,29 @@ pub fn save_linked<'gc>(mc: &Mutation<'gc>, roots: &[Value<'gc>], known: &Known)
 }
 
 /// Deserializes the image in `bytes` into the arena and returns the roots that the image was
-/// saved with. `hosts` are the host functions that the image's code can call.
+/// saved with. `hosts` are the host functions that the image's code can call. `printers` are the printers that its interpolated strings use.
 ///
 /// The arena hashes with its own seed, which is random in a new arena. The image holds no seed, so two arenas that load one image do
 /// not share one.
-pub fn load<'gc>(mc: &Mutation<'gc>, bytes: &[u8], hosts: impl IntoIterator<Item = &'static HostDef>) -> Result<Vec<Value<'gc>>, ImageError> {
-    let hosts = Hosts::new(hosts).map_err(ImageError::SameHost)?;
-    image::load(mc, stamp(), bytes, &descs(), &kinds(), &hosts).map_err(|error| match hosts.missing() {
-        Some(name) => ImageError::Host(name),
-        None => ImageError::Load(error),
-    })
+pub fn load<'gc>(
+    mc: &Mutation<'gc>,
+    bytes: &[u8],
+    hosts: impl IntoIterator<Item = &'static HostDef>,
+    printers: impl IntoIterator<Item = &'static PrinterDef>,
+) -> Result<Vec<Value<'gc>>, ImageError> {
+    let hosts = Hosts::new(hosts).map_err(ImageError::SameHost)?.with_printers(printers);
+    image::load(mc, stamp(), bytes, &descs(), &kinds(), &hosts).map_err(|error| missing(&hosts, error))
+}
+
+/// Returns the error for a load that failed with `error`. It names the host function or printer that `hosts` lacked, if one was missing.
+fn missing(hosts: &Hosts, error: LoadError) -> ImageError {
+    if let Some(name) = hosts.missing() {
+        return ImageError::Host(name);
+    }
+    if let Some(name) = hosts.missing_printer() {
+        return ImageError::Printer(name);
+    }
+    ImageError::Load(error)
 }
 
 /// An image that is ready to be loaded into many arenas of one thread. The arenas share the frozen values of the image, such as the
@@ -105,15 +120,13 @@ pub fn load<'gc>(mc: &Mutation<'gc>, bytes: &[u8], hosts: impl IntoIterator<Item
 pub struct Template(image::Template);
 
 impl Template {
-    /// Reads the image in `bytes`, which [`save`] wrote. `hosts` are the host functions that the image's code can call.
-    pub fn new(bytes: &[u8], hosts: impl IntoIterator<Item = &'static HostDef>) -> Result<Self, ImageError> {
-        let hosts = Hosts::new(hosts).map_err(ImageError::SameHost)?;
+    /// Reads the image in `bytes`, which [`save`] wrote. `hosts` are the host functions that the image's code can call. `printers` are the
+    /// printers that its interpolated strings use.
+    pub fn new(bytes: &[u8], hosts: impl IntoIterator<Item = &'static HostDef>, printers: impl IntoIterator<Item = &'static PrinterDef>) -> Result<Self, ImageError> {
+        let hosts = Hosts::new(hosts).map_err(ImageError::SameHost)?.with_printers(printers);
         match image::Template::new(stamp(), bytes, &kinds(), &hosts) {
             Ok(template) => Ok(Self(template)),
-            Err(error) => Err(match hosts.missing() {
-                Some(name) => ImageError::Host(name),
-                None => ImageError::Load(error),
-            }),
+            Err(error) => Err(missing(&hosts, error)),
         }
     }
 

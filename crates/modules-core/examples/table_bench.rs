@@ -208,7 +208,7 @@ fn loaded(arena: &mut Arena, name: &str, language: Language, text: &str) -> Mach
         let all = mc.root(1).downcast::<Module>(mc).expect("the `scheme` module");
         let session = SyntaxSession::new(mc, text).expect("session");
         let files = [File { language, session: &session }];
-        let loaded = load(mc, symbols, &Source { name, hosts: &HOSTS, files: &files, implicit: &[all], internals: false }, &mut Registry).expect("load");
+        let loaded = load(mc, symbols, &Source { name, hosts: &HOSTS, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[all], internals: false }, &mut Registry).expect("load");
         let (last, first) = loaded.thunks.split_last().expect("a form");
         for &thunk in first {
             run(mc, thunk);

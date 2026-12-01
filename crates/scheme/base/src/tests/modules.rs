@@ -22,7 +22,7 @@ fn module_in(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String,
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let libraries: Vec<Gc<Module>> = Pairs::new(mc).elements(mc.root(2)).map(|module| module.downcast::<Module>(mc).unwrap()).collect();
         let session = SyntaxSession::new(mc, text).unwrap();
-        let loaded = load(mc, symbols, name, &[&session], &libraries, &mut Registry)?;
+        let loaded = load(mc, symbols, name, Some(&ragwort_printer_scheme::PRINTER), &[&session], &libraries, &mut Registry)?;
         Ok(run_and_register(mc, name, loaded))
     })
 }
@@ -32,7 +32,7 @@ fn native_in(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String,
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
-        let loaded = ragwort_native::load(mc, symbols, name, &[], &[&session], &mut Registry)?;
+        let loaded = ragwort_native::load(mc, symbols, name, &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut Registry)?;
         Ok(run_and_register(mc, name, loaded))
     })
 }

@@ -277,6 +277,9 @@ crate::named! {
         UnsyntaxSplicing = "unsyntax-splicing",
         /// `{` and `}` around the keys and values of a table. The datum is the list of them: `{a 1}` stands for `(%table (a 1))`.
         Table = "%table",
+        /// `#~"` and `"` around an interpolated string. The datum is the list of its pieces of text and the data in its holes:
+        /// `#~"a {x}"` stands for `(%string-interpolate ("a " x))`.
+        Interpolate = "%string-interpolate",
     }
 }
 
@@ -312,6 +315,7 @@ impl SyntaxKind {
             Self::Abbreviation(Abbreviation::Unsyntax) => 10,
             Self::Abbreviation(Abbreviation::UnsyntaxSplicing) => 11,
             Self::Abbreviation(Abbreviation::Table) => 12,
+            Self::Abbreviation(Abbreviation::Interpolate) => 13,
         }
     }
 
@@ -330,6 +334,7 @@ impl SyntaxKind {
             10 => Self::Abbreviation(Abbreviation::Unsyntax),
             11 => Self::Abbreviation(Abbreviation::UnsyntaxSplicing),
             12 => Self::Abbreviation(Abbreviation::Table),
+            13 => Self::Abbreviation(Abbreviation::Interpolate),
             _ => return None,
         })
     }

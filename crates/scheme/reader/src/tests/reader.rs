@@ -369,3 +369,29 @@ fn fold_case_lowers_identifiers_and_character_names() {
     assert_eq!(read(text).unwrap(), ["abc", "straße", "XyZ", "#\\space", "#\\A", "#t", "ABC"]);
     assert_eq!(read("#!FOLD-CASE A").unwrap(), ["a"]);
 }
+
+#[test]
+fn reads_interpolated_strings_as_their_pieces() {
+    let text = r#"#~"a {x} b" #~"{(f 1)}{y}" #~"{{plain}}" #~"""#;
+    assert_eq!(read(text).unwrap(), [r#"#~("a " x " b")"#, "#~((f 1) y)", r#""{plain}""#, r#""""#]);
+    // A hole holds one datum of any kind, even a table or another interpolated string. Spaces and comments may surround it.
+    let text = r#"#~"{ {a 1} } {#~"in {x}"} { #;skip y }""#;
+    assert_eq!(read(text).unwrap(), [r#"#~(#table(a 1) " " #~("in " x) " " y)"#]);
+    arena().mutate(|mc| {
+        let session = SyntaxSession::new(mc, r#"(g #~"a {x}")"#).unwrap();
+        let [node] = read_all(mc, symbols(mc), &session).unwrap()[..] else { panic!("one datum") };
+        let string = Pairs::new(mc).elements(node.datum(mc)).nth(1).and_then(Syntax::of).unwrap();
+        assert_eq!((string.span(mc).start(), string.span(mc).end()), (3, 12));
+    });
+}
+
+#[test]
+fn a_hole_holds_exactly_one_datum() {
+    assert_eq!(error(r#"#~"a {} b""#), (ErrorKind::EmptyHole, 6, 7));
+    assert_eq!(error(r#"#~"{x y}""#), (ErrorKind::UnclosedHole, 6, 7));
+    assert_eq!(error(r#"#~"{x)""#), (ErrorKind::UnclosedHole, 5, 6));
+    assert_eq!(error(r#"#~"{)""#), (ErrorKind::Mismatched { open: 0 }, 4, 5));
+    assert_eq!(error(r#"#~"a } b""#), (ErrorKind::LoneBrace, 5, 6));
+    assert_eq!(error(r#"#~"{x"#), (ErrorKind::Unclosed, 0, 3));
+    assert_eq!(error(r#"#~"{x}"#), (ErrorKind::Unclosed, 0, 3));
+}

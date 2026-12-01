@@ -16,7 +16,7 @@ use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::Syntax;
 use ragwort_vm::objects::Module;
-use ragwort_vm::{HostDef, Intrinsic};
+use ragwort_vm::{HostDef, Intrinsic, PrinterDef};
 
 use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
@@ -34,6 +34,8 @@ pub enum Form {
     CaseLambda,
     /// A table of keys and values, which the reader writes for `{key value ...}`.
     Table,
+    /// A string joined from parts, which the reader writes for `#~"text {part}"`.
+    Interpolate,
     Define,
     Set,
     Begin,
@@ -99,7 +101,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 47] = [
+const KEYWORDS: [(&str, Keyword); 48] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("quote", Keyword::Form(Form::Quote)),
@@ -107,6 +109,7 @@ const KEYWORDS: [(&str, Keyword); 47] = [
     ("lambda", Keyword::Form(Form::Lambda)),
     ("case-lambda", Keyword::Form(Form::CaseLambda)),
     ("%table", Keyword::Form(Form::Table)),
+    ("%string-interpolate", Keyword::Form(Form::Interpolate)),
     ("define", Keyword::Form(Form::Define)),
     ("set!", Keyword::Form(Form::Set)),
     ("begin", Keyword::Form(Form::Begin)),
@@ -240,17 +243,19 @@ impl<'a, 'gc> Host<'a, 'gc> for Expander<'a, 'gc> {
 
 impl<'a, 'gc> Expander<'a, 'gc> {
     /// Creates an expander for the Scheme files of the module named `name`. `hosts` are the host functions that the module's native files
-    /// call. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
+    /// call. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
     /// module shadows the same name from an earlier one. Without implicit modules, the module starts with Scheme's forms and no procedure.
     pub fn new(
         mc: &'a Mutation<'gc>,
         symbols: Symbols<'gc>,
         name: &str,
         hosts: &'static [HostDef],
+        printer: Option<&'static PrinterDef>,
         implicit: &[Gc<'gc, Module>],
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
         let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), hosts);
+        builder.set_printer(printer);
         for &module in implicit {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;
         }
@@ -548,6 +553,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }),
             (Form::Lambda, &[formals, ref body @ ..]) => self.lambda(stx, formals, body.to_vec()),
             (Form::Table, _) => self.core_form(CoreForm::Table, stx, items, None),
+            (Form::Interpolate, _) => self.core_form(CoreForm::Interpolate, stx, items, None),
             (Form::CaseLambda, clauses) => {
                 let lambda = self.introduce("lambda", stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)

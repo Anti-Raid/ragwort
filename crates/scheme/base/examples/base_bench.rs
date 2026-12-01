@@ -94,7 +94,7 @@ fn arena() -> Arena {
         let mut libraries = Value::NULL;
         for (name, source) in LIBRARIES {
             let session = SyntaxSession::named(mc, name, source).expect("session");
-            let loaded = ragwort_native::load(mc, symbols, name, &[], &[&session], &mut NoModules).expect("a library");
+            let loaded = ragwort_native::load(mc, symbols, name, &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut NoModules).expect("a library");
             for thunk in loaded.thunks {
                 run(mc, thunk);
             }
@@ -115,9 +115,9 @@ fn prepared(text: &str, native: bool) -> (Arena, Duration, Machine) {
         let session = SyntaxSession::new(mc, text).expect("session");
         let start = Instant::now();
         let loaded = if native {
-            ragwort_native::load(mc, symbols, "main", &[], &[&session], &mut NoModules).expect("load")
+            ragwort_native::load(mc, symbols, "main", &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut NoModules).expect("load")
         } else {
-            load(mc, symbols, "main", &[&session], &libraries, &mut NoModules).expect("load")
+            load(mc, symbols, "main", Some(&ragwort_printer_scheme::PRINTER), &[&session], &libraries, &mut NoModules).expect("load")
         };
         let mut thunks = loaded.thunks;
         let loaded = start.elapsed();

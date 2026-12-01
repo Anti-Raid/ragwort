@@ -9,6 +9,9 @@
 //! - the abbreviations `'`, `` ` ``, `,` and `,@`, and the syntax abbreviations `#'`, `` #` ``, `#,` and `#,@`
 //! - literals: booleans, `#nil`, `#none`, numbers (including complex numbers), strings, characters,
 //!   bytevectors written `#u8(1 2)`, and keywords written `#:name`
+//! - tables written `{key value ...}`
+//! - interpolated strings written `#~"text {datum} text"`. Each `{}` holds one datum. The string stands for
+//!   `(%string-interpolate ("text " datum " text"))`. In the text, `{{` and `}}` stand for one brace each. Without a `{}`, it is a plain string.
 //!
 //! `;` line comments, nested `#| |#` block comments and `#;` datum comments are skipped. After
 //! `#!fold-case`, identifiers, keywords and character names are read in lower case until `#!no-fold-case`.
@@ -31,7 +34,7 @@ pub use error::{ErrorKind, ReadError};
 
 use std::collections::HashMap;
 
-use ragwort_parser_scheme::{Bracket, Lexer, Prefix, Token, number};
+use ragwort_parser_scheme::{Bracket, LexError, Lexer, PieceEnd, Prefix, Token, number};
 
 use ragwort_types::bytevector::Bytevectors;
 use ragwort_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
@@ -52,6 +55,19 @@ enum Open<'gc> {
     Skip { start: usize, end: usize },
     /// A `#n=` label, which labels the next datum.
     Label { start: usize, end: usize, n: u64 },
+    /// An interpolated string. `items[first..]` holds its pieces of text and the data of its holes so far. `holes` counts the holes.
+    Interpolation { start: usize, first: usize, holes: u32, awaits: Awaits },
+}
+
+/// What an open interpolated string waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Awaits {
+    /// The next piece of its text.
+    Text,
+    /// The datum in a hole.
+    Datum,
+    /// The `}` that closes a hole.
+    Brace,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,7 +176,22 @@ impl<'a, 'gc> Reader<'a, 'gc> {
 
     fn read_datum(&mut self) -> Result<Option<Syntax<'gc>>, ReadError> {
         loop {
-            let lexeme = self.lexer.next_token().map_err(|error| ReadError::new(error.kind, error.start, error.end))?;
+            if let Some(&Open::Interpolation { start, awaits, .. }) = self.open.last() {
+                match awaits {
+                    Awaits::Text => {
+                        if let Some(done) = self.piece(start)? {
+                            return Ok(Some(done));
+                        }
+                        continue;
+                    }
+                    Awaits::Brace => {
+                        self.brace(start)?;
+                        continue;
+                    }
+                    Awaits::Datum => {}
+                }
+            }
+            let lexeme = self.lexer.next_token().map_err(lex_error)?;
             let Some(lexeme) = lexeme else { return self.end() };
             let start = lexeme.start;
             self.at = lexeme.end;
@@ -179,6 +210,10 @@ impl<'a, 'gc> Reader<'a, 'gc> {
                 }
                 Token::OpenBytevector => {
                     self.open_list(start, Bracket::Round, Shape::Bytevector)?;
+                    continue;
+                }
+                Token::OpenInterpolation => {
+                    self.push(Open::Interpolation { start, first: self.items.len(), holes: 0, awaits: Awaits::Text }, start)?;
                     continue;
                 }
                 Token::Close(close) => self.close(start, close)?,
@@ -244,6 +279,55 @@ impl<'a, 'gc> Reader<'a, 'gc> {
         }
     }
 
+    /// Reads the next piece of the text of the interpolated string that opened at `open`. If the piece ends the string, delivers the string's
+    /// node to the constructs that enclose it, and returns the datum if it is at the top level.
+    fn piece(&mut self, open: usize) -> Result<Option<Syntax<'gc>>, ReadError> {
+        let from = self.lexer.position();
+        let piece = self.lexer.piece(open).map_err(lex_error)?;
+        self.at = self.lexer.position();
+        if !piece.text.is_empty() {
+            let string = string::from_str(&self.strings, &piece.text).map_err(|error| ReadError::new(error, from, self.at))?;
+            let node = self.node(string.value(), self.literal, from)?;
+            self.items.push(node.value(self.mc)).map_err(|error| ReadError::new(error, from, self.at))?;
+        }
+        let Some(Open::Interpolation { first, holes, awaits, .. }) = self.open.last_mut() else { return Err(ReadError::new(ErrorKind::Unsupported, from, self.at)) };
+        if piece.end == PieceEnd::Hole {
+            *holes += 1;
+            *awaits = Awaits::Datum;
+            return Ok(None);
+        }
+        let (first, holes) = (*first, *holes);
+        self.open.pop();
+        let node = if holes == 0 {
+            // A string without holes is a plain string. Its text is in one piece, or it is empty.
+            let text = match self.items[first..] {
+                [piece] => Syntax::of(piece).expect("pieces are syntax").datum(self.mc),
+                _ => string::empty(&self.strings).map_err(|error| ReadError::new(error, open, self.at))?.value(),
+            };
+            self.node(text, self.literal, open)?
+        } else {
+            let list = self.pairs.list_with_tail(self.items[first..].iter().copied(), Value::NULL).map_err(|error| ReadError::new(error, open, self.at))?;
+            let list = self.node(list, self.list, open)?;
+            self.node(list.value(self.mc), self.abbreviations[Abbreviation::Interpolate as usize], open)?
+        };
+        self.items.truncate(first);
+        self.finish(node)
+    }
+
+    /// Reads the `}` that closes a hole of the interpolated string that opened at `open`.
+    fn brace(&mut self, open: usize) -> Result<(), ReadError> {
+        let lexeme = self.lexer.next_token().map_err(lex_error)?;
+        let Some(lexeme) = lexeme else { return Err(ReadError::new(ErrorKind::Unclosed, open, open + 3)) };
+        if lexeme.token != Token::Close(Bracket::Curly) {
+            return Err(ReadError::new(ErrorKind::UnclosedHole, lexeme.start, lexeme.end));
+        }
+        self.at = lexeme.end;
+        if let Some(Open::Interpolation { awaits, .. }) = self.open.last_mut() {
+            *awaits = Awaits::Text;
+        }
+        Ok(())
+    }
+
     fn open_list(&mut self, start: usize, close: Bracket, shape: Shape) -> Result<(), ReadError> {
         self.push(Open::List { start, close, first: self.items.len(), tail: Tail::None, shape }, start)
     }
@@ -303,6 +387,10 @@ impl<'a, 'gc> Reader<'a, 'gc> {
             Some(Open::List { start: open, .. }) => {
                 Err(ReadError::new(ErrorKind::Mismatched { open: open as u32 }, start, start + 1))
             }
+            Some(Open::Interpolation { .. }) if bracket == Bracket::Curly => Err(ReadError::new(ErrorKind::EmptyHole, start, start + 1)),
+            Some(Open::Interpolation { start: open, .. }) => {
+                Err(ReadError::new(ErrorKind::Mismatched { open: open as u32 }, start, start + 1))
+            }
             Some(Open::Prefix { start, end, .. } | Open::Skip { start, end } | Open::Label { start, end, .. }) => {
                 Err(ReadError::new(ErrorKind::EmptyQuote, start, end))
             }
@@ -327,6 +415,12 @@ impl<'a, 'gc> Reader<'a, 'gc> {
                     self.open.pop();
                     self.labels.insert(label, Some(node));
                 }
+                Some(Open::Interpolation { awaits, .. }) => {
+                    let span = node.span(self.mc);
+                    self.items.push(node.value(self.mc)).map_err(|error| ReadError::new(error, span.start() as usize, span.end() as usize))?;
+                    *awaits = Awaits::Brace;
+                    return Ok(None);
+                }
                 Some(Open::List { tail, .. }) => {
                     let value = node.value(self.mc);
                     let span = node.span(self.mc);
@@ -350,6 +444,7 @@ impl<'a, 'gc> Reader<'a, 'gc> {
         match self.open.last() {
             None => Ok(None),
             Some(&Open::List { start, .. }) => Err(ReadError::new(ErrorKind::Unclosed, start, start + 1)),
+            Some(&Open::Interpolation { start, .. }) => Err(ReadError::new(ErrorKind::Unclosed, start, start + 3)),
             Some(&(Open::Prefix { start, end, .. } | Open::Skip { start, end } | Open::Label { start, end, .. })) => {
                 Err(ReadError::new(ErrorKind::EmptyQuote, start, end))
             }
@@ -374,6 +469,10 @@ impl<'a, 'gc> Reader<'a, 'gc> {
         let span = SyntaxSpan::new(self.mc, self.source, start as u32, self.at as u32).expect("spans lie in the text");
         Syntax::new(self.mc, datum, span, Some(meta)).map_err(|error| ReadError::new(error, start, self.at))
     }
+}
+
+fn lex_error(error: LexError) -> ReadError {
+    ReadError::new(error.kind, error.start, error.end)
 }
 
 /// Returns the [`Abbreviation`] that the token `prefix` stands for.
