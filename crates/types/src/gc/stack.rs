@@ -186,11 +186,11 @@ fn retire_dropped<'gc>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, mine: bool
     assert!(live <= usize::from(mine), "segment is already in use by another stack");
 }
 
-/// Marks `segment` as used by the stack with `record`. [`ensure_free`] must have freed the segment first.
+/// Marks `segment` as used by the stack with `record`, from `base` up. [`ensure_free`] must have freed the segment first.
 /// Sets `record.written` to the end of the segment's ordinary slots, which the segment's field holds from the last retire.
-fn attach<'gc>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, record: &StackRecord) {
+fn attach<'gc>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, record: &StackRecord, base: usize) {
     record.written.set(segment.word(mc, 0) as u32);
-    segment.set_word(mc, 0, ATTACHED);
+    segment.set_word(mc, 0, ATTACHED | base as u64);
 }
 
 /// A VM stack made of [`Segment`]s, as in Chez Scheme. Frames on the stack are written without a
@@ -224,7 +224,7 @@ impl<'gc> Mutation<'gc> {
             written: Cell::new(0),
         });
         ensure_free(self, segment, false);
-        attach(self, segment, &record);
+        attach(self, segment, &record, 0);
         meta.stacks.borrow_mut().push(record.clone());
         Ok(Stack { arena: meta.id, record })
     }
@@ -374,31 +374,78 @@ impl Stack {
     /// segment that the stack left, when nothing else holds the segment's slots from `base` up. The slots below `base` stay
     /// with the continuations that captured them. Returns whether `base` was within the segment.
     pub fn resume<'gc>(&mut self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, base: usize) -> bool {
-        if base > segment.len(mc) {
+        self.check(mc);
+        let len = segment.len(mc);
+        if base > len {
             return false;
         }
-        self.switch(mc, segment);
-        self.record.base.set(base as u32);
-        self.record.set_ordinary(mc.heap, base, true);
+        self.move_to(mc, segment, base, len);
         true
+    }
+
+    /// Does what [`Stack::resume`] does, through a shared borrow, and then returns the frame at `fp` and the length of `segment`. An
+    /// interpreter loop uses it to switch between coroutines while it holds [`Frame`]s.
+    ///
+    /// The borrow no longer proves that the frames held before the call stay unwritten. The caller must not write through any of them
+    /// again. They are on the segment that the stack left, and its live slots are ordinary arena memory now. A write would miss the write
+    /// barrier, and a minor collection could then free a value that they still hold. In debug builds, such a write panics.
+    ///
+    /// Returns `None` and changes nothing if `base` is above `fp`, or if the frame does not fit in the segment.
+    pub fn resume_frame<'s, 'gc: 's>(&'s self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, base: usize, fp: usize) -> Option<(Frame<'s, 'gc>, usize)> {
+        self.check(mc);
+        let slots = mc.heap.segment_slots(segment.index);
+        let end = fp.checked_add(WINDOW)?;
+        if base > fp {
+            return None;
+        }
+        let frame = slots.get(fp..end)?.first_chunk()?;
+        self.move_to(mc, segment, base, slots.len());
+        let record = &*self.record;
+        // The frame can be written up to `end`, as through [`Stack::frame`].
+        record.written.set(record.written.get().max(end as u32));
+        #[cfg(debug_assertions)]
+        let place = Place { record, segment: segment.index, fp };
+        let frame = Frame {
+            slots: frame,
+            #[cfg(debug_assertions)]
+            place,
+            _brand: PhantomData,
+        };
+        Some((frame, slots.len()))
     }
 
     /// Moves the stack to `segment`, with `base` 0 and `top` at
     /// the end of the segment. Use it when the current segment overflows, for example. The live frames of the old segment become ordinary arena memory. Panics if another
     /// stack uses `segment`.
     pub fn switch<'gc>(&mut self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>) {
-        let old = self.segment(mc);
+        self.switch_running(mc, segment);
+    }
+
+    /// Does what [`Stack::switch`] does, through a shared borrow. The caller must not write through a frame it held before the call. See
+    /// [`Stack::resume_frame`].
+    fn switch_running<'gc>(&self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>) {
+        self.check(mc);
+        self.move_to(mc, segment, 0, segment.len(mc));
+    }
+
+    /// Moves the stack to `segment`, which has `len` slots. The stack's base becomes `base`, and its top the end of the segment. The live
+    /// frames of the old segment become ordinary arena memory. Panics if another stack uses `segment`.
+    ///
+    /// Every move between segments goes through this function: [`Stack::switch`], [`Stack::resume`] and [`Stack::resume_frame`].
+    #[inline(always)]
+    fn move_to<'gc>(&self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, base: usize, len: usize) {
+        let record = &*self.record;
+        let old = Gc::<Segment>::new(record.segment.get());
         let mine = old == segment;
         ensure_free(mc, segment, mine);
-        self.record.retire(mc.heap);
+        record.retire(mc.heap);
         if !mine {
             old.set_word(mc, 0, old.word(mc, 0) & !ATTACHED);
         }
-        attach(mc, segment, &self.record);
-        let record = &*self.record;
+        attach(mc, segment, record, base);
         record.segment.set(segment.index);
-        record.base.set(0);
-        record.top.set(segment.len(mc).try_into().unwrap_or(u32::MAX));
+        record.base.set(base as u32);
+        record.top.set(len.try_into().unwrap_or(u32::MAX));
         record.parked.set(false);
     }
 

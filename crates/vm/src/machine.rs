@@ -69,6 +69,8 @@ pub struct Machine {
     fuel: u64,
     finished: bool,
     waiting: Waiting,
+    /// The number of suspended coroutines that keep the stack segment they ran on. See [`Machine::set_idle_coroutines`].
+    idle: usize,
     /// Whether the last run returned [`Outcome::Paused`] without resuming the task. That happens when
     /// the machine is waiting for its host and a collection step is due. The next run resumes the
     /// task even if a step is still due.
@@ -83,8 +85,8 @@ impl Machine {
         let mut stack = mc.stack(Segment::new(mc, segment)?)?;
         let task = coroutine::root(mc)?;
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
-        Outer::new(mc, &mut stack, task, task, &mut regs, segment).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, held: false };
+        Outer::new(mc, &mut stack, task, task, &mut regs, segment, coroutine::IDLE).begin(procedure, args)?;
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
@@ -101,10 +103,22 @@ impl Machine {
         let last = self.task.get(mc).expect("a machine runs in its own arena");
         task.set_idle(mc, last.idle(mc));
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
-        Outer::new(mc, &mut self.stack, task, task, &mut regs, self.segment).begin(procedure, args)?;
+        Outer::new(mc, &mut self.stack, task, task, &mut regs, self.segment, self.idle).begin(procedure, args)?;
         (self.task, self.finished, self.waiting, self.held) = (Root::new(mc, task)?, false, Waiting::No, false);
         self.save(mc, task, &regs);
         Ok(())
+    }
+
+    /// Sets the number of suspended coroutines that keep the stack segment they ran on. The default is 4.
+    ///
+    /// Resuming such a coroutine copies nothing. Any other suspended coroutine has its frames copied into a segment of their exact size,
+    /// and back when it is resumed. So a program whose coroutines take turns runs fastest when they all fit. Each one costs about 1 KB
+    /// more memory than a copied one. Coroutines that no longer fit are copied out now, oldest first.
+    ///
+    /// Any number is allowed. The list of idle coroutines grows as coroutines go idle, so a large number costs nothing until it is used.
+    pub fn set_idle_coroutines<'gc>(&mut self, mc: &Mutation<'gc>, count: usize) -> Result<(), Fault> {
+        self.idle = count;
+        coroutine::resize_idle(mc, self.task.get(mc).expect("a machine runs in its own arena"), count)
     }
 
     /// Sets the total execution fuel available to the task. Each call, jump, and intrinsic execution
@@ -160,7 +174,7 @@ impl Machine {
             } else {
                 coroutine::FAILED
             };
-            self.task.get(mc).expect("a machine runs in its own arena").set_state(mc, state);
+            coroutine::set_state(mc, self.task.get(mc).expect("a machine runs in its own arena"), state);
         }
         self.save(mc, task, &regs);
         outcome
@@ -255,7 +269,7 @@ impl Machine {
         let root = self.task.get(mc).expect("a machine runs in its own arena");
         let waiting = std::mem::replace(&mut self.waiting, Waiting::No);
         if waiting != Waiting::No {
-            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, self.segment);
+            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, self.segment, self.idle);
             let step = if waiting == Waiting::Raise {
                 outer.raise(outer.regs.acc, false)
             } else {
@@ -267,9 +281,10 @@ impl Machine {
             }
         }
         let mut deferred = None;
+        let mut recent = run::Recent::new(root, self.idle);
         loop {
-            let exit = run::exec(mc, &self.stack, *task, regs, fuel, &mut deferred);
-            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, self.segment);
+            let exit = run::exec(mc, &self.stack, task, regs, fuel, &mut deferred, &mut recent);
+            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, self.segment, self.idle);
             let step = outer.exit(exit, &mut deferred);
             *task = outer.task();
             if let Some(outcome) = step? {
@@ -326,13 +341,15 @@ pub(crate) struct Outer<'a, 'gc> {
     pub(crate) regs: &'a mut Regs<'gc>,
     /// The root task created by the machine.
     pub(crate) root: Gc<'gc, Task>,
+    /// The number of suspended coroutines that keep their stack segment. See [`Machine::set_idle_coroutines`].
+    pub(crate) idle: usize,
     /// The call that argument binding refused while the current exit was handled, if any. The arity fault that follows reports it.
     refused: Option<Refused<'gc>>,
 }
 
 impl<'a, 'gc> Outer<'a, 'gc> {
-    fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, size: usize) -> Self {
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, refused: None }
+    fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, size: usize, idle: usize) -> Self {
+        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None }
     }
 
     pub(crate) fn mc(&self) -> &'a Mutation<'gc> {
@@ -467,7 +484,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         }
         let Some(to) = coroutine::of(mc, task.resumer(mc)) else { return Ok(Some(Outcome::Raised(obj))) };
         // A coroutine that fails while a reset is closing it is still reset. The value is still raised in the task that requested the reset.
-        let renew = if task.state(mc) == coroutine::CLOSING {
+        let renew = if coroutine::state(mc, task) == coroutine::CLOSING {
             task.body(mc)
         } else {
             Value::FALSE

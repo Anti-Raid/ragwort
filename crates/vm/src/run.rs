@@ -158,9 +158,11 @@ fn bind_failed<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, call: Call<'gc>, 
 ///
 /// Both this function and [`Run::go`] are marked `#[inline(always)]` into the machine's loop to
 /// avoid spilling register state across instructions and doubling call dispatch overhead.
+///
+/// A `co/resume` or `co/yield` can switch `task` to another coroutine without leaving. See [`Run::switch_task`].
 #[inline(always)]
-pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, stack: &'s Stack, task: Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, deferred: &'s mut Option<Deferred>) -> Exit<'gc> {
-    let mut run = match Run::new(mc, stack, task, regs, *fuel, deferred) {
+pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, stack: &'s Stack, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, deferred: &'s mut Option<Deferred>, recent: &'s mut Recent<'gc>) -> Exit<'gc> {
+    let mut run = match Run::new(mc, stack, *task, regs, *fuel, deferred, recent) {
         Ok(run) => run,
         Err(fault) => return Exit::Fault(fault),
     };
@@ -179,6 +181,7 @@ pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, stack: &'s Stack, task: Gc<'g
     };
     (regs.fp, regs.pc, regs.acc, regs.values, *fuel) = (run.fp, run.pc, run.cx.acc, run.cx.values, run.cx.fuel);
     regs.code = Some(run.cx.code);
+    *task = run.cx.task;
     exit
 }
 
@@ -208,6 +211,8 @@ struct Run<'s, 'gc> {
     hosts: Option<&'gc [&'static HostDef]>,
     /// Mutable reference where a deferred host function stores its suspension data.
     deferred: &'s mut Option<Deferred>,
+    /// The code that the loop loaded last.
+    recent: &'s mut Recent<'gc>,
     pc: usize,
     /// The base offset of the active frame on the segment, and the slot offset of its return link.
     fp: usize,
@@ -217,17 +222,19 @@ struct Run<'s, 'gc> {
 }
 
 impl<'s, 'gc> Run<'s, 'gc> {
-    fn new(mc: &'s Mutation<'gc>, stack: &'s Stack, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, deferred: &'s mut Option<Deferred>) -> Result<Self, Fault> {
+    fn new(mc: &'s Mutation<'gc>, stack: &'s Stack, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, deferred: &'s mut Option<Deferred>, recent: &'s mut Recent<'gc>) -> Result<Self, Fault> {
         let frame = stack.frame(mc, regs.fp).ok_or(Fault::Malformed)?;
         let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
         let code = closure.code(mc).ok_or(Fault::Malformed)?;
         let (ops, constants, link) = load(mc, code)?;
+        let variables = variables(mc, code);
         Ok(Run {
-            cx: Context { mc, task, frame, constants, code, upvalues: closure.items(mc), variables: variables(mc, code), acc: regs.acc, values: regs.values, fuel },
+            cx: Context { mc, task, frame, constants, code, upvalues: closure.items(mc), variables, acc: regs.acc, values: regs.values, fuel },
             stack,
             ops,
             hosts: None,
             deferred,
+            recent,
             pc: regs.pc,
             fp: regs.fp,
             link,
@@ -389,9 +396,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
     #[inline(always)]
     fn switch(&mut self, closure: Gc<'gc, Closure>, code: Gc<'gc, Bytecode>) -> Result<(), Fault> {
         if code != self.cx.code {
-            (self.ops, self.cx.constants, self.link) = load(self.cx.mc, code)?;
+            let Loaded { ops, constants, variables, link, .. } = self.recent.load(self.cx.mc, code)?;
+            (self.ops, self.cx.constants, self.link, self.cx.variables) = (ops, constants, link, variables);
             (self.cx.code, self.hosts) = (code, None);
-            self.cx.variables = variables(self.cx.mc, code);
         }
         self.cx.upvalues = closure.items(self.cx.mc);
         Ok(())
@@ -532,6 +539,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             },
             Request::WithHandler | Request::Guard | Request::GuardQuiet if !spread && !tail && args == 2 => return self.marked_call(base, args, request),
             Request::CallCc if !spread && args == 1 => return self.capture(base, tail),
+            Request::Resume | Request::Yield if !spread => return self.switch_task(base, args, request, tail),
             Request::Close | Request::Reset if !spread => match self.ended(base, args, request) {
                 Some(value) => {
                     self.cx.acc = value;
@@ -586,6 +594,90 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
         let bottom = Link::BOTTOM.value().ok_or(Fault::Malformed)?;
         self.enter(callee, end, closure, Call { base, argc: 1, rest: Value::NULL }, bottom)
+    }
+
+    /// Runs a `co/resume` or `co/yield` request at register `base` without leaving the loop. The running task parks in place, and the
+    /// loop goes on in the frame where the other task parked. This is the common case:
+    /// - The request passes zero or one value, in registers.
+    /// - The running task can park its frame, as [`Outer::park`](crate::machine::Outer) describes.
+    /// - The other task parked plainly, not by `co/try-resume`. A resumed coroutine has also started.
+    ///
+    /// Any other case exits to the outer loop before anything changes.
+    ///
+    /// The stack moves to the other task's segment. The frames of the running task are heap memory afterwards, and the collector
+    /// expects every write to them to go through a write barrier. A frame of the loop writes without one, so the loop must never write
+    /// them: it runs only in the other task's frame from here. A stray write could let the collector free a value that the frames still
+    /// hold. See [`Stack::resume_frame`].
+    #[inline(never)]
+    fn switch_task(&mut self, base: u8, args: u8, request: Request, tail: bool) -> Result<(), Exit<'gc>> {
+        let (mc, from, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
+        let exit = Exit::Request { base, args, request, spread: false, tail };
+        let resuming = request == Request::Resume;
+        let (to, passed) = if resuming && (1..=2).contains(&args) {
+            let Some(co) = coroutine::of(mc, frame.get(base)) else { return Err(exit) };
+            if coroutine::state(mc, co) != coroutine::PENDING || co.body(mc) != Value::FALSE || co.segment(mc).is_none() {
+                return Err(exit);
+            }
+            (co, args - 1)
+        } else if request == Request::Yield && args <= 1 && coroutine::state(mc, from) == coroutine::RUNNING {
+            let Some(to) = coroutine::of(mc, from.resumer(mc)) else { return Err(exit) };
+            (to, args)
+        } else {
+            return Err(exit);
+        };
+        let parked = to.park_base(mc);
+        if parked == 0 || parked & coroutine::TRIED != 0 {
+            return Err(exit);
+        }
+        let caller = if tail {
+            Some(Link::of(frame.get(self.link)).ok_or(Fault::Malformed)?)
+        } else {
+            None
+        };
+        let Some((fp, at)) = coroutine::place(self.fp, self.pc, base, caller) else { return Err(exit) };
+        if fp.checked_sub(self.stack.base()).is_none_or(|below| below > coroutine::PARKED) {
+            return Err(exit);
+        }
+        let value = if passed == 1 {
+            Some(frame.get(base + args - 1))
+        } else {
+            None
+        };
+        if !coroutine::park(mc, from, fp, at, false) {
+            return Err(exit);
+        }
+        coroutine::leave(mc, self.stack, from)?;
+        let evicted = if resuming {
+            coroutine::resumed(mc, from, to, coroutine::RUNNING);
+            None
+        } else {
+            coroutine::suspended(mc, from, to);
+            coroutine::idle(mc, self.recent.root, from, self.recent.idle).map_err(Fault::from)?
+        };
+        let segment = to.segment(mc).ok_or(Fault::Malformed)?;
+        let (fp, pc) = (to.park_fp(mc) as usize, to.park_pc(mc) as usize);
+        let (frame, len) = self.stack.resume_frame(mc, segment, to.base(mc) as usize, fp).ok_or(Fault::Malformed)?;
+        // The stack is on the other task's segment now. The task and its frame follow at once, so a fault from here on is raised in the
+        // task that the stack runs.
+        to.set_park_base(mc, 0);
+        (self.cx.frame, self.cx.task, self.fp, self.pc) = (frame, to, fp, pc);
+        self.limit = len.saturating_sub(WINDOW);
+        let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
+        self.switch(closure, closure.code(mc).ok_or(Fault::Malformed)?)?;
+        match value {
+            Some(value) => self.cx.acc = value,
+            None => (self.cx.acc, self.cx.values) = (Value::VALUES, Value::NULL),
+        }
+        // Compacting an evicted coroutine allocates, so it can run out of memory. It comes last, when the other task is fully running.
+        if let Some(task) = evicted
+            && let Some(segment) = coroutine::compact(mc, task)?
+        {
+            coroutine::give(mc, to, segment);
+        }
+        if mc.step_due() {
+            self.cx.fuel.pause();
+        }
+        Ok(())
     }
 
     /// Returns the hint slots of the running code and the index of the first slot of hint `hint`. Fails with [`Fault::Malformed`] if the code has no such hint. See [`crate::objects::Hints`].
@@ -798,7 +890,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
         let coroutine = frame.get(base);
         let task = coroutine::of(mc, coroutine)?;
-        if !matches!(task.state(mc), coroutine::DEAD | coroutine::FAILED) {
+        if !matches!(coroutine::state(mc, task), coroutine::DEAD | coroutine::FAILED) {
             return None;
         }
         if request == Request::Close {
@@ -1032,6 +1124,47 @@ fn load<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<(&'gc [Op], 
     let ops = code.ops(mc).ok_or(Fault::Malformed)?;
     let link = frame::link_slot(code.arity(mc));
     Ok((ops, Constants::of(code.constants(mc)).ok_or(Fault::Malformed)?, link))
+}
+
+/// The parts of a function's code that the loop reads while it runs the function.
+#[derive(Clone, Copy)]
+struct Loaded<'gc> {
+    code: Gc<'gc, Bytecode>,
+    ops: &'gc [Op],
+    constants: Constants<'gc>,
+    variables: Option<Slots<'gc>>,
+    link: u8,
+}
+
+/// What the loop keeps for one run of the machine: the code it loaded last, and what it needs to switch between coroutines.
+pub(crate) struct Recent<'gc> {
+    /// The two functions whose code the loop loaded last. Loading code again takes several reads and a lookup of the frozen
+    /// instructions. Coroutines that switch back and forth find the code of both sides here.
+    loaded: [Option<Loaded<'gc>>; 2],
+    /// The machine's root task. It holds the list of idle coroutines. See [`coroutine::idle`].
+    root: Gc<'gc, Task>,
+    /// The number of idle coroutines that the machine keeps.
+    idle: usize,
+}
+
+impl<'gc> Recent<'gc> {
+    pub(crate) fn new(root: Gc<'gc, Task>, idle: usize) -> Self {
+        Recent { loaded: [None; 2], root, idle }
+    }
+
+    /// Returns the loaded parts of `code`. Code that is not among the last two is loaded, and it becomes the newest.
+    #[inline(always)]
+    fn load(&mut self, mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<Loaded<'gc>, Fault> {
+        for loaded in self.loaded.into_iter().flatten() {
+            if loaded.code == code {
+                return Ok(loaded);
+            }
+        }
+        let (ops, constants, link) = load(mc, code)?;
+        let loaded = Loaded { code, ops, constants, variables: variables(mc, code), link };
+        self.loaded = [Some(loaded), self.loaded[0]];
+        Ok(loaded)
+    }
 }
 
 /// Returns the variables of the module that `code` belongs to.

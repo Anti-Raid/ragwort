@@ -91,9 +91,9 @@ objects! {
     pub struct Native { kind: u32, a: Value, b: Value, attachments: Value, next: Value }
     /// A coroutine task: the execution state of one coroutine, allocated in the arena and run by a [`crate::Machine`]. `acc` preserves the result accumulator between run steps. `chain` is the chain of continuation records. `attachments` holds the continuation marks as an association list of `(key . value)` pairs. `winders` lists the active [`Winder`]s, and `prompts` lists the enclosing delimited prompts. `spare` and `spare_base` hold a cached stack segment that is reused on stack overflow.
     ///
-    /// `body` contains the initial entry procedure before execution begins. While `co/reset` is closing the coroutine, it holds the new body instead. `resumer` points to the task that resumed this one, while `resumed` points to any task currently resumed by it. While suspended, active stack frames reside on `segment` starting at `base` (or are preserved entirely within `chain`). `state` tracks whether the coroutine is pending, running, dead, failed, or being closed.
+    /// `body` contains the initial entry procedure before execution begins. While `co/reset` is closing the coroutine, it holds the new body instead. `resumer` points to the task that resumed this one, while `resumed` points to any task currently resumed by it. While suspended, active stack frames reside on `segment` starting at `base` (or are preserved entirely within `chain`). `state_bits` holds the coroutine's state in its low 8 bits: pending, running, dead, failed, or being closed. The bits above hold its position in the idle list. Read them with `coroutine::state`.
     ///
-    /// `idle` of a machine's root task is a vector of the suspended coroutines whose frames stay on the segment they ran on, or `#f` before the first one. See `coroutine::idle`.
+    /// `idle` of a machine's root task is a ring of the suspended coroutines whose frames stay on the segment they ran on, or `#f` before the first one. See `coroutine::idle`.
     ///
     /// `values` preserves the accumulator's list of values between run steps, as `acc` preserves the accumulator.
     ///
@@ -113,7 +113,7 @@ objects! {
         values: Value,
         segment: Member<Segment>,
         base: u32,
-        state: u32,
+        state_bits: u64,
         park_fp: u32,
         park_pc: u32,
         park_base: u32,

@@ -247,6 +247,39 @@ fn stacks_resume_segments_they_left() {
 }
 
 #[test]
+fn stacks_resume_a_frame_on_a_segment_they_left() {
+    let mut arena = arena();
+    let mut stack = new_stack(&mut arena, 512);
+    fill(&mut arena, &stack, 0, 8, 10);
+    fill(&mut arena, &stack, 8, 8, 30);
+    arena.mutate(|mc| stack.capture(mc, 8));
+    stack.set_top(16);
+    let first = arena.mutate(|mc| {
+        let first = stack.segment(mc);
+        stack.switch(mc, Segment::new(mc, 300).unwrap());
+        first.index
+    });
+    arena.collect();
+    churn(&mut arena);
+    arena.mutate(|mc| {
+        let first = mc.root(0).downcast::<Segment>(mc).unwrap();
+        // A base above the frame, or a frame past the end of the segment, is refused, and the stack stays where it is.
+        assert!(stack.resume_frame(mc, first, 9, 8).is_none());
+        assert!(stack.resume_frame(mc, first, 8, 512 - WINDOW + 1).is_none());
+        assert_eq!(stack.segment(mc).len(mc), 300);
+        let (_, len) = stack.resume_frame(mc, first, 8, 8).unwrap();
+        assert_eq!(len, 512);
+    });
+    assert_eq!((stack.base(), stack.top(), segment_index(&mut arena, &stack)), (8, 512, first));
+    assert_eq!(frame_values(&mut arena, &stack, 8, 8), expected(8, 30));
+    fill(&mut arena, &stack, 8, 8, 70);
+    arena.collect();
+    churn(&mut arena);
+    assert_eq!(rooted_segment(&mut arena, 0..8), expected(8, 10));
+    assert_eq!(frame_values(&mut arena, &stack, 8, 8), expected(8, 70));
+}
+
+#[test]
 fn switching_segments_retires_the_old_one() {
     let mut arena = arena();
     let mut stack = new_stack(&mut arena, 512);

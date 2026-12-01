@@ -1,5 +1,5 @@
 use ragwort_compiler::module::NoModules;
-use ragwort_types::gc::{Arena, Value};
+use ragwort_types::gc::{Arena, Handle, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_vm::objects::{Condition, ConditionFields};
 use ragwort_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
@@ -2322,8 +2322,108 @@ fn coroutines_run_in_turn_in_any_number() {
                                         (let ((got (co/resume (car rest))))
                                           (each (cdr rest) (+ i 1) (if (equal? got (list i round (if (eqv? round 0) (list i \"x\") (list i (number->string (- round 1)))))) bad (+ bad 1)))))))))))
                   (list (rotate 1 40) (rotate 2 40) (rotate 3 40) (rotate 4 40) (rotate 5 40) (rotate 6 40) (rotate 13 40) (rotate 2 40)))";
+    for limit in [0, 1, 4, 16] {
+        let mut machine = machine(&mut arena, text);
+        arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
+        assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done (0 0 0 0 0 0 0 0)", "{limit} idle coroutines");
+    }
+}
+
+/// The number of idle coroutines can change while coroutines are suspended. The ones that no longer fit are copied out, and each one still
+/// comes back to what its frames held.
+#[test]
+fn the_number_of_idle_coroutines_can_change_between_runs() {
+    let mut arena = arena();
+    let text = "(let ()
+                  (define (make i) (make-coroutine (lambda () (let loop ((n 0)) (co/yield (list i n)) (loop (+ n 1))))))
+                  (define cos (let build ((i 0)) (if (eqv? i 6) '() (cons (make i) (build (+ i 1))))))
+                  (define (turn) (let each ((rest cos)) (if (null? rest) '() (let ((got (co/resume (car rest)))) (cons got (each (cdr rest)))))))
+                  (let* ((first (turn)) (paused (co/yield 'paused)) (second (turn)) (again (co/yield 'again)) (third (turn)))
+                    (list first second third)))";
     let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done (0 0 0 0 0 0 0 0)");
+    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "yielded (paused)");
+    arena.mutate(|mc| machine.set_idle_coroutines(mc, 1)).unwrap();
+    assert_eq!(run_to_outcome(&mut arena, &mut machine, true), "yielded (again)");
+    arena.mutate(|mc| machine.set_idle_coroutines(mc, 8)).unwrap();
+    let turns = ["((0 0) (1 0) (2 0) (3 0) (4 0) (5 0))", "((0 1) (1 1) (2 1) (3 1) (4 1) (5 1))", "((0 2) (1 2) (2 2) (3 2) (4 2) (5 2))"];
+    assert_eq!(run_to_outcome(&mut arena, &mut machine, true), format!("done ({})", turns.join(" ")));
+}
+
+/// Coroutines that end in scattered order leave gaps in the middle of the idle list. The newest entry fills each gap, and the others keep
+/// taking turns.
+#[test]
+fn coroutines_that_end_in_any_order_leave_the_idle_list_whole() {
+    let mut arena = arena();
+    let text = "(let ()
+                  (define (make k) (make-coroutine (lambda () (let loop ((n 0)) (if (eqv? n k) 'end (begin (co/yield (list k n)) (loop (+ n 1))))))))
+                  (define (start i) (if (eqv? i 9) '() (let ((k (modulo (* i 5) 9))) (cons (list (make k) k 0) (start (+ i 1))))))
+                  (let round ((live (start 0)) (yields 0) (bad 0))
+                    (if (null? live)
+                        (list yields bad)
+                        (let each ((rest live) (kept '()) (yields yields) (bad bad))
+                          (if (null? rest)
+                              (round (reverse kept) yields bad)
+                              (let* ((entry (car rest)) (got (co/resume (car entry))))
+                                (cond ((eq? got 'end) (each (cdr rest) kept yields (if (eqv? (caddr entry) (cadr entry)) bad (+ bad 1))))
+                                      ((equal? got (list (cadr entry) (caddr entry)))
+                                       (each (cdr rest) (cons (list (car entry) (cadr entry) (+ (caddr entry) 1)) kept) (+ yields 1) bad))
+                                      (else (each (cdr rest) kept yields (+ bad 1))))))))))";
+    for limit in [1, 2, 3, 5, 9, 16] {
+        let mut machine = machine(&mut arena, text);
+        arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
+        assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done (36 0)", "{limit} idle coroutines");
+    }
+}
+
+/// A coroutine in the idle list of one machine can end on another machine whose idle list is shorter. The position it holds is for the first
+/// list, so the second machine leaves it alone.
+#[test]
+fn a_coroutine_can_end_on_a_machine_with_a_shorter_idle_list() {
+    let mut arena = arena();
+    let first = "(let ()
+                   (define (make i) (make-coroutine (lambda () (co/yield i) 'end)))
+                   (define cos (let build ((i 0)) (if (eqv? i 12) '() (cons (make i) (build (+ i 1))))))
+                   (for-each co/resume cos)
+                   (co/yield cos))";
+    let mut machine = machine(&mut arena, first);
+    arena.mutate(|mc| machine.set_idle_coroutines(mc, 16)).unwrap();
+    let yielded = loop {
+        let step = arena.step(|mc| match machine.run(mc).unwrap() {
+            Outcome::Paused => None,
+            Outcome::Yielded(values) => Some(Handle::new(mc, values).unwrap()),
+            other => panic!("{other:?}"),
+        });
+        if let Some(yielded) = step.unwrap() {
+            break yielded;
+        }
+    };
+    let second = "(lambda (yielded)
+                    (define own (make-coroutine (lambda () (let loop () (co/yield 0) (loop)))))
+                    (co/resume own)
+                    (map co/resume (car yielded)))";
+    let mut other = arena.mutate(|mc| {
+        let thunks = load_text(mc, second).unwrap();
+        let procedure = run(mc, thunks[0]).unwrap();
+        Machine::new(mc, MIN_SEGMENT, procedure, &[yielded.get(mc).unwrap()]).unwrap()
+    });
+    arena.mutate(|mc| other.set_idle_coroutines(mc, 1)).unwrap();
+    assert_eq!(run_to_outcome(&mut arena, &mut other, false), format!("done ({})", ["end"; 12].join(" ")));
+}
+
+/// Any number of idle coroutines can be set. The list grows only as coroutines go idle.
+#[test]
+fn any_number_of_idle_coroutines_can_be_set() {
+    let mut arena = arena();
+    let text = "(let ()
+                  (define (make i) (make-coroutine (lambda () (let loop ((n 0)) (co/yield (+ i n)) (loop (+ n 1))))))
+                  (define cos (let build ((i 0)) (if (eqv? i 40) '() (cons (make i) (build (+ i 1))))))
+                  (let round ((n 0) (sum 0))
+                    (if (eqv? n 3) sum (round (+ n 1) (let each ((rest cos) (sum sum)) (if (null? rest) sum (each (cdr rest) (+ sum (co/resume (car rest))))))))))";
+    for limit in [usize::MAX, 40, 39, 7] {
+        let mut machine = machine(&mut arena, text);
+        arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
+        assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done 2460", "{limit} idle coroutines");
+    }
 }
 
 #[test]

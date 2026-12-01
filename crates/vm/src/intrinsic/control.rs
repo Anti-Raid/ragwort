@@ -75,7 +75,7 @@ impl Intrinsic {
             Intrinsic::IsCoroutine => boolean(coroutine::of(mc, operands.get(0)).is_some()),
             Intrinsic::CoroutineState => {
                 let co = coroutine::of(mc, operands.get(0)).ok_or(Fault::WrongType)?;
-                Value::fixnum(i64::from(co.state(mc))).expect("states are fixnums")
+                Value::fixnum(i64::from(coroutine::state(mc, co))).expect("states are fixnums")
             }
             _ => unreachable!("{self:?} isn't a control procedure"),
         })

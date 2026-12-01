@@ -19,7 +19,7 @@
 //! machine and returns control to the host.
 
 use ragwort_types::gc::raw::Raw;
-use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Segment, Stack, Value, WINDOW};
+use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Segment, Slots, Stack, Value, WINDOW};
 use ragwort_types::pair::Pairs;
 use ragwort_types::vector::{Vector, Vectors};
 
@@ -36,8 +36,9 @@ use crate::{Fault, Outcome};
 /// segments.
 const FIRST_SEGMENT: usize = WINDOW + 64;
 
-/// The maximum number of suspended coroutines of a machine that keep the stack segment they ran on. See [`idle`].
-const IDLE: usize = 4;
+/// The number of suspended coroutines of a machine that keep the stack segment they ran on, unless the embedder sets another number
+/// with [`Machine::set_idle_coroutines`](crate::Machine::set_idle_coroutines). See [`idle`].
+pub const IDLE: usize = 4;
 
 pub(crate) const PENDING: u32 = 0;
 pub(crate) const RUNNING: u32 = 1;
@@ -58,6 +59,37 @@ pub(crate) const PARKED: usize = WINDOW;
 /// frames are never saved to the chain, because the guard catches every value raised into the task.
 pub(crate) const TRIED: u32 = 1 << 8;
 
+/// The bits of a task's `state_bits` that hold its state.
+const STATE: u64 = 0xff;
+
+/// The shift of the idle-list position in a task's `state_bits`. Positions count from 1. Position 0 means that the task is not in an idle list.
+///
+/// The position has 56 bits. An idle list is an arena vector, and arena indexes are 32 bits, so every position fits.
+const POSITION: u32 = 8;
+
+/// Returns the state of `task`: [`PENDING`], [`RUNNING`], [`DEAD`], [`FAILED`] or [`CLOSING`].
+#[inline]
+pub(crate) fn state<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> u32 {
+    (task.state_bits(mc) & STATE) as u32
+}
+
+/// Sets the state of `task`. Its position in the idle list stays.
+#[inline]
+pub(crate) fn set_state<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, state: u32) {
+    task.set_state_bits(mc, task.state_bits(mc) & !STATE | u64::from(state));
+}
+
+/// Returns the position of `task` in an idle list, counting from 1, or 0 if it is in none.
+#[inline]
+fn position<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> usize {
+    usize::try_from(task.state_bits(mc) >> POSITION).unwrap_or(0)
+}
+
+fn set_position<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, position: usize) {
+    let position = u64::try_from(position).expect("an idle position fits in 56 bits");
+    task.set_state_bits(mc, task.state_bits(mc) & STATE | position << POSITION);
+}
+
 /// Creates a pending coroutine initialized to invoke procedure `body` upon its first resumption.
 pub(crate) fn new<'gc>(mc: &Mutation<'gc>, body: Value<'gc>) -> Result<Gc<'gc, Task>, OutOfMemory> {
     task(mc, body, PENDING)
@@ -70,7 +102,7 @@ pub(crate) fn root<'gc>(mc: &Mutation<'gc>) -> Result<Gc<'gc, Task>, OutOfMemory
 
 fn task<'gc>(mc: &Mutation<'gc>, body: Value<'gc>, state: u32) -> Result<Gc<'gc, Task>, OutOfMemory> {
     let none = Value::FALSE;
-    Task::new(mc, Value::VOID, none, Value::NULL, Value::NULL, Value::NULL, None, 0, body, none, none, none, none, None, 0, state, 0, 0, 0)
+    Task::new(mc, Value::VOID, none, Value::NULL, Value::NULL, Value::NULL, None, 0, body, none, none, none, none, None, 0, u64::from(state), 0, 0, 0)
 }
 
 pub(crate) fn of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Gc<'gc, Task>> {
@@ -88,7 +120,7 @@ pub(crate) fn current<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>) -> Gc<'gc, T
 }
 
 /// Assigns unreferenced `segment` as `task`'s spare segment if `task` does not already hold one.
-fn give<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, segment: Gc<'gc, Segment>) {
+pub(crate) fn give<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, segment: Gc<'gc, Segment>) {
     if task.spare(mc).is_none() {
         task.set_spare(mc, Some(segment));
         task.set_spare_base(mc, 0);
@@ -101,7 +133,7 @@ impl<'gc> Outer<'_, 'gc> {
     pub(crate) fn resume_coroutine(&mut self, co: Value<'gc>, args: Passed<'gc>) -> Step<'gc> {
         let mc = self.mc();
         let co = of(mc, co).ok_or(Fault::WrongType)?;
-        if co.state(mc) != PENDING {
+        if state(mc, co) != PENDING {
             return Err(Fault::NotPending);
         }
         // The values are taken off this task's stack before the stack moves to the coroutine's.
@@ -124,7 +156,7 @@ impl<'gc> Outer<'_, 'gc> {
     pub(crate) fn resume_error(&mut self, co: Value<'gc>, raised: Value<'gc>) -> Step<'gc> {
         let mc = self.mc();
         let co = of(mc, co).ok_or(Fault::WrongType)?;
-        if co.state(mc) != PENDING {
+        if state(mc, co) != PENDING {
             return Err(Fault::NotPending);
         }
         self.switch_to(co, RUNNING)?;
@@ -150,7 +182,7 @@ impl<'gc> Outer<'_, 'gc> {
     pub(crate) fn close_coroutine(&mut self, co: Value<'gc>, renew: Value<'gc>) -> Step<'gc> {
         let mc = self.mc();
         let co = of(mc, co).ok_or(Fault::WrongType)?;
-        match co.state(mc) {
+        match state(mc, co) {
             PENDING => {
                 if !prompts::winds(mc, co, None)?.is_empty() {
                     self.switch_to(co, CLOSING)?;
@@ -162,7 +194,7 @@ impl<'gc> Outer<'_, 'gc> {
                     return self.then(then);
                 }
                 self.discard(co)?;
-                co.set_state(mc, DEAD);
+                set_state(mc, co, DEAD);
             }
             DEAD | FAILED => {}
             _ => return Err(Fault::NotPending),
@@ -223,7 +255,7 @@ impl<'gc> Outer<'_, 'gc> {
         let mc = self.mc();
         let from = self.task();
         // A coroutine that is being closed runs only to unwind. The task that closed it is not waiting for a yield.
-        if from.state(mc) == CLOSING {
+        if state(mc, from) == CLOSING {
             return Err(Fault::NotPending);
         }
         let Some(to) = of(mc, from.resumer(mc)) else {
@@ -239,7 +271,7 @@ impl<'gc> Outer<'_, 'gc> {
         let yielded = yielded.take(mc)?;
         leave(mc, self.segments.stack, from)?;
         suspended(mc, from, to);
-        let evicted = idle(mc, self.root, from)?;
+        let evicted = idle(mc, self.root, from, self.idle)?;
         self.enter_task(to)?;
         if let Some(task) = evicted
             && let Some(segment) = compact(mc, task)?
@@ -263,7 +295,7 @@ impl<'gc> Outer<'_, 'gc> {
         } else {
             None
         };
-        task.set_state(mc, state);
+        set_state(mc, task, state);
         task.set_resumer(mc, Value::FALSE);
         prompts::empty(mc, task);
         task.set_prompts(mc, Value::NULL);
@@ -331,7 +363,7 @@ pub(crate) fn leave<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>)
 pub(crate) fn resumed<'gc>(mc: &Mutation<'gc>, from: Gc<'gc, Task>, co: Gc<'gc, Task>, state: u32) {
     from.set_resumed(mc, Value::object(mc, co));
     co.set_resumer(mc, Value::object(mc, from));
-    co.set_state(mc, state);
+    set_state(mc, co, state);
 }
 
 /// Marks `from` as suspended. `to` is the task that resumed `from`, and it runs next.
@@ -340,7 +372,7 @@ pub(crate) fn suspended<'gc>(mc: &Mutation<'gc>, from: Gc<'gc, Task>, to: Gc<'gc
     if from.spare(mc).is_some() {
         from.set_spare(mc, None);
     }
-    from.set_state(mc, PENDING);
+    set_state(mc, from, PENDING);
     from.set_resumer(mc, Value::FALSE);
     to.set_resumed(mc, Value::FALSE);
 }
@@ -432,20 +464,53 @@ pub(crate) fn reset<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, body: Value<'g
     task.set_body(mc, body);
     task.set_acc(mc, Value::VOID);
     task.set_values(mc, Value::NULL);
-    task.set_state(mc, PENDING);
+    set_state(mc, task, PENDING);
 }
 
-/// Returns whether `task` is among the idle coroutines of the machine whose root task is `root`. See
-/// [`idle`].
-fn listed<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, task: Gc<'gc, Task>) -> bool {
-    let Some(list) = Vector::of(root.idle(mc)) else { return false };
-    let (items, task) = (list.items(mc), Value::object(mc, task));
-    for at in 0..items.len() {
-        if items.get(at) == task {
-            return true;
+/// The index of the oldest entry's offset in an idle list. See [`idle`].
+const OLDEST: usize = 0;
+/// The index of the number of entries in an idle list.
+const COUNT: usize = 1;
+/// The index of the first entry in an idle list.
+const ENTRIES: usize = 2;
+
+/// Returns the number stored at `index` of an idle list.
+fn number(items: Slots<'_>, index: usize) -> usize {
+    items.get(index).as_fixnum().and_then(|number| usize::try_from(number).ok()).unwrap_or(0)
+}
+
+fn set_number<'gc>(mc: &Mutation<'gc>, items: Slots<'gc>, index: usize, number: usize) {
+    let number = i64::try_from(number).ok().and_then(Value::fixnum).expect("idle list numbers are fixnums");
+    items.set(mc, index, number);
+}
+
+/// The number of entries that a new idle list has room for, unless the limit is lower.
+const FIRST_CAPACITY: usize = 4;
+
+/// Copies the newest `kept` entries of the idle list `items` into a new list with room for `capacity` entries, oldest first. Stores the new
+/// list in `root` and returns its items. With no `items`, the new list is empty.
+fn rebuild<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, items: Option<Slots<'gc>>, capacity: usize, kept: usize) -> Result<Slots<'gc>, OutOfMemory> {
+    let list = Vectors::new(mc).make(ENTRIES + capacity, Value::FALSE)?;
+    let entries = list.items(mc);
+    set_number(mc, entries, OLDEST, 0);
+    set_number(mc, entries, COUNT, kept);
+    if let Some(items) = items {
+        let old_capacity = items.len().saturating_sub(ENTRIES);
+        let first = number(items, OLDEST) + number(items, COUNT) - kept;
+        for entry in 0..kept {
+            if let Some(task) = of(mc, items.get(ENTRIES + (first + entry) % old_capacity)) {
+                put(mc, entries, entry, task);
+            }
         }
     }
-    false
+    root.set_idle(mc, list.value(mc));
+    Ok(entries)
+}
+
+/// Stores `task` as entry `entry` of an idle list, and records the position in `task`.
+fn put<'gc>(mc: &Mutation<'gc>, items: Slots<'gc>, entry: usize, task: Gc<'gc, Task>) {
+    items.set(mc, ENTRIES + entry, Value::object(mc, task));
+    set_position(mc, task, entry + 1);
 }
 
 /// Adds `from`, which is suspending, to the idle list of the machine whose root task is `root`.
@@ -453,64 +518,122 @@ fn listed<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, task: Gc<'gc, Task>) -> 
 /// the evicted coroutine.
 ///
 /// An idle coroutine keeps its frames on the segment it ran on, so resuming it copies nothing. The
-/// list limits the number of such coroutines to [`IDLE`]. The list is a vector in the `idle` field of
-/// `root`, newest first. It is allocated when the first coroutine is added.
+/// list limits the number of such coroutines to `limit`.
+///
+/// The list is a ring, as in a `VecDeque`. It is a vector in the `idle` field of `root`. The vector holds the offset of the oldest entry, then the number
+/// of entries, then the places for entries. Each listed task holds its position in its state word, so every operation on the list takes constant time.
+/// The list is allocated when the first coroutine is added, with room for 4. A full list doubles until it reaches `limit`. So a large limit costs
+/// nothing until coroutines go idle.
 ///
 /// - A coroutine that is already in the list keeps its position. So a few coroutines that run in
 ///   turn all stay in the list, and none of them is copied out and back on each switch.
-/// - A coroutine that is not in the list is inserted first. If the list is full, the oldest entry is
+/// - A coroutine that is not in the list is added as the newest entry. If the list is full, the oldest entry is
 ///   evicted.
 /// - A coroutine that ends is removed from the list. See [`unlist`].
 ///
-/// The list refers to tasks and does not own them in any other way. A coroutine that several machines
-/// resume in turn can be in the list of each machine. That is safe, because [`compact`] checks the
-/// state of the task it is given.
-fn idle<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, from: Gc<'gc, Task>) -> Result<Option<Gc<'gc, Task>>, OutOfMemory> {
-    if listed(mc, root, from) {
+/// A coroutine is in at most one idle list, because it has one position. A coroutine that several machines resume in turn stays in the list
+/// of the machine that added it. Another machine leaves it there. That is safe, because [`compact`] checks the state of the task it is given.
+pub(crate) fn idle<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, from: Gc<'gc, Task>, limit: usize) -> Result<Option<Gc<'gc, Task>>, OutOfMemory> {
+    // With no room in the list, the coroutine is evicted at once.
+    if limit == 0 {
+        return Ok(Some(from));
+    }
+    if position(mc, from) != 0 {
         return Ok(None);
     }
-    let list = match Vector::of(root.idle(mc)) {
-        Some(list) => list,
-        None => {
-            let list = Vectors::new(mc).make(IDLE, Value::FALSE)?;
-            root.set_idle(mc, list.value(mc));
-            list
-        }
+    let mut items = match Vector::of(root.idle(mc)) {
+        Some(list) => list.items(mc),
+        None => rebuild(mc, root, None, limit.min(FIRST_CAPACITY), 0)?,
     };
-    let items = list.items(mc);
-    // The new entry takes position 0. The entries before the first free position move down by one. If no position is free, the last entry is evicted.
-    let mut free = items.len().saturating_sub(1);
-    for at in 0..items.len() {
-        if of(mc, items.get(at)).is_none() {
-            free = at;
-            break;
-        }
+    let mut capacity = items.len().saturating_sub(ENTRIES);
+    let count = number(items, COUNT);
+    if count == capacity && capacity < limit {
+        capacity = limit.min(capacity.saturating_mul(2).max(FIRST_CAPACITY));
+        items = rebuild(mc, root, Some(items), capacity, count)?;
     }
-    let evicted = of(mc, items.get(free));
-    for at in (0..free).rev() {
-        items.set(mc, at + 1, items.get(at));
+    let oldest = number(items, OLDEST);
+    if count < capacity {
+        put(mc, items, (oldest + count) % capacity, from);
+        set_number(mc, items, COUNT, count + 1);
+        return Ok(None);
     }
-    items.set(mc, 0, Value::object(mc, from));
+    // The list is full. The new entry takes the place of the oldest one.
+    let evicted = of(mc, items.get(ENTRIES + oldest));
+    if let Some(task) = evicted {
+        set_position(mc, task, 0);
+    }
+    put(mc, items, oldest, from);
+    set_number(mc, items, OLDEST, (oldest + 1) % capacity);
     Ok(evicted)
 }
 
-/// Removes `task` from the idle list of `root`. `task` no longer keeps frames on a segment. See [`idle`].
-fn unlist<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, task: Gc<'gc, Task>) {
-    let Some(list) = Vector::of(root.idle(mc)) else { return };
-    let (items, task) = (list.items(mc), Value::object(mc, task));
-    for at in 0..items.len() {
-        if items.get(at) == task {
-            items.set(mc, at, Value::FALSE);
+/// Makes the idle list of `root` hold at most `limit` coroutines. The oldest coroutines that no longer fit are compacted. See [`idle`].
+pub(crate) fn resize_idle<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, limit: usize) -> Result<(), Fault> {
+    let Some(list) = Vector::of(root.idle(mc)) else { return Ok(()) };
+    let items = list.items(mc);
+    let capacity = items.len().saturating_sub(ENTRIES);
+    // A list with room for no more than `limit` entries grows only up to `limit`.
+    if capacity <= limit {
+        return Ok(());
+    }
+    let oldest = number(items, OLDEST);
+    let count = number(items, COUNT);
+    let kept = count.min(limit);
+    let dropped = count - kept;
+    if limit == 0 {
+        root.set_idle(mc, Value::FALSE);
+    } else {
+        rebuild(mc, root, Some(items), limit.min(kept.max(FIRST_CAPACITY)), kept)?;
+    }
+    // Every dropped coroutine leaves the list before any is compacted. So a failed compaction leaves no position that refers to the old list.
+    for entry in 0..dropped {
+        if let Some(task) = of(mc, items.get(ENTRIES + (oldest + entry) % capacity)) {
+            set_position(mc, task, 0);
         }
     }
+    for entry in 0..dropped {
+        // The segment of a compacted coroutine is no longer used.
+        if let Some(task) = of(mc, items.get(ENTRIES + (oldest + entry) % capacity)) {
+            compact(mc, task)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes `task` from the idle list of `root`. `task` no longer keeps frames on a segment. See [`idle`].
+///
+/// The newest entry moves into the gap, as in `VecDeque::swap_remove_back`.
+fn unlist<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, task: Gc<'gc, Task>) {
+    let position = position(mc, task);
+    if position == 0 {
+        return;
+    }
+    let Some(list) = Vector::of(root.idle(mc)) else { return };
+    let items = list.items(mc);
+    let entry = position - 1;
+    let capacity = items.len().saturating_sub(ENTRIES);
+    // The task can be in the list of another machine, which can be longer than this one. See [`idle`].
+    if entry >= capacity || items.get(ENTRIES + entry) != Value::object(mc, task) {
+        return;
+    }
+    set_position(mc, task, 0);
+    let count = number(items, COUNT);
+    let newest = (number(items, OLDEST) + count - 1) % capacity;
+    if newest != entry
+        && let Some(moved) = of(mc, items.get(ENTRIES + newest))
+    {
+        put(mc, items, entry, moved);
+    }
+    items.set(mc, ENTRIES + newest, Value::FALSE);
+    set_number(mc, items, COUNT, count - 1);
 }
 
 /// Compacts a suspended task's frames into a tightly-sized segment if its continuation chain contains
 /// all frames below base and no external continuation references them, freeing the original segment.
 /// Only shallow stacks (within one frame window) are compacted to avoid repeated copying costs for
 /// deep call stacks.
-fn compact<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<Option<Gc<'gc, Segment>>, Fault> {
-    let Some(segment) = task.segment(mc).filter(|_| task.state(mc) == PENDING) else { return Ok(None) };
+pub(crate) fn compact<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<Option<Gc<'gc, Segment>>, Fault> {
+    let Some(segment) = task.segment(mc).filter(|_| state(mc, task) == PENDING) else { return Ok(None) };
     unpark(mc, task)?;
     let (base, chain) = (task.base(mc) as usize, task.chain(mc));
     let Some(count) = held(mc, chain, segment, base).filter(|_| base <= WINDOW) else { return Ok(None) };
