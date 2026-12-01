@@ -68,6 +68,7 @@ pub(crate) fn lower<'s, 'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, from: &L2<'s, 'gc
                         let handler = pop(&mut vals);
                         Node::Guard(var, traced, pop(&mut vals), handler)
                     }
+                    l2::Node::Outside(guards, _) => Node::Outside(guards, pop(&mut vals)),
                     l2::Node::App(_, args) => {
                         let args = tree.list(vals.drain(vals.len() - from[args].len()..));
                         Node::App(vals.pop().expect("a lowered callee"), args)
@@ -296,6 +297,8 @@ impl<'id> Survey<'_, '_, 'id, '_> {
             Node::Guard(var, _, body, handler) => {
                 todo.extend([Step::Guarded(true), Step::Expr(body, false), Step::Guarded(false), Step::Bind(var), Step::Expr(handler, tail)]);
             }
+            // The call becomes a jump. Nothing can capture the continuation there.
+            Node::Outside(_, call) => todo.push(Step::Expr(call, true)),
             Node::Let(binds, body) => {
                 for &bind in &tree[binds] {
                     match bind {
@@ -527,6 +530,7 @@ fn captures<'id>(tree: &l3::L3<'id, '_>, expr: Id<'id>, tail: bool) -> bool {
             Node::If(test, then, other) => todo.extend([(test, false), (then, tail), (other, tail)]),
             Node::Seq(first, second) => todo.extend([(first, false), (second, tail)]),
             Node::Guard(_, _, body, handler) => todo.extend([(body, false), (handler, tail)]),
+            Node::Outside(_, call) => todo.push((call, true)),
             Node::Let(binds, body) => {
                 todo.extend(tree[binds].iter().filter_map(|bind| if let l3::Bind::Val(_, init) = *bind {
                     Some((init, false))

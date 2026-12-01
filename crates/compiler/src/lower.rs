@@ -52,6 +52,20 @@
 //!
 //! A call of `for-each` with a lambda becomes such a `letrec` before lowering, since the call is unfolded and the
 //! lambda's body is put in the loop. See [`crate::unfold`]. The scan looks through [`Core::Unfolded`].
+//!
+//! # Guards
+//!
+//! A [`Core::Guard`] where a `Break` could be goes on as the place does. Its body and its handler are lowered in that place. A jump
+//! in the body leaves the guard. A call of a join or of a loop procedure from inside guards that are not around it is put in an
+//! [`Node::Outside`], which says how many guards it leaves:
+//!
+//! ```text
+//! (let ((x (guard e (if c (break L) 1) h))) rest)
+//!     =>   (let ((j (lambda (x) rest'))) (guard e (if c #<void> (outside 1 (j 1))) (j h)))
+//! ```
+//!
+//! The code of `rest` is then not guarded, so a raise there does not reach the handler. A call of a lambda that a block carries is
+//! made in the guard, as in Scheme. So [`Escapes`] does not carry a lambda that is called in a guard's body.
 
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::pair::Pairs;
@@ -106,6 +120,8 @@ pub(crate) fn lower<'id, 'gc>(
         escape_blocks: HashMap::default(),
         carriers: HashSet::default(),
         carried: HashSet::default(),
+        guards: 0,
+        depths: HashMap::default(),
     };
     let mut vals = Vec::new();
     // Each task carries the source site of the expression it belongs to. The nodes that the task adds are recorded with that site.
@@ -225,6 +241,8 @@ pub(crate) fn lower<'id, 'gc>(
             }
             Task::Frame(true) => pass.hidden.push(std::mem::take(&mut pass.loops)),
             Task::Frame(false) => pass.loops = pass.hidden.pop().expect("a lambda in a loop hid the loops"),
+            Task::Guarded(true) => pass.guards += 1,
+            Task::Guarded(false) => pass.guards -= 1,
         }
     }
     let supply = Supply { next_var: pass.max_var, next_lambda: pass.max_lambda };
@@ -295,6 +313,8 @@ enum Task<'c, 'gc> {
     Carry(&'c Core<'gc>, Exit),
     /// Hides the loops being lowered while a lambda inside one of them is lowered, if the field is `true`. Brings them back if it is `false`. A lambda runs in a frame of its own, so it cannot jump to a loop outside it.
     Frame(bool),
+    /// Enters the body of a guard, if the field is `true`. Leaves it if it is `false`.
+    Guarded(bool),
 }
 
 /// How a part of a loop body goes on when it ends with a value. A `Break` or a `Continue` in the part goes elsewhere.
@@ -423,7 +443,7 @@ impl Escapes {
     fn jumps(&self, init: &Core<'_>, spot: Spot) -> bool {
         match init {
             Core::Unfolded(unfolded) => self.jumps(&unfolded.body, spot),
-            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) => true,
+            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_) => true,
             Core::App(function, ..) => match &**function {
                 Core::Ref(Place::Local(var)) => *var == self.escape,
                 Core::Letrec(binds, _) => self.group(binds, spot).is_some(),
@@ -484,6 +504,15 @@ impl Escapes {
                     todo.push((body, spot));
                 }
                 Core::Block(_, body) => todo.push((body, spot)),
+                // A call of a carried lambda in the body would be made in the guard, so it is not a jump. A `Break` leaves the guard.
+                Core::Guard(guard) => {
+                    let body = if matches!(spot, Spot::Statement(_)) {
+                        self.fresh()
+                    } else {
+                        spot.value()
+                    };
+                    todo.extend([(&guard.body, body), (&guard.handler, spot)]);
+                }
                 Core::Unfolded(unfolded) => todo.push((&unfolded.body, spot)),
                 Core::Loop(_, body) | Core::Break(_, body, _) => {
                     let inner = if matches!(spot, Spot::Statement(_)) {
@@ -577,6 +606,11 @@ struct Lower<'t, 'id, 'gc> {
     carriers: HashSet<u32>,
     /// The variables of the carried lambdas. A call of one is a jump.
     carried: HashSet<Var>,
+    /// The number of guards whose bodies are being lowered.
+    guards: u32,
+    /// The number of guards around each join and loop. A call of one from inside more guards leaves the extra ones. See
+    /// [`Lower::outside`].
+    depths: HashMap<Var, u32>,
 }
 
 impl<'id, 'gc> Lower<'_, 'id, 'gc> {
@@ -1046,7 +1080,14 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 self.reserve_var(*label)?;
                 // A `Break` of the loop goes where the loop itself goes when it ends.
                 self.loops.insert(*label, exit);
+                self.depths.insert(*label, self.guards);
                 then.extend([Task::Tail(body, Exit::Again(*label)), Task::Looped(*label)]);
+            }
+            // The body goes on as the guard does. So a jump in it leaves the guard. The handler is outside the guard.
+            Core::Guard(guard) => {
+                self.reserve_var(guard.var)?;
+                self.scope.insert(guard.var);
+                then.extend([Task::Guarded(true), Task::Tail(&guard.body, exit), Task::Guarded(false), Task::Tail(&guard.handler, exit), Task::Make(core)]);
             }
             _ => then.extend([Task::Expr(core), Task::Leave(exit)]),
         }
@@ -1064,6 +1105,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         if self.jumps(init) {
             // The initial value can hold a jump. The rest of the `let` becomes a join that the initial value calls where it ends with a value.
             let join = self.fresh_var();
+            self.depths.insert(join, self.guards);
             then.extend([Task::Tail(init, Exit::Call(join)), Task::Bind(*var), Task::Bindings(rest, body, exit), Task::Joined { join, param: *var }]);
         } else {
             then.extend([Task::Expr(init), Task::Bind(*var), Task::Bindings(rest, body, exit), Task::Bound(*var, init)]);
@@ -1085,7 +1127,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     fn jumps(&self, core: &Core<'_>) -> bool {
         match core {
             Core::Unfolded(unfolded) => self.jumps(&unfolded.body),
-            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) => true,
+            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_) => true,
             Core::App(function, ..) => match &**function {
                 Core::Ref(Place::Local(var)) => self.escapes.contains(var),
                 Core::Letrec(binds, _) => self.is_carried(binds),
@@ -1174,7 +1216,8 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             Exit::Call(join) => {
                 let callee = self.tree.add(Node::Ref(join));
                 let args = self.tree.list([value]);
-                self.tree.add(Node::App(callee, args))
+                let call = self.tree.add(Node::App(callee, args));
+                self.outside(join, call)
             }
             Exit::Again(label) => {
                 let unused = self.fresh_var();
@@ -1189,7 +1232,19 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     fn again(&mut self, label: Var) -> Id<'id> {
         let callee = self.tree.add(Node::Ref(label));
         let args = self.tree.list([]);
-        self.tree.add(Node::App(callee, args))
+        let call = self.tree.add(Node::App(callee, args));
+        self.outside(label, call)
+    }
+
+    /// Returns `call`, a call of the join or loop `var`. If guards are around the call that are not around `var`, the
+    /// call leaves them: it is put in an [`Node::Outside`].
+    fn outside(&mut self, var: Var, call: Id<'id>) -> Id<'id> {
+        let left = self.guards - self.depths.get(&var).copied().unwrap_or(self.guards);
+        if left == 0 {
+            call
+        } else {
+            self.tree.add(Node::Outside(left, call))
+        }
     }
 
     /// Returns a lambda with the parameters `params` and the lowered `body`. It is the code of a loop or of a join.

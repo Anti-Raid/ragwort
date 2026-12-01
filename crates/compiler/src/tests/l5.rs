@@ -465,3 +465,85 @@ b3(v10):
   return v11
 ");
 }
+
+/// Builds `(guard (e) (outside guards (s0 5)) e)` inside `outer` more guards of the same kind. With `add`, the whole is the second
+/// operand of `(+ 1 _)`.
+fn outside_call<'id, 'gc>(t: &mut L4<'id, 'gc>, guards: u32, outer: u32, add: bool) -> Id<'id> {
+    let none = t.list([]);
+    let callee = t.add(Node::Intrinsic(Prim::Slot(SlotOp::Load, 0), none));
+    let five = quote(t, Value::fixnum(5).unwrap());
+    let args = t.list([five]);
+    let call = t.add(Node::App(callee, args));
+    let mut expr = t.add(Node::Outside(guards, call));
+    for var in 0..=outer {
+        let caught = t.add(Node::Ref(VarRef::Local(Var(var))));
+        expr = t.add(Node::Guard(Var(var), true, expr, caught));
+    }
+    if !add {
+        return expr;
+    }
+    let one = quote(t, Value::fixnum(1).unwrap());
+    let args = t.list([one, expr]);
+    t.add(Node::Intrinsic(Prim::Intrinsic(Add), args))
+}
+
+fn lowered_outside(guards: u32, outer: u32, add: bool) -> String {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|_| {
+        let trees = Trees::new();
+        l4::scope(|mut t| {
+            let root = outside_call(&mut t, guards, outer, add);
+            t.verify(root).unwrap();
+            let program = lower(&trees, &t, root).unwrap();
+            verify(&program).unwrap_or_else(|e| panic!("{e}\n{program}"));
+            program.to_string()
+        })
+    })
+}
+
+#[test]
+fn a_call_that_is_no_jump_leaves_its_guards_in_a_block_of_its_own() {
+    // The callee and the argument are evaluated in the guard. The call is made in a block outside it, and its value is the guard's.
+    assert_eq!(lowered_outside(1, 0, true), "\
+function () closure v0:
+b0:
+  v1 = 1
+  v2 = winders
+  guard b2 catch b1
+b1:
+  v6 = caught v2
+  jump b4(v6)
+b2: guard 0
+  v3 = load-slot 0
+  v4 = 5
+  jump b3()
+b3:
+  v5 = call v3 v4
+  jump b4(v5)
+b4(v7):
+  v8 = + v1 v7
+  return v8
+");
+    // Leaving both guards, the call is a tail call of the outer guard's context.
+    assert_eq!(lowered_outside(2, 1, false), "\
+function () closure v0:
+b0:
+  v1 = winders
+  guard b2 catch b1
+b1:
+  v6 = caught v1
+  return v6
+b2: guard 0
+  v2 = winders
+  guard b4 catch b3
+b3: guard 0
+  v5 = caught v2
+  return v5
+b4: guard 1
+  v3 = load-slot 0
+  v4 = 5
+  jump b5()
+b5:
+  tail-call v3 v4
+");
+}

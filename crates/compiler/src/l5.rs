@@ -313,11 +313,13 @@ enum Ctx {
 
 /// A join point of an active join group. `block` is its target basic block, allocated on the first
 /// incoming jump. `params` holds its declared parameters. `group` is the index of its group in `Builder::groups`.
-/// The group lists the mutated in-scope variables that every jump passes as extra arguments.
+/// The group lists the mutated in-scope variables that every jump passes as extra arguments. `guard` is the guard where the join node
+/// is. The block is in it, even if the first jump comes from inside a guard in it.
 struct Join<'a> {
     block: Option<Block>,
     params: Vec<'a, Var>,
     group: usize,
+    guard: Option<u32>,
 }
 
 struct Builder<'a, 't, 'id, 'gc> {
@@ -355,6 +357,8 @@ struct Builder<'a, 't, 'id, 'gc> {
     guards: std::vec::Vec<Guard>,
     /// The innermost guard whose body is being lowered. New blocks are in it.
     guard: Option<u32>,
+    /// The guards whose bodies are being lowered, innermost last: the guard around each, and the context of the guard.
+    entered: std::vec::Vec<(Option<u32>, Ctx)>,
 }
 
 /// A step in lowering a function: either initiating lowering of an expression or continuing execution
@@ -389,6 +393,8 @@ enum Task<'a, 'id> {
     Join { codes: Span<'id, JoinCode<'id>>, carried: std::vec::Vec<Var>, rest: Option<Block>, lowered: std::vec::Vec<bool>, ctx: Ctx, code: Option<(usize, usize)> },
     /// Evaluates function call arguments after the callee expression has been evaluated.
     Callee { args: Span<'id, Id<'id>>, tail: bool, site: u32 },
+    /// Evaluates the arguments of a call that is made in a new block of the guard `outer`. See [`Builder::outside`].
+    OutsideCallee { args: Span<'id, Id<'id>>, outer: Option<u32>, tail: bool, site: u32 },
     /// Lowers the arguments `args` of the operation `then`, one argument per step. `at` is the number of arguments started so far, and `vals` collects their values.
     /// If `order` is given, the arguments are lowered in that order: `order[k]` is the index of the argument lowered at step `k`.
     /// `site` is the source site of the operation, which the instruction built for `then` reports.
@@ -415,6 +421,8 @@ enum Use {
     Prim(Prim, bool),
     TailPrim(Prim, bool),
     Jump(Var),
+    /// Calls in a new block of the guard `outer`.
+    Outside { callee: Val, outer: Option<u32>, tail: bool },
 }
 
 impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
@@ -425,8 +433,13 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
     }
 
     fn block(&mut self, params: Vec<'a, Val>) -> Block {
+        self.block_in(params, self.guard)
+    }
+
+    /// Makes a block in the guard `guard`.
+    fn block_in(&mut self, params: Vec<'a, Val>, guard: Option<u32>) -> Block {
         let block = Block(u32::try_from(self.blocks.len()).expect("fewer than 2^32 blocks"));
-        self.blocks.push(Building { params, insts: self.arena.vec(), sites: std::vec::Vec::new(), end: None, end_site: 0, guard: self.guard });
+        self.blocks.push(Building { params, insts: self.arena.vec(), sites: std::vec::Vec::new(), end: None, end_site: 0, guard });
         block
     }
 
@@ -513,6 +526,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             ret: None,
             guards: std::vec::Vec::new(),
             guard: None,
+            entered: std::vec::Vec::new(),
         };
         builder.this = builder.fresh();
         builder.params = formals.params.iter().map(|&param| builder.bind(param)).collect_in(arena);
@@ -564,6 +578,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 Task::Else { x: value_a, end_a, env_a, vars } => self.meet(value_a, end_a, &env_a, &vars),
                 Task::Caught { var, winders, handler, block, outer, ctx, vars, before } => {
                     self.guard = outer;
+                    self.entered.pop();
                     let (value_a, end_a, env_a) = (self.ret, self.cur, self.snapshot(vars.len()));
                     self.restore(&vars, &before);
                     self.cur = block;
@@ -613,6 +628,11 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                         Use::Call(callee)
                     };
                     self.args(args, None, usage);
+                }
+                Task::OutsideCallee { args, outer, tail, site } => {
+                    let Some(callee) = self.ret else { continue };
+                    self.site = site;
+                    self.args(args, None, Use::Outside { callee, outer, tail });
                 }
                 Task::Args { args, order, at, mut vals, then, site } => {
                     if at > 0 {
@@ -685,6 +705,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             (Node::Join(scope, codes), _) => self.join(codes, scope, ctx),
             (Node::Jump(id, args), _) => self.jump(id, args)?,
             (Node::Guard(var, traced, body, handler), _) => self.guard(var, traced, body, handler, ctx),
+            (Node::Outside(guards, call), _) => self.outside(guards, call)?,
             (Node::App(callee, args), _) => {
                 self.todo.push(Task::Callee { args, tail: ctx == Ctx::Tail, site: self.site });
                 self.todo.push(Task::Expr(callee, Ctx::Value));
@@ -732,11 +753,29 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         let vars = self.assigned.clone();
         let before = self.snapshot(vars.len());
         self.cur = first;
+        self.entered.push((outer, ctx));
         self.todo.push(Task::Caught { var, winders, handler, block, outer, ctx, vars, before });
         if ctx == Ctx::Tail {
             self.todo.push(Task::Return);
         }
         self.todo.push(Task::Expr(body, Ctx::Value));
+    }
+
+    /// Lowers the call of an [`Node::Outside`], which leaves the innermost `guards` guards. A jump goes to a join placed outside
+    /// them, so it leaves them by itself. Any other call is made in a new block of the guard around the outermost guard it leaves, in
+    /// that guard's context. The callee and the arguments are evaluated before that block, in the guards.
+    fn outside(&mut self, guards: u32, call: Id<'id>) -> Result<(), CompileError> {
+        match self.tree[call] {
+            Node::Jump(id, args) => self.jump(id, args),
+            Node::App(callee, args) => {
+                let index = self.entered.len().checked_sub(guards as usize).expect("an outside call is in the bodies of the guards it leaves");
+                let (outer, ctx) = self.entered[index];
+                self.todo.push(Task::OutsideCallee { args, outer, tail: ctx == Ctx::Tail, site: self.site });
+                self.todo.push(Task::Expr(callee, Ctx::Value));
+                Ok(())
+            }
+            _ => unreachable!("an outside node holds a call"),
+        }
     }
 
     /// Lowers `expr` strictly for its side effects, discarding its value before continuing with the next task.
@@ -815,6 +854,17 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 self.jump_with(id, args)?;
                 None
             }
+            Use::Outside { callee, outer, tail } => {
+                let block = self.block_in(self.arena.vec(), outer);
+                self.end(End::Jump(block, self.arena.vec()));
+                self.cur = block;
+                if tail {
+                    self.end(End::TailCall { f: callee, args });
+                    None
+                } else {
+                    Some(self.def(|dst| Inst::Call { dst, f: callee, args }))
+                }
+            }
         };
         Ok(())
     }
@@ -887,7 +937,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         self.groups.push(carried.clone());
         for code in group {
             let params = tree[code.params].iter().copied().collect_in(self.arena);
-            self.joins.insert(code.id, Join { block: None, params, group: index });
+            self.joins.insert(code.id, Join { block: None, params, group: index, guard: self.guard });
         }
         let lowered = vec![false; group.len()];
         self.todo.push(Task::Join { codes, carried, rest: None, lowered, ctx, code: None });
@@ -959,7 +1009,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
     /// Emits a jump to the join point identified by `id`, passing `vals` as block parameters along with any carried variables.
     fn jump_with(&mut self, id: Var, mut vals: Vec<'a, Val>) -> Result<(), CompileError> {
         let join = self.joins.get(&id).ok_or(CompileError::Unbound(id))?;
-        let (block, params, group) = (join.block, join.params.len(), join.group);
+        let (block, params, group, guard) = (join.block, join.params.len(), join.group, join.guard);
         let carried = &self.groups[group];
         vals.extend(carried.iter().map(|var| self.env[var]));
         let to = match block {
@@ -967,7 +1017,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             None => {
                 let arena = self.arena;
                 let params = (0..params + self.groups[group].len()).map(|_| self.fresh()).collect_in(arena);
-                let to = self.block(params);
+                let to = self.block_in(params, guard);
                 self.joins.get_mut(&id).expect("looked up").block = Some(to);
                 to
             }

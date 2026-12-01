@@ -18,6 +18,9 @@
 //! deepest shared node. Functions are evaluated from innermost to outermost scope. After decisions are made,
 //! call sites are rewritten to [`Node::Jump`]s, each target `P` is wrapped in a [`Node::Join`] node, and
 //! the original function bindings are eliminated.
+//!
+//! A call in an [`Node::Outside`] is made after leaving the guards around it. Its site is that of the outermost guard it leaves, so
+//! the join is placed at that guard or above it, and the code of the join is not guarded.
 
 use crate::hash::{HashMap, HashSet};
 
@@ -41,6 +44,7 @@ pub(crate) fn contify<'id>(tree: &mut L3<'id, '_>, root: Id<'id>) {
         frame: 0,
         outer: Vec::new(),
         frames: Vec::new(),
+        guards: Vec::new(),
     };
     let mut todo = vec![Task::Fresh(root)];
     while let Some(task) = todo.pop() {
@@ -53,9 +57,8 @@ pub(crate) fn contify<'id>(tree: &mut L3<'id, '_>, root: Id<'id>) {
     let Survey { candidates, bindings, .. } = survey;
     for var in &plan.joins {
         for call in &candidates[var].calls {
-            let at = *call.chain.last().expect("a chain has its call");
-            let Node::App(_, args) = tree[at] else { unreachable!("a call of a join") };
-            tree.set(at, Node::Jump(*var, args));
+            let Node::App(_, args) = tree[call.at] else { unreachable!("a call of a join") };
+            tree.set(call.at, Node::Jump(*var, args));
         }
     }
     // Maps each node that became a `Join` to the copy of its original content, which is now the scope of the `Join`.
@@ -106,7 +109,25 @@ struct Candidate<'id> {
     arity: usize,
     /// True if every observed use is an exact-arity direct call with no escaping references.
     called: bool,
-    calls: Vec<Site<Box<[Id<'id>]>>>,
+    calls: Vec<Call<'id>>,
+}
+
+/// A call of a candidate.
+struct Call<'id> {
+    /// The tail chain of the call ends with the call. For the call of an [`Node::Outside`], it ends with the outermost guard that the
+    /// call leaves.
+    site: Site<Box<[Id<'id>]>>,
+    /// The call, which becomes a jump.
+    at: Id<'id>,
+}
+
+/// A guard whose body the survey is in.
+#[derive(Clone, Copy)]
+struct Entered {
+    /// The start of the guard's tail chain in [`Survey::chain`], and the end of the chain, which is the guard.
+    base: usize,
+    end: usize,
+    frame: u32,
 }
 
 /// Location metadata for a call site or join placement: the tail chain of ancestor nodes and the enclosing stack frame.
@@ -144,6 +165,8 @@ enum Task<'id> {
     /// Enters a function body in a new stack frame, recording its candidate variable if applicable.
     Body(Fun<'id>, Option<Var>),
     Leave,
+    /// Leaves the body of the innermost guard.
+    Unguard,
     /// Processes a single `Let` or `Fix` binding after preceding bindings have been visited.
     Bind(Id<'id>, Bind<'id>),
     /// Finalizes candidate bindings for a `Let` expression after its body has been traversed.
@@ -168,6 +191,8 @@ struct Survey<'t, 'id, 'gc> {
     outer: Vec<u32>,
     /// Frame descriptor arena, indexed as `frames[frame_id - 1]`.
     frames: Vec<Frame<'id>>,
+    /// The guards whose bodies the survey is in, innermost last.
+    guards: Vec<Entered>,
 }
 
 impl<'id> Survey<'_, 'id, '_> {
@@ -195,6 +220,7 @@ impl<'id> Survey<'_, 'id, '_> {
                 todo.extend([Task::Fresh(body), Task::Leave]);
             }
             Task::Leave => self.frame = self.outer.pop().expect("a function was entered"),
+            Task::Unguard => _ = self.guards.pop(),
             Task::Bind(at, bind) => self.bind(at, bind, todo),
             Task::Bound => {
                 let mine = self.mine.pop().expect("a let was entered");
@@ -220,8 +246,13 @@ impl<'id> Survey<'_, 'id, '_> {
             }
             Node::If(test, then, other) => todo.extend([Task::Fresh(test), Task::Tail(then), Task::Tail(other)]),
             Node::Seq(first, second) => todo.extend([Task::Fresh(first), Task::Tail(second)]),
-            // The body is not in tail position, so a call in it never shares a join with a call outside it.
-            Node::Guard(_, _, body, handler) => todo.extend([Task::Fresh(body), Task::Tail(handler)]),
+            // The body is not in tail position, so a call in it never shares a join with a call outside it. Only a call that leaves the
+            // guard does. See [`Survey::outside`].
+            Node::Guard(_, _, body, handler) => {
+                self.guards.push(Entered { base: self.base, end: self.chain.len(), frame: self.frame });
+                todo.extend([Task::Fresh(body), Task::Unguard, Task::Tail(handler)]);
+            }
+            Node::Outside(guards, call) => self.outside(guards, call, todo),
             Node::Let(binds, body) => {
                 self.mine.push(Vec::new());
                 todo.extend(tree[binds].iter().map(|&bind| Task::Bind(id, bind)));
@@ -233,7 +264,7 @@ impl<'id> Survey<'_, 'id, '_> {
                         let chain = self.chain[self.base..].into();
                         let candidate = self.candidates.get_mut(&var).expect("a candidate");
                         if candidate.arity == tree[args].len() {
-                            candidate.calls.push(Site { chain, frame: self.frame });
+                            candidate.calls.push(Call { site: Site { chain, frame: self.frame }, at: id });
                         } else {
                             candidate.called = false;
                         }
@@ -249,6 +280,28 @@ impl<'id> Survey<'_, 'id, '_> {
                 todo.push(Task::Tail(scope));
             }
         }
+    }
+
+    /// Visits the call of an [`Node::Outside`] that leaves `guards` guards. A call of a candidate is recorded with the tail chain of the
+    /// outermost of those guards, since the call is made where that guard ends. Any other call is visited as it is.
+    fn outside(&mut self, guards: u32, call: Id<'id>, todo: &mut Vec<Task<'id>>) {
+        let tree = self.tree;
+        let entered = self.guards.len().checked_sub(guards as usize).and_then(|index| self.guards.get(index)).copied();
+        if let Node::App(function, args) = tree[call]
+            && let Node::Ref(var) = tree[function]
+            && let Some(entered) = entered.filter(|entered| entered.frame == self.frame)
+            && let Some(candidate) = self.candidates.get_mut(&var)
+        {
+            if candidate.arity == tree[args].len() {
+                let chain = self.chain[entered.base..entered.end].into();
+                candidate.calls.push(Call { site: Site { chain, frame: self.frame }, at: call });
+            } else {
+                candidate.called = false;
+            }
+            todo.extend(tree[args].iter().map(|&arg| Task::Fresh(arg)));
+            return;
+        }
+        todo.push(Task::Fresh(call));
     }
 
     /// Disqualifies candidate `var` if it is passed as a value, stored, or referenced other than in a direct call.
@@ -324,8 +377,8 @@ impl<'id> Survey<'_, 'id, '_> {
                 for call in &self.candidates[member].calls {
                     // `chain[0]` is the node where the call's tail chain starts. If that node is the body of a function that was already placed as a join, the call is in tail position of the join body.
                     // The call then continues the tail chain of the join's placement site, so prepend that chain and use its frame. Repeat, because the prepended chain may itself start at the body of another placed join.
-                    let mut chain = call.chain.to_vec();
-                    let mut frame = call.frame;
+                    let mut chain = call.site.chain.to_vec();
+                    let mut frame = call.site.frame;
                     while let Some(join) = self.bodies.get(&chain[0]).and_then(|owner| placed.get(owner)) {
                         chain = join.chain.iter().chain(&chain).copied().collect();
                         frame = join.frame;

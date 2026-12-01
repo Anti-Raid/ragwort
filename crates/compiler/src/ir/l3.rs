@@ -20,6 +20,9 @@ language! {
         Seq(first: Id<'id>, second: Id<'id>),
         /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced. The body is not in tail position.
         Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),
+        /// A call made outside the innermost guards around it, as many as the number says. It is the jump of a `Break` or a `Continue`
+        /// that leaves those guards. The call is in tail position of their bodies. See [`crate::lower`].
+        Outside(guards: u32, call: Id<'id>),
         Let(binds: Span<'id, Bind<'id>>, body: Id<'id>),
         /// A scope and its join definitions. [`Node::Jump`] can target these joins from the scope or from
         /// any join body in the group.
@@ -35,7 +38,7 @@ language! {
     }
     functions functions: Function<'id>, Fun, function, body body;
     lists { ids: Id<'id>, binds: Bind<'id>, joins: JoinCode<'id>, groups: (Var, Fun<'id>), vars: Var }
-    leaves { Value<'gc>, Var, Prim, bool }
+    leaves { Value<'gc>, Var, Prim, bool, u32 }
 }
 
 /// A [`Node::Let`] binding, visible to subsequent bindings and the body.

@@ -13,6 +13,9 @@ language! {
         If(test: Id<'id>, then: Id<'id>, other: Id<'id>),
         /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced.
         Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),
+        /// A call made outside the innermost guards around it, as many as the number says. It is the jump of a `Break` or a `Continue`
+        /// that leaves those guards. The call is in tail position of their bodies. See [`crate::lower`].
+        Outside(guards: u32, call: Id<'id>),
         Let(binds: Span<'id, (Var, Id<'id>)>, body: Id<'id>),
         Letrec(binds: Span<'id, (Var, Id<'id>)>, body: Id<'id>),
         Set(var: Var, value: Id<'id>),
@@ -23,7 +26,7 @@ language! {
     }
     functions functions: Function<'id>, Fun, function, body body;
     lists { ids: Id<'id>, binds: (Var, Id<'id>), vars: Var }
-    leaves { Value<'gc>, Var, Prim, bool }
+    leaves { Value<'gc>, Var, Prim, bool, u32 }
 }
 
 impl<'id, 'gc> Children<'id, 'gc> for (Var, Id<'id>) {

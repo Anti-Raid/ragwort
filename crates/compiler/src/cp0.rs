@@ -50,6 +50,13 @@ const MAX_INLINE_DEPTH: usize = 4;
 /// `unit` is the module context of the form, if it has one. It tells which module variables hold frozen tables of constants.
 pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, root: Id<'s>, out: &mut L2<'d, 'gc>, supply: Supply, names: &mut Origins<'gc>, unit: Option<&Unit<'_, 'gc>>) -> (Id<'d>, Supply) {
     let (mut uses, mut used, mut assigned) = (HashMap::<Var, UseStats>::default(), HashSet::default(), HashSet::default());
+    // The call of an `Outside` is made after leaving guards. Its callee is never inlined there, so the call does not count as one.
+    let mut outside = HashSet::default();
+    for id in src.deep(root) {
+        if let Node::Outside(_, call) = src[id] {
+            outside.insert(call);
+        }
+    }
     for id in src.deep(root) {
         match src[id] {
             Node::Ref(var) => {
@@ -60,7 +67,7 @@ pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, r
                 assigned.insert(var);
                 uses.entry(var).or_default().total += 2;
             }
-            Node::App(function, args) => {
+            Node::App(function, args) if !outside.contains(&id) => {
                 if let Node::Ref(var) = src[function] {
                     let entry = uses.entry(var).or_default();
                     entry.valid_calls += 1;
@@ -222,6 +229,8 @@ enum Task<'s, 'd, 'gc> {
     Call(usize),
     /// Emits a direct application node `App(f, args)` without further simplification once operator and arguments are constructed.
     App(usize),
+    /// Builds an [`Node::Outside`] of the call built last.
+    Outside(u32),
     Intrinsic(Prim, usize),
     ApplyIntrinsic(Prim, usize),
     /// Decrements the active inlining depth counter after inlining a cloned function body.
@@ -477,6 +486,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 self.slot_derived.clear();
                 self.out.add(Node::App(function, args))
             }
+            Task::Outside(guards) => {
+                let call = self.pop();
+                self.out.add(Node::Outside(guards, call))
+            }
             Task::Intrinsic(prim, count) => {
                 let args = self.last(count);
                 self.opt_intrinsic(prim, args)
@@ -552,6 +565,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return self.open_let(binds, body, then);
             }
             Node::Set(var, value) => return then.extend([Task::Expr(value), Task::Set(var)]),
+            // The call is built as it is. Inlining the callee would move code that runs after the guards into them.
+            Node::Outside(guards, call) => {
+                let Node::App(function, args) = self.src[call] else { unreachable!("an outside node holds a call") };
+                then.push(Task::Expr(function));
+                then.extend(self.src[args].iter().map(|&arg| Task::Expr(arg)));
+                return then.extend([Task::At(site), Task::App(self.src[args].len()), Task::Outside(guards)]);
+            }
             Node::App(function, args) => return self.app(function, args, site, then),
             Node::Lambda(fun) => return then.extend(self.body_tasks(fun, small).into_iter().chain([Task::Function(fun)])),
             Node::Intrinsic(prim, args) => {
@@ -1790,6 +1810,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let function = self.rename(function, map);
                 Node::App(function, self.rename_all(args, map))
             }
+            Node::Outside(guards, call) => Node::Outside(guards, self.rename(call, map)),
             Node::Intrinsic(prim, args) => Node::Intrinsic(prim, self.rename_all(args, map)),
             Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, self.rename_all(args, map)),
             Node::Set(..) | Node::Lambda(_) => unreachable!("small inlinable functions have no Set/Lambda"),
@@ -1818,7 +1839,7 @@ fn small<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, expr: Id<'x>, size: &mu
         Node::Let(binds, body) => {
             tree[binds].iter().all(|&bind| matches!(bind, Bind::Val(var, init) if !assigned.contains(&var) && small(tree, assigned, init, size))) && small(tree, assigned, body, size)
         }
-        Node::Set(..) | Node::Lambda(_) | Node::Guard(..) => false,
+        Node::Set(..) | Node::Lambda(_) | Node::Guard(..) | Node::Outside(..) => false,
         Node::App(function, args) => small(tree, assigned, function, size) && tree[args].iter().all(|&arg| small(tree, assigned, arg, size)),
         Node::Intrinsic(_, args) | Node::ApplyIntrinsic(_, args) => tree[args].iter().all(|&arg| small(tree, assigned, arg, size)),
     }

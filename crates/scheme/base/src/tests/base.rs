@@ -2075,8 +2075,6 @@ fn rg_loops_and_blocks_jump_by_name() {
     let jumps = [
         ("(rg/block b (+ 1 (rg/break b 2)))", "(rg/break b 2)"),
         ("(rg/block b (rg/continue b))", "(rg/continue b)"),
-        ("(rg/loop l (guard (e (#t 1)) (rg/break l 2)))", "(rg/break l 2)"),
-        ("(rg/loop l (rg/guard e (rg/break l 2) 1))", "(rg/break l 2)"),
     ];
     for (text, jump) in jumps {
         match eval_in(&mut arena(), text) {
@@ -3212,6 +3210,47 @@ fn rg_guard_is_the_core_form() {
     assert_eq!(error("(rg/guard e 1)"), (BadSyntax, "(rg/guard e 1)"));
     assert_eq!(error("(rg/guard e #:other 1 2)"), (BadSyntax, "(rg/guard e #:other 1 2)"));
     assert_eq!(error("(rg/guard 5 1 2)").0, BadSyntax);
+}
+
+#[test]
+fn jumps_leave_guards() {
+    assert_eq!(eval("(rg/loop l (rg/guard e (rg/break l 2) 1))"), "2");
+    assert_eq!(eval("(rg/loop l (guard (e (#t 1)) (rg/break l 2)))"), "2");
+    assert_eq!(eval("(let ((n 0)) (rg/loop l (set! n (+ n 1)) (rg/guard e (if (< n 5) (rg/continue l) (rg/break l n)) 'no)))"), "5");
+    // The code after the guard is not guarded by it. A raise there goes to the guard outside.
+    let after = "(define (f c)
+                   (rg/guard o
+                     (rg/loop l (let ((x (rg/guard e (if c (rg/break l 1) 2) (list 'inner e)))) (raise x)))
+                     (list 'outer o)))
+                 (list (f #t) (f #f))";
+    assert_eq!(eval(after), "(1 (outer 2))");
+    let nested = "(define (g c)
+                    (rg/guard o
+                      (rg/loop l (let ((x (rg/guard a (rg/guard b (if c (rg/break l 1) 2) (list 'b b)) (list 'a a)))) (car x)))
+                      (list 'o (error-object-kind o))))
+                  (list (g #t) (g #f))";
+    assert_eq!(eval(nested), "(1 (o wrong-type))");
+    // A break in a handler, and a raise in the body that it caught.
+    assert_eq!(eval("(rg/loop l (rg/guard e (car 5) (rg/break l (error-object-kind e))))"), "wrong-type");
+    // An escape continuation and the round of a `for-each` leave the guard.
+    let escape = "(define (h lst)
+                    (let/ec k
+                      (for-each (lambda (x) (guard (e (#t (k (list 'bad x)))) (if (eqv? x 3) (k 'three) (vector-ref (vector 1) x)))) lst)
+                      'done))
+                  (list (h '(0 0)) (h '(0 3 5)) (h '(0 5 3)))";
+    assert_eq!(eval(escape), "(done three (bad 5))");
+    // A call of a named `let` in a guard's body is made in the guard. The next round's raise is caught by every guard.
+    let rounds = "(define caught 0)
+                  (define (m n)
+                    (let/ec k
+                      (let loop ((i 0))
+                        (when (eqv? i n) (raise 'end))
+                        (guard (e (#t (set! caught (+ caught 1)) (raise e)))
+                          (loop (+ i 1))))))
+                  (list (guard (e (#t e)) (m 3)) caught)";
+    assert_eq!(eval(rounds), "(end 3)");
+    // A loop inside a guard body jumps inside the guard.
+    assert_eq!(eval("(rg/guard e (rg/loop l (rg/break l (car 5))) (list 'caught (error-object-kind e)))"), "(caught wrong-type)");
 }
 
 #[test]

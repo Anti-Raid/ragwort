@@ -17,6 +17,9 @@ language! {
         Seq(first: Id<'id>, second: Id<'id>),
         /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced.
         Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),
+        /// A call made outside the innermost guards around it, as many as the number says. It is the jump of a `Break` or a `Continue`
+        /// that leaves those guards. The call is in tail position of their bodies. See [`crate::lower`].
+        Outside(guards: u32, call: Id<'id>),
         Let(binds: Span<'id, Bind<'id>>, body: Id<'id>),
         /// Assigns a variable and evaluates to void.
         Set(var: Var, value: Id<'id>),
@@ -27,7 +30,7 @@ language! {
     }
     functions functions: Function<'id>, Fun, function, body body;
     lists { ids: Id<'id>, binds: Bind<'id>, groups: (Var, Fun<'id>), vars: Var }
-    leaves { Value<'gc>, Var, Prim, bool }
+    leaves { Value<'gc>, Var, Prim, bool, u32 }
 }
 
 /// A [`Node::Let`] binding, visible to subsequent bindings and the body.
@@ -147,7 +150,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 Node::Intrinsic(_, args) if self.made_struct(mc, id).is_some() => args,
                 // A new table from a shape, frozen or not. Its values are the arguments that remain to check.
                 Node::Intrinsic(..) if let Some((_, args)) = self.made_table(mc, id) => args,
-                Node::Set(..) | Node::App(..) | Node::Intrinsic(..) | Node::ApplyIntrinsic(..) => return false,
+                Node::Set(..) | Node::App(..) | Node::Outside(..) | Node::Intrinsic(..) | Node::ApplyIntrinsic(..) => return false,
             };
             todo.extend(&self[args]);
         }
@@ -170,7 +173,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
                     todo.extend([then, other]);
                     true
                 }
-                Node::Ref(_) | Node::App(..) | Node::Intrinsic(..) | Node::ApplyIntrinsic(..) => false,
+                Node::Ref(_) | Node::App(..) | Node::Outside(..) | Node::Intrinsic(..) | Node::ApplyIntrinsic(..) => false,
             };
             if !truthy {
                 return false;

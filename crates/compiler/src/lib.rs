@@ -315,7 +315,8 @@ pub enum Core<'gc> {
     /// value of the body, or the value of the handler.
     ///
     /// The body and the handler are code of the procedure that contains the guard. So entering a guard costs almost nothing. The
-    /// body is not in tail position. A [`Core::Break`] or a [`Core::Continue`] in the body cannot leave the guard.
+    /// body is not in tail position. A [`Core::Break`] or a [`Core::Continue`] in the body leaves the guard, if the guard is in a place
+    /// where one could be. The code after the jump is not guarded.
     Guard(Box<Guard<'gc>>),
     /// A reference to a binding imported from another module. The compiler reads the value from that module. A call of an imported procedure is inlined if the procedure has an inline template.
     Import(module::Import<'gc>),
