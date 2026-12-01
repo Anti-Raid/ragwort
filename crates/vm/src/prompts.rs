@@ -13,8 +13,25 @@ use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_types::pair::{Pair, Pairs};
 
 use crate::Fault;
-use crate::objects::{Continuation, ContinuationFields, Prompt, PromptFields, Tag, Task, TaskFields, Winder};
+use crate::objects::{Continuation, ContinuationFields, Frames, FramesFields, Prompt, PromptFields, Tag, Task, TaskFields, Winder};
 use crate::segments::promote;
+
+/// The kind of a continuation that `call-with-composable-continuation` makes. See [`Continuation`].
+pub(crate) const COMPOSABLE: u32 = 0;
+/// The kind of a continuation that `call/cc` and `call/1cc` make.
+pub(crate) const ESCAPE: u32 = 1;
+/// The kind of a continuation that `call/ec` makes.
+pub(crate) const EXIT: u32 = 2;
+/// The kind of a continuation from `call/1cc` that holds no record of its own, because the call had no frames of its own to give it.
+/// Its first use changes its kind to [`USED`]. See [`use_once`].
+pub(crate) const ONCE: u32 = 3;
+/// The kind of a continuation of kind [`ONCE`] after its first use.
+pub(crate) const USED: u32 = 4;
+
+/// Returns whether a continuation of `kind` is an escape continuation: one from `call/cc` or `call/1cc`.
+pub(crate) fn is_escape(kind: u32) -> bool {
+    matches!(kind, ESCAPE | ONCE | USED)
+}
 
 /// Returns the default continuation prompt tag used by root prompts and `call/cc`.
 pub(crate) const fn default_tag<'gc>() -> Value<'gc> {
@@ -69,10 +86,14 @@ pub(crate) fn abort<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'gc
     }
 }
 
-/// Captures the delimited continuation up to the nearest prompt matching `tag` as either a composable
-/// continuation or an escape continuation. Promotes captured one-shot records so they are copied on
-/// subsequent multi-shot resumptions.
-pub(crate) fn capture<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'gc>, escape: bool) -> Result<Value<'gc>, Fault> {
+/// Captures the delimited continuation up to the nearest prompt matching `tag` as a continuation of `kind`. Promotes captured
+/// one-shot records so they are copied on subsequent multi-shot resumptions.
+///
+/// With `one_shot`, the head record of the task's chain stays one-shot. Only `call/1cc` passes it, after [`Segments::split`] gave the
+/// record a segment of its own. Its frames are then taken back in place, and the continuation can be used once.
+///
+/// [`Segments::split`]: crate::segments::Segments::split
+pub(crate) fn capture<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'gc>, kind: u32, one_shot: bool) -> Result<Value<'gc>, Fault> {
     let prompts = match find(mc, task, tag)? {
         Some(found) => {
             found.above.iter().for_each(|entry| promote(mc, entry.chain(mc)));
@@ -85,14 +106,80 @@ pub(crate) fn capture<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'
             task.prompts(mc)
         }
     };
-    promote(mc, task.chain(mc));
-    Ok(Value::object(mc, Continuation::new(mc, task.chain(mc), task.attachments(mc), task.winders(mc), prompts, escape)?))
+    let chain = task.chain(mc);
+    match chain.downcast::<Frames>(mc) {
+        Some(head) if one_shot => promote(mc, head.next(mc)),
+        _ => promote(mc, chain),
+    }
+    Ok(Value::object(mc, Continuation::new(mc, chain, task.attachments(mc), task.winders(mc), prompts, kind)?))
+}
+
+/// Pushes the prompt of a `call/ec`, with a tag of its own and no handler, and returns its exit continuation. See
+/// [`crate::Request::CallEc`].
+pub(crate) fn exit<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<Value<'gc>, Fault> {
+    let tag = Value::object(mc, Tag::new(mc, Value::VOID)?);
+    push(mc, task, tag, Value::FALSE)?;
+    Ok(Value::object(mc, Continuation::new(mc, Value::FALSE, Value::NULL, Value::NULL, tag, EXIT)?))
+}
+
+/// Fails with [`Fault::ContinuationUsed`] if `continuation` is a one-shot continuation that was used already. Either it is of kind
+/// [`USED`], or its head record has no segment. See [`crate::segments::Segments::underflow`].
+pub(crate) fn unused<'gc>(mc: &Mutation<'gc>, continuation: Gc<'gc, Continuation>) -> Result<(), Fault> {
+    if continuation.kind(mc) == USED {
+        return Err(Fault::ContinuationUsed);
+    }
+    if let Some(record) = continuation.chain(mc).downcast::<Frames>(mc)
+        && record.segment(mc).is_none()
+    {
+        return Err(Fault::ContinuationUsed);
+    }
+    Ok(())
+}
+
+/// Checks that `continuation` can be used, as [`unused`] does, for a call of it. A continuation of kind [`ONCE`] becomes [`USED`].
+///
+/// A use found this way is only a call. A return from the procedure that `call/1cc` called is a use too, but it is not seen here.
+pub(crate) fn use_once<'gc>(mc: &Mutation<'gc>, continuation: Gc<'gc, Continuation>) -> Result<(), Fault> {
+    unused(mc, continuation)?;
+    if continuation.kind(mc) == ONCE {
+        continuation.set_kind(mc, USED);
+    }
+    Ok(())
+}
+
+/// Aborts to the prompt of exit continuation `continuation`, if that needs nothing but popping the prompt. Returns whether it did.
+/// It is that simple when the prompt is the task's innermost one, and no winder is active inside it. See [`exit_tag`].
+pub(crate) fn try_exit<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuation: Gc<'gc, Continuation>) -> Result<bool, Fault> {
+    if continuation.kind(mc) != EXIT || task.winders(mc) != Value::NULL {
+        return Ok(false);
+    }
+    let Some(cell) = Pair::of(task.prompts(mc)) else { return Ok(false) };
+    if prompt(mc, cell.head(mc))?.tag(mc) != continuation.prompts(mc) {
+        return Ok(false);
+    }
+    pop(mc, task)
+}
+
+/// Returns the tag that exit continuation `continuation` aborts to. Fails with [`Fault::ContinuationUsed`] if its prompt is no longer
+/// in `task`, because the `call/ec` that made it has returned.
+pub(crate) fn exit_tag<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuation: Gc<'gc, Continuation>) -> Result<Value<'gc>, Fault> {
+    let tag = continuation.prompts(mc);
+    for entry in each(mc, task.prompts(mc)) {
+        if entry?.0.tag(mc) == tag {
+            return Ok(tag);
+        }
+    }
+    Err(Fault::ContinuationUsed)
 }
 
 /// Composes continuation `continuation` on top of the current continuation. Preserves the active continuation in
 /// an untagged prompt unless the current continuation is already empty (such as in tail position under
 /// a prompt).
 pub(crate) fn compose<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuation: Gc<'gc, Continuation>) -> Result<(), Fault> {
+    if continuation.kind(mc) == EXIT {
+        return Err(Fault::WrongType);
+    }
+    unused(mc, continuation)?;
     if task.chain(mc) != Value::FALSE || task.attachments(mc) != Value::NULL || task.winders(mc) != Value::NULL {
         push(mc, task, Value::VOID, Value::VOID)?;
     }
@@ -126,7 +213,7 @@ pub(crate) fn clear_to_default<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> 
 /// and the task has the continuation's winders. Then no winder runs and no prompt changes, as [`clear_to_default`] and
 /// [`compose`] would find.
 pub(crate) fn try_escape<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuation: Gc<'gc, Continuation>) -> Result<bool, Fault> {
-    if !continuation.escape(mc) || continuation.prompts(mc) != Value::NULL || continuation.winders(mc) != task.winders(mc) {
+    if !is_escape(continuation.kind(mc)) || continuation.prompts(mc) != Value::NULL || continuation.winders(mc) != task.winders(mc) {
         return Ok(false);
     }
     if let Some(cell) = Pair::of(task.prompts(mc))
@@ -134,6 +221,7 @@ pub(crate) fn try_escape<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuat
     {
         return Ok(false);
     }
+    use_once(mc, continuation)?;
     install(mc, task, continuation.chain(mc), continuation.attachments(mc), continuation.winders(mc));
     Ok(true)
 }

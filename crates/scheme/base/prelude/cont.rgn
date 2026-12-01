@@ -36,3 +36,8 @@
 (%define abort-current-continuation (%lambda (tag . args) (%apply-intrinsic abort tag args)))
 (%define call/cc (%lambda (f) (%intrinsic call/cc f)))
 (%define call-with-current-continuation (%lambda (f) (%intrinsic call/cc f)))
+; `call/ec` gives an escape continuation, which works only until `call/ec` returns, as in Racket. `call/1cc` gives a one-shot
+; continuation, which works once, as in Chez Scheme. Both cost less than `call/cc`.
+(%define call/ec (%lambda (f) (%intrinsic call/ec f)))
+(%define call-with-escape-continuation (%lambda (f) (%intrinsic call/ec f)))
+(%define call/1cc (%lambda (f) (%intrinsic call/1cc f)))

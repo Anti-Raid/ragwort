@@ -61,6 +61,17 @@ named! {
         /// k)`. Invoking `k` replaces the current continuation up to the default prompt after executing
         /// intervening `after` and `before` winders.
         CallCc = "call/cc",
+        /// `(call/ec f)`: calls `(f k)` with escape continuation `k`, as in Racket. Calling `k` returns its arguments from `call/ec`,
+        /// after the `after` winders in between run. `k` can be called only until `call/ec` returns. A later call fails with
+        /// [`Fault::ContinuationUsed`]. `call/ec` pushes a prompt with a tag of its own, and calling `k` aborts to it, so no frames are
+        /// saved for `k`.
+        CallEc = "call/ec",
+        /// `(call/1cc f)`: calls `(f k)` with one-shot continuation `k`, as in Chez Scheme. `k` behaves as a continuation from `call/cc`,
+        /// but it can be used once: by calling it, or by returning from `f`. Using it again fails with [`Fault::ContinuationUsed`]. Its
+        /// frames are taken back in place, never copied. A continuation captured later by `call/cc` makes `k` a multi-shot continuation.
+        /// A call with no frames of its own, as in tail position at the bottom of the stack, gives `k` of kind `prompts::ONCE`. Then
+        /// only a second call of `k` fails, not a call after a return.
+        CallOneShot = "call/1cc",
         /// `(with-exception-handler handler thunk)`: executes `thunk` with `handler` pushed as the innermost
         /// exception handler on the continuation marks stack.
         WithHandler = "with-exception-handler",
@@ -123,7 +134,7 @@ impl Request {
             Request::Apply | Request::Receive => AtLeast(2),
             Request::WithMark | Request::CallWithPrompt => AtLeast(3),
             Request::Capture | Request::WithHandler | Request::Guard | Request::GuardQuiet | Request::ResumeError | Request::Reset => Exactly(2),
-            Request::CallCc | Request::Raise | Request::RaiseContinuable | Request::Close => Exactly(1),
+            Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::RaiseContinuable | Request::Close => Exactly(1),
             Request::Abort | Request::Resume | Request::TryResume | Request::Compose | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
             Request::KeywordApply => AtLeast(4),
@@ -140,7 +151,18 @@ impl Request {
     pub fn fixed(self) -> usize {
         match self {
             Request::Yield => 0,
-            Request::Apply | Request::Collect | Request::Abort | Request::Compose | Request::CallCc | Request::Raise | Request::RaiseContinuable | Request::Resume | Request::TryResume | Request::Close => 1,
+            Request::Apply
+            | Request::Collect
+            | Request::Abort
+            | Request::Compose
+            | Request::CallCc
+            | Request::CallEc
+            | Request::CallOneShot
+            | Request::Raise
+            | Request::RaiseContinuable
+            | Request::Resume
+            | Request::TryResume
+            | Request::Close => 1,
             Request::Receive | Request::Capture | Request::WithHandler | Request::Guard | Request::GuardQuiet | Request::ResumeError | Request::Reset => 2,
             Request::WithMark | Request::CallWithPrompt | Request::KeywordApply => 3,
         }
@@ -169,12 +191,28 @@ impl Request {
             }
             Request::Abort => outer.abort(args.get(mc, 0)?, args.skip(mc, 1)?, base, tail)?,
             Request::Capture => {
-                let continuation = prompts::capture(mc, task, tag_of(mc, args.get(mc, 0)?)?, false)?;
+                let continuation = prompts::capture(mc, task, tag_of(mc, args.get(mc, 0)?)?, prompts::COMPOSABLE, false)?;
                 Then::Call(args.get(mc, 1)?, outer.pass(&[continuation])?)
             }
             Request::CallCc => {
-                let continuation = prompts::capture(mc, task, prompts::default_tag(), true)?;
+                let continuation = prompts::capture(mc, task, prompts::default_tag(), prompts::ESCAPE, false)?;
                 Then::Call(args.get(mc, 0)?, outer.pass(&[continuation])?)
+            }
+            Request::CallEc => {
+                let continuation = prompts::exit(mc, task)?;
+                Then::Call(args.get(mc, 0)?, outer.pass(&[continuation])?)
+            }
+            Request::CallOneShot => {
+                // The procedure is read first. The stack can move to another segment, and its registers are not kept.
+                let procedure = args.get(mc, 0)?;
+                let one_shot = outer.segments.split()?;
+                let kind = if one_shot {
+                    prompts::ESCAPE
+                } else {
+                    prompts::ONCE
+                };
+                let continuation = prompts::capture(mc, task, prompts::default_tag(), kind, one_shot)?;
+                Then::Call(procedure, outer.pass(&[continuation])?)
             }
             Request::Compose => {
                 prompts::compose(mc, task, args.get(mc, 0)?.downcast::<Continuation>(mc).ok_or(Fault::WrongType)?)?;

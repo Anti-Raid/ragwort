@@ -1949,6 +1949,79 @@ fn marks_set_in_tail_position_stay_on_their_frame() {
     assert_eq!(eval(&format!("{handled} (with-exception-handler (lambda (e) (list 'outer e)) (lambda () (list (with-continuation-mark 'a 1 (handled)) (raise-continuable 'y))))")), "((inner x) (outer y))");
 }
 
+/// A continuation from `call/ec` returns from its `call/ec`, with any number of values, after the `after` winders in between run. It
+/// fails once its `call/ec` has returned.
+#[test]
+fn escape_continuations_work_until_their_call_returns() {
+    assert_eq!(eval("(+ 1 (call/ec (lambda (k) (+ 10 (k 5)))))"), "6");
+    assert_eq!(eval("(call/ec (lambda (k) 7))"), "7");
+    assert_eq!(eval("(call-with-escape-continuation (lambda (k) (+ 1 (k 2))))"), "2");
+    assert_eq!(eval("(call-with-values (lambda () (call/ec (lambda (k) (+ 1 (k 1 2))))) list)"), "(1 2)");
+    assert_eq!(eval("(call/ec (lambda (outer) (+ 100 (call/ec (lambda (inner) (+ 1000 (outer 3)))))))"), "3");
+    assert_eq!(eval("(call/ec (lambda (k) (continuation? k)))"), "#t");
+    let wound = "(let ([trail '()])
+                   (list (call/ec (lambda (k) (dynamic-wind (lambda () (set! trail (cons 'in trail))) (lambda () (+ 0 (k 'out))) (lambda () (set! trail (cons 'after trail))))))
+                         (reverse trail)))";
+    assert_eq!(eval(wound), "(out (in after))");
+    // An abort to another prompt tag inside the call passes through the prompt of `call/ec`.
+    let tagged = "(let ([tag (make-continuation-prompt-tag)])
+                    (call-with-continuation-prompt (lambda () (call/ec (lambda (k) (abort-current-continuation tag 4)))) tag (lambda (x) (+ x 1))))";
+    assert_eq!(eval(tagged), "5");
+    // Only called where a `break` could be, the continuation makes the `call/ec` a block.
+    assert_eq!(eval("(define (first-neg l) (call/ec (lambda (return) (for-each (lambda (x) (when (< x 0) (return x))) l) #f))) (list (first-neg '(1 -2 3)) (first-neg '(1)))"), "(-2 #f)");
+    assert_eq!(eval_in(&mut arena(), "(define saved #f) (call/ec (lambda (k) (set! saved k) 1)) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
+    assert_eq!(eval("(define saved #f) (call/ec (lambda (k) (set! saved k) 1)) (guard (e (#t (error-object-kind e))) (saved 2))"), "continuation-used");
+}
+
+/// A continuation from `call/1cc` works as one from `call/cc` does, once. Returning from the procedure that `call/1cc` called uses it
+/// too. A use after that fails, wherever its frames went.
+#[test]
+fn one_shot_continuations_work_once() {
+    assert_eq!(eval("(+ 1 (call/1cc (lambda (k) (+ 10 (k 5)))))"), "6");
+    assert_eq!(eval("(+ 1 (call/1cc (lambda (k) 7)))"), "8");
+    assert_eq!(eval("(call-with-values (lambda () (call/1cc (lambda (k) (+ 0 (k 1 2))))) list)"), "(1 2)");
+    assert_eq!(eval("(define (deep n k) (if (= n 0) (+ 1 (k 'bottom)) (+ 1 (deep (- n 1) k)))) (call/1cc (lambda (k) (deep 10000 k)))"), "bottom");
+    assert_eq!(eval_in(&mut arena(), "(define saved #f) (define r (call/1cc (lambda (k) (set! saved k) 1))) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
+    let twice = "(let ([n 0] [saved #f])
+                   (let ([v (call/1cc (lambda (k) (set! saved k) 0))])
+                     (set! n (+ n 1))
+                     (if (< n 3) (saved n) n)))";
+    assert_eq!(eval_in(&mut arena(), twice), Ok(Err(Fault::ContinuationUsed)));
+    // A `call/1cc` with no frames of its own to hold still counts its calls. Here it is the whole form, so its continuation ends the form.
+    assert_eq!(eval_in(&mut arena(), "(define saved #f) (call/1cc (lambda (k) (set! saved k) 0)) (saved 1) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
+    // A guard below the call catches a raise from inside it. The continuation stays usable, as in Chez Scheme.
+    let caught = "(let ([saved #f])
+                    (let ([v (guard (e (#t 'caught)) (call/1cc (lambda (k) (set! saved k) (raise 'boom))))])
+                      (if (eq? v 'caught) (saved 'again) v)))";
+    assert_eq!(eval(caught), "again");
+    // A continuation captured by `call/cc` holds the frames too. Then the one-shot continuation can be used again.
+    let promoted = "(let ([n 0] [one #f] [full #f])
+                      (let ([v (call/1cc (lambda (k) (call/cc (lambda (c) (set! one k) (set! full c) 0))))])
+                        (set! n (+ n 1))
+                        (if (< n 3) (one n) (list v n))))";
+    assert_eq!(eval(promoted), "(2 3)");
+    // A generator: each continuation is used once, to go back into frames that an escape left.
+    let generator = "(define (make-gen items)
+                       (define return #f)
+                       (define resume #f)
+                       (lambda ()
+                         (call/1cc (lambda (r)
+                           (set! return r)
+                           (if resume
+                               (resume 'go)
+                               (begin (for-each (lambda (x) (call/1cc (lambda (res) (set! resume res) (return x)))) items)
+                                      (return 'done)))))))
+                     (define g (make-gen '(1 2 3)))
+                     (let* ([a (g)] [b (g)] [c (g)] [d (g)]) (list a b c d))";
+    assert_eq!(eval(generator), "(1 2 3 done)");
+    // A coroutine returns into frames that the root task used through the continuation. The error is raised in the coroutine.
+    let coroutine = "(define co (make-coroutine (lambda () (list (call/1cc (lambda (k) (co/yield k) 'normal))))))
+                     (define k (co/resume co))
+                     (list (call-with-continuation-prompt (lambda () (k 'root)))
+                           (guard (e (#t (error-object-kind e))) (co/resume co)))";
+    assert_eq!(eval(coroutine), "((root) continuation-used)");
+}
+
 /// Each level makes one call of every kind the VM builds itself, and then recurses without a tail call. The stack segments are the smallest size, so over the levels each kind of call starts at every distance from the end of a segment, including the ones that need a new segment.
 #[test]
 fn calls_the_vm_builds_work_at_any_stack_depth() {
@@ -1967,6 +2040,8 @@ fn calls_the_vm_builds_work_at_any_stack_depth() {
                            (co/resume (make-coroutine (lambda (x) x)) 1)
                            (let ((co (make-coroutine (lambda () (co/yield 1 2) 3)))) (call-with-values (lambda () (co/resume co)) (lambda (a b) a)))
                            (car ((car (list apply)) list 1 2 (list 3)))
+                           (call/ec (lambda (k) (+ 0 (k 1))))
+                           (call/1cc (lambda (k) (+ 0 (k 1))))
                            (level (- n 1)))))
                   (level 300))";
     let mut machine = machine(&mut arena, text);
@@ -1980,7 +2055,7 @@ fn calls_the_vm_builds_work_at_any_stack_depth() {
             break done;
         }
     };
-    assert_eq!(done, "3000");
+    assert_eq!(done, "3600");
 }
 
 /// Runs `machine` until it finishes or yields, letting the collector work whenever the run pauses.

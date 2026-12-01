@@ -17,7 +17,7 @@ use ragwort_types::string::{self, Strings};
 use crate::{Fault, coroutine};
 use crate::passed::Passed;
 use crate::machine::{Outer, Then, condition};
-use crate::objects::{Bytecode, Continuation, ContinuationFields, Guard, GuardFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
+use crate::objects::{Bytecode, Continuation, ContinuationFields, FramesFields, Guard, GuardFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
 use crate::prompts::{self, Wind, default_tag, handler_key};
 use crate::segments::{Cut, cut_at};
 
@@ -114,7 +114,10 @@ impl<'gc> Outer<'_, 'gc> {
             Kind::Uncaught => Then::Uncaught(first, true),
             Kind::Catch => {
                 let guard = first.downcast::<Guard>(mc).ok_or(Fault::Malformed)?;
-                let (part, Cut { chain, marks, free }, under) = self.back_to(first)?;
+                let (part, Cut { chain, marks, free, split }, under) = self.back_to(first)?;
+                if let Some(record) = split {
+                    record.set_one_shot(mc, false);
+                }
                 let stack = &mut self.segments.stack;
                 // `free` is set when the head record of the remaining chain is one-shot. The frames above the cut are discarded, so the stack takes back their slots from `at` up, if they are on its current segment.
                 // This is done only when the guard was in the task's own chain (`part == 0`). In one chain, every record above a one-shot record is also one-shot, so no continuation holds those slots. A record in an enclosing prompt's chain can be one-shot while a captured continuation still holds frames above it.
@@ -271,6 +274,8 @@ impl<'gc> Outer<'_, 'gc> {
     fn abort_now(&mut self, tag: Value<'gc>, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
         Ok(match prompts::abort(mc, self.task(), tag)? {
+            // The prompt of `call/ec` has no handler. Its call returns the values.
+            Some(Value::FALSE) => args.returned(mc)?,
             Some(handler) => Then::Call(handler, args),
             None => Then::Call(args.get(mc, 0)?, args.skip(mc, 1)?),
         })
@@ -279,10 +284,22 @@ impl<'gc> Outer<'_, 'gc> {
     /// Reinstates continuation `continuation` with `args` after executing necessary `before` and `after` winders:
     /// escape continuations unwind winders exited up to the common ancestor and rewind newly entered
     /// winders, while composable continuations rewind all of their own winders.
+    ///
+    /// An exit continuation, from `call/ec`, aborts to the prompt that its `call/ec` pushed. A continuation that can no longer be used
+    /// fails with [`Fault::ContinuationUsed`] before any winder runs.
     pub(crate) fn go_to(&mut self, continuation: Gc<'gc, Continuation>, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
+        if continuation.kind(mc) == prompts::EXIT {
+            let tag = prompts::exit_tag(mc, self.task(), continuation)?;
+            let todo = winds_todo(mc, &prompts::winds(mc, self.task(), Some(tag))?, &[])?;
+            if todo == Value::NULL {
+                return self.abort_now(tag, args);
+            }
+            return self.unwind(todo, Kind::Abort, tag, args.to_list(mc)?);
+        }
+        prompts::use_once(mc, continuation)?;
         let to = prompts::winds_of(mc, continuation)?;
-        let (todo, kind) = if continuation.escape(mc) {
+        let (todo, kind) = if prompts::is_escape(continuation.kind(mc)) {
             let from = prompts::winds(mc, self.task(), Some(default_tag()))?;
             let same = from.iter().rev().zip(to.iter().rev()).take_while(|(left, right)| left.0 == right.0).count();
             (winds_todo(mc, &from[..from.len() - same], &to[..to.len() - same])?, Kind::Escape)

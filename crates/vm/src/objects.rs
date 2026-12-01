@@ -79,8 +79,10 @@ objects! {
     pub struct Tag { name: Value }
     /// A language's printer, held as a constant by the code of an interpolated string. See [`crate::printer`].
     pub struct Printer { printer: Frozen<&'static crate::printer::PrinterDef> }
-    /// A first-class, callable continuation object: encapsulates the continuation record chain (`chain`) and delimited prompts (`prompts`) delimited by an enclosing prompt. `attachments` preserves continuation marks present at capture time (including any tail-position marks from the capturing frame), and `winders` records the dynamic-wind stack. A composable continuation splices on top of the calling continuation; an `escape` continuation (created by `call/cc`) aborts and replaces the current continuation up to the nearest default prompt.
-    pub struct Continuation { chain: Value, attachments: Value, winders: Value, prompts: Value, escape: bool }
+    /// A first-class, callable continuation object: encapsulates the continuation record chain (`chain`) and delimited prompts (`prompts`) delimited by an enclosing prompt. `attachments` preserves continuation marks present at capture time (including any tail-position marks from the capturing frame), and `winders` records the dynamic-wind stack. A composable continuation splices on top of the calling continuation; an escape continuation (created by `call/cc` or `call/1cc`) aborts and replaces the current continuation up to the nearest default prompt.
+    ///
+    /// `kind` is one of `prompts::COMPOSABLE`, `prompts::ESCAPE` and `prompts::EXIT`. An exit continuation is made by `call/ec`. It holds only the tag of the prompt that `call/ec` pushed, in `prompts`. Calling it aborts to that prompt.
+    pub struct Continuation { chain: Value, attachments: Value, winders: Value, prompts: Value, kind: u32 }
     /// An exception condition object: `failure` classifies the error type and names the operation that raised it, while `message` and `irritants` hold the error message and detail values passed to `error`. For a fault raised by the VM, `message` is void and `irritants` holds the values the failed operation was given. `trace` is `#f` until the condition is first raised, and then holds the call trace recorded by [`crate::report`].
     pub struct Condition { failure: Frozen<crate::report::Failure>, message: Value, irritants: Value, trace: Value }
     /// Represents a `dynamic-wind` guard holding `before` and `after` thunks executed when entering or exiting a dynamic extent. Maintained innermost-first in task and prompt winders lists.

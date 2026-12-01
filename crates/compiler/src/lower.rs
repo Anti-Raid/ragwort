@@ -330,6 +330,12 @@ impl Spot {
     }
 }
 
+/// Returns whether `request` calls a procedure with the continuation of the call: `call/cc`, `call/ec` or `call/1cc`. Such a call can
+/// become a block. See [`Lower::escape_block`].
+fn captures(request: Request) -> bool {
+    matches!(request, Request::CallCc | Request::CallEc | Request::CallOneShot)
+}
+
 /// Checks whether a `call/cc` can become a block. See [`Lower::escape_block`].
 ///
 /// The body of the `call/cc`'s lambda may call the continuation, `escape`, only with one argument and only where a `Break` could be.
@@ -1107,13 +1113,14 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
 
     /// Returns the lambda of `core` if `core` is a call of `call/cc` that becomes a block. The call passes a lambda of one parameter, the
     /// continuation. The lambda's body only calls the continuation with one argument, where a `Break` of a block around the body could
-    /// be. See [`Escapes`].
+    /// be. See [`Escapes`]. A call of `call/ec` or `call/1cc` becomes a block in the same way.
     ///
     /// The block is the same program. The continuation is used only while the body runs, and only to leave it with a value. Nothing
-    /// between the call and its body adds marks, handlers or winders: they would need a lambda.
+    /// between the call and its body adds marks, handlers or winders: they would need a lambda. So the continuation is used at most
+    /// once, and never after the call returned, as `call/ec` and `call/1cc` require.
     fn escape_block<'c>(&mut self, core: &'c Core<'gc>) -> Option<&'c Lambda<'gc>> {
         let arg = match core {
-            Core::Intrinsic(Prim::Request(Request::CallCc), args, _) => args.as_slice(),
+            Core::Intrinsic(Prim::Request(request), args, _) if captures(*request) => args.as_slice(),
             Core::App(function, args, _) if self.is_call_cc(function) => args.as_slice(),
             _ => return None,
         };
@@ -1130,10 +1137,11 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Returns whether `function` is an import whose procedure only passes its argument to the `call/cc` request.
+    /// Returns whether `function` is an import whose procedure only passes its argument to the `call/cc`, `call/ec` or `call/1cc`
+    /// request.
     fn is_call_cc(&self, function: &Core<'gc>) -> bool {
         let Ok(Callee::Import(import)) = self.callee(function) else { return false };
-        import.inlined(self.mc, 1).is_some_and(|inline| inline.request() == Some(Request::CallCc))
+        import.inlined(self.mc, 1).and_then(|inline| inline.request()).is_some_and(captures)
     }
 
     /// Returns the node that makes the lowered `value` go on as `exit` says.

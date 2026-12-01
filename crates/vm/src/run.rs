@@ -12,7 +12,7 @@ use ragwort_types::pair::{Pair, Pairs};
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
 use crate::op::{Fuel, absent, remembered};
 use crate::module::{Deferred, HostArgs, HostContext, HostDef, Reply};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, Frames, Guard, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Task, TaskFields};
+use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, Guard, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Task, TaskFields};
 use crate::prompts::{self, handler_key};
 use crate::segments;
 use crate::{Context, Control, Fault, Op, Request, coroutine};
@@ -336,13 +336,18 @@ impl<'s, 'gc> Run<'s, 'gc> {
     }
 
     /// Jumps to the escape continuation in register `base`, called with the value in the next register. Only a jump that
-    /// [`prompts::try_escape`] can make is made here. The call exited the loop before it changed anything, so `exit` is
-    /// returned for any other call. [`exec`] calls it after [`Run::go`] stopped with `exit`.
+    /// [`prompts::try_escape`] or [`prompts::try_exit`] can make is made here. The call exited the loop before it changed anything, so
+    /// `exit` is returned for any other call. [`exec`] calls it after [`Run::go`] stopped with `exit`.
     #[inline(never)]
     fn escape(&mut self, base: u8, exit: Exit<'gc>) -> Result<(), Exit<'gc>> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
         let Some(continuation) = frame.get(base).downcast::<Continuation>(mc) else { return Err(exit) };
-        if !prompts::try_escape(mc, self.cx.task, continuation)? {
+        let jumped = if continuation.kind(mc) == prompts::EXIT {
+            prompts::try_exit(mc, self.cx.task, continuation)?
+        } else {
+            prompts::try_escape(mc, self.cx.task, continuation)?
+        };
+        if !jumped {
             return Err(exit);
         }
         // The continuation replaces the frames of the loop. The value returns to it, as from the bottom frame.
@@ -425,18 +430,27 @@ impl<'s, 'gc> Run<'s, 'gc> {
     }
 
     /// Returns from the bottom frame into the head record of the task's chain. The record's frames are taken back in place when
-    /// they end at the stack's base, and copied back onto the stack otherwise. Exits with `Exit::Underflow` in every other case: the
-    /// chain holds no frames, the task is parked, the record owns another segment, or its frames need another segment. See
-    /// [`segments::reclaim_running`] and [`segments::copy_back`]. [`exec`] calls it after [`Run::go`] stopped with `Exit::Underflow`.
+    /// they end at the stack's base or when the record owns another segment, and copied back onto the stack otherwise. An empty
+    /// chain pops the task's innermost prompt first, as the return from a `call/ec` does. Exits with `Exit::Underflow` in every other
+    /// case: the chain holds no frames, the task is parked, or the record's frames need another segment. See
+    /// [`segments::reclaim_running`], [`segments::resume_owned_running`] and [`segments::copy_back`]. [`exec`] calls it after
+    /// [`Run::go`] stopped with `Exit::Underflow`.
     #[inline(never)]
     fn underflow(&mut self) -> Result<(), Exit<'gc>> {
         let (mc, task) = (self.cx.mc, self.cx.task);
-        let Some(record) = task.chain(mc).downcast::<Frames>(mc) else { return Err(Exit::Underflow) };
         if task.park_base(mc) != 0 {
             return Err(Exit::Underflow);
         }
+        if task.chain(mc) == Value::FALSE && !prompts::pop(mc, task)? {
+            return Err(Exit::Underflow);
+        }
+        let Some(record) = task.chain(mc).downcast::<Frames>(mc) else { return Err(Exit::Underflow) };
         if segments::in_place(mc, self.stack, record) {
-            let Some(resume) = segments::reclaim_running(mc, self.stack, task, record)? else { return Err(Exit::Underflow) };
+            if let Some(resume) = segments::reclaim_running(mc, self.stack, task, record)? {
+                return self.resume_at(resume.fp, resume.pc);
+            }
+            let Some((resume, len)) = segments::resume_owned_running(mc, self.stack, task, record)? else { return Err(Exit::Underflow) };
+            self.limit = len.saturating_sub(WINDOW);
             return self.resume_at(resume.fp, resume.pc);
         }
         let segments::Copied::Done(resume) = segments::copy_back(mc, self.stack, task, record)? else { return Err(Exit::Underflow) };
@@ -511,7 +525,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// - A `with-mark` or `with-exception-handler` in tail position sets its mark on the current
     ///   frame, if that frame can hold marks.
     /// - A close or reset of a coroutine that has ended completes here.
-    /// - `(call/cc f)` with a closure `f` captures the continuation and calls `f`. See [`Run::capture`].
+    /// - `(call/cc f)`, `(call/ec f)` and `(call/1cc f)` with a closure `f` capture the continuation and call `f`. See
+    ///   [`Run::capture`].
     ///
     /// Kept out of line. Inlined into the instruction loop, it made every plain call measurably slower.
     #[inline(never)]
@@ -538,7 +553,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 None => return Err(Exit::Request { base, args, request, spread, tail }),
             },
             Request::WithHandler | Request::Guard | Request::GuardQuiet if !spread && !tail && args == 2 => return self.marked_call(base, args, request),
-            Request::CallCc if !spread && args == 1 => return self.capture(base, tail),
+            Request::CallCc | Request::CallEc | Request::CallOneShot if !spread && args == 1 => return self.capture(base, request, tail),
             Request::Resume | Request::Yield if !spread => return self.switch_task(base, args, request, tail),
             Request::Close | Request::Reset if !spread => match self.ended(base, args, request) {
                 Some(value) => {
@@ -564,14 +579,18 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// the outer loop saves them for a request. `f` is then called with the continuation as the new bottom frame. A procedure that is
     /// not a closure, or a call frame that does not fit in the segment, exits to the outer loop before anything changes.
     ///
+    /// `request` can be `call/ec` or `call/1cc` too. `call/ec` pushes its prompt here, as [`Request::CallEc`] does. `call/1cc` moves the
+    /// stack to the task's spare segment, as [`segments::Segments::split`] does, and `f` is called at its base. Without a spare segment
+    /// that has room, it exits to the outer loop before anything changes, and the outer loop makes one.
+    ///
     /// The frames below the call belong to the continuation afterwards. They are heap memory now, and the collector expects every
     /// write to them to go through a write barrier. A frame of the loop writes without one, so the loop must never write them: it
     /// runs only in the callee's frame from here, which is at the stack's new base. A stray write could let the collector free a
     /// value that the continuation still holds. See [`Stack::capture_running`].
     #[inline(never)]
-    fn capture(&mut self, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
+    fn capture(&mut self, base: u8, request: Request, tail: bool) -> Result<(), Exit<'gc>> {
         let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
-        let exit = Exit::Request { base, args: 1, request: Request::CallCc, spread: false, tail };
+        let exit = Exit::Request { base, args: 1, request, spread: false, tail };
         let procedure = frame.get(base);
         let Some(closure) = procedure.downcast::<Closure>(mc) else { return Err(exit) };
         let (end, link) = if tail {
@@ -584,16 +603,44 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if end > self.limit {
             return Err(exit);
         }
+        // The spare segment that `call/1cc` moves to, if it needs one.
+        let spare = if request == Request::CallOneShot && (end > self.stack.base() || matches!(segments::head(mc, self.stack, task), segments::Head::Split(_))) {
+            let current = self.stack.segment(mc);
+            let at = task.spare_base(mc) as usize;
+            match task.spare(mc) {
+                Some(spare) if spare != current && at + segments::SPLIT <= spare.len(mc) => Some((spare, at)),
+                _ => return Err(exit),
+            }
+        } else {
+            None
+        };
         segments::reify_running(mc, self.stack, task, end, link)?;
-        let continuation = prompts::capture(mc, task, prompts::default_tag(), true)?;
-        let callee = self.stack.frame(mc, end).ok_or(Fault::Malformed)?;
+        let (continuation, at) = match request {
+            Request::CallEc => (prompts::exit(mc, task)?, end),
+            Request::CallOneShot => match spare {
+                Some((spare, at)) => {
+                    let len = segments::split_running(mc, self.stack, task, spare, at)?;
+                    self.limit = len.saturating_sub(WINDOW);
+                    (prompts::capture(mc, task, prompts::default_tag(), prompts::ESCAPE, true)?, at)
+                }
+                None => {
+                    let (kind, one_shot) = match segments::head(mc, self.stack, task) {
+                        segments::Head::Own => (prompts::ESCAPE, true),
+                        _ => (prompts::ONCE, false),
+                    };
+                    (prompts::capture(mc, task, prompts::default_tag(), kind, one_shot)?, end)
+                }
+            },
+            _ => (prompts::capture(mc, task, prompts::default_tag(), prompts::ESCAPE, false)?, end),
+        };
+        let callee = self.stack.frame(mc, at).ok_or(Fault::Malformed)?;
         callee.set(CLOSURE, procedure);
         callee.set(ARGS, continuation);
         if mc.step_due() {
             self.cx.fuel.pause();
         }
         let bottom = Link::BOTTOM.value().ok_or(Fault::Malformed)?;
-        self.enter(callee, end, closure, Call { base, argc: 1, rest: Value::NULL }, bottom)
+        self.enter(callee, at, closure, Call { base, argc: 1, rest: Value::NULL }, bottom)
     }
 
     /// Runs a `co/resume` or `co/yield` request at register `base` without leaving the loop. The running task parks in place, and the

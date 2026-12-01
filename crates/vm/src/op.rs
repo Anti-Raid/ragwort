@@ -337,13 +337,16 @@ pub enum Fault {
     Keyword,
     /// A place that takes exactly one value was given none or several, as in `(+ 1 (values 2 3))`.
     ValueCount,
+    /// A continuation was called that can no longer be used. A continuation from `call/1cc` can be used once: by calling it, or by
+    /// returning from the procedure that `call/1cc` called. A continuation from `call/ec` can be used only until `call/ec` returns.
+    ContinuationUsed,
     Num(NumError),
     Str(StrError),
 }
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 21] = [
+    pub const KINDS: [&str; 22] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -365,10 +368,11 @@ impl Fault {
         "keyword",
         "not-utf8",
         "value-count",
+        "continuation-used",
     ];
 
     /// A short description of each fault kind, indexed as [`Fault::KINDS`] is. An error report shows it after the name of the failed operation, as in `car: wrong type of argument: 5`.
-    pub const MESSAGES: [&str; 21] = [
+    pub const MESSAGES: [&str; 22] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -390,6 +394,7 @@ impl Fault {
         "bad keyword argument",
         "invalid UTF-8",
         "wrong number of values",
+        "continuation already used",
     ];
 
     /// Returns the short description of this fault from [`Fault::MESSAGES`].
@@ -421,6 +426,7 @@ impl Fault {
             Fault::Keyword => 18,
             Fault::Str(StrError::NotUtf8) => 19,
             Fault::ValueCount => 20,
+            Fault::ContinuationUsed => 21,
         }
     }
 
