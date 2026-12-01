@@ -75,6 +75,10 @@ pub enum Macro {
     Quasiquote,
     Guard,
     WithMark,
+    /// `let/cc`, `let/ec` and `let/1cc`, which give `call/cc`, `call/ec` and `call/1cc` a body. See [`crate::derived`].
+    LetCc,
+    LetEc,
+    LetOneShot,
     SyntaxRules,
     WithSyntax,
     Match,
@@ -101,7 +105,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 48] = [
+const KEYWORDS: [(&str, Keyword); 51] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("quote", Keyword::Form(Form::Quote)),
@@ -144,6 +148,9 @@ const KEYWORDS: [(&str, Keyword); 48] = [
     ("quasiquote", Keyword::Macro(Macro::Quasiquote)),
     ("guard", Keyword::Macro(Macro::Guard)),
     ("with-continuation-mark", Keyword::Macro(Macro::WithMark)),
+    ("let/cc", Keyword::Macro(Macro::LetCc)),
+    ("let/ec", Keyword::Macro(Macro::LetEc)),
+    ("let/1cc", Keyword::Macro(Macro::LetOneShot)),
     ("else", Keyword::Aux(Aux::Else)),
     ("=>", Keyword::Aux(Aux::Arrow)),
     ("unquote", Keyword::Aux(Aux::Unquote)),

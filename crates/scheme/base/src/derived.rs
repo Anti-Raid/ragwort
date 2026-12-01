@@ -45,7 +45,7 @@ enum Part {
 }
 
 /// The procedures that the built-in macros call, each with the intrinsic or the request that does its work with the same arguments.
-const PRIMITIVES: [(&str, &str); 20] = [
+const PRIMITIVES: [(&str, &str); 23] = [
     ("equal?", "equal?"),
     ("eqv?", "eqv?"),
     ("cons", "cons"),
@@ -66,6 +66,9 @@ const PRIMITIVES: [(&str, &str); 20] = [
     ("call-with-mark", "with-mark"),
     ("%guard", "guard"),
     ("%guard/no-traceback", "guard/no-traceback"),
+    ("call/cc", "call/cc"),
+    ("call/ec", "call/ec"),
+    ("call/1cc", "call/1cc"),
 ];
 
 impl<'a, 'gc> Expander<'a, 'gc> {
@@ -142,6 +145,18 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let none = self.list(&[], stx)?;
                 let thunk = self.build(stx, "lambda", &[&[none, body]])?;
                 self.build(stx, "call-with-mark", &[&[key, value, thunk]])
+            }
+            // Expands `(let/cc k body ...)` to `(call/cc (lambda (k) body ...))`, as in Racket. `let/ec` and `let/1cc` do the same with
+            // `call/ec` and `call/1cc`.
+            (Macro::LetCc | Macro::LetEc | Macro::LetOneShot, &[name, ref body @ ..]) if !body.is_empty() && self.is_id(name) => {
+                let formals = self.list(&[name], stx)?;
+                let lambda = self.build(stx, "lambda", &[&[formals], body])?;
+                let procedure = match kind {
+                    Macro::LetEc => "call/ec",
+                    Macro::LetOneShot => "call/1cc",
+                    _ => "call/cc",
+                };
+                self.build(stx, procedure, &[&[lambda]])
             }
             (Macro::Quasiquote, &[template]) => match steps::run(self, (template, 0), Self::quasi)? {
                 Some(built) => Ok(built),

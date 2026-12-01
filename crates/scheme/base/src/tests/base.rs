@@ -2022,6 +2022,28 @@ fn one_shot_continuations_work_once() {
     assert_eq!(eval(coroutine), "((root) continuation-used)");
 }
 
+/// `let/cc`, `let/ec` and `let/1cc` bind the continuation of `call/cc`, `call/ec` and `call/1cc` around a body. They need no library.
+#[test]
+fn let_forms_bind_a_continuation_around_a_body() {
+    assert_eq!(eval("(+ 1 (let/cc k (+ 10 (k 5))))"), "6");
+    assert_eq!(eval("(+ 1 (let/ec k (define x 2) (+ 10 (k x))))"), "3");
+    assert_eq!(eval("(+ 1 (let/1cc k 7))"), "8");
+    assert_eq!(eval("(define (first-neg l) (let/ec return (for-each (lambda (x) (when (< x 0) (return x))) l) #f)) (first-neg '(1 -2 3))"), "-2");
+    assert_eq!(eval_in(&mut arena(), "(define saved #f) (define r (let/1cc k (set! saved k) 1)) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
+    assert_eq!(eval_in(&mut arena(), "(define saved #f) (let/ec k (set! saved k) 1) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
+    assert_eq!(error("(let/cc (k) 1)"), (BadSyntax, "(let/cc (k) 1)"));
+    assert_eq!(error("(let/ec k)"), (BadSyntax, "(let/ec k)"));
+    // The forms work in a module that requires no library.
+    let mut arena = arena();
+    let bare = arena.mutate(|mc| {
+        let symbols = Symbols::of(mc.root(0)).unwrap();
+        let session = SyntaxSession::new(mc, "(let/ec k (k 4))").unwrap();
+        let loaded = load(mc, symbols, "bare", None, &[&session], &[], &mut NoModules).unwrap();
+        show(mc, run(mc, loaded.thunks[0]).unwrap())
+    });
+    assert_eq!(bare, "4");
+}
+
 /// Each level makes one call of every kind the VM builds itself, and then recurses without a tail call. The stack segments are the smallest size, so over the levels each kind of call starts at every distance from the end of a segment, including the ones that need a new segment.
 #[test]
 fn calls_the_vm_builds_work_at_any_stack_depth() {
