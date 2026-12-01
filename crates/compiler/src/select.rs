@@ -14,6 +14,8 @@
 //!   turns fusing off with `near` when a function is too long for it.
 //! - **Fused returns.** An intrinsic whose only use is the return at the end of its block becomes
 //!   [`l6::End::ReturnPrim`].
+//! - **Unread parameters.** A jump does not pass a value to a block parameter that nothing reads. The
+//!   value is then not read there.
 //! - **Block order.** Blocks that only jump on are skipped, and the rest are ordered so that the
 //!   likely next block follows without a jump.
 
@@ -49,6 +51,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
         }
         block.end.each_use(|value| uses[value.0 as usize] += 1);
     }
+    unread_arguments(arena, function, &mut uses);
     let returned: AVec<'_, bool> = function.blocks.iter().map(|block| fused_return(block, &uses, &imms, &hinted)).collect_in(arena);
     let fusable: AVec<'_, bool> = function.blocks.iter().map(|block| near && fused_test(block, &uses, &imms, &hinted)).collect_in(arena);
     // The value that held the result of a fused instruction no longer exists, so the branch or return no longer reads it.
@@ -59,7 +62,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
             fused.defs().iter().for_each(|def| uses[def.0 as usize] = 0);
         }
     }
-    let to = forwards(arena, function);
+    let to = forwards(arena, function, &uses);
     let (order, inverted) = layout(arena, function, &to, &fusable);
     // Hints are numbered in the order their instructions are emitted. `operands` marks at most 65,535 instructions, so every number fits.
     let mut hint_of = arena.vec_of(None, values);
@@ -226,6 +229,42 @@ fn count_reads(uses: &mut [u32], inst: &l5::Inst<'_, '_>, imms: &[Option<Imm<'_>
 }
 
 /// Returns whether `block` ends by returning the result of an intrinsic that has a tail-return form, and nothing else reads that result.
+/// Removes from `uses` the reads of the jumps that pass a value to a block parameter that nothing reads. The emitted jump does not
+/// move such a value. A value that a jump passed only there is then unread too, so it gets no register.
+fn unread_arguments(arena: &Arena, function: &l5::Function<'_, '_>, uses: &mut [u32]) {
+    let count = function.blocks.len();
+    let mut param_of = arena.vec_of(None, uses.len());
+    let mut unread = arena.vec();
+    for (index, block) in function.blocks.iter().enumerate() {
+        for (position, &param) in block.params.iter().enumerate() {
+            param_of[param.0 as usize] = Some((index, position));
+            if uses[param.0 as usize] == 0 {
+                unread.push(param);
+            }
+        }
+    }
+    if unread.is_empty() {
+        return;
+    }
+    let mut jumps = arena.vec_of(arena.vec(), count);
+    for (index, block) in function.blocks.iter().enumerate() {
+        if let l5::End::Jump(to, _) = block.end {
+            jumps[to.0 as usize].push(index);
+        }
+    }
+    while let Some(param) = unread.pop() {
+        let Some((target, position)) = param_of[param.0 as usize] else { continue };
+        for &from in jumps[target].iter() {
+            let l5::End::Jump(_, args) = &function.blocks[from].end else { unreachable!("only jumps are recorded") };
+            let arg = args[position];
+            uses[arg.0 as usize] -= 1;
+            if uses[arg.0 as usize] == 0 && param_of[arg.0 as usize].is_some() {
+                unread.push(arg);
+            }
+        }
+    }
+}
+
 fn fused_return(block: &l5::BlockData<'_, '_>, uses: &[u32], imms: &[Option<Imm<'_>>], hinted: &[Option<Hinted<'_>>]) -> bool {
     let (Some(l5::Inst::Prim { dst, prim, spread, .. }), l5::End::Return(returned)) = (block.insts.last(), &block.end) else { return false };
     // `values` has a tail-return form even with a spread argument list: `Op::ReturnSpread` returns the elements of the list as values. No other intrinsic has a tail-return form for a spread argument list.
@@ -304,23 +343,28 @@ fn recurs(arena: &Arena, function: &l5::Function<'_, '_>, to: &[usize], placed: 
 }
 
 /// Computes the effective jump target for each basic block, bypassing intermediate blocks that contain only an unconditional jump.
-fn forwards<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>) -> AVec<'t, usize> {
-    fn on(function: &l5::Function<'_, '_>, index: usize) -> Option<usize> {
-        match &function.blocks[index] {
-            block if index > 0 && block.params.is_empty() && block.insts.is_empty() => match &block.end {
-                l5::End::Jump(to, args) if args.is_empty() => Some(to.0 as usize),
-                _ => None,
-            },
-            _ => None,
+/// A constant that nothing reads does not count, and neither does an argument of a parameter that nothing reads.
+fn forwards<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, uses: &[u32]) -> AVec<'t, usize> {
+    fn on(function: &l5::Function<'_, '_>, uses: &[u32], index: usize) -> Option<usize> {
+        let block = &function.blocks[index];
+        if index == 0 || !block.params.is_empty() {
+            return None;
         }
+        let l5::End::Jump(to, _) = block.end else { return None };
+        let unread_consts = block.insts.iter().all(|inst| matches!(inst, l5::Inst::Const(dst, _) if uses[dst.0 as usize] == 0));
+        let unread_params = function.blocks[to.0 as usize].params.iter().all(|param| uses[param.0 as usize] == 0);
+        if unread_consts && unread_params {
+            return Some(to.0 as usize);
+        }
+        None
     }
     (0..function.blocks.len())
         .map(|index| {
-            if on(function, index).is_none() {
+            if on(function, uses, index).is_none() {
                 return index;
             }
             let (mut at, mut seen) = (index, ragwort_alloc::vec_in![arena; index]);
-            while let Some(to) = on(function, at) {
+            while let Some(to) = on(function, uses, at) {
                 if seen.contains(&to) {
                     return index;
                 }

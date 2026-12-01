@@ -219,16 +219,36 @@ pub fn is_boundary<H: Host>(h: &H, string: H::Str, at: usize) -> bool {
 /// Returns the character that starts at byte offset `at` of `string`, and the number of bytes that it takes. Fails if no character starts at `at`.
 #[inline]
 pub fn char_at_byte<H: Host>(h: &H, string: H::Str, at: usize) -> Result<(char, usize), H::Error> {
-    // A flat string is viewed once.
-    let (units, offset) = match h.view(string) {
-        StrView::Flat { units, .. } => (units, at),
-        StrView::Rope { info, .. } if at < info.bytes => leaf(h, string, at),
-        StrView::Rope { .. } => return Err(StrError::OutOfRange.into()),
-    };
-    if offset >= units.len() || units.byte(offset) & 0xC0 == 0x80 {
+    match h.view(string) {
+        StrView::Flat { units, .. } => flat_char_at_byte(units, at).ok_or_else(|| StrError::OutOfRange.into()),
+        StrView::Rope { info, .. } => rope_char_at_byte(h, string, at, info.bytes),
+    }
+}
+
+/// Returns the character that starts at byte offset `at` of the flat string `units`, and its number of bytes.
+#[inline]
+fn flat_char_at_byte(units: Units<'_>, at: usize) -> Option<(char, usize)> {
+    if at >= units.len() {
+        return None;
+    }
+    let first = units.byte(at);
+    if first < 0x80 {
+        return Some((char::from(first), 1));
+    }
+    if first & 0xC0 == 0x80 {
+        return None;
+    }
+    Some(units.char_at(at))
+}
+
+/// The rope case of [`char_at_byte`]. The rope has `bytes` bytes.
+#[inline(never)]
+fn rope_char_at_byte<H: Host>(h: &H, string: H::Str, at: usize, bytes: usize) -> Result<(char, usize), H::Error> {
+    if at >= bytes {
         return Err(StrError::OutOfRange.into());
     }
-    Ok(units.char_at(offset))
+    let (units, offset) = leaf(h, string, at);
+    flat_char_at_byte(units, offset).ok_or_else(|| StrError::OutOfRange.into())
 }
 
 /// Returns the byte offset at which the character before byte offset `at` starts. Fails if `at` is 0 or does not lie between two characters.

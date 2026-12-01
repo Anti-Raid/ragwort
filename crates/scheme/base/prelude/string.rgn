@@ -68,12 +68,21 @@
       (%if (%intrinsic null? more)
            (%intrinsic list->string (%app map1 f (%intrinsic string->list s)))
            (%intrinsic list->string (%app mapn f (%intrinsic cons (%intrinsic string->list s) (%app map1 (%lambda (text) (%intrinsic string->list text)) more))))))))
+; The loop of `string-for-each` is inside the lambda, as in `for-each`, so a call with one string is unfolded into the caller. It
+; walks the string with cursors, so it makes no list of the characters. With several strings it calls `%string-for-each/many`.
 (%define string-for-each
-  (%letrec ((each1 (%lambda (f xs)
-                     (%if (%intrinsic null? xs)
-                          (%intrinsic void)
-                          (%let ((_ (%app f (%intrinsic car xs)))) (%app each1 f (%intrinsic cdr xs))))))
-            (map1 (%lambda (f xs)
+  (%lambda (f s . more)
+    (%if (%intrinsic null? more)
+         (%let ((end (%intrinsic string-cursor-end s)))
+           (%letrec ((each (%lambda (at)
+                             (%if (%intrinsic string-cursor=? at end)
+                                  (%intrinsic void)
+                                  (%let ((_ (%app f (%intrinsic string-ref s at)))) (%app each (%intrinsic string-cursor-next s at)))))))
+             (%app each (%intrinsic string-cursor-start s))))
+         (%intrinsic apply %string-for-each/many f s more))))
+; Calls `f` on the characters at each position of the strings, until the shortest string ends.
+(%define %string-for-each/many
+  (%letrec ((map1 (%lambda (f xs)
                     (%if (%intrinsic null? xs) '() (%intrinsic cons (%app f (%intrinsic car xs)) (%app map1 f (%intrinsic cdr xs))))))
             (any-null? (%lambda (ls)
                          (%if (%intrinsic null? ls) #f (%if (%intrinsic null? (%intrinsic car ls)) #t (%app any-null? (%intrinsic cdr ls))))))
@@ -84,9 +93,7 @@
                           (%intrinsic void)
                           (%let ((_ (%intrinsic apply f (%app cars ls)))) (%app eachn f (%app cdrs ls)))))))
     (%lambda (f s . more)
-      (%if (%intrinsic null? more)
-           (%app each1 f (%intrinsic string->list s))
-           (%app eachn f (%intrinsic cons (%intrinsic string->list s) (%app map1 (%lambda (text) (%intrinsic string->list text)) more)))))))
+      (%app eachn f (%intrinsic cons (%intrinsic string->list s) (%app map1 (%lambda (text) (%intrinsic string->list text)) more))))))
 (%define string-prefix? (%lambda (s prefix) (%intrinsic string-prefix? s prefix)))
 (%define string-suffix? (%lambda (s suffix) (%intrinsic string-suffix? s suffix)))
 (%define string-contains? (%lambda (s part) (%intrinsic string-contains? s part)))

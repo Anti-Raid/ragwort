@@ -3279,6 +3279,62 @@ fn a_host_matches_on_what_was_raised() {
     });
 }
 
+/// A call of `for-each`, `vector-for-each` or `table-for-each` with one sequence is unfolded into its caller, and a lambda passed to
+/// it becomes part of the loop. Every way of calling them still gives the same answers.
+#[test]
+fn unfolded_loops_give_the_same_answers() {
+    // An early exit with `call/cc` becomes a jump out of the loop.
+    let find = "(define (find-neg xs) (call/cc (lambda (return) (for-each (lambda (x) (when (< x 0) (return x))) xs) #f)))";
+    assert_eq!(eval(&format!("{find} (list (find-neg '(1 -2 3 -4)) (find-neg '(1 2)) (find-neg '()))")), "(-2 #f #f)");
+    let vectors = "(define (first-big v) (call/cc (lambda (return) (vector-for-each (lambda (x) (when (> x 9) (return x))) v) 'none)))";
+    assert_eq!(eval(&format!("{vectors} (list (first-big (vector 1 20 30)) (first-big (vector)) (first-big (vector 1 2)))")), "(20 none none)");
+    let tables = "(define (key-of t wanted) (call/cc (lambda (return) (table-for-each (lambda (k v) (when (eqv? v wanted) (return k))) t) #f)))";
+    assert_eq!(eval(&format!("{tables} (list (key-of {{'a 1 'b 2}} 2) (key-of {{'a 1}} 5))")), "(b #f)");
+    // An escape from an inner loop leaves the outer one too.
+    let nested = "(call/cc (lambda (return) (for-each (lambda (row) (for-each (lambda (x) (when (eqv? x 5) (return row))) row)) '((1 2) (4 5) (5))) #f))";
+    assert_eq!(eval(nested), "(4 5)");
+    // A continuation that is kept stays a continuation, and the loop still runs the lambda.
+    let kept = "(define keep #f) (define (f xs) (call/cc (lambda (k) (set! keep k) (for-each (lambda (x) (when (> x 1) (k x))) xs) 0))) (list (f '(1 2 3)) (f '()))";
+    assert_eq!(eval(kept), "(2 0)");
+    // The lambda's effects happen in order, and assigned variables of the caller change.
+    assert_eq!(eval("(let ([seen '()]) (for-each (lambda (x) (set! seen (cons x seen))) '(1 2 3)) seen)"), "(3 2 1)");
+    assert_eq!(eval("(let ([total 0]) (vector-for-each (lambda (x) (set! total (+ total x))) (vector 1 2 3)) total)"), "6");
+    // Several sequences, a procedure that is not a lambda, and `for-each` as a value take the other paths.
+    assert_eq!(eval("(let ([seen '()]) (for-each (lambda (a b) (set! seen (cons (+ a b) seen))) '(1 2 3) '(10 20)) seen)"), "(22 11)");
+    assert_eq!(eval("(let ([seen '()]) (vector-for-each (lambda (a b) (set! seen (cons (* a b) seen))) (vector 1 2) (vector 3 4 5)) seen)"), "(8 3)");
+    assert_eq!(eval("(let* ([seen '()] [note (lambda (x) (set! seen (cons x seen)))]) (for-each note '(1 2)) seen)"), "(2 1)");
+    assert_eq!(eval("(let ([seen '()]) (apply for-each (list (lambda (x) (set! seen (cons x seen))) '(1 2))) seen)"), "(2 1)");
+    // The arguments are evaluated in order, before the loop.
+    assert_eq!(eval("(let ([log '()]) (for-each (begin (set! log (cons 'f log)) (lambda (x) x)) (begin (set! log (cons 'xs log)) '(1))) log)"), "(xs f)");
+    // A lambda that takes the wrong number of arguments is not put in the loop. The call fails as it did.
+    assert_eq!(eval("(guard (e (#t 'arity)) (for-each (lambda (a b) a) '(1)))"), "arity");
+    assert_eq!(eval("(guard (e (#t 'not-a-list)) (for-each (lambda (x) x) 5))"), "not-a-list");
+    // `string-for-each` walks one string with cursors, and several strings as lists, up to the end of the shortest.
+    assert_eq!(eval("(let ([seen '()]) (string-for-each (lambda (c) (set! seen (cons c seen))) \"añb\") seen)"), "(#\\b #\\ñ #\\a)");
+    assert_eq!(eval("(let ([n 0]) (string-for-each (lambda (c) (set! n (+ n 1))) \"\") n)"), "0");
+    let first_digit = "(define (first-digit s) (call/cc (lambda (return) (string-for-each (lambda (c) (when (char-numeric? c) (return c))) s) #f)))";
+    assert_eq!(eval(&format!("{first_digit} (list (first-digit \"ab3c4\") (first-digit \"abc\"))")), "(#\\3 #f)");
+    assert_eq!(eval("(let ([seen '()]) (string-for-each (lambda (a b) (set! seen (cons (string a b) seen))) \"abc\" \"xy\") seen)"), "(\"by\" \"ax\")");
+    assert_eq!(eval("(let ([seen '()]) (apply string-for-each (list (lambda (c) (set! seen (cons c seen))) \"ab\")) seen)"), "(#\\b #\\a)");
+    assert_eq!(eval("(guard (e (#t 'not-a-string)) (string-for-each (lambda (c) c) 5))"), "not-a-string");
+}
+
+#[test]
+fn direct_intrinsics_give_the_general_answers() {
+    // The operands are parameters, so the instructions run these tests and nothing is folded.
+    let tests = "(define (tests a b) (list (eqv? a b) (eq? a b) (if (eqv? a b) 'same 'other)))";
+    assert_eq!(eval(&format!("{tests} (list (tests 1 1) (tests 1 2) (tests 1 1.0) (tests 2.5 2.5) (tests (expt 2 70) (expt 2 70)) (tests 'a 'a))")), "((#t #t same) (#f #f other) (#f #f other) (#t #t same) (#t #f same) (#t #t same))");
+    let chars = "(define (chars a b) (list (char=? a b) (char<? a b) (char>? a b) (char<=? a b) (char>=? a b) (if (char<? a b) 'less 'not-less)))";
+    assert_eq!(eval(&format!("{chars} (list (chars #\\a #\\b) (chars #\\é #\\é))")), "((#f #t #f #t #f less) (#t #f #f #t #t not-less))");
+    assert_eq!(eval("(define (chars a b) (char<? a b)) (guard (e (#t 'wrong-type)) (chars #\\a 1))"), "wrong-type");
+    let cursors = "(define (at-start? s c) (string-cursor=? (string-cursor-start s) c))";
+    assert_eq!(eval(&format!("{cursors} (let ([s \"héllo\"]) (list (at-start? s (string-cursor-start s)) (at-start? s (string-cursor-end s))))")), "(#t #f)");
+    assert_eq!(eval(&format!("{cursors} (guard (e (#t 'wrong-type)) (at-start? \"x\" 1))")), "wrong-type");
+    let lists = "(define (parts x) (list (null? x) (pair? x) (not x) (if (pair? x) (car x) 'none) (if (pair? x) (cdr x) 'none)))";
+    assert_eq!(eval(&format!("{lists} (list (parts '(1 2)) (parts '()) (parts #f) (parts #nil))")), "((#f #t #f 1 (2)) (#t #f #f none none) (#f #f #t none none) (#f #f #t none none))");
+    assert_eq!(eval("(define (first x) (car x)) (guard (e (#t 'wrong-type)) (first 5))"), "wrong-type");
+}
+
 #[test]
 fn scripts_read_which_operation_failed() {
     assert_eq!(eval("(guard (e (#t (error-object-who e))) (car 5))"), "car");
@@ -3310,6 +3366,15 @@ fn inlined_procedures_keep_their_place_in_a_trace() {
         let seen: Vec<_> = report.trace.contexts.iter().map(|context| (context.procedure.as_deref(), context.inlined, context.top_level, context.line)).collect();
         assert_eq!(seen, [(Some("helper"), true, false, 3), (Some("outer"), false, false, 4), (None, false, true, 5)]);
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: car: wrong type of argument: 5\n  in helper [inlined]\n  in outer");
+    });
+    // An unfolded `for-each` has an entry of its own. The lambda passed to it is part of the caller.
+    reported("(define (walk xs)\n  (for-each (lambda (x) x) xs))\n(walk 5)", |mc, report| {
+        let rendered = ragwort_printer_scheme::render(mc, &report, usize::MAX);
+        assert!(rendered.starts_with("error: car: wrong type of argument: 5\n  in for-each [inlined] (scheme/list:") && rendered.ends_with(")\n  in walk"), "{rendered}");
+    });
+    reported("(define (walk xs)\n  (for-each (lambda (x)\n              (car x))\n            xs))\n(walk (list 1))", |_, report| {
+        let seen: Vec<_> = report.trace.contexts.iter().map(|context| (context.procedure.as_deref(), context.inlined, context.line)).collect();
+        assert_eq!(seen, [(Some("walk"), false, 3)]);
     });
 }
 

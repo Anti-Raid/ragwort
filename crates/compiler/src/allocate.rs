@@ -9,7 +9,8 @@
 //! 2. **Liveness.** [`liveness`] finds the values that are live at the end of each block.
 //! 3. **Colouring.** [`colour`] walks the blocks in dominator-tree order and gives each value the lowest
 //!    colour that no value live at the same time holds. Colours that do not fit in the frame's
-//!    registers become slots of a spill array.
+//!    registers become slots of a spill array. A block parameter takes the colour of a value that a
+//!    jump passes to it instead, if that colour is free.
 //! 4. **Aims.** A value that is read once, as an argument of a call or of a jump in its own block, is
 //!    moved to the register the call or jump wants it in, if that register is free in between. This
 //!    saves the move at the call.
@@ -314,7 +315,10 @@ fn colour<'t>(arena: &'t Arena, function: &Function<'_, '_>, live: &Live<'_>, pi
         if index == 0 {
             function.unpacked.iter().for_each(|&value| colouring.take(value));
         }
-        source.blocks[index].params.iter().for_each(|&param| colouring.take(param));
+        for (position, &param) in source.blocks[index].params.iter().enumerate() {
+            let passed = colouring.passed(function, &live.preds[index], index, position);
+            colouring.take_preferring(param, passed);
+        }
         for (inst, &(start, end)) in block.insts.iter().zip(&spans) {
             // The closure object's destination register is defined prior to capturing environment values.
             if let Kind::Closures(_) = inst.kind {
@@ -340,16 +344,40 @@ struct Colouring<'t, 'f> {
 impl Colouring<'_, '_> {
     /// Assigns the lowest available register color to value `value`, provided `value` is used and not pinned to a fixed register.
     fn take(&mut self, value: Val) {
+        self.take_preferring(value, None);
+    }
+
+    /// Like [`Colouring::take`], but gives `value` the colour `preferred` if it is free.
+    fn take_preferring(&mut self, value: Val, preferred: Option<u32>) {
         if self.pinned[value.0 as usize] || self.uses[value.0 as usize] == 0 {
             return;
         }
-        let colour = self.taken.iter().position(|&taken| !taken).unwrap_or(self.taken.len());
+        let lowest = self.taken.iter().position(|&taken| !taken).unwrap_or(self.taken.len());
+        let colour = match preferred {
+            Some(preferred) if self.taken.get(preferred as usize) == Some(&false) => preferred as usize,
+            _ => lowest,
+        };
         if colour == self.taken.len() {
             self.taken.push(false);
         }
         self.taken[colour] = true;
         self.colours.of[value.0 as usize] = Some(colour as u32);
         self.colours.count = self.colours.count.max(colour as u32 + 1);
+    }
+
+    /// Returns a free colour of a value that a jump from one of `preds` passes as parameter `position` of block `index`.
+    /// A block parameter with that colour needs no move at the jump.
+    fn passed(&self, function: &Function<'_, '_>, preds: &[usize], index: usize, position: usize) -> Option<u32> {
+        for &pred in preds {
+            if let End::Jump(to, args) = function.blocks[pred].end
+                && to.0 as usize == index
+                && let Some(colour) = self.colours.of[args[position].0 as usize]
+                && self.taken.get(colour as usize) == Some(&false)
+            {
+                return Some(colour);
+            }
+        }
+        None
     }
 
     fn free(&mut self, value: Val) {

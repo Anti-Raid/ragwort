@@ -15,29 +15,19 @@
 ; `vector-for-each` and `vector-map` call `f` with the elements at each index in turn, from the first. With
 ; several vectors, `f` takes one element of each, up to the length of the shortest. They read each
 ; vector's length once, so they work the same on a vector the host holds.
+;
+; The loop of `vector-for-each` is inside the lambda, as in `for-each`, so a call with one vector is unfolded into the caller.
+; With several vectors it calls `vector-map`, which calls `f` in the same order.
 (%define vector-for-each
-  (%letrec ((each1 (%lambda (f v at end)
-                     (%if (%intrinsic = at end)
-                          (%intrinsic void)
-                          (%let ((_ (%app f (%intrinsic vector-ref v at))))
-                            (%app each1 f v (%intrinsic + at 1) end)))))
-            (shortest (%lambda (vs len)
-                        (%if (%intrinsic null? vs)
-                             len
-                             (%app shortest (%intrinsic cdr vs) (%intrinsic min len (%intrinsic vector-length (%intrinsic car vs)))))))
-            (refs (%lambda (vs at)
-                    (%if (%intrinsic null? vs)
-                         '()
-                         (%intrinsic cons (%intrinsic vector-ref (%intrinsic car vs) at) (%app refs (%intrinsic cdr vs) at)))))
-            (eachn (%lambda (f vs at end)
-                     (%if (%intrinsic = at end)
-                          (%intrinsic void)
-                          (%let ((_ (%intrinsic apply f (%app refs vs at))))
-                            (%app eachn f vs (%intrinsic + at 1) end))))))
-    (%lambda (f v . more)
-      (%if (%intrinsic null? more)
-           (%app each1 f v 0 (%intrinsic vector-length v))
-           (%app eachn f (%intrinsic cons v more) 0 (%app shortest more (%intrinsic vector-length v)))))))
+  (%lambda (f v . more)
+    (%if (%intrinsic null? more)
+         (%let ((end (%intrinsic vector-length v)))
+           (%letrec ((each (%lambda (at)
+                             (%if (%intrinsic = at end)
+                                  (%intrinsic void)
+                                  (%let ((_ (%app f (%intrinsic vector-ref v at)))) (%app each (%intrinsic + at 1)))))))
+             (%app each 0)))
+         (%let ((_ (%intrinsic apply vector-map f v more))) (%intrinsic void)))))
 (%define vector-map
   (%letrec ((map1 (%lambda (f v out at end)
                     (%if (%intrinsic = at end)

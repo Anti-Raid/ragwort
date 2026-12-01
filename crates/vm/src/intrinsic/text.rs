@@ -13,6 +13,29 @@ use crate::{Fault, equal};
 use super::{Intrinsic, Operands, boolean, fixnum, index, made, range};
 
 impl Intrinsic {
+    /// Evaluates the intrinsics that a loop over a string with cursors calls on each step. They are kept apart from
+    /// [`Intrinsic::text`], so that a call of one does little more than its work.
+    #[inline(never)]
+    pub(super) fn cursors<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        if self == Intrinsic::StringCursorEq {
+            let (first, second) = (cursor_of(operands.get(0))?, cursor_of(operands.get(1))?);
+            return Ok(boolean(first == second));
+        }
+        let strings = Strings::new(mc);
+        let string = strings.string(operands.get(0)).ok_or(Fault::WrongType)?;
+        match self {
+            Intrinsic::StringCursorStart => cursor_at(&strings, string, 0),
+            Intrinsic::StringCursorEnd => cursor_at(&strings, string, string::byte_len(&strings, string)),
+            Intrinsic::StringCursorNext => {
+                let at = cursor_in(&strings, string, operands.get(1))?;
+                // The new cursor is for the same text, so it carries the same hash.
+                let (_, text) = cursor_of(operands.get(1))?;
+                Value::cursor(at + string::char_at_byte(&strings, string, at)?.1, text).ok_or(Fault::OutOfRange)
+            }
+            _ => unreachable!("{self:?} isn't a step of a cursor"),
+        }
+    }
+
     /// Evaluates advanced character and string manipulation intrinsics on `operands`.
     #[inline(never)]
     pub(super) fn text<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
@@ -179,18 +202,6 @@ impl Intrinsic {
                 return Ok(fixnum(string::char_index(&strings, string, found)? as i64));
             }
             Intrinsic::IsStringCursor => return Ok(boolean(operands.get(0).as_cursor().is_some())),
-            Intrinsic::StringCursorStart => return cursor_at(&strings, string_of(&strings, operands.get(0))?, 0),
-            Intrinsic::StringCursorEnd => {
-                let string = string_of(&strings, operands.get(0))?;
-                return cursor_at(&strings, string, string::byte_len(&strings, string));
-            }
-            Intrinsic::StringCursorNext => {
-                let string = string_of(&strings, operands.get(0))?;
-                let at = cursor_in(&strings, string, operands.get(1))?;
-                // The new cursor is for the same text, so it carries the same hash.
-                let (_, text) = cursor_of(operands.get(1))?;
-                return Value::cursor(at + string::char_at_byte(&strings, string, at)?.1, text).ok_or(Fault::OutOfRange);
-            }
             Intrinsic::StringCursorPrev => {
                 let string = string_of(&strings, operands.get(0))?;
                 let at = cursor_in(&strings, string, operands.get(1))?;
@@ -206,10 +217,6 @@ impl Intrinsic {
                 let string = string_of(&strings, operands.get(0))?;
                 spend(fuel, &strings, string)?;
                 return cursor_at(&strings, string, string::byte_offset_of(&strings, string, index(operands.get(1))?)?);
-            }
-            Intrinsic::StringCursorEq => {
-                let (first, second) = (cursor_of(operands.get(0))?, cursor_of(operands.get(1))?);
-                return Ok(boolean(first == second));
             }
             Intrinsic::StringCursorLt => {
                 let ((first, first_text), (second, second_text)) = (cursor_of(operands.get(0))?, cursor_of(operands.get(1))?);

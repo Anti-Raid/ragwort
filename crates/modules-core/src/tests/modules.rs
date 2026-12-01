@@ -320,6 +320,35 @@ fn constant_keys_compile_to_hinted_table_instructions() {
     assert_eq!((count(&ops, "TableRefHinted"), count(&ops, "TableRefOrHinted"), count(&ops, "TableSetHinted"), count(&ops, "TableRef"), count(&ops, "TableSet")), (3, 0, 0, 1, 1), "{ops}");
 }
 
+/// A call of `for-each`, `vector-for-each` or `table-for-each` with a lambda compiles to a loop in the caller, without a closure or a
+/// call. A `call/cc` whose continuation only the lambda calls becomes a jump out of the loop.
+#[test]
+fn loops_with_lambdas_are_unfolded_into_the_caller() {
+    let mut arena = arena();
+    let text = "(provide a b c d e)
+                (define (a xs) (let ([total 0]) (for-each (lambda (x) (set! total (+ total x))) xs) total))
+                (define (b v) (let ([total 0]) (vector-for-each (lambda (x) (set! total (+ total x))) v) total))
+                (define (c t) (let ([total 0]) (table-for-each (lambda (k v) (set! total (+ total v))) t) total))
+                (define (d xs) (call/cc (lambda (return) (for-each (lambda (x) (when (< x 0) (return x))) xs) #f)))
+                (define (e s) (call/cc (lambda (return) (string-for-each (lambda (c) (when (char=? c #\\x) (return c))) s) #f)))";
+    let ops = closure_ops(&mut arena, "loops", text);
+    assert_eq!((calls(&ops), count(&ops, "NewClosure"), count(&ops, "CallCc"), count(&ops, "TailCallRequest")), (0, 0, 0, 0), "{ops}");
+}
+
+/// A loop's parameters start in the registers of the values that enter it, so no moves come before the loop. A value that only goes
+/// to a parameter that nothing reads, such as the result of `for-each`, is not made. A jump to a jump goes straight to the target.
+#[test]
+fn loops_start_without_moves() {
+    let mut arena = arena();
+    let text = "(provide sum count)
+                (define (sum v) (let ([total 0]) (vector-for-each (lambda (x) (set! total (+ total x))) v) total))
+                (define (count s) (let ([n 0]) (string-for-each (lambda (c) (when (char=? c #\\a) (set! n (+ n 1)))) s) n))";
+    let ops = closure_ops(&mut arena, "moves", text);
+    // Each procedure has one jump, back to the start of its loop.
+    assert_eq!((count(&ops, "Move"), count(&ops, "Move2"), count(&ops, "Jump")), (0, 0, 2), "{ops}");
+    assert!(!ops.contains("#<void>"), "{ops}");
+}
+
 /// A module variable defined as a frozen table of constants is read at compile time by later forms, and by a module that imports it.
 /// Nothing is folded where the table could change or the variable could be assigned.
 #[test]

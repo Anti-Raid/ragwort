@@ -49,12 +49,15 @@
 //! The block can also carry a `letrec` of lambdas that are only called where a `Break` could be, such as
 //! a named `let` that loops. A call of `k` in such a lambda is a `Break` too. The lambdas are lowered as
 //! the body of a loop is, so their calls become jumps. See [`Escapes`].
+//!
+//! A call of `for-each` with a lambda becomes such a `letrec` before lowering, since the call is unfolded and the
+//! lambda's body is put in the loop. See [`crate::unfold`]. The scan looks through [`Core::Unfolded`].
 
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::string::{self, Strings};
 use ragwort_types::symbol::{Keyword, Symbols};
-use ragwort_types::syntax::SyntaxSpan;
+use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_types::vector::AnyVector;
 use ragwort_vm::frame::MAX_PARAMS;
 use ragwort_vm::{Intrinsic, Request};
@@ -65,7 +68,7 @@ use crate::ir::l1::{Fun, Function, Id, L1, Node};
 use crate::keyword::{self, CallShape};
 use crate::module::{Binding, Import, Inline, Target, Unit};
 use crate::structs::Call;
-use crate::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Var};
+use crate::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Unfolded, Var};
 
 /// Lowers the input `core` AST into the IR `tree`, returning the lowered root node ID and a
 /// fresh `Supply` configured for subsequent variable and lambda identifier allocations.
@@ -113,8 +116,13 @@ pub(crate) fn lower<'id, 'gc>(
         match task {
             Task::Expr(core) => {
                 if let Some(at) = core.position() {
-                    site = pass.names.sites.add(at);
+                    site = pass.site(at, site);
                     pass.tree.at(site);
+                }
+                if let Core::Unfolded(unfolded) = core {
+                    let inside = pass.unfolded(unfolded, site)?;
+                    todo.push((Task::Expr(&unfolded.body), inside));
+                    continue;
                 }
                 if let Some(leaf) = pass.enter(core, &mut then)? {
                     vals.push(pass.tree.add(leaf));
@@ -160,6 +168,13 @@ pub(crate) fn lower<'id, 'gc>(
             Task::Make(core) => {
                 let node = pass.make(core, &mut vals)?;
                 vals.push(pass.tree.add(node));
+            }
+            Task::Tail(Core::Unfolded(unfolded), exit) => {
+                if let Some(at) = unfolded.at {
+                    site = pass.site(at, site);
+                }
+                let inside = pass.unfolded(unfolded, site)?;
+                todo.push((Task::Tail(&unfolded.body, exit), inside));
             }
             Task::Tail(core, exit) => {
                 pass.tail(core, exit, &mut vals, &mut then)?;
@@ -396,6 +411,7 @@ impl Escapes {
     /// that one may answer `true`.
     fn jumps(&self, init: &Core<'_>, spot: Spot) -> bool {
         match init {
+            Core::Unfolded(unfolded) => self.jumps(&unfolded.body, spot),
             Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => true,
             Core::App(function, ..) => match &**function {
                 Core::Ref(Place::Local(var)) => *var == self.escape,
@@ -457,6 +473,7 @@ impl Escapes {
                     todo.push((body, spot));
                 }
                 Core::Block(_, body) => todo.push((body, spot)),
+                Core::Unfolded(unfolded) => todo.push((&unfolded.body, spot)),
                 Core::Loop(_, body) | Core::Break(_, body) => {
                     let inner = if matches!(spot, Spot::Statement(_)) {
                         self.fresh()
@@ -584,6 +601,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             }
             // A jump that is reached here is in a part that is evaluated for its value, or in no loop at all.
             Core::Break(label, _) | Core::Continue(label) => return Err(CompileError::Jump(*label)),
+            Core::Unfolded(_) => unreachable!("the lowering loop lowers an unfolded call as its body"),
             Core::If(test, consequent, other) => then.extend([Task::Expr(test), Task::Expr(consequent), Task::Expr(other)]),
             Core::Let(binds, body) => {
                 for &(var, _) in binds {
@@ -908,6 +926,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => unreachable!("leaves are lowered as they're reached"),
             Core::OptionalLambda(_) | Core::KeywordApp(..) | Core::CaseLambda(_) => unreachable!("optional lambdas, case lambdas and keyword calls have tasks of their own"),
             Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => unreachable!("loops, blocks and jumps have tasks of their own"),
+            Core::Unfolded(_) => unreachable!("an unfolded call is lowered as its body"),
         })
     }
 
@@ -1036,6 +1055,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     /// continuation of a `call/cc` that became a block is such a form, since it is a `Break`.
     fn jumps(&self, core: &Core<'_>) -> bool {
         match core {
+            Core::Unfolded(unfolded) => self.jumps(&unfolded.body),
             Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(_) => true,
             Core::App(function, ..) => match &**function {
                 Core::Ref(Place::Local(var)) => self.escapes.contains(var),
@@ -1630,6 +1650,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                     todo.push(body);
                 }
                 Core::Break(_, value) => todo.push(value),
+                Core::Unfolded(unfolded) => todo.push(&unfolded.body),
                 Core::SetGlobal(_, value, _) => todo.push(value),
                 Core::If(test, then, other) => todo.extend([&**test, &**then, &**other]),
                 Core::Let(binds, body) | Core::Letrec(binds, body) => {
@@ -1718,6 +1739,30 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         self.max_lambda = self.max_lambda.checked_add(1).expect("fewer than 2^32 lambdas");
         self.lambdas.insert(id);
         id
+    }
+
+    /// Returns the site of code at `at`, inside code at `site`. A position whose source is a string is a line of the file of an
+    /// unfolded call. Its site is part of the inlined call that `site` is part of. See [`Core::Unfolded`].
+    fn site(&mut self, at: Position<'gc>, site: u32) -> u32 {
+        if SyntaxSource::of(at.source).is_some() {
+            return self.names.sites.add(at);
+        }
+        let inlined = self.names.sites.get(site).map_or(0, |site| site.inlined);
+        self.names.sites.add_in(at, inlined)
+    }
+
+    /// Records `unfolded`, the body of the call at `site`, as an inlined call. Returns the site of its body, as
+    /// [`Lower::expand_from`] does for a template that it expands.
+    fn unfolded(&mut self, unfolded: &Unfolded<'gc>, site: u32) -> Result<u32, CompileError> {
+        let inlined = self.names.sites.inline(unfolded.name, site);
+        Ok(match unfolded.origin {
+            // A position whose source is a string holds a line number in `offset`, not a byte offset.
+            Some((file, line)) => self.names.sites.add_in(Position { source: file, offset: line }, inlined),
+            None => match self.names.sites.get(site) {
+                Some(call) => self.names.sites.add_in(call.at, inlined),
+                None => 0,
+            },
+        })
     }
 
     /// Inlines a call of `import` with the lowered arguments `args`, using the template `inline`.
@@ -1962,6 +2007,10 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
     fn call(&mut self, function: Id<'id>, args: Vec<Id<'id>>) -> Id<'id> {
         let args = self.tree.list(args);
         self.tree.add(Node::App(function, args))
+    }
+
+    fn procedures(&mut self, _: Vec<(Var, Vec<Var>, Id<'id>)>, _: Id<'id>) -> Id<'id> {
+        unreachable!("a template that holds procedures is unfolded before lowering, not inlined")
     }
 
     fn is_constant(&self, expr: &Id<'id>) -> bool {

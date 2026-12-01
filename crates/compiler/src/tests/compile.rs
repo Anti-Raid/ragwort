@@ -82,6 +82,22 @@ fn set<'gc>(v: u32, value: Core<'gc>) -> Core<'gc> {
 }
 
 /// Compiles and runs the expression from `build`, then passes its result or fault to `check`.
+/// `Core::copy` copies every kind of node, and a deep expression without running out of stack.
+#[test]
+fn copies_of_core_are_equal_to_the_original() {
+    let mut arena = Arena::new(1 << 20, 1);
+    arena.mutate(|_| {
+        let shallow = let_(vec![(1, lambda(&[2], Some(3), seq(4, set(2, q(1)), app(var(3), vec![q(2), var(2)]))))], when(eq(var(1), q(0)), add(q(1), q(2)), letrec(vec![(5, lambda(&[], None, var(5)))], var(5))));
+        assert_eq!(shallow.copy(), shallow);
+        let mut deep = q(0);
+        for depth in 0..200_000 {
+            deep = add(deep, q(depth));
+        }
+        let copied = deep.copy();
+        assert_eq!(copied.unused(), (0, 0));
+    });
+}
+
 fn eval(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>, check: impl for<'gc> FnOnce(&Mutation<'gc>, Result<Value<'gc>, Fault>)) {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {

@@ -9,8 +9,7 @@ use ragwort_types::string::StrError;
 use ragwort_types::table::{Table, TableError};
 use ragwort_types::vector::VectorError;
 
-use crate::frame::CLOSURE;
-use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, ModuleFields, SpillFields, Task};
+use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, Task};
 use crate::{Intrinsic, Request, structs};
 
 #[cfg(test)]
@@ -142,6 +141,8 @@ pub struct Context<'s, 'gc> {
     pub code: Gc<'gc, objects::Bytecode>,
     /// Captured upvalues belonging to the currently executing closure.
     pub upvalues: Slots<'gc>,
+    /// The variables of the module that `code` belongs to. `None` if the code belongs to no module.
+    pub variables: Option<Slots<'gc>>,
     pub acc: Value<'gc>,
     /// The list of values the last call returned, when `acc` is [`Value::VALUES`].
     pub values: Value<'gc>,
@@ -270,8 +271,8 @@ impl Fuel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Next,
-    /// Relative branch by `offset` instructions from the instruction following this one.
-    Jump(i32),
+    /// Pauses the run after a jump. The jump has already moved the program counter.
+    Pause,
     /// Transfers control to a procedure call starting at register `base` with `args` arguments.
     Call { base: u8, args: u8 },
     TailCall { base: u8, args: u8 },
@@ -461,7 +462,7 @@ impl From<Error> for Fault {
 impl Op {
     /// Executes the instruction against context `cx`, returning a [`Control`] directive indicating the next action for the dispatch loop.
     #[inline(always)]
-    pub fn step<'gc>(self, cx: &mut Context<'_, 'gc>) -> Result<Control, Fault> {
+    pub fn step<'gc>(self, cx: &mut Context<'_, 'gc>, pc: &mut usize) -> Result<Control, Fault> {
         let (mc, frame) = (cx.mc, cx.frame);
         match self {
             Op::Move { dst, src } => frame.set(dst, frame.get(src)),
@@ -471,23 +472,32 @@ impl Op {
                 frame.set(dst2, v2);
             }
             Op::LoadConst { dst, index } => frame.set(dst, cx.constants.get(mc, index).ok_or(Fault::Malformed)?),
-            Op::Jump { offset } => return Ok(Control::Jump(offset)),
+            Op::Jump { offset } => {
+                if jump(pc, offset, &mut cx.fuel)? {
+                    return Ok(Control::Pause);
+                }
+            }
             Op::JumpIfFalse { test, offset } => {
-                if frame.get(test).is_false() {
-                    return Ok(Control::Jump(offset));
+                if frame.get(test).is_false() && jump(pc, offset, &mut cx.fuel)? {
+                    return Ok(Control::Pause);
                 }
             }
             Op::BranchIntrinsic1 { a: operand, intrinsic, branch_if, offset } => {
-                if intrinsic.arity().is_some_and(|arity| arity != 1) {
-                    return Err(Fault::Malformed);
-                }
-                let val = intrinsic.exec1(cx, operand)?;
-                if val.is_true() == branch_if {
-                    return Ok(Control::Jump(i32::from(offset)));
+                let val = match intrinsic.small1(mc, frame.get(operand)) {
+                    Some(val) => val,
+                    None => {
+                        if intrinsic.arity().is_some_and(|arity| arity != 1) {
+                            return Err(Fault::Malformed);
+                        }
+                        intrinsic.exec1(cx, operand)?
+                    }
+                };
+                if val.is_true() == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                    return Ok(Control::Pause);
                 }
             }
             Op::BranchIntrinsic2 { a: left, b: right, intrinsic, branch_if, offset } => {
-                // A comparison of two small integers is done here. Everything else goes to the intrinsic.
+                // A test of two simple operands is done here. Everything else goes to the intrinsic.
                 let holds = match intrinsic.small_test(frame.get(left), frame.get(right)) {
                     Some(holds) => holds,
                     None => {
@@ -497,8 +507,8 @@ impl Op {
                         intrinsic.exec2(cx, left, right)?.is_true()
                     }
                 };
-                if holds == branch_if {
-                    return Ok(Control::Jump(i32::from(offset)));
+                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                    return Ok(Control::Pause);
                 }
             }
             Op::Call { base, args } => return Ok(Control::Call { base, args }),
@@ -598,14 +608,20 @@ impl Op {
                 }
             }
             Op::CallIntrinsic1 { dst, a: operand, intrinsic } => {
-                if intrinsic.arity().is_some_and(|arity| arity != 1) {
-                    return Err(Fault::Malformed);
-                }
-                let val = intrinsic.exec1(cx, operand)?;
+                // `car`, `cdr` and a few tests are done here. Everything else goes to the intrinsic.
+                let val = match intrinsic.small1(mc, frame.get(operand)) {
+                    Some(val) => val,
+                    None => {
+                        if intrinsic.arity().is_some_and(|arity| arity != 1) {
+                            return Err(Fault::Malformed);
+                        }
+                        intrinsic.exec1(cx, operand)?
+                    }
+                };
                 frame.set(dst, val);
             }
             Op::CallIntrinsic2 { dst, a: left, b: right, intrinsic } => {
-                // Arithmetic and comparison of two small integers is done here. Everything else goes to the intrinsic.
+                // Arithmetic of two small integers and tests of two simple operands are done here. Everything else goes to the intrinsic.
                 let val = match intrinsic.small(frame.get(left), frame.get(right)) {
                     Some(val) => val,
                     None => {
@@ -696,17 +712,17 @@ impl Op {
             }
             Op::LoadSpill { dst, spill, slot } => frame.set(dst, spilled(mc, frame, spill, slot)?.get(slot as usize)),
             Op::StoreSpill { src, spill, slot } => spilled(mc, frame, spill, slot)?.set(mc, slot as usize, frame.get(src)),
-            Op::LoadSlot { dst, slot } => frame.set(dst, variables(mc, frame, slot)?.get(slot as usize)),
+            Op::LoadSlot { dst, slot } => frame.set(dst, variables(cx.variables, slot)?.get(slot as usize)),
             Op::LoadSlotChecked { dst, slot } => {
-                let value = variables(mc, frame, slot)?.get(slot as usize);
+                let value = variables(cx.variables, slot)?.get(slot as usize);
                 if value == Value::UNDEFINED {
                     return Err(Fault::Unbound);
                 }
                 frame.set(dst, value);
             }
-            Op::StoreSlot { src, slot } => variables(mc, frame, slot)?.set(mc, slot as usize, frame.get(src)),
+            Op::StoreSlot { src, slot } => variables(cx.variables, slot)?.set(mc, slot as usize, frame.get(src)),
             Op::StoreSlotChecked { src, slot } => {
-                let variables = variables(mc, frame, slot)?;
+                let variables = variables(cx.variables, slot)?;
                 if variables.get(slot as usize) == Value::UNDEFINED {
                     return Err(Fault::Unbound);
                 }
@@ -715,6 +731,20 @@ impl Op {
         }
         Ok(Control::Next)
     }
+}
+
+/// Moves the program counter `pc` by `offset` and deducts a unit of fuel. Returns `true` if no run fuel is left, so the run must pause.
+///
+/// The counter moves before the pause. So a branch condition, which can step the collector, is not evaluated again when the run resumes.
+#[inline(always)]
+fn jump(pc: &mut usize, offset: i32, fuel: &mut Fuel) -> Result<bool, Fault> {
+    *pc = pc.checked_add_signed(offset as isize).ok_or(Fault::Malformed)?;
+    if fuel.run == 0 {
+        fuel.rest = fuel.rest.saturating_sub(1);
+        return Ok(true);
+    }
+    fuel.run -= 1;
+    Ok(false)
 }
 
 /// Retrieves the spill buffer slots from register `spill`, verifying that `slot` is within bounds.
@@ -727,11 +757,10 @@ fn spilled<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, spill: u8, slot: u32)
     Ok(slots)
 }
 
-/// Retrieves the variable slots of the module enclosing the bytecode executing in `frame`, verifying that `slot` is within bounds.
-#[inline]
-fn variables<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, slot: u32) -> Result<Slots<'gc>, Fault> {
-    let module = frame.get(CLOSURE).downcast::<objects::Closure>(mc).and_then(|closure| closure.code(mc)).and_then(|code| code.module(mc));
-    module.map(|module| module.items(mc)).filter(|slots| (slot as usize) < slots.len()).ok_or(Fault::Malformed)
+/// Returns the module variables `variables` of the running code, verifying that `slot` is within bounds.
+#[inline(always)]
+fn variables(variables: Option<Slots<'_>>, slot: u32) -> Result<Slots<'_>, Fault> {
+    variables.filter(|slots| (slot as usize) < slots.len()).ok_or(Fault::Malformed)
 }
 
 /// Unpacks the elements of a proper Scheme list into a `Vec<Value>`, returning [`Fault::WrongType`] if the list is improper or non-nil terminated.

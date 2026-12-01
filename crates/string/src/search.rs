@@ -323,7 +323,15 @@ pub fn ends_with<H: Host>(h: &H, string: H::Str, suffix: H::Str) -> Result<bool,
 #[inline]
 fn units_at<H: Host>(h: &H, units: Units<'_>, at: usize, part: Units<'_>) -> Result<bool, H::Error> {
     h.charge(part.len() as u64)?;
-    Ok(units.slice(at..at + part.len()).compare(part).is_eq())
+    if part.is_empty() {
+        return Ok(true);
+    }
+    let run = units.slice(at..at + part.len());
+    // A part of up to eight bytes is compared as one word.
+    if part.len() <= 8 {
+        return Ok(run.byte_chunk(0) == part.byte_chunk(0));
+    }
+    Ok(run.equal(part))
 }
 
 /// Returns whether `string` contains the bytes of `part` at the byte offset that `at` returns. `at` is called with the byte lengths of

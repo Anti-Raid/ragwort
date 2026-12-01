@@ -42,33 +42,33 @@ named! {
     pub enum Intrinsic {
         /// `+`: adds numbers, computing fixnum addition in place and delegating other numeric
         /// representations to generic addition.
-        Add = ("+", any(FOLD | REORDER | TRUTHY | COMMUTE)),
+        Add = ("+", any(FOLD | REORDER | TRUTHY | COMMUTE | DIRECT)),
         /// `-`: unary `(- z)` computes arithmetic negation; variadic `(- z1 z2 ...)` subtracts each
         /// subsequent number from the first.
-        Sub = ("-", any(FOLD | REORDER | TRUTHY)),
+        Sub = ("-", any(FOLD | REORDER | TRUTHY | DIRECT)),
         /// `*`: multiplies numbers, computing fixnum multiplication in place and delegating other
         /// numeric representations to generic multiplication.
-        Mul = ("*", any(FOLD | REORDER | TRUTHY | COMMUTE)),
+        Mul = ("*", any(FOLD | REORDER | TRUTHY | COMMUTE | DIRECT)),
         /// `/`: unary `(/ z)` computes the reciprocal `1 / z`; variadic `(/ z1 z2 ...)` divides `z1` by each
         /// subsequent number. Exact integer divisions that divide evenly remain fixnums; dividing by an
         /// exact zero raises [`NumError::DivideByZero`](ragwort_types::num::NumError::DivideByZero).
         Div = ("/", any(FOLD | TRUTHY)),
         /// `(= z1 z2 ...)`: returns `#t` if all numeric arguments are numerically equal, regardless of
         /// exactness, and `#f` otherwise. Any comparison involving NaN evaluates to `#f`.
-        NumEq = ("=", any(FOLD)),
+        NumEq = ("=", any(FOLD | DIRECT)),
         /// `(< x1 x2 ...)`: returns `#t` if the real arguments form a strictly monotonically increasing
         /// sequence. All arguments are type-checked even if an early comparison fails; comparing against
         /// NaN yields `#f`.
-        Lt = ("<", any(FOLD)),
+        Lt = ("<", any(FOLD | DIRECT)),
         /// `(> x1 x2 ...)`: returns `#t` if the real arguments form a strictly monotonically decreasing
         /// sequence, and `#f` otherwise.
-        Gt = (">", any(FOLD)),
+        Gt = (">", any(FOLD | DIRECT)),
         /// `(<= x1 x2 ...)`: returns `#t` if the real arguments form a monotonically non-decreasing
         /// sequence, and `#f` otherwise.
-        Le = ("<=", any(FOLD)),
+        Le = ("<=", any(FOLD | DIRECT)),
         /// `(>= x1 x2 ...)`: returns `#t` if the real arguments form a monotonically non-increasing
         /// sequence, and `#f` otherwise.
-        Ge = (">=", any(FOLD)),
+        Ge = (">=", any(FOLD | DIRECT)),
         /// `(expt z w)`: computes `z` raised to the power `w`, returning an exact result when `z` and `w`
         /// are both exact and `w` is an integer. Pre-charges VM fuel based on the estimated bit size of
         /// exact results prior to computation.
@@ -235,9 +235,9 @@ named! {
         /// (`cdr`).
         Cons = ("cons", takes(2, DISCARD | TRUTHY)),
         /// `(car lst)`: returns the head (first element) of pair `lst`.
-        Car = ("car", takes(1, FOLD | REORDER)),
+        Car = ("car", takes(1, FOLD | REORDER | DIRECT)),
         /// `(cdr lst)`: returns the tail (second element) of pair `lst`.
-        Cdr = ("cdr", takes(1, FOLD | REORDER)),
+        Cdr = ("cdr", takes(1, FOLD | REORDER | DIRECT)),
         // The composite accessors `caar` through `cddddr` apply `car` and `cdr` operations in
         // right-to-left order according to the characters in their names.
         Caar = ("caar", takes(1, FOLD | REORDER)),
@@ -270,19 +270,19 @@ named! {
         Cddddr = ("cddddr", takes(1, FOLD)),
         /// `(eq? a b)`: returns `#t` if `a` and `b` share identical pointer or immediate value identity,
         /// and `#f` otherwise.
-        Eq = ("eq?", takes(2, FOLD | DISCARD | COMMUTE)),
+        Eq = ("eq?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT)),
         /// `(eqv? a b)`: returns `#t` if `a` and `b` satisfy `eq?` or are numbers with identical numeric
         /// value and exactness, and `#f` otherwise.
-        Eqv = ("eqv?", takes(2, FOLD | DISCARD | COMMUTE)),
+        Eqv = ("eqv?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT)),
         /// `(equal? a b)`: returns `#t` if `a` and `b` satisfy `eqv?` or are recursively structurally
         /// equivalent (comparing strings, pairs, vectors, boxes, or tables by content). Terminates on cyclic
         /// structures and deducts one VM fuel unit per 1,024 comparisons, raising [`Fault::OutOfFuel`]
         /// if fuel is exhausted.
         Equal = ("equal?", takes(2, FOLD | COMMUTE)),
         /// `(null? x)`: returns `#t` if `x` is the empty list `'()`, and `#f` otherwise.
-        IsNull = ("null?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsNull = ("null?", takes(1, FOLD | DISCARD | PREDICATE | DIRECT)),
         /// `(pair? x)`: returns `#t` if `x` is a pair, and `#f` otherwise.
-        IsPair = ("pair?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsPair = ("pair?", takes(1, FOLD | DISCARD | PREDICATE | DIRECT)),
         /// `(list? x)`: returns `#t` if `x` is a proper list (either the empty list `'()` or a chain of
         /// pairs terminating in `'()`), evaluated in $O(1)$ constant time.
         IsList = ("list?", takes(1, FOLD | DISCARD | PREDICATE)),
@@ -321,7 +321,7 @@ named! {
         IsBox = ("box?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(not x)`: boolean negation, returning `#t` if `x` is false (`#f`, `#nil` or `#none`), and `#f`
         /// for any other value.
-        Not = ("not", takes(1, FOLD | DISCARD)),
+        Not = ("not", takes(1, FOLD | DISCARD | DIRECT)),
         /// `(nil? x)`: returns `#t` if `x` is `#nil`, and `#f` otherwise.
         IsNil = ("nil?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(none? x)`: returns `#t` if `x` is `#none`, and `#f` otherwise.
@@ -498,7 +498,7 @@ named! {
         /// `(string-index->cursor s k)`: returns the cursor at character index `k` of string `s`. The characters before it are counted.
         StringIndexToCursor = ("string-index->cursor", takes(2, TRUTHY)),
         /// `(string-cursor=? a b)`: returns `#t` if cursors `a` and `b` are the same position of the same text. `eqv?` gives the same answer for two cursors.
-        StringCursorEq = ("string-cursor=?", takes(2, 0)),
+        StringCursorEq = ("string-cursor=?", takes(2, DIRECT)),
         /// `(string-cursor<? a b)`: returns `#t` if cursor `a` is before cursor `b`. It is an error if the two were made for different texts.
         StringCursorLt = ("string-cursor<?", takes(2, 0)),
         /// `(string-cursor-offset cursor)`: returns the byte offset that `cursor` holds, as an exact integer.
@@ -522,19 +522,19 @@ named! {
         StringReplace = ("string-replace", takes(4, TRUTHY)),
         /// `(char=? c1 c2 ...)`: returns `#t` if all character arguments have identical Unicode code
         /// points; validates character types across all arguments even if an inequality is found.
-        CharEq = ("char=?", any(FOLD)),
+        CharEq = ("char=?", any(FOLD | DIRECT)),
         /// `(char<? c1 c2 ...)`: returns `#t` if the characters form a strictly increasing sequence
         /// by Unicode code point value.
-        CharLt = ("char<?", any(FOLD)),
+        CharLt = ("char<?", any(FOLD | DIRECT)),
         /// `(char>? c1 c2 ...)`: returns `#t` if the characters form a strictly decreasing sequence
         /// by Unicode code point value.
-        CharGt = ("char>?", any(FOLD)),
+        CharGt = ("char>?", any(FOLD | DIRECT)),
         /// `(char<=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-decreasing
         /// sequence by Unicode code point value.
-        CharLe = ("char<=?", any(FOLD)),
+        CharLe = ("char<=?", any(FOLD | DIRECT)),
         /// `(char>=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-increasing
         /// sequence by Unicode code point value.
-        CharGe = ("char>=?", any(FOLD)),
+        CharGe = ("char>=?", any(FOLD | DIRECT)),
         /// `(%keyword-procedure plain core keywords required)`: constructs a keyword-accepting procedure
         /// wrapper from a plain procedure, core implementation, list of accepted keywords, and list of
         /// required keywords; see [`crate::keyword`].
@@ -846,6 +846,9 @@ const DYNAMIC: u16 = 1 << 6;
 /// Flag indicating that binary applications of the intrinsic are commutative
 /// (`f(a, b) == f(b, a)`); see [`Intrinsic::is_commutative_binary`].
 const COMMUTE: u16 = 1 << 7;
+/// Flag indicating that the instructions with one or two operands run the intrinsic directly on simple operands, without
+/// the general dispatch; see [`Intrinsic::small1`] and [`Intrinsic::small`].
+const DIRECT: u16 = 1 << 8;
 
 /// Lookup table mapping each intrinsic to its [`Traits`] descriptor indexed by its discriminant
 /// in [`Intrinsic::ALL`], allowing $O(1)$ property queries via a simple memory load.
@@ -1137,38 +1140,87 @@ impl Intrinsic {
         self.apply(cx.mc, Some(cx.task), operands, &mut cx.fuel)
     }
 
-    /// Returns the result of the intrinsic on two small integers, for the instructions that take
-    /// two operands. The intrinsics with this direct form are `+`, `-`, `*` and the numeric
-    /// comparisons.
+    /// Returns the result of the intrinsic on one operand, for the instructions that take one
+    /// operand. The intrinsics with this direct form are `car`, `cdr`, `null?`, `pair?` and `not`.
     ///
-    /// Returns `None` if the intrinsic has no direct form, if an operand is not a small integer,
-    /// or if the result is not one. The instruction then runs the intrinsic in the general way,
-    /// which gives the same result for small integers.
+    /// Returns `None` if the intrinsic has no direct form, or if `car` or `cdr` gets no pair. The
+    /// instruction then runs the intrinsic in the general way, which raises the error.
+    #[inline(always)]
+    pub(crate) fn small1<'gc>(self, mc: &Mutation<'gc>, operand: Value<'gc>) -> Option<Value<'gc>> {
+        if !self.has(DIRECT) {
+            return None;
+        }
+        match self {
+            Intrinsic::Car => Some(Pair::of(operand)?.head(mc)),
+            Intrinsic::Cdr => Some(Pair::of(operand)?.tail(mc)),
+            Intrinsic::IsNull => Some(boolean(operand == Value::NULL)),
+            Intrinsic::IsPair => Some(boolean(Pair::of(operand).is_some())),
+            Intrinsic::Not => Some(boolean(operand.is_false())),
+            _ => None,
+        }
+    }
+
+    /// Returns the result of the intrinsic on two simple operands, for the instructions that take
+    /// two operands. The intrinsics with this direct form have the [`DIRECT`] flag. They are `+`,
+    /// `-` and `*` of two small integers, and the tests of [`Intrinsic::small_test`].
+    ///
+    /// Returns `None` if the intrinsic has no direct form, if an operand is not simple enough,
+    /// or if the result is not a small integer. The instruction then runs the intrinsic in the
+    /// general way, which gives the same result.
     #[inline(always)]
     pub(crate) fn small<'gc>(self, left: Value<'gc>, right: Value<'gc>) -> Option<Value<'gc>> {
+        if !self.has(DIRECT) {
+            return None;
+        }
         match self {
             Intrinsic::Add => left.fixnum_add(right),
             Intrinsic::Sub => left.fixnum_sub(right),
             Intrinsic::Mul => left.fixnum_mul(right),
-            _ => self.small_test(left, right).map(boolean),
+            _ => self.test_directly(left, right).map(boolean),
         }
     }
 
-    /// Returns the result of a numeric comparison of two small integers. Returns `None` if the
-    /// intrinsic is not a numeric comparison, or if an operand is not a small integer. See
-    /// [`Intrinsic::small`].
+    /// Returns the result of a test of two simple operands. The tests with this direct form are:
+    ///
+    /// - The numeric comparisons of two small integers.
+    /// - The comparisons of two characters.
+    /// - `string-cursor=?` of two cursors.
+    /// - `eq?`, which compares the value words.
+    /// - `eqv?`. It holds for equal words, and fails for two different small integers.
+    ///
+    /// Returns `None` if the intrinsic is none of these, or if the operands need the general test.
+    /// See [`Intrinsic::small`].
     #[inline(always)]
-    pub(crate) fn small_test(self, left: Value<'_>, right: Value<'_>) -> Option<bool> {
-        if !matches!(self, Intrinsic::NumEq | Intrinsic::Lt | Intrinsic::Gt | Intrinsic::Le | Intrinsic::Ge) {
+    pub(crate) fn small_test<'gc>(self, left: Value<'gc>, right: Value<'gc>) -> Option<bool> {
+        if !self.has(DIRECT) {
             return None;
         }
-        let (left, right) = (left.as_fixnum()?, right.as_fixnum()?);
+        self.test_directly(left, right)
+    }
+
+    /// Returns the result of [`Intrinsic::small_test`] for an intrinsic with the [`DIRECT`] flag.
+    #[inline(always)]
+    fn test_directly<'gc>(self, left: Value<'gc>, right: Value<'gc>) -> Option<bool> {
         Some(match self {
-            Intrinsic::Lt => left < right,
-            Intrinsic::Gt => left > right,
-            Intrinsic::Le => left <= right,
-            Intrinsic::Ge => left >= right,
-            _ => left == right,
+            Intrinsic::NumEq => left.as_fixnum()? == right.as_fixnum()?,
+            Intrinsic::Lt => left.as_fixnum()? < right.as_fixnum()?,
+            Intrinsic::Gt => left.as_fixnum()? > right.as_fixnum()?,
+            Intrinsic::Le => left.as_fixnum()? <= right.as_fixnum()?,
+            Intrinsic::Ge => left.as_fixnum()? >= right.as_fixnum()?,
+            Intrinsic::Eq => left == right,
+            Intrinsic::Eqv if left == right => true,
+            Intrinsic::Eqv => {
+                left.as_fixnum()?;
+                right.as_fixnum()?;
+                false
+            }
+            Intrinsic::StringCursorEq => left.as_cursor()? == right.as_cursor()?,
+            Intrinsic::CharEq => left.as_char()? == right.as_char()?,
+            Intrinsic::CharLt => left.as_char()? < right.as_char()?,
+            Intrinsic::CharGt => left.as_char()? > right.as_char()?,
+            Intrinsic::CharLe => left.as_char()? <= right.as_char()?,
+            Intrinsic::CharGe => left.as_char()? >= right.as_char()?,
+            _ => return None,
         })
     }
 
@@ -1486,13 +1538,9 @@ impl Intrinsic {
             | Intrinsic::StringFindCursor
             | Intrinsic::StringFindLastCursor
             | Intrinsic::IsStringCursor
-            | Intrinsic::StringCursorStart
-            | Intrinsic::StringCursorEnd
-            | Intrinsic::StringCursorNext
             | Intrinsic::StringCursorPrev
             | Intrinsic::StringCursorToIndex
             | Intrinsic::StringIndexToCursor
-            | Intrinsic::StringCursorEq
             | Intrinsic::StringCursorLt
             | Intrinsic::StringCursorOffset
             | Intrinsic::StringOffsetToCursor
@@ -1501,6 +1549,7 @@ impl Intrinsic {
             | Intrinsic::StringSplit
             | Intrinsic::StringTrim
             | Intrinsic::StringReplace => self.text(mc, operands, fuel)?,
+            Intrinsic::StringCursorStart | Intrinsic::StringCursorEnd | Intrinsic::StringCursorNext | Intrinsic::StringCursorEq => self.cursors(mc, operands)?,
             Intrinsic::BitwiseAnd
             | Intrinsic::BitwiseIor
             | Intrinsic::BitwiseXor

@@ -60,12 +60,14 @@
                     (%if (%app any-null? ls) '() (%intrinsic cons (%intrinsic apply f (%app cars ls)) (%app mapn f (%app cdrs ls)))))))
     (%lambda (f xs . more)
       (%if (%intrinsic null? more) (%app map1 f xs) (%app mapn f (%intrinsic cons xs more))))))
+; The loop is inside the lambda, so a call of `for-each` with one list is unfolded into the caller: the loop and a lambda passed
+; as `f` become part of the caller's code.
 (%define for-each
-  (%letrec ((each1 (%lambda (f xs)
-                     (%if (%intrinsic null? xs)
-                          (%intrinsic void)
-                          (%let ((_ (%app f (%intrinsic car xs)))) (%app each1 f (%intrinsic cdr xs)))))))
-    (%lambda (f xs . more)
-      (%if (%intrinsic null? more)
-           (%app each1 f xs)
-           (%let ((_ (%intrinsic apply map f xs more))) (%intrinsic void))))))
+  (%lambda (f xs . more)
+    (%if (%intrinsic null? more)
+         (%letrec ((each (%lambda (ys)
+                           (%if (%intrinsic null? ys)
+                                (%intrinsic void)
+                                (%let ((_ (%app f (%intrinsic car ys)))) (%app each (%intrinsic cdr ys)))))))
+           (%app each xs))
+         (%let ((_ (%intrinsic apply map f xs more))) (%intrinsic void)))))

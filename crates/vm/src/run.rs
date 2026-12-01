@@ -223,7 +223,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let code = closure.code(mc).ok_or(Fault::Malformed)?;
         let (ops, constants, link) = load(mc, code)?;
         Ok(Run {
-            cx: Context { mc, task, frame, constants, code, upvalues: closure.items(mc), acc: regs.acc, values: regs.values, fuel },
+            cx: Context { mc, task, frame, constants, code, upvalues: closure.items(mc), variables: variables(mc, code), acc: regs.acc, values: regs.values, fuel },
             stack,
             ops,
             hosts: None,
@@ -240,18 +240,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
         loop {
             let op = *self.ops.get(self.pc).ok_or(Fault::Malformed)?;
             self.pc += 1;
-            match op.step(&mut self.cx)? {
+            match op.step(&mut self.cx, &mut self.pc)? {
                 Control::Next => {}
-                Control::Jump(offset) => {
-                    self.pc = self.pc.checked_add_signed(offset as isize).ok_or(Fault::Malformed)?;
-                    // Advance the program counter past the jump before pausing so branch condition intrinsics (which
-                    // may trigger GC steps) are not re-evaluated upon resuming.
-                    if self.cx.fuel.run == 0 {
-                        self.cx.fuel.rest = self.cx.fuel.rest.saturating_sub(1);
-                        return Err(Exit::Paused);
-                    }
-                    self.cx.fuel.run -= 1;
-                }
+                Control::Pause => return Err(Exit::Paused),
                 Control::Return => self.ret()?,
                 Control::Call { base, args } => {
                     self.charge()?;
@@ -400,6 +391,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if code != self.cx.code {
             (self.ops, self.cx.constants, self.link) = load(self.cx.mc, code)?;
             (self.cx.code, self.hosts) = (code, None);
+            self.cx.variables = variables(self.cx.mc, code);
         }
         self.cx.upvalues = closure.items(self.cx.mc);
         Ok(())
@@ -1040,6 +1032,11 @@ fn load<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<(&'gc [Op], 
     let ops = code.ops(mc).ok_or(Fault::Malformed)?;
     let link = frame::link_slot(code.arity(mc));
     Ok((ops, Constants::of(code.constants(mc)).ok_or(Fault::Malformed)?, link))
+}
+
+/// Returns the variables of the module that `code` belongs to.
+fn variables<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Option<Slots<'gc>> {
+    code.module(mc).map(|module| module.items(mc))
 }
 
 /// Binds `argc` register arguments starting at `ARGS` followed by elements of `rest` to match `arity`.

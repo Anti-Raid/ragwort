@@ -9,7 +9,8 @@
 //!   overwrites a value that a later move still reads.
 //! - It loads spilled operands into scratch registers and stores spilled results.
 //! - It resolves jump offsets, removes jumps to the next instruction, and builds the constant pool, the
-//!   hint words and the position table of each function.
+//!   hint words and the position table of each function. A jump to a jump goes straight to the target of
+//!   the second, and a jump that nothing reaches is removed.
 
 use ragwort_alloc::{Arena, CollectIn, Vec as AVec};
 use ragwort_types::gc::{Gc, Mutation, Value};
@@ -219,13 +220,40 @@ impl<'a, 'gc> Module<'a, 'gc> {
         }
         let Emitter { mut ops, mut starts, mut jumps, mut sited, .. } = emitter;
         let hint_keys = selected.hints.as_slice();
-        // Eliminates redundant jumps to the immediately following instruction (e.g. blocks where parallel moves collapsed to no-ops).
+        // A jump to a block that starts with a jump goes on to the target of that jump. Such a block is left when its moves collapse to no-ops.
+        let mut onward = arena.vec_of(None, ops.len() + 1);
+        for &(at, to) in jumps.iter() {
+            if matches!(ops[at], Op::Jump { .. }) {
+                onward[at] = Some(to);
+            }
+        }
+        for index in 0..jumps.len() {
+            let (at, mut to) = jumps[index];
+            // A chain of jumps that loops on itself ends after as many steps as there are jumps.
+            let mut steps = 0;
+            while let Some(next) = onward[starts[to.0 as usize]]
+                && steps < jumps.len()
+            {
+                to = next;
+                steps += 1;
+            }
+            jumps[index] = (at, to);
+        }
+        // Eliminates redundant jumps to the immediately following instruction (e.g. blocks where parallel moves collapsed to no-ops),
+        // and jumps that nothing reaches.
         loop {
             // `gone[pc]` is set for each jump to remove. A flag for every instruction keeps one pass linear in the length of the function.
             let mut gone = arena.vec_of(false, ops.len() + 1);
+            let mut targeted = arena.vec_of(false, ops.len() + 1);
+            for &(_, to) in jumps.iter() {
+                targeted[starts[to.0 as usize]] = true;
+            }
             let mut removed = 0;
             for &(at, to) in jumps.iter() {
-                if starts[to.0 as usize] == at + 1 && matches!(ops[at], Op::Jump { .. } | Op::JumpIfFalse { .. }) {
+                let next = starts[to.0 as usize] == at + 1 && matches!(ops[at], Op::Jump { .. } | Op::JumpIfFalse { .. });
+                // A jump after a jump or a return is reached only by a jump to it.
+                let unreached = at > 0 && !targeted[at] && matches!(ops[at], Op::Jump { .. }) && matches!(ops[at - 1], Op::Jump { .. } | Op::Return { .. });
+                if next || unreached {
                     gone[at] = true;
                     removed += 1;
                 }

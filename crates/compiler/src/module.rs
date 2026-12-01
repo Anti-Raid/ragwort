@@ -34,6 +34,8 @@ use crate::{CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var,
 
 /// Maximum number of AST nodes permitted in the body of an inlined export.
 const MAX_INLINE: usize = 16;
+/// Maximum number of AST nodes in the body of a template that holds local procedures. See [`Inline::unfolds`].
+const MAX_UNFOLDED: usize = 40;
 /// Maximum length of a rest-argument list generated during inlining, where each element introduces a nested `cons`.
 const MAX_REST: usize = 16;
 
@@ -315,7 +317,18 @@ impl<'gc> Import<'gc> {
     ///
     /// A variable can be undefined if its module stopped early. This happens in the REPL when an input raises an error partway through.
     pub(crate) fn inlined(self, mc: &Mutation<'gc>, args: usize) -> Option<&'gc Inline> {
-        let inline = self.export.inline.as_ref()?;
+        let inline = self.export.inline.as_ref().filter(|inline| !inline.unfolds())?;
+        self.expandable(mc, inline, args)
+    }
+
+    /// Returns the template of a call of this import with `args` arguments if the call is unfolded before lowering. See [`Inline::unfolds`].
+    pub(crate) fn unfolded(self, mc: &Mutation<'gc>, args: usize) -> Option<&'gc Inline> {
+        let inline = self.export.inline.as_ref().filter(|inline| inline.unfolds())?;
+        self.expandable(mc, inline, args)
+    }
+
+    /// Returns `inline` if a call with `args` arguments can be expanded from it now.
+    fn expandable(self, mc: &Mutation<'gc>, inline: &'gc Inline, args: usize) -> Option<&'gc Inline> {
         let fits = inline.inlines(args) && self.variable(mc, self.export.slot).is_some() && inline.slots().all(|slot| self.variable(mc, slot).is_some());
         if fits {
             Some(inline)
@@ -526,6 +539,8 @@ pub struct Inline {
     origin: Option<(Box<str>, u32)>,
     /// The slots of the module variables that the body reads, without duplicates. A call is inlined only while all of them are defined.
     slots: Box<[u32]>,
+    /// Whether the body holds local procedures. See [`Inline::unfolds`].
+    procedures: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
@@ -535,6 +550,12 @@ enum Template {
     Local(u32),
     /// A `let` binding form introducing consecutive local variables initialized to the given values around the body.
     Let(u32, Vec<Template>, Box<Template>),
+    /// A `letrec` of procedures around the body. Its variables are consecutive locals, from the first field on. Each value is a
+    /// [`Template::Procedure`]. The body and the procedures only call the variables.
+    Letrec(u32, Vec<Template>, Box<Template>),
+    /// A procedure of a [`Template::Letrec`], and only there. It has plain parameters only. They are consecutive locals, from the
+    /// first field on, and the second field is their number.
+    Procedure(u32, u32, Box<Template>),
     Immediate(Immediate),
     /// References an immutable slot from the defining module, resolved to a constant quote upon inlining.
     Slot(u32),
@@ -599,6 +620,8 @@ pub(crate) trait Target<'gc> {
     fn prim(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
     fn apply(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
     fn call(&mut self, procedure: Self::Expr, args: Vec<Self::Expr>) -> Self::Expr;
+    /// Builds a `letrec` of procedures around `body`. Each procedure comes with its variable and its parameters.
+    fn procedures(&mut self, procedures: Vec<(Var, Vec<Var>, Self::Expr)>, body: Self::Expr) -> Self::Expr;
     /// Returns whether `expr` is a constant. An expansion may copy a constant, but it uses any other argument only once.
     fn is_constant(&self, expr: &Self::Expr) -> bool;
     /// Builds another copy of the constant `expr`.
@@ -632,9 +655,13 @@ impl Inline {
     pub(crate) fn of_function<'id, 'gc>(mc: &Mutation<'gc>, tree: &L1<'id, 'gc>, sites: &Sites<'gc>, fun: Fun<'id>, at: Option<Position<'gc>>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<(Self, bool)> {
         let fun = tree[fun];
         let params: Vec<Var> = tree[fun.params].iter().copied().chain(fun.rest).collect();
-        let (mut left, mut locals) = (MAX_INLINE, Vec::new());
+        let (mut left, mut locals) = (MAX_UNFOLDED, Vec::new());
         let lines = Lines { mc, sites, source: at.map(|at| at.source), traced: Cell::new(false) };
         let body = Template::of(tree, fun.body, &params, &mut locals, &mut left, &lines, plain)?;
+        // Only a template that holds procedures may use the larger budget.
+        if MAX_UNFOLDED - left > MAX_INLINE && !body.has_procedures() {
+            return None;
+        }
         let (params, locals) = (u32::try_from(tree[fun.params].len()).ok()?, u32::try_from(locals.len()).ok()?);
         let template = Self::new(params, fun.optional, fun.rest.is_some(), locals, body).defined_at(mc, at);
         Some((template, !lines.traced.get()))
@@ -703,7 +730,8 @@ impl Inline {
         body.slots(&mut slots);
         slots.sort_unstable();
         slots.dedup();
-        Self { params, optional, rest, locals, body, linear, origin: None, slots: slots.into() }
+        let procedures = body.has_procedures();
+        Self { params, optional, rest, locals, body, linear, origin: None, slots: slots.into(), procedures }
     }
 
     /// Returns an iterator over all module slot indices referenced by the inline template.
@@ -718,6 +746,12 @@ impl Inline {
             Template::Prim(Prim::Request(request), args, _) if self.params == 1 && !self.rest && matches!(args.as_slice(), [Template::Param(0)]) => Some(*request),
             _ => None,
         }
+    }
+
+    /// Returns whether the template holds local procedures, such as a loop. A call of such a template is not inlined while it is
+    /// lowered. It is unfolded before, so that a lambda passed to the loop can become part of it. See [`Import::unfolded`].
+    pub(crate) fn unfolds(&self) -> bool {
+        self.procedures
     }
 
     pub fn takes(&self, count: usize) -> bool {
@@ -763,7 +797,8 @@ impl Inline {
                 for item in items.into_iter().rev() {
                     list = target.prim(Prim::Intrinsic(Intrinsic::Cons), vec![item, list]);
                 }
-                if self.linear || list_uses == 1 {
+                // An empty list is a constant, which is copied to each use.
+                if self.linear || list_uses == 1 || target.is_constant(&list) {
                     cx.list = Some(Arg::Expr(Some(list)));
                 } else {
                     let var = target.fresh();
@@ -862,6 +897,30 @@ impl Template {
                 locals.extend(tree[binds].iter().map(|&(var, _)| var));
                 Self::Let(first, values, Box::new(Self::of(tree, body, params, locals, left, lines, plain)?))
             }
+            Node::Letrec(binds, body) => {
+                let first = u32::try_from(locals.len()).ok()?;
+                locals.extend(tree[binds].iter().map(|&(var, _)| var));
+                let mut procedures = Vec::with_capacity(tree[binds].len());
+                for &(_, init) in &tree[binds] {
+                    *left = left.checked_sub(1)?;
+                    let Node::Lambda(fun) = tree[init] else { return None };
+                    let function = tree[fun];
+                    if function.optional != 0 || function.rest.is_some() || function.refused != 0 {
+                        return None;
+                    }
+                    let first = u32::try_from(locals.len()).ok()?;
+                    locals.extend(tree[function.params].iter().copied());
+                    let count = u32::try_from(tree[function.params].len()).ok()?;
+                    let body = Self::of(tree, function.body, params, locals, left, lines, plain)?;
+                    procedures.push(Self::Procedure(first, count, Box::new(body)));
+                }
+                let body = Self::of(tree, body, params, locals, left, lines, plain)?;
+                let bound = first..first + procedures.len() as u32;
+                if !procedures.iter().chain([&body]).all(|part| part.only_calls(&bound)) {
+                    return None;
+                }
+                Self::Letrec(first, procedures, Box::new(body))
+            }
             _ => return None,
         })
     }
@@ -886,6 +945,15 @@ impl Template {
                 }
                 body.events(out);
             }
+            // A procedure runs when it is called, any number of times.
+            Self::Letrec(_, procedures, body) => {
+                out.push(Event::Other);
+                for procedure in procedures {
+                    procedure.events(out);
+                }
+                body.events(out);
+            }
+            Self::Procedure(_, _, body) => body.events(out),
             Self::If(parts) => {
                 parts[0].events(out);
                 // Mark subsequent uses as non-linear because branch evaluation is conditional.
@@ -903,12 +971,43 @@ impl Template {
         }
     }
 
+    /// Returns whether the template holds a [`Template::Letrec`].
+    fn has_procedures(&self) -> bool {
+        match self {
+            Self::Letrec(..) => true,
+            Self::Param(_) | Self::Immediate(_) | Self::Local(_) | Self::Slot(_) => false,
+            Self::Let(_, values, body) => values.iter().chain([&**body]).any(Self::has_procedures),
+            Self::Procedure(_, _, body) => body.has_procedures(),
+            Self::If(parts) => parts.iter().any(Self::has_procedures),
+            Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => args.iter().any(Self::has_procedures),
+        }
+    }
+
+    /// Returns whether the template uses the locals in `bound` only as the procedure of a call.
+    fn only_calls(&self, bound: &std::ops::Range<u32>) -> bool {
+        match self {
+            Self::Local(local) => !bound.contains(local),
+            Self::Param(_) | Self::Immediate(_) | Self::Slot(_) => true,
+            Self::Let(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
+            Self::Letrec(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
+            Self::Procedure(_, _, body) => body.only_calls(bound),
+            Self::If(parts) => parts.iter().all(|part| part.only_calls(bound)),
+            Self::Call(parts, _) => {
+                let (procedure, args) = parts.split_first().expect("a call has a procedure");
+                (matches!(procedure, Self::Local(local) if bound.contains(local)) || procedure.only_calls(bound)) && args.iter().all(|arg| arg.only_calls(bound))
+            }
+            Self::Prim(_, args, _) | Self::Apply(_, args, _) => args.iter().all(|arg| arg.only_calls(bound)),
+        }
+    }
+
     /// Appends all module slot indices referenced by this template to `out`.
     fn slots(&self, out: &mut Vec<u32>) {
         match self {
             Self::Slot(slot) => out.push(*slot),
             Self::Param(_) | Self::Immediate(_) | Self::Local(_) => {}
             Self::Let(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
+            Self::Letrec(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
+            Self::Procedure(_, _, body) => body.slots(out),
             Self::If(parts) => parts.iter().for_each(|part| part.slots(out)),
             Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => args.iter().for_each(|arg| arg.slots(out)),
         }
@@ -928,6 +1027,8 @@ impl Template {
             Self::Param(param) => usize::from(*param == rest),
             Self::Immediate(_) | Self::Local(_) | Self::Slot(_) => 0,
             Self::Let(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
+            Self::Letrec(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
+            Self::Procedure(_, _, body) => body.list_uses(rest, count),
             Self::If(parts) => of(&parts[..], rest, count),
             Self::Prim(_, args, _) | Self::Call(args, _) => of(args, rest, count),
             Self::Apply(prim, args, _) => match args.split_last() {
@@ -953,6 +1054,17 @@ impl Template {
                 let body = body.build(target, cx, rest);
                 target.bind(binds, body)
             }
+            Self::Letrec(first, procedures, body) => {
+                let mut built = Vec::with_capacity(procedures.len());
+                for (procedure, local) in procedures.iter().zip(*first..) {
+                    let Self::Procedure(first_param, count, procedure) = procedure else { unreachable!("a letrec of a template binds procedures") };
+                    let params = (*first_param..first_param + count).map(|param| cx.locals[param as usize]).collect();
+                    built.push((cx.locals[local as usize], params, procedure.build(target, cx, rest)));
+                }
+                let body = body.build(target, cx, rest);
+                target.procedures(built, body)
+            }
+            Self::Procedure(..) => unreachable!("a procedure of a template is built by its letrec"),
             Self::If(parts) => {
                 let [test, consequent, other] = &**parts;
                 let (test, consequent, other) = (test.build(target, cx, rest), consequent.build(target, cx, rest), other.build(target, cx, rest));
@@ -1295,7 +1407,7 @@ impl<'gc> Unit<'_, 'gc> {
             return None;
         }
         let closure = builder.own_inlines.get(&slot)?;
-        let inline = builder.inlines.get(&slot).filter(|inline| inline.inlines(args))?;
+        let inline = builder.inlines.get(&slot).filter(|inline| inline.inlines(args) && !inline.unfolds())?;
         if builder.settled {
             return Some((inline, None));
         }

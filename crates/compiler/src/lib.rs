@@ -2,6 +2,8 @@
 //!
 //! Each pass either optimizes code within an intermediate representation or simplifies the grammar by
 //! eliminating forms:
+//! 0. `unfold`: Replaces each call of an import whose template holds local procedures, such as the loop of `for-each`, with the
+//!    template's body. It works on [`Core`], so a loop that calls a lambda argument becomes a loop in the caller.
 //! 1. `lower`: Validates [`Core`] AST structures and lowers module-level variable references (`Place::Slot`)
 //!    into slot primitives, producing `L1`.
 //! 2. `letrec`: Implements Waddell–Sarkar–Dybvig `letrec` / `letrec*` fixing (`L1 -> L2`), transforming
@@ -53,6 +55,7 @@ pub mod module;
 mod select;
 pub mod steps;
 pub mod structs;
+mod unfold;
 
 #[cfg(test)]
 #[path = "tests/compile.rs"]
@@ -170,6 +173,7 @@ impl<'gc> Core<'gc> {
     pub fn position(&self) -> Option<Position<'gc>> {
         match self {
             Core::App(_, _, at) | Core::Intrinsic(_, _, at) | Core::ApplyIntrinsic(_, _, at) | Core::KeywordApp(_, _, at) => *at,
+            Core::Unfolded(unfolded) => unfolded.at,
             _ => None,
         }
     }
@@ -209,6 +213,18 @@ pub struct CaseLambda<'gc> {
     /// The symbol the procedure is bound to, as [`Lambda::name`].
     pub name: Option<Value<'gc>>,
     /// The position where the form starts, as [`Lambda::at`].
+    pub at: Option<Position<'gc>>,
+}
+
+/// A call of an imported procedure that the compiler replaced with the body of the procedure's template. See [`Core::Unfolded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unfolded<'gc> {
+    /// The name of the procedure, a symbol. A traceback shows it for an error in the body.
+    pub name: Value<'gc>,
+    /// The file that defines the procedure, as a string, and the line where its definition starts, if known.
+    pub origin: Option<(Value<'gc>, u32)>,
+    pub body: Box<Core<'gc>>,
+    /// The position of the call, as for [`Core::App`].
     pub at: Option<Position<'gc>>,
 }
 
@@ -284,6 +300,12 @@ pub enum Core<'gc> {
     Block(Var, Box<Core<'gc>>),
     /// A reference to a binding imported from another module. The compiler reads the value from that module. A call of an imported procedure is inlined if the procedure has an inline template.
     Import(module::Import<'gc>),
+    /// The body of an inlined call. The body is evaluated in the place of the call. Front ends do not make it. The compiler makes it
+    /// for a call of an import whose template holds local procedures, so that the body is part of the caller's code before lowering.
+    ///
+    /// Positions in the body whose source is a string are lines of the procedure's file. A traceback shows them as part of the
+    /// inlined call. Other positions belong to the caller.
+    Unfolded(Unfolded<'gc>),
 }
 
 impl Core<'_> {
@@ -301,6 +323,7 @@ impl Core<'_> {
         match self {
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
             Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body) => take(body, out),
+            Core::Unfolded(unfolded) => take(&mut unfolded.body, out),
             Core::If(test, consequent, other) => [test, consequent, other].into_iter().for_each(|part| take(part, out)),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 binds.iter_mut().for_each(|(_, init)| take(init, out));
@@ -333,6 +356,7 @@ impl<'gc> Core<'gc> {
         match self {
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
             Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body) => out.push(body),
+            Core::Unfolded(unfolded) => out.push(&unfolded.body),
             Core::If(test, consequent, other) => out.extend([&**test, &**consequent, &**other]),
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 out.extend(binds.iter().map(|(_, init)| init));
@@ -355,6 +379,131 @@ impl<'gc> Core<'gc> {
             }
             Core::Intrinsic(_, args, _) | Core::ApplyIntrinsic(_, args, _) => out.extend(args.iter()),
         }
+    }
+
+    /// Pushes the child expressions of `self` onto `out`, in the order of [`Core::parts`].
+    pub(crate) fn parts_mut<'c>(&'c mut self, out: &mut std::vec::Vec<&'c mut Self>) {
+        match self {
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(_) => {}
+            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body) => out.push(body),
+            Core::Unfolded(unfolded) => out.push(&mut unfolded.body),
+            Core::If(test, consequent, other) => out.extend([&mut **test, &mut **consequent, &mut **other]),
+            Core::Let(binds, body) | Core::Letrec(binds, body) => {
+                out.extend(binds.iter_mut().map(|(_, init)| init));
+                out.push(body);
+            }
+            Core::Set(_, value) | Core::SetGlobal(_, value, _) => out.push(value),
+            Core::App(function, args, _) => {
+                out.push(function);
+                out.extend(args.iter_mut());
+            }
+            Core::Lambda(lambda) => out.push(&mut lambda.body),
+            Core::CaseLambda(case) => out.extend(case.clauses.iter_mut().map(|clause| &mut *clause.body)),
+            Core::OptionalLambda(lambda) => {
+                out.extend(lambda.params.iter_mut().filter_map(|formal| formal.default.as_mut()));
+                out.push(&mut lambda.body);
+            }
+            Core::KeywordApp(function, args, _) => {
+                out.push(function);
+                out.extend(args.iter_mut().map(|arg| &mut arg.value));
+            }
+            Core::Intrinsic(_, args, _) | Core::ApplyIntrinsic(_, args, _) => out.extend(args.iter_mut()),
+        }
+    }
+
+    /// Returns a copy of `self`. Unlike `clone`, it copies one node at a time, so a deep expression cannot overflow the stack.
+    pub(crate) fn copy(&self) -> Self {
+        let mut root = self.shallow();
+        let (mut sources, mut targets) = (Vec::new(), Vec::new());
+        let mut todo = vec![(self, &mut root)];
+        while let Some((source, target)) = todo.pop() {
+            source.parts(&mut sources);
+            target.parts_mut(&mut targets);
+            for (source, target) in sources.drain(..).zip(targets.drain(..)) {
+                *target = source.shallow();
+                todo.push((source, target));
+            }
+        }
+        root
+    }
+
+    /// Returns a copy of this node alone. Each of its child expressions is `#<void>` in the copy. See [`Core::copy`].
+    fn shallow(&self) -> Self {
+        fn void<'gc>() -> Box<Core<'gc>> {
+            Box::new(Core::Quote(Value::VOID))
+        }
+        fn voids<'gc>(count: usize) -> Vec<Core<'gc>> {
+            (0..count).map(|_| Core::Quote(Value::VOID)).collect()
+        }
+        fn lambda<'gc>(lambda: &Lambda<'gc>) -> Lambda<'gc> {
+            Lambda { id: lambda.id, optional: lambda.optional, params: lambda.params.clone(), rest: lambda.rest, body: void(), name: lambda.name, at: lambda.at }
+        }
+        match self {
+            Core::Quote(value) => Core::Quote(*value),
+            Core::Ref(place) => Core::Ref(*place),
+            Core::Import(import) => Core::Import(*import),
+            Core::Global(name, span) => Core::Global(*name, *span),
+            Core::Continue(label) => Core::Continue(*label),
+            Core::Loop(label, _) => Core::Loop(*label, void()),
+            Core::Block(label, _) => Core::Block(*label, void()),
+            Core::Break(label, _) => Core::Break(*label, void()),
+            Core::Unfolded(unfolded) => Core::Unfolded(Unfolded { name: unfolded.name, origin: unfolded.origin, body: void(), at: unfolded.at }),
+            Core::If(..) => Core::If(void(), void(), void()),
+            Core::Let(binds, _) => Core::Let(binds.iter().map(|&(var, _)| (var, Core::Quote(Value::VOID))).collect(), void()),
+            Core::Letrec(binds, _) => Core::Letrec(binds.iter().map(|&(var, _)| (var, Core::Quote(Value::VOID))).collect(), void()),
+            Core::Set(place, _) => Core::Set(*place, void()),
+            Core::SetGlobal(name, _, span) => Core::SetGlobal(*name, void(), *span),
+            Core::App(_, args, at) => Core::App(void(), voids(args.len()), *at),
+            Core::Lambda(this) => Core::Lambda(lambda(this)),
+            Core::CaseLambda(case) => Core::CaseLambda(CaseLambda { id: case.id, clauses: case.clauses.iter().map(lambda).collect(), name: case.name, at: case.at }),
+            Core::OptionalLambda(optional) => {
+                let mut params = Vec::with_capacity(optional.params.len());
+                for formal in &optional.params {
+                    let default = formal.default.as_ref().map(|_| Core::Quote(Value::VOID));
+                    params.push(Formal { var: formal.var, keyword: formal.keyword, default });
+                }
+                Core::OptionalLambda(OptionalLambda { id: optional.id, params, rest: optional.rest, body: void(), name: optional.name, at: optional.at })
+            }
+            Core::KeywordApp(_, args, at) => {
+                let args = args.iter().map(|arg| Arg { keyword: arg.keyword, value: Core::Quote(Value::VOID) }).collect();
+                Core::KeywordApp(void(), args, *at)
+            }
+            Core::Intrinsic(prim, args, at) => Core::Intrinsic(*prim, voids(args.len()), *at),
+            Core::ApplyIntrinsic(prim, args, at) => Core::ApplyIntrinsic(*prim, voids(args.len()), *at),
+        }
+    }
+
+    /// Returns the smallest variable number and the smallest lambda ID that `self` does not use.
+    pub(crate) fn unused(&self) -> (u32, u32) {
+        fn above(var: Var) -> u32 {
+            var.0.saturating_add(1)
+        }
+        let (mut vars, mut lambdas) = (0, 0);
+        let mut todo = vec![self];
+        while let Some(core) = todo.pop() {
+            match core {
+                Core::Loop(label, _) | Core::Block(label, _) => vars = vars.max(above(*label)),
+                Core::Let(binds, _) | Core::Letrec(binds, _) => vars = binds.iter().fold(vars, |most, &(var, _)| most.max(above(var))),
+                Core::Lambda(lambda) => {
+                    lambdas = lambdas.max(lambda.id.saturating_add(1));
+                    vars = lambda.params.iter().chain(&lambda.rest).fold(vars, |most, &var| most.max(above(var)));
+                }
+                Core::CaseLambda(case) => {
+                    lambdas = lambdas.max(case.id.saturating_add(1));
+                    for clause in &case.clauses {
+                        lambdas = lambdas.max(clause.id.saturating_add(1));
+                        vars = clause.params.iter().chain(&clause.rest).fold(vars, |most, &var| most.max(above(var)));
+                    }
+                }
+                Core::OptionalLambda(lambda) => {
+                    lambdas = lambdas.max(lambda.id.saturating_add(1));
+                    vars = lambda.params.iter().map(|formal| formal.var).chain(lambda.rest).fold(vars, |most, var| most.max(above(var)));
+                }
+                _ => {}
+            }
+            core.parts(&mut todo);
+        }
+        (vars, lambdas)
     }
 
     /// Pushes onto `out` the name of each module variable that `self` assigns by name, with [`Core::SetGlobal`].
@@ -510,6 +659,8 @@ fn to_l5<'a, 'gc>(
     unit: Option<&module::Unit<'_, 'gc>>,
     inline: &mut Option<(module::Inline, bool)>,
 ) -> Result<l5::Program<'a, 'gc>, CompileError> {
+    let unfolded = unfold::unfold(mc, core, unit)?;
+    let core = unfolded.as_ref().unwrap_or(core);
     // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
     ir::l1::scope(|mut l1| {
         let (root, supply, plain) = lower::lower(mc, &mut l1, core, names, slot_names, unit)?;

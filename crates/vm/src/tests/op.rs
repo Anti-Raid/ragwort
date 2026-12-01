@@ -19,7 +19,15 @@ fn text<'gc>(mc: &Mutation<'gc>, content: &str) -> Value<'gc> {
 /// Executes `op.step(cx)` out of line (`#[inline(never)]`). In debug builds, inlining `step` causes every intrinsic implementation's stack frame to accumulate on the caller's stack, causing stack overflow in tests executing long operation sequences.
 #[inline(never)]
 fn step<'gc>(op: Op, cx: &mut Context<'_, 'gc>) -> Result<Control, Fault> {
-    op.step(cx)
+    op.step(cx, &mut 100)
+}
+
+/// Executes `op` as [`step`] does and returns how far it moved the program counter. A jump moves it.
+#[inline(never)]
+fn jumped<'gc>(op: Op, cx: &mut Context<'_, 'gc>) -> Result<isize, Fault> {
+    let mut pc = 100;
+    assert_eq!(op.step(cx, &mut pc)?, Control::Next);
+    Ok(pc as isize - 100)
 }
 
 #[test]
@@ -31,7 +39,7 @@ fn steps_run_against_the_frame() {
         let vectors = Vectors::new(mc);
         let constants = Constants::of(vectors.immutable_from_slice(&[fix(7)]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[Value::TRUE]).unwrap().items(mc);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), upvalues, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 } };
+        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), upvalues, variables: None, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 } };
 
         assert_eq!(step(Op::LoadConst { dst: 0, index: 0 }, &mut cx), Ok(Control::Next));
         assert_eq!(step(Op::Move { dst: 1, src: 0 }, &mut cx), Ok(Control::Next));
@@ -42,21 +50,12 @@ fn steps_run_against_the_frame() {
         assert_eq!(step(Op::Move { dst: 1, src: 0 }, &mut cx), Ok(Control::Next));
 
         frame.set(2, Value::FALSE);
-        assert_eq!(step(Op::JumpIfFalse { test: 1, offset: 5 }, &mut cx), Ok(Control::Next));
-        assert_eq!(step(Op::JumpIfFalse { test: 2, offset: -3 }, &mut cx), Ok(Control::Jump(-3)));
-        assert_eq!(step(Op::Jump { offset: 9 }, &mut cx), Ok(Control::Jump(9)));
-        assert_eq!(
-            step(Op::BranchIntrinsic1 { a: 2, intrinsic: Intrinsic::IsBoolean, branch_if: true, offset: 4 }, &mut cx),
-            Ok(Control::Jump(4))
-        );
-        assert_eq!(
-            step(Op::BranchIntrinsic1 { a: 2, intrinsic: Intrinsic::IsBoolean, branch_if: false, offset: 4 }, &mut cx),
-            Ok(Control::Next)
-        );
-        assert_eq!(
-            step(Op::BranchIntrinsic2 { a: 0, b: 1, intrinsic: Intrinsic::Eq, branch_if: true, offset: -2 }, &mut cx),
-            Ok(Control::Jump(-2))
-        );
+        assert_eq!(jumped(Op::JumpIfFalse { test: 1, offset: 5 }, &mut cx), Ok(0));
+        assert_eq!(jumped(Op::JumpIfFalse { test: 2, offset: -3 }, &mut cx), Ok(-3));
+        assert_eq!(jumped(Op::Jump { offset: 9 }, &mut cx), Ok(9));
+        assert_eq!(jumped(Op::BranchIntrinsic1 { a: 2, intrinsic: Intrinsic::IsBoolean, branch_if: true, offset: 4 }, &mut cx), Ok(4));
+        assert_eq!(jumped(Op::BranchIntrinsic1 { a: 2, intrinsic: Intrinsic::IsBoolean, branch_if: false, offset: 4 }, &mut cx), Ok(0));
+        assert_eq!(jumped(Op::BranchIntrinsic2 { a: 0, b: 1, intrinsic: Intrinsic::Eq, branch_if: true, offset: -2 }, &mut cx), Ok(-2));
         assert_eq!(
             step(Op::CallIntrinsic2 { dst: 4, a: 0, b: 1, intrinsic: Intrinsic::Add }, &mut cx),
             Ok(Control::Next)
@@ -107,7 +106,7 @@ fn malformed_bytecode_faults() {
         let vectors = Vectors::new(mc);
         let constants = Constants::of(vectors.immutable_from_slice(&[]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[]).unwrap().items(mc);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), upvalues, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 } };
+        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), upvalues, variables: None, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 } };
         frame.set(0, fix(1));
         let requests = [
             Op::CallRequest { base: 1, args: 1, request: Request::WithMark },
@@ -147,7 +146,7 @@ fn closures_capture_registers_upvalues_and_each_other() {
         let stray = code(mc, &[Capture::Upvalue(9)]);
         let constants = Constants::of(vectors.immutable_from_slice(&[fix(7), even, odd, stray]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[fix(11)]).unwrap().items(mc);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), upvalues, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 } };
+        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), upvalues, variables: None, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 } };
 
         frame.set(0, fix(5));
         assert_eq!(step(Op::NewClosure { dst: 1, count: 2, code: 1 }, &mut cx), Ok(Control::Next));
@@ -178,7 +177,7 @@ fn with_frame(f: impl for<'s, 'gc> FnOnce(&mut Context<'s, 'gc>)) {
         let vectors = Vectors::new(mc);
         let constants = Constants::of(vectors.immutable_from_slice(&[]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[]).unwrap().items(mc);
-        f(&mut Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), upvalues, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 } });
+        f(&mut Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), upvalues, variables: None, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 } });
     });
 }
 
@@ -187,7 +186,7 @@ fn intrinsics_run_in_place() {
     with_frame(|cx| {
         let (mc, frame) = (cx.mc, cx.frame);
         fn call(cx: &mut Context<'_, '_>, base: u8, args: u8, intrinsic: Intrinsic) -> Result<Control, Fault> {
-            Op::CallIntrinsic { base, args, intrinsic }.step(cx)
+            Op::CallIntrinsic { base, args, intrinsic }.step(cx, &mut 0)
         }
         (0..3).for_each(|i| frame.set(10 + i, fix(i64::from(i) + 1)));
         assert_eq!(call(cx, 10, 3, Intrinsic::Add), Ok(Control::Next));
@@ -234,7 +233,7 @@ fn intrinsics_run_in_place() {
         assert_eq!(call(cx, 26, 2, Intrinsic::SetBox), Err(Fault::WrongType));
 
         let tail = Op::TailCallIntrinsic { base: 10, args: 2, intrinsic: Intrinsic::Add };
-        assert_eq!(tail.step(cx), Ok(Control::Return));
+        assert_eq!(tail.step(cx, &mut 0), Ok(Control::Return));
         assert_eq!(cx.acc, fix(3));
 
         assert_eq!(call(cx, 10, 2, Intrinsic::Car), Err(Fault::Malformed));
@@ -249,7 +248,7 @@ fn equality_goes_as_deep_as_it_should() {
         fn test<'gc>(cx: &mut Context<'_, 'gc>, intrinsic: Intrinsic, left: Value<'gc>, right: Value<'gc>) -> bool {
             cx.frame.set(27, left);
             cx.frame.set(28, right);
-            Op::CallIntrinsic { base: 27, args: 2, intrinsic }.step(cx).unwrap();
+            Op::CallIntrinsic { base: 27, args: 2, intrinsic }.step(cx, &mut 0).unwrap();
             cx.acc == Value::TRUE
         }
         let (eqv, equal) = (Intrinsic::Eqv, Intrinsic::Equal);
@@ -379,14 +378,14 @@ fn equality_goes_as_deep_as_it_should() {
         cx.fuel = Fuel { run: 3, rest: 6 };
         frame.set(27, vector(mc, &items));
         frame.set(28, vector(mc, &items));
-        assert_eq!(Op::CallIntrinsic { base: 27, args: 2, intrinsic: equal }.step(cx), Err(Fault::OutOfFuel));
+        assert_eq!(Op::CallIntrinsic { base: 27, args: 2, intrinsic: equal }.step(cx, &mut 0), Err(Fault::OutOfFuel));
         cx.fuel = Fuel { run: u64::MAX, rest: 0 };
 
         frame.set(29, boxed(mc, fix(1)));
         frame.set(30, list(mc, &[]));
-        Op::CallIntrinsic { base: 29, args: 1, intrinsic: Intrinsic::IsBox }.step(cx).unwrap();
+        Op::CallIntrinsic { base: 29, args: 1, intrinsic: Intrinsic::IsBox }.step(cx, &mut 0).unwrap();
         assert_eq!(cx.acc, Value::TRUE);
-        Op::CallIntrinsic { base: 30, args: 1, intrinsic: Intrinsic::IsBox }.step(cx).unwrap();
+        Op::CallIntrinsic { base: 30, args: 1, intrinsic: Intrinsic::IsBox }.step(cx, &mut 0).unwrap();
         assert_eq!(cx.acc, Value::FALSE);
     });
 }
@@ -397,7 +396,7 @@ fn a_load_takes_exactly_one_value() {
         let (mc, frame) = (cx.mc, cx.frame);
         // Every instruction is executed through this one `step` function, so the test contains a single copy of the inlined `Op::step`.
         fn step(cx: &mut Context<'_, '_>, op: Op) -> Result<Control, Fault> {
-            op.step(cx)
+            op.step(cx, &mut 0)
         }
         fn call(cx: &mut Context<'_, '_>, base: u8, args: u8, intrinsic: Intrinsic) -> Result<Control, Fault> {
             step(cx, Op::CallIntrinsic { base, args, intrinsic })
