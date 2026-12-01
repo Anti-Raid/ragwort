@@ -6,6 +6,8 @@
 (%define string? (%lambda (x) (%intrinsic string? x)))
 (%define string-length (%lambda (s) (%intrinsic string-length s)))
 (%define string-append (%lambda xs (%apply-intrinsic string-append xs)))
+; `to-string` returns `x` as `display` writes it. The library has no printer of its own, so it writes with the arena's printer.
+(%define to-string (%lambda (x) #~"{x}"))
 (%define substring (%lambda (s start . end) (%apply-intrinsic substring s start end)))
 (%define string-ref (%lambda (s k) (%intrinsic string-ref s k)))
 (%define string=? (%lambda (s . ss) (%apply-intrinsic string=? s ss)))

@@ -554,11 +554,11 @@ pub(super) fn compare_strings<'gc>(mc: &Mutation<'gc>, op: Intrinsic, xs: impl I
     Ok(so_far)
 }
 
-/// Joins `parts` into one string. A part that is not a string is written as text by the printer that `printer` holds. See
-/// [`crate::printer`].
+/// Joins `parts` into one string. A part that is not a string is written as text by the printer that `printer` holds, or by the arena's
+/// printer if `printer` is `#f`. See [`crate::printer`].
 pub(super) fn string_interpolate<'gc>(mc: &Mutation<'gc>, printer: Value<'gc>, parts: impl ExactSizeIterator<Item = Value<'gc>>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     let printer = if printer.is_false() {
-        None
+        crate::printer::of_arena(mc)
     } else {
         Some(crate::printer::of(mc, printer).ok_or(Fault::WrongType)?)
     };

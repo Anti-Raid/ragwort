@@ -25,7 +25,8 @@ fn arena_of(bytes: usize) -> Arena {
         let mut libraries = Value::NULL;
         for (name, source) in LIBRARIES {
             let session = SyntaxSession::named(mc, name, source).unwrap();
-            let loaded = ragwort_native::load(mc, symbols, name, &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut NoModules).unwrap();
+            // The libraries have no printer, as modules-core builds them.
+            let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut NoModules).unwrap();
             for thunk in loaded.thunks {
                 run(mc, thunk).unwrap();
             }
@@ -3553,7 +3554,7 @@ fn interpolated_strings_display_their_values() {
     assert_eq!(eval(r#"(define v (vector 1 2)) (vector-set! v 1 v) #~"{v}""#), r##""#0=#(1 #0#)""##);
 }
 
-/// A module without a printer can join strings only.
+/// A module without a printer writes values with the arena's printer. In an arena without one, it can join strings only.
 #[test]
 fn without_a_printer_only_strings_can_be_interpolated() {
     arena().mutate(|mc| {
@@ -3564,7 +3565,20 @@ fn without_a_printer_only_strings_can_be_interpolated() {
         run(mc, define).unwrap();
         assert_eq!(show(mc, run(mc, strings).unwrap()), r#""a x""#);
         assert_eq!(run(mc, number), Err(Fault::WrongType));
+        ragwort_vm::printer::set_arena(mc, &ragwort_printer_scheme::PRINTER).unwrap();
+        assert_eq!(show(mc, run(mc, number).unwrap()), r#""b 1""#);
     });
+}
+
+/// The prelude has no printer, so `to-string` writes with the arena's printer. A string comes back as it is.
+#[test]
+fn to_string_writes_with_the_arenas_printer() {
+    let mut arena = arena();
+    assert_eq!(eval_in(&mut arena, r#"(to-string "s")"#), Ok(Ok(r#""s""#.to_string())));
+    assert_eq!(eval_in(&mut arena, "(to-string 1)"), Ok(Err(Fault::WrongType)));
+    arena.mutate(|mc| ragwort_vm::printer::set_arena(mc, &ragwort_printer_scheme::PRINTER).unwrap());
+    let text = r#"(list (to-string (list 1 'a "s" #\c)) (map to-string (list 2 #t)) (let ([s "same"]) (eq? s (to-string s))))"#;
+    assert_eq!(eval_in(&mut arena, text), Ok(Ok(r##"("(1 a s c)" ("2" "#t") #t)"##.to_string())));
 }
 
 /// The vector holds one long string many times. So it is small, but its text would be about 100 MB. Printing it stops when the text

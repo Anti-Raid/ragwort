@@ -74,6 +74,24 @@ fn value_roots_keep_objects_and_hold_the_rest() {
     assert_eq!(other.mutate(|mc| five.get(mc).err()), Some(ForeignRoot));
 }
 
+/// The printer's root is apart from the program's roots, and it keeps its object as they do.
+#[test]
+fn the_printer_root_keeps_its_object_apart_from_the_program_roots() {
+    let mut arena = Arena::new(1 << 20, 1);
+    arena.mutate(|mc| {
+        assert_eq!(mc.printer(), Value::NULL);
+        mc.set_root(0, Value::fixnum(1).unwrap());
+        mc.set_printer(Value::object(mc, Node::new(mc, 7, None).unwrap()));
+    });
+    arena.set_evacuate_all(true);
+    arena.collect();
+    assert_eq!(arena.objects(), 1);
+    arena.mutate(|mc| {
+        assert_eq!(mc.root(0).as_fixnum(), Some(1));
+        assert_eq!(mc.printer().downcast::<Node>(mc).unwrap().n(mc), 7);
+    });
+}
+
 #[test]
 fn handles_keep_objects_across_collections_and_moves() {
     let mut arena = Arena::new(1 << 20, 1);

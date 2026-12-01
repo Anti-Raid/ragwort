@@ -341,8 +341,9 @@ named! {
         /// shared immutable representations for long strings to avoid copying.
         StringAppend = ("string-append", any(TRUTHY)),
         /// `(string-interpolate printer part ...)`: joins the parts into one string. A part that is a string is used as it is. The
-        /// printer writes any other part as text, as `display` does. `printer` is `#f` for a language without one. Then every part
-        /// must be a string. The expander writes it for an interpolated string. See [`crate::printer`].
+        /// printer writes any other part as text, as `display` does. `printer` is `#f` for code compiled without one. Then the
+        /// arena's printer writes the parts, or every part must be a string if the arena has none. The expander writes it for an
+        /// interpolated string. See [`crate::printer`].
         StringInterpolate = ("string-interpolate", any(TRUTHY)),
         /// `(substring s start [end])`: extracts a substring of `s` over index range `[start, end)`
         /// (defaulting `end` to the length of `s`). `start` and `end` are character indices or string cursors.

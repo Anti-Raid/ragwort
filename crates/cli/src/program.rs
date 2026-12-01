@@ -466,12 +466,20 @@ fn run(arena: &mut Arena, machine: &mut Option<Machine>, thunk: &ValueRoot, mut 
     }
 }
 
+/// Sets Scheme's printer as the arena's printer, once `started` has set up the arena. Code without a printer of its own, such as the libraries
+/// of Scheme, writes values with it.
+fn with_printer<T>(mc: &Mutation<'_>, started: Result<T, String>) -> Result<T, String> {
+    let started = started?;
+    ragwort_vm::printer::set_arena(mc, &ragwort_printer_scheme::PRINTER).map_err(|_| OUT_OF_MEMORY.to_string())?;
+    Ok(started)
+}
+
 impl Program {
     /// Creates a program with a memory limit of `heap` bytes. Its code can require the modules of `dirs`, and none of them is loaded yet.
     pub fn new(heap: usize, dirs: Vec<ModuleDir>) -> Result<Self, Vec<String>> {
         let mut arena = Arena::new(heap, 0);
         let mut modules = Modules { dirs, loaded: Vec::new(), wanted: None, errors: Vec::new(), listing: None };
-        let (symbols, built) = arena.mutate(|mc| start(mc, &mut modules)).map_err(|message| vec![message])?;
+        let (symbols, built) = arena.mutate(|mc| with_printer(mc, start(mc, &mut modules))).map_err(|message| vec![message])?;
         let mut machine = None;
         for thunk in &built.thunks {
             run(&mut arena, &mut machine, thunk, None).map_err(|message| vec![format!("the libraries of Scheme: {message}")])?;
@@ -589,7 +597,7 @@ impl Program {
     pub fn from_image(heap: usize, dirs: Vec<ModuleDir>, bytes: &[u8]) -> Result<Self, Vec<String>> {
         let mut arena = Arena::new(heap, 0);
         let mut modules = Modules { dirs, loaded: Vec::new(), wanted: None, errors: Vec::new(), listing: None };
-        let (symbols, scheme_module) = arena.mutate(|mc| restore(mc, bytes, &mut modules)).map_err(|message| vec![message])?;
+        let (symbols, scheme_module) = arena.mutate(|mc| with_printer(mc, restore(mc, bytes, &mut modules))).map_err(|message| vec![message])?;
         let repl = modules.loaded.iter().find(|(name, _)| name == hosts::NAME).map(|(_, module)| module.clone());
         let Some(repl) = repl else { return Err(vec![format!("an image without the `{}` module", hosts::NAME)]) };
         Ok(Self { arena, symbols, scheme_module, modules, inputs: vec![repl], required: Vec::new(), machine: None })

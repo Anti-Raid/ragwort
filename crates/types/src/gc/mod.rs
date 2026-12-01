@@ -1860,8 +1860,8 @@ impl Arena {
             low: Cell::new(1),
             next: Cell::new(TYPES - 1),
             cache: [const { Cell::new(None) }; 64],
-            // One more root, after the program's roots, holds the arena's intern table.
-            roots: vec![Cell::new(Value::NULL.word); roots + 1].into_boxed_slice(),
+            // Two more roots, after the program's roots, hold the arena's printer and its intern table.
+            roots: vec![Cell::new(Value::NULL.word); roots + RESERVED_ROOTS].into_boxed_slice(),
             stacks: RefCell::new(Vec::new()),
             handles: RefCell::new(Vec::new()),
             rooted: Rc::new(RootTable::new(id)),
@@ -1887,7 +1887,7 @@ impl Arena {
         if let Some(boxed) = meta.descs.get_or_grow(0) {
             boxed.set(Some(&Boxed::DESC));
         }
-        meta.budget.force((roots + 1) * 8);
+        meta.budget.force((roots + RESERVED_ROOTS) * 8);
         Ok(Self { memory, meta })
     }
 
@@ -2248,12 +2248,25 @@ impl<'gc> Mutation<'gc> {
 
     pub fn root(&self, index: usize) -> Value<'gc> {
         let roots = &self.heap.m.roots;
-        Value::from_bits(roots[..roots.len() - 1][index].get())
+        Value::from_bits(roots[..roots.len() - RESERVED_ROOTS][index].get())
     }
 
     pub fn set_root(&self, index: usize, value: Value<'gc>) {
         let roots = &self.heap.m.roots;
-        roots[..roots.len() - 1][index].set(value.word);
+        roots[..roots.len() - RESERVED_ROOTS][index].set(value.word);
+    }
+
+    /// Returns the arena's printer: the value that [`Mutation::set_printer`] stored, or `()` if none was stored. The VM gives the value
+    /// its meaning. Code compiled without a printer of its own writes values with it.
+    pub fn printer(&self) -> Value<'gc> {
+        let roots = &self.heap.m.roots;
+        Value::from_bits(roots[roots.len() - RESERVED_ROOTS].get())
+    }
+
+    /// Stores the arena's printer. See [`Mutation::printer`].
+    pub fn set_printer(&self, value: Value<'gc>) {
+        let roots = &self.heap.m.roots;
+        roots[roots.len() - RESERVED_ROOTS].set(value.word);
     }
 
     /// Returns the root that holds the arena's intern table, once the table exists.
@@ -2365,6 +2378,9 @@ impl<'gc> Mutation<'gc> {
         self.heap.m.budget.limit()
     }
 }
+
+/// The roots after the program's roots: the arena's printer, then its intern table.
+const RESERVED_ROOTS: usize = 2;
 
 /// Returns the index in `Meta::cache` for `type_id`. A `TypeId` is already a hash, so the index comes from the bits that the `TypeId`'s `Hash` impl writes, with no further mixing.
 #[inline]

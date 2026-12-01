@@ -6,6 +6,8 @@
 //!
 //! - `(string-interpolate printer part ...)` joins the parts into one string. A part that is a string is used as it is. The printer writes
 //!   any other part as text.
+//! - Code compiled without a printer, such as a library that belongs to no language, passes `#f`. It then uses the arena's printer, which
+//!   the embedder sets with [`set_arena`]. Without that, every part must be a string.
 //! - The printed text is limited. Its limit is the smallest of the longest string, the room left in the arena's budget, and the text that
 //!   the remaining fuel pays for. Text past the limit fails with out of fuel, out of memory or too long, after whichever limit it hit. The VM
 //!   charges fuel for the bytes printed. So a printer is safe even if it charges nothing itself.
@@ -32,6 +34,17 @@ pub struct PrinterDef {
 /// Returns a new [`Printer`] object for `printer`. Code holds it as a constant.
 pub fn new<'gc>(mc: &Mutation<'gc>, printer: &'static PrinterDef) -> Result<Value<'gc>, ragwort_types::gc::OutOfMemory> {
     Ok(Value::object(mc, Printer::new(mc, mc.frozen(printer)?)?))
+}
+
+/// Sets the arena's printer. Code compiled without a printer of its own writes values with it.
+pub fn set_arena<'gc>(mc: &Mutation<'gc>, printer: &'static PrinterDef) -> Result<(), ragwort_types::gc::OutOfMemory> {
+    mc.set_printer(new(mc, printer)?);
+    Ok(())
+}
+
+/// Returns the arena's printer, if the embedder set one with [`set_arena`].
+pub fn of_arena<'gc>(mc: &Mutation<'gc>) -> Option<&'static PrinterDef> {
+    of(mc, mc.printer())
 }
 
 /// Returns the printer that `value` holds, if `value` is a [`Printer`] object.

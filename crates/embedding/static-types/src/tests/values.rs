@@ -19,7 +19,7 @@ fn arena() -> Arena {
         let mut libraries = gc::Value::NULL;
         for (name, source) in LIBRARIES {
             let session = SyntaxSession::named(mc, name, source).unwrap();
-            let loaded = ragwort_native::load(mc, symbols, name, &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut NoModules).unwrap();
+            let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut NoModules).unwrap();
             for thunk in loaded.thunks {
                 run(mc, thunk);
             }

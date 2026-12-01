@@ -94,7 +94,7 @@ fn arena() -> Arena {
         let mut libraries = Value::NULL;
         for (name, source) in LIBRARIES {
             let session = SyntaxSession::named(mc, name, source).expect("session");
-            let loaded = ragwort_native::load(mc, symbols, name, &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut NoModules).expect("a library");
+            let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut NoModules).expect("a library");
             for thunk in loaded.thunks {
                 run(mc, thunk);
             }
