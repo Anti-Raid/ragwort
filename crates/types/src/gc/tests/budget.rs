@@ -359,6 +359,36 @@ fn a_nearly_full_heap_is_collected_in_slices() {
     assert!(arena.peak() <= limit - limit / 16, "peak {} of {limit}: the reserve was drawn on", arena.peak());
 }
 
+/// The same, when the steps also make bursts of short-lived objects. A minor collection keeps the pages they emptied for new objects. Most
+/// of what the steps keep is frozen values, which are not stored in pages, so those pages are no room for them.
+#[test]
+fn a_nearly_full_heap_of_frozen_values_is_collected_in_slices() {
+    let limit = 8 << 20;
+    let mut arena = Arena::new(limit, 1);
+    arena.mutate(|mc| mc.set_root(0, Value::object(mc, GcVec::<slot::Value>::new(mc).unwrap().head())));
+    let live = 2500;
+    for i in 0..20_000usize {
+        arena
+            .step(|mc| {
+                let table = GcVec::<slot::Value>::of(mc.root(0).downcast(mc).unwrap());
+                let entry = Value::object(mc, Bytes::new(mc, mc.frozen_owning(Box::from([0u8; 2000]), 2000).unwrap()).unwrap());
+                if i % 500 == 0 {
+                    for _ in 0..40_000 {
+                        pair(mc, Value::NULL, Value::NULL).unwrap();
+                    }
+                }
+                if table.len(mc) < live {
+                    table.push(mc, entry).unwrap();
+                } else {
+                    table.set(mc, i * 7919 % live, entry);
+                }
+            })
+            .unwrap();
+    }
+    assert!(arena.collections().0 > 5, "{:?}", arena.collections());
+    assert!(arena.peak() <= limit - limit / 16, "peak {} of {limit}: the reserve was drawn on", arena.peak());
+}
+
 /// Frozen values count toward the start of a minor collection, as objects do. So short-lived frozen values held by small
 /// objects are freed long before the arena nears its limit.
 #[test]
