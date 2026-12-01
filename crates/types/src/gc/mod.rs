@@ -1616,8 +1616,6 @@ struct Meta {
     to_end: Cell<usize>,
     /// Bytes allocated since the last collection.
     young: Cell<usize>,
-    /// The share of frozen values in the bytes allocated before the last collection, in 1024ths. See [`Meta::room`].
-    frozen_share: Cell<usize>,
     /// The number of pages that held an object when they were last swept.
     occupied: Cell<usize>,
     /// The pages allocated into since the allocator was last reset. Only these pages can hold young objects.
@@ -1739,28 +1737,9 @@ impl Meta {
     /// Returns the bytes that steps can allocate before they draw on the reserve. Committed pages that hold no object
     /// do not count as used, because they are kept for new objects to fill. The objects allocated since the
     /// last sweep do count, because they fill those pages.
-    ///
-    /// Frozen values are not stored in pages, so the free pages are no room for them. The steps are taken to allocate frozen values in the share
-    /// they did before the last collection. If that share is `f` and the budget has `room` bytes left, the frozen values reach the reserve once
-    /// the steps have allocated `room / f` bytes, even if the pages still have space.
     fn room(&self) -> usize {
         let pages = (self.committed.get() - self.occupied.get().min(self.committed.get())) * PAGE_COST;
-        let with_pages = self.budget.room_past(self.budget.used().saturating_sub(pages) + self.young.get());
-        let share = self.frozen_share.get();
-        if share == 0 {
-            return with_pages;
-        }
-        with_pages.min(self.budget.room_past(self.budget.used()) * 1024 / share)
-    }
-
-    /// Notes the share of frozen values in the bytes allocated since the last collection. It runs as a collection starts sweeping, before the
-    /// counts are reset. A collection with nothing allocated before it keeps the share of the one before.
-    fn note_frozen_share(&self) {
-        let frozen = self.frozen.young_bytes();
-        let total = frozen + self.young.get();
-        if total > 0 {
-            self.frozen_share.set(frozen * 1024 / total);
-        }
+        self.budget.room_past(self.budget.used().saturating_sub(pages) + self.young.get())
     }
 
     /// Lowers the count of pages handed out, so that it ends at the last page still committed. The pages after it are handed out again as fresh pages.
@@ -1863,7 +1842,6 @@ impl Arena {
             to_cursor: Cell::new(0),
             to_end: Cell::new(0),
             young: Cell::new(0),
-            frozen_share: Cell::new(0),
             occupied: Cell::new(0),
             young_pages: PageSet::new(count),
             dirty_pages: PageSet::new(count),
@@ -2902,7 +2880,6 @@ impl<'a> Heap<'a> {
         self.drain(&mut work, usize::MAX);
         self.trace_ephemerons(&mut work);
         self.clear_weaks(&mut work);
-        self.m.note_frozen_share();
         self.m.frozen.sweep_young();
         work.holders.clear();
         work.weak_runs.clear();
@@ -3026,7 +3003,6 @@ impl<'a> Heap<'a> {
             self.evacuate(work);
             meta.evacuations.set(meta.evacuations.get() + 1);
         }
-        meta.note_frozen_share();
         meta.frozen.sweep_all();
         self.sweep_hosts();
         for (index, page) in self.pages(0..meta.used.get()).enumerate() {
