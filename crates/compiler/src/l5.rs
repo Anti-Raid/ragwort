@@ -17,6 +17,10 @@
 //! block before the guard goes to. It starts with [`Inst::Caught`], which receives the raised value. The VM goes there when a raise
 //! in the body is caught. So the handler can read only values made before the guard, and the register allocator keeps those values
 //! in place across the whole body.
+//!
+//! A variable that is bound outside the body and assigned in it has a *home* there: a value made by [`Inst::Pin`] before the guard.
+//! Each assignment in the body also writes the new value to the home with [`Inst::Store`]. The handler reads the variable from the
+//! home, so it sees the value that the variable had at the raise.
 
 use std::fmt;
 use std::iter;
@@ -127,6 +131,10 @@ pub(crate) enum Inst<'a, 'gc> {
     /// Receives the value that a guard caught. It is the first instruction of the guard's handler. `winders` holds the
     /// `dynamic-wind` state at the start of the guard. It is `None` if the body makes no call, as then the state cannot change.
     Caught { dst: Val, winders: Option<Val> },
+    /// Copies `src` to `dst`, the home of a variable in a guard's body.
+    Pin { dst: Val, src: Val },
+    /// Writes the value `operands[1]` to the home `operands[0]`. It defines no value.
+    Store { operands: [Val; 2] },
 }
 
 /// The specification for instantiating a closure: the index of its underlying [`Function`] in the
@@ -160,8 +168,9 @@ pub(crate) enum End<'a> {
 impl Inst<'_, '_> {
     pub(crate) fn defs(&self) -> &[Val] {
         match self {
-            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } => std::slice::from_ref(dst),
+            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } => std::slice::from_ref(dst),
             Inst::Closures { dsts, .. } => dsts,
+            Inst::Store { .. } => &[],
         }
     }
 
@@ -176,6 +185,8 @@ impl Inst<'_, '_> {
         match self {
             Inst::Const(..) | Inst::Upvalue(..) => {}
             Inst::Caught { winders, .. } => winders.iter().for_each(|&value| visit(value)),
+            Inst::Pin { src, .. } => visit(*src),
+            Inst::Store { operands } => operands.iter().for_each(|&value| visit(value)),
             Inst::Prim { args, .. } => args.iter().for_each(|&value| visit(value)),
             Inst::Call { f: callee, args, .. } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
             Inst::Closures { codes, .. } => {
@@ -193,6 +204,8 @@ impl Inst<'_, '_> {
         match self {
             Inst::Const(..) | Inst::Upvalue(..) => {}
             Inst::Caught { winders, .. } => winders.iter_mut().for_each(visit),
+            Inst::Pin { src, .. } => visit(src),
+            Inst::Store { operands } => operands.iter_mut().for_each(visit),
             Inst::Prim { args, .. } => args.iter_mut().for_each(visit),
             Inst::Call { f: callee, args, .. } => iter::once(callee).chain(args).for_each(visit),
             Inst::Closures { codes, .. } => {
@@ -359,6 +372,8 @@ struct Builder<'a, 't, 'id, 'gc> {
     guard: Option<u32>,
     /// The guards whose bodies are being lowered, innermost last: the guard around each, and the context of the guard.
     entered: std::vec::Vec<(Option<u32>, Ctx)>,
+    /// The homes of the variables assigned in the bodies of those guards, innermost last. See [`Inst::Pin`].
+    homes: HashMap<Var, std::vec::Vec<Val>>,
 }
 
 /// A step in lowering a function: either initiating lowering of an expression or continuing execution
@@ -375,7 +390,8 @@ enum Task<'a, 'id> {
     Else { x: Option<Val>, end_a: Block, env_a: std::vec::Vec<Val>, vars: std::vec::Vec<Var> },
     /// Lowers the handler of a guard once its body is lowered. `block` is the handler's block, and `outer` the guard around the
     /// guard. `vars` and `before` are the mutated variables and their values at the start of the guard, as for [`Task::Then`].
-    Caught { var: Var, winders: Option<Val>, handler: Id<'id>, block: Block, outer: Option<u32>, ctx: Ctx, vars: std::vec::Vec<Var>, before: std::vec::Vec<Val> },
+    /// `pinned` holds the variables that have a home in the body, each with its home.
+    Caught { var: Var, winders: Option<Val>, handler: Id<'id>, block: Block, outer: Option<u32>, ctx: Ctx, vars: std::vec::Vec<Var>, before: std::vec::Vec<Val>, pinned: std::vec::Vec<(Var, Val)> },
     /// Lowers the trailing expression of a sequence (`Seq`) after evaluating the leading expression.
     Seq(Id<'id>, Ctx),
     Bind(Rest<'id>),
@@ -527,6 +543,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             guards: std::vec::Vec::new(),
             guard: None,
             entered: std::vec::Vec::new(),
+            homes: HashMap::default(),
         };
         builder.this = builder.fresh();
         builder.params = formals.params.iter().map(|&param| builder.bind(param)).collect_in(arena);
@@ -576,11 +593,15 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                     self.todo.push(Task::Expr(other, ctx));
                 }
                 Task::Else { x: value_a, end_a, env_a, vars } => self.meet(value_a, end_a, &env_a, &vars),
-                Task::Caught { var, winders, handler, block, outer, ctx, vars, before } => {
+                Task::Caught { var, winders, handler, block, outer, ctx, vars, before, pinned } => {
                     self.guard = outer;
                     self.entered.pop();
                     let (value_a, end_a, env_a) = (self.ret, self.cur, self.snapshot(vars.len()));
                     self.restore(&vars, &before);
+                    for (pinned_var, home) in pinned {
+                        self.homes.get_mut(&pinned_var).expect("a pinned variable has homes").pop();
+                        self.env.insert(pinned_var, home);
+                    }
                     self.cur = block;
                     let caught = self.def(|dst| Inst::Caught { dst, winders });
                     self.bind_to(var, caught);
@@ -607,6 +628,11 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                     let Some(val) = self.ret else { continue };
                     self.lookup(var)?;
                     self.env.insert(var, val);
+                    let count = self.homes.get(&var).map_or(0, std::vec::Vec::len);
+                    for index in 0..count {
+                        let home = self.homes[&var][index];
+                        self.push(Inst::Store { operands: [home, val] });
+                    }
                 }
                 Task::Void => {
                     if self.ret.is_some() {
@@ -704,7 +730,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             }
             (Node::Join(scope, codes), _) => self.join(codes, scope, ctx),
             (Node::Jump(id, args), _) => self.jump(id, args)?,
-            (Node::Guard(var, traced, body, handler), _) => self.guard(var, traced, body, handler, ctx),
+            (Node::Guard(var, traced, body, handler), _) => self.guard(var, traced, body, handler, ctx)?,
             (Node::Outside(guards, call), _) => self.outside(guards, call)?,
             (Node::App(callee, args), _) => {
                 self.todo.push(Task::Callee { args, tail: ctx == Ctx::Tail, site: self.site });
@@ -734,8 +760,20 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
 
     /// Lowers a guard. The current block ends with [`End::Guard`]. The body is lowered for its value, in blocks of the new guard. In
     /// tail position, the body's value is returned. The handler is lowered in `ctx`, after the body.
-    fn guard(&mut self, var: Var, traced: bool, body: Id<'id>, handler: Id<'id>, ctx: Ctx) {
+    fn guard(&mut self, var: Var, traced: bool, body: Id<'id>, handler: Id<'id>, ctx: Ctx) -> Result<(), CompileError> {
         let arena = self.arena;
+        let mut sets = HashSet::default();
+        sets_in(self.tree, body, &mut sets);
+        let mut pinned = std::vec::Vec::new();
+        for index in 0..self.assigned.len() {
+            let assigned = self.assigned[index];
+            if sets.contains(&assigned) && !pinned.iter().any(|&(other, _)| other == assigned) {
+                let src = self.lookup(assigned)?;
+                let home = self.def(|dst| Inst::Pin { dst, src });
+                self.homes.entry(assigned).or_default().push(home);
+                pinned.push((assigned, home));
+            }
+        }
         // Only a call can change the `dynamic-wind` state. The VM restores the state from this value when it catches a raise.
         let winders = if makes_calls(self.tree, body) {
             let args = arena.vec();
@@ -754,11 +792,12 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         let before = self.snapshot(vars.len());
         self.cur = first;
         self.entered.push((outer, ctx));
-        self.todo.push(Task::Caught { var, winders, handler, block, outer, ctx, vars, before });
+        self.todo.push(Task::Caught { var, winders, handler, block, outer, ctx, vars, before, pinned });
         if ctx == Ctx::Tail {
             self.todo.push(Task::Return);
         }
         self.todo.push(Task::Expr(body, Ctx::Value));
+        Ok(())
     }
 
     /// Lowers the call of an [`Node::Outside`], which leaves the innermost `guards` guards. A jump goes to a join placed outside
@@ -1495,6 +1534,8 @@ impl<'a, 'gc> Function<'a, 'gc> {
                     Inst::Call { dst, f: callee, args: operands } => writeln!(formatter, "  {dst} = call {callee}{}", args(operands))?,
                     Inst::Caught { dst, winders: Some(winders) } => writeln!(formatter, "  {dst} = caught {winders}")?,
                     Inst::Caught { dst, winders: None } => writeln!(formatter, "  {dst} = caught")?,
+                    Inst::Pin { dst, src } => writeln!(formatter, "  {dst} = pin {src}")?,
+                    Inst::Store { operands: [home, value] } => writeln!(formatter, "  store {home} {value}")?,
                     Inst::Closures { dsts, codes } => {
                         write!(formatter, "  {} = closures", Vals(dsts))?;
                         for code in codes {

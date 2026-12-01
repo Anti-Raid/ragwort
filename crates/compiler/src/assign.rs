@@ -138,7 +138,6 @@ pub(crate) fn convert<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, root: Id<'id>, assi
         captures: 0,
         outer: std::vec::Vec::new(),
         saved: std::vec::Vec::new(),
-        guards: 0,
         boxed,
     };
     let mut todo = vec![Step::Expr(root, true)];
@@ -166,8 +165,6 @@ enum Step<'id> {
     Merge,
     Enter(Fun<'id>),
     Leave,
-    /// Enters the body of a guard if the flag is set, and leaves it otherwise.
-    Guarded(bool),
     Joins(Span<'id, JoinCode<'id>>, bool),
     Code(Fun<'id>),
     Coded,
@@ -187,23 +184,20 @@ struct Survey<'s, 't, 'id, 'gc> {
     outer: std::vec::Vec<(u32, u32)>,
     /// Saved capture counts for managing branching paths and loop join points currently being traversed.
     saved: std::vec::Vec<u32>,
-    /// The number of guard bodies around the current expression.
-    guards: u32,
     boxed: HashSet<Var>,
 }
 
-/// Binding site metadata for an assigned variable: its enclosing stack frame ID, the continuation capture count, and the number of guard bodies around it when it was bound.
+/// Binding site metadata for an assigned variable: its enclosing stack frame ID and the continuation capture count when it was bound.
 #[derive(Clone, Copy)]
 struct Bound {
     frame: u32,
     captures: u32,
-    guards: u32,
 }
 
 impl<'id> Survey<'_, '_, 'id, '_> {
     fn bind(&mut self, var: Var) {
         if self.assigned.contains(&var) {
-            self.bound.insert(var, Bound { frame: self.frame, captures: self.captures, guards: self.guards });
+            self.bound.insert(var, Bound { frame: self.frame, captures: self.captures });
         }
     }
 
@@ -223,12 +217,11 @@ impl<'id> Survey<'_, '_, 'id, '_> {
         let tree = self.tree;
         match step {
             Step::Expr(id, tail) => self.expr(id, tail, todo),
-            // A raise can stop a guard's body after any assignment in it. The handler and the code after the guard then see the
-            // variable as it was at the raise. So a variable bound outside the body and assigned inside it is boxed.
+            // An assignment in a guard's body needs no box. The handler reads the variable from its home. See [`crate::l5`].
             Step::Set(var) => {
                 self.uses(var);
                 if let Some(bound) = self.bound.get(&var)
-                    && (self.captures > bound.captures || self.guards > bound.guards)
+                    && self.captures > bound.captures
                 {
                     self.boxed.insert(var);
                 }
@@ -251,8 +244,6 @@ impl<'id> Survey<'_, '_, 'id, '_> {
                 tree.params(fun).for_each(|param| self.bind(param));
             }
             Step::Leave => (self.frame, self.captures) = self.outer.pop().expect("entered"),
-            Step::Guarded(true) => self.guards += 1,
-            Step::Guarded(false) => self.guards -= 1,
             // Join points can be entered via jumps, and loops can repeat; therefore, if any join body
             // contains a continuation capture point, we treat it as preceding the entire join body.
             // A single pass suffices even when join points are nested.
@@ -295,7 +286,7 @@ impl<'id> Survey<'_, '_, 'id, '_> {
             }
             Node::Seq(first, second) => todo.extend([Step::Expr(first, false), Step::Expr(second, tail)]),
             Node::Guard(var, _, body, handler) => {
-                todo.extend([Step::Guarded(true), Step::Expr(body, false), Step::Guarded(false), Step::Bind(var), Step::Expr(handler, tail)]);
+                todo.extend([Step::Expr(body, false), Step::Bind(var), Step::Expr(handler, tail)]);
             }
             // The call becomes a jump. Nothing can capture the continuation there.
             Node::Outside(_, call) => todo.push(Step::Expr(call, true)),

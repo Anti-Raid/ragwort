@@ -2071,7 +2071,7 @@ fn rg_loops_and_blocks_jump_by_name() {
     assert_eq!(error("(rg/break nowhere 1)"), (Label, "nowhere"));
     assert_eq!(error("(rg/loop l)"), (BadSyntax, "(rg/loop l)"));
     assert_eq!(error("(rg/break l 1 2)"), (BadSyntax, "(rg/break l 1 2)"));
-    // A jump out of a guard's body is an error too.
+    // A jump where a value is needed is an error.
     let jumps = [
         ("(rg/block b (+ 1 (rg/break b 2)))", "(rg/break b 2)"),
         ("(rg/block b (rg/continue b))", "(rg/continue b)"),
@@ -3210,6 +3210,44 @@ fn rg_guard_is_the_core_form() {
     assert_eq!(error("(rg/guard e 1)"), (BadSyntax, "(rg/guard e 1)"));
     assert_eq!(error("(rg/guard e #:other 1 2)"), (BadSyntax, "(rg/guard e #:other 1 2)"));
     assert_eq!(error("(rg/guard 5 1 2)").0, BadSyntax);
+}
+
+#[test]
+fn a_guard_body_ending_in_an_intrinsic_keeps_what_the_handler_reads() {
+    // The body's last call is an intrinsic in tail position. With every register taken, its arguments once went over a value that
+    // the handler reads.
+    let names: Vec<String> = (0..47).map(|index| format!("v{index}")).collect();
+    let numbers: Vec<String> = (0..47).map(|index| index.to_string()).collect();
+    let bindings: String = names.iter().enumerate().map(|(index, name)| format!("({name} (vector-ref source {index})) ")).collect();
+    let text = format!("(define source (vector {})) (let ({bindings}) (rg/guard e (car 5) (+ {})))", numbers.join(" "), names.join(" "));
+    assert_eq!(eval(&text), "1081");
+}
+
+#[test]
+fn homes_hold_what_a_guard_body_assigned() {
+    // The handler and the code after the guard see the value at the raise.
+    assert_eq!(eval("(let ((x 1)) (list (rg/guard e (begin (set! x 2) (car 5) (set! x 3)) x) x))"), "(2 2)");
+    assert_eq!(eval("(let ((x 1)) (list (rg/guard e (begin (set! x 2) (set! x 3) 'done) x) x))"), "(done 3)");
+    // A loop in the body. The raise comes in the fourth round.
+    let rounds = "(define v (vector 1 2 3))
+                  (define (f) (let ((i 0) (s 0)) (rg/guard e (rg/loop l (set! s (+ s (vector-ref v i))) (set! i (+ i 1))) (list i s))))
+                  (f)";
+    assert_eq!(eval(rounds), "(3 6)");
+    // Nested guards: the inner handler assigns, and the outer guard catches its raise.
+    let nested = "(let ((x 0))
+                    (rg/guard o
+                      (rg/guard i (begin (set! x 1) (car 5)) (begin (set! x (+ x 10)) (raise 'again)))
+                      (list o x)))";
+    assert_eq!(eval(nested), "(again 11)");
+    // The outer guard catches a raise from the inner body, which the inner guard lets through.
+    let through = "(let ((x 0)) (rg/guard o (guard (e ((string? e) 's)) (set! x 5) (raise 'sym)) (list o x)))";
+    assert_eq!(eval(through), "(sym 5)");
+    // So many variables that some homes are spilled.
+    let names: Vec<String> = (0..300).map(|index| format!("v{index}")).collect();
+    let bindings: String = names.iter().map(|name| format!("({name} 0) ")).collect();
+    let sets: String = names.iter().enumerate().map(|(index, name)| format!("(set! {name} {index}) ")).collect();
+    let many = format!("(let ({bindings}) (rg/guard e (begin {sets} (car 5)) (+ {})))", names.join(" "));
+    assert_eq!(eval(&many), "44850");
 }
 
 #[test]

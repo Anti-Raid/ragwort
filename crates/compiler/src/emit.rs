@@ -405,6 +405,10 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
 
     /// Emits bytecode for instruction `inst`. Outgoing calls are staged at or above register index `base`.
     fn inst(&mut self, inst: &Inst<'t, 'gc>, base: u8) -> Result<(), CompileError> {
+        if let (Kind::Store, &[home, value]) = (inst.kind, inst.args) {
+            self.mov(self.loc(home), self.loc(value));
+            return Ok(());
+        }
         let Kind::Closures(codes) = inst.kind else {
             let &[dst] = inst.defs else { unreachable!("only a closure group defines several values") };
             return self.single(inst, dst, base);
@@ -489,6 +493,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.take(dst);
             }
             Kind::Closures(_) => unreachable!("a closure group is emitted by `closures`"),
+            Kind::Store => unreachable!("a store is emitted by `inst`"),
+            Kind::Pin => {
+                if self.used(dst) {
+                    self.mov(self.loc(dst), self.loc(args[0]));
+                }
+            }
             Kind::Caught => {
                 if self.used(dst) {
                     let target = self.target(dst);

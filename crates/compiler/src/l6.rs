@@ -90,6 +90,10 @@ pub(crate) enum Kind<'t, 'gc> {
     /// Receives the value that a guard caught, emitted as `Op::LoadAcc`. `args` holds the value of the guard's `dynamic-wind` state,
     /// if it has one. The VM reads that value from its place, so the instruction only keeps it alive.
     Caught,
+    /// Copies its argument to the value it defines, the home of a variable in a guard's body. See [`l5::Inst::Pin`].
+    Pin,
+    /// Writes `args[1]` to the place of the home `args[0]`. It defines no value.
+    Store,
 }
 
 #[derive(Clone, Copy)]
@@ -200,7 +204,11 @@ impl std::fmt::Display for Function<'_, '_> {
             }
             writeln!(formatter, ":")?;
             for inst in &block.insts {
-                write!(formatter, "  {} = ", Vals(inst.defs))?;
+                if inst.defs.is_empty() {
+                    write!(formatter, "  ")?;
+                } else {
+                    write!(formatter, "  {} = ", Vals(inst.defs))?;
+                }
                 match inst.kind {
                     Kind::Const(value) => write!(formatter, "{}", Constant(&value))?,
                     Kind::Upvalue(upvalue) => write!(formatter, "upvalue {upvalue}")?,
@@ -214,6 +222,8 @@ impl std::fmt::Display for Function<'_, '_> {
                     Kind::Prim { prim, spread: applied } => write!(formatter, "{}{}{}", spread(applied), PrimName(prim), args(inst.args))?,
                     Kind::Call => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
                     Kind::Caught => write!(formatter, "caught{}", args(inst.args))?,
+                    Kind::Pin => write!(formatter, "pin{}", args(inst.args))?,
+                    Kind::Store => write!(formatter, "store{}", args(inst.args))?,
                     Kind::Closures(codes) => {
                         write!(formatter, "closures")?;
                         for code in codes {
@@ -228,7 +238,7 @@ impl std::fmt::Display for Function<'_, '_> {
                         }
                     }
                 }
-                if inst.defs.iter().all(|def| self.uses[def.0 as usize] == 0) {
+                if !inst.defs.is_empty() && inst.defs.iter().all(|def| self.uses[def.0 as usize] == 0) {
                     write!(formatter, " (unread)")?;
                 }
                 writeln!(formatter)?;

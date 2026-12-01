@@ -138,6 +138,8 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
         l5::Inst::Call { f: callee, args, .. } => (Kind::Call, Some(*callee), args.as_slice()),
         l5::Inst::Closures { codes, .. } => (Kind::Closures(codes), None, &[][..]),
         l5::Inst::Caught { winders, .. } => (Kind::Caught, None, winders.as_slice()),
+        l5::Inst::Pin { src, .. } => (Kind::Pin, None, std::slice::from_ref(src)),
+        l5::Inst::Store { operands } => (Kind::Store, None, operands.as_slice()),
     };
     Inst { kind, defs, head, args, site }
 }
@@ -270,6 +272,11 @@ fn unread_arguments(arena: &Arena, function: &l5::Function<'_, '_>, uses: &mut [
 
 fn fused_return(block: &l5::BlockData<'_, '_>, uses: &[u32], imms: &[Option<Imm<'_>>], hinted: &[Option<Hinted<'_>>]) -> bool {
     let (Some(l5::Inst::Prim { dst, prim, spread, .. }), l5::End::Return(returned)) = (block.insts.last(), &block.end) else { return false };
+    // A tail-return form stages its arguments over registers that nothing reads after it. In a guard's body, the handler can still read
+    // them if the intrinsic faults.
+    if block.guard.is_some() {
+        return false;
+    }
     // `values` has a tail-return form even with a spread argument list: `Op::ReturnSpread` returns the elements of the list as values. No other intrinsic has a tail-return form for a spread argument list.
     let tail = match prim {
         Prim::Intrinsic(Intrinsic::Values) => true,

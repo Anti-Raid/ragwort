@@ -442,27 +442,25 @@ b0:
   v3 = cons v1 v2
   return v3
 ");
-    // A variable assigned in the body is boxed, so the handler and the code after the guard see the value it had at the raise.
+    // A variable assigned in the body has a home. The handler reads it from there, and the body's path keeps the plain value.
     assert_eq!(l5_of(assigned_in_guard), "\
 function () closure v0:
 b0:
   v1 = 1
-  v2 = box v1
+  v2 = pin v1
   v3 = winders
   guard b2 catch b1
 b1:
-  v8 = caught v3
-  v9 = unbox v2
-  jump b3(v9)
+  v7 = caught v3
+  jump b3(v2 v2)
 b2: guard 0
   v4 = 2
-  v5 = set-box! v2 v4
-  v6 = load-slot 0
-  v7 = call v6
-  jump b3(v7)
-b3(v10):
-  v11 = unbox v2
-  return v11
+  store v2 v4
+  v5 = load-slot 0
+  v6 = call v5
+  jump b3(v6 v4)
+b3(v8 v9):
+  return v9
 ");
 }
 
