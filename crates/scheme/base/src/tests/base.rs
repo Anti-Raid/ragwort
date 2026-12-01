@@ -1624,12 +1624,13 @@ fn a_suspended_coroutine_keeps_little_memory() {
         eval_in(&mut arena, &text).unwrap().unwrap();
         arena.collect();
         arena.collect();
-        arena.used()
+        arena.live_bytes()
     }
     let closures = kept("(lambda () i)");
     let suspended = kept("(let ((c (make-coroutine (lambda () (co/yield i) i)))) (co/resume c) c)");
+    // The objects are counted, not the pages. So the count does not depend on the garbage that loading the libraries left.
     let each = (suspended - closures) / 200;
-    assert!(each < 512, "{each} bytes per suspended coroutine");
+    assert!(each < 384, "{each} bytes per suspended coroutine");
 }
 
 #[test]
@@ -2926,7 +2927,8 @@ fn guards_the_loop_cant_keep_in_a_frame_go_back_to_their_records() {
                       (with-continuation-mark 'k 'v (list (%guard (lambda args (raise 1)) (lambda (e) (mark-value 'k e)))))
                       (let loop ((n 0)) (if (eqv? n 20000) n (loop (+ 1 (%guard (lambda args (car n)) (lambda (e) n))))))
                       (reverse log))";
-    assert_eq!(eval(text), "((caught deep) 6 wrong-type (v) 20000 (in out))");
+    // The program runs in one step, so nothing is collected. It allocates about 10 MB, which the default arena only just held.
+    assert_eq!(eval_in(&mut arena_of(1 << 25), text).unwrap().unwrap(), "((caught deep) 6 wrong-type (v) 20000 (in out))");
 }
 
 #[test]
@@ -3333,6 +3335,13 @@ fn direct_intrinsics_give_the_general_answers() {
     let lists = "(define (parts x) (list (null? x) (pair? x) (not x) (if (pair? x) (car x) 'none) (if (pair? x) (cdr x) 'none)))";
     assert_eq!(eval(&format!("{lists} (list (parts '(1 2)) (parts '()) (parts #f) (parts #nil))")), "((#f #t #f 1 (2)) (#t #f #f none none) (#f #f #t none none) (#f #f #t none none))");
     assert_eq!(eval("(define (first x) (car x)) (guard (e (#t 'wrong-type)) (first 5))"), "wrong-type");
+}
+
+#[test]
+fn only_host_values_are_external() {
+    // External references come from the host. A program can only ask about them, so every value it makes is not one.
+    assert_eq!(eval("(define (test x) (external? x)) (list (test 1) (test 'a) (test \"s\") (test (vector)) (test car) (external? '()))"), "(#f #f #f #f #f #f)");
+    assert_eq!(eval("(define (kind x) (external-kind x)) (guard (e (#t (error-object-who e))) (kind 'a))"), "external-kind");
 }
 
 #[test]

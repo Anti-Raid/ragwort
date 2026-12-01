@@ -2100,6 +2100,27 @@ impl Arena {
         count
     }
 
+    /// Returns the bytes of the marked objects. After [`Arena::collect`], these are the bytes of the live objects.
+    ///
+    /// Unlike [`Arena::used`], the count does not depend on how the objects are spread over pages.
+    pub fn live_bytes(&mut self) -> usize {
+        let heap = self.heap();
+        let mut words = 0;
+        for page in 0..heap.m.used.get() {
+            for (word, (start, mark)) in heap.bitmap(page, Bits::Starts).iter().zip(heap.bitmap(page, Bits::Marks)).enumerate() {
+                let mut live = start.get() & mark.get();
+                while live != 0 {
+                    let header = heap.words()[page * PAGE + word * 64 + live.trailing_zeros() as usize].get();
+                    if let Some(desc) = heap.desc(header) {
+                        words += desc.size(header);
+                    }
+                    live &= live - 1;
+                }
+            }
+        }
+        words * 8
+    }
+
     pub fn hosts(&self) -> usize {
         self.meta.hosts.borrow().len()
     }
@@ -2875,7 +2896,7 @@ impl<'a> Heap<'a> {
         if meta.phase.get() != Phase::Idle {
             return;
         }
-        // A page is a candidate for evacuation if at most a quarter of it is in use. Candidates are taken while half of the free room can hold their objects.
+        // A page is a candidate for evacuation if at most half of it is in use. Candidates are taken while half of the free room can hold their objects.
         // Pages of large objects are never evacuated.
         let pages = self.pages(0..meta.used.get());
         let all = meta.evacuate_all.get();
@@ -2887,7 +2908,7 @@ impl<'a> Heap<'a> {
             page.lines().set(0);
             self.clear_cards(index);
             let used = page.used().get().count_ones() as usize * LINE;
-            let candidate = page.large().is_none() && used > 0 && (all || (used <= PAGE / 4 && used <= room));
+            let candidate = page.large().is_none() && used > 0 && (all || (used <= PAGE / 2 && used <= room));
             if candidate {
                 room = room.saturating_sub(used);
                 count += 1;

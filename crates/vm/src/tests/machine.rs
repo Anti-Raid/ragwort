@@ -1326,6 +1326,21 @@ fn external_references_are_equal_as_their_kind_says() {
 }
 
 #[test]
+fn external_references_tell_their_kind() {
+    static USER_ID: ExternalKind<u64> = ExternalKind::by_identity("user-id");
+    Arena::new(1 << 24, 0).mutate(|mc| {
+        let user = ExternalRefs::new(mc).make(&USER_ID, 7, 0, Value::NULL).unwrap().value(mc);
+        let name = ragwort_types::symbol::Symbols::of_arena(mc).unwrap().intern_str(&ragwort_types::string::Strings::new(mc), "user-id").unwrap().value(mc);
+        assert_eq!(apply(mc, crate::Intrinsic::IsExternal, &[user]), Ok(Value::TRUE));
+        assert_eq!(apply(mc, crate::Intrinsic::ExternalKind, &[user]), Ok(name));
+        for other in [fix(7), name, Value::NULL] {
+            assert_eq!(apply(mc, crate::Intrinsic::IsExternal, &[other]), Ok(Value::FALSE));
+            assert_eq!(apply(mc, crate::Intrinsic::ExternalKind, &[other]), Err(Fault::WrongType));
+        }
+    });
+}
+
+#[test]
 fn external_refs_hold_the_hosts_data_and_trace_their_value() {
     struct Dropped(std::rc::Rc<std::cell::Cell<bool>>);
     impl Drop for Dropped {

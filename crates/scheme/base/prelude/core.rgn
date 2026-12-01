@@ -1,4 +1,4 @@
-; scheme/core: equality, booleans, symbols, keywords, boxes, multiple values, and what a program can ask about procedures and structs. Most procedures wrap an intrinsic of the VM. A helper procedure is bound with
+; scheme/core: equality, booleans, symbols, keywords, boxes, multiple values, and what a program can ask about procedures, structs and external references. Most procedures wrap an intrinsic of the VM. A helper procedure is bound with
 ; %letrec around the procedure that uses it, so it is created once and the library does not export it.
 
 (%provide (all-var-defined-out))
@@ -35,6 +35,8 @@
 (%define symbol? (%lambda (x) (%intrinsic symbol? x)))
 (%define symbol->string (%lambda (s) (%intrinsic symbol->string s)))
 (%define string->symbol (%lambda (s) (%intrinsic string->symbol s)))
+(%define external? (%lambda (x) (%intrinsic external? x)))
+(%define external-kind (%lambda (x) (%intrinsic external-kind x)))
 (%define struct? (%lambda (v) (%intrinsic struct? v)))
 (%define struct-type? (%lambda (v) (%intrinsic struct-type? v)))
 (%define struct-derived-from? (%lambda (v type) (%intrinsic struct-derived-from? v type)))

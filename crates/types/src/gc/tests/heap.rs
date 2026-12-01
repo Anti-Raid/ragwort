@@ -316,6 +316,31 @@ fn sparse_pages_are_compacted() {
     assert_eq!(sum(&mut arena), (expected, 10_000));
 }
 
+/// Pages that are a third full are compacted too. Survivors of a loop that makes garbage as it goes end up spread like this.
+#[test]
+fn third_full_pages_are_compacted() {
+    fn kept(i: i64) -> bool {
+        // Runs of ten pairs are kept or dropped together, and seven runs in twenty are kept. So every page ends up about a third full.
+        (i / 10) % 20 < 7
+    }
+    let mut arena = Arena::new(REGION, 1);
+    arena.mutate(|mc| {
+        for i in 0..100_000 {
+            let pair = Pair::new(mc, Value::fixnum(i).unwrap(), mc.root(0)).unwrap();
+            if kept(i) {
+                mc.set_root(0, Value::object(mc, pair));
+            }
+        }
+    });
+    arena.collect();
+    let spread = arena.occupied_bytes();
+    arena.collect();
+    let compacted = arena.occupied_bytes();
+    assert!(compacted * 2 < spread, "{spread} -> {compacted}");
+    let expected: i64 = (0..100_000).filter(|&i| kept(i)).sum();
+    assert_eq!(sum(&mut arena), (expected, 35_000));
+}
+
 #[test]
 fn host_slots_are_reused() {
     let mut arena = Arena::new(1 << 20, 1);

@@ -1,6 +1,7 @@
 //! Character, string, symbol and keyword intrinsics.
 
 use ragwort_types::bytevector::AnyBytevector;
+use ragwort_types::external::ExternalRef;
 use ragwort_types::gc::{Mutation, ScratchVec, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::string::{self, Str, Strings};
@@ -288,6 +289,10 @@ impl Intrinsic {
                 let symbols = Symbols::of_arena(mc)?;
                 let keyword = symbols.keyword(mc, symbols.intern(&strings, name)?)?;
                 made(mc, fuel, keyword.value(mc))
+            }
+            Intrinsic::ExternalKind => {
+                let name = ExternalRef::of(operands.get(0)).ok_or(Fault::WrongType)?.name(mc);
+                made(mc, fuel, Symbols::of_arena(mc)?.intern_str(&Strings::new(mc), name)?.value(mc))
             }
             _ => unreachable!("{self:?} isn't a symbol or keyword conversion"),
         })

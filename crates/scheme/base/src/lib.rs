@@ -44,7 +44,7 @@
 //! a module requires. [`LIBRARIES`] lists them. Each is a file of the crate's `prelude` folder, written in native ragwort. The build script finds
 //! the files, so a new file there is a new library:
 //!
-//! - `scheme/core`: `eq?`, `eqv?`, `equal?`, `not`, booleans, `void`, `values`, `apply`, symbols, keywords, boxes, and what a program can ask about procedures and structs
+//! - `scheme/core`: `eq?`, `eqv?`, `equal?`, `not`, booleans, `void`, `values`, `apply`, symbols, keywords, boxes, and what a program can ask about procedures, structs and external references
 //! - `scheme/number`: arithmetic, comparison, bitwise operations, `number->string` and `string->number`
 //! - `scheme/list`: pairs and lists
 //! - `scheme/string`: strings, characters and string cursors

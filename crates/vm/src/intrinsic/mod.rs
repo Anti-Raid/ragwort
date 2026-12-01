@@ -22,6 +22,7 @@ use self::numeric::{arith, charge_power, compare, divide, exact_bits, fixnum_to_
 use self::text::{compare_chars, compare_strings, string_append, string_join};
 
 use ragwort_types::Wire;
+use ragwort_types::external::ExternalRef;
 use ragwort_types::gc::{Gc, Mutation, ScratchVec, Value};
 use ragwort_types::named;
 use ragwort_types::num::{Nums, complex};
@@ -595,6 +596,10 @@ named! {
         /// `(string->keyword s)`: constructs an interned keyword corresponding to identifier string
         /// `s` (read as `#:s`).
         StringToKeyword = ("string->keyword", takes(1, 0)),
+        /// `(external? x)`: returns `#t` if `x` is an external reference, a value of a host type, and `#f` otherwise.
+        IsExternal = ("external?", takes(1, FOLD | DISCARD | PREDICATE)),
+        /// `(external-kind x)`: returns the name of the kind of external reference `x`, as a symbol. The host chose the name.
+        ExternalKind = ("external-kind", takes(1, REORDER | TRUTHY)),
         /// `(void x ...)`: ignores all arguments and returns the Scheme void value `#<void>`.
         Void = ("void", any(FOLD | DISCARD | TRUTHY)),
         /// `(bytevector? x)`: returns `#t` if `x` is a bytevector, and `#f` otherwise.
@@ -1563,7 +1568,9 @@ impl Intrinsic {
             Intrinsic::SymbolToString
             | Intrinsic::StringToSymbol
             | Intrinsic::KeywordToString
-            | Intrinsic::StringToKeyword => self.names(mc, operands, fuel)?,
+            | Intrinsic::StringToKeyword
+            | Intrinsic::ExternalKind => self.names(mc, operands, fuel)?,
+            Intrinsic::IsExternal => boolean(ExternalRef::of(operands.get(0)).is_some()),
             Intrinsic::Expt => {
                 let nums = Nums::new(mc);
                 let (base, exponent) = (nums.number(operands.get(0)).ok_or(Fault::WrongType)?, nums.number(operands.get(1)).ok_or(Fault::WrongType)?);
