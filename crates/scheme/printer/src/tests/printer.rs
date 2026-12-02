@@ -258,3 +258,18 @@ fn external_refs_and_undefined_print_as_what_they_are() {
         assert_eq!((write(mc, nothing), display(mc, nothing)), ("(#nil #none #f ())".into(), "(#nil #none #f ())".into()));
     });
 }
+
+#[test]
+fn variants_are_written_as_they_are_made() {
+    with(|mc| {
+        let value_field = Pairs::new(mc).list(&[symbol(mc, "value")]).unwrap();
+        let (_, made) = ragwort_vm::structs::make_enum(mc, symbol(mc, "Option"), &[(symbol(mc, "None"), Value::NULL), (symbol(mc, "Some"), value_field)]).unwrap();
+        let none = Value::object(mc, ragwort_vm::structs::make(mc, made[0], std::iter::empty()).unwrap());
+        let some = Value::object(mc, ragwort_vm::structs::make(mc, made[1], std::iter::once(text(mc, "a"))).unwrap());
+        let nested = Value::object(mc, ragwort_vm::structs::make(mc, made[1], std::iter::once(some)).unwrap());
+        assert_eq!(write(mc, none), "None");
+        assert_eq!(write(mc, some), "(Some \"a\")");
+        assert_eq!(display(mc, some), "(Some a)");
+        assert_eq!(write(mc, Pairs::new(mc).list(&[nested, none]).unwrap()), "((Some (Some \"a\")) None)");
+    });
+}

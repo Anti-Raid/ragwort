@@ -4237,3 +4237,104 @@ fn clauses_after_a_clause_that_matches_everything_are_reported() {
     // The code still compiles and runs.
     assert_eq!(eval("(match 5 [y 1] [_ 2])"), "1");
 }
+
+const SHAPES: &str = "(enum Shape (Circle radius) (Rect width height) Empty)";
+
+#[test]
+fn enums_make_variants_that_match_by_name() {
+    let area = "(define (area s) (match s [(Shape:Circle r) (* 3 r r)] [(Shape:Rect w h) (* w h)] [Shape:Empty 0]))";
+    assert_eq!(eval(&format!("{SHAPES} {area} (list (area (Shape:Circle 2)) (area (Shape:Rect 2 5)) (area Shape:Empty))")), "(12 10 0)");
+    assert_eq!(eval(&format!("{SHAPES} (list (Shape:Circle 1) Shape:Empty (Shape:Rect \"a\" #\\b))")), "((Shape:Circle 1) Shape:Empty (Shape:Rect \"a\" #\\b))");
+    let checks = "(list (Shape? Shape:Empty) (Shape? 5) (Shape:Circle? (Shape:Circle 1)) (Shape:Circle-radius (Shape:Circle 7)) (eq? Shape:Empty Shape:Empty) (equal? (Shape:Circle 1) (Shape:Circle 1)) (Shape:Empty? Shape:Empty))";
+    assert_eq!(eval(&format!("{SHAPES} {checks}")), "(#t #f #t 7 #t #t #t)");
+    // `(Shape:Empty)` matches the variant too, and `(var Name)` binds a variable.
+    assert_eq!(eval(&format!("{SHAPES} (list (match Shape:Empty [(Shape:Empty) 1] [_ 2]) (match 5 [(var Thing) Thing]))")), "(1 5)");
+    // An `or` of variants covers them all.
+    assert_eq!(eval(&format!("{SHAPES} (match (Shape:Rect 1 2) [(or (Shape:Circle _) (Shape:Rect _ _)) 'round-or-flat] [Shape:Empty 'none])")), "round-or-flat");
+    // A variant's fields are immutable, and its name is bound for good.
+    assert_eq!(error(&format!("{SHAPES} (set! Shape:Empty 1)")), (Immutable, "Shape:Empty"));
+    assert_eq!(error(&format!("{SHAPES} (set-Shape:Circle-radius! (Shape:Circle 1) 2)")), (Unbound, "set-Shape:Circle-radius!"));
+    // Only the names with the enum's prefix are defined.
+    assert_eq!(error(&format!("{SHAPES} (Circle 1)")), (Unbound, "Circle"));
+    assert_eq!(error(&format!("{SHAPES} Empty")), (Unbound, "Empty"));
+}
+
+#[test]
+fn enums_work_across_modules() {
+    let mut arena = arena();
+    eval_in(&mut arena, SHAPES).unwrap().unwrap();
+    let area = "(define (area s) (match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0])) (list (area (Shape:Circle 4)) (area Shape:Empty))";
+    assert_eq!(eval_in(&mut arena, area).unwrap().unwrap(), "(4 0)");
+    let Err(Error::Expand(missing)) = eval_in(&mut arena, "(define (f s) (match s [(Shape:Circle r) r] [Shape:Empty 0]))") else { panic!("a missing variant compiled") };
+    assert_eq!(missing.kind, MissingVariant { missing: "`Shape:Rect`".into() });
+}
+
+/// The error kind of a `match` that has no clause for `names`.
+fn missing_variants(names: &str) -> ExpandErrorKind {
+    MissingVariant { missing: names.into() }
+}
+
+#[test]
+fn a_match_over_an_enum_must_cover_every_variant() {
+    let missing = "(match s [(Shape:Circle r) r] [Shape:Empty 0])";
+    assert_eq!(error(&format!("{SHAPES} (define (f s) {missing})")), (missing_variants("`Shape:Rect`"), missing));
+    let only = "(match s [Shape:Empty 0])";
+    assert_eq!(error(&format!("{SHAPES} (define (f s) {only})")), (missing_variants("`Shape:Circle`, `Shape:Rect`"), only));
+    // A clause whose sub-patterns can fail, or that has a guard, does not cover its variant.
+    let refined = "(match s [(Shape:Circle 0) 0] [(Shape:Rect w h) w] [Shape:Empty 0])";
+    assert_eq!(error(&format!("{SHAPES} (define (f s) {refined})")), (missing_variants("`Shape:Circle`"), refined));
+    // A variable that appears twice is a test of equality.
+    let twice = "(match s [(Shape:Circle r) r] [(Shape:Rect x x) x] [Shape:Empty 0])";
+    assert_eq!(error(&format!("{SHAPES} (define (f s) {twice})")), (missing_variants("`Shape:Rect`"), twice));
+    let guarded = "(match s [(Shape:Circle r) #:when (> r 0) r] [(Shape:Rect w h) w] [Shape:Empty 0])";
+    assert_eq!(error(&format!("{SHAPES} (define (f s) {guarded})")), (missing_variants("`Shape:Circle`"), guarded));
+    // `(and p ...)` covers what its one pattern of variants covers, and `(Shape)` covers every variant.
+    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(and c (Shape:Circle r)) c] [(Shape:Rect w h) w] [Shape:Empty 0])) (f (Shape:Circle 2))")), "(Shape:Circle 2)");
+    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [(Shape) 0])) (f Shape:Empty)")), "0");
+    // Each alternative of an `or` binds its variables afresh.
+    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(or (Shape:Circle r) (Shape:Rect r _)) r] [Shape:Empty 0])) (f (Shape:Rect 4 5))")), "4");
+    let partly = "(match s [(and (Shape:Circle r) (? positive?)) r] [(Shape:Rect w h) w] [Shape:Empty 0])";
+    assert_eq!(eval(&format!("{SHAPES} (define (f s) {partly}) (f Shape:Empty)")), "0");
+    // A clause that matches every value covers the rest. A match that is not over one enum is not checked.
+    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle 0) 0] [_ 1])) (f Shape:Empty)")), "1");
+    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [5 5] [Shape:Empty 0])) (f 5)")), "5");
+    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0] [x x])) (f 5)")), "5");
+}
+
+#[test]
+fn enum_declarations_are_checked() {
+    assert_eq!(error("(enum Nothing)"), (BadSyntax, "(enum Nothing)"));
+    assert_eq!(error("(enum Twice A (A x))").0, Duplicate);
+    assert_eq!(error("(enum Pair (P x x))").0, Duplicate);
+    assert_eq!(error("(define (f) (enum Inner A) 1)").0, Definition);
+    // No struct can extend an enum or a variant.
+    assert_eq!(error(&format!("{SHAPES} (struct more Shape ())")), (BadSyntax, "Shape"));
+    assert_eq!(error(&format!("{SHAPES} (struct more Shape:Circle ())")), (BadSyntax, "Shape:Circle"));
+}
+
+#[test]
+fn capitalized_pattern_variables_are_reported() {
+    use module::WarningKind::{CapitalizedVariable, UnreachableClause};
+    // A misspelled variant binds a variable, which matches everything.
+    let text = format!("{SHAPES} (define (f s) (match s [Shape:Emty 0] [(Shape:Circle r) r]))");
+    assert_eq!(warnings_of(&text), [(CapitalizedVariable, "Shape:Emty".to_string()), (UnreachableClause, "[(Shape:Circle r) r]".to_string())]);
+    assert_eq!(warnings_of(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0]))")), []);
+    assert_eq!(warnings_of("(define (f s) (match s [(var Name) Name]))"), []);
+    assert_eq!(warnings_of("(define (f s) (match s [(list X X) X] [_ 0]))"), [(CapitalizedVariable, "X".to_string())]);
+}
+
+#[test]
+fn unit_variants_work_in_repeated_patterns() {
+    // `Shape:Empty ...` matches each element, not the whole list.
+    assert_eq!(eval(&format!("{SHAPES} (list (match (list Shape:Empty Shape:Empty) [(list Shape:Empty ...) 'all-empty] [_ 'other]) (match (list Shape:Empty 1) [(list Shape:Empty ...) 'all-empty] [_ 'other]))")), "(all-empty other)");
+    let pair = "(enum Pair (Two first second))";
+    assert_eq!(eval(&format!("{SHAPES} {pair} (list (match (Pair:Two Shape:Empty Shape:Empty) [(Pair:Two Shape:Empty ...) 'both] [_ 'no]) (match (Pair:Two Shape:Empty 1) [(Pair:Two Shape:Empty ...) 'both] [_ 'no]))")), "(both no)");
+    assert_eq!(warnings_of(&format!("{SHAPES} {pair} (define (f p) (match p [(Pair:Two X ...) X]))")), [(module::WarningKind::CapitalizedVariable, "X".to_string())]);
+}
+
+#[test]
+fn struct_copy_refuses_an_enum_and_a_variant_without_fields() {
+    assert_eq!(error(&format!("{SHAPES} (struct-copy Shape (Shape:Circle 1))")), (BadSyntax, "Shape"));
+    assert_eq!(error(&format!("{SHAPES} (struct-copy Shape:Empty Shape:Empty)")), (BadSyntax, "Shape:Empty"));
+    assert_eq!(eval(&format!("{SHAPES} (struct-copy Shape:Rect (Shape:Rect 1 2) [height 5])")), "(Shape:Rect 1 5)");
+}

@@ -53,6 +53,7 @@ pub enum Form {
     /// `quasisyntax`, `unsyntax` and `unsyntax-splicing`, which are not supported yet.
     Unsupported,
     Struct,
+    Enum,
     /// `(struct-ref s type k)`: reads field `k` of `s`, an instance of `type`. Only the expander
     /// generates this form, for `match` and `struct-copy`. See [`Expander::internal`].
     StructRef,
@@ -113,9 +114,10 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 56] = [
+const KEYWORDS: [(&str, Keyword); 57] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
+    ("enum", Keyword::Form(Form::Enum)),
     ("quote", Keyword::Form(Form::Quote)),
     ("if", Keyword::Form(Form::If)),
     ("lambda", Keyword::Form(Form::Lambda)),
@@ -205,6 +207,7 @@ enum Head {
     Provide(Stx),
     Begin(Vec<Stx>),
     Struct(Stx),
+    Enum(Stx),
     Expr(Stx),
 }
 
@@ -334,6 +337,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     let declared = self.declare_struct(form, index)?;
                     out.push(Top(TopForm::Struct(declared)));
                 }
+                Head::Enum(form) => {
+                    let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
+                    let declared = self.declare_enum(form, index)?;
+                    out.push(Top(TopForm::Struct(declared)));
+                }
                 Head::Expr(expr) => out.push(Top(TopForm::Expr(expr))),
             }
         }
@@ -374,6 +382,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         };
                         let Binding::Slot(constructor) = self.resolve(name)? else { return Err(self.error(ExpandErrorKind::NotDefined, name)) };
                         self.engine.module.provide_struct(self.engine.mc, constructor, constructors).map_err(|error| self.module_error(error, name))?;
+                    }
+                    (Some("enum-out"), &[name]) if self.is_id(name) => {
+                        let Binding::Slot(kind) = self.resolve(name)? else { return Err(self.error(ExpandErrorKind::NotDefined, name)) };
+                        self.engine.module.provide_enum(self.engine.mc, kind).map_err(|error| self.module_error(error, name))?;
                     }
                     (Some("rename-out"), renames) => {
                         for &rename in renames {
@@ -458,12 +470,14 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Keyword(Keyword::Form(Form::Provide)) => return Ok(Head::Provide(form)),
                 Binding::Keyword(Keyword::Form(Form::Begin)) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
                 Binding::Keyword(Keyword::Form(Form::Struct)) => return Ok(Head::Struct(form)),
+                Binding::Keyword(Keyword::Form(Form::Enum)) => return Ok(Head::Enum(form)),
                 Binding::Core(CoreForm::Define) => return Ok(Head::Define(form)),
                 Binding::Core(CoreForm::DefineSyntax) => return Ok(Head::DefineSyntax(form)),
                 Binding::Core(CoreForm::Require) => return Ok(Head::Require(form)),
                 Binding::Core(CoreForm::Provide) => return Ok(Head::Provide(form)),
                 Binding::Core(CoreForm::Begin) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
                 Binding::Core(CoreForm::Struct) => return Ok(Head::Struct(form)),
+                Binding::Core(CoreForm::Enum) => return Ok(Head::Enum(form)),
                 _ => return Ok(Head::Expr(form)),
             };
         }
@@ -583,7 +597,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let lambda = self.introduce("lambda", stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)
             }
-            (Form::Define | Form::Require | Form::Provide | Form::Struct, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
+            (Form::Define | Form::Require | Form::Provide | Form::Struct | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
             (Form::Begin, &[_, ..]) => self.sequence(items[1..].to_vec()),
             (Form::Let, &[name, _, _, ..]) if self.is_id(name) => Ok(Step::Tail(Call::Expr(self.transform(Macro::NamedLet, stx)?))),
@@ -750,7 +764,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         this.scan(scan)
                     });
                 }
-                Head::Require(form) | Head::Provide(form) | Head::Struct(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::Begin(forms) => scan.queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => scan.items.push(Item::Expr(expr)),
             }

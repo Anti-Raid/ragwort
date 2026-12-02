@@ -42,6 +42,15 @@
 //!
 //! A sealed type cannot be extended as a supertype; attempting to define a subtype of a sealed type
 //! raises a fault.
+//!
+//! # Enums
+//!
+//! [`make_enum`] makes the types of an enum, such as `Option` with the variants `None` and `(Some value)`:
+//! - The enum's own type has no fields. Its `variants` field lists the variants' types.
+//! - Each variant is a sealed subtype of it, with the [`TypeFlags::VARIANT`] flag. Its fields are immutable.
+//! - The enum's type is sealed once its variants exist. So no other type can extend it.
+//!
+//! A variant's instance is written as `(Some 1)`. A variant without fields is written as its name, `None`.
 
 use ragwort_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_types::gc::{Gc, Mutation, ScratchVec, Value};
@@ -60,6 +69,8 @@ bitflags::bitflags! {
         const IDENTITY = 1;
         /// Prevents the type from being used as a supertype; attempting to extend it raises an error.
         const SEALED = 1 << 1;
+        /// Marks a variant of an enum. Only [`make_enum`] sets it.
+        const VARIANT = 1 << 2;
     }
 
     /// Configuration flags declared for an individual struct field.
@@ -129,8 +140,52 @@ pub fn make_type<'gc>(
     field_flags: Value<'gc>,
     flags: Value<'gc>,
 ) -> Result<Gc<'gc, StructType>, Fault> {
+    let flags = flags.as_fixnum().and_then(|bits| u32::try_from(bits).ok()).and_then(TypeFlags::from_bits).ok_or(Fault::WrongType)?;
+    if flags.contains(TypeFlags::VARIANT) {
+        return Err(Fault::WrongType);
+    }
+    type_with(mc, name, parent, fields, field_flags, flags)
+}
+
+/// Makes the types of an enum named `name`. `variants` holds each variant's name and the list of its field names. Returns the enum's type
+/// and the variants' types, in order. See [Enums](self#enums).
+pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'gc>, Value<'gc>)]) -> Result<(Gc<'gc, StructType>, Vec<Gc<'gc, StructType>>), Fault> {
+    let base = type_with(mc, name, Value::FALSE, Value::NULL, Value::NULL, TypeFlags::empty())?;
+    let pairs = Pairs::new(mc);
+    let mut made = Vec::with_capacity(variants.len());
+    let mut values = Vec::with_capacity(variants.len());
+    for &(variant, fields) in variants {
+        let count = pairs.list_len(fields).and_then(|count| usize::try_from(count).ok()).ok_or(Fault::WrongType)?;
+        let immutable = pairs.list(&vec![Value::fixnum(0).expect("zero is a fixnum"); count])?;
+        let kind = type_with(mc, variant, Value::object(mc, base), fields, immutable, TypeFlags::SEALED | TypeFlags::VARIANT)?;
+        made.push(kind);
+        values.push(Value::object(mc, kind));
+    }
+    base.set_variants(mc, Vectors::new(mc).immutable_from_slice(&values)?.value(mc));
+    base.set_flags(mc, (type_flags(mc, base) | TypeFlags::SEALED).bits());
+    Ok((base, made))
+}
+
+/// Returns the enum that `kind` is a variant of, and the position of `kind` among its variants. Returns `None` if `kind` is not a variant.
+pub fn variant_of<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Option<(Gc<'gc, StructType>, usize)> {
+    if !type_flags(mc, kind).contains(TypeFlags::VARIANT) {
+        return None;
+    }
+    let supertypes = kind.items(mc);
+    let base = supertypes.get(supertypes.len().checked_sub(1)?).downcast::<StructType>(mc)?;
+    let position = variants(mc, base).iter().position(|&variant| variant == kind)?;
+    Some((base, position))
+}
+
+/// Returns the variants' types of the enum whose type is `kind`, in order. Returns an empty list if `kind` is not an enum's type.
+pub fn variants<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Vec<Gc<'gc, StructType>> {
+    let Some(listed) = AnyVector::of(kind.variants(mc)) else { return Vec::new() };
+    (0..listed.len(mc)).filter_map(|i| listed.get(mc, i)?.downcast::<StructType>(mc)).collect()
+}
+
+/// Implements [`make_type`] without its check of `flags`.
+fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fields: Value<'gc>, field_flags: Value<'gc>, mut flags: TypeFlags) -> Result<Gc<'gc, StructType>, Fault> {
     Symbol::of(name).ok_or(Fault::WrongType)?;
-    let mut flags = flags.as_fixnum().and_then(|bits| u32::try_from(bits).ok()).and_then(TypeFlags::from_bits).ok_or(Fault::WrongType)?;
     let parent = if parent == Value::FALSE {
         None
     } else {
@@ -142,9 +197,9 @@ pub fn make_type<'gc>(
     }
     flags |= above & TypeFlags::IDENTITY;
     let (names, field_flags, count) = fields_of(mc, parent, fields, field_flags)?;
-    let Some(parent) = parent else { return Ok(StructType::new(mc, name, names, field_flags, count, flags.bits(), 0, Value::VOID)?) };
+    let Some(parent) = parent else { return Ok(StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, 0, Value::VOID)?) };
     let above = parent.items(mc);
-    let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), above.len() + 1, Value::object(mc, parent))?;
+    let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, above.len() + 1, Value::object(mc, parent))?;
     let supertypes = kind.items(mc);
     (0..above.len()).for_each(|i| supertypes.set(mc, i, above.get(i)));
     Ok(kind)

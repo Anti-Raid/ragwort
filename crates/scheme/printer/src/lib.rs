@@ -43,6 +43,7 @@ use ragwort_vm::{Fault, Fuel, PrinterDef};
 use ragwort_vm::report::{Failure, Raised, Report, decode, procedure_name};
 use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
+use ragwort_vm::structs::{self, TypeFlags};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -408,6 +409,19 @@ impl<'gc> Printer<'_, 'gc> {
             self.syntax(syntax, work);
         } else if let Some(condition) = value.downcast::<Condition>(mc) {
             self.condition(condition, work)?;
+        } else if let Some(made) = value.downcast::<Struct>(mc)
+            && let Some(kind) = made.kind(mc)
+            && structs::type_flags(mc, kind).contains(TypeFlags::VARIANT)
+        {
+            // A variant is written as it is made: `(Some 1)`, or `None` without fields.
+            if made.items(mc).is_empty() {
+                self.type_name(Some(kind.name(mc)));
+            } else {
+                self.out.push('(');
+                self.type_name(Some(kind.name(mc)));
+                self.out.push(' ');
+                work.extend([Work::Text(")"), Work::Items(value, 0)]);
+            }
         } else if let Some(made) = value.downcast::<Struct>(mc) {
             self.out.push_str("#(struct:");
             self.type_name(made.kind(mc).map(|kind| kind.name(mc)));

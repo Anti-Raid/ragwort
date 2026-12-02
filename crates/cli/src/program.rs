@@ -222,7 +222,7 @@ fn place(text: &str, offset: u32) -> (usize, usize) {
 
 /// Formats the error `failed` of the module `name`, whose files are `files`, as `file:line:column: message`.
 fn describe(name: &str, files: &[SourceFile], failed: &Located) -> String {
-    let (what, start) = match failed.error {
+    let (what, start) = match &failed.error {
         Error::Read(error) => (error.kind.to_string(), Some(error.start)),
         Error::Expand(error) => (error.kind.to_string(), Some(error.start)),
         Error::Lower(error) => (error.kind.to_string(), Some(error.start)),

@@ -211,9 +211,6 @@ pub enum BuildError {
     Cycle(&'static str),
     /// The library's code has an error.
     Load { library: &'static str, error: Located },
-    /// The library's code has warnings. A library is built ahead of time, so a warning stops the build. Each warning is in the form
-    /// that [`Warning::describe`](ragwort_compiler::module::Warning::describe) gives.
-    Warned { library: &'static str, warnings: Vec<String> },
     /// The library raised an error while it ran. `fault` is the fault, if the error was one.
     Raised { library: &'static str, fault: Option<Fault> },
     /// The library cannot be saved. See [`SaveError`].
@@ -244,6 +241,7 @@ struct Built {
 /// A set of libraries that has been built. See the [module docs](self).
 pub struct Libraries {
     libraries: Vec<Built>,
+    warnings: Vec<(&'static str, String)>,
 }
 
 /// The objects of earlier images that an image refers to, each as the number of its image and its position in that image.
@@ -274,8 +272,9 @@ impl Libraries {
         let mut saved = Vec::with_capacity(order.len());
         // The imports of each image: the images and positions that it refers to.
         let mut imports: Vec<Imports> = Vec::with_capacity(order.len());
+        let mut warnings = Vec::new();
         for (position, library) in order.iter().enumerate() {
-            let thunks = arena.mutate(|mc| compile(mc, library, &order[..position]))?;
+            let thunks = arena.mutate(|mc| compile(mc, library, &order[..position], &mut warnings))?;
             run(&mut arena, thunks, library.name)?;
             let (bytes, imported) = save(&mut arena, library.name)?;
             saved.push(bytes);
@@ -302,7 +301,13 @@ impl Libraries {
             needs.dedup();
             built.push(Built { name: library.name, image, needs });
         }
-        Ok(Self { libraries: built })
+        Ok(Self { libraries: built, warnings })
+    }
+
+    /// Returns the warnings of the libraries' code, each with the name of its library. A warning never stops a build. Each warning is in
+    /// the form that [`Warning::describe`](ragwort_compiler::module::Warning::describe) gives.
+    pub fn warnings(&self) -> &[(&'static str, String)] {
+        &self.warnings
     }
 
     /// Returns the names of the libraries of the set, in the order in which they were built.
@@ -477,8 +482,8 @@ fn same(first: &Library, second: &Library) -> bool {
 
 /// Compiles `library` in the building arena. `built` are the libraries built so far, in order, whose modules are in the `MODULES`
 /// root with the newest first. Stores the thunks of the library's forms in the `THUNKS` root and returns their number. The module
-/// joins the `MODULES` root.
-fn compile<'gc>(mc: &Mutation<'gc>, library: &'static Library, built: &[&'static Library]) -> Result<usize, BuildError> {
+/// joins the `MODULES` root. The library's warnings are added to `warnings`.
+fn compile<'gc>(mc: &Mutation<'gc>, library: &'static Library, built: &[&'static Library], warnings: &mut Vec<(&'static str, String)>) -> Result<usize, BuildError> {
     let symbols = Symbols::of(mc.root(SYMBOLS)).expect("the symbol table");
     let mut sessions = Vec::with_capacity(library.files.len());
     for file in library.files {
@@ -492,9 +497,8 @@ fn compile<'gc>(mc: &Mutation<'gc>, library: &'static Library, built: &[&'static
     let files: Vec<File> = library.files.iter().zip(&sessions).map(|(file, session)| File { language: file.language, session }).collect();
     let source = Source { name: library.name, hosts: library.hosts, printer: library.printer, files: &files, implicit: &implicit, internals: library.internals };
     let loaded = load_located(mc, symbols, &source, &mut resolver).map_err(|error| BuildError::Load { library: library.name, error })?;
-    if !loaded.warnings.is_empty() {
-        let warnings = loaded.warnings.iter().map(|warning| warning.describe(mc)).collect();
-        return Err(BuildError::Warned { library: library.name, warnings });
+    for warning in &loaded.warnings {
+        warnings.push((library.name, warning.describe(mc)));
     }
     let pairs = ragwort_types::pair::Pairs::new(mc);
     mc.set_root(MODULES, pairs.cons(Value::object(mc, loaded.module), mc.root(MODULES))?.value(mc));

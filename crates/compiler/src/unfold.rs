@@ -89,8 +89,11 @@ fn expand<'gc>(mc: &Mutation<'gc>, import: Import<'gc>, inline: &Inline, call: &
         None => None,
     };
     let file = origin.map(|(file, _)| file);
-    let mut build = Build { mc, import, supply, file, at: None };
+    let mut build = Build { mc, import, supply, file, at: None, failed: false };
     let mut body = inline.expand(&mut build, args);
+    if build.failed {
+        return Err(CompileError::OutOfMemory);
+    }
     if let Core::Let(binds, body) = &mut body {
         inline_lambdas(binds, body);
     }
@@ -156,6 +159,8 @@ struct Build<'x, 'gc> {
     file: Option<Value<'gc>>,
     /// The position of the next operation.
     at: Option<Position<'gc>>,
+    /// Whether a string constant of the template could not be made, for lack of memory.
+    failed: bool,
 }
 
 impl<'gc> Target<'gc> for Build<'_, 'gc> {
@@ -177,6 +182,14 @@ impl<'gc> Target<'gc> for Build<'_, 'gc> {
 
     fn quote(&mut self, value: Value<'gc>) -> Core<'gc> {
         Core::Quote(value)
+    }
+
+    fn text(&mut self, text: &str) -> Core<'gc> {
+        let made = string::from_str(&Strings::new(self.mc), text);
+        if made.is_err() {
+            self.failed = true;
+        }
+        Core::Quote(made.map_or(Value::FALSE, |made| made.value()))
     }
 
     fn local(&mut self, var: Var) -> Core<'gc> {

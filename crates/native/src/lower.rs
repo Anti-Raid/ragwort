@@ -16,7 +16,7 @@ use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::{Syntax, SyntaxSpan};
 use ragwort_vm::structs::TypeFlags;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LowerErrorKind {
     /// A list did not start with a form's name. For example, a call was not written with `%app`.
     NotAForm,
@@ -31,7 +31,7 @@ pub enum LowerErrorKind {
     Conflict,
     /// A `%set!` assigned an import, a binding that a struct form defines, or a keyword procedure.
     Immutable,
-    /// A `%define`, `%struct`, `%require` or `%provide` was not at the top level.
+    /// A `%define`, `%struct`, `%enum`, `%require` or `%provide` was not at the top level.
     Definition,
     /// The resolver did not find a required module, or it returned a module that no [`ModuleBuilder`](ragwort_compiler::module::ModuleBuilder) built.
     Resolve,
@@ -55,6 +55,8 @@ pub enum LowerErrorKind {
     LabelInLambda,
     /// A `%break` or `%continue` is where a value is needed, as in an argument, or a `%continue` names a block. The compiler finds it.
     Jump,
+    /// A `match` from a macro of another language misses variants of an enum. See [`ExpandErrorKind::MissingVariant`].
+    MissingVariant { missing: Box<str> },
     /// The code used syntax that native ragwort does not have, such as a quasiquote outside a quoted datum.
     Unsupported,
     /// An identifier had two candidate bindings, and neither binding's scope set was a subset of the other's.
@@ -83,7 +85,7 @@ impl From<Error> for LowerErrorKind {
 }
 
 /// A lowering error: its kind, and the byte range `start..end` of the source text where it occurred.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LowerError {
     pub kind: LowerErrorKind,
     pub start: u32,
@@ -150,6 +152,7 @@ impl fmt::Display for LowerErrorKind {
             LowerErrorKind::Label => "break or continue outside enclosing loop",
             LowerErrorKind::LabelInLambda => "break or continue inside a lambda within its loop",
             LowerErrorKind::Jump => "break or continue where a value is needed, or continue of a block",
+            LowerErrorKind::MissingVariant { missing } => return write!(formatter, "match has no clause for {missing}: add one, or a `_` clause"),
             LowerErrorKind::Unsupported => "unsupported syntax in native ragwort",
             LowerErrorKind::Ambiguous => "ambiguous identifier binding",
             LowerErrorKind::Transformer => "macro transformer failed",
@@ -202,6 +205,7 @@ impl From<ExpandError> for LowerError {
             ExpandErrorKind::Label => LowerErrorKind::Label,
             ExpandErrorKind::LabelInLambda => LowerErrorKind::LabelInLambda,
             ExpandErrorKind::Language => LowerErrorKind::Language,
+            ExpandErrorKind::MissingVariant { missing } => LowerErrorKind::MissingVariant { missing },
             ExpandErrorKind::Arena(error) => LowerErrorKind::Arena(error),
         };
         Self { kind, start: error.start, end: error.end }
@@ -217,6 +221,7 @@ enum Head {
     Define(Stx),
     DefineSyntax(Stx),
     Struct(Stx),
+    Enum(Stx),
     Require(Stx),
     Provide(Stx),
     Begin(Vec<Stx>),
@@ -229,6 +234,7 @@ enum Scanned<'gc> {
     /// variable by name.
     Define { id: Stx, value: Stx, private: Option<u32> },
     Struct(Stx),
+    Enum(Stx),
     Provide(Stx),
     Expr(Stx),
     /// An item that is lowered and declared already.
@@ -380,6 +386,7 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
                     scanned.push(Scanned::Declared(item));
                 }
                 Head::Struct(form) => scanned.push(Scanned::Struct(form)),
+                Head::Enum(form) => scanned.push(Scanned::Enum(form)),
                 Head::Provide(form) => scanned.push(Scanned::Provide(form)),
                 Head::Expr(form) => scanned.push(Scanned::Expr(form)),
             }
@@ -398,6 +405,7 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
                 }
                 Scanned::Define { value, private: Some(slot), .. } => Item::Expr(Core::Set(Place::Slot { slot, checked: false }, Box::new(self.expand_now(value)?))),
                 Scanned::Struct(form) => Item::Struct(self.struct_form(form)?),
+                Scanned::Enum(form) => Item::Enum(self.enum_form(form)?),
                 Scanned::Provide(form) => {
                     let mut provides = Vec::new();
                     for spec in self.proper(form)?.into_iter().skip(1) {
@@ -433,6 +441,7 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
                 Binding::Core(CoreForm::Define) => return Ok(Head::Define(form)),
                 Binding::Core(CoreForm::DefineSyntax) => return Ok(Head::DefineSyntax(form)),
                 Binding::Core(CoreForm::Struct) => return Ok(Head::Struct(form)),
+                Binding::Core(CoreForm::Enum) => return Ok(Head::Enum(form)),
                 Binding::Core(CoreForm::Require) => return Ok(Head::Require(form)),
                 Binding::Core(CoreForm::Provide) => return Ok(Head::Provide(form)),
                 Binding::Core(CoreForm::Begin) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
@@ -474,20 +483,52 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
         }))
     }
 
+    /// Parses the `%enum` form `form` into an enum declaration. It is written `(%enum name variant ...)`, where a variant is `name`
+    /// or `(name field ...)`, as in Scheme's `enum`. See [`structs`].
+    fn enum_form(&mut self, form: Stx) -> Result<structs::Enum<'gc>, ExpandError> {
+        const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
+        let parts = self.proper(form)?;
+        let Some((&name, written)) = parts[1..].split_first().filter(|&(&name, written)| self.is_id(name) && !written.is_empty()) else {
+            return Err(self.error(BAD, form));
+        };
+        let mut names = Vec::with_capacity(written.len());
+        let mut variants = Vec::with_capacity(written.len());
+        for &variant in written {
+            let (id, fields) = if self.is_id(variant) {
+                (variant, Vec::new())
+            } else {
+                let items = self.proper(variant)?;
+                let Some((&id, fields)) = items.split_first().filter(|&(&id, fields)| self.is_id(id) && fields.iter().all(|&field| self.is_id(field))) else {
+                    return Err(self.error(BAD, variant));
+                };
+                self.distinct(fields)?;
+                (id, fields.to_vec())
+            };
+            let mut symbols = Vec::with_capacity(fields.len());
+            for field in fields {
+                symbols.push(self.spanned(field).0);
+            }
+            variants.push(structs::Variant { name: self.spanned(id), fields: symbols });
+            names.push(id);
+        }
+        self.distinct(&names)?;
+        Ok(structs::Enum { name: self.spanned(name), span: self.engine.tree.span(form), variants })
+    }
+
     /// Parses the `%struct` form `form` into a struct declaration.
     /// The form has the syntax of Scheme's `struct` and defines the same bindings. See [`structs`].
     /// It is written `(%struct name (field ...) option ...)`. A subtype puts the supertype's name
     /// before the fields: `(%struct name super (field ...) option ...)`.
     fn struct_form(&mut self, form: Stx) -> Result<structs::Form<'gc>, ExpandError> {
-        let bad = ExpandErrorKind::BadSyntax;
+        const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let parts = self.proper(form)?;
         let mut rest = parts[1..].iter().copied();
-        let Some(name) = rest.next().filter(|&part| self.is_id(part)) else { return Err(self.error(bad, form)) };
-        let Some(mut next) = rest.next() else { return Err(self.error(bad, form)) };
+        let Some(name) = rest.next().filter(|&part| self.is_id(part)) else { return Err(self.error(BAD, form)) };
+        let Some(mut next) = rest.next() else { return Err(self.error(BAD, form)) };
         let mut parent = None;
         if self.is_id(next) {
             parent = Some(next);
-            next = rest.next().ok_or_else(|| self.error(bad, form))?;
+            next = rest.next().ok_or_else(|| self.error(BAD, form))?;
         }
         // The fields that the form declares. Each entry is the field's name and whether the field is mutable.
         let mut own: Vec<(Stx, bool)> = Vec::new();
@@ -498,9 +539,9 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
             }
             let written = self.proper(spec)?;
             let mut options = written.iter().copied();
-            let Some(id) = options.next().filter(|&part| self.is_id(part)) else { return Err(self.error(bad, spec)) };
+            let Some(id) = options.next().filter(|&part| self.is_id(part)) else { return Err(self.error(BAD, spec)) };
             if !options.all(|at| self.keyword_name(at).as_deref() == Some("mutable")) {
-                return Err(self.error(bad, spec));
+                return Err(self.error(BAD, spec));
             }
             own.push((id, written.len() > 1));
         }
@@ -513,10 +554,10 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
                 Some("sealed") => flags |= TypeFlags::SEALED,
                 Some("transparent") => {}
                 Some("constructor-name" | "extra-constructor-name") => {
-                    let Some(id) = rest.next().filter(|&part| self.is_id(part)) else { return Err(self.error(bad, at)) };
+                    let Some(id) = rest.next().filter(|&part| self.is_id(part)) else { return Err(self.error(BAD, at)) };
                     constructors.push(id);
                 }
-                _ => return Err(self.error(bad, at)),
+                _ => return Err(self.error(BAD, at)),
             }
         }
         Ok(structs::Form {
@@ -606,6 +647,13 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
                 };
                 let (name, span) = self.spanned(name);
                 out.push(Provide::Struct { name, constructors, span });
+            }
+            (Some("enum-out"), &[name]) => {
+                if !self.is_id(name) {
+                    return Err(self.error(ExpandErrorKind::BadSyntax, name));
+                }
+                let (name, span) = self.spanned(name);
+                out.push(Provide::Enum { name, span });
             }
             (Some("rename-out"), renames) => {
                 for &rename in renames {

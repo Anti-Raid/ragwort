@@ -54,7 +54,7 @@ pub use crate::table::{Ambiguous, Table};
 pub use crate::expand::{Call, Ex, Expand, Host, Work};
 pub use crate::forms::{CoreForm, Forms};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpandErrorKind {
     /// A form does not have the parts that its syntax requires, or a syntactic keyword such as `if` is used as a variable.
     BadSyntax,
@@ -107,6 +107,9 @@ pub enum ExpandErrorKind {
     LabelInLambda,
     /// The code uses a macro of another language. The macro's output is not made of core forms, so only its own language can expand it.
     Language,
+    /// A `match` over the variants of an enum has no clause for some variants, and no clause that matches every value. `missing` names
+    /// those variants, as in `` `Shape:Circle`, `Shape:Rect` ``.
+    MissingVariant { missing: Box<str> },
     /// An arena operation that expansion needed failed, for example because the arena ran out of memory.
     Arena(ragwort_types::Error),
 }
@@ -124,7 +127,7 @@ impl From<ragwort_types::Error> for ExpandErrorKind {
 }
 
 /// An expansion error: its kind, and the byte range `start..end` of the source text where it occurred.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpandError {
     pub kind: ExpandErrorKind,
     pub start: u32,
@@ -171,6 +174,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::Label => "break or continue outside enclosing loop",
             ExpandErrorKind::LabelInLambda => "break or continue inside a lambda within its loop",
             ExpandErrorKind::Language => "macro from incompatible language",
+            ExpandErrorKind::MissingVariant { missing } => return write!(formatter, "match has no clause for {missing}: add one, or a `_` clause"),
             ExpandErrorKind::Arena(ragwort_types::Error::OutOfMemory) => "out of memory",
             ExpandErrorKind::Arena(other) => ragwort_vm::Fault::from(*other).message(),
         })

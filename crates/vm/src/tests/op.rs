@@ -717,6 +717,33 @@ fn structs_are_of_their_types_and_equal_by_their_fields_or_themselves() {
     });
 }
 
+#[test]
+fn enums_are_sealed_types_of_sealed_variants() {
+    let mut arena = Arena::new(1 << 20, 0);
+    arena.mutate(|mc| {
+        let pairs = Pairs::new(mc);
+        fn symbol<'gc>(mc: &Mutation<'gc>, name: &str) -> Value<'gc> {
+            ragwort_types::symbol::Symbols::of_arena(mc).unwrap().intern_str(&Strings::new(mc), name).unwrap().value(mc)
+        }
+        let value_field = pairs.list(&[symbol(mc, "value")]).unwrap();
+        let (option, made) = crate::structs::make_enum(mc, symbol(mc, "Option"), &[(symbol(mc, "None"), Value::NULL), (symbol(mc, "Some"), value_field)]).unwrap();
+        let [none, some] = made[..] else { panic!("two variants") };
+        assert_eq!(crate::structs::variants(mc, option), [none, some]);
+        assert_eq!(crate::structs::variant_of(mc, some), Some((option, 1)));
+        assert_eq!(crate::structs::variant_of(mc, option), None);
+        let (option, some) = (Value::object(mc, option), Value::object(mc, some));
+        let one = run(mc, Intrinsic::MakeStruct, &[some, fix(1)]).unwrap();
+        assert_eq!(run(mc, Intrinsic::IsStructDerivedFrom, &[one, option]), Ok(Value::TRUE));
+        assert_eq!(run(mc, Intrinsic::IsStructFieldMutable, &[some, fix(0)]), Ok(Value::FALSE));
+        // Neither the enum nor a variant can be extended.
+        let plain = fix(0);
+        assert_eq!(run(mc, Intrinsic::MakeStructType, &[symbol(mc, "More"), option, Value::NULL, Value::NULL, plain]), Err(Fault::WrongType));
+        assert_eq!(run(mc, Intrinsic::MakeStructType, &[symbol(mc, "More"), some, Value::NULL, Value::NULL, plain]), Err(Fault::WrongType));
+        // Only `make_enum` makes a variant.
+        assert_eq!(run(mc, Intrinsic::MakeStructType, &[symbol(mc, "Fake"), Value::FALSE, Value::NULL, Value::NULL, fix(4)]), Err(Fault::WrongType));
+    });
+}
+
 /// Verifies that an external bytevector backed by host-owned memory supports standard bytevector read operations, as well as write operations when backed by a mutable buffer.
 #[test]
 fn external_bytevectors_read_and_write_like_others() {

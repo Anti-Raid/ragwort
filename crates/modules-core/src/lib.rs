@@ -28,7 +28,7 @@ use ragwort_types::syntax::SyntaxSession;
 use ragwort_vm::{HostDef, PrinterDef};
 use ragwort_vm::objects::Module;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Read(ReadError),
     /// An error in the code of a Scheme file.
@@ -204,7 +204,7 @@ impl<'gc> Lowered<'gc> {
 
 /// The error of a failed [`load`], and the file that the error is in. `file` is an index into
 /// [`Source::files`]. It is `None` for an error that belongs to no single file, such as an error in the module's exports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Located {
     pub error: Error,
     pub file: Option<usize>,

@@ -693,7 +693,7 @@ fn to_l5<'a, 'gc>(
     ir::l1::scope(|mut l1| {
         let (root, supply, plain) = lower::lower(mc, &mut l1, core, names, slot_names, unit)?;
         if let Some(fun) = unit.and_then(|unit| unit.defining()).and_then(|slot| lower::defined(&l1, root, slot)) {
-            *inline = module::Inline::of_function(mc, &l1, &names.sites, fun, names.get(l1[fun].id).at, &plain);
+            *inline = module::Inline::of_function(mc, &l1, &names.sites, fun, names.get(l1[fun].id).at, &plain, unit.map(module::Unit::builder));
         }
         ir::l2::scope(move |mut src| {
             let (root, supply) = letrec::fix_letrec(mc, &l1, root, &mut src, supply);

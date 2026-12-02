@@ -1592,6 +1592,67 @@ fn a_description_builds_a_whole_module() {
     });
 }
 
+#[test]
+fn an_enum_declares_its_type_and_its_variants() {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let symbols = Symbols::of_arena(mc).unwrap();
+        fn name<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, text: &str) -> Value<'gc> {
+            symbols.intern_str(&Strings::new(mc), text).unwrap().value(mc)
+        }
+        fn global<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, text: &str) -> Core<'gc> {
+            Core::Global(name(mc, symbols, text), SyntaxSpan::default())
+        }
+        fn option<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> structs::Enum<'gc> {
+            let span = SyntaxSpan::default();
+            let none = structs::Variant { name: (name(mc, symbols, "None"), span), fields: Vec::new() };
+            let some = structs::Variant { name: (name(mc, symbols, "Some"), span), fields: vec![name(mc, symbols, "value")] };
+            structs::Enum { name: (name(mc, symbols, "Option"), span), span, variants: vec![none, some] }
+        }
+        let span = SyntaxSpan::default();
+        // (provide (enum-out Option))
+        // (enum Option None (Some value))
+        // (define picked (Option:Some 5))
+        // (Option:Some-value picked) (Option? picked) (Option:None? Option:None) (Option:Some? Option:None) (Option? 5)
+        let checks = [
+            app(global(mc, symbols, "Option:Some-value"), vec![global(mc, symbols, "picked")]),
+            app(global(mc, symbols, "Option?"), vec![global(mc, symbols, "picked")]),
+            app(global(mc, symbols, "Option:None?"), vec![global(mc, symbols, "Option:None")]),
+            app(global(mc, symbols, "Option:Some?"), vec![global(mc, symbols, "Option:None")]),
+            app(global(mc, symbols, "Option?"), vec![q(5)]),
+        ];
+        let mut items = vec![
+            Item::Provide(vec![Provide::Enum { name: name(mc, symbols, "Option"), span }]),
+            Item::Enum(option(mc, symbols)),
+            Item::Define(name(mc, symbols, "picked"), span, app(global(mc, symbols, "Option:Some"), vec![q(5)])),
+        ];
+        items.extend(checks.into_iter().map(Item::Expr));
+        let built = Description { name: name(mc, symbols, "options"), hosts: &[], locals: Locals::default(), items }.build(mc, &mut NoModules).unwrap();
+        let mut results = Vec::new();
+        for &thunk in &built.thunks {
+            results.push(run_to_end(mc, thunk).unwrap());
+        }
+        assert_eq!(results[2..], [fix(5), Value::TRUE, Value::TRUE, Value::FALSE, Value::FALSE]);
+        let interface = ragwort_compiler_interface(mc, built.module);
+        let mut exported: Vec<&str> = interface.iter().map(|(name, _)| name).collect();
+        exported.sort_unstable();
+        assert_eq!(exported, ["Option", "Option:None", "Option:None?", "Option:Some", "Option:Some-value", "Option:Some?", "Option?", "struct:Option:None", "struct:Option:Some"]);
+        // A requiring module sees `Option:None` as the variant's one instance, and `Option` as the enum's type.
+        let none = imported(mc, built.module, "Option:None").reference(mc).unwrap();
+        let Core::Quote(none) = none else { panic!("an immutable export is a constant") };
+        let kind = ragwort_vm::objects::StructFields::kind(none.downcast::<ragwort_vm::objects::Struct>(mc).unwrap(), mc).unwrap();
+        assert_eq!(ragwort_vm::structs::variant_of(mc, kind).map(|(_, position)| position), Some(0));
+        let (def, option_kind) = imported(mc, built.module, "Option").struct_def(mc).unwrap();
+        assert!(def.sealed && def.fields.is_empty());
+        assert_eq!(ragwort_vm::structs::variants(mc, option_kind.downcast(mc).unwrap()).len(), 2);
+        // No struct can extend the enum.
+        let extending = structs::Form { name: (name(mc, symbols, "Other"), span), span, parent: Some((name(mc, symbols, "Option"), span)), fields: Vec::new(), flags: ragwort_vm::structs::TypeFlags::empty(), constructors: Vec::new() };
+        let items = vec![Item::Enum(option(mc, symbols)), Item::Struct(extending)];
+        let refused = Description { name: name(mc, symbols, "other"), hosts: &[], locals: Locals::default(), items }.build(mc, &mut NoModules);
+        assert_eq!(refused.unwrap_err(), BuildError::Declare(ModuleError::Supertype, span));
+    });
+}
+
 fn imported<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, ragwort_vm::objects::Module>, name: &str) -> Import<'gc> {
     let imports = Imports::all(mc, module).unwrap();
     imports.0.into_iter().find(|(n, _)| n == name).unwrap().1
@@ -1719,6 +1780,30 @@ fn host_calls_inline_into_the_modules_that_require_them() {
         assert!(ops.iter().any(|op| matches!(op, Op::CallHost { .. } | Op::TailCallHost { .. })), "{ops:?}");
         assert!(!ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. })), "{ops:?}");
         assert_eq!(run_to_end(mc, thunk), Ok(fix(15)));
+    });
+}
+
+#[test]
+fn procedures_with_strings_and_thunks_inline() {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        // `(define (pick x) (let ((unused (lambda () 1)) (once (lambda () "none"))) (if (eq? x 0) (once) x)))`. A `match` makes
+        // procedures like `unused` and `once`.
+        let text = Core::Quote(ragwort_types::string::from_str(&Strings::new(mc), "none").unwrap().value());
+        let binds = vec![(1, lambda(&[], None, q(1))), (2, lambda(&[], None, text))];
+        let body = let_(binds, when(eq(var(0), q(0)), app(var(2), vec![]), var(0)));
+        let lib = exporting(mc, vec![("pick", lambda(&[0], None, body), false)]);
+        let pick = imported(mc, lib, "pick");
+        assert!(ragwort_compiler_interface(mc, lib).get("pick").unwrap().inline.is_some());
+        let mut user = ModuleBuilder::new(Value::FALSE, &[]);
+        user.import(symbol(mc, "pick"), pick).unwrap();
+        user.start(mc).unwrap();
+        let thunk = user.compile(mc, 0, Form::Expr(call(pick, vec![q(0)]))).unwrap();
+        let ops = all_ops(mc, thunk);
+        assert!(!ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. })), "{ops:?}");
+        let made = run_to_end(mc, thunk).unwrap();
+        let text = Strings::new(mc).string(made).map(|text| ragwort_types::string::chars(&Strings::new(mc), text).collect::<String>());
+        assert_eq!(text.as_deref(), Some("none"));
     });
 }
 

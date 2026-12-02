@@ -11,6 +11,20 @@
 //! When a call may run before the declaration's initialization code, the expansion first performs a
 //! checked read of the procedure variable. This preserves the undefined-variable failure of an
 //! ordinary call.
+//!
+//! # Enums
+//!
+//! An [`Enum`] declares a sum type: `Option`, with the variants `None` and `(Some value)`, is declared
+//! as a type and one subtype for each variant. See [`ragwort_vm::structs::make_enum`].
+//!
+//! A variant's name is the enum's name, a colon and the name in the declaration: `Option:Some`. The
+//! bare name `Some` is not defined.
+//!
+//! - `Option` is the enum's type, and `Option?` its predicate. There is no constructor.
+//! - A variant with fields is declared as a sealed struct with immutable fields: `struct:Option:Some`,
+//!   `Option:Some`, `Option:Some?`, `Option:Some-value`.
+//! - A variant without fields has one instance, made with the type. `Option:None` is that instance,
+//!   and `struct:Option:None` and `Option:None?` are defined too.
 
 use ragwort_types::gc::{Mutation, OutOfMemory, Value};
 use ragwort_types::pair::Pairs;
@@ -32,6 +46,8 @@ pub enum Member {
     Is,
     Ref(u32),
     Set(u32),
+    /// The one instance of a variant without fields.
+    Unit,
 }
 
 /// Returns the named bindings generated for struct `name`: type, constructor, predicate,
@@ -90,7 +106,7 @@ fn index<'gc>(position: u32) -> Core<'gc> {
 pub fn inline(member: Member, kind: u32, fields: u32) -> Option<Inline> {
     let kind = Operand::Slot(kind);
     Some(match member {
-        Member::Type => return None,
+        Member::Type | Member::Unit => return None,
         Member::Make => Inline::of_call(Intrinsic::MakeStruct, fields, &std::iter::once(kind).chain((0..fields).map(Operand::Param)).collect::<Vec<_>>()),
         Member::Is => Inline::of_call(Intrinsic::IsStructDerivedFrom, 1, &[Operand::Param(0), kind]),
         Member::Ref(position) => Inline::of_call(Intrinsic::StructRef, 1, &[Operand::Param(0), kind, Operand::Index(position)]),
@@ -99,13 +115,14 @@ pub fn inline(member: Member, kind: u32, fields: u32) -> Option<Inline> {
 }
 
 /// Builds the value for `member` of struct type `kind`, whose total field count is `fields`: either
-/// the type object or a generated procedure.
-pub fn value<'gc>(member: Member, kind: Core<'gc>, fields: u32, fresh: &mut Locals<'gc>) -> Core<'gc> {
+/// the type object or a generated procedure. `unit` is the instance of a variant without fields, for [`Member::Unit`].
+pub fn value<'gc>(member: Member, kind: Core<'gc>, unit: Option<Value<'gc>>, fields: u32, fresh: &mut Locals<'gc>) -> Core<'gc> {
     fn local<'gc>(var: &Var) -> Core<'gc> {
         Core::Ref(Place::Local(*var))
     }
     let (params, prim, args) = match member {
         Member::Type => return kind,
+        Member::Unit => return Core::Quote(unit.expect("a variant without fields has its instance")),
         Member::Make => {
             let params: Vec<Var> = (0..fields).map(|_| fresh.fresh()).collect();
             let args = std::iter::once(kind).chain(params.iter().map(local)).collect();
@@ -200,15 +217,126 @@ pub struct Planned<'gc> {
     kind: Value<'gc>,
     fields: Vec<Field>,
     sealed: bool,
+    /// The instance of a variant without fields.
+    unit: Option<Value<'gc>>,
     /// The bindings to define, in this order: the type, the main constructor, the extra constructors, the predicate, the accessors, and the mutators.
+    /// For an enum's own type, the type comes first and is named [`Named::Own`]. A variant's names are all derived, since they start with the
+    /// enum's name. For a variant without fields, the instance takes the constructor's place.
     pub members: Vec<(Named, Member)>,
 }
 
 impl<'gc> Planned<'gc> {
     /// Registers the declaration with `builder`. `slots` holds the slot of each entry of [`Planned::members`], in the same order.
     pub fn declare(self, builder: &mut ModuleBuilder<'gc>, slots: Vec<u32>) -> Declared {
-        let members = slots.into_iter().zip(self.members).map(|(slot, (_, member))| (slot, member)).collect();
-        Declared::new(builder, self.kind, self.fields, self.sealed, members)
+        Declared { parts: vec![self.declare_part(builder, slots)] }
+    }
+
+    fn declare_part(self, builder: &mut ModuleBuilder<'gc>, slots: Vec<u32>) -> Part {
+        // The declaration is known by its main constructor or its instance. An enum's type has neither.
+        let own = self.members.iter().position(|&(_, member)| matches!(member, Member::Make | Member::Unit));
+        let own = own.or_else(|| self.members.iter().position(|&(_, member)| member == Member::Type)).expect("a declaration binds its type");
+        let own = slots[own];
+        let mut members = Vec::with_capacity(slots.len());
+        for (slot, (_, member)) in slots.into_iter().zip(self.members) {
+            if member == Member::Unit
+                && let Some(unit) = self.unit
+            {
+                builder.define_unit(slot, unit);
+            }
+            members.push((slot, member));
+        }
+        Part::new(builder, self.kind, self.fields, self.sealed, own, members)
+    }
+}
+
+/// The result of [`Enum::plan`]: the enum's type, then each variant, in order.
+pub struct PlannedEnum<'gc> {
+    pub parts: Vec<Planned<'gc>>,
+}
+
+impl<'gc> PlannedEnum<'gc> {
+    /// Registers the declaration with `builder`. `slots` holds, for each entry of [`PlannedEnum::parts`], the slot of each of its members.
+    pub fn declare(self, builder: &mut ModuleBuilder<'gc>, slots: Vec<Vec<u32>>) -> Declared {
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for (planned, slots) in self.parts.into_iter().zip(slots) {
+            parts.push(planned.declare_part(builder, slots));
+        }
+        let variants = parts[1..].iter().map(|part| part.constructor).collect();
+        builder.define_enum(parts[0].constructor, variants);
+        Declared { parts }
+    }
+}
+
+/// An enum declaration. An [`Item::Enum`](crate::module::Item::Enum) holds one. See [Enums](self#enums).
+///
+/// For `(enum Option None (Some value))`, `name` is `Option`, and `variants` holds `None` without fields and `Some` with the field `value`.
+/// The variants are defined as `Option:None` and `Option:Some`.
+pub struct Enum<'gc> {
+    /// The enum's name (a symbol) and the span of the name in the source.
+    pub name: (Value<'gc>, SyntaxSpan<'gc>),
+    /// The span of the whole declaration.
+    pub span: SyntaxSpan<'gc>,
+    pub variants: Vec<Variant<'gc>>,
+}
+
+/// One variant of an [`Enum`]: its name as declared and its span, and the names of its fields (symbols). Its fields are immutable.
+pub struct Variant<'gc> {
+    pub name: (Value<'gc>, SyntaxSpan<'gc>),
+    pub fields: Vec<Value<'gc>>,
+}
+
+/// Returns the name of the symbol `symbol` as text.
+fn text<'gc>(mc: &Mutation<'gc>, strings: &Strings<'_, 'gc>, symbol: Value<'gc>) -> Option<String> {
+    Symbol::of(symbol).map(|symbol| chars(strings, symbol.name(mc)).collect::<String>())
+}
+
+fn module_error(fault: Fault) -> ModuleError {
+    match fault {
+        Fault::OutOfMemory => ModuleError::OutOfMemory,
+        _ => ModuleError::Struct,
+    }
+}
+
+impl<'gc> Enum<'gc> {
+    /// Plans the declaration: creates the enum's types and the instances of the variants without fields, and lists the bindings to define.
+    pub fn plan(&self, mc: &Mutation<'gc>) -> Result<PlannedEnum<'gc>, ModuleError> {
+        let strings = Strings::new(mc);
+        let pairs = Pairs::new(mc);
+        let symbols = Symbols::of_arena(mc)?;
+        let name = text(mc, &strings, self.name.0).ok_or(ModuleError::Struct)?;
+        let mut names = Vec::with_capacity(self.variants.len());
+        let mut listed = Vec::with_capacity(self.variants.len());
+        for variant in &self.variants {
+            let full = format!("{name}:{}", text(mc, &strings, variant.name.0).ok_or(ModuleError::Struct)?);
+            let symbol = symbols.intern_str(&strings, &full).map_err(|_| ModuleError::OutOfMemory)?.value(mc);
+            listed.push((symbol, pairs.list(&variant.fields)?));
+            names.push(full);
+        }
+        let (base, kinds) = structs::make_enum(mc, self.name.0, &listed).map_err(module_error)?;
+        let own = vec![(Named::Own, Member::Type), (Named::Derived(format!("{name}?")), Member::Is)];
+        let mut parts = vec![Planned { kind: Value::object(mc, base), fields: Vec::new(), sealed: true, unit: None, members: own }];
+        for ((variant, kind), name) in self.variants.iter().zip(kinds).zip(names) {
+            let mut fields = Vec::with_capacity(variant.fields.len());
+            for &field in &variant.fields {
+                fields.push(Field { name: text(mc, &strings, field).ok_or(ModuleError::Struct)?.into(), mutable: false });
+            }
+            let unit = if fields.is_empty() {
+                Some(Value::object(mc, structs::make(mc, kind, std::iter::empty()).map_err(module_error)?))
+            } else {
+                None
+            };
+            let mut members = Vec::new();
+            for (text, member) in self::members(&name, &fields, 0).ok_or(ModuleError::OutOfMemory)? {
+                let member = if member == Member::Make && unit.is_some() {
+                    Member::Unit
+                } else {
+                    member
+                };
+                members.push((Named::Derived(text), member));
+            }
+            parts.push(Planned { kind: Value::object(mc, kind), fields, sealed: true, unit, members });
+        }
+        Ok(PlannedEnum { parts })
     }
 }
 
@@ -218,9 +346,6 @@ impl<'gc> Form<'gc> {
     /// `parent` is the resolved supertype, or `None` if the struct has no supertype. Returns [`ModuleError::Supertype`] if the supertype is sealed.
     pub fn plan(&self, mc: &Mutation<'gc>, parent: Option<Supertype<'gc>>) -> Result<Planned<'gc>, ModuleError> {
         let strings = Strings::new(mc);
-        fn text<'gc>(mc: &Mutation<'gc>, strings: &Strings<'_, 'gc>, symbol: Value<'gc>) -> Option<String> {
-            Symbol::of(symbol).map(|symbol| chars(strings, symbol.name(mc)).collect::<String>())
-        }
         let (above, mut fields) = match parent {
             None => (Value::FALSE, Vec::new()),
             Some(parent) if !parent.sealed => (parent.kind, parent.fields),
@@ -232,10 +357,7 @@ impl<'gc> Form<'gc> {
         }
         let name = text(mc, &strings, self.name.0).ok_or(ModuleError::Struct)?;
         let named = members(&name, &fields[inherited..], inherited).ok_or(ModuleError::OutOfMemory)?;
-        let kind = make_type(mc, self.name.0, above, &self.fields, self.flags).map_err(|fault| match fault {
-            Fault::OutOfMemory => ModuleError::OutOfMemory,
-            _ => ModuleError::Struct,
-        })?;
+        let kind = make_type(mc, self.name.0, above, &self.fields, self.flags).map_err(module_error)?;
         let mut members = Vec::with_capacity(named.len() + self.constructors.len());
         for (text, member) in named {
             let named = if member == Member::Make {
@@ -249,37 +371,45 @@ impl<'gc> Form<'gc> {
                 members.extend((0..self.constructors.len()).map(|i| (Named::Constructor(i), Member::Make)));
             }
         }
-        Ok(Planned { kind, fields, sealed: self.flags.contains(TypeFlags::SEALED), members })
+        Ok(Planned { kind, fields, sealed: self.flags.contains(TypeFlags::SEALED), unit: None, members })
     }
 }
 
-/// The module slots generated by a declared top-level struct form.
+/// The module slots generated by a declared top-level struct or enum form: one [`Part`] for a struct, and one for each type of an enum.
 pub struct Declared {
+    parts: Vec<Part>,
+}
+
+/// The slots of one type of a [`Declared`] form.
+struct Part {
+    /// The slot of the binding named after the type: a struct's constructor, an enum's type, or the instance of a variant without fields.
     constructor: u32,
     members: Vec<(u32, Member)>,
     fields: u32,
 }
 
-impl Declared {
-    /// Registers a struct declaration with `builder`.
+impl Part {
+    /// Registers a struct type with `builder`.
     ///
     /// - `kind` is the runtime type object.
     /// - `fields` includes inherited fields first.
     /// - `sealed` records whether subtyping is forbidden.
-    /// - `members` contains generated slots, starting with the type and the constructor bearing the
-    ///   struct's name.
-    fn new<'gc>(builder: &mut ModuleBuilder<'gc>, kind: Value<'gc>, fields: Vec<Field>, sealed: bool, members: Vec<(u32, Member)>) -> Self {
-        let (holder, constructor) = (members[0].0, members[1].0);
+    /// - `own` is the slot of the binding named after the type.
+    /// - `members` contains generated slots, starting with the type.
+    fn new<'gc>(builder: &mut ModuleBuilder<'gc>, kind: Value<'gc>, fields: Vec<Field>, sealed: bool, own: u32, members: Vec<(u32, Member)>) -> Self {
+        let holder = members[0].0;
         let count = u32::try_from(fields.len()).expect("a type's fields are counted");
         for &(slot, member) in &members {
             if let Some(inline) = inline(member, holder, count) {
                 builder.struct_procedure(slot, inline, kind);
             }
         }
-        builder.define_struct(constructor, StructDef { kind: holder, fields: fields.into(), sealed, match_only: false }, kind, members.clone());
-        Self { constructor, members, fields: count }
+        builder.define_struct(own, StructDef { kind: holder, fields: fields.into(), sealed, match_only: false }, kind, members.clone());
+        Self { constructor: own, members, fields: count }
     }
+}
 
+impl Declared {
     /// Declares `form`, which is top-level form number `top`. This looks up the supertype by name, creates the struct's type, and defines a module variable for the type and for each generated procedure.
     ///
     /// An error is returned with the span of the name at fault.
@@ -301,32 +431,67 @@ impl Declared {
             (ModuleError::Supertype, Some((_, span))) => (error, span),
             _ => (error, form.span),
         })?;
-        let symbols = Symbols::of_arena(mc).map_err(|error| (error.into(), form.span))?;
-        let strings = Strings::new(mc);
-        let mut slots = Vec::with_capacity(planned.members.len());
-        for (named, _) in &planned.members {
-            let (name, span) = match named {
-                Named::Own => form.name,
-                Named::Constructor(extra) => form.constructors[*extra],
-                Named::Derived(text) => (symbols.intern_str(&strings, text).map_err(|_| (ModuleError::OutOfMemory, form.span))?.value(mc), form.name.1),
+        let slots = define_all(mc, builder, top, &planned, form.name, &form.constructors, form.span)?;
+        Ok(planned.declare(builder, slots))
+    }
+
+    /// Declares `form`, an enum that is top-level form number `top`. This creates the enum's types and defines a module variable for each of their bindings.
+    ///
+    /// An error is returned with the span of the name at fault.
+    pub(crate) fn of_enum<'gc>(mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'gc>, top: u32, form: &Enum<'gc>) -> Result<Self, (ModuleError, SyntaxSpan<'gc>)> {
+        let planned = form.plan(mc).map_err(|error| (error, form.span))?;
+        let mut slots = Vec::with_capacity(planned.parts.len());
+        for (i, part) in planned.parts.iter().enumerate() {
+            let name = match i {
+                0 => form.name,
+                _ => form.variants[i - 1].name,
             };
-            slots.push(builder.define(name, top).map_err(|error| (error, span))?);
+            slots.push(define_all(mc, builder, top, part, name, &[], form.span)?);
         }
         Ok(planned.declare(builder, slots))
     }
 
-    /// Returns the constructor slot used by the module builder to identify this struct declaration.
+    /// Returns the slot that identifies the declaration in the module builder: the first type's constructor, or an enum's type.
     pub fn constructor(&self) -> u32 {
-        self.constructor
+        self.parts[0].constructor
     }
 
-    /// Builds initialization code for the declaration's variables using type object `kind`.
-    pub fn define<'gc>(self, kind: Value<'gc>, fresh: &mut Locals<'gc>) -> Core<'gc> {
-        let mut binds = Vec::with_capacity(self.members.len());
-        for (slot, member) in self.members {
-            let value = value(member, Core::Quote(kind), self.fields, fresh);
-            binds.push((fresh.fresh(), Core::Set(Place::Slot { slot, checked: false }, Box::new(value))));
+    /// Builds the code that sets the declaration's variables.
+    pub fn define<'gc>(self, builder: &mut ModuleBuilder<'gc>) -> Core<'gc> {
+        let mut binds = Vec::new();
+        for part in self.parts {
+            let (_, kind) = builder.struct_def(part.constructor).expect("a declared type has its definition");
+            for (slot, member) in part.members {
+                let unit = builder.unit(slot);
+                let value = value(member, Core::Quote(kind), unit, part.fields, builder.locals());
+                binds.push((builder.locals().fresh(), Core::Set(Place::Slot { slot, checked: false }, Box::new(value))));
+            }
         }
         Core::Let(binds, Box::new(Core::Quote(Value::VOID)))
     }
+}
+
+/// Defines a module variable for each member of `planned`, which is part of top-level form number `top`. `name` is the type's own name and
+/// `constructors` the extra constructor names. Returns the slots, in the order of the members.
+fn define_all<'gc>(
+    mc: &Mutation<'gc>,
+    builder: &mut ModuleBuilder<'gc>,
+    top: u32,
+    planned: &Planned<'gc>,
+    name: (Value<'gc>, SyntaxSpan<'gc>),
+    constructors: &[(Value<'gc>, SyntaxSpan<'gc>)],
+    span: SyntaxSpan<'gc>,
+) -> Result<Vec<u32>, (ModuleError, SyntaxSpan<'gc>)> {
+    let symbols = Symbols::of_arena(mc).map_err(|error| (error.into(), span))?;
+    let strings = Strings::new(mc);
+    let mut slots = Vec::with_capacity(planned.members.len());
+    for (named, _) in &planned.members {
+        let (symbol, at) = match named {
+            Named::Own => name,
+            Named::Constructor(extra) => constructors[*extra],
+            Named::Derived(text) => (symbols.intern_str(&strings, text).map_err(|_| (ModuleError::OutOfMemory, span))?.value(mc), name.1),
+        };
+        slots.push(builder.define(symbol, top).map_err(|error| (error, at))?);
+    }
+    Ok(slots)
 }

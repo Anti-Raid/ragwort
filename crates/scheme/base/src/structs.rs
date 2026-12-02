@@ -100,6 +100,57 @@
 //! write a procedure that checks them and then calls the constructor, and provide that with
 //! the struct's constructor left out, as above.
 //!
+//! # Enums
+//!
+//! ```text
+//! (enum name variant ...)
+//! ```
+//!
+//! An enum is a type whose values are its variants. A variant is written as its name, or as
+//! `(name field ...)`. `(name)` with no fields is the same as `name`: a variant with one value.
+//! A variant's fields are immutable. Like `struct`, the form only goes at a module's top level.
+//!
+//! A variant's name starts with the enum's name and a colon. For
+//! `(enum Shape (Circle radius) (Rect width height) Empty)`:
+//!
+//! - `Shape`: the enum's type. `Shape?` is true for any of its variants. No struct can extend it.
+//! - `Shape:Circle`, `Shape:Circle?`, `Shape:Circle-radius` and `struct:Shape:Circle`: what a
+//!   `struct` form defines for a sealed struct `Shape:Circle`. `Shape:Rect` is the same.
+//! - `Shape:Empty`: the variant's one value. `(eq? Shape:Empty Shape:Empty)` is true.
+//!   `Shape:Empty?` and `struct:Shape:Empty` are defined too.
+//!
+//! The bare names `Circle`, `Rect` and `Empty` are not defined. So two enums can have variants of
+//! the same name.
+//!
+//! A variant is printed as it is made: `(Shape:Circle 1)`, `Shape:Empty`.
+//!
+//! In `match`, `(Shape:Circle r)` matches a circle, and `Shape:Empty` or `(Shape:Empty)` matches
+//! `Shape:Empty`. A match whose clauses each name variants of one enum must handle every variant,
+//! or have a clause such as `_` that matches any value. Otherwise it does not compile:
+//!
+//! ```text
+//! (define (area s)
+//!   (match s
+//!     [(Shape:Circle r) (* 3 r r)]
+//!     [(Shape:Rect w h) (* w h)]
+//!     [Shape:Empty 0]))
+//! ```
+//!
+//! A variant counts as handled only by a clause without a guard whose sub-patterns match anything.
+//! So `[(Shape:Circle 0) 0]` alone leaves `Shape:Circle` unhandled, and so does
+//! `[(Shape:Rect x x) x]`, which tests that both fields are equal. `(Shape)` handles every variant.
+//! `(and s (Shape:Circle r))` handles what `(Shape:Circle r)` does. The error names the variants
+//! that are not handled.
+//!
+//! `struct-copy` takes a variant with fields. An enum's type and a variant without fields are
+//! refused.
+//!
+//! A pattern that is a plain name binds a variable unless the name is a variant without fields.
+//! So a misspelled or unimported variant matches every value. The compiler warns about a pattern
+//! variable whose name starts with a capital letter. `(var Name)` binds one on purpose.
+//!
+//! `(provide (enum-out Shape))` exports everything the form defines.
+//!
 //! # How it is built
 //!
 //! The struct types are in [`ragwort_vm::structs`]. The code a form defines is built by
@@ -108,6 +159,7 @@
 
 use ragwort_compiler::module::{Field, ModuleError, StructDef};
 use ragwort_compiler::structs::{self, Declaration, Declared, Named, Supertype};
+use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_compiler::Core;
 use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::string::chars;
@@ -161,20 +213,20 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Parses `form`, a `struct` form.
     fn struct_form(&mut self, form: Stx) -> Result<Form, ExpandError> {
-        let bad = ExpandErrorKind::BadSyntax;
+        const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let items = self.proper(form)?;
         let mut rest = items[1..].iter().copied();
-        let Some(name) = rest.next().filter(|&name| self.is_id(name)) else { return Err(self.error(bad, form)) };
-        let Some(mut next) = rest.next() else { return Err(self.error(bad, form)) };
+        let Some(name) = rest.next().filter(|&name| self.is_id(name)) else { return Err(self.error(BAD, form)) };
+        let Some(mut next) = rest.next() else { return Err(self.error(BAD, form)) };
         let mut parent = None;
         if self.is_id(next) {
             parent = Some(next);
-            next = rest.next().ok_or_else(|| self.error(bad, form))?;
+            next = rest.next().ok_or_else(|| self.error(BAD, form))?;
         }
         let specs = match self.engine.tree.view(next)? {
             View::List(specs, None) => specs,
             View::Datum(Value::NULL) => Vec::new(),
-            _ => return Err(self.error(bad, next)),
+            _ => return Err(self.error(BAD, next)),
         };
         let mut fields = Vec::with_capacity(specs.len());
         for spec in specs {
@@ -184,12 +236,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             let parts = self.proper(spec)?;
             let mut options = parts.iter().copied();
-            let Some(id) = options.next().filter(|&id| self.is_id(id)) else { return Err(self.error(bad, spec)) };
+            let Some(id) = options.next().filter(|&id| self.is_id(id)) else { return Err(self.error(BAD, spec)) };
             let mut field = FieldSpec { id, mutable: false };
             for option in options {
                 match self.keyword_name(option).as_deref() {
                     Some("mutable") => field.mutable = true,
-                    _ => return Err(self.error(bad, spec)),
+                    _ => return Err(self.error(BAD, spec)),
                 }
             }
             fields.push(field);
@@ -203,10 +255,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Some("sealed") => flags |= TypeFlags::SEALED,
                 Some("transparent") => {}
                 Some("constructor-name" | "extra-constructor-name") => {
-                    let Some(id) = rest.next().filter(|&id| self.is_id(id)) else { return Err(self.error(bad, option)) };
+                    let Some(id) = rest.next().filter(|&id| self.is_id(id)) else { return Err(self.error(BAD, option)) };
                     constructors.push(id);
                 }
-                _ => return Err(self.error(bad, option)),
+                _ => return Err(self.error(BAD, option)),
             }
         }
         Ok(Form { name, parent, fields, constructors, flags })
@@ -275,10 +327,81 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(planned.declare(&mut self.engine.module, slots))
     }
 
+    /// Declares the bindings of `form`, an `enum` form that is the module's top-level form `index`. Also creates the enum's types and the
+    /// instances of its variants without fields.
+    ///
+    /// Each binding is defined with the scopes of the name it is derived from: the enum's name for `Option?`, a variant's name for
+    /// `Option:Some` and `Option:Some-value`.
+    pub(crate) fn declare_enum(&mut self, form: Stx, index: u32) -> Result<Declared, ExpandError> {
+        const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
+        let items = self.proper(form)?;
+        let Some((&name, variants)) = items[1..].split_first().filter(|&(&name, variants)| self.is_id(name) && !variants.is_empty()) else {
+            return Err(self.error(BAD, form));
+        };
+        let mut names = Vec::with_capacity(variants.len());
+        let mut declared = Vec::with_capacity(variants.len());
+        for &variant in variants {
+            let (id, fields) = if self.is_id(variant) {
+                (variant, Vec::new())
+            } else {
+                let parts = self.proper(variant)?;
+                let Some((&id, fields)) = parts.split_first().filter(|&(&id, fields)| self.is_id(id) && fields.iter().all(|&field| self.is_id(field))) else {
+                    return Err(self.error(BAD, variant));
+                };
+                self.distinct(fields)?;
+                (id, fields.to_vec())
+            };
+            let fields = fields.iter().map(|&field| self.symbol_and_span(field).0).collect();
+            declared.push(structs::Variant { name: self.symbol_and_span(id), fields });
+            names.push(id);
+        }
+        self.distinct(&names)?;
+        let whole = structs::Enum { name: self.symbol_and_span(name), span: self.engine.tree.span(form), variants: declared };
+        let planned = whole.plan(self.engine.mc).map_err(|error| self.module_error(error, form))?;
+        let mut slots = Vec::with_capacity(planned.parts.len());
+        for (i, part) in planned.parts.iter().enumerate() {
+            let own = match i {
+                0 => name,
+                _ => names[i - 1],
+            };
+            let mut part_slots = Vec::with_capacity(part.members.len());
+            for (named, _) in &part.members {
+                let id = match named {
+                    Named::Derived(derived) => self.named_after(own, derived)?,
+                    Named::Own | Named::Constructor(_) => own,
+                };
+                part_slots.push(self.define_top(id, index)?);
+            }
+            slots.push(part_slots);
+        }
+        Ok(planned.declare(&mut self.engine.module, slots))
+    }
+
+    /// Returns the instance of a variant without fields that the identifier `id` refers to, if it refers to one. Such a name is
+    /// a pattern that matches that instance.
+    pub(crate) fn unit_variant(&mut self, id: Stx) -> Result<Option<Value<'gc>>, ExpandError> {
+        if !self.is_id(id) {
+            return Ok(None);
+        }
+        let mc = self.engine.mc;
+        let value = match self.resolve(id)? {
+            Binding::Slot(slot) => self.engine.module.unit(slot),
+            Binding::Import(import) => match import.reference(mc) {
+                Ok(Core::Quote(value)) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        };
+        let unit = value.filter(|value| {
+            let kind = value.downcast::<Struct>(mc).and_then(|made| made.kind(mc));
+            kind.is_some_and(|kind| ragwort_vm::structs::variant_of(mc, kind).is_some() && kind.fields(mc) == 0)
+        });
+        Ok(unit)
+    }
+
     /// Returns the code of a declared `struct` form. The code defines each of the form's variables.
     pub(crate) fn lower_struct(&mut self, declared: Declared) -> Core<'gc> {
-        let (_, kind) = self.engine.module.struct_def(declared.constructor()).expect("a declared struct");
-        declared.define(kind, self.engine.module.locals())
+        declared.define(&mut self.engine.module)
     }
 
     /// Returns an expression for the struct type of `info`, with the span of `at`.
@@ -291,10 +414,16 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// ...)))`. The body calls the struct's constructor. Each argument is the `v` given for the field, or a read of that field
     /// from `t`. A field read checks that `t` is an instance of the type.
     pub(crate) fn struct_copy(&mut self, stx: Stx, name: Stx, expr: Stx, updates: &[Stx]) -> Result<Stx, ExpandError> {
-        let bad = ExpandErrorKind::BadSyntax;
-        let Some(info) = self.struct_info(name)? else { return Err(self.error(bad, name)) };
+        const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
+        let Some(info) = self.struct_info(name)? else { return Err(self.error(BAD, name)) };
         if info.match_only {
             return Err(self.error(ExpandErrorKind::NoConstructor, name));
+        }
+        // An enum has no constructor, and a variant without fields has nothing to copy.
+        let mc = self.engine.mc;
+        let kind = info.kind.downcast::<StructType>(mc);
+        if kind.is_some_and(|kind| !ragwort_vm::structs::variants(mc, kind).is_empty() || ragwort_vm::structs::variant_of(mc, kind).is_some() && kind.fields(mc) == 0) {
+            return Err(self.error(BAD, name));
         }
         let (is, get) = ("struct-derived-from?", self.internal("struct-ref", stx)?);
         let kind = self.struct_type(&info, stx)?;
@@ -302,14 +431,14 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let mut given: Vec<Option<Stx>> = vec![None; info.fields.len()];
         let mut binds = Vec::with_capacity(updates.len());
         for (i, &update) in updates.iter().enumerate() {
-            let &[field, value] = self.proper(update)?.as_slice() else { return Err(self.error(bad, update)) };
+            let &[field, value] = self.proper(update)?.as_slice() else { return Err(self.error(BAD, update)) };
             let named = if self.is_id(field) {
                 self.text(field)
             } else {
                 None
             };
             // If several types in the supertype chain have a field of this name, the name refers to the field of the most derived type.
-            let Some(index) = named.and_then(|named| info.fields.iter().rposition(|candidate| *candidate.name == *named)) else { return Err(self.error(bad, field)) };
+            let Some(index) = named.and_then(|named| info.fields.iter().rposition(|candidate| *candidate.name == *named)) else { return Err(self.error(BAD, field)) };
             if given[index].is_some() {
                 return Err(self.error(ExpandErrorKind::Duplicate, field));
             }

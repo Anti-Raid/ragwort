@@ -49,6 +49,7 @@ pub enum CoreForm {
     Define,
     DefineSyntax,
     Struct,
+    Enum,
     Require,
     Provide,
     SyntaxCase,
@@ -64,8 +65,9 @@ pub enum CoreForm {
 
 impl CoreForm {
     /// The names of the core forms. `quote` and `syntax` are the forms that the reader's `'` and `#'` stand for.
-    pub const NAMED: [(&'static str, CoreForm); 39] = [
+    pub const NAMED: [(&'static str, CoreForm); 40] = [
         ("%struct", CoreForm::Struct),
+        ("%enum", CoreForm::Enum),
         ("%quote", CoreForm::Quote),
         ("%if", CoreForm::If),
         ("%let", CoreForm::Let),
@@ -134,7 +136,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 }
                 self.assign(name, value)
             }
-            (CoreForm::Define | CoreForm::DefineSyntax | CoreForm::Struct | CoreForm::Require | CoreForm::Provide, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
+            (CoreForm::Define | CoreForm::DefineSyntax | CoreForm::Struct | CoreForm::Enum | CoreForm::Require | CoreForm::Provide, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (CoreForm::Lambda, &[formals, ref body @ ..]) => lambda(self, stx, formals, body.to_vec()),
             (CoreForm::App, &[callee, ref args @ ..]) if args.iter().any(|&arg| self.tree.keyword(arg).is_some()) => keyword_call(self, stx, callee, args.to_vec()),
             (CoreForm::App, &[callee, ref args @ ..]) => {

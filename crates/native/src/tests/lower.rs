@@ -281,6 +281,39 @@ fn structs() {
 }
 
 #[test]
+fn enums() {
+    fn list(items: &[&str]) -> String {
+        items.iter().rfold(String::from("'()"), |rest, item| format!("(%intrinsic cons {item} {rest})"))
+    }
+    let shape = "(%enum Shape (Circle radius) (Rect width height) Empty)";
+    let checks = list(&[
+        "(%app Shape:Circle-radius (%app Shape:Circle 2))", "(%app Shape? Shape:Empty)", "(%app Shape? 5)", "(%app Shape:Rect? (%app Shape:Rect 1 2))",
+        "(%app Shape:Empty? Shape:Empty)", "(%intrinsic eq? Shape:Empty Shape:Empty)",
+    ]);
+    assert_eq!(eval(&format!("{shape} {checks}")), "(2 #t #f #t #t #t)");
+    // Only the names with the enum's prefix are defined, and they cannot be assigned.
+    assert_eq!(error(&format!("{shape} (%app Circle 1)")), (LowerErrorKind::Unbound, "Circle"));
+    assert_eq!(error(&format!("{shape} (%set! Shape:Empty 1)")), (LowerErrorKind::Immutable, "Shape:Empty"));
+    for (bad, at) in [("(%enum Shape)", "(%enum Shape)"), ("(%enum Shape (Circle 1))", "(Circle 1)"), ("(%enum (Shape) A)", "(%enum (Shape) A)")] {
+        assert_eq!(error(bad), (LowerErrorKind::BadShape, at), "{bad}");
+    }
+    assert_eq!(error("(%enum Shape A (A x))").0, LowerErrorKind::Duplicate);
+    assert_eq!(error("(%enum Shape (A x x))").0, LowerErrorKind::Duplicate);
+    assert_eq!(error("(%if 1 (%enum Shape A) 2)"), (LowerErrorKind::Definition, "(%enum Shape A)"));
+    // No struct can extend an enum or one of its variants.
+    assert_eq!(error(&format!("{shape} (%struct more Shape (x))")), (LowerErrorKind::BadShape, "Shape"));
+    assert_eq!(error(&format!("{shape} (%struct more Shape:Circle (x))")), (LowerErrorKind::BadShape, "Shape:Circle"));
+
+    let mut arena = arena();
+    module_in(&mut arena, "shapes", &format!("(%provide (enum-out Shape)) {shape}")).unwrap().unwrap();
+    let used = list(&["(%app Shape:Circle-radius (%app Shape:Circle 3))", "(%app Shape:Empty? Shape:Empty)", "(%app Shape? (%app Shape:Rect 1 2))"]);
+    let user = format!("(%require shapes) {used}");
+    assert_eq!(module_in(&mut arena, "user", &user), Ok(Ok("(3 #t #t)".into())));
+    assert_eq!(error("(%provide (enum-out f)) (%define f 1)").0, LowerErrorKind::NotDefined);
+    assert_eq!(error("(%provide (enum-out)) (%define f 1)"), (LowerErrorKind::BadShape, "(enum-out)"));
+}
+
+#[test]
 fn optional_and_keyword_parameters() {
     let optional = "(%define f (%lambda (a [b 2] [c (%intrinsic + a b)]) (%intrinsic cons a (%intrinsic cons b c))))
                     (%intrinsic cons (%app f 1) (%intrinsic cons (%app f 1 5) (%app f 1 5 0)))";

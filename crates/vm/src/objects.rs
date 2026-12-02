@@ -142,8 +142,9 @@ objects! {
     /// - `field_flags`: An immutable bytevector containing per-field [`FieldFlags`](crate::structs::FieldFlags) bits.
     /// - `fields`: Total number of fields across this type and its ancestors.
     /// - `flags`: Encoded [`TypeFlags`](crate::structs::TypeFlags) bitfield.
+    /// - `variants`: For the type of an enum, an immutable vector of its variants' types, in the order they were declared. `#f` for any other type.
     /// - Trailing items store the ancestor supertypes, ordered outermost first.
-    pub struct StructType { name: Value, names: Value, field_flags: Value, fields: u32, flags: u32 } items Value
+    pub struct StructType { name: Value, names: Value, field_flags: Value, fields: u32, flags: u32, variants: Value } items Value
     /// An instance of a record structure type: `kind` references its defining [`StructType`] descriptor, and trailing items store its field values.
     pub struct Struct { kind: Member<StructType> } items Value
     /// A register-spill buffer allocated by `NewSpill` for execution frames that require more local variable storage than the fixed register window provides, accessed via `LoadSpill` and `StoreSpill`.

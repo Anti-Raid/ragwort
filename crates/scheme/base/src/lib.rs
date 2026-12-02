@@ -18,6 +18,10 @@
 //! `match` destructures a struct, and `struct-copy` copies one with some fields changed. The
 //! `structs` module's documentation describes the form in full.
 //!
+//! `enum` defines a sum type, as Rust's `enum` does: `(enum Option None (Some value))`. A value of
+//! the type is one of its variants, `Option:None` or `(Option:Some 1)`. A `match` over the variants
+//! must handle each of them. The `structs` module's documentation describes it too.
+//!
 //! A program defines macros with `define-syntax`, `let-syntax` and `letrec-syntax`, as in R6RS.
 //! A transformer is a procedure that takes the syntax object of a macro use and returns syntax.
 //! `syntax-case` destructures a syntax object and `syntax` builds one. `quote-syntax` returns its
@@ -94,7 +98,7 @@ pub fn library_of(name: &str) -> Option<&'static str> {
     PROVIDED.binary_search_by(|&(provided, _)| provided.cmp(name)).ok().map(|index| PROVIDED[index].1)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Read(ReadError),
     Expand(ExpandError),

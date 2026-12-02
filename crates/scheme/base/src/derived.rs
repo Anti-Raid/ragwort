@@ -45,7 +45,8 @@ enum Part {
 }
 
 /// The procedures that the built-in macros call, each with the intrinsic or the request that does its work with the same arguments.
-const PRIMITIVES: [(&str, &str); 21] = [
+const PRIMITIVES: [(&str, &str); 22] = [
+    ("eq?", "eq?"),
     ("equal?", "equal?"),
     ("eqv?", "eqv?"),
     ("cons", "cons"),

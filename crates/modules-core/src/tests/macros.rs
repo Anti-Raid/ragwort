@@ -45,7 +45,7 @@ fn native_macros_are_used_from_native_and_scheme() {
     assert_eq!(module_in(&mut arena, "scheme-user", &[(Scheme, scheme)]), Ok(Ok("((0 1 4 9) empty)".into())));
     // A Scheme file still cannot name a core form itself.
     let direct = module_in(&mut arena, "direct", &[(Scheme, "(%intrinsic car '(a))")]);
-    assert!(matches!(direct, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{direct:?}");
+    assert!(matches!(&direct, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{direct:?}");
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn a_macros_output_refers_to_its_own_module() {
     assert_eq!(module_in(&mut arena, "native-user", &[(Native, native)]), Ok(Ok("(2 . 2)".into())));
     // The names that the macro's output uses are not bindings of the module that uses the macro.
     let hidden = module_in(&mut arena, "hidden", &[(Scheme, "(require loops) (notes)")]);
-    assert!(matches!(hidden, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{hidden:?}");
+    assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{hidden:?}");
 }
 
 #[test]
@@ -94,13 +94,13 @@ fn scheme_macros_are_exported_to_scheme() {
                    (let ((a 1) (b 2)) (t:swap! a b) (list a b))";
     assert_eq!(module_in(&mut arena, "renamed", &[(Scheme, renamed)]), Ok(Ok("(2 1)".into())));
     let missing = module_in(&mut arena, "missing", &[(Scheme, "(require (only-in tools swap!)) (paired 1)")]);
-    assert!(matches!(missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{missing:?}");
+    assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{missing:?}");
     // A macro is not a value.
     let value = module_in(&mut arena, "value", &[(Scheme, "(require tools) (list swap!)")]);
-    assert!(matches!(value, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::BadSyntax), "{value:?}");
+    assert!(matches!(&value, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::BadSyntax), "{value:?}");
     // Native ragwort cannot expand Scheme's forms, so it cannot use a Scheme macro.
     let native = module_in(&mut arena, "native-user", &[(Native, "(%require tools) (%let ((a 1) (b 2)) (swap! a b))")]);
-    assert!(matches!(native, Err(Error::Lower(e)) if e.kind == LowerErrorKind::Language), "{native:?}");
+    assert!(matches!(&native, Err(Error::Lower(e)) if e.kind == LowerErrorKind::Language), "{native:?}");
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn a_modules_files_share_macros_across_languages() {
     // A Scheme macro is made of Scheme's forms, which the native file cannot use.
     let scheme = "(define-syntax twice (syntax-rules () ((_ body) (begin body body))))";
     let other = module_in(&mut arena, "other", &[(Scheme, scheme), (Native, "(twice 'a)")]);
-    assert!(matches!(other, Err(Error::Lower(e)) if e.kind == LowerErrorKind::Language), "{other:?}");
+    assert!(matches!(&other, Err(Error::Lower(e)) if e.kind == LowerErrorKind::Language), "{other:?}");
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
     assert_eq!(held(&mut arena, "variables", &macros), [""; 0]);
     assert_eq!(module_in(&mut arena, "one-user", &[(Scheme, "(require variables) (one)")]), Ok(Ok("(1)".into())));
     let unprovided = module_in(&mut arena, "inner-user", &[(Scheme, "(require variables) (inner 1)")]);
-    assert!(matches!(unprovided, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{unprovided:?}");
+    assert!(matches!(&unprovided, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{unprovided:?}");
     assert_eq!(module_in(&mut arena, "native-variables", &[(Native, "(%define-syntax inner (%syntax-rules () ((_ x) x))) (%define two (inner 2)) (%provide (all-var-defined-out))")]), Ok(Ok("#<void>".into())));
     assert_eq!(held(&mut arena, "native-variables", &macros), [""; 0]);
     assert_eq!(module_in(&mut arena, "two-user", &[(Scheme, "(require native-variables) two")]), Ok(Ok("2".into())));
@@ -308,9 +308,9 @@ fn a_module_passes_on_everything_from_a_module() {
     assert_eq!(module_in(&mut arena, "base", &[(Scheme, "(define (car x) 'mine) (provide (all-from-out scheme))")]), Ok(Ok("#<void>".into())));
     assert_eq!(module_in(&mut arena, "base-user", &[(Scheme, "(require (prefix-in b: (only-in base cadr))) (b:cadr '(a b))")]), Ok(Ok("b".into())));
     let shadowed = module_in(&mut arena, "shadowed", &[(Scheme, "(require (only-in base car))")]);
-    assert!(matches!(shadowed, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{shadowed:?}");
+    assert!(matches!(&shadowed, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{shadowed:?}");
     let missing = module_in(&mut arena, "missing", &[(Scheme, "(provide (all-from-out loops))")]);
-    assert!(matches!(missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotDefined), "{missing:?}");
+    assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotDefined), "{missing:?}");
 }
 
 #[test]
@@ -330,14 +330,14 @@ fn a_require_takes_a_group_of_specs() {
     assert_eq!(module_in(&mut arena, "native-user", &[(Native, native)]), Ok(Ok("(6 . ran)".into())));
     // A name that no member provides is an error at the name. A module that a group passes on is found by the name that the group wrote.
     let missing = module_in(&mut arena, "missing", &[(Scheme, "(require (only-in [numbers loops] limit nope))")]);
-    assert!(matches!(missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{missing:?}");
+    assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{missing:?}");
     assert_eq!(module_in(&mut arena, "passes", &[(Scheme, "(require [loops numbers]) (provide (all-from-out numbers))")]), Ok(Ok("#<void>".into())));
     // A filter around a group can keep nothing of a member. The member is still required, so the module can pass on all of it, which is nothing.
     let emptied = "(require (only-in [loops numbers] double)) (provide (all-from-out loops numbers))";
     assert_eq!(module_in(&mut arena, "emptied", &[(Scheme, emptied)]), Ok(Ok("#<void>".into())));
     assert_eq!(module_in(&mut arena, "emptied-user", &[(Scheme, "(require (prefix-in e: emptied)) (e:double 4)")]), Ok(Ok("8".into())));
     let gone = module_in(&mut arena, "gone-user", &[(Scheme, "(require (only-in emptied while))")]);
-    assert!(matches!(gone, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{gone:?}");
+    assert!(matches!(&gone, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{gone:?}");
     assert_eq!(module_in(&mut arena, "last", &[(Scheme, "(require (prefix-in p: passes)) (p:double p:limit)")]), Ok(Ok("6".into())));
     // The libraries of Scheme are required the same way.
     let bare = "(require [scheme/number scheme/list]) (car (list (+ 1 2)))";
@@ -381,10 +381,10 @@ fn a_scheme_module_starts_with_the_forms_and_no_procedure() {
     assert_eq!(bare(&mut arena, "forms", forms), Ok(Ok("((two 1 small) 5 v other caught)".into())));
     // A procedure is in a library. The module has it once it requires the library, and has nothing else of the language.
     let unbound = bare(&mut arena, "unbound", "(car '(1))");
-    assert!(matches!(unbound, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{unbound:?}");
+    assert!(matches!(&unbound, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{unbound:?}");
     assert_eq!(bare(&mut arena, "lists", "(require scheme/list) (car '(1))"), Ok(Ok("1".into())));
     let other = bare(&mut arena, "other", "(require scheme/list) (+ (car '(1)) 1)");
-    assert!(matches!(other, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{other:?}");
+    assert!(matches!(&other, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{other:?}");
     assert_eq!(bare(&mut arena, "all", "(require scheme) (+ (car '(1)) (string-length \"ab\"))"), Ok(Ok("3".into())));
     // A procedure that a form calls is the language's own, whatever the module defines under that name.
     let shadowed = "(define (equal? a b) #f) (define (car x) 'mine) (define (list . xs) 'mine) (match '(1 2) [(list 1 b) b])";

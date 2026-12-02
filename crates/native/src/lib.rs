@@ -10,6 +10,7 @@
 //! (%set! name value)
 //! (%define name value)
 //! (%struct name (field ...) option ...)   (%struct name super (field ...) option ...)
+//! (%enum name variant ...)
 //! (%require spec ...)
 //! (%provide spec ...)
 //! (%lambda (name ... . rest) body ...)   (%lambda rest body ...)
@@ -97,7 +98,7 @@
 //! with `internals` set, which is meant for code that the embedder wrote itself.
 //!
 //! Code is loaded as a module. The top-level forms of all the module's files make up one body.
-//! `%define`, `%define-syntax`, `%struct`, `%require` and `%provide` are allowed only at the top level.
+//! `%define`, `%define-syntax`, `%struct`, `%enum`, `%require` and `%provide` are allowed only at the top level.
 //!
 //! - `%define` defines a module variable. Code anywhere in the module can refer to the variable.
 //! - `%require` imports bindings from other modules. Code anywhere in the module can refer to them too.
@@ -123,10 +124,17 @@
 //! - `(struct-out name #:omit-constructor)`, which exports the same bindings without the form's
 //!   constructors. An importing module then cannot use the struct's name as a value. See Scheme's
 //!   `struct` for the uses of the name that remain.
+//! - `(enum-out name)`, which exports every binding that the enum form for `name` defines
 //!
 //! `%struct` defines a struct type as Scheme's `struct` does, with the same syntax for
 //! fields and options. `(%struct point (x y))` defines `struct:point`, `point`, `point?`,
 //! `point-x` and `point-y`. Code in any of the module's languages can use these bindings.
+//!
+//! `%enum` defines a sum type as Scheme's `enum` does. A variant is a name, or a list of a name and
+//! field names. `(%enum Shape (Circle radius) Empty)` defines `Shape`, `Shape?`, `Shape:Circle`,
+//! `Shape:Circle?`, `Shape:Circle-radius`, `struct:Shape:Circle`, `Shape:Empty`, `Shape:Empty?` and
+//! `struct:Shape:Empty`. `Shape:Empty` is the variant's one value. A native macro that expands to
+//! `%enum` works in Scheme code too.
 //!
 //! A name refers to the innermost local variable of that name in scope. If there is none, the name
 //! refers to the module variable of that name, and otherwise to the import of that name. The
@@ -150,7 +158,7 @@ use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
 use ragwort_vm::{HostDef, PrinterDef};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Read(ReadError),
     Lower(LowerError),

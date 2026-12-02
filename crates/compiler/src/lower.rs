@@ -1368,7 +1368,8 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         if inline.needs_vars() || check.is_some() {
             self.scan();
         }
-        let mut build = Build { mc: self.mc, slots: Slots::Kind(kind), tree: self.tree, bound: &mut self.bound, max_var: &mut self.max_var, lines: None };
+        // The template of a struct procedure holds no string. So its expansion cannot fail.
+        let mut build = Build { mc: self.mc, slots: Slots::Kind(kind), tree: self.tree, bound: &mut self.bound, max_var: &mut self.max_var, lines: None, failed: false };
         let expanded = inline.expand(&mut build, args);
         let Some(place) = check else { return expanded };
         let binds = [(self.fresh_var(), self.read(place))];
@@ -1877,7 +1878,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     fn own_call(&mut self, slot: u32, closure: Option<Value<'gc>>, count: usize, vals: &mut Vec<Id<'id>>) -> Result<Id<'id>, CompileError> {
         let unit = self.unit.expect("a call of an own procedure is in a module");
         let (inline, _) = unit.own_inline(slot, count).expect("the call could be inlined when its tasks were made");
-        let reads = inline.slots().map(|read| (read, unit.place(read))).collect();
+        let reads = inline.slots().map(|read| (read, unit.place(read), unit.constant(read))).collect();
         let args = vals.split_off(vals.len() - count);
         let name = self.slot_name(slot);
         let Some(closure) = closure else {
@@ -1946,8 +1947,11 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             self.tree.at(site);
             lines = file.map(|file| Lines { sites: &mut self.names.sites, file, inlined, definition: site, last: (0, site) });
         }
-        let mut build = Build { mc, slots, tree: self.tree, bound: &mut self.bound, max_var: &mut self.max_var, lines };
+        let mut build = Build { mc, slots, tree: self.tree, bound: &mut self.bound, max_var: &mut self.max_var, lines, failed: false };
         let id = inline.expand(&mut build, args);
+        if build.failed {
+            return Err(CompileError::OutOfMemory);
+        }
         self.tree.at(call);
         Ok(id)
     }
@@ -1997,8 +2001,9 @@ enum Slots<'gc> {
     Of(Import<'gc>),
     /// The struct's type object. It is the only module variable that the template of a struct procedure reads.
     Kind(Value<'gc>),
-    /// A read of the variable of the module being compiled, through the place given for each slot that the template reads.
-    Own(Vec<(u32, Place)>),
+    /// A read of the variable of the module being compiled, through the place given for each slot that the template reads. A variable
+    /// whose value is a known constant, such as a struct type, comes with that value.
+    Own(Vec<(u32, Place, Option<Value<'gc>>)>),
 }
 
 /// Builds the expansion of an inline template as `L1` nodes.
@@ -2010,6 +2015,8 @@ struct Build<'x, 'id, 'gc> {
     max_var: &'x mut u32,
     /// Assigns source lines to the operations of a recorded inlined call. It is `None` for a call that is not recorded, and the whole expansion then keeps the position of the call.
     lines: Option<Lines<'x, 'gc>>,
+    /// Whether a string constant of the template could not be made, for lack of memory.
+    failed: bool,
 }
 
 /// Creates the source sites for the operations of one inlined call. Each site holds a line in the file that defines the procedure.
@@ -2053,6 +2060,15 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
         self.tree.add(Node::Quote(value))
     }
 
+    fn text(&mut self, text: &str) -> Id<'id> {
+        let made = string::from_str(&Strings::new(self.mc), text);
+        if made.is_err() {
+            self.failed = true;
+        }
+        let value = made.map_or(Value::FALSE, |made| made.value());
+        self.tree.add(Node::Quote(value))
+    }
+
     fn local(&mut self, var: Var) -> Id<'id> {
         self.tree.add(Node::Ref(var))
     }
@@ -2062,7 +2078,11 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
             Slots::Of(import) => import.variable(self.mc, slot).expect("a template expands only when its module's variables are defined"),
             Slots::Kind(kind) => kind,
             Slots::Own(ref reads) => {
-                let checked = reads.iter().any(|&(read, place)| read == slot && matches!(place, Place::Slot { checked: true, .. }));
+                // A struct type or a variant without fields is a constant.
+                if let Some(&(_, _, Some(value))) = reads.iter().find(|&&(read, _, _)| read == slot) {
+                    return self.tree.add(Node::Quote(value));
+                }
+                let checked = reads.iter().any(|&(read, place, _)| read == slot && matches!(place, Place::Slot { checked: true, .. }));
                 let op = if checked {
                     SlotOp::LoadChecked
                 } else {
