@@ -3251,6 +3251,17 @@ fn homes_hold_what_a_guard_body_assigned() {
 }
 
 #[test]
+fn procedures_with_guards_are_inlined_as_written() {
+    // A raise in an argument is not caught by the guard of the procedure called with it, inlined or not.
+    let text = "(define (f x) (rg/guard e (+ x 1) 'inner))
+                (define (g x) (rg/guard e (car x) (list 'caught (error-object? e))))
+                (define (h x) (rg/guard e (begin (set! x (+ x 1)) (car x)) x))
+                (define (loop i acc) (if (eqv? i 3) acc (loop (+ i 1) (+ acc (f i)))))
+                (list (rg/guard e (f (car 5)) 'outer) (g 5) (f 1) (h 1) (loop 0 0))";
+    assert_eq!(eval(text), "(outer (caught #t) 2 2 6)");
+}
+
+#[test]
 fn jumps_leave_guards() {
     assert_eq!(eval("(rg/loop l (rg/guard e (rg/break l 2) 1))"), "2");
     assert_eq!(eval("(rg/loop l (guard (e (#t 1)) (rg/break l 2)))"), "2");

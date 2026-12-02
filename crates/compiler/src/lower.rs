@@ -2084,6 +2084,10 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
         self.tree.add(Node::If(test, then, other))
     }
 
+    fn guard(&mut self, var: Var, traced: bool, body: Id<'id>, handler: Id<'id>) -> Id<'id> {
+        self.tree.add(Node::Guard(var, traced, body, handler))
+    }
+
     fn prim(&mut self, prim: Prim, args: Vec<Id<'id>>) -> Id<'id> {
         let args = self.tree.list(args);
         self.tree.add(Node::Intrinsic(prim, args))

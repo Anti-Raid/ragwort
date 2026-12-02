@@ -560,6 +560,9 @@ enum Template {
     /// References an immutable slot from the defining module, resolved to a constant quote upon inlining.
     Slot(u32),
     If(Box<[Template; 3]>),
+    /// A guard: the body, and the handler. The handler reads the raised value from the local of the first field. The flag says
+    /// whether the guard is traced.
+    Guard(u32, bool, Box<[Template; 2]>),
     /// Applies a primitive to operands. The last field is the source line of the operation, or 0 if the line is unknown. `Apply` and `Call` have the same field. The line refers to the file named by [`Inline::origin`], and error reports use it.
     Prim(Prim, Vec<Template>, u32),
     Apply(Prim, Vec<Template>, u32),
@@ -617,6 +620,8 @@ pub(crate) trait Target<'gc> {
     fn slot(&mut self, slot: u32) -> Self::Expr;
     fn bind(&mut self, binds: Vec<(Var, Self::Expr)>, body: Self::Expr) -> Self::Expr;
     fn branch(&mut self, test: Self::Expr, then: Self::Expr, other: Self::Expr) -> Self::Expr;
+    /// Builds a guard of `body`. The handler reads the raised value from `var`. See [`Core::Guard`].
+    fn guard(&mut self, var: Var, traced: bool, body: Self::Expr, handler: Self::Expr) -> Self::Expr;
     fn prim(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
     fn apply(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
     fn call(&mut self, procedure: Self::Expr, args: Vec<Self::Expr>) -> Self::Expr;
@@ -886,6 +891,12 @@ impl Template {
                 let (test, consequent) = (Self::of(tree, test, params, locals, left, lines, plain)?, Self::of(tree, consequent, params, locals, left, lines, plain)?);
                 Self::If(Box::new([test, consequent, Self::of(tree, other, params, locals, left, lines, plain)?]))
             }
+            Node::Guard(raised, traced, body, handler) => {
+                let body = Self::of(tree, body, params, locals, left, lines, plain)?;
+                let local = u32::try_from(locals.len()).ok()?;
+                locals.push(raised);
+                Self::Guard(local, traced, Box::new([body, Self::of(tree, handler, params, locals, left, lines, plain)?]))
+            }
             Node::Intrinsic(prim, args) if closed(prim) => Self::Prim(prim, Self::of_all(tree, args, params, locals, left, lines, plain)?, line),
             Node::ApplyIntrinsic(prim, args) if closed(prim) => Self::Apply(prim, Self::of_all(tree, args, params, locals, left, lines, plain)?, line),
             Node::Let(binds, body) => {
@@ -954,6 +965,13 @@ impl Template {
                 body.events(out);
             }
             Self::Procedure(_, _, body) => body.events(out),
+            // An argument used in the body is not put there in place of its parameter: the guard would catch a raise in it.
+            Self::Guard(_, _, parts) => {
+                out.push(Event::Other);
+                for part in &**parts {
+                    part.events(out);
+                }
+            }
             Self::If(parts) => {
                 parts[0].events(out);
                 // Mark subsequent uses as non-linear because branch evaluation is conditional.
@@ -979,6 +997,7 @@ impl Template {
             Self::Let(_, values, body) => values.iter().chain([&**body]).any(Self::has_procedures),
             Self::Procedure(_, _, body) => body.has_procedures(),
             Self::If(parts) => parts.iter().any(Self::has_procedures),
+            Self::Guard(_, _, parts) => parts.iter().any(Self::has_procedures),
             Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => args.iter().any(Self::has_procedures),
         }
     }
@@ -992,6 +1011,7 @@ impl Template {
             Self::Letrec(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
             Self::Procedure(_, _, body) => body.only_calls(bound),
             Self::If(parts) => parts.iter().all(|part| part.only_calls(bound)),
+            Self::Guard(_, _, parts) => parts.iter().all(|part| part.only_calls(bound)),
             Self::Call(parts, _) => {
                 let (procedure, args) = parts.split_first().expect("a call has a procedure");
                 (matches!(procedure, Self::Local(local) if bound.contains(local)) || procedure.only_calls(bound)) && args.iter().all(|arg| arg.only_calls(bound))
@@ -1009,6 +1029,7 @@ impl Template {
             Self::Letrec(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
             Self::Procedure(_, _, body) => body.slots(out),
             Self::If(parts) => parts.iter().for_each(|part| part.slots(out)),
+            Self::Guard(_, _, parts) => parts.iter().for_each(|part| part.slots(out)),
             Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => args.iter().for_each(|arg| arg.slots(out)),
         }
     }
@@ -1030,6 +1051,7 @@ impl Template {
             Self::Letrec(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
             Self::Procedure(_, _, body) => body.list_uses(rest, count),
             Self::If(parts) => of(&parts[..], rest, count),
+            Self::Guard(_, _, parts) => of(&parts[..], rest, count),
             Self::Prim(_, args, _) | Self::Call(args, _) => of(args, rest, count),
             Self::Apply(prim, args, _) => match args.split_last() {
                 Some((Self::Param(param), fixed)) if *param == rest => usize::from(!takes(*prim, fixed.len() + count)) + of(fixed, rest, count),
@@ -1065,6 +1087,11 @@ impl Template {
                 target.procedures(built, body)
             }
             Self::Procedure(..) => unreachable!("a procedure of a template is built by its letrec"),
+            Self::Guard(local, traced, parts) => {
+                let [body, handler] = &**parts;
+                let (body, handler) = (body.build(target, cx, rest), handler.build(target, cx, rest));
+                target.guard(cx.locals[*local as usize], *traced, body, handler)
+            }
             Self::If(parts) => {
                 let [test, consequent, other] = &**parts;
                 let (test, consequent, other) = (test.build(target, cx, rest), consequent.build(target, cx, rest), other.build(target, cx, rest));

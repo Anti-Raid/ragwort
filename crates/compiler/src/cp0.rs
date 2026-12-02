@@ -1839,7 +1839,8 @@ fn small<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, expr: Id<'x>, size: &mu
         Node::Let(binds, body) => {
             tree[binds].iter().all(|&bind| matches!(bind, Bind::Val(var, init) if !assigned.contains(&var) && small(tree, assigned, init, size))) && small(tree, assigned, body, size)
         }
-        Node::Set(..) | Node::Lambda(_) | Node::Guard(..) | Node::Outside(..) => false,
+        Node::Guard(_, _, body, handler) => small(tree, assigned, body, size) && small(tree, assigned, handler, size),
+        Node::Set(..) | Node::Lambda(_) | Node::Outside(..) => false,
         Node::App(function, args) => small(tree, assigned, function, size) && tree[args].iter().all(|&arg| small(tree, assigned, arg, size)),
         Node::Intrinsic(_, args) | Node::ApplyIntrinsic(_, args) => tree[args].iter().all(|&arg| small(tree, assigned, arg, size)),
     }

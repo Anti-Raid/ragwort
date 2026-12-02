@@ -24,7 +24,7 @@ use ragwort_vm::Intrinsic;
 
 use crate::keyword::CallShape;
 use crate::module::{Binding, Import, Inline, Target, Unit};
-use crate::{CompileError, Core, Lambda, Place, Position, Prim, Unfolded, Var};
+use crate::{CompileError, Core, Guard, Lambda, Place, Position, Prim, Unfolded, Var};
 
 /// Returns a copy of `core` in which each call of an import that unfolds is replaced by its expansion. Returns `None` if `core` has
 /// no such call.
@@ -198,6 +198,10 @@ impl<'gc> Target<'gc> for Build<'_, 'gc> {
             Core::Quote(_) => then,
             test => Core::If(Box::new(test), Box::new(then), Box::new(other)),
         }
+    }
+
+    fn guard(&mut self, var: Var, traced: bool, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
+        Core::Guard(Box::new(Guard { var, body, handler, traced }))
     }
 
     /// Answers `null?` of a constant at once, so that a test of an empty rest list selects a branch.
