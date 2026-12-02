@@ -613,7 +613,7 @@ impl UnitsMut<'_> {
     }
 
     /// Writes `src` starting at byte `at`.
-    pub(crate) fn write(&mut self, at: usize, src: Units<'_>) {
+    pub fn write(&mut self, at: usize, src: Units<'_>) {
         match self {
             UnitsMut::Slice(dest) => src.copy_to(&mut dest[at..at + src.len()]),
             UnitsMut::Packed(dest) => dest.write(at, src),
@@ -621,7 +621,7 @@ impl UnitsMut<'_> {
     }
 
     /// Writes `character` as UTF-8 starting at byte `at`. Returns the number of bytes written.
-    pub(crate) fn encode(&mut self, at: usize, character: char) -> usize {
+    pub fn encode(&mut self, at: usize, character: char) -> usize {
         let mut buf = [0; 4];
         let encoded = character.encode_utf8(&mut buf).as_bytes();
         self.write(at, Units::Slice(encoded));

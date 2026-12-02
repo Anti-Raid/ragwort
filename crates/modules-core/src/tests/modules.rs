@@ -325,12 +325,15 @@ fn constant_keys_compile_to_hinted_table_instructions() {
 #[test]
 fn loops_with_lambdas_are_unfolded_into_the_caller() {
     let mut arena = arena();
-    let text = "(provide a b c d e)
+    let text = "(provide a b c d e f g h)
                 (define (a xs) (let ([total 0]) (for-each (lambda (x) (set! total (+ total x))) xs) total))
                 (define (b v) (let ([total 0]) (vector-for-each (lambda (x) (set! total (+ total x))) v) total))
                 (define (c t) (let ([total 0]) (table-for-each (lambda (k v) (set! total (+ total v))) t) total))
                 (define (d xs) (call/cc (lambda (return) (for-each (lambda (x) (when (< x 0) (return x))) xs) #f)))
-                (define (e s) (call/cc (lambda (return) (string-for-each (lambda (c) (when (char=? c #\\x) (return c))) s) #f)))";
+                (define (e s) (call/cc (lambda (return) (string-for-each (lambda (c) (when (char=? c #\\x) (return c))) s) #f)))
+                (define (f xs) (map (lambda (x) (+ x 1)) xs))
+                (define (g v) (vector-map (lambda (x) (+ x 1)) v))
+                (define (h s) (string-map (lambda (c) (char-upcase c)) s))";
     let ops = closure_ops(&mut arena, "loops", text);
     assert_eq!((calls(&ops), count(&ops, "NewClosure"), count(&ops, "CallCc"), count(&ops, "TailCallRequest")), (0, 0, 0, 0), "{ops}");
 }

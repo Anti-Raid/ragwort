@@ -3708,6 +3708,71 @@ fn unfolded_loops_give_the_same_answers() {
     assert_eq!(eval("(let ([seen '()]) (string-for-each (lambda (a b) (set! seen (cons (string a b) seen))) \"abc\" \"xy\") seen)"), "(\"by\" \"ax\")");
     assert_eq!(eval("(let ([seen '()]) (apply string-for-each (list (lambda (c) (set! seen (cons c seen))) \"ab\")) seen)"), "(#\\b #\\a)");
     assert_eq!(eval("(guard (e (#t 'not-a-string)) (string-for-each (lambda (c) c) 5))"), "not-a-string");
+    // `map`, `vector-map` and `string-map` with one sequence unfold too. They call `f` in order, from the first element.
+    assert_eq!(eval("(let ([log '()]) (list (map (lambda (x) (set! log (cons x log)) (* x x)) '(1 2 3)) log))"), "((1 4 9) (3 2 1))");
+    assert_eq!(eval("(let ([log '()]) (list (vector-map (lambda (x) (set! log (cons x log)) (+ x 1)) (vector 1 2)) log))"), "(#(2 3) (2 1))");
+    assert_eq!(eval("(let ([log '()]) (list (string-map (lambda (c) (set! log (cons c log)) (char-upcase c)) \"añb\") log))"), "(\"AÑB\" (#\\b #\\ñ #\\a))");
+    assert_eq!(eval("(list (map (lambda (x) x) '()) (vector-map (lambda (x) x) (vector)) (string-map (lambda (c) c) \"\"))"), "(() #() \"\")");
+    // Several sequences, a procedure that is not a lambda, and `apply` take the other paths.
+    assert_eq!(eval("(list (map + '(1 2 3) '(10 20)) (map car '((1) (2))) (apply map (list (lambda (x) (- x)) '(1 2))))"), "((11 22) (1 2) (-1 -2))");
+    assert_eq!(eval("(list (vector-map * (vector 1 2) (vector 3 4 5)) (vector-map car (vector '(1))))"), "(#(3 8) #(1))");
+    assert_eq!(eval("(list (string-map (lambda (a b) (if (char<? a b) a b)) \"adc\" \"bbbz\") (string-map char-upcase \"ab\"))"), "(\"abb\" \"AB\")");
+    // An early exit leaves the loop.
+    let first_neg = "(define (first-neg xs) (call/cc (lambda (return) (map (lambda (x) (if (< x 0) (return x) x)) xs))))";
+    assert_eq!(eval(&format!("{first_neg} (list (first-neg '(1 -2 3)) (first-neg '(1 2)))")), "(-2 (1 2))");
+    // A continuation captured in `f` can return from `map` again. The list that `map` returned the first time stays as it was.
+    let again = "(define k #f)
+                 (define results '())
+                 (let ([out (map (lambda (x) (call/cc (lambda (c) (when (= x 2) (set! k c)) x))) '(1 2 3))])
+                   (set! results (cons out results))
+                   (when (= (length results) 1) (k 20)))
+                 results";
+    assert_eq!(eval(again), "((1 20 3) (1 2 3))");
+    assert_eq!(eval("(guard (e (#t 'arity)) (map (lambda (a b) a) '(1)))"), "arity");
+    assert_eq!(eval("(guard (e (#t 'not-a-vector)) (vector-map (lambda (x) x) 5))"), "not-a-vector");
+    assert_eq!(eval("(guard (e (#t 'not-a-char)) (string-map (lambda (c) 5) \"a\"))"), "not-a-char");
+    // Continuations captured at two places in `string-map` each go on from the string they saw.
+    let twice = "(define kb #f) (define kc #f) (define results '())
+                 (let ([out (string-map (lambda (c)
+                                          (call/cc (lambda (k)
+                                                     (when (and (char=? c #\\b) (not kb)) (set! kb k))
+                                                     (when (and (char=? c #\\c) (not kc)) (set! kc k))
+                                                     c)))
+                                        \"abc\")])
+                   (set! results (cons out results))
+                   (case (length results) ((1) (kb #\\X)) ((2) (kc #\\Y))))
+                 results";
+    assert_eq!(eval(twice), "(\"abY\" \"aXc\" \"abc\")");
+}
+
+/// A string buffer appends in place, past the room it was made with, and counts characters. A string made from it stays as it was.
+#[test]
+fn string_buffers_append_in_place() {
+    let text = "(let ([b (make-string-buffer 2)])
+                  (for-each (lambda (x) (string-buffer-add! b x)) (list \"abcd\" #\\ñ \"\" (make-string 20 #\\z)))
+                  (let ([first (string-buffer->string b)])
+                    (string-buffer-add! b #\\!)
+                    (list first (string-buffer-length b) (string-buffer->string b) (string-buffer? b) (string-buffer? \"a\") b)))";
+    assert_eq!(eval(text), "(\"abcdñzzzzzzzzzzzzzzzzzzzz\" 26 \"abcdñzzzzzzzzzzzzzzzzzzzz!\" #t #f #<string-buffer>)");
+    assert_eq!(eval("(let ([b (make-string-buffer)]) (list (string-buffer->string b) (string-buffer-length b)))"), "(\"\" 0)");
+    assert_eq!(eval("(guard (e (#t 'not-a-char)) (string-buffer-add! (make-string-buffer) 5))"), "not-a-char");
+}
+
+/// A string builder is used with a length. Adding at the end of what it holds writes in place. Adding anywhere else gives a new
+/// builder, so the strings of earlier lengths stay as they were.
+#[test]
+fn string_builders_append_characters_and_strings() {
+    let build = "(define (build xs) (let loop ([b (make-string-builder 2)] [n 0] [xs xs])
+                                       (if (null? xs) (string-builder->string b n)
+                                           (loop (string-builder-add! b n (car xs)) (string-builder-length-after n (car xs)) (cdr xs)))))";
+    assert_eq!(eval(&format!("{build} (list (build '()) (build (list #\\a \"bc\" #\\ñ (make-string 20 #\\z))) (build (list \"\")))")), "(\"\" \"abcñzzzzzzzzzzzzzzzzzzzz\" \"\")");
+    let branches = "(let* ([b (make-string-builder)] [b1 (string-builder-add! b 0 \"ab\")] [b2 (string-builder-add! b1 1 #\\x)])
+                      (list (eq? b b1) (eq? b1 b2) (string-builder->string b1 2) (string-builder->string b2 2) (string-builder-length-after 2 #\\ñ)))";
+    assert_eq!(eval(branches), "(#t #f \"ab\" \"ax\" 4)");
+    assert_eq!(eval("(list (string-builder? (make-string-builder)) (string-builder? \"a\") (make-string-builder 8))"), "(#t #f #<string-builder>)");
+    assert_eq!(eval("(guard (e (#t 'too-far)) (string-builder->string (make-string-builder) 1))"), "too-far");
+    assert_eq!(eval("(guard (e (#t 'not-a-char)) (string-builder-add! (make-string-builder) 0 5))"), "not-a-char");
+    assert_eq!(eval("(let ([s \"añb\"]) (string-ref s (string-cursor-after (string-cursor-start s) #\\a)))"), "#\\ñ");
 }
 
 #[test]
@@ -3773,6 +3838,10 @@ fn inlined_procedures_keep_their_place_in_a_trace() {
     reported("(define (walk xs)\n  (for-each (lambda (x)\n              (car x))\n            xs))\n(walk (list 1))", |_, report| {
         let seen: Vec<_> = report.trace.contexts.iter().map(|context| (context.procedure.as_deref(), context.inlined, context.line)).collect();
         assert_eq!(seen, [(Some("walk"), false, 3)]);
+    });
+    reported("(define (walk xs)\n  (map (lambda (x) x) xs))\n(walk 5)", |mc, report| {
+        let rendered = ragwort_printer_scheme::render(mc, &report, usize::MAX);
+        assert!(rendered.starts_with("error: car: wrong type of argument: 5\n  in map [inlined] (scheme/list:") && rendered.ends_with(")\n  in walk"), "{rendered}");
     });
 }
 

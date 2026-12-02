@@ -56,8 +56,27 @@
 (%define vector->string (%lambda (v . range) (%apply-intrinsic vector->string v range)))
 
 ; Returns the string of the characters that `f` returns for the characters of the strings. `f` is called as `map` calls it for lists.
-; The helpers below walk lists of characters as `map` and `for-each` do for lists. They are here so that this library needs no other.
+; The loop is inside the lambda, as in `map`, so a call with one string is unfolded into the caller. It walks the string with
+; cursors and appends the characters to a string builder. The loop carries the builder and the length of the string so far, so a
+; continuation that enters the loop again builds its own string. With several strings it calls `%string-map/many`.
 (%define string-map
+  (%lambda (f s . more)
+    (%if (%intrinsic null? more)
+         (%let ((end (%intrinsic string-cursor-end s)))
+           (%letrec ((each (%lambda (at out length)
+                             (%if (%intrinsic string-cursor=? at end)
+                                  (%intrinsic string-builder->string out length)
+                                  (%let ((c (%intrinsic string-ref s at)))
+                                    (%let ((mapped (%app f c)))
+                                      (%app each
+                                            (%intrinsic string-cursor-after at c)
+                                            (%intrinsic string-builder-add! out length mapped)
+                                            (%intrinsic string-builder-length-after length mapped))))))))
+             (%app each (%intrinsic string-cursor-start s) (%intrinsic make-string-builder (%intrinsic string-byte-length s)) 0)))
+         (%intrinsic apply %string-map/many f s more))))
+; Maps `f` over the characters of several strings, until the shortest ends.
+; The helpers below walk lists of characters as `map` and `for-each` do for lists. They are here so that this library needs no other.
+(%define %string-map/many
   (%letrec ((map1 (%lambda (f xs)
                     (%if (%intrinsic null? xs) '() (%intrinsic cons (%app f (%intrinsic car xs)) (%app map1 f (%intrinsic cdr xs))))))
             (any-null? (%lambda (ls)
@@ -67,9 +86,7 @@
             (mapn (%lambda (f ls)
                     (%if (%app any-null? ls) '() (%intrinsic cons (%intrinsic apply f (%app cars ls)) (%app mapn f (%app cdrs ls)))))))
     (%lambda (f s . more)
-      (%if (%intrinsic null? more)
-           (%intrinsic list->string (%app map1 f (%intrinsic string->list s)))
-           (%intrinsic list->string (%app mapn f (%intrinsic cons (%intrinsic string->list s) (%app map1 (%lambda (text) (%intrinsic string->list text)) more))))))))
+      (%intrinsic list->string (%app mapn f (%intrinsic cons (%intrinsic string->list s) (%app map1 (%lambda (text) (%intrinsic string->list text)) more)))))))
 ; The loop of `string-for-each` is inside the lambda, as in `for-each`, so a call with one string is unfolded into the caller. It
 ; walks the string with cursors, so it makes no list of the characters. With several strings it calls `%string-for-each/many`.
 (%define string-for-each
@@ -79,7 +96,8 @@
            (%letrec ((each (%lambda (at)
                              (%if (%intrinsic string-cursor=? at end)
                                   (%intrinsic void)
-                                  (%let ((_ (%app f (%intrinsic string-ref s at)))) (%app each (%intrinsic string-cursor-next s at)))))))
+                                  (%let ((c (%intrinsic string-ref s at)))
+                                    (%let ((_ (%app f c))) (%app each (%intrinsic string-cursor-after at c))))))))
              (%app each (%intrinsic string-cursor-start s))))
          (%intrinsic apply %string-for-each/many f s more))))
 ; Calls `f` on the characters at each position of the strings, until the shortest string ends.
@@ -118,6 +136,7 @@
 (%define string-cursor-start (%lambda (s) (%intrinsic string-cursor-start s)))
 (%define string-cursor-end (%lambda (s) (%intrinsic string-cursor-end s)))
 (%define string-cursor-next (%lambda (s cursor) (%intrinsic string-cursor-next s cursor)))
+(%define string-cursor-after (%lambda (cursor c) (%intrinsic string-cursor-after cursor c)))
 (%define string-cursor-prev (%lambda (s cursor) (%intrinsic string-cursor-prev s cursor)))
 (%define string-cursor->index (%lambda (s cursor) (%intrinsic string-cursor->index s cursor)))
 (%define string-index->cursor (%lambda (s k) (%intrinsic string-index->cursor s k)))
@@ -127,3 +146,25 @@
 (%define string-offset->cursor (%lambda (s offset) (%intrinsic string-offset->cursor s offset)))
 (%define string-byte-length (%lambda (s) (%intrinsic string-byte-length s)))
 (%define string-byte-ref (%lambda (s offset) (%intrinsic string-byte-ref s offset)))
+
+; A string buffer is the simple way to build a string: `string-buffer-add!` appends a character or a string in place.
+(%define make-string-buffer
+  (%lambda room (%intrinsic make-string-buffer (%if (%intrinsic null? room) 0 (%intrinsic car room)))))
+(%define string-buffer? (%lambda (x) (%intrinsic string-buffer? x)))
+(%define string-buffer-add! (%lambda (b x) (%intrinsic string-buffer-add! b x)))
+(%define string-buffer-length (%lambda (b) (%intrinsic string-buffer-length b)))
+(%define string-buffer->string (%lambda (b) (%intrinsic string-buffer->string b)))
+
+; A string builder is the lower level under a buffer, for a loop that a continuation can enter again. It is used with a length: the number of its bytes that belong to the string so far. `string-builder-add!` returns
+; the builder to go on with, which is a new one if the builder had no room or `length` was not all it held. So keep both:
+;
+;   (let loop ([b (make-string-builder)] [n 0] [xs '(#\a "bc")])
+;     (if (null? xs)
+;         (string-builder->string b n)
+;         (loop (string-builder-add! b n (car xs)) (string-builder-length-after n (car xs)) (cdr xs))))
+(%define make-string-builder
+  (%lambda room (%intrinsic make-string-builder (%if (%intrinsic null? room) 0 (%intrinsic car room)))))
+(%define string-builder? (%lambda (x) (%intrinsic string-builder? x)))
+(%define string-builder-add! (%lambda (b length x) (%intrinsic string-builder-add! b length x)))
+(%define string-builder-length-after (%lambda (length x) (%intrinsic string-builder-length-after length x)))
+(%define string-builder->string (%lambda (b length) (%intrinsic string-builder->string b length)))

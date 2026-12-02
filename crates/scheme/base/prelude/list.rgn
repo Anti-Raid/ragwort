@@ -49,7 +49,20 @@
 (%define assq (%lambda (x xs) (%intrinsic assq x xs)))
 (%define assv (%lambda (x xs) (%intrinsic assv x xs)))
 (%define assoc (%lambda (x xs) (%intrinsic assoc x xs)))
+; The loop is inside the lambda, so a call of `map` with one list is unfolded into the caller, as `for-each` is. It collects the
+; results in reverse and copies them back with `reverse`. So if a continuation captured in `f` returns from `map` again, the list
+; it returned before stays as it was. With several lists it calls `%map/many`.
 (%define map
+  (%lambda (f xs . more)
+    (%if (%intrinsic null? more)
+         (%letrec ((each (%lambda (ys acc)
+                           (%if (%intrinsic null? ys)
+                                (%intrinsic reverse acc)
+                                (%app each (%intrinsic cdr ys) (%intrinsic cons (%app f (%intrinsic car ys)) acc))))))
+           (%app each xs '()))
+         (%intrinsic apply %map/many f xs more))))
+; Maps `f` over several lists, until the shortest ends.
+(%define %map/many
   (%letrec ((map1 (%lambda (f xs)
                     (%if (%intrinsic null? xs) '() (%intrinsic cons (%app f (%intrinsic car xs)) (%app map1 f (%intrinsic cdr xs))))))
             (any-null? (%lambda (ls)
@@ -58,8 +71,7 @@
             (cdrs (%lambda (ls) (%app map1 (%lambda (l) (%intrinsic cdr l)) ls)))
             (mapn (%lambda (f ls)
                     (%if (%app any-null? ls) '() (%intrinsic cons (%intrinsic apply f (%app cars ls)) (%app mapn f (%app cdrs ls)))))))
-    (%lambda (f xs . more)
-      (%if (%intrinsic null? more) (%app map1 f xs) (%app mapn f (%intrinsic cons xs more))))))
+    (%lambda (f xs . more) (%app mapn f (%intrinsic cons xs more)))))
 ; The loop is inside the lambda, so a call of `for-each` with one list is unfolded into the caller: the loop and a lambda passed
 ; as `f` become part of the caller's code.
 (%define for-each
@@ -70,4 +82,4 @@
                                 (%intrinsic void)
                                 (%let ((_ (%app f (%intrinsic car ys)))) (%app each (%intrinsic cdr ys)))))))
            (%app each xs))
-         (%let ((_ (%intrinsic apply map f xs more))) (%intrinsic void)))))
+         (%let ((_ (%intrinsic apply %map/many f xs more))) (%intrinsic void)))))

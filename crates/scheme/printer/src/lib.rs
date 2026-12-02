@@ -41,7 +41,7 @@ use ragwort_types::table::Table;
 use ragwort_types::vector::{EveryVector, ExternVector, Vector};
 use ragwort_vm::{Fault, Fuel, PrinterDef};
 use ragwort_vm::report::{Failure, Raised, Report, decode, procedure_name};
-use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, Tag, Task, WeakRef};
+use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -573,6 +573,8 @@ impl<'gc> Printer<'_, 'gc> {
                 _ if value.downcast::<Task>(mc).is_some() => "#<coroutine>",
                 _ if value.downcast::<WeakRef>(mc).is_some() => "#<weak>",
                 _ if value.downcast::<EphemeronTable>(mc).is_some() => "#<ephemeron-table>",
+                _ if value.downcast::<StringBuilder>(mc).is_some() => "#<string-builder>",
+                _ if value.downcast::<StringBuffer>(mc).is_some() => "#<string-buffer>",
                 Value::DEFAULT_TAG => "#<prompt-tag>",
                 _ if value.downcast::<Tag>(mc).is_some() => "#<prompt-tag>",
                 _ => "#<object>",

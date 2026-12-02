@@ -1338,6 +1338,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     return self.seq_all(self.out[held].to_vec(), res);
                 }
                 Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeEphemeronTable), _) => return self.truth(intrinsic == Intrinsic::IsEphemeronTable),
+                Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeStringBuilder), room) if self.out[room].len() == 1 => {
+                    let res = self.truth(intrinsic == Intrinsic::IsStringBuilder);
+                    return self.seq_all(self.out[room].to_vec(), res);
+                }
+                Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeStringBuffer), room) if self.out[room].len() == 1 => {
+                    let res = self.truth(intrinsic == Intrinsic::IsStringBuffer);
+                    return self.seq_all(self.out[room].to_vec(), res);
+                }
                 Node::Lambda(_) => return self.truth(intrinsic == Intrinsic::IsProcedure),
                 _ => {
                     if let Some((_, made)) = self.out.made_struct(self.mc, args[0]) {

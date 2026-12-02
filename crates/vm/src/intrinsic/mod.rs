@@ -15,6 +15,7 @@ mod syntax;
 mod tables;
 mod text;
 mod vectors;
+mod builder;
 mod weak;
 
 pub(crate) use self::operands::{Operands, Registers};
@@ -510,6 +511,9 @@ named! {
         StringIndexToCursor = ("string-index->cursor", takes(2, TRUTHY)),
         /// `(string-cursor=? a b)`: returns `#t` if cursors `a` and `b` are the same position of the same text. `eqv?` gives the same answer for two cursors.
         StringCursorEq = ("string-cursor=?", takes(2, DIRECT)),
+        /// `(string-cursor-after cursor c)`: returns the cursor after character `c`, which must be the character at `cursor`. It reads
+        /// no string, so it is cheaper than `string-cursor-next`.
+        StringCursorAfter = ("string-cursor-after", takes(2, FOLD | DISCARD | TRUTHY | DIRECT)),
         /// `(string-cursor<? a b)`: returns `#t` if cursor `a` is before cursor `b`. It is an error if the two were made for different texts.
         StringCursorLt = ("string-cursor<?", takes(2, 0)),
         /// `(string-cursor-offset cursor)`: returns the byte offset that `cursor` holds, as an exact integer.
@@ -746,6 +750,31 @@ named! {
         /// puts it in a procedure that checks the number of its arguments itself: one made from a `case-lambda` with a clause too wide
         /// for a frame's parameter registers.
         RefuseArity = ("refuse-arity", takes(1, INTERNAL)),
+        /// `(make-string-builder bytes)`: allocates a string builder with room for `bytes` bytes. A builder is used with a length:
+        /// the number of its bytes that belong to the string being built. A new builder starts with length 0.
+        MakeStringBuilder = ("make-string-builder", takes(1, DISCARD | TRUTHY)),
+        /// `(string-builder? x)`: returns `#t` if `x` is a string builder, and `#f` otherwise.
+        IsStringBuilder = ("string-builder?", takes(1, FOLD | DISCARD | PREDICATE)),
+        /// `(string-builder-add! builder length x)`: appends character or string `x` to the first `length` bytes of `builder`.
+        /// Returns the builder that holds the result: `builder` itself if `length` is all it holds and it has room, or else a new one.
+        /// So the first `length` bytes of a builder never change, and a loop that a continuation enters again builds the right string.
+        StringBuilderAdd = ("string-builder-add!", takes(3, TRUTHY)),
+        /// `(string-builder-length-after length x)`: returns `length` plus the number of bytes of character or string `x`.
+        StringBuilderLengthAfter = ("string-builder-length-after", takes(2, FOLD | DISCARD | TRUTHY | DIRECT)),
+        /// `(string-builder->string builder length)`: returns the string of the first `length` bytes of `builder`.
+        StringBuilderToString = ("string-builder->string", takes(2, TRUTHY)),
+        /// `(make-string-buffer bytes)`: allocates an empty string buffer with room for `bytes` bytes. A buffer keeps its builder and
+        /// its length itself, so `string-buffer-add!` changes it in place.
+        MakeStringBuffer = ("make-string-buffer", takes(1, DISCARD | TRUTHY)),
+        /// `(string-buffer? x)`: returns `#t` if `x` is a string buffer, and `#f` otherwise.
+        IsStringBuffer = ("string-buffer?", takes(1, FOLD | DISCARD | PREDICATE)),
+        /// `(string-buffer-add! buffer x)`: appends character or string `x` to string buffer `buffer`.
+        StringBufferAdd = ("string-buffer-add!", takes(2, TRUTHY)),
+        /// `(string-buffer-length buffer)`: returns the number of characters in string buffer `buffer`.
+        StringBufferLength = ("string-buffer-length", takes(1, REORDER | TRUTHY)),
+        /// `(string-buffer->string buffer)`: returns the string of the characters in string buffer `buffer`. The buffer can still be
+        /// added to. That does not change the string.
+        StringBufferToString = ("string-buffer->string", takes(1, TRUTHY)),
         /// `(procedure? x)`: returns `#t` if `x` is callable (a closure, continuation, or keyword
         /// procedure), and `#f` otherwise.
         IsProcedure = ("procedure?", takes(1, FOLD | DISCARD | PREDICATE)),
@@ -1199,7 +1228,8 @@ impl Intrinsic {
 
     /// Returns the result of the intrinsic on two simple operands, for the instructions that take
     /// two operands. The intrinsics with this direct form have the [`DIRECT`] flag. They are `+`,
-    /// `-` and `*` of two small integers, and the tests of [`Intrinsic::small_test`].
+    /// `-` and `*` of two small integers, `string-cursor-after` and `string-builder-length-after` of a character, and the tests of
+    /// [`Intrinsic::small_test`].
     ///
     /// Returns `None` if the intrinsic has no direct form, if an operand is not simple enough,
     /// or if the result is not a small integer. The instruction then runs the intrinsic in the
@@ -1213,6 +1243,11 @@ impl Intrinsic {
             Intrinsic::Add => left.fixnum_add(right),
             Intrinsic::Sub => left.fixnum_sub(right),
             Intrinsic::Mul => left.fixnum_mul(right),
+            Intrinsic::StringCursorAfter => {
+                let (at, text) = left.as_cursor()?;
+                Value::cursor(at + right.as_char()?.len_utf8(), text)
+            }
+            Intrinsic::StringBuilderLengthAfter => Value::fixnum(left.as_fixnum()? + right.as_char()?.len_utf8() as i64),
             _ => self.test_directly(left, right).map(boolean),
         }
     }
@@ -1427,15 +1462,6 @@ impl Intrinsic {
                     made(mc, fuel, Pairs::new(mc).list(&chars)?)
                 }
             }
-            Intrinsic::StringRef => {
-                let strings = Strings::new(mc);
-                let string = strings.string(operands.get(0)).ok_or(Fault::WrongType)?;
-                if operands.get(1).as_cursor().is_some() {
-                    Value::char(string::char_at_byte(&strings, string, text::cursor_in(&strings, string, operands.get(1))?)?.0)
-                } else {
-                    Value::char(string::char_at(&strings, string, index(operands.get(1))?)?)
-                }
-            }
             Intrinsic::StringEq | Intrinsic::StringLt | Intrinsic::StringGt | Intrinsic::StringLe | Intrinsic::StringGe if operands.count() == 0 => {
                 return Err(Fault::Arity);
             }
@@ -1590,7 +1616,22 @@ impl Intrinsic {
             | Intrinsic::StringSplit
             | Intrinsic::StringTrim
             | Intrinsic::StringReplace => self.text(mc, operands, fuel)?,
-            Intrinsic::StringCursorStart | Intrinsic::StringCursorEnd | Intrinsic::StringCursorNext | Intrinsic::StringCursorEq => self.cursors(mc, operands)?,
+            Intrinsic::StringRef
+            | Intrinsic::StringCursorStart
+            | Intrinsic::StringCursorEnd
+            | Intrinsic::StringCursorNext
+            | Intrinsic::StringCursorEq
+            | Intrinsic::StringCursorAfter => self.cursors(mc, operands)?,
+            Intrinsic::MakeStringBuilder
+            | Intrinsic::IsStringBuilder
+            | Intrinsic::StringBuilderAdd
+            | Intrinsic::StringBuilderLengthAfter
+            | Intrinsic::StringBuilderToString
+            | Intrinsic::MakeStringBuffer
+            | Intrinsic::IsStringBuffer
+            | Intrinsic::StringBufferAdd
+            | Intrinsic::StringBufferLength
+            | Intrinsic::StringBufferToString => self.builder(mc, operands, fuel)?,
             Intrinsic::BitwiseAnd
             | Intrinsic::BitwiseIor
             | Intrinsic::BitwiseXor

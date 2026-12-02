@@ -17,7 +17,7 @@
 ; vector's length once, so they work the same on a vector the host holds.
 ;
 ; The loop of `vector-for-each` is inside the lambda, as in `for-each`, so a call with one vector is unfolded into the caller.
-; With several vectors it calls `vector-map`, which calls `f` in the same order.
+; With several vectors it calls `%vector-map/many`, which calls `f` in the same order.
 (%define vector-for-each
   (%lambda (f v . more)
     (%if (%intrinsic null? more)
@@ -27,14 +27,25 @@
                                   (%intrinsic void)
                                   (%let ((_ (%app f (%intrinsic vector-ref v at)))) (%app each (%intrinsic + at 1)))))))
              (%app each 0)))
-         (%let ((_ (%intrinsic apply vector-map f v more))) (%intrinsic void)))))
+         (%let ((_ (%intrinsic apply %vector-map/many f v more))) (%intrinsic void)))))
+; The loop of `vector-map` is inside the lambda too, so a call with one vector is unfolded into the caller. It fills the new vector
+; in place, as Racket's does. So if a continuation captured in `f` returns from `vector-map` again, the vector it returned before
+; changes too. With several vectors it calls `%vector-map/many`.
 (%define vector-map
-  (%letrec ((map1 (%lambda (f v out at end)
-                    (%if (%intrinsic = at end)
-                         out
-                         (%let ((_ (%intrinsic vector-set! out at (%app f (%intrinsic vector-ref v at)))))
-                           (%app map1 f v out (%intrinsic + at 1) end)))))
-            (shortest (%lambda (vs len)
+  (%lambda (f v . more)
+    (%if (%intrinsic null? more)
+         (%let ((end (%intrinsic vector-length v)))
+           (%let ((out (%intrinsic make-vector end)))
+             (%letrec ((each (%lambda (at)
+                               (%if (%intrinsic = at end)
+                                    out
+                                    (%let ((_ (%intrinsic vector-set! out at (%app f (%intrinsic vector-ref v at)))))
+                                      (%app each (%intrinsic + at 1)))))))
+               (%app each 0))))
+         (%intrinsic apply %vector-map/many f v more))))
+; Maps `f` over several vectors, up to the length of the shortest.
+(%define %vector-map/many
+  (%letrec ((shortest (%lambda (vs len)
                         (%if (%intrinsic null? vs)
                              len
                              (%app shortest (%intrinsic cdr vs) (%intrinsic min len (%intrinsic vector-length (%intrinsic car vs)))))))
@@ -48,8 +59,5 @@
                          (%let ((_ (%intrinsic vector-set! out at (%intrinsic apply f (%app refs vs at)))))
                            (%app mapn f vs out (%intrinsic + at 1) end))))))
     (%lambda (f v . more)
-      (%if (%intrinsic null? more)
-           (%let ((end (%intrinsic vector-length v)))
-             (%app map1 f v (%intrinsic make-vector end) 0 end))
-           (%let ((end (%app shortest more (%intrinsic vector-length v))))
-             (%app mapn f (%intrinsic cons v more) (%intrinsic make-vector end) 0 end))))))
+      (%let ((end (%app shortest more (%intrinsic vector-length v))))
+        (%app mapn f (%intrinsic cons v more) (%intrinsic make-vector end) 0 end)))))

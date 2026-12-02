@@ -153,6 +153,12 @@ objects! {
     pub struct WeakRef { target: Tagged, value: Value }
     /// An ephemeron table (see `make-ephemeron-table`): an identity table of the collector whose entries are ephemerons.
     pub struct EphemeronTable { table: Member<TableHead> }
+    /// A buffer that a string is built in (see `make-string-builder`). Its items hold UTF-8 bytes, packed eight to an item as in a flat
+    /// string. `written` is the number of bytes written so far. Only bytes at `written` and after are ever written.
+    pub struct StringBuilder { written: u64 } items u64
+    /// A string buffer (see `make-string-buffer`): a [`StringBuilder`] that keeps its own length. `builder` holds the bytes, of which
+    /// the first `bytes` belong to the string. They are `chars` characters.
+    pub struct StringBuffer { builder: Member<StringBuilder>, bytes: u64, chars: u64 }
 }
 
 /// The tag of the `target` of a [`WeakRef`] that was made for an object. Once the object has died, the target holds nothing but keeps

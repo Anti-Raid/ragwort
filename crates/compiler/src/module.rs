@@ -35,7 +35,7 @@ use crate::{CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var,
 /// Maximum number of AST nodes permitted in the body of an inlined export.
 const MAX_INLINE: usize = 16;
 /// Maximum number of AST nodes in the body of a template that holds local procedures. See [`Inline::unfolds`].
-const MAX_UNFOLDED: usize = 40;
+const MAX_UNFOLDED: usize = 48;
 /// Maximum length of a rest-argument list generated during inlining, where each element introduces a nested `cons`.
 const MAX_REST: usize = 16;
 

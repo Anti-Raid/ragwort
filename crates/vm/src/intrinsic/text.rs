@@ -15,7 +15,7 @@ use crate::{Fault, equal};
 use super::{Intrinsic, Operands, boolean, fixnum, index, made, range};
 
 impl Intrinsic {
-    /// Evaluates the intrinsics that a loop over a string with cursors calls on each step. They are kept apart from
+    /// Evaluates `string-ref` and the intrinsics that a loop over a string with cursors calls on each step. They are kept apart from
     /// [`Intrinsic::text`], so that a call of one does little more than its work.
     #[inline(never)]
     pub(super) fn cursors<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -23,9 +23,23 @@ impl Intrinsic {
             let (first, second) = (cursor_of(operands.get(0))?, cursor_of(operands.get(1))?);
             return Ok(boolean(first == second));
         }
+        if self == Intrinsic::StringCursorAfter {
+            let (at, text) = cursor_of(operands.get(0))?;
+            let character = operands.get(1).as_char().ok_or(Fault::WrongType)?;
+            return Value::cursor(at + character.len_utf8(), text).ok_or(Fault::OutOfRange);
+        }
         let strings = Strings::new(mc);
         let string = strings.string(operands.get(0)).ok_or(Fault::WrongType)?;
         match self {
+            Intrinsic::StringRef => {
+                let position = operands.get(1);
+                let character = if position.as_cursor().is_some() {
+                    string::char_at_byte(&strings, string, cursor_in(&strings, string, position)?)?.0
+                } else {
+                    string::char_at(&strings, string, index(position)?)?
+                };
+                Ok(Value::char(character))
+            }
             Intrinsic::StringCursorStart => cursor_at(&strings, string, 0),
             Intrinsic::StringCursorEnd => cursor_at(&strings, string, string::byte_len(&strings, string)),
             Intrinsic::StringCursorNext => {
