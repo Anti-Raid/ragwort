@@ -170,6 +170,7 @@ pub fn load<'gc>(
         compiled[index as usize] = Some(expander.builder().compile(mc, index, form)?);
     }
     let thunks: Vec<Value<'gc>> = compiled.into_iter().flatten().collect();
+    let warnings = expander.take_warnings();
     let module = expander.finish()?;
-    Ok(Loaded { module, thunks })
+    Ok(Loaded { module, thunks, warnings })
 }

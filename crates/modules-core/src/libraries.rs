@@ -211,6 +211,9 @@ pub enum BuildError {
     Cycle(&'static str),
     /// The library's code has an error.
     Load { library: &'static str, error: Located },
+    /// The library's code has warnings. A library is built ahead of time, so a warning stops the build. Each warning is in the form
+    /// that [`Warning::describe`](ragwort_compiler::module::Warning::describe) gives.
+    Warned { library: &'static str, warnings: Vec<String> },
     /// The library raised an error while it ran. `fault` is the fault, if the error was one.
     Raised { library: &'static str, fault: Option<Fault> },
     /// The library cannot be saved. See [`SaveError`].
@@ -489,6 +492,10 @@ fn compile<'gc>(mc: &Mutation<'gc>, library: &'static Library, built: &[&'static
     let files: Vec<File> = library.files.iter().zip(&sessions).map(|(file, session)| File { language: file.language, session }).collect();
     let source = Source { name: library.name, hosts: library.hosts, printer: library.printer, files: &files, implicit: &implicit, internals: library.internals };
     let loaded = load_located(mc, symbols, &source, &mut resolver).map_err(|error| BuildError::Load { library: library.name, error })?;
+    if !loaded.warnings.is_empty() {
+        let warnings = loaded.warnings.iter().map(|warning| warning.describe(mc)).collect();
+        return Err(BuildError::Warned { library: library.name, warnings });
+    }
     let pairs = ragwort_types::pair::Pairs::new(mc);
     mc.set_root(MODULES, pairs.cons(Value::object(mc, loaded.module), mc.root(MODULES))?.value(mc));
     mc.set_root(THUNKS, Vectors::new(mc).from_slice(&loaded.thunks)?.value(mc));

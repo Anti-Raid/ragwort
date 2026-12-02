@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use ragwort_compiler::module::{self, Filter, Import, Imports, ModuleBuilder, ModuleError, RequireSpec, RequireStep, Unusable};
+use ragwort_compiler::module::{self, Filter, Import, Imports, ModuleBuilder, ModuleError, RequireSpec, RequireStep, Unusable, Warning, WarningKind};
 use ragwort_compiler::{Position, Prim, Var};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::{Strings, chars};
@@ -91,6 +91,8 @@ pub struct Engine<'a, 'gc, K> {
     labels: Table<(Var, Set)>,
     /// The scopes of the lambda bodies. A `%break` or `%continue` cannot leave a lambda. See [`Engine::label`].
     lambda_scopes: Map<Scope, ()>,
+    /// The warnings found so far.
+    pub warnings: Vec<Warning<'gc>>,
     /// The builder of the module being expanded. An identifier that has no binding in `bindings` and
     /// lacks the `BASE` scope is looked up in it by name.
     pub module: ModuleBuilder<'gc>,
@@ -226,6 +228,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             prims: Map::default(),
             labels: Table::default(),
             lambda_scopes: Map::default(),
+            warnings: Vec::new(),
             module,
             base_cells,
             bindings: Table::default(),
@@ -281,6 +284,12 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             Binding::Core(form) => form == CoreForm::Underscore,
             _ => false,
         })
+    }
+
+    /// Records a warning of `kind` about `stx`.
+    pub fn warn(&mut self, kind: WarningKind, stx: Stx) {
+        let span = self.tree.span(stx);
+        self.warnings.push(Warning { kind, span });
     }
 
     pub fn error(&self, kind: impl Into<ExpandErrorKind>, stx: Stx) -> ExpandError {

@@ -79,6 +79,8 @@ struct Modules {
     wanted: Option<String>,
     /// The error messages collected so far, in order.
     errors: Vec<String>,
+    /// The warnings of the modules loaded so far, in order. Each is written to the standard error when its module is built.
+    warnings: Vec<String>,
     /// The bytecode listing of each module loaded since [`Program::list`] was called, or `None` if listings are not kept.
     listing: Option<String>,
 }
@@ -315,6 +317,13 @@ fn load_module<'gc>(
     modules.wanted = None;
     match load_located(mc, symbols, &source, &mut Finder { modules }) {
         Ok(loaded) => {
+            // A module's warnings come before anything that it writes when it runs.
+            for warning in &loaded.warnings {
+                let text = warning.describe(mc);
+                hosts::flush();
+                eprintln!("{text}");
+                modules.warnings.push(text);
+            }
             if let Some(listing) = &mut modules.listing {
                 listing::list(mc, name, &loaded.thunks, listing);
             }
@@ -387,7 +396,7 @@ fn start<'gc>(mc: &Mutation<'gc>, modules: &mut Modules) -> Result<(ValueRoot, B
         }
         modules.loaded.push((name.to_string(), Root::new(mc, module).map_err(|_| OUT_OF_MEMORY.to_string())?));
     }
-    let loaded = Loaded { module: libraries.all(), thunks: libraries.thunks };
+    let loaded = Loaded { module: libraries.all(), thunks: libraries.thunks, warnings: Vec::new() };
     let built = rooted(mc, &loaded).ok_or_else(|| OUT_OF_MEMORY.to_string())?;
     Ok((ValueRoot::new(mc, symbols.value(mc)).map_err(|_| OUT_OF_MEMORY.to_string())?, built))
 }
@@ -478,7 +487,7 @@ impl Program {
     /// Creates a program with a memory limit of `heap` bytes. Its code can require the modules of `dirs`, and none of them is loaded yet.
     pub fn new(heap: usize, dirs: Vec<ModuleDir>) -> Result<Self, Vec<String>> {
         let mut arena = Arena::new(heap, 0);
-        let mut modules = Modules { dirs, loaded: Vec::new(), wanted: None, errors: Vec::new(), listing: None };
+        let mut modules = Modules { dirs, loaded: Vec::new(), wanted: None, errors: Vec::new(), warnings: Vec::new(), listing: None };
         let (symbols, built) = arena.mutate(|mc| with_printer(mc, start(mc, &mut modules))).map_err(|message| vec![message])?;
         let mut machine = None;
         for thunk in &built.thunks {
@@ -596,7 +605,7 @@ impl Program {
     /// `dirs`.
     pub fn from_image(heap: usize, dirs: Vec<ModuleDir>, bytes: &[u8]) -> Result<Self, Vec<String>> {
         let mut arena = Arena::new(heap, 0);
-        let mut modules = Modules { dirs, loaded: Vec::new(), wanted: None, errors: Vec::new(), listing: None };
+        let mut modules = Modules { dirs, loaded: Vec::new(), wanted: None, errors: Vec::new(), warnings: Vec::new(), listing: None };
         let (symbols, scheme_module) = arena.mutate(|mc| with_printer(mc, restore(mc, bytes, &mut modules))).map_err(|message| vec![message])?;
         let repl = modules.loaded.iter().find(|(name, _)| name == hosts::NAME).map(|(_, module)| module.clone());
         let Some(repl) = repl else { return Err(vec![format!("an image without the `{}` module", hosts::NAME)]) };

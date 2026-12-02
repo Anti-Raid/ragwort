@@ -425,6 +425,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
+    /// Returns the warnings found so far, and forgets them.
+    pub fn take_warnings(&mut self) -> Vec<module::Warning<'gc>> {
+        std::mem::take(&mut self.engine.warnings)
+    }
+
     /// Returns the finished module. Call it after all forms are compiled.
     pub fn finish(self) -> Result<Gc<'gc, Module>, OutOfMemory> {
         self.engine.finish()

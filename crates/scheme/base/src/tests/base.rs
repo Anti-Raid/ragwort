@@ -1,4 +1,4 @@
-use ragwort_compiler::module::NoModules;
+use ragwort_compiler::module::{self, NoModules};
 use ragwort_types::gc::{Arena, Handle, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_vm::objects::{Condition, ConditionFields};
@@ -27,6 +27,7 @@ fn arena_of(bytes: usize) -> Arena {
             let session = SyntaxSession::named(mc, name, source).unwrap();
             // The libraries have no printer, as modules-core builds them.
             let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut NoModules).unwrap();
+            assert_eq!(loaded.warnings, [], "{name}");
             for thunk in loaded.thunks {
                 run(mc, thunk).unwrap();
             }
@@ -4205,4 +4206,34 @@ fn ephemeron_tables_keep_entries_while_their_keys_live() {
                        (ephemeron-table-delete! t 7) (ephemeron-table-delete! t 7) (ephemeron-table-length t))";
     assert_eq!(eval_in(&mut arena, after).unwrap(), Ok("(2 kept-value (2 #t #t) 2 #t #f 1)".to_string()));
     assert_eq!(eval_in(&mut arena, "(ephemeron-table-ref 5 1)").unwrap(), Err(Fault::WrongType));
+}
+
+/// Returns the warnings of `text`, loaded as a module, each with the text it is about.
+fn warnings_of(text: &str) -> Vec<(module::WarningKind, String)> {
+    arena().mutate(|mc| {
+        let symbols = Symbols::of(mc.root(0)).unwrap();
+        let session = SyntaxSession::new(mc, text).unwrap();
+        let mut earlier: Vec<Gc<Module>> = Pairs::new(mc).elements(mc.root(2)).map(|m| m.downcast::<Module>(mc).unwrap()).collect();
+        earlier.reverse();
+        let loaded = load(mc, symbols, "main", None, &[&session], &earlier, &mut NoModules).unwrap();
+        let mut found = Vec::new();
+        for warning in loaded.warnings {
+            let span = warning.span.start() as usize..warning.span.end() as usize;
+            found.push((warning.kind, text[span].to_string()));
+        }
+        found
+    })
+}
+
+#[test]
+fn clauses_after_a_clause_that_matches_everything_are_reported() {
+    use module::WarningKind::UnreachableClause;
+    let text = "(define (f x) (match x [y 1] [(list a) 2] [_ 3]))";
+    assert_eq!(warnings_of(text), [(UnreachableClause, "[(list a) 2]".to_string()), (UnreachableClause, "[_ 3]".to_string())]);
+    // A guard or an escape can send the value on, so the clauses after it can run.
+    assert_eq!(warnings_of("(define (f x) (match x [y #:when (number? y) 1] [z 3]))"), []);
+    assert_eq!(warnings_of("(define (f x) (match x [y (=> next) (next)] [z 3]))"), []);
+    assert_eq!(warnings_of("(define (f x) (match x [(list a) 1] [_ 2]))"), []);
+    // The code still compiles and runs.
+    assert_eq!(eval("(match 5 [y 1] [_ 2])"), "1");
 }

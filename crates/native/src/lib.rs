@@ -218,9 +218,10 @@ pub fn load<'gc>(
         thunks.extend(builder.compile_item(mc, index(position)?, item)?);
     }
     let sealed = lowerer.seal(&mut builder);
+    let warnings = lowerer.take_warnings();
     let module = builder.finish(mc).map_err(CompileError::from)?;
     sealed.patch(mc, module);
-    Ok(Loaded { module, thunks })
+    Ok(Loaded { module, thunks, warnings })
 }
 
 /// Returns `position`, the position of a top-level form in its module, as the form's index.

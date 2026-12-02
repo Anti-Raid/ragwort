@@ -246,10 +246,47 @@ impl<'gc> Resolver<'gc> for NoModules {
 }
 
 /// A compiled module and its sequence of top-level zero-argument initialization thunks, which must be executed in order before the module can be resolved by downstream modules.
+/// `warnings` lists the code that compiled but is likely a mistake.
 #[derive(Clone, Debug)]
 pub struct Loaded<'gc> {
     pub module: Gc<'gc, Module>,
     pub thunks: Vec<Value<'gc>>,
+    pub warnings: Vec<Warning<'gc>>,
+}
+
+/// Code that compiles but is likely a mistake. A warning never stops compilation. `span` is the code it is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Warning<'gc> {
+    pub kind: WarningKind,
+    pub span: SyntaxSpan<'gc>,
+}
+
+/// What a [`Warning`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarningKind {
+    /// A `match` clause comes after a clause that matches every value, so it never runs.
+    UnreachableClause,
+}
+
+impl std::fmt::Display for WarningKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            WarningKind::UnreachableClause => "this clause never runs: a clause before it matches every value",
+        })
+    }
+}
+
+impl<'gc> Warning<'gc> {
+    /// Returns the warning as `name:line:column: warning: message`, where `name` is the name of the source. Without a source or its name, the
+    /// place is left out.
+    pub fn describe(&self, mc: &Mutation<'gc>) -> String {
+        let place = self.span.source().and_then(|source| {
+            let name = String::from_utf8_lossy(source.name(mc)?.bytes(mc)).into_owned();
+            let location = source.location(mc, self.span.start())?;
+            Some(format!("{name}:{}:{}: ", location.line, location.column))
+        });
+        format!("{}warning: {}", place.unwrap_or_default(), self.kind)
+    }
 }
 
 /// A specific export imported from a required module.
@@ -1353,7 +1390,7 @@ impl<'gc> Description<'gc> {
             thunks.extend(builder.compile_item(mc, index(i)?, item)?);
         }
         let module = builder.finish(mc).map_err(CompileError::from)?;
-        Ok(Loaded { module, thunks })
+        Ok(Loaded { module, thunks, warnings: Vec::new() })
     }
 }
 

@@ -297,9 +297,13 @@ fn load_from<'gc>(
     let thunks: Vec<Value<'gc>> = compiled.into_iter().flatten().collect();
     *at = None;
     let sealed = lowerer.as_mut().map(|lowerer| lowerer.seal(expander.builder()));
+    let mut warnings = expander.take_warnings();
+    if let Some(lowerer) = &mut lowerer {
+        warnings.extend(lowerer.take_warnings());
+    }
     let module = expander.finish()?;
     if let Some(sealed) = sealed {
         sealed.patch(mc, module);
     }
-    Ok(Loaded { module, thunks })
+    Ok(Loaded { module, thunks, warnings })
 }

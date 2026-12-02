@@ -351,3 +351,13 @@ fn a_librarys_macros_work_from_its_image() {
     let mut other = started(&libraries);
     assert_eq!(program(&mut other, &libraries, None, "(require lib/repeat) (tally 'first)").unwrap(), "1");
 }
+
+/// A library whose `match` has a clause that never runs.
+static WARNED: Library = Library { name: "lib/warned", implicit: &[&SCHEME], files: &[LibraryFile::scheme("warned.rg", "(define (f x) (match x [y 1] [_ 2]))")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
+
+#[test]
+fn a_library_with_warnings_is_not_built() {
+    let Err(BuildError::Warned { library, warnings }) = Libraries::build(&[&WARNED], 64 << 20) else { panic!("a library with warnings built") };
+    assert_eq!(library, "lib/warned");
+    assert_eq!(warnings, ["warned.rg:1:30: warning: this clause never runs: a clause before it matches every value"]);
+}

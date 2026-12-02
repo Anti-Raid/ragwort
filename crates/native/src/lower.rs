@@ -325,6 +325,11 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
         items
     }
 
+    /// Returns the warnings found so far, and forgets them.
+    pub fn take_warnings(&mut self) -> Vec<module::Warning<'gc>> {
+        std::mem::take(&mut self.engine.warnings)
+    }
+
     /// Records which names the module's syntax refers to. Call it with the module's builder after every form is declared, and before the builder is
     /// finished. Then pass the finished module to [`Sealed::patch`]. See [`Engine::seal`].
     pub fn seal(&mut self, builder: &mut ModuleBuilder<'gc>) -> Sealed<'gc> {

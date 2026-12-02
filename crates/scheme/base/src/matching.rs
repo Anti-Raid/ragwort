@@ -3,6 +3,7 @@
 //! clause is `[pattern body ...+]`, or `[pattern #:when test body ...+]`, which also requires `test`
 //! to be true, or `[pattern (=> id) body ...+]`, which binds `id` to a procedure of no arguments that
 //! continues with the next clause. If no clause matches, `match` raises an error with the value.
+//! A clause after one that matches every value never runs. The compiler warns about it.
 //!
 //! The patterns:
 //! - `_` matches any value. An identifier matches any value and binds it. An identifier that is already
@@ -33,6 +34,7 @@
 
 use std::collections::HashMap;
 
+use ragwort_compiler::module::WarningKind;
 use ragwort_compiler::steps::{self, Step as Next};
 use ragwort_types::gc::Value;
 use ragwort_types::string::{self, Strings};
@@ -231,6 +233,12 @@ struct Alternatives<'s> {
     fail: Stx,
 }
 
+/// Returns whether a clause with `steps` and `body` matches every value: its pattern only binds variables, and it has no guard and
+/// no escape. Every later clause is then unreachable.
+fn matches_all(steps: &[Step], body: &Body) -> bool {
+    body.guard.is_none() && body.escape.is_none() && steps.iter().all(|step| matches!(step, Step::Var(..)))
+}
+
 impl<'gc> Expander<'_, 'gc> {
     /// Expands `match` to `(let ((x expr)) (let ((none (lambda () (error ...)))) clauses))`.
     /// [`Matching::tries`] generates the code of the clauses.
@@ -245,9 +253,15 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         let target = self.temp()?;
         let none = self.temp()?.stx;
         let mut parsed = Vec::with_capacity(clauses.len());
+        let mut covered = false;
         for &clause in clauses {
             self.m.seen.clear();
-            parsed.push(self.clause(target, clause)?);
+            if covered {
+                self.ex.engine.warn(WarningKind::UnreachableClause, clause);
+            }
+            let (steps, body) = self.clause(target, clause)?;
+            covered |= matches_all(&steps, &body);
+            parsed.push((steps, body));
         }
         let parsed: Vec<_> = parsed.iter().map(|(steps, body)| (steps.as_slice(), body)).collect();
         let code = steps::run(self, Code::Tries(parsed, none), Self::code)?;
