@@ -109,6 +109,12 @@ named! {
         /// list `kws` and matching value list `vals`, followed by positional arguments `arg ...` and the
         /// unpacked elements of `list`. See [`crate::keyword`].
         KeywordApply = "keyword-apply",
+        /// `(debug-info [co] level options)` or `(debug-info procedure options)`: returns what a level of a task's stack runs, or
+        /// what a procedure is, one value for each letter of `options`, as Luau's `debug.info` does. The module `debug` describes the levels.
+        DebugInfo = "debug-info",
+        /// `(debug-traceback [co] [message [level]])`: returns a string with one line for each level of a task's stack, as Luau's
+        /// `debug.traceback` does. The module `debug` describes the levels.
+        DebugTraceback = "debug-traceback",
     }
 }
 
@@ -124,6 +130,8 @@ impl Request {
             Request::Abort | Request::Resume | Request::TryResume | Request::Compose | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
             Request::KeywordApply => AtLeast(4),
+            Request::DebugInfo => Range { min: 2, max: 3 },
+            Request::DebugTraceback => Range { min: 0, max: 3 },
         }
     }
 
@@ -136,7 +144,7 @@ impl Request {
     /// Returns the number of leading operands the request reads itself. The operands after them are passed on to a procedure or returned.
     pub fn fixed(self) -> usize {
         match self {
-            Request::Yield => 0,
+            Request::Yield | Request::DebugInfo | Request::DebugTraceback => 0,
             Request::Apply
             | Request::Collect
             | Request::Abort
@@ -153,8 +161,8 @@ impl Request {
         }
     }
 
-    /// Executes the request with `args`, which must satisfy [takes](Request::takes). `base` and `tail` give the position of the request, as for [`Outer::keep`].
-    pub(crate) fn run<'gc>(self, outer: &mut Outer<'_, 'gc>, args: Passed<'gc>, base: u8, tail: bool) -> Result<Then<'gc>, Fault> {
+    /// Executes the request with `args`, which must satisfy [takes](Request::takes). `base` and `tail` give the position of the request, as for [`Outer::keep`]. `spread` is set if the last operand was a list of the rest.
+    pub(crate) fn run<'gc>(self, outer: &mut Outer<'_, 'gc>, args: Passed<'gc>, base: u8, tail: bool, spread: bool) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (outer.mc(), outer.task());
         Ok(match self {
             Request::Apply => Then::Call(args.get(mc, 0)?, args.skip(mc, 1)?.spread_last(mc)?),
@@ -204,6 +212,9 @@ impl Request {
                 args.skip(mc, 1)?.returned(mc)?
             }
             Request::Raise => Then::Raise(args.get(mc, 0)?),
+            // An applied request in tail position replaced the library procedure that wraps it. That frame is no level.
+            Request::DebugInfo => crate::debug::info(mc, task, args, tail && !spread)?,
+            Request::DebugTraceback => crate::debug::traceback(mc, task, args, tail && !spread)?,
             // `Outer::request` performs these coroutine switches itself, so they never reach this function.
             Request::Resume | Request::TryResume | Request::Yield => return Err(Fault::Malformed),
             Request::ResumeError => Then::ResumeError(args.get(mc, 0)?, args.get(mc, 1)?),

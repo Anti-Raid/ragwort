@@ -212,6 +212,8 @@ impl<'gc> Outer<'_, 'gc> {
         let from = self.task();
         leave(mc, self.segments.stack, from)?;
         resumed(mc, from, co, state);
+        // The body starts a new task. No frame of it was replaced.
+        self.tailed = false;
         let body = co.body(mc);
         if body == Value::FALSE && co.segment(mc).is_some() {
             self.enter_task(co)?;

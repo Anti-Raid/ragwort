@@ -235,8 +235,8 @@ fn a_set_that_cannot_be_built_says_which_library_is_wrong() {
     assert_eq!(Libraries::build(&[&BARE], 64 << 20).unwrap().names().collect::<Vec<_>>(), ["lib/bare"]);
     // The same library twice is one library. The libraries that it requires join by themselves.
     assert_eq!(Libraries::build(&[&COUNTER, &TEXT, &COUNTER], 64 << 20).unwrap().names().collect::<Vec<_>>(), ["scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
-    // A library that uses all of Scheme without requiring it brings the `scheme` library and the twelve that it passes on.
-    assert_eq!(Libraries::build(&[&FAILING_LATER], 64 << 20).unwrap().names().count(), 14);
+    // A library that uses all of Scheme without requiring it brings the `scheme` library and the thirteen that it passes on.
+    assert_eq!(Libraries::build(&[&FAILING_LATER], 64 << 20).unwrap().names().count(), 15);
 }
 
 /// A library of another language: a few procedures in native code, which requires nothing.

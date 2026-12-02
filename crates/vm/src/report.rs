@@ -157,7 +157,7 @@ pub(crate) fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'g
 }
 
 /// The maximum number of calls a trace records. A deeper call stack is recorded from its innermost call outward and marked as truncated.
-const TRACE: usize = 64;
+pub(crate) const TRACE: usize = 64;
 
 /// The entries of a trace being recorded: alternating bytecode objects and instruction indexes, held on the stack so that recording allocates nothing until the trace is complete.
 struct Entries<'gc> {
@@ -176,6 +176,20 @@ impl<'gc> Entries<'gc> {
         self.len += 2;
         true
     }
+
+    /// Appends a gap: the frames that tail calls replaced. A gap right after another adds nothing. Returns `false` if the trace is full.
+    fn gap(&mut self) -> bool {
+        if self.len >= 2 && self.values[self.len - 2] == Value::TRUE {
+            return true;
+        }
+        if self.len >= 2 * TRACE {
+            return false;
+        }
+        self.values[self.len] = Value::TRUE;
+        self.values[self.len + 1] = Value::TRUE;
+        self.len += 2;
+        true
+    }
 }
 
 /// Appends the calls held by the continuation records of `chain` to `entries`, innermost first. Returns `false` once `entries` is full.
@@ -183,11 +197,15 @@ fn calls<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>, entries: &mut Entries<'gc>)
     for record in records(mc, chain) {
         let Some(segment) = record.segment(mc) else { return true };
         let Some(link) = Link::of(record.link(mc)) else { continue };
+        // The link of the frame above the record's frames. A tail call replaced that frame's callers if it is set.
+        if link.tail && !entries.gap() {
+            return false;
+        }
         // Each link gives the distance down to the frame it returns into and the instruction that frame resumes at. A frame that cannot be read ends the record's part of the trace.
         for caller in frame::callers(mc, segment.slots(mc), record.start(mc) as usize, record.end(mc) as usize, link) {
             let Ok(caller) = caller else { break };
             let Some(code) = segment.slots(mc).get(caller.at).downcast::<Closure>(mc).and_then(|closure| closure.code(mc)) else { break };
-            if !entries.push(mc, code, caller.pc) {
+            if !entries.push(mc, code, caller.pc) || (caller.link.tail && !entries.gap()) {
                 return false;
             }
         }
@@ -212,10 +230,13 @@ fn parked<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, entries: &mut Entries<'g
         return false;
     }
     let Ok(link) = frame::link_at(mc, slots, fp) else { return true };
+    if link.tail && !entries.gap() {
+        return false;
+    }
     for caller in frame::callers(mc, slots, task.base(mc) as usize, fp, link) {
         let Ok(caller) = caller else { break };
         let Some(code) = code(mc, slots, caller.at) else { break };
-        if !entries.push(mc, code, caller.pc) {
+        if !entries.push(mc, code, caller.pc) || (caller.link.tail && !entries.gap()) {
             return false;
         }
     }
@@ -226,7 +247,8 @@ fn parked<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, entries: &mut Entries<'g
 ///
 /// `first` is the function that raised a fault and the index of the instruction after the failed one. The VM discards that function's frame before raising, so it is not among the continuation records. The walk covers the task's continuation, its enclosing prompts, and the tasks that resumed it.
 ///
-/// Returns a vector of alternating bytecode objects and instruction indexes. A trailing `#f` marks a trace that stopped at [`TRACE`] calls.
+/// Returns a vector of alternating bytecode objects and instruction indexes. Two `#t`s in place of a call stand for the frames that tail
+/// calls replaced. A trailing `#f` marks a trace that stopped at [`TRACE`] calls.
 pub(crate) fn capture<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, first: Option<(Gc<'gc, Bytecode>, usize)>) -> Result<Value<'gc>, Fault> {
     let mut entries = Entries { values: [Value::FALSE; 2 * TRACE + 1], len: 0 };
     if let Some((code, pc)) = first {
@@ -270,6 +292,9 @@ pub struct Context {
     pub line: u32,
     /// Whether the compiler inlined the procedure into its caller, so that it had no frame of its own.
     pub inlined: bool,
+    /// Whether the entry stands for the procedures whose frames tail calls replaced, under the entry before. Its other fields are then
+    /// empty.
+    pub tail_calls: bool,
 }
 
 /// The call trace of a raised condition, innermost call first.
@@ -280,18 +305,19 @@ pub struct Trace {
     pub truncated: bool,
 }
 
-/// One entry of a trace before its name and position are converted for a reader: the procedure's name value, the source and byte offset the entry reports, and whether the procedure was inlined.
-struct Entry<'gc> {
-    name: Value<'gc>,
-    source: Value<'gc>,
-    offset: u32,
-    inlined: bool,
+/// One entry of a trace before its name and position are converted for a reader: the procedure's name value, the source and byte offset the entry reports, and whether the procedure was inlined. A gap stands for the frames that tail calls replaced.
+pub(crate) struct Entry<'gc> {
+    pub(crate) name: Value<'gc>,
+    pub(crate) source: Value<'gc>,
+    pub(crate) offset: u32,
+    pub(crate) inlined: bool,
+    pub(crate) gap: bool,
 }
 
 /// Appends the entries for one recorded call to `entries`: the procedures inlined around the instruction before `pc` in `code`, innermost first, and then the procedure `code` itself.
 ///
 /// Each entry reports the position of the call or operation that was in progress in it. A function compiled without positions reports where it is defined.
-fn located<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, pc: usize, entries: &mut Vec<Entry<'gc>>) {
+pub(crate) fn located<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, pc: usize, entries: &mut Vec<Entry<'gc>>) {
     fn item<'gc>(items: Slots<'gc>, index: u32) -> Value<'gc> {
         if (index as usize) < items.len() {
             items.get(index as usize)
@@ -314,7 +340,7 @@ fn located<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, pc: usize, entries:
             let mut inlined = row.inlined;
             // An inlined call has a higher number than the call that encloses it, so the numbers decrease along the chain of enclosing calls. A scope that breaks this rule ends the walk.
             while let Some(scope) = (inlined as usize).checked_sub(1).and_then(|at| table.scopes.get(at)) {
-                entries.push(Entry { name: item(items, scope.name), source, offset, inlined: true });
+                entries.push(Entry { name: item(items, scope.name), source, offset, inlined: true, gap: false });
                 if scope.source == u32::MAX || scope.inlined >= inlined {
                     (source, offset) = (code.source(mc), code.start(mc));
                     break;
@@ -323,7 +349,7 @@ fn located<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, pc: usize, entries:
             }
         }
     }
-    entries.push(Entry { name: code.name(mc), source, offset, inlined: false });
+    entries.push(Entry { name: code.name(mc), source, offset, inlined: false, gap: false });
 }
 
 /// Returns the entries of the trace recorded in `condition`, innermost first, and whether the trace was truncated.
@@ -332,6 +358,10 @@ fn recorded<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> (Vec<Entr
     let Some(calls) = AnyVector::of(condition.trace(mc)) else { return (entries, false) };
     let len = calls.len(mc);
     for at in (0..len.saturating_sub(1)).step_by(2) {
+        if calls.get(mc, at) == Some(Value::TRUE) {
+            entries.push(Entry { name: Value::FALSE, source: Value::FALSE, offset: 0, inlined: false, gap: true });
+            continue;
+        }
         let code = calls.get(mc, at).and_then(|entry| entry.downcast::<Bytecode>(mc));
         let pc = calls.get(mc, at + 1).and_then(|entry| entry.as_fixnum()).and_then(|pc| usize::try_from(pc).ok());
         if let Some((code, pc)) = code.zip(pc) {
@@ -342,7 +372,7 @@ fn recorded<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> (Vec<Entr
 }
 
 /// Returns the name of `source` and the one-based line of byte `offset` in it. The name is `None` if the source has no name. The line is 0 if `source` is neither a source object nor a string.
-fn place<'gc>(mc: &Mutation<'gc>, source: Value<'gc>, offset: u32) -> (Option<String>, u32) {
+pub(crate) fn place<'gc>(mc: &Mutation<'gc>, source: Value<'gc>, offset: u32) -> (Option<String>, u32) {
     let strings = Strings::new(mc);
     // If `source` is a string, it is the file name and `offset` is already a line number. Code inlined from another module records its origin this way.
     if let Some(name) = strings.string(source) {
@@ -363,17 +393,22 @@ pub fn trace<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Trace {
     for entry in entries {
         let procedure = Symbol::of(entry.name).map(|symbol| string::to_string(&strings, symbol.name(mc)));
         let (file, line) = place(mc, entry.source, entry.offset);
-        contexts.push(Context { procedure, top_level: entry.name == Value::VOID, file, line, inlined: entry.inlined });
+        contexts.push(Context { procedure, top_level: entry.name == Value::VOID, file, line, inlined: entry.inlined, tail_calls: entry.gap });
     }
     Trace { contexts, truncated }
 }
 
-/// Builds the value of `(error-object-traceback condition)`: a list with one `(name file line)` entry per call, innermost first. `name` is the procedure's symbol or `#f`. `file` is the name of the source and `line` the line of the call or operation that was in progress in the procedure; they are `#f` when unknown.
+/// Builds the value of `(error-object-traceback condition)`: a list with one `(name file line)` entry per call, innermost first. `name` is the procedure's symbol or `#f`. `file` is the name of the source and `line` the line of the call or operation that was in progress in the procedure; they are `#f` when unknown. The frames that tail calls replaced are one entry `(#f "(...tail calls...)" #f)`.
 pub(crate) fn traceback<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Result<Value<'gc>, Fault> {
     let (pairs, strings) = (Pairs::new(mc), Strings::new(mc));
     let (recorded, _) = recorded(mc, condition);
     let mut entries = Vec::with_capacity(recorded.len());
     for entry in recorded {
+        if entry.gap {
+            let gap = string::from_str(&strings, crate::debug::GAP)?.value();
+            entries.push(list(mc, [Value::FALSE, gap, Value::FALSE].into_iter())?);
+            continue;
+        }
         let name = Symbol::of(entry.name).map_or(Value::FALSE, |symbol| symbol.value(mc));
         let (file, line) = place(mc, entry.source, entry.offset);
         let file = match file {

@@ -226,7 +226,8 @@ fn an_uncaught_error_lists_the_calls_in_progress() {
     // `go` calls `apply-it` before it is defined, so the call is not inlined, and the lambda stays a procedure of its own.
     let anonymous = file(&root, "anonymous.rg", "(define (go) (apply-it (lambda (x) (+ 1 (car x)))))\n(define (apply-it f) (+ 1 (f 5)))\n(go)");
     let at = anonymous.display();
-    let report = format!("error: car: wrong type of argument: 5\n  in (anonymous) ({at}:1)\n  in apply-it ({at}:2)");
+    // `go` calls `apply-it` in tail position, so its frame is gone.
+    let report = format!("error: car: wrong type of argument: 5\n  in (anonymous) ({at}:1)\n  in apply-it ({at}:2)\n  (...tail calls...)");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&anonymous, true), Err(vec![report]));
 }
 

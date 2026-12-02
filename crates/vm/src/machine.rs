@@ -344,11 +344,14 @@ pub(crate) struct Outer<'a, 'gc> {
     pub(crate) idle: usize,
     /// The call that argument binding refused while the current exit was handled, if any. The arity fault that follows reports it.
     refused: Option<Refused<'gc>>,
+    /// Whether the current exit saved the frames for a call or request in tail position. A procedure that the exit starts at the
+    /// bottom of the stack then has `tail` set in its link. See [`Link`].
+    pub(crate) tailed: bool,
 }
 
 impl<'a, 'gc> Outer<'a, 'gc> {
     fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, size: usize, idle: usize) -> Self {
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None }
+        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, tailed: false }
     }
 
     pub(crate) fn mc(&self) -> &'a Mutation<'gc> {
@@ -364,6 +367,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     fn exit(&mut self, exit: Exit<'gc>, deferred: &mut Option<Deferred>) -> Step<'gc> {
         let mut blame = Blame::Nothing;
         self.refused = None;
+        self.tailed = false;
         let mut step = match exit {
             Exit::Paused => return Ok(Some(Outcome::Paused)),
             Exit::Fault(fault) => {
@@ -557,7 +561,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             // An abort saves the caller's frames itself, and only when it has to.
             self.keep(base, tail)?;
         }
-        let then = request.run(self, args, base, tail)?;
+        let then = request.run(self, args, base, tail, spread)?;
         self.then(then)
     }
 
@@ -675,6 +679,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         } else {
             return Err(Fault::Malformed);
         };
+        self.tailed = tail;
         self.segments.reify(end, link)
     }
 
@@ -831,7 +836,8 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             fp
         };
         self.segments.frame(fp)?.set(CLOSURE, procedure);
-        self.enter(fp, argc, args.rest, Link::BOTTOM)
+        let link = Link { tail: std::mem::take(&mut self.tailed), ..Link::BOTTOM };
+        self.enter(fp, argc, args.rest, link)
     }
 
     /// Enters a closure in the frame at `fp`, binding `argc` register arguments and subsequent `rest`

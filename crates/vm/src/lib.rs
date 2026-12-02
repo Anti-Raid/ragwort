@@ -1,6 +1,7 @@
 //! Ragwort's virtual machine: executes register-based bytecode using segmented stacks allocated in the garbage-collected arena.
 
 mod coroutine;
+mod debug;
 mod equal;
 pub mod image;
 pub mod frame;

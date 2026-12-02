@@ -256,11 +256,15 @@ impl Shape {
 }
 
 /// Represents a frame's return address and restoration metadata: specifies that the caller resumes at instruction `pc` within its frame located `base` slots below this frame. If `marks` is true (set by a non-tail `with-mark`), returning restores the caller's continuation marks, which are preserved [`SAVED_MARKS`] slots beneath the frame. Corresponds to the return address record in Chez Scheme.
+///
+/// `tail` is set in the link of a frame that a tail call entered. The frame of the procedure that made the tail call is gone, so a
+/// traceback marks the gap under the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub pc: usize,
     pub base: u8,
     pub marks: bool,
+    pub tail: bool,
 }
 
 /// The number of slots below a frame whose link has `marks`. They held the key and the value of the mark. The caller stores its own continuation marks in the lower one.
@@ -282,25 +286,32 @@ impl Kept {
 
 impl Link {
     /// The return link for the bottommost frame on the current stack segment, whose caller resides in continuation records beneath it. Returning from this frame triggers stack underflow handling, analogous to Chez Scheme's `dounderflow`.
-    pub const BOTTOM: Link = Link { pc: 0, base: 0, marks: false };
+    pub const BOTTOM: Link = Link { pc: 0, base: 0, marks: false, tail: false };
 
-    /// Constructs a return [`Link`] resuming at instruction index `pc` in the caller frame at offset `base`, with `marks` set to `false`.
+    /// Constructs a return [`Link`] resuming at instruction index `pc` in the caller frame at offset `base`, with `marks` and `tail` set to `false`.
     pub fn to(pc: usize, base: u8) -> Link {
-        Link { pc, base, marks: false }
+        Link { pc, base, marks: false, tail: false }
     }
 
     pub fn is_bottom(self) -> bool {
         self.base == 0
     }
 
-    /// Encodes the return link into an unboxed fixnum [`Value`] using the bit layout `(pc << 9) | ((marks as i64) << 8) | base` for storage in a frame slot.
+    /// Encodes the return link into an unboxed fixnum [`Value`] using the bit layout `(pc << 10) | ((tail as i64) << 9) | ((marks as i64) << 8) | base` for storage in a frame slot.
     pub fn value<'gc>(self) -> Option<Value<'gc>> {
-        Value::fixnum(i64::try_from(self.pc).ok()?.checked_mul(512)? | i64::from(self.marks) << 8 | i64::from(self.base))
+        Value::fixnum(i64::try_from(self.pc).ok()?.checked_mul(1024)? | i64::from(self.tail) << 9 | i64::from(self.marks) << 8 | i64::from(self.base))
     }
 
     pub fn of(value: Value<'_>) -> Option<Link> {
         let bits = u64::try_from(value.as_fixnum()?).ok()?;
-        Some(Link { pc: usize::try_from(bits >> 9).ok()?, base: bits as u8, marks: bits & 256 != 0 })
+        Some(Link { pc: usize::try_from(bits >> 10).ok()?, base: bits as u8, marks: bits & 256 != 0, tail: bits & 512 != 0 })
+    }
+
+    /// Returns the link `value` with `tail` set. See [`Link`].
+    pub(crate) fn tailed(value: Value<'_>) -> Value<'_> {
+        // A fixnum's word is twice its number, so the bit is set in the word, with no range check. A slot that holds no fixnum still
+        // holds none, and [`Link::of`] rejects it on return.
+        Value::from_bits(value.to_bits() | 512 << 1)
     }
 }
 

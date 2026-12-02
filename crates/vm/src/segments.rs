@@ -600,7 +600,7 @@ pub(crate) fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>) -> Resu
                     }
                     None => None,
                 };
-                let resume = Link { pc: range.handler as usize, base: above_link.base, marks: false };
+                let resume = Link { pc: range.handler as usize, base: above_link.base, marks: false, tail: false };
                 let cut = Frames::new(mc, Some(segment), slot(start)?, slot(above)?, resume.value().ok_or(Fault::Malformed)?, marks, record.one_shot(mc), false, record.next(mc))?;
                 let cut = Cut { chain: Value::object(mc, cut), marks, free: free(mc, chain, Some(above)), split: owning(mc, chain) };
                 return Ok(Some((Catcher::Frame { winders, traced: range.traced }, cut)));

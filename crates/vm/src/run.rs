@@ -309,7 +309,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             return Err(Exit::Overflow { callee, argc: call.argc, rest: call.rest });
         }
         let frame = self.stack.frame(self.cx.mc, callee).ok_or(Fault::Malformed)?;
-        let link = Link { pc: self.pc, base: call.base, marks }.value().ok_or(Fault::Malformed)?;
+        let link = Link { pc: self.pc, base: call.base, marks, tail: false }.value().ok_or(Fault::Malformed)?;
         self.enter(frame, callee, closure, call, link)
     }
 
@@ -320,7 +320,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         fits(call)?;
         let closure = self.closure(call, true)?;
         let frame = self.cx.frame;
-        let link = frame.get(self.link);
+        let link = Link::tailed(frame.get(self.link));
         (0..=call.argc).for_each(|i| frame.set(CLOSURE + i, frame.get(call.base + i)));
         self.enter(frame, self.fp, closure, call, link)
     }
@@ -414,7 +414,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     #[inline(always)]
     fn ret(&mut self) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
-        let Link { pc, base, marks } = Link::of(self.cx.frame.get(self.link)).ok_or(Fault::Malformed)?;
+        let Link { pc, base, marks, .. } = Link::of(self.cx.frame.get(self.link)).ok_or(Fault::Malformed)?;
         if base == 0 {
             return Err(Exit::Underflow);
         }
@@ -638,7 +638,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if mc.step_due() {
             self.cx.fuel.pause();
         }
-        let bottom = Link::BOTTOM.value().ok_or(Fault::Malformed)?;
+        let bottom = Link { tail, ..Link::BOTTOM }.value().ok_or(Fault::Malformed)?;
         self.enter(callee, at, closure, Call { base, argc: 1, rest: Value::NULL }, bottom)
     }
 

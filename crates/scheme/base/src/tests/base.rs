@@ -2422,8 +2422,9 @@ fn switches_keep_their_place_in_call_traces() {
     assert_eq!(eval(&format!("{names} (define (runner co) (co/resume co)) (define (outer co) (+ 1 (runner co))) (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body outer #f)");
     // `co/try-resume` returns the condition with the trace it had where it was raised. That holds too when the resume itself fails.
     let tried = "(define (try co) (call-with-values (lambda () (co/try-resume co)) (lambda (ok e) (list ok (names e))))) (define (outer co) (cons 'x (try co)))";
-    assert_eq!(eval(&format!("{names} {tried} (outer (make-coroutine body))")), "(x #f (body try outer))");
-    assert_eq!(eval(&format!("{names} {tried} (outer 5)")), "(x #f (try outer))");
+    // The top-level forms call `outer` in tail position, so each trace ends in the gap that marks it.
+    assert_eq!(eval(&format!("{names} {tried} (outer (make-coroutine body))")), "(x #f (body try outer #f))");
+    assert_eq!(eval(&format!("{names} {tried} (outer 5)")), "(x #f (try outer #f))");
     // More frames wait than a task leaves on its stack, so some are saved when it switches.
     let deep = "(define (deep n co) (if (eqv? n 0) (+ 1 (co/resume co)) (+ 1 (deep (- n 1) co))))";
     assert_eq!(eval(&format!("{names} {deep} (guard (e (#t (length (names e)))) (deep 300 (make-coroutine body)))")), "64");
@@ -3582,6 +3583,23 @@ fn reported(text: &str, check: impl for<'gc> FnOnce(&Mutation<'gc>, ragwort_vm::
 }
 
 #[test]
+fn traces_mark_the_frames_that_tail_calls_replaced() {
+    // `call` is assigned, so it is not inlined. `middle` calls `inner` in tail position, so its frame is gone.
+    let text = "(define (inner x) (car x))
+                (define call #f)
+                (set! call (lambda (f . a) (let ((r (apply f a))) r)))
+                (define (middle f x) (f x))
+                (define (top) (let ((r (call middle inner 5))) r))";
+    let caught = format!("{text} (rg/guard e (top) (error-object-traceback e))");
+    assert_eq!(eval(&caught), "((inner #f 1) (#f \"(...tail calls...)\" #f) (call #f 3) (top #f 5) (#f #f 5))");
+    reported(&format!("{text} (+ 1 (top))"), |mc, report| {
+        let rendered = ragwort_printer_scheme::render(mc, &report, usize::MAX);
+        assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in inner\n  (...tail calls...)\n  in call\n  in top [inlined]");
+        assert!(report.trace.contexts[1].tail_calls);
+    });
+}
+
+#[test]
 fn a_host_matches_on_what_was_raised() {
     use ragwort_types::num::NumError;
     use ragwort_vm::report::{Raised, procedure_name};
@@ -3974,5 +3992,101 @@ fn printing_a_value_into_a_string_is_limited_by_fuel_and_room() {
             };
             assert_eq!(stopped, Some(want));
         });
+    }
+}
+
+#[test]
+fn debug_info_reads_levels_as_luau_does() {
+    // `call` is assigned, so it is not inlined. The procedure it calls runs in a frame of its own.
+    let text = "(define call #f)
+                (set! call (lambda (f . a) (let ((r (apply f a))) r)))
+                (define (here) (let ((r (debug/info 1 \"l\"))) r))
+                (define (named) (call-with-values (lambda () (debug/info 2 \"nf\")) list))
+                (define (user) (let ((r (named))) r))
+                (define (small-n) (debug/info 1 \"n\"))
+                (define (small-f) (debug/info 1 \"f\"))
+                (define (inlining) (list (let ((r (small-n))) r) (let ((r (small-f))) r)))
+                (define (caller) (let ((r (debug/info 2 \"n\"))) r))
+                (define (outer) (let ((r (call caller))) r))
+                (define (via-apply) (let ((r (apply debug/info (list 1 \"n\")))) r))
+                (define (via-value) (let* ((f debug/info) (r (f 1 \"n\"))) r))
+                (list (call here) (user) (call inlining) (outer) (call via-apply) (call via-value)
+                      (call-with-values (lambda () (debug/info 0 \"slnaf\")) list)
+                      (call-with-values (lambda () (debug/info 50 \"sanf\")) list))";
+    // `small-n` and `small-f` are inlined. Each is still a level, but it has no procedure.
+    let want = "(3 (\"named\" #<procedure named>) (\"small-n\" #nil) \"call\" \"via-apply\" \"via-value\" (\"[native]\" -1 \"info\" 0 #t #nil) (#nil #nil #nil #nil #nil))";
+    assert_eq!(eval(text), want);
+}
+
+#[test]
+fn debug_info_marks_tail_calls() {
+    let text = "(define call #f)
+                (set! call (lambda (f . a) (let ((r (apply f a))) r)))
+                (define (down n) (if (eqv? n 0) (call-with-values (lambda () (debug/info 3 \"sl\")) list) (down (- n 1))))
+                (define (spread . a) (apply debug/info a))
+                (define (top2) (call-with-values (lambda () (call spread 1 \"sl\")) list))
+                (define (direct) (debug/info 1 \"s\"))
+                (list (call down 2) (top2) (call direct))";
+    // A request in tail position replaces the frame of `direct`, as any tail call does.
+    assert_eq!(eval(text), "((\"(...tail calls...)\" -1) (\"(...tail calls...)\" -1) \"(...tail calls...)\")");
+}
+
+#[test]
+fn debug_info_describes_procedures() {
+    let text = "(define (f a b . c) 0)
+                (define g (case-lambda ((a) 1) ((a b c) 3)))
+                (list (call-with-values (lambda () (debug/info f \"slnaf\")) list)
+                      (call-with-values (lambda () (debug/info (lambda (x) x) \"na\")) list)
+                      (call-with-values (lambda () (debug/info g \"a\")) list)
+                      (call-with-values (lambda () (debug/info car \"na\")) list))";
+    assert_eq!(eval(text), "((\"?\" 1 \"f\" 2 #t #<procedure f>) (#nil 1 #f) (3 #f) (\"car\" 1 #f))");
+}
+
+#[test]
+fn debug_info_reads_suspended_coroutines() {
+    let text = "(define co (make-coroutine (lambda () (define (inner) (co/yield 1)) (inner) 2)))
+                (co/resume co)
+                (list (call-with-values (lambda () (debug/info co 0 \"ln\")) list)
+                      (call-with-values (lambda () (debug/info co 1 \"l\")) list)
+                      (debug/info co 2 \"l\")
+                      (debug/traceback co)
+                      (debug/traceback co \"m\" 1))";
+    assert_eq!(eval(text), "((1 \"inner\") (1) #nil \"?:1 function inner\\n?:1\\n\" \"m\\n?:1\\n\")");
+}
+
+#[test]
+fn debug_traceback_lists_levels() {
+    let text = "(define call #f)
+                (set! call (lambda (f . a) (let ((r (apply f a))) r)))
+                (define (deep n) (if (eqv? n 0) (debug/traceback \"msg\") (deep (- n 1))))
+                (define (nontail n) (if (eqv? n 0) (debug/traceback) (string-append \"\" (nontail (- n 1)))))
+                (define (from n) (let ((r (debug/traceback #nil n))) r))
+                (list (call deep 2) (call nontail 1) (call from 1) (call from 2) (call from 9))";
+    // `deep` and the last `nontail` make the request in tail position, so their frames are gone.
+    let want = "(\"msg\\n(...tail calls...)\\n?:2 function call\\n?:6\\n\" \"(...tail calls...)\\n?:4 function nontail\\n?:2 function call\\n?:6\\n\" \"?:5 function from\\n?:2 function call\\n?:6\\n\" \"?:2 function call\\n?:6\\n\" \"\")";
+    assert_eq!(eval(text), want);
+    // A traceback lists the innermost levels and then `...`, as an error trace does.
+    let deep = eval("(define (down n) (if (eqv? n 0) (let ((t (debug/traceback))) t) (string-append \"\" (down (- n 1))))) (down 200)");
+    assert_eq!(deep.matches("\\n").count(), 65);
+    assert!(deep.ends_with("\\n...\\n\""), "{deep}");
+}
+
+#[test]
+fn debug_requests_check_their_arguments() {
+    let mut arena = arena();
+    for (text, fault) in [
+        ("(debug/info 1 \"x\")", Fault::OutOfRange),
+        ("(debug/info 1 \"ss\")", Fault::OutOfRange),
+        // A long string is refused without reading it.
+        ("(debug/info 1 (make-string 100000 #\\s))", Fault::OutOfRange),
+        ("(debug/info -1 \"s\")", Fault::OutOfRange),
+        ("(debug/info 'a \"s\")", Fault::WrongType),
+        ("(debug/info 1 's)", Fault::WrongType),
+        ("(debug/info 1 2 \"s\")", Fault::WrongType),
+        ("(debug/info 1)", Fault::Arity),
+        ("(debug/traceback 5)", Fault::WrongType),
+        ("(debug/traceback \"m\" -1)", Fault::OutOfRange),
+    ] {
+        assert_eq!(eval_in(&mut arena, text).unwrap(), Err(fault), "{text}");
     }
 }

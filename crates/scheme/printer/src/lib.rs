@@ -87,7 +87,7 @@ impl std::error::Error for PrintError {}
 
 /// Formats `report` as the text shown for an uncaught raised value. The value itself is limited to `limit` bytes.
 ///
-/// The first line is `error:` and the message of an error object, or `uncaught:` and the written form of any other value. Each call of the trace follows on a line of its own, innermost first, as `  in name (file:line)`, where the line is that of the call or operation in progress. A procedure the compiler inlined is marked `[inlined]`, and top-level code is shown as `  at file:line`.
+/// The first line is `error:` and the message of an error object, or `uncaught:` and the written form of any other value. Each call of the trace follows on a line of its own, innermost first, as `  in name (file:line)`, where the line is that of the call or operation in progress. A procedure the compiler inlined is marked `[inlined]`, and top-level code is shown as `  at file:line`. The procedures whose frames tail calls replaced are one line, `  (...tail calls...)`.
 ///
 /// ```text
 /// error: car: wrong type of argument: 5
@@ -104,6 +104,10 @@ pub fn render<'gc>(mc: &Mutation<'gc>, report: &Report<'gc>, limit: usize) -> St
     };
     let mut text = format!("{label}: {}", to_string(mc, report.value, mode, limit).unwrap_or_else(|_| "...".to_string()));
     for context in &report.trace.contexts {
+        if context.tail_calls {
+            text.push_str("\n  (...tail calls...)");
+            continue;
+        }
         let place = context.file.as_ref().map(|file| format!("{file}:{}", context.line));
         if context.top_level {
             // Top-level code has no name to show, so it is listed only when its position is known.
