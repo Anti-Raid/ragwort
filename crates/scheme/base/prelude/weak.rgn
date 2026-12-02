@@ -1,0 +1,40 @@
+; scheme/weak: weak references and ephemeron tables. Neither keeps what it refers to alive.
+;
+; A weak reference holds one value. `weak/upgrade` returns the value, or `#nil` once a collection has freed it.
+;
+; An ephemeron table compares its keys by identity. An entry stays while its key is alive, and its value does not keep the key
+; alive. The entries are in no particular order. `ephemeron-table-current-keys` and `ephemeron-table-for-each` read the entries
+; alive when they are called, so nothing they visit disappears meanwhile.
+
+(%provide (all-var-defined-out))
+
+(%define make-weak (%lambda (x) (%intrinsic make-weak x)))
+(%define weak? (%lambda (x) (%intrinsic weak? x)))
+(%define weak/upgrade (%lambda (w) (%intrinsic weak/upgrade w)))
+(%define make-ephemeron-table (%lambda () (%intrinsic make-ephemeron-table)))
+(%define ephemeron-table? (%lambda (x) (%intrinsic ephemeron-table? x)))
+(%define ephemeron-table-ref (%lambda (t key [default #f]) (%intrinsic ephemeron-table-ref t key default)))
+(%define ephemeron-table-set! (%lambda (t key value) (%intrinsic ephemeron-table-set! t key value)))
+(%define ephemeron-table-delete! (%lambda (t key) (%intrinsic ephemeron-table-delete! t key)))
+(%define ephemeron-table-has? (%lambda (t key) (%intrinsic ephemeron-table-has? t key)))
+(%define ephemeron-table-length (%lambda (t) (%intrinsic ephemeron-table-length t)))
+(%define ephemeron-table->vector (%lambda (t) (%intrinsic ephemeron-table->vector t)))
+(%define ephemeron-table-current-keys
+  (%letrec ((keys (%lambda (entries at acc)
+                    (%if (%intrinsic = at 0)
+                         acc
+                         (%app keys entries (%intrinsic - at 2) (%intrinsic cons (%intrinsic vector-ref entries (%intrinsic - at 2)) acc))))))
+    (%lambda (t)
+      (%let ((entries (%intrinsic ephemeron-table->vector t)))
+        (%app keys entries (%intrinsic vector-length entries) '())))))
+; The loop is inside the lambda, as in `for-each`, so a call of `ephemeron-table-for-each` is unfolded into the caller.
+(%define ephemeron-table-for-each
+  (%lambda (f t)
+    (%let ((entries (%intrinsic ephemeron-table->vector t)))
+      (%let ((end (%intrinsic vector-length entries)))
+        (%letrec ((each (%lambda (at)
+                          (%if (%intrinsic = at end)
+                               (%intrinsic void)
+                               (%let ((_ (%app f (%intrinsic vector-ref entries at) (%intrinsic vector-ref entries (%intrinsic + at 1)))))
+                                 (%app each (%intrinsic + at 2)))))))
+          (%app each 0))))))

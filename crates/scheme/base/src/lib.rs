@@ -52,6 +52,8 @@
 //! - `scheme/error`: `raise`, `error`, `call-with-exception-handler` and the parts of an error object
 //! - `scheme/cont`: `call/cc`, prompts and continuation marks
 //! - `scheme/dynamic-wind`, `scheme/coro` (coroutines), `scheme/syntax` (syntax objects)
+//! - `scheme/weak`: weak references (`make-weak`, `weak?`, `weak/upgrade`) and ephemeron tables (`make-ephemeron-table` and the
+//!   `ephemeron-table-` procedures), which do not keep what they refer to alive
 //! - `scheme/debug`: `debug/info` and `debug/traceback`, which read the running code level by level as Luau's `debug` library does
 //! - `scheme`: all of the above. See [`SCHEME`].
 //!

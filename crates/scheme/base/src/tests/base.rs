@@ -4090,3 +4090,48 @@ fn debug_requests_check_their_arguments() {
         assert_eq!(eval_in(&mut arena, text).unwrap(), Err(fault), "{text}");
     }
 }
+
+#[test]
+fn weak_references_do_not_keep_their_value_alive() {
+    let mut arena = arena();
+    // A vector made at run time is not a constant of the code, so only the weak reference refers to it.
+    let text = "(define kept (make-vector 2 1))
+                (define held (make-weak kept))
+                (define lost (make-weak (make-vector 3 0)))
+                (define number (make-weak 5))
+                (define procedure (make-weak car))
+                (list (weak? held) (weak? kept) (weak/upgrade held) (weak/upgrade number) (eq? (weak/upgrade held) kept) held
+                      (weak? (make-weak 1)) (vector? (weak/upgrade lost)))";
+    assert_eq!(eval_in(&mut arena, text).unwrap(), Ok("(#t #f #(1 1) 5 #t #<weak> #t #t)".to_string()));
+    // The next collection traces the dropped stack of the run once more, so what its registers held dies in the one after.
+    arena.collect();
+    arena.collect();
+    let after = "(list (weak/upgrade held) (weak/upgrade lost) (weak/upgrade number) (eq? (weak/upgrade procedure) car))";
+    assert_eq!(eval_in(&mut arena, after).unwrap(), Ok("(#(1 1) #nil 5 #t)".to_string()));
+    assert_eq!(eval_in(&mut arena, "(weak/upgrade 5)").unwrap(), Err(Fault::WrongType));
+}
+
+#[test]
+fn ephemeron_tables_keep_entries_while_their_keys_live() {
+    let mut arena = arena();
+    // `cyclic` is a key whose value refers to it. The value does not keep the key alive.
+    let text = "(define t (make-ephemeron-table))
+                (define kept (make-vector 1 'kept))
+                (ephemeron-table-set! t kept 'kept-value)
+                (ephemeron-table-set! t (make-vector 1 'lost) 'lost-value)
+                (let ((cyclic (make-vector 1 0))) (ephemeron-table-set! t cyclic (list cyclic)))
+                (ephemeron-table-set! t 7 'seven)
+                (list (ephemeron-table? t) (ephemeron-table? kept) (ephemeron-table-length t) (ephemeron-table-ref t kept)
+                      (ephemeron-table-ref t 7) (ephemeron-table-ref t 'missing) (ephemeron-table-ref t 'missing 'default)
+                      (ephemeron-table-has? t kept) (ephemeron-table-has? t (make-vector 1 'kept)) t)";
+    assert_eq!(eval_in(&mut arena, text).unwrap(), Ok("(#t #f 4 kept-value seven #f default #t #f #<ephemeron-table>)".to_string()));
+    // The next collection traces the dropped stack of the run once more, so what its registers held dies in the one after.
+    arena.collect();
+    arena.collect();
+    let after = "(list (ephemeron-table-length t) (ephemeron-table-ref t kept)
+                       (let ((keys (ephemeron-table-current-keys t))) (list (length keys) (and (memq kept keys) #t) (and (memv 7 keys) #t)))
+                       (let ((seen '())) (ephemeron-table-for-each (lambda (k v) (set! seen (cons v seen))) t) (length seen))
+                       (ephemeron-table-delete! t 7) (ephemeron-table-delete! t 7) (ephemeron-table-length t))";
+    assert_eq!(eval_in(&mut arena, after).unwrap(), Ok("(2 kept-value (2 #t #t) 2 #t #f 1)".to_string()));
+    assert_eq!(eval_in(&mut arena, "(ephemeron-table-ref 5 1)").unwrap(), Err(Fault::WrongType));
+}

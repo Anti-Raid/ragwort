@@ -1,5 +1,6 @@
 //! Garbage-collected object types used by the virtual machine. Type identifiers extend the base types in `ragwort-types`.
 
+use ragwort_types::gc::table::TableHead;
 use ragwort_types::gc::{Segment, objects};
 
 use crate::{Capture, Op};
@@ -147,4 +148,13 @@ objects! {
     pub struct Struct { kind: Member<StructType> } items Value
     /// A register-spill buffer allocated by `NewSpill` for execution frames that require more local variable storage than the fixed register window provides, accessed via `LoadSpill` and `StoreSpill`.
     pub struct Spill {} items Value
+    /// A weak reference (see `make-weak`). An object is held in `target`, which does not keep it alive. Its tag is [`HELD`]. A value
+    /// that is not an object never dies, so it is held in `value`, and `target` holds nothing.
+    pub struct WeakRef { target: Tagged, value: Value }
+    /// An ephemeron table (see `make-ephemeron-table`): an identity table of the collector whose entries are ephemerons.
+    pub struct EphemeronTable { table: Member<TableHead> }
 }
+
+/// The tag of the `target` of a [`WeakRef`] that was made for an object. Once the object has died, the target holds nothing but keeps
+/// the tag.
+pub const HELD: u32 = 1;

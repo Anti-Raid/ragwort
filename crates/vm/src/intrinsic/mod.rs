@@ -15,6 +15,7 @@ mod syntax;
 mod tables;
 mod text;
 mod vectors;
+mod weak;
 
 pub(crate) use self::operands::{Operands, Registers};
 use self::lists::{append, car, cdr, find, list_tail, reverse};
@@ -320,6 +321,10 @@ named! {
         Assoc = ("assoc", takes(2, FOLD)),
         /// `(box? x)`: returns `#t` if `x` is a box, and `#f` otherwise.
         IsBox = ("box?", takes(1, FOLD | DISCARD | PREDICATE)),
+        /// `(weak? x)`: returns `#t` if `x` is a weak reference, and `#f` otherwise.
+        IsWeak = ("weak?", takes(1, FOLD | DISCARD | PREDICATE)),
+        /// `(ephemeron-table? x)`: returns `#t` if `x` is an ephemeron table, and `#f` otherwise.
+        IsEphemeronTable = ("ephemeron-table?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(not x)`: boolean negation, returning `#t` if `x` is false (`#f`, `#nil` or `#none`), and `#f`
         /// for any other value.
         Not = ("not", takes(1, FOLD | DISCARD | DIRECT)),
@@ -692,6 +697,28 @@ named! {
         Unbox = ("unbox", takes(1, REORDER)),
         /// `(set-box! b x)`: mutates box `b` to store value `x`, returning `#<void>`.
         SetBox = ("set-box!", takes(2, TRUTHY)),
+        /// `(make-weak x)`: allocates a weak reference to `x`. It does not keep `x` alive. A value that is not an object, such as a
+        /// fixnum, never dies.
+        MakeWeak = ("make-weak", takes(1, DISCARD | TRUTHY)),
+        /// `(weak/upgrade w)`: returns the value of weak reference `w`, or `#nil` once a collection has freed it. The result depends on
+        /// when collections run, so it is never folded.
+        WeakUpgrade = ("weak/upgrade", takes(1, DISCARD)),
+        /// `(make-ephemeron-table)`: allocates an empty ephemeron table. It compares keys by identity, and an entry stays only while
+        /// its key is alive.
+        MakeEphemeronTable = ("make-ephemeron-table", takes(0, DISCARD | TRUTHY)),
+        /// `(ephemeron-table-ref t key default)`: returns the value for `key` in ephemeron table `t`, or `default` if it has none.
+        EphemeronTableRef = ("ephemeron-table-ref", takes(3, REORDER)),
+        /// `(ephemeron-table-set! t key value)`: sets the value for `key` in ephemeron table `t`, returning `#<void>`.
+        EphemeronTableSet = ("ephemeron-table-set!", takes(3, TRUTHY)),
+        /// `(ephemeron-table-delete! t key)`: removes the entry for `key` from ephemeron table `t`. Returns whether it had one.
+        EphemeronTableDelete = ("ephemeron-table-delete!", takes(2, 0)),
+        /// `(ephemeron-table-has? t key)`: returns `#t` if ephemeron table `t` has an entry for `key`, and `#f` otherwise.
+        EphemeronTableHas = ("ephemeron-table-has?", takes(2, REORDER)),
+        /// `(ephemeron-table-length t)`: returns the number of entries alive in ephemeron table `t`.
+        EphemeronTableLength = ("ephemeron-table-length", takes(1, REORDER | TRUTHY)),
+        /// `(ephemeron-table->vector t)`: allocates a vector of the keys and values of the entries alive in ephemeron table `t`: each
+        /// key followed by its value. The vector holds them, so they stay alive while it does.
+        EphemeronTableToVector = ("ephemeron-table->vector", takes(1, TRUTHY)),
         /// `(make-winder before after)`: constructs a dynamic winder object with `before` and `after`
         /// thunks for stack unwinding and rewinding in `dynamic-wind`.
         MakeWinder = ("make-winder", takes(2, DISCARD | TRUTHY)),
@@ -1340,6 +1367,8 @@ impl Intrinsic {
                 find(mc, self, operands.get(0), operands.get(1), fuel)?
             }
             Intrinsic::IsBox => boolean(operands.get(0).downcast::<objects::Box>(mc).is_some()),
+            Intrinsic::IsWeak => boolean(operands.get(0).downcast::<objects::WeakRef>(mc).is_some()),
+            Intrinsic::IsEphemeronTable => boolean(operands.get(0).downcast::<objects::EphemeronTable>(mc).is_some()),
             Intrinsic::Not => boolean(operands.get(0).is_false()),
             Intrinsic::IsNil => boolean(operands.get(0) == Value::NIL),
             Intrinsic::IsNone => boolean(operands.get(0) == Value::NONE),
@@ -1634,6 +1663,15 @@ impl Intrinsic {
                 None => vectors::external_set(mc, operands.get(0), operands.get(1), operands.get(2), fuel)?,
             },
             Intrinsic::MakeBox => made(mc, fuel, Value::object(mc, objects::Box::new(mc, operands.get(0))?)),
+            Intrinsic::MakeWeak
+            | Intrinsic::WeakUpgrade
+            | Intrinsic::MakeEphemeronTable
+            | Intrinsic::EphemeronTableRef
+            | Intrinsic::EphemeronTableSet
+            | Intrinsic::EphemeronTableDelete
+            | Intrinsic::EphemeronTableHas
+            | Intrinsic::EphemeronTableLength
+            | Intrinsic::EphemeronTableToVector => self.weak(mc, operands, fuel)?,
             Intrinsic::MakeWinder => made(mc, fuel, Value::object(mc, objects::Winder::new(mc, operands.get(0), operands.get(1))?)),
             Intrinsic::Unbox => operands.get(0).downcast::<objects::Box>(mc).ok_or(Fault::WrongType)?.value(mc),
             Intrinsic::SetBox => {

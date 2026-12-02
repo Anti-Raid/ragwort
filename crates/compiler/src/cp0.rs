@@ -1333,6 +1333,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     let res = self.truth(intrinsic == Intrinsic::IsBox);
                     return self.seq_all(self.out[boxed].to_vec(), res);
                 }
+                Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeWeak), held) if self.out[held].len() == 1 => {
+                    let res = self.truth(intrinsic == Intrinsic::IsWeak);
+                    return self.seq_all(self.out[held].to_vec(), res);
+                }
+                Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeEphemeronTable), _) => return self.truth(intrinsic == Intrinsic::IsEphemeronTable),
                 Node::Lambda(_) => return self.truth(intrinsic == Intrinsic::IsProcedure),
                 _ => {
                     if let Some((_, made)) = self.out.made_struct(self.mc, args[0]) {
