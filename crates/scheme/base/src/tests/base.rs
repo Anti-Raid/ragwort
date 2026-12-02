@@ -4007,6 +4007,8 @@ fn interpolated_strings_display_their_values() {
     // Holes may be next to each other, and a string without holes is a plain string.
     assert_eq!(eval(r#"(define (two a b) #~"{a}{b}") (two 1 "x")"#), r#""1x""#);
     assert_eq!(eval(r#"#~"plain""#), r#""plain""#);
+    // Constant parts are joined when the code is compiled, with the same text.
+    assert_eq!(eval(r#"(define (f x) (let ([n 1] [c #\c] [s "s"]) #~"{n}{c} {x} {s}{'q}")) (f (list 2))"#), r#""1c (2) sq""#);
     // A cycle is labelled, as `display` does.
     assert_eq!(eval(r#"(define v (vector 1 2)) (vector-set! v 1 v) #~"{v}""#), r##""#0=#(1 #0#)""##);
 }

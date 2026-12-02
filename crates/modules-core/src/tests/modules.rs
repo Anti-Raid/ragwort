@@ -338,6 +338,23 @@ fn loops_with_lambdas_are_unfolded_into_the_caller() {
     assert_eq!((calls(&ops), count(&ops, "NewClosure"), count(&ops, "CallCc"), count(&ops, "TailCallRequest")), (0, 0, 0, 0), "{ops}");
 }
 
+/// Neighbouring constant parts of an interpolated string are joined at compile time, and a string of constants is a constant. A list
+/// is written when the code runs, because it can change before then.
+#[test]
+fn constant_parts_of_interpolated_strings_are_joined() {
+    let mut arena = arena();
+    let text = r#"(provide a b c)
+                  (define (a x) (let ([n 42] [s "s"]) #~"n={n} {x} {s}={#\c}{'sym}"))
+                  (define (b) (let ([f 1.5] [k #t]) #~"{f} {k}"))
+                  (define (c x) (let ([l (list 1 2)]) #~"{l} {x}"))"#;
+    let ops = closure_ops(&mut arena, "joined", text);
+    let [a, b, c] = ops.lines().collect::<Vec<_>>()[..] else { panic!("three procedures: {ops}") };
+    // `a` passes the printer, "n=42 ", `x` and " s=csym". `b` returns "1.5 #t". `c` passes the printer and all three parts.
+    assert!(a.contains("args: 4, intrinsic: StringInterpolate"), "{a}");
+    assert_eq!(count(b, "StringInterpolate"), 0, "{b}");
+    assert!(c.contains("args: 4, intrinsic: StringInterpolate"), "{c}");
+}
+
 /// A loop's parameters start in the registers of the values that enter it, so no moves come before the loop. A value that only goes
 /// to a parameter that nothing reads, such as the result of `for-each`, is not made. A jump to a jump goes straight to the target.
 #[test]

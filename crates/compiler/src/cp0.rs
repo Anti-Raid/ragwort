@@ -26,6 +26,9 @@
 use crate::hash::{HashMap, HashSet};
 
 use ragwort_types::gc::{Gc, Mutation, Value};
+use ragwort_types::num::Nums;
+use ragwort_types::string::Strings;
+use ragwort_types::symbol::{Keyword, Symbol};
 use ragwort_types::table::{Shape, Table, Tables};
 use ragwort_vm::objects::{StructType, StructTypeFields};
 use ragwort_vm::{Fuel, Intrinsic, Purity, Request, structs};
@@ -1194,6 +1197,89 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.out.add(Node::Intrinsic(prim, args))
     }
 
+    /// Joins each run of neighbouring constant parts of a `string-interpolate` call into one string, as the call would at run time.
+    /// Returns the string if every part is constant, a new call if a run was joined, and `None` if nothing changed. `args` are the
+    /// printer and the parts.
+    ///
+    /// A string part always joins. Another constant joins only if its text can't change before the code runs, and the call has a
+    /// printer of its own. See [`Cp0::joins`].
+    fn interpolated(&mut self, args: &[Id<'d>]) -> Option<Id<'d>> {
+        let (&first, parts) = args.split_first()?;
+        let Node::Quote(printer) = self.out[first] else { return None };
+        let mut kept = vec![first];
+        let mut run = Vec::new();
+        let mut changed = false;
+        for &part in parts {
+            if self.joins(printer, part) {
+                run.push(part);
+            } else {
+                changed |= self.join_run(printer, &mut run, &mut kept);
+                kept.push(part);
+            }
+        }
+        changed |= self.join_run(printer, &mut run, &mut kept);
+        if !changed {
+            return None;
+        }
+        if let [only] = kept[1..]
+            && self.is_string_constant(only)
+        {
+            return Some(only);
+        }
+        Some(self.make(Prim::Intrinsic(Intrinsic::StringInterpolate), kept))
+    }
+
+    /// Moves the parts in `run` to the end of `kept`, as one string if they can be joined. Returns whether they were joined. A run of
+    /// one string stays as it is.
+    fn join_run(&mut self, printer: Value<'gc>, run: &mut Vec<Id<'d>>, kept: &mut Vec<Id<'d>>) -> bool {
+        let parts = std::mem::take(run);
+        if parts.is_empty() || matches!(parts[..], [only] if self.is_string_constant(only)) {
+            kept.extend(parts);
+            return false;
+        }
+        let mut values = vec![printer];
+        for &part in &parts {
+            if let Node::Quote(value) = self.out[part] {
+                values.push(value);
+            }
+        }
+        // A part whose text is too long to make within the fuel is left for run time.
+        let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
+        match Intrinsic::StringInterpolate.run(self.mc, &values, &mut fuel) {
+            Ok(joined) => {
+                let joined = self.quote(joined);
+                kept.push(joined);
+                true
+            }
+            Err(_) => {
+                kept.extend(parts);
+                false
+            }
+        }
+    }
+
+    /// Returns whether `part` of a `string-interpolate` call with `printer` can be written at compile time. A string can always. A number,
+    /// character, boolean, symbol or keyword can if `printer` is a printer. A `#f` printer stands for the arena's printer at run time,
+    /// which can differ from the one at compile time. Any other value, such as a list, can change before the code runs.
+    fn joins(&self, printer: Value<'gc>, part: Id<'d>) -> bool {
+        let Node::Quote(value) = self.out[part] else { return false };
+        if Strings::new(self.mc).string(value).is_some() {
+            return true;
+        }
+        !printer.is_false()
+            && (value.as_char().is_some()
+                || value == Value::TRUE
+                || value == Value::FALSE
+                || Symbol::of(value).is_some()
+                || Keyword::of(value).is_some()
+                || Nums::new(self.mc).number(value).is_some())
+    }
+
+    /// Returns whether node `id` is a constant string.
+    fn is_string_constant(&self, id: Id<'d>) -> bool {
+        matches!(self.out[id], Node::Quote(value) if Strings::new(self.mc).string(value).is_some())
+    }
+
     fn truth(&mut self, truthy: bool) -> Id<'d> {
         let boolean = if truthy {
             Value::TRUE
@@ -1208,6 +1294,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if intrinsic == Intrinsic::Void {
             let void = self.quote(Value::VOID);
             return self.seq_all(args, void);
+        }
+
+        // Joins the constant parts of an interpolated string at compile time.
+        if intrinsic == Intrinsic::StringInterpolate
+            && let Some(joined) = self.interpolated(&args)
+        {
+            return joined;
         }
 
         // Rule 1: Compile-time constant folding for pure intrinsics with constant operands via `Intrinsic::is_pure_foldable`.
