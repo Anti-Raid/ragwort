@@ -28,9 +28,10 @@
 //! 10. `emit`: Writes the bytecode of an allocated `L6` function (`L6 -> Closure`): staged call arguments, parallel
 //!     moves, jump offsets, constants and the position table.
 //!
-//! Three optimizations run between these passes without changing the representation: `locals` replaces local
-//! structs with their fields and `letrec::prune` removes the bindings left unused, both on `L2` after `cp0`, and
-//! `merge` replaces redundant reads with earlier values on `L5` before `select`.
+//! Four optimizations run between these passes without changing the representation: `locals` replaces local
+//! structs with their fields and `letrec::prune` removes the bindings left unused, both on `L2` after `cp0`,
+//! `merge` replaces redundant reads and calls with earlier values on `L5` before `select`, and `licm` then moves
+//! code that gives the same value in every round of a loop to before the loop.
 //!
 //! Each IR is represented as a flat arena table of nodes. Every pass following `lower` processes expressions
 //! iteratively using its own explicit work stack, preventing machine call stack exhaustion regardless of expression
@@ -48,6 +49,7 @@ pub mod keyword;
 mod l5;
 mod l6;
 mod letrec;
+mod licm;
 mod locals;
 mod lower;
 mod merge;
@@ -689,6 +691,7 @@ pub(crate) fn compile_in<'gc>(
     let slots = module.and_then(|module| AnyVector::of(module.names(mc)));
     let mut l5 = to_l5(mc, &arena, core, &mut names, slots, unit, &mut inline)?;
     merge::merge(mc, &mut l5);
+    licm::hoist(&mut l5);
     #[cfg(debug_assertions)]
     l5::check(&l5);
     let emitted = emit::emit(mc, module, &l5, &names)?;

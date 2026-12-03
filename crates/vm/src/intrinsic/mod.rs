@@ -281,7 +281,7 @@ named! {
         /// equivalent (comparing strings, pairs, vectors, boxes, or tables by content). Terminates on cyclic
         /// structures and deducts one VM fuel unit per 1,024 comparisons, raising [`Fault::OutOfFuel`]
         /// if fuel is exhausted.
-        Equal = ("equal?", takes(2, FOLD | COMMUTE)),
+        Equal = ("equal?", takes(2, FOLD | COMMUTE | CHANGES)),
         /// `(null? x)`: returns `#t` if `x` is the empty list `'()`, and `#f` otherwise.
         IsNull = ("null?", takes(1, FOLD | DISCARD | PREDICATE | DIRECT)),
         /// `(pair? x)`: returns `#t` if `x` is a pair, and `#f` otherwise.
@@ -310,7 +310,7 @@ named! {
         Memv = ("memv", takes(2, FOLD)),
         /// `(member x xs)`: returns the first sublist of `xs` whose `car` is `equal?` to `x`, or `#f` if
         /// not found.
-        Member = ("member", takes(2, FOLD)),
+        Member = ("member", takes(2, FOLD | CHANGES)),
         /// `(assq x xs)`: returns the first pair in association list `xs` whose `car` is `eq?` to `x`,
         /// or `#f` if not found.
         Assq = ("assq", takes(2, FOLD)),
@@ -319,7 +319,7 @@ named! {
         Assv = ("assv", takes(2, FOLD)),
         /// `(assoc x xs)`: returns the first pair in association list `xs` whose `car` is `equal?` to `x`,
         /// or `#f` if not found.
-        Assoc = ("assoc", takes(2, FOLD)),
+        Assoc = ("assoc", takes(2, FOLD | CHANGES)),
         /// `(box? x)`: returns `#t` if `x` is a box, and `#f` otherwise.
         IsBox = ("box?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(weak? x)`: returns `#t` if `x` is a weak reference, and `#f` otherwise.
@@ -637,7 +637,7 @@ named! {
         /// bytevector `bv`; `big` specifies endianness (`#t` for big-endian, `#f` for little-endian), and
         /// `kind` indicates byte width (1 to 8), with negative values indicating signed integers and
         /// positive values indicating unsigned.
-        BytevectorRef = ("bytevector-int-ref", takes(4, FOLD | TRUTHY)),
+        BytevectorRef = ("bytevector-int-ref", takes(4, FOLD | TRUTHY | CHANGES)),
         /// `(bytevector-int-set! bv k n big kind)`: encodes exact integer `n` into mutable bytevector
         /// `bv` at byte offset `k` using the endianness `big` and byte-width/signedness format `kind`,
         /// returning `#<void>`.
@@ -652,7 +652,7 @@ named! {
         /// `(vector-length v)`: returns the number of elements in vector `v`.
         VectorLength = ("vector-length", takes(1, FOLD | TRUTHY)),
         /// `(vector-ref v k)`: returns the element at zero-based index `k` in vector `v`.
-        VectorRef = ("vector-ref", takes(2, FOLD)),
+        VectorRef = ("vector-ref", takes(2, FOLD | CHANGES)),
         /// `(vector-set! v k x)`: mutates index `k` of vector `v` to hold `x`, returning `#<void>`.
         VectorSet = ("vector-set!", takes(3, TRUTHY)),
         /// `(vector->list v)`: constructs and returns a newly allocated list containing the elements
@@ -918,6 +918,9 @@ const COMMUTE: u16 = 1 << 7;
 /// Flag indicating that the instructions with one or two operands run the intrinsic directly on simple operands, without
 /// the general dispatch; see [`Intrinsic::small1`] and [`Intrinsic::small`].
 const DIRECT: u16 = 1 << 8;
+/// Flag indicating that the result of a [`FOLD`] intrinsic can depend on state that a program can change, such as the elements of a
+/// vector that an argument is. Constant arguments are immutable, so a call with them still folds. See [`Intrinsic::is_stable`].
+const CHANGES: u16 = 1 << 9;
 
 /// Lookup table mapping each intrinsic to its [`Traits`] descriptor indexed by its discriminant
 /// in [`Intrinsic::ALL`], allowing $O(1)$ property queries via a simple memory load.
@@ -1122,6 +1125,13 @@ impl Intrinsic {
     ///   context is available.
     pub const fn is_dynamic(self) -> bool {
         self.has(DYNAMIC)
+    }
+
+    /// Returns whether the result of a call depends only on its arguments, so a second call with the same arguments gives the same
+    /// result: a [foldable](Intrinsic::is_pure_foldable) intrinsic that reads nothing a program can change. A call can still fault, but a second call faults only if
+    /// the first one did.
+    pub const fn is_stable(self) -> bool {
+        self.has(FOLD) && !self.has(CHANGES)
     }
 
     /// Returns whether binary invocations of `self` satisfy commutativity

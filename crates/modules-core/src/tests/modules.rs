@@ -249,6 +249,92 @@ fn chains_of_tests_of_small_fixnums_jump_by_a_table() {
 }
 
 #[test]
+fn calls_with_the_same_arguments_are_made_once() {
+    let mut arena = arena();
+    // A call whose result depends only on its arguments reuses a dominating call with the same arguments.
+    for (text, name, calls) in [
+        ("(define (f s) (+ (string-length s) (string-length s)))", "StringLength", 1),
+        ("(define (f x y) (list (* x y) (* y x) (* x 3) (* 3 x)))", "Mul", 2),
+        ("(define (f s) (if (> (string-length s) 3) (string-length s) 0))", "StringLength", 1),
+        // A call in one branch does not dominate the code after the branches.
+        ("(define (f s c) (if c (string-length s) 0) (string-length s))", "StringLength", 2),
+        // A read of a vector is reused in its block, until something may write.
+        ("(define (f v i) (+ (vector-ref v i) (vector-ref v i)))", "VectorRef", 1),
+        ("(define (f v i) (let ([a (vector-ref v i)]) (vector-set! v i 9) (+ a (vector-ref v i))))", "VectorRef", 2),
+        ("(define (f v i g) (let ([a (vector-ref v i)]) (g) (+ a (vector-ref v i))))", "VectorRef", 2),
+        ("(define (f v w) (let ([a (equal? v w)]) (vector-set! v 0 9) (list a (equal? v w))))", "Equal", 2),
+    ] {
+        let ops = closure_ops(&mut arena, "reused", text);
+        assert_eq!(count(&ops, name), calls, "{text}: {ops}");
+    }
+    let changed = "(let* ([v (vector 1 2)] [a (vector-ref v 0)]) (vector-set! v 0 5) (list a (vector-ref v 0) (equal? v (vector 5 2))))";
+    assert_eq!(module_in(&mut arena, "changed", &[(Scheme, changed)]), Ok(Ok("(1 5 #t)".into())));
+}
+
+/// Returns the positions of the instructions named `name` in the procedure of `ops` that has a loop, and the position where its loop
+/// starts: the target of its backward jump.
+fn around_loop(ops: &str, name: &str) -> (Vec<usize>, usize) {
+    let code = ops.lines().find(|line| line.contains("Jump { offset: -")).unwrap();
+    let mut found = Vec::new();
+    let mut start = None;
+    for (at, op) in code.trim_matches(['[', ']']).split("}, ").enumerate() {
+        if op.starts_with(name) {
+            found.push(at);
+        }
+        if let Some(offset) = op.strip_prefix("Jump { offset: -") {
+            let back: usize = offset.trim_end_matches([' ', '}']).parse().unwrap();
+            start = Some(at + 1 - back);
+        }
+    }
+    (found, start.unwrap())
+}
+
+#[test]
+fn code_that_gives_the_same_value_in_each_round_runs_before_the_loop() {
+    let mut arena = arena();
+    let moved = [
+        ("(define (f v) (let loop ([i 0] [acc 0]) (if (< i (vector-length v)) (loop (+ i 1) (+ acc (vector-ref v i))) acc)))", "CallIntrinsic1"),
+        ("(define (f s c) (let loop ([i 0] [n 0]) (if (= i (string-length s)) n (loop (+ i 1) (if (char=? (string-ref s i) c) (+ n 1) n)))))", "CallIntrinsic1"),
+        ("(define (f v) (let loop ([i 0] [acc 0]) (if (= i 10) acc (loop (+ i 1) (+ acc (* 3 (vector-ref v i)))))))", "LoadConst"),
+    ];
+    for (text, name) in moved {
+        let ops = closure_ops(&mut arena, "moved", text);
+        let (found, start) = around_loop(&ops, name);
+        assert!(!found.is_empty() && found.iter().all(|&at| at < start), "{text}: {ops}");
+    }
+    // An instruction that can fault stays in the loop unless it runs in every round before anything that writes.
+    let kept = [
+        ("(define (f v n) (let loop ([i 0]) (if (= i n) 'done (begin (vector-length v) (loop (+ i 1))))))", "CallIntrinsic1"),
+        ("(define (f v) (let loop ([i 0]) (vector-set! v 0 i) (if (< i (vector-length v)) (loop (+ i 1)) i)))", "CallIntrinsic1"),
+    ];
+    for (text, name) in kept {
+        let ops = closure_ops(&mut arena, "kept", text);
+        let (found, start) = around_loop(&ops, name);
+        assert!(found.iter().any(|&at| at >= start), "{text}: {ops}");
+    }
+    // A module variable is loaded in each round. Another task can assign it while the loop is paused.
+    let limit = "(define limit 10) (define (f) (let loop ([i 0]) (if (= i limit) i (loop (+ i 1)))))";
+    let (found, start) = around_loop(&closure_ops(&mut arena, "limit", limit), "LoadSlot");
+    assert!(found.iter().any(|&at| at >= start), "{limit}");
+    // A load before the loop is not reused in it either.
+    let poll = "(define stop 0) (define (wait) (if (= stop 1) 'early (let loop () (if (= stop 1) 'done (loop)))))";
+    let (found, start) = around_loop(&closure_ops(&mut arena, "poll", poll), "LoadSlot");
+    assert!(found.iter().any(|&at| at >= start), "{poll}");
+    // A loop of one block compiles.
+    closure_ops(&mut arena, "spin", "(define (spin) (let loop () (loop)))");
+    // A field read that a test in the loop makes safe stays behind the test.
+    let tested = "(struct point (x y)) (define (f s n) (let loop ([i 0] [acc 0]) (if (= i n) acc (loop (+ i 1) (if (point? s) (+ acc (point-x s)) acc))))) (list (f 'x 5) (f (point 2 0) 3))";
+    assert_eq!(module_in(&mut arena, "tested", &[(Scheme, tested)]), Ok(Ok("(0 6)".into())));
+    // An instruction that can fault stays behind one before it in the header that can fault too, so the first fault is the same.
+    let order = "(define (f v n) (let loop ([i n]) (if (< (quotient 1 i) (vector-length v)) (loop (- i 1)) i))) (rg/guard e (f 'x 0) e)";
+    let raised = module_in(&mut arena, "order", &[(Scheme, order)]);
+    assert!(matches!(&raised, Ok(Ok(text)) if text.contains("quotient")), "{raised:?}");
+    // A loop that runs no round faults where it did before.
+    let none = "(define (f v n) (let loop ([i 0]) (if (= i n) 'done (begin (vector-length v) (loop (+ i 1)))))) (f 'x 0)";
+    assert_eq!(module_in(&mut arena, "none", &[(Scheme, none)]), Ok(Ok("done".into())));
+}
+
+#[test]
 fn an_image_holds_modules_for_another_arena() {
     let library = "(provide (struct-out point) (struct-out user #:omit-constructor) make-user greet next! table big area total)
                    (struct point (x [y #:mutable]))
@@ -1088,8 +1174,9 @@ fn struct_code_is_optimized() {
     assert!(tests(&ops) == 1, "{ops}");
     let ops = ops_of(&mut arena, &mut users, "(define (f v) (cond [(point3? v) 1] [(point? v) 2] [(point3? v) 3] [else 4]))");
     assert!(tests(&ops) == 2, "{ops}");
+    // The same test with the same value later reuses the result of the first.
     let ops = ops_of(&mut arena, &mut users, "(define (f v) (if (point? v) 1 0) (point? v))");
-    assert!(tests(&ops) == 2, "{ops}");
+    assert!(tests(&ops) == 1, "{ops}");
 
     // An immutable field is read once. Later reads reuse the first read that dominates them,
     // whatever code runs in between. A mutable field is read again.
