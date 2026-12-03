@@ -11,6 +11,8 @@ language! {
         Quote(value: Value<'gc>),
         Ref(var: Var),
         If(test: Id<'id>, then: Id<'id>, other: Id<'id>),
+        /// See [`Core::Switch`](crate::Core::Switch).
+        Switch(index: Id<'id>, arms: Span<'id, Id<'id>>, other: Id<'id>),
         /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced.
         Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),
         /// A call made outside the innermost guards around it, as many as the number says. It is the jump of a `Break` or a `Continue`

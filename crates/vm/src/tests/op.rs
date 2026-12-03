@@ -735,6 +735,15 @@ fn enums_are_sealed_types_of_sealed_variants() {
         let one = run(mc, Intrinsic::MakeStruct, &[some, fix(1)]).unwrap();
         assert_eq!(run(mc, Intrinsic::IsStructDerivedFrom, &[one, option]), Ok(Value::TRUE));
         assert_eq!(run(mc, Intrinsic::IsStructFieldMutable, &[some, fix(0)]), Ok(Value::FALSE));
+        // `variant-index` gives the position of a variant of the enum, and `#f` for any other value.
+        let none = run(mc, Intrinsic::MakeStruct, &[Value::object(mc, none)]).unwrap();
+        assert_eq!(run(mc, Intrinsic::VariantIndex, &[one, option]), Ok(fix(1)));
+        assert_eq!(run(mc, Intrinsic::VariantIndex, &[none, option]), Ok(fix(0)));
+        assert_eq!(run(mc, Intrinsic::VariantIndex, &[fix(5), option]), Ok(Value::FALSE));
+        let (other, _) = crate::structs::make_enum(mc, symbol(mc, "Other"), &[(symbol(mc, "None"), Value::NULL)]).unwrap();
+        assert_eq!(run(mc, Intrinsic::VariantIndex, &[none, Value::object(mc, other)]), Ok(Value::FALSE));
+        assert_eq!(run(mc, Intrinsic::VariantIndex, &[one, some]), Err(Fault::WrongType));
+        assert_eq!(run(mc, Intrinsic::VariantIndex, &[one, fix(1)]), Err(Fault::WrongType));
         // Neither the enum nor a variant can be extended.
         let plain = fix(0);
         assert_eq!(run(mc, Intrinsic::MakeStructType, &[symbol(mc, "More"), option, Value::NULL, Value::NULL, plain]), Err(Fault::WrongType));

@@ -252,7 +252,7 @@ fn function<'a, 'gc>(arena: &'a Trees, values: u32, blocks: Vec<BlockData<'a, 'g
     Function { id: None, this: Val(0), params: arena.vec(), optional: 0, refused: 0, rest: None, upvalues: 0, blocks, values, guards: arena.vec() }
 }
 
-fn block<'a, 'gc>(arena: &'a Trees, params: &[u32], insts: Vec<Inst<'a, 'gc>>, end: End<'a>) -> BlockData<'a, 'gc> {
+fn block<'a, 'gc>(arena: &'a Trees, params: &[u32], insts: Vec<Inst<'a, 'gc>>, end: End<'a, 'gc>) -> BlockData<'a, 'gc> {
     let sites = vec![0; insts.len()];
     BlockData { params: params.iter().map(|&v| Val(v)).collect_in(arena), insts: insts.into_iter().collect_in(arena), sites, end, end_site: 0, guard: None }
 }
@@ -348,7 +348,7 @@ fn deep_code_needs_no_stack() {
             l4::scope(|mut t| {
                 let root = deep(&mut t);
                 t.verify(root).unwrap();
-                let program = lower(&trees, &t, root).unwrap();
+                let program = lower(&trees, mc, &t, root).unwrap();
                 verify(&program).unwrap();
                 assert_eq!(program.functions.len(), LAMBDAS as usize + 1);
                 let thunk = crate::emit::emit(mc, None, &program, &crate::ir::Origins::default()).unwrap().thunk;
@@ -487,12 +487,12 @@ fn outside_call<'id, 'gc>(t: &mut L4<'id, 'gc>, guards: u32, outer: u32, add: bo
 
 fn lowered_outside(guards: u32, outer: u32, add: bool) -> String {
     let mut arena = Arena::new(1 << 24, 0);
-    arena.mutate(|_| {
+    arena.mutate(|mc| {
         let trees = Trees::new();
         l4::scope(|mut t| {
             let root = outside_call(&mut t, guards, outer, add);
             t.verify(root).unwrap();
-            let program = lower(&trees, &t, root).unwrap();
+            let program = lower(&trees, mc, &t, root).unwrap();
             verify(&program).unwrap_or_else(|e| panic!("{e}\n{program}"));
             program.to_string()
         })

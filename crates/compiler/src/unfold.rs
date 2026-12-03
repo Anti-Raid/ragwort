@@ -23,7 +23,7 @@ use ragwort_types::symbol::Symbols;
 use ragwort_vm::Intrinsic;
 
 use crate::keyword::CallShape;
-use crate::module::{Binding, Import, Inline, Target, Unit};
+use crate::module::{Binding, Import, Inline, Target, Unit, interned};
 use crate::{CompileError, Core, Guard, Lambda, Place, Position, Prim, Unfolded, Var};
 
 /// Returns a copy of `core` in which each call of an import that unfolds is replaced by its expansion. Returns `None` if `core` has
@@ -192,6 +192,14 @@ impl<'gc> Target<'gc> for Build<'_, 'gc> {
         Core::Quote(made.map_or(Value::FALSE, |made| made.value()))
     }
 
+    fn symbol(&mut self, name: &str, keyword: bool) -> Core<'gc> {
+        let value = interned(self.mc, name, keyword);
+        if value.is_none() {
+            self.failed = true;
+        }
+        Core::Quote(value.unwrap_or(Value::FALSE))
+    }
+
     fn local(&mut self, var: Var) -> Core<'gc> {
         Core::Ref(Place::Local(var))
     }
@@ -211,6 +219,10 @@ impl<'gc> Target<'gc> for Build<'_, 'gc> {
             Core::Quote(_) => then,
             test => Core::If(Box::new(test), Box::new(then), Box::new(other)),
         }
+    }
+
+    fn switch(&mut self, index: Core<'gc>, arms: Vec<Core<'gc>>, other: Core<'gc>) -> Core<'gc> {
+        Core::Switch(Box::new(index), arms, Box::new(other))
     }
 
     fn guard(&mut self, var: Var, traced: bool, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {

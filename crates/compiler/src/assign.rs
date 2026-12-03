@@ -52,6 +52,11 @@ pub(crate) fn lower<'s, 'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, from: &L2<'s, 'gc
                         let (other, then, test) = (pop(&mut vals), pop(&mut vals), pop(&mut vals));
                         Node::If(test, then, other)
                     }
+                    l2::Node::Switch(_, arms, _) => {
+                        let other = pop(&mut vals);
+                        let arms = tree.list(vals.drain(vals.len() - from[arms].len()..));
+                        Node::Switch(pop(&mut vals), arms, other)
+                    }
                     l2::Node::Seq(..) => {
                         let (second, first) = (pop(&mut vals), pop(&mut vals));
                         Node::Seq(first, second)
@@ -163,6 +168,11 @@ enum Step<'id> {
     Branch,
     /// Post-branch merge for `If`: sets the current capture count to the maximum observed across both branches.
     Merge,
+    /// Pre-arm marker for `Switch`: keeps two slots on top of `saved`, as [`Step::Joins`] does. `Rewind` before each arm reads the
+    /// lower one, `Coded` after each arm updates the upper one, and `Joined` ends the switch.
+    Fork,
+    /// Starts an arm of a `Switch` from the capture count before the arms.
+    Rewind,
     Enter(Fun<'id>),
     Leave,
     Joins(Span<'id, JoinCode<'id>>, bool),
@@ -237,6 +247,8 @@ impl<'id> Survey<'_, '_, 'id, '_> {
                 let after_then = self.save();
                 self.captures = self.captures.max(after_then);
             }
+            Step::Fork => self.saved.extend([self.captures, self.captures]),
+            Step::Rewind => self.captures = self.saved[self.saved.len() - 2],
             // Entering a closure body, which executes in a new stack frame.
             Step::Enter(fun) => {
                 self.frames += 1;
@@ -283,6 +295,13 @@ impl<'id> Survey<'_, '_, 'id, '_> {
             Node::Set(var, value) => todo.extend([Step::Expr(value, false), Step::Set(var)]),
             Node::If(test, then, other) => {
                 todo.extend([Step::Expr(test, false), Step::Mark, Step::Expr(then, tail), Step::Branch, Step::Expr(other, tail), Step::Merge]);
+            }
+            Node::Switch(index, arms, other) => {
+                todo.extend([Step::Expr(index, false), Step::Fork]);
+                for &arm in tree[arms].iter().chain([&other]) {
+                    todo.extend([Step::Rewind, Step::Expr(arm, tail), Step::Coded]);
+                }
+                todo.push(Step::Joined);
             }
             Node::Seq(first, second) => todo.extend([Step::Expr(first, false), Step::Expr(second, tail)]),
             Node::Guard(var, _, body, handler) => {
@@ -519,6 +538,10 @@ fn captures<'id>(tree: &l3::L3<'id, '_>, expr: Id<'id>, tail: bool) -> bool {
             Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) => {}
             Node::Set(_, value) => todo.push((value, false)),
             Node::If(test, then, other) => todo.extend([(test, false), (then, tail), (other, tail)]),
+            Node::Switch(index, arms, other) => {
+                todo.push((index, false));
+                todo.extend(tree[arms].iter().chain([&other]).map(|&arm| (arm, tail)));
+            }
             Node::Seq(first, second) => todo.extend([(first, false), (second, tail)]),
             Node::Guard(_, _, body, handler) => todo.extend([(body, false), (handler, tail)]),
             Node::Outside(_, call) => todo.push((call, true)),

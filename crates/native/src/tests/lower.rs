@@ -281,6 +281,20 @@ fn structs() {
 }
 
 #[test]
+fn switches() {
+    fn list(items: &[&str]) -> String {
+        items.iter().rfold(String::from("'()"), |rest, item| format!("(%intrinsic cons {item} {rest})"))
+    }
+    let pick = "(%define pick (%lambda (n) (%switch n 'zero 'one 'two #:else 'other)))";
+    let picked = list(&["(%app pick 0)", "(%app pick 1)", "(%app pick 2)", "(%app pick 3)", "(%app pick 'x)"]);
+    assert_eq!(eval(&format!("{pick} {picked}")), "(zero one two other other)");
+    assert_eq!(eval("(%switch 4 1 2)"), "#<void>");
+    assert_eq!(error("(%switch 1)"), (LowerErrorKind::BadShape, "(%switch 1)"));
+    assert_eq!(error("(%switch 1 #:else 2)"), (LowerErrorKind::BadShape, "(%switch 1 #:else 2)"));
+    assert_eq!(error("(%switch 1 2 #:other 3)"), (LowerErrorKind::BadShape, "#:other"));
+}
+
+#[test]
 fn enums() {
     fn list(items: &[&str]) -> String {
         items.iter().rfold(String::from("'()"), |rest, item| format!("(%intrinsic cons {item} {rest})"))

@@ -5,7 +5,7 @@ use ragwort_types::gc::{Frame, Gc, Mutation, OutOfMemory, Slots, Value, WINDOW};
 use ragwort_types::constant::Constants;
 use ragwort_types::num::NumError;
 use ragwort_types::pair::{Pair, Pairs};
-use ragwort_types::string::StrError;
+use ragwort_types::string::{StrError, Strings};
 use ragwort_types::table::{Table, TableError};
 use ragwort_types::vector::VectorError;
 
@@ -30,6 +30,23 @@ named! {
         Jump { offset: i32 } = "jump",
         /// Branches by `offset` instructions if register `test` contains a false value (see `Value::is_false`).
         JumpIfFalse { test: u8, offset: i32 } = "jump-if-false",
+        /// Jumps by the entry of a table that follows the instruction. The table is `count + 1` [`Op::Jump`] instructions. If register `index`
+        /// holds a fixnum `low + i` with `0 <= i < count`, the instruction goes where entry `i` jumps to. Otherwise it goes where the last
+        /// entry jumps to. The entries are never run in order: each offset is relative to the instruction after its entry.
+        Switch { index: u8, low: i16, count: u32 } = "switch",
+        /// Jumps by a table as [`Op::Switch`] does. The entry is the position of the variant of the value in register `value` among the
+        /// variants of the enum whose type is constant `kind`. This is `(variant-index value kind)`. A value of no variant of the enum
+        /// takes the last entry.
+        SwitchVariant { value: u8, count: u16, kind: u32 } = "switch-variant",
+        /// Jumps by a table as [`Op::Switch`] does. Entry `i` is taken if the value in register `value` is the constant at index
+        /// `keys + i`. A value that is no key takes the last entry. If `equal` is set, a string that is not interned is compared as the
+        /// interned string with its characters, so a key that is an interned string matches every string with its characters.
+        SwitchKeys { value: u8, count: u8, equal: bool, keys: u32 } = "switch-keys",
+        /// Jumps by a table of [`Op::Jump`] instructions that follows the instruction, as [`Op::Switch`] does, but with the default
+        /// first. The value in register `value` is looked up in the table at constant index `table`. The value of a key there is the
+        /// number of its entry, from 1. A value that the table does not have takes entry 0. The table compares strings by their
+        /// characters. If `equal` is not set, a string that is not interned takes entry 0, so each string key is only itself.
+        SwitchTable { value: u8, equal: bool, table: u32 } = "switch-table",
         /// Executes unary `intrinsic` on operand `a`, branching by `offset` if the boolean truthiness of the result matches `branch_if`.
         BranchIntrinsic1 { a: u8, intrinsic: Intrinsic, branch_if: bool, offset: i16 } = "branch-intrinsic1",
         /// Executes binary `intrinsic` on operands `(a, b)`, branching by `offset` if the boolean truthiness of the result matches `branch_if`.
@@ -519,6 +536,51 @@ impl Op {
                     return Ok(Control::Pause);
                 }
             }
+            Op::Switch { index, low, count } => {
+                let count = usize::try_from(count).map_err(|_| Fault::Malformed)?;
+                let picked = frame.get(index).as_fixnum().and_then(|picked| picked.checked_sub(i64::from(low))).and_then(|picked| usize::try_from(picked).ok());
+                if switch(cx, pc, picked.filter(|&picked| picked < count).unwrap_or(count))? {
+                    return Ok(Control::Pause);
+                }
+            }
+            Op::SwitchVariant { value, count, kind } => {
+                let kind = cx.constants.get(mc, kind).ok_or(Fault::Malformed)?;
+                let picked = structs::variant_index(mc, frame.get(value), kind)?.as_fixnum().and_then(|picked| usize::try_from(picked).ok());
+                let count = usize::from(count);
+                if switch(cx, pc, picked.filter(|&picked| picked < count).unwrap_or(count))? {
+                    return Ok(Control::Pause);
+                }
+            }
+            Op::SwitchKeys { value, count, equal, keys } => {
+                let mut value = frame.get(value);
+                if equal {
+                    value = interned(mc, value)?;
+                }
+                let mut picked = usize::from(count);
+                for position in 0..count {
+                    let key = cx.constants.get(mc, keys.saturating_add(u32::from(position))).ok_or(Fault::Malformed)?;
+                    if key == value {
+                        picked = usize::from(position);
+                        break;
+                    }
+                }
+                if switch(cx, pc, picked)? {
+                    return Ok(Control::Pause);
+                }
+            }
+            Op::SwitchTable { value, equal, table } => {
+                let table = Table::of(cx.constants.get(mc, table).ok_or(Fault::Malformed)?).ok_or(Fault::Malformed)?;
+                let value = frame.get(value);
+                let mut entry = 0;
+                if (equal || !is_loose_string(mc, value))
+                    && let Some(found) = table.get(mc, value)?
+                {
+                    entry = found.as_fixnum().and_then(|found| usize::try_from(found).ok()).ok_or(Fault::Malformed)?;
+                }
+                if switch(cx, pc, entry)? {
+                    return Ok(Control::Pause);
+                }
+            }
             Op::BranchIntrinsic1 { a: operand, intrinsic, branch_if, offset } => {
                 let val = match intrinsic.small1(mc, frame.get(operand)) {
                     Some(val) => val,
@@ -783,6 +845,36 @@ fn jump(pc: &mut usize, offset: i32, fuel: &mut Fuel) -> Result<bool, Fault> {
     }
     fuel.run -= 1;
     Ok(false)
+}
+
+/// Goes where entry `picked` of the table after a switch jumps to. `pc` is the position of the first entry. Returns `true` if the run
+/// must pause, as [`jump`] does.
+#[inline(always)]
+fn switch(cx: &mut Context<'_, '_>, pc: &mut usize, picked: usize) -> Result<bool, Fault> {
+    let entry = pc.checked_add(picked).ok_or(Fault::Malformed)?;
+    let Some(&Op::Jump { offset }) = cx.code.ops(cx.mc).and_then(|ops| ops.get(entry)) else { return Err(Fault::Malformed) };
+    *pc = entry + 1;
+    jump(pc, offset, &mut cx.fuel)
+}
+
+/// Returns whether `value` is a string that is not interned. See [`Op::SwitchTable`].
+fn is_loose_string<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
+    let strings = Strings::new(mc);
+    strings.string(value).is_some_and(|string| !strings.is_interned(string))
+}
+
+/// Returns the interned string with the characters of `value`, if `value` is a string that is not interned. Returns `value` otherwise,
+/// and also when no string with those characters is interned. See [`Op::SwitchKeys`].
+fn interned<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    let strings = Strings::new(mc);
+    let Some(string) = strings.string(value) else { return Ok(value) };
+    if strings.is_interned(string) {
+        return Ok(value);
+    }
+    match strings.interned(string)? {
+        Some(found) => Ok(found.value()),
+        None => Ok(value),
+    }
 }
 
 /// Retrieves the spill buffer slots from register `spill`, verifying that `slot` is within bounds.

@@ -142,7 +142,8 @@ objects! {
     /// - `field_flags`: An immutable bytevector containing per-field [`FieldFlags`](crate::structs::FieldFlags) bits.
     /// - `fields`: Total number of fields across this type and its ancestors.
     /// - `flags`: Encoded [`TypeFlags`](crate::structs::TypeFlags) bitfield.
-    /// - `variants`: For the type of an enum, an immutable vector of its variants' types, in the order they were declared. `#f` for any other type.
+    /// - `variants`: For the type of an enum, an immutable vector of its variants' types, in the order they were declared. For a variant's
+    ///   type, its position in that vector, as a fixnum. `#f` for any other type.
     /// - Trailing items store the ancestor supertypes, ordered outermost first.
     pub struct StructType { name: Value, names: Value, field_flags: Value, fields: u32, flags: u32, variants: Value } items Value
     /// An instance of a record structure type: `kind` references its defining [`StructType`] descriptor, and trailing items store its field values.

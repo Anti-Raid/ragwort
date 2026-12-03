@@ -244,6 +244,10 @@ pub enum Core<'gc> {
     Quote(Value<'gc>),
     Ref(Place),
     If(Box<Core<'gc>>, Box<Core<'gc>>, Box<Core<'gc>>),
+    /// `Switch(index, arms, default)` evaluates `index`. If it is the fixnum `k`, and `k` is a position in `arms`, the switch
+    /// evaluates arm `k`. Otherwise it evaluates `default`. The node reaches the back end, which jumps to the arm by a table. See
+    /// [`Op::Switch`](ragwort_vm::Op::Switch).
+    Switch(Box<Core<'gc>>, Vec<Core<'gc>>, Box<Core<'gc>>),
     /// Parallel lexical bindings: none of the bound `Var`s are in scope within the initialization expressions.
     Let(Vec<(Var, Core<'gc>)>, Box<Core<'gc>>),
     /// Recursive lexical bindings (`letrec` / `letrec*`): all bound `Var`s are in scope across all
@@ -349,6 +353,11 @@ impl Core<'_> {
                 take(&mut guard.handler, out);
             }
             Core::If(test, consequent, other) => [test, consequent, other].into_iter().for_each(|part| take(part, out)),
+            Core::Switch(index, arms, other) => {
+                take(index, out);
+                arms.iter_mut().for_each(|arm| take(arm, out));
+                take(other, out);
+            }
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 binds.iter_mut().for_each(|(_, init)| take(init, out));
                 take(body, out);
@@ -383,6 +392,11 @@ impl<'gc> Core<'gc> {
             Core::Unfolded(unfolded) => out.push(&unfolded.body),
             Core::Guard(guard) => out.extend([&guard.body, &guard.handler]),
             Core::If(test, consequent, other) => out.extend([&**test, &**consequent, &**other]),
+            Core::Switch(index, arms, other) => {
+                out.push(index);
+                out.extend(arms.iter());
+                out.push(other);
+            }
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 out.extend(binds.iter().map(|(_, init)| init));
                 out.push(body);
@@ -414,6 +428,11 @@ impl<'gc> Core<'gc> {
             Core::Unfolded(unfolded) => out.push(&mut unfolded.body),
             Core::Guard(guard) => out.extend([&mut guard.body, &mut guard.handler]),
             Core::If(test, consequent, other) => out.extend([&mut **test, &mut **consequent, &mut **other]),
+            Core::Switch(index, arms, other) => {
+                out.push(index);
+                out.extend(arms.iter_mut());
+                out.push(other);
+            }
             Core::Let(binds, body) | Core::Letrec(binds, body) => {
                 out.extend(binds.iter_mut().map(|(_, init)| init));
                 out.push(body);
@@ -476,6 +495,7 @@ impl<'gc> Core<'gc> {
             Core::Unfolded(unfolded) => Core::Unfolded(Unfolded { name: unfolded.name, origin: unfolded.origin, body: void(), at: unfolded.at }),
             Core::Guard(guard) => Core::Guard(Box::new(Guard { var: guard.var, body: Core::Quote(Value::VOID), handler: Core::Quote(Value::VOID), traced: guard.traced })),
             Core::If(..) => Core::If(void(), void(), void()),
+            Core::Switch(_, arms, _) => Core::Switch(void(), voids(arms.len()), void()),
             Core::Let(binds, _) => Core::Let(binds.iter().map(|&(var, _)| (var, Core::Quote(Value::VOID))).collect(), void()),
             Core::Letrec(binds, _) => Core::Letrec(binds.iter().map(|&(var, _)| (var, Core::Quote(Value::VOID))).collect(), void()),
             Core::Set(place, _) => Core::Set(*place, void()),
@@ -723,7 +743,7 @@ fn to_l5<'a, 'gc>(
                         drop(l3);
                         #[cfg(debug_assertions)]
                         l4.check(root);
-                        l5::lower(arena, &l4, root)
+                        l5::lower(arena, mc, &l4, root)
                     })
                 })
             })

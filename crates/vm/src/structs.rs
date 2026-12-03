@@ -47,8 +47,12 @@
 //!
 //! [`make_enum`] makes the types of an enum, such as `Option` with the variants `None` and `(Some value)`:
 //! - The enum's own type has no fields. Its `variants` field lists the variants' types.
-//! - Each variant is a sealed subtype of it, with the [`TypeFlags::VARIANT`] flag. Its fields are immutable.
+//! - Each variant is a sealed subtype of it, with the [`TypeFlags::VARIANT`] flag. Its fields are immutable. Its `variants` field
+//!   holds its position among the variants, as a fixnum.
 //! - The enum's type is sealed once its variants exist. So no other type can extend it.
+//!
+//! [`variant_index`] returns the position of a value's variant. Code that picks a branch for each variant jumps on it with
+//! [`Op::Switch`](crate::Op::Switch).
 //!
 //! A variant's instance is written as `(Some 1)`. A variant without fields is written as its name, `None`.
 
@@ -154,10 +158,12 @@ pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'
     let pairs = Pairs::new(mc);
     let mut made = Vec::with_capacity(variants.len());
     let mut values = Vec::with_capacity(variants.len());
-    for &(variant, fields) in variants {
+    for (position, &(variant, fields)) in variants.iter().enumerate() {
         let count = pairs.list_len(fields).and_then(|count| usize::try_from(count).ok()).ok_or(Fault::WrongType)?;
         let immutable = pairs.list(&vec![Value::fixnum(0).expect("zero is a fixnum"); count])?;
         let kind = type_with(mc, variant, Value::object(mc, base), fields, immutable, TypeFlags::SEALED | TypeFlags::VARIANT)?;
+        let position = i64::try_from(position).ok().and_then(Value::fixnum).ok_or(Fault::OutOfRange)?;
+        kind.set_variants(mc, position);
         made.push(kind);
         values.push(Value::object(mc, kind));
     }
@@ -173,8 +179,25 @@ pub fn variant_of<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Option<
     }
     let supertypes = kind.items(mc);
     let base = supertypes.get(supertypes.len().checked_sub(1)?).downcast::<StructType>(mc)?;
-    let position = variants(mc, base).iter().position(|&variant| variant == kind)?;
+    let position = usize::try_from(kind.variants(mc).as_fixnum()?).ok()?;
     Some((base, position))
+}
+
+/// Returns the position of `value`'s variant among the variants of the enum whose type is `kind`, as a fixnum. Returns `#f` if `value` is
+/// not an instance of one of those variants. This is the intrinsic `variant-index`.
+///
+/// Fails with [`Fault::WrongType`] if `kind` is not an enum's type.
+pub fn variant_index<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, kind: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    let base = type_of(mc, kind)?;
+    if AnyVector::of(base.variants(mc)).is_none() {
+        return Err(Fault::WrongType);
+    }
+    let Some(made) = value.downcast::<Struct>(mc) else { return Ok(Value::FALSE) };
+    let Some(own) = made.kind(mc) else { return Ok(Value::FALSE) };
+    match variant_of(mc, own) {
+        Some((of, _)) if of == base => Ok(own.variants(mc)),
+        _ => Ok(Value::FALSE),
+    }
 }
 
 /// Returns the variants' types of the enum whose type is `kind`, in order. Returns an empty list if `kind` is not an enum's type.

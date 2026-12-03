@@ -245,6 +245,10 @@ impl<'id> Survey<'_, 'id, '_> {
                 todo.push(Task::Fresh(value));
             }
             Node::If(test, then, other) => todo.extend([Task::Fresh(test), Task::Tail(then), Task::Tail(other)]),
+            Node::Switch(index, arms, other) => {
+                todo.push(Task::Fresh(index));
+                todo.extend(tree[arms].iter().chain([&other]).map(|&arm| Task::Tail(arm)));
+            }
             Node::Seq(first, second) => todo.extend([Task::Fresh(first), Task::Tail(second)]),
             // The body is not in tail position, so a call in it never shares a join with a call outside it. Only a call that leaves the
             // guard does. See [`Survey::outside`].

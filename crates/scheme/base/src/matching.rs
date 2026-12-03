@@ -68,6 +68,8 @@ enum Shape {
     Length(usize),
     /// An instance of the struct type at this index in `Matcher::structs`.
     Struct(usize),
+    /// The instance of a variant without fields at this index in `Matcher::units`.
+    Unit(usize),
 }
 
 /// A component of a value: the car or cdr of a pair, an element of a vector, or a field of a struct. `Field(of, index)` is field `index` of the struct type at index `of` in `Matcher::structs`.
@@ -141,13 +143,14 @@ type Key<'gc> = (Symbol<'gc>, Set);
 
 /// The state of expanding one `match` form. `at` is the form. `temps` is the number of temporaries created. `parts` maps
 /// a temporary's number and a part to the temporary for that part. `seen` holds the pattern variables of the current pattern so far.
-/// `structs` holds the struct types that the patterns name.
+/// `structs` holds the struct types that the patterns name, and `units` the instances of variants without fields.
 struct Matcher<'gc> {
     at: Stx,
     temps: u32,
     parts: HashMap<(u32, Part), Temp>,
     seen: Vec<Seen<'gc>>,
     structs: Vec<Named<'gc>>,
+    units: Vec<Value<'gc>>,
 }
 
 /// A pattern variable: its identifier, its name and scope set, and the expression for the value it is bound to.
@@ -265,17 +268,25 @@ struct Combine<'gc> {
     found: Option<Cover<'gc>>,
     /// How many variables the clause had bound before this pattern. Each alternative of an `or` starts from them.
     seen: usize,
+    /// Whether a pattern of an `and` can fail on a value that its pattern of variants matches, such as `(? positive?)`.
+    refined: bool,
 }
 
 impl<'gc> Combine<'gc> {
     /// Adds what the next pattern covers. Returns the result of the whole pattern if it is already known.
     ///
-    /// - For `and`, patterns that match every value add nothing. The others must be one pattern of variants.
+    /// - For `and`, patterns that match every value add nothing. Of the others, one must be a pattern of variants. The rest refine it:
+    ///   it then covers its variants only partly, as a variant's pattern with a sub-pattern that can fail does.
     /// - For `or`, one alternative that matches every value is enough. The variants of the others must be of one enum.
     fn add(&mut self, cover: Cover<'gc>) -> Option<Cover<'gc>> {
         let found = self.found.take();
         match (self.and, cover, found) {
-            (_, Cover::Other, _) => Some(Cover::Other),
+            (true, Cover::Other, found) => {
+                self.refined = true;
+                self.found = found;
+                None
+            }
+            (false, Cover::Other, _) => Some(Cover::Other),
             (true, Cover::All, found) => {
                 self.found = found;
                 None
@@ -306,12 +317,18 @@ impl<'gc> Combine<'gc> {
     /// `or` of none matches nothing.
     fn finish(self) -> Cover<'gc> {
         match (self.and, self.found) {
+            (true, Some(Cover::Variants(kind, variants))) if self.refined => Cover::Variants(kind, variants.into_iter().map(|(position, _)| (position, false)).collect()),
             (_, Some(found)) => found,
+            (true, None) if self.refined => Cover::Other,
             (true, None) => Cover::All,
             (false, None) => Cover::Other,
         }
     }
 }
+
+/// The least number of variants that the first clauses of a `match` must name for [`Matching::dispatch`] to pick the clauses by a
+/// table.
+const MIN_VARIANTS: usize = 3;
 
 /// Returns whether a clause with `steps` and `body` matches every value: its pattern only binds variables, and it has no guard and
 /// no escape. Every later clause is then unreachable.
@@ -323,7 +340,7 @@ impl<'gc> Expander<'_, 'gc> {
     /// Expands `match` to `(let ((x expr)) (let ((none (lambda () (error ...)))) clauses))`.
     /// [`Matching::tries`] generates the code of the clauses.
     pub(crate) fn match_form(&mut self, stx: Stx, expr: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
-        let matcher = Matcher { at: stx, temps: 0, parts: HashMap::new(), seen: Vec::new(), structs: Vec::new() };
+        let matcher = Matcher { at: stx, temps: 0, parts: HashMap::new(), seen: Vec::new(), structs: Vec::new(), units: Vec::new() };
         Matching { ex: self, m: matcher, out: Vec::new() }.form(stx, expr, clauses)
     }
 }
@@ -344,13 +361,85 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             parsed.push((steps, body));
         }
         self.check_variants(stx, &parsed)?;
-        let parsed: Vec<_> = parsed.iter().map(|(steps, body)| (steps.as_slice(), body)).collect();
-        let code = steps::run(self, Code::Tries(parsed, none), Self::code)?;
+        let code = match self.dispatch(target, &parsed, none)? {
+            Some(code) => code,
+            None => {
+                let parsed: Vec<_> = parsed.iter().map(|(steps, body)| (steps.as_slice(), body)).collect();
+                steps::run(self, Code::Tries(parsed, none), Self::code)?
+            }
+        };
         let message = string::from_str(&Strings::new(self.ex.engine.mc), "match: no matching clause for")?.value();
         let message = self.ex.value(message, stx)?;
         let error = self.ex.build(stx, "error", &[&[message, target.stx]])?;
         let code = self.let_thunk(stx, none, error, code)?;
         self.ex.with_temp(stx, target.stx, expr, code)
+    }
+
+    /// Generates the code of the clauses `parsed` as a switch on the variant of `target`, if at least [`MIN_VARIANTS`] variants of one
+    /// enum start the clauses. Returns `None` otherwise.
+    ///
+    /// The first clauses whose patterns are variants of the enum are grouped by variant, in order. The code is
+    /// `(%switch (variant-index target 'enum) clauses-of-0 clauses-of-1 ... #:else (rest))`, which jumps by a table. A variant without
+    /// clauses gets `(rest)`. When the clauses of a variant fail, `rest` tries the clauses after the grouped ones. The clauses of other
+    /// variants in between would fail anyway: each starts with a test of its variant, which has no side effects.
+    fn dispatch(&mut self, target: Temp, parsed: &[(Vec<Step>, Body)], none: Stx) -> Result<Option<Stx>, ExpandError> {
+        let at = self.m.at;
+        let mut base = None;
+        let mut groups: Vec<(usize, Vec<Clause<'_>>)> = Vec::new();
+        let mut grouped = 0;
+        for (steps, body) in parsed {
+            let Some((kind, position)) = self.variant(steps, target) else { break };
+            if base.is_some_and(|base| base != kind) {
+                break;
+            }
+            base = Some(kind);
+            // The test of the variant is left out. The switch has made it.
+            let clause = (&steps[1..], body);
+            match groups.iter_mut().find(|(seen, _)| *seen == position) {
+                Some((_, clauses)) => clauses.push(clause),
+                None => groups.push((position, vec![clause])),
+            }
+            grouped += 1;
+        }
+        let Some(base) = base else { return Ok(None) };
+        if groups.len() < MIN_VARIANTS {
+            return Ok(None);
+        }
+        let mut rest = Vec::new();
+        for (steps, body) in &parsed[grouped..] {
+            rest.push((steps.as_slice(), body));
+        }
+        let fail = if rest.is_empty() {
+            none
+        } else {
+            self.temp()?.stx
+        };
+        let failed = self.ex.list(&[fail], at)?;
+        let count = groups.iter().map(|&(position, _)| position + 1).max().unwrap_or(0);
+        let mut arms = vec![failed; count];
+        for (position, clauses) in groups {
+            arms[position] = steps::run(self, Code::Tries(clauses, fail), Self::code)?;
+        }
+        let kind = self.ex.value(Value::object(self.ex.engine.mc, base), at)?;
+        let kind = self.ex.quoted(kind, at)?;
+        let index = self.ex.build(at, "variant-index", &[&[target.stx, kind]])?;
+        let mut code = self.ex.switch(at, index, &arms, Some(failed))?;
+        if !rest.is_empty() {
+            let rest = steps::run(self, Code::Tries(rest, none), Self::code)?;
+            code = self.let_thunk(at, fail, rest, code)?;
+        }
+        Ok(Some(code))
+    }
+
+    /// Returns the enum and the position of the variant that `steps` test `target` for first, if they start with such a test.
+    fn variant(&self, steps: &[Step], target: Temp) -> Option<(Gc<'gc, StructType>, usize)> {
+        let mc = self.ex.engine.mc;
+        let kind = match *steps.first()? {
+            Step::Is(Shape::Struct(of), temp) if temp.n == target.n => self.m.structs[of].key.downcast::<StructType>(mc)?,
+            Step::Is(Shape::Unit(of), temp) if temp.n == target.n => self.m.units[of].downcast::<Struct>(mc)?.kind(mc)?,
+            _ => return None,
+        };
+        structs::variant_of(mc, kind)
     }
 
     /// Fails with [`ExpandErrorKind::MissingVariant`] if `match` form `stx`, whose clauses are `parsed`, is over the variants of
@@ -359,41 +448,59 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
     ///
     /// The check is cautious. A clause with a guard or an escape covers no variant, and neither does a variant's pattern with a
     /// sub-pattern that can fail. A `_` clause after them is enough. Nested patterns are not checked.
+    ///
+    /// A match that names variants but also has other clauses, such as a literal, is not checked. It gets an
+    /// [`WarningKind::UncheckedMatch`] warning instead if the clauses of variants miss a variant. So does a match that names variants
+    /// of more than one enum and misses a variant of any of them.
     fn check_variants(&mut self, stx: Stx, parsed: &[(Vec<Step>, Body)]) -> Result<(), ExpandError> {
-        let mut base = None;
-        let mut covered = Vec::new();
+        let mut enums: Vec<(Gc<'gc, StructType>, Vec<usize>)> = Vec::new();
+        let mut unchecked = false;
         for (_, body) in parsed {
             let pattern = self.ex.proper(body.clause)?[0];
             let guarded = body.guard.is_some() || body.escape.is_some();
             let (kind, variants) = match self.cover(pattern)? {
                 Cover::All if guarded => continue,
-                Cover::All | Cover::Other => return Ok(()),
+                Cover::All => return Ok(()),
+                Cover::Other => {
+                    unchecked = true;
+                    continue;
+                }
                 Cover::Variants(kind, variants) => (kind, variants),
             };
-            if base.is_some_and(|base| base != kind) {
-                return Ok(());
+            let at = match enums.iter().position(|&(seen, _)| seen == kind) {
+                Some(at) => at,
+                None => {
+                    enums.push((kind, Vec::new()));
+                    enums.len() - 1
+                }
+            };
+            if enums.len() > 1 {
+                unchecked = true;
             }
-            base = Some(kind);
             for (position, whole) in variants {
                 if whole && !guarded {
-                    covered.push(position);
+                    enums[at].1.push(position);
                 }
             }
         }
-        let Some(base) = base else { return Ok(()) };
         let mc = self.ex.engine.mc;
         let mut missing = Vec::new();
-        for (position, variant) in structs::variants(mc, base).into_iter().enumerate() {
-            if !covered.contains(&position) {
-                let name = Symbol::of(variant.name(mc)).map(|name| string::chars(&Strings::new(mc), name.name(mc)).collect::<String>());
-                missing.push(format!("`{}`", name.unwrap_or_default()));
+        for (base, covered) in &enums {
+            for (position, variant) in structs::variants(mc, *base).into_iter().enumerate() {
+                if !covered.contains(&position) {
+                    let name = Symbol::of(variant.name(mc)).map(|name| string::chars(&Strings::new(mc), name.name(mc)).collect::<String>());
+                    missing.push(format!("`{}`", name.unwrap_or_default()));
+                }
             }
         }
         if missing.is_empty() {
-            Ok(())
-        } else {
-            Err(self.ex.error(ExpandErrorKind::MissingVariant { missing: missing.join(", ").into() }, stx))
+            return Ok(());
         }
+        if unchecked {
+            self.ex.engine.warn(WarningKind::UncheckedMatch, stx);
+            return Ok(());
+        }
+        Err(self.ex.error(ExpandErrorKind::MissingVariant { missing: missing.join(", ").into() }, stx))
     }
 
     /// Returns what `pattern`, the pattern of a clause, covers. See [`Matching::check_variants`]. Nested `and` and `or` patterns are
@@ -408,7 +515,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                 Covering::Nested(and, mut patterns) => {
                     patterns.reverse();
                     let first = patterns.pop();
-                    let frame = Combine { and, rest: patterns, found: None, seen: seen.len() };
+                    let frame = Combine { and, rest: patterns, found: None, seen: seen.len(), refined: false };
                     match first {
                         Some(first) => {
                             frames.push(frame);
@@ -614,6 +721,11 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                 let kind = self.m.structs[of].kind;
                 self.ex.build(at, "struct-derived-from?", &[&[target.stx, kind]])?
             }
+            Shape::Unit(of) => {
+                let unit = self.ex.value(self.m.units[of], at)?;
+                let quoted = self.ex.quoted(unit, at)?;
+                self.ex.build(at, "eq?", &[&[target.stx, quoted]])?
+            }
         })
     }
 
@@ -715,10 +827,15 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             View::Id if self.ex.is_aux(pattern, Aux::Ellipsis)? => return Err(self.ex.error(ExpandErrorKind::BadSyntax, pattern)),
             View::Id => {
                 if let Some(unit) = self.ex.unit_variant(pattern)? {
-                    let unit = self.ex.value(unit, pattern)?;
-                    let quoted = self.ex.quoted(unit, pattern)?;
-                    let test = self.ex.build(pattern, "eq?", &[&[target.stx, quoted]])?;
-                    self.push(Step::Test(test));
+                    let known = self.m.units.iter().position(|&seen| seen == unit);
+                    let of = match known {
+                        Some(of) => of,
+                        None => {
+                            self.m.units.push(unit);
+                            self.m.units.len() - 1
+                        }
+                    };
+                    self.push(Step::Is(Shape::Unit(of), target));
                     return Ok(Next::Done(()));
                 }
                 self.named(target, pattern)?;

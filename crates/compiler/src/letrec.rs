@@ -82,6 +82,12 @@ pub(crate) fn fix_letrec<'s, 'id, 'gc>(mc: &Mutation<'gc>, from: &L1<'s, 'gc>, r
                         let [test, consequent, other] = last(&mut vals, 3)[..] else { unreachable!() };
                         Node::If(test, consequent, other)
                     }
+                    l1::Node::Switch(_, arms, _) => {
+                        let mut parts = last(&mut vals, from[arms].len() + 2);
+                        let other = parts.pop().expect("a default");
+                        let arms = parts.split_off(1);
+                        Node::Switch(parts[0], cx.tree.list(arms), other)
+                    }
                     l1::Node::Guard(var, traced, ..) => {
                         let [body, handler] = last(&mut vals, 2)[..] else { unreachable!() };
                         Node::Guard(var, traced, body, handler)

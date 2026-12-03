@@ -88,6 +88,8 @@ pub enum Macro {
     Continue,
     /// `rg/guard`, which is the core form `%guard`, or `%guard/no-traceback` with `#:no-traceback`. See [`crate::derived`].
     RgGuard,
+    /// `rg/switch`, which is the core form `%switch`. See [`crate::derived`].
+    RgSwitch,
     SyntaxRules,
     WithSyntax,
     Match,
@@ -114,7 +116,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 57] = [
+const KEYWORDS: [(&str, Keyword); 58] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -166,6 +168,7 @@ const KEYWORDS: [(&str, Keyword); 57] = [
     ("rg/break", Keyword::Macro(Macro::Break)),
     ("rg/continue", Keyword::Macro(Macro::Continue)),
     ("rg/guard", Keyword::Macro(Macro::RgGuard)),
+    ("rg/switch", Keyword::Macro(Macro::RgSwitch)),
     ("else", Keyword::Aux(Aux::Else)),
     ("=>", Keyword::Aux(Aux::Arrow)),
     ("unquote", Keyword::Aux(Aux::Unquote)),

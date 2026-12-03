@@ -14,6 +14,8 @@
 //!   turns fusing off with `near` when a function is too long for it.
 //! - **Fused returns.** An intrinsic whose only use is the return at the end of its block becomes
 //!   [`l6::End::ReturnPrim`].
+//! - **Fused switches.** A `variant-index` of a constant enum type whose only use is the switch at the end of its block becomes part
+//!   of the switch, [`l6::On::Variant`].
 //! - **Unread parameters.** A jump does not pass a value to a block parameter that nothing reads. The
 //!   value is then not read there.
 //! - **Block order.** Blocks that only jump on are skipped, and the rest are ordered so that the
@@ -29,7 +31,7 @@ use ragwort_vm::Intrinsic;
 use ragwort_vm::frame::MAX_PARAMS;
 
 use crate::l5::{self, Val};
-use crate::l6::{self, End, Inst, Kind};
+use crate::l6::{self, End, Inst, Kind, On};
 use crate::Prim;
 
 /// Selects the instructions of `function`. Tests are fused into branches only if `near` is true.
@@ -43,7 +45,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     } else {
         &function.params[usize::from(MAX_PARAMS - 1)..]
     };
-    let Operands { imms, hinted } = operands(arena, function);
+    let Operands { imms, hinted, constants } = operands(arena, function);
     let mut uses = arena.vec_of(0u32, values);
     for block in &function.blocks {
         for inst in &block.insts {
@@ -54,12 +56,19 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     unread_arguments(arena, function, &mut uses);
     let returned: AVec<'_, bool> = function.blocks.iter().map(|block| fused_return(block, &uses, &imms, &hinted)).collect_in(arena);
     let fusable: AVec<'_, bool> = function.blocks.iter().map(|block| near && fused_test(block, &uses, &imms, &hinted)).collect_in(arena);
+    let switched: AVec<'_, Option<Value<'gc>>> = function.blocks.iter().map(|block| fused_switch(block, &uses, &constants)).collect_in(arena);
     // The value that held the result of a fused instruction no longer exists, so the branch or return no longer reads it.
     for (index, block) in function.blocks.iter().enumerate() {
-        if (returned[index] || fusable[index])
+        if (returned[index] || fusable[index] || switched[index].is_some())
             && let Some(fused) = block.insts.last()
         {
             fused.defs().iter().for_each(|def| uses[def.0 as usize] = 0);
+        }
+        // A fused switch takes the enum's type as a constant, so it does not read the value that holds the type.
+        if switched[index].is_some()
+            && let Some(l5::Inst::Prim { args, .. }) = block.insts.last()
+        {
+            uses[args[1].0 as usize] -= 1;
         }
     }
     let to = forwards(arena, function, &uses);
@@ -79,7 +88,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     }
     let mut blocks = AVec::with_capacity_in(count, arena);
     for (index, block) in function.blocks.iter().enumerate() {
-        let fused = returned[index] || fusable[index];
+        let fused = returned[index] || fusable[index] || switched[index].is_some();
         let kept = block.insts.len() - usize::from(fused);
         let mut insts = AVec::with_capacity_in(kept, arena);
         for (inst, &site) in block.insts[..kept].iter().zip(&block.sites) {
@@ -92,6 +101,15 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
             }
             (_, l5::End::Jump(target, args)) => End::Jump(*target, args),
             (_, l5::End::Branch { test, then, other }) => End::Branch { test: *test, then: *then, other: *other },
+            (Some(l5::Inst::Prim { args, .. }), l5::End::Switch { targets, default, .. }) if let Some(kind) = switched[index] => End::Switch { index: args[0], on: On::Variant(kind), targets, default: *default },
+            (_, l5::End::Switch { index, keys, targets, default }) => {
+                let on = match keys {
+                    l5::Keys::From(low) => On::From(*low),
+                    l5::Keys::Of { keys, equal } => On::Of(keys, *equal),
+                    l5::Keys::Table { keys, equal } => On::Table(keys, *equal),
+                };
+                End::Switch { index: *index, on, targets, default: *default }
+            }
             (_, l5::End::Return(value)) => End::Return(*value),
             (_, l5::End::TailCall { f: callee, args }) => End::TailCall { f: *callee, args },
             (_, l5::End::TailPrim { prim, args, spread }) => End::TailPrim { prim: *prim, args, spread: *spread },
@@ -159,6 +177,8 @@ enum Imm<'gc> {
 struct Operands<'t, 'gc> {
     /// The immediate operand of each instruction, or `None` for an instruction without one.
     imms: AVec<'t, Option<Imm<'gc>>>,
+    /// The value of each value that a constant defines, and `None` for the others.
+    constants: AVec<'t, Option<Value<'gc>>>,
     /// The constant operands of each `table-ref` and `table-set!` whose key is a constant. The key can be of any kind: a symbol, a number, or a string of any length.
     /// Such an instruction is emitted with a hint of where it last found its key. See `Op::TableRefHinted`. A function has room for 65,535 hints. A table instruction past that has `None` here.
     hinted: AVec<'t, Option<Hinted<'gc>>>,
@@ -211,7 +231,7 @@ fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>) -> 
             _ => {}
         }
     }
-    Operands { imms, hinted }
+    Operands { imms, hinted, constants }
 }
 
 /// Counts in `uses` the values that `inst` reads before it defines its own. An instruction with an immediate operand reads only its first argument. A hinted table instruction does not read its key, and reads its last argument unless that is the default `#f`. The closures of a group do not read each other.
@@ -297,6 +317,19 @@ fn fused_test(block: &l5::BlockData<'_, '_>, uses: &[u32], imms: &[Option<Imm<'_
     dst == test && uses[dst.0 as usize] == 1 && (1..=2).contains(&args.len()) && imms[dst.0 as usize].is_none() && hinted[dst.0 as usize].is_none()
 }
 
+/// Returns the enum's type if `block` ends by switching on `(variant-index value type)` with a constant type, and nothing else reads the
+/// result. The switch must start its table at 0, and have fewer than 2^16 targets.
+fn fused_switch<'gc>(block: &l5::BlockData<'_, 'gc>, uses: &[u32], constants: &[Option<Value<'gc>>]) -> Option<Value<'gc>> {
+    let (Some(l5::Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::VariantIndex), args, spread: false }), l5::End::Switch { index, keys: l5::Keys::From(0), targets, .. }) = (block.insts.last(), &block.end) else {
+        return None;
+    };
+    let &[_, kind] = args.as_slice() else { return None };
+    if dst != index || uses[dst.0 as usize] != 1 || u16::try_from(targets.len()).is_err() {
+        return None;
+    }
+    constants[kind.0 as usize]
+}
+
 /// Computes basic block layout order via depth-first traversal, arranging fall-through jumps along hot edges
 /// and inverting loop condition branches so that loop bodies fall through while loop exits branch away.
 fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], fusable: &[bool]) -> (AVec<'t, usize>, AVec<'t, bool>) {
@@ -325,6 +358,11 @@ fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], f
             }
             // The body follows the block, and the handler comes later.
             l5::End::Guard { body, handler } => stack.extend([handler.0 as usize, body.0 as usize]),
+            // The arms follow in order, and the default comes last.
+            l5::End::Switch { targets, default, .. } => {
+                stack.push(default.0 as usize);
+                stack.extend(targets.iter().rev().map(|target| target.0 as usize));
+            }
             l5::End::Return(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => {}
         }
     }
@@ -349,6 +387,7 @@ fn recurs(arena: &Arena, function: &l5::Function<'_, '_>, to: &[usize], placed: 
             l5::End::Jump(next, _) => ways.push(next.0 as usize),
             l5::End::Branch { then, other, .. } => ways.extend([then.0 as usize, other.0 as usize]),
             l5::End::Guard { body, handler } => ways.extend([body.0 as usize, handler.0 as usize]),
+            l5::End::Switch { targets, default, .. } => ways.extend(targets.iter().chain([default]).map(|target| target.0 as usize)),
             l5::End::Return(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => return false,
         }
     }

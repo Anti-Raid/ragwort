@@ -20,6 +20,8 @@ language! {
         Quote(value: Value<'gc>),
         Ref(var: VarRef),
         If(test: Id<'id>, then: Id<'id>, other: Id<'id>),
+        /// See [`Core::Switch`](crate::Core::Switch).
+        Switch(index: Id<'id>, arms: Span<'id, Id<'id>>, other: Id<'id>),
         Seq(first: Id<'id>, second: Id<'id>),
         /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced. The variable is a local of the frame.
         Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),

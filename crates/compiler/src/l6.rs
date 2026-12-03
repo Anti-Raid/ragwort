@@ -44,7 +44,7 @@ pub(crate) struct Function<'t, 'gc> {
 
 pub(crate) struct BlockData<'t, 'gc> {
     pub(crate) insts: AVec<'t, Inst<'t, 'gc>>,
-    pub(crate) end: End<'t>,
+    pub(crate) end: End<'t, 'gc>,
     /// The source site of `end`. For a fused end, this is the site of the instruction that was fused into it.
     pub(crate) end_site: u32,
 }
@@ -97,10 +97,12 @@ pub(crate) enum Kind<'t, 'gc> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum End<'t> {
+pub(crate) enum End<'t, 'gc> {
     Jump(Block, &'t [Val]),
     /// Jumps to `other` if `test` is a false value, and to `then` otherwise.
     Branch { test: Val, then: Block, other: Block },
+    /// Jumps by a table, as [`l5::End::Switch`] does. `on` says how the index picks a target.
+    Switch { index: Val, on: On<'t, 'gc>, targets: &'t [Block], default: Block },
     /// A test of one or two arguments fused with the branch on its result. The VM instruction jumps when the result is true if `branch_if` is set, and when it is false otherwise. The other target is fallen through to.
     BranchPrim { intrinsic: Intrinsic, args: &'t [Val], then: Block, other: Block, branch_if: bool },
     Return(Val),
@@ -109,6 +111,20 @@ pub(crate) enum End<'t> {
     TailCall { f: Val, args: &'t [Val] },
     /// A request or a host call in tail position.
     TailPrim { prim: Prim, args: &'t [Val], spread: bool },
+}
+
+/// How the index of an [`End::Switch`] picks a target.
+#[derive(Clone, Copy)]
+pub(crate) enum On<'t, 'gc> {
+    /// As [`l5::Keys::From`], emitted as `Op::Switch`.
+    From(i16),
+    /// As [`l5::Keys::Of`], emitted as `Op::SwitchKeys`.
+    Of(&'t [Value<'gc>], bool),
+    /// As [`l5::Keys::Table`], emitted as `Op::SwitchTable`.
+    Table(&'t [Value<'gc>], bool),
+    /// The index is a value, and the position of its variant among the variants of this enum's type picks the target. This is a
+    /// `variant-index` fused into the switch on its result, emitted as `Op::SwitchVariant`.
+    Variant(Value<'gc>),
 }
 
 impl<'t> Inst<'t, '_> {
@@ -122,12 +138,12 @@ impl<'t> Inst<'t, '_> {
     }
 }
 
-impl<'t> End<'t> {
+impl<'t> End<'t, '_> {
     /// Returns the values the end of a block reads.
     pub(crate) fn reads(&self) -> Reads<'t> {
         let (head, args) = match *self {
             End::Jump(_, args) | End::BranchPrim { args, .. } | End::ReturnPrim { args, .. } | End::TailPrim { args, .. } => (None, args),
-            End::Branch { test: value, .. } | End::Return(value) => (Some(value), &[][..]),
+            End::Branch { test: value, .. } | End::Switch { index: value, .. } | End::Return(value) => (Some(value), &[][..]),
             End::TailCall { f: callee, args } => (Some(callee), args),
         };
         Reads { head, args: args.iter(), defs: &[], codes: [].iter(), captures: [].iter() }
@@ -246,6 +262,33 @@ impl std::fmt::Display for Function<'_, '_> {
             match block.end {
                 End::Jump(to, operands) => writeln!(formatter, "  jump {to}({})", Vals(operands))?,
                 End::Branch { test, then, other } => writeln!(formatter, "  branch {test} {then} {other}")?,
+                End::Switch { index, on, targets, default } => {
+                    write!(formatter, "  switch {index}")?;
+                    match on {
+                        On::From(0) => {}
+                        On::From(low) => write!(formatter, " from {low}")?,
+                        On::Of(keys, equal) | On::Table(keys, equal) => {
+                            if let On::Table(..) = on {
+                                write!(formatter, " table")?;
+                            }
+                            let compared = if equal {
+                                "equal"
+                            } else {
+                                "eqv"
+                            };
+                            write!(formatter, " {compared}")?;
+                            for key in keys {
+                                write!(formatter, " {}", Constant(key))?;
+                            }
+                            write!(formatter, " to")?;
+                        }
+                        On::Variant(kind) => write!(formatter, " variant of {} to", Constant(&kind))?,
+                    }
+                    for target in targets {
+                        write!(formatter, " {target}")?;
+                    }
+                    writeln!(formatter, " else {default}")?
+                }
                 End::BranchPrim { intrinsic, args: operands, then, other, branch_if } => {
                     let jumps = if branch_if {
                         ", jumps if true"

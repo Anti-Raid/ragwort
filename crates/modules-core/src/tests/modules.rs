@@ -189,6 +189,66 @@ fn calls(ops: &str) -> usize {
 }
 
 #[test]
+fn chains_of_tests_of_small_fixnums_jump_by_a_table() {
+    let mut arena = arena();
+    let switch = closure_ops(&mut arena, "switch", "(define (pick n) (rg/switch n ['a] ['b] ['c] [else 'd]))");
+    assert_eq!(count(&switch, "Switch"), 1, "{switch}");
+    assert_eq!(count(&switch, "Eq"), 0, "{switch}");
+    // A chain that a program writes is a switch too, if it tests one value against at least three small fixnums.
+    let written = closure_ops(&mut arena, "written", "(define (pick n) (if (eq? n 2) 'a (if (eqv? 0 n) 'b (if (equal? n 1) 'c 'd))))");
+    assert_eq!(count(&written, "Switch"), 1, "{written}");
+    // `case` tests with `memv`. A clause of several fixnums sends each of them to its body.
+    let case = closure_ops(&mut arena, "case", "(define (pick n) (case n [(0 1) 'a] [(2) 'b] [(3) 'c] [else 'd]))");
+    assert_eq!(count(&case, "Switch"), 1, "{case}");
+    assert_eq!(count(&case, "Memv"), 0, "{case}");
+    // A `match` over three variants of an enum picks the clauses of a variant by a table. The switch finds the variant itself.
+    let shapes = "(enum Shape (Circle radius) (Rect width height) Empty)";
+    let area = closure_ops(&mut arena, "area", &format!("{shapes} (define (area s) (match s [(Shape:Circle r) r] [(Shape:Rect w h) (* w h)] [Shape:Empty 0]))"));
+    assert_eq!(count(&area, "SwitchVariant"), 1, "{area}");
+    assert_eq!(count(&area, "VariantIndex"), 0, "{area}");
+    // An arm knows the variant, so its field reads need no check of the type.
+    let switched = area.lines().find(|line| line.contains("SwitchVariant")).unwrap();
+    assert_eq!(count(switched, "StructRef"), 0, "{area}");
+    assert_eq!(count(switched, "StructField"), 3, "{area}");
+    // A variant known while the code is compiled picks its arm.
+    let known = closure_ops(&mut arena, "known", &format!("{shapes} (define (area r) (match (Shape:Circle r) [(Shape:Circle r) r] [(Shape:Rect w h) (* w h)] [Shape:Empty 0]))"));
+    assert_eq!(count(&known, "SwitchVariant") + count(&known, "VariantIndex") + count(&known, "Mul"), 0, "{known}");
+    // `rg/switch` always jumps by a table, even with one arm. A constant index picks its arm while the code is compiled.
+    for text in ["(define (pick n) (rg/switch n ['a] ['b] [else 'd]))", "(define (pick n) (rg/switch n ['a]))"] {
+        let ops = closure_ops(&mut arena, "small", text);
+        assert_eq!(count(&ops, "Switch"), 1, "{text}: {ops}");
+    }
+    let folded = closure_ops(&mut arena, "folded", "(define (pick) (rg/switch 1 ['a] ['b] ['c]))");
+    assert_eq!(count(&folded, "Switch"), 0, "{folded}");
+    // Two tests that a program writes stay branches. So do tests of different values, and tests that compare strings in two ways.
+    for text in [
+        "(define (pick n) (if (eq? n 0) 'a (if (eq? n 1) 'b 'd)))",
+        "(define (pick n m) (if (eq? n 0) 'a (if (eq? m 1) 'b (if (eq? n 2) 'c 'd))))",
+        "(define (pick s) (if (equal? s \"a\") 1 (if (eqv? s \"b\") 2 (if (equal? s \"c\") 3 4))))",
+    ] {
+        let ops = closure_ops(&mut arena, "branches", text);
+        assert_eq!(count(&ops, "Switch") + count(&ops, "SwitchKeys") + count(&ops, "SwitchTable"), 0, "{text}: {ops}");
+    }
+    // A table can start at another fixnum, negative or not.
+    for text in ["(define (pick n) (case n [(200) 'ok] [(201) 'created] [(204) 'empty] [else 'other]))", "(define (pick n) (case n [(-1) 'a] [(-2) 'b] [(-3) 'c] [else 'd]))"] {
+        let ops = closure_ops(&mut arena, "low", text);
+        assert_eq!(count(&ops, "Switch"), 1, "{text}: {ops}");
+    }
+    // Other keys are compared with the value one by one, up to eight of them. More are looked up in a table.
+    let names = ["ready", "message-create", "interaction-create", "guild-create", "typing-start", "presence-update", "voice-state-update", "channel-create", "channel-delete", "thread-create", "resumed"];
+    for (keys, op) in [(3, "SwitchKeys"), (8, "SwitchKeys"), (9, "SwitchTable"), (11, "SwitchTable")] {
+        let mut clauses = String::new();
+        for (position, name) in names[..keys].iter().enumerate() {
+            clauses.push_str(&format!("[(\"{name}\") {position}] "));
+        }
+        for text in [format!("(define (pick s) (case s {clauses} [else -1]))"), format!("(define (pick s) (case s {} [else -1]))", clauses.replace('"', "")), format!("(define (pick n) (case n {} [else -1]))", (0..keys).map(|key| format!("[({}) {key}]", key * 10)).collect::<String>())] {
+            let ops = closure_ops(&mut arena, "keys", &text);
+            assert_eq!(count(&ops, op), 1, "{text}: {ops}");
+        }
+    }
+}
+
+#[test]
 fn an_image_holds_modules_for_another_arena() {
     let library = "(provide (struct-out point) (struct-out user #:omit-constructor) make-user greet next! table big area total)
                    (struct point (x [y #:mutable]))
@@ -392,6 +452,13 @@ fn calls_of_the_module_s_own_procedures_are_inlined() {
     let user = closure_ops(&mut arena, "own-user", "(require own) (provide g) (define (g) (+ 1 (f 4)))");
     assert_eq!((count(&user, "Eq"), calls(&user)), (0, 1), "{user}");
     assert_eq!(module_in(&mut arena, "own-result", &[(Scheme, "(require own) (f 4)")]), Ok(Ok("16".into())));
+    // A template holds symbols and keywords by name. Each expansion interns the name, which gives the same symbol or keyword.
+    let named = "(provide name) (define (name n) (rg/switch n ['zero] ['#:one] [else 'other])) (define (g x) (list (name x) 'k))";
+    let ops = closure_ops(&mut arena, "named", named);
+    assert_eq!((count(&ops, "Switch"), calls(&ops)), (2, 1), "{ops}");
+    assert_eq!(module_in(&mut arena, "named", &[(Scheme, named)]), Ok(Ok("#<void>".into())));
+    let same = "(require named) (list (eq? (name 0) 'zero) (eq? (name 1) '#:one) (eq? (name 9) 'other))";
+    assert_eq!(module_in(&mut arena, "named-user", &[(Scheme, same)]), Ok(Ok("(#t #t #t)".into())));
 }
 
 #[test]

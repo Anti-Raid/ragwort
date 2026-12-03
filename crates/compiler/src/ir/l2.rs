@@ -14,6 +14,8 @@ language! {
         Quote(value: Value<'gc>),
         Ref(var: Var),
         If(test: Id<'id>, then: Id<'id>, other: Id<'id>),
+        /// See [`Core::Switch`](crate::Core::Switch).
+        Switch(index: Id<'id>, arms: Span<'id, Id<'id>>, other: Id<'id>),
         Seq(first: Id<'id>, second: Id<'id>),
         /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced.
         Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),
@@ -136,7 +138,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
                     todo.extend([test, then, other]);
                     continue;
                 }
-                Node::Let(..) => {
+                Node::Switch(..) | Node::Let(..) => {
                     self.children(id, |child| todo.push(child));
                     continue;
                 }
@@ -171,6 +173,11 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 }
                 Node::If(_, then, other) | Node::Guard(_, _, then, other) => {
                     todo.extend([then, other]);
+                    true
+                }
+                Node::Switch(_, arms, other) => {
+                    todo.extend(&self[arms]);
+                    todo.push(other);
                     true
                 }
                 Node::Ref(_) | Node::App(..) | Node::Outside(..) | Node::Intrinsic(..) | Node::ApplyIntrinsic(..) => false,

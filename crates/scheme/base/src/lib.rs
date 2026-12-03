@@ -4,7 +4,7 @@
 //! The expander handles `quote`, `if`, `lambda`, `case-lambda`, `define`, `set!`, `begin`, `let`, `letrec` and
 //! `letrec*` directly. Named `let`, `let*`, `and`, `or`, `when`, `unless`, `cond`, `case`, `do`,
 //! `quasiquote`, `guard`, `match`, `struct-copy`, `with-continuation-mark`, `let/cc`, `let/ec`, `let/1cc`, `rg/block`,
-//! `rg/loop`, `rg/break`, `rg/continue`, `rg/guard`, `syntax-rules` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
+//! `rg/loop`, `rg/break`, `rg/continue`, `rg/guard`, `rg/switch`, `syntax-rules` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
 //! in the same way as the macros that a program defines.
 //!
 //! `case-lambda` makes a procedure with several clauses, as in R7RS: `(case-lambda [(a) ...] [(a b . more) ...])`. A call runs the first
@@ -21,6 +21,23 @@
 //! `enum` defines a sum type, as Rust's `enum` does: `(enum Option None (Some value))`. A value of
 //! the type is one of its variants, `Option:None` or `(Option:Some 1)`. A `match` over the variants
 //! must handle each of them. The `structs` module's documentation describes it too.
+//!
+//! `case` compares its key with the data of each clause by `equal?`, as Racket does. So a string matches a datum with the same
+//! characters, however the string was made.
+//!
+//! `(rg/switch index [body ...] ... [else body ...])` runs the clause at position `index`, or the `else` clause if `index` is not
+//! the position of a clause. The VM always jumps to the clause by a table. `match` over three or more variants of an enum does too.
+//! So does `case` with three or more keys, when the compiler finds the keys. Fixnum keys that fill at least half of a range pick
+//! the clause by position. Other keys are fixnums, characters, symbols, keywords and strings. One instruction compares the key
+//! with up to eight of them, and looks it up in a table when there are more:
+//!
+//! ```text
+//! (rg/switch index
+//!   ['nop]       ; 0
+//!   ['push]      ; 1
+//!   ['pop]       ; 2
+//!   [else 'bad])
+//! ```
 //!
 //! A program defines macros with `define-syntax`, `let-syntax` and `letrec-syntax`, as in R6RS.
 //! A transformer is a procedure that takes the syntax object of a macro use and returns syntax.

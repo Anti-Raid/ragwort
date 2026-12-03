@@ -21,7 +21,7 @@ use ragwort_types::gc::image::{Kind, LoadError};
 use ragwort_types::gc::{Gc, Immediate, Mutation, OutOfMemory, Value};
 use ragwort_types::wire::{Malformed, Reader, Writer, mix, shape_of};
 use ragwort_types::string::{Strings, chars};
-use ragwort_types::symbol::{Symbol, Symbols};
+use ragwort_types::symbol::{Keyword, Symbol, Symbols};
 use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_vm::objects::{Module, ModuleFields};
 use ragwort_vm::{HostDef, Intrinsic, PrinterDef, Request};
@@ -34,8 +34,6 @@ use crate::{CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var,
 
 /// Maximum number of AST nodes permitted in the body of an inlined export.
 const MAX_INLINE: usize = 48;
-/// Maximum number of AST nodes in the body of a template that holds local procedures. See [`Inline::unfolds`].
-const MAX_UNFOLDED: usize = 48;
 /// Maximum number of characters of a string constant that a template holds. See [`Template::Text`].
 const MAX_TEXT: usize = 64;
 /// Maximum length of a rest-argument list generated during inlining, where each element introduces a nested `cons`.
@@ -271,6 +269,9 @@ pub enum WarningKind {
     /// A pattern variable's name starts with a capital letter, as a variant's does, but no variant without fields of that name is in
     /// scope. The pattern matches every value. `(var Name)` binds such a variable without the warning.
     CapitalizedVariable,
+    /// A `match` names variants of an enum, but it is not checked for missing variants, and it may miss some. Some clause is not a
+    /// pattern of the enum's variants, such as a literal or a variant of another enum.
+    UncheckedMatch,
 }
 
 impl std::fmt::Display for WarningKind {
@@ -278,6 +279,7 @@ impl std::fmt::Display for WarningKind {
         formatter.write_str(match self {
             WarningKind::UnreachableClause => "this clause never runs: a clause before it matches every value",
             WarningKind::CapitalizedVariable => "this pattern binds a variable that matches every value, but no variant of that name is in scope; write (var Name) to bind a variable on purpose",
+            WarningKind::UncheckedMatch => "this match over an enum may miss a variant, and it is not checked: some clause is not a pattern of the enum's variants; add a `_` clause, or use only variant patterns",
         })
     }
 }
@@ -602,9 +604,15 @@ enum Template {
     Immediate(Immediate),
     /// A string constant of at most [`MAX_TEXT`] characters. Each expansion makes the string again.
     Text(Box<str>),
+    /// A symbol, by its name of at most [`MAX_TEXT`] characters. Each expansion interns the name, which gives the same symbol.
+    Symbol(Box<str>),
+    /// A keyword, by its name of at most [`MAX_TEXT`] characters, as for [`Template::Symbol`].
+    Keyword(Box<str>),
     /// References an immutable slot from the defining module, resolved to a constant quote upon inlining.
     Slot(u32),
     If(Box<[Template; 3]>),
+    /// A switch: the index, the arms, and the default last. See [`Core::Switch`].
+    Switch(Vec<Template>),
     /// A guard: the body, and the handler. The handler reads the raised value from the local of the first field. The flag says
     /// whether the guard is traced.
     Guard(u32, bool, Box<[Template; 2]>),
@@ -613,6 +621,18 @@ enum Template {
     Apply(Prim, Vec<Template>, u32),
     /// Invokes the procedure produced by evaluating the first expression with the remaining expressions as arguments.
     Call(Vec<Template>, u32),
+}
+
+/// Returns the symbol named `name`, or the keyword if `keyword` is set, from the arena's intern table. Returns `None` if the arena is out
+/// of memory. See [`Template::Symbol`].
+pub(crate) fn interned<'gc>(mc: &Mutation<'gc>, name: &str, keyword: bool) -> Option<Value<'gc>> {
+    let symbols = Symbols::of_arena(mc).ok()?;
+    let symbol = symbols.intern_str(&Strings::new(mc), name).ok()?;
+    if keyword {
+        Some(symbols.keyword(mc, symbol).ok()?.value(mc))
+    } else {
+        Some(symbol.value(mc))
+    }
 }
 
 /// A procedure of no arguments that a template does without. See [`Template::thunk`].
@@ -675,11 +695,16 @@ pub(crate) trait Target<'gc> {
     fn quote(&mut self, value: Value<'gc>) -> Self::Expr;
     /// Builds a string constant of `text`.
     fn text(&mut self, text: &str) -> Self::Expr;
+    /// Builds the symbol named `name`, or the keyword if `keyword` is set. Interning the name gives the symbol or keyword that the
+    /// template was made from.
+    fn symbol(&mut self, name: &str, keyword: bool) -> Self::Expr;
     fn local(&mut self, var: Var) -> Self::Expr;
     /// Builds a read of module variable `slot`. The variable belongs to the module that defines the template.
     fn slot(&mut self, slot: u32) -> Self::Expr;
     fn bind(&mut self, binds: Vec<(Var, Self::Expr)>, body: Self::Expr) -> Self::Expr;
     fn branch(&mut self, test: Self::Expr, then: Self::Expr, other: Self::Expr) -> Self::Expr;
+    /// Builds a switch on `index`. See [`Core::Switch`].
+    fn switch(&mut self, index: Self::Expr, arms: Vec<Self::Expr>, other: Self::Expr) -> Self::Expr;
     /// Builds a guard of `body`. The handler reads the raised value from `var`. See [`Core::Guard`].
     fn guard(&mut self, var: Var, traced: bool, body: Self::Expr, handler: Self::Expr) -> Self::Expr;
     fn prim(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
@@ -730,13 +755,9 @@ impl Inline {
     ) -> Option<(Self, bool)> {
         let fun = tree[fun];
         let params: Vec<Var> = tree[fun.params].iter().copied().chain(fun.rest).collect();
-        let (mut left, mut locals) = (MAX_UNFOLDED, Vec::new());
+        let (mut left, mut locals) = (MAX_INLINE, Vec::new());
         let lines = Lines { mc, sites, source: at.map(|at| at.source), traced: Cell::new(false), builder, thunks: RefCell::new(Vec::new()) };
         let body = Template::of(tree, fun.body, &params, &mut locals, &mut left, &lines, plain)?;
-        // Only a template that holds procedures may use the larger budget.
-        if MAX_UNFOLDED - left > MAX_INLINE && !body.has_procedures() {
-            return None;
-        }
         let (params, locals) = (u32::try_from(tree[fun.params].len()).ok()?, u32::try_from(locals.len()).ok()?);
         let template = Self::new(params, fun.optional, fun.rest.is_some(), locals, body).defined_at(mc, at);
         Some((template, !lines.traced.get()))
@@ -768,7 +789,7 @@ impl Inline {
     /// - A procedure whose outermost operation raises its argument, such as `error`. The error belongs to the caller.
     pub(crate) fn is_wrapper(&self) -> bool {
         fn simple(part: &Template) -> bool {
-            matches!(part, Template::Param(_) | Template::Immediate(_) | Template::Text(_) | Template::Slot(_))
+            matches!(part, Template::Param(_) | Template::Immediate(_) | Template::Text(_) | Template::Symbol(_) | Template::Keyword(_) | Template::Slot(_))
         }
         match &self.body {
             Template::Prim(Prim::Request(Request::Raise), ..) => true,
@@ -969,12 +990,23 @@ impl Template {
                         }
                         Self::Text(text.into())
                     }
+                    None if let Some(symbol) = Symbol::of(value) => Self::Symbol(Self::name(lines.mc, symbol)?),
+                    None if let Some(keyword) = Keyword::of(value) => Self::Keyword(Self::name(lines.mc, keyword.symbol(lines.mc))?),
                     None => Self::Slot(lines.builder?.constant_slot(value)?),
                 },
             },
             Node::If(test, consequent, other) => {
                 let (test, consequent) = (Self::of(tree, test, params, locals, left, lines, plain)?, Self::of(tree, consequent, params, locals, left, lines, plain)?);
                 Self::If(Box::new([test, consequent, Self::of(tree, other, params, locals, left, lines, plain)?]))
+            }
+            Node::Switch(index, arms, other) => {
+                let mut parts = Vec::with_capacity(tree[arms].len() + 2);
+                parts.push(Self::of(tree, index, params, locals, left, lines, plain)?);
+                for &arm in &tree[arms] {
+                    parts.push(Self::of(tree, arm, params, locals, left, lines, plain)?);
+                }
+                parts.push(Self::of(tree, other, params, locals, left, lines, plain)?);
+                Self::Switch(parts)
             }
             Node::Guard(raised, traced, body, handler) => {
                 let body = Self::of(tree, body, params, locals, left, lines, plain)?;
@@ -1056,6 +1088,7 @@ impl Template {
             }
             match tree[id] {
                 Node::Ref(used) if used == var => uses += 1,
+                Node::Set(assigned, _) if assigned == var => return None,
                 Node::App(callee, args) if tree[args].is_empty() && matches!(tree[callee], Node::Ref(called) if called == var) => calls += 1,
                 _ => {}
             }
@@ -1073,6 +1106,15 @@ impl Template {
         lines.thunks.borrow().iter().find(|&&(thunk, _)| thunk == var).map(|&(_, body)| body)
     }
 
+    /// Returns the name of `symbol`, or `None` if it is longer than [`MAX_TEXT`] characters.
+    fn name<'gc>(mc: &Mutation<'gc>, symbol: Symbol<'gc>) -> Option<Box<str>> {
+        let name: String = chars(&Strings::new(mc), symbol.name(mc)).take(MAX_TEXT + 1).collect();
+        if name.chars().count() > MAX_TEXT {
+            return None;
+        }
+        Some(name.into())
+    }
+
     /// Converts each node of `ids` into a `Template`, as [`Template::of`] does. Returns `None` if any of them cannot be converted.
     fn of_all<'id, 'gc>(tree: &L1<'id, 'gc>, ids: Span<'id, Id<'id>>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Vec<Self>> {
         let mut parts = Vec::with_capacity(tree[ids].len());
@@ -1086,7 +1128,7 @@ impl Template {
     fn events(&self, out: &mut Vec<Event>) {
         match self {
             Self::Param(param) => out.push(Event::Param(*param)),
-            Self::Immediate(_) | Self::Text(_) | Self::Local(_) | Self::Slot(_) => {}
+            Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) | Self::Slot(_) => {}
             Self::Let(_, values, body) => {
                 for value in values {
                     value.events(out);
@@ -1117,6 +1159,13 @@ impl Template {
                     branch.events(out);
                 }
             }
+            Self::Switch(parts) => {
+                parts[0].events(out);
+                out.push(Event::Other);
+                for arm in &parts[1..] {
+                    arm.events(out);
+                }
+            }
             Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => {
                 for arg in args {
                     arg.events(out);
@@ -1130,10 +1179,11 @@ impl Template {
     fn has_procedures(&self) -> bool {
         match self {
             Self::Letrec(..) => true,
-            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Local(_) | Self::Slot(_) => false,
+            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) | Self::Slot(_) => false,
             Self::Let(_, values, body) => values.iter().chain([&**body]).any(Self::has_procedures),
             Self::Procedure(_, _, body) => body.has_procedures(),
             Self::If(parts) => parts.iter().any(Self::has_procedures),
+            Self::Switch(parts) => parts.iter().any(Self::has_procedures),
             Self::Guard(_, _, parts) => parts.iter().any(Self::has_procedures),
             Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => args.iter().any(Self::has_procedures),
         }
@@ -1143,11 +1193,12 @@ impl Template {
     fn only_calls(&self, bound: &std::ops::Range<u32>) -> bool {
         match self {
             Self::Local(local) => !bound.contains(local),
-            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Slot(_) => true,
+            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Slot(_) => true,
             Self::Let(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
             Self::Letrec(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
             Self::Procedure(_, _, body) => body.only_calls(bound),
             Self::If(parts) => parts.iter().all(|part| part.only_calls(bound)),
+            Self::Switch(parts) => parts.iter().all(|part| part.only_calls(bound)),
             Self::Guard(_, _, parts) => parts.iter().all(|part| part.only_calls(bound)),
             Self::Call(parts, _) => {
                 let (procedure, args) = parts.split_first().expect("a call has a procedure");
@@ -1161,11 +1212,12 @@ impl Template {
     fn slots(&self, out: &mut Vec<u32>) {
         match self {
             Self::Slot(slot) => out.push(*slot),
-            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Local(_) => {}
+            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) => {}
             Self::Let(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
             Self::Letrec(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
             Self::Procedure(_, _, body) => body.slots(out),
             Self::If(parts) => parts.iter().for_each(|part| part.slots(out)),
+            Self::Switch(parts) => parts.iter().for_each(|part| part.slots(out)),
             Self::Guard(_, _, parts) => parts.iter().for_each(|part| part.slots(out)),
             Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => args.iter().for_each(|arg| arg.slots(out)),
         }
@@ -1183,11 +1235,12 @@ impl Template {
         }
         match self {
             Self::Param(param) => usize::from(*param == rest),
-            Self::Immediate(_) | Self::Text(_) | Self::Local(_) | Self::Slot(_) => 0,
+            Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) | Self::Slot(_) => 0,
             Self::Let(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
             Self::Letrec(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
             Self::Procedure(_, _, body) => body.list_uses(rest, count),
             Self::If(parts) => of(&parts[..], rest, count),
+            Self::Switch(parts) => of(parts, rest, count),
             Self::Guard(_, _, parts) => of(&parts[..], rest, count),
             Self::Prim(_, args, _) | Self::Call(args, _) => of(args, rest, count),
             Self::Apply(prim, args, _) => match args.split_last() {
@@ -1204,6 +1257,8 @@ impl Template {
             Self::Param(param) => cx.params[*param as usize].take(target),
             Self::Immediate(value) => target.quote(value.value()),
             Self::Text(text) => target.text(text),
+            Self::Symbol(name) => target.symbol(name, false),
+            Self::Keyword(name) => target.symbol(name, true),
             Self::Slot(slot) => target.slot(*slot),
             Self::Local(local) => target.local(cx.locals[*local as usize]),
             Self::Let(first, values, body) => {
@@ -1234,6 +1289,13 @@ impl Template {
                 let [test, consequent, other] = &**parts;
                 let (test, consequent, other) = (test.build(target, cx, rest), consequent.build(target, cx, rest), other.build(target, cx, rest));
                 target.branch(test, consequent, other)
+            }
+            Self::Switch(parts) => {
+                let mut built: Vec<T::Expr> = parts.iter().map(|part| part.build(target, cx, rest)).collect();
+                let other = built.pop().expect("a switch has a default");
+                let arms = built.split_off(1);
+                let index = built.pop().expect("a switch has an index");
+                target.switch(index, arms, other)
             }
             Self::Prim(prim, args, line) => {
                 let args = args.iter().map(|arg| arg.build(target, cx, rest)).collect();

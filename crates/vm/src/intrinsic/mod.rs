@@ -570,6 +570,9 @@ named! {
         /// `(struct-derived-from? v type)`: returns `#t` if `v` is an instance of `type` or any
         /// descendant subtype in its inheritance hierarchy, and `#f` otherwise.
         IsStructDerivedFrom = ("struct-derived-from?", takes(2, FOLD | REORDER)),
+        /// `(variant-index v type)`: returns the position of `v`'s variant among the variants of the enum whose type is `type`, or `#f`
+        /// if `v` is not an instance of one of them. See [`crate::structs::variant_index`].
+        VariantIndex = ("variant-index", takes(2, FOLD | REORDER)),
         /// `(struct-ref s type k)`: internal compiler intrinsic reading field index `k` of struct
         /// instance `s`, validating that `s` instantiates `type`. Flagged as
         /// [internal](Intrinsic::is_internal).
@@ -1556,6 +1559,7 @@ impl Intrinsic {
             | Intrinsic::Magnitude
             | Intrinsic::Angle => self.numeric(mc, operands, fuel)?,
             Intrinsic::IsStructDerivedFrom => boolean(crate::structs::of(mc, operands.get(0), crate::structs::type_of(mc, operands.get(1))?).is_some()),
+            Intrinsic::VariantIndex => crate::structs::variant_index(mc, operands.get(0), operands.get(1))?,
             Intrinsic::StructRef => crate::structs::field_of(mc, operands.get(0), operands.get(1), index(operands.get(2))?)?,
             Intrinsic::StructField | Intrinsic::StructFixedField => crate::structs::field(mc, operands.get(0), index(operands.get(1))?)?,
             Intrinsic::MakeStructType

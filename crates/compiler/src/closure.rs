@@ -39,6 +39,8 @@ enum Task<'s> {
     /// Sets the source site for the nodes that the next task builds.
     At(u32),
     If,
+    /// Builds a switch from its index, this many arms and its default.
+    Switch(usize),
     Seq,
     /// Brings the variable of a guard into scope before its handler is converted.
     Catch(Var),
@@ -137,6 +139,12 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
             Task::If => {
                 let (other, then, test) = (self.pop(), self.pop(), self.pop());
                 self.make(Node::If(test, then, other));
+            }
+            Task::Switch(count) => {
+                let other = self.pop();
+                let arms = self.last(count);
+                let index = self.pop();
+                self.make(Node::Switch(index, arms, other));
             }
             Task::Seq => {
                 let (second, first) = (self.pop(), self.pop());
@@ -261,6 +269,11 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
                 self.make(Node::Ref(var));
             }
             l3::Node::If(test, then, other) => todo.extend([Task::Expr(test), Task::Expr(then), Task::Expr(other), Task::If]),
+            l3::Node::Switch(index, arms, other) => {
+                todo.push(Task::Expr(index));
+                all(from, arms, todo);
+                todo.extend([Task::Expr(other), Task::Switch(from[arms].len())]);
+            }
             l3::Node::Seq(first, second) => todo.extend([Task::Expr(first), Task::Expr(second), Task::Seq]),
             l3::Node::Guard(var, traced, body, handler) => todo.extend([Task::Expr(body), Task::Catch(var), Task::Expr(handler), Task::Guard(var, traced)]),
             l3::Node::Outside(guards, call) => todo.extend([Task::Expr(call), Task::Outside(guards)]),

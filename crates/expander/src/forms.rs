@@ -42,6 +42,7 @@ pub enum CoreForm {
     Break,
     Continue,
     Guard,
+    Switch,
     /// `%guard/no-traceback`.
     GuardQuiet,
     Begin,
@@ -65,7 +66,8 @@ pub enum CoreForm {
 
 impl CoreForm {
     /// The names of the core forms. `quote` and `syntax` are the forms that the reader's `'` and `#'` stand for.
-    pub const NAMED: [(&'static str, CoreForm); 40] = [
+    pub const NAMED: [(&'static str, CoreForm); 41] = [
+        ("%switch", CoreForm::Switch),
         ("%struct", CoreForm::Struct),
         ("%enum", CoreForm::Enum),
         ("%quote", CoreForm::Quote),
@@ -210,6 +212,36 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     Self::expr(handler, move |_, handler| Ok(Step::Done(Core::Guard(Box::new(Guard { var, body, handler, traced })))))
                 })
             }
+            // `(%switch index arm ... #:else default)` evaluates `index`. If it is the fixnum `k`, and there are more than `k` arms, the
+            // switch evaluates arm `k`. Otherwise it evaluates `default`, which is `#<void>` if left out. It is a `Core::Switch`, which the
+            // compiler always turns into a jump by a table.
+            (CoreForm::Switch, &[index, ref rest @ ..]) => {
+                let (arms, default) = match *rest {
+                    [ref arms @ .., key, default] if is_else(self, key) => (arms.to_vec(), Some(default)),
+                    _ => (rest.to_vec(), None),
+                };
+                if arms.is_empty() {
+                    return Err(self.error(ExpandErrorKind::BadSyntax, stx));
+                }
+                if let Some(&bad) = arms.iter().find(|&&arm| self.tree.keyword(arm).is_some()) {
+                    return Err(self.error(ExpandErrorKind::BadSyntax, bad));
+                }
+                let count = arms.len();
+                let mut parts = vec![index];
+                parts.extend(arms);
+                parts.extend(default);
+                Self::exprs(parts, move |_, mut parts| {
+                    let given = parts.len() > count + 1;
+                    let other = if given {
+                        parts.pop().expect("a default")
+                    } else {
+                        Core::Quote(Value::VOID)
+                    };
+                    let arms = parts.split_off(1);
+                    let index = parts.pop().expect("an index");
+                    Ok(Step::Done(Core::Switch(Box::new(index), arms, Box::new(other))))
+                })
+            }
             (CoreForm::Begin, &[_, ..]) => sequence(self, items[1..].to_vec(), Wrap::None),
             (CoreForm::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
             (CoreForm::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
@@ -316,6 +348,13 @@ fn sequence<'a, 'gc: 'a, H: Host<'a, 'gc>>(_: &mut H, stxs: Vec<Stx>, wrap: Wrap
 }
 
 /// Allocates a local variable for each of `ids` and binds the identifier to it.
+/// Returns whether `stx` is the keyword `#:else`.
+fn is_else<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &H, stx: Stx) -> bool {
+    let Some(keyword) = this.tree.keyword(stx) else { return false };
+    let mc = this.mc;
+    ragwort_types::string::chars(&ragwort_types::string::Strings::new(mc), keyword.symbol(mc).name(mc)).eq("else".chars())
+}
+
 fn locals<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, ids: &[Stx]) -> Result<Vec<Var>, ExpandError> {
     let mut vars = Vec::with_capacity(ids.len());
     for &id in ids {

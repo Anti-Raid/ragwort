@@ -45,7 +45,7 @@ enum Part {
 }
 
 /// The procedures that the built-in macros call, each with the intrinsic or the request that does its work with the same arguments.
-const PRIMITIVES: [(&str, &str); 22] = [
+const PRIMITIVES: [(&str, &str); 23] = [
     ("eq?", "eq?"),
     ("equal?", "equal?"),
     ("eqv?", "eqv?"),
@@ -57,11 +57,12 @@ const PRIMITIVES: [(&str, &str); 22] = [
     ("list?", "list?"),
     ("append", "append"),
     ("reverse", "reverse"),
-    ("memv", "memv"),
+    ("member", "member"),
     ("vector?", "vector?"),
     ("vector-ref", "vector-ref"),
     ("vector-length", "vector-length"),
     ("struct-derived-from?", "struct-derived-from?"),
+    ("variant-index", "variant-index"),
     ("void", "void"),
     ("raise", "raise"),
     ("call-with-mark", "with-mark"),
@@ -180,6 +181,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             // `(rg/guard var body handler)` evaluates `body`. If `body` raises a value, it evaluates `handler` instead, with `var` bound to the value.
             // Unlike `guard`, it has no clauses and raises nothing again. `(rg/guard var #:no-traceback body handler)` records no traceback.
+            // `(rg/switch index [body ...] ... [else body ...])` evaluates `index`. If it is the fixnum `k`, it runs the body of clause `k`.
+            // Otherwise it runs the `else` clause, or evaluates to `#<void>` if there is none. The compiler always jumps to the clause by a table.
+            (Macro::RgSwitch, &[index, ref clauses @ ..]) => self.switch_form(stx, index, clauses),
             (Macro::RgGuard, &[var, body, handler]) => {
                 let head = self.core_id("%guard", stx)?;
                 self.list(&[head, var, body, handler], stx)
@@ -464,7 +468,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.list(&[form, var, body, cond], stx)
     }
 
-    /// Expands `case` to `(let ((t key)) (cond ((memv t '(datum ...)) body ...) ...))`. A clause body `=> f` becomes `(f t)`.
+    /// Expands `case` to `(let ((t key)) (cond ((member t '(datum ...)) body ...) ...))`. A clause body `=> f` becomes `(f t)`.
+    /// The key is compared with `equal?`, as in Racket, so a string matches a datum with its characters.
     fn case(&mut self, stx: Stx, key: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
         let temp = self.introduce("t", stx)?;
         let mut tests = Vec::with_capacity(clauses.len());
@@ -481,7 +486,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             } else {
                 self.proper(data)?;
                 let quoted = self.quoted(data, clause)?;
-                self.build(clause, "memv", &[&[temp, quoted]])?
+                self.build(clause, "member", &[&[temp, quoted]])?
             };
             tests.push(self.list(&[&[test], body.as_slice()].concat(), clause)?);
         }
@@ -531,6 +536,53 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Binding::Keyword(Keyword::Macro(Macro::Quasiquote)) => Some((Tag::Quasiquote, operand)),
             _ => None,
         })
+    }
+
+    /// Expands `(rg/switch index [body ...] ... [else body ...])` to `(%switch index (%begin body ...) ... #:else (%begin body ...))`.
+    fn switch_form(&mut self, stx: Stx, index: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
+        let begin = self.core_id("%begin", stx)?;
+        let mut arms = Vec::with_capacity(clauses.len());
+        let mut default = None;
+        for (position, &clause) in clauses.iter().enumerate() {
+            let items = self.proper(clause)?;
+            let otherwise = match items.first() {
+                Some(&head) => self.is_aux(head, Aux::Else)?,
+                None => false,
+            };
+            let body = if otherwise {
+                &items[1..]
+            } else {
+                &items[..]
+            };
+            if body.is_empty() || otherwise && position + 1 != clauses.len() {
+                return Err(self.error(ExpandErrorKind::BadSyntax, clause));
+            }
+            let mut sequence = vec![begin];
+            sequence.extend_from_slice(body);
+            let sequence = self.list(&sequence, clause)?;
+            if otherwise {
+                default = Some(sequence);
+            } else {
+                arms.push(sequence);
+            }
+        }
+        if arms.is_empty() {
+            return Err(self.error(ExpandErrorKind::BadSyntax, stx));
+        }
+        self.switch(stx, index, &arms, default)
+    }
+
+    /// Builds `(%switch index arm ... #:else default)`, or the same without `#:else` if `default` is `None`.
+    pub(crate) fn switch(&mut self, at: Stx, index: Stx, arms: &[Stx], default: Option<Stx>) -> Result<Stx, ExpandError> {
+        let mut parts = vec![self.core_id("%switch", at)?, index];
+        parts.extend_from_slice(arms);
+        if let Some(default) = default {
+            let mc = self.engine.mc;
+            let keyword = self.engine.symbols.keyword(mc, self.engine.symbol("else")?)?;
+            let span = self.engine.tree.span(at);
+            parts.extend([self.engine.tree.datum(keyword.value(mc), span)?, default]);
+        }
+        self.list(&parts, at)
     }
 
     /// Returns an expression that builds `template` at quasiquote nesting `depth`. Returns `None` if `template` has

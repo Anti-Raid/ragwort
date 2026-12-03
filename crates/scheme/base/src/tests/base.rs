@@ -4260,6 +4260,33 @@ fn enums_make_variants_that_match_by_name() {
 }
 
 #[test]
+fn matches_over_enums_pick_clauses_by_variant() {
+    // Clauses of one variant are tried in order. When they all fail, the clauses after the variants are tried.
+    let describe = "(define (describe s) (match s
+        [(Shape:Circle 0) 'dot]
+        [(Shape:Rect w h) #:when (= w h) 'square]
+        [(Shape:Circle r) (=> next) (if (> r 9) (next) 'circle)]
+        [(Shape:Rect _ _) 'rect]
+        [Shape:Empty 'empty]
+        [(Shape:Circle _) 'big]
+        [5 'five]
+        [_ 'other]))";
+    let shapes = "(list (Shape:Circle 0) (Shape:Circle 3) (Shape:Circle 10) (Shape:Rect 2 2) (Shape:Rect 2 3) Shape:Empty 5 'x (vector 1))";
+    assert_eq!(eval(&format!("{SHAPES} {describe} (map describe {shapes})")), "(dot circle big square rect empty five other other)");
+    // A variant's clause after another clause is not grouped with the variants before it, so the clauses keep their order.
+    let late = "(define (late s) (match s [(Shape:Circle _) 'circle] [(Shape:Rect _ _) 'rect] [Shape:Empty 'empty] [5 'five] [(Shape:Circle 1) 'late] [_ 'other]))";
+    assert_eq!(eval(&format!("{SHAPES} {late} (map late (list (Shape:Circle 1) Shape:Empty 5 #f))")), "(circle empty five other)");
+    // A value that is not of the enum, and no clause after the variants, is a match error.
+    let failed = eval(&format!("{SHAPES} (rg/guard e (match 5 [(Shape:Circle _) 1] [(Shape:Rect _ _) 2] [Shape:Empty 3]) e)"));
+    assert_eq!(failed, r#"#<error "match: no matching clause for" 5>"#);
+    // A variant known while the code is compiled picks its clauses. An arm knows the variant, so a match inside it does too.
+    let known = "(list (match (Shape:Circle 3) [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0])
+                       (match (Shape:Rect 2 5) [(Shape:Circle r) r] [(Shape:Rect w h) #:when (> w h) w] [Shape:Empty 0] [_ 'other])
+                       (let ([s (Shape:Rect 4 1)]) (match s [(Shape:Circle r) r] [(Shape:Rect w h) (match s [(Shape:Rect _ h) h] [_ 'no])] [Shape:Empty 0])))";
+    assert_eq!(eval(&format!("{SHAPES} {known}")), "(3 other 1)");
+}
+
+#[test]
 fn enums_work_across_modules() {
     let mut arena = arena();
     eval_in(&mut arena, SHAPES).unwrap().unwrap();
@@ -4293,8 +4320,27 @@ fn a_match_over_an_enum_must_cover_every_variant() {
     assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [(Shape) 0])) (f Shape:Empty)")), "0");
     // Each alternative of an `or` binds its variables afresh.
     assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(or (Shape:Circle r) (Shape:Rect r _)) r] [Shape:Empty 0])) (f (Shape:Rect 4 5))")), "4");
-    let partly = "(match s [(and (Shape:Circle r) (? positive?)) r] [(Shape:Rect w h) w] [Shape:Empty 0])";
-    assert_eq!(eval(&format!("{SHAPES} (define (f s) {partly}) (f Shape:Empty)")), "0");
+    // A refined `and` covers its variant only partly, as `(Shape:Circle 0)` does.
+    for partly in ["(match s [(and (Shape:Circle r) (? positive?)) r] [(Shape:Rect w h) w] [Shape:Empty 0])", "(match s [(and (Shape:Circle x) x) x] [(Shape:Rect w h) w] [Shape:Empty 0])"] {
+        assert_eq!(error(&format!("{SHAPES} (define (f s) {partly})")), (missing_variants("`Shape:Circle`"), partly), "{partly}");
+    }
+    let refined = "(match s [(and (Shape:Circle r) (app Shape:Circle-radius (? positive?))) r] [(Shape:Circle _) 0] [(Shape:Rect w h) w] [Shape:Empty 0])";
+    assert_eq!(eval(&format!("{SHAPES} (define (f s) {refined}) (list (f (Shape:Circle 2)) (f (Shape:Circle -2)))")), "(2 0)");
+    // A match that names variants but has other clauses is not checked. It gets a warning if it may miss a variant.
+    use module::WarningKind::UncheckedMatch;
+    let literal = "(match s [(Shape:Circle r) r] [5 5] [Shape:Empty 0])";
+    assert_eq!(warnings_of(&format!("{SHAPES} (define (f s) {literal})")), [(UncheckedMatch, literal.to_string())]);
+    let other = "(enum Light Red Green)";
+    let mixed = "(match s [(Shape:Circle r) r] [Light:Red 0])";
+    assert_eq!(warnings_of(&format!("{SHAPES} {other} (define (f s) {mixed})")), [(UncheckedMatch, mixed.to_string())]);
+    // A match over every variant of one enum and some of another misses the others.
+    let two = "(match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0] [Light:Red 1])";
+    assert_eq!(warnings_of(&format!("{SHAPES} {other} (define (f s) {two})")), [(UncheckedMatch, two.to_string())]);
+    let both = "(match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0] [Light:Red 1] [Light:Green 2])";
+    assert_eq!(warnings_of(&format!("{SHAPES} {other} (define (f s) {both})")), []);
+    // No warning when the variant clauses handle every variant, or a clause matches every value.
+    assert_eq!(warnings_of(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [5 5] [(Shape:Rect w h) w] [Shape:Empty 0]))")), []);
+    assert_eq!(warnings_of(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [5 5] [_ 0]))")), []);
     // A clause that matches every value covers the rest. A match that is not over one enum is not checked.
     assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle 0) 0] [_ 1])) (f Shape:Empty)")), "1");
     assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [5 5] [Shape:Empty 0])) (f 5)")), "5");
@@ -4337,4 +4383,69 @@ fn struct_copy_refuses_an_enum_and_a_variant_without_fields() {
     assert_eq!(error(&format!("{SHAPES} (struct-copy Shape (Shape:Circle 1))")), (BadSyntax, "Shape"));
     assert_eq!(error(&format!("{SHAPES} (struct-copy Shape:Empty Shape:Empty)")), (BadSyntax, "Shape:Empty"));
     assert_eq!(eval(&format!("{SHAPES} (struct-copy Shape:Rect (Shape:Rect 1 2) [height 5])")), "(Shape:Rect 1 5)");
+}
+
+#[test]
+fn switches_on_constants_agree_with_their_tests() {
+    let long = "x".repeat(600);
+    let names = ["ready", "message-create", "interaction-create", "guild-create", "typing-start", "presence-update", "voice-state-update", "channel-create", "channel-delete", "thread-create", long.as_str()];
+    let inputs = format!(
+        "(list \"ready\" \"message-create\" \"thread-create\" \"{long}\" (string-append \"messa\" \"ge-create\") (string-append \"interaction\" \"-create\") (symbol->string 'ready) (string-append \"{long}\" \"\")
+               'ready 'message-create 'resumed #\\r 5 50 1.0 -1 \"nope\" #f '())"
+    );
+    // A test of each kind against a list that is not a constant stays a chain of tests. It says what the switch must do.
+    for keys in [3, 8, 9, 11] {
+        let strings: Vec<String> = names[..keys].iter().map(|name| format!("\"{name}\"")).collect();
+        let symbols: Vec<String> = names[..keys].iter().map(|name| name.chars().take(20).collect::<String>()).collect();
+        let fixnums: Vec<String> = (0..keys).map(|key| format!("{}", key * 10)).collect();
+        for (compare, keys) in [("eqv?", &strings), ("equal?", &strings), ("eqv?", &symbols), ("equal?", &fixnums)] {
+            let mut chain = "-1".to_string();
+            for (position, key) in keys.iter().enumerate().rev() {
+                let quoted = if keys == &symbols {
+                    format!("'{key}")
+                } else {
+                    key.clone()
+                };
+                chain = format!("(if ({compare} x {quoted}) {position} {chain})");
+            }
+            let listed = if keys == &symbols {
+                format!("(list {})", keys.iter().map(|key| format!("'{key}")).collect::<Vec<_>>().join(" "))
+            } else {
+                format!("(list {})", keys.join(" "))
+            };
+            let slow = format!("(define (slow x) (let loop ([keys {listed}] [at 0]) (cond [(null? keys) -1] [({compare} x (car keys)) at] [else (loop (cdr keys) (+ at 1))])))");
+            let text = format!("(define (fast x) {chain}) {slow} (let ([inputs {inputs}]) (list (equal? (map fast inputs) (map slow inputs)) (map fast inputs)))");
+            let result = eval(&text);
+            assert!(result.starts_with("(#t"), "{compare} {keys:?}: {result}");
+        }
+    }
+    // `case` compares with `equal?`, as in Racket. A string matches a datum with its characters, however it was made.
+    let case = format!("(define (kind x) (case x [(\"ready\") 'ready] [(\"resumed\" \"reconnect\") 'again] [(\"message-create\") 'message] [(\"{long}\") 'long] [((1 2)) 'list] [else 'other]))");
+    let made = format!("(list \"ready\" \"reconnect\" (string-append \"mess\" \"age-create\") (string-append \"{}\" \"{}\") (list 1 2) 'ready 1)", &long[..300], &long[300..]);
+    assert_eq!(eval(&format!("{case} (map kind {made})")), "(ready again message long list other other)");
+}
+
+#[test]
+fn switches_pick_a_clause_by_position() {
+    let pick = "(define (pick n) (rg/switch n ['zero] ['one] [(+ 1 1) 'two] [else 'other]))";
+    assert_eq!(eval(&format!("{pick} (map pick (list 0 1 2 3 -1 'x 1.0 (expt 2 70)))")), "(zero one two other other other other other)");
+    // The index is evaluated once. A switch without an `else` clause evaluates to `#<void>` when no clause is picked.
+    assert_eq!(eval("(let ((n 0)) (rg/switch (begin (set! n (+ n 1)) 1) ['a] ['b] ['c]) n)"), "1");
+    assert_eq!(eval("(eq? (rg/switch 5 [1] [2]) (if #f #f))"), "#t");
+    // A switch in a loop, with values joined after it.
+    assert_eq!(eval("(let loop ([i 0] [acc '()]) (if (= i 5) acc (loop (+ i 1) (cons (+ 100 (rg/switch i [10] [20] [30] [else 0])) acc))))"), "(100 100 130 120 110)");
+    // A switch is a statement of a loop: an arm can break out of it. An arm can assign a variable, which the code after it sees.
+    let loop_ = "(let ([i 0] [seen '()]) (rg/loop again (rg/switch i [(set! seen (cons 'zero seen))] [(rg/continue again)] [(rg/break again)]) (set! i (+ i 1)) (set! i (+ i 1))) (list i seen))";
+    assert_eq!(eval("(let ([n 0]) (rg/loop again (set! n (+ n 1)) (rg/switch n [0] [1] [2] [(rg/break again)])) n)"), "3");
+    assert_eq!(eval(loop_), "(2 (zero))");
+    let counted = "(let ([hits 0]) (for-each (lambda (n) (rg/switch n [(set! hits (+ hits 1))] [(set! hits (+ hits 10))] [else (set! hits (+ hits 100))])) '(0 1 1 5)) hits)";
+    assert_eq!(eval(counted), "121");
+    // A procedure with a switch is inlined like any other.
+    assert_eq!(eval("(define (name n) (rg/switch n ['zero] ['one])) (list (name 0) (name 1) (name 2))"), "(zero one #<void>)");
+    // `case` with small fixnum keys jumps by a table too. A key in two clauses picks the first.
+    let case = "(define (kind n) (case n [(0 1) 'low] [(1 2) 'mid] [(3) 'high] [(x) 'symbol] [else 'other]))";
+    assert_eq!(eval(&format!("{case} (map kind '(0 1 2 3 4 x -1 1.0))")), "(low low mid high other symbol other other)");
+    for (bad, at) in [("(rg/switch 1)", "(rg/switch 1)"), ("(rg/switch 1 [else 2] [3])", "[else 2]"), ("(rg/switch 1 [])", "[]"), ("(rg/switch 1 [else])", "[else]")] {
+        assert_eq!(error(bad), (BadSyntax, at), "{bad}");
+    }
 }

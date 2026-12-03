@@ -187,6 +187,10 @@ enum Task<'s, 'd, 'gc> {
     Arm(usize),
     /// Evaluates the branches of an `if` once its test expression has been constructed.
     Test(usize, usize),
+    /// Evaluates the arms of the source switch once its index has been constructed. A constant index picks one arm.
+    Switch(Id<'s>),
+    /// Builds a switch on the given index from the arms and the default, the most recently constructed expressions.
+    SwitchDone(Id<'d>, usize),
     /// Sequences `first` for side effects before the most recently constructed expression.
     Then(Id<'d>),
     /// Wraps the most recently constructed expression in a `let` binding `binds`.
@@ -373,6 +377,35 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let test = self.pop();
                 return self.simplify_if(test, consequent, other, then);
             }
+            Task::Switch(id) => {
+                let index = self.pop();
+                let Node::Switch(_, arms, other) = self.src[id] else { return };
+                if let Node::Quote(value) = self.out[index] {
+                    let picked = value.as_fixnum().and_then(|picked| usize::try_from(picked).ok()).and_then(|picked| self.src[arms].get(picked).copied());
+                    return then.push(Task::Expr(picked.unwrap_or(other)));
+                }
+                let count = self.src[arms].len();
+                // An arm of a switch on a variant runs only for that variant.
+                let switched = self.switched(index);
+                for position in 0..count {
+                    let arm = self.arm_raw(self.src[arms][position]);
+                    if let Some((subject, variants)) = &switched
+                        && let Some(&kind) = variants.get(position)
+                    {
+                        then.push(Task::ArmOf(arm, *subject, kind, true));
+                    } else {
+                        then.push(Task::Arm(arm));
+                    }
+                }
+                let other = self.arm_raw(other);
+                return then.extend([Task::Arm(other), Task::SwitchDone(index, count)]);
+            }
+            Task::SwitchDone(index, count) => {
+                let mut arms = self.last(count + 1);
+                let other = arms.pop().expect("a default");
+                let arms = self.out.list(arms);
+                self.out.add(Node::Switch(index, arms, other))
+            }
             Task::Then(first) => {
                 let second = self.pop();
                 self.seq(first, second)
@@ -551,6 +584,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let (consequent, other) = (self.arm_raw(consequent), self.arm_raw(other));
                 return then.extend([Task::Expr(test), Task::Test(consequent, other)]);
             }
+            Node::Switch(index, ..) => return then.extend([Task::Expr(index), Task::Switch(id)]),
             Node::Seq(first, second) => return then.extend([Task::Expr(first), Task::Expr(second), Task::Seq]),
             // The body can stop anywhere, so what it taught holds neither in the handler nor after the guard. Nor does what the handler taught.
             Node::Guard(var, traced, body, handler) => {
@@ -871,6 +905,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 Node::Intrinsic(Prim::Intrinsic(intrinsic), args) if intrinsic.is_discardable() => todo.extend(self.out[args].iter().rev()),
                 Node::Intrinsic(Prim::Host(host), args) if host.purity == Purity::Discardable => todo.extend(self.out[args].iter().rev()),
                 Node::If(test, consequent, other) if self.out.is_pure(self.mc, consequent) && self.out.is_pure(self.mc, other) => todo.push(test),
+                Node::Switch(index, arms, other) if self.out[arms].iter().chain([&other]).all(|&arm| self.out.is_pure(self.mc, arm)) => todo.push(index),
                 _ => effects.push(expr),
             }
         }
@@ -1592,6 +1627,22 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
+    /// Returns the subject and the enum's variants if `index` is `(variant-index subject 'enum)`.
+    fn switched(&self, index: Id<'d>) -> Option<(Subject, Vec<Gc<'gc, StructType>>)> {
+        let Node::Intrinsic(Prim::Intrinsic(Intrinsic::VariantIndex), args) = self.out[index] else { return None };
+        let [tested, kind] = self.out[args] else { return None };
+        Some((self.subject(tested)?, structs::variants(self.mc, self.struct_type(kind)?)))
+    }
+
+    /// Returns what `variant-index` gives for the variant at `position`, or for a value of no variant.
+    fn variant_value(&mut self, position: Option<usize>) -> Option<Id<'d>> {
+        let value = match position {
+            Some(position) => Value::fixnum(i64::try_from(position).ok()?)?,
+            None => Value::FALSE,
+        };
+        Some(self.quote(value))
+    }
+
     /// Identifies the tracking subject (an unassigned local variable or a module slot) accessed by expression `expr`.
     fn subject(&self, expr: Id<'d>) -> Option<Subject> {
         match self.out[expr] {
@@ -1683,6 +1734,30 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
                 let (made_as, made) = self.out.made_struct(mc, tested)?;
                 let res = self.truth(structs::derives(mc, made_as, kind));
+                Some(self.seq_all(self.out[made][1..].to_vec(), res))
+            }
+            // The variant is known when the subject's type is known to be one variant, or known to be none of them.
+            (Intrinsic::VariantIndex, &[tested, kind]) => {
+                let variants = structs::variants(mc, self.struct_type(kind)?);
+                if variants.is_empty() {
+                    return None;
+                }
+                let mut found = None;
+                if let Some(subject) = self.subject(tested) {
+                    for (position, &variant) in variants.iter().enumerate() {
+                        if self.derives(subject, variant)? {
+                            found = Some(position);
+                        }
+                    }
+                    return self.variant_value(found);
+                }
+                let (made_as, made) = self.out.made_struct(mc, tested)?;
+                for (position, &variant) in variants.iter().enumerate() {
+                    if structs::derives(mc, made_as, variant) {
+                        found = Some(position);
+                    }
+                }
+                let res = self.variant_value(found)?;
                 Some(self.seq_all(self.out[made][1..].to_vec(), res))
             }
             // An immutable field read on a variable bound to a newly constructed struct resolves directly to the field value supplied at construction.
@@ -1890,6 +1965,15 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let (test, consequent) = (self.rename(test, map), self.rename(consequent, map));
                 Node::If(test, consequent, self.rename(other, map))
             }
+            Node::Switch(index, arms, other) => {
+                let index = self.rename(index, map);
+                let mut renamed = Vec::with_capacity(self.out[arms].len());
+                for position in 0..self.out[arms].len() {
+                    renamed.push(self.rename(self.out[arms][position], map));
+                }
+                let arms = self.src.list(renamed);
+                Node::Switch(index, arms, self.rename(other, map))
+            }
             Node::Seq(first, second) => {
                 let first = self.rename(first, map);
                 Node::Seq(first, self.rename(second, map))
@@ -1941,6 +2025,7 @@ fn small<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, expr: Id<'x>, size: &mu
         Node::Quote(_) => true,
         Node::Ref(var) => !assigned.contains(&var),
         Node::If(test, consequent, other) => [test, consequent, other].into_iter().all(|part| small(tree, assigned, part, size)),
+        Node::Switch(index, arms, other) => std::iter::once(&index).chain(&tree[arms]).chain([&other]).all(|&part| small(tree, assigned, part, size)),
         Node::Seq(first, second) => small(tree, assigned, first, size) && small(tree, assigned, second, size),
         Node::Let(binds, body) => {
             tree[binds].iter().all(|&bind| matches!(bind, Bind::Val(var, init) if !assigned.contains(&var) && small(tree, assigned, init, size))) && small(tree, assigned, body, size)

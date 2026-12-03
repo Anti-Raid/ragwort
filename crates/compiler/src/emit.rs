@@ -14,6 +14,8 @@
 
 use ragwort_alloc::{Arena, CollectIn, Vec as AVec};
 use ragwort_types::gc::{Gc, Mutation, Value};
+use ragwort_types::string::Strings;
+use ragwort_types::table::Tables;
 use ragwort_types::vector::Vectors;
 use ragwort_vm::frame::{self, ARGS, MAX_PARAMS, Shape};
 use ragwort_vm::objects::{self, Bytecode, BytecodeFields, Closure, GuardTable, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
@@ -24,7 +26,7 @@ use crate::allocate::{self, LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
 use crate::ir::{Inlined, Origins, Site};
 use crate::l5::{self, Block, Captured, Code, Function, Program, Val};
-use crate::l6::{self, End, Inst, Kind};
+use crate::l6::{self, End, Inst, Kind, On};
 use crate::select;
 use crate::{CompileError, Prim, SlotOp};
 
@@ -104,6 +106,40 @@ impl<'a, 'gc> Module<'a, 'gc> {
         self.constants.push(value);
         self.index.insert(value.to_bits(), i);
         Ok(i)
+    }
+
+    /// Adds `keys` to the constant pool one after another, and returns the index of the first. If `equal` is set, a string is added as
+    /// the interned string with its characters. See `Op::SwitchKeys`.
+    fn keys(&mut self, keys: &[Value<'gc>], equal: bool) -> Result<u32, CompileError> {
+        let first = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
+        let strings = Strings::new(self.mc);
+        for &key in keys {
+            let mut key = key;
+            if equal && let Some(string) = strings.string(key) {
+                key = strings.intern(string).map_err(|_| CompileError::OutOfMemory)?.value();
+            }
+            self.constants.push(key);
+        }
+        u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
+        Ok(first)
+    }
+
+    /// Adds a frozen table that maps each of `keys` to one more than its position, and returns its index in the constant pool. A key
+    /// that the table already has keeps the position it has. See `Op::SwitchTable`.
+    fn table(&mut self, keys: &[Value<'gc>]) -> Result<u32, CompileError> {
+        let mc = self.mc;
+        let table = Tables::new(mc).make().map_err(|_| CompileError::OutOfMemory)?;
+        for (position, &key) in keys.iter().enumerate() {
+            if table.get(mc, key).map_err(|_| CompileError::OutOfMemory)?.is_some() {
+                continue;
+            }
+            let entry = i64::try_from(position + 1).ok().and_then(Value::fixnum).ok_or(CompileError::TooManyConstants)?;
+            table.set(mc, key, entry).map_err(|_| CompileError::OutOfMemory)?;
+        }
+        table.freeze(mc)?;
+        let index = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
+        self.constants.push(table.value(mc));
+        Ok(index)
     }
 
     /// Returns the index of host function `def` in the host table of the owning module. Returns `CompileError::UnknownHost` if the table does not contain `def`.
@@ -200,6 +236,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
             fence: 0,
             starts: arena.vec_of(0, selected.blocks.len()),
             jumps: arena.vec(),
+            entries: arena.vec(),
             closure_constants: HashMap::default(),
         };
         if let Some(dst) = places.spill {
@@ -218,7 +255,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
         for (i, &block) in selected.order.iter().enumerate() {
             emitter.block(block, selected.order.get(i + 1).copied())?;
         }
-        let Emitter { mut ops, mut starts, mut jumps, mut sited, .. } = emitter;
+        let Emitter { mut ops, mut starts, mut jumps, mut sited, mut entries, .. } = emitter;
         let hint_keys = selected.hints.as_slice();
         // A jump to a block that starts with a jump goes on to the target of that jump. Such a block is left when its moves collapse to no-ops.
         let mut onward = arena.vec_of(None, ops.len() + 1);
@@ -252,8 +289,15 @@ impl<'a, 'gc> Module<'a, 'gc> {
             for guard in &function.guards {
                 targeted[starts[guard.handler.0 as usize]] = true;
             }
+            let mut entry = arena.vec_of(false, ops.len() + 1);
+            for &at in entries.iter() {
+                entry[at] = true;
+            }
             let mut removed = 0;
             for &(at, to) in jumps.iter() {
+                if entry[at] {
+                    continue;
+                }
                 let next = starts[to.0 as usize] == at + 1 && matches!(ops[at], Op::Jump { .. } | Op::JumpIfFalse { .. });
                 // A jump after a jump or a return is reached only by a jump to it.
                 let unreached = at > 0 && !targeted[at] && matches!(ops[at], Op::Jump { .. }) && matches!(ops[at - 1], Op::Jump { .. } | Op::Return { .. });
@@ -276,6 +320,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
             ops = ops.into_iter().enumerate().filter(|(i, _)| !gone[*i]).map(|(_, op)| op).collect();
             starts.iter_mut().for_each(|start| *start = moved[*start]);
             sited.iter_mut().for_each(|(pc, _)| *pc = moved[*pc]);
+            entries.iter_mut().for_each(|at| *at = moved[*at]);
             jumps = jumps.into_iter().filter(|(at, _)| !gone[*at]).map(|(at, to)| (moved[at], to)).collect_in(arena);
         }
         for (at, to) in jumps {
@@ -378,6 +423,8 @@ struct Emitter<'m, 'a, 't, 'gc> {
     starts: AVec<'t, usize>,
     /// Jump instructions with unresolved target offsets, patched once all block start positions are determined.
     jumps: AVec<'t, (usize, Block)>,
+    /// The positions of the jumps that are entries of a switch's table. See [`Op::Switch`]. They stay where they are.
+    entries: AVec<'t, usize>,
     /// The values that hold constant closures, with the index of each closure in the constant pool.
     closure_constants: HashMap<Val, u32>,
 }
@@ -681,7 +728,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
     }
 
     /// Emits bytecode for block terminator `end`. If the target block matches `next`, redundant jumps can fall through.
-    fn end(&mut self, end: &End<'t>, next: Option<usize>) -> Result<(), CompileError> {
+    fn end(&mut self, end: &End<'t, 'gc>, next: Option<usize>) -> Result<(), CompileError> {
         match *end {
             End::Return(value) => {
                 // If the last instruction of this block loaded the returned value from the accumulator, drop the load and return the accumulator with `Op::ReturnReceived`. The result of the call is then returned unchanged, even if it is several values.
@@ -714,6 +761,32 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 let test = self.read(test, 0);
                 self.jump(Op::JumpIfFalse { test, offset: 0 }, other);
                 self.go(then, next);
+            }
+            End::Switch { index, on, targets, default } => {
+                let index = self.read(index, 0);
+                let op = match on {
+                    On::From(low) => Op::Switch { index, low, count: u32::try_from(targets.len()).expect("a switch has fewer than 2^32 targets") },
+                    On::Variant(kind) => {
+                        let count = u16::try_from(targets.len()).expect("a switch on a variant has fewer than 2^16 targets");
+                        Op::SwitchVariant { value: index, count, kind: self.module.constant(kind)? }
+                    }
+                    On::Of(keys, equal) => {
+                        let count = u8::try_from(targets.len()).expect("a switch compares fewer than 256 keys");
+                        Op::SwitchKeys { value: index, count, equal, keys: self.module.keys(keys, equal)? }
+                    }
+                    On::Table(keys, equal) => Op::SwitchTable { value: index, equal, table: self.module.table(keys)? },
+                };
+                self.ops.push(op);
+                // The table of `Op::SwitchTable` starts with the default. The others end with it.
+                let (first, last) = if let On::Table(..) = on {
+                    (Some(default), None)
+                } else {
+                    (None, Some(default))
+                };
+                for &target in first.iter().chain(targets).chain(last.iter()) {
+                    self.entries.push(self.ops.len());
+                    self.jump(Op::Jump { offset: 0 }, target);
+                }
             }
             End::BranchPrim { intrinsic, args, then, other, branch_if, .. } => {
                 let (target, fall) = if branch_if {

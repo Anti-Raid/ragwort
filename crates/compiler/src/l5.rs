@@ -12,6 +12,10 @@
 //! position. In contrast, intrinsics and memory reads cannot capture continuations; in tail position, they
 //! are lowered into an instruction followed by an explicit [`End::Return`].
 //!
+//! A chain of tests of one value against constants, as in `(if (eq? x 0) a (if (eq? x 1) b (if (memv x '(2 3)) c d)))`, becomes
+//! one [`End::Switch`]. The VM then jumps by a table to the arm. A chain of fewer than [`MIN_ARMS`] keys stays a chain of branches.
+//! See [`Builder::chain`]. A switch node always becomes an [`End::Switch`].
+//!
 //! A guard becomes blocks of its own. The block before it ends with [`End::Guard`], which goes on to the first block of the body.
 //! Every block that the body's code is in is marked with the guard (see [`BlockData::guard`]). The handler is a block that only the
 //! block before the guard goes to. It starts with [`Inst::Caught`], which receives the raised value. The VM goes there when a raise
@@ -26,7 +30,10 @@ use std::fmt;
 use std::iter;
 
 use ragwort_alloc::{Arena, CollectIn, Vec};
-use ragwort_types::gc::Value;
+use ragwort_types::gc::{Mutation, Value};
+use ragwort_types::pair::Pairs;
+use ragwort_types::string::Strings;
+use ragwort_types::symbol::{Keyword, Symbol};
 
 use crate::hash::{HashMap, HashSet};
 
@@ -110,7 +117,7 @@ pub(crate) struct BlockData<'a, 'gc> {
     pub(crate) insts: Vec<'a, Inst<'a, 'gc>>,
     /// The source site of each instruction, parallel to `insts`: a site number of the compilation's `Sites`, or 0.
     pub(crate) sites: std::vec::Vec<u32>,
-    pub(crate) end: End<'a>,
+    pub(crate) end: End<'a, 'gc>,
     /// The source site of `end`.
     pub(crate) end_site: u32,
     /// The innermost guard whose body the block is in, as an index of [`Function::guards`].
@@ -151,11 +158,14 @@ pub(crate) enum Captured {
     Upvalue(u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum End<'a> {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum End<'a, 'gc> {
     Jump(Block, Vec<'a, Val>),
     /// Branches conditionally: jumps to `other` if `test` evaluates to a false value (`#f`, `#nil` or `#none`), otherwise jumps to `then`.
     Branch { test: Val, then: Block, other: Block },
+    /// Jumps to `targets[i]` if `keys` picks position `i` for `index`, and to `default` if they pick no position. No target takes
+    /// parameters.
+    Switch { index: Val, keys: Keys<'a, 'gc>, targets: Vec<'a, Block>, default: Block },
     Return(Val),
     TailCall { f: Val, args: Vec<'a, Val> },
     /// A VM request or host function invocation occurring in tail position.
@@ -163,6 +173,20 @@ pub(crate) enum End<'a> {
     /// Starts a guard: goes on to `body`, the first block of its body. `handler` is the guard's handler. It is a successor of
     /// this block only.
     Guard { body: Block, handler: Block },
+}
+
+/// How an [`End::Switch`] picks a target for its index.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Keys<'a, 'gc> {
+    /// The fixnum `low + i` picks target `i`.
+    From(i16),
+    /// The value `keys[i]` picks target `i`. The keys are fixnums, characters, symbols, keywords and strings. If `equal` is set, a string
+    /// picks the target of a string key with its characters, as `equal?` compares them. Otherwise only the key itself picks it. The
+    /// index is compared with each key in turn.
+    Of { keys: Vec<'a, Value<'gc>>, equal: bool },
+    /// Picks the targets as [`Keys::Of`] does, by looking the index up in a table of the keys. If `equal` is not set, each string key
+    /// is an interned string.
+    Table { keys: Vec<'a, Value<'gc>>, equal: bool },
 }
 
 impl Inst<'_, '_> {
@@ -219,15 +243,16 @@ impl Inst<'_, '_> {
     }
 }
 
-impl End<'_> {
-    pub(crate) fn successors(&self) -> impl Iterator<Item = Block> + use<> {
-        let to = match self {
-            End::Jump(to, _) => [Some(*to), None],
-            End::Branch { then, other, .. } => [Some(*then), Some(*other)],
-            End::Guard { body, handler } => [Some(*body), Some(*handler)],
-            End::Return(_) | End::TailCall { .. } | End::TailPrim { .. } => [None, None],
+impl End<'_, '_> {
+    pub(crate) fn successors(&self) -> impl Iterator<Item = Block> + '_ {
+        let (to, table) = match self {
+            End::Jump(to, _) => ([Some(*to), None], &[][..]),
+            End::Branch { then, other, .. } => ([Some(*then), Some(*other)], &[][..]),
+            End::Guard { body, handler } => ([Some(*body), Some(*handler)], &[][..]),
+            End::Switch { targets, default, .. } => ([None, Some(*default)], targets.as_slice()),
+            End::Return(_) | End::TailCall { .. } | End::TailPrim { .. } => ([None, None], &[][..]),
         };
-        to.into_iter().flatten()
+        table.iter().copied().chain(to.into_iter().flatten())
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -240,7 +265,7 @@ impl End<'_> {
     pub(crate) fn each_use(&self, mut visit: impl FnMut(Val)) {
         match self {
             End::Jump(_, args) | End::TailPrim { args, .. } => args.iter().for_each(|&value| visit(value)),
-            End::Branch { test, .. } | End::Return(test) => visit(*test),
+            End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) => visit(*test),
             End::TailCall { f: callee, args } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
             End::Guard { .. } => {}
         }
@@ -250,7 +275,7 @@ impl End<'_> {
     pub(crate) fn each_use_mut(&mut self, mut visit: impl FnMut(&mut Val)) {
         match self {
             End::Jump(_, args) | End::TailPrim { args, .. } => args.iter_mut().for_each(visit),
-            End::Branch { test, .. } | End::Return(test) => visit(test),
+            End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) => visit(test),
             End::TailCall { f: callee, args } => iter::once(callee).chain(args).for_each(visit),
             End::Guard { .. } => {}
         }
@@ -261,16 +286,16 @@ impl End<'_> {
 ///
 /// Each function is lowered independently by its own [`Builder`]. Closures are lowered in a stack-oriented,
 /// bottom-up order, with nested closure functions emitted ahead of the functions enclosing them.
-pub(crate) fn lower<'a, 'id, 'gc>(arena: &'a Arena, tree: &L4<'id, 'gc>, root: Id<'id>) -> Result<Program<'a, 'gc>, CompileError> {
+pub(crate) fn lower<'a, 'id, 'gc>(arena: &'a Arena, mc: &Mutation<'gc>, tree: &L4<'id, 'gc>, root: Id<'id>) -> Result<Program<'a, 'gc>, CompileError> {
     let top = Formals { params: &[], optional: 0, refused: 0, rest: None };
-    let mut stack = vec![Builder::new(arena, tree, None, top, 0, root)];
+    let mut stack = vec![Builder::new(arena, mc, tree, None, top, 0, root)];
     let mut functions = std::vec::Vec::new();
     loop {
         let builder = stack.last_mut().expect("lowering until the code is done");
         if let Some((fun, upvalues)) = builder.run()? {
             let clos = tree[fun];
             let formals = Formals { params: &tree[clos.params], optional: clos.optional, refused: clos.refused, rest: clos.rest };
-            stack.push(Builder::new(arena, tree, Some(clos.id), formals, upvalues, clos.body));
+            stack.push(Builder::new(arena, mc, tree, Some(clos.id), formals, upvalues, clos.body));
             continue;
         }
         let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
@@ -311,7 +336,7 @@ struct Building<'a, 'gc> {
     params: Vec<'a, Val>,
     insts: Vec<'a, Inst<'a, 'gc>>,
     sites: std::vec::Vec<u32>,
-    end: Option<End<'a>>,
+    end: Option<End<'a, 'gc>>,
     end_site: u32,
     guard: Option<u32>,
 }
@@ -337,6 +362,7 @@ struct Join<'a> {
 
 struct Builder<'a, 't, 'id, 'gc> {
     arena: &'a Arena,
+    mc: &'t Mutation<'gc>,
     tree: &'t L4<'id, 'gc>,
     id: Option<u32>,
     params: Vec<'a, Val>,
@@ -361,7 +387,7 @@ struct Builder<'a, 't, 'id, 'gc> {
     groups: std::vec::Vec<std::vec::Vec<Var>>,
     this: Val,
     /// The stack of remaining lowering tasks to execute, processed in LIFO order (next task at the top).
-    todo: std::vec::Vec<Task<'a, 'id>>,
+    todo: std::vec::Vec<Task<'a, 'id, 'gc>>,
     /// The source site of the expression being lowered. Instructions built for the expression are recorded with this site.
     site: u32,
     /// The SSA value produced by the most recently lowered expression, or `None` if control diverged
@@ -378,13 +404,19 @@ struct Builder<'a, 't, 'id, 'gc> {
 
 /// A step in lowering a function: either initiating lowering of an expression or continuing execution
 /// using the result left in [`Builder::ret`].
-enum Task<'a, 'id> {
+enum Task<'a, 'id, 'gc> {
     Expr(Id<'id>, Ctx),
     /// Lowers the branches of an `if` expression after its condition test has been evaluated.
     Test { then: Id<'id>, other: Id<'id>, ctx: Ctx },
     /// Lowers the `else` branch (`other`) after the `then` branch has been lowered, restoring the
     /// mutated variable bindings to their state before the conditional.
     Then { other: Id<'id>, ctx: Ctx, b: Block, vars: std::vec::Vec<Var>, before: std::vec::Vec<Val> },
+    /// Lowers a chain of tests as one switch, after the value it tests has been evaluated. See [`Builder::chain`].
+    Switch { chain: Chain<'id, 'gc>, ctx: Ctx },
+    /// Goes on with the arms of a switch. `at` arms are lowered. Each arm is merged with the arms after it as the `then` arm of an `if`
+    /// is merged with its `else` arm, so the arms make the blocks of a chain of `if` expressions. `vars` and `before` are as for
+    /// [`Task::Then`].
+    Arms { arms: std::vec::Vec<(Id<'id>, Block)>, at: usize, default: (Id<'id>, Block), ctx: Ctx, vars: std::vec::Vec<Var>, before: std::vec::Vec<Val> },
     /// Merges the control flow of both arms of an `if` expression, reconciling their return values
     /// and any updated local variable bindings.
     Else { x: Option<Val>, end_a: Block, env_a: std::vec::Vec<Val>, vars: std::vec::Vec<Var> },
@@ -418,6 +450,48 @@ enum Task<'a, 'id> {
     /// Manages mutually recursive closures for `funs` bound to `dsts`, tracking compiled function
     /// codes and environment captures as each closure is lowered.
     Closures { funs: std::vec::Vec<Fun<'id>>, dsts: Vec<'a, Val>, codes: Vec<'a, Code<'a>>, captures: Option<Vec<'a, Captured>> },
+}
+
+/// The least number of keys in a chain that [`Builder::chain`] makes a switch of. With fewer, the branches cost less than the switch.
+const MIN_ARMS: usize = 3;
+
+/// The most constants that one `memv` test of a chain may hold. A longer list ends the chain.
+const MAX_LISTED: usize = 256;
+
+/// The most keys of a switch that compares its index with each key, as [`Keys::Of`] does. A switch with more keys looks its index up
+/// in a table, as [`Keys::Table`] does.
+const MAX_SCANNED: usize = 8;
+
+/// The most keys of a switch of [`Keys::Of`]. A chain with more keys that cannot be a [`Keys::Table`] stays branches.
+const MAX_KEYS: usize = 255;
+
+/// A chain of tests of one value against constants, found by [`Builder::chain`].
+struct Chain<'id, 'gc> {
+    /// The arm of each test, in order.
+    arms: std::vec::Vec<Id<'id>>,
+    /// Each constant that a test holds for, and the position in `arms` of the first test that holds for it.
+    keys: std::vec::Vec<(Value<'gc>, usize)>,
+    /// Whether the tests compare strings by their characters, as `equal?` does. `None` while no key is a string.
+    equal: Option<bool>,
+    /// The arm that runs when no test holds.
+    default: Id<'id>,
+}
+
+/// Returns the first fixnum and the size of a table for `keys`, if they are fixnums that fill at least half of it. The first fixnum
+/// must fit an `i16`.
+fn dense(keys: &[(Value<'_>, usize)]) -> Option<(i16, usize)> {
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for &(key, _) in keys {
+        let key = key.as_fixnum()?;
+        low = low.min(key);
+        high = high.max(key);
+    }
+    let size = usize::try_from(high.checked_sub(low)?.checked_add(1)?).ok()?;
+    if size > 2 * keys.len() {
+        return None;
+    }
+    Some((i16::try_from(low).ok()?, size))
 }
 
 /// Tracks the remaining bindings of a `let` expression starting at index `i`, followed by its body.
@@ -476,7 +550,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         dst
     }
 
-    fn end(&mut self, end: End<'a>) {
+    fn end(&mut self, end: End<'a, 'gc>) {
         let site = self.site;
         let block = self.building();
         debug_assert!(block.end.is_none(), "a block ends once");
@@ -515,11 +589,12 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         }
     }
 
-    fn new(arena: &'a Arena, tree: &'t L4<'id, 'gc>, id: Option<u32>, formals: Formals<'_>, upvalues: u32, body: Id<'id>) -> Self {
+    fn new(arena: &'a Arena, mc: &'t Mutation<'gc>, tree: &'t L4<'id, 'gc>, id: Option<u32>, formals: Formals<'_>, upvalues: u32, body: Id<'id>) -> Self {
         let mut sets = HashSet::default();
         sets_in(tree, body, &mut sets);
         let mut builder = Builder {
             arena,
+            mc,
             tree,
             id,
             params: arena.vec(),
@@ -593,6 +668,61 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                     self.todo.push(Task::Expr(other, ctx));
                 }
                 Task::Else { x: value_a, end_a, env_a, vars } => self.meet(value_a, end_a, &env_a, &vars),
+                Task::Switch { chain, ctx } => {
+                    let Some(index) = self.ret else { continue };
+                    let mut arms = std::vec::Vec::with_capacity(chain.arms.len());
+                    for &arm in &chain.arms {
+                        arms.push((arm, self.block(arena.vec())));
+                    }
+                    let default = (chain.default, self.block(arena.vec()));
+                    let (keys, targets) = match dense(&chain.keys) {
+                        Some((low, size)) => {
+                            let mut targets = arena.vec_of(default.1, size);
+                            for &(key, arm) in &chain.keys {
+                                let slot = key.as_fixnum().and_then(|key| usize::try_from(key - i64::from(low)).ok()).expect("a key of a dense table is in it");
+                                targets[slot] = arms[arm].1;
+                            }
+                            (Keys::From(low), targets)
+                        }
+                        None => {
+                            let mut keys = arena.vec();
+                            let mut targets = arena.vec();
+                            for &(key, arm) in &chain.keys {
+                                keys.push(key);
+                                targets.push(arms[arm].1);
+                            }
+                            let equal = chain.equal.unwrap_or(false);
+                            let keys = if keys.len() > MAX_SCANNED && self.tabled(&keys, equal) {
+                                Keys::Table { keys, equal }
+                            } else {
+                                Keys::Of { keys, equal }
+                            };
+                            (keys, targets)
+                        }
+                    };
+                    self.end(End::Switch { index, keys, targets, default: default.1 });
+                    let vars = self.assigned.clone();
+                    let before = self.snapshot(vars.len());
+                    self.todo.push(Task::Arms { arms, at: 0, default, ctx, vars, before });
+                }
+                Task::Arms { arms, at, default, ctx, vars, before } => {
+                    if at > 0 {
+                        let (value_a, end_a, env_a) = (self.ret, self.cur, self.snapshot(vars.len()));
+                        self.restore(&vars, &before);
+                        self.todo.push(Task::Else { x: value_a, end_a, env_a, vars: vars.clone() });
+                    }
+                    match arms.get(at) {
+                        Some(&(arm, block)) => {
+                            self.cur = block;
+                            self.todo.push(Task::Arms { arms, at: at + 1, default, ctx, vars, before });
+                            self.todo.push(Task::Expr(arm, ctx));
+                        }
+                        None => {
+                            self.cur = default.1;
+                            self.todo.push(Task::Expr(default.0, ctx));
+                        }
+                    }
+                }
                 Task::Caught { var, winders, handler, block, outer, ctx, vars, before, pinned } => {
                     self.guard = outer;
                     self.entered.pop();
@@ -711,15 +841,148 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         codes.push(Code { function, captures: captures.take().expect("captured before its code was lowered") });
     }
 
+    /// Returns the chain of tests that starts at the `if` expression `expr`, if it is one, and the reference to the value that it tests.
+    ///
+    /// A chain is a nest of `if` expressions, each in the `else` arm of the one before. The test of each is `(eq? x k)`, `(eqv? x k)`
+    /// or `(equal? x k)`, or `(memq x '(k ...))`, `(memv x '(k ...))` or `(member x '(k ...))`. Each `k` is a fixnum, a character, a
+    /// symbol, a keyword or a string. `x` is the same reference in every test. Such a test holds exactly when `x` is one of its
+    /// constants, so a switch on `x` picks the same arm. Nothing runs between the tests, so `x` does not change. A constant that an
+    /// earlier test holds for is left out of a later test, because the earlier test picks it. A test that holds for no constant left
+    /// ends the chain.
+    ///
+    /// For each constant but a string, the three comparisons agree: `x` is that constant. A string is compared by its characters by
+    /// `equal?` and `member`, and is only itself for the others. So the tests of strings must all compare in the same way. A test that
+    /// compares them in the other way ends the chain.
+    ///
+    /// The chain must test [`MIN_ARMS`] constants. They must be fixnums that fill at least half of a table, at most [`MAX_KEYS`]
+    /// constants, or constants that a table can look up. See [`Builder::tabled`].
+    fn chain(&self, expr: Id<'id>) -> Option<(Id<'id>, Chain<'id, 'gc>)> {
+        let tree = self.tree;
+        let mut value = None;
+        let mut chain = Chain { arms: std::vec::Vec::new(), keys: std::vec::Vec::new(), equal: None, default: expr };
+        let mut constants = std::vec::Vec::new();
+        while let Node::If(test, then, other) = tree[chain.default] {
+            constants.clear();
+            let Some((reference, equal)) = self.tested(test, &mut constants) else { break };
+            let other_value = value.is_some_and(|value| !matches!((tree[value], tree[reference]), (Node::Ref(first), Node::Ref(second)) if first == second));
+            if other_value {
+                break;
+            }
+            let strings = Strings::new(self.mc);
+            if constants.iter().any(|&constant| strings.string(constant).is_some()) {
+                if chain.equal.is_some_and(|before| before != equal) {
+                    break;
+                }
+                chain.equal = Some(equal);
+            }
+            let arm = chain.arms.len();
+            let before = chain.keys.len();
+            for &key in &constants {
+                if !chain.keys.iter().any(|&(seen, _)| seen == key) {
+                    chain.keys.push((key, arm));
+                }
+            }
+            if chain.keys.len() == before {
+                break;
+            }
+            value = Some(reference);
+            chain.arms.push(then);
+            chain.default = other;
+        }
+        if chain.keys.len() < MIN_ARMS {
+            return None;
+        }
+        if dense(&chain.keys).is_none() && chain.keys.len() > MAX_KEYS {
+            let mut keys = std::vec::Vec::with_capacity(chain.keys.len());
+            for &(key, _) in &chain.keys {
+                keys.push(key);
+            }
+            if !self.tabled(&keys, chain.equal.unwrap_or(false)) {
+                return None;
+            }
+        }
+        Some((value?, chain))
+    }
+
+    /// Returns whether a table of `keys` can pick the targets of a switch, as [`Keys::Table`] does. A table compares strings by their
+    /// characters. So if `equal` is not set, each string key must be an interned string: no other string is then that key.
+    fn tabled(&self, keys: &[Value<'gc>], equal: bool) -> bool {
+        if equal {
+            return true;
+        }
+        let strings = Strings::new(self.mc);
+        keys.iter().all(|&key| strings.string(key).is_none_or(|string| strings.is_interned(string)))
+    }
+
+    /// Returns the reference of `test` if it is a test of [`Builder::chain`], and whether it compares strings by their characters.
+    /// Pushes the constants it holds for onto `constants`.
+    fn tested(&self, test: Id<'id>, constants: &mut std::vec::Vec<Value<'gc>>) -> Option<(Id<'id>, bool)> {
+        let tree = self.tree;
+        let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = tree[test] else { return None };
+        let &[first, second] = &tree[args] else { return None };
+        let equal = matches!(intrinsic, Intrinsic::Equal | Intrinsic::Member);
+        match (intrinsic, tree[first], tree[second]) {
+            (Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal, Node::Ref(_), Node::Quote(constant)) => {
+                constants.push(self.key(constant)?);
+                Some((first, equal))
+            }
+            (Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal, Node::Quote(constant), Node::Ref(_)) => {
+                constants.push(self.key(constant)?);
+                Some((second, equal))
+            }
+            (Intrinsic::Memq | Intrinsic::Memv | Intrinsic::Member, Node::Ref(_), Node::Quote(list)) => {
+                let pairs = Pairs::new(self.mc);
+                let length = usize::try_from(pairs.list_len(list)?).ok()?;
+                if length > MAX_LISTED {
+                    return None;
+                }
+                for element in pairs.elements(list) {
+                    constants.push(self.key(element)?);
+                }
+                Some((first, equal))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `constant` if it can be a key of a chain: a fixnum, a character, a symbol, a keyword or a string.
+    fn key(&self, constant: Value<'gc>) -> Option<Value<'gc>> {
+        let mc = self.mc;
+        let keyed = constant.as_fixnum().is_some() || constant.as_char().is_some() || Symbol::of(constant).is_some() || Keyword::of(constant).is_some() || Strings::new(mc).string(constant).is_some();
+        if keyed {
+            Some(constant)
+        } else {
+            None
+        }
+    }
+
     /// Initiates lowering of `expr`. If `ctx` requests a value and control flows through, the resulting
     /// SSA value will be delivered to the subsequent task on the work stack.
     fn start(&mut self, expr: Id<'id>, ctx: Ctx) -> Result<(), CompileError> {
         self.ret = None;
         match (self.tree[expr], ctx) {
-            (Node::If(test, then, other), _) => {
-                self.todo.push(Task::Test { then, other, ctx });
-                self.todo.push(Task::Expr(test, Ctx::Value));
+            // A switch always jumps by a table, however many arms it has.
+            (Node::Switch(index, arms, other), _) => {
+                let tree = self.tree;
+                let arms = tree[arms].to_vec();
+                let mut keys = std::vec::Vec::with_capacity(arms.len());
+                for position in 0..arms.len() {
+                    let key = i64::try_from(position).ok().and_then(Value::fixnum).expect("an arm's position is a fixnum");
+                    keys.push((key, position));
+                }
+                self.todo.push(Task::Switch { chain: Chain { arms, keys, equal: None, default: other }, ctx });
+                self.todo.push(Task::Expr(index, Ctx::Value));
             }
+            (Node::If(test, then, other), _) => match self.chain(expr) {
+                Some((value, chain)) => {
+                    self.todo.push(Task::Switch { chain, ctx });
+                    self.todo.push(Task::Expr(value, Ctx::Value));
+                }
+                None => {
+                    self.todo.push(Task::Test { then, other, ctx });
+                    self.todo.push(Task::Expr(test, Ctx::Value));
+                }
+            },
             (Node::Seq(first, second), _) => {
                 self.todo.push(Task::Seq(second, ctx));
                 self.effect(first);
@@ -1105,7 +1368,7 @@ fn makes_calls<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
 /// relative to other pure expressions.
 pub(crate) fn reorderable<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
     tree.frame(expr).all(|id| match tree[id] {
-        Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::If(..) | Node::Seq(..) => true,
+        Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::If(..) | Node::Switch(..) | Node::Seq(..) => true,
         Node::Let(binds, _) => tree[binds].iter().all(|bind| matches!(bind, Bind::Val(..))),
         Node::Intrinsic(Prim::Host(host), _) => host.purity.is_reorderable(),
         Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _), _) => true,
@@ -1235,7 +1498,7 @@ pub(crate) fn verify_function(checked: &Function<'_, '_>, before: &[Function<'_,
                 End::Jump(_, args) if args.len() != target.params.len() => {
                     return Err(format!("b{block_index} jumps to {to} with {} values, not {}", args.len(), target.params.len()));
                 }
-                End::Branch { .. } | End::Guard { .. } if !target.params.is_empty() => return Err(format!("b{block_index} branches to {to}, which takes parameters")),
+                End::Branch { .. } | End::Guard { .. } | End::Switch { .. } if !target.params.is_empty() => return Err(format!("b{block_index} branches to {to}, which takes parameters")),
                 _ => {}
             }
         }
@@ -1557,6 +1820,32 @@ impl<'a, 'gc> Function<'a, 'gc> {
             match &block.end {
                 End::Jump(to, operands) => writeln!(formatter, "  jump {to}({})", Vals(operands))?,
                 End::Branch { test, then, other } => writeln!(formatter, "  branch {test} {then} {other}")?,
+                End::Switch { index, keys: on, targets, default } => {
+                    write!(formatter, "  switch {index}")?;
+                    if let Keys::Table { .. } = on {
+                        write!(formatter, " table")?;
+                    }
+                    match on {
+                        Keys::From(0) => {}
+                        Keys::From(low) => write!(formatter, " from {low}")?,
+                        Keys::Of { keys, equal } | Keys::Table { keys, equal } => {
+                            let compared = if *equal {
+                                "equal"
+                            } else {
+                                "eqv"
+                            };
+                            write!(formatter, " {compared}")?;
+                            for key in keys {
+                                write!(formatter, " {}", Constant(key))?;
+                            }
+                            write!(formatter, " to")?;
+                        }
+                    }
+                    for target in targets {
+                        write!(formatter, " {target}")?;
+                    }
+                    writeln!(formatter, " else {default}")?
+                }
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
                 End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", args(operands))?,
                 End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", spread(*applied), PrimName(*prim), args(operands))?,

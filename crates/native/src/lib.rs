@@ -21,6 +21,7 @@
 //! (%call-host name arg ...)
 //! (%loop name body ...)   (%block name body ...)
 //! (%break name)   (%break name value)   (%continue name)
+//! (%switch index arm ...)   (%switch index arm ... #:else default)
 //! (%begin form ...)
 //! (%define-syntax name transformer)
 //! (%syntax-rules (literal ...) (pattern template) ...)
@@ -86,6 +87,13 @@
 //!   (%block return
 //!     (%if (%intrinsic null? items) (%break return 'empty) #f)
 //!     (%intrinsic car items)))
+//! ```
+//!
+//! `%switch` evaluates `index`. If it is the fixnum `k`, and there are more than `k` arms, it evaluates arm `k`. Otherwise it
+//! evaluates `default`, or has the value `#<void>` if there is none. The VM always jumps to the arm by a table:
+//!
+//! ```text
+//! (%switch op 'nop 'push 'pop #:else 'bad)
 //! ```
 //!
 //! `%call-host` calls one of the [`HostDef`]s that the code was loaded with. Only native ragwort

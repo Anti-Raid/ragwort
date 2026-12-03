@@ -197,6 +197,49 @@ const SUM: &[Op] = &[
     Op::Return { src: 3 },
 ];
 
+/// `(lambda (n) (case n [(0) 10] [(1) 20] [(2) 30] [else 99]))` as a jump table.
+const PICK: &[Op] = &[
+    Op::Switch { index: 1, low: 0, count: 3 },
+    Op::Jump { offset: 3 },
+    Op::Jump { offset: 4 },
+    Op::Jump { offset: 5 },
+    Op::Jump { offset: 6 },
+    Op::LoadConst { dst: 3, index: 0 },
+    Op::Return { src: 3 },
+    Op::LoadConst { dst: 3, index: 1 },
+    Op::Return { src: 3 },
+    Op::LoadConst { dst: 3, index: 2 },
+    Op::Return { src: 3 },
+    Op::LoadConst { dst: 3, index: 3 },
+    Op::Return { src: 3 },
+];
+
+#[test]
+fn switches_jump_by_their_table() {
+    for (arg, want) in [(0, 10), (1, 20), (2, 30), (3, 99), (-1, 99), (1 << 40, 99)] {
+        assert_eq!(call(&[10, 20, 30, 99], &[(1, &[], PICK)], &[arg]), Ok(vec![want]), "{arg}");
+    }
+    // Each entry of the table must be a jump.
+    let broken = [Op::Switch { index: 1, low: 0, count: 1 }, Op::Return { src: 1 }, Op::Return { src: 1 }];
+    assert_eq!(call(&[], &[(1, &[], &broken)], &[0]), Err(Fault::Malformed));
+    let short = [Op::Switch { index: 1, low: 0, count: 1 }, Op::Jump { offset: 0 }];
+    assert_eq!(call(&[], &[(1, &[], &short)], &[5]), Err(Fault::Malformed));
+    // A table can start at another fixnum, negative or not.
+    let mut low = PICK.to_vec();
+    for start in [-2, 100] {
+        low[0] = Op::Switch { index: 1, low: start, count: 3 };
+        for (arg, want) in [(start, 10), (start + 1, 20), (start + 2, 30), (start + 3, 99), (start - 1, 99)] {
+            assert_eq!(call(&[10, 20, 30, 99], &[(1, &[], &low)], &[i64::from(arg)]), Ok(vec![want]), "{start} {arg}");
+        }
+    }
+    // A table of keys takes the entry of the key that the value is. The keys are the constants 7, -3 and 1000.
+    let mut keyed = PICK.to_vec();
+    keyed[0] = Op::SwitchKeys { value: 1, count: 3, equal: false, keys: 4 };
+    for (arg, want) in [(7, 10), (-3, 20), (1000, 30), (0, 99), (8, 99)] {
+        assert_eq!(call(&[10, 20, 30, 99, 7, -3, 1000], &[(1, &[], &keyed)], &[arg]), Ok(vec![want]), "{arg}");
+    }
+}
+
 #[test]
 fn deep_recursion_crosses_segments() {
     assert_eq!(call(&[0, -1], &[(1, &[], SUM)], &[10_000]), Ok(vec![50_005_000]));

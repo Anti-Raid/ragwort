@@ -80,7 +80,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::ir::{Origins, Sites, Supply};
 use crate::ir::l1::{Fun, Function, Id, L1, Node};
 use crate::keyword::{self, CallShape};
-use crate::module::{Binding, Import, Inline, Target, Unit};
+use crate::module::{Binding, Import, Inline, Target, Unit, interned};
 use crate::structs::Call;
 use crate::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Unfolded, Var};
 
@@ -443,7 +443,7 @@ impl Escapes {
     fn jumps(&self, init: &Core<'_>, spot: Spot) -> bool {
         match init {
             Core::Unfolded(unfolded) => self.jumps(&unfolded.body, spot),
-            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_) => true,
+            Core::If(..) | Core::Switch(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_) => true,
             Core::App(function, ..) => match &**function {
                 Core::Ref(Place::Local(var)) => *var == self.escape,
                 Core::Letrec(binds, _) => self.group(binds, spot).is_some(),
@@ -488,6 +488,11 @@ impl Escapes {
                     todo.push((body, spot));
                 }
                 Core::If(test, consequent, other) => todo.extend([(&**test, spot.value()), (&**consequent, spot), (&**other, spot)]),
+                Core::Switch(index, arms, other) => {
+                    todo.push((&**index, spot.value()));
+                    todo.extend(arms.iter().map(|arm| (arm, spot)));
+                    todo.push((&**other, spot));
+                }
                 Core::Let(binds, body) => {
                     for (_, init) in binds {
                         let init_spot = if matches!(spot, Spot::Statement(_)) && self.jumps(init, spot) {
@@ -655,6 +660,11 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 then.extend([Task::Expr(&guard.body), Task::Expr(&guard.handler)]);
             }
             Core::If(test, consequent, other) => then.extend([Task::Expr(test), Task::Expr(consequent), Task::Expr(other)]),
+            Core::Switch(index, arms, other) => {
+                then.push(Task::Expr(index));
+                all(arms, then);
+                then.push(Task::Expr(other));
+            }
             Core::Let(binds, body) => {
                 for &(var, _) in binds {
                     self.reserve_var(var)?;
@@ -899,6 +909,11 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 let [test, consequent, other] = last(vals, 3)[..] else { unreachable!("an if has three parts") };
                 Node::If(test, consequent, other)
             }
+            Core::Switch(_, arms, _) => {
+                let parts = last(vals, arms.len() + 2);
+                let (index, arms, other) = (parts[0], &parts[1..parts.len() - 1], parts[parts.len() - 1]);
+                Node::Switch(index, self.tree.list(arms.iter().copied()), other)
+            }
             // The guard catches into a variable of its own, and the handler binds the guard's variable to it. So the variable that
             // the guard itself binds is never assigned, and a later pass never has to box it.
             Core::Guard(guard) => {
@@ -1054,6 +1069,11 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 vals.push(again);
             }
             Core::If(test, consequent, other) => then.extend([Task::Expr(test), Task::Tail(consequent, exit), Task::Tail(other, exit), Task::Make(core)]),
+            Core::Switch(index, arms, other) => {
+                then.push(Task::Expr(index));
+                then.extend(arms.iter().map(|arm| Task::Tail(arm, exit)));
+                then.extend([Task::Tail(other, exit), Task::Make(core)]);
+            }
             Core::Let(binds, body) => {
                 for &(var, _) in binds {
                     self.reserve_var(var)?;
@@ -1127,7 +1147,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     fn jumps(&self, core: &Core<'_>) -> bool {
         match core {
             Core::Unfolded(unfolded) => self.jumps(&unfolded.body),
-            Core::If(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_) => true,
+            Core::If(..) | Core::Switch(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_) => true,
             Core::App(function, ..) => match &**function {
                 Core::Ref(Place::Local(var)) => self.escapes.contains(var),
                 Core::Letrec(binds, _) => self.is_carried(binds),
@@ -1744,6 +1764,11 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 }
                 Core::SetGlobal(_, value, _) => todo.push(value),
                 Core::If(test, then, other) => todo.extend([&**test, &**then, &**other]),
+                Core::Switch(index, arms, other) => {
+                    todo.push(index);
+                    todo.extend(arms.iter());
+                    todo.push(other);
+                }
                 Core::Let(binds, body) | Core::Letrec(binds, body) => {
                     for (var, init) in binds {
                         vars = vars.max(var.0.saturating_add(1));
@@ -2069,6 +2094,14 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
         self.tree.add(Node::Quote(value))
     }
 
+    fn symbol(&mut self, name: &str, keyword: bool) -> Id<'id> {
+        let value = interned(self.mc, name, keyword);
+        if value.is_none() {
+            self.failed = true;
+        }
+        self.tree.add(Node::Quote(value.unwrap_or(Value::FALSE)))
+    }
+
     fn local(&mut self, var: Var) -> Id<'id> {
         self.tree.add(Node::Ref(var))
     }
@@ -2102,6 +2135,11 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
 
     fn branch(&mut self, test: Id<'id>, then: Id<'id>, other: Id<'id>) -> Id<'id> {
         self.tree.add(Node::If(test, then, other))
+    }
+
+    fn switch(&mut self, index: Id<'id>, arms: Vec<Id<'id>>, other: Id<'id>) -> Id<'id> {
+        let arms = self.tree.list(arms);
+        self.tree.add(Node::Switch(index, arms, other))
     }
 
     fn guard(&mut self, var: Var, traced: bool, body: Id<'id>, handler: Id<'id>) -> Id<'id> {
