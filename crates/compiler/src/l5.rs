@@ -1583,6 +1583,47 @@ fn verify_guards(checked: &Function<'_, '_>, preds: &[std::vec::Vec<usize>]) -> 
     Ok(())
 }
 
+/// The control flow of a function: the predecessors and the immediate dominator of each block, and the blocks that start loops.
+/// Passes that keep the jumps of a function as they are share one.
+pub(crate) struct Flow {
+    pub(crate) preds: std::vec::Vec<std::vec::Vec<usize>>,
+    pub(crate) idom: std::vec::Vec<usize>,
+    /// Whether each block is a loop's header: it dominates a block that goes to it.
+    pub(crate) headers: std::vec::Vec<bool>,
+}
+
+impl Flow {
+    /// Returns the flow of `function`, or `None` if a block can't be reached.
+    pub(crate) fn of(function: &Function<'_, '_>) -> Option<Self> {
+        let count = function.blocks.len();
+        let mut preds = vec![std::vec::Vec::new(); count];
+        for (index, block) in function.blocks.iter().enumerate() {
+            for to in block.end.successors() {
+                preds[to.0 as usize].push(index);
+            }
+        }
+        let idom = dominators(&function.blocks, &preds).ok()?;
+        let mut flow = Flow { preds, idom, headers: vec![false; count] };
+        for block in 0..count {
+            flow.headers[block] = flow.preds[block].iter().any(|&pred| flow.dominates(block, pred));
+        }
+        Some(flow)
+    }
+
+    /// Returns whether block `above` dominates block `below`.
+    pub(crate) fn dominates(&self, above: usize, mut below: usize) -> bool {
+        loop {
+            if below == above {
+                return true;
+            }
+            if below == 0 {
+                return false;
+            }
+            below = self.idom[below];
+        }
+    }
+}
+
 /// Computes the immediate dominator of each basic block using the iterative algorithm of Cooper, Harvey,
 /// and Kennedy. Returns an error if any block is unreachable from the entry block.
 pub(crate) fn dominators(blocks: &[BlockData<'_, '_>], preds: &[impl AsRef<[usize]>]) -> Result<std::vec::Vec<usize>, String> {

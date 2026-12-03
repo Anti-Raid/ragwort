@@ -164,8 +164,21 @@ macro_rules! language {
         )*
 
         /// Calls `callback` with a new empty table and a fresh lifetime brand.
+        #[allow(dead_code)]
         pub(crate) fn scope<'gc, R>(callback: impl for<'id> FnOnce($table<'id, 'gc>) -> R) -> R {
-            callback($table { nodes: Vec::new(), sites: Vec::new(), current: 0, $functions: Vec::new(), $($list: Vec::new(),)* })
+            scope_sized(crate::ir::Sizes::default(), callback)
+        }
+
+        /// Creates a table like [`scope`], with room for `sizes`.
+        #[allow(dead_code)]
+        pub(crate) fn scope_sized<'gc, R>(sizes: crate::ir::Sizes, callback: impl for<'id> FnOnce($table<'id, 'gc>) -> R) -> R {
+            callback($table {
+                nodes: Vec::with_capacity(sizes.nodes),
+                sites: Vec::with_capacity(sizes.nodes),
+                current: 0,
+                $functions: Vec::with_capacity(sizes.functions),
+                $($list: Vec::with_capacity(sizes.items),)*
+            })
         }
 
         fn count(number: usize) -> u32 {
@@ -173,6 +186,14 @@ macro_rules! language {
         }
 
         impl<'id, 'gc> $table<'id, 'gc> {
+            /// Returns how many nodes, functions and list elements the table holds.
+            #[allow(dead_code)]
+            pub(crate) fn sizes(&self) -> crate::ir::Sizes {
+                let mut items = 0;
+                $(items = items.max(self.$list.len());)*
+                crate::ir::Sizes { nodes: self.nodes.len(), functions: self.$functions.len(), items }
+            }
+
             pub(crate) fn add(&mut self, node: $node<'id, 'gc>) -> Id<'id> {
                 let id = Id(count(self.nodes.len()), std::marker::PhantomData);
                 self.nodes.push(node);

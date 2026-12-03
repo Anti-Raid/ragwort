@@ -16,6 +16,7 @@ mod tables;
 mod text;
 mod vectors;
 mod builder;
+mod fixnum;
 mod weak;
 
 pub(crate) use self::operands::{Operands, Registers};
@@ -861,6 +862,48 @@ named! {
         /// `(set-winders! winders)`: replaces the active dynamic winders of the current task with
         /// `winders` (which must be `'()` or a list of winder objects).
         SetWinders = ("set-winders!", takes(1, DYNAMIC)),
+        /// `(fixnum? x)`: returns `#t` if `x` is a fixnum. The `fx` intrinsics take only fixnums.
+        IsFixnum = ("fixnum?", takes(1, FOLD | DISCARD | PREDICATE | DIRECT)),
+        /// `(fx+ a b)`: adds two fixnums. The sum must be a fixnum.
+        FxAdd = ("fx+", takes(2, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT)),
+        /// `(fx- a b)`: subtracts fixnum `b` from fixnum `a`. The difference must be a fixnum.
+        FxSub = ("fx-", takes(2, FOLD | REORDER | TRUTHY | DIRECT)),
+        /// `(fx* a b)`: multiplies two fixnums. The product must be a fixnum.
+        FxMul = ("fx*", takes(2, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT)),
+        /// `(fxquotient a b)`: divides fixnum `a` by fixnum `b`, rounding toward zero.
+        FxQuotient = ("fxquotient", takes(2, FOLD | TRUTHY)),
+        /// `(fxremainder a b)`: the remainder of `fxquotient`. It has the sign of `a`.
+        FxRemainder = ("fxremainder", takes(2, FOLD | TRUTHY)),
+        /// `(fxmodulo a b)`: the remainder of dividing `a` by `b` rounding down. It has the sign of `b`.
+        FxModulo = ("fxmodulo", takes(2, FOLD | TRUTHY)),
+        /// `(fxabs a)`: the absolute value of fixnum `a`.
+        FxAbs = ("fxabs", takes(1, FOLD | TRUTHY)),
+        /// `(fxmin a b)`: the smaller of two fixnums.
+        FxMin = ("fxmin", takes(2, FOLD | TRUTHY | COMMUTE)),
+        /// `(fxmax a b)`: the larger of two fixnums.
+        FxMax = ("fxmax", takes(2, FOLD | TRUTHY | COMMUTE)),
+        /// `(fx= a b)`: returns `#t` if two fixnums are equal.
+        FxEq = ("fx=", takes(2, FOLD | COMMUTE | DIRECT)),
+        /// `(fx< a b)`: returns `#t` if fixnum `a` is less than fixnum `b`.
+        FxLt = ("fx<", takes(2, FOLD | DIRECT)),
+        /// `(fx> a b)`: returns `#t` if fixnum `a` is greater than fixnum `b`.
+        FxGt = ("fx>", takes(2, FOLD | DIRECT)),
+        /// `(fx<= a b)`: returns `#t` if fixnum `a` is at most fixnum `b`.
+        FxLe = ("fx<=", takes(2, FOLD | DIRECT)),
+        /// `(fx>= a b)`: returns `#t` if fixnum `a` is at least fixnum `b`.
+        FxGe = ("fx>=", takes(2, FOLD | DIRECT)),
+        /// `(fxand a b)`: the bitwise and of two fixnums.
+        FxAnd = ("fxand", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT)),
+        /// `(fxior a b)`: the bitwise inclusive or of two fixnums.
+        FxIor = ("fxior", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT)),
+        /// `(fxxor a b)`: the bitwise exclusive or of two fixnums.
+        FxXor = ("fxxor", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT)),
+        /// `(fxnot a)`: the bitwise complement of fixnum `a`.
+        FxNot = ("fxnot", takes(1, FOLD | TRUTHY)),
+        /// `(fxlshift a count)`: shifts fixnum `a` left by `count` bits, from 0 to 63. The result must be a fixnum.
+        FxLshift = ("fxlshift", takes(2, FOLD | TRUTHY)),
+        /// `(fxrshift a count)`: shifts fixnum `a` right by `count` bits, from 0 to 63, copying its sign bit.
+        FxRshift = ("fxrshift", takes(2, FOLD | TRUTHY)),
     }
 }
 
@@ -1072,6 +1115,7 @@ impl Intrinsic {
         matches!(
             (self, other),
             (IsNull, IsList)
+                | (IsFixnum, IsNumber | IsReal | IsRational | IsInteger | IsExactInteger)
                 | (IsContinuation, IsProcedure)
                 | (IsIdentifier, IsSyntax)
                 | (IsReal | IsRational | IsInteger | IsExactInteger, IsNumber)
@@ -1220,7 +1264,7 @@ impl Intrinsic {
     }
 
     /// Returns the result of the intrinsic on one operand, for the instructions that take one
-    /// operand. The intrinsics with this direct form are `car`, `cdr`, `null?`, `pair?` and `not`.
+    /// operand. The intrinsics with this direct form are `car`, `cdr`, `null?`, `pair?`, `not` and `fixnum?`.
     ///
     /// Returns `None` if the intrinsic has no direct form, or if `car` or `cdr` gets no pair. The
     /// instruction then runs the intrinsic in the general way, which raises the error.
@@ -1235,13 +1279,14 @@ impl Intrinsic {
             Intrinsic::IsNull => Some(boolean(operand == Value::NULL)),
             Intrinsic::IsPair => Some(boolean(Pair::of(operand).is_some())),
             Intrinsic::Not => Some(boolean(operand.is_false())),
+            Intrinsic::IsFixnum => Some(boolean(operand.is_fixnum())),
             _ => None,
         }
     }
 
     /// Returns the result of the intrinsic on two simple operands, for the instructions that take
     /// two operands. The intrinsics with this direct form have the [`DIRECT`] flag. They are `+`,
-    /// `-` and `*` of two small integers, `string-cursor-after` and `string-builder-length-after` of a character, and the tests of
+    /// `-` and `*` of two small integers, their `fx` forms, `fxand`, `fxior` and `fxxor`, `string-cursor-after` and `string-builder-length-after` of a character, and the tests of
     /// [`Intrinsic::small_test`].
     ///
     /// Returns `None` if the intrinsic has no direct form, if an operand is not simple enough,
@@ -1253,9 +1298,12 @@ impl Intrinsic {
             return None;
         }
         match self {
-            Intrinsic::Add => left.fixnum_add(right),
-            Intrinsic::Sub => left.fixnum_sub(right),
-            Intrinsic::Mul => left.fixnum_mul(right),
+            Intrinsic::Add | Intrinsic::FxAdd => left.fixnum_add(right),
+            Intrinsic::Sub | Intrinsic::FxSub => left.fixnum_sub(right),
+            Intrinsic::Mul | Intrinsic::FxMul => left.fixnum_mul(right),
+            Intrinsic::FxAnd => Value::fixnum(left.as_fixnum()? & right.as_fixnum()?),
+            Intrinsic::FxIor => Value::fixnum(left.as_fixnum()? | right.as_fixnum()?),
+            Intrinsic::FxXor => Value::fixnum(left.as_fixnum()? ^ right.as_fixnum()?),
             Intrinsic::StringCursorAfter => {
                 let (at, text) = left.as_cursor()?;
                 Value::cursor(at + right.as_char()?.len_utf8(), text)
@@ -1267,7 +1315,7 @@ impl Intrinsic {
 
     /// Returns the result of a test of two simple operands. The tests with this direct form are:
     ///
-    /// - The numeric comparisons of two small integers.
+    /// - The numeric comparisons of two small integers, and their `fx` forms.
     /// - The comparisons of two characters.
     /// - `string-cursor=?` of two cursors.
     /// - `eq?`, which compares the value words.
@@ -1287,11 +1335,11 @@ impl Intrinsic {
     #[inline(always)]
     fn test_directly<'gc>(self, left: Value<'gc>, right: Value<'gc>) -> Option<bool> {
         Some(match self {
-            Intrinsic::NumEq => left.as_fixnum()? == right.as_fixnum()?,
-            Intrinsic::Lt => left.as_fixnum()? < right.as_fixnum()?,
-            Intrinsic::Gt => left.as_fixnum()? > right.as_fixnum()?,
-            Intrinsic::Le => left.as_fixnum()? <= right.as_fixnum()?,
-            Intrinsic::Ge => left.as_fixnum()? >= right.as_fixnum()?,
+            Intrinsic::NumEq | Intrinsic::FxEq => left.as_fixnum()? == right.as_fixnum()?,
+            Intrinsic::Lt | Intrinsic::FxLt => left.as_fixnum()? < right.as_fixnum()?,
+            Intrinsic::Gt | Intrinsic::FxGt => left.as_fixnum()? > right.as_fixnum()?,
+            Intrinsic::Le | Intrinsic::FxLe => left.as_fixnum()? <= right.as_fixnum()?,
+            Intrinsic::Ge | Intrinsic::FxGe => left.as_fixnum()? >= right.as_fixnum()?,
             Intrinsic::Eq => left == right,
             Intrinsic::Eqv if left == right => true,
             Intrinsic::Eqv => {
@@ -1656,6 +1704,27 @@ impl Intrinsic {
             | Intrinsic::IntegerLength
             | Intrinsic::BitCount
             | Intrinsic::IsBitSet => self.bits(mc, operands, fuel)?,
+            Intrinsic::IsFixnum
+            | Intrinsic::FxAdd
+            | Intrinsic::FxSub
+            | Intrinsic::FxMul
+            | Intrinsic::FxQuotient
+            | Intrinsic::FxRemainder
+            | Intrinsic::FxModulo
+            | Intrinsic::FxAbs
+            | Intrinsic::FxMin
+            | Intrinsic::FxMax
+            | Intrinsic::FxEq
+            | Intrinsic::FxLt
+            | Intrinsic::FxGt
+            | Intrinsic::FxLe
+            | Intrinsic::FxGe
+            | Intrinsic::FxAnd
+            | Intrinsic::FxIor
+            | Intrinsic::FxXor
+            | Intrinsic::FxNot
+            | Intrinsic::FxLshift
+            | Intrinsic::FxRshift => self.fixnums(operands)?,
             Intrinsic::SymbolToString
             | Intrinsic::StringToSymbol
             | Intrinsic::KeywordToString

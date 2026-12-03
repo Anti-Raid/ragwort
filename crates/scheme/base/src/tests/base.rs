@@ -211,11 +211,33 @@ fn quasiquote_builds_what_it_unquotes() {
 }
 
 #[test]
+fn fixnum_operations_take_and_return_fixnums_only() {
+    assert_eq!(eval("(list (fx+ 2 3) (fx- 2 3) (fx* -4 5) (fxquotient -7 2) (fxremainder -7 2) (fxmodulo -7 2) (fxmodulo 7 -2) (fxabs -5) (fxmin 3 -1) (fxmax 3 -1))"), "(5 -1 -20 -3 -1 1 -1 5 -1 3)");
+    assert_eq!(eval("(list (fx= 1 1) (fx< 1 2) (fx> 1 2) (fx<= 2 2) (fx>= 1 2) (fixnum? 5) (fixnum? 1.5) (fixnum? (expt 2 70)))"), "(#t #t #f #t #f #t #f #f)");
+    assert_eq!(eval("(list (fxand 12 10) (fxior 12 10) (fxxor 12 10) (fxnot 0) (fxlshift 3 4) (fxrshift -16 2))"), "(8 14 6 -1 48 -4)");
+    // A result out of the fixnum range is an error. It never becomes a bignum.
+    let kinds = "(map (lambda (thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+                      (list (lambda () (fx+ 4611686018427387903 1)) (lambda () (fx* 4611686018427387903 2)) (lambda () (fxlshift 1 62))
+                            (lambda () (fxabs -4611686018427387904)) (lambda () (fxrshift 1 64)) (lambda () (fxquotient 1 0))
+                            (lambda () (fx+ 1 1.5)) (lambda () (if (fx< 'a 1) 1 2))))";
+    assert_eq!(eval(kinds), "(out-of-range out-of-range out-of-range out-of-range out-of-range divide-by-zero wrong-type wrong-type)");
+    // A loop of fixnums gives the same as one of generic numbers.
+    assert_eq!(eval("(let loop ([i 0] [sum 0]) (if (fx< i 100) (loop (fx+ i 1) (fx+ sum (fx* i i))) sum))"), "328350");
+}
+
+#[test]
+fn folds_and_tests_over_lists() {
+    assert_eq!(eval("(list (foldl cons '() '(1 2 3)) (foldr cons '() '(1 2 3)) (foldl + 0 '()) (foldl (lambda (x acc) (+ x acc)) 10 '(1 2 3)) (foldr (lambda (x acc) (cons (* x 2) acc)) '() '(1 2)))"), "((3 2 1) (1 2 3) 0 16 (2 4))");
+    assert_eq!(eval("(list (any odd? '(2 4 5)) (any odd? '()) (any (lambda (x) (and (> x 1) (* x 10))) '(1 2 3)) (every odd? '(1 3)) (every odd? '(1 2)) (every odd? '()) (every (lambda (x) (* x 10)) '(1 2)))"), "(#t #f 20 #t #f #t 20)");
+}
+
+#[test]
 fn prelude_procedures() {
     assert_eq!(eval("(+ 1 2 3)"), "6");
     assert_eq!(eval("(apply + 1 2 '(3 4))"), "10");
     assert_eq!(eval("(map + '(1 2 3) '(10 20 30))"), "(11 22 33)");
     assert_eq!(eval("(map (lambda (x) (cons x x)) '(1 2))"), "((1 . 1) (2 . 2))");
+    assert_eq!(eval("(list (filter odd? '(1 2 3 4 5)) (filter odd? '()) (filter (lambda (x) (if (> x 2) x #nil)) '(1 2 3 4)))"), "((1 3 5) () (3 4))");
     assert_eq!(eval("(let ((b (box '()))) (for-each (lambda (x) (set-box! b (cons x (unbox b)))) '(1 2 3)) (unbox b))"), "(3 2 1)");
     assert_eq!(eval("(call-with-values (lambda () (values 1 2 3)) list)"), "(1 2 3)");
     assert_eq!(eval("(call-with-values (lambda () (values 10 20)) (lambda (a b) (+ a b)))"), "30");
@@ -1943,7 +1965,8 @@ fn keyword_calls_through_a_value_match_while_they_run() {
 fn marks_set_in_tail_position_stay_on_their_frame() {
     // Each turn of the loop replaces the mark of the same frame, so the loop keeps one mark however long it runs.
     let count = "(define (count n) (if (eqv? n 0) (mark-value 'depth 'none) (with-continuation-mark 'depth n (count (- n 1)))))";
-    assert_eq!(eval(&format!("{count} (count 100000)")), "1");
+    // Each round leaves garbage, and a run is collected only after it ends, so 100,000 rounds take a bigger arena.
+    assert_eq!(eval_in(&mut arena_of(1 << 25), &format!("{count} (count 100000)")).unwrap().unwrap(), "1");
     assert_eq!(eval(&format!("{count} (list (count 3) (mark-value 'depth 'none))")), "(1 none)");
     // A mark set in tail position inside a marked call belongs to that call's frame, and goes when it returns.
     let inner = "(define (inner) (with-continuation-mark 'a 2 (mark-value 'a 0)))";
@@ -3127,10 +3150,11 @@ fn marks_are_seen_inside_and_dropped_after() {
     // constant space.
     let tail = "(define (loop n) (if (eqv? n 0) (mark-value 'k #f) (call-with-mark 'k n (lambda () (loop (- n 1))))))
                 (list (loop 100000) (call-with-mark 'k 'outer (lambda () (+ 0 (loop 3)))))";
-    assert_eq!(eval(tail), "(1 1)");
+    // Each round leaves garbage, and a run is collected only after it ends, so 100,000 rounds take a bigger arena.
+    assert_eq!(eval_in(&mut arena_of(1 << 25), tail).unwrap().unwrap(), "(1 1)");
     let syntax = "(define (loop n) (if (eqv? n 0) (mark-value 'k #f) (with-continuation-mark 'k n (loop (- n 1)))))
                   (list (loop 100000) (with-continuation-mark 'k 'a (list (mark-value 'k #f) (+ 0 (loop 2)))) (mark-value 'k 'none))";
-    assert_eq!(eval(syntax), "(1 (a 1) none)");
+    assert_eq!(eval_in(&mut arena_of(1 << 25), syntax).unwrap().unwrap(), "(1 (a 1) none)");
     assert!(eval_in(&mut arena(), "(with-continuation-mark 'k 1)").is_err());
 }
 

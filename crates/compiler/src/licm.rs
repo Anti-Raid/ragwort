@@ -22,19 +22,11 @@
 
 use ragwort_vm::Intrinsic;
 
-use crate::l5::{End, Function, Inst, Program, dominators};
-use crate::merge::dominates;
+use crate::l5::{End, Flow, Function, Inst};
 use crate::Prim;
 
 /// The most instructions that leave one loop.
 const MOST: usize = 16;
-
-/// Moves the loop-invariant code of every function of `program`.
-pub(crate) fn hoist(program: &mut Program<'_, '_>) {
-    for function in &mut program.functions {
-        hoist_in(function);
-    }
-}
 
 /// A loop of a function: its header, its blocks, and the block before it.
 struct Loop {
@@ -44,20 +36,18 @@ struct Loop {
     before: usize,
 }
 
-fn hoist_in(function: &mut Function<'_, '_>) {
-    let count = function.blocks.len();
-    let mut preds = vec![Vec::new(); count];
-    for (index, block) in function.blocks.iter().enumerate() {
-        for to in block.end.successors() {
-            preds[to.0 as usize].push(index);
-        }
-    }
-    let Ok(idom) = dominators(&function.blocks, &preds) else { return };
+/// Moves the loop-invariant code of `function`, whose control flow is `flow`.
+pub(crate) fn hoist(function: &mut Function<'_, '_>, flow: &Flow) {
     let mut loops = Vec::new();
-    for header in 1..count {
-        if let Some(found) = loop_of(function, &preds, &idom, header) {
+    for header in 1..function.blocks.len() {
+        if flow.headers[header]
+            && let Some(found) = loop_of(function, flow, header)
+        {
             loops.push(found);
         }
+    }
+    if loops.is_empty() {
+        return;
     }
     loops.sort_by_key(|found| found.blocks.len());
     let mut invariant = vec![true; function.values as usize];
@@ -67,14 +57,15 @@ fn hoist_in(function: &mut Function<'_, '_>) {
     }
 }
 
-/// Returns the loop whose header is `header`, if a block that `header` dominates jumps back to it and the loop has a block before it.
-fn loop_of(function: &Function<'_, '_>, preds: &[Vec<usize>], idom: &[usize], header: usize) -> Option<Loop> {
+/// Returns the loop whose header is `header`, if the loop has a block before it. A block that `header` dominates jumps back to it.
+fn loop_of(function: &Function<'_, '_>, flow: &Flow, header: usize) -> Option<Loop> {
+    let preds = &flow.preds;
     let mut blocks = vec![header];
     let mut inside = vec![false; function.blocks.len()];
     inside[header] = true;
     let mut todo = Vec::new();
     for &pred in &preds[header] {
-        if dominates(idom, header, pred) && !inside[pred] {
+        if flow.dominates(header, pred) && !inside[pred] {
             inside[pred] = true;
             blocks.push(pred);
             todo.push(pred);

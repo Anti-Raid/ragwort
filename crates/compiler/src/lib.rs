@@ -690,8 +690,13 @@ pub(crate) fn compile_in<'gc>(
     let mut names = ir::Origins::default();
     let slots = module.and_then(|module| AnyVector::of(module.names(mc)));
     let mut l5 = to_l5(mc, &arena, core, &mut names, slots, unit, &mut inline)?;
-    merge::merge(mc, &mut l5);
-    licm::hoist(&mut l5);
+    // Neither pass changes the jumps of a function, so they share its flow.
+    for function in &mut l5.functions {
+        if let Some(flow) = l5::Flow::of(function) {
+            merge::merge(mc, function, &flow);
+            licm::hoist(function, &flow);
+        }
+    }
     #[cfg(debug_assertions)]
     l5::check(&l5);
     let emitted = emit::emit(mc, module, &l5, &names)?;
@@ -713,24 +718,25 @@ fn to_l5<'a, 'gc>(
     let unfolded = unfold::unfold(mc, core, unit)?;
     let core = unfolded.as_ref().unwrap_or(core);
     // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
-    ir::l1::scope(|mut l1| {
+    // The first table has no table before it to take its sizes from. Most forms are small.
+    ir::l1::scope_sized(ir::Sizes { nodes: 128, functions: 8, items: 64 }, |mut l1| {
         let (root, supply, plain) = lower::lower(mc, &mut l1, core, names, slot_names, unit)?;
         if let Some(fun) = unit.and_then(|unit| unit.defining()).and_then(|slot| lower::defined(&l1, root, slot)) {
             *inline = module::Inline::of_function(mc, &l1, &names.sites, fun, names.get(l1[fun].id).at, &plain, unit.map(module::Unit::builder));
         }
-        ir::l2::scope(move |mut src| {
+        ir::l2::scope_sized(l1.sizes(), move |mut src| {
             let (root, supply) = letrec::fix_letrec(mc, &l1, root, &mut src, supply);
             drop(l1);
             #[cfg(debug_assertions)]
             src.check(root);
-            ir::l2::scope(move |mut l2| {
+            ir::l2::scope_sized(src.sizes(), move |mut l2| {
                 let (root, mut supply) = cp0::optimize(mc, &mut src, root, &mut l2, supply, names, unit);
                 drop(src);
                 locals::replace(mc, &mut l2, root, &mut supply);
                 letrec::prune(mc, &mut l2, root);
                 #[cfg(debug_assertions)]
                 l2.check(root);
-                ir::l3::scope(move |mut l3| {
+                ir::l3::scope_sized(l2.sizes(), move |mut l3| {
                     let (root, assigned) = assign::lower(&mut l3, &l2, root);
                     drop(l2);
                     #[cfg(debug_assertions)]
@@ -741,7 +747,7 @@ fn to_l5<'a, 'gc>(
                     assign::convert(&mut l3, root, &assigned, &mut supply);
                     #[cfg(debug_assertions)]
                     l3.check(root);
-                    ir::l4::scope(move |mut l4| {
+                    ir::l4::scope_sized(l3.sizes(), move |mut l4| {
                         let root = closure::closure_convert(&mut l4, &l3, root);
                         drop(l3);
                         #[cfg(debug_assertions)]

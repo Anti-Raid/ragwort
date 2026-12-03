@@ -30,6 +30,16 @@ use ragwort_types::gc::Value;
 use crate::hash::HashMap;
 use crate::{Position, Var};
 
+/// The number of nodes, functions and list elements of a table. The table of the next pass starts with room for as many, so it
+/// rarely has to grow.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Sizes {
+    pub(crate) nodes: usize,
+    pub(crate) functions: usize,
+    /// The length of the longest list. Lists differ between tables, so each list of the next table gets room for this many.
+    pub(crate) items: usize,
+}
+
 /// The description of a lambda in an error report: the name that the lambda is bound to, and the position where its source form starts.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Described<'gc> {

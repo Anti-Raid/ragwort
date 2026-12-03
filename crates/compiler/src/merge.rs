@@ -29,18 +29,11 @@ use ragwort_vm::objects::{StructType, StructTypeFields};
 use ragwort_vm::{Intrinsic, structs};
 
 use crate::hash::HashMap;
-use crate::l5::{End, Function, Inst, Program, Val, dominators};
+use crate::l5::{End, Flow, Function, Inst, Val};
 use crate::{Prim, SlotOp};
 
 /// Maximum number of cached reads per category.
 const MOST: usize = 32;
-
-/// Reuses eligible reads in every function of `program`.
-pub(crate) fn merge<'gc>(mc: &Mutation<'gc>, program: &mut Program<'_, 'gc>) {
-    for function in &mut program.functions {
-        merge_in(mc, function);
-    }
-}
 
 /// Identifies a read whose result remains unchanged throughout the function.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,41 +133,21 @@ fn slots_into(function: &Function<'_, '_>, headers: &[bool]) -> Vec<Option<Slots
     into
 }
 
-/// Returns whether block `above` dominates block `below`, given the immediate dominator of each block.
-pub(crate) fn dominates(idom: &[usize], above: usize, mut below: usize) -> bool {
-    loop {
-        if below == above {
-            return true;
-        }
-        if below == 0 {
-            return false;
-        }
-        below = idom[below];
-    }
-}
-
-fn merge_in<'gc>(mc: &Mutation<'gc>, function: &mut Function<'_, 'gc>) {
+/// Reuses eligible reads in `function`, whose control flow is `flow`.
+pub(crate) fn merge<'gc>(mc: &Mutation<'gc>, function: &mut Function<'_, 'gc>, flow: &Flow) {
     let mut constants: Vec<Option<Value<'gc>>> = vec![None; function.values as usize];
-    let mut preds = vec![Vec::new(); function.blocks.len()];
-    for (index, block) in function.blocks.iter().enumerate() {
-        block.end.successors().for_each(|to| preds[to.0 as usize].push(index));
+    for block in &function.blocks {
         for inst in &block.insts {
             if let Inst::Const(dst, value) = inst {
                 constants[dst.0 as usize] = Some(*value);
             }
         }
     }
-    let Ok(before) = dominators(&function.blocks, &preds) else { return };
     let mut under = vec![Vec::new(); function.blocks.len()];
-    for (block, &above) in before.iter().enumerate().skip(1) {
+    for (block, &above) in flow.idom.iter().enumerate().skip(1) {
         under[above].push(block);
     }
-    // A block is a loop's header if it dominates a block that goes to it.
-    let mut headers = vec![false; function.blocks.len()];
-    for (block, block_preds) in preds.iter().enumerate() {
-        headers[block] = block_preds.iter().any(|&pred| dominates(&before, block, pred));
-    }
-    let mut slots_into = slots_into(function, &headers);
+    let mut slots_into = slots_into(function, &flow.headers);
     // Replacement values for eliminated reads and the instructions to remove.
     let mut same: Vec<Option<Val>> = vec![None; function.values as usize];
     let mut merged = Vec::new();

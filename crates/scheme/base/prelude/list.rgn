@@ -61,6 +61,53 @@
                                 (%app each (%intrinsic cdr ys) (%intrinsic cons (%app f (%intrinsic car ys)) acc))))))
            (%app each xs '()))
          (%intrinsic apply %map/many f xs more))))
+; Returns the elements of `xs` for which `keep?` returns a true value, in order. Like `map`, it collects them in reverse and
+; copies them back, and a call is unfolded into the caller.
+(%define filter
+  (%lambda (keep? xs)
+    (%letrec ((each (%lambda (ys acc)
+                      (%if (%intrinsic null? ys)
+                           (%intrinsic reverse acc)
+                           (%let ((y (%intrinsic car ys)))
+                             (%app each (%intrinsic cdr ys) (%if (%app keep? y) (%intrinsic cons y acc) acc)))))))
+      (%app each xs '()))))
+; Calls `combine` with each element of `xs` and the result so far, from the first element on, as Racket's `foldl` with one list.
+; For example, `(foldl cons '() '(1 2 3))` is `(3 2 1)`. A call is unfolded into the caller, as for `map`.
+(%define foldl
+  (%lambda (combine init xs)
+    (%letrec ((each (%lambda (ys acc)
+                      (%if (%intrinsic null? ys)
+                           acc
+                           (%app each (%intrinsic cdr ys) (%app combine (%intrinsic car ys) acc))))))
+      (%app each xs init))))
+; Like `foldl`, from the last element on. For example, `(foldr cons '() '(1 2 3))` is `(1 2 3)`. It walks a reversed copy of `xs`, so
+; a long list needs no deep recursion.
+(%define foldr
+  (%lambda (combine init xs)
+    (%letrec ((each (%lambda (ys acc)
+                      (%if (%intrinsic null? ys)
+                           acc
+                           (%app each (%intrinsic cdr ys) (%app combine (%intrinsic car ys) acc))))))
+      (%app each (%intrinsic reverse xs) init))))
+; Returns the first true value of `test?` on an element of `xs`, or #f if there is none, as SRFI-1's `any` with one list.
+(%define any
+  (%lambda (test? xs)
+    (%letrec ((each (%lambda (ys)
+                      (%if (%intrinsic null? ys)
+                           #f
+                           (%let ((found (%app test? (%intrinsic car ys))))
+                             (%if found found (%app each (%intrinsic cdr ys))))))))
+      (%app each xs))))
+; Returns #f if `test?` is false for an element of `xs`. Otherwise it returns the value for the last element, or #t if `xs` is empty,
+; as SRFI-1's `every` with one list.
+(%define every
+  (%lambda (test? xs)
+    (%letrec ((each (%lambda (ys last)
+                      (%if (%intrinsic null? ys)
+                           last
+                           (%let ((found (%app test? (%intrinsic car ys))))
+                             (%if found (%app each (%intrinsic cdr ys) found) #f))))))
+      (%app each xs #t))))
 ; Maps `f` over several lists, until the shortest ends.
 (%define %map/many
   (%letrec ((map1 (%lambda (f xs)

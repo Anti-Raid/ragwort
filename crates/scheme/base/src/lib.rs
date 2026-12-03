@@ -67,6 +67,7 @@
 //!
 //! - `scheme/core`: `eq?`, `eqv?`, `equal?`, `not`, booleans, `void`, `values`, `apply`, symbols, keywords, boxes, and what a program can ask about procedures, structs and external references
 //! - `scheme/number`: arithmetic, comparison, bitwise operations, `number->string` and `string->number`
+//! - `scheme/fixnum`: `fixnum?` and the `fx` operations, which take and return fixnums only (`fx+`, `fx<`, `fxand`, ...)
 //! - `scheme/list`: pairs and lists
 //! - `scheme/string`: strings, characters and string cursors
 //! - `scheme/vector`, `scheme/bytevector`, `scheme/table`
