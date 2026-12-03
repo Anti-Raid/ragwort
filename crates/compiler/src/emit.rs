@@ -8,6 +8,8 @@
 //! - It emits parallel moves for the arguments of jumps and for staged arguments, so that no move
 //!   overwrites a value that a later move still reads.
 //! - It loads spilled operands into scratch registers and stores spilled results.
+//! - It ends a loop that tests at its start with a copy of the test, so each round takes one jump. An
+//!   increment of the counter just before is fused into the copy ([`Op::LoopNext`]).
 //! - It resolves jump offsets, removes jumps to the next instruction, and builds the constant pool, the
 //!   hint words and the position table of each function. A jump to a jump goes straight to the target of
 //!   the second, and a jump that nothing reaches is removed.
@@ -20,7 +22,7 @@ use ragwort_types::vector::Vectors;
 use ragwort_vm::frame::{self, ARGS, MAX_PARAMS, Shape};
 use ragwort_vm::objects::{self, Bytecode, BytecodeFields, Closure, GuardTable, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
 use ragwort_vm::report::{Line, Scope, Table};
-use ragwort_vm::{Capture, GuardRange, HostDef, Intrinsic, Op, Request};
+use ragwort_vm::{Capture, Compare, GuardRange, HostDef, Intrinsic, Op, Request};
 
 use crate::allocate::{self, LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
@@ -238,6 +240,8 @@ impl<'a, 'gc> Module<'a, 'gc> {
             jumps: arena.vec(),
             entries: arena.vec(),
             closure_constants: HashMap::default(),
+            current: 0,
+            tests: arena.vec_of(None, selected.blocks.len()),
         };
         if let Some(dst) = places.spill {
             emitter.ops.push(Op::NewSpill { dst, count: places.slots });
@@ -247,10 +251,10 @@ impl<'a, 'gc> Module<'a, 'gc> {
         for &param in selected.unpacked {
             if emitter.used(param) {
                 let target = emitter.target(param);
-                emitter.ops.push(Op::CallIntrinsic1 { dst: target, a: list, intrinsic: Intrinsic::Car });
+                emitter.ops.push(Op::Car { dst: target, a: list });
                 emitter.store(param);
             }
-            emitter.ops.push(Op::CallIntrinsic1 { dst: list, a: list, intrinsic: Intrinsic::Cdr });
+            emitter.ops.push(Op::Cdr { dst: list, a: list });
         }
         for (i, &block) in selected.order.iter().enumerate() {
             emitter.block(block, selected.order.get(i + 1).copied())?;
@@ -327,7 +331,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
             let offset = i32::try_from(starts[to.0 as usize] as isize - (at as isize + 1)).expect("functions are shorter than 2^31 ops");
             match &mut ops[at] {
                 Op::Jump { offset: jump } | Op::JumpIfFalse { offset: jump, .. } => *jump = offset,
-                Op::BranchIntrinsic1 { offset: jump, .. } | Op::BranchIntrinsic2 { offset: jump, .. } => match i16::try_from(offset) {
+                Op::BranchIntrinsic1 { offset: jump, .. } | Op::BranchIntrinsic2 { offset: jump, .. } | Op::BranchCmp { offset: jump, .. } | Op::BranchCmpImm { offset: jump, .. } | Op::LoopNext { offset: jump, .. } | Op::LoopNextImm { offset: jump, .. } => match i16::try_from(offset) {
                     Ok(offset) => *jump = offset,
                     Err(_) => return Ok(None),
                 },
@@ -407,6 +411,17 @@ fn guard_ranges(function: &Function<'_, '_>, order: &[usize], starts: &[usize], 
     ranges
 }
 
+/// Returns the instruction that adds `step` to register `counter` and then branches as `branch` does, if `branch` compares `counter`
+/// with a register or a small integer. See [`Op::LoopNext`].
+fn counted(branch: Op, counter: u8, step: i16) -> Option<Op> {
+    let step = i8::try_from(step).ok()?;
+    match branch {
+        Op::BranchCmp { a, b, compare, branch_if, .. } if a == counter && b != counter => Some(Op::LoopNext { a, b, step, compare, branch_if, offset: 0 }),
+        Op::BranchCmpImm { a, imm, compare, branch_if, .. } if a == counter => Some(Op::LoopNextImm { a, step, limit: i8::try_from(imm).ok()?, compare, branch_if, offset: 0 }),
+        _ => None,
+    }
+}
+
 struct Emitter<'m, 'a, 't, 'gc> {
     module: &'m mut Module<'a, 'gc>,
     arena: &'t Arena,
@@ -427,6 +442,23 @@ struct Emitter<'m, 'a, 't, 'gc> {
     entries: AVec<'t, usize>,
     /// The values that hold constant closures, with the index of each closure in the constant pool.
     closure_constants: HashMap<Val, u32>,
+    /// The block being emitted.
+    current: usize,
+    /// The branch of each block that was emitted as one branch instruction and nothing before it. See [`Emitter::rotate`].
+    tests: AVec<'t, Option<Tested>>,
+}
+
+/// A block that is one branch instruction. A jump to it can be replaced by a copy of the branch.
+#[derive(Clone, Copy)]
+struct Tested {
+    op: Op,
+    /// The block that the branch jumps to.
+    target: Block,
+    /// The block that the branch falls through to.
+    fall: Block,
+    /// Whichever of `target` and `fall` goes on with the loop.
+    body: Block,
+    site: u32,
 }
 
 impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
@@ -441,6 +473,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
     fn block(&mut self, index: usize, next: Option<usize>) -> Result<(), CompileError> {
         self.starts[index] = self.ops.len();
         self.fence = self.ops.len();
+        self.current = index;
         let block = &self.function.blocks[index];
         for (j, inst) in block.insts.iter().enumerate() {
             self.site(inst.site);
@@ -577,8 +610,8 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             if let Some((first, second, third)) = op {
                 let target = self.target(dst);
                 self.ops.push(match args.len() {
-                    1 => Op::CallIntrinsic1 { dst: target, a: first, intrinsic },
-                    2 => Op::CallIntrinsic2 { dst: target, a: first, b: second, intrinsic },
+                    1 => Op::intrinsic1(target, first, intrinsic),
+                    2 => Op::intrinsic2(target, first, second, intrinsic),
                     _ => Op::CallIntrinsic3 { dst: target, a: first, b: second, c: third, intrinsic },
                 });
                 self.store(dst);
@@ -755,7 +788,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 moves.clear();
                 moves.extend(params.iter().zip(args).filter_map(|(param, &arg)| Some((self.places.loc(*param)?, self.loc(arg)))));
                 self.parallel(moves);
-                self.go(to, next);
+                let header = self.function.to[to.0 as usize];
+                let blocks = &self.function.source.blocks;
+                match self.tests[header] {
+                    Some(tested) if blocks[header].guard == blocks[self.current].guard => self.rotate(tested, next),
+                    _ => self.go(to, next),
+                }
             }
             End::Branch { test, then, other } => {
                 let test = self.read(test, 0);
@@ -788,20 +826,32 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                     self.jump(Op::Jump { offset: 0 }, target);
                 }
             }
-            End::BranchPrim { intrinsic, args, then, other, branch_if, .. } => {
+            End::BranchPrim { intrinsic, args, imm, then, other, branch_if } => {
                 let (target, fall) = if branch_if {
                     (then, other)
                 } else {
                     (other, then)
                 };
-                let op = match *args {
-                    [a0] => Op::BranchIntrinsic1 { a: self.read(a0, 0), intrinsic, branch_if, offset: 0 },
-                    [a0, a1] => {
+                let alone = self.ops.len() == self.fence;
+                let op = match (args, imm) {
+                    (&[a0], Some((compare, imm))) => Op::BranchCmpImm { a: self.read(a0, 0), imm, compare, branch_if, offset: 0 },
+                    (&[a0], None) => Op::BranchIntrinsic1 { a: self.read(a0, 0), intrinsic, branch_if, offset: 0 },
+                    (&[a0, a1], _) => {
                         let (left, right) = (self.read(a0, 0), self.read(a1, 1));
-                        Op::BranchIntrinsic2 { a: left, b: right, intrinsic, branch_if, offset: 0 }
+                        match Compare::of(intrinsic) {
+                            Some(compare) => Op::BranchCmp { a: left, b: right, compare, branch_if, offset: 0 },
+                            None => Op::BranchIntrinsic2 { a: left, b: right, intrinsic, branch_if, offset: 0 },
+                        }
                     }
                     _ => unreachable!("a fused test takes 1 or 2 arguments"),
                 };
+                if alone
+                    && self.ops.len() == self.fence
+                    && let Some(body) = self.function.bodies[self.current]
+                {
+                    let site = self.function.blocks[self.current].end_site;
+                    self.tests[self.current] = Some(Tested { op, target, fall, body, site });
+                }
                 self.jump(op, target);
                 self.go(fall, next);
             }
@@ -859,6 +909,38 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             }
             _ => unreachable!("only intrinsics return their own values"),
         }
+    }
+
+    /// Ends a block that goes to a block that was emitted as one branch at the start of a loop, `tested`. A copy of the branch jumps
+    /// to the target that goes on with the loop, and the block goes on to the other target otherwise. So a loop whose test is at its
+    /// start takes one jump a round instead of two. An increment of the tested register just before is fused into the copy.
+    fn rotate(&mut self, tested: Tested, next: Option<usize>) {
+        let mut back = tested.op;
+        let (body, exit) = if self.function.to[tested.body.0 as usize] == self.function.to[tested.target.0 as usize] {
+            (tested.target, tested.fall)
+        } else {
+            // The copy jumps where the branch falls through, so it tests the opposite way.
+            if let Op::BranchIntrinsic1 { branch_if, .. } | Op::BranchIntrinsic2 { branch_if, .. } | Op::BranchCmp { branch_if, .. } | Op::BranchCmpImm { branch_if, .. } = &mut back {
+                *branch_if = !*branch_if;
+            }
+            (tested.fall, tested.target)
+        };
+        let fused = match self.ops.last() {
+            Some(&Op::AddImm { dst, a, imm }) if dst == a && self.ops.len() > self.fence => counted(back, dst, imm),
+            _ => None,
+        };
+        match fused {
+            Some(op) => {
+                let at = self.ops.len() - 1;
+                self.ops[at] = op;
+                self.jumps.push((at, Block(self.function.to[body.0 as usize] as u32)));
+            }
+            None => {
+                self.site(tested.site);
+                self.jump(back, body);
+            }
+        }
+        self.go(exit, next);
     }
 
     fn jump(&mut self, op: Op, to: Block) {

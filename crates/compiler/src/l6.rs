@@ -20,7 +20,7 @@ use std::slice;
 
 use ragwort_alloc::Vec as AVec;
 use ragwort_types::gc::Value;
-use ragwort_vm::Intrinsic;
+use ragwort_vm::{Compare, Intrinsic};
 
 use crate::l5::{self, Block, Captured, Code, Val};
 use crate::{Prim, SlotOp};
@@ -38,6 +38,9 @@ pub(crate) struct Function<'t, 'gc> {
     pub(crate) to: AVec<'t, usize>,
     /// The blocks to emit, in the order they are emitted.
     pub(crate) order: AVec<'t, usize>,
+    /// For a block that ends with a fused test at the start of a loop, the target that goes on with the loop. A jump back to such a
+    /// block can be replaced by a copy of its test that jumps to this target.
+    pub(crate) bodies: AVec<'t, Option<Block>>,
     /// The key of each table hint that the instructions of the function use, indexed by hint number. The keys are constants.
     pub(crate) hints: AVec<'t, Value<'gc>>,
 }
@@ -104,7 +107,8 @@ pub(crate) enum End<'t, 'gc> {
     /// Jumps by a table, as [`l5::End::Switch`] does. `on` says how the index picks a target.
     Switch { index: Val, on: On<'t, 'gc>, targets: &'t [Block], default: Block },
     /// A test of one or two arguments fused with the branch on its result. The VM instruction jumps when the result is true if `branch_if` is set, and when it is false otherwise. The other target is fallen through to.
-    BranchPrim { intrinsic: Intrinsic, args: &'t [Val], then: Block, other: Block, branch_if: bool },
+    /// A comparison with a small integer constant has `imm`: the comparison and the constant. Its `args` then hold only the other operand.
+    BranchPrim { intrinsic: Intrinsic, args: &'t [Val], imm: Option<(Compare, i16)>, then: Block, other: Block, branch_if: bool },
     Return(Val),
     /// An intrinsic fused with the return of its result.
     ReturnPrim { prim: Prim, args: &'t [Val], spread: bool },
@@ -289,13 +293,17 @@ impl std::fmt::Display for Function<'_, '_> {
                     }
                     writeln!(formatter, " else {default}")?
                 }
-                End::BranchPrim { intrinsic, args: operands, then, other, branch_if } => {
+                End::BranchPrim { intrinsic, args: operands, imm, then, other, branch_if } => {
                     let jumps = if branch_if {
                         ", jumps if true"
                     } else {
                         ""
                     };
-                    writeln!(formatter, "  branch-on {}{} {then} {other}{jumps}", intrinsic.name(), args(operands))?;
+                    let constant = match imm {
+                        Some((_, constant)) => format!(" {constant}"),
+                        None => String::new(),
+                    };
+                    writeln!(formatter, "  branch-on {}{}{constant} {then} {other}{jumps}", intrinsic.name(), args(operands))?;
                 }
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
                 End::ReturnPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  return-of {}{}{}", spread(applied), PrimName(prim), args(operands))?,

@@ -1176,7 +1176,7 @@ fn micropass_optimizations() {
         let ops = all_ops(mc, compile(mc, None, &listy).unwrap());
         assert_eq!(conses(&ops), 1, "{ops:?}");
 
-        // 6. Tail-recursive local loop contifies into an in-frame backward `Jump` with zero closures.
+        // 6. Tail-recursive local loop contifies into an in-frame backward branch with zero closures.
         let looping = lambda(&[1, 2], None, when(eq(var(1), q(0)), var(2), app(var(0), vec![add(var(1), q(-1)), add(var(2), var(1))])));
         let loop_expr = letrec(vec![(0, looping)], app(var(0), vec![q(10), q(0)]));
         let thunk = compile(mc, None, &loop_expr).unwrap();
@@ -1186,8 +1186,8 @@ fn micropass_optimizations() {
             "expected tail-recursive loop to contify without closures or calls: {ops:?}"
         );
         assert!(
-            ops.iter().any(|op| matches!(op, Op::Jump { offset } if *offset < 0)),
-            "expected backward Jump in contified loop: {ops:?}"
+            ops.iter().any(jumps_back),
+            "expected backward branch in contified loop: {ops:?}"
         );
     });
 
@@ -1254,7 +1254,7 @@ fn micropass_optimizations() {
         assert_eq!(pred_calls, 2, "expected redundant dominating predicate checks to fold away: {ops:?}");
 
         // 8b. Fused `BranchIntrinsic1`, `CallIntrinsic1`/`2`, and branch inversion compile a
-        //     list-length loop body to 4 instructions with zero `Move`s or `LoadAcc`s.
+        //     list-length loop body to 3 instructions with zero `Move`s or `LoadAcc`s. The test is copied to the end of the loop.
         let list_len_loop = lambda(
             &[0, 1],
             None,
@@ -1281,13 +1281,13 @@ fn micropass_optimizations() {
                 w,
                 [
                     Op::BranchIntrinsic1 { intrinsic: Intrinsic::IsNull, branch_if: true, offset: 3, .. },
-                    Op::CallIntrinsic1 { intrinsic: Intrinsic::Cdr, .. },
-                    Op::CallIntrinsic2 { intrinsic: Add, .. },
-                    Op::Jump { offset: -4 },
+                    Op::Cdr { .. },
+                    Op::Add { .. },
+                    Op::BranchIntrinsic1 { intrinsic: Intrinsic::IsNull, branch_if: false, offset: -3, .. },
                     Op::Return { .. },
                 ]
             )),
-            "expected 4-instruction tight loop body followed by Return: {ops:?}"
+            "expected 3-instruction tight loop body followed by Return: {ops:?}"
         );
     });
 
@@ -1321,8 +1321,8 @@ fn micropass_optimizations() {
             !ops.iter().any(|op| matches!(op, Op::NewClosure { .. } | Op::Call { .. } | Op::TailCall { .. })),
             "expected nested tail loops to contify with zero closures/calls: {ops:?}"
         );
-        let back_jumps = ops.iter().filter(|op| matches!(op, Op::Jump { offset } if *offset < 0)).count();
-        assert_eq!(back_jumps, 2, "expected 2 backward Jumps for nested contified loops: {ops:?}");
+        let back_jumps = ops.iter().filter(|op| jumps_back(op)).count();
+        assert_eq!(back_jumps, 2, "expected 2 backward branches for nested contified loops: {ops:?}");
         let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
         let Outcome::Done(val) = machine.run(mc).unwrap() else { panic!() };
         assert_eq!(val.as_fixnum(), Some(220));
@@ -1384,19 +1384,19 @@ fn micropass_optimizations() {
         let length = lambda(&[0], None, letrec(vec![(2, body)], app(var(2), vec![var(0), q(0)])));
         let thunk = compile(mc, None, &length).unwrap();
         let ops = all_ops(mc, thunk);
-        // The whole loop: fused `null?` test, `cdr` in place, `(+ len 1)` as `AddImm` in place, back-edge.
+        // The whole loop: fused `null?` test, `cdr` in place, `(+ len 1)` as `AddImm` in place, and a copy of the test as the back-edge.
         assert!(
             ops.windows(5).any(|w| matches!(
                 w,
                 [
                     Op::BranchIntrinsic1 { a: xs, intrinsic: Intrinsic::IsNull, branch_if: true, offset: 3 },
-                    Op::CallIntrinsic1 { dst: xs2, a: xs3, intrinsic: Intrinsic::Cdr },
+                    Op::Cdr { dst: xs2, a: xs3 },
                     Op::AddImm { dst: len, a: len2, imm: 1 },
-                    Op::Jump { offset: -4 },
+                    Op::BranchIntrinsic1 { a: xs4, intrinsic: Intrinsic::IsNull, branch_if: false, offset: -3 },
                     Op::Return { src: len3 },
-                ] if xs == xs2 && xs == xs3 && len == len2 && len == len3
+                ] if xs == xs2 && xs == xs3 && xs == xs4 && len == len2 && len == len3
             )),
-            "expected the 4-instruction list-length loop: {ops:?}"
+            "expected the 3-instruction list-length loop: {ops:?}"
         );
 
         // Run the compiled `length` on lists with 0, 1, and 1000 elements.
@@ -1856,6 +1856,15 @@ fn module_builders_check_names_and_where_variables_are_defined() {
     });
 }
 
+/// Returns whether `op` jumps or branches backward, as the end of a loop does.
+fn jumps_back(op: &Op) -> bool {
+    match *op {
+        Op::Jump { offset } => offset < 0,
+        Op::BranchIntrinsic1 { offset, .. } | Op::BranchIntrinsic2 { offset, .. } | Op::BranchCmp { offset, .. } | Op::BranchCmpImm { offset, .. } | Op::LoopNext { offset, .. } | Op::LoopNextImm { offset, .. } => offset < 0,
+        _ => false,
+    }
+}
+
 /// Counts all bytecode instruction forms that invoke `intrinsic`.
 fn calls(ops: &[Op], intrinsic: Intrinsic) -> usize {
     ops.iter()
@@ -1868,7 +1877,7 @@ fn calls(ops: &[Op], intrinsic: Intrinsic) -> usize {
             | Op::ApplyIntrinsic { intrinsic: i, .. }
             | Op::BranchIntrinsic1 { intrinsic: i, .. }
             | Op::BranchIntrinsic2 { intrinsic: i, .. } => i == intrinsic,
-            _ => false,
+            _ => op.own_intrinsic() == Some(intrinsic),
         })
         .count()
 }
@@ -2269,7 +2278,7 @@ fn looped(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> i64 {
         let ops = all_ops(mc, thunk);
         let outside = ops.iter().filter(|op| matches!(op, Op::NewClosure { .. } | Op::Call { .. } | Op::TailCall { .. })).count();
         assert_eq!(outside, 0, "{ops:?}");
-        assert!(ops.iter().any(|op| matches!(op, Op::Jump { offset } if *offset < 0)), "{ops:?}");
+        assert!(ops.iter().any(jumps_back), "{ops:?}");
         let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
         let Outcome::Done(value) = machine.run(mc).unwrap() else { panic!("the loop did not finish") };
         value.as_fixnum().unwrap()

@@ -272,16 +272,16 @@ fn calls_with_the_same_arguments_are_made_once() {
 }
 
 /// Returns the positions of the instructions named `name` in the procedure of `ops` that has a loop, and the position where its loop
-/// starts: the target of its backward jump.
+/// starts: the target of its backward jump or branch.
 fn around_loop(ops: &str, name: &str) -> (Vec<usize>, usize) {
-    let code = ops.lines().find(|line| line.contains("Jump { offset: -")).unwrap();
+    let code = ops.lines().find(|line| line.contains("offset: -")).unwrap();
     let mut found = Vec::new();
     let mut start = None;
     for (at, op) in code.trim_matches(['[', ']']).split("}, ").enumerate() {
         if op.starts_with(name) {
             found.push(at);
         }
-        if let Some(offset) = op.strip_prefix("Jump { offset: -") {
+        if let Some((_, offset)) = op.split_once("offset: -") {
             let back: usize = offset.trim_end_matches([' ', '}']).parse().unwrap();
             start = Some(at + 1 - back);
         }
@@ -332,6 +332,34 @@ fn code_that_gives_the_same_value_in_each_round_runs_before_the_loop() {
     // A loop that runs no round faults where it did before.
     let none = "(define (f v n) (let loop ([i 0]) (if (= i n) 'done (begin (vector-length v) (loop (+ i 1)))))) (f 'x 0)";
     assert_eq!(module_in(&mut arena, "none", &[(Scheme, none)]), Ok(Ok("done".into())));
+}
+
+/// A loop that tests at its start ends each round with a copy of its test, not a jump back to it. An increment of the tested counter
+/// just before is part of that copy.
+#[test]
+fn a_counted_loop_ends_each_round_with_one_instruction() {
+    let mut arena = arena();
+    let ops = closure_ops(&mut arena, "register", "(define (f n) (let loop ([s 0] [i 0]) (if (< i n) (loop (+ s i) (+ i 1)) s)))");
+    assert!(ops.contains("Add { dst: 3, a: 3, b: 4 }, LoopNext { a: 4, b: 1, step: 1, compare: Lt, branch_if: true, offset: -2 }"), "{ops}");
+    let ops = closure_ops(&mut arena, "constant", "(define (f) (let loop ([i 10] [s 0]) (if (> i 0) (loop (+ i -2) (+ s i)) s)))");
+    assert!(ops.contains("LoopNextImm") && ops.contains("step: -2, limit: 0, compare: Gt"), "{ops}");
+    // A test of something else is copied as it is.
+    let ops = closure_ops(&mut arena, "list", "(define (f xs) (let loop ([xs xs] [n 0]) (if (null? xs) n (loop (cdr xs) (+ n 1)))))");
+    assert_eq!((count(&ops, "Jump"), ops.matches("intrinsic: IsNull").count()), (0, 2), "{ops}");
+}
+
+#[test]
+fn a_branch_on_a_comparison_with_a_small_integer_takes_it_as_a_constant() {
+    let mut arena = arena();
+    let ops = closure_ops(&mut arena, "below", "(define (f x) (if (< x 100) 'yes 'no))");
+    assert!(ops.contains("BranchCmpImm { a: 1, imm: 100, compare: Lt") && !ops.contains("LoadConst { dst: 2, value: 100"), "{ops}");
+    let ops = closure_ops(&mut arena, "fixnum", "(define (f x) (if (fx>= x -7) 'yes 'no))");
+    assert!(ops.contains("imm: -7, compare: FxGe"), "{ops}");
+    // A constant that needs more than 16 bits, a constant first operand, and a test whose result is also a value keep the general forms.
+    for text in ["(define (f x) (if (< x 40000) 'yes 'no))", "(define (f x) (if (< 100 x) 'yes 'no))", "(define (f x) (let ((small (< x 100))) (if small small x)))"] {
+        let ops = closure_ops(&mut arena, "general", text);
+        assert!(!ops.contains("BranchCmpImm"), "{text}: {ops}");
+    }
 }
 
 #[test]
@@ -502,7 +530,8 @@ fn constant_parts_of_interpolated_strings_are_joined() {
 }
 
 /// A loop's parameters start in the registers of the values that enter it, so no moves come before the loop. A value that only goes
-/// to a parameter that nothing reads, such as the result of `for-each`, is not made. A jump to a jump goes straight to the target.
+/// to a parameter that nothing reads, such as the result of `for-each`, is not made. The loop's test is copied to the end of the loop,
+/// so no jump is left.
 #[test]
 fn loops_start_without_moves() {
     let mut arena = arena();
@@ -510,8 +539,9 @@ fn loops_start_without_moves() {
                 (define (sum v) (let ([total 0]) (vector-for-each (lambda (x) (set! total (+ total x))) v) total))
                 (define (count s) (let ([n 0]) (string-for-each (lambda (c) (when (char=? c #\\a) (set! n (+ n 1)))) s) n))";
     let ops = closure_ops(&mut arena, "moves", text);
-    // Each procedure has one jump, back to the start of its loop.
-    assert_eq!((count(&ops, "Move"), count(&ops, "Move2"), count(&ops, "Jump")), (0, 0, 2), "{ops}");
+    // Each procedure has one backward branch, to the start of its loop.
+    assert_eq!((count(&ops, "Move"), count(&ops, "Move2"), count(&ops, "Jump")), (0, 0, 0), "{ops}");
+    assert_eq!(ops.matches("offset: -").count(), 2, "{ops}");
     assert!(!ops.contains("#<void>"), "{ops}");
 }
 

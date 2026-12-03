@@ -131,6 +131,27 @@ pub(crate) fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'g
         Op::TableRefOrHinted { table, default, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableRef)), list(mc, [frame.get(table), hint_key(mc, code, hint), frame.get(default)].into_iter())?),
         Op::TableHasHinted { table, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableHas)), list(mc, [frame.get(table), hint_key(mc, code, hint)].into_iter())?),
         Op::TableSetHinted { table, value, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableSet)), list(mc, [frame.get(table), hint_key(mc, code, hint), frame.get(value)].into_iter())?),
+        Op::Car { a: operand, .. } | Op::Cdr { a: operand, .. } => (op.own_intrinsic().map(Operation::Intrinsic), list(mc, [frame.get(operand)].into_iter())?),
+        Op::Add { a: left, b: right, .. } | Op::Sub { a: left, b: right, .. } | Op::Mul { a: left, b: right, .. } | Op::VectorRef { a: left, b: right, .. } | Op::BranchCmp { a: left, b: right, .. } => {
+            (op.own_intrinsic().map(Operation::Intrinsic), list(mc, [frame.get(left), frame.get(right)].into_iter())?)
+        }
+        // The counter is added to first. If it is not a number, the addition failed. Otherwise the comparison did.
+        Op::LoopNext { a: counter, step, compare, .. } | Op::LoopNextImm { a: counter, step, compare, .. } => {
+            let value = frame.get(counter);
+            let limit = match op {
+                Op::LoopNext { b: limit, .. } => frame.get(limit),
+                Op::LoopNextImm { limit, .. } => Value::fixnum(i64::from(limit)).unwrap_or(Value::VOID),
+                _ => Value::VOID,
+            };
+            if ragwort_types::num::Nums::new(mc).number(value).is_some() {
+                (Some(Operation::Intrinsic(compare.intrinsic())), list(mc, [value, limit].into_iter())?)
+            } else {
+                (Some(Operation::Intrinsic(Intrinsic::Add)), list(mc, [value, Value::fixnum(i64::from(step)).unwrap_or(Value::VOID)].into_iter())?)
+            }
+        }
+        Op::BranchCmpImm { a: operand, imm, compare, .. } => {
+            (Some(Operation::Intrinsic(compare.intrinsic())), list(mc, [frame.get(operand), Value::fixnum(i64::from(imm)).unwrap_or(Value::VOID)].into_iter())?)
+        }
         Op::AddImm { a: operand, imm, .. } => (Some(Operation::Intrinsic(Intrinsic::Add)), list(mc, [frame.get(operand), Value::fixnum(i64::from(imm)).unwrap_or(Value::VOID)].into_iter())?),
         Op::StructField { a: instance, .. } | Op::StructRef { a: instance, .. } => (None, list(mc, [frame.get(instance)].into_iter())?),
         // `received` is the number of values the accumulator held. A load takes exactly one value, so the irritant is that number.

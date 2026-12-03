@@ -226,6 +226,62 @@ fn fixnum_operations_take_and_return_fixnums_only() {
 }
 
 #[test]
+fn comparisons_with_small_constants_agree_with_the_general_ones() {
+    // A comparison with a small integer constant is one instruction. A value that is not a fixnum goes to the general comparison.
+    let tests = "(define (below? x) (if (< x 100) 'yes 'no))
+                 (define (zero? x) (if (= x 0) 'yes 'no))
+                 (define (at-most? x) (if (fx<= x -3) 'yes 'no))
+                 (list (map below? (list 99 100 -5 99.5 100.5 +nan.0 (expt 2 70) (- (expt 2 70)) 1/2))
+                       (map zero? (list 0 1 0.0 -0.0 +nan.0))
+                       (map at-most? (list -4 -3 -2)))";
+    assert_eq!(eval(tests), "((yes no yes yes no no no yes yes) (yes no yes yes no) (yes yes no))");
+    let kinds = "(define (below? x) (if (< x 100) 'yes 'no))
+                 (define (at-most? x) (if (fx<= x -3) 'yes 'no))
+                 (map (lambda (thunk) (guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e)))) (thunk)))
+                      (list (lambda () (below? 'a)) (lambda () (at-most? 1.5))))";
+    // The error names the comparison and both operands, as for a comparison of two registers.
+    assert_eq!(eval(kinds), "((wrong-type < (a 100)) (wrong-type fx<= (1.5 -3)))");
+}
+
+#[test]
+fn arithmetic_pairs_and_vectors_have_their_own_instructions_that_agree_with_the_intrinsics() {
+    // Each operation is the argument of `list`, so it is not fused into a return. Fixnums, pairs and vectors take the fast path.
+    // Anything else goes to the intrinsic.
+    let values = "(define (add a b) (list (+ a b))) (define (sub a b) (list (- a b))) (define (mul a b) (list (* a b)))
+                  (define (head p) (list (car p))) (define (tail p) (list (cdr p))) (define (at v k) (list (vector-ref v k)))
+                  (define (below? a b) (if (< a b) 'yes 'no))
+                  (list (add 1 2) (add 1.5 2) (add (expt 2 62) (expt 2 62)) (sub 1 3) (sub 1/2 1) (mul 6 7) (mul (expt 2 40) (expt 2 40))
+                        (head '(1 2)) (tail '(1 2)) (at #(a b c) 2) (at (vector 'x) 0)
+                        (below? 1 2) (below? 2 1) (below? 1.5 2) (below? +nan.0 1))";
+    assert_eq!(eval(values), "((3) (3.5) (9223372036854775808) (-2) (-1/2) (42) (1208925819614629174706176) (1) ((2)) (c) (x) yes no yes no)");
+    let errors = "(define (add a b) (list (+ a b))) (define (head p) (list (car p))) (define (at v k) (list (vector-ref v k)))
+                  (define (below? a b) (if (< a b) 'yes 'no))
+                  (map (lambda (thunk) (guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e)))) (thunk)))
+                       (list (lambda () (add 'a 1)) (lambda () (head 5)) (lambda () (at #(a) 1)) (lambda () (at #(a) -1)) (lambda () (below? 'a 1))))";
+    assert_eq!(
+        eval(errors),
+        "((wrong-type + (a 1)) (wrong-type car (5)) (out-of-range vector-ref (#(a) 1)) (out-of-range vector-ref (#(a) -1)) (wrong-type < (a 1)))"
+    );
+}
+
+#[test]
+fn counted_loops_agree_with_the_general_operations() {
+    // The counter and the limit take the fast path while they are fixnums. A flonum, a bignum, or a counter that grows past the
+    // fixnums goes to `+` and the comparison.
+    let values = "(define top (expt 2 62))
+                  (list (let loop ([i 0.5] [n 0]) (if (< i 3) (loop (+ i 1) (+ n 1)) (list i n)))
+                        (let loop ([i (- top 2)] [n 0]) (if (< i (+ top 2)) (loop (+ i 1) (+ n 1)) (list (- i top) n)))
+                        (let loop ([n 0] [i 0]) (if (< i 7/2) (loop (+ n 1) (+ i 1)) n))
+                        (let loop ([i 10] [s 0]) (if (> i 0) (loop (+ i -2) (+ s i)) s))
+                        (let loop ([i 0]) (if (= i 1000) i (loop (+ i 1)))))";
+    assert_eq!(eval(values), "((3.5 3) (2 4) 4 30 1000)");
+    // The limit stops being a number in the third round.
+    let errors = "(guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e))))
+                    (let loop ([lim 5] [i 0]) (if (< i lim) (loop (if (= i 2) 'b lim) (+ i 1)) i)))";
+    assert_eq!(eval(errors), "(wrong-type < (3 b))");
+}
+
+#[test]
 fn folds_and_tests_over_lists() {
     assert_eq!(eval("(list (foldl cons '() '(1 2 3)) (foldr cons '() '(1 2 3)) (foldl + 0 '()) (foldl (lambda (x acc) (+ x acc)) 10 '(1 2 3)) (foldr (lambda (x acc) (cons (* x 2) acc)) '() '(1 2)))"), "((3 2 1) (1 2 3) 0 16 (2 4))");
     assert_eq!(eval("(list (any odd? '(2 4 5)) (any odd? '()) (any (lambda (x) (and (> x 1) (* x 10))) '(1 2 3)) (every odd? '(1 3)) (every odd? '(1 2)) (every odd? '()) (every (lambda (x) (* x 10)) '(1 2)))"), "(#t #f 20 #t #f #t 20)");

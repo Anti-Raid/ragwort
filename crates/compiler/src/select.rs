@@ -11,7 +11,8 @@
 //! - **Table hints.** A `table-ref`, `table-has?` or `table-set!` with a constant key gets a hint number.
 //! - **Fused tests.** A test of one or two arguments whose only use is the branch at the end of its
 //!   block becomes [`l6::End::BranchPrim`]. A fused branch reaches only a nearby target, so the caller
-//!   turns fusing off with `near` when a function is too long for it.
+//!   turns fusing off with `near` when a function is too long for it. A fused comparison with a fixnum
+//!   constant second operand that fits in 16 bits, such as `(< i 100)`, takes the constant inside the branch.
 //! - **Fused returns.** An intrinsic whose only use is the return at the end of its block becomes
 //!   [`l6::End::ReturnPrim`].
 //! - **Fused switches.** A `variant-index` of a constant enum type whose only use is the switch at the end of its block becomes part
@@ -27,10 +28,10 @@ mod tests;
 
 use ragwort_alloc::{Arena, CollectIn, Vec as AVec};
 use ragwort_types::gc::Value;
-use ragwort_vm::Intrinsic;
+use ragwort_vm::{Compare, Intrinsic};
 use ragwort_vm::frame::MAX_PARAMS;
 
-use crate::l5::{self, Val};
+use crate::l5::{self, Block, Val};
 use crate::l6::{self, End, Inst, Kind, On};
 use crate::Prim;
 
@@ -57,12 +58,24 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     let returned: AVec<'_, bool> = function.blocks.iter().map(|block| fused_return(block, &uses, &imms, &hinted)).collect_in(arena);
     let fusable: AVec<'_, bool> = function.blocks.iter().map(|block| near && fused_test(block, &uses, &imms, &hinted)).collect_in(arena);
     let switched: AVec<'_, Option<Value<'gc>>> = function.blocks.iter().map(|block| fused_switch(block, &uses, &constants)).collect_in(arena);
+    let mut compared: AVec<'_, Option<(Compare, i16)>> = arena.vec_of(None, count);
+    for (index, block) in function.blocks.iter().enumerate() {
+        if fusable[index] {
+            compared[index] = compared_with_constant(block, &constants);
+        }
+    }
     // The value that held the result of a fused instruction no longer exists, so the branch or return no longer reads it.
     for (index, block) in function.blocks.iter().enumerate() {
         if (returned[index] || fusable[index] || switched[index].is_some())
             && let Some(fused) = block.insts.last()
         {
             fused.defs().iter().for_each(|def| uses[def.0 as usize] = 0);
+        }
+        // A fused comparison with a small integer takes the integer as a constant, so it does not read the value that holds it.
+        if compared[index].is_some()
+            && let Some(l5::Inst::Prim { args, .. }) = block.insts.last()
+        {
+            uses[args[1].0 as usize] -= 1;
         }
         // A fused switch takes the enum's type as a constant, so it does not read the value that holds the type.
         if switched[index].is_some()
@@ -72,7 +85,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
         }
     }
     let to = forwards(arena, function, &uses);
-    let (order, inverted) = layout(arena, function, &to, &fusable);
+    let (order, inverted, bodies) = layout(arena, function, &to, &fusable);
     // Hints are numbered in the order their instructions are emitted. `operands` marks at most 65,535 instructions, so every number fits.
     let mut hint_of = arena.vec_of(None, values);
     let mut hints = AVec::new_in(arena);
@@ -97,7 +110,13 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
         let end = match (block.insts.last(), &block.end) {
             (Some(l5::Inst::Prim { prim, args, spread, .. }), l5::End::Return(_)) if returned[index] => End::ReturnPrim { prim: *prim, args, spread: *spread },
             (Some(l5::Inst::Prim { prim: Prim::Intrinsic(intrinsic), args, .. }), l5::End::Branch { then, other, .. }) if fusable[index] => {
-                End::BranchPrim { intrinsic: *intrinsic, args, then: *then, other: *other, branch_if: inverted[index] }
+                let imm = compared[index];
+                let args = if imm.is_some() {
+                    &args[..1]
+                } else {
+                    args.as_slice()
+                };
+                End::BranchPrim { intrinsic: *intrinsic, args, imm, then: *then, other: *other, branch_if: inverted[index] }
             }
             (_, l5::End::Jump(target, args)) => End::Jump(*target, args),
             (_, l5::End::Branch { test, then, other }) => End::Branch { test: *test, then: *then, other: *other },
@@ -124,7 +143,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
         };
         blocks.push(l6::BlockData { insts, end, end_site });
     }
-    l6::Function { source: function, blocks, unpacked, uses, to, order, hints }
+    l6::Function { source: function, blocks, unpacked, uses, to, order, bodies, hints }
 }
 
 /// Returns the L6 form of `inst`.
@@ -317,6 +336,16 @@ fn fused_test(block: &l5::BlockData<'_, '_>, uses: &[u32], imms: &[Option<Imm<'_
     dst == test && uses[dst.0 as usize] == 1 && (1..=2).contains(&args.len()) && imms[dst.0 as usize].is_none() && hinted[dst.0 as usize].is_none()
 }
 
+/// Returns the comparison and the constant if the fused test of `block` compares a value with a fixnum constant that fits in 16
+/// bits, such as `(< i 100)`. The constant must be the second operand.
+fn compared_with_constant(block: &l5::BlockData<'_, '_>, constants: &[Option<Value<'_>>]) -> Option<(Compare, i16)> {
+    let Some(l5::Inst::Prim { prim: Prim::Intrinsic(intrinsic), args, spread: false, .. }) = block.insts.last() else { return None };
+    let &[_, constant] = args.as_slice() else { return None };
+    let compare = Compare::of(*intrinsic)?;
+    let number = constants[constant.0 as usize]?.as_fixnum()?;
+    Some((compare, i16::try_from(number).ok()?))
+}
+
 /// Returns the enum's type if `block` ends by switching on `(variant-index value type)` with a constant type, and nothing else reads the
 /// result. The switch must start its table at 0, and have fewer than 2^16 targets.
 fn fused_switch<'gc>(block: &l5::BlockData<'_, 'gc>, uses: &[u32], constants: &[Option<Value<'gc>>]) -> Option<Value<'gc>> {
@@ -332,9 +361,12 @@ fn fused_switch<'gc>(block: &l5::BlockData<'_, 'gc>, uses: &[u32], constants: &[
 
 /// Computes basic block layout order via depth-first traversal, arranging fall-through jumps along hot edges
 /// and inverting loop condition branches so that loop bodies fall through while loop exits branch away.
-fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], fusable: &[bool]) -> (AVec<'t, usize>, AVec<'t, bool>) {
+///
+/// Also returns the target that goes on with the loop for each fused test that starts a loop: the one target whose paths come back.
+fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], fusable: &[bool]) -> (AVec<'t, usize>, AVec<'t, bool>, AVec<'t, Option<Block>>) {
     let count = function.blocks.len();
     let (mut order, mut placed, mut inverted) = (AVec::with_capacity_in(count, arena), arena.vec_of(false, count), arena.vec_of(false, count));
+    let mut bodies = arena.vec_of(None, count);
     let mut stack = ragwort_alloc::vec_in![arena; 0];
     while let Some(block) = stack.pop() {
         let block = to[block];
@@ -347,8 +379,21 @@ fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], f
             l5::End::Jump(next, _) => stack.push(next.0 as usize),
             l5::End::Branch { then, other, .. } => {
                 let (then, other) = (to[then.0 as usize], to[other.0 as usize]);
-                let invert = fusable[block] && recurs(arena, function, to, &placed, other) && !recurs(arena, function, to, &placed, then);
+                let (loops_then, loops_other) = if fusable[block] {
+                    (recurs(arena, function, to, &placed, then), recurs(arena, function, to, &placed, other))
+                } else {
+                    (false, false)
+                };
+                let invert = loops_other && !loops_then;
                 inverted[block] = invert;
+                if loops_then != loops_other {
+                    let body = if loops_then {
+                        then
+                    } else {
+                        other
+                    };
+                    bodies[block] = Some(Block(body as u32));
+                }
                 let branches = if invert {
                     [then, other]
                 } else {
@@ -366,7 +411,7 @@ fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], f
             l5::End::Return(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => {}
         }
     }
-    (order, inverted)
+    (order, inverted, bodies)
 }
 
 /// Heuristically checks (up to a small bounded depth) whether all outgoing paths from block `start` lead to

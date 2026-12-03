@@ -245,10 +245,14 @@ fn intrinsics_run_in_place() {
 fn equality_goes_as_deep_as_it_should() {
     with_frame(|cx| {
         let (mc, frame) = (cx.mc, cx.frame);
+        // Every instruction is executed through this one `step` function, so the test contains a single copy of the inlined `Op::step`.
+        fn step(cx: &mut Context<'_, '_>, op: Op) -> Result<Control, Fault> {
+            op.step(cx, &mut 0)
+        }
         fn test<'gc>(cx: &mut Context<'_, 'gc>, intrinsic: Intrinsic, left: Value<'gc>, right: Value<'gc>) -> bool {
             cx.frame.set(27, left);
             cx.frame.set(28, right);
-            Op::CallIntrinsic { base: 27, args: 2, intrinsic }.step(cx, &mut 0).unwrap();
+            step(cx, Op::CallIntrinsic { base: 27, args: 2, intrinsic }).unwrap();
             cx.acc == Value::TRUE
         }
         let (eqv, equal) = (Intrinsic::Eqv, Intrinsic::Equal);
@@ -378,14 +382,14 @@ fn equality_goes_as_deep_as_it_should() {
         cx.fuel = Fuel { run: 3, rest: 6 };
         frame.set(27, vector(mc, &items));
         frame.set(28, vector(mc, &items));
-        assert_eq!(Op::CallIntrinsic { base: 27, args: 2, intrinsic: equal }.step(cx, &mut 0), Err(Fault::OutOfFuel));
+        assert_eq!(step(cx, Op::CallIntrinsic { base: 27, args: 2, intrinsic: equal }), Err(Fault::OutOfFuel));
         cx.fuel = Fuel { run: u64::MAX, rest: 0 };
 
         frame.set(29, boxed(mc, fix(1)));
         frame.set(30, list(mc, &[]));
-        Op::CallIntrinsic { base: 29, args: 1, intrinsic: Intrinsic::IsBox }.step(cx, &mut 0).unwrap();
+        step(cx, Op::CallIntrinsic { base: 29, args: 1, intrinsic: Intrinsic::IsBox }).unwrap();
         assert_eq!(cx.acc, Value::TRUE);
-        Op::CallIntrinsic { base: 30, args: 1, intrinsic: Intrinsic::IsBox }.step(cx, &mut 0).unwrap();
+        step(cx, Op::CallIntrinsic { base: 30, args: 1, intrinsic: Intrinsic::IsBox }).unwrap();
         assert_eq!(cx.acc, Value::FALSE);
     });
 }

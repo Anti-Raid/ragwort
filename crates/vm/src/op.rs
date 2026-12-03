@@ -7,7 +7,7 @@ use ragwort_types::num::NumError;
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::string::{StrError, Strings};
 use ragwort_types::table::{Table, TableError};
-use ragwort_types::vector::VectorError;
+use ragwort_types::vector::{AnyVector, VectorError};
 
 use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, Task, TaskFields};
 use crate::{Intrinsic, Request, structs};
@@ -51,6 +51,18 @@ named! {
         BranchIntrinsic1 { a: u8, intrinsic: Intrinsic, branch_if: bool, offset: i16 } = "branch-intrinsic1",
         /// Executes binary `intrinsic` on operands `(a, b)`, branching by `offset` if the boolean truthiness of the result matches `branch_if`.
         BranchIntrinsic2 { a: u8, b: u8, intrinsic: Intrinsic, branch_if: bool, offset: i16 } = "branch-intrinsic2",
+        /// Compares register `a` with the small integer `imm` by `compare`, and jumps by `offset` if the result is `branch_if`. A
+        /// fixnum in `a` is compared here. Any other value goes to the comparison's intrinsic, which gives the same result or fault.
+        BranchCmpImm { a: u8, imm: i16, compare: Compare, branch_if: bool, offset: i16 } = "branch-cmp-imm",
+        /// Compares registers `a` and `b` by `compare`, and jumps by `offset` if the result is `branch_if`. Two fixnums are compared
+        /// here. Anything else goes to the comparison's intrinsic.
+        BranchCmp { a: u8, b: u8, compare: Compare, branch_if: bool, offset: i16 } = "branch-cmp",
+        /// Adds `step` to register `a`, then compares it with register `b` by `compare`, and jumps by `offset` if the result is
+        /// `branch_if`. It ends a round of a counted loop. A fixnum counter and limit are handled here. Anything else goes to the
+        /// `+` intrinsic and the comparison's intrinsic, in that order.
+        LoopNext { a: u8, b: u8, step: i8, compare: Compare, branch_if: bool, offset: i16 } = "loop-next",
+        /// Like [`Op::LoopNext`], with the small integer `limit` in place of register `b`.
+        LoopNextImm { a: u8, step: i8, limit: i8, compare: Compare, branch_if: bool, offset: i16 } = "loop-next-imm",
         /// Invokes the procedure in register `base` with `args` arguments located in subsequent registers. The callee's frame begins at `base` and overlaps the caller's frame, placing arguments directly in the callee's argument registers without copying. Any caller-saved state must reside below `base`, which must be located beyond the caller's link slot.
         Call { base: u8, args: u8 } = "call",
         /// Performs a tail call to the procedure in register `base` with `args` arguments, shifting arguments down into the current frame window. The existing return link is preserved so the callee returns directly to the current caller.
@@ -83,6 +95,19 @@ named! {
         CallIntrinsic1 { dst: u8, a: u8, intrinsic: Intrinsic } = "call-intrinsic1",
         /// Executes binary `intrinsic` on register operands `(a, b)` and writes the result into register `dst`.
         CallIntrinsic2 { dst: u8, a: u8, b: u8, intrinsic: Intrinsic } = "call-intrinsic2",
+        /// Adds registers `a` and `b` into `dst`. Two fixnums with a fixnum sum are added here. Anything else goes to the `+` intrinsic.
+        Add { dst: u8, a: u8, b: u8 } = "add",
+        /// Subtracts register `b` from register `a` into `dst`, as [`Op::Add`] adds.
+        Sub { dst: u8, a: u8, b: u8 } = "sub",
+        /// Multiplies registers `a` and `b` into `dst`, as [`Op::Add`] adds.
+        Mul { dst: u8, a: u8, b: u8 } = "mul",
+        /// Loads the head of the pair in register `a` into `dst`. Anything but a pair goes to the `car` intrinsic, which raises the error.
+        Car { dst: u8, a: u8 } = "car",
+        /// Loads the tail of the pair in register `a` into `dst`, as [`Op::Car`] loads the head.
+        Cdr { dst: u8, a: u8 } = "cdr",
+        /// Loads element `b` of the vector in register `a` into `dst`. A vector in the arena and a fixnum index in range are read
+        /// here. Anything else goes to the `vector-ref` intrinsic.
+        VectorRef { dst: u8, a: u8, b: u8 } = "vector-ref",
         /// Adds the immediate constant `imm` to register `a` and writes the result into register `dst`. Performs in-place fixnum addition if `a` is a fixnum and the sum does not overflow, falling back to generic addition (`+`) otherwise. Emitted for additions or subtractions with small integer literals without allocating a constant register.
         AddImm { dst: u8, a: u8, imm: i16 } = "add-imm",
         /// Reads field `k` from the structure in register `a` and stores it in `dst` (corresponding to `(struct-field a k)`). Emitted when static analysis confirms `a` is a struct containing field index `k`, avoiding a register for the field offset.
@@ -137,6 +162,42 @@ named! {
 
 const _: () = assert!(size_of::<Op>() == 8);
 
+impl Op {
+    /// Returns the instruction that runs `intrinsic` on register `a` into `dst`: its own instruction if it has one.
+    pub fn intrinsic1(dst: u8, a: u8, intrinsic: Intrinsic) -> Op {
+        match intrinsic {
+            Intrinsic::Car => Op::Car { dst, a },
+            Intrinsic::Cdr => Op::Cdr { dst, a },
+            _ => Op::CallIntrinsic1 { dst, a, intrinsic },
+        }
+    }
+
+    /// Returns the instruction that runs `intrinsic` on registers `a` and `b` into `dst`: its own instruction if it has one.
+    pub fn intrinsic2(dst: u8, a: u8, b: u8, intrinsic: Intrinsic) -> Op {
+        match intrinsic {
+            Intrinsic::Add => Op::Add { dst, a, b },
+            Intrinsic::Sub => Op::Sub { dst, a, b },
+            Intrinsic::Mul => Op::Mul { dst, a, b },
+            Intrinsic::VectorRef => Op::VectorRef { dst, a, b },
+            _ => Op::CallIntrinsic2 { dst, a, b, intrinsic },
+        }
+    }
+
+    /// Returns the intrinsic that an instruction of its own runs when its operands are not simple, such as `+` for [`Op::Add`].
+    pub fn own_intrinsic(self) -> Option<Intrinsic> {
+        Some(match self {
+            Op::Add { .. } => Intrinsic::Add,
+            Op::Sub { .. } => Intrinsic::Sub,
+            Op::Mul { .. } => Intrinsic::Mul,
+            Op::Car { .. } => Intrinsic::Car,
+            Op::Cdr { .. } => Intrinsic::Cdr,
+            Op::VectorRef { .. } => Intrinsic::VectorRef,
+            Op::BranchCmp { compare, .. } | Op::BranchCmpImm { compare, .. } => compare.intrinsic(),
+            _ => return None,
+        })
+    }
+}
+
 /// Specifies the source location from which a captured upvalue is loaded when creating a closure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub enum Capture {
@@ -146,6 +207,68 @@ pub enum Capture {
     Upvalue(u32),
     /// Captures index `slot` from the spill buffer residing in register `spill` of the enclosing frame.
     Spill { spill: u8, slot: u32 },
+}
+
+/// The comparison of an [`Op::BranchCmpImm`]. Each is the test of the intrinsic with the same name, with a constant second operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+pub enum Compare {
+    NumEq,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    FxEq,
+    FxLt,
+    FxGt,
+    FxLe,
+    FxGe,
+}
+
+impl Compare {
+    /// Returns the comparison of `intrinsic`, if it has one.
+    pub fn of(intrinsic: Intrinsic) -> Option<Self> {
+        Some(match intrinsic {
+            Intrinsic::NumEq => Compare::NumEq,
+            Intrinsic::Lt => Compare::Lt,
+            Intrinsic::Gt => Compare::Gt,
+            Intrinsic::Le => Compare::Le,
+            Intrinsic::Ge => Compare::Ge,
+            Intrinsic::FxEq => Compare::FxEq,
+            Intrinsic::FxLt => Compare::FxLt,
+            Intrinsic::FxGt => Compare::FxGt,
+            Intrinsic::FxLe => Compare::FxLe,
+            Intrinsic::FxGe => Compare::FxGe,
+            _ => return None,
+        })
+    }
+
+    /// Returns the intrinsic whose test this is.
+    pub fn intrinsic(self) -> Intrinsic {
+        match self {
+            Compare::NumEq => Intrinsic::NumEq,
+            Compare::Lt => Intrinsic::Lt,
+            Compare::Gt => Intrinsic::Gt,
+            Compare::Le => Intrinsic::Le,
+            Compare::Ge => Intrinsic::Ge,
+            Compare::FxEq => Intrinsic::FxEq,
+            Compare::FxLt => Intrinsic::FxLt,
+            Compare::FxGt => Intrinsic::FxGt,
+            Compare::FxLe => Intrinsic::FxLe,
+            Compare::FxGe => Intrinsic::FxGe,
+        }
+    }
+
+    /// Returns the result of comparing two fixnums.
+    #[inline(always)]
+    fn holds(self, left: i64, right: i64) -> bool {
+        match self {
+            Compare::NumEq | Compare::FxEq => left == right,
+            Compare::Lt | Compare::FxLt => left < right,
+            Compare::Gt | Compare::FxGt => left > right,
+            Compare::Le | Compare::FxLe => left <= right,
+            Compare::Ge | Compare::FxGe => left >= right,
+        }
+    }
 }
 
 /// A run of instructions of a [`Bytecode`](crate::objects::Bytecode) that the body of a guard covers. A raise in the run goes on
@@ -610,6 +733,53 @@ impl Op {
                     return Ok(Control::Pause);
                 }
             }
+            Op::BranchCmp { a: left, b: right, compare, branch_if, offset } => {
+                let holds = if let (Some(first), Some(second)) = (frame.get(left).as_fixnum(), frame.get(right).as_fixnum()) {
+                    compare.holds(first, second)
+                } else {
+                    compare.intrinsic().exec2(cx, left, right)?.is_true()
+                };
+                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                    return Ok(Control::Pause);
+                }
+            }
+            Op::LoopNext { a: counter, b: limit, step, compare, branch_if, offset } => {
+                let next = counted(cx, counter, step)?;
+                let holds = if let (Some(first), Some(second)) = (next.as_fixnum(), frame.get(limit).as_fixnum()) {
+                    compare.holds(first, second)
+                } else {
+                    compare.intrinsic().exec2(cx, counter, limit)?.is_true()
+                };
+                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                    return Ok(Control::Pause);
+                }
+            }
+            Op::LoopNextImm { a: counter, step, limit, compare, branch_if, offset } => {
+                let next = counted(cx, counter, step)?;
+                let holds = match next.as_fixnum() {
+                    Some(number) => compare.holds(number, i64::from(limit)),
+                    None => {
+                        let limit = Value::fixnum(i64::from(limit)).ok_or(Fault::Malformed)?;
+                        compare.intrinsic().run(mc, &[next, limit], &mut cx.fuel)?.is_true()
+                    }
+                };
+                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                    return Ok(Control::Pause);
+                }
+            }
+            Op::BranchCmpImm { a: operand, imm, compare, branch_if, offset } => {
+                let value = frame.get(operand);
+                let holds = match value.as_fixnum() {
+                    Some(number) => compare.holds(number, i64::from(imm)),
+                    None => {
+                        let constant = Value::fixnum(i64::from(imm)).ok_or(Fault::Malformed)?;
+                        compare.intrinsic().run(mc, &[value, constant], &mut cx.fuel)?.is_true()
+                    }
+                };
+                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                    return Ok(Control::Pause);
+                }
+            }
             Op::Call { base, args } => return Ok(Control::Call { base, args }),
             Op::TailCall { base, args } => return Ok(Control::TailCall { base, args }),
             Op::CallReceived { base } => return Ok(Control::CallReceived { base, tail: false }),
@@ -733,6 +903,52 @@ impl Op {
                 };
                 frame.set(dst, val);
             }
+            Op::Add { dst, a: left, b: right } => {
+                let sum = match frame.get(left).fixnum_add(frame.get(right)) {
+                    Some(sum) => sum,
+                    None => Intrinsic::Add.exec2(cx, left, right)?,
+                };
+                frame.set(dst, sum);
+            }
+            Op::Sub { dst, a: left, b: right } => {
+                let difference = match frame.get(left).fixnum_sub(frame.get(right)) {
+                    Some(difference) => difference,
+                    None => Intrinsic::Sub.exec2(cx, left, right)?,
+                };
+                frame.set(dst, difference);
+            }
+            Op::Mul { dst, a: left, b: right } => {
+                let product = match frame.get(left).fixnum_mul(frame.get(right)) {
+                    Some(product) => product,
+                    None => Intrinsic::Mul.exec2(cx, left, right)?,
+                };
+                frame.set(dst, product);
+            }
+            Op::Car { dst, a: operand } => {
+                let head = match Pair::of(frame.get(operand)) {
+                    Some(pair) => pair.head(mc),
+                    None => Intrinsic::Car.exec1(cx, operand)?,
+                };
+                frame.set(dst, head);
+            }
+            Op::Cdr { dst, a: operand } => {
+                let tail = match Pair::of(frame.get(operand)) {
+                    Some(pair) => pair.tail(mc),
+                    None => Intrinsic::Cdr.exec1(cx, operand)?,
+                };
+                frame.set(dst, tail);
+            }
+            Op::VectorRef { dst, a: vector, b: position } => {
+                let found = match (AnyVector::of(frame.get(vector)), frame.get(position).as_fixnum()) {
+                    (Some(items), Some(at)) => usize::try_from(at).ok().and_then(|at| items.get(mc, at)),
+                    _ => None,
+                };
+                let element = match found {
+                    Some(element) => element,
+                    None => Intrinsic::VectorRef.exec2(cx, vector, position)?,
+                };
+                frame.set(dst, element);
+            }
             Op::AddImm { dst, a: operand, imm } => {
                 let (left, right) = (frame.get(operand), Value::fixnum(i64::from(imm)).ok_or(Fault::Malformed)?);
                 let sum = match left.fixnum_add(right) {
@@ -845,6 +1061,18 @@ fn jump(pc: &mut usize, offset: i32, fuel: &mut Fuel) -> Result<bool, Fault> {
     }
     fuel.run -= 1;
     Ok(false)
+}
+
+/// Adds `step` to register `counter`, and returns the sum, which is also left in the register.
+#[inline(always)]
+fn counted<'gc>(cx: &mut Context<'_, 'gc>, counter: u8, step: i8) -> Result<Value<'gc>, Fault> {
+    let (value, step) = (cx.frame.get(counter), Value::fixnum(i64::from(step)).ok_or(Fault::Malformed)?);
+    let sum = match value.fixnum_add(step) {
+        Some(sum) => sum,
+        None => Intrinsic::Add.run(cx.mc, &[value, step], &mut cx.fuel)?,
+    };
+    cx.frame.set(counter, sum);
+    Ok(sum)
 }
 
 /// Goes where entry `picked` of the table after a switch jumps to. `pc` is the position of the first entry. Returns `true` if the run
