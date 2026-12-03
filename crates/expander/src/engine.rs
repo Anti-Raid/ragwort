@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use ragwort_compiler::module::{self, Filter, Import, Imports, ModuleBuilder, ModuleError, RequireSpec, RequireStep, Unusable, Warning, WarningKind};
-use ragwort_compiler::{Position, Prim, Var};
+use ragwort_front::module::{self, Filter, Import, Imports, ModuleBuilder, ModuleError, RequireSpec, RequireStep, Unusable, Warning, WarningKind};
+use ragwort_front::{Position, Prim, Var};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Symbol, Symbols};
@@ -104,7 +104,7 @@ pub struct Engine<'a, 'gc, K> {
     pub base: Set,
     pub internal: Set,
     core: Set,
-    /// The tag of the module's language. See [`ragwort_compiler::module::Export::transformer`].
+    /// The tag of the module's language. See [`ragwort_front::module::Export::transformer`].
     language: u8,
     /// The transformers of the load's macros, and of the macros of other modules that the load has used.
     pub macros: Vec<Value<'gc>>,

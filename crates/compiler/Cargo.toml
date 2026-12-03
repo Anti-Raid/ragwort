@@ -5,14 +5,15 @@ edition = "2024"
 
 [dependencies]
 ragwort-alloc = { path = "../alloc" }
+ragwort-front = { path = "../front", default-features = false }
 ragwort-types = { path = "../types", default-features = false }
 ragwort-vm = { path = "../vm", default-features = false }
 
 [features]
 default = ["mmap", "arena"]
-mmap = ["ragwort-types/mmap", "ragwort-vm/mmap"]
+mmap = ["ragwort-types/mmap", "ragwort-vm/mmap", "ragwort-front/mmap"]
 # Keeps each compile's trees in one arena, freed at once, rather than one allocation each.
-arena = ["ragwort-alloc/bumpalo"]
+arena = ["ragwort-alloc/bumpalo", "ragwort-front/arena"]
 
 [lints]
 workspace = true

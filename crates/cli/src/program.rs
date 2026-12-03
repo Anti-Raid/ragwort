@@ -39,7 +39,7 @@ mod tests;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 
-use ragwort_compiler::module::{Loaded, Resolver};
+use ragwort_front::module::{Loaded, Resolver};
 use ragwort_modules_core::image::{self, ImageError};
 use ragwort_modules_core::{Error, File, Language, Located, Source, library_of, load_located, scheme};
 use ragwort_printer_scheme::{Mode, render, to_string};

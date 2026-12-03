@@ -1,14 +1,14 @@
 //! Formals with optional and keyword parameters, as in Racket's `lambda`, and calls with
-//! keyword arguments. [`ragwort_compiler::keyword`] describes how both are compiled.
+//! keyword arguments. [`ragwort_front::keyword`] describes how both are compiled.
 //!
 //! A positional parameter `[x default]`, or a keyword one `#:k [x default]`, is optional; `x` or
 //! `#:k x` is required. Optional lambdas and keyword calls expand to [`Core::OptionalLambda`] and
 //! [`Core::KeywordApp`], which the compiler lowers to keyword procedures and direct core calls.
 
-use ragwort_compiler::keyword::{self, CallShape};
+use ragwort_front::keyword::{self, CallShape};
 use ragwort_expander::Expand;
-use ragwort_compiler::steps::Step;
-use ragwort_compiler::{Arg, Core, Formal, OptionalLambda, Position};
+use ragwort_front::steps::Step;
+use ragwort_front::{Arg, Core, Formal, OptionalLambda, Position};
 use ragwort_types::symbol::Keyword;
 
 use crate::expand::{Binding, Ex, Expander};

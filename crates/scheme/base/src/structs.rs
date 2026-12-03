@@ -154,13 +154,13 @@
 //! # How it is built
 //!
 //! The struct types are in [`ragwort_vm::structs`]. The code a form defines is built by
-//! [`ragwort_compiler::structs`], which native ragwort's `%struct` uses too. The form's type is
+//! [`ragwort_front::structs`], which native ragwort's `%struct` uses too. The form's type is
 //! created once, when its module is expanded.
 
-use ragwort_compiler::module::{Field, ModuleError, StructDef};
-use ragwort_compiler::structs::{self, Declaration, Declared, Named, Supertype};
+use ragwort_front::module::{Field, ModuleError, StructDef};
+use ragwort_front::structs::{self, Declaration, Declared, Named, Supertype};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_compiler::Core;
+use ragwort_front::Core;
 use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::string::chars;
 use ragwort_types::syntax::SyntaxSpan;

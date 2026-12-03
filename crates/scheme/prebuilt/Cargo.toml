@@ -16,6 +16,7 @@ ragwort-modules-core = { path = "../../modules-core", default-features = false }
 
 [dev-dependencies]
 ragwort-compiler = { path = "../../compiler", default-features = false }
+ragwort-front = { path = "../../front", default-features = false }
 ragwort-printer-scheme = { path = "../printer", default-features = false }
 
 [features]

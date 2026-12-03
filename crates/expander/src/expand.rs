@@ -7,8 +7,8 @@ use std::fmt;
 use std::ops::DerefMut;
 use std::rc::Rc;
 
-use ragwort_compiler::steps::{self, Step};
-use ragwort_compiler::{Core, Lambda, Prim, Var};
+use ragwort_front::steps::{self, Step};
+use ragwort_front::{Core, Lambda, Prim, Var};
 use ragwort_types::gc::Value;
 use ragwort_vm::syntax_case;
 use ragwort_vm::{Intrinsic, Request};

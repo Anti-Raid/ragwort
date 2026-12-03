@@ -4,7 +4,7 @@
 /// Generates a node table in the invoking module, with private constructors for its distinct node,
 /// span, and function IDs.
 ///
-/// - `table` names the table type; `scope` creates a table with a fresh lifetime brand.
+/// - `table` names the table type, after the visibility of the generated items; `scope` creates a table with a fresh lifetime brand.
 /// - `node` declares named node fields. Field order determines the traversal order of children
 ///   within the current frame.
 /// - `functions` declares the function records, their ID type, insertion method, and body field.
@@ -14,10 +14,11 @@
 /// Additional compound types implement the generated `Children` trait to expose child nodes, or
 /// `Bodies` to expose function bodies. Function IDs implement neither: entering a function body
 /// crosses a frame boundary.
+#[macro_export]
 macro_rules! language {
     (
         $(#[$table_meta:meta])*
-        table $table:ident;
+        $vis:vis table $table:ident;
         $(#[$node_meta:meta])*
         node $node:ident {
             $( $(#[$variant_meta:meta])* $variant:ident ( $($field:ident: $ty:ty),* ) ),* $(,)?
@@ -32,14 +33,14 @@ macro_rules! language {
 
         /// Identifies a node in the table branded `'id`.
         #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        pub(crate) struct Id<'id>(u32, Brand<'id>);
+        $vis struct Id<'id>(u32, Brand<'id>);
 
         /// Identifies a function in the table branded `'id`.
         #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        pub(crate) struct $fun<'id>(u32, Brand<'id>);
+        $vis struct $fun<'id>(u32, Brand<'id>);
 
         /// A contiguous range of elements in one of the table's lists.
-        pub(crate) struct Span<'id, T> {
+        $vis struct Span<'id, T> {
             start: u32,
             len: u32,
             of: std::marker::PhantomData<(Brand<'id>, fn() -> T)>,
@@ -52,6 +53,30 @@ macro_rules! language {
         }
 
         impl<T> Copy for Span<'_, T> {}
+
+        impl Id<'_> {
+            /// Returns the position of the node in the table. A table that is copied in order gives each node the same position.
+            #[allow(dead_code)]
+            $vis fn index(self) -> u32 {
+                self.0
+            }
+        }
+
+        impl $fun<'_> {
+            /// Returns the position of the function in the table.
+            #[allow(dead_code)]
+            $vis fn index(self) -> u32 {
+                self.0
+            }
+        }
+
+        impl<T> Span<'_, T> {
+            /// Returns the position of the first element in its list, and the number of elements.
+            #[allow(dead_code)]
+            $vis fn range(self) -> (u32, u32) {
+                (self.start, self.len)
+            }
+        }
 
         impl std::fmt::Debug for Id<'_> {
             fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,12 +98,12 @@ macro_rules! language {
 
         $(#[$node_meta])*
         #[derive(Clone, Copy, Debug)]
-        pub(crate) enum $node<'id, 'gc> {
+        $vis enum $node<'id, 'gc> {
             $( $(#[$variant_meta])* $variant($($ty),*), )*
         }
 
         $(#[$table_meta])*
-        pub(crate) struct $table<'id, 'gc> {
+        $vis struct $table<'id, 'gc> {
             nodes: Vec<$node<'id, 'gc>>,
             /// The source site of each node, parallel to `nodes`: an index into the compilation's [`Sites`](crate::ir::Sites), or 0 for a node with no known position.
             sites: Vec<u32>,
@@ -89,7 +114,7 @@ macro_rules! language {
         }
 
         /// An element type supported by [`Span`], stored in its own list within the table.
-        pub(crate) trait Item<'id, 'gc>: Copy {
+        $vis trait Item<'id, 'gc>: Copy {
             fn all<'t>(tree: &'t $table<'id, 'gc>) -> &'t Vec<Self>;
             fn all_mut<'t>(tree: &'t mut $table<'id, 'gc>) -> &'t mut Vec<Self>;
         }
@@ -106,7 +131,7 @@ macro_rules! language {
         )*
 
         /// Passes child node IDs in the current frame to `visit`, in evaluation order.
-        pub(crate) trait Children<'id, 'gc>: Copy {
+        $vis trait Children<'id, 'gc>: Copy {
             fn each(self, tree: &$table<'id, 'gc>, visit: &mut impl FnMut(Id<'id>));
         }
 
@@ -135,7 +160,7 @@ macro_rules! language {
         }
 
         /// Passes referenced function bodies to `visit`.
-        pub(crate) trait Bodies<'id, 'gc>: Copy {
+        $vis trait Bodies<'id, 'gc>: Copy {
             fn bodies(self, tree: &$table<'id, 'gc>, visit: &mut impl FnMut(Id<'id>));
         }
 
@@ -165,13 +190,13 @@ macro_rules! language {
 
         /// Calls `callback` with a new empty table and a fresh lifetime brand.
         #[allow(dead_code)]
-        pub(crate) fn scope<'gc, R>(callback: impl for<'id> FnOnce($table<'id, 'gc>) -> R) -> R {
-            scope_sized(crate::ir::Sizes::default(), callback)
+        $vis fn scope<'gc, R>(callback: impl for<'id> FnOnce($table<'id, 'gc>) -> R) -> R {
+            scope_sized($crate::ir::Sizes::default(), callback)
         }
 
         /// Creates a table like [`scope`], with room for `sizes`.
         #[allow(dead_code)]
-        pub(crate) fn scope_sized<'gc, R>(sizes: crate::ir::Sizes, callback: impl for<'id> FnOnce($table<'id, 'gc>) -> R) -> R {
+        $vis fn scope_sized<'gc, R>(sizes: $crate::ir::Sizes, callback: impl for<'id> FnOnce($table<'id, 'gc>) -> R) -> R {
             callback($table {
                 nodes: Vec::with_capacity(sizes.nodes),
                 sites: Vec::with_capacity(sizes.nodes),
@@ -186,15 +211,39 @@ macro_rules! language {
         }
 
         impl<'id, 'gc> $table<'id, 'gc> {
-            /// Returns how many nodes, functions and list elements the table holds.
+            /// Returns the nodes in the order they were added, as [`Id::index`] numbers them.
             #[allow(dead_code)]
-            pub(crate) fn sizes(&self) -> crate::ir::Sizes {
-                let mut items = 0;
-                $(items = items.max(self.$list.len());)*
-                crate::ir::Sizes { nodes: self.nodes.len(), functions: self.$functions.len(), items }
+            $vis fn nodes(&self) -> &[$node<'id, 'gc>] {
+                &self.nodes
             }
 
-            pub(crate) fn add(&mut self, node: $node<'id, 'gc>) -> Id<'id> {
+            /// Returns the source site of each node, parallel to [`nodes`](Self::nodes).
+            #[allow(dead_code)]
+            $vis fn sites(&self) -> &[u32] {
+                &self.sites
+            }
+
+            /// Returns the functions in the order they were added.
+            #[allow(dead_code)]
+            $vis fn $functions(&self) -> &[$function] {
+                &self.$functions
+            }
+
+            /// Returns all elements of the list of `T`, in the order they were added.
+            #[allow(dead_code)]
+            $vis fn items<T: Item<'id, 'gc>>(&self) -> &[T] {
+                T::all(self)
+            }
+
+            /// Returns how many nodes, functions and list elements the table holds.
+            #[allow(dead_code)]
+            $vis fn sizes(&self) -> $crate::ir::Sizes {
+                let mut items = 0;
+                $(items = items.max(self.$list.len());)*
+                $crate::ir::Sizes { nodes: self.nodes.len(), functions: self.$functions.len(), items }
+            }
+
+            $vis fn add(&mut self, node: $node<'id, 'gc>) -> Id<'id> {
                 let id = Id(count(self.nodes.len()), std::marker::PhantomData);
                 self.nodes.push(node);
                 self.sites.push(self.current);
@@ -203,41 +252,41 @@ macro_rules! language {
 
             /// Sets the source site for nodes added from now on. A pass calls this with the site of the node it is translating, so that the nodes it builds for that node report the same source position.
             #[allow(dead_code)]
-            pub(crate) fn at(&mut self, site: u32) {
+            $vis fn at(&mut self, site: u32) {
                 self.current = site;
             }
 
             /// Returns the source site that newly added nodes receive.
             #[allow(dead_code)]
-            pub(crate) fn current(&self) -> u32 {
+            $vis fn current(&self) -> u32 {
                 self.current
             }
 
             /// Returns the source site of the node `id`, or 0 if it has none.
             #[allow(dead_code)]
-            pub(crate) fn site(&self, id: Id<'id>) -> u32 {
+            $vis fn site(&self, id: Id<'id>) -> u32 {
                 self.sites[id.0 as usize]
             }
 
             /// Replaces the source site of the node `id`.
             #[allow(dead_code)]
-            pub(crate) fn set_site(&mut self, id: Id<'id>, site: u32) {
+            $vis fn set_site(&mut self, id: Id<'id>, site: u32) {
                 self.sites[id.0 as usize] = site;
             }
 
             /// Replaces the node at `id` during an in-place rewrite.
             #[allow(dead_code)]
-            pub(crate) fn set(&mut self, id: Id<'id>, node: $node<'id, 'gc>) {
+            $vis fn set(&mut self, id: Id<'id>, node: $node<'id, 'gc>) {
                 self.nodes[id.0 as usize] = node;
             }
 
-            pub(crate) fn $add_function(&mut self, function: $function) -> $fun<'id> {
+            $vis fn $add_function(&mut self, function: $function) -> $fun<'id> {
                 let fun = $fun(count(self.$functions.len()), std::marker::PhantomData);
                 self.$functions.push(function);
                 fun
             }
 
-            pub(crate) fn list<T: Item<'id, 'gc>>(&mut self, items: impl IntoIterator<Item = T>) -> Span<'id, T> {
+            $vis fn list<T: Item<'id, 'gc>>(&mut self, items: impl IntoIterator<Item = T>) -> Span<'id, T> {
                 let all = T::all_mut(self);
                 let start = all.len();
                 all.extend(items);
@@ -246,7 +295,7 @@ macro_rules! language {
 
             /// Visits `id`'s children in evaluation order within the current function frame. Excludes nested
             /// function bodies.
-            pub(crate) fn children(&self, id: Id<'id>, mut visit: impl FnMut(Id<'id>)) {
+            $vis fn children(&self, id: Id<'id>, mut visit: impl FnMut(Id<'id>)) {
                 match self[id] {
                     $( $node::$variant($($field),*) => { $( Children::each($field, self, &mut visit); )* } )*
                 }
@@ -254,7 +303,7 @@ macro_rules! language {
 
             /// Visits the bodies of functions referenced by `id`, each of which belongs to a separate frame.
             #[allow(dead_code)]
-            pub(crate) fn bodies(&self, id: Id<'id>, mut visit: impl FnMut(Id<'id>)) {
+            $vis fn bodies(&self, id: Id<'id>, mut visit: impl FnMut(Id<'id>)) {
                 match self[id] {
                     $( $node::$variant($($field),*) => { $( Bodies::bodies($field, self, &mut visit); )* } )*
                 }
@@ -263,14 +312,14 @@ macro_rules! language {
             /// Iterates over nodes reachable from `root` in the same frame, visiting each parent before its
             /// children and preserving child evaluation order.
             #[allow(dead_code)]
-            pub(crate) fn frame(&self, root: Id<'id>) -> Frame<'_, 'id, 'gc> {
+            $vis fn frame(&self, root: Id<'id>) -> Frame<'_, 'id, 'gc> {
                 Frame { tree: self, next: Some(root), stack: Vec::new(), deep: false }
             }
 
             /// Traverses as [`frame`](Self::frame) does, but also enters nested functions after the nodes that
             /// reference them.
             #[allow(dead_code)]
-            pub(crate) fn deep(&self, root: Id<'id>) -> Frame<'_, 'id, 'gc> {
+            $vis fn deep(&self, root: Id<'id>) -> Frame<'_, 'id, 'gc> {
                 Frame { tree: self, next: Some(root), stack: Vec::new(), deep: true }
             }
         }
@@ -307,7 +356,7 @@ macro_rules! language {
 
         /// An iterator for a single function frame, or for that frame and nested functions when created by
         /// `deep`.
-        pub(crate) struct Frame<'t, 'id, 'gc> {
+        $vis struct Frame<'t, 'id, 'gc> {
             tree: &'t $table<'id, 'gc>,
             next: Option<Id<'id>>,
             stack: Vec<Id<'id>>,

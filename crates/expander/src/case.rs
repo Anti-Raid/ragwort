@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use ragwort_compiler::{Core, Place, Prim, Var};
+use ragwort_front::{Core, Place, Prim, Var};
 use ragwort_types::gc::Value;
 use ragwort_types::syntax::{Syntax, SyntaxKind};
 use ragwort_vm::Intrinsic;

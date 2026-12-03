@@ -37,11 +37,11 @@
 
 use std::collections::HashMap;
 
-use ragwort_compiler::module::WarningKind;
+use ragwort_front::module::WarningKind;
 use ragwort_types::gc::Gc;
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_vm::structs;
-use ragwort_compiler::steps::{self, Step as Next};
+use ragwort_front::steps::{self, Step as Next};
 use ragwort_types::gc::Value;
 use ragwort_types::string::{self, Strings};
 use ragwort_types::symbol::Symbol;

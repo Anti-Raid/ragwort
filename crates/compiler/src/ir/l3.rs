@@ -3,6 +3,7 @@
 //! records that execute in separate frames; [`JoinCode`] refers to code executed in the current
 //! frame.
 
+use ragwort_front::language;
 use ragwort_types::gc::Value;
 
 use crate::{Prim, Var};
@@ -12,7 +13,7 @@ use crate::{Prim, Var};
 mod tests;
 
 language! {
-    table L3;
+    pub(crate) table L3;
     node Node {
         Quote(value: Value<'gc>),
         Ref(var: Var),

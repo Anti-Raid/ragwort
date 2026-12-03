@@ -1,4 +1,4 @@
-use ragwort_compiler::module::{self, NoModules};
+use ragwort_front::module::{self, NoModules};
 use ragwort_types::gc::{Arena, Handle, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_vm::objects::{Condition, ConditionFields};

@@ -7,14 +7,15 @@ edition = "2024"
 ragwort-types = { path = "../types", default-features = false }
 ragwort-vm = { path = "../vm", default-features = false }
 ragwort-compiler = { path = "../compiler", default-features = false }
+ragwort-front = { path = "../front", default-features = false }
 
 [dev-dependencies]
 ragwort-native = { path = "../native", default-features = false }
 
 [features]
 default = ["mmap", "arena"]
-mmap = ["ragwort-types/mmap", "ragwort-vm/mmap", "ragwort-compiler/mmap"]
-arena = ["ragwort-compiler/arena"]
+mmap = ["ragwort-types/mmap", "ragwort-vm/mmap", "ragwort-compiler/mmap", "ragwort-front/mmap"]
+arena = ["ragwort-compiler/arena", "ragwort-front/arena"]
 
 [lints]
 workspace = true

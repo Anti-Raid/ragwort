@@ -4,7 +4,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use ragwort_compiler::module::NoModules;
+use ragwort_front::module::NoModules;
 use ragwort_scheme::{LIBRARIES, load};
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::symbol::Symbols;

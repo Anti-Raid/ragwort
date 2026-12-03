@@ -8,7 +8,8 @@ use ragwort_alloc::{Arena as Trees, CollectIn};
 
 use super::*;
 use crate::ir::l4::{self, Closure};
-use crate::{Core, Lambda, Place, to_l5};
+use crate::core_to_l5;
+use ragwort_front::{Core, Lambda, Place};
 
 fn q<'gc>(n: i64) -> Core<'gc> {
     Core::Quote(Value::fixnum(n).unwrap())
@@ -65,7 +66,7 @@ fn l5_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let trees = ragwort_alloc::Arena::new();
-        let f = to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default(), None, None, &mut None).unwrap();
+        let f = core_to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default()).unwrap();
         verify(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
         f.to_string()
     })
@@ -374,7 +375,7 @@ fn deep_code_needs_no_stack() {
 }
 
 fn guard<'gc>(v: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
-    Core::Guard(Box::new(crate::Guard { var: Var(v), body, handler, traced: true }))
+    Core::Guard(Box::new(ragwort_front::Guard { var: Var(v), body, handler, traced: true }))
 }
 
 /// (+ 1 (guard (e) (s0 5) e))

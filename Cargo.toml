@@ -5,6 +5,7 @@ members = [
     "crates/compiler",
     "crates/derive",
     "crates/expander",
+    "crates/front",
     "crates/gc-region",
     "crates/native",
     "crates/num",

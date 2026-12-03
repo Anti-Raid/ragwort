@@ -3,10 +3,10 @@
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
-use ragwort_compiler::module::{self, Filter, Item, ModuleBuilder, ModuleError, Provide, Require, RequireSpec, RequireStep, Resolver, Unusable};
-use ragwort_compiler::steps::Step;
-use ragwort_compiler::structs::{self, Declaration};
-use ragwort_compiler::{CompileError, Core, GlobalError, Place};
+use ragwort_front::module::{self, Filter, Item, ModuleBuilder, ModuleError, Provide, Require, RequireSpec, RequireStep, Resolver, Unusable};
+use ragwort_front::steps::Step;
+use ragwort_front::structs::{self, Declaration};
+use ragwort_front::{CompileError, Core, GlobalError, Place};
 use ragwort_expander::tree::{Stx, View};
 use ragwort_expander::{Binding, Call, CoreForm, Engine, Ex, Expand, ExpandError, ExpandErrorKind, Forms, Host, Sealed};
 use ragwort_types::Error;
@@ -33,7 +33,7 @@ pub enum LowerErrorKind {
     Immutable,
     /// A `%define`, `%struct`, `%enum`, `%require` or `%provide` was not at the top level.
     Definition,
-    /// The resolver did not find a required module, or it returned a module that no [`ModuleBuilder`](ragwort_compiler::module::ModuleBuilder) built.
+    /// The resolver did not find a required module, or it returned a module that no [`ModuleBuilder`](ragwort_front::module::ModuleBuilder) built.
     Resolve,
     /// A `%require` named a binding that the required module does not export.
     NotProvided,
@@ -312,7 +312,7 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
     /// Creates a lowerer. Names are interned in `symbols`.
     /// An `%intrinsic` can name an [internal intrinsic](ragwort_vm::Intrinsic::is_internal) only if `internals` is true.
     pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, internals: bool) -> Result<Self, LowerError> {
-        let mut engine = Engine::new(mc, symbols, ModuleBuilder::new(Value::FALSE, &[]), &[], None, None, None, true, module::CORE)?;
+        let mut engine = Engine::new(mc, symbols, ModuleBuilder::new(Value::FALSE, &[], &ragwort_compiler::Compiler), &[], None, None, None, true, module::CORE)?;
         engine.internals = internals;
         Ok(Self { engine, form: 0, transformer: false })
     }

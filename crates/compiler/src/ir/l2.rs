@@ -1,6 +1,7 @@
 //! `L2`: the node-table IR produced by `letrec` fixing and optimized by cp0. Similar to
 //! [`L3`](super::l3), but without joins; assignment lowering converts it to L3.
 
+use ragwort_front::language;
 use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_types::table::Shape;
 use ragwort_vm::objects::{StructType, StructTypeFields};
@@ -9,7 +10,7 @@ use ragwort_vm::{Intrinsic, Purity};
 use crate::{Prim, SlotOp, Var};
 
 language! {
-    table L2;
+    pub(crate) table L2;
     node Node {
         Quote(value: Value<'gc>),
         Ref(var: Var),

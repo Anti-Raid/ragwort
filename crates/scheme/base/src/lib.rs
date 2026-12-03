@@ -54,7 +54,7 @@
 //! [`load`] loads code as a module. The files of a module form one body. All top-level
 //! definitions are bound before any expression is expanded, so definitions can refer to each
 //! other in any order and across files. An [`Expander`] expands a module's Scheme files into a
-//! [`ModuleBuilder`](ragwort_compiler::module::ModuleBuilder). Other front ends can add to the
+//! [`ModuleBuilder`](ragwort_front::module::ModuleBuilder). Other front ends can add to the
 //! same builder, so a module can have files in more than one
 //! language. A name that is not a local variable, a definition or an import is an error. `(require spec ...)` and `(provide spec ...)` are allowed only at the top level. They take the same
 //! specs as `%require` and `%provide` in native ragwort.
@@ -93,8 +93,8 @@ mod transformer;
 #[path = "tests/base.rs"]
 mod tests;
 
-use ragwort_compiler::CompileError;
-use ragwort_compiler::module::{Loaded, Resolver};
+use ragwort_front::CompileError;
+use ragwort_front::module::{Loaded, Resolver};
 use ragwort_reader_scheme::{ReadError, Reader};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::symbol::Symbols;

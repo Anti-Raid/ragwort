@@ -13,6 +13,7 @@ use ragwort_types::symbol::{Keyword, Symbols};
 use ragwort_types::syntax::SyntaxSpan;
 
 use super::*;
+use ragwort_front::{Arg, Core, Formal, GlobalError, Lambda, OptionalLambda, Place, structs};
 use crate::module::{BuildError, Description, Filter, Form, Import, Imports, Item, Locals, ModuleBuilder, ModuleError, NoModules, Provide, Require, RequireSpec, Unusable};
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
@@ -82,22 +83,6 @@ fn set<'gc>(v: u32, value: Core<'gc>) -> Core<'gc> {
 }
 
 /// Compiles and runs the expression from `build`, then passes its result or fault to `check`.
-/// `Core::copy` copies every kind of node, and a deep expression without running out of stack.
-#[test]
-fn copies_of_core_are_equal_to_the_original() {
-    let mut arena = Arena::new(1 << 20, 1);
-    arena.mutate(|_| {
-        let shallow = let_(vec![(1, lambda(&[2], Some(3), seq(4, set(2, q(1)), app(var(3), vec![q(2), var(2)]))))], when(eq(var(1), q(0)), add(q(1), q(2)), letrec(vec![(5, lambda(&[], None, var(5)))], var(5))));
-        assert_eq!(shallow.copy(), shallow);
-        let mut deep = q(0);
-        for depth in 0..200_000 {
-            deep = add(deep, q(depth));
-        }
-        let copied = deep.copy();
-        assert_eq!(copied.unused(), (0, 0));
-    });
-}
-
 fn eval(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>, check: impl for<'gc> FnOnce(&Mutation<'gc>, Result<Value<'gc>, Fault>)) {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
@@ -1426,7 +1411,7 @@ fn exporting<'gc>(mc: &Mutation<'gc>, defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<
 /// Builds a module as [`exporting`] does, with host functions `hosts` and named dependencies
 /// `imports`.
 fn exporting_with<'gc>(mc: &Mutation<'gc>, hosts: &'static [HostDef], imports: &[(&str, Import<'gc>)], defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<'gc, ragwort_vm::objects::Module> {
-    let mut builder = ModuleBuilder::new(Value::FALSE, hosts);
+    let mut builder = ModuleBuilder::new(Value::FALSE, hosts, &Compiler);
     let symbols = Symbols::with_seed(mc, 1).unwrap();
     for &(name, import) in imports {
         builder.import(symbols.intern_str(&Strings::new(mc), name).unwrap().value(mc), import).unwrap();
@@ -1475,7 +1460,7 @@ fn items_refer_to_the_module_by_name() {
             Item::Define(name, SyntaxSpan::default(), value)
         }
         let items = vec![define(g, lambda(&[], None, call)), define(f, made), define(x, app(global(g), vec![])), Item::Expr(assign), Item::Expr(global(x))];
-        let mut builder = ModuleBuilder::new(Value::FALSE, &[]);
+        let mut builder = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
         builder.import(plus, imported(mc, lib, "plus")).unwrap();
         for (i, item) in items.iter().enumerate() {
             builder.declare(mc, &mut NoModules, i as u32, item).unwrap();
@@ -1569,7 +1554,7 @@ fn a_description_builds_a_whole_module() {
             ];
             Description { name: name(mc, symbols, "made"), hosts: &[], locals, items }
         }
-        let built = items(mc, symbols, span, "total", None).build(mc, &mut OnlyLib(lib)).unwrap();
+        let built = items(mc, symbols, span, "total", None).build(mc, &mut OnlyLib(lib), &Compiler).unwrap();
         let mut last = Value::VOID;
         for &thunk in &built.thunks {
             last = run_to_end(mc, thunk).unwrap();
@@ -1581,14 +1566,14 @@ fn a_description_builds_a_whole_module() {
         assert_eq!(exported, ["add", "point", "point-x", "point-y", "point?", "set-point-y!", "struct:point", "total"]);
 
         // Each mistake in a declaration is reported with its span.
-        assert_eq!(items(mc, symbols, span, "missing", None).build(mc, &mut OnlyLib(lib)).unwrap_err(), BuildError::Declare(ModuleError::NotDefined, span));
-        assert_eq!(items(mc, symbols, span, "total", Some("plus")).build(mc, &mut OnlyLib(lib)).unwrap_err(), BuildError::Declare(ModuleError::Supertype, span));
-        assert_eq!(items(mc, symbols, span, "total", None).build(mc, &mut NoModules).unwrap_err(), BuildError::Declare(ModuleError::Resolve, span));
+        assert_eq!(items(mc, symbols, span, "missing", None).build(mc, &mut OnlyLib(lib), &Compiler).unwrap_err(), BuildError::Declare(ModuleError::NotDefined, span));
+        assert_eq!(items(mc, symbols, span, "total", Some("plus")).build(mc, &mut OnlyLib(lib), &Compiler).unwrap_err(), BuildError::Declare(ModuleError::Supertype, span));
+        assert_eq!(items(mc, symbols, span, "total", None).build(mc, &mut NoModules, &Compiler).unwrap_err(), BuildError::Declare(ModuleError::Resolve, span));
         let unprovided = Description { name: name(mc, symbols, "made"), hosts: &[], locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("times".into(), span)])])] };
-        assert_eq!(unprovided.build(mc, &mut OnlyLib(lib)).unwrap_err(), BuildError::Declare(ModuleError::NotProvided, span));
+        assert_eq!(unprovided.build(mc, &mut OnlyLib(lib), &Compiler).unwrap_err(), BuildError::Declare(ModuleError::NotProvided, span));
         // The require leaves out `minus`, so the name is unbound.
         let unbound = Description { name: name(mc, symbols, "made"), hosts: &[], locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("plus".into(), span)])]), Item::Expr(global(mc, symbols, span, "minus"))] };
-        assert_eq!(unbound.build(mc, &mut OnlyLib(lib)).unwrap_err(), BuildError::Compile(CompileError::Global { kind: GlobalError::Unbound, start: span.start(), end: span.end() }));
+        assert_eq!(unbound.build(mc, &mut OnlyLib(lib), &Compiler).unwrap_err(), BuildError::Compile(CompileError::Global { kind: GlobalError::Unbound, start: span.start(), end: span.end() }));
     });
 }
 
@@ -1627,7 +1612,7 @@ fn an_enum_declares_its_type_and_its_variants() {
             Item::Define(name(mc, symbols, "picked"), span, app(global(mc, symbols, "Option:Some"), vec![q(5)])),
         ];
         items.extend(checks.into_iter().map(Item::Expr));
-        let built = Description { name: name(mc, symbols, "options"), hosts: &[], locals: Locals::default(), items }.build(mc, &mut NoModules).unwrap();
+        let built = Description { name: name(mc, symbols, "options"), hosts: &[], locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler).unwrap();
         let mut results = Vec::new();
         for &thunk in &built.thunks {
             results.push(run_to_end(mc, thunk).unwrap());
@@ -1648,7 +1633,7 @@ fn an_enum_declares_its_type_and_its_variants() {
         // No struct can extend the enum.
         let extending = structs::Form { name: (name(mc, symbols, "Other"), span), span, parent: Some((name(mc, symbols, "Option"), span)), fields: Vec::new(), flags: ragwort_vm::structs::TypeFlags::empty(), constructors: Vec::new() };
         let items = vec![Item::Enum(option(mc, symbols)), Item::Struct(extending)];
-        let refused = Description { name: name(mc, symbols, "other"), hosts: &[], locals: Locals::default(), items }.build(mc, &mut NoModules);
+        let refused = Description { name: name(mc, symbols, "other"), hosts: &[], locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler);
         assert_eq!(refused.unwrap_err(), BuildError::Declare(ModuleError::Supertype, span));
     });
 }
@@ -1751,7 +1736,7 @@ fn modules_export_what_code_that_requires_them_needs() {
         let call = call(imported(mc, lib4, "car-or"), vec![prim(Cons, vec![q(1), q(2)])]);
         assert_eq!(run_to_end(mc, compile(mc, None, &call).unwrap()), Ok(fix(1)));
         // Reject references to immutable exports that have not been initialized.
-        let mut builder = ModuleBuilder::new(Value::FALSE, &[]);
+        let mut builder = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
         builder.define(symbol(mc, "x"), 0).unwrap();
         builder.provide_all(mc).unwrap();
         let unrun = builder.finish(mc).unwrap();
@@ -1771,7 +1756,7 @@ fn host_calls_inline_into_the_modules_that_require_them() {
         let mid = exporting_with(mc, &[], &[("plus", plus)], vec![("add10", lambda(&[0], None, body), false)]);
         let add10 = imported(mc, mid, "add10");
         assert!(ragwort_compiler_interface(mc, mid).get("add10").unwrap().inline.is_some());
-        let mut user = ModuleBuilder::new(Value::FALSE, &[]);
+        let mut user = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
         user.import(symbol(mc, "add10"), add10).unwrap();
         user.start(mc).unwrap();
         let call = call(add10, vec![q(5)]);
@@ -1795,7 +1780,7 @@ fn procedures_with_strings_and_thunks_inline() {
         let lib = exporting(mc, vec![("pick", lambda(&[0], None, body), false)]);
         let pick = imported(mc, lib, "pick");
         assert!(ragwort_compiler_interface(mc, lib).get("pick").unwrap().inline.is_some());
-        let mut user = ModuleBuilder::new(Value::FALSE, &[]);
+        let mut user = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
         user.import(symbol(mc, "pick"), pick).unwrap();
         user.start(mc).unwrap();
         let thunk = user.compile(mc, 0, Form::Expr(call(pick, vec![q(0)]))).unwrap();
@@ -1804,6 +1789,52 @@ fn procedures_with_strings_and_thunks_inline() {
         let made = run_to_end(mc, thunk).unwrap();
         let text = Strings::new(mc).string(made).map(|text| ragwort_types::string::chars(&Strings::new(mc), text).collect::<String>());
         assert_eq!(text.as_deref(), Some("none"));
+    });
+}
+
+/// A back end that compiles each form as `lower` makes it: no auxiliary pass runs.
+struct AsWritten;
+
+impl Backend for AsWritten {
+    fn auxopts(&self) -> AuxOpts {
+        AuxOpts::NONE
+    }
+
+    fn compile<'id, 'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        module: Option<Gc<'gc, ragwort_vm::objects::Module>>,
+        form: Lowered<'id, 'gc>,
+        names: &mut crate::ir::Origins<'gc>,
+        unit: Option<&crate::module::Unit<'_, 'gc>>,
+    ) -> Result<ragwort_front::Compiled<'gc>, CompileError> {
+        Compiler.compile(mc, module, form, names, unit)
+    }
+}
+
+/// The auxiliary passes are optional: without them, a call of a procedure that has a template is a call, and it gives the same result.
+#[test]
+fn without_the_auxiliary_passes_calls_stay_calls() {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let lib = exporting_with(mc, &HOSTS, &[], vec![("plus", lambda(&[0, 1], None, host(ADD_HOST, vec![var(0), var(1)])), false)]);
+        let plus = imported(mc, lib, "plus");
+        let mid = exporting_with(mc, &[], &[("plus", plus)], vec![("add10", lambda(&[0], None, call(plus, vec![var(0), q(10)])), false)]);
+        let add10 = imported(mc, mid, "add10");
+        for expanded in [true, false] {
+            let mut user = if expanded {
+                ModuleBuilder::new(Value::FALSE, &[], &Compiler)
+            } else {
+                ModuleBuilder::new(Value::FALSE, &[], &AsWritten)
+            };
+            user.import(symbol(mc, "add10"), add10).unwrap();
+            user.start(mc).unwrap();
+            let thunk = user.compile(mc, 0, Form::Expr(call(add10, vec![q(5)]))).unwrap();
+            let ops = all_ops(mc, thunk);
+            let calls = ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. }));
+            assert_eq!(calls, !expanded, "{ops:?}");
+            assert_eq!(run_to_end(mc, thunk), Ok(fix(15)));
+        }
     });
 }
 
@@ -1817,7 +1848,7 @@ fn module_builders_check_names_and_where_variables_are_defined() {
     arena.mutate(|mc| {
         let lib = exporting(mc, vec![("a", q(1), false), ("b", q(2), false)]);
         let (a, b, c) = (symbol(mc, "a"), symbol(mc, "b"), symbol(mc, "c"));
-        let mut builder = ModuleBuilder::new(Value::FALSE, &[]);
+        let mut builder = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
         assert_eq!(builder.define(a, 0), Ok(0));
         assert_eq!(builder.define(a, 1), Err(ModuleError::Duplicate));
         assert_eq!(builder.import(a, imported(mc, lib, "a")), Err(ModuleError::Conflict));
@@ -2453,6 +2484,24 @@ fn escape_only_call_cc_becomes_a_block() {
     check("named let", |_| named_let(5), 3, true);
     check("named let that ends", |_| named_let(2), -1, true);
     check("loop in tail position", |_| call_cc(lambda(&[5], None, app(letrec(vec![(9, lambda(&[0], None, when(eq(var(0), q(4)), app(var(5), vec![q(40)]), app(var(9), vec![add(var(0), q(1))]))))], var(9)), vec![q(0)]))), 40, true);
+    // `(let ((n start)) (call/cc (lambda (k) (loop L (let ((x (guard e (if (eq? n 3) (break L 33) n) 0))) (when (< 5 x) (k x))
+    // (set! n (+ n 1)))))))`. The code after the guard is a join, and the call of `k` passes its value to that join.
+    fn guarded<'gc>(start: i64) -> Core<'gc> {
+        let body = guard(2, when(eq(var(0), q(3)), break_with(10, q(33)), var(0)), q(0));
+        let rest = seq(3, when(less(q(5), var(1)), app(var(5), vec![var(1)]), void()), set(0, add(var(0), q(1))));
+        let_(vec![(0, q(start))], call_cc(lambda(&[5], None, loop_(10, let_(vec![(1, body)], rest)))))
+    }
+    check("join after a guard, break", |_| guarded(3), 33, true);
+    check("join after a guard, escape", |_| guarded(4), 6, true);
+    // `(let ((x start)) (call/cc (lambda (o) (call/cc (lambda (i) (let ((y (if (eq? x 0) (o 7) x))) (if (< y 0) (i 0) (+ y 1))))))))`:
+    // a call of the outer continuation inside the inner block leaves both.
+    fn nested<'gc>(start: i64) -> Core<'gc> {
+        let inner = let_(vec![(1, when(eq(var(0), q(0)), app(var(5), vec![q(7)]), var(0)))], when(less(var(1), q(0)), app(var(6), vec![q(0)]), add(var(1), q(1))));
+        let_(vec![(0, q(start))], call_cc(lambda(&[5], None, call_cc(lambda(&[6], None, inner)))))
+    }
+    check("nested, outer", |_| nested(0), 7, true);
+    check("nested, inner", |_| nested(-1), 0, true);
+    check("nested, through", |_| nested(5), 6, true);
     // The continuation in an argument, in a lambda, or in a loop whose procedure is also used as a value keeps the `call/cc`.
     check("argument", |_| call_cc(lambda(&[5], None, add(q(1), app(var(5), vec![q(2)])))), 2, false);
     check("lambda", |_| call_cc(lambda(&[5], None, app(lambda(&[6], None, app(var(5), vec![q(4)])), vec![q(0)]))), 4, false);
@@ -2478,7 +2527,7 @@ fn long_loop_bodies_compile() {
 
 
 fn guard<'gc>(v: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
-    Core::Guard(Box::new(crate::Guard { var: Var(v), body, handler, traced: true }))
+    Core::Guard(Box::new(ragwort_front::Guard { var: Var(v), body, handler, traced: true }))
 }
 
 fn raise<'gc>(value: Core<'gc>) -> Core<'gc> {

@@ -1,4 +1,4 @@
-use ragwort_compiler::module::NoModules;
+use ragwort_front::module::NoModules;
 use ragwort_scheme::LIBRARIES;
 use ragwort_types::external::{ExternalKind, ExternalRefs};
 use ragwort_types::gc::{self, Arena, Mutation};

@@ -6,10 +6,10 @@
 
 use std::ops::{Deref, DerefMut};
 
-use ragwort_compiler::module::{self, ModuleBuilder, Resolver, SpecError};
-use ragwort_compiler::steps::Step;
-use ragwort_compiler::structs::Declared;
-use ragwort_compiler::{Core, Lambda, Place, Position, Prim, Var};
+use ragwort_front::module::{self, ModuleBuilder, Resolver, SpecError};
+use ragwort_front::steps::Step;
+use ragwort_front::structs::Declared;
+use ragwort_front::{Core, Lambda, Place, Position, Prim, Var};
 use ragwort_expander::{CoreForm, Engine, Expand, Forms, Host};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::Strings;
@@ -22,7 +22,7 @@ use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
-/// The tag of Scheme's macros. See [`ragwort_compiler::module::Export::transformer`].
+/// The tag of Scheme's macros. See [`ragwort_front::module::Export::transformer`].
 pub const LANGUAGE: u8 = 1;
 
 /// The forms that the expander handles directly.
@@ -280,7 +280,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         implicit: &[Gc<'gc, Module>],
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
-        let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), hosts);
+        let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), hosts, &ragwort_compiler::Compiler);
         builder.set_printer(printer);
         for &module in implicit {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;

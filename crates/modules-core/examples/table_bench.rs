@@ -20,7 +20,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use ragwort_compiler::module::Resolver;
+use ragwort_front::module::Resolver;
 use ragwort_modules_core::{File, Language, Source, load, scheme};
 use ragwort_types::Error;
 use ragwort_types::gc::{Arena, Gc, Mutation, Value};

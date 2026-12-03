@@ -398,7 +398,7 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
         let mut total = 0;
         for (library, _) in ragwort_scheme::LIBRARIES {
             let module = Registry.resolve(mc, library, Value::FALSE).unwrap();
-            let mut exported: Vec<String> = ragwort_compiler::module::Imports::all(mc, module).unwrap().0.into_iter().map(|(name, _)| name).collect();
+            let mut exported: Vec<String> = ragwort_front::module::Imports::all(mc, module).unwrap().0.into_iter().map(|(name, _)| name).collect();
             exported.sort();
             let mut listed: Vec<String> = ragwort_scheme::PROVIDED.iter().filter(|&&(_, provider)| provider == library).map(|&(name, _)| name.to_string()).collect();
             listed.sort();
@@ -408,7 +408,7 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
         }
         // No two libraries provide the same name, and `scheme` passes on every one.
         let all = Registry.resolve(mc, ragwort_scheme::SCHEME.0, Value::FALSE).unwrap();
-        assert_eq!(ragwort_compiler::module::Imports::all(mc, all).unwrap().0.len(), total);
+        assert_eq!(ragwort_front::module::Imports::all(mc, all).unwrap().0.len(), total);
         assert_eq!(total, ragwort_scheme::PROVIDED.len());
         assert_eq!(library_of("no-such-procedure"), None);
     });

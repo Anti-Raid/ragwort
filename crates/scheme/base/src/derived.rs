@@ -3,7 +3,7 @@
 //! bindings, which the macro's input cannot shadow. The scope that the expander flips on each step keeps
 //! the temporaries that a macro binds apart from the variables of its input.
 
-use ragwort_compiler::steps::{self, Step};
+use ragwort_front::steps::{self, Step};
 use ragwort_types::gc::Value;
 
 use crate::expand::{Aux, Binding, Expander, Keyword, Macro};

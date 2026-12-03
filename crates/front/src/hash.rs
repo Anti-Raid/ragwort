@@ -5,7 +5,7 @@
 use std::hash::{BuildHasherDefault, Hasher};
 
 #[derive(Default)]
-pub(crate) struct Mix(u64);
+pub struct Mix(u64);
 
 impl Hasher for Mix {
     fn finish(&self) -> u64 {
@@ -43,5 +43,5 @@ impl Hasher for Mix {
     }
 }
 
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mix>>;
-pub(crate) type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Mix>>;
+pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mix>>;
+pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Mix>>;

@@ -1,4 +1,4 @@
-use ragwort_compiler::module::Resolver;
+use ragwort_front::module::Resolver;
 use ragwort_modules_core::{File, Language, Source};
 use ragwort_types::gc::{Arena, Gc, Value};
 use ragwort_types::syntax::SyntaxSession;

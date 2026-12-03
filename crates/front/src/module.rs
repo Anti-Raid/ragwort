@@ -27,10 +27,10 @@ use ragwort_vm::objects::{Module, ModuleFields};
 use ragwort_vm::{HostDef, Intrinsic, PrinterDef, Request};
 
 use crate::ir::Sites;
-use crate::ir::l1::{Fun, Id, L1, Node, Span};
+use crate::ir::l0::{Fun, Id, L0, Node, Span};
 use crate::keyword::{self, CallShape};
 use crate::structs::{self, Call, Declared, Member};
-use crate::{CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var, compile_in};
+use crate::{Backend, CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var, compile_in};
 
 /// Maximum number of AST nodes permitted in the body of an inlined export.
 const MAX_INLINE: usize = 48;
@@ -746,7 +746,7 @@ impl Inline {
     /// `builder` is the builder of the module that defines the procedure, if known.
     pub(crate) fn of_function<'id, 'gc>(
         mc: &Mutation<'gc>,
-        tree: &L1<'id, 'gc>,
+        tree: &L0<'id, 'gc>,
         sites: &Sites<'gc>,
         fun: Fun<'id>,
         at: Option<Position<'gc>>,
@@ -776,11 +776,6 @@ impl Inline {
     /// Returns the file that defines the procedure and the line where its definition starts, if known.
     pub(crate) fn origin(&self) -> Option<(&str, u32)> {
         self.origin.as_ref().map(|(file, line)| (&**file, *line))
-    }
-
-    /// Returns whether expanding the template may need fresh variables. It needs them for its own locals, and for arguments that it uses more than once or out of order.
-    pub(crate) fn needs_vars(&self) -> bool {
-        !self.linear || self.locals > 0
     }
 
     /// Returns whether an inlined call of this template gets no traceback entry of its own. An error in it is reported as part of the caller. Two kinds of template are wrappers:
@@ -949,7 +944,7 @@ fn takes(prim: Prim, count: usize) -> bool {
 
 impl Template {
     /// Converts node `id` of `tree` into a `Template`. `params` are the lambda's parameters, and `locals` are the variables bound so far. Returns `None` if the node cannot be part of a template, or if the template would exceed the remaining size budget `left`.
-    fn of<'id, 'gc>(tree: &L1<'id, 'gc>, id: Id<'id>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Self> {
+    fn of<'id, 'gc>(tree: &L0<'id, 'gc>, id: Id<'id>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Self> {
         *left = left.checked_sub(1)?;
         // An inlined call of an own procedure becomes the plain call again. A guarded call holds the procedure's closure, which a template
         // cannot hold. A template also keeps no trace entry for a call inlined into its body.
@@ -1075,7 +1070,7 @@ impl Template {
     ///
     /// A `match` makes such procedures, one for each way it goes on when a clause fails. Returns `None` for any other value, and without
     /// looking at more than `left` nodes, since a template bigger than that is not built.
-    fn thunk<'id>(tree: &L1<'id, '_>, var: Var, value: Id<'id>, body: Id<'id>, left: usize) -> Option<Thunk<'id>> {
+    fn thunk<'id>(tree: &L0<'id, '_>, var: Var, value: Id<'id>, body: Id<'id>, left: usize) -> Option<Thunk<'id>> {
         let Node::Lambda(fun) = tree[value] else { return None };
         let function = tree[fun];
         if !tree[function.params].is_empty() || function.rest.is_some() {
@@ -1101,7 +1096,7 @@ impl Template {
     }
 
     /// Returns the body of the procedure that `function` names, if `function` refers to a procedure found by [`Template::thunk`].
-    fn thunk_body<'id>(tree: &L1<'id, '_>, function: Id<'id>, lines: &Lines<'_, 'id, '_>) -> Option<Id<'id>> {
+    fn thunk_body<'id>(tree: &L0<'id, '_>, function: Id<'id>, lines: &Lines<'_, 'id, '_>) -> Option<Id<'id>> {
         let Node::Ref(var) = tree[function] else { return None };
         lines.thunks.borrow().iter().find(|&&(thunk, _)| thunk == var).map(|&(_, body)| body)
     }
@@ -1116,7 +1111,7 @@ impl Template {
     }
 
     /// Converts each node of `ids` into a `Template`, as [`Template::of`] does. Returns `None` if any of them cannot be converted.
-    fn of_all<'id, 'gc>(tree: &L1<'id, 'gc>, ids: Span<'id, Id<'id>>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Vec<Self>> {
+    fn of_all<'id, 'gc>(tree: &L0<'id, 'gc>, ids: Span<'id, Id<'id>>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Vec<Self>> {
         let mut parts = Vec::with_capacity(tree[ids].len());
         for &id in &tree[ids] {
             parts.push(Self::of(tree, id, params, locals, left, lines, plain)?);
@@ -1507,7 +1502,7 @@ pub enum Provide<'gc> {
 /// ```text
 /// let mut locals = Locals::default();
 /// let items = forms.map(|form| lower(&mut locals, form));
-/// Description { name, hosts, locals, items }.build(mc, resolver)
+/// Description { name, hosts, locals, items }.build(mc, resolver, backend)
 /// ```
 pub struct Description<'gc> {
     /// The module's name, a symbol.
@@ -1539,9 +1534,9 @@ impl<'gc> From<(ModuleError, SyntaxSpan<'gc>)> for BuildError<'gc> {
 }
 
 impl<'gc> Description<'gc> {
-    /// Builds the module. `resolver` finds the modules that it requires. Returns the module and the thunks of its forms, in order. Running the thunks in order initializes the module.
-    pub fn build(self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>) -> Result<Loaded<'gc>, BuildError<'gc>> {
-        let mut builder = ModuleBuilder::new(self.name, self.hosts);
+    /// Builds the module. `resolver` finds the modules that it requires, and `backend` compiles its forms. Returns the module and the thunks of its forms, in order. Running the thunks in order initializes the module.
+    pub fn build(self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, backend: &'static dyn Backend) -> Result<Loaded<'gc>, BuildError<'gc>> {
+        let mut builder = ModuleBuilder::new(self.name, self.hosts, backend);
         builder.locals = self.locals;
         fn index(position: usize) -> Result<u32, CompileError> {
             u32::try_from(position).map_err(|_| CompileError::OutOfMemory)
@@ -1562,7 +1557,7 @@ impl<'gc> Description<'gc> {
 }
 
 /// The context for compiling one top-level form of a module. Lowering uses it to resolve names, calls of the module's struct procedures, and calls of its keyword procedures.
-pub(crate) struct Unit<'b, 'gc> {
+pub struct Unit<'b, 'gc> {
     builder: &'b ModuleBuilder<'gc>,
     form: u32,
     defining: Option<u32>,
@@ -1612,7 +1607,7 @@ impl<'b, 'gc> Unit<'b, 'gc> {
 
     /// Returns what is known of variable `slot` if an earlier form defined it as a frozen table of constants, and the variable is never
     /// assigned. Returns `None` until every assignment of the module is known. See [`FrozenTable`].
-    pub(crate) fn frozen_table(&self, slot: u32) -> Option<&FrozenTable<'gc>> {
+    pub fn frozen_table(&self, slot: u32) -> Option<&FrozenTable<'gc>> {
         let builder = self.builder;
         if !builder.settled || builder.assigned.contains(&slot) {
             return None;
@@ -1622,7 +1617,7 @@ impl<'b, 'gc> Unit<'b, 'gc> {
 
     /// Records that the form stores a frozen table of constants in variable `slot`. The table has the keys of `shape`, with `values`.
     /// Nothing is recorded unless this form defines the variable.
-    pub(crate) fn defines_frozen_table(&self, slot: u32, shape: Value<'gc>, values: Vec<Value<'gc>>) {
+    pub fn defines_frozen_table(&self, slot: u32, shape: Value<'gc>, values: Vec<Value<'gc>>) {
         if self.builder.defined_by.get(slot as usize) == Some(&self.form) {
             self.frozen.borrow_mut().push((slot, FrozenTable { form: self.form, shape, values }));
         }
@@ -1699,6 +1694,8 @@ struct Reached<'gc> {
 pub struct ModuleBuilder<'gc> {
     name: Value<'gc>,
     hosts: &'static [HostDef],
+    /// Compiles each form once it is lowered.
+    backend: &'static dyn Backend,
     /// The printer for the module's interpolated strings. `None` if the module has none.
     printer: Option<&'static PrinterDef>,
     /// The [`Printer`](ragwort_vm::objects::Printer) object of `printer`, once an interpolated string has asked for it. The module's
@@ -1773,21 +1770,22 @@ pub(crate) struct Defined<'gc> {
 ///
 /// The table never changes. If the variable is never assigned either, a later form that reads the table with a constant key gets the value
 /// at compile time. Whether it is assigned is known only once every form is lowered. See [`ModuleBuilder::settle`].
-pub(crate) struct FrozenTable<'gc> {
+pub struct FrozenTable<'gc> {
     /// The form that defines the variable. The table exists once that form has run, so only later forms can use what is known about it.
     form: u32,
     /// The shape that holds the table's keys.
-    pub(crate) shape: Value<'gc>,
+    pub shape: Value<'gc>,
     /// The value of each key, in the order of the shape.
-    pub(crate) values: Vec<Value<'gc>>,
+    pub values: Vec<Value<'gc>>,
 }
 
 impl<'gc> ModuleBuilder<'gc> {
     /// Creates a new `ModuleBuilder` for a module named `name` with host function bindings `hosts`.
-    pub fn new(name: Value<'gc>, hosts: &'static [HostDef]) -> Self {
+    pub fn new(name: Value<'gc>, hosts: &'static [HostDef], backend: &'static dyn Backend) -> Self {
         Self {
             name,
             hosts,
+            backend,
             printer: None,
             printer_object: None,
             names: Vec::new(),
@@ -2389,7 +2387,7 @@ impl<'gc> ModuleBuilder<'gc> {
             }
         };
         let unit = Unit { builder: self, form, defining, assigned: RefCell::default(), frozen: RefCell::default() };
-        let (thunk, inline) = compile_in(mc, self.module, &core, Some(&unit))?;
+        let (thunk, inline) = compile_in(mc, self.module, &core, Some(&unit), self.backend)?;
         let (assigned, frozen) = (unit.assigned.into_inner(), unit.frozen.into_inner());
         self.assigned.extend(assigned);
         self.frozen_tables.extend(frozen);

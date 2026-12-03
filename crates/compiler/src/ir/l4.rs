@@ -5,6 +5,7 @@
 //! tables from being mixed. Only the table constructs IDs and spans; append-only storage keeps
 //! those indices valid.
 
+use ragwort_front::language;
 use ragwort_types::gc::Value;
 
 use crate::ir::{UpvalSource, VarRef};
@@ -15,7 +16,7 @@ use crate::{Prim, Var};
 mod tests;
 
 language! {
-    table L4;
+    pub(crate) table L4;
     node Node {
         Quote(value: Value<'gc>),
         Ref(var: VarRef),

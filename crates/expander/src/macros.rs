@@ -9,7 +9,8 @@
 
 use std::fmt;
 
-use ragwort_compiler::{CompileError, Core, compile};
+use ragwort_compiler::compile;
+use ragwort_front::{CompileError, Core};
 use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::pair::Pair;
 use ragwort_types::syntax::{Syntax, SyntaxSpan};

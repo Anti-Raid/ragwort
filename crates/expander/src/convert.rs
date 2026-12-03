@@ -11,7 +11,7 @@ use ragwort_types::symbol::Symbol;
 use ragwort_types::syntax::{Syntax, SyntaxContext, SyntaxKind, SyntaxMeta, SyntaxScope, SyntaxSpan};
 use ragwort_types::vector::{AnyVector, Vectors};
 
-use ragwort_compiler::module;
+use ragwort_front::module;
 
 use crate::engine::{Binding, Engine, Found, Stamp, internal_name};
 use crate::scope::{Scope, Set, TOP};

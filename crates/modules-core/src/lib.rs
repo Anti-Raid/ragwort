@@ -15,8 +15,8 @@ pub mod libraries;
 #[path = "tests/modules.rs"]
 mod tests;
 
-use ragwort_compiler::{CompileError, Core};
-use ragwort_compiler::module::{self, Item, Loaded, ModuleBuilder, NoModules, Resolver};
+use ragwort_front::{CompileError, Core};
+use ragwort_front::module::{self, Item, Loaded, ModuleBuilder, NoModules, Resolver};
 use ragwort_types::gc::Value;
 use ragwort_native::{LowerError, Lowerer};
 use ragwort_reader_scheme::{ReadError, Reader};

@@ -157,8 +157,8 @@ mod tests;
 
 pub use lower::{LowerError, LowerErrorKind, Lowerer, NoKeyword};
 
-use ragwort_compiler::CompileError;
-use ragwort_compiler::module::{BuildError, Item, Loaded, ModuleBuilder, Resolver};
+use ragwort_front::CompileError;
+use ragwort_front::module::{BuildError, Item, Loaded, ModuleBuilder, Resolver};
 use ragwort_reader_scheme::{ReadError, Reader};
 use ragwort_types::gc::Mutation;
 use ragwort_types::string::Strings;
@@ -216,7 +216,7 @@ pub fn load<'gc>(
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Error> {
     let name = symbols.intern_str(&Strings::new(mc), name).map_err(LowerError::from)?;
-    let mut builder = ModuleBuilder::new(name.value(mc), hosts);
+    let mut builder = ModuleBuilder::new(name.value(mc), hosts, &ragwort_compiler::Compiler);
     builder.set_printer(printer);
     let mut lowerer = Lowerer::new(mc, symbols, false)?;
     let mut items: Vec<Item<'gc>> = Vec::new();

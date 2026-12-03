@@ -1,4 +1,4 @@
-use ragwort_compiler::module::Resolver;
+use ragwort_front::module::Resolver;
 use ragwort_types::pair::Pair;
 use ragwort_types::string::Strings;
 
@@ -38,7 +38,7 @@ fn native_in(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String,
 }
 
 /// Runs the forms of `loaded`, and registers its module as `name`.
-fn run_and_register<'gc>(mc: &Mutation<'gc>, name: &str, loaded: ragwort_compiler::module::Loaded<'gc>) -> Result<String, Fault> {
+fn run_and_register<'gc>(mc: &Mutation<'gc>, name: &str, loaded: ragwort_front::module::Loaded<'gc>) -> Result<String, Fault> {
     let symbols = Symbols::of(mc.root(0)).unwrap();
     let mut last = Value::VOID;
     for thunk in loaded.thunks {

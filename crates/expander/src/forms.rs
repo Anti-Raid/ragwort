@@ -7,8 +7,8 @@
 //! A program can name a core form only if its language says so. Native ragwort does. In other languages, an identifier refers to a
 //! core form only if a macro from native ragwort introduced it.
 
-use ragwort_compiler::steps::Step;
-use ragwort_compiler::{Arg, CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var, keyword};
+use ragwort_front::steps::Step;
+use ragwort_front::{Arg, CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var, keyword};
 use ragwort_types::gc::Value;
 use ragwort_types::symbol::Keyword;
 use ragwort_vm::HostDef;

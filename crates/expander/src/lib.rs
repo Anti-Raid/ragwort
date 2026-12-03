@@ -24,7 +24,7 @@
 //!
 //! A module can provide a macro that it defines at the top level. The module keeps the macro's transformer in a variable slot, and its
 //! export says which language the macro's output is in. A module keeps the transformer of a macro only if another module can reach the macro. See
-//! [`ModuleBuilder::finish`](ragwort_compiler::module::ModuleBuilder::finish). See [`Export::transformer`](ragwort_compiler::module::Export::transformer).
+//! [`ModuleBuilder::finish`](ragwort_front::module::ModuleBuilder::finish). See [`Export::transformer`](ragwort_front::module::Export::transformer).
 //! Another module can use the macro if the output is made of core forms, or if both modules have the same language.
 //!
 //! The output of a macro refers to bindings of the macro's own module. This works as follows:
@@ -73,7 +73,7 @@ pub enum ExpandErrorKind {
     /// The module both defines and requires a name, or requires the name as two different imports.
     Conflict,
     /// The resolver did not find a required module, or it returned a module that was not built by a
-    /// [`ModuleBuilder`](ragwort_compiler::module::ModuleBuilder).
+    /// [`ModuleBuilder`](ragwort_front::module::ModuleBuilder).
     Resolve,
     /// A `require` names something that the required module does not export.
     NotProvided,

@@ -52,6 +52,7 @@ name = "ragwort"
 version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
+ "ragwort-front",
  "ragwort-native",
  "ragwort-types",
  "ragwort-vm",
@@ -69,6 +70,7 @@ name = "ragwort-cli"
 version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
+ "ragwort-front",
  "ragwort-modules-core",
  "ragwort-prebuilt-scheme",
  "ragwort-printer-scheme",
@@ -82,6 +84,7 @@ name = "ragwort-compiler"
 version = "0.1.0"
 dependencies = [
  "ragwort-alloc",
+ "ragwort-front",
  "ragwort-types",
  "ragwort-vm",
 ]
@@ -100,6 +103,16 @@ name = "ragwort-expander"
 version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
+ "ragwort-front",
+ "ragwort-types",
+ "ragwort-vm",
+]
+
+[[package]]
+name = "ragwort-front"
+version = "0.1.0"
+dependencies = [
+ "ragwort-alloc",
  "ragwort-types",
  "ragwort-vm",
 ]
@@ -117,6 +130,7 @@ name = "ragwort-modules-core"
 version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
+ "ragwort-front",
  "ragwort-native",
  "ragwort-printer-scheme",
  "ragwort-reader-scheme",
@@ -131,6 +145,7 @@ version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
  "ragwort-expander",
+ "ragwort-front",
  "ragwort-printer-scheme",
  "ragwort-reader-scheme",
  "ragwort-types",
@@ -153,6 +168,7 @@ name = "ragwort-prebuilt-scheme"
 version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
+ "ragwort-front",
  "ragwort-modules-core",
  "ragwort-printer-scheme",
  "ragwort-types",
@@ -183,6 +199,7 @@ version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
  "ragwort-expander",
+ "ragwort-front",
  "ragwort-native",
  "ragwort-printer-scheme",
  "ragwort-reader-scheme",
@@ -195,6 +212,7 @@ name = "ragwort-static-types"
 version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
+ "ragwort-front",
  "ragwort-native",
  "ragwort-printer-scheme",
  "ragwort-scheme",
