@@ -557,12 +557,12 @@ named! {
         MakeKeywordProcedure = ("%keyword-procedure", takes(4, 0)),
         /// `(make-struct-type name parent fields field-flags flags)`: internal compiler intrinsic
         /// constructing a new struct type descriptor; see [`crate::structs::make_type`]. Flagged as
-        /// [internal](Intrinsic::is_internal).
-        MakeStructType = ("make-struct-type", takes(5, TRUTHY | INTERNAL)),
+        /// [compiler-only](Intrinsic::is_compiler_only).
+        MakeStructType = ("make-struct-type", takes(5, TRUTHY | COMPILER_ONLY)),
         /// `(make-struct type v ...)`: internal compiler intrinsic allocating an instance of struct
         /// `type`, supplying field values corresponding to all declared fields. Flagged as
-        /// [internal](Intrinsic::is_internal).
-        MakeStruct = ("make-struct", any(TRUTHY | INTERNAL)),
+        /// [compiler-only](Intrinsic::is_compiler_only).
+        MakeStruct = ("make-struct", any(TRUTHY | COMPILER_ONLY)),
         /// `(struct? v)`: returns `#t` if `v` is an instance of any struct type, and `#f` otherwise.
         IsStruct = ("struct?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(struct-type? v)`: returns `#t` if `v` is a struct type descriptor (e.g. `struct:name`),
@@ -576,30 +576,38 @@ named! {
         VariantIndex = ("variant-index", takes(2, FOLD | REORDER)),
         /// `(struct-ref s type k)`: internal compiler intrinsic reading field index `k` of struct
         /// instance `s`, validating that `s` instantiates `type`. Flagged as
-        /// [internal](Intrinsic::is_internal).
-        StructRef = ("struct-ref", takes(3, REORDER | INTERNAL)),
+        /// [compiler-only](Intrinsic::is_compiler_only).
+        StructRef = ("struct-ref", takes(3, REORDER | COMPILER_ONLY)),
         /// `(struct-field s k)`: unchecked field accessor emitted by the compiler when the instance
         /// type and field offset `k` have been statically verified. Flagged as
-        /// [internal](Intrinsic::is_internal).
-        StructField = ("struct-field", takes(2, DISCARD | INTERNAL)),
+        /// [compiler-only](Intrinsic::is_compiler_only).
+        StructField = ("struct-field", takes(2, DISCARD | COMPILER_ONLY)),
         /// `(struct-fixed-field s k)`: unchecked immutable field accessor emitted by the compiler
         /// for statically verified struct types and immutable fields, enabling common subexpression
-        /// elimination. Flagged as [internal](Intrinsic::is_internal).
-        StructFixedField = ("struct-fixed-field", takes(2, DISCARD | INTERNAL)),
+        /// elimination. Flagged as [compiler-only](Intrinsic::is_compiler_only).
+        StructFixedField = ("struct-fixed-field", takes(2, DISCARD | COMPILER_ONLY)),
         /// `(struct-set! s type k v)`: internal compiler intrinsic mutating field index `k` of struct
         /// instance `s` to `v`, validating `type` conformance and raising [`Fault::Immutable`] if the
-        /// field is not mutable. Flagged as [internal](Intrinsic::is_internal).
-        StructSet = ("struct-set!", takes(4, INTERNAL)),
+        /// field is not mutable. Flagged as [compiler-only](Intrinsic::is_compiler_only).
+        StructSet = ("struct-set!", takes(4, COMPILER_ONLY)),
+        /// `(dot-ref v name owner)`: `v.name`. For a table, the value of the key `name`, or `#nil` if the table has none. For a struct,
+        /// the value of its field `name`. `owner` is the token of the module of the code, which lets it read the private fields of
+        /// its own struct types. See [`crate::structs::field_named`]. Fails with [`Fault::NoField`] for a struct without the field.
+        /// Flagged as [compiler-only](Intrinsic::is_compiler_only).
+        DotRef = ("dot-ref", takes(3, REORDER | COMPILER_ONLY)),
+        /// `(dot-set! v name owner value)`: sets `v.name` to `value`, as `dot-ref` finds it. A table gets the key if it has none. A
+        /// struct's field must be mutable. Flagged as [compiler-only](Intrinsic::is_compiler_only).
+        DotSet = ("dot-set!", takes(4, TRUTHY | COMPILER_ONLY)),
         /// `(struct-fields type)`: returns a list of symbols representing field names declared by
-        /// `type`, ordering inherited supertype fields before subtype fields.
+        /// `type`, ordering inherited supertype fields before subtype fields. Private fields are left out.
         StructFields = ("struct-fields", takes(1, TRUTHY)),
-        /// `(struct-field-mutable? type k)`: returns `#t` if field index `k` of `type` is declared
-        /// mutable, and `#f` otherwise.
+        /// `(struct-field-mutable? type k)`: returns `#t` if the field at position `k` of
+        /// `(struct-fields type)` is declared mutable, and `#f` otherwise.
         IsStructFieldMutable = ("struct-field-mutable?", takes(2, FOLD | REORDER)),
         /// `(struct-type s)`: returns the struct type descriptor associated with struct instance `s`.
         StructType = ("struct-type", takes(1, FOLD | REORDER | TRUTHY)),
         /// `(struct->list s)`: returns a newly allocated list containing the field values of struct
-        /// instance `s`, ordered according to `(struct-fields (struct-type s))`.
+        /// instance `s`, ordered according to `(struct-fields (struct-type s))`. Private fields are left out.
         StructToList = ("struct->list", takes(1, TRUTHY)),
         /// `(procedure-keywords f)`: returns a pair of two sorted lists. Its head lists the keywords
         /// procedure `f` requires and its tail the keywords `f` accepts. Both are empty if `f` accepts
@@ -673,7 +681,7 @@ named! {
         /// `(make-shaped-table shape value ...)`: allocates a table with the keys of `shape` and one
         /// `value` for each key, in the order of the keys. The compiler emits it for a `table` call
         /// whose keys are all constants. See `ragwort_types::table::Shape`.
-        MakeShapedTable = ("make-shaped-table", any(TRUTHY | INTERNAL)),
+        MakeShapedTable = ("make-shaped-table", any(TRUTHY | COMPILER_ONLY)),
         /// `(table-ref t key default)`: returns the value of `key` in table `t`, or `default` if `t` has
         /// no such key.
         TableRef = ("table-ref", takes(3, REORDER)),
@@ -753,7 +761,7 @@ named! {
         /// `(refuse-arity count)`: raises the arity error of the procedure that runs it, for a call with `count` arguments. The compiler
         /// puts it in a procedure that checks the number of its arguments itself: one made from a `case-lambda` with a clause too wide
         /// for a frame's parameter registers.
-        RefuseArity = ("refuse-arity", takes(1, INTERNAL)),
+        RefuseArity = ("refuse-arity", takes(1, COMPILER_ONLY)),
         /// `(make-string-builder bytes)`: allocates a string builder with room for `bytes` bytes. A builder is used with a length:
         /// the number of its bytes that belong to the string being built. A new builder starts with length 0.
         MakeStringBuilder = ("make-string-builder", takes(1, DISCARD | TRUTHY)),
@@ -949,9 +957,9 @@ const PREDICATE: u16 = 1 << 3;
 /// Flag indicating that normal execution of the intrinsic never returns a false value (`#f`,
 /// `#nil` or `#none`); see [`Intrinsic::is_always_truthy`].
 const TRUTHY: u16 = 1 << 4;
-/// Flag designating an internal primitive that may only be emitted by the compiler and is
-/// inaccessible to user-level code; see [`Intrinsic::is_internal`].
-const INTERNAL: u16 = 1 << 5;
+/// Flag marking an intrinsic that only the compiler and the expander's own forms emit. No source can name it; see
+/// [`Intrinsic::is_compiler_only`].
+const COMPILER_ONLY: u16 = 1 << 5;
 /// Flag indicating that the intrinsic inspects or mutates dynamic execution state of the
 /// current task (such as continuation marks or winders); see [`Intrinsic::is_dynamic`].
 const DYNAMIC: u16 = 1 << 6;
@@ -1152,8 +1160,8 @@ impl Intrinsic {
     ///
     /// Direct access to these intrinsics is restricted to ensure struct abstraction boundaries
     /// and field safety are preserved.
-    pub const fn is_internal(self) -> bool {
-        self.has(INTERNAL)
+    pub const fn is_compiler_only(self) -> bool {
+        self.has(COMPILER_ONLY)
     }
 
     /// Returns whether the intrinsic inspects or mutates dynamic task execution state (such
@@ -1631,6 +1639,7 @@ impl Intrinsic {
             | Intrinsic::StructToList => {
                 self.structs(mc, operands, fuel)?
             }
+            Intrinsic::DotRef | Intrinsic::DotSet => self.dot(mc, operands, fuel)?,
             Intrinsic::IsCharAlphabetic
             | Intrinsic::IsCharNumeric
             | Intrinsic::IsCharWhitespace

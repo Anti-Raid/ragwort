@@ -2,7 +2,7 @@
 //! arenas. This module describes their files and compiles them: [`Languages`] is the [`Load`] that reads both languages.
 //!
 //! ```text
-//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
+//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
 //! let libraries = Libraries::build(&Languages, &[&QUEUE], 64 << 20)?;
 //! ```
@@ -49,8 +49,8 @@ impl LibraryFile {
     }
 }
 
-/// A library whose files are in either language. Its `hosts` are the host functions that its native files can call. Its `printer` and
-/// `internals` are as in [`Source`].
+/// A library whose files are in either language. Its `hosts` are the host functions that its native files can call. Its `printer` is as in
+/// [`Source`].
 pub type Library = libraries::Library<LibraryFile>;
 
 /// The reason why a build of libraries with [`Languages`] failed.
@@ -80,7 +80,7 @@ impl Load for Languages {
         for (file, session) in library.files.iter().zip(&sessions) {
             files.push(File { language: file.language, session });
         }
-        let source = Source { name: library.name, hosts: library.hosts, printer: library.printer, files: &files, implicit, internals: library.internals };
+        let source = Source { name: library.name, hosts: library.hosts, printer: library.printer, files: &files, implicit };
         load_located(mc, symbols, &source, resolver)
     }
 }
@@ -114,7 +114,7 @@ pub mod scheme {
     }
 
     const fn libraries() -> [Library; COUNT] {
-        let mut libraries = [Library { name: "", implicit: &[], files: &[], hosts: &[], printer: None, requires: &[], internals: false }; COUNT];
+        let mut libraries = [Library { name: "", implicit: &[], files: &[], hosts: &[], printer: None, requires: &[] }; COUNT];
         let mut index = 0;
         while index < COUNT {
             libraries[index].name = ragwort_scheme::LIBRARIES[index].0;
@@ -179,5 +179,4 @@ pub static SCHEME: Library = Library {
     hosts: &[],
     printer: None,
     requires: &scheme::ALL,
-    internals: false,
 };

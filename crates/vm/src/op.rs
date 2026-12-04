@@ -9,7 +9,7 @@ use ragwort_types::string::{StrError, Strings};
 use ragwort_types::table::{Table, TableError};
 use ragwort_types::vector::{AnyVector, VectorError};
 
-use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, Task, TaskFields};
+use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, StructFields, Task, TaskFields};
 use crate::{Intrinsic, Request, structs};
 
 #[cfg(test)]
@@ -128,6 +128,17 @@ named! {
         TableSetHinted { dst: u8, table: u8, value: u8, hint: u16 } = "table-set-hinted",
         /// `(table-has? table key)` for a key of the kind that `TableRefHinted` takes. Writes `#t` into `dst` if the table in register `table` has the key, and `#f` otherwise. The hint is used as in `TableRefHinted`: a table that has the key at a remembered place is not searched.
         TableHasHinted { dst: u8, table: u8, hint: u16 } = "table-has-hinted",
+        /// `(dot-ref object name owner)`, written `object.name`, for a constant name. Writes the field into `dst`.
+        ///
+        /// - For a table, it works like `TableRefOrHinted` with the default `#nil`.
+        /// - For a struct, a place of the hint holds the struct's type and the index of the field.
+        ///
+        /// The hint holds the name. The owner token is in the code's hints too, in slot `owner` counted from their end. Only a struct
+        /// whose type the hint does not remember needs it. See [`crate::structs::field_named`].
+        DotRefHinted { dst: u8, object: u8, hint: u16, owner: u16 } = "dot-ref-hinted",
+        /// `(dot-set! object name owner value)` for a constant name. Sets the field that `DotRefHinted` would read, and writes `#<void>`
+        /// into `dst`. A table gets the key if it has none. A struct's place is remembered only if its field is mutable.
+        DotSetHinted { dst: u8, object: u8, value: u8, hint: u16, owner: u16 } = "dot-set-hinted",
         /// Executes `intrinsic` on the argument registers and immediately returns the result to the caller. Built-in procedures referenced as first-class values compile to a closure wrapping this single instruction.
         TailCallIntrinsic { base: u8, args: u8, intrinsic: Intrinsic } = "tail-call-intrinsic",
         /// Dispatches runtime control operation `request` to the execution loop with `args` argument registers starting at `base`. For requests that invoke procedures (such as `call/cc`), execution resumes after this instruction when the procedure returns. So `base` must be past the current frame's link slot.
@@ -351,6 +362,44 @@ impl<'gc> Context<'_, 'gc> {
         table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(position), shape).map(|_| Value::TRUE)
     }
 
+    /// Reads the field of hint `hint` of the table or struct in register `object`, at the first place that the hint remembers. A struct's
+    /// place is its type and the index of the field. Returns `None` if the place does not have the field, as [`Context::read_hinted`] does.
+    #[inline(always)]
+    fn read_dot(&self, object: u8, hint: u16) -> Option<Value<'gc>> {
+        let (hints, slot) = self.hint(hint)?;
+        let value = self.frame.get(object);
+        if let Some(table) = Table::of(value) {
+            return table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot));
+        }
+        let instance = value.downcast::<objects::Struct>(self.mc)?;
+        let fields = instance.items(self.mc);
+        let position = remembered(hints.get(slot + 1));
+        if Value::object(self.mc, instance.kind(self.mc)?) != hints.get(slot) || position >= fields.len() {
+            return None;
+        }
+        Some(fields.get(position))
+    }
+
+    /// Sets the field of hint `hint` of the table or struct in register `object` to the value in register `value`, at the first place that the
+    /// hint remembers. Returns whether the field was set, as [`Context::write_hinted`] does.
+    #[inline(always)]
+    fn write_dot(&self, object: u8, value: u8, hint: u16) -> bool {
+        let Some((hints, slot)) = self.hint(hint) else { return false };
+        let target = self.frame.get(object);
+        if let Some(table) = Table::of(target) {
+            return table.set_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot), self.frame.get(value));
+        }
+        let Some(instance) = target.downcast::<objects::Struct>(self.mc) else { return false };
+        let Some(kind) = instance.kind(self.mc) else { return false };
+        let fields = instance.items(self.mc);
+        let position = remembered(hints.get(slot + 1));
+        if Value::object(self.mc, kind) != hints.get(slot) || position >= fields.len() {
+            return false;
+        }
+        fields.set(self.mc, position, self.frame.get(value));
+        true
+    }
+
     /// Sets the value of the key of hint `hint` in the table in register `table`, at the first place that the hint remembers. Returns whether the value was set. If it was not, the instruction leaves the loop, as for [`Context::read_hinted`].
     #[inline(always)]
     fn write_hinted(&self, table: u8, value: u8, hint: u16) -> bool {
@@ -462,6 +511,10 @@ pub enum Control {
     TableSet { dst: u8, table: u8, value: u8, hint: u16 },
     /// Finishes a hinted test for a key whose first remembered place did not have the key. See [`Op::TableHasHinted`].
     TableHas { dst: u8, table: u8, hint: u16 },
+    /// Finishes a dot read whose first remembered place did not have the field. See [`Op::DotRefHinted`].
+    DotRef { dst: u8, object: u8, hint: u16, owner: u16 },
+    /// Finishes a dot write whose first remembered place did not have the field. See [`Op::DotSetHinted`].
+    DotSet { dst: u8, object: u8, value: u8, hint: u16, owner: u16 },
 }
 
 /// Represents virtual machine runtime faults and errors. Non-fatal faults are raised within the Scheme program as [`crate::objects::Condition`] objects and terminate execution only if unhandled.
@@ -501,13 +554,15 @@ pub enum Fault {
     /// A continuation was called that can no longer be used. A continuation from `call/1cc` can be used once: by calling it, or by
     /// returning from the procedure that `call/1cc` called. A continuation from `call/ec` can be used only until `call/ec` returns.
     ContinuationUsed,
+    /// `p.x` named a field that the struct `p` does not have, or that is private to another module.
+    NoField,
     Num(NumError),
     Str(StrError),
 }
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 22] = [
+    pub const KINDS: [&str; 23] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -530,10 +585,11 @@ impl Fault {
         "not-utf8",
         "value-count",
         "continuation-used",
+        "no-field",
     ];
 
     /// A short description of each fault kind, indexed as [`Fault::KINDS`] is. An error report shows it after the name of the failed operation, as in `car: wrong type of argument: 5`.
-    pub const MESSAGES: [&str; 22] = [
+    pub const MESSAGES: [&str; 23] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -556,6 +612,7 @@ impl Fault {
         "invalid UTF-8",
         "wrong number of values",
         "continuation already used",
+        "no such field",
     ];
 
     /// Returns the short description of this fault from [`Fault::MESSAGES`].
@@ -588,6 +645,7 @@ impl Fault {
             Fault::Str(StrError::NotUtf8) => 19,
             Fault::ValueCount => 20,
             Fault::ContinuationUsed => 21,
+            Fault::NoField => 22,
         }
     }
 
@@ -985,6 +1043,16 @@ impl Op {
             Op::TableSetHinted { dst, table, value, hint } => {
                 if !cx.write_hinted(table, value, hint) {
                     return Ok(Control::TableSet { dst, table, value, hint });
+                }
+                frame.set(dst, Value::VOID);
+            }
+            Op::DotRefHinted { dst, object, hint, owner } => match cx.read_dot(object, hint) {
+                Some(value) => frame.set(dst, value),
+                None => return Ok(Control::DotRef { dst, object, hint, owner }),
+            },
+            Op::DotSetHinted { dst, object, value, hint, owner } => {
+                if !cx.write_dot(object, value, hint) {
+                    return Ok(Control::DotSet { dst, object, value, hint, owner });
                 }
                 frame.set(dst, Value::VOID);
             }

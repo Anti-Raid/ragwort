@@ -37,6 +37,9 @@ pub enum CoreForm {
     Table,
     /// A string joined from parts, which the reader writes for `#~"text {part}"`.
     Interpolate,
+    /// `(%dot object name ...)`: reads a field of a table or a struct, and then a field of that, and so on. The reader writes it
+    /// for `object.name`. See [`dot`].
+    Dot,
     Loop,
     Block,
     Break,
@@ -66,7 +69,7 @@ pub enum CoreForm {
 
 impl CoreForm {
     /// The names of the core forms. `quote` and `syntax` are the forms that the reader's `'` and `#'` stand for.
-    pub const NAMED: [(&'static str, CoreForm); 41] = [
+    pub const NAMED: [(&'static str, CoreForm); 44] = [
         ("%switch", CoreForm::Switch),
         ("%struct", CoreForm::Struct),
         ("%enum", CoreForm::Enum),
@@ -93,6 +96,10 @@ impl CoreForm {
         ("%begin", CoreForm::Begin),
         ("%table", CoreForm::Table),
         ("%string-interpolate", CoreForm::Interpolate),
+        ("%dot", CoreForm::Dot),
+        // The reader writes these names for `{key value ...}` and `object.name`, in native code as in Scheme.
+        ("rg/table", CoreForm::Table),
+        ("rg/dot", CoreForm::Dot),
         ("%case-lambda", CoreForm::CaseLambda),
         ("%define-syntax", CoreForm::DefineSyntax),
         ("%syntax-case", CoreForm::SyntaxCase),
@@ -133,11 +140,15 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
             (CoreForm::Let | CoreForm::Letrec, &[binds, ref body @ ..]) => binding(self, form == CoreForm::Letrec, stx, binds, body.to_vec()),
             (CoreForm::LetStar, &[binds, ref body @ ..]) => sequential(self, stx, binds, body.to_vec()),
             (CoreForm::Set, &[name, value]) => {
+                if let Some((object, names)) = dot_target(self, name)? {
+                    return set_dot(self, stx, object, names, value);
+                }
                 if !self.is_id(name) {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
                 }
                 self.assign(name, value)
             }
+            (CoreForm::Dot, &[object, ref names @ ..]) => dot(self, stx, object, names.to_vec()),
             (CoreForm::Define | CoreForm::DefineSyntax | CoreForm::Struct | CoreForm::Enum | CoreForm::Require | CoreForm::Provide, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (CoreForm::Lambda, &[formals, ref body @ ..]) => lambda(self, stx, formals, body.to_vec()),
             (CoreForm::App, &[callee, ref args @ ..]) if args.iter().any(|&arg| self.tree.keyword(arg).is_some()) => keyword_call(self, stx, callee, args.to_vec()),
@@ -146,7 +157,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 Self::expr(callee, move |_, callee| Self::exprs(args, move |this, args| Ok(Step::Done(Core::App(Box::new(callee), args, this.position(stx))))))
             }
             (CoreForm::Intrinsic, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false),
-            // `(%table (key value ...))` makes a table of the keys and values, each of which is an expression. The reader writes it for `{key value ...}`.
+            // `(%table (key value ...))` makes a table of the keys and values, each of which is an expression. The reader writes `rg/table` for `{key value ...}`.
             (CoreForm::Table, &[entries]) => {
                 let entries = self.proper(entries)?;
                 if entries.len() % 2 != 0 {
@@ -581,14 +592,81 @@ fn keyword_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, callee: S
 
 /// Expands an `%intrinsic`, or an `%apply-intrinsic` if `spread` is true. The argument count of
 /// an `%apply-intrinsic` is known only at run time, so it is not checked here.
+/// Returns the object and the names of `target`, if it is a use of `%dot`: the target of `(%set! (%dot object name ...) value)`.
+fn dot_target<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, target: Stx) -> Result<Option<(Stx, Vec<Stx>)>, ExpandError> {
+    let Some(head) = this.tree.first(target)? else { return Ok(None) };
+    if !this.is_id(head) || this.resolve(head)? != Binding::Core(CoreForm::Dot) {
+        return Ok(None);
+    }
+    dot_parts(this, target).map(Some)
+}
+
+/// Returns the object and the names of `target`, a use of `%dot` or of a name for it.
+pub fn dot_parts<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, target: Stx) -> Result<(Stx, Vec<Stx>), ExpandError> {
+    let parts = this.proper(target)?;
+    let Some((&object, names)) = parts[1..].split_first() else { return Err(this.error(ExpandErrorKind::BadSyntax, target)) };
+    Ok((object, names.to_vec()))
+}
+
+/// Returns the field names of a use of `%dot`, as symbols. Each must be an identifier, and there must be at least one.
+fn field_names<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, names: &[Stx]) -> Result<Vec<Value<'gc>>, ExpandError> {
+    if names.is_empty() {
+        return Err(this.error(ExpandErrorKind::BadSyntax, stx));
+    }
+    let mut symbols = Vec::with_capacity(names.len());
+    for &name in names {
+        let Some(symbol) = this.tree.symbol(name).filter(|_| this.is_id(name)) else { return Err(this.error(ExpandErrorKind::BadSyntax, name)) };
+        symbols.push(symbol.value(this.mc));
+    }
+    Ok(symbols)
+}
+
+/// Returns the reads of `fields` one after another, starting from `object`. Each read passes the module's `owner` token.
+fn reads<'gc>(object: Core<'gc>, fields: &[Value<'gc>], owner: Value<'gc>, position: Option<ragwort_front::Position<'gc>>) -> Core<'gc> {
+    let mut read = object;
+    for &field in fields {
+        read = Core::Intrinsic(Prim::Intrinsic(ragwort_vm::Intrinsic::DotRef), vec![read, Core::Quote(field), Core::Quote(owner)], position);
+    }
+    read
+}
+
+/// Expands `(%dot object name ...)`, a use `stx` of the form. The names are field names, not variables:
+///
+/// - On a table, a name is a symbol key. A key that the table does not have reads as `#nil`.
+/// - On a struct, a name is a field. A private field is read only in the module that declares it. A struct without the field raises
+///   a `no-field` error.
+///
+/// `(%dot user profile name)` reads `profile` of `user`, and then `name` of that.
+pub fn dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, names: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+    let fields = field_names(this, stx, &names)?;
+    let mc = this.mc;
+    let owner = this.module.owner(mc)?;
+    H::expr(object, move |this, object| Ok(Step::Done(reads(object, &fields, owner, this.position(stx)))))
+}
+
+/// Expands `(%set! (%dot object name ...) value)`, the use `stx`: sets the last field to `value`. A table gets the key if it has none.
+/// A struct's field must be mutable.
+pub fn set_dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, names: Vec<Stx>, value: Stx) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+    let mut fields = field_names(this, stx, &names)?;
+    let last = fields.pop().expect("a dot has a name");
+    let mc = this.mc;
+    let owner = this.module.owner(mc)?;
+    H::exprs(vec![object, value], move |this, parts| {
+        let [object, value] = <[Core<'gc>; 2]>::try_from(parts).expect("two parts");
+        let position = this.position(stx);
+        let target = reads(object, &fields, owner, position);
+        Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(ragwort_vm::Intrinsic::DotSet), vec![target, Core::Quote(last), Core::Quote(owner), value], position)))
+    })
+}
+
 fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>, spread: bool) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if !this.is_id(name) {
         return Err(this.error(ExpandErrorKind::BadSyntax, name));
     }
     let Some(prim) = this.primitive(name)? else { return Err(this.error(ExpandErrorKind::UnknownIntrinsic, name)) };
+    // A compiler-only intrinsic is unknown to every source. A form that needs one builds its call itself.
     if let Prim::Intrinsic(found) = prim
-        && found.is_internal()
-        && !this.internals
+        && found.is_compiler_only()
     {
         return Err(this.error(ExpandErrorKind::UnknownIntrinsic, name));
     }

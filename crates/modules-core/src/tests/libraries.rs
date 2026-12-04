@@ -30,7 +30,6 @@ static COUNTER: Library = Library {
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[scheme::library("scheme/number"), scheme::library("scheme/table")],
-    internals: false,
 };
 
 /// A library in two languages that requires another library and calls a host function.
@@ -51,7 +50,6 @@ static TEXT: Library = Library {
     hosts: &HOSTS,
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&COUNTER, scheme::library("scheme/string")],
-    internals: false,
 };
 
 /// A library with a large value, which an arena should hold only if it requires the library.
@@ -62,7 +60,6 @@ static LARGE: Library = Library {
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[scheme::library("scheme/vector")],
-    internals: false,
 };
 
 /// A library that makes tables of two fields.
@@ -73,7 +70,6 @@ static POINTS: Library = Library {
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
-    internals: false,
 };
 
 /// A library that freezes a table whose shape another library made. The frozen twin of that shape is in this library's image, and the
@@ -85,7 +81,6 @@ static ORIGIN: Library = Library {
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&POINTS, scheme::library("scheme/table")],
-    internals: false,
 };
 
 /// Starts an arena from `libraries`. Root 0 holds the shelf.
@@ -114,7 +109,7 @@ fn program(arena: &mut Arena, libraries: &Libraries, allowed: Option<&[&str]>, t
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [File { language: Language::Scheme, session: &session }];
         let mut resolver = libraries.resolver(shelf, allowed);
-        let source = Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[], internals: false };
+        let source = Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver)?;
         assert!(resolver.failed().is_none());
         let mut last = Value::VOID;
@@ -218,14 +213,14 @@ fn code_requires_only_the_libraries_that_it_is_allowed() {
     assert_eq!(program(&mut other, &small, None, "(require lib/counter) (counters-made)").unwrap(), "0");
 }
 
-static FIRST_OF_TWO: Library = Library { name: "lib/first", implicit: &[&SCHEME], files: &[], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&SECOND_OF_TWO], internals: false };
-static SECOND_OF_TWO: Library = Library { name: "lib/second", implicit: &[&SCHEME], files: &[], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&FIRST_OF_TWO], internals: false };
-static FAILING: Library = Library { name: "lib/failing", implicit: &[&SCHEME], files: &[LibraryFile::scheme("failing.rg", "(car 5)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
-static FAILING_LATER: Library = Library { name: "lib/later", implicit: &[&SCHEME], files: &[LibraryFile::scheme("later.rg", "(define (fail) (car 5))")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
-static UNBOUND: Library = Library { name: "lib/unbound", implicit: &[&SCHEME], files: &[LibraryFile::scheme("unbound.rg", "(define x 1)\n(no-such-procedure x)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
-static OTHER_COUNTER: Library = Library { name: "lib/counter", implicit: &[&SCHEME], files: &[LibraryFile::scheme("other.rg", "(provide one) (define one 1)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
+static FIRST_OF_TWO: Library = Library { name: "lib/first", implicit: &[&SCHEME], files: &[], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&SECOND_OF_TWO] };
+static SECOND_OF_TWO: Library = Library { name: "lib/second", implicit: &[&SCHEME], files: &[], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&FIRST_OF_TWO] };
+static FAILING: Library = Library { name: "lib/failing", implicit: &[&SCHEME], files: &[LibraryFile::scheme("failing.rg", "(car 5)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static FAILING_LATER: Library = Library { name: "lib/later", implicit: &[&SCHEME], files: &[LibraryFile::scheme("later.rg", "(define (fail) (car 5))")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static UNBOUND: Library = Library { name: "lib/unbound", implicit: &[&SCHEME], files: &[LibraryFile::scheme("unbound.rg", "(define x 1)\n(no-such-procedure x)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static OTHER_COUNTER: Library = Library { name: "lib/counter", implicit: &[&SCHEME], files: &[LibraryFile::scheme("other.rg", "(provide one) (define one 1)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 /// A Scheme library that uses only the forms of the language needs no other library.
-static BARE: Library = Library { name: "lib/bare", implicit: &[], files: &[LibraryFile::scheme("bare.rg", "(provide x) (define x 'bare)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
+static BARE: Library = Library { name: "lib/bare", implicit: &[], files: &[LibraryFile::scheme("bare.rg", "(provide x) (define x 'bare)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 
 #[test]
 fn a_set_that_cannot_be_built_says_which_library_is_wrong() {
@@ -248,7 +243,6 @@ static OTHER_BASE: Library = Library {
     hosts: &HOSTS,
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
-    internals: false,
 };
 
 /// A second library of that language. This test has no front end for another language, so the library is native code that requires the first.
@@ -259,7 +253,6 @@ static OTHER_LIBRARY: Library = Library {
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&OTHER_BASE],
-    internals: false,
 };
 
 /// A set holds the libraries of several languages. An arena that runs code of one language does not hold the libraries of another.
@@ -315,7 +308,6 @@ static LOOPS: Library = Library {
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
-    internals: false,
 };
 
 /// A Scheme library that exports a macro. The macro uses a macro of another library and a procedure of its own.
@@ -334,7 +326,6 @@ static REPEAT: Library = Library {
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&LOOPS],
-    internals: false,
 };
 
 /// A library's macros are saved in its image. An arena that loads the library can use them, and their output refers to the library's own bindings.
@@ -354,7 +345,7 @@ fn a_librarys_macros_work_from_its_image() {
 }
 
 /// A library whose `match` has a clause that never runs.
-static WARNED: Library = Library { name: "lib/warned", implicit: &[&SCHEME], files: &[LibraryFile::scheme("warned.rg", "(define (f x) (match x [y 1] [_ 2]))")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
+static WARNED: Library = Library { name: "lib/warned", implicit: &[&SCHEME], files: &[LibraryFile::scheme("warned.rg", "(define (f x) (match x [y 1] [_ 2]))")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 
 #[test]
 fn a_library_with_warnings_is_built_and_keeps_them() {

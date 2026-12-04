@@ -138,7 +138,7 @@ pub(super) fn frozen<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value
 /// Spends the fuel that a lookup of `key` in `table` costs beyond one step. Hashing and comparing
 /// a string key reads all its characters. A table with a stale index rebuilds the index first,
 /// in time proportional to the number of entries.
-fn charge<'gc>(mc: &Mutation<'gc>, table: Table<'gc>, key: Value<'gc>, fuel: &mut Fuel) -> Result<(), Fault> {
+pub(super) fn charge<'gc>(mc: &Mutation<'gc>, table: Table<'gc>, key: Value<'gc>, fuel: &mut Fuel) -> Result<(), Fault> {
     let strings = Strings::new(mc);
     if let Some(text) = strings.string(key) {
         fuel.spend(string::len(&strings, text) as u64 / equal::PER_FUEL)?;

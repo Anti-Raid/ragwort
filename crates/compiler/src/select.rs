@@ -89,6 +89,9 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     // Hints are numbered in the order their instructions are emitted. `operands` marks at most 65,535 instructions, so every number fits.
     let mut hint_of = arena.vec_of(None, values);
     let mut hints = AVec::new_in(arena);
+    // The owner tokens of the dot instructions are numbered in the same order. There are no more of them than hints.
+    let mut owner_of = arena.vec_of(None, values);
+    let mut owners = AVec::new_in(arena);
     for &index in order.iter() {
         for inst in &function.blocks[index].insts {
             if let l5::Inst::Prim { dst, .. } = inst
@@ -96,6 +99,10 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
             {
                 hint_of[dst.0 as usize] = u16::try_from(hints.len()).ok();
                 hints.push(hint.key);
+                if let Some(owner) = hint.owner {
+                    owner_of[dst.0 as usize] = u16::try_from(owners.len()).ok();
+                    owners.push(owner);
+                }
             }
         }
     }
@@ -105,7 +112,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
         let kept = block.insts.len() - usize::from(fused);
         let mut insts = AVec::with_capacity_in(kept, arena);
         for (inst, &site) in block.insts[..kept].iter().zip(&block.sites) {
-            insts.push(selected(inst, site, &imms, &hinted, &hint_of));
+            insts.push(selected(inst, site, &imms, &hinted, &hint_of, &owner_of));
         }
         let end = match (block.insts.last(), &block.end) {
             (Some(l5::Inst::Prim { prim, args, spread, .. }), l5::End::Return(_)) if returned[index] => End::ReturnPrim { prim: *prim, args, spread: *spread },
@@ -143,11 +150,11 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
         };
         blocks.push(l6::BlockData { insts, end, end_site });
     }
-    l6::Function { source: function, blocks, unpacked, uses, to, order, bodies, hints }
+    l6::Function { source: function, blocks, unpacked, uses, to, order, bodies, hints, owners }
 }
 
 /// Returns the L6 form of `inst`.
-fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<'gc>>], hinted: &[Option<Hinted<'gc>>], hint_of: &[Option<u16>]) -> Inst<'t, 'gc> {
+fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<'gc>>], hinted: &[Option<Hinted<'gc>>], hint_of: &[Option<u16>], owner_of: &[Option<u16>]) -> Inst<'t, 'gc> {
     let defs = inst.defs();
     let (kind, head, args) = match inst {
         l5::Inst::Const(_, value) => (Kind::Const(*value), None, &[][..]),
@@ -158,18 +165,21 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
             (Some(Imm::Add(addend)), _, _) => (Kind::AddImm(addend), None, &args[..1]),
             (Some(Imm::Field(field)), _, _) => (Kind::Field(field), None, &args[..1]),
             (Some(Imm::FieldOf(kind, field)), _, _) => (Kind::FieldOf(kind, field), None, &args[..1]),
-            // A hinted table instruction reads its table and its last argument. Its hint holds the key. A read whose default is `#f` reads only the table.
-            (None, Some(hint), Prim::Intrinsic(Intrinsic::TableRef)) => {
-                let plain = hinted[dst.0 as usize].is_some_and(|hinted| hinted.plain);
-                let extra = if plain {
-                    &[][..]
-                } else {
-                    &args[2..]
+            // A hinted instruction reads its table or object, and the argument that its hint names, if any. Its hint holds the key.
+            (None, Some(hint), _) => {
+                let extra = match hinted[dst.0 as usize].and_then(|hinted| hinted.extra) {
+                    Some(at) => &args[at..=at],
+                    None => &[][..],
                 };
-                (Kind::TableRef(hint), Some(args[0]), extra)
+                let kind = match prim {
+                    Prim::Intrinsic(Intrinsic::TableRef) => Kind::TableRef(hint),
+                    Prim::Intrinsic(Intrinsic::TableHas) => Kind::TableHas(hint),
+                    Prim::Intrinsic(Intrinsic::DotRef) => Kind::DotRef(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner")),
+                    Prim::Intrinsic(Intrinsic::DotSet) => Kind::DotSet(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner")),
+                    _ => Kind::TableSet(hint),
+                };
+                (kind, Some(args[0]), extra)
             }
-            (None, Some(hint), Prim::Intrinsic(Intrinsic::TableHas)) => (Kind::TableHas(hint), Some(args[0]), &[][..]),
-            (None, Some(hint), _) => (Kind::TableSet(hint), Some(args[0]), &args[2..]),
             (None, None, _) => (Kind::Prim { prim: *prim, spread: *spread }, None, args.as_slice()),
         },
         l5::Inst::Call { f: callee, args, .. } => (Kind::Call, Some(*callee), args.as_slice()),
@@ -203,13 +213,16 @@ struct Operands<'t, 'gc> {
     hinted: AVec<'t, Option<Hinted<'gc>>>,
 }
 
-/// The constant operands of a table instruction that is emitted with a hint.
+/// The constant operands of a table or dot instruction that is emitted with a hint.
 #[derive(Clone, Copy)]
 struct Hinted<'gc> {
     key: Value<'gc>,
-    /// Whether the instruction reads its table and nothing else: a `table-ref` whose default is the constant `#f`, which needs no register for
-    /// its default, or a `table-has?`.
-    plain: bool,
+    /// The position of the one argument that the instruction reads besides its table or object, or `None` if it reads no other. It is
+    /// `None` for a `table-ref` whose default is the constant `#f`, which needs no register for its default, for a `table-has?`, and for a
+    /// `dot-ref`.
+    extra: Option<usize>,
+    /// The owner token of a dot instruction, which the code's hints hold. `None` for a table instruction.
+    owner: Option<Value<'gc>>,
 }
 
 fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>) -> Operands<'t, 'gc> {
@@ -236,14 +249,33 @@ fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>) -> 
                 {
                     // The default has to be `#f` itself. Another false value, such as `#nil`, is a default like any other.
                     let plain = *intrinsic == Intrinsic::TableRef && constants[last.0 as usize] == Some(Value::FALSE);
-                    hinted[dst.0 as usize] = Some(Hinted { key, plain });
+                    let extra = if plain {
+                        None
+                    } else {
+                        Some(2)
+                    };
+                    hinted[dst.0 as usize] = Some(Hinted { key, extra, owner: None });
                     hints += 1;
                 }
                 if let (Intrinsic::TableHas, [_, key]) = (intrinsic, args.as_slice())
                     && let Some(key) = constants[key.0 as usize]
                     && hints < u16::MAX
                 {
-                    hinted[dst.0 as usize] = Some(Hinted { key, plain: true });
+                    hinted[dst.0 as usize] = Some(Hinted { key, extra: None, owner: None });
+                    hints += 1;
+                }
+                // `(dot-ref object name owner)` and `(dot-set! object name owner value)`. A write reads its value.
+                if let (Intrinsic::DotRef | Intrinsic::DotSet, [_, key, owner, ..]) = (intrinsic, args.as_slice())
+                    && let Some(key) = constants[key.0 as usize]
+                    && let Some(owner) = constants[owner.0 as usize]
+                    && hints < u16::MAX
+                {
+                    let extra = if *intrinsic == Intrinsic::DotSet {
+                        Some(3)
+                    } else {
+                        None
+                    };
+                    hinted[dst.0 as usize] = Some(Hinted { key, extra, owner: Some(owner) });
                     hints += 1;
                 }
             }
@@ -259,8 +291,8 @@ fn count_reads(uses: &mut [u32], inst: &l5::Inst<'_, '_>, imms: &[Option<Imm<'_>
         l5::Inst::Prim { dst, args, .. } if imms[dst.0 as usize].is_some() => uses[args[0].0 as usize] += 1,
         l5::Inst::Prim { dst, args, .. } if let Some(hint) = hinted[dst.0 as usize] => {
             uses[args[0].0 as usize] += 1;
-            if !hint.plain {
-                uses[args[2].0 as usize] += 1;
+            if let Some(at) = hint.extra {
+                uses[args[at].0 as usize] += 1;
             }
         }
         l5::Inst::Closures { dsts, .. } => inst.each_use(|value| {

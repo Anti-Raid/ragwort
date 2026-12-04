@@ -12,7 +12,9 @@
 //! - the abbreviations `'`, `` ` ``, `,` and `,@`, and the syntax abbreviations `#'`, `` #` ``, `#,` and `#,@`
 //! - literals: booleans, `#nil`, `#none`, numbers (including complex numbers), strings, characters,
 //!   bytevectors written `#u8(1 2)`, and keywords written `#:name`
-//! - tables written `{key value ...}`
+//! - tables written `{key value ...}`, which stand for `(rg/table (key value ...))`
+//! - dotted names such as `a.b.c`, which stand for `(rg/dot a b c)`. Every part must be non-empty, and a token that may be a
+//!   number, such as `1.5` or `+inf.0`, is not split. `|a.b|` is a single identifier.
 //! - interpolated strings written `#~"text {datum} text"`. Each `{}` holds one datum. The string stands for
 //!   `(%string-interpolate ("text " datum " text"))`. In the text, `{{` and `}}` stand for one brace each. Without a `{}`, it is a plain string.
 //!
@@ -38,6 +40,9 @@ pub use error::{ErrorKind, ReadError};
 use std::collections::HashMap;
 
 use ragwort_parser_scheme::{Bracket, LexError, Lexer, PieceEnd, Prefix, Token, number};
+
+/// The name of the form that the reader writes for a dotted name: `a.b.c` reads as `(rg/dot a b c)`.
+pub const DOT: &str = "rg/dot";
 
 use ragwort_types::bytevector::Bytevectors;
 use ragwort_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
@@ -256,6 +261,7 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
                     self.literal(build, string.value(), start)?
                 }
                 Token::Identifier(name) => self.identifier(build, &name, start)?,
+                Token::Dotted(name) => self.dotted(build, &name, start)?,
                 Token::Keyword(name) => {
                     let symbol = self.symbols.intern_str(&self.strings, &name).map_err(|error| ReadError::new(error, start, self.at))?;
                     let keyword = self.symbols.keyword(self.mc, symbol).map_err(|error| ReadError::new(error, start, self.at))?;
@@ -347,6 +353,23 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
     fn identifier<B: Build<'gc, Node = N>>(&self, build: &mut B, name: &str, start: usize) -> Result<N, ReadError> {
         let symbol = self.symbols.intern_str(&self.strings, name).map_err(|error| ReadError::new(error, start, self.at))?;
         build.identifier(symbol, self.span(start)).map_err(|error| ReadError::new(error, start, self.at))
+    }
+
+    /// Reads `name`, a name with dots inside it that starts at `start`, as `(rg/dot part ...)`. Each part is an identifier with a span of
+    /// its own. The head `rg/dot` spans the whole name.
+    fn dotted<B: Build<'gc, Node = N>>(&self, build: &mut B, name: &str, start: usize) -> Result<N, ReadError> {
+        let head = self.symbols.intern_str(&self.strings, DOT).map_err(|error| ReadError::new(error, start, self.at))?;
+        let mut items = vec![build.identifier(head, self.span(start)).map_err(|error| ReadError::new(error, start, self.at))?];
+        let mut from = start;
+        for part in name.split('.') {
+            // A folded name can differ in length from the text. The spans then stay inside the token.
+            let to = (from + part.len()).min(self.at);
+            let symbol = self.symbols.intern_str(&self.strings, part).map_err(|error| ReadError::new(error, start, self.at))?;
+            let span = SyntaxSpan::new(self.mc, self.source, from.min(to) as u32, to as u32).expect("spans lie in the text");
+            items.push(build.identifier(symbol, span).map_err(|error| ReadError::new(error, start, self.at))?);
+            from = to + 1;
+        }
+        build.list(&items, None, self.span(start)).map_err(|error| ReadError::new(error, start, self.at))
     }
 
     fn dot(&mut self, at: usize) -> Result<(), ReadError> {

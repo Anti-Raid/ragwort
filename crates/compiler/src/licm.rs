@@ -150,7 +150,7 @@ fn movable(inst: &Inst<'_, '_>, first: bool) -> bool {
         Inst::Const(..) | Inst::Upvalue(..) => true,
         Inst::Prim { prim: Prim::Intrinsic(Intrinsic::StructFixedField), spread: false, .. } => first,
         // An internal intrinsic can rely on a test that the compiler made before it, so it runs only where it was.
-        Inst::Prim { prim: Prim::Intrinsic(intrinsic), spread: false, .. } if intrinsic.is_stable() => (intrinsic.is_discardable() && !intrinsic.is_internal()) || first,
+        Inst::Prim { prim: Prim::Intrinsic(intrinsic), spread: false, .. } if intrinsic.is_stable() => (intrinsic.is_discardable() && !intrinsic.is_compiler_only()) || first,
         _ => false,
     }
 }

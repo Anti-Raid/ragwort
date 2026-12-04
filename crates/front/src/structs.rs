@@ -67,11 +67,12 @@ fn members(name: &str, fields: &[Field], inherited: usize) -> Option<Vec<(String
     Some(members)
 }
 
-/// A declared field's symbol name and properties.
+/// A declared field's symbol name and properties. A private field is read with `p.x` only in the module that declares it.
 #[derive(Clone, Copy)]
 pub struct Declaration<'gc> {
     pub name: Value<'gc>,
     pub mutable: bool,
+    pub private: bool,
 }
 
 /// Builds the declared-field name and flag lists used to create a type.
@@ -81,6 +82,7 @@ fn listed<'gc>(mc: &Mutation<'gc>, fields: &[Declaration<'gc>]) -> Result<(Value
     let flags = fields.iter().map(|field| {
         let mut flags = FieldFlags::empty();
         flags.set(FieldFlags::MUTABLE, field.mutable);
+        flags.set(FieldFlags::PRIVATE, field.private);
         Value::fixnum(i64::from(flags.bits())).expect("flags are a fixnum")
     });
     Ok((pairs.list(&names)?, pairs.list(&flags.collect::<Vec<_>>())?))
@@ -91,10 +93,10 @@ fn bits<'gc>(flags: TypeFlags) -> Value<'gc> {
 }
 
 /// Creates a type named by symbol `name`, with declared `fields` following inherited fields from
-/// `parent` (or `#f` for no parent), and the declaration's flags.
-fn make_type<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fields: &[Declaration<'gc>], flags: TypeFlags) -> Result<Value<'gc>, Fault> {
+/// `parent` (or `#f` for no parent), and the declaration's flags. `owner` is the token of the declaring module. See [`ModuleBuilder::owner`].
+fn make_type<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fields: &[Declaration<'gc>], flags: TypeFlags, owner: Value<'gc>) -> Result<Value<'gc>, Fault> {
     let (names, field_flags) = listed(mc, fields)?;
-    structs::make_type(mc, name, parent, names, field_flags, bits(flags)).map(|kind| Value::object(mc, kind))
+    structs::make_type(mc, name, parent, names, field_flags, bits(flags), owner).map(|kind| Value::object(mc, kind))
 }
 
 fn index<'gc>(position: u32) -> Core<'gc> {
@@ -318,7 +320,7 @@ impl<'gc> Enum<'gc> {
         for ((variant, kind), name) in self.variants.iter().zip(kinds).zip(names) {
             let mut fields = Vec::with_capacity(variant.fields.len());
             for &field in &variant.fields {
-                fields.push(Field { name: text(mc, &strings, field).ok_or(ModuleError::Struct)?.into(), mutable: false });
+                fields.push(Field { name: text(mc, &strings, field).ok_or(ModuleError::Struct)?.into(), mutable: false, private: false });
             }
             let unit = if fields.is_empty() {
                 Some(Value::object(mc, structs::make(mc, kind, std::iter::empty()).map_err(module_error)?))
@@ -343,8 +345,9 @@ impl<'gc> Enum<'gc> {
 impl<'gc> Form<'gc> {
     /// Plans the declaration: checks the supertype, creates the struct's type, and lists the bindings to define.
     ///
-    /// `parent` is the resolved supertype, or `None` if the struct has no supertype. Returns [`ModuleError::Supertype`] if the supertype is sealed.
-    pub fn plan(&self, mc: &Mutation<'gc>, parent: Option<Supertype<'gc>>) -> Result<Planned<'gc>, ModuleError> {
+    /// `parent` is the resolved supertype, or `None` if the struct has no supertype. `owner` is the token of the declaring module. See
+    /// [`ModuleBuilder::owner`]. Returns [`ModuleError::Supertype`] if the supertype is sealed.
+    pub fn plan(&self, mc: &Mutation<'gc>, parent: Option<Supertype<'gc>>, owner: Value<'gc>) -> Result<Planned<'gc>, ModuleError> {
         let strings = Strings::new(mc);
         let (above, mut fields) = match parent {
             None => (Value::FALSE, Vec::new()),
@@ -353,11 +356,11 @@ impl<'gc> Form<'gc> {
         };
         let inherited = fields.len();
         for field in &self.fields {
-            fields.push(Field { name: text(mc, &strings, field.name).ok_or(ModuleError::Struct)?.into(), mutable: field.mutable });
+            fields.push(Field { name: text(mc, &strings, field.name).ok_or(ModuleError::Struct)?.into(), mutable: field.mutable, private: field.private });
         }
         let name = text(mc, &strings, self.name.0).ok_or(ModuleError::Struct)?;
         let named = members(&name, &fields[inherited..], inherited).ok_or(ModuleError::OutOfMemory)?;
-        let kind = make_type(mc, self.name.0, above, &self.fields, self.flags).map_err(module_error)?;
+        let kind = make_type(mc, self.name.0, above, &self.fields, self.flags, owner).map_err(module_error)?;
         let mut members = Vec::with_capacity(named.len() + self.constructors.len());
         for (text, member) in named {
             let named = if member == Member::Make {
@@ -427,7 +430,8 @@ impl Declared {
                 Some(Supertype { kind, fields: def.fields.into_vec(), sealed: def.sealed })
             }
         };
-        let planned = form.plan(mc, parent).map_err(|error| match (error, form.parent) {
+        let owner = builder.owner(mc).map_err(|_| (ModuleError::OutOfMemory, form.span))?;
+        let planned = form.plan(mc, parent, owner).map_err(|error| match (error, form.parent) {
             (ModuleError::Supertype, Some((_, span))) => (error, span),
             _ => (error, form.span),
         })?;

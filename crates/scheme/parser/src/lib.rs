@@ -104,6 +104,8 @@ pub enum Token<'a> {
     Char(char),
     String(Cow<'a, str>),
     Identifier(Cow<'a, str>),
+    /// A name with dots inside it, such as `a.b.c`. The reader reads it as `(rg/dot a b c)`. See [`is_dotted`].
+    Dotted(Cow<'a, str>),
     /// `#:name`, the keyword named `name`.
     Keyword(Cow<'a, str>),
     /// A token that must be a number. It starts as only a number can (see [`starts_numeric`]), or with a radix or exactness prefix such as `#x`. The reader reports an error if the text is not a valid number.
@@ -526,10 +528,19 @@ impl<'a> Lexer<'a> {
         };
         if might_be_number(token) {
             Token::NumberOr { text: token, name }
+        } else if is_dotted(token) {
+            Token::Dotted(name)
         } else {
             Token::Identifier(name)
         }
     }
+}
+
+/// Returns whether the name `token` is read as a dot form: it has a `.` inside it, and no part around the dots is empty. So `a.b.c`
+/// is one, and `...`, `a.` and `.a` are names of their own. A name between `|`s is never one.
+#[inline]
+pub fn is_dotted(token: &str) -> bool {
+    token.contains('.') && token.split('.').all(|part| !part.is_empty())
 }
 
 /// Returns whether `token` starts as only a number can: with a digit, optionally preceded by a sign, a `.`, or a sign and a `.`.

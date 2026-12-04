@@ -205,11 +205,13 @@ pub struct Export {
     pub transformer: Option<u8>,
 }
 
-/// A field definition within a struct type as exposed to client modules.
+/// A field definition within a struct type as exposed to client modules. A private field is read with `p.x` only in the module that
+/// declares it.
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 pub struct Field {
     pub name: Box<str>,
     pub mutable: bool,
+    pub private: bool,
 }
 
 /// The structural definition and capabilities of an exported struct type.
@@ -1706,6 +1708,8 @@ pub struct ModuleBuilder<'gc> {
     /// The [`Printer`](ragwort_vm::objects::Printer) object of `printer`, once an interpolated string has asked for it. The module's
     /// interpolated strings share it.
     printer_object: Option<Value<'gc>>,
+    /// The module's token, once a struct type or a `p.x` has asked for it. See [`ModuleBuilder::owner`].
+    owner: Option<Value<'gc>>,
     /// Names of module variables and the index of the top-level form that defines each.
     names: Vec<Value<'gc>>,
     defined_by: Vec<u32>,
@@ -1819,6 +1823,7 @@ impl<'gc> ModuleBuilder<'gc> {
             referenced_slots: Vec::new(),
             locals: Locals::default(),
             module: None,
+            owner: None,
             settled: false,
             frozen_tables: HashMap::default(),
             own_inlines: HashMap::default(),
@@ -1903,6 +1908,17 @@ impl<'gc> ModuleBuilder<'gc> {
         let object = ragwort_vm::printer::new(mc, printer)?;
         self.printer_object = Some(object);
         Ok(object)
+    }
+
+    /// Returns the module's token: an object that no other module has. The module's struct types record it, and each `p.x` of the
+    /// module's code passes it to `dot-ref`. A private field of a struct type is found only with the token of the type's module.
+    pub fn owner(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, OutOfMemory> {
+        if let Some(owner) = self.owner {
+            return Ok(owner);
+        }
+        let owner = ragwort_types::vector::Vectors::new(mc).make(1, Value::FALSE)?.value(mc);
+        self.owner = Some(owner);
+        Ok(owner)
     }
 
     /// Returns the allocator of local variables and lambda IDs for this module.
@@ -2097,10 +2113,19 @@ impl<'gc> ModuleBuilder<'gc> {
     /// If `constructors` is false, constructors are omitted from exports and the struct name is exported solely for pattern matching
     /// (see [`StructDef::match_only`]). Client modules can then destructure instances via `match`, but can only instantiate them
     /// through custom constructor procedures exported by this module.
+    ///
+    /// The accessor and mutator of a private field are not exported. The module can still export them by name.
     pub fn provide_struct(&mut self, mc: &Mutation<'gc>, constructor: u32, constructors: bool) -> Result<(), ModuleError> {
-        let members = self.structs.get(&constructor).and_then(|def| self.kinds.get(&def.kind)).ok_or(ModuleError::NotDefined)?.1.clone();
+        let def = self.structs.get(&constructor).ok_or(ModuleError::NotDefined)?;
+        let private: Vec<bool> = def.fields.iter().map(|field| field.private).collect();
+        let members = self.kinds.get(&def.kind).ok_or(ModuleError::NotDefined)?.1.clone();
         let strings = Strings::new(mc);
         for (slot, member) in members {
+            if let Member::Ref(position) | Member::Set(position) = member
+                && private.get(position as usize).copied().unwrap_or(false)
+            {
+                continue;
+            }
             let symbol = Symbol::of(self.names[slot as usize]).expect("variables are named by symbols");
             let external: String = chars(&strings, symbol.name(mc)).collect();
             if constructors || member != Member::Make {

@@ -8,7 +8,7 @@
 //! `ragwort-modules-core` has one for the files of every language.
 //!
 //! ```text
-//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[], internals: false };
+//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
 //! // Once, when the program starts:
 //! let libraries = Libraries::build(&Languages, &[&QUEUE], 64 << 20)?;
@@ -65,7 +65,6 @@ use crate::module::{Loaded, Resolver};
 /// - `hosts`: the host functions that its code can call.
 /// - `printer`: the printer that writes the values in its interpolated strings.
 /// - `requires`: the libraries that its code requires. They are built before it, and are part of every set that it is part of.
-/// - `internals`: whether its code can name [internal intrinsics](ragwort_vm::Intrinsic::is_internal).
 #[derive(Debug)]
 pub struct Library<F: 'static> {
     pub name: &'static str,
@@ -74,7 +73,6 @@ pub struct Library<F: 'static> {
     pub hosts: &'static [HostDef],
     pub printer: Option<&'static PrinterDef>,
     pub requires: &'static [&'static Library<F>],
-    pub internals: bool,
 }
 
 impl<F: 'static> Clone for Library<F> {

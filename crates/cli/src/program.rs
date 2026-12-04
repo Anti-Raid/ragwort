@@ -319,7 +319,7 @@ fn load_module<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, modules: &mut Mod
     for (file, session) in files.iter().zip(&sessions) {
         parts.push(File { language: file.language, session });
     }
-    let source = Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &parts, implicit, internals: false };
+    let source = Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &parts, implicit };
     modules.wanted = None;
     match load_with(mc, symbols, &source, &mut Finder { modules }, backend) {
         Ok(loaded) => {

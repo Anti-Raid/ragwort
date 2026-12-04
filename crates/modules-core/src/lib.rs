@@ -161,16 +161,12 @@ pub struct File<'s> {
 /// - `implicit`: the modules that it requires implicitly. They must have run. Without any, the module starts with no procedure. The exports of each
 ///   module shadow the exports of the modules before it. The module's own definitions and
 ///   requires shadow all of them.
-/// - `internals`: whether its native files can name
-///   [internal intrinsics](ragwort_vm::Intrinsic::is_internal) in an `%intrinsic`. Leave it
-///   `false` unless the embedder wrote the module itself. See [`Lowerer::new`].
 pub struct Source<'a, 'gc> {
     pub name: &'a str,
     pub hosts: &'static [HostDef],
     pub printer: Option<&'static PrinterDef>,
     pub files: &'a [File<'a>],
     pub implicit: &'a [Gc<'gc, Module>],
-    pub internals: bool,
 }
 
 /// A top-level form of a module, from a file in either language.
@@ -272,7 +268,7 @@ fn load_from<'gc>(
             Language::Native => {
                 let lowerer = match &mut lowerer {
                     Some(lowerer) => lowerer,
-                    None => lowerer.insert(Lowerer::new(mc, symbols, source.internals)?),
+                    None => lowerer.insert(Lowerer::new(mc, symbols)?),
                 };
                 while let Some(node) = reading.read(&mut lowerer.tree)? {
                     let first = u32::try_from(forms.len()).map_err(|_| OutOfMemory)?;

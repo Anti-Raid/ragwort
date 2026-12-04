@@ -66,11 +66,11 @@ fn strings_and_characters_are_escaped_only_by_write() {
 #[test]
 fn symbols_that_would_read_otherwise_are_quoted() {
     with(|mc| {
-        let names = ["hello", "Hello", "+", "...", "->x", "+inf.0x", "a\\b", "", "a b", "1+", "+i", "-inf.0", "#foo", ".", "a|b", "(x)", "tab\t"];
+        let names = ["hello", "Hello", "+", "...", "->x", "+inf.0x", "a\\b", "", "a b", "1+", "+i", "-inf.0", "#foo", ".", "a|b", "(x)", "tab\t", "a.b", "a."];
         let written: Vec<_> = names.iter().map(|name| write(mc, symbol(mc, name))).collect();
         assert_eq!(
             written,
-            ["hello", "Hello", "+", "...", "->x", "+inf.0x", "a\\b", "||", "|a b|", "|1+|", "|+i|", "|-inf.0|", "|#foo|", "|.|", "|a\\|b|", "|(x)|", "|tab\\t|"]
+            ["hello", "Hello", "+", "...", "->x", "+inf.0x", "a\\b", "||", "|a b|", "|1+|", "|+i|", "|-inf.0|", "|#foo|", "|.|", "|a\\|b|", "|(x)|", "|tab\\t|", "|a.b|", "a."]
         );
         assert_eq!(display(mc, symbol(mc, "a b")), "a b");
     });

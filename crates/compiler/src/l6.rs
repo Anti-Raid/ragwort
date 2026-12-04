@@ -43,6 +43,8 @@ pub(crate) struct Function<'t, 'gc> {
     pub(crate) bodies: AVec<'t, Option<Block>>,
     /// The key of each table hint that the instructions of the function use, indexed by hint number. The keys are constants.
     pub(crate) hints: AVec<'t, Value<'gc>>,
+    /// The owner token of each dot instruction, indexed by its owner number. See [`Kind::DotRef`].
+    pub(crate) owners: AVec<'t, Value<'gc>>,
 }
 
 pub(crate) struct BlockData<'t, 'gc> {
@@ -82,6 +84,11 @@ pub(crate) enum Kind<'t, 'gc> {
     TableSet(u16),
     /// `(table-has? table key)` with a constant key, emitted as `Op::TableHasHinted` with this hint number. The table is `head`, the hint holds the key, and `args` is empty.
     TableHas(u16),
+    /// `(dot-ref object name owner)` with a constant name and owner, emitted as `Op::DotRefHinted` with this hint number and owner number.
+    /// The object is `head`, the hint holds the name, and `args` is empty. The owner is entry number `owner` of [`Function::owners`].
+    DotRef(u16, u16),
+    /// `(dot-set! object name owner value)`, emitted as `Op::DotSetHinted`, as [`Kind::DotRef`] is. `args` holds the value.
+    DotSet(u16, u16),
     /// A read or write of a module variable.
     Slot(SlotOp, u32),
     /// An intrinsic, request or host call in its general form. If `spread` is true, the last argument is a list whose elements are passed as arguments.
@@ -238,6 +245,8 @@ impl std::fmt::Display for Function<'_, '_> {
                     Kind::TableRef(hint) => write!(formatter, "table-ref-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::TableSet(hint) => write!(formatter, "table-set-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::TableHas(hint) => write!(formatter, "table-has-hinted {} key {} hint {hint}", inst.head.expect("a table instruction has a table"), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::DotRef(hint, owner) => write!(formatter, "dot-ref-hinted {} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::DotSet(hint, owner) => write!(formatter, "dot-set-hinted {}{} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Slot(op, slot) => write!(formatter, "{}{}", PrimName(Prim::Slot(op, slot)), args(inst.args))?,
                     Kind::Prim { prim, spread: applied } => write!(formatter, "{}{}{}", spread(applied), PrimName(prim), args(inst.args))?,
                     Kind::Call => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,

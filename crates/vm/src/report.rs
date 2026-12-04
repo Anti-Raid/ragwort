@@ -131,6 +131,11 @@ pub(crate) fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'g
         Op::TableRefOrHinted { table, default, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableRef)), list(mc, [frame.get(table), hint_key(mc, code, hint), frame.get(default)].into_iter())?),
         Op::TableHasHinted { table, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableHas)), list(mc, [frame.get(table), hint_key(mc, code, hint)].into_iter())?),
         Op::TableSetHinted { table, value, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableSet)), list(mc, [frame.get(table), hint_key(mc, code, hint), frame.get(value)].into_iter())?),
+        // The third value stands for the owner token, which is left out below.
+        Op::DotRefHinted { object, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::DotRef)), list(mc, [frame.get(object), hint_key(mc, code, hint), Value::FALSE].into_iter())?),
+        Op::DotSetHinted { object, value, hint, .. } => {
+            (Some(Operation::Intrinsic(Intrinsic::DotSet)), list(mc, [frame.get(object), hint_key(mc, code, hint), Value::FALSE, frame.get(value)].into_iter())?)
+        }
         Op::Car { a: operand, .. } | Op::Cdr { a: operand, .. } => (op.own_intrinsic().map(Operation::Intrinsic), list(mc, [frame.get(operand)].into_iter())?),
         Op::Add { a: left, b: right, .. } | Op::Sub { a: left, b: right, .. } | Op::Mul { a: left, b: right, .. } | Op::VectorRef { a: left, b: right, .. } | Op::BranchCmp { a: left, b: right, .. } => {
             (op.own_intrinsic().map(Operation::Intrinsic), list(mc, [frame.get(left), frame.get(right)].into_iter())?)
@@ -173,6 +178,16 @@ pub(crate) fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'g
     if fault == Fault::Arity && operation == Some(Operation::Intrinsic(Intrinsic::RefuseArity)) {
         let given = Pair::of(irritants).map_or(Value::VOID, |cell| cell.head(mc));
         return Ok(Origin { operation, irritants: list(mc, [frame.get(CLOSURE), given].into_iter())? });
+    }
+    // The third operand of `dot-ref` and `dot-set!` is the token of the module of the code. A program never wrote it, so it is left out.
+    if matches!(operation, Some(Operation::Intrinsic(Intrinsic::DotRef | Intrinsic::DotSet))) {
+        let mut written = Vec::new();
+        for (position, value) in Pairs::new(mc).elements(irritants).enumerate() {
+            if position != 2 {
+                written.push(value);
+            }
+        }
+        return Ok(Origin { operation, irritants: list(mc, written.into_iter())? });
     }
     Ok(Origin { operation, irritants })
 }

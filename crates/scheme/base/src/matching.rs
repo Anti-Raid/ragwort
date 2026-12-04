@@ -81,13 +81,12 @@ enum Part {
     Field(usize, usize),
 }
 
-/// A sub-pattern of a struct pattern, and the fields it is matched against: `count` fields
-/// starting at field `first`. `count` is 1, except for a sub-pattern followed by `...`, which gets the fields that the other sub-patterns leave.
-#[derive(Clone, Copy)]
+/// A sub-pattern of a struct pattern, and the indices of the fields it is matched against. There is one field, except for a sub-pattern
+/// followed by `...`, which gets the fields that the other sub-patterns leave.
+#[derive(Clone)]
 struct FieldPat {
     pat: Stx,
-    first: usize,
-    count: usize,
+    fields: Vec<usize>,
     repeats: bool,
 }
 
@@ -906,7 +905,9 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             ("==", &[expected, same]) => Step::Test(self.ex.list(&[same, expected, target.stx], pattern)?),
             _ => {
                 let Some(info) = self.ex.struct_info(items[0])? else { return Err(self.ex.error(ExpandErrorKind::BadSyntax, pattern)) };
-                let pats = self.field_pats(pattern, args, info.fields.len())?;
+                // The sub-patterns stand for the fields that the module sees. Private fields of other modules' types are skipped.
+                let visible = self.ex.visible_fields(&info)?;
+                let pats = self.field_pats(pattern, args, &visible)?;
                 let key = info.kind;
                 let known = self.m.structs.iter().position(|named| named.key == key);
                 let of = match known {
@@ -932,9 +933,9 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
     }
 
     /// Assigns fields to `pats`, the sub-patterns of the struct pattern `pattern`.
-    /// `fields` is the number of fields of the struct. At most one sub-pattern can be followed by `...`. Each
-    /// other sub-pattern gets exactly one field.
-    fn field_pats(&mut self, pattern: Stx, pats: &[Stx], fields: usize) -> Result<Vec<FieldPat>, ExpandError> {
+    /// `fields` lists the indices of the fields that the pattern stands for, in order. At most one sub-pattern can be followed by `...`.
+    /// Each other sub-pattern gets exactly one field.
+    fn field_pats(&mut self, pattern: Stx, pats: &[Stx], fields: &[usize]) -> Result<Vec<FieldPat>, ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let mut dots = None;
         for (i, &pat) in pats.iter().enumerate() {
@@ -950,7 +951,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         } else {
             0
         };
-        let spare = match fields.checked_sub(single) {
+        let spare = match fields.len().checked_sub(single) {
             Some(spare) if spare == 0 || dots.is_some() => spare,
             _ => return Err(self.ex.error(BAD, pattern)),
         };
@@ -966,7 +967,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             } else {
                 1
             };
-            out.push(FieldPat { pat, first, count, repeats });
+            out.push(FieldPat { pat, fields: fields[first..first + count].to_vec(), repeats });
             first += count;
         }
         Ok(out)
@@ -983,16 +984,16 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
     /// A sub-pattern followed by `...` is matched against the list of its fields, in the way the last
     /// pattern of a list is matched against the rest of the list. `_ ...` reads no field.
     fn field_pattern(&mut self, target: Temp, of: usize, pats: Vec<FieldPat>, i: usize) -> Result<Pat<'e, 'a, 'gc>, ExpandError> {
-        let Some(&FieldPat { pat, first, count, repeats }) = pats.get(i) else { return Ok(Next::Done(())) };
+        let Some(FieldPat { pat, fields, repeats }) = pats.get(i).cloned() else { return Ok(Next::Done(())) };
         if !repeats {
-            let field = self.field(target, of, first)?;
+            let field = self.field(target, of, fields[0])?;
             return Ok(Next::then((field, pat), move |this: &mut Self, ()| this.field_pattern(target, of, pats, i + 1)));
         }
         if self.ex.is_aux(pat, Aux::Underscore)? {
             return self.field_pattern(target, of, pats, i + 1);
         }
-        let mut values = Vec::with_capacity(count);
-        for index in first..first + count {
+        let mut values = Vec::with_capacity(fields.len());
+        for index in fields {
             values.push(self.field(target, of, index)?.stx);
         }
         let all = self.temp()?;

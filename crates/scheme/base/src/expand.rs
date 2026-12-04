@@ -35,6 +35,9 @@ pub enum Form {
     Table,
     /// A string joined from parts, which the reader writes for `#~"text {part}"`.
     Interpolate,
+    /// `(rg/dot object name ...)`: reads a field of a table or a struct, as the core form `%dot` does. The reader writes it for
+    /// `object.name`.
+    Dot,
     Define,
     Set,
     Begin,
@@ -115,7 +118,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 58] = [
+const KEYWORDS: [(&str, Keyword); 59] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -123,7 +126,8 @@ const KEYWORDS: [(&str, Keyword); 58] = [
     ("if", Keyword::Form(Form::If)),
     ("lambda", Keyword::Form(Form::Lambda)),
     ("case-lambda", Keyword::Form(Form::CaseLambda)),
-    ("%table", Keyword::Form(Form::Table)),
+    ("rg/table", Keyword::Form(Form::Table)),
+    ("rg/dot", Keyword::Form(Form::Dot)),
     ("%string-interpolate", Keyword::Form(Form::Interpolate)),
     ("define", Keyword::Form(Form::Define)),
     ("set!", Keyword::Form(Form::Set)),
@@ -611,6 +615,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }),
             (Form::Lambda, &[formals, ref body @ ..]) => self.lambda(stx, formals, body.to_vec()),
             (Form::Table, _) => self.core_form(CoreForm::Table, stx, items, None),
+            (Form::Dot, _) => self.core_form(CoreForm::Dot, stx, items, None),
             (Form::Interpolate, _) => self.core_form(CoreForm::Interpolate, stx, items, None),
             (Form::CaseLambda, clauses) => {
                 let lambda = self.introduce("lambda", stx)?;
@@ -618,6 +623,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             (Form::Define | Form::Require | Form::Provide | Form::Struct | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
+            (Form::Set, &[target, value]) if self.is_dot(target)? => {
+                let (object, names) = ragwort_expander::forms::dot_parts(self, target)?;
+                ragwort_expander::forms::set_dot(self, stx, object, names, value)
+            }
             (Form::Begin, &[_, ..]) => self.sequence(items[1..].to_vec()),
             (Form::Let, &[name, _, _, ..]) if self.is_id(name) => Ok(Step::Tail(Call::Expr(self.transform(Macro::NamedLet, stx)?))),
             (Form::Let | Form::Letrec, &[binds, ref body @ ..]) => self.binding(stx, binds, body.to_vec(), form == Form::Letrec),
@@ -648,6 +657,15 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Binding::Keyword(_) | Binding::Core(_) | Binding::Pattern { .. } => return Err(self.error(ExpandErrorKind::BadSyntax, id)),
         };
         Ok(Step::Done(Core::Ref(place)))
+    }
+
+    /// Returns whether `stx` is a use of `rg/dot` or `%dot`, which `set!` takes as its target.
+    fn is_dot(&mut self, stx: Stx) -> Result<bool, ExpandError> {
+        let Some(head) = self.engine.tree.first(stx)? else { return Ok(false) };
+        if !self.is_id(head) {
+            return Ok(false);
+        }
+        Ok(matches!(self.resolve(head)?, Binding::Keyword(Keyword::Form(Form::Dot)) | Binding::Core(CoreForm::Dot)))
     }
 
     fn set(&mut self, id: Stx, value: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {

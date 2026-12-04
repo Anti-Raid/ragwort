@@ -310,10 +310,8 @@ impl<'a, 'gc> Host<'a, 'gc> for Lowerer<'a, 'gc> {
 
 impl<'a, 'gc> Lowerer<'a, 'gc> {
     /// Creates a lowerer. Names are interned in `symbols`.
-    /// An `%intrinsic` can name an [internal intrinsic](ragwort_vm::Intrinsic::is_internal) only if `internals` is true.
-    pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, internals: bool) -> Result<Self, LowerError> {
-        let mut engine = Engine::new(mc, symbols, ModuleBuilder::new(Value::FALSE, &[], &ragwort_compiler::Compiler), &[], None, None, None, true, module::CORE)?;
-        engine.internals = internals;
+    pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Self, LowerError> {
+        let engine = Engine::new(mc, symbols, ModuleBuilder::new(Value::FALSE, &[], &ragwort_compiler::Compiler), &[], None, None, None, true, module::CORE)?;
         Ok(Self { engine, form: 0, transformer: false })
     }
 
@@ -534,26 +532,31 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
             parent = Some(next);
             next = rest.next().ok_or_else(|| self.error(BAD, form))?;
         }
-        // The fields that the form declares. Each entry is the field's name and whether the field is mutable.
-        let mut own: Vec<(Stx, bool)> = Vec::new();
+        // The fields that the form declares. Each entry is the field's name, whether the field is mutable, and whether it is private.
+        let mut own: Vec<(Stx, bool, bool)> = Vec::new();
         for spec in self.proper(next)? {
             if self.is_id(spec) {
-                own.push((spec, false));
+                own.push((spec, false, false));
                 continue;
             }
             let written = self.proper(spec)?;
             let mut options = written.iter().copied();
             let Some(id) = options.next().filter(|&part| self.is_id(part)) else { return Err(self.error(BAD, spec)) };
-            if !options.all(|at| self.keyword_name(at).as_deref() == Some("mutable")) {
-                return Err(self.error(BAD, spec));
+            let (mut mutable, mut private) = (false, false);
+            for option in options {
+                match self.keyword_name(option).as_deref() {
+                    Some("mutable") => mutable = true,
+                    Some("private") => private = true,
+                    _ => return Err(self.error(BAD, spec)),
+                }
             }
-            own.push((id, written.len() > 1));
+            own.push((id, mutable, private));
         }
-        self.distinct(&own.iter().map(|&(id, _)| id).collect::<Vec<_>>())?;
+        self.distinct(&own.iter().map(|&(id, _, _)| id).collect::<Vec<_>>())?;
         let (mut constructors, mut flags) = (Vec::new(), TypeFlags::empty());
         while let Some(at) = rest.next() {
             match self.keyword_name(at).as_deref() {
-                Some("mutable") => own.iter_mut().for_each(|(_, mutable)| *mutable = true),
+                Some("mutable") => own.iter_mut().for_each(|(_, mutable, _)| *mutable = true),
                 Some("identity-eq?") => flags |= TypeFlags::IDENTITY,
                 Some("sealed") => flags |= TypeFlags::SEALED,
                 Some("transparent") => {}
@@ -568,7 +571,7 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
             name: self.spanned(name),
             span: self.engine.tree.span(form),
             parent: parent.map(|parent| self.spanned(parent)),
-            fields: own.iter().map(|&(id, mutable)| Declaration { name: self.spanned(id).0, mutable }).collect(),
+            fields: own.iter().map(|&(id, mutable, private)| Declaration { name: self.spanned(id).0, mutable, private }).collect(),
             flags,
             constructors: constructors.into_iter().map(|id| self.spanned(id)).collect(),
         })

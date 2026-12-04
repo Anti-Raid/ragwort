@@ -1715,6 +1715,24 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         })
     }
 
+    /// Returns the type that the value of `expr` was made as, if it is known exactly. It is known for a struct that a constructor call
+    /// makes, and for a variable bound to one. A value known to be an instance of a sealed type without variants has that type too.
+    /// Any other type fact allows a subtype, which can declare a field of the same name.
+    fn exact_type(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
+        let mc = self.mc;
+        let subject = self.subject(expr);
+        if let Some(Subject::Local(var)) = subject
+            && let Some(&(made_as, _)) = self.known_structs.get(&var)
+        {
+            return Some(made_as);
+        }
+        if let Some((made_as, _)) = self.out.made_struct(mc, expr) {
+            return Some(made_as);
+        }
+        let known = self.known(subject?)?;
+        known.is.iter().copied().find(|&kind| structs::type_flags(mc, kind).contains(structs::TypeFlags::SEALED) && structs::variants(mc, kind).is_empty())
+    }
+
     /// Returns the field index that `expr` holds, if it is a constant index.
     fn index(&self, expr: Id<'d>) -> Option<usize> {
         match self.out[expr] {
@@ -1759,6 +1777,25 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
                 let res = self.variant_value(found)?;
                 Some(self.seq_all(self.out[made][1..].to_vec(), res))
+            }
+            // `p.x` on a struct whose exact type is known reads the field by its index, as an accessor does. The struct rules then apply
+            // to the read. The field is found as `dot-ref` finds it, with the site's owner. A field that is missing or cannot be set is
+            // left to fail when the code runs.
+            (Intrinsic::DotRef | Intrinsic::DotSet, &[read, name, owner, ..]) => {
+                let exact = self.exact_type(read)?;
+                let (Node::Quote(name), Node::Quote(owner)) = (self.out[name], self.out[owner]) else { return None };
+                let field = structs::field_named(mc, exact, name, owner)?;
+                let position = Value::fixnum(i64::try_from(field).ok()?)?;
+                let set = intrinsic == Intrinsic::DotSet;
+                if set && !structs::is_mutable(mc, exact, field) {
+                    return None;
+                }
+                let (kind, at) = (self.quote(Value::object(mc, exact)), self.quote(position));
+                if set {
+                    let value = *args.get(3)?;
+                    return Some(self.opt_intrinsic(Prim::Intrinsic(Intrinsic::StructSet), vec![read, kind, at, value]));
+                }
+                Some(self.opt_intrinsic(Prim::Intrinsic(Intrinsic::StructRef), vec![read, kind, at]))
             }
             // An immutable field read on a variable bound to a newly constructed struct resolves directly to the field value supplied at construction.
             (Intrinsic::StructField | Intrinsic::StructFixedField, &[read, at]) => {

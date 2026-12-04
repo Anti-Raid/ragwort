@@ -64,18 +64,12 @@ fn module_in(arena: &mut Arena, name: &str, files: &[(Language, &str)]) -> Resul
 
 /// Works like [`module_in`], for a module whose native files can call `hosts`.
 fn module_hosting(arena: &mut Arena, name: &str, hosts: &'static [HostDef], files: &[(Language, &str)]) -> Result<Result<String, Fault>, Error> {
-    module_from(arena, name, hosts, false, files)
-}
-
-/// Works like [`module_hosting`]. The module's native files can name internal intrinsics if
-/// `internals` is true.
-fn module_from(arena: &mut Arena, name: &str, hosts: &'static [HostDef], internals: bool, files: &[(Language, &str)]) -> Result<Result<String, Fault>, Error> {
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let prelude = mc.root(1).downcast::<Module>(mc).unwrap();
         let sessions: Vec<SyntaxSession> = files.iter().map(|(_, text)| SyntaxSession::new(mc, text).unwrap()).collect();
         let files: Vec<File> = files.iter().zip(&sessions).map(|(&(language, _), session)| File { language, session }).collect();
-        let loaded = load(mc, symbols, &Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude], internals }, &mut Registry)?;
+        let loaded = load(mc, symbols, &Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry)?;
         let mut last = Value::VOID;
         for thunk in loaded.thunks {
             match run(mc, thunk) {
@@ -148,7 +142,7 @@ fn keyword_procedures_are_called_across_languages() {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
         let sessions = [SyntaxSession::new(mc, scheme).unwrap(), SyntaxSession::new(mc, native).unwrap()];
         let files = [File { language: Scheme, session: &sessions[0] }, File { language: Native, session: &sessions[1] }];
-        let loaded = load(mc, symbols, &Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude], internals: false }, &mut Registry).unwrap();
+        let loaded = load(mc, symbols, &Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
         }
@@ -167,7 +161,7 @@ fn closure_ops(arena: &mut Arena, name: &str, text: &str) -> String {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [File { language: Scheme, session: &session }];
-        let loaded = load(mc, symbols, &Source { name, hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude], internals: false }, &mut Registry).unwrap();
+        let loaded = load(mc, symbols, &Source { name, hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
         }
@@ -1020,8 +1014,7 @@ fn structs_are_used_across_modules() {
     assert!(ops.contains("IsStructDerivedFrom") && ops.contains("StructField") && !ops.contains("StructRef") && calls(&ops) == 0, "{ops}");
     let ops = closure_ops(&mut arena, "copier", "(require shapes) (define (f p n) (struct-copy point p [y n]))");
     assert!(ops.contains("StructRef") && ops.contains("MakeStruct") && calls(&ops) == 0, "{ops}");
-    // Code in either language cannot use the internal intrinsics that a struct form is built from. The exception is
-    // the native code of a module that the embedder loads with `internals` set.
+    // Code in either language cannot use the compiler-only intrinsics that a struct form is built from.
     for name in ["make-struct-type", "make-struct", "struct-ref", "struct-field", "struct-set!"] {
         let scheme = module_in(&mut arena, "direct", &[(Scheme, &format!("(require bank) ({name} struct:account 1 2)"))]);
         assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Unbound), "{name}: {scheme:?}");
@@ -1038,8 +1031,6 @@ fn structs_are_used_across_modules() {
         let native = module_in(&mut arena, "direct", &[(Native, &format!("(%require bank) {body}"))]);
         assert!(matches!(&native, Err(Error::Lower(e)) if e.kind == ragwort_native::LowerErrorKind::UnknownIntrinsic), "{name}: {native:?}");
     }
-    let trusted = "(%require bank) (%define a (%intrinsic make-struct struct:account 1 -1)) (%intrinsic struct-set! a struct:account 1 -2) (%intrinsic struct-field a 1)";
-    assert_eq!(module_from(&mut arena, "trusted", &[], true, &[(Native, trusted)]), Ok(Ok("-2".into())));
     // Any code can use the intrinsics that inspect a whole struct.
     let whole = "(%require bank) (%define a (%app account 1 5)) (%intrinsic cons (%intrinsic struct-fields (%intrinsic struct-type a)) (%intrinsic struct->list a))";
     assert_eq!(module_in(&mut arena, "whole", &[(Native, whole)]), Ok(Ok("((id balance) 1 5)".into())));

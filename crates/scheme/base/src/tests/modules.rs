@@ -17,7 +17,7 @@ impl<'gc> Resolver<'gc> for Registry {
 
 /// Loads the module `name` from the Scheme source `text`, runs it, and registers it so that modules
 /// loaded later can require it. Returns the written form of its last form's value, or the fault that a form raised.
-fn module_in(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String, Fault>, Error> {
+pub(super) fn module_in(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String, Fault>, Error> {
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let libraries: Vec<Gc<Module>> = Pairs::new(mc).elements(mc.root(2)).map(|module| module.downcast::<Module>(mc).unwrap()).collect();

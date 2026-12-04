@@ -27,7 +27,7 @@
 //!
 //! Struct construction, field reads, and field writes are normally performed through procedures generated
 //! by a `struct` definition. The underlying primitive intrinsics are
-//! [internal](crate::Intrinsic::is_internal).
+//! [compiler-only](crate::Intrinsic::is_compiler_only).
 //!
 //! - A field read via `struct-ref` verifies that the target value is an instance of the expected struct type.
 //! - If the compiler has already verified the type statically or dynamically (e.g., following `(point? p)`),
@@ -82,6 +82,8 @@ bitflags::bitflags! {
     pub struct FieldFlags: u8 {
         /// Indicates that the field is mutable and can be modified after initialization.
         const MUTABLE = 1;
+        /// The field is private to the module that declares it. `p.x` finds it only in code of that module. See [`field_named`].
+        const PRIVATE = 1 << 1;
     }
 }
 
@@ -136,6 +138,7 @@ fn fields_of<'gc>(mc: &Mutation<'gc>, above: Option<Gc<'gc, StructType>>, own: V
 /// - `fields`: A list of symbols specifying direct field names added by this type.
 /// - `field_flags`: A list of fixnum bitmasks representing the [`FieldFlags`] for each direct field.
 /// - `flags`: A fixnum bitmask representing the declared [`TypeFlags`]. Inherits `IDENTITY` if `parent` is an identity type.
+/// - `owner`: The token of the declaring module, or `#f`. See [`field_named`].
 pub fn make_type<'gc>(
     mc: &Mutation<'gc>,
     name: Value<'gc>,
@@ -143,25 +146,26 @@ pub fn make_type<'gc>(
     fields: Value<'gc>,
     field_flags: Value<'gc>,
     flags: Value<'gc>,
+    owner: Value<'gc>,
 ) -> Result<Gc<'gc, StructType>, Fault> {
     let flags = flags.as_fixnum().and_then(|bits| u32::try_from(bits).ok()).and_then(TypeFlags::from_bits).ok_or(Fault::WrongType)?;
     if flags.contains(TypeFlags::VARIANT) {
         return Err(Fault::WrongType);
     }
-    type_with(mc, name, parent, fields, field_flags, flags)
+    type_with(mc, name, parent, fields, field_flags, flags, owner)
 }
 
 /// Makes the types of an enum named `name`. `variants` holds each variant's name and the list of its field names. Returns the enum's type
 /// and the variants' types, in order. See [Enums](self#enums).
 pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'gc>, Value<'gc>)]) -> Result<(Gc<'gc, StructType>, Vec<Gc<'gc, StructType>>), Fault> {
-    let base = type_with(mc, name, Value::FALSE, Value::NULL, Value::NULL, TypeFlags::empty())?;
+    let base = type_with(mc, name, Value::FALSE, Value::NULL, Value::NULL, TypeFlags::empty(), Value::FALSE)?;
     let pairs = Pairs::new(mc);
     let mut made = Vec::with_capacity(variants.len());
     let mut values = Vec::with_capacity(variants.len());
     for (position, &(variant, fields)) in variants.iter().enumerate() {
         let count = pairs.list_len(fields).and_then(|count| usize::try_from(count).ok()).ok_or(Fault::WrongType)?;
         let immutable = pairs.list(&vec![Value::fixnum(0).expect("zero is a fixnum"); count])?;
-        let kind = type_with(mc, variant, Value::object(mc, base), fields, immutable, TypeFlags::SEALED | TypeFlags::VARIANT)?;
+        let kind = type_with(mc, variant, Value::object(mc, base), fields, immutable, TypeFlags::SEALED | TypeFlags::VARIANT, Value::FALSE)?;
         let position = i64::try_from(position).ok().and_then(Value::fixnum).ok_or(Fault::OutOfRange)?;
         kind.set_variants(mc, position);
         made.push(kind);
@@ -207,7 +211,7 @@ pub fn variants<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Vec<Gc<'g
 }
 
 /// Implements [`make_type`] without its check of `flags`.
-fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fields: Value<'gc>, field_flags: Value<'gc>, mut flags: TypeFlags) -> Result<Gc<'gc, StructType>, Fault> {
+fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fields: Value<'gc>, field_flags: Value<'gc>, mut flags: TypeFlags, owner: Value<'gc>) -> Result<Gc<'gc, StructType>, Fault> {
     Symbol::of(name).ok_or(Fault::WrongType)?;
     let parent = if parent == Value::FALSE {
         None
@@ -220,12 +224,33 @@ fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fiel
     }
     flags |= above & TypeFlags::IDENTITY;
     let (names, field_flags, count) = fields_of(mc, parent, fields, field_flags)?;
-    let Some(parent) = parent else { return Ok(StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, 0, Value::VOID)?) };
+    let Some(parent) = parent else { return Ok(StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, 0, Value::VOID)?) };
     let above = parent.items(mc);
-    let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, above.len() + 1, Value::object(mc, parent))?;
+    let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, above.len() + 1, Value::object(mc, parent))?;
     let supertypes = kind.items(mc);
     (0..above.len()).for_each(|i| supertypes.set(mc, i, above.get(i)));
     Ok(kind)
+}
+
+/// Returns whether field index `index` of struct type `kind` is private. Reflection leaves such a field out.
+pub fn is_private<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> bool {
+    field_flags(mc, kind, index).contains(FieldFlags::PRIVATE)
+}
+
+/// Returns the index of the field that is at position `position` among the fields of `kind` that are not private. Returns `None` if
+/// there are fewer such fields.
+pub fn public_field<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, position: usize) -> Option<usize> {
+    let mut left = position;
+    for index in 0..kind.fields(mc) as usize {
+        if is_private(mc, kind, index) {
+            continue;
+        }
+        if left == 0 {
+            return Some(index);
+        }
+        left -= 1;
+    }
+    None
 }
 
 /// Returns `true` if field index `index` of struct type `kind` is mutable.
@@ -244,6 +269,37 @@ pub fn field_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, kind: Value<'gc>, in
         return Err(Fault::OutOfRange);
     }
     Ok(fields.get(index))
+}
+
+/// Returns the index of the field named `name` of the struct type `kind`, for `p.x`. Returns `None` if `kind` has no such field.
+///
+/// `owner` is the token of the module whose code reads the field. A private field counts only if `owner` is the owner of the type
+/// that declares the field. A subtype can declare a field with the name of an inherited one. The newest field that counts is found.
+pub fn field_named<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, name: Value<'gc>, owner: Value<'gc>) -> Option<usize> {
+    let names = AnyVector::of(kind.names(mc))?;
+    (0..names.len(mc)).rev().find(|&index| names.get(mc, index) == Some(name) && is_visible(mc, kind, index, owner))
+}
+
+/// Returns whether code of the module with the token `owner` sees the field at `index` of `kind`. A field that is not private is
+/// seen everywhere. A private field is seen only if `owner` is the owner of the type that declares the field.
+pub fn is_visible<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize, owner: Value<'gc>) -> bool {
+    if !is_private(mc, kind, index) {
+        return true;
+    }
+    owner != Value::FALSE && declaring(mc, kind, index).owner(mc) == owner
+}
+
+/// Returns the type that declares the field at `index` of `kind`: `kind` itself or one of its supertypes.
+fn declaring<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> Gc<'gc, StructType> {
+    let supertypes = kind.items(mc);
+    for depth in 0..supertypes.len() {
+        if let Some(above) = supertypes.get(depth).downcast::<StructType>(mc)
+            && index < above.fields(mc) as usize
+        {
+            return above;
+        }
+    }
+    kind
 }
 
 /// Accesses field index `index` from struct instance `value` without checking its struct type (implements runtime `struct-field`).

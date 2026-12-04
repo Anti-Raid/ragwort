@@ -8,7 +8,11 @@
 //! The second form makes a subtype of the struct `super`. Its instances have `super`'s fields
 //! followed by its own.
 //!
-//! A field is written as its name, or as `(name #:mutable)` for one that can be set.
+//! A field is written as its name, or as `(name option ...)`. The field options are:
+//!
+//! - `#:mutable`: the field can be set.
+//! - `#:private`: only the module that declares the struct sees the field by name. See
+//!   [Private fields](#private-fields).
 //!
 //! The form only goes at a module's top level, as `require` and `provide` do. So every struct
 //! type exists before any code runs, and the compiler knows each one where it's used.
@@ -46,6 +50,35 @@
 //! - In `(struct-copy point p (y 5))`, which makes a new `point` with the fields of `p` except
 //!   the ones given.
 //!
+//! # Dot access
+//!
+//! `p.x` reads the field `x` of the struct `p`, and `(set! p.y 5)` sets a mutable field. A
+//! chain such as `u.profile.name` reads one field after another. The reader turns `p.x` into
+//! `(rg/dot p x)`, and `rg/dot` also takes any expression: `(rg/dot (make-point) x)`.
+//!
+//! The field is found by name when the code runs, so one `p.x` works on any struct with an `x`
+//! field. It works on tables too: `t.x` reads the key `'x`, and is `#nil` if the table has no
+//! such key. An instance of a subtype with a field of the same name as its supertype's has the
+//! subtype's field read. A struct without the field is a `no-field` error.
+//!
+//! Each `p.x` remembers the types it has seen, so a read of the same type again costs about as
+//! much as an accessor.
+//!
+//! # Private fields
+//!
+//! For `(struct user (name (token #:private)))`, in modules other than the one that defines it:
+//!
+//! - `u.token` is a `no-field` error, and `(set! u.token v)` is too.
+//! - A `match` pattern lists only the fields that are not private: `(user name)`.
+//! - `(struct-copy user u [token v])` is an error. The copy keeps the value of `token`.
+//! - The procedures that work on any struct leave `token` out.
+//!
+//! The constructor still takes a value for every field. `(struct-out user)` leaves out the
+//! accessor and mutator of a private field. The module can still provide them by name, and then
+//! they work wherever they are provided. The printer leaves private fields out, in any module.
+//!
+//! A subtype that another module declares does not see its supertype's private fields either.
+//!
 //! # Providing a struct
 //!
 //! `(provide (struct-out point))` exports everything the form defines.
@@ -71,7 +104,7 @@
 //!
 //! # Procedures that work on any struct
 //!
-//! These look at a struct as a whole and never change one:
+//! These look at a struct as a whole and never change one. They leave private fields out:
 //!
 //! - `(struct? v)`: whether `v` is an instance of any struct type.
 //! - `(struct-type? v)`: whether `v` is a struct type, such as `struct:point`.
@@ -174,6 +207,7 @@ use crate::{ExpandError, ExpandErrorKind};
 struct FieldSpec {
     id: Stx,
     mutable: bool,
+    private: bool,
 }
 
 /// The parsed parts of a `struct` form. `constructors` holds the names of the extra constructors, and
@@ -231,16 +265,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let mut fields = Vec::with_capacity(specs.len());
         for spec in specs {
             if self.is_id(spec) {
-                fields.push(FieldSpec { id: spec, mutable: false });
+                fields.push(FieldSpec { id: spec, mutable: false, private: false });
                 continue;
             }
             let parts = self.proper(spec)?;
             let mut options = parts.iter().copied();
             let Some(id) = options.next().filter(|&id| self.is_id(id)) else { return Err(self.error(BAD, spec)) };
-            let mut field = FieldSpec { id, mutable: false };
+            let mut field = FieldSpec { id, mutable: false, private: false };
             for option in options {
                 match self.keyword_name(option).as_deref() {
                     Some("mutable") => field.mutable = true,
+                    Some("private") => field.private = true,
                     _ => return Err(self.error(BAD, spec)),
                 }
             }
@@ -285,7 +320,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             name: self.symbol_and_span(form.name),
             span: self.engine.tree.span(whole),
             parent: form.parent.map(|parent| self.symbol_and_span(parent)),
-            fields: form.fields.iter().map(|field| Declaration { name: self.symbol_and_span(field.id).0, mutable: field.mutable }).collect(),
+            fields: form.fields.iter().map(|field| Declaration { name: self.symbol_and_span(field.id).0, mutable: field.mutable, private: field.private }).collect(),
             flags: form.flags,
             constructors: form.constructors.iter().map(|&id| self.symbol_and_span(id)).collect(),
         }
@@ -311,7 +346,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 None => return Err(self.error(ExpandErrorKind::BadSyntax, id)),
             },
         };
-        let planned = self.struct_item(&parts, form).plan(self.engine.mc, parent).map_err(|error| match (error, parts.parent) {
+        let owner = self.engine.module.owner(self.engine.mc)?;
+        let planned = self.struct_item(&parts, form).plan(self.engine.mc, parent, owner).map_err(|error| match (error, parts.parent) {
             (ModuleError::Supertype, Some(id)) => self.error(ExpandErrorKind::BadSyntax, id),
             _ => self.module_error(error, form),
         })?;
@@ -404,6 +440,26 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         declared.define(&mut self.engine.module)
     }
 
+    /// Returns the indices of the fields of `info` that the module's code sees: all but the private fields of types that other modules
+    /// declare. See [`ragwort_vm::structs::is_visible`].
+    pub(crate) fn visible_fields(&mut self, info: &Info<'gc>) -> Result<Vec<usize>, ExpandError> {
+        let mc = self.engine.mc;
+        let all = (0..info.fields.len()).collect();
+        let Some(kind) = info.kind.downcast::<StructType>(mc) else { return Ok(all) };
+        // A module gets its owner token only if it needs one.
+        if !info.fields.iter().any(|field| field.private) {
+            return Ok(all);
+        }
+        let owner = self.engine.module.owner(mc)?;
+        let mut visible = Vec::with_capacity(info.fields.len());
+        for index in 0..info.fields.len() {
+            if ragwort_vm::structs::is_visible(mc, kind, index, owner) {
+                visible.push(index);
+            }
+        }
+        Ok(visible)
+    }
+
     /// Returns an expression for the struct type of `info`, with the span of `at`.
     pub(crate) fn struct_type(&mut self, info: &Info<'gc>, at: Stx) -> Result<Stx, ExpandError> {
         let kind = self.value(info.kind, at)?;
@@ -428,6 +484,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let (is, get) = ("struct-derived-from?", self.internal("struct-ref", stx)?);
         let kind = self.struct_type(&info, stx)?;
         let source = self.introduce("t", stx)?;
+        let visible = self.visible_fields(&info)?;
         let mut given: Vec<Option<Stx>> = vec![None; info.fields.len()];
         let mut binds = Vec::with_capacity(updates.len());
         for (i, &update) in updates.iter().enumerate() {
@@ -438,7 +495,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 None
             };
             // If several types in the supertype chain have a field of this name, the name refers to the field of the most derived type.
-            let Some(index) = named.and_then(|named| info.fields.iter().rposition(|candidate| *candidate.name == *named)) else { return Err(self.error(BAD, field)) };
+            // A private field of another module's type cannot be given. The copy still gets its value.
+            let Some(index) = named.and_then(|named| visible.iter().rev().copied().find(|&index| *info.fields[index].name == *named)) else { return Err(self.error(BAD, field)) };
             if given[index].is_some() {
                 return Err(self.error(ExpandErrorKind::Duplicate, field));
             }

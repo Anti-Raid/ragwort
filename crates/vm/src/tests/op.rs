@@ -563,7 +563,7 @@ fn intrinsics_on_the_task_need_one_and_are_never_folded_or_moved() {
     let dynamic: Vec<Intrinsic> = Intrinsic::ALL.iter().copied().filter(|i| i.is_dynamic()).collect();
     assert_eq!(dynamic.len(), 6);
     for &i in &dynamic {
-        assert!(!i.is_pure_foldable() && !i.is_reorderable() && !i.is_type_predicate() && !i.is_internal(), "{i:?}");
+        assert!(!i.is_pure_foldable() && !i.is_reorderable() && !i.is_type_predicate() && !i.is_compiler_only(), "{i:?}");
         assert!(i.arity().is_some(), "{i:?}");
     }
     assert!(!Intrinsic::SetWinders.is_discardable() && !Intrinsic::FrameMarks.is_discardable() && Intrinsic::MarkValue.is_discardable());
@@ -703,10 +703,10 @@ fn structs_are_of_their_types_and_equal_by_their_fields_or_themselves() {
         assert_eq!(run(mc, Intrinsic::Equal, &[listed, pairs.list(&[fix(1), fix(2), fix(30), fix(4)]).unwrap()]), Ok(Value::TRUE));
         assert_eq!(run(mc, Intrinsic::StructToList, &[point]), Err(Fault::WrongType));
         for internal in [Intrinsic::MakeStructType, Intrinsic::MakeStruct, Intrinsic::StructRef, Intrinsic::StructField, Intrinsic::StructSet] {
-            assert!(internal.is_internal(), "{internal:?}");
+            assert!(internal.is_compiler_only(), "{internal:?}");
         }
         for public in [Intrinsic::IsStruct, Intrinsic::IsStructType, Intrinsic::IsStructDerivedFrom, Intrinsic::StructFields, Intrinsic::IsStructFieldMutable, Intrinsic::StructType, Intrinsic::StructToList, Intrinsic::Car] {
-            assert!(!public.is_internal(), "{public:?}");
+            assert!(!public.is_compiler_only(), "{public:?}");
         }
 
         // Asserts that extending a sealed struct type or passing unrecognized property flags to `make-struct-type` fails with a type fault.
@@ -716,7 +716,7 @@ fn structs_are_of_their_types_and_equal_by_their_fields_or_themselves() {
         for bad in [fix(4), fix(-1), Value::FALSE] {
             assert_eq!(run(mc, Intrinsic::MakeStructType, &[symbol(mc, "bad"), Value::FALSE, names(mc, &[]), flags(mc, 0, false), bad]), Err(Fault::WrongType));
         }
-        assert_eq!(run(mc, Intrinsic::MakeStructType, &[symbol(mc, "bad"), Value::FALSE, names(mc, &["x"]), pairs.list(&[fix(2)]).unwrap(), plain]), Err(Fault::WrongType));
+        assert_eq!(run(mc, Intrinsic::MakeStructType, &[symbol(mc, "bad"), Value::FALSE, names(mc, &["x"]), pairs.list(&[fix(4)]).unwrap(), plain]), Err(Fault::WrongType));
 
     });
 }

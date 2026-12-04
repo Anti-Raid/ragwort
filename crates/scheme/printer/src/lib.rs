@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use ragwort_parser_scheme::{ends_name, might_be_number, number, starts_numeric};
+use ragwort_parser_scheme::{ends_name, is_dotted, might_be_number, number, starts_numeric};
 use ragwort_types::Error;
 use ragwort_types::bytevector::Bytevectors;
 use ragwort_types::external::ExternalRef;
@@ -222,10 +222,15 @@ fn child<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, i: usize) -> Option<Value<'
             None
         };
     }
+    // Private fields are left out, as `struct->list` leaves them out.
     if let Some(made) = value.downcast::<Struct>(mc) {
         let fields = made.items(mc);
-        return if i < fields.len() {
-            Some(fields.get(i))
+        let index = match made.kind(mc) {
+            Some(kind) => structs::public_field(mc, kind, i)?,
+            None => i,
+        };
+        return if index < fields.len() {
+            Some(fields.get(index))
         } else {
             None
         };
@@ -425,7 +430,7 @@ impl<'gc> Printer<'_, 'gc> {
         } else if let Some(made) = value.downcast::<Struct>(mc) {
             self.out.push_str("#(struct:");
             self.type_name(made.kind(mc).map(|kind| kind.name(mc)));
-            if !made.items(mc).is_empty() {
+            if child(mc, value, 0).is_some() {
                 self.out.push(' ');
             }
             work.extend([Work::Text(")"), Work::Items(value, 0)]);
@@ -620,6 +625,7 @@ impl<'gc> Printer<'_, 'gc> {
             || name.bytes().any(ends_name)
             || name.chars().any(|character| character.is_control() || character.is_whitespace())
             || starts_numeric(name)
+            || is_dotted(name) && !might_be_number(name)
             || might_be_number(name) && number::parse(&self.nums, name).map_or(true, |parsed| parsed.is_some())
     }
 

@@ -93,7 +93,7 @@ fn tenant() -> Arena {
         let (symbols, libraries) = ragwort_prebuilt_scheme::load(mc).expect("the image of this build");
         let session = SyntaxSession::new(mc, BOT).expect("session");
         let files = [File { language: Language::Scheme, session: &session }];
-        let source = Source { name: "bot", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[libraries.all()], internals: false };
+        let source = Source { name: "bot", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[libraries.all()] };
         let loaded = load(mc, symbols, &source, &mut NoModules).expect("load");
         let (last, first) = loaded.thunks.split_last().expect("a form");
         for &thunk in first {
@@ -113,7 +113,7 @@ fn shared_tenant(libraries: &Libraries) -> Arena {
         let text = format!("(require scheme)\n{BOT}");
         let session = SyntaxSession::new(mc, &text).expect("session");
         let files = [File { language: Language::Scheme, session: &session }];
-        let source = Source { name: "bot", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[], internals: false };
+        let source = Source { name: "bot", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let mut resolver = libraries.resolver(shelf, None);
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).expect("load");
         let (last, first) = loaded.thunks.split_last().expect("a form");

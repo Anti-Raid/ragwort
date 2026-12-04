@@ -35,7 +35,7 @@ A Chez-style 10-pass optimizing compiler operating over 6 arena-allocated, lifet
 6. **`contify` (`L3 -> L3`)**: Turns local functions whose calls all return to the same point (including self-recursive loops) into in-frame control-flow joins (`Join`/`Jump`).
 7. **`closure` (`L3 -> L4`)**: Computes upvalue capture lists and splits references into `Local` vs. `Upvalue`.
 8. **`l5` & `merge` (`L4 -> L5`)**: Lowers functions to an **SSA control-flow graph** of basic blocks and eliminates redundant reads.
-9. **`select` (`L5 -> L6`)**: Chooses VM instructions, folds immediates (`AddImm`), numbers table inline-cache hints (`TableRefHinted`), and fuses test+branch (`BranchIntrinsic2`) and intrinsic+return (`TailCallIntrinsic`).
+9. **`select` (`L5 -> L6`)**: Chooses VM instructions, folds immediates (`AddImm`), numbers table and dot inline-cache hints (`TableRefHinted`, `DotRefHinted`; a dot hint place holds a table shape or a struct type and field index), and fuses test+branch (`BranchIntrinsic2`) and intrinsic+return (`TailCallIntrinsic`).
 10. **`allocate` & `emit` (`L6 -> Bytecode`)**: Assigns frame registers or spill slots, resolves parallel moves, and emits 8-byte `Op` instructions, constant pools, and line/inline-scope debug tables.
 
 Cross-module compilation (`compiler/src/module.rs`) records immutable exports and small inline templates in each module's `Interface`, allowing importing modules to inline across module boundaries.

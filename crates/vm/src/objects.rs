@@ -144,8 +144,10 @@ objects! {
     /// - `flags`: Encoded [`TypeFlags`](crate::structs::TypeFlags) bitfield.
     /// - `variants`: For the type of an enum, an immutable vector of its variants' types, in the order they were declared. For a variant's
     ///   type, its position in that vector, as a fixnum. `#f` for any other type.
+    /// - `owner`: The token of the module that declared the type, or `#f`. Code of that module passes the same token to `dot-ref`, so
+    ///   it can read the private fields that the type declares. See [`crate::structs::field_named`].
     /// - Trailing items store the ancestor supertypes, ordered outermost first.
-    pub struct StructType { name: Value, names: Value, field_flags: Value, fields: u32, flags: u32, variants: Value } items Value
+    pub struct StructType { name: Value, names: Value, field_flags: Value, fields: u32, flags: u32, variants: Value, owner: Value } items Value
     /// An instance of a record structure type: `kind` references its defining [`StructType`] descriptor, and trailing items store its field values.
     pub struct Struct { kind: Member<StructType> } items Value
     /// A register-spill buffer allocated by `NewSpill` for execution frames that require more local variable storage than the fixed register window provides, accessed via `LoadSpill` and `StoreSpill`.

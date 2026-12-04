@@ -260,7 +260,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
             emitter.block(block, selected.order.get(i + 1).copied())?;
         }
         let Emitter { mut ops, mut starts, mut jumps, mut sited, mut entries, .. } = emitter;
-        let hint_keys = selected.hints.as_slice();
+        let (hint_keys, owners) = (selected.hints.as_slice(), selected.owners.as_slice());
         // A jump to a block that starts with a jump goes on to the target of that jump. Such a block is left when its moves collapse to no-ops.
         let mut onward = arena.vec_of(None, ops.len() + 1);
         for &(at, to) in jumps.iter() {
@@ -353,13 +353,18 @@ impl<'a, 'gc> Module<'a, 'gc> {
             self.lines.push(Line { pc: pc as u32, source, offset, inlined });
         }
         let (lines_start, lines_len) = (lines_start as u32, (self.lines.len() - lines_start) as u32);
-        // Each hint remembers a few places where its instruction found its key, all unused at first. It also holds the key.
+        // Each hint remembers a few places where its instruction found its key, all unused at first. It also holds the key. The owner tokens
+        // of the dot instructions follow the hints. Owner number `n` is in slot `n` counted from the end, as `Op::DotRefHinted` reads it.
         let hints = if hint_keys.is_empty() {
             None
         } else {
-            let hints = Hints::new(mc, HINT_SLOTS * hint_keys.len(), Value::FALSE)?;
+            let len = HINT_SLOTS * hint_keys.len() + owners.len();
+            let hints = Hints::new(mc, len, Value::FALSE)?;
             for (number, &key) in hint_keys.iter().enumerate() {
                 hints.items(mc).set(mc, HINT_SLOTS * number + HINT_KEY, key);
+            }
+            for (number, &owner) in owners.iter().enumerate() {
+                hints.items(mc).set(mc, len - 1 - number, owner);
             }
             Some(hints)
         };
@@ -551,6 +556,18 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 let table = self.read(inst.head.expect("a table instruction has a table"), 0);
                 let target = self.target(dst);
                 self.ops.push(Op::TableHasHinted { dst: target, table, hint });
+                self.store(dst);
+            }
+            Kind::DotRef(hint, owner) => {
+                let object = self.read(inst.head.expect("a dot instruction has an object"), 0);
+                let target = self.target(dst);
+                self.ops.push(Op::DotRefHinted { dst: target, object, hint, owner });
+                self.store(dst);
+            }
+            Kind::DotSet(hint, owner) => {
+                let (object, value) = (self.read(inst.head.expect("a dot instruction has an object"), 0), self.read(args[0], 1));
+                let target = self.target(dst);
+                self.ops.push(Op::DotSetHinted { dst: target, object, value, hint, owner });
                 self.store(dst);
             }
             Kind::TableSet(hint) => {

@@ -1522,7 +1522,7 @@ fn a_description_builds_a_whole_module() {
                 name: (name(mc, symbols, "point"), span),
                 span,
                 parent: parent.map(|parent| (name(mc, symbols, parent), span)),
-                fields: vec![structs::Declaration { name: name(mc, symbols, "x"), mutable: false }, structs::Declaration { name: name(mc, symbols, "y"), mutable: true }],
+                fields: vec![structs::Declaration { name: name(mc, symbols, "x"), mutable: false, private: false }, structs::Declaration { name: name(mc, symbols, "y"), mutable: true, private: false }],
                 flags: ragwort_vm::structs::TypeFlags::empty(),
                 constructors: Vec::new(),
             }

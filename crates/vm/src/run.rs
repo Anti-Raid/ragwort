@@ -12,10 +12,10 @@ use ragwort_types::pair::{Pair, Pairs};
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
 use crate::op::{Fuel, absent, remembered};
 use crate::module::{Deferred, HostArgs, HostContext, HostDef, Reply};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Task, TaskFields};
+use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
 use crate::prompts;
 use crate::segments;
-use crate::{Context, Control, Fault, Op, Request, coroutine};
+use crate::{Context, Control, Fault, Op, Request, coroutine, structs};
 
 /// The maximum number of arguments a call can pass directly in registers; arguments and the
 /// subsequent frame link occupy the remainder of the frame window.
@@ -278,6 +278,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 Control::TableRef { dst, table, default, hint } => self.table_ref(dst, table, default, hint)?,
                 Control::TableSet { dst, table, value, hint } => self.table_set(dst, table, value, hint)?,
                 Control::TableHas { dst, table, hint } => self.table_has(dst, table, hint)?,
+                Control::DotRef { dst, object, hint, owner } => self.dot_ref(dst, object, hint, owner)?,
+                Control::DotSet { dst, object, value, hint, owner } => self.dot_set(dst, object, value, hint, owner)?,
             }
         }
     }
@@ -773,13 +775,16 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// Finishes a table read for [`Op::TableRefHinted`]. The instruction tried the first place of its hint in the loop, and that place did not have the key. A register that holds no table, and code without the hint, arrive here too and are reported.
     #[inline(never)]
     fn table_ref(&mut self, dst: u8, table: u8, default: Option<u8>, hint: u16) -> Result<(), Fault> {
-        let table = Table::of(self.cx.frame.get(table)).ok_or(Fault::WrongType)?;
+        let frame = self.cx.frame;
+        let table = Table::of(frame.get(table)).ok_or(Fault::WrongType)?;
         let (hints, slot) = self.hints(hint)?;
-        self.table_ref_missed(dst, table, hints.get(slot + HINT_KEY), default, hints, slot)
+        let missing = default.map_or(Value::FALSE, |default| frame.get(default));
+        self.table_ref_missed(dst, table, hints.get(slot + HINT_KEY), missing, hints, slot)
     }
 
     /// Does the work of [`Run::table_ref`]. The other places of the hint are tried, then the table is searched, and the hint is set to where the key was found.
-    fn table_ref_missed(&mut self, dst: u8, table: Table<'gc>, key: Value<'gc>, default: Option<u8>, hints: Slots<'gc>, slot: usize) -> Result<(), Fault> {
+    /// `missing` is the value for a key that the table does not have.
+    fn table_ref_missed(&mut self, dst: u8, table: Table<'gc>, key: Value<'gc>, missing: Value<'gc>, hints: Slots<'gc>, slot: usize) -> Result<(), Fault> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
         // A table without a shape is `#f` here, as a place without a shape is.
         let shape = table.shape(mc).map_or(Value::FALSE, |shape| shape.value(mc));
@@ -812,7 +817,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 }
                 value
             }
-            None => default.map_or(Value::FALSE, |default| frame.get(default)),
+            None => missing,
         };
         // The search can allocate. A table rebuilds a stale index, and an external table caches each value it reads from its host.
         if mc.step_due() {
@@ -917,6 +922,73 @@ impl<'s, 'gc> Run<'s, 'gc> {
             self.cx.fuel.pause();
         }
         Ok(())
+    }
+
+    /// Finishes a dot read for [`Op::DotRefHinted`]. The instruction tried the first place of its hint, and that place did not have the field.
+    /// A table is searched as [`Run::table_ref`] searches it, with `#nil` for a key that it does not have. A struct's field is found as
+    /// [`Run::dot_field`] finds it.
+    #[inline(never)]
+    fn dot_ref(&mut self, dst: u8, object: u8, hint: u16, owner: u16) -> Result<(), Fault> {
+        let value = self.cx.frame.get(object);
+        let (hints, slot) = self.hints(hint)?;
+        if let Some(table) = Table::of(value) {
+            return self.table_ref_missed(dst, table, hints.get(slot + HINT_KEY), Value::NIL, hints, slot);
+        }
+        let (instance, field) = self.dot_field(value, hints, slot, owner, false)?;
+        self.cx.frame.set(dst, instance.items(self.cx.mc).get(field));
+        Ok(())
+    }
+
+    /// Finishes a dot write for [`Op::DotSetHinted`], as [`Run::dot_ref`] finishes a read.
+    #[inline(never)]
+    fn dot_set(&mut self, dst: u8, object: u8, value: u8, hint: u16, owner: u16) -> Result<(), Fault> {
+        let frame = self.cx.frame;
+        let (target, value) = (frame.get(object), frame.get(value));
+        let (hints, slot) = self.hints(hint)?;
+        if let Some(table) = Table::of(target) {
+            self.table_set_missed(table, hints.get(slot + HINT_KEY), value, hints, slot)?;
+        } else {
+            let (instance, field) = self.dot_field(target, hints, slot, owner, true)?;
+            instance.items(self.cx.mc).set(self.cx.mc, field, value);
+        }
+        frame.set(dst, Value::VOID);
+        Ok(())
+    }
+
+    /// Returns the struct `value` and the index of its field that the hint at `slot` names, for a dot instruction whose first place did not
+    /// remember the struct's type. The other places are tried, then the field is found by its name. See [`structs::field_named`].
+    ///
+    /// `owner` is the slot of the instruction's owner token, counted from the end of the hints. With `set`, the field must be mutable. The
+    /// struct's type and the index of the field become the first place of the hint.
+    fn dot_field(&self, value: Value<'gc>, hints: Slots<'gc>, slot: usize, owner: u16, set: bool) -> Result<(Gc<'gc, Struct>, usize), Fault> {
+        let mc = self.cx.mc;
+        let instance = value.downcast::<Struct>(mc).ok_or(Fault::WrongType)?;
+        let kind = instance.kind(mc).ok_or(Fault::WrongType)?;
+        let shape = Value::object(mc, kind);
+        let mut found = None;
+        for way in 1..HINT_WAYS {
+            let place = slot + 2 * way;
+            if hints.get(place) == shape {
+                found = Some(remembered(hints.get(place + 1)));
+                break;
+            }
+        }
+        let field = match found {
+            Some(field) => field,
+            None => {
+                let token = hints.len().checked_sub(1 + usize::from(owner)).map(|at| hints.get(at)).ok_or(Fault::Malformed)?;
+                let field = structs::field_named(mc, kind, hints.get(slot + HINT_KEY), token).ok_or(Fault::NoField)?;
+                if set && !structs::is_mutable(mc, kind, field) {
+                    return Err(Fault::Immutable);
+                }
+                field
+            }
+        };
+        if field >= instance.items(mc).len() {
+            return Err(Fault::Malformed);
+        }
+        self.note(hints, slot, shape, Value::fixnum(field as i64).ok_or(Fault::OutOfRange)?);
+        Ok((instance, field))
     }
 
     /// Spends the fuel for rebuilding the index of `table`, if the next access will rebuild it. See `Table::is_stale`.

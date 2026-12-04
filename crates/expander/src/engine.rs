@@ -83,8 +83,6 @@ pub struct Engine<'a, 'gc, K> {
     core_names: Map<u64, CoreForm>,
     /// Whether the module's source can name the core forms.
     source_core: bool,
-    /// Whether an `%intrinsic` can name an [internal intrinsic](Intrinsic::is_internal).
-    pub internals: bool,
     /// The intrinsics and the requests, keyed by the raw bits of the name's symbol. The table is filled when the first `%intrinsic` is expanded.
     prims: Map<u64, Prim>,
     /// The labels of loops, each with the scope set of the name that it is bound to. Loop names are apart from the names of variables.
@@ -232,7 +230,6 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             underscore,
             core_names,
             source_core,
-            internals: false,
             prims: Map::default(),
             labels: Table::default(),
             lambda_scopes: Map::default(),

@@ -55,6 +55,16 @@ fn numbers_and_what_might_be_are_told_apart() {
 }
 
 #[test]
+fn names_with_dots_inside_are_dotted() {
+    fn id(text: &str) -> Token<'_> {
+        Token::Identifier(Cow::Borrowed(text))
+    }
+    assert_eq!(tokens("a.b user.profile.name").unwrap(), [Token::Dotted("a.b".into()), Token::Dotted("user.profile.name".into())]);
+    // An empty part, a number or a quoted name is not split.
+    assert_eq!(tokens("... a. .a a..b |a.b| 1.5").unwrap(), [id("..."), id("a."), id(".a"), id("a..b"), id("a.b"), Token::Number("1.5")]);
+}
+
+#[test]
 fn strings_and_quoted_names_borrow_unless_escaped() {
     let [Token::String(Cow::Borrowed("plain")), Token::String(Cow::Owned(escaped)), Token::Identifier(Cow::Borrowed("a b"))] = &tokens(r#""plain" "x\ty\x41;" |a b|"#).unwrap()[..] else {
         panic!("tokens")

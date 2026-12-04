@@ -3559,6 +3559,9 @@ mod case_lambda;
 #[path = "arity.rs"]
 mod arity;
 
+#[path = "dot.rs"]
+mod dot;
+
 #[test]
 fn faults_name_the_operation_and_what_it_was_given() {
     fn displayed(text: &str) -> String {

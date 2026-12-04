@@ -48,8 +48,10 @@ fn reads_lists_quotes_and_dotted_tails() {
 
 #[test]
 fn identifiers_take_everything_up_to_a_delimiter() {
-    let names = ["+", "-", "...", "->", "set!", "a.b", "λx", "list->vector", "a#b"];
+    let names = ["+", "-", "...", "->", "set!", "a.", "λx", "list->vector", "a#b"];
     assert_eq!(read(&names.join(" ")).unwrap(), names);
+    // A name with dots inside it reads as a dot form.
+    assert_eq!(read("a.b x.y.z").unwrap(), ["(rg/dot a b)", "(rg/dot x y z)"]);
     assert_eq!(read("a'b(c)d[e]").unwrap(), ["a", "'b", "(c)", "d", "(e)"]);
 }
 

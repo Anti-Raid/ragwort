@@ -100,10 +100,9 @@
 //! can call a host function directly. Other code calls a native procedure that wraps the host call.
 //! The wrapper passes the host function the values that it needs, such as the value of a continuation mark.
 //!
-//! `%intrinsic` cannot name an [internal intrinsic](ragwort_vm::Intrinsic::is_internal).
+//! `%intrinsic` cannot name a [compiler-only intrinsic](ragwort_vm::Intrinsic::is_compiler_only).
 //! `(%intrinsic struct-ref s type 0)` is an error, because code reads a struct's fields with the
-//! accessors that `%struct` defines. A [`Lowerer`] accepts internal intrinsics only if it was created
-//! with `internals` set, which is meant for code that the embedder wrote itself.
+//! accessors that `%struct` defines.
 //!
 //! Code is loaded as a module. The top-level forms of all the module's files make up one body.
 //! `%define`, `%define-syntax`, `%struct`, `%enum`, `%require` and `%provide` are allowed only at the top level.
@@ -218,7 +217,7 @@ pub fn load<'gc>(
     let name = symbols.intern_str(&Strings::new(mc), name).map_err(LowerError::from)?;
     let mut builder = ModuleBuilder::new(name.value(mc), hosts, &ragwort_compiler::Compiler);
     builder.set_printer(printer);
-    let mut lowerer = Lowerer::new(mc, symbols, false)?;
+    let mut lowerer = Lowerer::new(mc, symbols)?;
     let mut items: Vec<Item<'gc>> = Vec::new();
     for session in files {
         let mut reading = Reading::new(mc, symbols, session)?;
