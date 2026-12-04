@@ -38,6 +38,7 @@ Every step follows the same routine.
 | 2 | Cancelling a running program | `vm` |
 | 3 | Conversions between Rust and arena values | `ragwort` |
 | 4 | The `Runtime` type, tasks and timers | `ragwort`, `std/task`, `cli` |
+| 4b | Arenas that share the code of Scheme's libraries | `scheme/prebuilt`, `ragwort`, `cli` |
 | 5 | The `hosts!` macro, and host functions registered at run time | `ragwort`, `native`, `vm` |
 | 6 | An async driver | `ragwort` |
 | 7 | Bytecode verification | `vm`, `modules-core` |
@@ -246,6 +247,33 @@ loop {
 - The names of the public types, apart from `Runtime`.
 
 **Done when.** The command line's tests pass on the runtime, and `program.rs` is a fraction of its size. A test runs many tasks that wait on timers and on requests, with a clock of its own. A test shows that a task which changes a shared table in several steps is never seen halfway by another task. A test saves a set with a library that has a host function and requires a library of Scheme, loads it from the bytes, and runs a program on it. The memory of an empty runtime and of each waiting task is measured and written down, and so is the start time from a prebuilt set.
+
+---
+
+## Step 4b: arenas that share the code of Scheme's libraries
+
+**Goal.** Many arenas in one process share the code of Scheme's libraries, and each arena holds only its own objects. This is the largest cost of memory for a program with an arena for each guild.
+
+**Today.** Measured on 2026-12-04 with `tenant_bench` in `ragwort-prebuilt-scheme`. The figures come from Linux with 4 KB system pages: 500 arenas, each running one small bot. Each figure is the resident memory of one arena after 2,000 events and a trim.
+
+- `ragwort_prebuilt_scheme::load` loads the whole image of Scheme's libraries into an arena. The command line uses it (`cli/src/program.rs`).
+- That copies the code of the libraries into each arena, outside the collector's pages. It costs about 414 KB of malloc memory for each arena. Such an arena holds 651 KB in all, with 16 KB pages.
+- An arena that starts from a `Libraries` and a shelf shares the code. It holds 360 KB with 16 KB pages. It holds 289 KB with 4 KB pages, which are now the default.
+- Two fixes for Linux are in already. The region asks for no transparent huge pages: without that, the same arena held 909 KB. The collector's pages are 4 KB, and the `pages-16k` feature of `ragwort-types` makes them 16 KB.
+- About 204 KB of the 289 KB is live. That is the objects of the libraries that the bot loaded, its module, and its data.
+
+**Build.**
+
+- Step 4 turns `ragwort-prebuilt-scheme` into a prebuilt set that gives a `Libraries`. Its `load`, which loads one whole image, is then removed.
+- The runtime starts each arena from the set. So every program on the runtime shares the code.
+- `tenant_bench` moves onto the runtime. It keeps both of its figures: memory for each arena after loading, and after events.
+- Images that a program saves with `compile -o` stay as they are. Each holds one program for one arena.
+
+**Open.**
+
+- Whether the objects of the libraries can be shared too. They are most of the 178 KB that an arena holds live after loading. Sharing them needs copy-on-write pages, and those conflict with the hash seed that each arena has. Nothing of this is started.
+
+**Done when.** `ragwort_prebuilt_scheme::load` is gone. On the runtime, `tenant_bench` holds no more memory for each arena than its `--shared` mode does today: 289 KB on Linux after events and a trim.
 
 ---
 

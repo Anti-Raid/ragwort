@@ -935,8 +935,8 @@ fn trim_releases_the_free_pages_that_a_collection_keeps() {
     let kept = arena.committed_bytes();
     assert!(kept >= arena.nursery(), "a collection keeps a nursery's worth of free pages: {kept} bytes committed");
     arena.trim();
-    // What is left holds the 1000 pairs of 24 bytes each. Pages are 16 KB.
-    assert!(arena.committed_bytes() <= 4 * PAGE * 8, "{} bytes committed after the trim", arena.committed_bytes());
+    // What is left holds the 1000 pairs of 24 bytes each: four 16 KB pages, or 64 KB of smaller pages.
+    assert!(arena.committed_bytes() <= (4 * PAGE * 8).max(64 << 10), "{} bytes committed after the trim", arena.committed_bytes());
     assert!(arena.used() < kept / 4, "{} bytes charged after the trim", arena.used());
     assert_eq!(sum(&mut arena), (1000 * 999 / 2, 1000));
     // The arena allocates and collects as before.
@@ -976,7 +976,7 @@ fn the_nursery_follows_the_size_of_the_heap() {
     arena.set_nursery(Some(100_000));
     build(&mut arena, 50_000);
     arena.collect();
-    assert_eq!(arena.nursery(), 7 * PAGE * 8);
+    assert_eq!(arena.nursery(), 100_000_usize.next_multiple_of(PAGE * 8));
     arena.set_nursery(None);
     assert!((1 << 20..2 << 20).contains(&arena.nursery()), "a nursery of {} bytes", arena.nursery());
     // A small limit bounds the nursery below the usual least size.

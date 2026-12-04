@@ -17,6 +17,10 @@ impl Backing {
         // Most of the region is never touched, so the mapping reserves no swap. Many regions
         // can then exist on a system that limits committed memory.
         let map = MmapRaw::from(MmapOptions::new().len(bytes).no_reserve_swap().map_anon().ok()?);
+        // With transparent huge pages, Linux can back a touched part of the region with a 2 MB page. An arena uses its region a few
+        // pages at a time, so that would multiply its memory. The advice only affects memory use, so a failure is ignored.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _ = map.advise(memmap2::Advice::NoHugePage);
         Some(Self { map, len })
     }
 

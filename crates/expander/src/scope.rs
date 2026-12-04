@@ -39,7 +39,7 @@ impl Mark {
 
     /// Returns whether `ops` existed at the mark.
     pub fn keeps_ops(&self, ops: Ops) -> bool {
-        ops.0 < self.ops
+        ops.single().is_some() || ops.0 < self.ops
     }
 
     /// Returns whether `scope` existed at the mark.
@@ -48,12 +48,42 @@ impl Mark {
     }
 }
 
-/// An interned sequence of scope operations, reduced to at most one operation per scope.
+/// A sequence of scope operations, reduced to at most one operation per scope. A single operation is packed into the number: the top
+/// bit is set, the scope is in the next 29 bits, and the operation is in the low 2 bits. A longer sequence is interned, and the number is its id.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Ops(u32);
 
+/// The bit of an [`Ops`] that holds a single operation.
+const SINGLE: u32 = 1 << 31;
+
+/// The first scope that a single operation cannot hold.
+const SINGLE_SCOPES: Scope = 1 << 29;
+
 impl Ops {
     pub const NONE: Self = Self(0);
+
+    fn one(scope: Scope, op: Op) -> Self {
+        debug_assert!(scope < SINGLE_SCOPES);
+        let code = match op {
+            Op::Add => 0,
+            Op::Remove => 1,
+            Op::Flip => 2,
+        };
+        Self(SINGLE | scope << 2 | code)
+    }
+
+    /// Returns the operation if `self` holds a single one.
+    fn single(self) -> Option<(Scope, Op)> {
+        if self.0 & SINGLE == 0 {
+            return None;
+        }
+        let op = match self.0 & 3 {
+            0 => Op::Add,
+            1 => Op::Remove,
+            _ => Op::Flip,
+        };
+        Some(((self.0 & !SINGLE) >> 2, op))
+    }
 }
 
 impl Set {
@@ -235,6 +265,18 @@ pub struct Scopes<'gc> {
     scratch_ops: Vec<(Scope, Op)>,
 }
 
+/// Returns the operations of `ops`, which `interned` holds unless it is a single operation. `one` holds a single operation while the slice
+/// is used.
+fn ops_of<'s>(interned: &'s Interned<'_, (Scope, Op)>, ops: Ops, one: &'s mut [(Scope, Op); 1]) -> &'s [(Scope, Op)] {
+    match ops.single() {
+        Some(single) => {
+            one[0] = single;
+            &one[..]
+        }
+        None => interned.get(ops.0),
+    }
+}
+
 impl<'gc> Scopes<'gc> {
     pub fn new(mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
         let mut charge = mc.charge();
@@ -273,9 +315,13 @@ impl<'gc> Scopes<'gc> {
         self.charge.grow(bytes)
     }
 
+    /// Returns a new scope. Fails once every scope that a single operation can hold is used.
     pub fn fresh(&mut self) -> Result<Scope, OutOfMemory> {
         let scope = self.next;
-        self.next = self.next.checked_add(1).ok_or(OutOfMemory)?;
+        if scope >= SINGLE_SCOPES {
+            return Err(OutOfMemory);
+        }
+        self.next = scope + 1;
         Ok(scope)
     }
 
@@ -301,7 +347,19 @@ impl<'gc> Scopes<'gc> {
     }
 
     pub fn op(&mut self, scope: Scope, op: Op) -> Result<Ops, OutOfMemory> {
-        self.ops.intern(&mut self.charge, &[(scope, op)]).map(Ops)
+        Ok(Ops::one(scope, op))
+    }
+
+    /// Returns the [`Ops`] of `items`. A single operation is packed, and any other sequence is interned.
+    fn ops_for(&mut self, items: &[(Scope, Op)]) -> Result<Ops, OutOfMemory> {
+        if let [(scope, op)] = *items {
+            return Ok(Ops::one(scope, op));
+        }
+        let id = self.ops.intern(&mut self.charge, items)?;
+        if id & SINGLE != 0 {
+            return Err(OutOfMemory);
+        }
+        Ok(Ops(id))
     }
 
     /// Returns the operations equivalent to `first` followed by `then`.
@@ -317,7 +375,8 @@ impl<'gc> Scopes<'gc> {
         if let Some(&ops) = self.composed.get(&(first, then)) {
             return Ok(ops);
         }
-        let (left, right) = (self.ops.get(first.0), self.ops.get(then.0));
+        let (mut left_one, mut right_one) = ([(0, Op::Add)], [(0, Op::Add)]);
+        let (left, right) = (ops_of(&self.ops, first, &mut left_one), ops_of(&self.ops, then, &mut right_one));
         let mut merged = std::mem::take(&mut self.scratch_ops);
         merged.clear();
         let (mut i, mut j) = (0, 0);
@@ -336,7 +395,7 @@ impl<'gc> Scopes<'gc> {
         }
         merged.extend_from_slice(&left[i..]);
         merged.extend_from_slice(&right[j..]);
-        let ops = self.ops.intern(&mut self.charge, &merged).map(Ops);
+        let ops = self.ops_for(&merged);
         self.scratch_ops = merged;
         let ops = ops?;
         self.charge.grow(RESULT)?;
@@ -352,7 +411,8 @@ impl<'gc> Scopes<'gc> {
         if let Some(&applied) = self.applied.get(&(set, ops)) {
             return Ok(applied);
         }
-        let (have, changes) = (self.sets.get(set.0), self.ops.get(ops.0));
+        let mut one = [(0, Op::Add)];
+        let (have, changes) = (self.sets.get(set.0), ops_of(&self.ops, ops, &mut one));
         let mut scopes = std::mem::take(&mut self.scratch_set);
         scopes.clear();
         let (mut i, mut j) = (0, 0);

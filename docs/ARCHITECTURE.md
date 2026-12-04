@@ -52,7 +52,7 @@ Cross-module compilation (`compiler/src/module.rs`) records immutable exports an
 
 - **Zero `unsafe` above `gc-region`**: Workspace lints forbid `unsafe_code`, `unwrap_used`, and raw pointers everywhere except `crates/gc-region/src/mmap.rs` (121 LOC).
 - **Word-addressed heap**: The heap is a contiguous region of `Cell<u64>` words (default 64 MiB, configurable via `RAGWORT_REGION_MB`), where every GC reference is a word index rather than a raw pointer. On Unix (`mmap` feature), unused pages are returned to the OS via `madvise(MADV_DONTNEED)` (Linux) or `MAP_FIXED` (macOS/BSD); without `mmap`, it falls back to a safe `Box<[u64]>`.
-- **Collector (`types/src/gc`)**: 16 KiB pages, 128-byte lines, 512-byte cards, sticky mark bits for minor collections, incremental major marking, weak references and ephemerons, forwarding-header evacuation of fragmented pages, lazy sweeping, and strict memory budgets.
+- **Collector (`types/src/gc`)**: 4 KiB pages (16 KiB with the `pages-16k` feature of `ragwort-types`), 128-byte lines, 512-byte cards, sticky mark bits for minor collections, incremental major marking, weak references and ephemerons, forwarding-header evacuation of fragmented pages, lazy sweeping, and strict memory budgets.
 - **Typed descriptors (`crates/derive`)**: The `objects!` macro generates both safe Rust getters/setters and the GC's field descriptors from a single declaration so they cannot disagree.
 - **Snapshots (`gc/image.rs`, `types/wire.rs`)**: Entire initialized module graphs can be serialized to `.img` snapshots (`ragwort compile -o core.img`) and restored without recompiling or re-running startup code.
 

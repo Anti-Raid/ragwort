@@ -2,7 +2,7 @@
 //! Each type is described by data that the collector reads, not by code that the collector runs. A wrong descriptor
 //! or a forged reference gives wrong results or a panic, but never undefined behavior.
 //!
-//! The collector has 16 KiB pages of 128-byte lines, 512-byte cards, sticky mark bits for minor
+//! The collector has 4 KiB pages (16 KiB with the `pages-16k` feature) of 128-byte lines, 512-byte cards, sticky mark bits for minor
 //! collections, major cycles marked in incremental slices, weak references and ephemerons,
 //! evacuation of fragmented pages through forwarding headers in the atomic phase, and lazy
 //! sweeping. Free pages beyond one nursery's worth are returned to the system through
@@ -259,7 +259,12 @@ type RegionWords = [Cell<u64>; WORDS + SLACK];
 /// The type of the whole region: the words that hold objects, and then the records of the pages. Code reaches the two parts through
 /// [`Heap::words`] and [`Heap::records`], which are arrays of their own. So an index that is wrong for one part cannot reach the other.
 type WholeRegion = [Cell<u64>; WORDS + SLACK + RECORDS];
-/// Page, line and card sizes in words.
+/// Page, line and card sizes in words. A page is 4 KB, the page size of most Linux systems. On Linux, an arena that holds little then
+/// has little memory resident: a 16 KB page kept about a fifth more for each arena of a small bot. See `tenant_bench` in `ragwort-prebuilt-scheme`.
+/// The `pages-16k` feature makes a page 16 KB.
+#[cfg(not(feature = "pages-16k"))]
+const PAGE: usize = 512;
+#[cfg(feature = "pages-16k")]
 const PAGE: usize = 2048;
 const LINE: usize = 16;
 const CARD: usize = 64;
@@ -268,6 +273,9 @@ const PAGES: usize = WORDS / PAGE;
 /// bounds check when `field` is a constant.
 const SLACK: usize = 128;
 const LINES: usize = PAGE / LINE;
+/// The line mask of a page whose lines are all used. A page has at most 128 lines, one bit each in a `u128`.
+const FULL: u128 = u128::MAX >> (128 - LINES);
+const _: () = assert!(LINES <= 128 && PAGE.is_multiple_of(64) && PAGE.is_multiple_of(CARD));
 /// The number of words in the record of a page. See [`Page`].
 const PAGE_WORDS: usize = 2 * (PAGE / 64) + 6;
 /// The number of words that the records of all the pages take. They are part of the region, so the system commits the record of a page when
@@ -2587,7 +2595,7 @@ impl<'a> Heap<'a> {
                 Some(hole) => hole,
                 None => {
                     let page = self.fresh_pages(1)?;
-                    self.page(page).used().set(u128::MAX);
+                    self.page(page).used().set(FULL);
                     meta.scan.set((page + 1) * LINES);
                     (page * PAGE, (page + 1) * PAGE)
                 }
@@ -2614,7 +2622,7 @@ impl<'a> Heap<'a> {
             self.sweep_before_use(page);
             let entry = self.page(page);
             let used = entry.used().get();
-            let free = !used & (u128::MAX << line);
+            let free = !used & FULL & (u128::MAX << line);
             // Filling pages chosen for evacuation would undo the compaction.
             if free == 0 || entry.evacuating().get() {
                 scan = (page + 1) * LINES;
@@ -2623,10 +2631,10 @@ impl<'a> Heap<'a> {
             self.recommit(page..page + 1)?;
             self.m.young_pages.insert(page);
             // `free` holds the free lines at or after `line`. The hole runs from the first free line, `start`, to the next used line, `end`. If no used line follows, `end` is `LINES`.
-            // The last mask has bits `start..end` set, which marks the hole's lines as used. `end` is above `start`, so the shift by `LINES - end` is at most 127.
+            // The last mask has bits `start..end` set, which marks the hole's lines as used. `end` is above `start`, so the shift by `128 - end` is at most 127.
             let start = free.trailing_zeros() as usize;
-            let end = (used & (u128::MAX << start)).trailing_zeros() as usize;
-            entry.used().set(used | (u128::MAX >> (LINES - end)) & (u128::MAX << start));
+            let end = ((used | !FULL) & (u128::MAX << start)).trailing_zeros() as usize;
+            entry.used().set(used | (u128::MAX >> (128 - end)) & (u128::MAX << start));
             self.m.scan.set(page * LINES + end);
             return Ok(Some((page * PAGE + start * LINE, page * PAGE + end * LINE)));
         }
@@ -3123,7 +3131,7 @@ impl<'a> Heap<'a> {
         for page in meta.young_pages.iter(true) {
             self.sweep_page(page);
             let used = self.page(page).used().get();
-            if used != u128::MAX {
+            if used != FULL {
                 first = first.or(Some(page));
             }
             if used == 0 {
@@ -3538,7 +3546,7 @@ impl<'a> Heap<'a> {
         let count = size.div_ceil(PAGE);
         let first = self.m.budget.optional(|| self.free_run(count, true)?.map_or_else(|| self.fresh_pages(count), Ok)).ok()?;
         // Mark every line as used, so the allocator leaves the pages alone. The sweep later sets the lines from the marked objects.
-        self.pages(first..first + count).for_each(|page| page.used().set(u128::MAX));
+        self.pages(first..first + count).for_each(|page| page.used().set(FULL));
         let start = first * PAGE;
         self.m.to_cursor.set(start + size);
         self.m.to_end.set(start + count * PAGE);

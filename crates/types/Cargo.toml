@@ -13,6 +13,9 @@ ragwort-string = { path = "../string" }
 default = ["mmap"]
 # Gives freed pages back to the system. The unsafe code for it is in ragwort-gc-region.
 mmap = ["ragwort-gc-region/mmap"]
+# Makes the collector's pages 16 KB instead of 4 KB. 4 KB pages keep less memory for an arena that holds little, on Linux and on macOS.
+# Larger pages suit a program with a few large arenas.
+pages-16k = []
 
 [lints]
 workspace = true
