@@ -41,7 +41,8 @@ use std::path::{Path, PathBuf};
 
 use ragwort_front::module::{Loaded, Resolver};
 use ragwort_modules_core::image::{self, ImageError};
-use ragwort_modules_core::{Error, File, Language, Located, Source, library_of, load_located, scheme};
+use ragwort_front::Backend;
+use ragwort_modules_core::{Error, File, Language, Located, Source, library_of, load_with, scheme};
 use ragwort_printer_scheme::{Mode, render, to_string};
 use ragwort_reader_scheme::{ErrorKind, Reader};
 use ragwort_types::gc::image::{LoadError, SaveError};
@@ -116,6 +117,10 @@ pub struct Program {
     /// each module that an earlier input required by name. `required` holds the names of those modules.
     inputs: Vec<Root<Module>>,
     required: Vec<String>,
+    /// Whether every module is compiled by the quick compiler, and not only the REPL's inputs.
+    quick: bool,
+    /// Whether [`Program::run_file`] writes the value of each top-level form.
+    show: bool,
     /// The machine that runs each thunk of the program, once the first thunk has made it. See [`run`].
     machine: Option<Machine>,
 }
@@ -290,17 +295,18 @@ fn read_file(path: &Path) -> Result<SourceFile, String> {
     Ok(SourceFile { path: path.to_path_buf(), text, language })
 }
 
-/// Builds the module `name` from `files`. An error is added to `modules.errors`. The exception is a `require`
-/// of a module that is not loaded yet, which is returned as `Missed::Needs`.
-fn load_module<'gc>(
-    mc: &Mutation<'gc>,
-    symbols: Symbols<'gc>,
-    modules: &mut Modules,
-    name: &str,
+/// A module to build: its name, the host functions its native files call, its files, and the back end that compiles it.
+struct Plan<'p> {
+    name: &'p str,
     hosts: &'static [HostDef],
-    files: &[SourceFile],
-    implicit: &[Gc<'gc, Module>],
-) -> Result<Loaded<'gc>, Missed> {
+    files: &'p [SourceFile],
+    backend: &'static dyn Backend,
+}
+
+/// Builds the module that `plan` describes. An error is added to `modules.errors`. The exception is a `require`
+/// of a module that is not loaded yet, which is returned as `Missed::Needs`.
+fn load_module<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, modules: &mut Modules, plan: &Plan<'_>, implicit: &[Gc<'gc, Module>]) -> Result<Loaded<'gc>, Missed> {
+    let Plan { name, hosts, files, backend } = *plan;
     let mut sessions = Vec::with_capacity(files.len());
     for file in files {
         let Ok(session) = SyntaxSession::named(mc, &file.path.to_string_lossy(), &file.text) else {
@@ -315,7 +321,7 @@ fn load_module<'gc>(
     }
     let source = Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &parts, implicit, internals: false };
     modules.wanted = None;
-    match load_located(mc, symbols, &source, &mut Finder { modules }) {
+    match load_with(mc, symbols, &source, &mut Finder { modules }, backend) {
         Ok(loaded) => {
             // A module's warnings come before anything that it writes when it runs.
             for warning in &loaded.warnings {
@@ -493,12 +499,22 @@ impl Program {
         for thunk in &built.thunks {
             run(&mut arena, &mut machine, thunk, None).map_err(|message| vec![format!("the libraries of Scheme: {message}")])?;
         }
-        let mut program = Self { arena, symbols, scheme_module: built.module, modules, inputs: Vec::new(), required: Vec::new(), machine };
+        let mut program = Self { arena, symbols, scheme_module: built.module, modules, inputs: Vec::new(), required: Vec::new(), quick: false, show: false, machine };
         let files = [SourceFile { path: "repl.rgn".into(), text: hosts::SOURCE.to_string(), language: Language::Native }];
         let Some(built) = program.build(hosts::NAME, &hosts::HOSTS, &files, false) else { return Err(program.take_errors()) };
         program.inputs.push(built.module.clone());
         program.finish(hosts::NAME, built).map_err(|message| vec![message])?;
         Ok(program)
+    }
+
+    /// Makes every module that is loaded from now on compile with the quick compiler. See [`crate::args`].
+    pub fn set_quick(&mut self, quick: bool) {
+        self.quick = quick;
+    }
+
+    /// Makes [`Program::run_file`] write the value of each top-level form, as the REPL does. See [`crate::args`].
+    pub fn set_show(&mut self, show: bool) {
+        self.show = show;
     }
 
     fn take_errors(&mut self) -> Vec<String> {
@@ -509,7 +525,13 @@ impl Program {
     /// that is not loaded. If `input` is true, the module is a REPL input. It implicitly requires the `scheme` module, then the modules in `inputs`.
     /// Any other module starts with no procedure and requires what it uses.
     fn attempt(&mut self, name: &str, hosts: &'static [HostDef], files: &[SourceFile], input: bool) -> Result<Built, Missed> {
-        let Self { arena, symbols, scheme_module, modules, inputs, .. } = self;
+        let Self { arena, symbols, scheme_module, modules, inputs, quick, .. } = self;
+        // The REPL's inputs are compiled by the quick compiler, and so is everything else with `--quick`.
+        let backend: &'static dyn Backend = if input || *quick {
+            &ragwort_quick::Quick
+        } else {
+            &ragwort_compiler::Compiler
+        };
         let implicit: &[Root<Module>] = if input {
             inputs
         } else {
@@ -526,7 +548,8 @@ impl Program {
                 let Ok(module) = module.get(mc) else { return Ok(None) };
                 required.push(module);
             }
-            let loaded = load_module(mc, symbols, modules, name, hosts, files, &required)?;
+            let plan = Plan { name, hosts, files, backend };
+            let loaded = load_module(mc, symbols, modules, &plan, &required)?;
             Ok(rooted(mc, &loaded))
         })?;
         built.ok_or_else(|| {
@@ -609,7 +632,7 @@ impl Program {
         let (symbols, scheme_module) = arena.mutate(|mc| with_printer(mc, restore(mc, bytes, &mut modules))).map_err(|message| vec![message])?;
         let repl = modules.loaded.iter().find(|(name, _)| name == hosts::NAME).map(|(_, module)| module.clone());
         let Some(repl) = repl else { return Err(vec![format!("an image without the `{}` module", hosts::NAME)]) };
-        Ok(Self { arena, symbols, scheme_module, modules, inputs: vec![repl], required: Vec::new(), machine: None })
+        Ok(Self { arena, symbols, scheme_module, modules, inputs: vec![repl], required: Vec::new(), quick: false, show: false, machine: None })
     }
 
     /// Saves the symbol table, the `scheme` module and every loaded module as an image that
@@ -660,9 +683,17 @@ impl Program {
         let file = read_file(path).map_err(|message| vec![message])?;
         let name = path.file_stem().map_or_else(|| "main".to_string(), |stem| stem.to_string_lossy().into_owned());
         let Some(built) = self.build(&name, &[], &[file], false) else { return Err(self.take_errors()) };
+        fn shown(text: &str) {
+            hosts::put(&format!("{text}\n"));
+        }
         if running {
             for thunk in &built.thunks {
-                run(&mut self.arena, &mut self.machine, thunk, None).map_err(|message| vec![message])?;
+                let out: Option<&mut dyn FnMut(&str)> = if self.show {
+                    Some(&mut shown)
+                } else {
+                    None
+                };
+                run(&mut self.arena, &mut self.machine, thunk, out).map_err(|message| vec![message])?;
             }
         }
         Ok(())

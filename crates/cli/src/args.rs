@@ -18,6 +18,15 @@
 //! - `compile --image core.img -o more.img extra=lib/extra` makes an image that holds both `core` and `extra`.
 //! - An image works only with the build of `ragwort` that made it.
 //!
+//! # Compilers
+//!
+//! The REPL compiles its input with the quick compiler (`ragwort-quick`), which compiles fast and does not optimize. `--quick` compiles the
+//! modules and the entry point with it too. The two compilers share no code past the front end, so a program that runs differently
+//! with `--quick` points at a bug in one of them. The libraries of Scheme are always compiled by the full compiler.
+//!
+//! `--show` writes the value of each top-level form of the entry point as it runs, as the REPL does, so that runs with and without
+//! `--quick` can be compared by their output.
+//!
 //! # Memory
 //!
 //! `--heap size` sets the program's memory limit, which defaults to the capacity of the object region (64 MiB unless `ragwort` was built with another). The size is a whole number of bytes with an optional binary unit suffix: `--heap 16m` allows 16 MiB, and `k` and `g` select KiB and GiB.
@@ -52,6 +61,8 @@ usage:
   name=folder   the files in folder are the module `name`; `=folder` names it as the folder
   --image file  start from the modules an image holds
   --heap size   limit the program's memory, such as `--heap 16m` (k, m and g are binary units)
+  --quick       compile with the quick compiler, as the REPL does
+  --show        write the value of each top-level form of the entry point
   .rg files are Scheme, .rgn files are native ragwort
 ";
 
@@ -80,6 +91,10 @@ pub struct Source {
     /// The memory limit given by `--heap`, in bytes.
     pub heap: Option<usize>,
     pub image: Option<PathBuf>,
+    /// Whether `--quick` asks for the quick compiler.
+    pub quick: bool,
+    /// Whether `--show` asks for the value of each top-level form.
+    pub show: bool,
     pub modules: Vec<ModuleDir>,
 }
 
@@ -113,6 +128,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let compile = args.next_if(|arg| arg == "compile").is_some();
     let mut modules: Vec<ModuleDir> = Vec::new();
     let (mut entry, mut image, mut output, mut heap) = (None, None, None, None);
+    let (mut quick, mut show) = (false, false);
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
             return Ok(Command::Help);
@@ -135,6 +151,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             let text = args.next().ok_or("`--heap` needs a size")?;
             heap = Some(size(&text).ok_or_else(|| format!("`{text}` is not a size such as `16m`"))?);
+            continue;
+        }
+        if arg == "--quick" {
+            quick = true;
+            continue;
+        }
+        if arg == "--show" {
+            show = true;
             continue;
         }
         if arg.starts_with('-') {
@@ -163,7 +187,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         }
         modules.push(ModuleDir { name: name.to_string(), folder: PathBuf::from(folder) });
     }
-    let from = Source { heap, image, modules };
+    let from = Source { heap, image, quick, show, modules };
     match (compile, output) {
         (false, Some(_)) => Err("`-o` goes with `compile`".to_string()),
         (false, None) => Ok(Command::Run { from, entry }),

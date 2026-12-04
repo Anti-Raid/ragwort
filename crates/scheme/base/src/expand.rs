@@ -9,7 +9,7 @@ use std::ops::{Deref, DerefMut};
 use ragwort_front::module::{self, ModuleBuilder, Resolver, SpecError};
 use ragwort_front::steps::Step;
 use ragwort_front::structs::Declared;
-use ragwort_front::{Core, Lambda, Place, Position, Prim, Var};
+use ragwort_front::{Backend, Core, Lambda, Place, Position, Prim, Var};
 use ragwort_expander::{CoreForm, Engine, Expand, Forms, Host};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::Strings;
@@ -271,6 +271,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Creates an expander for the Scheme files of the module named `name`. `hosts` are the host functions that the module's native files
     /// call. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
     /// module shadows the same name from an earlier one. Without implicit modules, the module starts with Scheme's forms and no procedure.
+    /// `backend` compiles the module's forms.
     pub fn new(
         mc: &'a Mutation<'gc>,
         symbols: Symbols<'gc>,
@@ -278,9 +279,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         hosts: &'static [HostDef],
         printer: Option<&'static PrinterDef>,
         implicit: &[Gc<'gc, Module>],
+        backend: &'static dyn Backend,
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
-        let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), hosts, &ragwort_compiler::Compiler);
+        let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), hosts, backend);
         builder.set_printer(printer);
         for &module in implicit {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;

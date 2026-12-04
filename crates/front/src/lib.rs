@@ -549,7 +549,9 @@ fn lower_with<'id, 'gc>(
     }
     let mut plain = hash::HashMap::default();
     if opts.inline {
-        plain = auxopts::inline::run(&mut form)?;
+        plain = auxopts::inline::run(&mut form, false)?;
+    } else if opts.wrappers {
+        plain = auxopts::inline::run(&mut form, true)?;
     }
     if opts.escapes {
         auxopts::escapes::run(&mut form);
@@ -579,10 +581,15 @@ pub(crate) fn compile_in<'gc>(
     let slots = module.and_then(|module| AnyVector::of(module.names(mc)));
     // The first table has no table before it to take its sizes from. Most forms are small.
     ir::l0::scope_sized(ir::Sizes { nodes: 128, functions: 8, items: 64 }, |mut tree| {
-        let (root, supply, plain) = lower_with(mc, &mut tree, core, &mut names, slots, unit, backend.auxopts())?;
+        let opts = backend.auxopts();
+        let (root, supply, plain) = lower_with(mc, &mut tree, core, &mut names, slots, unit, opts)?;
         let mut inline = None;
-        if let Some(fun) = unit.and_then(|unit| unit.defining()).and_then(|slot| lower::defined(&tree, root, slot)) {
-            inline = module::Inline::of_function(mc, &tree, &names.sites, fun, names.get(tree[fun].id).at, &plain, unit.map(module::Unit::builder));
+        // A back end that inlines only wrappers gets only the templates of wrappers. See `AuxOpts::wrappers`.
+        if let Some(fun) = unit.and_then(|unit| unit.defining()).and_then(|slot| lower::defined(&tree, root, slot))
+            && (opts.inline || module::Inline::may_wrap(&tree, fun))
+        {
+            inline = module::Inline::of_function(mc, &tree, &names.sites, fun, names.get(tree[fun].id).at, &plain, unit.map(module::Unit::builder))
+                .filter(|(inline, _)| opts.inline || inline.is_wrapper());
         }
         let compiled = backend.compile(mc, module, Lowered { tree, root, supply }, &mut names, unit)?;
         let defining = unit.and_then(|unit| unit.defining());

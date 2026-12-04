@@ -21,23 +21,25 @@ use crate::{CompileError, Place, Position, Prim, SlotOp, Var};
 /// Expands each listed call of a procedure that has an inline template. A call of a struct procedure of the module is left to
 /// [`structs`](super::structs).
 ///
+/// With `wrappers_only`, it expands only the calls of imports whose template is a wrapper (see `Inline::is_wrapper`).
+///
 /// Returns the expanded calls of the module's own procedures, each with the plain call that it stands for. The plain call is in no
 /// tree. An inline template is built with the plain calls.
-pub fn run<'id, 'gc>(form: &mut Form<'_, 'id, 'gc>) -> Result<HashMap<Id<'id>, Id<'id>>, CompileError> {
+pub fn run<'id, 'gc>(form: &mut Form<'_, 'id, 'gc>, wrappers_only: bool) -> Result<HashMap<Id<'id>, Id<'id>>, CompileError> {
     let mut plain = HashMap::default();
     for &call in form.calls {
         let Node::App(callee, args) = form.tree[call.at] else { continue };
         let count = form.tree[args].len();
         let expansion = match call.callee {
             Callee::Import(import) => match import.inlined(form.mc, count) {
-                Some(inline) => {
+                Some(inline) if !wrappers_only || inline.is_wrapper() => {
                     let args = form.tree[args].to_vec();
                     expand(form, call.at, import, inline, args, false)?
                 }
-                None => continue,
+                _ => continue,
             },
             Callee::Variable(slot) => {
-                let Some(unit) = form.unit else { continue };
+                let Some(unit) = form.unit.filter(|_| !wrappers_only) else { continue };
                 if unit.struct_call(slot, count).is_some() {
                     continue;
                 }

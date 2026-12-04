@@ -7,7 +7,7 @@
 //! - [`structs`]: replaces each call of a struct procedure of the module, such as a constructor or a field accessor, with the
 //!   operation that the procedure does.
 //! - [`inline`]: replaces each call of a procedure that has an inline template with the template's body. The procedure is an import
-//!   or a procedure of the module.
+//!   or a procedure of the module. With only [`AuxOpts::wrappers`], it expands just the imports that are wrappers, such as `car`.
 //! - [`escapes`]: turns a call of `call/cc` whose continuation only leaves the call into a block.
 //!
 //! They run in this order. The first three read the [`Call`]s that `lower` lists, and rewrite them in place: the node of a call
@@ -32,14 +32,19 @@ pub struct AuxOpts {
     pub unfold: bool,
     pub structs: bool,
     pub inline: bool,
+    /// Expands the calls of imports whose template is one operation, such as `car`. [`AuxOpts::inline`] expands these too.
+    ///
+    /// Without [`AuxOpts::inline`], a module keeps templates only of its procedures that are wrappers. So a module that imports it
+    /// inlines only those, whatever its own back end.
+    pub wrappers: bool,
     pub escapes: bool,
 }
 
 impl AuxOpts {
     /// Every pass.
-    pub const ALL: Self = Self { unfold: true, structs: true, inline: true, escapes: true };
+    pub const ALL: Self = Self { unfold: true, structs: true, inline: true, wrappers: true, escapes: true };
     /// No pass. The form stays as written.
-    pub const NONE: Self = Self { unfold: false, structs: false, inline: false, escapes: false };
+    pub const NONE: Self = Self { unfold: false, structs: false, inline: false, wrappers: false, escapes: false };
 }
 
 /// A lowered form that the passes rewrite.

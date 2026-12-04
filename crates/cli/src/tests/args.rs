@@ -11,7 +11,7 @@ fn dir(name: &str, folder: &str) -> ModuleDir {
 }
 
 fn from(modules: Vec<ModuleDir>) -> Source {
-    Source { heap: None, image: None, modules }
+    Source { heap: None, quick: false, show: false, image: None, modules }
 }
 
 #[test]
@@ -30,14 +30,14 @@ fn the_command_line_names_modules_then_an_entry_point() {
 
 #[test]
 fn the_command_line_names_images() {
-    let core = Source { heap: None, image: Some(PathBuf::from("core.img")), modules: vec![] };
+    let core = Source { heap: None, quick: false, show: false, image: Some(PathBuf::from("core.img")), modules: vec![] };
     assert_eq!(parsed(&["--image", "core.img", "bot.rg"]), Ok(Command::Run { from: core.clone(), entry: Some(PathBuf::from("bot.rg")) }));
     assert_eq!(parsed(&["--image", "core.img"]), Ok(Command::Run { from: core.clone(), entry: None }));
     assert_eq!(parsed(&["compile", "--image", "core.img", "bot.rg"]), Ok(Command::Compile { from: core, entry: Some(PathBuf::from("bot.rg")) }));
     let saved = Command::Save { from: from(vec![dir("core", "lib/core")]), to: PathBuf::from("core.img") };
     assert_eq!(parsed(&["compile", "-o", "core.img", "core=lib/core"]), Ok(saved.clone()));
     assert_eq!(parsed(&["compile", "core=lib/core", "-o", "core.img"]), Ok(saved));
-    let more = Source { heap: None, image: Some(PathBuf::from("core.img")), modules: vec![dir("extra", "lib/extra")] };
+    let more = Source { heap: None, quick: false, show: false, image: Some(PathBuf::from("core.img")), modules: vec![dir("extra", "lib/extra")] };
     assert_eq!(parsed(&["compile", "--image", "core.img", "-o", "more.img", "extra=lib/extra"]), Ok(Command::Save { from: more, to: PathBuf::from("more.img") }));
 }
 
@@ -76,7 +76,7 @@ fn a_file_is_in_the_language_of_its_extension() {
 #[test]
 fn the_command_line_sets_the_memory_limit() {
     fn limited(heap: usize) -> Source {
-        Source { heap: Some(heap), image: None, modules: vec![] }
+        Source { heap: Some(heap), quick: false, show: false, image: None, modules: vec![] }
     }
     assert_eq!(parsed(&["--heap", "16m", "bot.rg"]), Ok(Command::Run { from: limited(16 << 20), entry: Some(PathBuf::from("bot.rg")) }));
     assert_eq!(parsed(&["--heap", "512K"]), Ok(Command::Run { from: limited(512 << 10), entry: None }));

@@ -793,6 +793,11 @@ impl Inline {
         }
     }
 
+    /// Returns whether the template of `fun` could be a wrapper. This is cheaper than building it. A wrapper's body is one operation.
+    pub(crate) fn may_wrap<'id>(tree: &L0<'id, '_>, fun: Fun<'id>) -> bool {
+        matches!(tree[tree[fun].body], Node::Intrinsic(..) | Node::ApplyIntrinsic(..))
+    }
+
     /// Constructs an [`Inline`] template for a procedure with `params` parameters that delegates directly to `intrinsic` with `operands` (e.g. struct getters/setters/constructors).
     pub fn of_call(intrinsic: Intrinsic, params: u32, operands: &[Operand]) -> Self {
         fn operand(operand: &Operand) -> Template {

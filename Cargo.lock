@@ -74,6 +74,7 @@ dependencies = [
  "ragwort-modules-core",
  "ragwort-prebuilt-scheme",
  "ragwort-printer-scheme",
+ "ragwort-quick",
  "ragwort-reader-scheme",
  "ragwort-types",
  "ragwort-vm",
@@ -180,6 +181,16 @@ name = "ragwort-printer-scheme"
 version = "0.1.0"
 dependencies = [
  "ragwort-parser-scheme",
+ "ragwort-types",
+ "ragwort-vm",
+]
+
+[[package]]
+name = "ragwort-quick"
+version = "0.1.0"
+dependencies = [
+ "ragwort-compiler",
+ "ragwort-front",
  "ragwort-types",
  "ragwort-vm",
 ]

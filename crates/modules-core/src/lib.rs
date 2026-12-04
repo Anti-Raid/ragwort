@@ -15,7 +15,7 @@ pub mod libraries;
 #[path = "tests/modules.rs"]
 mod tests;
 
-use ragwort_front::{CompileError, Core};
+use ragwort_front::{Backend, CompileError, Core};
 use ragwort_front::module::{self, Item, Loaded, ModuleBuilder, NoModules, Resolver};
 use ragwort_types::gc::Value;
 use ragwort_native::{LowerError, Lowerer};
@@ -230,7 +230,19 @@ pub fn load_located<'gc>(
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Located> {
     let mut file = None;
-    load_from(mc, symbols, source, resolver, &mut file).map_err(|error| Located { error, file })
+    load_from(mc, symbols, source, resolver, &ragwort_compiler::Compiler, &mut file).map_err(|error| Located { error, file })
+}
+
+/// Works like [`load_located`], with `backend` in place of the compiler.
+pub fn load_with<'gc>(
+    mc: &Mutation<'gc>,
+    symbols: Symbols<'gc>,
+    source: &Source<'_, 'gc>,
+    resolver: &mut dyn Resolver<'gc>,
+    backend: &'static dyn Backend,
+) -> Result<Loaded<'gc>, Located> {
+    let mut file = None;
+    load_from(mc, symbols, source, resolver, backend, &mut file).map_err(|error| Located { error, file })
 }
 
 /// Implements [`load`]. While it works on the code of one file, `at` holds that file's index. Otherwise `at` is `None`.
@@ -239,9 +251,10 @@ fn load_from<'gc>(
     symbols: Symbols<'gc>,
     source: &Source<'_, 'gc>,
     resolver: &mut dyn Resolver<'gc>,
+    backend: &'static dyn Backend,
     at: &mut Option<usize>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, source.name, source.hosts, source.printer, source.implicit)?;
+    let mut expander = Expander::new(mc, symbols, source.name, source.hosts, source.printer, source.implicit, backend)?;
     let mut lowerer = None;
     let mut forms = Vec::new();
     let mut tops = Vec::new();

@@ -161,7 +161,7 @@ pub fn load<'gc>(
     implicit: &[Gc<'gc, Module>],
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, name, &[], printer, implicit)?;
+    let mut expander = Expander::new(mc, symbols, name, &[], printer, implicit, &ragwort_compiler::Compiler)?;
     let mut tops = Vec::new();
     let mut declared = Vec::new();
     for session in files {
