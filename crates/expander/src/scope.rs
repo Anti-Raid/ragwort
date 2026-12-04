@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 
-use ragwort_types::gc::{Charge, Mutation, OutOfMemory};
+use ragwort_types::gc::{Charge, Mutation, OutOfMemory, ScratchVec};
 
 pub type Scope = u32;
 
@@ -22,6 +22,31 @@ pub const CORE: Scope = 3;
 /// An interned set of scopes, stored in sorted order.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Set(u32);
+
+/// The sets, operations and scopes that existed at one point. See [`Scopes::mark`].
+#[derive(Clone, Copy)]
+pub struct Mark {
+    sets: u32,
+    ops: u32,
+    scope: Scope,
+}
+
+impl Mark {
+    /// Returns whether `set` existed at the mark.
+    pub fn keeps_set(&self, set: Set) -> bool {
+        set.0 < self.sets
+    }
+
+    /// Returns whether `ops` existed at the mark.
+    pub fn keeps_ops(&self, ops: Ops) -> bool {
+        ops.0 < self.ops
+    }
+
+    /// Returns whether `scope` existed at the mark.
+    pub fn keeps_scope(&self, scope: Scope) -> bool {
+        scope < self.scope
+    }
+}
 
 /// An interned sequence of scope operations, reduced to at most one operation per scope.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -117,31 +142,41 @@ impl Hasher for Folded {
     }
 }
 
-/// An interner that gives each distinct slice a small integer id. The memory of each slice is charged to the
-/// arena's budget. Lookup goes through a map from hash to id. So each slice is stored and hashed once, and growing the map moves only
-/// integers.
-struct Interned<T: Eq + Hash + Clone> {
-    all: Vec<Box<[T]>>,
+/// An interner that gives each distinct slice a small integer id. The slices are stored one after another in one vector. The vectors
+/// are charged to the arena's budget, and so is each entry of the map. Lookup goes through a map from hash to id. So each slice is stored
+/// and hashed once, and growing the map moves only integers.
+struct Interned<'gc, T: Eq + Hash + Copy> {
+    /// The items of every slice, one after another.
+    items: ScratchVec<'gc, T>,
+    /// Slice `id` is `items[ends[id]..ends[id + 1]]`.
+    ends: ScratchVec<'gc, u32>,
     /// Maps a hash to the id of the last slice interned with that hash. `same[id]` is the id of the previous slice with the same hash, or `NO_MORE`.
     by_hash: Map<u64, u32>,
-    same: Vec<u32>,
+    same: ScratchVec<'gc, u32>,
     hasher: Seeded,
 }
 
 const NO_MORE: u32 = u32::MAX;
 
-impl<T: Eq + Hash + Clone> Interned<T> {
-    fn new() -> Self {
-        let mut interned = Self { all: Vec::new(), by_hash: Map::default(), same: Vec::new(), hasher: Seeded::default() };
+/// The bytes charged for each entry of an interner's map.
+const MAP_ENTRY: usize = 24;
+
+/// The bytes charged for each result that [`Scopes`] remembers.
+const RESULT: usize = 32;
+
+impl<'gc, T: Eq + Hash + Copy> Interned<'gc, T> {
+    /// Creates an interner that holds the empty slice, with id 0.
+    fn new(mc: &Mutation<'gc>, charge: &mut Charge<'gc>) -> Result<Self, OutOfMemory> {
+        let mut interned = Self { items: ScratchVec::new(mc), ends: ScratchVec::new(mc), by_hash: Map::default(), same: ScratchVec::new(mc), hasher: Seeded::default() };
+        interned.ends.push(0)?;
         let hash = interned.hasher.hash_one(&[] as &[T]);
-        interned.all.push(Box::new([]));
-        interned.same.push(NO_MORE);
-        interned.by_hash.insert(hash, 0);
-        interned
+        interned.add(charge, &[], hash, NO_MORE)?;
+        Ok(interned)
     }
 
     fn get(&self, id: u32) -> &[T] {
-        &self.all[id as usize]
+        let id = id as usize;
+        &self.items[self.ends[id] as usize..self.ends[id + 1] as usize]
     }
 
     /// Returns the id of `items`. The slice is copied only if it is not interned yet.
@@ -150,15 +185,39 @@ impl<T: Eq + Hash + Clone> Interned<T> {
         let first = self.by_hash.get(&hash).copied().unwrap_or(NO_MORE);
         let mut id = first;
         while id != NO_MORE {
-            if *self.all[id as usize] == *items {
+            if self.get(id) == items {
                 return Ok(id);
             }
             id = self.same[id as usize];
         }
-        charge.grow(size_of_val(items) + 48)?;
-        let id = u32::try_from(self.all.len()).ok().filter(|&id| id != NO_MORE).ok_or(OutOfMemory)?;
-        self.all.push(items.into());
-        self.same.push(first);
+        self.add(charge, items, hash, first)
+    }
+
+    /// Removes every slice added since the interner held `count` slices. The newest goes first, so each removed slice is the head of
+    /// its hash's chain.
+    fn roll_back(&mut self, charge: &mut Charge<'_>, count: u32) {
+        while self.same.len() > count as usize {
+            let id = (self.same.len() - 1) as u32;
+            let hash = self.hasher.hash_one(self.get(id));
+            match self.same.pop() {
+                Some(NO_MORE) | None => self.by_hash.remove(&hash),
+                Some(previous) => self.by_hash.insert(hash, previous),
+            };
+            self.ends.pop();
+            charge.shrink(MAP_ENTRY);
+        }
+        let end = self.ends.last().copied().unwrap_or(0);
+        self.items.truncate(end as usize);
+    }
+
+    /// Adds `items`, whose hash is `hash`, as a new slice. `previous` is the id of the last slice with the same hash.
+    fn add(&mut self, charge: &mut Charge<'_>, items: &[T], hash: u64, previous: u32) -> Result<u32, OutOfMemory> {
+        let id = u32::try_from(self.same.len()).ok().filter(|&id| id != NO_MORE).ok_or(OutOfMemory)?;
+        self.items.extend_from_slice(items)?;
+        let end = u32::try_from(self.items.len()).map_err(|_| OutOfMemory)?;
+        self.ends.push(end)?;
+        self.same.push(previous)?;
+        charge.grow(MAP_ENTRY)?;
         self.by_hash.insert(hash, id);
         Ok(id)
     }
@@ -166,8 +225,8 @@ impl<T: Eq + Hash + Clone> Interned<T> {
 
 pub struct Scopes<'gc> {
     charge: Charge<'gc>,
-    sets: Interned<Scope>,
-    ops: Interned<(Scope, Op)>,
+    sets: Interned<'gc, Scope>,
+    ops: Interned<'gc, (Scope, Op)>,
     applied: Map<(Set, Ops), Set>,
     composed: Map<(Ops, Ops), Ops>,
     next: Scope,
@@ -177,8 +236,37 @@ pub struct Scopes<'gc> {
 }
 
 impl<'gc> Scopes<'gc> {
-    pub fn new(mc: &Mutation<'gc>) -> Self {
-        Self { charge: mc.charge(), sets: Interned::new(), ops: Interned::new(), applied: Map::default(), composed: Map::default(), next: CORE + 1, scratch_set: Vec::new(), scratch_ops: Vec::new() }
+    pub fn new(mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
+        let mut charge = mc.charge();
+        let sets = Interned::new(mc, &mut charge)?;
+        let ops = Interned::new(mc, &mut charge)?;
+        Ok(Self { charge, sets, ops, applied: Map::default(), composed: Map::default(), next: CORE + 1, scratch_set: Vec::new(), scratch_ops: Vec::new() })
+    }
+
+    /// Returns a mark of the sets and operations interned so far, and of the next fresh scope.
+    pub fn mark(&self) -> Mark {
+        Mark { sets: self.sets.same.len() as u32, ops: self.ops.same.len() as u32, scope: self.next }
+    }
+
+    /// Removes the sets and operations interned since `mark`, and forgets every remembered result. A later set or sequence of
+    /// operations can get the id of a removed one. Fresh scopes are not reused.
+    pub fn roll_back(&mut self, mark: &Mark) {
+        self.forget_results();
+        self.sets.roll_back(&mut self.charge, mark.sets);
+        self.ops.roll_back(&mut self.charge, mark.ops);
+    }
+
+    /// Refunds `bytes` charged with [`Scopes::charge`].
+    pub fn refund(&mut self, bytes: usize) {
+        self.charge.shrink(bytes);
+    }
+
+    /// Forgets the results of [`Scopes::apply`] and [`Scopes::compose`]. They are kept only to save work, so nothing else changes.
+    /// The expander forgets them after each top-level form, so that they do not grow with the module.
+    pub fn forget_results(&mut self) {
+        self.charge.shrink((self.applied.len() + self.composed.len()) * RESULT);
+        self.applied.clear();
+        self.composed.clear();
     }
 
     pub fn charge(&mut self, bytes: usize) -> Result<(), OutOfMemory> {
@@ -251,7 +339,7 @@ impl<'gc> Scopes<'gc> {
         let ops = self.ops.intern(&mut self.charge, &merged).map(Ops);
         self.scratch_ops = merged;
         let ops = ops?;
-        self.charge.grow(32)?;
+        self.charge.grow(RESULT)?;
         self.composed.insert((first, then), ops);
         Ok(ops)
     }
@@ -292,7 +380,7 @@ impl<'gc> Scopes<'gc> {
         let applied = self.sets.intern(&mut self.charge, &scopes).map(Set);
         self.scratch_set = scopes;
         let applied = applied?;
-        self.charge.grow(32)?;
+        self.charge.grow(RESULT)?;
         self.applied.insert((set, ops), applied);
         Ok(applied)
     }

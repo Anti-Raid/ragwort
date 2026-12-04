@@ -190,6 +190,24 @@ fn derived_conditionals() {
 }
 
 #[test]
+fn conditionals_in_bodies_and_with_shadowed_names() {
+    // `(and e)`, `(or e)` and a `cond` that starts with `else` stand for a form that can be a definition.
+    assert_eq!(eval("(let () (and (define x 1)) x)"), "1");
+    assert_eq!(eval("(let () (or (define y 2)) y)"), "2");
+    assert_eq!(eval("(let () (cond (else (define z 3))) z)"), "3");
+    // The temporaries and the `if` of the expansion are apart from the program's names.
+    assert_eq!(eval("(let ((t 5)) (list (or #f t) (and 1 t)))"), "(5 5)");
+    assert_eq!(eval("(let ((if list)) (when #t 1))"), "1");
+    // A clause with `=>` after plain clauses.
+    assert_eq!(eval("(define (f t) (cond (#f 1) (t => (lambda (v) (+ v t))) (else 0))) (f 2)"), "4");
+    assert_eq!(eval("(cond (#f) (1 => (lambda (v) v)) (else 9))"), "1");
+    assert_eq!(error("(cond (else 1) (#t 2))"), (BadSyntax, "(else 1)"));
+    assert_eq!(error("(cond (#f 1) (else))"), (BadSyntax, "(else)"));
+    assert_eq!(error("(cond (#f 1) (#t =>))"), (BadSyntax, "(#t =>)"));
+    assert_eq!(error("(when #t)"), (BadSyntax, "(when #t)"));
+}
+
+#[test]
 fn do_loops() {
     assert_eq!(eval("(do ((i 0 (+ i 1)) (acc '() (cons i acc))) ((eqv? i 4) acc))"), "(3 2 1 0)");
     assert_eq!(eval("(let ((b (box 0))) (do ((i 0 (+ i 1))) ((eqv? i 5) (unbox b)) (set-box! b (+ (unbox b) i))))"), "10");
@@ -4528,4 +4546,100 @@ fn switches_pick_a_clause_by_position() {
     for (bad, at) in [("(rg/switch 1)", "(rg/switch 1)"), ("(rg/switch 1 [else 2] [3])", "[else 2]"), ("(rg/switch 1 [])", "[]"), ("(rg/switch 1 [else])", "[else]")] {
         assert_eq!(error(bad), (BadSyntax, at), "{bad}");
     }
+}
+
+/// After each top-level form is lowered, the expander frees the nodes, scope sets, local bindings and local macros that the form made.
+/// Later forms get the same ids again. These tests check that nothing of an earlier form leaks into a later one.
+#[test]
+fn local_macros_of_one_form_stay_in_that_form() {
+    let text = "
+        (define (f1 x)
+          (let-syntax ([twice (syntax-rules () [(_ e) (begin e e)])]
+                       [add (syntax-rules () [(_ a) (+ a x)])])
+            (let ([n 0]) (twice (set! n (+ n 1))) (add n))))
+        (define (f2 x)
+          (let-syntax ([twice (syntax-rules () [(_ e) (list e e)])]
+                       [add (syntax-rules () [(_ a) (* a x)])])
+            (add (car (twice 3)))))
+        (define (f3 y)
+          (define-syntax swap! (syntax-rules () [(_ a b) (let ([tmp a]) (set! a b) (set! b tmp))]))
+          (let ([tmp 1] [other 2]) (swap! tmp other) (list tmp other y)))
+        (define (f4 y)
+          (define-syntax swap! (syntax-rules () [(_ a b) (let ([tmp b]) (set! b a) (set! a tmp) 'swapped)]))
+          (let ([p 1] [q 2]) (list (swap! p q) p q y)))
+        (define (f5)
+          (letrec-syntax ([my-or (syntax-rules () [(_) #f] [(_ e) e] [(_ e r ...) (let ([t e]) (if t t (my-or r ...)))])])
+            (let ([t 5]) (my-or #f t))))
+        (define-syntax top-twice (syntax-rules () [(_ e) (list e e)]))
+        (define (f6 x) (let-syntax ([top-twice (syntax-rules () [(_ e) 'shadowed])]) (top-twice x)))
+        (define (f7 x) (top-twice x))
+        (list (f1 10) (f2 10) (f3 'y) (f4 'y) (f5) (f6 1) (f7 1))";
+    assert_eq!(eval(text), "(12 30 (2 1 y) (swapped 2 1 y) 5 shadowed (1 1))");
+}
+
+#[test]
+fn many_forms_reuse_the_freed_ids() {
+    // Each form binds the same names, with a local macro of the same name that does something else. A top-level macro is used between them.
+    let mut text = String::from("(define-syntax plus (syntax-rules () [(_ a b) (+ a b)]))\n");
+    let mut calls = String::new();
+    for i in 0..40 {
+        text.push_str(&format!(
+            "(define (f{i} x)
+               (let-syntax ([m (syntax-rules () [(_ a) (plus a {i})])])
+                 (define-syntax k (syntax-rules () [(_) (m x)]))
+                 (let loop ([j 0] [acc 0])
+                   (if (< j 2) (loop (+ j 1) (+ acc (k))) acc))))\n"
+        ));
+        calls.push_str(&format!(" (f{i} 1)"));
+    }
+    text.push_str(&format!("(apply + (list{calls}))"));
+    // Each f{i} returns 2 * (1 + i).
+    let expected: i64 = (0..40).map(|i| 2 * (1 + i)).sum();
+    assert_eq!(eval(&text), expected.to_string());
+}
+
+#[test]
+fn macros_of_an_earlier_module_work_in_every_form() {
+    let mut arena = arena();
+    assert_eq!(eval_in(&mut arena, "(define-syntax inc (syntax-rules () [(_ v) (+ v 1)]))"), Ok(Ok("#<void>".into())));
+    let text = "
+        (define (a) (inc 1))
+        (define (b) (inc 2))
+        (define (c) (let-syntax ([inc (syntax-rules () [(_ v) 'local])]) (inc 3)))
+        (define (d) (inc 4))
+        (list (a) (b) (c) (d))";
+    assert_eq!(eval_in(&mut arena, text), Ok(Ok("(2 3 local 5)".into())));
+}
+
+#[test]
+fn local_syntax_case_macros_and_labels_in_consecutive_forms() {
+    let text = "
+        (define (h1)
+          (let-syntax ([mk (lambda (stx) (syntax-case stx () [(_ n) (datum->syntax #'n 'it)]))])
+            (let ([it 7]) (mk z))))
+        (define (h2)
+          (let-syntax ([mk (lambda (stx) (syntax-case stx () [(_ n) (datum->syntax #'n 'it)]))])
+            (let ([it 8]) (mk z))))
+        (define (l1) (rg/block out (when #t (rg/break out 'one)) 'none))
+        (define (l2) (rg/block out (rg/block inner (rg/break out 'two)) 'none))
+        (list (h1) (h2) (l1) (l2))";
+    assert_eq!(eval(text), "(7 8 one two)");
+}
+
+#[test]
+fn syntax_kept_by_a_transformer_does_not_bind_in_a_later_form() {
+    // The transformer keeps an identifier from the first use, and returns it in a later form. That identifier's local binding is gone.
+    // It must not refer to the later form's own `x`.
+    let text = "
+        (define x 'top)
+        (define-syntax stash
+          (let ([saved #f])
+            (lambda (stx)
+              (syntax-case stx ()
+                [(_ id) (begin (set! saved #'id) #'id)]
+                [(_) saved]))))
+        (define (g1 x) (stash x))
+        (define (g2 x) (stash))
+        (list (g1 'local) (g2 'other))";
+    assert_eq!(eval(text), "(local top)");
 }

@@ -14,7 +14,6 @@ use ragwort_expander::{CoreForm, Engine, Expand, Forms, Host};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::Syntax;
 use ragwort_vm::objects::Module;
 use ragwort_vm::{HostDef, Intrinsic, PrinterDef};
 
@@ -197,6 +196,12 @@ struct Scan {
 }
 
 /// The next step of expanding an expression. See [`steps`]. Each call produces a [`Core`] form.
+/// Returns the items of a form after its head. The vector is reused.
+fn after_head(mut items: Vec<Stx>) -> Vec<Stx> {
+    items.remove(0);
+    items
+}
+
 pub(crate) type Ex<'a, 'gc> = ragwort_expander::Ex<'a, 'gc, Expander<'a, 'gc>>;
 
 /// A call that the step driver runs for the expander.
@@ -300,8 +305,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Declares `node`, a form from the reader. Binds its definitions, resolves its `require`s through `resolver`, and records its `provide`s.
     /// Appends the definitions and expressions it holds to `out`. `first` is the index, among the module's top-level forms, of the form at `out[0]`.
-    pub fn declare(&mut self, node: Syntax<'gc>, first: u32, out: &mut Vec<Top>, resolver: &mut dyn Resolver<'gc>) -> Result<(), ExpandError> {
-        let mut queue = vec![self.read(node)?];
+    pub fn declare(&mut self, node: Stx, first: u32, out: &mut Vec<Top>, resolver: &mut dyn Resolver<'gc>) -> Result<(), ExpandError> {
+        let mut queue = vec![self.top(node)?];
         while let Some(form) = queue.pop() {
             match self.head(form)? {
                 Head::Define(form) => {
@@ -417,11 +422,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Expands `top`, the module's top-level form with index `form`. The module must have been started.
     pub fn lower(&mut self, top: Top, form: u32) -> Result<module::Form<'gc>, ExpandError> {
         self.form = form;
+        let mark = self.engine.mark();
+        let lowered = self.lower_top(top);
+        self.engine.roll_back(&mark);
+        lowered
+    }
+
+    fn lower_top(&mut self, top: Top) -> Result<module::Form<'gc>, ExpandError> {
         match top.0 {
             TopForm::Define(slot, value) => {
-                let lambda = matches!(self.engine.tree.view(value)?, View::List(items, None) if items.first().is_some_and(|&head| {
-                    self.is_id(head) && matches!(self.resolve(head), Ok(Binding::Keyword(Keyword::Form(Form::Lambda))))
-                }));
+                let head = self.engine.tree.first(value)?;
+                let lambda = head.is_some_and(|head| self.is_id(head) && matches!(self.resolve(head), Ok(Binding::Keyword(Keyword::Form(Form::Lambda)))));
                 self.defining = if lambda {
                     Some(slot)
                 } else {
@@ -460,10 +471,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     fn head_of(&mut self, mut form: Stx) -> Result<Head, ExpandError> {
         loop {
-            let (head, alone) = match self.engine.tree.view(form)? {
-                View::Id => (form, true),
-                View::List(items, None) if items.first().is_some_and(|&head| self.is_id(head)) => (items[0], false),
-                _ => return Ok(Head::Expr(form)),
+            let (head, alone) = if self.is_id(form) {
+                (form, true)
+            } else {
+                match self.engine.tree.first(form)? {
+                    Some(head) if self.is_id(head) => (head, false),
+                    _ => return Ok(Head::Expr(form)),
+                }
             };
             form = match self.resolve(head)? {
                 Binding::Macro(macro_index) => self.expand_macro(macro_index, form)?,
@@ -564,7 +578,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Core(form) => return self.core_form(form, stx, items, tail),
                 Binding::Macro(macro_index) => return Ok(Step::Tail(Call::Expr(self.expand_macro(macro_index, stx)?))),
                 Binding::Import(import) if tail.is_none() && !self.has_keyword_args(&items[1..]) => {
-                    return Self::exprs(items[1..].to_vec(), move |this, args| {
+                    return Self::exprs(after_head(items), move |this, args| {
                         import.callable(this.engine.mc, args.len()).map_err(|error| this.import_error(error, head))?;
                         Ok(Step::Done(Core::App(Box::new(Core::Import(import)), args, this.position(stx))))
                     });
@@ -576,9 +590,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             return Err(self.error(ExpandErrorKind::BadSyntax, stx));
         }
         if self.has_keyword_args(&items[1..]) {
-            return self.keyword_call(stx, head, items[1..].to_vec());
+            return self.keyword_call(stx, head, after_head(items));
         }
-        Self::expr(head, move |_, callee| Self::exprs(items[1..].to_vec(), move |this, args| Ok(Step::Done(Core::App(Box::new(callee), args, this.position(stx))))))
+        Self::expr(head, move |_, callee| Self::exprs(after_head(items), move |this, args| Ok(Step::Done(Core::App(Box::new(callee), args, this.position(stx))))))
     }
 
     fn form(&mut self, form: Form, stx: Stx, items: Vec<Stx>, tail: Option<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {

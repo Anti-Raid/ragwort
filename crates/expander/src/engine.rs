@@ -7,7 +7,7 @@ use ragwort_front::{Position, Prim, Var};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Symbol, Symbols};
-use ragwort_types::syntax::{Abbreviation, Syntax, SyntaxContext, SyntaxMeta, SyntaxScope, SyntaxSpan};
+use ragwort_types::syntax::{Abbreviation, SyntaxContext, SyntaxMeta, SyntaxScope, SyntaxSpan};
 use ragwort_types::vector::{AnyVector, Vector, Vectors};
 use ragwort_vm::{Intrinsic, Machine, Request};
 use ragwort_vm::objects::{Module, ModuleFields};
@@ -15,7 +15,7 @@ use ragwort_vm::objects::{Module, ModuleFields};
 use crate::forms::CoreForm;
 use crate::scope::{BASE, CORE, INTERNAL, Map, Op, Scope, Set, TOP};
 use crate::table::{Ambiguous, Table};
-use crate::tree::{Stx, Tree, View};
+use crate::tree::{self, Stx, Tree, View};
 use crate::{ExpandError, ExpandErrorKind};
 
 /// The total fuel that all macro transformers of a load share. The limit stops a transformer
@@ -151,6 +151,14 @@ pub(crate) fn internal_name<'gc>(mc: &Mutation<'gc>, import: Import<'gc>) -> Val
     AnyVector::of(import.module.names(mc)).and_then(|names| names.get(mc, import.export.slot as usize)).unwrap_or(Value::FALSE)
 }
 
+/// The state of an [`Engine`] before a top-level form is expanded. See [`Engine::mark`].
+pub struct Mark {
+    tree: tree::Mark,
+    bindings: u32,
+    labels: u32,
+    macros: usize,
+}
+
 /// The binding values of the names that a module's syntax refers to, with what each name turned out to be bound to. [`Engine::seal`] creates it once the
 /// module's forms are expanded.
 pub struct Sealed<'gc> {
@@ -200,7 +208,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         }
         let keywords = keywords.iter().map(|&(name, keyword)| Ok((key(symbols.intern_str(&strings, name)?, mc), keyword))).collect::<Result<_, ragwort_types::Error>>()?;
         let abbreviations = Abbreviation::ALL.iter().map(|abbreviation| symbols.intern_str(&strings, abbreviation.name())).collect::<Result<_, _>>()?;
-        let mut tree = Tree::new(mc, abbreviations);
+        let mut tree = Tree::new(mc, abbreviations)?;
         let top = tree.scopes.set(vec![TOP])?;
         let base_set = tree.scopes.set(vec![BASE])?;
         let internal = tree.scopes.set(vec![BASE, INTERNAL])?;
@@ -300,11 +308,37 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         ExpandError { kind: kind.into(), start: span.start(), end: span.end() }
     }
 
-    /// Converts `node`, a form from the reader, into the tree and adds the `TOP` scope to it.
-    pub fn read(&mut self, node: Syntax<'gc>) -> Result<Stx, ExpandError> {
-        let span = node.span(self.mc);
-        let stx = self.tree.read(node).map_err(|error| ExpandError { kind: error.into(), start: span.start(), end: span.end() })?;
-        Ok(self.tree.with(stx, TOP, Op::Add)?)
+    /// Returns a mark of the state before a top-level form is expanded. Pass it to [`Engine::roll_back`] once the form is lowered.
+    pub fn mark(&self) -> Mark {
+        Mark { tree: self.tree.mark(), bindings: self.bindings.mark(), labels: self.labels.mark(), macros: self.macros.len() }
+    }
+
+    /// Removes what the expansion of a form made since `mark`: its nodes, scope sets, local bindings, labels and local macros, and the
+    /// cached values that refer to them. Each form's expansion state is then freed before the next form is expanded.
+    ///
+    /// Nothing made since the mark may be used afterwards. So every definition of the module must be declared before the mark.
+    /// Fresh scopes are not reused, so tables keyed by scope stay valid.
+    pub fn roll_back(&mut self, mark: &Mark) {
+        let scopes = &mark.tree.scopes;
+        self.bindings.roll_back(&mut self.tree.scopes, mark.bindings);
+        self.labels.roll_back(&mut self.tree.scopes, mark.labels);
+        self.macros.truncate(mark.macros);
+        self.macro_names.truncate(mark.macros);
+        self.macro_refs.truncate(mark.macros);
+        let macros = mark.macros as u32;
+        self.imported.retain(|_, &mut index| index < macros);
+        self.shared.retain(|_, &mut index| index < macros);
+        self.binding_values.retain(|stamp, _| !matches!(*stamp, Stamp::Own(1, index) if index >= macros));
+        self.lambda_scopes.retain(|&scope, _| scopes.keeps_scope(scope));
+        self.unwrapped.retain(|_, &mut stx| mark.tree.keeps(stx));
+        self.metas.retain(|&(set, _), _| scopes.keeps_set(set));
+        self.contexts.retain(|&set, _| scopes.keeps_set(set));
+        self.tree.roll_back(&mark.tree);
+    }
+
+    /// Adds the `TOP` scope to `form`, a form that the reader built in the tree.
+    pub fn top(&mut self, form: Stx) -> Result<Stx, ExpandError> {
+        Ok(self.tree.with(form, TOP, Op::Add)?)
     }
 
     /// Parses the require spec `spec`: a module's name, a filter around a spec, or a group of specs. A filter is `(only-in spec name ...)`,

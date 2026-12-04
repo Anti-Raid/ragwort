@@ -5,13 +5,14 @@
 //! The collector does not trace the arena values that the nodes hold. So a tree must be used and
 //! dropped within the step that created it.
 
+use ragwort_reader_scheme::Build;
 use ragwort_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::symbol::{Keyword, Symbol};
-use ragwort_types::syntax::{Syntax, SyntaxKind, SyntaxSpan};
+use ragwort_types::syntax::{Abbreviation, SyntaxSpan};
 use ragwort_types::vector::Vectors;
 
-use crate::scope::{Map, Op, Ops, Scope, Scopes, Set};
+use crate::scope::{self, Map, Op, Ops, Scope, Scopes, Set};
 
 /// A piece of syntax: the index of a node, and the scope operations pending on the node and its children.
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +37,21 @@ struct Node<'gc> {
     span: SyntaxSpan<'gc>,
 }
 
+/// The nodes and scopes that a tree held at one point. See [`Tree::mark`].
+#[derive(Clone, Copy)]
+pub struct Mark {
+    nodes: u32,
+    kids: u32,
+    pub scopes: scope::Mark,
+}
+
+impl Mark {
+    /// Returns whether `stx` existed at the mark: its node and its pending operations.
+    pub fn keeps(&self, stx: Stx) -> bool {
+        stx.node < self.nodes && self.scopes.keeps_ops(stx.ops)
+    }
+}
+
 /// The shape of a node, with its children as [`Stx`] values. `List` holds the items and the tail of an improper list.
 pub enum View<'gc> {
     Id,
@@ -43,6 +59,9 @@ pub enum View<'gc> {
     List(Vec<Stx>, Option<Stx>),
     Vector(Vec<Stx>),
 }
+
+/// The bytes charged for each entry of `Tree::origins`.
+const ORIGIN: usize = 16;
 
 pub struct Tree<'a, 'gc> {
     mc: &'a Mutation<'gc>,
@@ -56,8 +75,24 @@ pub struct Tree<'a, 'gc> {
 }
 
 impl<'a, 'gc> Tree<'a, 'gc> {
-    pub fn new(mc: &'a Mutation<'gc>, abbreviations: Vec<Symbol<'gc>>) -> Self {
-        Self { mc, nodes: ScratchVec::new(mc), kids: ScratchVec::new(mc), scopes: Scopes::new(mc), abbreviations, origins: Map::default() }
+    pub fn new(mc: &'a Mutation<'gc>, abbreviations: Vec<Symbol<'gc>>) -> Result<Self, OutOfMemory> {
+        Ok(Self { mc, nodes: ScratchVec::new(mc), kids: ScratchVec::new(mc), scopes: Scopes::new(mc)?, abbreviations, origins: Map::default() })
+    }
+
+    /// Returns a mark of the nodes and scopes so far.
+    pub fn mark(&self) -> Mark {
+        Mark { nodes: self.nodes.len() as u32, kids: self.kids.len() as u32, scopes: self.scopes.mark() }
+    }
+
+    /// Removes the nodes, sets and operations made since `mark`. Their ids can be given out again. So no [`Stx`] made since the mark may
+    /// be used afterwards.
+    pub fn roll_back(&mut self, mark: &Mark) {
+        self.nodes.truncate(mark.nodes as usize);
+        self.kids.truncate(mark.kids as usize);
+        let before = self.origins.len();
+        self.origins.retain(|&node, _| node < mark.nodes);
+        self.scopes.refund((before - self.origins.len()) * ORIGIN);
+        self.scopes.roll_back(&mark.scopes);
     }
 
     fn node(&self, stx: Stx) -> Node<'gc> {
@@ -85,7 +120,7 @@ impl<'a, 'gc> Tree<'a, 'gc> {
 
     /// Records `binding` as the origin of the identifier `id`.
     pub fn set_origin(&mut self, id: Stx, binding: Value<'gc>) -> Result<(), OutOfMemory> {
-        self.scopes.charge(size_of::<(u32, Value<'gc>)>())?;
+        self.scopes.charge(ORIGIN)?;
         self.origins.insert(id.node, binding);
         Ok(())
     }
@@ -157,74 +192,28 @@ impl<'a, 'gc> Tree<'a, 'gc> {
         })
     }
 
+    /// Returns the first item of `stx` if it is a proper list with at least one item. Only that item gets the pending operations, so this
+    /// is cheaper than [`Tree::view`].
+    pub fn first(&mut self, stx: Stx) -> Result<Option<Stx>, OutOfMemory> {
+        let Shape::List { first, len, dotted: false } = self.node(stx).shape else { return Ok(None) };
+        if len == 0 {
+            return Ok(None);
+        }
+        let mut kid = self.kids[first as usize];
+        kid.ops = self.scopes.compose(kid.ops, stx.ops)?;
+        Ok(Some(kid))
+    }
+
     fn kids_of(&mut self, stx: Stx, first: u32, len: u32) -> Result<Vec<Stx>, OutOfMemory> {
         let range = first as usize..(first + len) as usize;
         let mut kids = self.kids[range].to_vec();
+        if stx.ops == Ops::NONE {
+            return Ok(kids);
+        }
         for kid in &mut kids {
             kid.ops = self.scopes.compose(kid.ops, stx.ops)?;
         }
         Ok(kids)
-    }
-
-    /// Converts `root`, a syntax object from the reader, into nodes with empty scope sets. The
-    /// traversal uses an explicit stack, and creates the children of a node before the node.
-    pub fn read(&mut self, root: Syntax<'gc>) -> Result<Stx, OutOfMemory> {
-        enum Task<'gc> {
-            Visit(Syntax<'gc>),
-            /// Creates the list or vector of a reader node from the last `count` nodes created. If the list is dotted, the last of them is its tail.
-            Make(Syntax<'gc>, usize, bool),
-        }
-        let mc = self.mc;
-        fn part<'gc>(value: Value<'gc>) -> Task<'gc> {
-            Task::Visit(Syntax::of(value).expect("the reader wraps every part"))
-        }
-        let (mut todo, mut done) = (vec![Task::Visit(root)], Vec::new());
-        while let Some(task) = todo.pop() {
-            let node = match task {
-                Task::Visit(node) => node,
-                Task::Make(node, count, dotted) => {
-                    let items = done.split_off(done.len() - count);
-                    let (first, len) = self.parts(items)?;
-                    let shape = match node.kind(mc) {
-                        Some(SyntaxKind::Vector) => Shape::Vector { first, len },
-                        _ => Shape::List { first, len, dotted },
-                    };
-                    done.push(self.make(shape, Set::EMPTY, node.span(mc))?);
-                    continue;
-                }
-            };
-            let at = todo.len();
-            match node.kind(mc) {
-                Some(SyntaxKind::Identifier) => {
-                    let symbol = Symbol::of(node.datum(mc)).expect("identifiers are symbols");
-                    done.push(self.make(Shape::Id(symbol), Set::EMPTY, node.span(mc))?);
-                }
-                Some(SyntaxKind::List) => {
-                    let mut elements = Pairs::new(mc).elements(node.datum(mc));
-                    todo.extend(elements.by_ref().map(part));
-                    let tail = elements.rest();
-                    let dotted = tail != Value::NULL;
-                    if dotted {
-                        todo.push(part(tail));
-                    }
-                    todo.push(Task::Make(node, todo.len() - at, dotted));
-                }
-                Some(SyntaxKind::Vector) => {
-                    let vector = Vectors::new(mc).vector(node.datum(mc)).expect("vector nodes hold vectors");
-                    todo.extend((0..vector.len(mc)).filter_map(|i| vector.get(mc, i)).map(part));
-                    todo.push(Task::Make(node, todo.len() - at, false));
-                }
-                Some(SyntaxKind::Abbreviation(abbreviation)) => {
-                    let name = self.abbreviations[abbreviation as usize];
-                    done.push(self.id(name, Set::EMPTY, node.span(mc))?);
-                    // An abbreviation becomes a list of two items: its name, which is created above, and the abbreviated datum.
-                    todo.extend([part(node.datum(mc)), Task::Make(node, 2, false)]);
-                }
-                Some(SyntaxKind::Literal) | None => done.push(self.make(Shape::Datum(node.datum(mc)), Set::EMPTY, node.span(mc))?),
-            }
-            todo[at..].reverse();
-        }
-        Ok(done.pop().expect("the root's made"))
     }
 
     /// Returns the datum of `root`, without scopes and spans. The traversal uses an explicit
@@ -273,5 +262,43 @@ impl<'a, 'gc> Tree<'a, 'gc> {
             todo.extend((first..first + len).rev().map(|i| Task::Visit(self.kids[i as usize])));
         }
         Ok(done.pop().expect("the root's stripped"))
+    }
+}
+
+/// The reader builds nodes with empty scope sets straight into the tree. An abbreviation becomes a list of two items: its name and the
+/// abbreviated datum.
+impl<'gc> Build<'gc> for Tree<'_, 'gc> {
+    type Node = Stx;
+
+    fn identifier(&mut self, symbol: Symbol<'gc>, span: SyntaxSpan<'gc>) -> Result<Stx, OutOfMemory> {
+        self.id(symbol, Set::EMPTY, span)
+    }
+
+    fn literal(&mut self, value: Value<'gc>, span: SyntaxSpan<'gc>) -> Result<Stx, OutOfMemory> {
+        self.datum(value, span)
+    }
+
+    fn list(&mut self, items: &[Stx], tail: Option<Stx>, span: SyntaxSpan<'gc>) -> Result<Stx, OutOfMemory> {
+        Tree::list(self, items, tail, span)
+    }
+
+    fn vector(&mut self, items: &[Stx], span: SyntaxSpan<'gc>) -> Result<Stx, OutOfMemory> {
+        Tree::vector(self, items, span)
+    }
+
+    fn abbreviation(&mut self, abbreviation: Abbreviation, datum: Stx, span: SyntaxSpan<'gc>) -> Result<Stx, OutOfMemory> {
+        let name = self.id(self.abbreviations[abbreviation as usize], Set::EMPTY, span)?;
+        Tree::list(self, &[name, datum], None, span)
+    }
+
+    fn literal_value(&self, node: Stx) -> Option<Value<'gc>> {
+        match self.node(node).shape {
+            Shape::Datum(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn span(&self, node: Stx) -> SyntaxSpan<'gc> {
+        Tree::span(self, node)
     }
 }

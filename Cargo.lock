@@ -105,6 +105,7 @@ version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
  "ragwort-front",
+ "ragwort-reader-scheme",
  "ragwort-types",
  "ragwort-vm",
 ]

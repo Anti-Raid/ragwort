@@ -159,7 +159,7 @@ pub use lower::{LowerError, LowerErrorKind, Lowerer, NoKeyword};
 
 use ragwort_front::CompileError;
 use ragwort_front::module::{BuildError, Item, Loaded, ModuleBuilder, Resolver};
-use ragwort_reader_scheme::{ReadError, Reader};
+use ragwort_reader_scheme::{ReadError, Reading};
 use ragwort_types::gc::Mutation;
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
@@ -221,9 +221,10 @@ pub fn load<'gc>(
     let mut lowerer = Lowerer::new(mc, symbols, false)?;
     let mut items: Vec<Item<'gc>> = Vec::new();
     for session in files {
-        for node in Reader::new(mc, symbols, session)? {
+        let mut reading = Reading::new(mc, symbols, session)?;
+        while let Some(node) = reading.read(&mut lowerer.tree)? {
             let first = index(items.len())?;
-            items.extend(lowerer.declare(&mut builder, resolver, node?, first)?);
+            items.extend(lowerer.declare(&mut builder, resolver, node, first)?);
         }
     }
     builder.provide_items(mc).map_err(BuildError::from)?;

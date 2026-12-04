@@ -19,7 +19,7 @@ use ragwort_front::{Backend, CompileError, Core};
 use ragwort_front::module::{self, Item, Loaded, ModuleBuilder, NoModules, Resolver};
 use ragwort_types::gc::Value;
 use ragwort_native::{LowerError, Lowerer};
-use ragwort_reader_scheme::{ReadError, Reader};
+use ragwort_reader_scheme::{ReadError, Reading};
 pub use ragwort_scheme::library_of;
 use ragwort_scheme::{ExpandError, Expander, Top};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory};
@@ -260,19 +260,22 @@ fn load_from<'gc>(
     let mut tops = Vec::new();
     for (file_index, file) in source.files.iter().enumerate() {
         *at = Some(file_index);
-        for node in Reader::new(mc, symbols, file.session)? {
-            let node = node?;
-            let first = u32::try_from(forms.len()).map_err(|_| OutOfMemory)?;
-            match file.language {
-                Language::Scheme => {
+        let mut reading = Reading::new(mc, symbols, file.session)?;
+        match file.language {
+            Language::Scheme => {
+                while let Some(node) = reading.read(&mut expander.tree)? {
+                    let first = u32::try_from(forms.len()).map_err(|_| OutOfMemory)?;
                     expander.declare(node, first, &mut tops, resolver)?;
                     forms.extend(tops.drain(..).map(|top| (file_index, Form::Scheme(top))));
                 }
-                Language::Native => {
-                    let lowerer = match &mut lowerer {
-                        Some(lowerer) => lowerer,
-                        None => lowerer.insert(Lowerer::new(mc, symbols, source.internals)?),
-                    };
+            }
+            Language::Native => {
+                let lowerer = match &mut lowerer {
+                    Some(lowerer) => lowerer,
+                    None => lowerer.insert(Lowerer::new(mc, symbols, source.internals)?),
+                };
+                while let Some(node) = reading.read(&mut lowerer.tree)? {
+                    let first = u32::try_from(forms.len()).map_err(|_| OutOfMemory)?;
                     let items = lowerer.declare(expander.builder(), resolver, node, first)?;
                     forms.extend(items.into_iter().map(|item| (file_index, Form::Native(item))));
                 }

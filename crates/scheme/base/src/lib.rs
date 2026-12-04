@@ -95,7 +95,7 @@ mod tests;
 
 use ragwort_front::CompileError;
 use ragwort_front::module::{Loaded, Resolver};
-use ragwort_reader_scheme::{ReadError, Reader};
+use ragwort_reader_scheme::{ReadError, Reading};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
@@ -165,9 +165,10 @@ pub fn load<'gc>(
     let mut tops = Vec::new();
     let mut declared = Vec::new();
     for session in files {
-        for node in Reader::new(mc, symbols, session)? {
+        let mut reading = Reading::new(mc, symbols, session)?;
+        while let Some(node) = reading.read(&mut expander.tree)? {
             let first = u32::try_from(tops.len()).map_err(|_| OutOfMemory)?;
-            expander.declare(node?, first, &mut declared, resolver)?;
+            expander.declare(node, first, &mut declared, resolver)?;
             tops.append(&mut declared);
         }
     }

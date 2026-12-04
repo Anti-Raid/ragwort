@@ -13,7 +13,7 @@ use ragwort_types::Error;
 use ragwort_types::gc::{Mutation, OutOfMemory, Value};
 use ragwort_types::string::chars;
 use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::{Syntax, SyntaxSpan};
+use ragwort_types::syntax::SyntaxSpan;
 use ragwort_vm::structs::TypeFlags;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,11 +323,12 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
     /// A form is one item, except in two cases. A `%define-syntax` has no item. A `%begin` has the items of its forms.
     ///
     /// An item refers to module-level bindings by name: the names that it defines, requires, provides and uses. The module builder resolves those names.
-    pub fn declare(&mut self, builder: &mut ModuleBuilder<'gc>, resolver: &mut dyn Resolver<'gc>, node: Syntax<'gc>, first: u32) -> Result<Vec<Item<'gc>>, LowerError> {
+    pub fn declare(&mut self, builder: &mut ModuleBuilder<'gc>, resolver: &mut dyn Resolver<'gc>, node: Stx, first: u32) -> Result<Vec<Item<'gc>>, LowerError> {
         // The expander works on the module's builder until the form is lowered.
         std::mem::swap(&mut self.engine.module, builder);
         let items = self.declare_form(resolver, node, first);
         std::mem::swap(&mut self.engine.module, builder);
+        self.engine.tree.scopes.forget_results();
         items
     }
 
@@ -345,10 +346,10 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
         sealed
     }
 
-    fn declare_form(&mut self, resolver: &mut dyn Resolver<'gc>, node: Syntax<'gc>, first: u32) -> Result<Vec<Item<'gc>>, LowerError> {
+    fn declare_form(&mut self, resolver: &mut dyn Resolver<'gc>, node: Stx, first: u32) -> Result<Vec<Item<'gc>>, LowerError> {
         let mc = self.engine.mc;
         // Every definition of the form is bound before any expression of the form is lowered. So the definitions that one macro use makes can refer to each other.
-        let mut queue = vec![self.read(node)?];
+        let mut queue = vec![self.top(node)?];
         let mut scanned = Vec::new();
         while let Some(form) = queue.pop() {
             let index = self.index(first, scanned.len(), form)?;
@@ -430,10 +431,13 @@ impl<'a, 'gc> Lowerer<'a, 'gc> {
     /// an expression. Macro uses at the head of `form` are expanded first.
     fn head(&mut self, mut form: Stx) -> Result<Head, ExpandError> {
         loop {
-            let (head, alone) = match self.engine.tree.view(form)? {
-                View::Id => (form, true),
-                View::List(items, None) if items.first().is_some_and(|&head| self.is_id(head)) => (items[0], false),
-                _ => return Ok(Head::Expr(form)),
+            let (head, alone) = if self.is_id(form) {
+                (form, true)
+            } else {
+                match self.engine.tree.first(form)? {
+                    Some(head) if self.is_id(head) => (head, false),
+                    _ => return Ok(Head::Expr(form)),
+                }
             };
             form = match self.resolve(head)? {
                 Binding::Macro(macro_index) => self.expand_macro(macro_index, form)?,

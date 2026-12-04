@@ -7,7 +7,8 @@ use crate::gc::{Charge, Mutation, OutOfMemory};
 mod tests;
 
 /// A vector stored outside the arena, for scratch space within one step, such as a reader's open lists.
-/// Its capacity is charged to the arena's budget while it lives. It cannot outlive the step, and no collection runs during a step. So it
+/// Its capacity is charged to the arena's budget while it lives. A small vector doubles when it grows. Past [`ScratchVec::DOUBLING`] bytes,
+/// it grows by an eighth, so a large vector holds little spare room. It cannot outlive the step, and no collection runs during a step. So it
 /// can hold `'gc` values without being traced.
 pub struct ScratchVec<'gc, T> {
     items: Vec<T>,
@@ -15,6 +16,9 @@ pub struct ScratchVec<'gc, T> {
 }
 
 impl<'gc, T> ScratchVec<'gc, T> {
+    /// The size in bytes up to which a vector doubles when it grows.
+    pub const DOUBLING: usize = 1 << 20;
+
     pub fn new(mc: &Mutation<'gc>) -> Self {
         Self { items: Vec::new(), charge: mc.charge() }
     }
@@ -30,7 +34,13 @@ impl<'gc, T> ScratchVec<'gc, T> {
 
     #[cold]
     fn grow(&mut self, needed: usize) -> Result<(), OutOfMemory> {
-        let cap = needed.max(self.items.capacity() * 2).max(4);
+        let capacity = self.items.capacity();
+        let growth = if capacity.saturating_mul(size_of::<T>()) < Self::DOUBLING {
+            capacity
+        } else {
+            capacity / 8
+        };
+        let cap = needed.max(capacity + growth).max(4);
         let bytes = cap.saturating_mul(size_of::<T>());
         self.charge.grow(bytes.saturating_sub(self.charge.bytes()))?;
         self.items.reserve_exact(cap - self.items.len());
@@ -53,6 +63,16 @@ impl<'gc, T> ScratchVec<'gc, T> {
     {
         self.reserve(additional)?;
         self.items.resize(self.items.len() + additional, value);
+        Ok(())
+    }
+
+    /// Appends a copy of each of `items`. Fails as an allocation does if the budget cannot cover the growth.
+    pub fn extend_from_slice(&mut self, items: &[T]) -> Result<(), OutOfMemory>
+    where
+        T: Clone,
+    {
+        self.reserve(items.len())?;
+        self.items.extend_from_slice(items);
         Ok(())
     }
 
