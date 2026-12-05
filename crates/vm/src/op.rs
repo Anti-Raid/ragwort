@@ -300,6 +300,8 @@ pub struct Clause {
 pub struct Clauses {
     list: Box<[Clause]>,
     counts: Box<[u32]>,
+    /// The register slot of the return link. See [`crate::frame::link_slot_of_clauses`].
+    link: u8,
 }
 
 impl Clauses {
@@ -320,7 +322,13 @@ impl Clauses {
             let first = list.iter().position(|clause| clause.arity != Shape::NONE && Shape::of(clause.arity).takes(count));
             counts.push(first.and_then(|index| u32::try_from(index).ok()).unwrap_or(Self::NO_CLAUSE));
         }
-        Clauses { list, counts: counts.into_boxed_slice() }
+        let link = crate::frame::link_slot_of_clauses(list.iter().map(|clause| clause.arity));
+        Clauses { list, counts: counts.into_boxed_slice(), link }
+    }
+
+    /// Returns the register slot of the return link: past the parameters of the widest clause.
+    pub fn link(&self) -> u8 {
+        self.link
     }
 
     /// Returns the clauses, in the order they are tried.

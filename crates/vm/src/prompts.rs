@@ -13,7 +13,7 @@ use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_types::pair::{Pair, Pairs};
 
 use crate::Fault;
-use crate::objects::{Continuation, ContinuationFields, Frames, FramesFields, Prompt, PromptFields, Tag, Task, TaskFields, Winder};
+use crate::objects::{Closure, Continuation, ContinuationFields, Frames, FramesFields, Prompt, PromptFields, Tag, Task, TaskFields, Winder};
 use crate::segments::promote;
 
 /// The kind of a continuation that `call-with-composable-continuation` makes. See [`Continuation`].
@@ -41,8 +41,8 @@ pub(crate) const fn default_tag<'gc>() -> Value<'gc> {
 /// Pushes a delimited prompt for `tag` with the specified abort `handler` onto the metacontinuation,
 /// saving the active continuation and starting an empty continuation chain for the prompt's body.
 pub(crate) fn push<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'gc>, handler: Value<'gc>) -> Result<(), Fault> {
-    let prompt = Prompt::new(mc, tag, handler, task.chain(mc), task.attachments(mc), task.winders(mc))?;
-    task.set_prompts(mc, Pairs::new(mc).cons(Value::object(mc, prompt), task.prompts(mc))?.value(mc));
+    let prompt = Prompt::new(mc, tag, handler, task.chain(mc), task.attachments(mc), task.winders(mc), task.prompts(mc))?;
+    task.set_prompts(mc, Value::object(mc, prompt));
     empty(mc, task);
     Ok(())
 }
@@ -50,9 +50,9 @@ pub(crate) fn push<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'gc>
 /// Pops the topmost prompt and reinstates its continuation when the active continuation chain
 /// exhausts. Returns `Ok(false)` if no prompts remain, indicating the task has completed.
 pub(crate) fn pop<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<bool, Fault> {
-    let Some(cell) = Pair::of(task.prompts(mc)) else { return Ok(false) };
-    restore(mc, task, prompt(mc, cell.head(mc))?);
-    task.set_prompts(mc, cell.tail(mc));
+    let Some(innermost) = task.prompts(mc).downcast::<Prompt>(mc) else { return Ok(false) };
+    restore(mc, task, innermost);
+    task.set_prompts(mc, innermost.next(mc));
     Ok(true)
 }
 
@@ -72,6 +72,28 @@ pub(crate) fn abort<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'gc
             Ok(None)
         }
     }
+}
+
+/// Aborts to the nearest prompt matching `tag`, as [`abort`] does, if that runs no winder and the prompt's handler is a closure.
+/// Returns the handler, or `None` with nothing changed. No winder runs when neither the task nor any prompt above the target has
+/// an active winder.
+pub(crate) fn try_abort<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'gc>) -> Result<Option<Gc<'gc, Closure>>, Fault> {
+    if task.winders(mc) != Value::NULL || tag_of(mc, tag).is_err() {
+        return Ok(None);
+    }
+    for entry in each(mc, task.prompts(mc)) {
+        let (prompt, under) = entry?;
+        if prompt.tag(mc) == tag {
+            let Some(handler) = prompt.handler(mc).downcast::<Closure>(mc) else { return Ok(None) };
+            restore(mc, task, prompt);
+            task.set_prompts(mc, under);
+            return Ok(Some(handler));
+        }
+        if prompt.winders(mc) != Value::NULL {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// Captures the delimited continuation up to the nearest prompt matching `tag` as a continuation of `kind`. Promotes captured
@@ -141,8 +163,8 @@ pub(crate) fn try_exit<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuatio
     if continuation.kind(mc) != EXIT || task.winders(mc) != Value::NULL {
         return Ok(false);
     }
-    let Some(cell) = Pair::of(task.prompts(mc)) else { return Ok(false) };
-    if prompt(mc, cell.head(mc))?.tag(mc) != continuation.prompts(mc) {
+    let Some(innermost) = task.prompts(mc).downcast::<Prompt>(mc) else { return Ok(false) };
+    if innermost.tag(mc) != continuation.prompts(mc) {
         return Ok(false);
     }
     pop(mc, task)
@@ -163,7 +185,7 @@ pub(crate) fn exit_tag<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuatio
 /// Composes continuation `continuation` on top of the current continuation. Preserves the active continuation in
 /// an untagged prompt unless the current continuation is already empty (such as in tail position under
 /// a prompt).
-pub(crate) fn compose<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuation: Gc<'gc, Continuation>) -> Result<(), Fault> {
+pub(crate) fn compose_continuation<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuation: Gc<'gc, Continuation>) -> Result<(), Fault> {
     if continuation.kind(mc) == EXIT {
         return Err(Fault::WrongType);
     }
@@ -199,13 +221,13 @@ pub(crate) fn clear_to_default<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> 
 /// Jumps to `continuation`, an escape continuation, if that needs nothing but installing its chain, marks and winders. Returns
 /// whether it did. The jump is that simple when no prompt is above the nearest default prompt, in the task or in the continuation,
 /// and the task has the continuation's winders. Then no winder runs and no prompt changes, as [`clear_to_default`] and
-/// [`compose`] would find.
+/// [`compose_continuation`] would find.
 pub(crate) fn try_escape<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, continuation: Gc<'gc, Continuation>) -> Result<bool, Fault> {
     if !is_escape(continuation.kind(mc)) || continuation.prompts(mc) != Value::NULL || continuation.winders(mc) != task.winders(mc) {
         return Ok(false);
     }
-    if let Some(cell) = Pair::of(task.prompts(mc))
-        && prompt(mc, cell.head(mc))?.tag(mc) != default_tag()
+    if let Some(innermost) = task.prompts(mc).downcast::<Prompt>(mc)
+        && innermost.tag(mc) != default_tag()
     {
         return Ok(false);
     }
@@ -382,10 +404,6 @@ pub(crate) fn install<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, chain: Value
     task.set_winders(mc, winders);
 }
 
-fn prompt<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Gc<'gc, Prompt>, Fault> {
-    value.downcast::<Prompt>(mc).ok_or(Fault::Malformed)
-}
-
 /// Returns the prompts in the list `prompts`, innermost first.
 pub(crate) fn each<'m, 'gc>(mc: &'m Mutation<'gc>, prompts: Value<'gc>) -> Prompts<'m, 'gc> {
     Prompts { mc, at: prompts }
@@ -401,9 +419,15 @@ impl<'gc> Iterator for Prompts<'_, 'gc> {
     type Item = Result<(Gc<'gc, Prompt>, Value<'gc>), Fault>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let cell = Pair::of(self.at)?;
-        self.at = cell.tail(self.mc);
-        Some(prompt(self.mc, cell.head(self.mc)).map(|prompt| (prompt, self.at)))
+        if self.at == Value::NULL {
+            return None;
+        }
+        let Some(prompt) = self.at.downcast::<Prompt>(self.mc) else {
+            self.at = Value::NULL;
+            return Some(Err(Fault::Malformed));
+        };
+        self.at = prompt.next(self.mc);
+        Some(Ok((prompt, self.at)))
     }
 }
 
@@ -417,12 +441,12 @@ fn gather<'gc>(mc: &Mutation<'gc>, mut from: Value<'gc>, stop: Value<'gc>, winds
     Ok(())
 }
 
-/// Constructs a Scheme list prepending `prompts` (innermost first) onto the tail list `under`.
+/// Links copies of `prompts` (innermost first) on top of the prompts `under`. Each prompt is copied, because its `next` changes.
 fn list<'gc>(mc: &Mutation<'gc>, prompts: &[Gc<'gc, Prompt>], under: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let pairs = Pairs::new(mc);
     let mut list = under;
     for &prompt in prompts.iter().rev() {
-        list = pairs.cons(Value::object(mc, prompt), list)?.value(mc);
+        let copy = Prompt::new(mc, prompt.tag(mc), prompt.handler(mc), prompt.chain(mc), prompt.attachments(mc), prompt.winders(mc), list)?;
+        list = Value::object(mc, copy);
     }
     Ok(list)
 }

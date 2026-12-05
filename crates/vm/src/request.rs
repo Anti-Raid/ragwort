@@ -56,7 +56,7 @@ named! {
         /// `(compose k v ...)`: composes continuation `k` directly onto the current continuation and delivers
         /// values `v ...` to it, bypassing the `before` winders normally executed when invoking `k` as a
         /// procedure.
-        Compose = "compose",
+        ComposeContinuation = "compose-continuation",
         /// `(call/cc f)`: captures the escape continuation up to the nearest default prompt and calls `(f
         /// k)`. Invoking `k` replaces the current continuation up to the default prompt after executing
         /// intervening `after` and `before` winders.
@@ -127,7 +127,7 @@ impl Request {
             Request::WithMark | Request::CallWithPrompt => AtLeast(3),
             Request::Capture | Request::ResumeError | Request::Reset => Exactly(2),
             Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::Close => Exactly(1),
-            Request::Abort | Request::Resume | Request::TryResume | Request::Compose | Request::Collect => AtLeast(1),
+            Request::Abort | Request::Resume | Request::TryResume | Request::ComposeContinuation | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
             Request::KeywordApply => AtLeast(4),
             Request::DebugInfo => Range { min: 2, max: 3 },
@@ -148,7 +148,7 @@ impl Request {
             Request::Apply
             | Request::Collect
             | Request::Abort
-            | Request::Compose
+            | Request::ComposeContinuation
             | Request::CallCc
             | Request::CallEc
             | Request::CallOneShot
@@ -207,8 +207,8 @@ impl Request {
                 let continuation = prompts::capture(mc, task, prompts::default_tag(), kind, one_shot)?;
                 Then::Call(procedure, outer.pass(&[continuation])?)
             }
-            Request::Compose => {
-                prompts::compose(mc, task, args.get(mc, 0)?.downcast::<Continuation>(mc).ok_or(Fault::WrongType)?)?;
+            Request::ComposeContinuation => {
+                prompts::compose_continuation(mc, task, args.get(mc, 0)?.downcast::<Continuation>(mc).ok_or(Fault::WrongType)?)?;
                 args.skip(mc, 1)?.returned(mc)?
             }
             Request::Raise => Then::Raise(args.get(mc, 0)?),

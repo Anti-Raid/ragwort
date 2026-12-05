@@ -291,11 +291,9 @@ pub(crate) fn capture<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, first: Optio
         // A task that is waiting for the coroutine it resumed may be parked. Its frames are then on its segment, above every record on its chain.
         complete = parked(mc, task, &mut entries) && calls(mc, task.chain(mc), &mut entries);
         let mut prompts = task.prompts(mc);
-        while let Some(cell) = Pair::of(prompts).filter(|_| complete) {
-            if let Some(prompt) = cell.head(mc).downcast::<Prompt>(mc) {
-                complete = calls(mc, prompt.chain(mc), &mut entries);
-            }
-            prompts = cell.tail(mc);
+        while let Some(prompt) = prompts.downcast::<Prompt>(mc).filter(|_| complete) {
+            complete = calls(mc, prompt.chain(mc), &mut entries);
+            prompts = prompt.next(mc);
         }
         running = coroutine::of(mc, task.resumer(mc));
         tasks += 1;

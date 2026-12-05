@@ -113,7 +113,7 @@ pub fn link_slot(arity: i64) -> u8 {
 /// parameters of the widest clause, so every clause finds it at the same place.
 pub fn link_slot_of_code<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<u8, Fault> {
     let Some(clauses) = clauses_of(mc, code)? else { return Ok(link_slot(code.arity(mc))) };
-    Ok(link_slot_of_clauses(clauses.list().iter().map(|clause| clause.arity)))
+    Ok(clauses.link())
 }
 
 /// Returns the register slot of the return [`Link`] for code whose clauses have the encoded arities `arities`. It is past the

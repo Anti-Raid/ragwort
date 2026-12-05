@@ -90,7 +90,9 @@ objects! {
         next: Value,
     }
     /// A delimited continuation prompt, represented as a frame in the metacontinuation (modeled after Racket CS). `chain`, `attachments`, and `winders` preserve the outer continuation to which the prompt eventually returns, isolating it from the prompt body. An abort targeting `tag` transfers control to `handler`. Prompts pushed by composable continuations to resume execution at their call site carry no prompt tag (storing void).
-    pub struct Prompt { tag: Value, handler: Value, chain: Value, attachments: Value, winders: Value }
+    ///
+    /// `next` is the prompt under this one, or the empty list. A task's prompts are linked this way, innermost first.
+    pub struct Prompt { tag: Value, handler: Value, chain: Value, attachments: Value, winders: Value, next: Value }
     /// A continuation prompt tag used for delimited control. `name` holds the optional name passed to `make-continuation-prompt-tag`, or void.
     pub struct Tag { name: Value }
     /// A language's printer, held as a constant by the code of an interpolated string. See [`crate::printer`].

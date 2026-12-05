@@ -37,7 +37,7 @@ pub(crate) enum Kind {
     /// prompt, passing values `b`.
     Escape,
     /// Composes continuation `a` on top of the current continuation, passing values `b`.
-    Compose,
+    ComposeContinuation,
     /// Value `a` was raised without a handler, and all intervening `after` thunks have finished running.
     Uncaught,
     /// Value `b` was raised, and the `after` thunks up to the guard that catches it have run. Cuts the chain at that guard.
@@ -58,7 +58,7 @@ impl Kind {
         Kind::Winds,
         Kind::Abort,
         Kind::Escape,
-        Kind::Compose,
+        Kind::ComposeContinuation,
         Kind::Uncaught,
         Kind::Catch,
         Kind::Receive,
@@ -102,7 +102,7 @@ impl<'gc> Outer<'_, 'gc> {
                 None => self.native(second.downcast::<Native>(mc).ok_or(Fault::Malformed)?)?,
             },
             Kind::Abort => self.abort_now(first, Passed::list(second))?,
-            Kind::Escape | Kind::Compose => self.go_now(first, kind == Kind::Escape, Passed::list(second))?,
+            Kind::Escape | Kind::ComposeContinuation => self.go_now(first, kind == Kind::Escape, Passed::list(second))?,
             Kind::Uncaught => Then::Uncaught(first, true),
             Kind::Catch => {
                 let found = self.catcher()?.ok_or(Fault::Malformed)?;
@@ -294,7 +294,7 @@ impl<'gc> Outer<'_, 'gc> {
             let same = from.iter().rev().zip(to.iter().rev()).take_while(|(left, right)| left.0 == right.0).count();
             (winds_todo(mc, &from[..from.len() - same], &to[..to.len() - same])?, Kind::Escape)
         } else {
-            (winds_todo(mc, &[], &to)?, Kind::Compose)
+            (winds_todo(mc, &[], &to)?, Kind::ComposeContinuation)
         };
         if todo == Value::NULL {
             return self.go_now(Value::object(mc, continuation), kind == Kind::Escape, args);
@@ -309,7 +309,7 @@ impl<'gc> Outer<'_, 'gc> {
         if escape {
             prompts::clear_to_default(mc, task)?;
         }
-        prompts::compose(mc, task, continuation.downcast::<Continuation>(mc).ok_or(Fault::Malformed)?)?;
+        prompts::compose_continuation(mc, task, continuation.downcast::<Continuation>(mc).ok_or(Fault::Malformed)?)?;
         args.returned(mc)
     }
 }

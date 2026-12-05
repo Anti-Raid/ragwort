@@ -306,6 +306,20 @@ fn folds_and_tests_over_lists() {
 }
 
 #[test]
+fn compose_calls_the_last_procedure_first_and_passes_every_value_on() {
+    let add1 = "(define (add1 x) (+ x 1)) (define (double x) (* x 2))";
+    assert_eq!(eval(&format!("{add1} (list ((compose add1 double) 5) ((compose double add1) 5) ((compose add1 double add1 double) 1))")), "(11 12 7)");
+    // Several arguments go to the last procedure. Several values go on to the next one.
+    assert_eq!(eval("((compose list +) 1 2 3)"), "(6)");
+    assert_eq!(eval("((compose list (lambda (a b) (values b a))) 1 2)"), "(2 1)");
+    assert_eq!(eval("((compose (lambda (a b c) (list c b a)) (lambda (x) (values x (* x 2) (* x 3))) +) 1 1)"), "(6 4 2)");
+    assert_eq!(eval("(call-with-values (lambda () ((compose) 1 2)) list)"), "(1 2)");
+    assert_eq!(eval("(list ((compose car) '(1 2)) (eq? (compose car) car) (procedure? (compose car cdr)))"), "(1 #t #t)");
+    // A procedure that does not take the values fails as a call with them would.
+    assert_eq!(eval_in(&mut arena(), "((compose (lambda (x) x) (lambda () (values 1 2))))"), Ok(Err(Fault::Arity)));
+}
+
+#[test]
 fn prelude_procedures() {
     assert_eq!(eval("(+ 1 2 3)"), "6");
     assert_eq!(eval("(apply + 1 2 '(3 4))"), "10");
@@ -3565,6 +3579,9 @@ mod arity;
 
 #[path = "dot.rs"]
 mod dot;
+
+#[path = "prompts.rs"]
+mod prompts;
 
 #[path = "prims.rs"]
 mod prims;

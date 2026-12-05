@@ -29,6 +29,22 @@
 (define call-with-values
   (lambda (producer consumer)
     (rg/req receive consumer producer)))
+; `(compose f g h)` returns a procedure that calls `h` with its arguments, then `g` with the values of `h`, then `f` with the values
+; of `g`, as in Racket. With no procedures it returns `values`, and with one it returns that procedure.
+(define compose
+  (letrec ((two (lambda (f g)
+                  (case-lambda
+                    ((x) (rg/req receive f (lambda () (g x))))
+                    (args (rg/req receive f (lambda () (rg/req apply g args)))))))
+           (all (lambda (procedures)
+                  (if (rg/intr null? (rg/intr cdr procedures))
+                      (rg/intr car procedures)
+                      (two (rg/intr car procedures) (all (rg/intr cdr procedures)))))))
+    (case-lambda
+      (() values)
+      ((f) f)
+      ((f g) (two f g))
+      (procedures (all procedures)))))
 (define keyword? (lambda (x) (rg/intr keyword? x)))
 (define keyword->string (lambda (k) (rg/intr keyword->string k)))
 (define string->keyword (lambda (s) (rg/intr string->keyword s)))

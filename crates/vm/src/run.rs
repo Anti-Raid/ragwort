@@ -565,6 +565,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// - A close or reset of a coroutine that has ended completes here.
     /// - `(call/cc f)`, `(call/ec f)` and `(call/1cc f)` with a closure `f` capture the continuation and call `f`. See
     ///   [`Run::capture`].
+    /// - `(call-with-prompt tag handler f)` with a closure `f` pushes its prompt and calls `f`. See [`Run::prompt_call`].
+    /// - An abort that runs no winder calls the handler of its prompt. See [`Run::abort_call`].
     ///
     /// Kept out of line. Inlined into the instruction loop, it made every plain call measurably slower.
     #[inline(never)]
@@ -591,6 +593,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 None => return Err(Exit::Request { base, args, request, spread, tail }),
             },
             Request::CallCc | Request::CallEc | Request::CallOneShot if !spread && args == 1 => return self.capture(base, request, tail),
+            Request::CallWithPrompt if !spread && args == 3 => return self.prompt_call(base, tail),
+            Request::Abort if !spread && (1..=MAX_PARAMS + 1).contains(&args) => return self.abort_call(base, args, tail),
             Request::Resume | Request::Yield if !spread => return self.switch_task(base, args, request, tail),
             Request::Close | Request::Reset if !spread => match self.ended(base, args, request) {
                 Some(value) => {
@@ -630,13 +634,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let exit = Exit::Request { base, args: 1, request, spread: false, tail };
         let procedure = frame.get(base);
         let Some(closure) = procedure.downcast::<Closure>(mc) else { return Err(exit) };
-        let (end, link) = if tail {
-            (self.fp, Link::of(frame.get(self.link)).ok_or(Fault::Malformed)?)
-        } else if base > self.link {
-            (self.fp + usize::from(base), Link::to(self.pc, base))
-        } else {
-            return Err(Fault::Malformed.into());
-        };
+        let (end, link) = self.bottom_call(base, tail)?;
         if end > self.limit {
             return Err(exit);
         }
@@ -678,6 +676,77 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
         let bottom = Link { tail, ..Link::BOTTOM }.value().ok_or(Fault::Malformed)?;
         self.enter(callee, at, closure, Call { base, argc: 1, rest: Value::NULL }, bottom)
+    }
+
+    /// Returns where the frames below a request at register `base` end, and the link that returns to them. A request in tail
+    /// position replaces its frame, so the frames end below it.
+    fn bottom_call(&self, base: u8, tail: bool) -> Result<(usize, Link), Exit<'gc>> {
+        if tail {
+            Ok((self.fp, Link::of(self.cx.frame.get(self.link)).ok_or(Fault::Malformed)?))
+        } else if base > self.link {
+            Ok((self.fp + usize::from(base), Link::to(self.pc, base)))
+        } else {
+            Err(Fault::Malformed.into())
+        }
+    }
+
+    /// Runs `(call-with-prompt tag handler f)` with `tag` in register `base`, without leaving the loop. The frames below the call go
+    /// to the task's chain, as for [`Run::capture`]. The prompt saves that chain, as [`prompts::push`] does, and `f` is called with no
+    /// arguments as the new bottom frame. Its return pops the prompt in [`Run::underflow`].
+    ///
+    /// A procedure that is not a closure, a tag that is not a prompt tag, or a call frame that does not fit in the segment exits to the
+    /// outer loop before anything changes. The outer loop raises the error, or makes room.
+    #[inline(never)]
+    fn prompt_call(&mut self, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
+        let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
+        let exit = Exit::Request { base, args: 3, request: Request::CallWithPrompt, spread: false, tail };
+        let (tag, handler, procedure) = (frame.get(base), frame.get(base + 1), frame.get(base + 2));
+        let Some(closure) = procedure.downcast::<Closure>(mc) else { return Err(exit) };
+        if prompts::tag_of(mc, tag).is_err() {
+            return Err(exit);
+        }
+        let (end, link) = self.bottom_call(base, tail)?;
+        if end > self.limit {
+            return Err(exit);
+        }
+        segments::reify_running(mc, self.stack, task, end, link)?;
+        prompts::push(mc, task, tag, handler)?;
+        let callee = self.stack.frame(mc, end).ok_or(Fault::Malformed)?;
+        callee.set(CLOSURE, procedure);
+        if mc.step_due() {
+            self.cx.fuel.pause();
+        }
+        let bottom = Link { tail, ..Link::BOTTOM }.value().ok_or(Fault::Malformed)?;
+        self.enter(callee, end, closure, Call { base, argc: 0, rest: Value::NULL }, bottom)
+    }
+
+    /// Runs `(abort tag value ...)` with `tag` in register `base` and `args` registers in all, without leaving the loop, if
+    /// [`prompts::try_abort`] can make the abort. The handler of the prompt is then called with the values as the new bottom frame,
+    /// at the stack's base. Every frame from there up belongs to the continuation that the abort discards.
+    ///
+    /// Any other abort exits to the outer loop before anything changes: one that runs winders, one to the root default prompt, one
+    /// whose prompt has no closure as its handler, and one that fails.
+    #[inline(never)]
+    fn abort_call(&mut self, base: u8, args: u8, tail: bool) -> Result<(), Exit<'gc>> {
+        let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
+        let exit = Exit::Request { base, args, request: Request::Abort, spread: false, tail };
+        if task.park_base(mc) != 0 {
+            return Err(exit);
+        }
+        let Some(handler) = prompts::try_abort(mc, task, frame.get(base))? else { return Err(exit) };
+        let at = self.stack.base();
+        let callee = self.stack.frame(mc, at).ok_or(Fault::Malformed)?;
+        // The callee's registers are at or below the values. So each value is read before a write can reach it.
+        let argc = args - 1;
+        for index in 0..argc {
+            callee.set(ARGS + index, frame.get(base + 1 + index));
+        }
+        callee.set(CLOSURE, Value::object(mc, handler));
+        if mc.step_due() {
+            self.cx.fuel.pause();
+        }
+        let bottom = Link::BOTTOM.value().ok_or(Fault::Malformed)?;
+        self.enter(callee, at, handler, Call { base, argc, rest: Value::NULL }, bottom)
     }
 
     /// Runs a `co/resume` or `co/yield` request at register `base` without leaving the loop. The running task parks in place, and the
@@ -1289,8 +1358,14 @@ impl<'gc> Recent<'gc> {
                 return Ok(*loaded);
             }
         }
-        let (ops, constants, link) = load(mc, code)?;
-        let loaded = Loaded { code, ops, constants, variables: variables(mc, code), link, clauses: frame::clauses_of(mc, code)? };
+        let ops = code.ops(mc).ok_or(Fault::Malformed)?;
+        let constants = Constants::of(code.constants(mc)).ok_or(Fault::Malformed)?;
+        let clauses = frame::clauses_of(mc, code)?;
+        let link = match clauses {
+            Some(clauses) => clauses.link(),
+            None => frame::link_slot(code.arity(mc)),
+        };
+        let loaded = Loaded { code, ops, constants, variables: variables(mc, code), link, clauses };
         self.loaded = [Some(loaded), self.loaded[0]];
         Ok(loaded)
     }
