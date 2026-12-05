@@ -12,7 +12,7 @@ fn pair<'gc>(mc: &Mutation<'gc>, car: Value<'gc>, cdr: Value<'gc>) -> Result<Val
 }
 
 /// Grows root 0's list until an allocation fails.
-fn grow_until_full(arena: &mut Arena) -> Result<(), OutOfMemory> {
+fn grow_until_full(arena: &mut Arena) -> Result<(), StepError> {
     arena.step(|mc| {
         while let Ok(list) = pair(mc, Value::NULL, mc.root(0)) {
             mc.set_root(0, list);
@@ -23,7 +23,8 @@ fn grow_until_full(arena: &mut Arena) -> Result<(), OutOfMemory> {
 #[test]
 fn the_limit_fails_the_step_and_the_arena_recovers() {
     let mut arena = Arena::new(1 << 20, 1);
-    assert_eq!(grow_until_full(&mut arena), Err(OutOfMemory));
+    // The list fills the heap, so the step's failure is fatal.
+    assert_eq!(grow_until_full(&mut arena), Err(StepError::OutOfMemoryCollectionFailed));
     assert!(arena.peak() <= arena.limit(), "peak {} over {}", arena.peak(), arena.limit());
     assert!(arena.committed_bytes() <= 1 << 20);
     // The work that the step did before it failed is kept: the list is still there.
@@ -94,7 +95,14 @@ fn charges_count_until_dropped() {
     assert_eq!(arena.used(), used);
     // A failed charge fails the step, as a failed allocation does.
     let result = arena.step(|mc| mc.charge().grow(2 << 20));
-    assert_eq!(result, Err(OutOfMemory));
+    assert_eq!(result, Err(StepError::OutOfMemory));
+    // The heap has room, but never enough for that charge. Its retry fails again, and that failure is fatal.
+    let result = arena.step(|mc| mc.charge().grow(2 << 20));
+    assert_eq!(result, Err(StepError::OutOfMemoryCollectionFailed));
+    // A step that succeeds clears the failure.
+    arena.step(|mc| mc.charge().grow(100).map(drop)).unwrap().unwrap();
+    let result = arena.step(|mc| mc.charge().grow(2 << 20));
+    assert_eq!(result, Err(StepError::OutOfMemory));
 }
 
 #[test]
@@ -175,11 +183,16 @@ fn injected_failures_fail_the_picked_allocation() {
         }
     });
     assert_eq!(arena.pages_bytes(), pages);
-    // A step that fails and is retried many times does not waste memory.
-    for _ in 0..2000 {
+    // A step that fails and is retried many times does not waste memory. A failure right after a failed step is fatal.
+    for retry in 0..2000 {
         arena.fail_after(Some(50));
         let result = arena.step(|mc| (0..100).try_for_each(|_| pair(mc, Value::NULL, Value::NULL).map(drop)));
-        assert_eq!(result, Err(OutOfMemory));
+        let expected = if retry == 0 {
+            StepError::OutOfMemory
+        } else {
+            StepError::OutOfMemoryCollectionFailed
+        };
+        assert_eq!(result, Err(expected));
     }
     assert!(arena.pages_bytes() <= 1 << 20, "{} bytes of pages", arena.pages_bytes());
     arena.fail_after(None);
@@ -502,7 +515,7 @@ fn a_step_fails_once_live_data_leaves_a_full_collection_too_little_room() {
     assert!(arena.live_bytes() > limit / 2, "{} live of {limit}", arena.live_bytes());
     assert!(arena.collections().0 < 100, "{:?} collections", arena.collections());
     // Each further step fails too, before its body runs, until the host drops the list. Then a step runs again.
-    assert_eq!(arena.step(|_| panic!("a starved arena runs no step")), Err(OutOfMemory));
+    assert_eq!(arena.step(|_| panic!("a starved arena runs no step")), Err(StepError::OutOfMemoryCollectionFailed));
     arena.mutate(|mc| mc.set_root(0, Value::NULL));
     assert_eq!(arena.step(|mc| pair(mc, Value::NULL, Value::NULL).map(drop)), Ok(Ok(())));
 }

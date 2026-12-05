@@ -514,7 +514,7 @@ fn model_fuzz() {
                     });
                     let got = match result {
                         Ok(Ok(got)) => got,
-                        Ok(Err(Error::OutOfMemory)) | Err(OutOfMemory) => {
+                        Ok(Err(Error::OutOfMemory)) | Err(StepError::OutOfMemory | StepError::OutOfMemoryCollectionFailed) => {
                             ooms += 1;
                             continue;
                         }

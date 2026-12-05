@@ -370,6 +370,18 @@ type Brand<'gc> = PhantomData<Cell<&'gc ()>>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OutOfMemory;
 
+/// Why [`Arena::step`] failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepError {
+    /// An allocation of the step failed. A full collection ran after it, so the step can be tried again. An interpreter runs the
+    /// failed instruction again.
+    OutOfMemory,
+    /// A full collection did not make enough room. Either live data fills the heap, or an allocation failed again in the step after
+    /// a failed one. The step may not have run. Trying it again fails the same way after another full collection, unless the host
+    /// dropped some of its values first. A host should treat it as fatal for the arena.
+    OutOfMemoryCollectionFailed,
+}
+
 /// The error type of string and number operations.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -1685,6 +1697,8 @@ struct Meta {
     last_work: Cell<usize>,
     /// Whether the last full collection that the reserve forced left too little memory free. See [`STARVED_FREE`].
     starved: Cell<bool>,
+    /// Whether the last step failed an allocation. See [`Arena::step`].
+    failed_last: Cell<bool>,
     /// The bytes of collector work that no one has paid for yet. See [`Mutation::take_collector_work`].
     unpaid: Cell<usize>,
     collections: Cell<u64>,
@@ -1824,7 +1838,7 @@ const STEP_MUL: usize = 2;
 const MAX_PACE: usize = 16;
 /// A full collection that the reserve forces must leave at least the limit divided by this free. Otherwise the live data nearly
 /// fills the heap, and each collection would trace the whole heap to free room for a few allocations. The arena is then starved,
-/// and steps fail with [`OutOfMemory`]. See [`Arena::step`]. At 8, a 64 MiB heap must have 8 MiB free: the default reserve and 4 MiB
+/// and steps fail with [`StepError::OutOfMemoryCollectionFailed`]. See [`Arena::step`]. At 8, a 64 MiB heap must have 8 MiB free: the default reserve and 4 MiB
 /// past it. Near the limit, failing early is better than running slowly.
 const STARVED_FREE: usize = 8;
 /// The most dead host values, and the most dead frozen values, that are freed after one step.
@@ -1913,6 +1927,7 @@ impl Arena {
             cycle_work: Cell::new(0),
             last_work: Cell::new(0),
             starved: Cell::new(false),
+            failed_last: Cell::new(false),
             unpaid: Cell::new(0),
             collections: Cell::new(0),
             minors: Cell::new(0),
@@ -2022,21 +2037,25 @@ impl Arena {
     /// values is freed after each step.
     ///
     /// If `body` drew on the reserve, a full collection runs instead. If that collection leaves too little memory free, the arena is
-    /// starved. The next step then runs a full collection first, and fails without running its body unless that collection leaves
-    /// enough free. A program whose live data fills the heap would otherwise run a full collection every few allocations and never
+    /// starved. The next step then runs a full collection first, and fails with [`StepError::OutOfMemoryCollectionFailed`] without
+    /// running its body unless that collection leaves enough free. A program whose live data fills the heap would otherwise run a full collection every few allocations and never
     /// end. A host that drops some of its values can step again. Too little is less than an eighth of the limit.
     ///
     /// If an allocation failed,
     /// even one that `body` then did without, the result is dropped, a full collection runs, and the
-    /// step fails. Everything `body` did before the failure stays done, so the caller continues from
-    /// there. An interpreter, for example, runs the failed instruction again.
-    pub fn step<R>(&mut self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, OutOfMemory> {
+    /// step fails with [`StepError::OutOfMemory`]. Everything `body` did before the failure stays done, so the caller continues from
+    /// there. An interpreter, for example, runs the failed instruction again. The step fails with
+    /// [`StepError::OutOfMemoryCollectionFailed`] instead if the collection leaves the arena starved, or if the step before it failed
+    /// an allocation too. A retry after a full collection that fails again would fail the same way each time.
+    pub fn step<R>(&mut self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, StepError> {
         if self.meta.starved.get() {
             self.collect();
             self.meta.starved.set(self.meta.short_of_free());
             if self.meta.starved.get() {
-                return Err(OutOfMemory);
+                return Err(StepError::OutOfMemoryCollectionFailed);
             }
+            // The host dropped some of its values. A failed allocation can be tried again.
+            self.meta.failed_last.set(false);
         }
         self.meta.budget.clear_failed();
         let before = self.meta.made();
@@ -2044,8 +2063,14 @@ impl Arena {
         if self.meta.budget.failed() {
             drop(result);
             self.collect();
-            return Err(OutOfMemory);
+            self.meta.starved.set(self.meta.short_of_free());
+            // A step after a failed one starts after a full collection. If it fails again, the allocation cannot be made.
+            if self.meta.failed_last.replace(true) || self.meta.starved.get() {
+                return Err(StepError::OutOfMemoryCollectionFailed);
+            }
+            return Err(StepError::OutOfMemory);
         }
+        self.meta.failed_last.set(false);
         if self.meta.budget.due() {
             self.collect();
             self.meta.starved.set(self.meta.short_of_free());

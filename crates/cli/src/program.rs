@@ -46,7 +46,7 @@ use ragwort_modules_core::{Error, Located, Source, library_of, load_with, scheme
 use ragwort_printer_scheme::{Mode, render, to_string};
 use ragwort_reader_scheme::{ErrorKind, Reader};
 use ragwort_types::gc::image::{LoadError, SaveError};
-use ragwort_types::gc::{Arena, Gc, Mutation, REGION, Root, Value, ValueRoot};
+use ragwort_types::gc::{Arena, Gc, Mutation, REGION, Root, StepError, Value, ValueRoot};
 use ragwort_types::pair::Pairs;
 use ragwort_types::string::{Strings, chars, from_str};
 use ragwort_types::symbol::{Symbol, Symbols};
@@ -63,6 +63,8 @@ pub const HEAP: usize = REGION;
 /// The maximum length, in bytes, of the text shown for a result or a raised value.
 const SHOWN: usize = 1 << 16;
 const OUT_OF_MEMORY: &str = "out of memory";
+/// The message of a step that failed because live data fills the heap. See [`StepError::OutOfMemoryCollectionFailed`].
+const HEAP_FULL: &str = "out of memory: live data fills the heap";
 
 /// A file of a module: its path and its text.
 struct SourceFile {
@@ -464,7 +466,8 @@ fn run(arena: &mut Arena, machine: &mut Option<Machine>, thunk: &ValueRoot, mut 
             Ran::Failed(message) => Some(Err(message)),
         });
         match step {
-            Err(_) => return Err(format!("error: {OUT_OF_MEMORY}")),
+            Err(StepError::OutOfMemory) => return Err(format!("error: {OUT_OF_MEMORY}")),
+            Err(StepError::OutOfMemoryCollectionFailed) => return Err(format!("error: {HEAP_FULL}")),
             Ok(None) => {}
             Ok(Some(Err(message))) => return Err(message),
             Ok(Some(Ok(text))) => {

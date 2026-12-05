@@ -148,7 +148,8 @@ fn finish(arena: &mut Arena, mut machine: Machine) -> Result<(Vec<i64>, usize), 
                 Outcome::Paused => None,
                 Outcome::Yielded(_) | Outcome::Deferred(_) => unreachable!(),
             })
-        })??;
+        })
+        .map_err(|_| Fault::OutOfMemory)??;
         if let Some(values) = done {
             return Ok((values, runs));
         }

@@ -455,7 +455,7 @@ fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str) -> Result<(),
                 Ok(Ok(true)) => break,
                 Ok(Ok(false)) => {}
                 Ok(Err(fault)) => return Err(BuildError::Raised { library, fault }),
-                Err(OutOfMemory) => return Err(BuildError::OutOfMemory),
+                Err(_) => return Err(BuildError::OutOfMemory),
             }
         }
         earlier = machine.ok();

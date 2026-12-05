@@ -1,5 +1,5 @@
 use super::*;
-use crate::gc::{Arena, objects};
+use crate::gc::{Arena, StepError, objects};
 
 objects! {
     kind Kind;
@@ -185,7 +185,7 @@ fn failed_growth_leaves_the_vector_as_it_was() {
     });
     arena.fail_after(Some(0));
     let result = arena.step(|mc| words(mc).reserve(mc, 1 << 16));
-    assert!(matches!(result, Err(OutOfMemory) | Ok(Err(OutOfMemory))));
+    assert!(matches!(result, Err(StepError::OutOfMemory) | Ok(Err(OutOfMemory))));
     arena.fail_after(None);
     arena.mutate(|mc| assert_eq!(words(mc).iter(mc).collect::<Vec<_>>(), [0, 1, 2, 3]));
 }

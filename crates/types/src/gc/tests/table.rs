@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::gc::{Arena, objects};
+use crate::gc::{Arena, StepError, objects};
 
 objects! {
     kind Types;
@@ -279,7 +279,7 @@ fn failures_leave_the_table_as_it_was() {
             let t = table::<Strong>(mc, 0);
             t.insert(mc, hash(6, u64::MAX), |k| Ok::<_, OutOfMemory>(k == fix(6)), fix(6), fix(6)).map(drop)
         });
-        assert!(matches!(result, Err(OutOfMemory) | Ok(Err(OutOfMemory))), "{fail}: {result:?}");
+        assert!(matches!(result, Err(StepError::OutOfMemory | StepError::OutOfMemoryCollectionFailed) | Ok(Err(OutOfMemory))), "{fail}: {result:?}");
         arena.fail_after(None);
         arena.mutate(|mc| {
             let t = table::<Strong>(mc, 0);
