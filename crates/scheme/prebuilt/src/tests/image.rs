@@ -1,5 +1,5 @@
 use ragwort_front::module::Resolver;
-use ragwort_modules_core::{File, Language, Source};
+use ragwort_modules_core::Source;
 use ragwort_types::gc::{Arena, Gc, Value};
 use ragwort_types::syntax::SyntaxSession;
 use ragwort_vm::{MIN_SEGMENT, Machine, Outcome};
@@ -34,7 +34,7 @@ fn program(text: &str) -> String {
         let (symbols, libraries) = load(mc).unwrap();
         assert!(libraries.thunks.is_empty());
         let session = SyntaxSession::new(mc, text).unwrap();
-        let files = [File { language: Language::Scheme, session: &session }];
+        let files = [&session];
         let source = Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let mut resolver = Loaded(&libraries.modules);
         let loaded = ragwort_modules_core::load(mc, symbols, &source, &mut resolver).unwrap();

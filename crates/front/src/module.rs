@@ -39,8 +39,11 @@ const MAX_TEXT: usize = 64;
 /// Maximum length of a rest-argument list generated during inlining, where each element introduces a nested `cons`.
 const MAX_REST: usize = 16;
 
-/// The language tag of a macro whose output is made of core forms. A module of any language can use such a macro. See [`Export::transformer`].
-pub const CORE: u8 = 0;
+/// Returns whether a definition named `name` is private: whether its name starts with `%`. `all-defined-out` and `all-var-defined-out` leave
+/// out a private definition. The module can still export it by name.
+pub fn is_private_name(name: &str) -> bool {
+    name.starts_with('%')
+}
 
 /// The export table of a compiled module, mapping public export names to their export descriptors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -201,7 +204,7 @@ pub struct Export {
     /// Type definition metadata associated with this export when it represents a struct constructor or type name.
     pub structure: Option<Box<StructDef>>,
     /// Set if the export is a macro. The slot then holds the macro's transformer, which is not a value that code can refer to. The number is
-    /// the tag of the language that the macro's output is in. A module can use the macro if the tag is [`CORE`] or the tag of the module's own language.
+    /// the tag of the language that the macro's output is in. A module can use the macro if the tag is the tag of the module's own language.
     pub transformer: Option<u8>,
 }
 
@@ -1738,6 +1741,8 @@ pub struct ModuleBuilder<'gc> {
     declared: HashMap<u32, Declared>,
     /// Pending exports from declared [`Item::Provide`]s. [`ModuleBuilder::provide_items`] applies them.
     provides: Vec<Provide<'gc>>,
+    /// The external names that exports leave out, each with whether an export had it. See [`ModuleBuilder::except`].
+    excepted: Vec<(Box<str>, bool)>,
     /// The macros that the module defines by name, keyed by the bits of the name's symbol. Each entry is the slot that holds the transformer, and the tag of the macro's language.
     macros: HashMap<u64, (u32, u8)>,
     /// The macros that the module does not bind by name, keyed by the slot that holds the transformer. The value is the tag of the macro's language.
@@ -1814,6 +1819,7 @@ impl<'gc> ModuleBuilder<'gc> {
             enums: HashMap::default(),
             declared: HashMap::default(),
             provides: Vec::new(),
+            excepted: Vec::new(),
             macros: HashMap::default(),
             private_macros: HashMap::default(),
             presets: Vec::new(),
@@ -2101,11 +2107,26 @@ impl<'gc> ModuleBuilder<'gc> {
     }
 
     fn provide_as(&mut self, external: &str, provided: Provided<'gc>) -> Result<(), ModuleError> {
+        if let Some(entry) = self.excepted.iter_mut().find(|(name, _)| **name == *external) {
+            entry.1 = true;
+            return Ok(());
+        }
         if self.exports.iter().any(|(name, _)| **name == *external) {
             return Err(ModuleError::Duplicate);
         }
         self.exports.push((external.into(), provided));
         Ok(())
+    }
+
+    /// Leaves out the exports named `names` until [`ModuleBuilder::end_except`] is called. This is what `except-out` does. A name is an
+    /// external name, the name that another module would see.
+    pub fn except(&mut self, names: Vec<String>) {
+        self.excepted = names.into_iter().map(|name| (name.into_boxed_str(), false)).collect();
+    }
+
+    /// Stops leaving out the names of [`ModuleBuilder::except`]. Returns the index in those names of the first one that no export had.
+    pub fn end_except(&mut self) -> Option<usize> {
+        std::mem::take(&mut self.excepted).iter().position(|&(_, used)| !used)
     }
 
     /// Exports all identifiers defined by the struct form associated with `constructor`.
@@ -2141,7 +2162,8 @@ impl<'gc> ModuleBuilder<'gc> {
     }
 
     /// Exports every variable that the module defines by name, under its own name. Unlike [`ModuleBuilder::provide_all`], it exports no macro. So the
-    /// module keeps the transformers of its macros only if something else makes another module able to reach them.
+    /// module keeps the transformers of its macros only if something else makes another module able to reach them. A name that starts with
+    /// `%` is private and left out. See [`is_private_name`].
     pub fn provide_all_variables(&mut self, mc: &Mutation<'gc>) -> Result<(), ModuleError> {
         let strings = Strings::new(mc);
         let mut public = Vec::new();
@@ -2153,12 +2175,15 @@ impl<'gc> ModuleBuilder<'gc> {
         for (slot, name) in public {
             let symbol = Symbol::of(name).expect("variables are named by symbols");
             let external: String = chars(&strings, symbol.name(mc)).collect();
-            self.provide_as(&external, Provided::Variable(slot))?;
+            if !is_private_name(&external) {
+                self.provide_as(&external, Provided::Variable(slot))?;
+            }
         }
         Ok(())
     }
 
-    /// Exports every variable and every macro that the module defines by name, under its own name.
+    /// Exports every variable and every macro that the module defines by name, under its own name. A name that starts with `%` is private and
+    /// left out. See [`is_private_name`].
     pub fn provide_all(&mut self, mc: &Mutation<'gc>) -> Result<(), ModuleError> {
         let strings = Strings::new(mc);
         let public = self.names.iter().enumerate().filter(|&(slot, name)| match self.macros.get(&name.to_bits()) {
@@ -2168,7 +2193,9 @@ impl<'gc> ModuleBuilder<'gc> {
         for name in public.map(|(_, &name)| name).collect::<Vec<_>>() {
             let symbol = Symbol::of(name).expect("variables are named by symbols");
             let external: String = chars(&strings, symbol.name(mc)).collect();
-            self.provide(&external, name)?;
+            if !is_private_name(&external) {
+                self.provide(&external, name)?;
+            }
         }
         Ok(())
     }

@@ -11,7 +11,7 @@
 //! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
 //! // Once, when the program starts:
-//! let libraries = Libraries::build(&Languages, &[&QUEUE], 64 << 20)?;
+//! let libraries = Libraries::build(&SchemeLoader, &[&QUEUE], 64 << 20)?;
 //! // In each new arena:
 //! let shelf = arena.mutate(|mc| libraries.start(mc))?;
 //! // To compile code in the arena: a resolver that loads what the code requires.

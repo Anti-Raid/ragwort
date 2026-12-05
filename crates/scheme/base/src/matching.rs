@@ -378,7 +378,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
     /// enum start the clauses. Returns `None` otherwise.
     ///
     /// The first clauses whose patterns are variants of the enum are grouped by variant, in order. The code is
-    /// `(%switch (variant-index target 'enum) clauses-of-0 clauses-of-1 ... #:else (rest))`, which jumps by a table. A variant without
+    /// `(switch (variant-index target 'enum) clauses-of-0 clauses-of-1 ... #:else (rest))`, which jumps by a table. A variant without
     /// clauses gets `(rest)`. When the clauses of a variant fail, `rest` tries the clauses after the grouped ones. The clauses of other
     /// variants in between would fail anyway: each starts with a test of its variant, which has no side effects.
     fn dispatch(&mut self, target: Temp, parsed: &[(Vec<Step>, Body)], none: Stx) -> Result<Option<Stx>, ExpandError> {

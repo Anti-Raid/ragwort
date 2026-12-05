@@ -1,11 +1,10 @@
-//! The core forms: the forms of native ragwort, which the expander of every language can expand.
+//! The core forms, which the expander of every language can expand.
 //!
-//! A macro written in native ragwort expands to core forms. Because every front end expands them, such a macro can be used from any
-//! language. The parts of a core form are expressions of the language that the form is in, so a use of the macro can pass it
-//! expressions of its own language.
+//! A language maps its keywords to core forms, such as Scheme's `rg/intr` to [`CoreForm::Intrinsic`]. The parts of a core form are
+//! expressions of the language that the form is in.
 //!
-//! A program can name a core form only if its language says so. Native ragwort does. In other languages, an identifier refers to a
-//! core form only if a macro from native ragwort introduced it.
+//! Each core form also has an internal name, such as `intrinsic`. A program cannot refer to a core form by that name. Only an identifier
+//! that the expander makes with [`crate::engine::Engine::core_form_id`] refers to it.
 
 use ragwort_front::steps::Step;
 use ragwort_front::{Arg, CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var, keyword};
@@ -19,125 +18,66 @@ use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
-/// A core form. [`CoreForm::NAMED`] gives the name of each.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoreForm {
-    Quote,
-    If,
-    Let,
-    LetStar,
-    Letrec,
-    Set,
-    Lambda,
-    App,
-    /// `(%intrinsic name arg ...)`: calls the intrinsic or makes the request `name`.
-    Intrinsic,
-    /// `(%apply-intrinsic name arg ... list)`: as `%intrinsic`, with the elements of `list` as the last arguments.
-    ApplyIntrinsic,
-    /// `(rg/intr name arg ...)`: calls the intrinsic `name`, such as `car`. A request or a
-    /// [compiler-only](ragwort_vm::Intrinsic::is_compiler_only) intrinsic is unknown to it.
-    OnlyIntrinsic,
-    /// `(rg/intr/apply name arg ... list)`: as `rg/intr`, with the elements of `list` as the last arguments.
-    ApplyOnlyIntrinsic,
-    /// `(rg/req name arg ...)`: makes the request `name`, such as `apply` or `call/cc`. An intrinsic is unknown to it.
-    Request,
-    /// `(rg/req/apply name arg ... list)`: as `rg/req`, with the elements of `list` as the last arguments.
-    ApplyRequest,
-    /// `(%call-host name arg ...)` or `(rg/host name arg ...)`: calls the host function `name`, one of those the module was loaded with.
-    CallHost,
-    /// A table of keys and values, which the reader writes for `{key value ...}`.
-    Table,
-    /// A string joined from parts, which the reader writes for `#~"text {part}"`.
-    Interpolate,
-    /// `(%dot object name ...)`: reads a field of a table or a struct, and then a field of that, and so on. The reader writes it
-    /// for `object.name`. See [`dot`].
-    Dot,
-    Loop,
-    Block,
-    Break,
-    Continue,
-    Guard,
-    Switch,
-    /// `%guard/no-traceback`.
-    GuardQuiet,
-    Begin,
-    CaseLambda,
-    Define,
-    DefineSyntax,
-    Struct,
-    Enum,
-    Require,
-    Provide,
-    SyntaxCase,
-    Syntax,
-    SyntaxRules,
-    /// `...` in a pattern or a template.
-    Ellipsis,
-    /// `_` in a pattern.
-    Underscore,
-    /// A form that the reader has an abbreviation for, but that is not a core form, such as `quasiquote`.
-    Unsupported,
+ragwort_types::named! {
+    /// A core form. Each has an internal name, which [`Engine::core_form_id`](crate::engine::Engine::core_form_id) gives an identifier.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CoreForm {
+        Quote = "quote",
+        If = "if",
+        Let = "let",
+        LetStar = "let*",
+        Letrec = "letrec",
+        Set = "set!",
+        Lambda = "lambda",
+        App = "app",
+        /// `(rg/intr name arg ...)`: calls the intrinsic `name`, such as `car`. A request or a
+        /// [compiler-only](ragwort_vm::Intrinsic::is_compiler_only) intrinsic is unknown to it.
+        Intrinsic = "intrinsic",
+        /// `(rg/intr/apply name arg ... list)`: as `rg/intr`, with the elements of `list` as the last arguments.
+        ApplyIntrinsic = "apply-intrinsic",
+        /// `(rg/req name arg ...)`: makes the request `name`, such as `apply` or `call/cc`. An intrinsic is unknown to it.
+        Request = "request",
+        /// `(rg/req/apply name arg ... list)`: as `rg/req`, with the elements of `list` as the last arguments.
+        ApplyRequest = "apply-request",
+        /// `(rg/host name arg ...)`: calls the host function `name`, one of those the module was loaded with.
+        CallHost = "call-host",
+        /// A table of keys and values, which the reader writes for `{key value ...}`.
+        Table = "table",
+        /// A string joined from parts, which the reader writes for `#~"text {part}"`.
+        Interpolate = "interpolate",
+        /// `(rg/dot object name ...)`: reads a field of a table or a struct, and then a field of that, and so on. The reader writes it
+        /// for `object.name`. See [`dot`].
+        Dot = "dot",
+        Loop = "loop",
+        Block = "block",
+        Break = "break",
+        Continue = "continue",
+        Guard = "guard",
+        Switch = "switch",
+        /// A guard that records no traceback.
+        GuardQuiet = "guard/no-traceback",
+        Begin = "begin",
+        CaseLambda = "case-lambda",
+        Define = "define",
+        DefineSyntax = "define-syntax",
+        Struct = "struct",
+        Enum = "enum",
+        Require = "require",
+        Provide = "provide",
+        SyntaxCase = "syntax-case",
+        Syntax = "syntax",
+        SyntaxRules = "syntax-rules",
+        /// `...` in a pattern or a template.
+        Ellipsis = "...",
+        /// `_` in a pattern.
+        Underscore = "_",
+    }
 }
 
 impl CoreForm {
-    /// The names of the core forms. `quote` and `syntax` are the forms that the reader's `'` and `#'` stand for.
-    pub const NAMED: [(&'static str, CoreForm); 49] = [
-        ("%switch", CoreForm::Switch),
-        ("%struct", CoreForm::Struct),
-        ("%enum", CoreForm::Enum),
-        ("%quote", CoreForm::Quote),
-        ("%if", CoreForm::If),
-        ("%let", CoreForm::Let),
-        ("%let*", CoreForm::LetStar),
-        ("%letrec", CoreForm::Letrec),
-        ("%set!", CoreForm::Set),
-        ("%define", CoreForm::Define),
-        ("%require", CoreForm::Require),
-        ("%provide", CoreForm::Provide),
-        ("%lambda", CoreForm::Lambda),
-        ("%app", CoreForm::App),
-        ("%intrinsic", CoreForm::Intrinsic),
-        ("%apply-intrinsic", CoreForm::ApplyIntrinsic),
-        ("%call-host", CoreForm::CallHost),
-        ("%loop", CoreForm::Loop),
-        ("%block", CoreForm::Block),
-        ("%break", CoreForm::Break),
-        ("%continue", CoreForm::Continue),
-        ("%guard", CoreForm::Guard),
-        ("%guard/no-traceback", CoreForm::GuardQuiet),
-        ("%begin", CoreForm::Begin),
-        ("%table", CoreForm::Table),
-        ("%string-interpolate", CoreForm::Interpolate),
-        ("%dot", CoreForm::Dot),
-        // The reader writes these names for `{key value ...}` and `object.name`, in native code as in Scheme.
-        ("rg/table", CoreForm::Table),
-        ("rg/dot", CoreForm::Dot),
-        // The forms that call primitives.
-        ("rg/intr", CoreForm::OnlyIntrinsic),
-        ("rg/intr/apply", CoreForm::ApplyOnlyIntrinsic),
-        ("rg/req", CoreForm::Request),
-        ("rg/req/apply", CoreForm::ApplyRequest),
-        ("rg/host", CoreForm::CallHost),
-        ("%case-lambda", CoreForm::CaseLambda),
-        ("%define-syntax", CoreForm::DefineSyntax),
-        ("%syntax-case", CoreForm::SyntaxCase),
-        ("%syntax", CoreForm::Syntax),
-        ("%syntax-rules", CoreForm::SyntaxRules),
-        ("...", CoreForm::Ellipsis),
-        ("_", CoreForm::Underscore),
-        ("quote", CoreForm::Quote),
-        ("syntax", CoreForm::Syntax),
-        ("quasiquote", CoreForm::Unsupported),
-        ("unquote", CoreForm::Unsupported),
-        ("unquote-splicing", CoreForm::Unsupported),
-        ("quasisyntax", CoreForm::Unsupported),
-        ("unsyntax", CoreForm::Unsupported),
-        ("unsyntax-splicing", CoreForm::Unsupported),
-    ];
-
-    /// Returns the core form named `name`.
-    pub fn named(name: &str) -> Option<Self> {
-        Self::NAMED.iter().find(|(known, _)| *known == name).map(|&(_, form)| form)
+    /// Returns the index of the form in [`CoreForm::ALL`].
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&form| form == self).expect("every form is in ALL")
     }
 }
 
@@ -174,10 +114,9 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 let args = args.to_vec();
                 Self::expr(callee, move |_, callee| Self::exprs(args, move |this, args| Ok(Step::Done(Core::App(Box::new(callee), args, this.position(stx))))))
             }
-            (CoreForm::Intrinsic, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false, Primitives::Any),
-            (CoreForm::OnlyIntrinsic, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false, Primitives::Intrinsics),
+            (CoreForm::Intrinsic, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false, Primitives::Intrinsics),
             (CoreForm::Request, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false, Primitives::Requests),
-            // `(%table (key value ...))` makes a table of the keys and values, each of which is an expression. The reader writes `rg/table` for `{key value ...}`.
+            // `(table (key value ...))` makes a table of the keys and values, each of which is an expression. The reader writes `rg/table` for `{key value ...}`.
             (CoreForm::Table, &[entries]) => {
                 let entries = self.proper(entries)?;
                 if entries.len() % 2 != 0 {
@@ -185,7 +124,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 }
                 Self::exprs(entries, move |this, entries| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(ragwort_vm::Intrinsic::MakeTableOf), entries, this.position(stx)))))
             }
-            // `(%string-interpolate (part ...))` joins the parts into a string. Each part is an expression. The printer of the module's language writes
+            // `(interpolate (part ...))` joins the parts into a string. Each part is an expression. The printer of the module's language writes
             // a part that is not a string. The reader writes it for `#~"text {part}"`.
             (CoreForm::Interpolate, &[parts]) => {
                 let parts = self.proper(parts)?;
@@ -196,12 +135,11 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(ragwort_vm::Intrinsic::StringInterpolate), operands, this.position(stx))))
                 })
             }
-            (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Any),
-            (CoreForm::ApplyOnlyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Intrinsics),
+            (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Intrinsics),
             (CoreForm::ApplyRequest, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Requests),
             (CoreForm::CallHost, &[name, ref args @ ..]) => call_host(self, stx, name, args.to_vec()),
-            // `(%loop name body ...)` runs its body again and again. `(%break name)` leaves the loop of that name, and `(%continue name)` starts its next round.
-            // `(%block name body ...)` evaluates its body once. `(%break name value)` leaves the block of that name with the value.
+            // `(loop name body ...)` runs its body again and again. `(break name)` leaves the loop of that name, and `(continue name)` starts its next round.
+            // `(block name body ...)` evaluates its body once. `(break name value)` leaves the block of that name with the value.
             (CoreForm::Loop | CoreForm::Block, &[name, ref body @ ..]) if !body.is_empty() => {
                 if !self.is_id(name) {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
@@ -230,8 +168,8 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     _ => Ok(Step::Done(Core::Continue(label, span))),
                 }
             }
-            // `(%guard name body handler)` evaluates `body`. If `body` raises a value, the guard evaluates `handler` instead, with `name` bound to the value.
-            // `(%guard/no-traceback name body handler)` does not record a traceback for a value it catches.
+            // `(guard name body handler)` evaluates `body`. If `body` raises a value, the guard evaluates `handler` instead, with `name` bound to the value.
+            // `(guard/no-traceback name body handler)` does not record a traceback for a value it catches.
             (CoreForm::Guard | CoreForm::GuardQuiet, &[name, body, handler]) => {
                 if !self.is_id(name) {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
@@ -245,7 +183,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     Self::expr(handler, move |_, handler| Ok(Step::Done(Core::Guard(Box::new(Guard { var, body, handler, traced })))))
                 })
             }
-            // `(%switch index arm ... #:else default)` evaluates `index`. If it is the fixnum `k`, and there are more than `k` arms, the
+            // `(switch index arm ... #:else default)` evaluates `index`. If it is the fixnum `k`, and there are more than `k` arms, the
             // switch evaluates arm `k`. Otherwise it evaluates `default`, which is `#<void>` if left out. It is a `Core::Switch`, which the
             // compiler always turns into a jump by a table.
             (CoreForm::Switch, &[index, ref rest @ ..]) => {
@@ -279,11 +217,10 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
             (CoreForm::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
             (CoreForm::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
             (CoreForm::CaseLambda, clauses) => {
-                let lambda = self.core_id("%lambda", stx)?;
+                let lambda = self.core_form_id(CoreForm::Lambda, stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)
             }
             (CoreForm::SyntaxRules, &[literals, ref rules @ ..]) => Ok(Step::Tail(Call::Expr(syntax_rules(self, stx, literals, rules)?))),
-            (CoreForm::Unsupported, _) => Err(self.error(ExpandErrorKind::Unsupported, stx)),
             _ => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
         }
     }
@@ -327,9 +264,9 @@ enum Wrap<'gc> {
     None,
     Loop(Var),
     Block(Var),
-    /// A `%let` of the bindings, or a `%letrec` if the flag is set.
+    /// A `let` of the bindings, or a `letrec` if the flag is set.
     Let(Vec<(Var, Core<'gc>)>, bool),
-    /// Nested `%let`s of one binding each, outermost first.
+    /// Nested `let`s of one binding each, outermost first.
     Lets(Vec<(Var, Core<'gc>)>),
     /// A lambda with `params` positional parameters. `vars` holds them, followed by the rest parameter if there is one.
     Lambda { stx: Stx, vars: Vec<Var>, params: usize },
@@ -396,7 +333,7 @@ fn locals<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, ids: &[Stx]) -> Result<Ve
     Ok(vars)
 }
 
-/// Expands a `%let`, or a `%letrec` if `recursive` is true.
+/// Expands a `let`, or a `letrec` if `recursive` is true.
 fn binding<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, recursive: bool, stx: Stx, binds: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if body.is_empty() {
         return Err(this.error(ExpandErrorKind::BadSyntax, stx));
@@ -414,7 +351,7 @@ fn binding<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, recursive: bool, stx: St
     }
     this.distinct(&ids)?;
     let body = this.scoped(&body, scope)?;
-    // The names of a `%letrec` are in scope in its inits. The names of a `%let` are in scope only in its body.
+    // The names of a `letrec` are in scope in its inits. The names of a `let` are in scope only in its body.
     if recursive {
         let vars = locals(this, &ids)?;
         let inits = this.scoped(&inits, scope)?;
@@ -426,7 +363,7 @@ fn binding<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, recursive: bool, stx: St
     })
 }
 
-/// The state of expanding a `%let*`. `left` holds the bindings that are not expanded yet. `scopes` holds the scope of each name bound so far, and `lets` holds the variable and the expanded init of each.
+/// The state of expanding a `let*`. `left` holds the bindings that are not expanded yet. `scopes` holds the scope of each name bound so far, and `lets` holds the variable and the expanded init of each.
 struct Sequential<'gc> {
     binds: Stx,
     left: std::vec::IntoIter<Stx>,
@@ -435,7 +372,7 @@ struct Sequential<'gc> {
     body: Vec<Stx>,
 }
 
-/// Expands a `%let*` to nested `%let`s of one binding each, so each init can refer to the names bound before it.
+/// Expands a `let*` to nested `let`s of one binding each, so each init can refer to the names bound before it.
 fn sequential<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, binds: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if body.is_empty() {
         return Err(this.error(ExpandErrorKind::BadSyntax, stx));
@@ -472,7 +409,7 @@ fn sequential_from<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, mut sequential: 
     })
 }
 
-/// The parsed formals of a `%lambda`. `params`, `names` and `defaults` are parallel: entry `i`
+/// The parsed formals of a `lambda`. `params`, `names` and `defaults` are parallel: entry `i`
 /// describes parameter `i`, its name, and its default if it has one. `rest` is the rest parameter.
 struct Formals<'gc> {
     params: Vec<keyword::Param<'gc>>,
@@ -481,7 +418,7 @@ struct Formals<'gc> {
     rest: Option<Stx>,
 }
 
-/// Parses `formals`, the parameter list of a `%lambda`, which has the syntax of Racket's `lambda`. A parameter is a name or
+/// Parses `formals`, the parameter list of a `lambda`, which has the syntax of Racket's `lambda`. A parameter is a name or
 /// `[name default]`, and a keyword may precede either. A rest parameter may follow a dot. If `formals` is a single name, that name is the rest parameter.
 fn formals<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, formals: Stx) -> Result<Formals<'gc>, ExpandError> {
     let mut parsed = Formals { params: Vec::new(), names: Vec::new(), defaults: Vec::new(), rest: None };
@@ -534,7 +471,7 @@ fn formals<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, formals: Stx) -> Result<
     Ok(parsed)
 }
 
-/// Expands a `%lambda`.
+/// Expands a `lambda`.
 fn lambda<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, written: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if body.is_empty() {
         return Err(this.error(ExpandErrorKind::BadSyntax, stx));
@@ -555,7 +492,7 @@ fn lambda<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, written: Stx, b
     sequence(this, body, Wrap::Lambda { stx, vars, params })
 }
 
-/// The state of expanding a `%lambda` that has optional or keyword parameters. `params` holds the parameters bound so far, and `next` is the index of the next parameter to bind.
+/// The state of expanding a `lambda` that has optional or keyword parameters. `params` holds the parameters bound so far, and `next` is the index of the next parameter to bind.
 struct Optional<'gc> {
     stx: Stx,
     formals: Formals<'gc>,
@@ -587,7 +524,7 @@ fn defaults<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, mut optional: Optional<
     sequence(this, optional.body, Wrap::OptionalLambda { stx: optional.stx, params: optional.params, rest })
 }
 
-/// Expands an `%app` of `callee` that has keyword arguments in `args` into a [`Core::KeywordApp`].
+/// Expands an `app` of `callee` that has keyword arguments in `args` into a [`Core::KeywordApp`].
 fn keyword_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, callee: Stx, args: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     let (mut kinds, mut values): (Vec<Option<Keyword<'gc>>>, Vec<Stx>) = (Vec::new(), Vec::new());
     let mut items = args.into_iter();
@@ -612,9 +549,9 @@ fn keyword_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, callee: S
     })
 }
 
-/// Expands an `%intrinsic`, or an `%apply-intrinsic` if `spread` is true. The argument count of
-/// an `%apply-intrinsic` is known only at run time, so it is not checked here.
-/// Returns the object and the names of `target`, if it is a use of `%dot`: the target of `(%set! (%dot object name ...) value)`.
+/// Expands an `intrinsic`, or an `apply-intrinsic` if `spread` is true. The argument count of
+/// an `apply-intrinsic` is known only at run time, so it is not checked here.
+/// Returns the object and the names of `target`, if it is a use of `dot`: the target of `(set! (dot object name ...) value)`.
 fn dot_target<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, target: Stx) -> Result<Option<(Stx, Vec<Stx>)>, ExpandError> {
     let Some(head) = this.tree.first(target)? else { return Ok(None) };
     if !this.is_id(head) || this.resolve(head)? != Binding::Core(CoreForm::Dot) {
@@ -623,14 +560,14 @@ fn dot_target<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, target: Stx) -> Resul
     dot_parts(this, target).map(Some)
 }
 
-/// Returns the object and the names of `target`, a use of `%dot` or of a name for it.
+/// Returns the object and the names of `target`, a use of `dot` or of a name for it.
 pub fn dot_parts<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, target: Stx) -> Result<(Stx, Vec<Stx>), ExpandError> {
     let parts = this.proper(target)?;
     let Some((&object, names)) = parts[1..].split_first() else { return Err(this.error(ExpandErrorKind::BadSyntax, target)) };
     Ok((object, names.to_vec()))
 }
 
-/// Returns the field names of a use of `%dot`, as symbols. Each must be an identifier, and there must be at least one.
+/// Returns the field names of a use of `dot`, as symbols. Each must be an identifier, and there must be at least one.
 fn field_names<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, names: &[Stx]) -> Result<Vec<Value<'gc>>, ExpandError> {
     if names.is_empty() {
         return Err(this.error(ExpandErrorKind::BadSyntax, stx));
@@ -652,13 +589,13 @@ fn reads<'gc>(object: Core<'gc>, fields: &[Value<'gc>], owner: Value<'gc>, posit
     read
 }
 
-/// Expands `(%dot object name ...)`, a use `stx` of the form. The names are field names, not variables:
+/// Expands `(dot object name ...)`, a use `stx` of the form. The names are field names, not variables:
 ///
 /// - On a table, a name is a symbol key. A key that the table does not have reads as `#nil`.
 /// - On a struct, a name is a field. A private field is read only in the module that declares it. A struct without the field raises
 ///   a `no-field` error.
 ///
-/// `(%dot user profile name)` reads `profile` of `user`, and then `name` of that.
+/// `(dot user profile name)` reads `profile` of `user`, and then `name` of that.
 pub fn dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, names: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     let fields = field_names(this, stx, &names)?;
     let mc = this.mc;
@@ -666,7 +603,7 @@ pub fn dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, n
     H::expr(object, move |this, object| Ok(Step::Done(reads(object, &fields, owner, this.position(stx)))))
 }
 
-/// Expands `(%set! (%dot object name ...) value)`, the use `stx`: sets the last field to `value`. A table gets the key if it has none.
+/// Expands `(set! (dot object name ...) value)`, the use `stx`: sets the last field to `value`. A table gets the key if it has none.
 /// A struct's field must be mutable.
 pub fn set_dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, names: Vec<Stx>, value: Stx) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     let mut fields = field_names(this, stx, &names)?;
@@ -684,8 +621,6 @@ pub fn set_dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: St
 /// The primitives that a form can name.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Primitives {
-    /// Intrinsics and requests, for `%intrinsic`.
-    Any,
     /// Intrinsics, for `rg/intr`.
     Intrinsics,
     /// Requests, for `rg/req`.
@@ -695,19 +630,19 @@ enum Primitives {
 impl Primitives {
     /// Returns whether a form can name `prim`.
     fn names(self, prim: Prim) -> bool {
-        matches!((self, prim), (Primitives::Any, Prim::Intrinsic(_) | Prim::Request(_)) | (Primitives::Intrinsics, Prim::Intrinsic(_)) | (Primitives::Requests, Prim::Request(_)))
+        matches!((self, prim), (Primitives::Intrinsics, Prim::Intrinsic(_)) | (Primitives::Requests, Prim::Request(_)))
     }
 
     /// Returns the error for a name that a form cannot name.
     fn unknown(self) -> ExpandErrorKind {
         match self {
             Primitives::Requests => ExpandErrorKind::UnknownRequest,
-            Primitives::Any | Primitives::Intrinsics => ExpandErrorKind::UnknownIntrinsic,
+            Primitives::Intrinsics => ExpandErrorKind::UnknownIntrinsic,
         }
     }
 }
 
-/// Expands a call of the primitive `name`, for `%intrinsic`, `rg/intr` and `rg/req` and the forms that apply them. `kinds` says what the form can name.
+/// Expands a call of the primitive `name`, for `rg/intr` and `rg/req` and the forms that apply them. `kinds` says what the form can name.
 fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>, spread: bool, kinds: Primitives) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if !this.is_id(name) {
         return Err(this.error(ExpandErrorKind::BadSyntax, name));
@@ -736,7 +671,7 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     H::exprs(args, move |this, args| Ok(Step::Done(Core::Intrinsic(prim, args, this.position(stx)))))
 }
 
-/// Expands a `%call-host` of the host function named `name`.
+/// Expands a `call-host` of the host function named `name`.
 fn call_host<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if !this.is_id(name) {
         return Err(this.error(ExpandErrorKind::BadSyntax, name));
@@ -751,8 +686,8 @@ fn call_host<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     H::exprs(args, move |this, args| Ok(Step::Done(Core::Intrinsic(Prim::Host(def), args, this.position(stx)))))
 }
 
-/// Rewrites `(%syntax-rules (literal ...) ((keyword . pattern) template) ...)`, the form `stx`, to
-/// `(%lambda (x) (%syntax-case x (literal ...) ((_ . pattern) (%syntax template)) ...))`. The keyword of a rule is not matched.
+/// Rewrites `(syntax-rules (literal ...) ((keyword . pattern) template) ...)`, the form `stx`, to
+/// `(lambda (x) (syntax-case x (literal ...) ((_ . pattern) (syntax template)) ...))` of core forms. The keyword of a rule is not matched.
 fn syntax_rules<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, literals: Stx, rules: &[Stx]) -> Result<Stx, ExpandError> {
     let span = this.tree.span(stx);
     let input = this.core_id("x", stx)?;
@@ -763,17 +698,17 @@ fn syntax_rules<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, literals:
         if items.is_empty() {
             return Err(this.error(ExpandErrorKind::BadSyntax, pattern));
         }
-        let any = this.core_id("_", pattern)?;
+        let any = this.core_form_id(CoreForm::Underscore, pattern)?;
         let pattern_span = this.tree.span(pattern);
         let pattern = this.tree.list(&[&[any], &items[1..]].concat(), tail, pattern_span)?;
-        let quote = this.core_id("%syntax", rule)?;
+        let quote = this.core_form_id(CoreForm::Syntax, rule)?;
         let rule_span = this.tree.span(rule);
         let template = this.tree.list(&[quote, template], None, rule_span)?;
         clauses.push(this.tree.list(&[pattern, template], None, rule_span)?);
     }
-    let case = this.core_id("%syntax-case", stx)?;
+    let case = this.core_form_id(CoreForm::SyntaxCase, stx)?;
     let case = this.tree.list(&[&[case, input, literals], clauses.as_slice()].concat(), None, span)?;
     let formals = this.tree.list(&[input], None, span)?;
-    let lambda = this.core_id("%lambda", stx)?;
+    let lambda = this.core_form_id(CoreForm::Lambda, stx)?;
     Ok(this.tree.list(&[lambda, formals, case], None, span)?)
 }

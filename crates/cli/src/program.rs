@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use ragwort_front::module::{Loaded, Resolver};
 use ragwort_modules_core::image::{self, ImageError};
 use ragwort_front::Backend;
-use ragwort_modules_core::{Error, File, Language, Located, Source, library_of, load_with, scheme};
+use ragwort_modules_core::{Error, Located, Source, library_of, load_with, scheme};
 use ragwort_printer_scheme::{Mode, render, to_string};
 use ragwort_reader_scheme::{ErrorKind, Reader};
 use ragwort_types::gc::image::{LoadError, SaveError};
@@ -173,7 +173,7 @@ fn required_by<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, text: &str) -> Ve
     names
 }
 
-/// Returns whether a `require` or `%require` form of `files` names `library` or the `scheme` module anywhere, also inside a filter or a group.
+/// Returns whether a `require` form of `files` names `library` or the `scheme` module anywhere, also inside a filter or a group.
 fn requires<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, files: &[SourceFile], library: &str) -> bool {
     for file in files {
         let Ok(session) = SyntaxSession::new(mc, &file.text) else { continue };
@@ -183,7 +183,7 @@ fn requires<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, files: &[SourceFile]
                 continue;
             }
             let mut items = Pairs::new(mc).elements(node.datum(mc)).filter_map(Syntax::of);
-            if !items.next().and_then(|head| name_of(mc, head)).is_some_and(|head| head == "require" || head == "%require") {
+            if !items.next().and_then(|head| name_of(mc, head)).is_some_and(|head| head == "require") {
                 continue;
             }
             let mut parts: Vec<Syntax<'gc>> = items.collect();
@@ -229,8 +229,7 @@ fn describe(name: &str, files: &[SourceFile], failed: &Located) -> String {
     let (what, start) = match &failed.error {
         Error::Read(error) => (error.kind.to_string(), Some(error.start)),
         Error::Expand(error) => (error.kind.to_string(), Some(error.start)),
-        Error::Lower(error) => (error.kind.to_string(), Some(error.start)),
-        Error::Compile(error) => (error.to_string(), None),
+        Error::Compile(error) => (error.to_string(), error.start()),
     };
     let file = match failed.file {
         Some(index) => files.get(index),
@@ -316,10 +315,7 @@ fn load_module<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, modules: &mut Mod
         };
         sessions.push(session);
     }
-    let mut parts = Vec::with_capacity(files.len());
-    for session in &sessions {
-        parts.push(File { language: Language::Scheme, session });
-    }
+    let parts: Vec<&SyntaxSession> = sessions.iter().collect();
     let source = Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &parts, implicit };
     modules.wanted = None;
     match load_with(mc, symbols, &source, &mut Finder { modules }, backend) {

@@ -35,11 +35,11 @@ pub enum Form {
     Table,
     /// A string joined from parts, which the reader writes for `#~"text {part}"`.
     Interpolate,
-    /// `(rg/dot object name ...)`: reads a field of a table or a struct, as the core form `%dot` does. The reader writes it for
+    /// `(rg/dot object name ...)`: reads a field of a table or a struct, as the core form `dot` does. The reader writes it for
     /// `object.name`.
     Dot,
     /// `rg/intr`, `rg/intr/apply`, `rg/req`, `rg/req/apply` and `rg/host`: the core forms that call primitives. See
-    /// [`CoreForm::OnlyIntrinsic`] and the forms after it.
+    /// [`CoreForm::Intrinsic`] and the forms after it.
     Primitive(CoreForm),
     Define,
     Set,
@@ -85,15 +85,15 @@ pub enum Macro {
     LetCc,
     LetEc,
     LetOneShot,
-    /// `rg/block`, `rg/loop`, `rg/break` and `rg/continue`, which are the core forms `%block`, `%loop`, `%break` and `%continue`. See
+    /// `rg/block`, `rg/loop`, `rg/break` and `rg/continue`, which are the core forms `block`, `loop`, `break` and `continue`. See
     /// [`crate::derived`].
     Block,
     Loop,
     Break,
     Continue,
-    /// `rg/guard`, which is the core form `%guard`, or `%guard/no-traceback` with `#:no-traceback`. See [`crate::derived`].
+    /// `rg/guard`, which is the core form `guard`, or `guard/no-traceback` with `#:no-traceback`. See [`crate::derived`].
     RgGuard,
-    /// `rg/switch`, which is the core form `%switch`. See [`crate::derived`].
+    /// `rg/switch`, which is the core form `switch`. See [`crate::derived`].
     RgSwitch,
     SyntaxRules,
     WithSyntax,
@@ -131,12 +131,12 @@ const KEYWORDS: [(&str, Keyword); 64] = [
     ("case-lambda", Keyword::Form(Form::CaseLambda)),
     ("rg/table", Keyword::Form(Form::Table)),
     ("rg/dot", Keyword::Form(Form::Dot)),
-    ("rg/intr", Keyword::Form(Form::Primitive(CoreForm::OnlyIntrinsic))),
-    ("rg/intr/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyOnlyIntrinsic))),
+    ("rg/intr", Keyword::Form(Form::Primitive(CoreForm::Intrinsic))),
+    ("rg/intr/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyIntrinsic))),
     ("rg/req", Keyword::Form(Form::Primitive(CoreForm::Request))),
     ("rg/req/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyRequest))),
     ("rg/host", Keyword::Form(Form::Primitive(CoreForm::CallHost))),
-    ("%string-interpolate", Keyword::Form(Form::Interpolate)),
+    ("rg/interpolate", Keyword::Form(Form::Interpolate)),
     ("define", Keyword::Form(Form::Define)),
     ("set!", Keyword::Form(Form::Set)),
     ("begin", Keyword::Form(Form::Begin)),
@@ -285,8 +285,8 @@ impl<'a, 'gc> Host<'a, 'gc> for Expander<'a, 'gc> {
 }
 
 impl<'a, 'gc> Expander<'a, 'gc> {
-    /// Creates an expander for the Scheme files of the module named `name`. `hosts` are the host functions that the module's native files
-    /// call. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
+    /// Creates an expander for the Scheme files of the module named `name`. `hosts` are the host functions that the module's code
+    /// calls with `rg/host`. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
     /// module shadows the same name from an earlier one. Without implicit modules, the module starts with Scheme's forms and no procedure.
     /// `backend` compiles the module's forms.
     pub fn new(
@@ -305,7 +305,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;
         }
         let (ellipsis, underscore) = (Keyword::Aux(Aux::Ellipsis), Keyword::Aux(Aux::Underscore));
-        let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, false, LANGUAGE)?;
+        let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE)?;
         engine.bind_internal("struct-ref", Keyword::Form(Form::StructRef))?;
         Ok(Self { engine, provides: Vec::new(), form: 0, defining: None })
     }
@@ -371,55 +371,108 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     /// Exports the names of the module's `provide` forms. Call it after every form is declared.
+    ///
+    /// `(except-out spec name ...)` exports what `spec` exports, except the names. Each name must be one that `spec` exports. A nested
+    /// `except-out` adds its names to the outer one's.
+    ///
+    /// A definition whose name starts with `%` is private. `all-defined-out` and `all-var-defined-out` leave it out, but the module can
+    /// export it by name.
     pub fn provide(&mut self) -> Result<(), ExpandError> {
         for form in std::mem::take(&mut self.provides) {
             for spec in self.proper(form)?.into_iter().skip(1) {
-                if self.is_id(spec) {
-                    let symbol = self.engine.tree.symbol(spec).expect("an identifier");
-                    let name = self.text(spec).expect("an identifier");
-                    self.engine.module.provide(&name, symbol.value(self.engine.mc)).map_err(|error| self.module_error(error, spec))?;
+                let mut spec = spec;
+                let mut excepted = Vec::new();
+                while let Some((inner, names)) = self.except_out(spec)? {
+                    excepted.extend(names);
+                    spec = inner;
+                }
+                if excepted.is_empty() {
+                    self.provide_spec(spec)?;
                     continue;
                 }
-                let items = self.proper(spec)?;
-                let Some((&head, args)) = items.split_first() else { return Err(self.error(ExpandErrorKind::BadSyntax, spec)) };
-                let word = if self.is_id(head) {
-                    self.text(head)
-                } else {
-                    None
-                };
-                match (word.as_deref(), args) {
-                    (Some("all-defined-out"), []) => self.engine.module.provide_all(self.engine.mc).map_err(|error| self.module_error(error, spec))?,
-                    (Some("all-var-defined-out"), []) => self.engine.module.provide_all_variables(self.engine.mc).map_err(|error| self.module_error(error, spec))?,
-                    (Some("all-from-out"), modules) => {
-                        for &module in modules {
-                            let Some(name) = self.text(module) else { return Err(self.error(ExpandErrorKind::BadSyntax, module)) };
-                            self.engine.module.provide_all_from(self.engine.mc, self.engine.symbols, &name).map_err(|error| self.module_error(error, module))?;
-                        }
-                    }
-                    (Some("struct-out"), &[name, ref options @ ..]) if self.is_id(name) => {
-                        let constructors = match options {
-                            [] => true,
-                            &[option] if self.keyword_name(option).as_deref() == Some("omit-constructor") => false,
-                            _ => return Err(self.error(ExpandErrorKind::BadSyntax, spec)),
-                        };
-                        let Binding::Slot(constructor) = self.resolve(name)? else { return Err(self.error(ExpandErrorKind::NotDefined, name)) };
-                        self.engine.module.provide_struct(self.engine.mc, constructor, constructors).map_err(|error| self.module_error(error, name))?;
-                    }
-                    (Some("enum-out"), &[name]) if self.is_id(name) => {
-                        let Binding::Slot(kind) = self.resolve(name)? else { return Err(self.error(ExpandErrorKind::NotDefined, name)) };
-                        self.engine.module.provide_enum(self.engine.mc, kind).map_err(|error| self.module_error(error, name))?;
-                    }
-                    (Some("rename-out"), renames) => {
-                        for &rename in renames {
-                            let (inner, external) = self.pair_of_names(rename)?;
-                            let symbol = self.engine.tree.symbol(inner).expect("an identifier");
-                            self.engine.module.provide(&external, symbol.value(self.engine.mc)).map_err(|error| self.module_error(error, rename))?;
-                        }
-                    }
-                    _ => return Err(self.error(ExpandErrorKind::BadSyntax, spec)),
+                let mut names = Vec::with_capacity(excepted.len());
+                for &name in &excepted {
+                    names.push(self.text(name).expect("an identifier"));
+                }
+                self.engine.module.except(names);
+                let provided = self.provide_spec(spec);
+                let missed = self.engine.module.end_except();
+                provided?;
+                if let Some(index) = missed {
+                    return Err(self.error(ExpandErrorKind::NotProvided, excepted[index]));
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Returns the spec and the names of `spec`, if it is `(except-out spec name ...)`.
+    fn except_out(&mut self, spec: Stx) -> Result<Option<(Stx, Vec<Stx>)>, ExpandError> {
+        if self.is_id(spec) {
+            return Ok(None);
+        }
+        let items = self.proper(spec)?;
+        let Some((&head, rest)) = items.split_first() else { return Ok(None) };
+        if !self.is_id(head) || self.text(head).as_deref() != Some("except-out") {
+            return Ok(None);
+        }
+        let Some((&inner, names)) = rest.split_first() else { return Err(self.error(ExpandErrorKind::BadSyntax, spec)) };
+        if names.is_empty() {
+            return Err(self.error(ExpandErrorKind::BadSyntax, spec));
+        }
+        if let Some(&name) = names.iter().find(|&&name| !self.is_id(name)) {
+            return Err(self.error(ExpandErrorKind::BadSyntax, name));
+        }
+        Ok(Some((inner, names.to_vec())))
+    }
+
+    /// Exports the names of one spec of a `provide` form.
+    fn provide_spec(&mut self, spec: Stx) -> Result<(), ExpandError> {
+        if self.is_id(spec) {
+            let symbol = self.engine.tree.symbol(spec).expect("an identifier");
+            let name = self.text(spec).expect("an identifier");
+            self.engine.module.provide(&name, symbol.value(self.engine.mc)).map_err(|error| self.module_error(error, spec))?;
+            return Ok(());
+        }
+        let items = self.proper(spec)?;
+        let Some((&head, args)) = items.split_first() else { return Err(self.error(ExpandErrorKind::BadSyntax, spec)) };
+        let word = if self.is_id(head) {
+            self.text(head)
+        } else {
+            None
+        };
+        match (word.as_deref(), args) {
+            (Some("all-defined-out"), []) => self.engine.module.provide_all(self.engine.mc).map_err(|error| self.module_error(error, spec))?,
+            (Some("all-var-defined-out"), []) => self.engine.module.provide_all_variables(self.engine.mc).map_err(|error| self.module_error(error, spec))?,
+            (Some("all-from-out"), modules) => {
+                for &module in modules {
+                    let Some(name) = self.text(module) else { return Err(self.error(ExpandErrorKind::BadSyntax, module)) };
+                    self.engine.module.provide_all_from(self.engine.mc, self.engine.symbols, &name).map_err(|error| self.module_error(error, module))?;
+                }
+            }
+            (Some("struct-out"), &[name, ref options @ ..]) if self.is_id(name) => {
+                let constructors = match options {
+                    [] => true,
+                    &[option] if self.keyword_name(option).as_deref() == Some("omit-constructor") => false,
+                    _ => return Err(self.error(ExpandErrorKind::BadSyntax, spec)),
+                };
+                let Binding::Slot(constructor) = self.resolve(name)? else { return Err(self.error(ExpandErrorKind::NotDefined, name)) };
+                self.engine.module.provide_struct(self.engine.mc, constructor, constructors).map_err(|error| self.module_error(error, name))?;
+            }
+            (Some("enum-out"), &[name]) if self.is_id(name) => {
+                let Binding::Slot(kind) = self.resolve(name)? else { return Err(self.error(ExpandErrorKind::NotDefined, name)) };
+                self.engine.module.provide_enum(self.engine.mc, kind).map_err(|error| self.module_error(error, name))?;
+            }
+            (Some("rename-out"), renames) => {
+                for &rename in renames {
+                    let (inner, external) = self.pair_of_names(rename)?;
+                    let symbol = self.engine.tree.symbol(inner).expect("an identifier");
+                    self.engine.module.provide(&external, symbol.value(self.engine.mc)).map_err(|error| self.module_error(error, rename))?;
+                }
+            }
+            _ => return Err(self.error(ExpandErrorKind::BadSyntax, spec)),
+        }
+
         Ok(())
     }
 
@@ -668,7 +721,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(Step::Done(Core::Ref(place)))
     }
 
-    /// Returns whether `stx` is a use of `rg/dot` or `%dot`, which `set!` takes as its target.
+    /// Returns whether `stx` is a use of `rg/dot` or of the core form `dot`, which `set!` takes as its target.
     fn is_dot(&mut self, stx: Stx) -> Result<bool, ExpandError> {
         let Some(head) = self.engine.tree.first(stx)? else { return Ok(false) };
         if !self.is_id(head) {

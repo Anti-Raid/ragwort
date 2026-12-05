@@ -10,7 +10,7 @@
 //! - [`Engine`]: the state of one expansion. It binds identifiers and resolves them, converts between the tree and the arena's syntax
 //!   objects, and creates and runs the transformers of macros.
 //! - [`Expand`]: the operations that expand expressions of the language: `syntax-case`, and the transformer of a macro definition.
-//! - [`forms`]: the core forms, which are the forms of native ragwort. The expander of every language expands them.
+//! - [`forms`]: the core forms, which the keywords of every language map to. The expander of every language expands them.
 //!
 //! # How a front end uses it
 //!
@@ -95,17 +95,17 @@ pub enum ExpandErrorKind {
     Phase,
     /// A list is where an expression goes, and it does not start with the name of a form. Reported by a language that writes a call with a form.
     NotAForm,
-    /// An `%intrinsic`, `rg/intr` or a form that applies them names something that is not an intrinsic available to the code.
+    /// An `rg/intr` or a form that applies it names something that is not an intrinsic available to the code.
     UnknownIntrinsic,
     /// An `rg/req` or `rg/req/apply` names something that is not a request.
     UnknownRequest,
-    /// A `%call-host` names something that is not one of the host functions given to the module.
+    /// An `rg/host` names something that is not one of the host functions given to the module.
     UnknownHost,
-    /// An `%intrinsic` or `%call-host` has a number of arguments that the intrinsic or host function does not accept.
+    /// An `rg/intr` or `rg/host` has a number of arguments that the intrinsic or host function does not accept.
     Arity { expected: ragwort_vm::ExpectedArity, got: u32 },
-    /// A `%break` or `%continue` names a loop that is not around it.
+    /// A `break` or `continue` names a loop that is not around it.
     Label,
-    /// A `%break` or `%continue` names a loop around a lambda that it is in. A jump cannot leave a procedure.
+    /// A `break` or `continue` names a loop around a lambda that it is in. A jump cannot leave a procedure.
     LabelInLambda,
     /// The code uses a macro of another language. The macro's output is not made of core forms, so only its own language can expand it.
     Language,

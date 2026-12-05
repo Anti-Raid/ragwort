@@ -38,7 +38,8 @@
 //! The script does not parse a library. It takes a line that starts with `(define name` as a definition that the library provides.
 //! That is right for a library that follows two rules:
 //!
-//! - It provides every variable that it defines, with `(provide (all-var-defined-out))`.
+//! - It provides every variable that it defines, with `(provide (all-var-defined-out))`. That leaves out a helper whose name starts
+//!   with `%`. A library can also leave out helpers in one line, with `(provide (except-out (all-var-defined-out) helper ...))`.
 //! - Each of its definitions starts at the beginning of a line.
 //!
 //! A test of the `ragwort-modules-core` crate checks `PROVIDED` against what the built libraries export.
@@ -75,9 +76,19 @@ fn main() {
         // The path is absolute, because `include_str!` would read a relative path from the output folder.
         writeln!(generated, "    ({name:?}, include_str!({:?})),", file.to_str().expect("a path in UTF-8")).expect("a line");
         let text = std::fs::read_to_string(file).expect("a library's source");
+        // The helpers that the library leaves out of its exports.
+        let mut helpers: Vec<&str> = Vec::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("(provide (except-out (all-var-defined-out) ") {
+                helpers.extend(rest.trim_end_matches(')').split_whitespace());
+            }
+        }
         for line in text.lines() {
             // The name ends at the first space. The rest of the line is the start of the definition's value.
-            if let Some(defined) = line.strip_prefix("(define ").and_then(|rest| rest.split_whitespace().next()) {
+            if let Some(defined) = line.strip_prefix("(define ").and_then(|rest| rest.split_whitespace().next())
+                && !defined.starts_with('%')
+                && !helpers.contains(&defined)
+            {
                 provided.push((defined.to_string(), name.clone()));
             }
         }

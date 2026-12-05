@@ -1,10 +1,10 @@
-//! The libraries of the program, in files of every language. [`ragwort_front::libraries`] builds them and shares them between
-//! arenas. This module describes their files and compiles them: [`Languages`] is the [`Load`] that reads both languages.
+//! The libraries of the program, in Scheme files. [`ragwort_front::libraries`] builds them and shares them between
+//! arenas. This module describes their files and compiles them: [`SchemeLoader`] is the [`Load`] that reads them.
 //!
 //! ```text
 //! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
-//! let libraries = Libraries::build(&Languages, &[&QUEUE], 64 << 20)?;
+//! let libraries = Libraries::build(&SchemeLoader, &[&QUEUE], 64 << 20)?;
 //! ```
 //!
 //! # The libraries of Scheme
@@ -25,7 +25,7 @@ use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
 use ragwort_vm::objects::Module;
 
-use crate::{File, Language, Located, Source, load_located};
+use crate::{Located, Source, load_located};
 
 #[cfg(test)]
 #[path = "tests/libraries.rs"]
@@ -34,32 +34,27 @@ mod tests;
 /// One source file of a [`Library`]. `path` names the file in error messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LibraryFile {
-    pub language: Language,
     pub path: &'static str,
     pub text: &'static str,
 }
 
 impl LibraryFile {
     pub const fn scheme(path: &'static str, text: &'static str) -> Self {
-        Self { language: Language::Scheme, path, text }
-    }
-
-    pub const fn native(path: &'static str, text: &'static str) -> Self {
-        Self { language: Language::Native, path, text }
+        Self { path, text }
     }
 }
 
-/// A library whose files are in either language. Its `hosts` are the host functions that its native files can call. Its `printer` is as in
+/// A library of Scheme files. Its `hosts` are the host functions that its code can call with `rg/host`. Its `printer` is as in
 /// [`Source`].
 pub type Library = libraries::Library<LibraryFile>;
 
-/// The reason why a build of libraries with [`Languages`] failed.
+/// The reason why a build of libraries with [`SchemeLoader`] failed.
 pub type BuildError = libraries::BuildError<Located>;
 
-/// The [`Load`] for libraries whose files are in either language. It builds each library as [`load_located`] builds a module.
-pub struct Languages;
+/// The [`Load`] for libraries of Scheme files. It builds each library as [`load_located`] builds a module.
+pub struct SchemeLoader;
 
-impl Load for Languages {
+impl Load for SchemeLoader {
     type File = LibraryFile;
     type Error = Located;
     const BUILD: &'static str = crate::image::BUILD;
@@ -76,10 +71,7 @@ impl Load for Languages {
         for file in library.files {
             sessions.push(SyntaxSession::named(mc, file.path, file.text).map_err(|error| Located { error: error.into(), file: None })?);
         }
-        let mut files = Vec::with_capacity(sessions.len());
-        for (file, session) in library.files.iter().zip(&sessions) {
-            files.push(File { language: file.language, session });
-        }
+        let files: Vec<&SyntaxSession> = sessions.iter().collect();
         let source = Source { name: library.name, hosts: library.hosts, printer: library.printer, files: &files, implicit };
         load_located(mc, symbols, &source, resolver)
     }

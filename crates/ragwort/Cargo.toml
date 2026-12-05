@@ -10,7 +10,6 @@ ragwort-compiler = { path = "../compiler", default-features = false }
 ragwort-front = { path = "../front", default-features = false }
 
 [dev-dependencies]
-ragwort-native = { path = "../native", default-features = false }
 
 [features]
 default = ["mmap", "arena"]

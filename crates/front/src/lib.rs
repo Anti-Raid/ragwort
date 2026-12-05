@@ -1,7 +1,7 @@
 //! The shared front half of ragwort's compilers. Front ends build [`Core`] forms, and this crate lowers each top-level form to
 //! [`L0`](ir::l0), which a [`Backend`] compiles.
 //!
-//! - [`Core`]: the forms that the native and Scheme front ends build. Their names are not resolved yet.
+//! - [`Core`]: the forms that a front end, such as Scheme's, builds. Their names are not resolved yet.
 //! - [`module`]: builds a module form by form. A [`ModuleBuilder`](module::ModuleBuilder) hands each lowered form to its back end.
 //! - `lower`: turns a form into `L0`. It resolves names, imports and loops. Calls, optional and keyword parameters and `case-lambda`
 //!   stay as written.
@@ -431,6 +431,16 @@ pub enum GlobalError {
     Immutable,
     /// The name is an import that cannot be used as a value.
     Import(module::Unusable),
+}
+
+impl CompileError {
+    /// Returns the byte position in the source where the error is, if the error has one.
+    pub fn start(&self) -> Option<u32> {
+        match self {
+            CompileError::Global { start, .. } | CompileError::Jump { start, .. } => Some(*start),
+            _ => None,
+        }
+    }
 }
 
 impl From<OutOfMemory> for CompileError {

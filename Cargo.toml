@@ -7,7 +7,6 @@ members = [
     "crates/expander",
     "crates/front",
     "crates/gc-region",
-    "crates/native",
     "crates/num",
     "crates/quick",
     "crates/modules-core",

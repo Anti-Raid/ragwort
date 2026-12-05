@@ -281,7 +281,7 @@ loop {
 
 **Goal.** A host function is written once. The macro produces everything a library needs for it. A program that learns its host functions only when it starts can register them then, and they behave as static ones do.
 
-**Today.** A host function needs three things written by hand: the Rust function, its entry in a static table (`host!`), and a wrapper in native code with a `%provide`. The command line's `repl` module is the one example.
+**Today.** A host function needs three things written by hand: the Rust function, its entry in a static table (`host!`), and a wrapper in Scheme that calls it with `rg/host`. The command line's `repl` module is the one example.
 
 **Build.**
 
@@ -310,7 +310,7 @@ hosts! {
   - The procedure runs as an ordinary call, so it can wait, raise, and be captured in a continuation. The call sits on a record of the VM, which tracebacks leave out.
   - When the procedure returns, the VM calls the second host function with the state and the results. Its reply can be a value, or another reply of this kind: a sort calls its comparator as often as it needs.
   - A continuation that is entered again inside the procedure runs the second host function again. So what it needs is in the state value, which the collector sees, and not in Rust data that it changes.
-  - Each call of the procedure leaves the instruction loop and comes back. A loop that is written in native code is faster, where one will do.
+  - Each call of the procedure leaves the instruction loop and comes back. A loop that is written in ragwort is faster, where one will do.
 - The macro also writes a small table that describes the library: for each function its name, the names of its parameters, and its doc comment. An embedder makes a reference for the writers of programs from it.
 - A plain `macro_rules` macro first. A procedural macro only if the declarations need more than it can do.
 

@@ -551,10 +551,11 @@ named! {
         /// `(char>=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-increasing
         /// sequence by Unicode code point value.
         CharGe = ("char>=?", any(FOLD | DIRECT)),
-        /// `(%keyword-procedure plain core keywords required)`: constructs a keyword-accepting procedure
+        /// `(keyword-procedure plain core keywords required)`: constructs a keyword-accepting procedure
         /// wrapper from a plain procedure, core implementation, list of accepted keywords, and list of
-        /// required keywords; see [`crate::keyword`].
-        MakeKeywordProcedure = ("%keyword-procedure", takes(4, 0)),
+        /// required keywords; see [`crate::keyword`]. Flagged as [compiler-only](Intrinsic::is_compiler_only):
+        /// the core takes the internal "unsupplied" value for an omitted keyword, which code must not see.
+        MakeKeywordProcedure = ("keyword-procedure", takes(4, COMPILER_ONLY)),
         /// `(make-struct-type name parent fields field-flags flags)`: internal compiler intrinsic
         /// constructing a new struct type descriptor; see [`crate::structs::make_type`]. Flagged as
         /// [compiler-only](Intrinsic::is_compiler_only).

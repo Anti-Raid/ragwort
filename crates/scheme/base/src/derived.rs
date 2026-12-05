@@ -6,6 +6,8 @@
 use ragwort_front::steps::{self, Step};
 use ragwort_types::gc::Value;
 
+use ragwort_expander::forms::CoreForm;
+
 use crate::expand::{Aux, Binding, Expander, Keyword, Macro};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
@@ -163,20 +165,20 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             // the core form of the same name, so a jump is always a jump. A break inside a lambda within its loop is an error.
             (Macro::Block | Macro::Loop, &[name, ref body @ ..]) if !body.is_empty() => {
                 let form = if kind == Macro::Loop {
-                    "%loop"
+                    CoreForm::Loop
                 } else {
-                    "%block"
+                    CoreForm::Block
                 };
-                let head = self.core_id(form, stx)?;
+                let head = self.core_form_id(form, stx)?;
                 self.list(&[&[head, name], body].concat(), stx)
             }
             (Macro::Break, &[_]) | (Macro::Break, &[_, _]) | (Macro::Continue, &[_]) => {
                 let form = if kind == Macro::Break {
-                    "%break"
+                    CoreForm::Break
                 } else {
-                    "%continue"
+                    CoreForm::Continue
                 };
-                let head = self.core_id(form, stx)?;
+                let head = self.core_form_id(form, stx)?;
                 self.list(&[&[head], args].concat(), stx)
             }
             // `(rg/guard var body handler)` evaluates `body`. If `body` raises a value, it evaluates `handler` instead, with `var` bound to the value.
@@ -185,11 +187,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             // Otherwise it runs the `else` clause, or evaluates to `#<void>` if there is none. The compiler always jumps to the clause by a table.
             (Macro::RgSwitch, &[index, ref clauses @ ..]) => self.switch_form(stx, index, clauses),
             (Macro::RgGuard, &[var, body, handler]) => {
-                let head = self.core_id("%guard", stx)?;
+                let head = self.core_form_id(CoreForm::Guard, stx)?;
                 self.list(&[head, var, body, handler], stx)
             }
             (Macro::RgGuard, &[var, option, body, handler]) if self.keyword_name(option).as_deref() == Some("no-traceback") => {
-                let head = self.core_id("%guard/no-traceback", stx)?;
+                let head = self.core_form_id(CoreForm::GuardQuiet, stx)?;
                 self.list(&[head, var, body, handler], stx)
             }
             (Macro::Quasiquote, &[template]) => match steps::run(self, (template, 0), Self::quasi)? {
@@ -244,9 +246,16 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    /// Builds `(%intrinsic name arg ...)` with the span of `at`.
+    /// Builds a call of the primitive `name` with the span of `at`. It is the core form `(request name arg ...)` for a request such as
+    /// `raise`, and `(intrinsic name arg ...)` for an intrinsic.
     fn intrinsic(&mut self, at: Stx, name: &str, args: &[Stx]) -> Result<Stx, ExpandError> {
-        let (form, name) = (self.core_id("%intrinsic", at)?, self.core_id(name, at)?);
+        let is_request = ragwort_vm::Request::ALL.iter().any(|request| request.name() == name);
+        let form = if is_request {
+            CoreForm::Request
+        } else {
+            CoreForm::Intrinsic
+        };
+        let (form, name) = (self.core_form_id(form, at)?, self.core_id(name, at)?);
         self.list(&[&[form, name], args].concat(), at)
     }
 
@@ -429,10 +438,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.build(stx, "lambda", &[&[formals, case]])
     }
 
-    /// Expands `guard` to the core form `(%guard var (let () body ...) (cond clause ... (else (raise var))))`. The `else` clause is added only if the clauses have
+    /// Expands `guard` to the core form `(guard var (let () body ...) (cond clause ... (else (raise var))))`. The `else` clause is added only if the clauses have
     /// none. The handler runs after the body has been left, so the clauses run in the context of the `guard` form.
     ///
-    /// `(guard (var #:no-traceback clause ...) body ...)` expands to `%guard/no-traceback` instead, so a condition this guard catches records no call trace when it is raised.
+    /// `(guard (var #:no-traceback clause ...) body ...)` expands to `guard/no-traceback` instead, so a condition this guard catches records no call trace when it is raised.
     fn guard(&mut self, stx: Stx, spec: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
         let parts = self.proper(spec)?;
         let Some((&var, clauses)) = parts.split_first().filter(|(var, _)| self.is_id(**var)) else {
@@ -459,12 +468,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let none = self.list(&[], stx)?;
         let body = self.build(stx, "let", &[&[none], body])?;
         let cond = self.build(stx, "cond", &[&clauses])?;
-        let name = if quiet {
-            "%guard/no-traceback"
+        let form = if quiet {
+            CoreForm::GuardQuiet
         } else {
-            "%guard"
+            CoreForm::Guard
         };
-        let form = self.core_id(name, stx)?;
+        let form = self.core_form_id(form, stx)?;
         self.list(&[form, var, body, cond], stx)
     }
 
@@ -538,9 +547,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         })
     }
 
-    /// Expands `(rg/switch index [body ...] ... [else body ...])` to `(%switch index (%begin body ...) ... #:else (%begin body ...))`.
+    /// Expands `(rg/switch index [body ...] ... [else body ...])` to `(switch index (begin body ...) ... #:else (begin body ...))`.
     fn switch_form(&mut self, stx: Stx, index: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
-        let begin = self.core_id("%begin", stx)?;
+        let begin = self.core_form_id(CoreForm::Begin, stx)?;
         let mut arms = Vec::with_capacity(clauses.len());
         let mut default = None;
         for (position, &clause) in clauses.iter().enumerate() {
@@ -572,9 +581,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.switch(stx, index, &arms, default)
     }
 
-    /// Builds `(%switch index arm ... #:else default)`, or the same without `#:else` if `default` is `None`.
+    /// Builds `(switch index arm ... #:else default)`, or the same without `#:else` if `default` is `None`.
     pub(crate) fn switch(&mut self, at: Stx, index: Stx, arms: &[Stx], default: Option<Stx>) -> Result<Stx, ExpandError> {
-        let mut parts = vec![self.core_id("%switch", at)?, index];
+        let mut parts = vec![self.core_form_id(CoreForm::Switch, at)?, index];
         parts.extend_from_slice(arms);
         if let Some(default) = default {
             let mc = self.engine.mc;

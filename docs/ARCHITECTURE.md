@@ -1,13 +1,13 @@
 # How Ragwort Works
 
-A concise map of Ragwort's 18-crate workspace: from source text (`.rg` Scheme or `.rgn` native) to register bytecode running on a safe-Rust, generational-GC virtual machine.
+A concise map of Ragwort's 20-crate workspace: from source text (`.rg` Scheme) to register bytecode running on a safe-Rust, generational-GC virtual machine.
 
 ## Pipeline Overview
 
 ```mermaid
 flowchart LR
-    src["Source (.rg / .rgn)"] --> read["Reader & Lexer<br/>(scheme/parser, scheme/reader)"]
-    read --> exp["Hygienic Expander / Lowerer<br/>(expander, scheme/base, native)"]
+    src["Source (.rg)"] --> read["Reader & Lexer<br/>(scheme/parser, scheme/reader)"]
+    read --> exp["Hygienic Expander<br/>(expander, scheme/base)"]
     exp --> core["Core AST"]
     core --> comp["Micropass Compiler (L1–L6)<br/>(compiler)"]
     comp --> bc["Bytecode & Modules<br/>(vm::objects)"]
@@ -17,11 +17,11 @@ flowchart LR
 
 ## 1. Front Ends & Hygienic Macros
 
-- **Lexing & reading** (`crates/scheme/parser`, `crates/scheme/reader`): Reads S-expressions into syntax objects with byte spans (`SyntaxSession`), supporting datum labels, `#!fold-case`, and shared syntax spans.
-- **Macro expansion** (`crates/expander`, `crates/scheme/base`, `crates/native`):
+- **Lexing & reading** (`crates/scheme/parser`, `crates/scheme/reader`): Reads S-expressions into syntax objects with byte spans (`SyntaxSession`), supporting `#!fold-case` and shared syntax spans. Datum labels (`#0=`) are refused, so a small text can't read as a huge value.
+- **Macro expansion** (`crates/expander`, `crates/scheme/base`):
   - Uses Racket-style **sets of scopes** for hygiene (`syntax-rules`, `syntax-case`, and cross-module macro hygiene).
   - Macro transformers are compiled and executed on the VM *during* expansion under a fuel budget (`MACRO_FUEL`).
-  - Both `.rg` (Scheme, with `match`, structs, keyword/optional params, and `prelude.rg`) and `.rgn` (native Ragwort core forms) lower to the same `Core` AST and can be mixed inside a single module (`crates/modules-core`).
+  - Scheme files (with `match`, structs, keyword/optional params) expand to the `Core` AST. A module can have several files, which make up one body (`crates/modules-core`). Scheme's own libraries (`crates/scheme/base/prelude/*.rg`) are Scheme too: they call primitives with `rg/intr` and `rg/req`, and a host's library calls its host functions with `rg/host`.
 
 ## 2. The Micropass Compiler (`crates/compiler`)
 
@@ -69,5 +69,5 @@ Cross-module compilation (`compiler/src/module.rs`) records immutable exports an
 | **Memory & GC** | `gc-region`, `alloc`, `derive`, `types` |
 | **Numbers & Strings** | `num`, `string` |
 | **VM & Compiler** | `vm`, `compiler` |
-| **Front Ends & Printing** | `expander`, `native`, `scheme/parser`, `scheme/reader`, `scheme/base`, `scheme/printer` |
+| **Front Ends & Printing** | `expander`, `scheme/parser`, `scheme/reader`, `scheme/base`, `scheme/printer` |
 | **Linking, Embedding & CLI** | `modules-core`, `embedding/static-types`, `ragwort`, `cli` |

@@ -26,7 +26,7 @@ fn hash(sum: &mut u64, bytes: &[u8]) {
     *sum = (*sum ^ 0xFF).wrapping_mul(0x0000_0100_0000_01B3);
 }
 
-/// Adds the source files under `folder` to `files`. A source file is a `Cargo.toml` or a file that ends in `.rs`, `.rg` or `.rgn`.
+/// Adds the source files under `folder` to `files`. A source file is a `Cargo.toml` or a file that ends in `.rs` or `.rg`.
 fn sources(folder: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
@@ -37,7 +37,7 @@ fn sources(folder: &Path, files: &mut Vec<PathBuf>) {
             if !SKIPPED.contains(&&*name) && !name.starts_with('.') {
                 sources(&path, files);
             }
-        } else if name == "Cargo.toml" || ["rs", "rg", "rgn"].iter().any(|ext| path.extension().is_some_and(|found| found == *ext)) {
+        } else if name == "Cargo.toml" || ["rs", "rg"].iter().any(|ext| path.extension().is_some_and(|found| found == *ext)) {
             files.push(path);
         }
     }

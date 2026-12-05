@@ -106,3 +106,47 @@ fn a_variable_used_before_its_definition_runs_is_unbound() {
     assert_eq!(eval(&mut arena, "(define (f) y) (define r (f)) (define y 1)"), Err(Fault::Unbound));
     assert_eq!(eval(&mut arena, "(define y 1) (define (f) y) (f)"), Ok("1".into()));
 }
+
+/// Returns the kind of the expansion error of the module `text`, and the text that the error points at.
+fn provide_error(arena: &mut Arena, text: &str) -> (ExpandErrorKind, String) {
+    match module_in(arena, "main", text) {
+        Err(Error::Expand(e)) => (e.kind, text[e.start as usize..e.end as usize].to_string()),
+        other => panic!("{text} expanded: {other:?}"),
+    }
+}
+
+#[test]
+fn except_out_leaves_names_out_of_a_spec() {
+    let mut arena = arena();
+    // `helper` is left out of the variables. Of its three external names, nested `except-out`s leave out two.
+    let parts = "(provide (except-out (all-var-defined-out) helper) (except-out (except-out (rename-out (helper aid) (helper other) (helper third)) other) third))
+                 (define (helper x) (* x 2))
+                 (define (twice x) (helper x))";
+    module_in(&mut arena, "parts", parts).unwrap().unwrap();
+    assert_eq!(module_in(&mut arena, "user", "(require parts) (list (twice 2) (aid 3))"), Ok(Ok("(4 6)".into())));
+    assert_eq!(provide_error(&mut arena, "(require parts) helper"), (Unbound, "helper".into()));
+    assert_eq!(provide_error(&mut arena, "(require (only-in parts other))"), (NotProvided, "other".into()));
+    // A name that the spec does not export is a mistake, and so is an `except-out` without names.
+    assert_eq!(provide_error(&mut arena, "(define a 1) (provide (except-out (all-defined-out) b))"), (NotProvided, "b".into()));
+    assert_eq!(provide_error(&mut arena, "(define a 1) (provide (except-out (all-defined-out)))"), (BadSyntax, "(except-out (all-defined-out))".into()));
+    assert_eq!(provide_error(&mut arena, "(define a 1) (provide (except-out a 5))"), (BadSyntax, "5".into()));
+}
+
+#[test]
+fn a_name_that_starts_with_percent_is_private() {
+    let mut arena = arena();
+    // `all-defined-out` and `all-var-defined-out` leave out `%` names, variables and macros alike.
+    let all = "(provide (all-defined-out))
+               (define (%double x) (* x 2))
+               (define-syntax %twice (syntax-rules () ((_ e) (begin e e))))
+               (define (quadruple x) (%double (%double x)))";
+    module_in(&mut arena, "all", all).unwrap().unwrap();
+    assert_eq!(module_in(&mut arena, "all-user", "(require all) (quadruple 3)"), Ok(Ok("12".into())));
+    assert_eq!(provide_error(&mut arena, "(require all) (%double 1)"), (Unbound, "%double".into()));
+    assert_eq!(provide_error(&mut arena, "(require (only-in all %twice))"), (NotProvided, "%twice".into()));
+    module_in(&mut arena, "vars", "(provide (all-var-defined-out)) (define %hidden 1) (define shown 2)").unwrap().unwrap();
+    assert_eq!(provide_error(&mut arena, "(require vars) %hidden"), (Unbound, "%hidden".into()));
+    // A module can still export a private name by name.
+    module_in(&mut arena, "named", "(provide (all-defined-out) %hidden) (define %hidden 3)").unwrap().unwrap();
+    assert_eq!(module_in(&mut arena, "named-user", "(require named) %hidden"), Ok(Ok("3".into())));
+}

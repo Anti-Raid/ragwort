@@ -48,16 +48,14 @@
 //! own variables, because they are not defined yet when the transformer runs.
 //!
 //! A module can provide a macro that it defines at the top level, and another Scheme module can require it. The names in the macro's
-//! output refer to the bindings of the module that defines the macro, whether or not that module provides them. A Scheme module can
-//! also require a macro of native ragwort. See [`ragwort_expander`].
+//! output refer to the bindings of the module that defines the macro, whether or not that module provides them.
 //!
 //! [`load`] loads code as a module. The files of a module form one body. All top-level
 //! definitions are bound before any expression is expanded, so definitions can refer to each
 //! other in any order and across files. An [`Expander`] expands a module's Scheme files into a
 //! [`ModuleBuilder`](ragwort_front::module::ModuleBuilder). Other front ends can add to the
 //! same builder, so a module can have files in more than one
-//! language. A name that is not a local variable, a definition or an import is an error. `(require spec ...)` and `(provide spec ...)` are allowed only at the top level. They take the same
-//! specs as `%require` and `%provide` in native ragwort.
+//! language. A name that is not a local variable, a definition or an import is an error. `(require spec ...)` and `(provide spec ...)` are allowed only at the top level.
 //!
 //! # Libraries
 //!

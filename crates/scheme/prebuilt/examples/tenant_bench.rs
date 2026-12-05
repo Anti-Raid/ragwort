@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use ragwort_front::libraries::Libraries;
 use ragwort_front::module::NoModules;
-use ragwort_modules_core::libraries::{Languages, SCHEME};
-use ragwort_modules_core::{File, Language, Source, load};
+use ragwort_modules_core::libraries::{SchemeLoader, SCHEME};
+use ragwort_modules_core::{Source, load};
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::syntax::SyntaxSession;
 use ragwort_vm::{MIN_SEGMENT, Machine, Outcome};
@@ -92,7 +92,7 @@ fn tenant() -> Arena {
     arena.mutate(|mc| {
         let (symbols, libraries) = ragwort_prebuilt_scheme::load(mc).expect("the image of this build");
         let session = SyntaxSession::new(mc, BOT).expect("session");
-        let files = [File { language: Language::Scheme, session: &session }];
+        let files = [&session];
         let source = Source { name: "bot", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[libraries.all()] };
         let loaded = load(mc, symbols, &source, &mut NoModules).expect("load");
         let (last, first) = loaded.thunks.split_last().expect("a form");
@@ -112,7 +112,7 @@ fn shared_tenant(libraries: &Libraries) -> Arena {
         let shelf = libraries.start(mc).expect("a shelf");
         let text = format!("(require scheme)\n{BOT}");
         let session = SyntaxSession::new(mc, &text).expect("session");
-        let files = [File { language: Language::Scheme, session: &session }];
+        let files = [&session];
         let source = Source { name: "bot", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let mut resolver = libraries.resolver(shelf, None);
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).expect("load");
@@ -146,7 +146,7 @@ fn main() {
     let shared = args.iter().any(|arg| arg == "--shared");
     let count: usize = args.iter().find(|arg| *arg != "--shared").map_or(200, |arg| arg.parse().expect("a number of arenas"));
     let libraries = if shared {
-        Some(Libraries::build(&Languages, &[&SCHEME], 64 << 20).expect("the libraries of Scheme"))
+        Some(Libraries::build(&SchemeLoader, &[&SCHEME], 64 << 20).expect("the libraries of Scheme"))
     } else {
         None
     };

@@ -107,7 +107,7 @@ fn program(arena: &mut Arena, libraries: &Libraries, allowed: Option<&[&str]>, t
     arena.mutate(|mc| {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
-        let files = [File { language: Language::Scheme, session: &session }];
+        let files = [&session];
         let mut resolver = libraries.resolver(shelf, allowed);
         let source = Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver)?;
@@ -128,7 +128,7 @@ fn loaded(arena: &mut Arena) -> usize {
 /// arena makes with the same keys are not frozen.
 #[test]
 fn a_frozen_table_of_a_library_stays_frozen() {
-    let libraries = Libraries::build(&Languages, &[&ORIGIN, scheme::library("scheme/error"), scheme::library("scheme/core"), scheme::library("scheme/list")], 64 << 20).unwrap();
+    let libraries = Libraries::build(&SchemeLoader, &[&ORIGIN, scheme::library("scheme/error"), scheme::library("scheme/core"), scheme::library("scheme/list")], 64 << 20).unwrap();
     let text = "(require lib/origin lib/points scheme/table scheme/error scheme/core scheme/list)
                 (define made (point 1 2))
                 (table-set! made 'x 10)
@@ -146,7 +146,7 @@ fn a_frozen_table_of_a_library_stays_frozen() {
 /// state of a library. An arena does not hold a library that it never requires.
 #[test]
 fn an_arena_loads_a_library_when_its_code_requires_it() {
-    let libraries = Libraries::build(&Languages, &[&TEXT, &LARGE], 64 << 20).unwrap();
+    let libraries = Libraries::build(&SchemeLoader, &[&TEXT, &LARGE], 64 << 20).unwrap();
     // A library is built after the libraries that it requires, which join the set by themselves. That includes the libraries of Scheme that are used.
     assert_eq!(libraries.names().collect::<Vec<_>>(), ["scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text", "scheme/vector", "lib/large"]);
 
@@ -198,7 +198,7 @@ fn an_arena_loads_a_library_when_its_code_requires_it() {
 /// The embedder chooses the libraries that an arena's code can require.
 #[test]
 fn code_requires_only_the_libraries_that_it_is_allowed() {
-    let libraries = Libraries::build(&Languages, &[&TEXT, &LARGE], 64 << 20).unwrap();
+    let libraries = Libraries::build(&SchemeLoader, &[&TEXT, &LARGE], 64 << 20).unwrap();
     let mut arena = started(&libraries);
     assert!(program(&mut arena, &libraries, Some(&["lib/counter"]), "(require lib/text) (shout \"no\")").is_err());
     // Nothing was loaded.
@@ -207,7 +207,7 @@ fn code_requires_only_the_libraries_that_it_is_allowed() {
     // A name that no library has is not found either.
     assert!(program(&mut arena, &libraries, None, "(require lib/missing) 1").is_err());
     // A set that was built without a library does not have it.
-    let small = Libraries::build(&Languages, &[&COUNTER], 64 << 20).unwrap();
+    let small = Libraries::build(&SchemeLoader, &[&COUNTER], 64 << 20).unwrap();
     let mut other = started(&small);
     assert!(program(&mut other, &small, None, "(require lib/large) 1").is_err());
     assert_eq!(program(&mut other, &small, None, "(require lib/counter) (counters-made)").unwrap(), "0");
@@ -224,15 +224,15 @@ static BARE: Library = Library { name: "lib/bare", implicit: &[], files: &[Libra
 
 #[test]
 fn a_set_that_cannot_be_built_says_which_library_is_wrong() {
-    assert!(matches!(Libraries::build(&Languages, &[&FIRST_OF_TWO], 64 << 20), Err(BuildError::Cycle(_))));
-    assert!(matches!(Libraries::build(&Languages, &[&COUNTER, &FAILING], 64 << 20), Err(BuildError::Raised { library: "lib/failing", fault: Some(Fault::WrongType) })));
-    assert!(matches!(Libraries::build(&Languages, &[&UNBOUND], 64 << 20), Err(BuildError::Load { library: "lib/unbound", error: Located { file: Some(0), .. } })));
-    assert!(matches!(Libraries::build(&Languages, &[&COUNTER, &OTHER_COUNTER], 64 << 20), Err(BuildError::SameName("lib/counter"))));
-    assert_eq!(Libraries::build(&Languages, &[&BARE], 64 << 20).unwrap().names().collect::<Vec<_>>(), ["lib/bare"]);
+    assert!(matches!(Libraries::build(&SchemeLoader, &[&FIRST_OF_TWO], 64 << 20), Err(BuildError::Cycle(_))));
+    assert!(matches!(Libraries::build(&SchemeLoader, &[&COUNTER, &FAILING], 64 << 20), Err(BuildError::Raised { library: "lib/failing", fault: Some(Fault::WrongType) })));
+    assert!(matches!(Libraries::build(&SchemeLoader, &[&UNBOUND], 64 << 20), Err(BuildError::Load { library: "lib/unbound", error: Located { file: Some(0), .. } })));
+    assert!(matches!(Libraries::build(&SchemeLoader, &[&COUNTER, &OTHER_COUNTER], 64 << 20), Err(BuildError::SameName("lib/counter"))));
+    assert_eq!(Libraries::build(&SchemeLoader, &[&BARE], 64 << 20).unwrap().names().collect::<Vec<_>>(), ["lib/bare"]);
     // The same library twice is one library. The libraries that it requires join by themselves.
-    assert_eq!(Libraries::build(&Languages, &[&COUNTER, &TEXT, &COUNTER], 64 << 20).unwrap().names().collect::<Vec<_>>(), ["scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
+    assert_eq!(Libraries::build(&SchemeLoader, &[&COUNTER, &TEXT, &COUNTER], 64 << 20).unwrap().names().collect::<Vec<_>>(), ["scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
     // A library that uses all of Scheme without requiring it brings the `scheme` library and the fifteen that it passes on.
-    assert_eq!(Libraries::build(&Languages, &[&FAILING_LATER], 64 << 20).unwrap().names().count(), 17);
+    assert_eq!(Libraries::build(&SchemeLoader, &[&FAILING_LATER], 64 << 20).unwrap().names().count(), 17);
 }
 
 /// A library that stands for the base library of another language. It uses no library of Scheme: it calls an intrinsic and a host function itself.
@@ -259,7 +259,7 @@ static OTHER_LIBRARY: Library = Library {
 /// only those does not hold the libraries of Scheme.
 #[test]
 fn code_that_needs_no_library_of_scheme_loads_none() {
-    let libraries = Libraries::build(&Languages, &[&OTHER_LIBRARY, &TEXT], 64 << 20).unwrap();
+    let libraries = Libraries::build(&SchemeLoader, &[&OTHER_LIBRARY, &TEXT], 64 << 20).unwrap();
     assert_eq!(libraries.names().collect::<Vec<_>>(), ["other/base", "other/math", "scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
     let mut arena = started(&libraries);
     arena.collect();
@@ -324,7 +324,7 @@ static REPEAT: Library = Library {
 /// A library's macros are saved in its image. An arena that loads the library can use them, and their output refers to the library's own bindings.
 #[test]
 fn a_librarys_macros_work_from_its_image() {
-    let libraries = Libraries::build(&Languages, &[&REPEAT], 64 << 20).unwrap();
+    let libraries = Libraries::build(&SchemeLoader, &[&REPEAT], 64 << 20).unwrap();
     let mut arena = started(&libraries);
     let text = "(require lib/repeat lib/loops scheme)
                 (define (step n) 'mine)
@@ -342,7 +342,7 @@ static WARNED: Library = Library { name: "lib/warned", implicit: &[&SCHEME], fil
 
 #[test]
 fn a_library_with_warnings_is_built_and_keeps_them() {
-    let libraries = Libraries::build(&Languages, &[&WARNED], 64 << 20).unwrap();
+    let libraries = Libraries::build(&SchemeLoader, &[&WARNED], 64 << 20).unwrap();
     let warning = ("lib/warned", "warned.rg:1:30: warning: this clause never runs: a clause before it matches every value".to_string());
     assert_eq!(libraries.warnings(), [warning]);
 }

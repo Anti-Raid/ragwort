@@ -81,13 +81,11 @@ pub struct Engine<'a, 'gc, K> {
     underscore: Option<K>,
     /// The core forms, keyed by the raw bits of the name's symbol.
     core_names: Map<u64, CoreForm>,
-    /// Whether the module's source can name the core forms.
-    source_core: bool,
-    /// The intrinsics and the requests, keyed by the raw bits of the name's symbol. The table is filled when the first `%intrinsic` is expanded.
+    /// The intrinsics and the requests, keyed by the raw bits of the name's symbol. The table is filled when the first primitive is expanded.
     prims: Map<u64, Prim>,
     /// The labels of loops, each with the scope set of the name that it is bound to. Loop names are apart from the names of variables.
     labels: Table<(Var, Set)>,
-    /// The scopes of the lambda bodies. A `%break` or `%continue` cannot leave a lambda. See [`Engine::label`].
+    /// The scopes of the lambda bodies. A `break` or `continue` cannot leave a lambda. See [`Engine::label`].
     lambda_scopes: Map<Scope, ()>,
     /// The warnings found so far.
     pub warnings: Vec<Warning<'gc>>,
@@ -194,15 +192,13 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     ///   patterns and templates, if the language has them.
     /// - `base` is the language's base module, if it has one. Its exports are the base bindings, which an identifier with the `BASE`
     ///   scope refers to. The module must have run. Without a base module, such an identifier refers only to a keyword.
-    /// - `source_core` says whether the module's source can name the [core forms](crate::forms). If it is false, only an identifier that the
-    ///   expander or a macro from native ragwort introduced refers to one.
-    /// - `language` is the tag of the module's language. A module can use the macros of its own language and the macros made of core forms.
+    /// - `language` is the tag of the module's language. A module can use only the macros of its own language.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, module: ModuleBuilder<'gc>, keywords: &[(&str, K)], ellipsis: Option<K>, underscore: Option<K>, base: Option<Gc<'gc, Module>>, source_core: bool, language: u8) -> Result<Self, ExpandError> {
+    pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, module: ModuleBuilder<'gc>, keywords: &[(&str, K)], ellipsis: Option<K>, underscore: Option<K>, base: Option<Gc<'gc, Module>>, language: u8) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
         let mut core_names = Map::default();
-        for (name, form) in CoreForm::NAMED {
-            core_names.insert(key(symbols.intern_str(&strings, name)?, mc), form);
+        for &form in CoreForm::ALL {
+            core_names.insert(key(symbols.intern_str(&strings, form.name())?, mc), form);
         }
         let keywords = keywords.iter().map(|&(name, keyword)| Ok((key(symbols.intern_str(&strings, name)?, mc), keyword))).collect::<Result<_, ragwort_types::Error>>()?;
         let abbreviations = Abbreviation::ALL.iter().map(|abbreviation| symbols.intern_str(&strings, abbreviation.name())).collect::<Result<_, _>>()?;
@@ -229,7 +225,6 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             ellipsis,
             underscore,
             core_names,
-            source_core,
             prims: Map::default(),
             labels: Table::default(),
             lambda_scopes: Map::default(),
@@ -469,7 +464,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             return Ok(macro_index);
         }
         let Some((language, transformer)) = self.module.macro_at(slot) else { return Err(self.error(ExpandErrorKind::Unbound, at)) };
-        if language != module::CORE && language != self.language {
+        if language != self.language {
             return Err(self.error(ExpandErrorKind::Language, at));
         }
         // The module binds the macro by name, or keeps it by its slot.
@@ -512,7 +507,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         if let Some(&macro_index) = self.imported.get(&imported_key) {
             return Ok(macro_index);
         }
-        if import.export.transformer.is_some_and(|language| language != module::CORE && language != self.language) {
+        if import.export.transformer.is_some_and(|language| language != self.language) {
             return Err(self.error(ExpandErrorKind::Language, at));
         }
         let items = import.module.items(mc);
@@ -558,13 +553,13 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     fn resolve_origin(&self, symbol: Symbol<'gc>, origin: Value<'gc>) -> Found<'gc, K> {
         let mc = self.mc;
         let name_key = key(symbol, mc);
-        // A symbol is the binding value of a keyword or a core form.
+        // A symbol is the binding value of a keyword, and a fixnum is the one of a core form.
         if Symbol::of(origin).is_some() {
-            return Found::Bound(match (self.keywords.get(&name_key), self.core_names.get(&name_key)) {
-                (Some(&keyword), _) => Binding::Keyword(keyword),
-                (None, Some(&form)) => Binding::Core(form),
-                (None, None) => Binding::Free,
-            });
+            return Found::Bound(self.keywords.get(&name_key).map_or(Binding::Free, |&keyword| Binding::Keyword(keyword)));
+        }
+        if let Some(index) = origin.as_fixnum() {
+            let form = usize::try_from(index).ok().and_then(|index| CoreForm::ALL.get(index));
+            return Found::Bound(form.map_or(Binding::Free, |&form| Binding::Core(form)));
         }
         let named = AnyVector::of(origin).filter(|vector| vector.len(mc) == 2);
         let Some((bound_in, key)) = named.and_then(|vector| Some((vector.get(mc, 0)?, vector.get(mc, 1)?))) else { return Found::Bound(Binding::Free) };
@@ -626,9 +621,6 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         }
         if let Some(&keyword) = self.keywords.get(&name_key) {
             return Ok(Found::Bound(Binding::Keyword(keyword)));
-        }
-        if self.source_core && let Some(&form) = self.core_names.get(&name_key) {
-            return Ok(Found::Bound(Binding::Core(form)));
         }
         if base && let Some(&import) = self.base_cells.get(&name_key) {
             return Ok(Found::Bound(Binding::Import(import)));
@@ -749,8 +741,13 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(module)
     }
 
-    /// Creates an identifier named `name` with only the `CORE` scope and the span of `at`. If `name` is the name of a core form, the identifier refers to
-    /// that form in a module of any language.
+    /// Creates an identifier that refers to the core form `form`, in a module of any language. It has the span of `at`.
+    pub fn core_form_id(&mut self, form: CoreForm, at: Stx) -> Result<Stx, ExpandError> {
+        self.core_id(form.name(), at)
+    }
+
+    /// Creates an identifier named `name` with only the `CORE` scope and the span of `at`. No binding of the module or of a language
+    /// shadows it. If `name` is the internal name of a core form, the identifier refers to that form. Use [`Engine::core_form_id`] for that.
     pub fn core_id(&mut self, name: &str, at: Stx) -> Result<Stx, ExpandError> {
         let symbol = self.symbol(name)?;
         let span = self.tree.span(at);
@@ -780,7 +777,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(Some(label))
     }
 
-    /// Returns a fresh scope for the parameters and the body of a lambda. A `%break` or `%continue` inside the body cannot name a loop
+    /// Returns a fresh scope for the parameters and the body of a lambda. A `break` or `continue` inside the body cannot name a loop
     /// outside it. See [`Engine::label`].
     pub fn lambda_scope(&mut self) -> Result<Scope, OutOfMemory> {
         let scope = self.tree.scopes.fresh()?;

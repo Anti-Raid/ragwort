@@ -278,8 +278,8 @@ crate::named! {
         /// `{` and `}` around the keys and values of a table. The datum is the list of them: `{a 1}` stands for `(rg/table (a 1))`.
         Table = "rg/table",
         /// `#~"` and `"` around an interpolated string. The datum is the list of its pieces of text and the data in its holes:
-        /// `#~"a {x}"` stands for `(%string-interpolate ("a " x))`.
-        Interpolate = "%string-interpolate",
+        /// `#~"a {x}"` stands for `(rg/interpolate ("a " x))`.
+        Interpolate = "rg/interpolate",
     }
 }
 

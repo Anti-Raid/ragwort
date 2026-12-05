@@ -16,7 +16,7 @@
 //! - dotted names such as `a.b.c`, which stand for `(rg/dot a b c)`. Every part must be non-empty, and a token that may be a
 //!   number, such as `1.5` or `+inf.0`, is not split. `|a.b|` is a single identifier.
 //! - interpolated strings written `#~"text {datum} text"`. Each `{}` holds one datum. The string stands for
-//!   `(%string-interpolate ("text " datum " text"))`. In the text, `{{` and `}}` stand for one brace each. Without a `{}`, it is a plain string.
+//!   `(rg/interpolate ("text " datum " text"))`. In the text, `{{` and `}}` stand for one brace each. Without a `{}`, it is a plain string.
 //!
 //! `;` line comments, nested `#| |#` block comments and `#;` datum comments are skipped. After
 //! `#!fold-case`, identifiers, keywords and character names are read in lower case until `#!no-fold-case`.

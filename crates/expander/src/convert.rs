@@ -121,7 +121,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// Returns the binding value for the syntax object of the identifier `id`, or `None` if `id` is ambiguous.
     /// `free-identifier=?` in `ragwort_vm` compares these values.
     ///
-    /// - The value of a keyword or a core form is the identifier's symbol.
+    /// - The value of a keyword is the identifier's symbol. The value of a core form is the form's index in [`CoreForm::ALL`](crate::forms::CoreForm::ALL) as a fixnum.
     /// - A [`Stamp::Named`] binding has a mutable vector of two items: the module that binds the name, and the name. For a name of the module being
     ///   expanded, the first item is the module's name until [`Sealed::patch`](crate::Sealed::patch) replaces it with the module.
     /// - A [`Stamp::Own`] binding has a fresh `SyntaxScope` object. The object is not used as a scope. It only serves as a unique value that is compared by identity.
@@ -152,7 +152,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             return Ok(Some(origin));
         }
         let (stamp, name) = match binding {
-            Binding::Keyword(_) | Binding::Core(_) => return Ok(Some(symbol.value(mc))),
+            Binding::Keyword(_) => return Ok(Some(symbol.value(mc))),
+            Binding::Core(form) => return Ok(Some(Value::fixnum(form.index() as i64).expect("form indexes are fixnums"))),
             Binding::Local(var) => (Stamp::Own(0, var.0), None),
             Binding::Macro(macro_index) => match self.macro_names[macro_index as usize] {
                 Some((module, name)) => (Stamp::Named(module.to_bits(), name.to_bits()), Some((module, name))),

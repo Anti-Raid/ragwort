@@ -24,7 +24,7 @@ const LOOPS: &str = "(define-syntax while
 #[test]
 fn macros_are_used_from_other_modules() {
     let mut arena = arena();
-    assert_eq!(module_in(&mut arena, "loops", &[(Scheme, LOOPS)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "loops", &[LOOPS]), Ok(Ok("#<void>".into())));
     // The parts of the macro's use are expressions of the module that uses it.
     let scheme = "(require loops)
                   (define (collect limit)
@@ -34,16 +34,21 @@ fn macros_are_used_from_other_modules() {
                         (set! n (+ n 1)))
                       (reverse seen)))
                   (list (collect 4) (unless (pair? '()) 'empty))";
-    assert_eq!(module_in(&mut arena, "scheme-user", &[(Scheme, scheme)]), Ok(Ok("((0 1 4 9) empty)".into())));
-    // A Scheme file cannot name a core form by its internal name.
-    let direct = module_in(&mut arena, "direct", &[(Scheme, "(%intrinsic car '(a))")]);
-    assert!(matches!(&direct, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{direct:?}");
+    assert_eq!(module_in(&mut arena, "scheme-user", &[scheme]), Ok(Ok("((0 1 4 9) empty)".into())));
+    // A Scheme file cannot name a core form by its internal name, or by the old internal name.
+    for direct in ["(intrinsic car '(a))", "(%intrinsic car '(a))", "(interpolate (\"a\"))"] {
+        let result = module_in(&mut arena, "direct", &[direct]);
+        assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{direct}: {result:?}");
+    }
+    // `#~"..."` is `rg/interpolate`, which a file can also write.
+    let interpolated = module_in(&mut arena, "interpolated", &["(define x 1) (list #~\"a{x}\" (rg/interpolate (\"b\" x)))"]);
+    assert_eq!(interpolated, Ok(Ok("(\"a1\" \"b1\")".into())));
 }
 
 #[test]
 fn a_macros_output_refers_to_its_own_module() {
     let mut arena = arena();
-    assert_eq!(module_in(&mut arena, "loops", &[(Scheme, LOOPS)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "loops", &[LOOPS]), Ok(Ok("#<void>".into())));
     // `counted` uses a macro and two procedures that `loops` does not export. The user's own `note`, `notes` and `twice` are other bindings.
     let scheme = "(require loops)
                   (define (note) 'mine)
@@ -51,14 +56,14 @@ fn a_macros_output_refers_to_its_own_module() {
                   (define (twice x) (list x x))
                   (define hits 0)
                   (list (counted (set! hits (+ hits 1))) hits (note) (twice notes))";
-    assert_eq!(module_in(&mut arena, "scheme-user", &[(Scheme, scheme)]), Ok(Ok("(1 2 mine (mine mine))".into())));
+    assert_eq!(module_in(&mut arena, "scheme-user", &[scheme]), Ok(Ok("(1 2 mine (mine mine))".into())));
     // A local variable of the user's does not capture the macro's `note` either.
     let local = "(require loops)
                  (let ((note 'local) (hits 0))
                    (cons (counted (set! hits (+ hits 1))) hits))";
-    assert_eq!(module_in(&mut arena, "local-user", &[(Scheme, local)]), Ok(Ok("(2 . 2)".into())));
+    assert_eq!(module_in(&mut arena, "local-user", &[local]), Ok(Ok("(2 . 2)".into())));
     // The names that the macro's output uses are not bindings of the module that uses the macro.
-    let hidden = module_in(&mut arena, "hidden", &[(Scheme, "(require loops) (notes)")]);
+    let hidden = module_in(&mut arena, "hidden", &["(require loops) (notes)"]);
     assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{hidden:?}");
 }
 
@@ -74,22 +79,22 @@ fn scheme_macros_are_exported_to_scheme() {
                        ((_ a with b) (pair-up a b))
                        ((_ a) (paired a with 'alone))))
                    (provide swap! paired)";
-    assert_eq!(module_in(&mut arena, "tools", &[(Scheme, library)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "tools", &[library]), Ok(Ok("#<void>".into())));
     // The macro's `tmp`, `let`, `cons` and `pair-up` are the library's. The literal `with` matches the same name in the use.
     let user = "(require tools)
                 (define (pair-up a b) 'mine)
                 (let ((tmp 1) (other 2) (let 'shadowed) (cons 'shadowed))
                   (swap! tmp other)
                   (list tmp other (paired tmp with other) (paired tmp)))";
-    assert_eq!(module_in(&mut arena, "user", &[(Scheme, user)]), Ok(Ok("(2 1 (2 . 1) (2 . alone))".into())));
+    assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok("(2 1 (2 . 1) (2 . alone))".into())));
     // Filters rename a macro as they rename a variable.
     let renamed = "(require (prefix-in t: (only-in tools swap!)))
                    (let ((a 1) (b 2)) (t:swap! a b) (list a b))";
-    assert_eq!(module_in(&mut arena, "renamed", &[(Scheme, renamed)]), Ok(Ok("(2 1)".into())));
-    let missing = module_in(&mut arena, "missing", &[(Scheme, "(require (only-in tools swap!)) (paired 1)")]);
+    assert_eq!(module_in(&mut arena, "renamed", &[renamed]), Ok(Ok("(2 1)".into())));
+    let missing = module_in(&mut arena, "missing", &["(require (only-in tools swap!)) (paired 1)"]);
     assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{missing:?}");
     // A macro is not a value.
-    let value = module_in(&mut arena, "value", &[(Scheme, "(require tools) (list swap!)")]);
+    let value = module_in(&mut arena, "value", &["(require tools) (list swap!)"]);
     assert!(matches!(&value, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::BadSyntax), "{value:?}");
 }
 
@@ -100,23 +105,23 @@ fn exported_macros_can_define_and_be_exported_again() {
                      (syntax-rules ()
                        ((_ name value) (begin (define held value) (define (name) held)))))
                    (provide (all-defined-out))";
-    assert_eq!(module_in(&mut arena, "getters", &[(Scheme, library)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "getters", &[library]), Ok(Ok("#<void>".into())));
     // Each use defines a variable of the using module, and a hidden variable that only that use refers to.
     let scheme = "(require getters)
                   (define-getter one 1)
                   (define-getter two 2)
                   (define held 'mine)
                   (list (one) (two) held)";
-    assert_eq!(module_in(&mut arena, "scheme-user", &[(Scheme, scheme)]), Ok(Ok("(1 2 mine)".into())));
+    assert_eq!(module_in(&mut arena, "scheme-user", &[scheme]), Ok(Ok("(1 2 mine)".into())));
     // A module's own macro can use an imported macro, and a third module can use that macro.
     let middle = "(require getters)
                   (define-syntax define-getters
                     (syntax-rules ()
                       ((_ (name value) ...) (begin (define-getter name value) ...))))
                   (provide define-getters)";
-    assert_eq!(module_in(&mut arena, "middle", &[(Scheme, middle)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "middle", &[middle]), Ok(Ok("#<void>".into())));
     let last = "(require middle) (define-getters (a 1) (b 2)) (list (a) (b))";
-    assert_eq!(module_in(&mut arena, "last", &[(Scheme, last)]), Ok(Ok("(1 2)".into())));
+    assert_eq!(module_in(&mut arena, "last", &[last]), Ok(Ok("(1 2)".into())));
 }
 
 #[test]
@@ -129,34 +134,34 @@ fn a_modules_files_share_macros() {
     let second = "(define (check n) (unless (< n 0) 'not-negative))
                   (provide unless)
                   (list (check 1) (check -1) (tally 'one) (tally 'two))";
-    assert_eq!(module_in(&mut arena, "mixed", &[(Scheme, first), (Scheme, second)]), Ok(Ok("(not-negative #f 1 2)".into())));
+    assert_eq!(module_in(&mut arena, "mixed", &[first, second]), Ok(Ok("(not-negative #f 1 2)".into())));
     // Either file can provide the macro, and another module can then require it.
-    assert_eq!(module_in(&mut arena, "user", &[(Scheme, "(require mixed) (unless #f 'ran)")]), Ok(Ok("ran".into())));
+    assert_eq!(module_in(&mut arena, "user", &["(require mixed) (unless #f 'ran)"]), Ok(Ok("ran".into())));
 }
 
 #[test]
 fn a_module_passes_on_what_it_requires() {
     let mut arena = arena();
-    assert_eq!(module_in(&mut arena, "loops", &[(Scheme, LOOPS)]), Ok(Ok("#<void>".into())));
-    assert_eq!(module_in(&mut arena, "numbers", &[(Scheme, "(define (double n) (* 2 n)) (define limit 3) (provide double limit)")]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "loops", &[LOOPS]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "numbers", &["(define (double n) (* 2 n)) (define limit 3) (provide double limit)"]), Ok(Ok("#<void>".into())));
     // `kit` provides two macros of `loops`, a procedure and a variable of `numbers` under new names, a prelude procedure, and a definition of its own.
     let kit = "(require loops numbers)
                (define (triple n) (* 3 n))
                (provide while counted triple car (rename-out (double twice) (limit top)))";
-    assert_eq!(module_in(&mut arena, "kit", &[(Scheme, kit)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "kit", &[kit]), Ok(Ok("#<void>".into())));
     // A module that requires only `kit` gets all of them. The macros' output still refers to `loops`.
     let user = "(require kit)
                 (define n 0)
                 (while (< n top) (set! n (+ n 1)))
                 (list n (twice 4) (triple 4) (counted 'x) (car '(a b)))";
-    assert_eq!(module_in(&mut arena, "user", &[(Scheme, user)]), Ok(Ok("(3 8 12 1 a)".into())));
+    assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok("(3 8 12 1 a)".into())));
     // A module can pass on what was passed on to it.
-    assert_eq!(module_in(&mut arena, "again", &[(Scheme, "(require kit) (provide while twice)")]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "again", &["(require kit) (provide while twice)"]), Ok(Ok("#<void>".into())));
     let last = "(require again) (define n 0) (while (< n 5) (set! n (twice (+ n 1)))) n";
-    assert_eq!(module_in(&mut arena, "last", &[(Scheme, last)]), Ok(Ok("6".into())));
+    assert_eq!(module_in(&mut arena, "last", &[last]), Ok(Ok("6".into())));
     // A binding that is passed on is the binding of the module that defines it.
     let same = "(require kit numbers (prefix-in again: again)) (list (eq? twice double) (eq? again:twice double))";
-    assert_eq!(module_in(&mut arena, "same", &[(Scheme, same)]), Ok(Ok("(#t #t)".into())));
+    assert_eq!(module_in(&mut arena, "same", &[same]), Ok(Ok("(#t #t)".into())));
 }
 
 #[test]
@@ -174,13 +179,13 @@ fn exported_macros_refer_to_what_other_macros_defined() {
                    (define-counter hits hit!)
                    (define-counter misses miss!)
                    (provide hits hit! misses miss!)";
-    assert_eq!(module_in(&mut arena, "counters", &[(Scheme, library)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "counters", &[library]), Ok(Ok("#<void>".into())));
     let user = "(require counters)
                 (define count 'mine)
                 (define (peek) 'mine)
                 (hit!) (hit!) (miss!)
                 (list (hits) (misses) count (peek))";
-    assert_eq!(module_in(&mut arena, "user", &[(Scheme, user)]), Ok(Ok("((2 2) (1 1) mine mine)".into())));
+    assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok("((2 2) (1 1) mine mine)".into())));
     // A hidden macro that the use defines can refer to a hidden variable of the same use.
     let cells = "(define-syntax define-cell
                    (syntax-rules ()
@@ -192,8 +197,8 @@ fn exported_macros_refer_to_what_other_macros_defined() {
                         (define-syntax read (syntax-rules () ((_) (held-twice))))))))
                  (define-cell cell-ref cell-set!)
                  (provide cell-ref cell-set!)";
-    assert_eq!(module_in(&mut arena, "cells", &[(Scheme, cells)]), Ok(Ok("#<void>".into())));
-    assert_eq!(module_in(&mut arena, "cell-user", &[(Scheme, "(require cells) (define held 'mine) (cell-set! 7) (list (cell-ref) held)")]), Ok(Ok("((7 . 7) mine)".into())));
+    assert_eq!(module_in(&mut arena, "cells", &[cells]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "cell-user", &["(require cells) (define held 'mine) (cell-set! 7) (list (cell-ref) held)"]), Ok(Ok("((7 . 7) mine)".into())));
 }
 
 /// Returns the names of the variables of the module `name` that hold a value, out of `names`.
@@ -225,9 +230,9 @@ fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
                    (define-syntax local-only (syntax-rules () ((_ x) (unused-helper x))))
                    (define (uses-local) (local-only 1))
                    (provide exported uses-local)";
-    assert_eq!(module_in(&mut arena, "kept", &[(Scheme, library)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "kept", &[library]), Ok(Ok("#<void>".into())));
     assert_eq!(held(&mut arena, "kept", &macros), ["exported", "inner"]);
-    assert_eq!(module_in(&mut arena, "user", &[(Scheme, "(require kept) (list (exported 5) (uses-local))")]), Ok(Ok("((5) (1))".into())));
+    assert_eq!(module_in(&mut arena, "user", &["(require kept) (list (exported 5) (uses-local))"]), Ok(Ok("((5) (1))".into())));
     // Syntax that the module's code quotes can reach another module, so the macros that it refers to are kept. A macro in a body is not.
     let quoting = "(define-syntax by-quoted (syntax-rules () ((_) 'reached)))
                    (define-syntax quoted (syntax-rules () ((_) (by-quoted))))
@@ -235,22 +240,22 @@ fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
                    (define (in-body) (let-syntax ((local (syntax-rules () ((_) (unused-helper))))) (local)))
                    (define (use) (quote-syntax (quoted)))
                    (provide use in-body)";
-    assert_eq!(module_in(&mut arena, "quoting", &[(Scheme, quoting)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "quoting", &[quoting]), Ok(Ok("#<void>".into())));
     assert_eq!(held(&mut arena, "quoting", &macros), ["by-quoted", "quoted"]);
     let user = "(require quoting)
                 (define-syntax splice (lambda (stx) (use)))
                 (list (splice) (in-body))";
-    assert_eq!(module_in(&mut arena, "quote-user", &[(Scheme, user)]), Ok(Ok("(reached unused)".into())));
+    assert_eq!(module_in(&mut arena, "quote-user", &[user]), Ok(Ok("(reached unused)".into())));
     // `all-defined-out` provides the macros too, so the module keeps them all. `all-var-defined-out` provides only the variables.
     let helpers = "(define-syntax inner (syntax-rules () ((_ x) (list x))))
                    (define (one) (inner 1))
                    (provide (FORM))";
-    assert_eq!(module_in(&mut arena, "everything", &[(Scheme, &helpers.replace("FORM", "all-defined-out"))]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "everything", &[&helpers.replace("FORM", "all-defined-out")]), Ok(Ok("#<void>".into())));
     assert_eq!(held(&mut arena, "everything", &macros), ["inner"]);
-    assert_eq!(module_in(&mut arena, "variables", &[(Scheme, &helpers.replace("FORM", "all-var-defined-out"))]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "variables", &[&helpers.replace("FORM", "all-var-defined-out")]), Ok(Ok("#<void>".into())));
     assert_eq!(held(&mut arena, "variables", &macros), [""; 0]);
-    assert_eq!(module_in(&mut arena, "one-user", &[(Scheme, "(require variables) (one)")]), Ok(Ok("(1)".into())));
-    let unprovided = module_in(&mut arena, "inner-user", &[(Scheme, "(require variables) (inner 1)")]);
+    assert_eq!(module_in(&mut arena, "one-user", &["(require variables) (one)"]), Ok(Ok("(1)".into())));
+    let unprovided = module_in(&mut arena, "inner-user", &["(require variables) (inner 1)"]);
     assert!(matches!(&unprovided, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{unprovided:?}");
     // A macro that only top-level forms use is not kept either.
     let top = "(define-syntax inner (syntax-rules () ((_ x) (cons x x))))
@@ -258,68 +263,68 @@ fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
                (define-syntax local-only (syntax-rules () ((_ x) x)))
                (define five (local-only 5))
                (provide exported five)";
-    assert_eq!(module_in(&mut arena, "top-kept", &[(Scheme, top)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "top-kept", &[top]), Ok(Ok("#<void>".into())));
     assert_eq!(held(&mut arena, "top-kept", &macros), ["exported", "inner"]);
-    assert_eq!(module_in(&mut arena, "top-user", &[(Scheme, "(require top-kept) (list (exported 1) five)")]), Ok(Ok("((1 . 1) 5)".into())));
+    assert_eq!(module_in(&mut arena, "top-user", &["(require top-kept) (list (exported 1) five)"]), Ok(Ok("((1 . 1) 5)".into())));
 }
 
 #[test]
 fn a_module_passes_on_everything_from_a_module() {
     let mut arena = arena();
-    assert_eq!(module_in(&mut arena, "loops", &[(Scheme, LOOPS)]), Ok(Ok("#<void>".into())));
-    assert_eq!(module_in(&mut arena, "numbers", &[(Scheme, "(define (double n) (* 2 n)) (define limit 3) (provide double limit)")]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "loops", &[LOOPS]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "numbers", &["(define (double n) (* 2 n)) (define limit 3) (provide double limit)"]), Ok(Ok("#<void>".into())));
     // An umbrella module: it provides what it requires, under the names that it uses itself, next to a definition of its own.
     let kit = "(require loops (prefix-in n: numbers))
                (define (triple n) (* 3 n))
                (provide triple (all-from-out loops numbers))";
-    assert_eq!(module_in(&mut arena, "kit", &[(Scheme, kit)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "kit", &[kit]), Ok(Ok("#<void>".into())));
     let user = "(require kit)
                 (define n 0)
                 (while (< n n:limit) (set! n (+ n 1)))
                 (list n (n:double 4) (triple 4) (unless #f 'ran))";
-    assert_eq!(module_in(&mut arena, "user", &[(Scheme, user)]), Ok(Ok("(3 8 12 ran)".into())));
+    assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok("(3 8 12 ran)".into())));
     // A module that passes on two modules keeps the bindings of the modules that define them.
-    assert_eq!(module_in(&mut arena, "all", &[(Scheme, "(require kit numbers) (provide (all-from-out kit numbers))")]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "all", &["(require kit numbers) (provide (all-from-out kit numbers))"]), Ok(Ok("#<void>".into())));
     let last = "(require all numbers) (list (eq? double n:double) (triple limit) (unless #f 'ran))";
-    assert_eq!(module_in(&mut arena, "last", &[(Scheme, last)]), Ok(Ok("(#t 9 ran)".into())));
+    assert_eq!(module_in(&mut arena, "last", &[last]), Ok(Ok("(#t 9 ran)".into())));
     // A module can pass on the module that it requires implicitly. Its own `car` shadows the prelude's, so it does not pass on a `car`.
-    assert_eq!(module_in(&mut arena, "base", &[(Scheme, "(define (car x) 'mine) (provide (all-from-out scheme))")]), Ok(Ok("#<void>".into())));
-    assert_eq!(module_in(&mut arena, "base-user", &[(Scheme, "(require (prefix-in b: (only-in base cadr))) (b:cadr '(a b))")]), Ok(Ok("b".into())));
-    let shadowed = module_in(&mut arena, "shadowed", &[(Scheme, "(require (only-in base car))")]);
+    assert_eq!(module_in(&mut arena, "base", &["(define (car x) 'mine) (provide (all-from-out scheme))"]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "base-user", &["(require (prefix-in b: (only-in base cadr))) (b:cadr '(a b))"]), Ok(Ok("b".into())));
+    let shadowed = module_in(&mut arena, "shadowed", &["(require (only-in base car))"]);
     assert!(matches!(&shadowed, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{shadowed:?}");
-    let missing = module_in(&mut arena, "missing", &[(Scheme, "(provide (all-from-out loops))")]);
+    let missing = module_in(&mut arena, "missing", &["(provide (all-from-out loops))"]);
     assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotDefined), "{missing:?}");
 }
 
 #[test]
 fn a_require_takes_a_group_of_specs() {
     let mut arena = arena();
-    assert_eq!(module_in(&mut arena, "loops", &[(Scheme, LOOPS)]), Ok(Ok("#<void>".into())));
-    assert_eq!(module_in(&mut arena, "numbers", &[(Scheme, "(define (double n) (* 2 n)) (define limit 3) (provide double limit)")]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "loops", &[LOOPS]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "numbers", &["(define (double n) (* 2 n)) (define limit 3) (provide double limit)"]), Ok(Ok("#<void>".into())));
     // A group requires every spec in it.
-    assert_eq!(module_in(&mut arena, "plain", &[(Scheme, "(require [loops numbers]) (list (double limit) (unless #f 'ran))")]), Ok(Ok("(6 ran)".into())));
+    assert_eq!(module_in(&mut arena, "plain", &["(require [loops numbers]) (list (double limit) (unless #f 'ran))"]), Ok(Ok("(6 ran)".into())));
     // A filter around a group applies to all of it, and the names that it mentions come from any member. A member can be a filter or a group itself.
     let filtered = "(require (prefix-in k: [loops [(only-in numbers double)]]))
                     (require (only-in [numbers loops] limit unless))
                     (list (k:double limit) (k:unless #f 'ran) (unless #f 'too))";
-    assert_eq!(module_in(&mut arena, "filtered", &[(Scheme, filtered)]), Ok(Ok("(6 ran too)".into())));
+    assert_eq!(module_in(&mut arena, "filtered", &[filtered]), Ok(Ok("(6 ran too)".into())));
     let renamed = "(require (rename-in [loops numbers] (double twice) (unless if-not)))
                    (cons (twice limit) (if-not #f 'ran))";
-    assert_eq!(module_in(&mut arena, "renamed", &[(Scheme, renamed)]), Ok(Ok("(6 . ran)".into())));
+    assert_eq!(module_in(&mut arena, "renamed", &[renamed]), Ok(Ok("(6 . ran)".into())));
     // A name that no member provides is an error at the name. A module that a group passes on is found by the name that the group wrote.
-    let missing = module_in(&mut arena, "missing", &[(Scheme, "(require (only-in [numbers loops] limit nope))")]);
+    let missing = module_in(&mut arena, "missing", &["(require (only-in [numbers loops] limit nope))"]);
     assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{missing:?}");
-    assert_eq!(module_in(&mut arena, "passes", &[(Scheme, "(require [loops numbers]) (provide (all-from-out numbers))")]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "passes", &["(require [loops numbers]) (provide (all-from-out numbers))"]), Ok(Ok("#<void>".into())));
     // A filter around a group can keep nothing of a member. The member is still required, so the module can pass on all of it, which is nothing.
     let emptied = "(require (only-in [loops numbers] double)) (provide (all-from-out loops numbers))";
-    assert_eq!(module_in(&mut arena, "emptied", &[(Scheme, emptied)]), Ok(Ok("#<void>".into())));
-    assert_eq!(module_in(&mut arena, "emptied-user", &[(Scheme, "(require (prefix-in e: emptied)) (e:double 4)")]), Ok(Ok("8".into())));
-    let gone = module_in(&mut arena, "gone-user", &[(Scheme, "(require (only-in emptied while))")]);
+    assert_eq!(module_in(&mut arena, "emptied", &[emptied]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "emptied-user", &["(require (prefix-in e: emptied)) (e:double 4)"]), Ok(Ok("8".into())));
+    let gone = module_in(&mut arena, "gone-user", &["(require (only-in emptied while))"]);
     assert!(matches!(&gone, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NotProvided), "{gone:?}");
-    assert_eq!(module_in(&mut arena, "last", &[(Scheme, "(require (prefix-in p: passes)) (p:double p:limit)")]), Ok(Ok("6".into())));
+    assert_eq!(module_in(&mut arena, "last", &["(require (prefix-in p: passes)) (p:double p:limit)"]), Ok(Ok("6".into())));
     // The libraries of Scheme are required the same way.
     let bare = "(require [scheme/number scheme/list]) (car (list (+ 1 2)))";
-    assert_eq!(module_in(&mut arena, "numbers-and-lists", &[(Scheme, bare)]), Ok(Ok("3".into())));
+    assert_eq!(module_in(&mut arena, "numbers-and-lists", &[bare]), Ok(Ok("3".into())));
 }
 
 /// Loads `text` as a Scheme module that requires nothing implicitly, and returns the written form of its last form's value.
@@ -327,7 +332,7 @@ fn bare(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String, Faul
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
-        let files = [File { language: Scheme, session: &session }];
+        let files = [&session];
         let loaded = load(mc, symbols, &Source { name, hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] }, &mut Registry)?;
         let mut last = Value::VOID;
         for thunk in loaded.thunks {
@@ -398,9 +403,9 @@ fn a_case_lambda_is_a_procedure_like_any_other_across_modules() {
     let library = "(define area (case-lambda [(side) (* side side)] [(width height) (* width height)]))
                    (define-syntax describe (syntax-rules () ((_ x ...) (case-lambda [() 'none] [(extra) (list extra x ...)]))))
                    (provide area describe)";
-    assert_eq!(module_in(&mut arena, "shapes", &[(Scheme, library)]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_in(&mut arena, "shapes", &[library]), Ok(Ok("#<void>".into())));
     // Another module calls it, passes it on, and gets one from a macro.
     let user = "(require shapes) (define d (describe 1 2)) (list (area 3) (area 2 5) (map area '(1 2)) (d) (d 0))";
-    assert_eq!(module_in(&mut arena, "user", &[(Scheme, user)]), Ok(Ok("(9 10 (1 4) none (0 1 2))".into())));
-    assert_eq!(module_in(&mut arena, "wrong", &[(Scheme, "(require shapes) (area 1 2 3)")]), Ok(Err(Fault::Arity)));
+    assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok("(9 10 (1 4) none (0 1 2))".into())));
+    assert_eq!(module_in(&mut arena, "wrong", &["(require shapes) (area 1 2 3)"]), Ok(Err(Fault::Arity)));
 }

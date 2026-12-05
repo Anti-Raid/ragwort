@@ -21,7 +21,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use ragwort_front::module::Resolver;
-use ragwort_modules_core::{File, Language, Source, load, scheme};
+use ragwort_modules_core::{Source, load, scheme};
 use ragwort_types::Error;
 use ragwort_types::gc::{Arena, Gc, Mutation, Value};
 use ragwort_types::pair::{Pair, Pairs};
@@ -202,12 +202,12 @@ fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) {
 }
 
 /// Loads module `name` from `text` into `arena` and registers it. Runs every form but the last, and returns a machine that runs the last form.
-fn loaded(arena: &mut Arena, name: &str, language: Language, text: &str) -> Machine {
+fn loaded(arena: &mut Arena, name: &str, text: &str) -> Machine {
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).expect("the symbol table");
         let all = mc.root(1).downcast::<Module>(mc).expect("the `scheme` module");
         let session = SyntaxSession::new(mc, text).expect("session");
-        let files = [File { language, session: &session }];
+        let files = [&session];
         let loaded = load(mc, symbols, &Source { name, hosts: &HOSTS, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[all] }, &mut Registry).expect("load");
         let (last, first) = loaded.thunks.split_last().expect("a form");
         for &thunk in first {
@@ -233,7 +233,7 @@ fn arena() -> Arena {
         mc.set_root(1, Value::object(mc, built.all()));
         mc.set_root(2, Value::NULL);
     });
-    let mut machine = loaded(&mut arena, "events", Language::Scheme, BINDINGS);
+    let mut machine = loaded(&mut arena, "events", BINDINGS);
     finish(&mut arena, &mut machine);
     arena
 }
@@ -249,7 +249,7 @@ fn time(setup: &str, body: &str) -> Duration {
     let mut best = Duration::MAX;
     for _ in 0..5 {
         let mut arena = arena();
-        let mut machine = loaded(&mut arena, "main", Language::Scheme, &text);
+        let mut machine = loaded(&mut arena, "main", &text);
         let start = Instant::now();
         finish(&mut arena, &mut machine);
         best = best.min(start.elapsed());
@@ -261,7 +261,7 @@ fn time(setup: &str, body: &str) -> Duration {
 fn held(setup: &str, make: &str, count: usize) -> (usize, usize) {
     let mut arena = arena();
     let text = format!("(require \"events\") {setup} (define keep (make-vector {count} #f)) (let loop ((i 0)) (if (< i {count}) (begin (vector-set! keep i {make}) (loop (+ i 1))) #t))");
-    let mut machine = loaded(&mut arena, "keep", Language::Scheme, &text);
+    let mut machine = loaded(&mut arena, "keep", &text);
     finish(&mut arena, &mut machine);
     arena.collect();
     arena.collect();

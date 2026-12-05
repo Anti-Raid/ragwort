@@ -53,7 +53,6 @@ version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
  "ragwort-front",
- "ragwort-native",
  "ragwort-types",
  "ragwort-vm",
 ]
@@ -133,23 +132,9 @@ version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
  "ragwort-front",
- "ragwort-native",
  "ragwort-printer-scheme",
  "ragwort-reader-scheme",
  "ragwort-scheme",
- "ragwort-types",
- "ragwort-vm",
-]
-
-[[package]]
-name = "ragwort-native"
-version = "0.1.0"
-dependencies = [
- "ragwort-compiler",
- "ragwort-expander",
- "ragwort-front",
- "ragwort-printer-scheme",
- "ragwort-reader-scheme",
  "ragwort-types",
  "ragwort-vm",
 ]
@@ -212,7 +197,6 @@ dependencies = [
  "ragwort-compiler",
  "ragwort-expander",
  "ragwort-front",
- "ragwort-native",
  "ragwort-printer-scheme",
  "ragwort-reader-scheme",
  "ragwort-types",
@@ -225,7 +209,6 @@ version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
  "ragwort-front",
- "ragwort-native",
  "ragwort-printer-scheme",
  "ragwort-scheme",
  "ragwort-types",

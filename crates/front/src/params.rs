@@ -2,7 +2,7 @@
 //! other pass and no back end sees these forms.
 //!
 //! - A [`Node::OptionalLambda`] becomes a plain lambda that evaluates the defaults. With keyword parameters, that lambda is the core
-//!   of a keyword procedure, and `make-keyword-procedure` wraps it.
+//!   of a keyword procedure, and the intrinsic `keyword-procedure` wraps it.
 //! - A [`Node::Case`] becomes one lambda that calls the clause that takes the number of arguments.
 //! - A [`Node::KeywordApp`] calls the core of its callee directly when the callee is a known keyword procedure that accepts the
 //!   arguments. Otherwise it becomes a `keyword-apply`. A plain call of a known keyword procedure takes the same path.
