@@ -38,6 +38,9 @@ pub enum Form {
     /// `(rg/dot object name ...)`: reads a field of a table or a struct, as the core form `%dot` does. The reader writes it for
     /// `object.name`.
     Dot,
+    /// `rg/intr`, `rg/intr/apply`, `rg/req`, `rg/req/apply` and `rg/host`: the core forms that call primitives. See
+    /// [`CoreForm::OnlyIntrinsic`] and the forms after it.
+    Primitive(CoreForm),
     Define,
     Set,
     Begin,
@@ -118,7 +121,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 59] = [
+const KEYWORDS: [(&str, Keyword); 64] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -128,6 +131,11 @@ const KEYWORDS: [(&str, Keyword); 59] = [
     ("case-lambda", Keyword::Form(Form::CaseLambda)),
     ("rg/table", Keyword::Form(Form::Table)),
     ("rg/dot", Keyword::Form(Form::Dot)),
+    ("rg/intr", Keyword::Form(Form::Primitive(CoreForm::OnlyIntrinsic))),
+    ("rg/intr/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyOnlyIntrinsic))),
+    ("rg/req", Keyword::Form(Form::Primitive(CoreForm::Request))),
+    ("rg/req/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyRequest))),
+    ("rg/host", Keyword::Form(Form::Primitive(CoreForm::CallHost))),
     ("%string-interpolate", Keyword::Form(Form::Interpolate)),
     ("define", Keyword::Form(Form::Define)),
     ("set!", Keyword::Form(Form::Set)),
@@ -616,6 +624,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::Lambda, &[formals, ref body @ ..]) => self.lambda(stx, formals, body.to_vec()),
             (Form::Table, _) => self.core_form(CoreForm::Table, stx, items, None),
             (Form::Dot, _) => self.core_form(CoreForm::Dot, stx, items, None),
+            (Form::Primitive(form), _) => self.core_form(form, stx, items, None),
             (Form::Interpolate, _) => self.core_form(CoreForm::Interpolate, stx, items, None),
             (Form::CaseLambda, clauses) => {
                 let lambda = self.introduce("lambda", stx)?;

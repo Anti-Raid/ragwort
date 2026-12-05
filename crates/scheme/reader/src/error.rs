@@ -13,7 +13,7 @@ pub enum ErrorKind {
     /// The text ended inside a list, a string, a `|`-quoted identifier or a block comment. The
     /// error's range is where that list, string, identifier or comment opened.
     Unclosed,
-    /// An abbreviation such as a quote, a `#;` datum comment or a `#n=` label had no datum after it.
+    /// An abbreviation such as a quote, or a `#;` datum comment had no datum after it.
     EmptyQuote,
     /// A `.` was misplaced. A `.` is valid only in a list, after at least one item and before exactly one last datum.
     BadDot,
@@ -27,14 +27,6 @@ pub enum ErrorKind {
     BadEscape,
     /// A bytevector item was not an exact integer from 0 to 255.
     BadByte,
-    /// A `#n#` had no `#n=` before it in the same top-level datum.
-    UnknownLabel,
-    /// The number `n` of a `#n=` or `#n#` was too large for a label, which is a `u64`.
-    BadLabel,
-    /// A `#n#` appeared inside the datum that `#n=` labels, which would create a cycle.
-    CyclicLabel,
-    /// One top-level datum had two `#n=` labels with the same `n`.
-    DuplicateLabel,
     /// The text is not valid UTF-8. The error's range starts at the first invalid byte.
     InvalidUtf8,
     /// The session belongs to another arena.
@@ -58,7 +50,6 @@ impl From<ragwort_parser_scheme::ErrorKind> for ErrorKind {
             Lex::Unsupported => Self::Unsupported,
             Lex::BadChar => Self::BadChar,
             Lex::BadEscape => Self::BadEscape,
-            Lex::BadLabel => Self::BadLabel,
             Lex::LoneBrace => Self::LoneBrace,
         }
     }
@@ -108,10 +99,6 @@ impl fmt::Display for ErrorKind {
             ErrorKind::BadChar => "unknown character name",
             ErrorKind::BadEscape => "unknown escape sequence",
             ErrorKind::BadByte => "bytevector element out of range (expected 0..255)",
-            ErrorKind::UnknownLabel => "undefined datum label",
-            ErrorKind::BadLabel => "datum label out of range",
-            ErrorKind::CyclicLabel => "cyclic datum label reference",
-            ErrorKind::DuplicateLabel => "duplicate datum label",
             ErrorKind::InvalidUtf8 => "invalid UTF-8",
             ErrorKind::ForeignSession => "syntax session belongs to another arena",
             ErrorKind::LoneBrace => "unmatched } in interpolated string (write }} for a brace)",

@@ -174,10 +174,10 @@ static HOSTS: [HostDef; 7] = [
     host!("reversed-message", 0, Purity::Impure, reversed_message),
 ];
 
-const BINDINGS: &str = "(%define zero (%lambda () (%call-host zero))) (%define message (%lambda () (%call-host message))) (%define record (%lambda () (%call-host record))) \
-                        (%define shaped-record (%lambda () (%call-host shaped-record))) (%define shaped-message (%lambda () (%call-host shaped-message))) \
-                        (%define positional-message (%lambda () (%call-host positional-message))) (%define reversed-message (%lambda () (%call-host reversed-message))) \
-                        (%provide (all-defined-out))";
+const BINDINGS: &str = "(define (zero) (rg/host zero)) (define (message) (rg/host message)) (define (record) (rg/host record)) \
+                        (define (shaped-record) (rg/host shaped-record)) (define (shaped-message) (rg/host shaped-message)) \
+                        (define (positional-message) (rg/host positional-message)) (define (reversed-message) (rg/host reversed-message)) \
+                        (provide (all-defined-out))";
 
 /// A [`Resolver`] that finds the modules registered in root 2, a list of `(name . module)` pairs.
 struct Registry;
@@ -233,7 +233,7 @@ fn arena() -> Arena {
         mc.set_root(1, Value::object(mc, built.all()));
         mc.set_root(2, Value::NULL);
     });
-    let mut machine = loaded(&mut arena, "events", Language::Native, BINDINGS);
+    let mut machine = loaded(&mut arena, "events", Language::Scheme, BINDINGS);
     finish(&mut arena, &mut machine);
     arena
 }

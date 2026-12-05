@@ -21,8 +21,8 @@
 //! `;` line comments, nested `#| |#` block comments and `#;` datum comments are skipped. After
 //! `#!fold-case`, identifiers, keywords and character names are read in lower case until `#!no-fold-case`.
 //!
-//! `#n=datum` labels a datum. A later `#n#` in the same top-level datum is the same node.
-//! A label cannot be referenced inside the datum that it labels, because no later stage accepts cyclic syntax.
+//! Datum labels, `#n=datum` and `#n#`, are not supported. They would let a short text stand for a datum that is exponentially
+//! big when it is walked as a tree.
 //!
 //! Any other syntax is an [`ErrorKind::Unsupported`] error.
 //!
@@ -37,7 +37,6 @@ mod tests;
 
 pub use error::{ErrorKind, ReadError};
 
-use std::collections::HashMap;
 
 use ragwort_parser_scheme::{Bracket, LexError, Lexer, PieceEnd, Prefix, Token, number};
 
@@ -76,7 +75,7 @@ pub trait Build<'gc> {
     fn span(&self, node: Self::Node) -> SyntaxSpan<'gc>;
 }
 
-/// A construct that is open and not complete yet. A list, vector or bytevector waits for its closing bracket. A prefix, datum comment or label waits for its datum.
+/// A construct that is open and not complete yet. A list, vector or bytevector waits for its closing bracket. A prefix or datum comment waits for its datum.
 enum Open<N> {
     /// `items[first..]` holds the items read so far for this list.
     List { start: usize, close: Bracket, first: usize, tail: Tail<N>, shape: Shape },
@@ -84,8 +83,6 @@ enum Open<N> {
     Prefix { start: usize, end: usize, abbreviation: Abbreviation },
     /// A `#;` comment, which discards the next datum.
     Skip { start: usize, end: usize },
-    /// A `#n=` label, which labels the next datum.
-    Label { start: usize, end: usize, n: u64 },
     /// An interpolated string. `items[first..]` holds its pieces of text and the data of its holes so far. `holes` counts the holes.
     Interpolation { start: usize, first: usize, holes: u32, awaits: Awaits },
 }
@@ -134,8 +131,6 @@ pub struct Reading<'a, 'gc, N> {
     open: ScratchVec<'gc, Open<N>>,
     /// The items of every open list. The items of an inner list follow the items of the list that encloses it.
     items: ScratchVec<'gc, N>,
-    /// The labelled data of the top-level datum being read, keyed by label number. An entry is `None` while its datum is still being read.
-    labels: HashMap<u64, Option<N>>,
 }
 
 impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
@@ -157,7 +152,6 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
             at: 0,
             open: ScratchVec::new(mc),
             items: ScratchVec::new(mc),
-            labels: HashMap::new(),
         })
     }
 
@@ -171,7 +165,6 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
         if read.is_err() {
             self.open.clear();
             self.items.clear();
-            self.labels.clear();
             self.lexer.finish();
         }
         read
@@ -228,19 +221,6 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
                     self.push(Open::Skip { start, end: self.at }, start)?;
                     continue;
                 }
-                Token::Label(label) => {
-                    if self.labels.contains_key(&label) {
-                        return Err(ReadError::new(ErrorKind::DuplicateLabel, start, self.at));
-                    }
-                    self.labels.insert(label, None);
-                    self.push(Open::Label { start, end: self.at, n: label }, start)?;
-                    continue;
-                }
-                Token::LabelRef(label) => match self.labels.get(&label) {
-                    Some(&Some(node)) => node,
-                    Some(None) => return Err(ReadError::new(ErrorKind::CyclicLabel, start, self.at)),
-                    None => return Err(ReadError::new(ErrorKind::UnknownLabel, start, self.at)),
-                },
                 Token::Dot => {
                     self.dot(start)?;
                     continue;
@@ -421,14 +401,12 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
             Some(Open::Interpolation { start: open, .. }) => {
                 Err(ReadError::new(ErrorKind::Mismatched { open: open as u32 }, start, start + 1))
             }
-            Some(Open::Prefix { start, end, .. } | Open::Skip { start, end } | Open::Label { start, end, .. }) => {
-                Err(ReadError::new(ErrorKind::EmptyQuote, start, end))
-            }
+            Some(Open::Prefix { start, end, .. } | Open::Skip { start, end }) => Err(ReadError::new(ErrorKind::EmptyQuote, start, end)),
             None => Err(ReadError::new(ErrorKind::UnexpectedClose, start, start + 1)),
         }
     }
 
-    /// Delivers the finished datum `node` to the constructs that enclose it. Each enclosing prefix wraps it. An enclosing `#;` discards it, an enclosing label records it,
+    /// Delivers the finished datum `node` to the constructs that enclose it. Each enclosing prefix wraps it. An enclosing `#;` discards it,
     /// and an enclosing list takes it as an item or as its tail. Returns the datum if it is at the top level, and `None` otherwise.
     fn finish<B: Build<'gc, Node = N>>(&mut self, build: &mut B, mut node: N) -> Result<Option<N>, ReadError> {
         loop {
@@ -440,10 +418,6 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
                 Some(Open::Skip { .. }) => {
                     self.open.pop();
                     return Ok(None);
-                }
-                Some(&mut Open::Label { n: label, .. }) => {
-                    self.open.pop();
-                    self.labels.insert(label, Some(node));
                 }
                 Some(Open::Interpolation { awaits, .. }) => {
                     *awaits = Awaits::Brace;
@@ -467,23 +441,18 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
                     self.items.push(node).map_err(|error| ReadError::new(error, span.start() as usize, span.end() as usize))?;
                     return Ok(None);
                 }
-                None => {
-                    self.labels.clear();
-                    return Ok(Some(node));
-                }
+                None => return Ok(Some(node)),
             }
         }
     }
 
-    /// Handles the end of the text. Returns `None` at the top level. Fails if a list is still open, or if a prefix, `#;` or label has no datum after it.
+    /// Handles the end of the text. Returns `None` at the top level. Fails if a list is still open, or if a prefix or `#;` has no datum after it.
     fn end(&self) -> Result<Option<N>, ReadError> {
         match self.open.last() {
             None => Ok(None),
             Some(&Open::List { start, .. }) => Err(ReadError::new(ErrorKind::Unclosed, start, start + 1)),
             Some(&Open::Interpolation { start, .. }) => Err(ReadError::new(ErrorKind::Unclosed, start, start + 3)),
-            Some(&(Open::Prefix { start, end, .. } | Open::Skip { start, end } | Open::Label { start, end, .. })) => {
-                Err(ReadError::new(ErrorKind::EmptyQuote, start, end))
-            }
+            Some(&(Open::Prefix { start, end, .. } | Open::Skip { start, end })) => Err(ReadError::new(ErrorKind::EmptyQuote, start, end)),
         }
     }
 

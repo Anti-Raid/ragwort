@@ -12,7 +12,7 @@ A (fairly) simple GC'd scheme-like language for defining Discord bots etc. in An
 - ``ragwort compile -o core.img [name=folder]...`` compiles and runs the modules and saves them as an image. Using ``--image core.img`` with any of the commands starts from the snapshotted image holds so ``ragwort --image core.img bot.rg`` runs ``bot.rg`` without compiling or rerunning the snapshotted modules again.
 - ``--heap size`` limits the program's memory: ``ragwort --heap 16m bot.rg`` limits program memory to 16MB. The default is the size of the heap region.
 
-A ``.rg`` file is Scheme and a ``.rgn`` file is native ragwort. ``(require repl)`` gives ``display``, ``write`` and ``newline``.
+A source file ends in ``.rg``. ``(require repl)`` gives ``display``, ``write`` and ``newline``.
 
 A Scheme file starts with the forms of the language (``define``, ``lambda``, ``if``, ``match``, ``guard``, ...) and with no procedure. It requires the libraries that it uses: ``(require scheme/number)`` for arithmetic, ``scheme/list``, ``scheme/string``, ``scheme/vector``, ``scheme/bytevector``, ``scheme/table``, ``scheme/error``, ``scheme/cont`` (continuations and marks), ``scheme/dynamic-wind``, ``scheme/coro`` (coroutines), ``scheme/syntax``, and ``scheme/core`` (``equal?``, ``not``, ``values``, symbols, ...). ``(require scheme)`` gives them all, and ``(require [scheme/number scheme/list])`` requires a group. An input of the REPL has all of them already.
 

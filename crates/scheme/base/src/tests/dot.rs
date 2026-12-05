@@ -41,23 +41,44 @@ fn a_dot_takes_identifiers_as_names() {
 fn private_fields_are_read_only_in_their_module() {
     assert_eq!(eval("(struct user (name (token #:private))) (rg/dot (user \"ann\" \"secret\") token)"), "\"secret\"");
     let mut arena = arena();
-    let lib = "(provide (struct-out user) (struct-out admin) peek)
+    let lib = "(provide (struct-out user) (struct-out admin) (struct-out robot) make-user make-admin make-robot peek)
                (struct user (name (token #:private #:mutable)))
                (struct admin user ((level #:private)))
+               (struct robot user (token))
+               (define (make-user name) (user name \"secret\"))
+               (define (make-admin name) (admin name \"secret\" 9))
+               (define (make-robot name) (robot name \"secret\" \"public\"))
                (define (peek u) (list (rg/dot u token)))";
     module_in(&mut arena, "lib", lib).unwrap().unwrap();
     let mut eval = |text: &str| module_in(&mut arena, "main", text).unwrap();
-    assert_eq!(eval("(require lib) (rg/dot (user \"ann\" \"secret\") name)"), Ok("\"ann\"".into()));
-    assert_eq!(eval("(require lib) (rg/dot (user \"ann\" \"secret\") token)"), Err(Fault::NoField));
-    assert_eq!(eval("(require lib) (set! (rg/dot (user \"ann\" \"secret\") token) 1)"), Err(Fault::NoField));
+    assert_eq!(eval("(require lib) (rg/dot (make-user \"ann\") name)"), Ok("\"ann\"".into()));
+    assert_eq!(eval("(require lib) (rg/dot (make-user \"ann\") token)"), Err(Fault::NoField));
+    assert_eq!(eval("(require lib) (set! (rg/dot (make-user \"ann\") token) 1)"), Err(Fault::NoField));
     // The module's own procedures still read the field.
-    assert_eq!(eval("(require lib) (peek (user \"ann\" \"secret\"))"), Ok("(\"secret\")".into()));
-    // A subtype in another module does not see the private fields of its supertype either.
-    assert_eq!(eval("(require lib) (struct guest user (visits)) (rg/dot (guest \"ann\" \"secret\" 3) token)"), Err(Fault::NoField));
-    assert_eq!(eval("(require lib) (struct guest user (visits)) (rg/dot (guest \"ann\" \"secret\" 3) visits)"), Ok("3".into()));
-    assert_eq!(eval("(require lib) (rg/dot (admin \"ann\" \"secret\" 9) level)"), Err(Fault::NoField));
+    assert_eq!(eval("(require lib) (peek (make-user \"ann\"))"), Ok("(\"secret\")".into()));
+    assert_eq!(eval("(require lib) (rg/dot (make-admin \"ann\") level)"), Err(Fault::NoField));
     // A field of a subtype with the name of a private field of its supertype is found instead of it.
-    assert_eq!(eval("(require lib) (struct robot user (token)) (rg/dot (robot \"ann\" \"secret\" \"public\") token)"), Ok("\"public\"".into()));
+    assert_eq!(eval("(require lib) (rg/dot (make-robot \"ann\") token)"), Ok("\"public\"".into()));
+}
+
+#[test]
+fn a_struct_with_private_fields_is_provided_without_its_constructor() {
+    let mut arena = arena();
+    let lib = "(provide (struct-out user) (struct-out point) make-user)
+               (struct user (name (token #:private)))
+               (struct point (x y))
+               (define (make-user name) (user name \"secret\"))";
+    module_in(&mut arena, "lib", lib).unwrap().unwrap();
+    // Another module cannot fill in the private field: not with the constructor, not with `struct-copy` and not through a subtype.
+    for text in ["(user \"ann\" \"forged\")", "user", "(struct-copy user (make-user \"ann\") [name \"bob\"])"] {
+        let refused = module_in(&mut arena, "main", &format!("(require lib) {text}"));
+        assert!(matches!(refused, Err(Error::Expand(ExpandError { kind: ExpandErrorKind::NoConstructor, .. }))), "{text}: {refused:?}");
+    }
+    let subtype = module_in(&mut arena, "main", "(require lib) (struct guest user (visits))");
+    assert!(matches!(subtype, Err(Error::Expand(_))), "{subtype:?}");
+    // The type test, the public accessors and `match` still work. A struct without private fields keeps its constructor.
+    let used = "(require lib) (define u (make-user \"ann\")) (list (user? u) (user-name u) (match u [(user n) n]) (point 1 2))";
+    assert_eq!(module_in(&mut arena, "main", used).unwrap(), Ok("(#t \"ann\" \"ann\" #(struct:point 1 2))".into()));
 }
 
 #[test]
@@ -107,21 +128,19 @@ fn private_fields_are_hidden_from_reflection_and_the_printer() {
 #[test]
 fn patterns_outside_the_module_skip_private_fields() {
     let mut arena = arena();
-    let lib = "(provide (struct-out user) (struct-out admin) name-of)
+    let lib = "(provide (struct-out user) (struct-out admin) name-of make-user make-admin)
                (struct user (name (token #:private) age))
                (struct admin user ((level #:private) rank))
+               (define (make-user name age) (user name \"secret\" age))
+               (define (make-admin name age rank) (admin name \"s\" age 9 rank))
                (define (name-of u) (match u [(user n t a) (list n t a)]))";
     module_in(&mut arena, "lib", lib).unwrap().unwrap();
-    let refused = module_in(&mut arena, "main", "(require lib) (struct-copy user (user \"ann\" \"secret\" 3) [token 4])");
-    assert!(matches!(refused, Err(Error::Expand(ExpandError { kind: ExpandErrorKind::BadSyntax, .. }))));
     let mut eval = |text: &str| module_in(&mut arena, "main", text).unwrap();
     // The defining module's patterns list every field.
-    assert_eq!(eval("(require lib) (name-of (user \"ann\" \"secret\" 3))"), Ok("(\"ann\" \"secret\" 3)".into()));
-    assert_eq!(eval("(require lib) (match (user \"ann\" \"secret\" 3) [(user n a) (list n a)])"), Ok("(\"ann\" 3)".into()));
-    assert_eq!(eval("(require lib) (match (admin \"ann\" \"s\" 3 9 2) [(admin n a r) (list n a r)])"), Ok("(\"ann\" 3 2)".into()));
-    assert_eq!(eval("(require lib) (match (admin \"ann\" \"s\" 3 9 2) [(admin n rest ...) (list n rest)])"), Ok("(\"ann\" (3 2))".into()));
-    // `struct-copy` keeps a private field but cannot set it.
-    assert_eq!(eval("(require lib) (name-of (struct-copy user (user \"ann\" \"secret\" 3) [age 4]))"), Ok("(\"ann\" \"secret\" 4)".into()));
+    assert_eq!(eval("(require lib) (name-of (make-user \"ann\" 3))"), Ok("(\"ann\" \"secret\" 3)".into()));
+    assert_eq!(eval("(require lib) (match (make-user \"ann\" 3) [(user n a) (list n a)])"), Ok("(\"ann\" 3)".into()));
+    assert_eq!(eval("(require lib) (match (make-admin \"ann\" 3 2) [(admin n a r) (list n a r)])"), Ok("(\"ann\" 3 2)".into()));
+    assert_eq!(eval("(require lib) (match (make-admin \"ann\" 3 2) [(admin n rest ...) (list n rest)])"), Ok("(\"ann\" (3 2))".into()));
 }
 
 #[test]
@@ -131,24 +150,26 @@ fn a_dot_on_a_known_type_reads_the_same_field() {
     assert_eq!(eval("(struct s (x) #:sealed) (define (f v) (if (s? v) v.x 0)) (list (f (s 3)) (f 4))"), "(3 0)");
     assert_eq!(eval("(struct p (x (y #:mutable))) (define (f a b) (let ((v (p a b))) (set! v.y (+ v.x v.y)) v.y)) (f 1 2)"), "3");
     let mut arena = arena();
-    module_in(&mut arena, "lib", "(provide (struct-out user)) (struct user (name (token #:private)))").unwrap().unwrap();
-    // The type of `u` is known, and its private field is still hidden from this module.
-    let hidden = module_in(&mut arena, "main", "(require lib) (define (f) (let ((u (user \"ann\" \"secret\"))) u.token)) (f)").unwrap();
+    module_in(&mut arena, "lib", "(provide (struct-out user) make-user) (struct user (name (token #:private))) (define (make-user) (user \"ann\" \"secret\"))").unwrap().unwrap();
+    // The type of `u` can be known after inlining, and its private field is still hidden from this module.
+    let hidden = module_in(&mut arena, "main", "(require lib) (define (f) (let ((u (make-user))) u.token)) (f)").unwrap();
     assert_eq!(hidden, Err(Fault::NoField));
 }
 
 #[test]
 fn struct_out_leaves_out_the_procedures_of_private_fields() {
     let mut arena = arena();
-    let lib = "(provide (struct-out user) (struct-out shown) set-shown-token!)
+    let lib = "(provide (struct-out user) (struct-out shown) set-shown-token! make-user make-shown)
                (struct user (name (token #:private #:mutable)))
-               (struct shown ((token #:private #:mutable)))";
+               (struct shown ((token #:private #:mutable)))
+               (define (make-user name) (user name \"secret\"))
+               (define (make-shown) (shown 1))";
     module_in(&mut arena, "lib", lib).unwrap().unwrap();
     for hidden in ["user-token", "set-user-token!"] {
         let refused = module_in(&mut arena, "main", &format!("(require lib) {hidden}"));
         assert!(matches!(refused, Err(Error::Expand(ExpandError { kind: ExpandErrorKind::Unbound, .. }))), "{hidden}");
     }
-    assert_eq!(module_in(&mut arena, "main", "(require lib) (user-name (user \"ann\" \"secret\"))").unwrap(), Ok("\"ann\"".into()));
+    assert_eq!(module_in(&mut arena, "main", "(require lib) (user-name (make-user \"ann\"))").unwrap(), Ok("\"ann\"".into()));
     // A procedure that the module provides by name is exported.
-    assert_eq!(module_in(&mut arena, "main", "(require lib) (define s (shown 1)) (set-shown-token! s 2) (struct->list s)").unwrap(), Ok("()".into()));
+    assert_eq!(module_in(&mut arena, "main", "(require lib) (define s (make-shown)) (set-shown-token! s 2) (struct->list s)").unwrap(), Ok("()".into()));
 }

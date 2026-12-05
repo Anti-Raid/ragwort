@@ -1,6 +1,6 @@
 //! The `repl` module. It provides `display`, `write` and `newline`, which write to the standard output.
 //!
-//! The module is written in native ragwort, with one host function behind each procedure. See `repl.rgn`. A module
+//! The module is written in Scheme, with one host function behind each procedure. See `repl.rg`. A module
 //! that the command line loads gets the procedures with `(require repl)`. Input typed at the REPL has
 //! them without a `require`.
 
@@ -11,7 +11,7 @@ use ragwort_types::gc::Value;
 use ragwort_vm::{Fault, HostArgs, HostContext, HostDef, Purity, Reply, host};
 
 pub const NAME: &str = "repl";
-pub const SOURCE: &str = include_str!("repl.rgn");
+pub const SOURCE: &str = include_str!("repl.rg");
 
 pub static HOSTS: [HostDef; 3] = [
     host!("display", 1, Purity::Impure, display),

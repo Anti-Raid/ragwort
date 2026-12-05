@@ -32,12 +32,12 @@ static COUNTER: Library = Library {
     requires: &[scheme::library("scheme/number"), scheme::library("scheme/table")],
 };
 
-/// A library in two languages that requires another library and calls a host function.
+/// A library of two files that requires another library and calls a host function.
 static TEXT: Library = Library {
     name: "lib/text",
     implicit: &[],
     files: &[
-        LibraryFile::native("text.rgn", "(%define twice (%lambda (n) (%call-host twice n)))"),
+        LibraryFile::scheme("host.rg", "(define (twice n) (rg/host twice n))"),
         LibraryFile::scheme(
             "text.rg",
             "(require lib/counter scheme/string)
@@ -235,50 +235,42 @@ fn a_set_that_cannot_be_built_says_which_library_is_wrong() {
     assert_eq!(Libraries::build(&Languages, &[&FAILING_LATER], 64 << 20).unwrap().names().count(), 17);
 }
 
-/// A library of another language: a few procedures in native code, which requires nothing.
+/// A library that stands for the base library of another language. It uses no library of Scheme: it calls an intrinsic and a host function itself.
 static OTHER_BASE: Library = Library {
     name: "other/base",
     implicit: &[],
-    files: &[LibraryFile::native("base.rgn", "(%provide add twice) (%define add (%lambda (a b) (%intrinsic + a b))) (%define twice (%lambda (n) (%call-host twice n)))")],
+    files: &[LibraryFile::scheme("base.rg", "(provide add twice) (define (add a b) (rg/intr + a b)) (define (twice n) (rg/host twice n))")],
     hosts: &HOSTS,
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
 };
 
-/// A second library of that language. This test has no front end for another language, so the library is native code that requires the first.
+/// A second library of that language, which requires the first.
 static OTHER_LIBRARY: Library = Library {
     name: "other/math",
     implicit: &[],
-    files: &[LibraryFile::native("math.rgn", "(%require other/base) (%provide add-twice) (%define add-twice (%lambda (a b) (%app twice (%app add a b))))")],
+    files: &[LibraryFile::scheme("math.rg", "(require other/base) (provide add-twice) (define (add-twice a b) (twice (add a b)))")],
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&OTHER_BASE],
 };
 
-/// A set holds the libraries of several languages. An arena that runs code of one language does not hold the libraries of another.
+/// A set can hold libraries that use none of Scheme's, as the libraries of another language would. An arena that runs code that needs
+/// only those does not hold the libraries of Scheme.
 #[test]
-fn each_language_has_its_own_libraries() {
+fn code_that_needs_no_library_of_scheme_loads_none() {
     let libraries = Libraries::build(&Languages, &[&OTHER_LIBRARY, &TEXT], 64 << 20).unwrap();
     assert_eq!(libraries.names().collect::<Vec<_>>(), ["other/base", "other/math", "scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
     let mut arena = started(&libraries);
     arena.collect();
     let bare = arena.occupied_bytes();
-    // The arena loads the other language's library and its base, and calls the library.
-    let result = arena.mutate(|mc| {
+    // The arena loads the other library and its base, and code calls the library.
+    arena.mutate(|mc| {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         libraries.require(mc, shelf, "other/math").unwrap().unwrap();
         assert!(libraries.require(mc, shelf, "other/none").unwrap().is_none());
-        // Native code calls the library. It requires it through the same resolver.
-        let session = SyntaxSession::new(mc, "(%require other/math) (%app add-twice 3 4)").unwrap();
-        let mut resolver = libraries.resolver(shelf, None);
-        let loaded = ragwort_native::load(mc, shelf.symbols(mc), "main", &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut resolver).unwrap();
-        let mut last = Value::VOID;
-        for thunk in loaded.thunks {
-            last = finish(mc, thunk);
-        }
-        last.as_fixnum()
     });
-    assert_eq!(result, Some(14));
+    assert_eq!(program(&mut arena, &libraries, None, "(require other/math) (add-twice 3 4)").unwrap(), "14");
     assert_eq!(loaded(&mut arena), 2);
     arena.collect();
     // The libraries of Scheme are tens of kilobytes of objects. This arena holds a page or two more than an empty one.
@@ -288,22 +280,23 @@ fn each_language_has_its_own_libraries() {
     assert_eq!(loaded(&mut arena), 7);
 }
 
-/// A native library that exports macros. Its macros use a procedure that it does not export.
+/// A library that exports macros. Its macros use a procedure that it does not export. It requires no library, so it calls the
+/// intrinsic `+` itself.
 static LOOPS: Library = Library {
     name: "lib/loops",
     implicit: &[],
-    files: &[LibraryFile::native(
-        "loops.rgn",
-        "(%define-syntax while
-           (%syntax-rules ()
-             ((_ test body ...) (%loop again (%if test (%begin body ...) (%break again))))))
-         (%define-syntax tally
-           (%syntax-rules ()
-             ((_ body) (%begin (%app note) body (%app notes)))))
-         (%define count 0)
-         (%define note (%lambda () (%set! count (%intrinsic + count 1))))
-         (%define notes (%lambda () count))
-         (%provide while tally)",
+    files: &[LibraryFile::scheme(
+        "loops.rg",
+        "(define-syntax while
+           (syntax-rules ()
+             ((_ test body ...) (rg/loop again (if test (begin body ...) (rg/break again))))))
+         (define-syntax tally
+           (syntax-rules ()
+             ((_ body) (begin (note) body (notes)))))
+         (define count 0)
+         (define (note) (set! count (rg/intr + count 1)))
+         (define (notes) count)
+         (provide while tally)",
     )],
     hosts: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),

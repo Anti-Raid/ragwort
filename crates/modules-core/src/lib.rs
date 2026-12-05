@@ -94,6 +94,16 @@ impl From<ragwort_native::Error> for Error {
     }
 }
 
+impl From<ragwort_scheme::Error> for Error {
+    fn from(error: ragwort_scheme::Error) -> Self {
+        match error {
+            ragwort_scheme::Error::Read(error) => Error::Read(error),
+            ragwort_scheme::Error::Expand(error) => Error::Expand(error),
+            ragwort_scheme::Error::Compile(error) => Error::Compile(error),
+        }
+    }
+}
+
 /// The modules of Scheme's libraries, built in one arena. See [`scheme`].
 pub struct Scheme<'gc> {
     /// The name and the module of each library of [`ragwort_scheme::LIBRARIES`], then of the `scheme` module, which passes them all on.
@@ -125,13 +135,13 @@ pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'
     let mut built = Scheme { modules: Vec::with_capacity(ragwort_scheme::LIBRARIES.len() + 1), thunks: Vec::new() };
     for (name, source) in ragwort_scheme::LIBRARIES {
         let session = SyntaxSession::named(mc, name, source).map_err(|error| LowerError::from(ragwort_types::Error::from(error)))?;
-        let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut NoModules)?;
+        let loaded = ragwort_scheme::load(mc, symbols, name, None, &[&session], &[], &mut NoModules)?;
         built.modules.push((name, loaded.module));
         built.thunks.extend(loaded.thunks);
     }
     let (name, source) = ragwort_scheme::SCHEME;
     let session = SyntaxSession::named(mc, name, source).map_err(|error| LowerError::from(ragwort_types::Error::from(error)))?;
-    let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut Built(&built.modules))?;
+    let loaded = ragwort_scheme::load(mc, symbols, name, None, &[&session], &[], &mut Built(&built.modules))?;
     built.modules.push((name, loaded.module));
     built.thunks.extend(loaded.thunks);
     Ok(built)

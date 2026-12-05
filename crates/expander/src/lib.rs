@@ -95,8 +95,10 @@ pub enum ExpandErrorKind {
     Phase,
     /// A list is where an expression goes, and it does not start with the name of a form. Reported by a language that writes a call with a form.
     NotAForm,
-    /// An `%intrinsic` or `%apply-intrinsic` names something that is not an intrinsic available to the code.
+    /// An `%intrinsic`, `rg/intr` or a form that applies them names something that is not an intrinsic available to the code.
     UnknownIntrinsic,
+    /// An `rg/req` or `rg/req/apply` names something that is not a request.
+    UnknownRequest,
     /// A `%call-host` names something that is not one of the host functions given to the module.
     UnknownHost,
     /// An `%intrinsic` or `%call-host` has a number of arguments that the intrinsic or host function does not accept.
@@ -169,6 +171,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::Phase => "macro transformer references runtime variable",
             ExpandErrorKind::NotAForm => "list does not start with a form name",
             ExpandErrorKind::UnknownIntrinsic => "unknown intrinsic",
+            ExpandErrorKind::UnknownRequest => "unknown request",
             ExpandErrorKind::UnknownHost => "unknown host function",
             ExpandErrorKind::Arity { .. } => unreachable!(),
             ExpandErrorKind::Label => "break or continue outside enclosing loop",

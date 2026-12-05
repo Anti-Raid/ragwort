@@ -16,14 +16,14 @@ fn brackets_prefixes_and_atoms_are_tokens() {
         Identifier(Cow::Borrowed(name))
     }
     assert_eq!(
-        tokens("(a [b] . c) 'x `y ,z ,@w #'s #`t #,u #,@v #(1) #u8(2) #;q #1=#1# #t #false #\\a #\\space").unwrap(),
+        tokens("(a [b] . c) 'x `y ,z ,@w #'s #`t #,u #,@v #(1) #u8(2) #;q #t #false #\\a #\\space").unwrap(),
         [
             Open(Bracket::Round), id("a"), Open(Bracket::Square), id("b"), Close(Bracket::Square), Dot, id("c"), Close(Bracket::Round),
             Prefix(super::Prefix::Quote), id("x"), Prefix(super::Prefix::Quasiquote), id("y"), Prefix(super::Prefix::Unquote), id("z"),
             Prefix(super::Prefix::UnquoteSplicing), id("w"), Prefix(super::Prefix::Syntax), id("s"), Prefix(super::Prefix::Quasisyntax), id("t"),
             Prefix(super::Prefix::Unsyntax), id("u"), Prefix(super::Prefix::UnsyntaxSplicing), id("v"),
             OpenVector, Number("1"), Close(Bracket::Round), OpenBytevector, Number("2"), Close(Bracket::Round),
-            DatumComment, id("q"), Label(1), LabelRef(1), Boolean(true), Boolean(false), Char('a'), Char(' '),
+            DatumComment, id("q"), Boolean(true), Boolean(false), Char('a'), Char(' '),
         ]
     );
     // A brace is a bracket of its own, and it ends a name as the others do.
@@ -96,7 +96,9 @@ fn malformed_tokens_are_errors_where_they_go_wrong() {
     assert_eq!(error("#!other"), (ErrorKind::Unsupported, 0, 7));
     assert_eq!(error("#\\nope"), (ErrorKind::BadChar, 0, 6));
     assert_eq!(error(r#""\q""#), (ErrorKind::BadEscape, 1, 3));
-    assert_eq!(error("#99999999999999999999="), (ErrorKind::BadLabel, 0, 22));
+    // Datum labels are not supported.
+    assert_eq!(error("#0=a"), (ErrorKind::Unsupported, 0, 4));
+    assert_eq!(error("#0#"), (ErrorKind::Unsupported, 0, 3));
 }
 
 #[test]

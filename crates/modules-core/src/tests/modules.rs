@@ -5,7 +5,7 @@ use ragwort_vm::objects::{Condition, ConditionFields};
 use ragwort_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
 
 use super::*;
-use crate::Language::{Native, Scheme};
+use crate::Language::Scheme;
 
 #[path = "macros.rs"]
 mod macros;
@@ -62,7 +62,7 @@ fn module_in(arena: &mut Arena, name: &str, files: &[(Language, &str)]) -> Resul
     module_hosting(arena, name, &[], files)
 }
 
-/// Works like [`module_in`], for a module whose native files can call `hosts`.
+/// Works like [`module_in`], for a module whose files can call `hosts` with `rg/host`.
 fn module_hosting(arena: &mut Arena, name: &str, hosts: &'static [HostDef], files: &[(Language, &str)]) -> Result<Result<String, Fault>, Error> {
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
@@ -92,10 +92,21 @@ fn add_host<'s, 'gc>(_: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm:
 static HOSTS: [HostDef; 1] = [ragwort_vm::host!("add", 2, ragwort_vm::Purity::Impure, add_host)];
 
 #[test]
+fn scheme_calls_host_functions_with_rg_host() {
+    let mut arena = arena();
+    let bindings = "(provide add) (define (add a b) (rg/host add a b)) (add 2 3)";
+    assert_eq!(module_hosting(&mut arena, "host", &HOSTS, &[(Scheme, bindings)]), Ok(Ok("5".into())));
+    assert_eq!(module_in(&mut arena, "bot", &[(Scheme, "(require \"host\") (add 4 5)")]), Ok(Ok("9".into())));
+    // A module that was not loaded with the host function cannot call it.
+    let unknown = module_in(&mut arena, "plain", &[(Scheme, "(rg/host add 1 2)")]);
+    assert!(matches!(&unknown, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::UnknownHost), "{unknown:?}");
+}
+
+#[test]
 fn host_wrappers_inline_into_the_modules_that_require_them() {
     let mut arena = arena();
-    let bindings = "(%define add (%lambda (a b) (%call-host add a b))) (%provide (all-defined-out))";
-    assert_eq!(module_hosting(&mut arena, "host", &HOSTS, &[(Native, bindings)]), Ok(Ok("#<void>".into())));
+    let bindings = "(define (add a b) (rg/host add a b)) (provide (all-defined-out))";
+    assert_eq!(module_hosting(&mut arena, "host", &HOSTS, &[(Scheme, bindings)]), Ok(Ok("#<void>".into())));
     // A module with no host functions of its own requires `host` and calls the wrapper. A third module
     // requires the second and calls a procedure that wraps the wrapper.
     let wrapper = "(require \"host\") (define (add10 n) (add n 10)) (provide add10) (add 1 2)";
@@ -104,44 +115,44 @@ fn host_wrappers_inline_into_the_modules_that_require_them() {
 }
 
 #[test]
-fn a_modules_files_are_one_body_across_languages() {
+fn a_modules_files_are_one_body() {
     let mut arena = arena();
     // Code in each file refers by name to the definitions of the other file. The exception is a definition that a macro
     // introduces hygienically.
-    let scheme = "(define (inc x) (+ x 1))
-                  (define-syntax def-hidden (syntax-rules () ((_ get) (begin (define secret 42) (define (get) secret)))))
-                  (def-hidden get-secret)
-                  (define (use) (list (twice-native 5) (inc 10) (get-secret)))";
-    let native = "(%define twice-native (%lambda (x) (%intrinsic + x x)))
-                  (%define result (%app use))
+    let first = "(define (inc x) (+ x 1))
+                 (define-syntax def-hidden (syntax-rules () ((_ get) (begin (define secret 42) (define (get) secret)))))
+                 (def-hidden get-secret)
+                 (define (use) (list (twice 5) (inc 10) (get-secret)))";
+    let second = "(define (twice x) (+ x x))
+                  (define result (use))
                   result";
-    assert_eq!(module_in(&mut arena, "main", &[(Scheme, scheme), (Native, native)]), Ok(Ok("(10 11 42)".into())));
+    assert_eq!(module_in(&mut arena, "main", &[(Scheme, first), (Scheme, second)]), Ok(Ok("(10 11 42)".into())));
     let defines = "(define-syntax def-hidden (syntax-rules () ((_ get) (begin (define secret 42) (define (get) secret))))) (def-hidden get-secret)";
-    assert_eq!(module_in(&mut arena, "other", &[(Scheme, defines), (Native, "(%app get-secret)")]), Ok(Ok("42".into())));
-    let hidden = module_in(&mut arena, "other", &[(Scheme, defines), (Native, "secret")]);
-    assert!(matches!(&hidden, Err(Error::Lower(e)) if e.kind == ragwort_native::LowerErrorKind::Unbound), "{hidden:?}");
+    assert_eq!(module_in(&mut arena, "other", &[(Scheme, defines), (Scheme, "(get-secret)")]), Ok(Ok("42".into())));
+    let hidden = module_in(&mut arena, "other", &[(Scheme, defines), (Scheme, "secret")]);
+    assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Unbound), "{hidden:?}");
     // A module can provide definitions from any of its files.
-    let provides = "(%provide twice-native) (%define twice-native (%lambda (x) (%intrinsic + x x)))";
-    module_in(&mut arena, "mixed", &[(Scheme, "(provide inc) (define (inc x) (+ x 1))"), (Native, provides)]).unwrap().unwrap();
-    let main = module_in(&mut arena, "user", &[(Scheme, "(require mixed) (inc (twice-native 2))")]);
+    let provides = "(provide twice) (define (twice x) (+ x x))";
+    module_in(&mut arena, "mixed", &[(Scheme, "(provide inc) (define (inc x) (+ x 1))"), (Scheme, provides)]).unwrap().unwrap();
+    let main = module_in(&mut arena, "user", &[(Scheme, "(require mixed) (inc (twice 2))")]);
     assert_eq!(main, Ok(Ok("5".into())));
 }
 
 #[test]
-fn keyword_procedures_are_called_across_languages() {
+fn keyword_procedures_are_called_across_modules_and_files() {
     let mut arena = arena();
-    let native = "(%provide greet) (%define greet (%lambda (name #:greeting [greeting \"hi\"]) (%intrinsic string-append greeting \" \" name)))";
-    module_in(&mut arena, "lib", &[(Native, native)]).unwrap().unwrap();
+    let lib = "(provide greet) (define (greet name #:greeting [greeting \"hi\"]) (string-append greeting \" \" name))";
+    module_in(&mut arena, "lib", &[(Scheme, lib)]).unwrap().unwrap();
     let user = module_in(&mut arena, "user", &[(Scheme, "(require lib) (list (greet \"al\") (greet \"al\" #:greeting \"yo\"))")]);
     assert_eq!(user, Ok(Ok("(\"hi al\" \"yo al\")".into())));
-    // Within one module, code in each language calls the core of a keyword procedure that the other language defines.
-    let scheme = "(define (f #:k [k 1]) k) (define (use) (g #:j 3))";
-    let native = "(%define g (%lambda (#:j j) (%app f #:k j))) (%app use)";
-    assert_eq!(module_in(&mut arena, "main", &[(Scheme, scheme), (Native, native)]), Ok(Ok("3".into())));
+    // Within one module, code in each file calls the core of a keyword procedure that the other file defines.
+    let first = "(define (f #:k [k 1]) k) (define (use) (g #:j 3))";
+    let second = "(define (g #:j j) (f #:k j)) (use)";
+    assert_eq!(module_in(&mut arena, "main", &[(Scheme, first), (Scheme, second)]), Ok(Ok("3".into())));
     let ops = arena.mutate(|mc| {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
-        let sessions = [SyntaxSession::new(mc, scheme).unwrap(), SyntaxSession::new(mc, native).unwrap()];
-        let files = [File { language: Scheme, session: &sessions[0] }, File { language: Native, session: &sessions[1] }];
+        let sessions = [SyntaxSession::new(mc, first).unwrap(), SyntaxSession::new(mc, second).unwrap()];
+        let files = [File { language: Scheme, session: &sessions[0] }, File { language: Scheme, session: &sessions[1] }];
         let loaded = load(mc, symbols, &Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
@@ -368,7 +379,7 @@ fn an_image_holds_modules_for_another_arena() {
                    (define table (list 'apple \"a string that is too long to fit in a word\" #(1 2 3) #\\x 1.5 (point 1 2)))
                    (define big (expt 2 100))
                    (define (area p) (match p [(point x y) (* x y)]))";
-    let native = "(%define total (%lambda (a b) (%call-host add a b)))";
+    let hosted = "(define (total a b) (rg/host add a b))";
     let user = "(require library)
                 (define p (point 3 4))
                 (set-point-y! p 5)
@@ -377,7 +388,7 @@ fn an_image_holds_modules_for_another_arena() {
                       (string->symbol \"apple\") (eq? (string->symbol \"apple\") (car table)))";
     let expected = "(15 \"ann\" \"hello, bo\" \"hi, cy\" 2 3 #t (apple \"a string that is too long to fit in a word\" #(1 2 3) #\\x 1.5 #(struct:point 1 2)) 1267650600228229401496703205377 42 #(struct:point 9 5) #t apple #t)";
     let mut arena = arena();
-    assert_eq!(module_hosting(&mut arena, "library", &HOSTS, &[(Scheme, library), (Native, native)]).map(|ran| ran.is_ok()), Ok(true));
+    assert_eq!(module_hosting(&mut arena, "library", &HOSTS, &[(Scheme, library), (Scheme, hosted)]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
     let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     // The arena that saved the image keeps working as before.
@@ -601,9 +612,9 @@ fn reads_of_frozen_tables_of_constants_are_folded() {
     let unused = "(provide f g) (define (f) (let ([c (table-freeze! {'a 1 'b 2})]) (+ (table-ref c 'a) (table-ref c 'b)))) (define (g) (let ([c {'a 1}]) 5))";
     let ops = closure_ops(&mut arena, "unused", unused);
     assert_eq!((count(&ops, "MakeShapedTable"), count(&ops, "TableFreeze"), reads(&ops)), (0, 0, 0), "{ops}");
-    // Native code assigns a variable by name. The compiler finds that assignment before it compiles the Scheme form that reads the variable.
-    let scheme = "(define colors (table-freeze! {'red 1})) (define (red) (table-ref colors 'red)) (define (other) (table-freeze! {'red 2}))";
-    assert_eq!(module_in(&mut arena, "mixed", &[(Scheme, scheme), (Native, "(%set! colors (%app other)) (%app red)")]), Ok(Ok("2".into())));
+    // A later file assigns the variable. The compiler finds that assignment before it compiles the form that reads the variable.
+    let first = "(define colors (table-freeze! {'red 1})) (define (red) (table-ref colors 'red)) (define (other) (table-freeze! {'red 2}))";
+    assert_eq!(module_in(&mut arena, "mixed", &[(Scheme, first), (Scheme, "(set! colors (other)) (red)")]), Ok(Ok("2".into())));
 }
 
 /// Host-owned data exposed as external tables: an event that the host received, which programs read, and a set of counters, which programs also modify.
@@ -770,8 +781,8 @@ mod events {
 #[test]
 fn programs_use_tables_the_host_holds() {
     let mut arena = arena();
-    let bindings = "(%define message (%lambda () (%call-host message))) (%define counters (%lambda () (%call-host counters))) (%define numbers (%lambda () (%call-host numbers))) (%provide (all-defined-out))";
-    assert_eq!(module_hosting(&mut arena, "events", &events::HOSTS, &[(Native, bindings)]), Ok(Ok("#<void>".into())));
+    let bindings = "(define (message) (rg/host message)) (define (counters) (rg/host counters)) (define (numbers) (rg/host numbers)) (provide (all-defined-out))";
+    assert_eq!(module_hosting(&mut arena, "events", &events::HOSTS, &[(Scheme, bindings)]), Ok(Ok("#<void>".into())));
     let reading = "(require \"events\")
                    (define msg (message))
                    (list (table? msg) (table-length msg) (table-ref msg 'id) (table-ref msg 'content) (table-ref (table-ref msg 'author) 'name) (vector-ref (table-ref msg 'mentions) 1)
@@ -879,11 +890,11 @@ static TWINS: [HostDef; 2] = [
 fn an_image_names_each_host_function_by_where_it_is() {
     assert_ne!(sums::HOSTS[0].path, products::HOSTS[0].path);
     assert!(sums::HOSTS[0].path.ends_with("tests::sums::combine"), "{}", sums::HOSTS[0].path);
-    let wrapper = "(%provide combine) (%define combine (%lambda (a b) (%call-host combine a b)))";
+    let wrapper = "(provide combine) (define (combine a b) (rg/host combine a b))";
     let user = "(require (prefix-in s: sums) (prefix-in p: products)) (list (s:combine 3 4) (p:combine 3 4) (map s:combine '(1 2) '(3 4)) (map p:combine '(1 2) '(3 4)))";
     let mut arena = arena();
-    module_hosting(&mut arena, "sums", &sums::HOSTS, &[(Native, wrapper)]).unwrap().unwrap();
-    module_hosting(&mut arena, "products", &products::HOSTS, &[(Native, wrapper)]).unwrap().unwrap();
+    module_hosting(&mut arena, "sums", &sums::HOSTS, &[(Scheme, wrapper)]).unwrap().unwrap();
+    module_hosting(&mut arena, "products", &products::HOSTS, &[(Scheme, wrapper)]).unwrap().unwrap();
     assert_eq!(module_in(&mut arena, "user", &[(Scheme, user)]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
     arena.collect();
     let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
@@ -909,7 +920,6 @@ fn an_image_names_each_host_function_by_where_it_is() {
 
 #[test]
 fn structs_provided_without_their_constructor_are_only_matched() {
-    use ragwort_native::LowerErrorKind;
     use ragwort_scheme::ExpandErrorKind;
     let mut arena = arena();
     let users = "(provide (struct-out user #:omit-constructor) make-user)
@@ -939,18 +949,6 @@ fn structs_provided_without_their_constructor_are_only_matched() {
         let result = module_in(&mut arena, "wrong", &[(Scheme, &format!("(require users) {text}"))]);
         assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == kind), "{text}: {result:?}");
     }
-    let native = "(%require users) (%app user-name (%app make-user \"cy\" 1))";
-    assert_eq!(module_in(&mut arena, "native-reader", &[(Native, native)]), Ok(Ok("\"cy\"".into())));
-    for (text, kind) in [("(%app user \"ann\" 3)", LowerErrorKind::NoConstructor), ("user", LowerErrorKind::NoConstructor), ("(%struct admin user (level))", LowerErrorKind::BadShape)] {
-        let result = module_in(&mut arena, "wrong", &[(Native, &format!("(%require users) {text}"))]);
-        assert!(matches!(&result, Err(Error::Lower(e)) if e.kind == kind), "{text}: {result:?}");
-    }
-    // Native ragwort provides a struct without its constructor in the same way.
-    let pairs = "(%provide (struct-out pair2 #:omit-constructor) twice) (%struct pair2 (a b)) (%define twice (%lambda (a) (%app pair2 a a)))";
-    module_in(&mut arena, "pairs", &[(Native, pairs)]).unwrap().unwrap();
-    assert_eq!(module_in(&mut arena, "pair-reader", &[(Scheme, "(require pairs) (match (twice 4) [(pair2 a b) (+ a b)])")]), Ok(Ok("8".into())));
-    let made = module_in(&mut arena, "pair-maker", &[(Scheme, "(require pairs) (pair2 1 2)")]);
-    assert!(matches!(&made, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::NoConstructor), "{made:?}");
     for (text, kind) in [("(provide (struct-out p #:nope))", ExpandErrorKind::BadSyntax), ("(provide (struct-out p #:omit-constructor) p)", ExpandErrorKind::Duplicate)] {
         let result = module_in(&mut arena, "wrong", &[(Scheme, &format!("{text} (struct p (x))"))]);
         assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == kind), "{text}: {result:?}");
@@ -988,15 +986,13 @@ fn structs_are_used_across_modules() {
     // A call of another module's accessor compiles to a direct field read, with the struct type as a constant.
     let ops = closure_ops(&mut arena, "reader", "(require shapes) (define (first-of p) (point-x p))");
     assert!(ops.contains("StructRef") && calls(&ops) == 0, "{ops}");
-    // Each language can use the structs that the other language defines, within one module or across modules.
-    module_in(&mut arena, "native-shapes", &[(Native, "(%provide (struct-out pair2)) (%struct pair2 (a (b #:mutable)))")]).unwrap().unwrap();
-    let scheme = "(require native-shapes) (struct triple pair2 (c)) (define t (triple 1 2 3)) (set-pair2-b! t 20)
-                  (list (match t [(triple a b c) (list a b c)]) (struct-copy pair2 t [a 10]) (match (pair2 5 6) [(pair2 a _) a]))";
-    assert_eq!(module_in(&mut arena, "scheme-user", &[(Scheme, scheme)]), Ok(Ok("((1 20 3) #(struct:pair2 10 20) 5)".into())));
-    let mixed = [(Native, "(%struct cell (v))"), (Scheme, "(struct labelled cell (name)) (define (unwrap c) (match c [(cell v) v])) (unwrap (labelled 4 'four))")];
+    // A struct of another module can be extended, assigned, copied and matched. A module's files share their structs.
+    module_in(&mut arena, "pairs", &[(Scheme, "(provide (struct-out pair2)) (struct pair2 (a [b #:mutable]))")]).unwrap().unwrap();
+    let pair_user = "(require pairs) (struct triple pair2 (c)) (define t (triple 1 2 3)) (set-pair2-b! t 20)
+                     (list (match t [(triple a b c) (list a b c)]) (struct-copy pair2 t [a 10]) (match (pair2 5 6) [(pair2 a _) a]))";
+    assert_eq!(module_in(&mut arena, "pair-user", &[(Scheme, pair_user)]), Ok(Ok("((1 20 3) #(struct:pair2 10 20) 5)".into())));
+    let mixed = [(Scheme, "(struct cell (v))"), (Scheme, "(struct labelled cell (name)) (define (unwrap c) (match c [(cell v) v])) (unwrap (labelled 4 'four))")];
     assert_eq!(module_in(&mut arena, "mixed", &mixed), Ok(Ok("4".into())));
-    let native_user = "(%require shapes) (%struct tagged point (tag)) (%app point-y (%app tagged 1 2 'tag))";
-    assert_eq!(module_in(&mut arena, "native-user", &[(Native, native_user)]), Ok(Ok("2".into())));
     // A sealed struct stays sealed in the modules that require it.
     let bank = "(provide (struct-out account) (struct-out receipt))
                 (struct account (id [balance #:mutable]))
@@ -1006,60 +1002,57 @@ fn structs_are_used_across_modules() {
     assert_eq!(module_in(&mut arena, "customer", &[(Scheme, customer)]), Ok(Ok("(#(struct:savings 1 9 2) 3)".into())));
     let sealed = module_in(&mut arena, "sealed", &[(Scheme, "(require bank) (struct more receipt (x))")]);
     assert!(matches!(&sealed, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::BadSyntax), "{sealed:?}");
-    let sealed = module_in(&mut arena, "sealed", &[(Native, "(%require bank) (%struct more receipt (x))")]);
-    assert!(matches!(&sealed, Err(Error::Lower(e)) if e.kind == ragwort_native::LowerErrorKind::BadShape), "{sealed:?}");
     // A `match` or a `struct-copy` of another module's struct compiles to direct field reads too. The `match`
     // does not check the type again after its own type test.
     let ops = closure_ops(&mut arena, "matcher", "(require shapes) (define (f p) (match p [(point x y) (+ x y)]))");
     assert!(ops.contains("IsStructDerivedFrom") && ops.contains("StructField") && !ops.contains("StructRef") && calls(&ops) == 0, "{ops}");
     let ops = closure_ops(&mut arena, "copier", "(require shapes) (define (f p n) (struct-copy point p [y n]))");
     assert!(ops.contains("StructRef") && ops.contains("MakeStruct") && calls(&ops) == 0, "{ops}");
-    // Code in either language cannot use the compiler-only intrinsics that a struct form is built from.
+    // Code cannot use the compiler-only intrinsics that a struct form is built from, by name or with `rg/intr`.
     for name in ["make-struct-type", "make-struct", "struct-ref", "struct-field", "struct-set!"] {
         let scheme = module_in(&mut arena, "direct", &[(Scheme, &format!("(require bank) ({name} struct:account 1 2)"))]);
         assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Unbound), "{name}: {scheme:?}");
     }
     let direct = [
-        ("make-struct-type", "(%intrinsic make-struct-type 'forged #f '() '() 0)"),
-        ("make-struct", "(%intrinsic make-struct struct:account 1 -1)"),
-        ("struct-ref", "(%intrinsic struct-ref (%app account 1 1) struct:account 0)"),
-        ("struct-set!", "(%intrinsic struct-set! (%app account 1 1) struct:account 1 -1)"),
-        ("struct-field", "(%intrinsic struct-field (%app account 1 1) 0)"),
-        ("make-struct", "(%apply-intrinsic make-struct struct:account '(1 -1))"),
+        ("make-struct-type", "(rg/intr make-struct-type 'forged #f '() '() 0)"),
+        ("make-struct", "(rg/intr make-struct struct:account 1 -1)"),
+        ("struct-ref", "(rg/intr struct-ref (account 1 1) struct:account 0)"),
+        ("struct-set!", "(rg/intr struct-set! (account 1 1) struct:account 1 -1)"),
+        ("struct-field", "(rg/intr struct-field (account 1 1) 0)"),
+        ("make-struct", "(rg/intr/apply make-struct struct:account '(1 -1))"),
     ];
     for (name, body) in direct {
-        let native = module_in(&mut arena, "direct", &[(Native, &format!("(%require bank) {body}"))]);
-        assert!(matches!(&native, Err(Error::Lower(e)) if e.kind == ragwort_native::LowerErrorKind::UnknownIntrinsic), "{name}: {native:?}");
+        let result = module_in(&mut arena, "direct", &[(Scheme, &format!("(require bank) {body}"))]);
+        assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::UnknownIntrinsic), "{name}: {result:?}");
     }
     // Any code can use the intrinsics that inspect a whole struct.
-    let whole = "(%require bank) (%define a (%app account 1 5)) (%intrinsic cons (%intrinsic struct-fields (%intrinsic struct-type a)) (%intrinsic struct->list a))";
-    assert_eq!(module_in(&mut arena, "whole", &[(Native, whole)]), Ok(Ok("((id balance) 1 5)".into())));
-    // Neither language can assign a binding that a struct form defines.
-    let native = module_in(&mut arena, "main", &[(Scheme, "(struct point (x))"), (Native, "(%set! point-x 1)")]);
-    assert!(matches!(&native, Err(Error::Lower(e)) if e.kind == ragwort_native::LowerErrorKind::Immutable), "{native:?}");
-    assert_eq!(module_in(&mut arena, "main", &[(Scheme, "(struct point (x))"), (Native, "(%app point-x (%app point 4))")]), Ok(Ok("4".into())));
+    let whole = "(require bank) (define a (account 1 5)) (cons (rg/intr struct-fields (rg/intr struct-type a)) (rg/intr struct->list a))";
+    assert_eq!(module_in(&mut arena, "whole", &[(Scheme, whole)]), Ok(Ok("((id balance) 1 5)".into())));
+    // A module's other file cannot assign a binding that a struct form defines either.
+    let assigned = module_in(&mut arena, "main", &[(Scheme, "(struct point (x))"), (Scheme, "(set! point-x 1)")]);
+    assert!(matches!(&assigned, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Immutable), "{assigned:?}");
+    assert_eq!(module_in(&mut arena, "main", &[(Scheme, "(struct point (x))"), (Scheme, "(point-x (point 4))")]), Ok(Ok("4".into())));
 }
 
 #[test]
-fn enums_are_used_across_languages() {
+fn enums_are_used_across_modules() {
     let mut arena = arena();
-    module_in(&mut arena, "native-shapes", &[(Native, "(%provide (enum-out Shape)) (%enum Shape (Circle radius) (Rect width height) Empty)")]).unwrap().unwrap();
+    module_in(&mut arena, "shapes", &[(Scheme, "(provide (enum-out Shape)) (enum Shape (Circle radius) (Rect width height) Empty)")]).unwrap().unwrap();
     let area = "(define (area s) (match s [(Shape:Circle r) (* 3 r r)] [(Shape:Rect w h) (* w h)] [Shape:Empty 0]))";
-    let scheme = format!("(require native-shapes) {area} (list (area (Shape:Circle 2)) (area (Shape:Rect 2 5)) (area Shape:Empty) (Shape? Shape:Empty))");
+    let scheme = format!("(require shapes) {area} (list (area (Shape:Circle 2)) (area (Shape:Rect 2 5)) (area Shape:Empty) (Shape? Shape:Empty))");
     assert_eq!(module_in(&mut arena, "scheme-user", &[(Scheme, &scheme)]), Ok(Ok("(12 10 0 #t)".into())));
-    // A match over the variants of an enum from another language must handle each of them.
-    let partial = "(require native-shapes) (define (f s) (match s [(Shape:Circle r) r] [Shape:Empty 0]))";
+    // A match over the variants of an enum from another module must handle each of them.
+    let partial = "(require shapes) (define (f s) (match s [(Shape:Circle r) r] [Shape:Empty 0]))";
     let missing = module_in(&mut arena, "partial", &[(Scheme, partial)]);
     let rect = ragwort_scheme::ExpandErrorKind::MissingVariant { missing: "`Shape:Rect`".into() };
     assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == rect), "{missing:?}");
-    // The two languages share an enum within one module, and Scheme's `enum-out` exports one that native code declares.
-    let mixed = [(Native, "(%enum Light Red Green)"), (Scheme, "(provide (enum-out Light)) (define (go? l) (match l [Light:Green #t] [Light:Red #f])) (list (go? Light:Green) (go? Light:Red))")];
+    // A module's files share an enum, and `enum-out` in one file exports an enum that another file declares.
+    let mixed = [(Scheme, "(enum Light Red Green)"), (Scheme, "(provide (enum-out Light)) (define (go? l) (match l [Light:Green #t] [Light:Red #f])) (list (go? Light:Green) (go? Light:Red))")];
     assert_eq!(module_in(&mut arena, "mixed", &mixed), Ok(Ok("(#t #f)".into())));
-    let native_user = "(%require mixed) (%intrinsic eq? Light:Red Light:Red)";
-    assert_eq!(module_in(&mut arena, "native-user", &[(Native, native_user)]), Ok(Ok("#t".into())));
-    // Scheme code cannot name `%enum`, but a native macro that expands to it works in Scheme code. The names come from the use.
-    let macros = "(%define-syntax two-sided (%syntax-rules () ((_ name a b) (%enum name a b)))) (%provide two-sided)";
-    module_in(&mut arena, "enum-macros", &[(Native, macros)]).unwrap().unwrap();
+    assert_eq!(module_in(&mut arena, "mixed-user", &[(Scheme, "(require mixed) (eq? Light:Red Light:Red)")]), Ok(Ok("#t".into())));
+    // A macro that expands to an enum works in another module. The names come from the use.
+    let macros = "(define-syntax two-sided (syntax-rules () ((_ name a b) (enum name a b)))) (provide two-sided)";
+    module_in(&mut arena, "enum-macros", &[(Scheme, macros)]).unwrap().unwrap();
     let used = "(require enum-macros) (two-sided Coin Heads Tails) (define (flip c) (match c [Coin:Heads Coin:Tails] [Coin:Tails Coin:Heads])) (eq? (flip Coin:Heads) Coin:Tails)";
     assert_eq!(module_in(&mut arena, "macro-user", &[(Scheme, used)]), Ok(Ok("#t".into())));
     let direct = module_in(&mut arena, "direct", &[(Scheme, "(%enum Coin Heads Tails)")]);
@@ -1067,31 +1060,27 @@ fn enums_are_used_across_languages() {
 }
 
 #[test]
-fn no_language_assigns_a_keyword_procedure() {
+fn no_file_assigns_a_keyword_procedure() {
     // Scheme calls of a keyword procedure go directly to its core. Assigning the procedure would leave those calls with the old core.
     let mut arena = arena();
-    let native = module_in(&mut arena, "main", &[(Scheme, "(define (f #:k k) k)"), (Native, "(%set! f 1)")]);
-    assert!(matches!(&native, Err(Error::Lower(e)) if e.kind == ragwort_native::LowerErrorKind::Immutable), "{native:?}");
+    let other = module_in(&mut arena, "main", &[(Scheme, "(define (f #:k k) k)"), (Scheme, "(set! f 1)")]);
+    assert!(matches!(&other, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Immutable), "{other:?}");
     let scheme = module_in(&mut arena, "main", &[(Scheme, "(define (f #:k k) k) (set! f 1)")]);
     assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Immutable), "{scheme:?}");
-    assert_eq!(module_in(&mut arena, "main", &[(Scheme, "(define (f k) k)"), (Native, "(%set! f 1) f")]), Ok(Ok("1".into())));
+    assert_eq!(module_in(&mut arena, "main", &[(Scheme, "(define (f k) k)"), (Scheme, "(set! f 1) f")]), Ok(Ok("1".into())));
 }
 
 #[test]
-fn errors_say_which_language_they_are_in() {
+fn errors_in_any_file_of_a_module_are_reported() {
     let mut arena = arena();
-    let scheme = module_in(&mut arena, "main", &[(Scheme, "(define x"), (Native, "1")]);
-    assert!(matches!(&scheme, Err(Error::Read(_))), "{scheme:?}");
-    let native = module_in(&mut arena, "main", &[(Scheme, "1"), (Native, "(nope)")]);
-    assert!(matches!(&native, Err(Error::Lower(e)) if e.kind == ragwort_native::LowerErrorKind::NotAForm), "{native:?}");
-    let expand = module_in(&mut arena, "main", &[(Native, "1"), (Scheme, "(if)")]);
+    let read = module_in(&mut arena, "main", &[(Scheme, "(define x"), (Scheme, "1")]);
+    assert!(matches!(&read, Err(Error::Read(_))), "{read:?}");
+    let expand = module_in(&mut arena, "main", &[(Scheme, "1"), (Scheme, "(if)")]);
     assert!(matches!(&expand, Err(Error::Expand(_))), "{expand:?}");
-    // An empty require or provide spec is bad syntax, in either language.
+    // An empty require or provide spec is bad syntax.
     for text in ["(require ())", "(provide ())"] {
         let scheme = module_in(&mut arena, "main", &[(Scheme, text)]);
         assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::BadSyntax), "{text}: {scheme:?}");
-        let native = module_in(&mut arena, "main", &[(Native, &format!("(%{})", &text[1..text.len() - 1]))]);
-        assert!(matches!(&native, Err(Error::Lower(e)) if e.kind == ragwort_native::LowerErrorKind::BadShape), "{text}: {native:?}");
     }
 }
 
@@ -1487,11 +1476,11 @@ mod shaped {
 fn programs_read_the_events_of_a_shape_by_position() {
     use std::sync::atomic::Ordering;
     let mut arena = arena();
-    let bindings = "(%define message-shape (%call-host event-shape 0)) (%define reaction-shape (%call-host event-shape 1))
-                    (%define event (%lambda (number) (%call-host event message-shape 0 number)))
-                    (%define reaction (%lambda (number) (%call-host event reaction-shape 1 number)))
-                    (%provide event reaction)";
-    assert_eq!(module_hosting(&mut arena, "shaped", &shaped::HOSTS, &[(Native, bindings)]), Ok(Ok("#<void>".into())));
+    let bindings = "(define message-shape (rg/host event-shape 0)) (define reaction-shape (rg/host event-shape 1))
+                    (define (event number) (rg/host event message-shape 0 number))
+                    (define (reaction number) (rg/host event reaction-shape 1 number))
+                    (provide event reaction)";
+    assert_eq!(module_hosting(&mut arena, "shaped", &shaped::HOSTS, &[(Scheme, bindings)]), Ok(Ok("#<void>".into())));
     let reading = "(require \"shaped\")
                    (define (sum number) (let ((e (event number))) (+ (table-ref e 'id) (table-ref e 'pinned) (table-ref e 'pinned) (table-ref e 'missing 1000))))
                    (define (by-name number key) (table-ref (event number) key))

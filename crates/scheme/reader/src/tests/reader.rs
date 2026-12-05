@@ -345,24 +345,10 @@ fn reads_bytevectors() {
 }
 
 #[test]
-fn datum_labels_share_what_they_label() {
-    assert_eq!(read("(#0=(a b) #0# #1=c . #1#)").unwrap(), ["((a b) (a b) c . c)"]);
-    assert_eq!(read("#0='x").unwrap(), ["'x"]);
-    let mut arena = arena();
-    arena.mutate(|mc| {
-        let session = SyntaxSession::new(mc, "(#7=(a) #7#)").unwrap();
-        let node = read_all(mc, symbols(mc), &session).unwrap()[0];
-        let items: Vec<_> = Pairs::new(mc).elements(node.datum(mc)).collect();
-        assert_eq!(items[0], items[1]);
-    });
-    assert_eq!(error("#0=(a . #0#)"), (ErrorKind::CyclicLabel, 8, 11));
-    assert_eq!(error("(#1#)"), (ErrorKind::UnknownLabel, 1, 4));
-    assert_eq!(error("(#0=a #0=b)"), (ErrorKind::DuplicateLabel, 6, 9));
-    // A label is visible only within its own top-level datum.
-    assert_eq!(error("#0=a #0#"), (ErrorKind::UnknownLabel, 5, 8));
-    assert_eq!(error("(#0=)"), (ErrorKind::EmptyQuote, 1, 4));
-    assert_eq!(error("#0="), (ErrorKind::EmptyQuote, 0, 3));
-    assert_eq!(error("#99999999999999999999999#"), (ErrorKind::BadLabel, 0, 25));
+fn datum_labels_are_not_read() {
+    // A label would let a short text stand for an exponentially big datum.
+    assert_eq!(error("(#0=(a b) #0#)"), (ErrorKind::Unsupported, 1, 4));
+    assert_eq!(error("#1#"), (ErrorKind::Unsupported, 0, 3));
 }
 
 #[test]

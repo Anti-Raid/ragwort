@@ -1,6 +1,6 @@
 //! A lexer that turns Scheme text into tokens. It does not need an arena.
 //!
-//! The tokens are brackets, abbreviations, datum comments, datum labels, dots and atoms, in the
+//! The tokens are brackets, abbreviations, datum comments, dots and atoms, in the
 //! syntax of R7RS. Escapes in strings and `|`-quoted identifiers are decoded.
 //!
 //! - `;` line comments and nested `#| |#` block comments are skipped.
@@ -90,10 +90,6 @@ pub enum Token<'a> {
     Prefix(Prefix),
     /// `#;`, which comments out the datum after it.
     DatumComment,
-    /// `#n=`, which labels the datum after it.
-    Label(u64),
-    /// `#n#`, a reference to the datum labelled `n`.
-    LabelRef(u64),
     /// A `.` on its own, before a list's tail.
     Dot,
     Boolean(bool),
@@ -134,8 +130,6 @@ pub enum ErrorKind {
     BadChar,
     /// A backslash in a string or a `|`-quoted identifier did not start a valid escape.
     BadEscape,
-    /// The number `n` of a `#n=` or `#n#` was too large for a label, which is a `u64`.
-    BadLabel,
     /// An interpolated string had a `}` that was not doubled and closed no hole.
     LoneBrace,
 }
@@ -172,7 +166,6 @@ impl fmt::Display for LexError {
             ErrorKind::Unsupported => "unsupported syntax",
             ErrorKind::BadChar => "unknown character name",
             ErrorKind::BadEscape => "unknown escape sequence",
-            ErrorKind::BadLabel => "datum label out of range",
             ErrorKind::LoneBrace => "unmatched } in interpolated string (write }} for a brace)",
         };
         write!(formatter, "{what} at bytes {}..{}", self.start, self.end)
@@ -298,7 +291,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Lexes the token that begins with the `#` at `start`. The token is an abbreviation such as `#'`, the opening of a vector or
-    /// bytevector, a datum comment, a datum label or a reference to one, a character, a keyword, a boolean, `#nil`, `#none`, or a
+    /// bytevector, a datum comment, a character, a keyword, a boolean, `#nil`, `#none`, or a
     /// number with prefixes. Returns `None` for a directive, which produces no token.
     fn hash(&mut self, start: usize) -> Result<Option<Token<'a>>, LexError> {
         let rest = &self.text.as_bytes()[self.at..];
@@ -313,30 +306,10 @@ impl<'a> Lexer<'a> {
             [b';', ..] => (Token::DatumComment, 1),
             [b'\\', ..] => return self.character(start).map(Some),
             [b':', ..] => return self.keyword(start).map(Some),
-            _ => {
-                let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-                if digits > 0 && matches!(rest.get(digits), Some(b'=' | b'#')) {
-                    return self.label(start, digits).map(Some);
-                }
-                return self.hash_name(start);
-            }
+            _ => return self.hash_name(start),
         };
         self.at += len;
         Ok(Some(token))
-    }
-
-    /// Lexes a `#n=` or `#n#`. Its `#` is at `start`, and `n` has `digits` digits.
-    fn label(&mut self, start: usize, digits: usize) -> Result<Token<'a>, LexError> {
-        let number = self.text[self.at..self.at + digits].parse::<u64>();
-        let define = self.text.as_bytes()[self.at + digits] == b'=';
-        self.at += digits + 1;
-        let number = number.map_err(|_| self.error(ErrorKind::BadLabel, start, self.at))?;
-        let token = if define {
-            Token::Label(number)
-        } else {
-            Token::LabelRef(number)
-        };
-        Ok(token)
     }
 
     /// Lexes a boolean, `#nil`, `#none`, a directive or a prefixed number that begins with the `#` at `start`. Returns `None` for a directive.

@@ -1,0 +1,170 @@
+; scheme/string: strings, characters and string cursors. Most procedures wrap an intrinsic of the VM. A helper procedure is bound with
+; letrec around the procedure that uses it, so it is created once and the library does not export it.
+
+(provide (all-var-defined-out))
+
+(define string? (lambda (x) (rg/intr string? x)))
+(define string-length (lambda (s) (rg/intr string-length s)))
+(define string-append (lambda xs (rg/intr/apply string-append xs)))
+; `to-string` returns `x` as `display` writes it. The library has no printer of its own, so it writes with the arena's printer.
+(define to-string (lambda (x) #~"{x}"))
+(define substring (lambda (s start . end) (rg/intr/apply substring s start end)))
+(define string-ref (lambda (s k) (rg/intr string-ref s k)))
+(define string=? (lambda (s . ss) (rg/intr/apply string=? s ss)))
+(define string<? (lambda (s . ss) (rg/intr/apply string<? s ss)))
+(define string>? (lambda (s . ss) (rg/intr/apply string>? s ss)))
+(define string<=? (lambda (s . ss) (rg/intr/apply string<=? s ss)))
+(define string>=? (lambda (s . ss) (rg/intr/apply string>=? s ss)))
+(define string->list (lambda (s . range) (rg/intr/apply string->list s range)))
+(define string-join (lambda (strs . sep) (rg/intr/apply string-join strs sep)))
+(define char? (lambda (x) (rg/intr char? x)))
+(define char->integer (lambda (c) (rg/intr char->integer c)))
+(define integer->char (lambda (n) (rg/intr integer->char n)))
+(define char=? (lambda (c . cs) (rg/intr/apply char=? c cs)))
+(define char<? (lambda (c . cs) (rg/intr/apply char<? c cs)))
+(define char>? (lambda (c . cs) (rg/intr/apply char>? c cs)))
+(define char<=? (lambda (c . cs) (rg/intr/apply char<=? c cs)))
+(define char>=? (lambda (c . cs) (rg/intr/apply char>=? c cs)))
+
+; More procedures on characters and strings, beyond the basic ones above.
+(define char-alphabetic? (lambda (c) (rg/intr char-alphabetic? c)))
+(define char-numeric? (lambda (c) (rg/intr char-numeric? c)))
+(define char-whitespace? (lambda (c) (rg/intr char-whitespace? c)))
+(define char-upper-case? (lambda (c) (rg/intr char-upper-case? c)))
+(define char-lower-case? (lambda (c) (rg/intr char-lower-case? c)))
+(define digit-value (lambda (c) (rg/intr digit-value c)))
+(define char-upcase (lambda (c) (rg/intr char-upcase c)))
+(define char-downcase (lambda (c) (rg/intr char-downcase c)))
+(define char-foldcase (lambda (c) (rg/intr char-foldcase c)))
+(define char-ci=? (lambda (c . cs) (rg/intr/apply char-ci=? c cs)))
+(define char-ci<? (lambda (c . cs) (rg/intr/apply char-ci<? c cs)))
+(define char-ci>? (lambda (c . cs) (rg/intr/apply char-ci>? c cs)))
+(define char-ci<=? (lambda (c . cs) (rg/intr/apply char-ci<=? c cs)))
+(define char-ci>=? (lambda (c . cs) (rg/intr/apply char-ci>=? c cs)))
+(define make-string (lambda (k . c) (rg/intr/apply make-string k c)))
+(define string (lambda cs (rg/intr list->string cs)))
+(define list->string (lambda (cs) (rg/intr list->string cs)))
+(define string-upcase (lambda (s) (rg/intr string-upcase s)))
+(define string-downcase (lambda (s) (rg/intr string-downcase s)))
+(define string-foldcase (lambda (s) (rg/intr string-foldcase s)))
+(define string-ci=? (lambda (s . ss) (rg/intr/apply string-ci=? s ss)))
+(define string-ci<? (lambda (s . ss) (rg/intr/apply string-ci<? s ss)))
+(define string-ci>? (lambda (s . ss) (rg/intr/apply string-ci>? s ss)))
+(define string-ci<=? (lambda (s . ss) (rg/intr/apply string-ci<=? s ss)))
+(define string-ci>=? (lambda (s . ss) (rg/intr/apply string-ci>=? s ss)))
+(define string->vector (lambda (s . range) (rg/intr/apply string->vector s range)))
+(define vector->string (lambda (v . range) (rg/intr/apply vector->string v range)))
+
+; Returns the string of the characters that `f` returns for the characters of the strings. `f` is called as `map` calls it for lists.
+; The loop is inside the lambda, as in `map`, so a call with one string is unfolded into the caller. It walks the string with
+; cursors and appends the characters to a string builder. The loop carries the builder and the length of the string so far, so a
+; continuation that enters the loop again builds its own string. With several strings it calls `%string-map/many`.
+(define string-map
+  (lambda (f s . more)
+    (if (rg/intr null? more)
+         (let ((end (rg/intr string-cursor-end s)))
+           (letrec ((each (lambda (at out length)
+                             (if (rg/intr string-cursor=? at end)
+                                  (rg/intr string-builder->string out length)
+                                  (let ((c (rg/intr string-ref s at)))
+                                    (let ((mapped (f c)))
+                                      (each
+                                            (rg/intr string-cursor-after at c)
+                                            (rg/intr string-builder-add! out length mapped)
+                                            (rg/intr string-builder-length-after length mapped))))))))
+             (each (rg/intr string-cursor-start s) (rg/intr make-string-builder (rg/intr string-byte-length s)) 0)))
+         (rg/req apply %string-map/many f s more))))
+; Maps `f` over the characters of several strings, until the shortest ends.
+; The helpers below walk lists of characters as `map` and `for-each` do for lists. They are here so that this library needs no other.
+(define %string-map/many
+  (letrec ((map1 (lambda (f xs)
+                    (if (rg/intr null? xs) '() (rg/intr cons (f (rg/intr car xs)) (map1 f (rg/intr cdr xs))))))
+            (any-null? (lambda (ls)
+                         (if (rg/intr null? ls) #f (if (rg/intr null? (rg/intr car ls)) #t (any-null? (rg/intr cdr ls))))))
+            (cars (lambda (ls) (map1 (lambda (l) (rg/intr car l)) ls)))
+            (cdrs (lambda (ls) (map1 (lambda (l) (rg/intr cdr l)) ls)))
+            (mapn (lambda (f ls)
+                    (if (any-null? ls) '() (rg/intr cons (rg/req apply f (cars ls)) (mapn f (cdrs ls)))))))
+    (lambda (f s . more)
+      (rg/intr list->string (mapn f (rg/intr cons (rg/intr string->list s) (map1 (lambda (text) (rg/intr string->list text)) more)))))))
+; The loop of `string-for-each` is inside the lambda, as in `for-each`, so a call with one string is unfolded into the caller. It
+; walks the string with cursors, so it makes no list of the characters. With several strings it calls `%string-for-each/many`.
+(define string-for-each
+  (lambda (f s . more)
+    (if (rg/intr null? more)
+         (let ((end (rg/intr string-cursor-end s)))
+           (letrec ((each (lambda (at)
+                             (if (rg/intr string-cursor=? at end)
+                                  (rg/intr void)
+                                  (let ((c (rg/intr string-ref s at)))
+                                    (let ((_ (f c))) (each (rg/intr string-cursor-after at c))))))))
+             (each (rg/intr string-cursor-start s))))
+         (rg/req apply %string-for-each/many f s more))))
+; Calls `f` on the characters at each position of the strings, until the shortest string ends.
+(define %string-for-each/many
+  (letrec ((map1 (lambda (f xs)
+                    (if (rg/intr null? xs) '() (rg/intr cons (f (rg/intr car xs)) (map1 f (rg/intr cdr xs))))))
+            (any-null? (lambda (ls)
+                         (if (rg/intr null? ls) #f (if (rg/intr null? (rg/intr car ls)) #t (any-null? (rg/intr cdr ls))))))
+            (cars (lambda (ls) (map1 (lambda (l) (rg/intr car l)) ls)))
+            (cdrs (lambda (ls) (map1 (lambda (l) (rg/intr cdr l)) ls)))
+            (eachn (lambda (f ls)
+                     (if (any-null? ls)
+                          (rg/intr void)
+                          (let ((_ (rg/req apply f (cars ls)))) (eachn f (cdrs ls)))))))
+    (lambda (f s . more)
+      (eachn f (rg/intr cons (rg/intr string->list s) (map1 (lambda (text) (rg/intr string->list text)) more))))))
+(define string-prefix? (lambda (s prefix) (rg/intr string-prefix? s prefix)))
+(define string-suffix? (lambda (s suffix) (rg/intr string-suffix? s suffix)))
+(define string-contains? (lambda (s part) (rg/intr string-contains? s part)))
+
+; `string-split` and `string-trim` work as in Racket. `sep` is a string, or #f to mean whitespace.
+(define string-split
+  (lambda (s [sep #f] #:trim? [trim? #t] #:repeat? [repeat? #f])
+    (rg/intr string-split s sep trim? repeat?)))
+(define string-trim
+  (lambda (s [sep #f] #:left? [left? #t] #:right? [right? #t] #:repeat? [repeat? #f])
+    (rg/intr string-trim s sep left? right? repeat?)))
+(define string-replace (lambda (s from to #:all? [all? #t]) (rg/intr string-replace s from to all?)))
+(define string-find (lambda (s part . start) (rg/intr/apply string-find s part start)))
+(define string-find-last (lambda (s part . end) (rg/intr/apply string-find-last s part end)))
+
+; String cursors: positions that take constant time to use in any text. A procedure that takes a position takes an index or a cursor.
+(define string-find-cursor (lambda (s part . start) (rg/intr/apply string-find-cursor s part start)))
+(define string-find-last-cursor (lambda (s part . end) (rg/intr/apply string-find-last-cursor s part end)))
+(define string-cursor? (lambda (v) (rg/intr string-cursor? v)))
+(define string-cursor-start (lambda (s) (rg/intr string-cursor-start s)))
+(define string-cursor-end (lambda (s) (rg/intr string-cursor-end s)))
+(define string-cursor-next (lambda (s cursor) (rg/intr string-cursor-next s cursor)))
+(define string-cursor-after (lambda (cursor c) (rg/intr string-cursor-after cursor c)))
+(define string-cursor-prev (lambda (s cursor) (rg/intr string-cursor-prev s cursor)))
+(define string-cursor->index (lambda (s cursor) (rg/intr string-cursor->index s cursor)))
+(define string-index->cursor (lambda (s k) (rg/intr string-index->cursor s k)))
+(define string-cursor=? (lambda (a b) (rg/intr string-cursor=? a b)))
+(define string-cursor<? (lambda (a b) (rg/intr string-cursor<? a b)))
+(define string-cursor-offset (lambda (cursor) (rg/intr string-cursor-offset cursor)))
+(define string-offset->cursor (lambda (s offset) (rg/intr string-offset->cursor s offset)))
+(define string-byte-length (lambda (s) (rg/intr string-byte-length s)))
+(define string-byte-ref (lambda (s offset) (rg/intr string-byte-ref s offset)))
+
+; A string buffer is the simple way to build a string: `string-buffer-add!` appends a character or a string in place.
+(define make-string-buffer
+  (lambda room (rg/intr make-string-buffer (if (rg/intr null? room) 0 (rg/intr car room)))))
+(define string-buffer? (lambda (x) (rg/intr string-buffer? x)))
+(define string-buffer-add! (lambda (b x) (rg/intr string-buffer-add! b x)))
+(define string-buffer-length (lambda (b) (rg/intr string-buffer-length b)))
+(define string-buffer->string (lambda (b) (rg/intr string-buffer->string b)))
+
+; A string builder is the lower level under a buffer, for a loop that a continuation can enter again. It is used with a length: the number of its bytes that belong to the string so far. `string-builder-add!` returns
+; the builder to go on with, which is a new one if the builder had no room or `length` was not all it held. So keep both:
+;
+;   (let loop ([b (make-string-builder)] [n 0] [xs '(#\a "bc")])
+;     (if (null? xs)
+;         (string-builder->string b n)
+;         (loop (string-builder-add! b n (car xs)) (string-builder-length-after n (car xs)) (cdr xs))))
+(define make-string-builder
+  (lambda room (rg/intr make-string-builder (if (rg/intr null? room) 0 (rg/intr car room)))))
+(define string-builder? (lambda (x) (rg/intr string-builder? x)))
+(define string-builder-add! (lambda (b length x) (rg/intr string-builder-add! b length x)))
+(define string-builder-length-after (lambda (length x) (rg/intr string-builder-length-after length x)))
+(define string-builder->string (lambda (b length) (rg/intr string-builder->string b length)))

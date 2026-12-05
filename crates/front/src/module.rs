@@ -2114,10 +2114,13 @@ impl<'gc> ModuleBuilder<'gc> {
     /// (see [`StructDef::match_only`]). Client modules can then destructure instances via `match`, but can only instantiate them
     /// through custom constructor procedures exported by this module.
     ///
-    /// The accessor and mutator of a private field are not exported. The module can still export them by name.
+    /// The accessor and mutator of a private field are not exported. The module can still export them by name. A struct with a
+    /// private field is exported without its constructors, as if `constructors` were false. Otherwise another module could fill the
+    /// field in, directly or through a subtype's constructor.
     pub fn provide_struct(&mut self, mc: &Mutation<'gc>, constructor: u32, constructors: bool) -> Result<(), ModuleError> {
         let def = self.structs.get(&constructor).ok_or(ModuleError::NotDefined)?;
         let private: Vec<bool> = def.fields.iter().map(|field| field.private).collect();
+        let constructors = constructors && !private.contains(&true);
         let members = self.kinds.get(&def.kind).ok_or(ModuleError::NotDefined)?.1.clone();
         let strings = Strings::new(mc);
         for (slot, member) in members {

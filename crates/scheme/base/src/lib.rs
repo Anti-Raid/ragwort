@@ -62,7 +62,7 @@
 //! # Libraries
 //!
 //! A Scheme module starts with the forms above and with no procedure. Procedures such as `car` and `+` are exports of libraries, which
-//! a module requires. [`LIBRARIES`] lists them. Each is a file of the crate's `prelude` folder, written in native ragwort. The build script finds
+//! a module requires. [`LIBRARIES`] lists them. Each is a file of the crate's `prelude` folder, written in Scheme. The build script finds
 //! the files, so a new file there is a new library:
 //!
 //! - `scheme/core`: `eq?`, `eqv?`, `equal?`, `not`, booleans, `void`, `values`, `apply`, symbols, keywords, boxes, and what a program can ask about procedures, structs and external references

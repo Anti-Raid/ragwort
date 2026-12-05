@@ -26,7 +26,7 @@ fn arena_of(bytes: usize) -> Arena {
         for (name, source) in LIBRARIES {
             let session = SyntaxSession::named(mc, name, source).unwrap();
             // The libraries have no printer, as modules-core builds them.
-            let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut NoModules).unwrap();
+            let loaded = load(mc, symbols, name, None, &[&session], &[], &mut NoModules).unwrap();
             assert_eq!(loaded.warnings, [], "{name}");
             for thunk in loaded.thunks {
                 run(mc, thunk).unwrap();
@@ -809,7 +809,6 @@ fn rest_lists_let_the_collector_keep_up() {
 fn every_literal_the_reader_reads_evaluates_to_itself() {
     assert_eq!(eval("(list (equal? #u8(1 2) #u8(1 2)) (equal? #u8(1 2) #u8(1 3)) (eqv? 1+2i 1+2i) (eqv? #e1.5 3/2))"), "(#t #f #t #t)");
     assert_eq!(eval("(define |odd name| 5) (+ |odd name| 1)"), "6");
-    assert_eq!(eval("'(#0=(x) #0# . #0#)"), "((x) (x) x)");
     assert_eq!(eval("#!fold-case (DEFINE (F X) (CONS X X)) (f 'A)"), "(a . a)");
 }
 
@@ -3561,6 +3560,9 @@ mod arity;
 
 #[path = "dot.rs"]
 mod dot;
+
+#[path = "prims.rs"]
+mod prims;
 
 #[test]
 fn faults_name_the_operation_and_what_it_was_given() {

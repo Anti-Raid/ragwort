@@ -70,14 +70,21 @@
 //!
 //! - `u.token` is a `no-field` error, and `(set! u.token v)` is too.
 //! - A `match` pattern lists only the fields that are not private: `(user name)`.
-//! - `(struct-copy user u [token v])` is an error. The copy keeps the value of `token`.
 //! - The procedures that work on any struct leave `token` out.
 //!
-//! The constructor still takes a value for every field. `(struct-out user)` leaves out the
-//! accessor and mutator of a private field. The module can still provide them by name, and then
-//! they work wherever they are provided. The printer leaves private fields out, in any module.
+//! `(struct-out user)` leaves out the accessor and mutator of a private field. It also leaves
+//! out the constructors, as `#:omit-constructor` does, since a constructor takes a value for
+//! every field. So another module cannot make a `user`, copy one with `struct-copy` or declare a
+//! subtype of it. It makes one with what else the module provides:
 //!
-//! A subtype that another module declares does not see its supertype's private fields either.
+//! ```text
+//! (provide (struct-out user) make-user)
+//! (struct user (name (token #:private)))
+//! (define (make-user name) (user name (new-token)))
+//! ```
+//!
+//! The module can still provide the accessor, the mutator or the constructor by name. Then they
+//! work wherever they are provided. The printer leaves private fields out, in any module.
 //!
 //! # Providing a struct
 //!

@@ -199,7 +199,7 @@ impl From<ExpandError> for LowerError {
             ExpandErrorKind::Transformer => LowerErrorKind::Transformer,
             ExpandErrorKind::Phase => LowerErrorKind::Phase,
             ExpandErrorKind::NotAForm => LowerErrorKind::NotAForm,
-            ExpandErrorKind::UnknownIntrinsic => LowerErrorKind::UnknownIntrinsic,
+            ExpandErrorKind::UnknownIntrinsic | ExpandErrorKind::UnknownRequest => LowerErrorKind::UnknownIntrinsic,
             ExpandErrorKind::UnknownHost => LowerErrorKind::UnknownHost,
             ExpandErrorKind::Arity { expected, got } => LowerErrorKind::Arity { expected, got },
             ExpandErrorKind::Label => LowerErrorKind::Label,

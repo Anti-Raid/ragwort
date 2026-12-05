@@ -55,7 +55,7 @@ use ragwort_vm::objects::Module;
 use ragwort_vm::report::Report;
 use ragwort_vm::{Fault, HostDef, MIN_SEGMENT, Machine, Outcome};
 
-use crate::args::{ModuleDir, language};
+use crate::args::{ModuleDir, is_source};
 use crate::{hosts, listing};
 
 /// The default memory limit of a program, in bytes: the capacity of the object region.
@@ -64,11 +64,10 @@ pub const HEAP: usize = REGION;
 const SHOWN: usize = 1 << 16;
 const OUT_OF_MEMORY: &str = "out of memory";
 
-/// A file of a module: its path, its text and its language.
+/// A file of a module: its path and its text.
 struct SourceFile {
     path: PathBuf,
     text: String,
-    language: Language,
 }
 
 /// The modules that the command line names, and their loading state.
@@ -278,24 +277,26 @@ fn read_folder(folder: &Path) -> Result<Vec<SourceFile>, String> {
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(|error| format!("{}: {error}", folder.display()))? {
         let path = entry.map_err(|error| format!("{}: {error}", folder.display()))?.path();
-        if path.is_file() && language(&path).is_some() {
+        if path.is_file() && is_source(&path) {
             paths.push(path);
         }
     }
     paths.sort();
     if paths.is_empty() {
-        return Err(format!("{}: no .rg or .rgn files", folder.display()));
+        return Err(format!("{}: no .rg files", folder.display()));
     }
     paths.iter().map(|path| read_file(path)).collect()
 }
 
 fn read_file(path: &Path) -> Result<SourceFile, String> {
-    let language = language(path).ok_or_else(|| format!("{}: not a .rg or .rgn file", path.display()))?;
+    if !is_source(path) {
+        return Err(format!("{}: not a .rg file", path.display()));
+    }
     let text = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(SourceFile { path: path.to_path_buf(), text, language })
+    Ok(SourceFile { path: path.to_path_buf(), text })
 }
 
-/// A module to build: its name, the host functions its native files call, its files, and the back end that compiles it.
+/// A module to build: its name, the host functions its files call with `rg/host`, its files, and the back end that compiles it.
 struct Plan<'p> {
     name: &'p str,
     hosts: &'static [HostDef],
@@ -316,8 +317,8 @@ fn load_module<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, modules: &mut Mod
         sessions.push(session);
     }
     let mut parts = Vec::with_capacity(files.len());
-    for (file, session) in files.iter().zip(&sessions) {
-        parts.push(File { language: file.language, session });
+    for session in &sessions {
+        parts.push(File { language: Language::Scheme, session });
     }
     let source = Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &parts, implicit };
     modules.wanted = None;
@@ -500,7 +501,7 @@ impl Program {
             run(&mut arena, &mut machine, thunk, None).map_err(|message| vec![format!("the libraries of Scheme: {message}")])?;
         }
         let mut program = Self { arena, symbols, scheme_module: built.module, modules, inputs: Vec::new(), required: Vec::new(), quick: false, show: false, machine };
-        let files = [SourceFile { path: "repl.rgn".into(), text: hosts::SOURCE.to_string(), language: Language::Native }];
+        let files = [SourceFile { path: "repl.rg".into(), text: hosts::SOURCE.to_string() }];
         let Some(built) = program.build(hosts::NAME, &hosts::HOSTS, &files, false) else { return Err(program.take_errors()) };
         program.inputs.push(built.module.clone());
         program.finish(hosts::NAME, built).map_err(|message| vec![message])?;
@@ -719,7 +720,7 @@ impl Program {
     /// as soon as the form has run. A void value is not passed.
     pub fn eval(&mut self, text: &str, out: &mut dyn FnMut(&str)) -> Result<(), Vec<String>> {
         fn file(text: &str) -> SourceFile {
-            SourceFile { path: "<input>".into(), text: text.to_string(), language: Language::Scheme }
+            SourceFile { path: "<input>".into(), text: text.to_string() }
         }
         let name = format!("input-{}", self.inputs.len());
         let files = [file(text), file("(provide (all-defined-out))")];

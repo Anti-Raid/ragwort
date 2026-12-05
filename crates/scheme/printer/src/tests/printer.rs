@@ -147,11 +147,10 @@ fn cycles_are_labelled_and_shared_data_only_if_asked() {
         let shared = pairs.list(&[number(mc, "1")]).unwrap();
         let twice = pairs.list(&[shared, shared, cyclic.value(mc)]).unwrap();
         assert_eq!(write(mc, twice), "((1) (1) #0=#(1 #0#))");
-        assert_eq!(to_string(mc, twice, Mode::Shared, usize::MAX).unwrap(), "(#0=(1) #0# #1=#(1 #1#))");
-        // A list tail that has a label is written after a dot.
+        // A shared list tail is written in full each time, so the text reads back.
         let tail = pairs.list(&[number(mc, "2")]).unwrap();
         let both = pairs.list(&[pairs.cons(number(mc, "1"), tail).unwrap().value(mc), tail]).unwrap();
-        assert_eq!(to_string(mc, both, Mode::Shared, usize::MAX).unwrap(), "((1 . #0=(2)) #0#)");
+        assert_eq!(write(mc, both), "((1 2) (2))");
     });
 }
 
@@ -167,8 +166,6 @@ fn output_stops_at_the_limit() {
         let mut out = String::from("> ");
         assert_eq!(print(mc, v, Mode::Write, 1000, &mut out), Err(PrintError::TooLong));
         assert_eq!(out, "> ");
-        let shared = to_string(mc, v, Mode::Shared, 1000).unwrap();
-        assert!(shared.starts_with("(#0=(#1=(#2=(") && shared.contains("#62=(1 1) #62#) #61#)") && shared.ends_with("#1#) #0#)"), "{shared}");
         // A labelled vector is walked only once, on whatever path it is reached.
         let big = Vectors::new(mc).make(100, pairs.list(&[number(mc, "7")]).unwrap()).unwrap();
         big.items(mc).set(mc, 0, big.value(mc));
@@ -193,13 +190,13 @@ fn output_stops_at_the_limit() {
         assert_eq!(to_string(mc, text(mc, "abc"), Mode::Display, 3).unwrap(), "abc");
         assert_eq!(to_string(mc, text(mc, "abc"), Mode::Write, 5).unwrap(), "\"abc\"");
         assert_eq!(to_string(mc, text(mc, "abcd"), Mode::Display, 3), Err(PrintError::TooLong));
-        // The walk that finds shared data stops at the limit too.
+        // The walk that finds cycles stops at the limit too.
         let mut wide = Value::NULL;
         for _ in 0..500 {
             wide = pairs.cons(pairs.list(&[number(mc, "1")]).unwrap(), wide).unwrap().value(mc);
         }
-        assert_eq!(to_string(mc, wide, Mode::Shared, 100), Err(PrintError::TooLong));
-        assert!(to_string(mc, wide, Mode::Shared, 10_000).is_ok());
+        assert_eq!(to_string(mc, wide, Mode::Write, 100), Err(PrintError::TooLong));
+        assert!(to_string(mc, wide, Mode::Write, 10_000).is_ok());
     });
 }
 
@@ -242,8 +239,6 @@ fn tables_are_written_with_their_entries_in_order() {
         outer.set(mc, symbol(mc, "in"), inner.value(mc)).unwrap();
         outer.set(mc, outer.value(mc), Value::NULL).unwrap();
         assert_eq!(write(mc, outer.value(mc)), "#0=#table((in . #table((up . #0#))) (#0# . ()))");
-        let twice = Pairs::new(mc).list(&[inner.value(mc), inner.value(mc)]).unwrap();
-        assert_eq!(to_string(mc, twice, Mode::Shared, usize::MAX).unwrap(), "(#0=#table((up . #1=#table((in . #0#) (#1# . ())))) #0#)");
     });
 }
 

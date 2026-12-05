@@ -40,16 +40,14 @@
 //! name: `ragwort lib/text=src/text main.rg` lets `main.rg` use `(require lib/text)`.
 //!
 //! - The name can be omitted: `=lib/text` means `lib/text=lib/text`.
-//! - A file that ends in `.rg` is Scheme, and a file that ends in `.rgn` is native ragwort. Other files
-//!   are ignored. The files of a folder make up one module and are read in the order of their names.
+//! - A source file ends in `.rg` and is written in Scheme. Other files are ignored. The files of a folder make up one module and
+//!   are read in the order of their names.
 
 #[cfg(test)]
 #[path = "tests/args.rs"]
 mod tests;
 
 use std::path::{Path, PathBuf};
-
-use ragwort_modules_core::Language;
 
 pub const USAGE: &str = "\
 usage:
@@ -63,7 +61,6 @@ usage:
   --heap size   limit the program's memory, such as `--heap 16m` (k, m and g are binary units)
   --quick       compile with the quick compiler, as the REPL does
   --show        write the value of each top-level form of the entry point
-  .rg files are Scheme, .rgn files are native ragwort
 ";
 
 /// A module that the command line names. Its files are the source files in `folder`.
@@ -98,13 +95,9 @@ pub struct Source {
     pub modules: Vec<ModuleDir>,
 }
 
-/// Returns the language of the file at `path`, judged by its extension, or `None` if the file is not a source file.
-pub fn language(path: &Path) -> Option<Language> {
-    match path.extension()?.to_str()? {
-        "rg" => Some(Language::Scheme),
-        "rgn" => Some(Language::Native),
-        _ => None,
-    }
+/// Returns whether the file at `path` is a source file, judged by its extension `.rg`.
+pub fn is_source(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "rg")
 }
 
 /// Parses a memory size such as `16m`: a whole number of bytes with an optional binary unit suffix `k`, `m` or `g`. Returns `None` for zero, for a malformed size, and for a size that overflows `usize`.
@@ -168,8 +161,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             return Err(format!("`{arg}` comes after the entry point, which is last"));
         }
         let Some((name, folder)) = arg.split_once('=') else {
-            if language(Path::new(&arg)).is_none() {
-                return Err(format!("`{arg}` is neither `name=folder` nor a `.rg` or `.rgn` file"));
+            if !is_source(Path::new(&arg)) {
+                return Err(format!("`{arg}` is neither `name=folder` nor a `.rg` file"));
             }
             entry = Some(PathBuf::from(arg));
             continue;

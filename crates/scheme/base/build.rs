@@ -2,23 +2,23 @@
 //!
 //! # The folder
 //!
-//! Each `.rgn` file of the folder is one library, written in native ragwort. The library's name is `scheme/` followed by the file's
-//! name: `number.rgn` is the library `scheme/number`. A file with another extension is ignored.
+//! Each `.rg` file of the folder is one library, written in Scheme. The library's name is `scheme/` followed by the file's
+//! name: `number.rg` is the library `scheme/number`. A file with another extension is ignored.
 //!
 //! To add a library, add a file. No other code names the libraries one by one. Cargo runs this script again when the folder changes.
 //!
 //! # What the script generates
 //!
 //! The script writes the file `prelude.rs` to the build's output folder, and `src/lib.rs` includes it. For a folder that holds
-//! `list.rgn` and `number.rgn`, the file reads:
+//! `list.rg` and `number.rg`, the file reads:
 //!
 //! ```text
 //! pub const LIBRARIES: [(&str, &str); 2] = [
-//!     ("scheme/list", include_str!("/path/to/prelude/list.rgn")),
-//!     ("scheme/number", include_str!("/path/to/prelude/number.rgn")),
+//!     ("scheme/list", include_str!("/path/to/prelude/list.rg")),
+//!     ("scheme/number", include_str!("/path/to/prelude/number.rg")),
 //! ];
 //!
-//! pub const SCHEME: (&str, &str) = ("scheme", "(%require scheme/list scheme/number)\n(%provide (all-from-out scheme/list scheme/number))\n");
+//! pub const SCHEME: (&str, &str) = ("scheme", "(require scheme/list scheme/number)\n(provide (all-from-out scheme/list scheme/number))\n");
 //!
 //! pub const PROVIDED: [(&str, &str); 3] = [
 //!     ("+", "scheme/number"),
@@ -35,10 +35,10 @@
 //!
 //! # What a library provides
 //!
-//! The script does not parse a library. It takes a line that starts with `(%define name` as a definition that the library provides.
+//! The script does not parse a library. It takes a line that starts with `(define name` as a definition that the library provides.
 //! That is right for a library that follows two rules:
 //!
-//! - It provides every variable that it defines, with `(%provide (all-var-defined-out))`.
+//! - It provides every variable that it defines, with `(provide (all-var-defined-out))`.
 //! - Each of its definitions starts at the beginning of a line.
 //!
 //! A test of the `ragwort-modules-core` crate checks `PROVIDED` against what the built libraries export.
@@ -54,7 +54,7 @@ fn main() {
     let mut files: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(&folder).expect("the prelude folder") {
         let path = entry.expect("an entry of the prelude folder").path();
-        if path.extension().is_some_and(|extension| extension == "rgn") {
+        if path.extension().is_some_and(|extension| extension == "rg") {
             files.push(path);
         }
     }
@@ -66,7 +66,7 @@ fn main() {
     let mut provided: Vec<(String, String)> = Vec::new();
     // The text of `prelude.rs`.
     let mut generated = String::new();
-    writeln!(generated, "/// The libraries of the Scheme language: the name of each, and its source in native ragwort. They hold the procedures of the language, and they are").expect("a line");
+    writeln!(generated, "/// The libraries of the Scheme language: the name of each, and its source in Scheme. They hold the procedures of the language, and they are").expect("a line");
     writeln!(generated, "/// the files of the crate's `prelude` folder. No library requires another, so they can be built in any order.").expect("a line");
     writeln!(generated, "pub const LIBRARIES: [(&str, &str); {}] = [", files.len()).expect("a line");
     for file in &files {
@@ -77,7 +77,7 @@ fn main() {
         let text = std::fs::read_to_string(file).expect("a library's source");
         for line in text.lines() {
             // The name ends at the first space. The rest of the line is the start of the definition's value.
-            if let Some(defined) = line.strip_prefix("(%define ").and_then(|rest| rest.split_whitespace().next()) {
+            if let Some(defined) = line.strip_prefix("(define ").and_then(|rest| rest.split_whitespace().next()) {
                 provided.push((defined.to_string(), name.clone()));
             }
         }
@@ -86,9 +86,9 @@ fn main() {
     writeln!(generated, "];").expect("a line");
     // The `scheme` module names every library twice: once to require it, and once to pass on what it provides.
     let all = names.join(" ");
-    let source = format!("; scheme: every library of the Scheme language. A module that requires it gets the bindings of them all.\n\n(%require {all})\n(%provide (all-from-out {all}))\n");
+    let source = format!("; scheme: every library of the Scheme language. A module that requires it gets the bindings of them all.\n\n(require {all})\n(provide (all-from-out {all}))\n");
     writeln!(generated).expect("a line");
-    writeln!(generated, "/// The module that passes on every library of [`LIBRARIES`]: its name, and its source in native ragwort. A module that requires it gets every procedure of the language.").expect("a line");
+    writeln!(generated, "/// The module that passes on every library of [`LIBRARIES`]: its name, and its source in Scheme. A module that requires it gets every procedure of the language.").expect("a line");
     writeln!(generated, "pub const SCHEME: (&str, &str) = (\"scheme\", {source:?});").expect("a line");
     // Sorted by name, then by library, for the binary search of `library_of`.
     provided.sort();

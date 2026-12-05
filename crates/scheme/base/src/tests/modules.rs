@@ -27,16 +27,6 @@ pub(super) fn module_in(arena: &mut Arena, name: &str, text: &str) -> Result<Res
     })
 }
 
-/// Does the same as [`module_in`], for a module written in native ragwort.
-fn native_in(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String, Fault>, ragwort_native::Error> {
-    arena.mutate(|mc| {
-        let symbols = Symbols::of(mc.root(0)).unwrap();
-        let session = SyntaxSession::new(mc, text).unwrap();
-        let loaded = ragwort_native::load(mc, symbols, name, &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut Registry)?;
-        Ok(run_and_register(mc, name, loaded))
-    })
-}
-
 /// Runs the forms of `loaded`, and registers its module as `name`.
 fn run_and_register<'gc>(mc: &Mutation<'gc>, name: &str, loaded: ragwort_front::module::Loaded<'gc>) -> Result<String, Fault> {
     let symbols = Symbols::of(mc.root(0)).unwrap();
@@ -50,20 +40,20 @@ fn run_and_register<'gc>(mc: &Mutation<'gc>, name: &str, loaded: ragwort_front::
     Ok(show(mc, last))
 }
 
-/// Creates an arena with a native module `lib` registered. `lib` provides `twice`, `bump!` and `total`. `total` is the number of
+/// Creates an arena with a module `lib` registered. `lib` provides `twice`, `bump!` and `total`. `total` is the number of
 /// calls of `bump!`, which assigns it.
 fn with_lib() -> Arena {
     let mut arena = arena();
-    let lib = "(%provide twice bump! (rename-out (count total)))
-               (%define count 0)
-               (%define twice (%lambda (x) (%intrinsic + x x)))
-               (%define bump! (%lambda () (%set! count (%intrinsic + count 1)) count))";
-    native_in(&mut arena, "lib", lib).unwrap().unwrap();
+    let lib = "(provide twice bump! (rename-out (count total)))
+               (define count 0)
+               (define (twice x) (+ x x))
+               (define (bump!) (set! count (+ count 1)) count)";
+    module_in(&mut arena, "lib", lib).unwrap().unwrap();
     arena
 }
 
 #[test]
-fn scheme_requires_what_native_modules_provide() {
+fn modules_require_what_other_modules_provide() {
     let mut arena = with_lib();
     fn eval(arena: &mut Arena, text: &str) -> String {
         module_in(arena, "main", text).unwrap().unwrap()
@@ -115,13 +105,4 @@ fn a_variable_used_before_its_definition_runs_is_unbound() {
     }
     assert_eq!(eval(&mut arena, "(define (f) y) (define r (f)) (define y 1)"), Err(Fault::Unbound));
     assert_eq!(eval(&mut arena, "(define y 1) (define (f) y) (f)"), Ok("1".into()));
-}
-
-#[test]
-fn native_modules_require_what_scheme_ones_provide() {
-    let mut arena = arena();
-    let shapes = "(provide area (rename-out (side edge))) (define side 3) (define (area) (* side side))";
-    module_in(&mut arena, "shapes", shapes).unwrap().unwrap();
-    let native = "(%require shapes) (%intrinsic cons (%app area) edge)";
-    assert_eq!(native_in(&mut arena, "main", native), Ok(Ok("(9 . 3)".into())));
 }

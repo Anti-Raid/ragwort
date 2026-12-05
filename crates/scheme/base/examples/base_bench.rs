@@ -1,5 +1,5 @@
 //! Times the loading of base code, which expands and compiles it. Also times a countdown that calls the
-//! prelude's `eqv?` and `+`, against a countdown in native ragwort that calls the intrinsics directly.
+//! prelude's `eqv?` and `+`, against a countdown that calls the intrinsics directly with `rg/intr`.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -94,7 +94,7 @@ fn arena() -> Arena {
         let mut libraries = Value::NULL;
         for (name, source) in LIBRARIES {
             let session = SyntaxSession::named(mc, name, source).expect("session");
-            let loaded = ragwort_native::load(mc, symbols, name, &[], None, &[&session], &mut NoModules).expect("a library");
+            let loaded = load(mc, symbols, name, None, &[&session], &[], &mut NoModules).expect("a library");
             for thunk in loaded.thunks {
                 run(mc, thunk);
             }
@@ -106,7 +106,7 @@ fn arena() -> Arena {
 }
 
 /// Creates a fresh arena, loads `text` in it, and runs all forms of `text` but the last. Returns the arena, the time that loading took, and a machine that is ready to run the last form.
-fn prepared(text: &str, native: bool) -> (Arena, Duration, Machine) {
+fn prepared(text: &str) -> (Arena, Duration, Machine) {
     let mut arena = arena();
     arena.collect();
     let (loaded, machine) = arena.mutate(|mc| {
@@ -114,11 +114,7 @@ fn prepared(text: &str, native: bool) -> (Arena, Duration, Machine) {
         let libraries: Vec<_> = ragwort_types::pair::Pairs::new(mc).elements(mc.root(1)).map(|module| module.downcast::<Module>(mc).expect("a library")).collect();
         let session = SyntaxSession::new(mc, text).expect("session");
         let start = Instant::now();
-        let loaded = if native {
-            ragwort_native::load(mc, symbols, "main", &[], Some(&ragwort_printer_scheme::PRINTER), &[&session], &mut NoModules).expect("load")
-        } else {
-            load(mc, symbols, "main", Some(&ragwort_printer_scheme::PRINTER), &[&session], &libraries, &mut NoModules).expect("load")
-        };
+        let loaded = load(mc, symbols, "main", Some(&ragwort_printer_scheme::PRINTER), &[&session], &libraries, &mut NoModules).expect("load");
         let mut thunks = loaded.thunks;
         let loaded = start.elapsed();
         let last = thunks.pop().expect("a form");
@@ -132,10 +128,10 @@ fn prepared(text: &str, native: bool) -> (Arena, Duration, Machine) {
 
 /// Returns the best time over a few runs of loading `text`. If `run_all`, returns the best time of running the last form of `text` instead. The forms
 /// before the last run before the timing starts.
-fn time(text: &str, native: bool, run_all: bool) -> Duration {
+fn time(text: &str, run_all: bool) -> Duration {
     let mut best = Duration::MAX;
     for _ in 0..5 {
-        let (mut arena, loaded, mut machine) = prepared(text, native);
+        let (mut arena, loaded, mut machine) = prepared(text);
         if !run_all {
             best = best.min(loaded);
             continue;
@@ -151,7 +147,7 @@ fn time(text: &str, native: bool, run_all: bool) -> Duration {
 fn time_yields(text: &str, answers: bool) -> Duration {
     let mut best = Duration::MAX;
     for _ in 0..5 {
-        let (mut arena, _, mut machine) = prepared(text, false);
+        let (mut arena, _, mut machine) = prepared(text);
         let start = Instant::now();
         // Whether the machine waits at a yield that the next step has to resume.
         let mut waiting = false;
@@ -190,35 +186,33 @@ fn time_yields(text: &str, answers: bool) -> Duration {
 fn main() {
     let forms = 2000;
     let text = source(forms);
-    let took = time(&text, false, false);
+    let took = time(&text, false);
     let ms = took.as_secs_f64() * 1e3;
     println!("load {forms} forms, {} KiB: {ms:.2} ms, {:.1} us per form", text.len() >> 10, ms * 1e3 / forms as f64);
 
     for (name, macros) in [("built-in macros", ""), ("syntax-rules macros", "rules"), ("syntax-case macros", "case")] {
         let text = macro_source(forms, macros);
-        let us = time(&text, false, false).as_secs_f64() * 1e6 / forms as f64;
+        let us = time(&text, false).as_secs_f64() * 1e6 / forms as f64;
         println!("load {forms} forms, {name}: {us:.1} us per form");
     }
 
     let base = format!("(define (count n) (if (eqv? n 0) 0 (count (+ n -1)))) (count {N})");
-    let native = format!(
-        "(%define count (%lambda (n) (%if (%intrinsic eqv? n 0) 0 (%app count (%intrinsic + n -1))))) (%app count {N})"
-    );
+    let direct = format!("(define (count n) (if (rg/intr eqv? n 0) 0 (count (rg/intr + n -1)))) (count {N})");
     fn per(elapsed: Duration) -> f64 {
         elapsed.as_secs_f64() * 1e9 / N as f64
     }
-    println!("countdown through the prelude: {:.1} ns per iteration", per(time(&base, false, true)));
-    println!("countdown on intrinsics:       {:.1} ns per iteration", per(time(&native, true, true)));
+    println!("countdown through the prelude: {:.1} ns per iteration", per(time(&base, true)));
+    println!("countdown on intrinsics:       {:.1} ns per iteration", per(time(&direct, true)));
     let less = format!("(define (count n) (if (< n 1) 0 (count (- n 1)))) (count {N})");
-    println!("countdown testing with <:      {:.1} ns per iteration", per(time(&less, false, true)));
+    println!("countdown testing with <:      {:.1} ns per iteration", per(time(&less, true)));
     let summed = format!("(define (sum n) (let ((total 0)) (let loop ((i n)) (if (eqv? i 0) total (begin (set! total (+ total i)) (loop (- i 1))))))) (sum {N})");
-    println!("set! in a loop, in a register: {:.1} ns per iteration", per(time(&summed, false, true)));
+    println!("set! in a loop, in a register: {:.1} ns per iteration", per(time(&summed, true)));
     let boxed = format!("(define keep #f) (define (sum n) (let ((total 0)) (set! keep (lambda () total)) (let loop ((i n)) (if (eqv? i 0) total (begin (set! total (+ total i)) (loop (- i 1))))))) (sum {N})");
-    println!("set! in a loop, boxed:         {:.1} ns per iteration", per(time(&boxed, false, true)));
+    println!("set! in a loop, boxed:         {:.1} ns per iteration", per(time(&boxed, true)));
     let append = format!("(define (count n s) (if (eqv? n 0) (string-length s) (count (- n 1) (string-append \"<@\" (symbol->string 'user) \">\")))) (count {N} \"\")");
-    println!("string-append of 3 short:      {:.1} ns per iteration", per(time(&append, false, true)));
+    println!("string-append of 3 short:      {:.1} ns per iteration", per(time(&append, true)));
     let grow = format!("(define (count n s) (if (eqv? n 0) (string-length s) (count (- n 1) (string-append s \"ab\")))) (count {N} \"\")");
-    println!("appending to a growing string: {:.1} ns per iteration", per(time(&grow, false, true)));
+    println!("appending to a growing string: {:.1} ns per iteration", per(time(&grow, true)));
     for (name, body) in [
         ("substring of 5", "(substring s 1 6)"),
         ("string-ref", "(string-ref s 3)"),
@@ -230,7 +224,7 @@ fn main() {
         ("char<? and char->integer", "(if (char<? #\\a #\\b) (char->integer (string-ref s 2)) 0)"),
     ] {
         let text = format!("(define s \"!ping someone about something\") (define (count n) (if (eqv? n 0) 0 (begin {body} (count (- n 1))))) (count {N})");
-        println!("{name:<30} {:.1} ns per iteration", per(time(&text, false, true)));
+        println!("{name:<30} {:.1} ns per iteration", per(time(&text, true)));
     }
     // The same kinds of operation on text with an accented letter and an emoji, as chat messages have. `long` is a message of 200 characters.
     for (name, body) in [
@@ -247,15 +241,15 @@ fn main() {
         ("long emoji text, string-find", "(string-find long \"bbb\")"),
     ] {
         let text = format!("(define s \"!ping 😀 sömeone about something\") (define long (string-append (make-string 150 #\\a) \"😀 é \" (make-string 46 #\\b))) (define (count n) (if (eqv? n 0) 0 (begin {body} (count (- n 1))))) (count {N})");
-        println!("{name:<36} {:.1} ns per iteration", per(time(&text, false, true)));
+        println!("{name:<36} {:.1} ns per iteration", per(time(&text, true)));
     }
     fn command(body: &str) -> String {
         format!("(define cmd '(\"!echo\" \"a\" \"b\")) (define (count n acc) (if (eqv? n 0) acc (count (- n 1) (+ acc {body})))) (count {N} 0)")
     }
     let matched = r#"(match cmd [(list "!ping") 1] [(list "!echo" args ...) (length args)] [_ 0])"#;
     let by_hand = r#"(cond [(and (pair? cmd) (equal? (car cmd) "!ping") (null? (cdr cmd))) 1] [(and (pair? cmd) (equal? (car cmd) "!echo")) (length (cdr cmd))] [else 0])"#;
-    println!("command by match:              {:.1} ns per iteration", per(time(&command(matched), false, true)));
-    println!("command by cond:               {:.1} ns per iteration", per(time(&command(by_hand), false, true)));
+    println!("command by match:              {:.1} ns per iteration", per(time(&command(matched), true)));
+    println!("command by cond:               {:.1} ns per iteration", per(time(&command(by_hand), true)));
     let defs = "(define (pf a b) (+ a b)) (define (of a [b 1]) (+ a b)) (define (kf a #:b [b 1]) (+ a b))
                 (define kv (let ([f (lambda (a #:b [b 1]) (+ a b))]) f)) (define ap (car (list apply)))
                 (define two (car (list (lambda (a) (values a 1)))))";
@@ -271,7 +265,7 @@ fn main() {
         ("call-with-values through a call", "(call-with-values (lambda () (two n)) pf)"),
     ] {
         let text = format!("{defs} (define (count n acc) (if (eqv? n 0) acc (count (- n 1) (+ acc {call})))) (count {N} 0)");
-        println!("{name:<30} {:.1} ns per iteration", per(time(&text, false, true)));
+        println!("{name:<30} {:.1} ns per iteration", per(time(&text, true)));
     }
 
     // A table of 8 entries as a payload has them, and one of 1000 integer keys. Each line reads or writes it once per iteration.
@@ -290,28 +284,28 @@ fn main() {
         ("table-set! and table-delete!", "(begin (table-set! t 'new n) (table-delete! t 'new) 1)"),
     ] {
         let text = format!("{tables} (define (count n acc) (if (eqv? n 0) acc (count (- n 1) (+ acc {call})))) (count {N} 0)");
-        println!("{name:<31}{:.1} ns per iteration", per(time(&text, false, true)));
+        println!("{name:<31}{:.1} ns per iteration", per(time(&text, true)));
     }
     let building = format!("(define (build n) (if (eqv? n 0) 0 (begin (table 'id n 'name \"ann\" 'age 3 'kind 4) (build (+ n -1))))) (build {})", N / 10);
-    println!("make a table of 4 entries:     {:.1} ns each", per(time(&building, false, true)) * 10.0);
+    println!("make a table of 4 entries:     {:.1} ns each", per(time(&building, true)) * 10.0);
     let walking = format!(
         "(define big (let fill ((i 0) (big (make-table))) (if (eqv? i 1000) big (begin (table-set! big i i) (fill (+ i 1) big)))))
          (define (walk n sum) (if (eqv? n 0) sum (walk (+ n -1) (let ((sum sum)) (table-for-each (lambda (key value) (set! sum (+ sum value))) big) sum)))) (walk {} 0)",
         N / 10_000
     );
-    println!("table-for-each over 1000:      {:.1} ns per entry", per(time(&walking, false, true)) * 10.0);
+    println!("table-for-each over 1000:      {:.1} ns per entry", per(time(&walking, true)) * 10.0);
 
     let switch = format!(
         "(define co (make-coroutine (lambda () (let loop ((i 0)) (co/yield i) (loop (+ i 1))))))
          (define (drain n) (if (eqv? n 0) 0 (begin (co/resume co) (drain (+ n -1))))) (drain {N})"
     );
-    println!("coroutine resume and yield:    {:.1} ns per round trip", per(time(&switch, false, true)));
+    println!("coroutine resume and yield:    {:.1} ns per round trip", per(time(&switch, true)));
     let turns = format!(
         "(define (gen) (make-coroutine (lambda () (let loop ((i 0)) (co/yield i) (loop (+ i 1))))))
          (define a (gen)) (define b (gen))
          (define (drain n) (if (eqv? n 0) 0 (begin (co/resume a) (co/resume b) (drain (+ n -2))))) (drain {N})"
     );
-    println!("two coroutines resumed in turn: {:.1} ns per round trip", per(time(&turns, false, true)));
+    println!("two coroutines resumed in turn: {:.1} ns per round trip", per(time(&turns, true)));
     let hosted = format!("(define (emit n) (if (eqv? n 0) 0 (begin (co/yield n) (emit (+ n -1))))) (emit {N})");
     println!("yield to the host and back:    {:.1} ns per round trip", per(time_yields(&hosted, false)));
     let silent = format!("(define (emit n) (if (eqv? n 0) 0 (begin (co/yield) (emit (+ n -1))))) (emit {N})");
@@ -324,13 +318,13 @@ fn main() {
     );
     println!("the same, 20 calls deep:       {:.1} ns per round trip", per(time_yields(&nested, false)));
     let spawn = format!("(define (spawn n) (if (eqv? n 0) 0 (begin (co/resume (make-coroutine (lambda () n))) (spawn (+ n -1))))) (spawn {})", N / 100);
-    println!("make and finish a coroutine:   {:.1} ns each", per(time(&spawn, false, true)) * 100.0);
+    println!("make and finish a coroutine:   {:.1} ns each", per(time(&spawn, true)) * 100.0);
     let respawn = format!("(define co (make-coroutine (lambda () 0))) (define (respawn n) (if (eqv? n 0) 0 (begin (co/resume (co/reset co (lambda () n))) (respawn (+ n -1))))) (respawn {})", N / 100);
-    println!("reset and finish a coroutine:  {:.1} ns each", per(time(&respawn, false, true)) * 100.0);
+    println!("reset and finish a coroutine:  {:.1} ns each", per(time(&respawn, true)) * 100.0);
 
     fn each(name: &str, body: &str) {
         let text = format!("(define (go n) (if (eqv? n 0) 0 (begin {body} (go (+ n -1))))) (go {})", N / 100);
-        println!("{name:<31}{:.1} ns each", per(time(&text, false, true)) * 100.0);
+        println!("{name:<31}{:.1} ns each", per(time(&text, true)) * 100.0);
     }
     each("try-resume a finishing coro:", "(co/try-resume (make-coroutine (lambda () n)))");
     each("make, suspend and close a coro:", "(let ((co (make-coroutine (lambda () (co/yield n))))) (co/resume co) (co/close co))");

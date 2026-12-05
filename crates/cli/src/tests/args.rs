@@ -19,8 +19,8 @@ fn the_command_line_names_modules_then_an_entry_point() {
     assert_eq!(parsed(&[]), Ok(Command::Run { from: from(vec![]), entry: None }));
     assert_eq!(parsed(&["main.rg"]), Ok(Command::Run { from: from(vec![]), entry: Some(PathBuf::from("main.rg")) }));
     let modules = vec![dir("lib/text", "src/text"), dir("lib/foo", "lib/foo"), dir("up", "../up")];
-    let args = ["lib/text=src/text", "=lib/foo/", "up=../up", "bot/main.rgn"];
-    assert_eq!(parsed(&args), Ok(Command::Run { from: from(modules.clone()), entry: Some(PathBuf::from("bot/main.rgn")) }));
+    let args = ["lib/text=src/text", "=lib/foo/", "up=../up", "bot/main.rg"];
+    assert_eq!(parsed(&args), Ok(Command::Run { from: from(modules.clone()), entry: Some(PathBuf::from("bot/main.rg")) }));
     assert_eq!(parsed(&args[..3]), Ok(Command::Run { from: from(modules.clone()), entry: None }));
     assert_eq!(parsed(&["compile", "lib/text=src/text", "=lib/foo/", "up=../up"]), Ok(Command::Compile { from: from(modules), entry: None }));
     assert_eq!(parsed(&["compile", "main.rg"]), Ok(Command::Compile { from: from(vec![]), entry: Some(PathBuf::from("main.rg")) }));
@@ -66,11 +66,11 @@ fn a_command_line_that_is_wrong_says_how() {
 }
 
 #[test]
-fn a_file_is_in_the_language_of_its_extension() {
-    assert_eq!(language(Path::new("a/main.rg")), Some(Language::Scheme));
-    assert_eq!(language(Path::new("main.rgn")), Some(Language::Native));
-    assert_eq!(language(Path::new("notes.md")), None);
-    assert_eq!(language(Path::new("rg")), None);
+fn a_source_file_ends_in_rg() {
+    assert!(is_source(Path::new("a/main.rg")));
+    assert!(!is_source(Path::new("main.rgn")));
+    assert!(!is_source(Path::new("notes.md")));
+    assert!(!is_source(Path::new("rg")));
 }
 
 #[test]

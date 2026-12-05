@@ -1,4 +1,4 @@
-//! Writes values as Scheme text, as R7RS's `write`, `write-shared` and `display` do.
+//! Writes values as Scheme text, as R7RS's `write` and `display` do.
 //!
 //! - The output of `write` reads back as the value that was written. The exceptions are values with no
 //!   read syntax: tables, structs, and procedures and other objects that are written as `#<...>`.
@@ -12,10 +12,10 @@
 //!   a mutable vector, an external vector, a struct or a table.
 //! - `write` and `display` label each of those containers that a cycle leads back to. The first
 //!   occurrence is written as `#n=` and the datum, and each later occurrence as `#n#`. So printing always terminates.
-//! - `write-shared` labels every datum that is reached more than once, in the same way.
+//! - Labels are the only output that the reader does not read back. A cyclic value has no other written form.
 //! - `write` and `display` write a datum that is shared without a cycle in full each time. That output
 //!   can be exponentially long, so printing fails with [`PrintError::TooLong`] once the output exceeds the caller's limit.
-//! - The walk that finds cycles or shared data stops at the same limit. Each datum that the walk visits adds
+//! - The walk that finds cycles stops at the same limit. Each datum that the walk visits adds
 //!   at least one byte to the output.
 //! - Neither the walk nor the printer recurses on the native stack.
 
@@ -49,8 +49,6 @@ use ragwort_vm::structs::{self, TypeFlags};
 pub enum Mode {
     /// Writes as `write` does: the text can be read back, and cycles are labelled.
     Write,
-    /// Writes as `write-shared` does: like `write`, but every shared datum is labelled.
-    Shared,
     /// Writes as `display` does: strings and characters are written as their text, and symbols as their names.
     Display,
 }
@@ -152,10 +150,10 @@ pub fn to_string<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, mode: Mode, limit: 
 /// Appends `value` to `out` as text in `mode`. Fails with [`PrintError::TooLong`] once it has
 /// appended more than `limit` bytes. The text appended up to then stays in `out`.
 pub fn print<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, mode: Mode, limit: usize, out: &mut String) -> Result<(), PrintError> {
-    let labels = match mode {
-        _ if !is_container(mc, value) => Map::default(),
-        Mode::Shared => shared(mc, value, limit)?,
-        Mode::Write | Mode::Display => cycles(mc, value, limit)?,
+    let labels = if is_container(mc, value) {
+        cycles(mc, value, limit)?
+    } else {
+        Map::default()
     };
     let start = out.len();
     let mut printer = Printer { mc, mode, out, limit: start.saturating_add(limit), strings: Strings::new(mc), nums: Nums::new(mc), labels, next: 0, in_syntax: 0 };
@@ -275,34 +273,6 @@ fn cycles<'gc>(mc: &Mutation<'gc>, root: Value<'gc>, limit: usize) -> Result<Map
             return Err(PrintError::TooLong);
         }
         path.push((item, 0));
-    }
-    Ok(labels)
-}
-
-/// Returns the labels for the containers in `root` that are reached more than once. Each container is walked once.
-/// The walk fails past `limit` containers for the same reason as in [`cycles`], and it does not count syntax objects either.
-fn shared<'gc>(mc: &Mutation<'gc>, root: Value<'gc>, limit: usize) -> Result<Map<Label>, PrintError> {
-    let (mut seen, mut labels) = (Map::default(), Map::default());
-    seen.insert(root.to_bits(), ());
-    let (mut path, mut walked) = (vec![(root, 0)], 0usize);
-    while let Some((parent, index)) = path.last_mut() {
-        let Some(item) = child(mc, *parent, *index) else {
-            path.pop();
-            continue;
-        };
-        *index += 1;
-        if !is_container(mc, item) {
-            continue;
-        }
-        if seen.insert(item.to_bits(), ()).is_some() {
-            labels.insert(item.to_bits(), Label::Pending);
-        } else {
-            walked += usize::from(Syntax::of(item).is_none());
-            if walked > limit {
-                return Err(PrintError::TooLong);
-            }
-            path.push((item, 0));
-        }
     }
     Ok(labels)
 }

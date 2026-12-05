@@ -39,12 +39,13 @@ fn values(written: &[&str]) -> Result<Vec<String>, Vec<String>> {
     Ok(written.iter().map(|value| value.to_string()).collect())
 }
 
-/// Creates a library of two modules under `root`. `lib/foo` requires `lib/text`. The folder of `lib/text` has a file in each
-/// language and a file that is not source code.
+/// Creates a library of two modules under `root`. `lib/foo` requires `lib/text`. The folder of `lib/text` has two source files
+/// and two files that are not source code. One of them is an old native `.rgn` file.
 fn library(root: &Path) -> Vec<ModuleDir> {
     file(root, "text/a.rg", "(provide shout (struct-out user #:omit-constructor) make-user)\n(struct user (name age))\n(define (make-user name age) (user name age))\n(define (shout s) (string-append s \"!\"))");
-    file(root, "text/b.rgn", "(%provide twice)\n(%define twice (%lambda (x) (%intrinsic + x x)))");
+    file(root, "text/b.rg", "(provide twice)\n(define (twice x) (+ x x))");
     file(root, "text/notes.txt", "(not code");
+    file(root, "text/old.rgn", "(%define");
     file(root, "foo/foo.rg", "(require lib/text)\n(provide greet)\n(define (greet u) (match u [(user name _ ...) (shout name)]))");
     vec![dir("lib/foo", &root.join("foo")), dir("lib/text", &root.join("text"))]
 }
@@ -122,10 +123,8 @@ fn what_is_wrong_says_where() {
     let root = scratch("wrong");
     let unbound = file(&root, "unbound.rg", "(define (f) 1)\n\n(f 1 2\n   (g))\n");
     assert_eq!(run(Vec::new(), &unbound), [at(&unbound, "4:5: undefined identifier")]);
-    let unclosed = file(&root, "unclosed.rgn", "(%define x 1)\n(%define y");
+    let unclosed = file(&root, "unclosed.rg", "(define x 1)\n(define y");
     assert_eq!(run(Vec::new(), &unclosed), [at(&unclosed, "2:1: unclosed list, string, or comment")]);
-    let native = file(&root, "native.rgn", "(%define x 1)\n  (x)");
-    assert_eq!(run(Vec::new(), &native), [at(&native, "2:3: list does not start with a form name")]);
     let missing = file(&root, "missing.rg", "(require nope)");
     assert_eq!(run(Vec::new(), &missing), [at(&missing, "1:10: module not found")]);
     assert!(run(Vec::new(), &root.join("absent.rg"))[0].starts_with(&at(&root.join("absent.rg"), " ")));
@@ -140,7 +139,7 @@ fn what_is_wrong_says_where() {
     assert_eq!(run(vec![dir("raising", raising.parent().unwrap())], &raises), [format!("module raising: error: car: wrong type of argument: 1\n  at {}:1", raising.display()), at(&raises, "1:10: module not found")]);
     let empty = scratch("wrong-empty");
     let needs = file(&root, "needs.rg", "(require empty)");
-    assert_eq!(run(vec![dir("empty", &empty)], &needs), [format!("{}: no .rg or .rgn files", empty.display()), at(&needs, "1:10: module not found")]);
+    assert_eq!(run(vec![dir("empty", &empty)], &needs), [format!("{}: no .rg files", empty.display()), at(&needs, "1:10: module not found")]);
 
     // Modules that require each other can't be loaded.
     let a = file(&root, "a/a.rg", "(require b)");
@@ -250,12 +249,12 @@ fn a_procedure_inlined_from_another_module_keeps_its_entry() {
 }
 
 #[test]
-fn native_code_and_keyword_calls_report_their_lines() {
+fn intrinsic_and_keyword_calls_report_their_lines() {
     let root = scratch("positions");
-    let native = file(&root, "main.rgn", "(%define inner (%lambda (x)\n  (%intrinsic car x)))\n(%define outer (%lambda (x)\n  (%intrinsic + 1 (%app inner x))))\n(%intrinsic + 1 (%app outer 5))");
-    let at = native.display();
+    let intrinsic = file(&root, "main.rg", "(define inner (lambda (x)\n  (rg/intr car x)))\n(define outer (lambda (x)\n  (rg/intr + 1 (inner x))))\n(rg/intr + 1 (outer 5))");
+    let at = intrinsic.display();
     let report = format!("error: car: wrong type of argument: 5\n  in inner ({at}:2)\n  in outer [inlined] ({at}:4)\n  at {at}:5");
-    assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&native, true), Err(vec![report]));
+    assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&intrinsic, true), Err(vec![report]));
     let keyword = file(&root, "keyword.rg", "(define (pick xs #:from [from 0])\n  (vector-ref xs from))\n(define (use xs)\n  (+ 1\n     (pick xs #:from 9)))\n(+ 1 (use (vector 1)))");
     let at = keyword.display();
     let report = format!("error: vector-ref: value out of range: #(1) 9\n  in pick ({at}:2)\n  in use [inlined] ({at}:5)\n  at {at}:6");

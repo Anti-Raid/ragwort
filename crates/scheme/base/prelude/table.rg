@@ -1,0 +1,70 @@
+; scheme/table: tables. Most procedures wrap an intrinsic of the VM. A helper procedure is bound with
+; letrec around the procedure that uses it, so it is created once and the library does not export it.
+
+(provide (all-var-defined-out))
+
+; Tables: maps that keep their entries in the order they were added. A string, a number, a symbol,
+; a character or a boolean is a key by its value. Anything else is a key by identity. For a key
+; the table does not have, `table-ref` gives its third argument, or #f without one.
+(define table? (lambda (x) (rg/intr table? x)))
+(define make-table (lambda room (rg/intr/apply make-table room)))
+(define table (lambda entries (rg/intr/apply table entries)))
+(define table-ref (lambda (t key [default #f]) (rg/intr table-ref t key default)))
+(define table-set! (lambda (t key value) (rg/intr table-set! t key value)))
+(define table-delete! (lambda (t key) (rg/intr table-delete! t key)))
+(define table-has? (lambda (t key) (rg/intr table-has? t key)))
+(define table-length (lambda (t) (rg/intr table-length t)))
+(define table-clear! (lambda (t) (rg/intr table-clear! t)))
+(define table-freeze! (lambda (t) (rg/intr table-freeze! t)))
+(define table-frozen? (lambda (t) (rg/intr table-frozen? t)))
+(define table->vector (lambda (t) (rg/intr table->vector t)))
+(define table-copy (lambda (t) (rg/intr table-copy t)))
+(define table-update!
+  (lambda (t key f [default #f])
+    (rg/intr table-set! t key (f (rg/intr table-ref t key default)))))
+
+; The procedures below read the table once, with `table->vector`, and work from that vector. So
+; they visit the entries the table had when they were called, whatever is done to it meanwhile.
+(define table-keys
+  (letrec ((keys (lambda (entries at acc)
+                    (if (rg/intr = at 0)
+                         acc
+                         (keys entries (rg/intr - at 2) (rg/intr cons (rg/intr vector-ref entries (rg/intr - at 2)) acc))))))
+    (lambda (t)
+      (let ((entries (rg/intr table->vector t)))
+        (keys entries (rg/intr vector-length entries) '())))))
+(define table-values
+  (letrec ((values (lambda (entries at acc)
+                      (if (rg/intr = at 0)
+                           acc
+                           (values entries (rg/intr - at 2) (rg/intr cons (rg/intr vector-ref entries (rg/intr - at 1)) acc))))))
+    (lambda (t)
+      (let ((entries (rg/intr table->vector t)))
+        (values entries (rg/intr vector-length entries) '())))))
+(define table->list
+  (letrec ((pairs (lambda (entries at acc)
+                     (if (rg/intr = at 0)
+                          acc
+                          (pairs entries (rg/intr - at 2)
+                                (rg/intr cons (rg/intr cons (rg/intr vector-ref entries (rg/intr - at 2)) (rg/intr vector-ref entries (rg/intr - at 1))) acc))))))
+    (lambda (t)
+      (let ((entries (rg/intr table->vector t)))
+        (pairs entries (rg/intr vector-length entries) '())))))
+(define list->table
+  (letrec ((fill (lambda (t entries)
+                    (if (rg/intr null? entries)
+                         t
+                         (let ((_ (rg/intr table-set! t (rg/intr car (rg/intr car entries)) (rg/intr cdr (rg/intr car entries)))))
+                           (fill t (rg/intr cdr entries)))))))
+    (lambda (entries) (fill (rg/intr make-table) entries))))
+; The loop is inside the lambda, as in `for-each`, so a call of `table-for-each` is unfolded into the caller.
+(define table-for-each
+  (lambda (f t)
+    (let ((entries (rg/intr table->vector t)))
+      (let ((end (rg/intr vector-length entries)))
+        (letrec ((each (lambda (at)
+                          (if (rg/intr = at end)
+                               (rg/intr void)
+                               (let ((_ (f (rg/intr vector-ref entries at) (rg/intr vector-ref entries (rg/intr + at 1)))))
+                                 (each (rg/intr + at 2)))))))
+          (each 0))))))

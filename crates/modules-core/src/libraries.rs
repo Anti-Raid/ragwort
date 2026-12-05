@@ -103,11 +103,11 @@ pub mod scheme {
     static FILES: [[LibraryFile; 1]; COUNT] = files();
 
     const fn files() -> [[LibraryFile; 1]; COUNT] {
-        let mut files = [[LibraryFile::native("", "")]; COUNT];
+        let mut files = [[LibraryFile::scheme("", "")]; COUNT];
         let mut index = 0;
         while index < COUNT {
             let (name, source) = ragwort_scheme::LIBRARIES[index];
-            files[index] = [LibraryFile::native(name, source)];
+            files[index] = [LibraryFile::scheme(name, source)];
             index += 1;
         }
         files
@@ -175,7 +175,7 @@ pub mod scheme {
 pub static SCHEME: Library = Library {
     name: ragwort_scheme::SCHEME.0,
     implicit: &[],
-    files: &[LibraryFile::native(ragwort_scheme::SCHEME.0, ragwort_scheme::SCHEME.1)],
+    files: &[LibraryFile::scheme(ragwort_scheme::SCHEME.0, ragwort_scheme::SCHEME.1)],
     hosts: &[],
     printer: None,
     requires: &scheme::ALL,
