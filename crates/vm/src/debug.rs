@@ -343,7 +343,9 @@ fn procedure<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, options: &[u8], val
 /// Appends the number of parameters of `procedure` and whether it takes more arguments after them, or two `#nil`s if it is no
 /// procedure.
 fn arity<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, values: &mut Vec<Value<'gc>>) {
-    let (count, more) = match procedure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)) {
+    // Code with clauses takes the numbers of all of them, which the expected arity lists.
+    let simple = procedure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)).filter(|code| code.clauses(mc).is_none() && code.arity(mc) != Shape::NONE);
+    let (count, more) = match simple {
         Some(code) => {
             let shape = Shape::of(code.arity(mc));
             (shape.required + shape.optional, shape.rest)

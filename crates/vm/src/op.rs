@@ -10,6 +10,7 @@ use ragwort_types::table::{Table, TableError};
 use ragwort_types::vector::{AnyVector, VectorError};
 
 use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, StructFields, Task, TaskFields};
+use crate::frame::Shape;
 use crate::{Intrinsic, Request, structs};
 
 #[cfg(test)]
@@ -279,6 +280,61 @@ impl Compare {
             Compare::Le | Compare::FxLe => left <= right,
             Compare::Ge | Compare::FxGe => left >= right,
         }
+    }
+}
+
+/// One clause of a procedure that a `case-lambda` made: the encoded arity of the clause (see [`Shape`](crate::frame::Shape)), and the
+/// instruction where its code starts. See [`ClauseTable`](crate::objects::ClauseTable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+pub struct Clause {
+    pub arity: i64,
+    pub pc: u32,
+}
+
+/// The clauses of a procedure, in the order they are tried, with a jump table that says which one a number of arguments runs.
+///
+/// Entry `n` of the table is the index of the first clause that takes `n` arguments, or [`Clauses::NO_CLAUSE`]. The table ends one past
+/// the largest number of parameters without the rest parameter of any clause. From there on every clause without a rest parameter
+/// refuses the call and every clause with one takes it, so the last entry stands for every larger number.
+#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+pub struct Clauses {
+    list: Box<[Clause]>,
+    counts: Box<[u32]>,
+}
+
+impl Clauses {
+    /// The entry of the jump table for a number of arguments that no clause takes.
+    pub const NO_CLAUSE: u32 = u32::MAX;
+
+    /// Returns the clauses `list` with their jump table.
+    pub fn new(list: Box<[Clause]>) -> Self {
+        let mut widest = 0;
+        for clause in &list {
+            if clause.arity != Shape::NONE {
+                let shape = Shape::of(clause.arity);
+                widest = widest.max(shape.required + shape.optional);
+            }
+        }
+        let mut counts = Vec::with_capacity(widest as usize + 2);
+        for count in 0..=widest + 1 {
+            let first = list.iter().position(|clause| clause.arity != Shape::NONE && Shape::of(clause.arity).takes(count));
+            counts.push(first.and_then(|index| u32::try_from(index).ok()).unwrap_or(Self::NO_CLAUSE));
+        }
+        Clauses { list, counts: counts.into_boxed_slice() }
+    }
+
+    /// Returns the clauses, in the order they are tried.
+    pub fn list(&self) -> &[Clause] {
+        &self.list
+    }
+
+    /// Returns the first clause that takes `count` arguments, if one does.
+    #[inline(always)]
+    pub fn of_count(&self, count: u64) -> Option<Clause> {
+        let last = self.counts.len().checked_sub(1)?;
+        let entry = usize::try_from(count).map_or(last, |count| count.min(last));
+        let index = self.counts[entry];
+        self.list.get(index as usize).copied()
     }
 }
 

@@ -26,15 +26,15 @@
 //! result, outside the guards it leaves.
 
 use ragwort_front::hash::HashMap;
-use ragwort_front::ir::l0::{Fun, Id, L0, Node, Span};
+use ragwort_front::ir::l0::{Clause, Fun, Id, L0, Node, Span};
 use ragwort_front::ir::{Inlined, Origins, Site};
 use ragwort_front::{CompileError, Prim, SlotOp, Var};
 use ragwort_types::gc::{Gc, Mutation, Value, WINDOW};
 use ragwort_types::vector::Vectors;
 use ragwort_vm::frame::{self, ARGS, MAX_PARAMS, Shape};
-use ragwort_vm::objects::{self, Bytecode, BytecodeFields, Closure, GuardTable, ModuleFields, Sites, SitesFields};
+use ragwort_vm::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, ModuleFields, Sites, SitesFields};
 use ragwort_vm::report::{Line, Scope, Table};
-use ragwort_vm::{Capture, ExpectedArity, GuardRange, HostDef, Intrinsic, Op, Request};
+use ragwort_vm::{Capture, Clause as Entry, Clauses, ExpectedArity, GuardRange, HostDef, Intrinsic, Op, Request};
 
 use crate::analyze::{Analysis, is_group};
 
@@ -202,11 +202,78 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
         Ok(Value::object(mc, sites))
     }
 
-    /// Writes the bytecode of `source`, whose closures capture `captures`.
+    /// Writes the bytecode of `source`, whose closures capture `captures`. The code of each clause follows the code of the clause before
+    /// it. A function with several clauses gets a table of where each starts.
     fn function(&mut self, source: Source<'id>, captures: &[Capture]) -> Result<Gc<'gc, Bytecode>, CompileError> {
+        let (tree, analysis) = (self.tree, self.analysis);
+        let (id, clauses, free): (Option<u32>, &[Clause<'id>], &[Var]) = match source {
+            Source::Top(_) => (None, &[], &[]),
+            Source::Fun(fun) => (Some(tree[fun].id), &tree[tree[fun].clauses], analysis.free.get(&fun.index()).map_or(&[][..], Vec::as_slice)),
+        };
+        let mut parts = Vec::with_capacity(clauses.len().max(1));
+        match source {
+            Source::Top(root) => parts.push(Part { params: &[], rest: None, shape: Shape { required: 0, optional: 0, rest: false }, body: root }),
+            Source::Fun(_) => {
+                for clause in clauses {
+                    let (count, optional) = (tree[clause.params].len() as u64, u64::from(clause.optional));
+                    let shape = Shape { required: count - optional, optional, rest: clause.rest.is_some() };
+                    parts.push(Part { params: &tree[clause.params], rest: clause.rest, shape, body: clause.body });
+                }
+            }
+        }
+        let mut arities = Vec::with_capacity(parts.len());
+        for part in &parts {
+            if part.shape.optional > 0 && part.shape.slots() > u64::from(MAX_PARAMS) {
+                return Err(CompileError::TooManyRegisters);
+            }
+            arities.push(part.shape.encode().ok_or(CompileError::TooManyRegisters)?);
+        }
+        // Every clause finds the link where the widest clause has it.
+        let shared = Shared { id, free, link: frame::link_slot_of_clauses(arities.iter().copied()) };
+        let lines_start = self.lines.len();
+        let mut code = Emitting::default();
+        for (part, &arity) in parts.iter().zip(&arities) {
+            let pc = u32::try_from(code.ops.len()).map_err(|_| CompileError::TooManyConstants)?;
+            self.clause(&shared, part, &mut code)?;
+            code.table.push(Entry { arity, pc });
+        }
+        // A function without clauses refuses every call. Its code is never run.
+        let arity = match arities.first() {
+            Some(&arity) => arity,
+            None => {
+                code.ops.push(Op::Return { src: frame::CLOSURE });
+                Shape::NONE
+            }
+        };
+        let mc = self.mc;
+        // The code of a top-level form has no lambda ID. Its name is void, so that a traceback can tell it apart from a procedure.
+        let described = id.map(|id| self.names.get(id)).unwrap_or_default();
+        let name = match id {
+            Some(_) => described.name.unwrap_or(Value::FALSE),
+            None => Value::VOID,
+        };
+        let (source, start) = described.at.map_or((Value::FALSE, 0), |at| (at.source, at.offset));
+        let (lines_start, lines_len) = (lines_start as u32, (self.lines.len() - lines_start) as u32);
+        let guards = if code.ranges.is_empty() {
+            None
+        } else {
+            Some(GuardTable::new(mc, mc.frozen(code.ranges.into_boxed_slice())?)?)
+        };
+        let table = if code.table.len() > 1 {
+            Some(ClauseTable::new(mc, mc.frozen(Clauses::new(code.table.into_boxed_slice()))?)?)
+        } else {
+            None
+        };
+        let bytecode = Bytecode::new(mc, mc.frozen(Box::from(code.ops))?, Value::VOID, mc.frozen(Box::from(captures))?, arity, self.owner, name, source, start, Value::FALSE, lines_start, lines_len, None, guards, table)?;
+        self.codes.push(bytecode);
+        Ok(bytecode)
+    }
+
+    /// Writes the code of clause `part` after the code of the clauses before it in `code`. The clause gets a spill array if it needs one.
+    fn clause(&mut self, shared: &Shared<'_>, part: &Part<'_, 'id>, code: &mut Emitting) -> Result<(), CompileError> {
         let (constants, codes, pending, stored) = (self.constants.len(), self.codes.len(), self.pending.len(), self.stored.len());
-        if let Some(code) = self.attempt(source, captures, false)? {
-            return Ok(code);
+        if self.attempt(shared, part, false, code)? {
+            return Ok(());
         }
         for constant in self.constants.drain(constants..) {
             let bits = constant.to_bits();
@@ -217,28 +284,17 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
         self.codes.truncate(codes);
         self.pending.truncate(pending);
         self.stored.truncate(stored);
-        self.attempt(source, captures, true)?.ok_or(CompileError::TooManyRegisters)
+        if self.attempt(shared, part, true, code)? {
+            return Ok(());
+        }
+        Err(CompileError::TooManyRegisters)
     }
 
-    /// Writes the bytecode of `source`, with a spill array if `spill` is set. Returns `None` if the function needs a spill array and
-    /// has none.
-    fn attempt(&mut self, source: Source<'id>, captures: &[Capture], spill: bool) -> Result<Option<Gc<'gc, Bytecode>>, CompileError> {
-        let (tree, analysis) = (self.tree, self.analysis);
-        let (id, params, optional, rest, refused, body, free) = match source {
-            Source::Top(root) => (None, &[][..], 0, None, 0, root, &[][..]),
-            Source::Fun(fun) => {
-                let function = tree[fun];
-                let free = analysis.free.get(&fun.index()).map_or(&[][..], Vec::as_slice);
-                (Some(function.id), &tree[function.params], u64::from(function.optional), function.rest, function.refused, function.body, free)
-            }
-        };
-        let count = params.len() as u64;
-        let shape = Shape { required: count - optional, optional, rest: rest.is_some(), refused };
-        if optional > 0 && shape.slots() > u64::from(MAX_PARAMS) {
-            return Err(CompileError::TooManyRegisters);
-        }
-        let arity = shape.encode().ok_or(CompileError::TooManyRegisters)?;
-        let link = frame::link_slot(arity);
+    /// Writes the code of clause `part`, as [`Unit::clause`] says, with a spill array if `spill` is set. Returns `false`, and changes
+    /// nothing in `code`, if the clause needs a spill array and has none.
+    fn attempt(&mut self, shared: &Shared<'_>, part: &Part<'_, 'id>, spill: bool, code: &mut Emitting) -> Result<bool, CompileError> {
+        let (id, free, link) = (shared.id, shared.free, shared.link);
+        let (params, rest, shape, body) = (part.params, part.rest, part.shape, part.body);
         let spill = if spill {
             Some(link + 1)
         } else {
@@ -274,8 +330,33 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
             emitter.env.insert(var, Loc::Upvalue(index as u32));
         }
         emitter.run(body)?;
-        emitter.finish(id, captures, arity)
+        emitter.finish(code)
     }
+}
+
+/// A clause of the function that [`Unit::function`] writes: its parameters, their shape, and its body. The top-level form is one clause.
+struct Part<'t, 'id> {
+    params: &'t [Var],
+    rest: Option<Var>,
+    shape: Shape,
+    body: Id<'id>,
+}
+
+/// What the clauses of the function that [`Unit::function`] writes share: the function's lambda ID, its free variables, and the
+/// register of the frame's link.
+struct Shared<'t> {
+    id: Option<u32>,
+    free: &'t [Var],
+    link: u8,
+}
+
+/// The code of the clauses of a function that [`Unit::function`] wrote so far.
+#[derive(Default)]
+struct Emitting {
+    ops: Vec<Op>,
+    ranges: Vec<GuardRange>,
+    /// The arity of each clause, and where its code starts.
+    table: Vec<Entry>,
 }
 
 /// Where a value goes.
@@ -307,11 +388,11 @@ enum Loc {
     Join(usize),
 }
 
-/// A join: the label of its body, and the homes of its parameters.
+/// A join: the label of its body, the homes of its parameters, and the one clause of its lambda.
 struct Join<'id> {
     label: usize,
     first: u32,
-    fun: Fun<'id>,
+    clause: Clause<'id>,
 }
 
 /// A guard: the label of its handler, the home of the `dynamic-wind` state at its start, and whether it is traced.
@@ -881,7 +962,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 self.leave(leave);
                 let tree = self.unit.tree;
                 let (label, params) = (self.joins[join].label, self.joins[join].first);
-                let count = tree[tree[self.joins[join].fun].params].len() as u32;
+                let count = tree[self.joins[join].clause.params].len() as u32;
                 for position in 0..count {
                     self.mov(params + position, first + position);
                 }
@@ -891,7 +972,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
             Task::BoxParams(join) => {
                 let tree = self.unit.tree;
                 let first = self.joins[join].first;
-                for (position, &var) in tree[tree[self.joins[join].fun].params].iter().enumerate() {
+                for (position, &var) in tree[self.joins[join].clause.params].iter().enumerate() {
                     if self.boxed(var) {
                         self.box_in_place(first + position as u32);
                     }
@@ -1089,7 +1170,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
             Node::Lambda(fun) => self.closure(id, fun, dest)?,
             Node::Intrinsic(prim, args) => self.intrinsic(prim, args, false, dest, leave, then)?,
             Node::ApplyIntrinsic(prim, args) => self.intrinsic(prim, args, true, dest, leave, then)?,
-            Node::OptionalLambda(..) | Node::KeywordApp(..) | Node::Case(..) => return Err(CompileError::Unexpanded),
+            Node::OptionalLambda(..) | Node::KeywordApp(..) => return Err(CompileError::Unexpanded),
         }
         Ok(())
     }
@@ -1098,13 +1179,15 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
     fn join(&mut self, var: Var) -> Result<Option<usize>, CompileError> {
         let Some(&fun) = self.unit.analysis.joins.get(&var) else { return Ok(None) };
         let tree = self.unit.tree;
+        // The analysis makes joins of lambdas with one clause only.
+        let Some(clause) = tree.single(fun) else { return Ok(None) };
         let first = self.top;
-        for &param in &tree[tree[fun].params] {
+        for &param in &tree[clause.params] {
             let home = self.alloc();
             self.env.insert(param, Loc::Home(home));
         }
         let label = self.label();
-        self.joins.push(Join { label, first, fun });
+        self.joins.push(Join { label, first, clause });
         let join = self.joins.len() - 1;
         self.env.insert(var, Loc::Join(join));
         Ok(Some(join))
@@ -1115,13 +1198,12 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         if joins.is_empty() {
             return;
         }
-        let tree = self.unit.tree;
         let end = self.label();
         for &join in joins {
             if dest != Dest::Return {
                 then.push(Task::Jump(end));
             }
-            let body = tree[self.joins[join].fun].body;
+            let body = self.joins[join].clause.body;
             then.extend([Task::Label(self.joins[join].label), Task::BoxParams(join), Task::Expr(body, dest, 0)]);
         }
         then.push(Task::Label(end));
@@ -1296,9 +1378,11 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
     }
 
     /// Resolves the jumps and makes the bytecode object. Returns `None` if the function needs a spill array and has none.
-    fn finish(mut self, id: Option<u32>, captures: &[Capture], arity: i64) -> Result<Option<Gc<'gc, Bytecode>>, CompileError> {
+    /// Adds the clause's code to `code`, after the code of the clauses before it. Returns `false`, and adds nothing, if the clause
+    /// needs a spill array and has none.
+    fn finish(mut self, code: &mut Emitting) -> Result<bool, CompileError> {
         if self.overflow {
-            return Ok(None);
+            return Ok(false);
         }
         for &(at, label) in &self.fixups {
             let target = self.labels[label].expect("every label is placed");
@@ -1335,31 +1419,25 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
             }
             last = guard;
         }
+        // The clause's code starts where the code of the clauses before it ends, so its positions move by that much.
+        let offset = code.ops.len();
         let unit = self.unit;
-        let mc = unit.mc;
-        // The code of a top-level form has no lambda ID. Its name is void, so that a traceback can tell it apart from a procedure.
-        let described = id.map(|id| unit.names.get(id)).unwrap_or_default();
-        let name = match id {
-            Some(_) => described.name.unwrap_or(Value::FALSE),
-            None => Value::VOID,
-        };
-        let (source, start) = described.at.map_or((Value::FALSE, 0), |at| (at.source, at.offset));
-        let lines_start = unit.lines.len();
+        // A later clause may start with ops that have no position, such as its prologue. A row without a position at its start keeps them
+        // out of the last range of the clause before it.
+        if offset > 0 && self.sited.first().is_none_or(|&(pc, _)| pc != 0) {
+            unit.lines.push(Line { pc: offset as u32, source: u32::MAX, offset: 0, inlined: 0 });
+        }
         for &(pc, site) in &self.sited {
             // A row without a position ends the range of the row before it.
-            let (source, offset, inlined) = unit.located(site).unwrap_or((u32::MAX, 0, 0));
-            unit.lines.push(Line { pc: pc as u32, source, offset, inlined });
+            let (source, at, inlined) = unit.located(site).unwrap_or((u32::MAX, 0, 0));
+            unit.lines.push(Line { pc: (offset + pc) as u32, source, offset: at, inlined });
         }
-        let (lines_start, lines_len) = (lines_start as u32, (unit.lines.len() - lines_start) as u32);
-        let guards = if ranges.is_empty() {
-            None
-        } else {
-            Some(GuardTable::new(mc, mc.frozen(ranges.into_boxed_slice())?)?)
-        };
-        let ops = std::mem::take(&mut self.ops);
-        let code = Bytecode::new(mc, mc.frozen(Box::from(ops))?, Value::VOID, mc.frozen(Box::from(captures))?, arity, unit.owner, name, source, start, Value::FALSE, lines_start, lines_len, None, guards)?;
-        unit.codes.push(code);
-        Ok(Some(code))
+        let moved = offset as u32;
+        for range in ranges {
+            code.ranges.push(GuardRange { start: range.start + moved, end: range.end + moved, handler: range.handler + moved, ..range });
+        }
+        code.ops.append(&mut self.ops);
+        Ok(true)
     }
 }
 

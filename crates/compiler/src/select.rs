@@ -35,8 +35,9 @@ use crate::l5::{self, Block, Val};
 use crate::l6::{self, End, Inst, Kind, On};
 use crate::Prim;
 
-/// Selects the instructions of `function`. Tests are fused into branches only if `near` is true.
-pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, 'gc>, near: bool) -> l6::Function<'t, 'gc> {
+/// Selects the instructions of `function`. Tests are fused into branches only if `near` is true. The hints of the function are numbered
+/// from `first.0` and its owner tokens from `first.1`: the earlier clauses of the same bytecode have the numbers below.
+pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, 'gc>, near: bool, first: (usize, usize)) -> l6::Function<'t, 'gc> {
     let count = function.blocks.len();
     let values = function.values as usize;
     // When the parameters outnumber the argument registers, the last register holds the surplus arguments as a list.
@@ -46,7 +47,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     } else {
         &function.params[usize::from(MAX_PARAMS - 1)..]
     };
-    let Operands { imms, hinted, constants } = operands(arena, function);
+    let Operands { imms, hinted, constants } = operands(arena, function, first.0);
     let mut uses = arena.vec_of(0u32, values);
     for block in &function.blocks {
         for inst in &block.insts {
@@ -97,10 +98,10 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
             if let l5::Inst::Prim { dst, .. } = inst
                 && let Some(hint) = hinted[dst.0 as usize]
             {
-                hint_of[dst.0 as usize] = u16::try_from(hints.len()).ok();
+                hint_of[dst.0 as usize] = u16::try_from(first.0 + hints.len()).ok();
                 hints.push(hint.key);
                 if let Some(owner) = hint.owner {
-                    owner_of[dst.0 as usize] = u16::try_from(owners.len()).ok();
+                    owner_of[dst.0 as usize] = u16::try_from(first.1 + owners.len()).ok();
                     owners.push(owner);
                 }
             }
@@ -225,14 +226,14 @@ struct Hinted<'gc> {
     owner: Option<Value<'gc>>,
 }
 
-fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>) -> Operands<'t, 'gc> {
+fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>, first: usize) -> Operands<'t, 'gc> {
     fn fixnum(constants: &[Option<Value<'_>>], value: &Val) -> Option<i64> {
         constants[value.0 as usize].and_then(|constant| constant.as_fixnum())
     }
     let mut constants: AVec<'t, Option<Value<'gc>>> = arena.vec_of(None, function.values as usize);
     let mut imms = arena.vec_of(None, function.values as usize);
     let mut hinted = arena.vec_of(None, function.values as usize);
-    let mut hints: u16 = 0;
+    let mut hints = u16::try_from(first).unwrap_or(u16::MAX);
     for inst in function.blocks.iter().flat_map(|block| &block.insts) {
         match inst {
             l5::Inst::Const(dst, value) => constants[dst.0 as usize] = Some(*value),

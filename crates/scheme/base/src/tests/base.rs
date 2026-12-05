@@ -406,6 +406,11 @@ fn prelude_procedures() {
     assert_eq!(eval("(list (not #f) (not 1) (list? '(1)) (list? '(1 . 2)) (boolean? #f) (equal? '(1 (2)) '(1 (2))))"), "(#t #f #t #f #t #t)");
     assert_eq!(eval("(list (list-tail '(a b . c) 2) (list-ref '(a b . c) 1))"), "(c b)");
     assert_eq!(eval("(list (append) (append 'x) (append '(1 2) '()))"), "(() x (1 2))");
+    // `list*` with each clause, a long rest list, and calls that do not know the procedure.
+    assert_eq!(eval("(list (list* 1) (list* 1 2) (list* 1 2 '(3)) (list* 1 2 3 '(4)) (list* 1 2 3 4 5 '(6 7)))"), "(1 (1 . 2) (1 2 3) (1 2 3 4) (1 2 3 4 5 6 7))");
+    assert_eq!(eval("(list (apply list* 1 2 3 4 5 6 '(7)) (apply list* '((a))) (map list* '(1 2) '(()  (x))))"), "((1 2 3 4 5 6 . 7) (a) ((1) (2 x)))");
+    assert_eq!(eval("(length (apply list* (append (vector->list (make-vector 10000 0)) '(()))))"), "10000");
+    assert_eq!(eval_in(&mut arena(), "(list*)"), Ok(Err(Fault::Arity)));
     assert_eq!(eval("(list (member '(2) '((1) (2) (3))) (assq 'b '((a . 1) (b . 2))) (assoc '(k) '(((j) . 1) ((k) . 2))))"), "(((2) (3)) (b . 2) ((k) . 2))");
     assert_eq!(eval_in(&mut arena(), "(reverse '(1 . 2))"), Ok(Err(Fault::WrongType)));
     assert_eq!(eval_in(&mut arena(), "(memq 'b '(a . c))"), Ok(Err(Fault::WrongType)));

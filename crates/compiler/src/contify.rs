@@ -162,8 +162,10 @@ enum Task<'id> {
     Pop,
     /// Restores the previous tail chain base index after returning from a non-tail subtree.
     Restore,
-    /// Enters a function body in a new stack frame, recording its candidate variable if applicable.
+    /// Enters the bodies of a function's clauses, each in a new stack frame.
     Body(Fun<'id>, Option<Var>),
+    /// Enters the body of a clause of a function in a new stack frame, recording its candidate variable if applicable.
+    Clause(Fun<'id>, Id<'id>, Option<Var>),
     Leave,
     /// Leaves the body of the innermost guard.
     Unguard,
@@ -211,7 +213,11 @@ impl<'id> Survey<'_, 'id, '_> {
             Task::Pop => _ = self.chain.pop(),
             Task::Restore => self.base = self.bases.pop().expect("a chain was started"),
             Task::Body(fun, of) => {
-                let body = self.tree[fun].body;
+                for clause in &self.tree[self.tree[fun].clauses] {
+                    todo.push(Task::Clause(fun, clause.body, of));
+                }
+            }
+            Task::Clause(fun, body, of) => {
                 if let Some(var) = of {
                     self.bodies.insert(body, var);
                 }
@@ -280,7 +286,9 @@ impl<'id> Survey<'_, 'id, '_> {
             Node::Lambda(fun) => todo.push(Task::Body(fun, None)),
             Node::Intrinsic(_, args) | Node::ApplyIntrinsic(_, args) | Node::Jump(_, args) => fresh(&tree[args], todo),
             Node::Join(scope, codes) => {
-                todo.extend(tree[codes].iter().map(|code| Task::Fresh(tree[code.fun].body)));
+                for code in &tree[codes] {
+                    todo.extend(tree[tree[code.fun].clauses].iter().map(|clause| Task::Fresh(clause.body)));
+                }
                 todo.push(Task::Tail(scope));
             }
         }
@@ -315,9 +323,9 @@ impl<'id> Survey<'_, 'id, '_> {
         }
     }
 
-    /// Registers `var` as a contification candidate if `fun` has no rest or optional parameters and fits parameter limits.
+    /// Registers `var` as a contification candidate if `fun` has one clause without rest or optional parameters, and fits parameter limits.
     fn candidate(&mut self, var: Var, fun: Fun<'id>) -> bool {
-        let function = self.tree[fun];
+        let Some(function) = self.tree.single(fun) else { return false };
         let params = self.tree[function.params].len();
         let fits = function.rest.is_none() && function.optional == 0 && params <= MAX_PARAMS;
         if fits {
@@ -350,7 +358,7 @@ impl<'id> Survey<'_, 'id, '_> {
                 let group = &tree[group];
                 let fits: Vec<bool> = group.iter().map(|&(var, fun)| self.candidate(var, fun)).collect();
                 // Verifies that total parameters across all group members do not exceed available registers.
-                let params: usize = group.iter().map(|&(_, fun)| tree[tree[fun].params].len()).sum();
+                let params: usize = group.iter().map(|&(_, fun)| tree[tree[fun].clauses].iter().map(|clause| tree[clause.params].len()).sum::<usize>()).sum();
                 if fits.iter().all(|&fit| fit) && params <= MAX_PARAMS {
                     self.mine.last_mut().expect("in a let").push(Binding { members: group.iter().map(|&(var, _)| var).collect(), frame, at });
                 }
@@ -448,7 +456,7 @@ impl<'id> Survey<'_, 'id, '_> {
     fn vars(&self, fun: Fun<'id>, uses: &mut HashSet<Var>, bound: &mut HashSet<Var>) {
         let tree = self.tree;
         bound.extend(tree.params(fun));
-        for id in tree.deep(tree[fun].body) {
+        for id in tree[tree[fun].clauses].iter().flat_map(|clause| tree.deep(clause.body)) {
             match tree[id] {
                 Node::Ref(var) | Node::Set(var, _) => _ = uses.insert(var),
                 Node::Let(binds, _) => {

@@ -10,7 +10,7 @@ use ragwort_types::symbol::Symbol;
 use ragwort_types::syntax::SyntaxSource;
 use ragwort_types::vector::{AnyVector, Vectors};
 
-use crate::frame::{self, CLOSURE, ExpectedArity, Link, Shape};
+use crate::frame::{self, ExpectedArity, Link};
 use crate::objects::{Bytecode, BytecodeFields, HINT_KEY, HINT_SLOTS, HintsFields, Sites, SitesFields, Closure, ClosureFields, Condition, ConditionFields, FramesFields, KeywordProcedure, KeywordProcedureFields, ModuleFields, Prompt, PromptFields, StructType, StructTypeFields, Task, TaskFields};
 use crate::segments::records;
 use crate::{Fault, HostDef, Intrinsic, Op, coroutine};
@@ -43,11 +43,11 @@ impl Operation {
 /// Returns the expected positional arity of `procedure`, when it is a closure, keyword procedure, or struct type constructor.
 pub fn procedure_expected_arity<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity> {
     if let Some(closure) = procedure.downcast::<Closure>(mc) {
-        return closure.code(mc).map(|code| ExpectedArity::from(Shape::of(code.arity(mc))));
+        return closure.code(mc).and_then(|code| frame::expected_of_code(mc, code).ok());
     }
     if let Some(keyword) = procedure.downcast::<KeywordProcedure>(mc) {
         if let Some(plain) = keyword.plain(mc).downcast::<Closure>(mc) {
-            return plain.code(mc).map(|code| ExpectedArity::from(Shape::of(code.arity(mc))));
+            return plain.code(mc).and_then(|code| frame::expected_of_code(mc, code).ok());
         }
         // The core closure also takes one argument for each keyword, so the positional parameters are read from the signature.
         return crate::keyword::signature(mc, procedure).map(|(_, shape)| ExpectedArity::from(shape));
@@ -173,12 +173,6 @@ pub(crate) fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'g
         }
         _ => return Ok(unknown),
     };
-    // A procedure that checks the number of its arguments itself refuses the call that it is running. The irritants are those of a refused call: the procedure
-    // and the number of arguments.
-    if fault == Fault::Arity && operation == Some(Operation::Intrinsic(Intrinsic::RefuseArity)) {
-        let given = Pair::of(irritants).map_or(Value::VOID, |cell| cell.head(mc));
-        return Ok(Origin { operation, irritants: list(mc, [frame.get(CLOSURE), given].into_iter())? });
-    }
     // The third operand of `dot-ref` and `dot-set!` is the token of the module of the code. A program never wrote it, so it is left out.
     if matches!(operation, Some(Operation::Intrinsic(Intrinsic::DotRef | Intrinsic::DotSet))) {
         let mut written = Vec::new();
@@ -528,13 +522,6 @@ pub fn decode<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Raised<'gc> {
         Fault::Immutable => Raised::Immutable { operation, operands },
         Fault::Num(error) => Raised::Number { error, operation, operands },
         Fault::Str(error) => Raised::String { error, operation, operands },
-        // Such a procedure takes numbers of arguments that its arity does not describe, so the report says none.
-        Fault::Arity if operation == Some(Operation::Intrinsic(Intrinsic::RefuseArity)) => Raised::Arity {
-            operation: None,
-            procedure: first,
-            expected: None,
-            given: Pair::of(operands).and_then(|cell| Pair::of(cell.tail(mc))).and_then(|cell| cell.head(mc).as_fixnum()).and_then(|given| usize::try_from(given).ok()).unwrap_or(0),
-        },
         Fault::Arity if operation.is_some() => Raised::Arity {
             operation,
             procedure: None,
@@ -566,10 +553,6 @@ pub fn decode<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Raised<'gc> {
 /// Returns the name of the operation that raised `condition` as a symbol, or `#f` when the VM identified none.
 pub(crate) fn who<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Result<Value<'gc>, Fault> {
     let Some(operation) = condition.failure(mc).and_then(|failure| failure.operation) else { return Ok(Value::FALSE) };
-    // The operation that refuses a call for its procedure is not one that a program names.
-    if operation == Operation::Intrinsic(Intrinsic::RefuseArity) {
-        return Ok(Value::FALSE);
-    }
     Ok(ragwort_types::symbol::Symbols::of_arena(mc)?.intern_str(&Strings::new(mc), operation.name())?.value(mc))
 }
 

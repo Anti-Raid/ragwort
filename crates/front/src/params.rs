@@ -3,7 +3,6 @@
 //!
 //! - A [`Node::OptionalLambda`] becomes a plain lambda that evaluates the defaults. With keyword parameters, that lambda is the core
 //!   of a keyword procedure, and the intrinsic `keyword-procedure` wraps it.
-//! - A [`Node::Case`] becomes one lambda that calls the clause that takes the number of arguments.
 //! - A [`Node::KeywordApp`] calls the core of its callee directly when the callee is a known keyword procedure that accepts the
 //!   arguments. Otherwise it becomes a `keyword-apply`. A plain call of a known keyword procedure takes the same path.
 //!
@@ -13,12 +12,11 @@
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::symbol::Keyword;
-use ragwort_vm::frame::MAX_PARAMS;
 use ragwort_vm::{Intrinsic, Request};
 
 use crate::hash::{HashMap, HashSet};
 use crate::ir::Supply;
-use crate::ir::l0::{self, Call, Callee, Function, Id, L0, Node};
+use crate::ir::l0::{self, Call, Callee, Clause, Id, L0, Node};
 use crate::keyword::{self, CallShape};
 use crate::lower::import_node;
 use crate::module::{Import, Unit};
@@ -38,7 +36,7 @@ pub(crate) fn run<'id, 'gc>(
     supply: &mut Supply,
     unit: Option<&Unit<'_, 'gc>>,
 ) -> Result<(), CompileError> {
-    let declared = tree.nodes().iter().any(|node| matches!(node, Node::OptionalLambda(..) | Node::KeywordApp(..) | Node::Case(..)));
+    let declared = tree.nodes().iter().any(|node| matches!(node, Node::OptionalLambda(..) | Node::KeywordApp(..)));
     let listed_keyword = calls.iter().any(|call| keyword_callee(mc, unit, call.callee));
     if !declared && !listed_keyword {
         return Ok(());
@@ -66,9 +64,6 @@ pub(crate) fn run<'id, 'gc>(
     }
     for &at in &found.optionals {
         pass.optional(at, cores.contains(&at))?;
-    }
-    for &at in &found.cases {
-        pass.case(at)?;
     }
     // The calls to expand, each with its listing, if it has one.
     let mut listings: HashMap<Id<'id>, usize> = HashMap::default();
@@ -118,7 +113,6 @@ fn keyword_callee<'gc>(mc: &Mutation<'gc>, unit: Option<&Unit<'_, 'gc>>, callee:
 #[derive(Default)]
 struct Found<'id> {
     optionals: Vec<Id<'id>>,
-    cases: Vec<Id<'id>>,
     keyword_apps: Vec<Id<'id>>,
     /// The calls whose callee is a local variable, with the variable.
     local_apps: Vec<(Id<'id>, Var)>,
@@ -166,7 +160,6 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
         for id in tree.deep(root) {
             match tree[id] {
                 Node::OptionalLambda(..) => found.optionals.push(id),
-                Node::Case(..) => found.cases.push(id),
                 Node::KeywordApp(..) => found.keyword_apps.push(id),
                 Node::App(callee, _) => {
                     if let Node::Ref(var) = tree[callee] {
@@ -210,7 +203,8 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
                     continue;
                 }
                 let Node::OptionalLambda(fun, formals) = self.tree[init] else { continue };
-                let shape = CallShape::of(self.mc, &described(self.tree, formals), self.tree[fun].rest.is_some());
+                let rest = self.tree.single(fun).expect("an optional lambda has one clause").rest;
+                let shape = CallShape::of(self.mc, &described(self.tree, formals), rest.is_some());
                 let core = self.supply.fresh_var();
                 self.keyword_procedures.insert(var, (core, shape));
             }
@@ -242,7 +236,8 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
     fn optional(&mut self, at: Id<'id>, core: bool) -> Result<(), CompileError> {
         let Node::OptionalLambda(fun, formals) = self.tree[at] else { return Ok(()) };
         self.at(at);
-        let Function { id, params, rest, mut body, .. } = self.tree[fun];
+        let id = self.tree[fun].id;
+        let Clause { params, rest, mut body, .. } = self.tree.single(fun).expect("an optional lambda has one clause");
         let written: Vec<Var> = self.tree[params].to_vec();
         let formals: Vec<l0::Formal<'id, 'gc>> = self.tree[formals].to_vec();
         // A parameter with a default is received in a fresh variable. Any other parameter is received in its own variable.
@@ -270,7 +265,7 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
         let ordered: Vec<Var> = keyword::order(self.mc, &described).into_iter().map(|index| raws[index]).collect();
         let optional = u32::try_from(shape.optional).map_err(|_| CompileError::TooManyOptional(id))?;
         let params = self.tree.list(ordered);
-        self.tree[fun] = Function { id, params, optional, refused: 0, rest, body };
+        self.tree[fun].clauses = self.tree.list([Clause { params, optional, rest, body }]);
         if shape.keywords.is_empty() || core {
             self.tree.set(at, Node::Lambda(fun));
             return Ok(());
@@ -321,7 +316,7 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
             };
             let optional = u32::try_from(shape.optional).map_err(|_| CompileError::OutOfMemory)?;
             let (id, params) = (self.supply.fresh_lambda(), self.tree.list(params));
-            let fun = self.tree.function(Function { id, params, optional, refused: 0, rest, body });
+            let fun = self.tree.lambda(id, Clause { params, optional, rest, body });
             self.tree.add(Node::Lambda(fun))
         };
         let pairs = Pairs::new(mc);
@@ -498,189 +493,6 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
         let args = self.tree.list(args);
         Ok((self.tree.add(Node::App(callee, args)), core))
     }
-
-    /// Expands the `case-lambda` at `at` into one procedure.
-    fn case(&mut self, at: Id<'id>) -> Result<(), CompileError> {
-        let Node::Case(id, clauses) = self.tree[at] else { return Ok(()) };
-        self.at(at);
-        let lambdas: Vec<Id<'id>> = self.tree[clauses].to_vec();
-        let mut funs = Vec::with_capacity(lambdas.len());
-        for &lambda in &lambdas {
-            let Node::Lambda(fun) = self.tree[lambda] else { return Ok(()) };
-            funs.push(fun);
-        }
-        let shapes: Vec<(usize, bool)> = funs.iter().map(|&fun| (self.tree[self.tree[fun].params].len(), self.tree[fun].rest.is_some())).collect();
-        let made = if is_wide(&shapes) {
-            self.wide(id, &shapes, lambdas)?
-        } else {
-            // Each clause takes its rest parameter as an ordinary last parameter. The procedure builds the list and passes it.
-            for &fun in &funs {
-                let Function { params, rest, .. } = self.tree[fun];
-                if let Some(rest) = rest {
-                    let all: Vec<Var> = self.tree[params].iter().copied().chain([rest]).collect();
-                    self.tree[fun].params = self.tree.list(all);
-                    self.tree[fun].rest = None;
-                }
-            }
-            self.dispatch(id, &shapes, lambdas)?
-        };
-        self.replace(at, made);
-        Ok(())
-    }
-
-    /// Builds the procedure of a wide `case-lambda` from the lambdas of its clauses. `shapes` holds the number of parameters of each
-    /// clause, and whether it has a rest parameter. A `case-lambda` is wide if its widest clause does not fit the parameter registers of
-    /// a frame, so [`Params::dispatch`] cannot give the procedure a parameter for each of them.
-    ///
-    /// The procedure takes all its arguments as one list. It counts them, and applies the first clause that takes that number to the list. If no clause
-    /// does, it raises the arity error itself, since the VM accepts any number for it.
-    ///
-    /// For `(case-lambda [(a) x] [(a b ... q) y] [(a b . more) z])`, where the second clause has 17 parameters, the result is:
-    ///
-    /// ```text
-    /// (lambda args
-    ///   (let ([c1 (lambda (a) x)] [c2 (lambda (a b ... q) y)] [c3 (lambda (a b . more) z)])
-    ///     (let ([count (length args)])
-    ///       (if (eq? count 1)
-    ///           (apply c1 args)
-    ///           (if (eq? count 17)
-    ///               (apply c2 args)
-    ///               (if (< count 2) (refuse-arity count) (apply c3 args)))))))
-    /// ```
-    fn wide(&mut self, id: u32, shapes: &[(usize, bool)], lambdas: Vec<Id<'id>>) -> Result<Id<'id>, CompileError> {
-        let (args, count) = (self.supply.fresh_var(), self.supply.fresh_var());
-        let clauses: Vec<Var> = shapes.iter().map(|_| self.supply.fresh_var()).collect();
-        let operands = [self.tree.add(Node::Ref(count))];
-        let operands = self.tree.list(operands);
-        let mut dispatch = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::RefuseArity), operands));
-        for (&(fixed, rest), &var) in shapes.iter().zip(&clauses).rev() {
-            let fixed = Value::fixnum(i64::try_from(fixed).map_err(|_| CompileError::OutOfMemory)?).ok_or(CompileError::OutOfMemory)?;
-            let operands = [self.tree.add(Node::Ref(count)), self.tree.add(Node::Quote(fixed))];
-            let operands = self.tree.list(operands);
-            let passed = [self.tree.add(Node::Ref(var)), self.tree.add(Node::Ref(args))];
-            let passed = self.tree.list(passed);
-            let call = self.tree.add(Node::Intrinsic(Prim::Request(Request::Apply), passed));
-            dispatch = if rest {
-                // A clause with a rest parameter takes its own number of parameters or more.
-                let fewer = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Lt), operands));
-                self.tree.add(Node::If(fewer, dispatch, call))
-            } else {
-                let same = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Eq), operands));
-                self.tree.add(Node::If(same, call, dispatch))
-            };
-        }
-        let operands = [self.tree.add(Node::Ref(args))];
-        let operands = self.tree.list(operands);
-        let length = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Length), operands));
-        let binds = self.tree.list([(count, length)]);
-        let counted = self.tree.add(Node::Let(binds, dispatch));
-        let binds = self.tree.list(clauses.iter().copied().zip(lambdas));
-        let body = self.tree.add(Node::Let(binds, counted));
-        let params = self.tree.list(std::iter::empty());
-        let fun = self.tree.function(Function { id, params, optional: 0, refused: 0, rest: Some(args), body });
-        Ok(self.tree.add(Node::Lambda(fun)))
-    }
-
-    /// Builds the procedure of a `case-lambda` from the lambdas of its clauses. `shapes` holds the number of parameters of each clause,
-    /// and whether it has a rest parameter.
-    ///
-    /// The procedure is one lambda. It has a parameter for each parameter of the widest clause. The ones past the narrowest clause are optional, and
-    /// it has a rest parameter if any clause has one. So the VM binds the arguments as for any procedure, and it refuses the numbers of arguments
-    /// that no clause takes. See `Shape::refused` in the VM.
-    ///
-    /// The body binds each clause's lambda to a variable. It then finds the number of arguments from the parameters that are unsupplied, and calls the
-    /// first clause that takes that number. Each call is a tail call of a local lambda, which a later pass turns into a jump in the same frame.
-    ///
-    /// For `(case-lambda [(a) x] [(a b c) y] [(a . more) z])` the result is:
-    ///
-    /// ```text
-    /// (lambda (p1 [p2] [p3] . rest)
-    ///   (let ([c1 (lambda (a) x)] [c2 (lambda (a b c) y)] [c3 (lambda (a more) z)])
-    ///     (if (eq? p2 #<unsupplied>)
-    ///         (c1 p1)
-    ///         (if (eq? p3 #<unsupplied>)
-    ///             (c3 p1 (cons p2 '()))
-    ///             (if (null? rest) (c2 p1 p2 p3) (c3 p1 (cons p2 (cons p3 rest))))))))
-    /// ```
-    fn dispatch(&mut self, id: u32, shapes: &[(usize, bool)], lambdas: Vec<Id<'id>>) -> Result<Id<'id>, CompileError> {
-        let least = shapes.iter().map(|&(fixed, _)| fixed).min().unwrap_or(0);
-        let most = shapes.iter().map(|&(fixed, _)| fixed).max().unwrap_or(0);
-        let any_rest = shapes.iter().any(|&(_, rest)| rest);
-        let params: Vec<Var> = (0..most).map(|_| self.supply.fresh_var()).collect();
-        let rest = if any_rest {
-            Some(self.supply.fresh_var())
-        } else {
-            None
-        };
-        let clauses: Vec<Var> = shapes.iter().map(|_| self.supply.fresh_var()).collect();
-        let mut refused = 0u16;
-        // The call for exactly `most` arguments, then the tests for the smaller numbers around it, from the largest down.
-        let mut dispatch = self.arm(shapes, &clauses, &params, most, None);
-        if let Some(rest) = rest {
-            let more = self.arm(shapes, &clauses, &params, most + 1, Some(rest));
-            let operands = [self.tree.add(Node::Ref(rest))];
-            let operands = self.tree.list(operands);
-            let none = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::IsNull), operands));
-            dispatch = self.tree.add(Node::If(none, dispatch, more));
-        }
-        for count in (least..most).rev() {
-            if count > least && chosen(shapes, count).is_none() {
-                refused |= 1 << (count - least - 1);
-            }
-            let operands = [self.tree.add(Node::Ref(params[count])), self.tree.add(Node::Quote(Value::UNSUPPLIED))];
-            let operands = self.tree.list(operands);
-            let missing = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Eq), operands));
-            let arm = self.arm(shapes, &clauses, &params, count, None);
-            dispatch = self.tree.add(Node::If(missing, arm, dispatch));
-        }
-        let binds = self.tree.list(clauses.iter().copied().zip(lambdas));
-        let body = self.tree.add(Node::Let(binds, dispatch));
-        let optional = u32::try_from(most - least).map_err(|_| CompileError::TooManyOptional(id))?;
-        let params = self.tree.list(params);
-        let fun = self.tree.function(Function { id, params, optional, refused, rest, body });
-        Ok(self.tree.add(Node::Lambda(fun)))
-    }
-
-    /// Builds the call of the clause that takes `count` arguments. `clauses` are the variables that hold the clauses' lambdas, and `params` are the
-    /// parameters of the procedure. With `more`, the call is for any number above the widest clause, and `more` holds the arguments past `params`.
-    ///
-    /// A clause with a rest parameter gets the arguments past its own parameters as a list. If no clause takes `count` arguments, the VM refuses the
-    /// call before this code runs, and the result is a constant.
-    fn arm(&mut self, shapes: &[(usize, bool)], clauses: &[Var], params: &[Var], count: usize, more: Option<Var>) -> Id<'id> {
-        let Some(index) = chosen(shapes, count) else { return self.tree.add(Node::Quote(Value::VOID)) };
-        let (fixed, rest) = shapes[index];
-        let given = count.min(params.len());
-        let mut args: Vec<Id<'id>> = params[..fixed].iter().map(|&param| self.tree.add(Node::Ref(param))).collect();
-        if rest {
-            let mut list = match more {
-                Some(more) => self.tree.add(Node::Ref(more)),
-                None => self.tree.add(Node::Quote(Value::NULL)),
-            };
-            for &param in params[fixed..given].iter().rev() {
-                let operands = [self.tree.add(Node::Ref(param)), list];
-                let operands = self.tree.list(operands);
-                list = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Cons), operands));
-            }
-            args.push(list);
-        }
-        let callee = self.tree.add(Node::Ref(clauses[index]));
-        let args = self.tree.list(args);
-        self.tree.add(Node::App(callee, args))
-    }
-}
-
-/// Returns whether a `case-lambda` whose clauses have `shapes` is wide: its widest clause, with a rest parameter if any clause has one,
-/// needs more parameter registers than a frame has.
-fn is_wide(shapes: &[(usize, bool)]) -> bool {
-    let most = shapes.iter().map(|&(fixed, _)| fixed).max().unwrap_or(0);
-    let any_rest = shapes.iter().any(|&(_, rest)| rest);
-    most + usize::from(any_rest) > usize::from(MAX_PARAMS)
-}
-
-/// Returns the index of the first clause that takes `count` arguments. `shapes` holds the number of parameters of each clause, and
-/// whether it has a rest parameter.
-fn chosen(shapes: &[(usize, bool)], count: usize) -> Option<usize> {
-    shapes.iter().position(|&(fixed, rest)| fixed == count || (rest && fixed <= count))
 }
 
 /// Returns the keyword and optionality of each parameter in `formals`, in the order written.

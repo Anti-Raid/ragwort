@@ -759,10 +759,6 @@ named! {
         /// `(make-syntax-error message form subform ...)`: constructs a macro syntax error condition
         /// with explanatory `message`, identifying malformed `form` and relevant `subform` context.
         MakeSyntaxError = ("make-syntax-error", any(TRUTHY)),
-        /// `(refuse-arity count)`: raises the arity error of the procedure that runs it, for a call with `count` arguments. The compiler
-        /// puts it in a procedure that checks the number of its arguments itself: one made from a `case-lambda` with a clause too wide
-        /// for a frame's parameter registers.
-        RefuseArity = ("refuse-arity", takes(1, COMPILER_ONLY)),
         /// `(make-string-builder bytes)`: allocates a string builder with room for `bytes` bytes. A builder is used with a length:
         /// the number of its bytes that belong to the string being built. A new builder starts with length 0.
         MakeStringBuilder = ("make-string-builder", takes(1, DISCARD | TRUTHY)),
@@ -1830,7 +1826,6 @@ impl Intrinsic {
                 }
                 value
             }
-            Intrinsic::RefuseArity => return Err(Fault::Arity),
             Intrinsic::MakeError
             | Intrinsic::MakeSyntaxError
             | Intrinsic::ErrorObjectMessage

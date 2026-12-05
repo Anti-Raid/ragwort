@@ -1,36 +1,39 @@
 use super::*;
 
 #[test]
-fn an_arity_with_gaps_survives_its_encoding() {
-    // Clauses for 1 and 3 arguments: one required, two optional, and 2 is refused.
-    let shape = Shape { required: 1, optional: 2, rest: false, refused: 0b01 };
-    assert_eq!(Shape::of(shape.encode().unwrap()), shape);
-    assert_eq!((0..5).map(|count| shape.takes(count)).collect::<Vec<_>>(), [false, true, false, true, false]);
-    // With a rest parameter, every count past the optional ones is taken.
-    let rest = Shape { required: 0, optional: 4, rest: true, refused: 0b0101 };
+fn an_arity_survives_its_encoding() {
+    let optional = Shape { required: 1, optional: 2, rest: false };
+    assert_eq!(Shape::of(optional.encode().unwrap()), optional);
+    assert_eq!((0..5).map(|count| optional.takes(count)).collect::<Vec<_>>(), [false, true, true, true, false]);
+    let rest = Shape { required: 0, optional: 4, rest: true };
     assert_eq!(Shape::of(rest.encode().unwrap()), rest);
-    assert_eq!((0..7).map(|count| rest.takes(count)).collect::<Vec<_>>(), [true, false, true, false, true, true, true]);
-    // A shape without gaps is encoded as before.
-    let plain = Shape { required: 2, optional: 1, rest: false, refused: 0 };
-    assert_eq!(Shape::of(plain.encode().unwrap()), plain);
-    assert_eq!(Shape { required: 3, optional: 0, rest: false, refused: 0 }.encode(), Some(3));
-    assert_eq!(Shape { required: 3, optional: 0, rest: true, refused: 0 }.encode(), Some(-4));
-    // The mask has `Shape::GAPS` bits, and gaps need optional parameters to be between.
-    assert_eq!(Shape { required: 0, optional: 16, rest: false, refused: 1 << Shape::GAPS }.encode(), None);
-    assert_eq!(Shape { required: 3, optional: 0, rest: false, refused: 1 }.encode(), None);
+    assert_eq!(Shape { required: 3, optional: 0, rest: false }.encode(), Some(3));
+    assert_eq!(Shape { required: 3, optional: 0, rest: true }.encode(), Some(-4));
+    // The counts of a shape with optional parameters have 16 bits each.
+    assert_eq!(Shape { required: 0, optional: 1 << 16, rest: false }.encode(), None);
 }
 
 #[test]
-fn an_arity_with_gaps_is_described_by_its_counts() {
-    fn described(shape: Shape) -> String {
-        ExpectedArity::from(shape).to_string()
+fn the_clauses_of_a_procedure_are_described_by_their_counts() {
+    fn described(shapes: &[(u64, bool)]) -> String {
+        let shapes: Vec<Shape> = shapes.iter().map(|&(required, rest)| Shape { required, optional: 0, rest }).collect();
+        ExpectedArity::union(&shapes).to_string()
     }
-    assert_eq!(described(Shape { required: 1, optional: 2, rest: false, refused: 0b01 }), "expected 1 or 3");
-    assert_eq!(described(Shape { required: 0, optional: 4, rest: false, refused: 0b0101 }), "expected 0, 2 or 4");
-    assert_eq!(described(Shape { required: 0, optional: 4, rest: true, refused: 0b0101 }), "expected 0, 2 or at least 4");
-    assert_eq!(described(Shape { required: 2, optional: 3, rest: true, refused: 0b001 }), "expected 2 or at least 4");
-    // Without gaps, the description is the one of an ordinary procedure.
-    assert_eq!(described(Shape { required: 1, optional: 2, rest: false, refused: 0 }), "expected 1 to 3");
-    let expected = ExpectedArity::from(Shape { required: 0, optional: 4, rest: true, refused: 0b0101 });
+    assert_eq!(described(&[(1, false), (3, false)]), "expected 1 or 3");
+    assert_eq!(described(&[(0, false), (2, false), (4, false)]), "expected 0, 2 or 4");
+    assert_eq!(described(&[(0, false), (2, false), (4, true)]), "expected 0, 2 or at least 4");
+    assert_eq!(described(&[(2, false), (4, true)]), "expected 2 or at least 4");
+    assert_eq!(described(&[(1, false), (3, true)]), "expected 1 or at least 3");
+    assert_eq!(described(&[(1, false), (2, false)]), "expected 1 or 2");
+    // A rest clause covers the counts of the clauses after it.
+    assert_eq!(described(&[(2, false), (1, true)]), "expected at least 1");
+    assert_eq!(described(&[(1, false), (40, false), (2, true)]), "expected at least 1");
+    // A count past those that a bit mask lists makes a range.
+    assert_eq!(described(&[(1, false), (40, false)]), "expected 1 to 40");
+    assert_eq!(described(&[]), "takes no number of arguments");
+    // One shape is described as an ordinary procedure is.
+    assert_eq!(ExpectedArity::from(Shape { required: 1, optional: 2, rest: false }).to_string(), "expected 1 to 3");
+    let shapes = [Shape { required: 0, optional: 0, rest: false }, Shape { required: 2, optional: 0, rest: false }, Shape { required: 4, optional: 0, rest: true }];
+    let expected = ExpectedArity::union(&shapes);
     assert_eq!((0..7).map(|count| expected.takes(count)).collect::<Vec<_>>(), [true, false, true, false, true, true, true]);
 }

@@ -371,7 +371,7 @@ fn a_branch_on_a_comparison_with_a_small_integer_takes_it_as_a_constant() {
 
 #[test]
 fn an_image_holds_modules_for_another_arena() {
-    let library = "(provide (struct-out point) (struct-out user #:omit-constructor) make-user greet next! table big area total)
+    let library = "(provide (struct-out point) (struct-out user #:omit-constructor) make-user greet next! table big area total pick none)
                    (struct point (x [y #:mutable]))
                    (struct user (name age))
                    (define (make-user name age) (user name age))
@@ -380,7 +380,9 @@ fn an_image_holds_modules_for_another_arena() {
                    (next!)
                    (define table (list 'apple \"a string that is too long to fit in a word\" #(1 2 3) #\\x 1.5 (point 1 2)))
                    (define big (expt 2 100))
-                   (define (area p) (match p [(point x y) (* x y)]))";
+                   (define (area p) (match p [(point x y) (* x y)]))
+                   (define pick (case-lambda [(a) (list 'one a)] [(a b) (list 'two b)] [(a b . more) more]))
+                   (define none (case-lambda))";
     let hosted = "(define (total a b) (rg/host add a b))";
     let user = "(require library)
                 (define p (point 3 4))
@@ -410,6 +412,9 @@ fn an_image_holds_modules_for_another_arena() {
     assert_eq!(module_in(&mut other, "user", &[user]), Ok(Ok(expected.into())));
     other.collect();
     assert_eq!(module_in(&mut other, "again", &["(require library) (list (next!) (area (point 2 3)))"]), Ok(Ok("(4 6)".into())));
+    // The clauses of a procedure come with its code.
+    let clauses = "(require library) (list (pick 1) (pick 1 2) (pick 1 2 3) (apply pick '(4)) (guard (e (#t 'refused)) (none)))";
+    assert_eq!(module_in(&mut other, "clauses", &[clauses]), Ok(Ok("((one 1) (two 2) (3) (one 4) refused)".into())));
     let wrong = module_in(&mut other, "wrong", &["(require library) (user \"ann\" 3)"]);
     assert!(matches!(&wrong, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::NoConstructor), "{wrong:?}");
     // An arena that loaded an image can save an image in turn. The new image includes the modules that were loaded after the first image.
@@ -554,6 +559,50 @@ fn loops_start_without_moves() {
 
 /// A module variable defined as a frozen table of constants is read at compile time by later forms, and by a module that imports it.
 /// Nothing is folded where the table could change or the variable could be assigned.
+/// A call of a `case-lambda` whose number of arguments is known is inlined from the template of the clause that it runs.
+#[test]
+fn a_call_of_a_case_lambda_with_a_known_count_runs_its_clause() {
+    let mut arena = arena();
+    let library = "(provide pair*) (define pair* (case-lambda [(a) a] [(a b) (cons a b)] [(a b . rest) (cons a (cons b rest))]))";
+    module_in(&mut arena, "pairs", &[library]).unwrap().unwrap();
+    // A call from another module calls the clause, which is inlined.
+    let ops = closure_ops(&mut arena, "user", "(require pairs) (define (f x y) (pair* x y))");
+    assert_eq!((count(&ops, "Cons"), count(&ops, "Eq"), calls(&ops)), (1, 0, 0), "{ops}");
+    // A call with more arguments gives the rest clause a list that the call builds. The arguments are evaluated in the order written.
+    let ordered = "(require pairs) (define seen '()) (define (note x) (set! seen (cons x seen)) x) (list (pair* (note 1) (note 2) (note 3) (note 4)) seen)";
+    assert_eq!(module_in(&mut arena, "ordered", &[ordered]), Ok(Ok("((1 2 3 4) (4 3 2 1))".into())));
+    // A call that does not know the procedure runs the clause that takes its number of arguments. A number that no clause takes is refused.
+    let indirect = "(require pairs) (list (apply pair* '(1 2 3)) (map pair* '(1 2) '(3 4)) (pair* 5))";
+    assert_eq!(module_in(&mut arena, "indirect", &[indirect]), Ok(Ok("((1 2 3) ((1 . 3) (2 . 4)) 5)".into())));
+    assert_eq!(module_in(&mut arena, "none", &["(require pairs) (pair*)"]), Ok(Err(Fault::Arity)));
+    // In its own module, a call checks first that the variable still holds the procedure, since a later form may assign it. If it does
+    // not, the call goes ahead. Three of the `Cons` are in the clauses of `pair*`.
+    let ops = closure_ops(&mut arena, "own", &format!("{library} (define (f x y) (pair* x y))"));
+    assert_eq!((count(&ops, "Cons"), count(&ops, "Eq"), calls(&ops)), (4, 1, 1), "{ops}");
+    let assigned = "(define two (case-lambda [(a) (list 'one a)] [(a b) (list 'two a b)]))
+                    (define (f x y) (two x y))
+                    (define before (f 1 2))
+                    (set! two (lambda args (cons 'new args)))
+                    (list before (f 1 2) (two 3))";
+    assert_eq!(module_in(&mut arena, "assigned", &[assigned]), Ok(Ok("((two 1 2) (new 1 2) (new 3))".into())));
+    // An assigned procedure exports no clauses, so another module calls whatever the variable holds.
+    let exported = "(provide two swap!) (define two (case-lambda [(a) 'one] [(a b) 'two])) (define (swap!) (set! two (lambda args 'new)))";
+    module_in(&mut arena, "exported", &[exported]).unwrap().unwrap();
+    assert_eq!(module_in(&mut arena, "exported-user", &["(require exported) (define a (two 1 2)) (swap!) (list a (two 1 2))"]), Ok(Ok("(two new)".into())));
+    // A clause can call its own procedure, and a `case-lambda` that a macro makes works as before.
+    let recursive = "(define len (case-lambda [(xs) (len xs 0)] [(xs n) (if (null? xs) n (len (cdr xs) (+ n 1)))]))
+                     (define-syntax two-ways (syntax-rules () ((_ a b) (case-lambda [() a] [(x) b]))))
+                     (define made (two-ways 'none 'one))
+                     (list (len '(a b c)) (made) (made 1))";
+    assert_eq!(module_in(&mut arena, "recursive", &[recursive]), Ok(Ok("(3 none one)".into())));
+    // A clause too big for a template does not keep a small clause from being inlined. A call that runs the big one stays a call.
+    let big = (0..60).fold("a".to_string(), |sum, _| format!("(+ b {sum})"));
+    module_in(&mut arena, "mixed", &[&format!("(provide mixed) (define mixed (case-lambda [(a) (- a 1)] [(a b) {big}]))")]).unwrap().unwrap();
+    let ops = closure_ops(&mut arena, "mixed-user", "(require mixed) (define (f x) (mixed x)) (define (g x y) (mixed x y))");
+    assert_eq!((count(&ops, "AddImm"), calls(&ops)), (1, 1), "{ops}");
+    assert_eq!(module_in(&mut arena, "mixed-result", &["(require mixed) (list (mixed 5) (mixed 1 2))"]), Ok(Ok("(4 121)".into())));
+}
+
 #[test]
 fn calls_of_the_module_s_own_procedures_are_inlined() {
     let mut arena = arena();

@@ -158,13 +158,10 @@ pub struct Lambda<'gc> {
 }
 
 /// A `case-lambda` expression in the [`Core`] AST: a procedure with several clauses. A call runs the first clause that takes the number of arguments
-/// of the call. A call with a number that no clause takes is an arity error.
+/// of the call. A call with a number that no clause takes is an arity error. A `case-lambda` without clauses refuses every call.
 ///
-/// A clause is a lambda without optional parameters. The compiler makes one procedure of all the clauses. The procedure takes as many arguments as the
-/// widest clause, and the code at its start goes to the clause for the number that it got.
-///
-/// A clause can have any number of parameters. If the widest clause does not fit the parameter registers of a frame, the procedure takes its
-/// arguments as a list instead, counts them, and applies the clause. That is slower, and its arity error does not say which numbers it takes.
+/// A clause is a lambda without optional parameters. The compiler makes one procedure with a clause for each clause. The VM picks the clause
+/// when the call enters the procedure. The compiler picks it when it knows the number of arguments of a call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaseLambda<'gc> {
     /// A unique identifier, as [`Lambda::id`]. Each clause has an identifier of its own too.

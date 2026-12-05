@@ -39,7 +39,7 @@ use crate::Prim;
 use crate::Var;
 use crate::hash::{HashMap, HashSet};
 use crate::ir::Supply;
-use crate::ir::l0::{Callee, Fun, Function, Id, L0, Node, Span};
+use crate::ir::l0::{Callee, Clause, Id, L0, Node, Span};
 
 /// Turns each call of `call/cc` with a lambda into a block where it can. Inner calls are turned first, so an outer call sees their
 /// bodies.
@@ -55,13 +55,12 @@ pub fn run(form: &mut Form<'_, '_, '_>) {
     let mut blocks = Vec::new();
     let mut escapes = HashSet::default();
     for id in form.tree.deep(form.root) {
-        if let Some(fun) = escaping(form.tree, id, &listed) {
-            blocks.push((id, fun));
-            escapes.insert(form.tree[form.tree[fun].params][0]);
+        if let Some(function) = escaping(form.tree, id, &listed) {
+            blocks.push((id, function));
+            escapes.insert(form.tree[function.params][0]);
         }
     }
-    for &(at, fun) in blocks.iter().rev() {
-        let function = form.tree[fun];
+    for &(at, function) in blocks.iter().rev() {
         let escape = form.tree[function.params][0];
         let exits = Exits { own: escape, outer: &escapes };
         let breaking = breaking(form.tree, function.body, exits);
@@ -118,9 +117,9 @@ fn captures(request: Request) -> bool {
     matches!(request, Request::CallCc | Request::CallEc | Request::CallOneShot)
 }
 
-/// Returns the lambda of `id` if `id` passes a lambda of one plain parameter to `call/cc`. `listed` holds the calls of imports that
+/// Returns the clause of the lambda of `id` if `id` passes a lambda of one clause with one plain parameter to `call/cc`. `listed` holds the calls of imports that
 /// only pass their argument to `call/cc`.
-fn escaping<'id>(tree: &L0<'id, '_>, id: Id<'id>, listed: &HashSet<Id<'id>>) -> Option<Fun<'id>> {
+fn escaping<'id>(tree: &L0<'id, '_>, id: Id<'id>, listed: &HashSet<Id<'id>>) -> Option<Clause<'id>> {
     let args = match tree[id] {
         Node::Intrinsic(Prim::Request(request), args) if captures(request) => args,
         Node::App(_, args) if listed.contains(&id) => args,
@@ -128,11 +127,11 @@ fn escaping<'id>(tree: &L0<'id, '_>, id: Id<'id>, listed: &HashSet<Id<'id>>) -> 
     };
     let &[arg] = &tree[args] else { return None };
     let Node::Lambda(fun) = tree[arg] else { return None };
-    let function = tree[fun];
-    if tree[function.params].len() != 1 || function.optional != 0 || function.refused != 0 || function.rest.is_some() {
+    let function = tree.single(fun)?;
+    if tree[function.params].len() != 1 || function.optional != 0 || function.rest.is_some() {
         return None;
     }
-    Some(fun)
+    Some(function)
 }
 
 /// Returns the nodes in `body` that hold a call of a continuation of `exits`, lambdas included.
@@ -272,7 +271,9 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
         for &(var, init) in &self.tree[binds] {
             self.members.insert(var, (group, way));
             if let Node::Lambda(fun) = self.tree[init] {
-                todo.push((self.tree[fun].body, Spot::Statement(way)));
+                for clause in &self.tree[self.tree[fun].clauses] {
+                    todo.push((clause.body, Spot::Statement(way)));
+                }
             }
         }
     }
@@ -407,7 +408,11 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
                         todo.push((call, spot.value()));
                     }
                 }
-                Node::Lambda(fun) => todo.push((tree[fun].body, Spot::Lambda)),
+                Node::Lambda(fun) => {
+                    for clause in &tree[tree[fun].clauses] {
+                        todo.push((clause.body, Spot::Lambda));
+                    }
+                }
                 _ => tree.children(id, |child| todo.push((child, spot.value()))),
             }
         }
@@ -420,11 +425,11 @@ fn first_lambda<'id>(tree: &L0<'id, '_>, binds: Span<'id, (Var, Id<'id>)>) -> Op
     let mut first = None;
     for &(_, init) in &tree[binds] {
         let Node::Lambda(fun) = tree[init] else { return None };
-        let function = tree[fun];
-        if function.optional != 0 || function.refused != 0 || function.rest.is_some() {
+        let clause = tree.single(fun)?;
+        if clause.optional != 0 || clause.rest.is_some() {
             return None;
         }
-        first = first.or(Some(function.id));
+        first = first.or(Some(tree[fun].id));
     }
     first
 }
@@ -501,7 +506,9 @@ impl<'id> Rewrite<'_, 'id, '_> {
     fn carry(&self, binds: Span<'id, (Var, Id<'id>)>, exit: Exit, guards: u32, todo: &mut Vec<(Id<'id>, Exit, u32)>) {
         for &(_, init) in &self.tree[binds] {
             if let Node::Lambda(fun) = self.tree[init] {
-                todo.push((self.tree[fun].body, exit, guards));
+                for clause in &self.tree[self.tree[fun].clauses] {
+                    todo.push((clause.body, exit, guards));
+                }
             }
         }
     }
@@ -529,7 +536,7 @@ impl<'id> Rewrite<'_, 'id, '_> {
         let join = self.supply.fresh_var();
         let params = self.tree.list([var]);
         let lambda = self.supply.fresh_lambda();
-        let fun = self.tree.function(Function { id: lambda, optional: 0, refused: 0, params, rest: None, body: rest });
+        let fun = self.tree.lambda(lambda, Clause { optional: 0, params, rest: None, body: rest });
         let code = self.tree.add(Node::Lambda(fun));
         let joined = self.tree.list([(join, code)]);
         let mut node = Node::Let(joined, init);

@@ -477,3 +477,60 @@ fn steps_that_end_when_due_keep_collection_incremental() {
     });
     assert_eq!(len, 10_000);
 }
+
+#[test]
+fn a_step_fails_once_live_data_leaves_a_full_collection_too_little_room() {
+    let limit = 4 << 20;
+    let mut arena = Arena::new(limit, 1);
+    // Every step keeps what it allocates. Once the live list nearly fills the heap, a forced full collection frees nothing, and the
+    // step fails instead of starting another such collection a few allocations later.
+    let mut steps = 0;
+    let failed = loop {
+        steps += 1;
+        let step = arena.step(|mc| {
+            while !mc.step_due() {
+                let list = pair(mc, Value::NULL, mc.root(0)).unwrap();
+                mc.set_root(0, list);
+            }
+        });
+        if step.is_err() || steps > 100_000 {
+            break step.is_err();
+        }
+    };
+    assert!(failed, "{steps} steps, {:?} collections", arena.collections());
+    // The heap was nearly full when the step failed, and few full collections ran before it.
+    assert!(arena.live_bytes() > limit / 2, "{} live of {limit}", arena.live_bytes());
+    assert!(arena.collections().0 < 100, "{:?} collections", arena.collections());
+    // Each further step fails too, before its body runs, until the host drops the list. Then a step runs again.
+    assert_eq!(arena.step(|_| panic!("a starved arena runs no step")), Err(OutOfMemory));
+    arena.mutate(|mc| mc.set_root(0, Value::NULL));
+    assert_eq!(arena.step(|mc| pair(mc, Value::NULL, Value::NULL).map(drop)), Ok(Ok(())));
+}
+
+#[test]
+fn a_heap_three_quarters_full_of_live_data_keeps_running() {
+    let limit = 4 << 20;
+    let mut arena = Arena::new(limit, 1);
+    // About three quarters of the room past the reserve is a live list. The steps below make garbage only.
+    arena.mutate(|mc| {
+        for _ in 0..(limit - limit / 16) * 3 / 4 / 24 {
+            let list = pair(mc, Value::NULL, mc.root(0)).unwrap();
+            mc.set_root(0, list);
+        }
+    });
+    let mut made = 0;
+    while made < 8 * limit {
+        let n = arena
+            .step(|mc| {
+                let mut n = 0;
+                while !mc.step_due() {
+                    pair(mc, Value::NULL, Value::NULL).unwrap();
+                    n += 1;
+                }
+                n
+            })
+            .unwrap();
+        made += n * 24 + 24;
+    }
+    assert!(arena.collections().0 > 1, "{:?} collections", arena.collections());
+}

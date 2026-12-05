@@ -78,10 +78,13 @@ pub(crate) struct Function<'a, 'gc> {
     /// The formal parameter values. The caller may omit up to the last `optional` parameters.
     pub(crate) params: Vec<'a, Val>,
     pub(crate) optional: u32,
-    /// The argument counts that the function refuses although `optional` allows them, as in `Shape::refused` of the VM. A function made from a `case-lambda` has them.
-    pub(crate) refused: u16,
     /// The rest parameter holding any surplus arguments as a Scheme list, or `None` if absent.
     pub(crate) rest: Option<Val>,
+    /// The functions of the later clauses of the procedure, as indices into [`Program::functions`]. This function is the first
+    /// clause. The procedure's bytecode holds the code of every clause, in order.
+    pub(crate) more: Vec<'a, u32>,
+    /// Whether the procedure has no clauses and refuses every call. Its body is never run.
+    pub(crate) takes_none: bool,
     /// The number of upvalues captured by closures of this function.
     pub(crate) upvalues: u32,
     /// The basic blocks forming the function's control flow graph.
@@ -287,24 +290,70 @@ impl End<'_, '_> {
 /// Each function is lowered independently by its own [`Builder`]. Closures are lowered in a stack-oriented,
 /// bottom-up order, with nested closure functions emitted ahead of the functions enclosing them.
 pub(crate) fn lower<'a, 'id, 'gc>(arena: &'a Arena, mc: &Mutation<'gc>, tree: &L4<'id, 'gc>, root: Id<'id>) -> Result<Program<'a, 'gc>, CompileError> {
-    let top = Formals { params: &[], optional: 0, refused: 0, rest: None };
-    let mut stack = vec![Builder::new(arena, mc, tree, None, top, 0, root)];
+    let top = Formals { params: &[], optional: 0, rest: None };
+    let mut stack = vec![(Builder::new(arena, mc, tree, None, top, 0, root), None)];
     let mut functions = std::vec::Vec::new();
     loop {
-        let builder = stack.last_mut().expect("lowering until the code is done");
+        let (builder, _) = stack.last_mut().expect("lowering until the code is done");
         if let Some((fun, upvalues)) = builder.run()? {
-            let clos = tree[fun];
-            let formals = Formals { params: &tree[clos.params], optional: clos.optional, refused: clos.refused, rest: clos.rest };
-            stack.push(Builder::new(arena, mc, tree, Some(clos.id), formals, upvalues, clos.body));
+            let count = tree[tree[fun].clauses].len();
+            if count == 0 {
+                let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
+                functions.push(refusing(arena, tree[fun].id));
+                builder.give(index);
+                continue;
+            }
+            // The later clauses are lowered first, so the first clause can list them.
+            let clauses = Clauses { fun, upvalues, clause: count - 1, more: std::vec::Vec::with_capacity(count - 1) };
+            stack.push((clause_builder(arena, mc, tree, &clauses), Some(clauses)));
             continue;
         }
+        let (builder, clauses) = stack.pop().expect("lowered");
+        let mut function = builder.finish();
         let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
-        functions.push(stack.pop().expect("lowered").finish());
+        if let Some(mut clauses) = clauses {
+            if clauses.clause > 0 {
+                functions.push(function);
+                clauses.more.push(index);
+                clauses.clause -= 1;
+                stack.push((clause_builder(arena, mc, tree, &clauses), Some(clauses)));
+                continue;
+            }
+            function.more = clauses.more.into_iter().rev().collect_in(arena);
+        }
+        functions.push(function);
         match stack.last_mut() {
-            Some(parent) => parent.give(index),
+            Some((parent, _)) => parent.give(index),
             None => return Ok(Program { functions: functions.into_iter().collect_in(arena) }),
         }
     }
+}
+
+/// The clauses of a procedure that [`lower`] is lowering: the clause being lowered, and the functions of the later clauses lowered so far,
+/// last clause first.
+struct Clauses<'id> {
+    fun: Fun<'id>,
+    upvalues: u32,
+    clause: usize,
+    more: std::vec::Vec<u32>,
+}
+
+/// Returns the builder of the clause of `clauses` that is lowered next.
+fn clause_builder<'a, 't, 'id, 'gc>(arena: &'a Arena, mc: &'t Mutation<'gc>, tree: &'t L4<'id, 'gc>, clauses: &Clauses<'id>) -> Builder<'a, 't, 'id, 'gc> {
+    let clause = tree[tree[clauses.fun].clauses][clauses.clause];
+    let formals = Formals { params: &tree[clause.params], optional: clause.optional, rest: clause.rest };
+    Builder::new(arena, mc, tree, Some(tree[clauses.fun].id), formals, clauses.upvalues, clause.body)
+}
+
+/// Returns the function of a procedure without clauses, which has lambda ID `id`. Its body returns `#<void>`, but no call runs it.
+fn refusing<'a, 'gc>(arena: &'a Arena, id: u32) -> Function<'a, 'gc> {
+    let (this, void) = (Val(0), Val(1));
+    let mut insts = arena.vec();
+    insts.push(Inst::Const(void, Value::VOID));
+    let block = BlockData { params: arena.vec(), insts, sites: vec![0], end: End::Return(void), end_site: 0, guard: None };
+    let mut blocks = arena.vec();
+    blocks.push(block);
+    Function { id: Some(id), this, params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: true, upvalues: 0, blocks, values: 2, guards: arena.vec() }
 }
 
 /// Validates that `program` is well-formed, panicking on verification failure in debug builds.
@@ -319,7 +368,6 @@ pub(crate) fn check(program: &Program<'_, '_>) {
 struct Formals<'a> {
     params: &'a [Var],
     optional: u32,
-    refused: u16,
     rest: Option<Var>,
 }
 
@@ -367,7 +415,6 @@ struct Builder<'a, 't, 'id, 'gc> {
     id: Option<u32>,
     params: Vec<'a, Val>,
     optional: u32,
-    refused: u16,
     rest: Option<Val>,
     upvalues: u32,
     blocks: std::vec::Vec<Building<'a, 'gc>>,
@@ -599,7 +646,6 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             id,
             params: arena.vec(),
             optional: formals.optional,
-            refused: formals.refused,
             rest: None,
             upvalues,
             blocks: vec![Building { params: arena.vec(), insts: arena.vec(), sites: std::vec::Vec::new(), end: None, end_site: 0, guard: None }],
@@ -635,9 +681,9 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             end_site: block.end_site,
             guard: block.guard,
         });
-        let (id, this, params, optional, refused, rest, upvalues) = (self.id, self.this, self.params, self.optional, self.refused, self.rest, self.upvalues);
+        let (id, this, params, optional, rest, upvalues) = (self.id, self.this, self.params, self.optional, self.rest, self.upvalues);
         let guards = self.guards.into_iter().collect_in(self.arena);
-        Function { id, this, params, optional, refused, rest, upvalues, blocks: blocks.collect_in(self.arena), values: self.next, guards }
+        Function { id, this, params, optional, rest, more: self.arena.vec(), takes_none: false, upvalues, blocks: blocks.collect_in(self.arena), values: self.next, guards }
     }
 
     /// Drives lowering until the function is complete, or until compilation pauses because the code
@@ -1446,6 +1492,13 @@ pub(crate) fn verify(program: &Program<'_, '_>) -> Result<(), String> {
     let mut made = vec![0usize; functions.len()];
     for (i, function) in functions.iter().enumerate() {
         verify_function(function, &functions[..i]).map_err(|error| format!("function {i}: {error}"))?;
+        // The first clause of a procedure makes the functions of its later clauses part of its code.
+        for &clause in &function.more {
+            if clause as usize >= i {
+                return Err(format!("function {i} has a later clause {clause} that comes after it"));
+            }
+            made[clause as usize] += 1;
+        }
         for block in &function.blocks {
             for inst in &block.insts {
                 if let Inst::Closures { codes, .. } = inst {
@@ -1811,6 +1864,11 @@ impl<'a, 'gc> Function<'a, 'gc> {
             Some(id) => write!(formatter, "function {id}")?,
             None => write!(formatter, "function")?,
         }
+        if self.takes_none {
+            return writeln!(formatter, " takes no arguments");
+        }
+        // The later clauses are printed right after the first.
+        nested.extend(self.more.iter().map(|&clause| &functions[clause as usize]));
         let required = self.params.len() - self.optional as usize;
         write!(formatter, " ({}", Vals(&self.params[..required]))?;
         for param in &self.params[required..] {

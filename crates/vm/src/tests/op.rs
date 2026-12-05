@@ -131,7 +131,7 @@ fn malformed_bytecode_faults() {
 fn code<'gc>(mc: &Mutation<'gc>, captures: &[Capture]) -> Value<'gc> {
     let ops = mc.frozen(Box::from([Op::Return { src: 0 }])).unwrap();
     let empty = Vectors::new(mc).immutable_from_slice(&[]).unwrap().value(mc);
-    Value::object(mc, objects::Bytecode::new(mc, ops, empty, mc.frozen(Box::from(captures)).unwrap(), 0, None, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None).unwrap())
+    Value::object(mc, objects::Bytecode::new(mc, ops, empty, mc.frozen(Box::from(captures)).unwrap(), 0, None, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None, None).unwrap())
 }
 
 #[test]
@@ -837,4 +837,24 @@ fn string_comparisons_spend_fuel_for_what_they_compare() {
         let mut fuel = Fuel { run: 3, rest: 0 };
         assert_eq!(Intrinsic::StringEq.run(mc, &[long, other], &mut fuel), Err(Fault::OutOfFuel));
     });
+}
+
+#[test]
+fn the_jump_table_of_clauses_picks_the_first_that_takes_a_count() {
+    fn picked(arities: &[i64], count: u64) -> Option<u32> {
+        let list: Vec<Clause> = arities.iter().enumerate().map(|(index, &arity)| Clause { arity, pc: index as u32 * 10 }).collect();
+        Clauses::new(list.into_boxed_slice()).of_count(count).map(|clause| clause.pc)
+    }
+    // `[(a) ...] [(a b c) ...]`: 0, 2 and 4 arguments run no clause.
+    let exact = [1, 3];
+    assert_eq!((0..5).map(|count| picked(&exact, count)).collect::<Vec<_>>(), [None, Some(0), None, Some(10), None]);
+    // `[(a . more) ...] [(a b) ...]`: the rest clause comes first, so it runs for two arguments as well.
+    assert_eq!(picked(&[-2, 2], 2), Some(0));
+    // `[(a b) ...] [(a . more) ...]`: past the end of the table every count runs the rest clause.
+    let rest = [2, -2];
+    assert_eq!((0..4).map(|count| picked(&rest, count)).collect::<Vec<_>>(), [None, Some(10), Some(0), Some(10)]);
+    assert_eq!(picked(&rest, 1_000_000), Some(10));
+    assert_eq!(picked(&rest, u64::MAX), Some(10));
+    // Without a rest clause, a count past the widest clause runs none.
+    assert_eq!(picked(&exact, 1_000_000), None);
 }

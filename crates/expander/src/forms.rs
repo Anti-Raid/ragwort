@@ -228,11 +228,9 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
     /// Returns the first step of expanding the `case-lambda` form `stx`, whose clauses are `clauses`. A clause is `(formals body ...)`. It is expanded
     /// as the language's lambda with those formals and that body: `lambda` is the identifier of the language's lambda form.
     ///
-    /// The result is a [`Core::CaseLambda`]. A clause whose formals have a default or a keyword is an error.
+    /// The result is a [`Core::CaseLambda`]. A clause whose formals have a default or a keyword is an error. A `case-lambda` without clauses
+    /// is a procedure that refuses every call.
     fn case_lambda(&mut self, stx: Stx, clauses: Vec<Stx>, lambda: Stx) -> Result<Ex<'a, 'gc, Self>, ExpandError> {
-        if clauses.is_empty() {
-            return Err(self.error(ExpandErrorKind::BadSyntax, stx));
-        }
         let mut lambdas = Vec::with_capacity(clauses.len());
         for &clause in &clauses {
             let parts = self.proper(clause)?;

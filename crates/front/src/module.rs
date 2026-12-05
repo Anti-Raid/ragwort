@@ -182,7 +182,7 @@ pub const INTERFACE: Kind = Kind { save: save_interface, read: read_interface, s
 
 /// Type shape hash for [`Interface`], updated whenever the binary wire format of any interface type changes.
 const SHAPE: u64 = {
-    let shapes = [Interface::SHAPE, Forward::SHAPE, Export::SHAPE, StructDef::SHAPE, Field::SHAPE, Inline::SHAPE, Template::SHAPE, Prim::SHAPE, crate::SlotOp::SHAPE];
+    let shapes = [Interface::SHAPE, Forward::SHAPE, Export::SHAPE, StructDef::SHAPE, Field::SHAPE, Inline::SHAPE, InlineClause::SHAPE, Template::SHAPE, Prim::SHAPE, crate::SlotOp::SHAPE];
     let (mut shape, mut i) = (0, 0);
     while i < shapes.len() {
         shape = mix(shape, shapes[i]);
@@ -573,24 +573,35 @@ impl<L: Copy> RequireSpec<L> {
 /// Inline expansion template for an exported procedure. Represents a lambda body whose constants are immediate values,
 /// and whose variable references are restricted to parameters, local `let` bindings, and immutable module slots whose
 /// values can be constant-quoted at inline sites. Inlined bodies invoke intrinsics, requests, or procedure values.
+///
+/// A template has a clause for each clause of the procedure. A lambda has one. A call is expanded from the first clause that takes its
+/// number of arguments, as the procedure would run that clause.
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 pub struct Inline {
+    /// The clauses, in the order that a call tries them.
+    clauses: Box<[InlineClause]>,
+    /// The file that defines the procedure and the line where its definition starts, if known. Error reports show both for calls inlined from this template.
+    origin: Option<(Box<str>, u32)>,
+    /// The slots of the module variables that the body reads, without duplicates. A call is inlined only while all of them are defined.
+    slots: Box<[u32]>,
+    /// Whether a body holds local procedures. See [`Inline::unfolds`].
+    procedures: bool,
+}
+
+/// One clause of an [`Inline`] template.
+#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+struct InlineClause {
     params: u32,
     /// The number of trailing optional parameters that callers may omit, which default to unsupplied values.
     optional: u32,
     rest: bool,
     /// The number of local variables bound in the template body, allocated freshly for each inlined call site.
     locals: u32,
-    body: Template,
+    /// The body, or `None` if the clause cannot be inlined. A call that runs such a clause stays a call.
+    body: Option<Template>,
     /// Indicates whether every parameter is referenced exactly once and in evaluation order prior to any other side effects,
     /// allowing argument expressions to be directly substituted without introducing temporary variables.
     linear: bool,
-    /// The file that defines the procedure and the line where its definition starts, if known. Error reports show both for calls inlined from this template.
-    origin: Option<(Box<str>, u32)>,
-    /// The slots of the module variables that the body reads, without duplicates. A call is inlined only while all of them are defined.
-    slots: Box<[u32]>,
-    /// Whether the body holds local procedures. See [`Inline::unfolds`].
-    procedures: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
@@ -738,7 +749,8 @@ pub enum Operand {
 }
 
 impl Inline {
-    /// Builds an [`Inline`] template from the lowered lambda `fun`. Returns `None` if the body is too large, or if it contains a form that a template cannot hold. `at` is the position of the lambda's definition.
+    /// Builds an [`Inline`] template from the lowered lambda `fun`. A clause whose body is too large, or contains a form that a template
+    /// cannot hold, gets no body. Returns `None` if no clause has one. `at` is the position of the lambda's definition.
     ///
     /// The template is built after lowering. By then calls of imports are expanded, calls of the module's struct and keyword procedures are resolved, and each default value is a `let` around the body.
     ///
@@ -758,13 +770,20 @@ impl Inline {
         plain: &HashMap<Id<'id>, Id<'id>>,
         builder: Option<&ModuleBuilder<'gc>>,
     ) -> Option<(Self, bool)> {
-        let fun = tree[fun];
-        let params: Vec<Var> = tree[fun.params].iter().copied().chain(fun.rest).collect();
-        let (mut left, mut locals) = (MAX_INLINE, Vec::new());
         let lines = Lines { mc, sites, source: at.map(|at| at.source), traced: Cell::new(false), builder, thunks: RefCell::new(Vec::new()) };
-        let body = Template::of(tree, fun.body, &params, &mut locals, &mut left, &lines, plain)?;
-        let (params, locals) = (u32::try_from(tree[fun.params].len()).ok()?, u32::try_from(locals.len()).ok()?);
-        let template = Self::new(params, fun.optional, fun.rest.is_some(), locals, body).defined_at(mc, at);
+        let mut clauses = Vec::with_capacity(tree[tree[fun].clauses].len());
+        for clause in &tree[tree[fun].clauses] {
+            let params: Vec<Var> = tree[clause.params].iter().copied().chain(clause.rest).collect();
+            let (mut left, mut locals) = (MAX_INLINE, Vec::new());
+            let body = Template::of(tree, clause.body, &params, &mut locals, &mut left, &lines, plain);
+            let count = u32::try_from(tree[clause.params].len()).ok()?;
+            let locals = u32::try_from(locals.len()).ok()?;
+            clauses.push(InlineClause::new(count, clause.optional, clause.rest.is_some(), locals, body));
+        }
+        if clauses.iter().all(|clause| clause.body.is_none()) {
+            return None;
+        }
+        let template = Self::of_clauses(clauses).defined_at(mc, at);
         Some((template, !lines.traced.get()))
     }
 
@@ -791,7 +810,8 @@ impl Inline {
         fn simple(part: &Template) -> bool {
             matches!(part, Template::Param(_) | Template::Immediate(_) | Template::Text(_) | Template::Symbol(_) | Template::Keyword(_) | Template::Slot(_))
         }
-        match &self.body {
+        let [InlineClause { body: Some(body), .. }] = &self.clauses[..] else { return false };
+        match body {
             Template::Prim(Prim::Request(Request::Raise), ..) => true,
             Template::Prim(_, args, _) | Template::Apply(_, args, _) => args.iter().all(simple),
             _ => false,
@@ -800,7 +820,7 @@ impl Inline {
 
     /// Returns whether the template of `fun` could be a wrapper. This is cheaper than building it. A wrapper's body is one operation.
     pub(crate) fn may_wrap<'id>(tree: &L0<'id, '_>, fun: Fun<'id>) -> bool {
-        matches!(tree[tree[fun].body], Node::Intrinsic(..) | Node::ApplyIntrinsic(..))
+        tree.single(fun).is_some_and(|clause| matches!(tree[clause.body], Node::Intrinsic(..) | Node::ApplyIntrinsic(..)))
     }
 
     /// Constructs an [`Inline`] template for a procedure with `params` parameters that delegates directly to `intrinsic` with `operands` (e.g. struct getters/setters/constructors).
@@ -812,27 +832,21 @@ impl Inline {
                 Operand::Index(index) => Template::Immediate(Value::fixnum(i64::from(index)).and_then(Value::immediate).expect("an index is a fixnum")),
             }
         }
-        Self::new(params, 0, false, 0, Template::Prim(Prim::Intrinsic(intrinsic), operands.iter().map(operand).collect(), 0))
+        let body = Template::Prim(Prim::Intrinsic(intrinsic), operands.iter().map(operand).collect(), 0);
+        Self::of_clauses(vec![InlineClause::new(params, 0, false, 0, Some(body))])
     }
 
-    fn new(params: u32, optional: u32, rest: bool, locals: u32, body: Template) -> Self {
-        let mut events = Vec::new();
-        body.events(&mut events);
-        let uses: Vec<u32> = events.iter().filter_map(|event| if let Event::Param(param) = *event {
-            Some(param)
-        } else {
-            None
-        }).collect();
-        let last_use = events.iter().rposition(|event| matches!(event, Event::Param(_)));
-        let first_other = events.iter().position(|event| *event == Event::Other);
-        let in_order = uses.iter().copied().eq(0..params + u32::from(rest));
-        let linear = in_order && last_use.zip(first_other).is_none_or(|(used, other)| used < other);
+    /// Returns the template with `clauses`.
+    fn of_clauses(clauses: Vec<InlineClause>) -> Self {
         let mut slots = Vec::new();
-        body.slots(&mut slots);
+        let mut procedures = false;
+        for body in clauses.iter().filter_map(|clause| clause.body.as_ref()) {
+            body.slots(&mut slots);
+            procedures |= body.has_procedures();
+        }
         slots.sort_unstable();
         slots.dedup();
-        let procedures = body.has_procedures();
-        Self { params, optional, rest, locals, body, linear, origin: None, slots: slots.into(), procedures }
+        Self { clauses: clauses.into(), origin: None, slots: slots.into(), procedures }
     }
 
     /// Returns an iterator over all module slot indices referenced by the inline template.
@@ -843,9 +857,11 @@ impl Inline {
     /// Returns the request that the template applies to its one parameter, if that is all the procedure does. The template of
     /// `call/cc` is such a template.
     pub(crate) fn request(&self) -> Option<Request> {
-        match &self.body {
-            Template::Prim(Prim::Request(request), args, _) if self.params == 1 && !self.rest && matches!(args.as_slice(), [Template::Param(0)]) => Some(*request),
-            _ => None,
+        let [InlineClause { params: 1, rest: false, body: Some(Template::Prim(Prim::Request(request), args, _)), .. }] = &self.clauses[..] else { return None };
+        if matches!(args.as_slice(), [Template::Param(0)]) {
+            Some(*request)
+        } else {
+            None
         }
     }
 
@@ -855,18 +871,61 @@ impl Inline {
         self.procedures
     }
 
+    /// Returns the clause that a call with `count` arguments runs: the first one that takes them.
+    fn clause(&self, count: usize) -> Option<&InlineClause> {
+        self.clauses.iter().find(|clause| clause.takes(count))
+    }
+
     pub fn takes(&self, count: usize) -> bool {
+        self.clause(count).is_some()
+    }
+
+    /// Determines whether a call with `count` arguments can be inlined: the clause that the call runs has a body, and any rest-argument
+    /// list that it builds does not exceed `MAX_REST`.
+    pub fn inlines(&self, count: usize) -> bool {
+        self.clause(count).is_some_and(|clause| clause.inlines(count))
+    }
+
+    /// Expands the clause that a call with arguments `args` runs, and builds the result with `target`. The call is one that the template
+    /// [`inlines`](Self::inlines).
+    pub(crate) fn expand<'gc, T: Target<'gc>>(&self, target: &mut T, args: Vec<T::Expr>) -> T::Expr {
+        let clause = self.clause(args.len()).expect("a template expands only a call that it inlines");
+        clause.expand(target, args)
+    }
+}
+
+impl InlineClause {
+    fn new(params: u32, optional: u32, rest: bool, locals: u32, body: Option<Template>) -> Self {
+        let mut events = Vec::new();
+        if let Some(body) = &body {
+            body.events(&mut events);
+        }
+        let uses: Vec<u32> = events.iter().filter_map(|event| if let Event::Param(param) = *event {
+            Some(param)
+        } else {
+            None
+        }).collect();
+        let last_use = events.iter().rposition(|event| matches!(event, Event::Param(_)));
+        let first_other = events.iter().position(|event| *event == Event::Other);
+        let in_order = uses.iter().copied().eq(0..params + u32::from(rest));
+        let linear = in_order && last_use.zip(first_other).is_none_or(|(used, other)| used < other);
+        Self { params, optional, rest, locals, body, linear }
+    }
+
+    fn takes(&self, count: usize) -> bool {
         count >= (self.params - self.optional) as usize && (self.rest || count <= self.params as usize)
     }
 
-    /// Determines whether a call with `count` arguments can be inlined: checks arity compatibility and verifies that any rest-argument list does not exceed `MAX_REST`.
-    pub fn inlines(&self, count: usize) -> bool {
+    /// Returns whether a call with `count` arguments that runs this clause can be inlined: the clause has a body, and any rest-argument
+    /// list that it builds does not exceed `MAX_REST`.
+    fn inlines(&self, count: usize) -> bool {
         let rest = count.saturating_sub(self.params as usize);
-        self.takes(count) && (!self.rest || rest <= MAX_REST || !self.body.uses_list(self.params, rest))
+        self.body.as_ref().is_some_and(|body| self.takes(count) && (!self.rest || rest <= MAX_REST || !body.uses_list(self.params, rest)))
     }
 
-    /// Expands the template for a call with arguments `args`, and builds the result with `target`. Extra arguments go to the rest parameter: they are spread into the operation that takes them, or gathered into a list.
-    pub(crate) fn expand<'gc, T: Target<'gc>>(&self, target: &mut T, mut args: Vec<T::Expr>) -> T::Expr {
+    /// Expands the clause for a call with arguments `args`, and builds the result with `target`. Extra arguments go to the rest parameter: they are spread into the operation that takes them, or gathered into a list.
+    fn expand<'gc, T: Target<'gc>>(&self, target: &mut T, mut args: Vec<T::Expr>) -> T::Expr {
+        let body = self.body.as_ref().expect("a template expands only a clause with a body");
         while args.len() < self.params as usize {
             args.push(target.quote(Value::UNSUPPLIED));
         }
@@ -886,7 +945,7 @@ impl Inline {
         let mut cx = Instance { params: held, rest: None, list: None, locals };
         let mut inner = None;
         if self.rest {
-            let list_uses = self.body.list_uses(self.params, rest.len());
+            let list_uses = body.list_uses(self.params, rest.len());
             cx.rest = Some(rest);
             if list_uses > 0 {
                 // Construct the rest list once from individual arguments. If referenced at only a single site, instantiate it at the use site to avoid constructing unused lists on alternate code branches.
@@ -908,7 +967,7 @@ impl Inline {
                 }
             }
         }
-        let mut body = self.body.build(target, &mut cx, self.params);
+        let mut body = body.build(target, &mut cx, self.params);
         // Wrap the body in a `Let` binding for the rest list, located inside the scope of the rest argument temporaries.
         if let Some(list) = inner {
             body = target.bind(vec![list], body);
@@ -1052,8 +1111,8 @@ impl Template {
                 for &(_, init) in &tree[binds] {
                     *left = left.checked_sub(1)?;
                     let Node::Lambda(fun) = tree[init] else { return None };
-                    let function = tree[fun];
-                    if function.optional != 0 || function.rest.is_some() || function.refused != 0 {
+                    let function = tree.single(fun)?;
+                    if function.optional != 0 || function.rest.is_some() {
                         return None;
                     }
                     let first = u32::try_from(locals.len()).ok()?;
@@ -1082,7 +1141,7 @@ impl Template {
     /// looking at more than `left` nodes, since a template bigger than that is not built.
     fn thunk<'id>(tree: &L0<'id, '_>, var: Var, value: Id<'id>, body: Id<'id>, left: usize) -> Option<Thunk<'id>> {
         let Node::Lambda(fun) = tree[value] else { return None };
-        let function = tree[fun];
+        let function = tree.single(fun)?;
         if !tree[function.params].is_empty() || function.rest.is_some() {
             return None;
         }

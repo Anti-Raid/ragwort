@@ -20,9 +20,9 @@ use ragwort_types::string::Strings;
 use ragwort_types::table::Tables;
 use ragwort_types::vector::Vectors;
 use ragwort_vm::frame::{self, ARGS, MAX_PARAMS, Shape};
-use ragwort_vm::objects::{self, Bytecode, BytecodeFields, Closure, GuardTable, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
+use ragwort_vm::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
 use ragwort_vm::report::{Line, Scope, Table};
-use ragwort_vm::{Capture, Compare, GuardRange, HostDef, Intrinsic, Op, Request};
+use ragwort_vm::{Capture, Clause, Clauses, Compare, GuardRange, HostDef, Intrinsic, Op, Request};
 
 use crate::allocate::{self, LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
@@ -43,11 +43,12 @@ pub(crate) struct Emitted<'gc> {
 
 pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, program: &Program<'_, 'gc>, names: &Origins<'gc>) -> Result<Emitted<'gc>, CompileError> {
     let mut module = Module { mc, owner, names, lines: Vec::new(), items: Vec::new(), item_index: HashMap::default(), constants: Vec::new(), index: HashMap::default(), codes: Vec::new(), pending: Vec::new(), stored: Vec::new() };
-    let code = module.function(program.root(), &[])?;
+    let root = u32::try_from(program.functions.len() - 1).map_err(|_| CompileError::TooManyConstants)?;
+    let code = module.function(program, root, &[])?;
     // Only the top level's stores are kept. The stores of the functions inside it are recorded as they are emitted below.
     let stored_at = std::mem::take(&mut module.stored);
     while let Some(Pending { slot, function, captures, closure }) = module.pending.pop() {
-        let bytecode = module.function(&program.functions[function as usize], &captures)?;
+        let bytecode = module.function(program, function, &captures)?;
         let value = if closure {
             Value::object(mc, Closure::new(mc, Some(bytecode), 0, Value::VOID)?)
         } else {
@@ -198,10 +199,70 @@ impl<'a, 'gc> Module<'a, 'gc> {
 
     /// Emits bytecode for function `function`, fusing 1- and 2-argument intrinsic tests into conditional branches
     /// unless jump targets exceed the 16-bit signed branch offset limit.
-    fn function(&mut self, function: &Function<'_, 'gc>, captures: &[Capture]) -> Result<Gc<'gc, Bytecode>, CompileError> {
-        let (constants, codes, pending) = (self.constants.len(), self.codes.len(), self.pending.len());
-        if let Some(code) = self.attempt(function, captures, true)? {
-            return Ok(code);
+    /// Emits the bytecode of the procedure whose first clause is function `index` of `program`. The code of each clause follows the code
+    /// of the clause before it. A procedure with several clauses gets a table of where each starts.
+    fn function(&mut self, program: &Program<'_, 'gc>, index: u32, captures: &[Capture]) -> Result<Gc<'gc, Bytecode>, CompileError> {
+        let function = &program.functions[index as usize];
+        let mut clauses = vec![function];
+        clauses.extend(function.more.iter().map(|&clause| &program.functions[clause as usize]));
+        let mut arities = Vec::with_capacity(clauses.len());
+        for &clause in &clauses {
+            arities.push(arity_of(clause)?);
+        }
+        // Every clause finds the link where the widest clause has it.
+        let link = frame::link_slot_of_clauses(arities.iter().copied());
+        let lines_start = self.lines.len();
+        let mut code = Emitting::default();
+        for (&clause, &arity) in clauses.iter().zip(&arities) {
+            let pc = u32::try_from(code.ops.len()).map_err(|_| CompileError::TooManyConstants)?;
+            self.clause(clause, link, &mut code)?;
+            code.table.push(Clause { arity, pc });
+        }
+        let mc = self.mc;
+        // A function without a lambda ID is the code of a top-level form. Its name is `Value::VOID`, so that an error traceback can tell it apart from a procedure.
+        let described = function.id.map(|id| self.names.get(id)).unwrap_or_default();
+        let name = match function.id {
+            Some(_) => described.name.unwrap_or(Value::FALSE),
+            None => Value::VOID,
+        };
+        let (source, start) = described.at.map_or((Value::FALSE, 0), |at| (at.source, at.offset));
+        let (lines_start, lines_len) = (lines_start as u32, (self.lines.len() - lines_start) as u32);
+        // Each hint remembers a few places where its instruction found its key, all unused at first. It also holds the key. The owner tokens
+        // of the dot instructions follow the hints. Owner number `n` is in slot `n` counted from the end, as `Op::DotRefHinted` reads it.
+        let hints = if code.hint_keys.is_empty() {
+            None
+        } else {
+            let len = HINT_SLOTS * code.hint_keys.len() + code.owners.len();
+            let hints = Hints::new(mc, len, Value::FALSE)?;
+            for (number, &key) in code.hint_keys.iter().enumerate() {
+                hints.items(mc).set(mc, HINT_SLOTS * number + HINT_KEY, key);
+            }
+            for (number, &owner) in code.owners.iter().enumerate() {
+                hints.items(mc).set(mc, len - 1 - number, owner);
+            }
+            Some(hints)
+        };
+        let guards = if code.ranges.is_empty() {
+            None
+        } else {
+            Some(GuardTable::new(mc, mc.frozen(code.ranges.into_boxed_slice())?)?)
+        };
+        let table = if code.table.len() > 1 {
+            Some(ClauseTable::new(mc, mc.frozen(Clauses::new(code.table.into_boxed_slice()))?)?)
+        } else {
+            None
+        };
+        let bytecode = Bytecode::new(mc, mc.frozen(Box::from(code.ops))?, Value::VOID, mc.frozen(Box::from(captures))?, arities[0], self.owner, name, source, start, Value::FALSE, lines_start, lines_len, hints, guards, table)?;
+        self.codes.push(bytecode);
+        Ok(bytecode)
+    }
+
+    /// Emits the code of `function`, a clause of a procedure, after the code of the clauses before it in `code`. The frame's link is at
+    /// register `link`.
+    fn clause(&mut self, function: &Function<'_, 'gc>, link: u8, code: &mut Emitting<'gc>) -> Result<(), CompileError> {
+        let (constants, pending) = (self.constants.len(), self.pending.len());
+        if self.attempt(function, link, true, code)? {
+            return Ok(());
         }
         for constant in self.constants.drain(constants..) {
             let bits = constant.to_bits();
@@ -209,24 +270,20 @@ impl<'a, 'gc> Module<'a, 'gc> {
                 self.index.remove(&bits);
             }
         }
-        self.codes.truncate(codes);
         self.pending.truncate(pending);
-        Ok(self.attempt(function, captures, false)?.expect("without fused branches every jump has an i32 offset"))
+        let emitted = self.attempt(function, link, false, code)?;
+        assert!(emitted, "without fused branches every jump has an i32 offset");
+        Ok(())
     }
 
-    fn attempt(&mut self, function: &Function<'_, 'gc>, captures: &[Capture], near: bool) -> Result<Option<Gc<'gc, Bytecode>>, CompileError> {
-        let (count, optional) = (function.params.len() as u64, u64::from(function.optional));
-        let shape = Shape { required: count - optional, optional, rest: function.rest.is_some(), refused: function.refused };
-        // Optional parameters must reside in frame registers; reject parameter shapes exceeding `MAX_PARAMS`.
-        if optional > 0 && shape.slots() > u64::from(MAX_PARAMS) {
-            return Err(CompileError::TooManyRegisters);
-        }
-        let arity = shape.encode().ok_or(CompileError::TooManyRegisters)?;
+    /// Emits the code of `function` into `code`, as [`Module::clause`] says. Returns `false`, and changes nothing in `code`, if a fused
+    /// branch of `near` code cannot reach its target.
+    fn attempt(&mut self, function: &Function<'_, 'gc>, link: u8, near: bool, code: &mut Emitting<'gc>) -> Result<bool, CompileError> {
         // Scratch arena for intra-function compiler data structures, deallocated immediately after function emission.
         let scratch = Arena::new();
         let arena = &scratch;
-        let selected = select::select(arena, function, near);
-        let places = allocate::allocate(arena, &selected, frame::link_slot(arity));
+        let selected = select::select(arena, function, near, (code.hint_keys.len(), code.owners.len()));
+        let places = allocate::allocate(arena, &selected, link);
         let mut emitter = Emitter {
             module: self,
             arena,
@@ -333,51 +390,57 @@ impl<'a, 'gc> Module<'a, 'gc> {
                 Op::Jump { offset: jump } | Op::JumpIfFalse { offset: jump, .. } => *jump = offset,
                 Op::BranchIntrinsic1 { offset: jump, .. } | Op::BranchIntrinsic2 { offset: jump, .. } | Op::BranchCmp { offset: jump, .. } | Op::BranchCmpImm { offset: jump, .. } | Op::LoopNext { offset: jump, .. } | Op::LoopNextImm { offset: jump, .. } => match i16::try_from(offset) {
                     Ok(offset) => *jump = offset,
-                    Err(_) => return Ok(None),
+                    Err(_) => return Ok(false),
                 },
                 _ => unreachable!("only jumps go to blocks"),
             }
         }
-        let mc = self.mc;
-        // A function without a lambda ID is the code of a top-level form. Its name is `Value::VOID`, so that an error traceback can tell it apart from a procedure.
-        let described = function.id.map(|id| self.names.get(id)).unwrap_or_default();
-        let name = match function.id {
-            Some(_) => described.name.unwrap_or(Value::FALSE),
-            None => Value::VOID,
-        };
-        let (source, start) = described.at.map_or((Value::FALSE, 0), |at| (at.source, at.offset));
-        let lines_start = self.lines.len();
+        // The clause's code starts where the code of the clauses before it ends, so its positions move by that much.
+        let offset = code.ops.len();
+        // A later clause may start with ops that have no position, such as its prologue. A row without a position at its start keeps them
+        // out of the last range of the clause before it.
+        if offset > 0 && sited.first().is_none_or(|&(pc, _)| pc != 0) {
+            self.lines.push(Line { pc: offset as u32, source: u32::MAX, offset: 0, inlined: 0 });
+        }
         for (pc, site) in sited {
             // A row without a position ends the range of the row before it.
-            let (source, offset, inlined) = self.located(site).unwrap_or((u32::MAX, 0, 0));
-            self.lines.push(Line { pc: pc as u32, source, offset, inlined });
+            let (source, at, inlined) = self.located(site).unwrap_or((u32::MAX, 0, 0));
+            self.lines.push(Line { pc: (offset + pc) as u32, source, offset: at, inlined });
         }
-        let (lines_start, lines_len) = (lines_start as u32, (self.lines.len() - lines_start) as u32);
-        // Each hint remembers a few places where its instruction found its key, all unused at first. It also holds the key. The owner tokens
-        // of the dot instructions follow the hints. Owner number `n` is in slot `n` counted from the end, as `Op::DotRefHinted` reads it.
-        let hints = if hint_keys.is_empty() {
-            None
-        } else {
-            let len = HINT_SLOTS * hint_keys.len() + owners.len();
-            let hints = Hints::new(mc, len, Value::FALSE)?;
-            for (number, &key) in hint_keys.iter().enumerate() {
-                hints.items(mc).set(mc, HINT_SLOTS * number + HINT_KEY, key);
-            }
-            for (number, &owner) in owners.iter().enumerate() {
-                hints.items(mc).set(mc, len - 1 - number, owner);
-            }
-            Some(hints)
-        };
-        let ranges = guard_ranges(function, &selected.order, &starts, ops.len(), &places);
-        let guards = if ranges.is_empty() {
-            None
-        } else {
-            Some(GuardTable::new(mc, mc.frozen(ranges.into_boxed_slice())?)?)
-        };
-        let code = Bytecode::new(mc, mc.frozen(Box::from(ops))?, Value::VOID, mc.frozen(Box::from(captures))?, arity, self.owner, name, source, start, Value::FALSE, lines_start, lines_len, hints, guards)?;
-        self.codes.push(code);
-        Ok(Some(code))
+        code.hint_keys.extend_from_slice(hint_keys);
+        code.owners.extend_from_slice(owners);
+        for range in guard_ranges(function, &selected.order, &starts, ops.len(), &places) {
+            let moved = offset as u32;
+            code.ranges.push(GuardRange { start: range.start + moved, end: range.end + moved, handler: range.handler + moved, ..range });
+        }
+        code.ops.extend(ops);
+        Ok(true)
     }
+}
+
+/// The code of the clauses of a procedure that [`Module::function`] emitted so far.
+#[derive(Default)]
+struct Emitting<'gc> {
+    ops: Vec<Op>,
+    hint_keys: Vec<Value<'gc>>,
+    owners: Vec<Value<'gc>>,
+    ranges: Vec<GuardRange>,
+    /// The arity of each clause, and where its code starts.
+    table: Vec<Clause>,
+}
+
+/// Returns the encoded arity of `function`, a clause of a procedure.
+fn arity_of(function: &Function<'_, '_>) -> Result<i64, CompileError> {
+    if function.takes_none {
+        return Ok(Shape::NONE);
+    }
+    let (count, optional) = (function.params.len() as u64, u64::from(function.optional));
+    let shape = Shape { required: count - optional, optional, rest: function.rest.is_some() };
+    // Optional parameters must reside in frame registers; reject parameter shapes exceeding `MAX_PARAMS`.
+    if optional > 0 && shape.slots() > u64::from(MAX_PARAMS) {
+        return Err(CompileError::TooManyRegisters);
+    }
+    shape.encode().ok_or(CompileError::TooManyRegisters)
 }
 
 /// Returns the guard table of `function`: for each guard, the runs of emitted instructions of the blocks in its body. `order` is the

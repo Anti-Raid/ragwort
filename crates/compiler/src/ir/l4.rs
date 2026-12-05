@@ -42,7 +42,7 @@ language! {
         Intrinsic(prim: Prim, args: Span<'id, Id<'id>>),
         ApplyIntrinsic(prim: Prim, args: Span<'id, Id<'id>>),
     }
-    functions closures: Closure<'id>, Fun, closure, body body;
+    functions closures: Closure<'id>, Fun, closure, clauses clauses: Clause<'id>;
     lists { ids: Id<'id>, binds: Bind<'id>, joins: JoinCode<'id>, groups: (Var, Fun<'id>), vars: Var, captures: UpvalSource }
     leaves { Value<'gc>, VarRef, Var, Prim, bool, u32 }
 }
@@ -66,7 +66,11 @@ impl<'id, 'gc> Children<'id, 'gc> for Bind<'id> {
 impl<'id, 'gc> Bodies<'id, 'gc> for Bind<'id> {
     fn bodies(self, tree: &L4<'id, 'gc>, visit: &mut impl FnMut(Id<'id>)) {
         if let Bind::Fix(group) = self {
-            tree[group].iter().for_each(|&(_, fun)| visit(tree[fun].body));
+            for &(_, fun) in &tree[group] {
+                for clause in &tree[tree[fun].clauses] {
+                    visit(clause.body);
+                }
+            }
         }
     }
 }
@@ -92,14 +96,35 @@ impl<'id, 'gc> Bodies<'id, 'gc> for JoinCode<'id> {
 /// A closure with an explicit capture list and no implicit free variables.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Closure<'id> {
+    /// Distinguishes this lambda from every other in the expression being compiled.
     pub(crate) id: u32,
-    pub(crate) optional: u32,
-    /// The argument counts that the function refuses although `optional` allows them, as in `Shape::refused` of the VM. A function made from a `case-lambda` has them.
-    pub(crate) refused: u16,
-    pub(crate) params: Span<'id, Var>,
-    pub(crate) rest: Option<Var>,
+    /// The clauses of the function. A call runs the first one that takes its number of arguments. A lambda has one clause, and a
+    /// `case-lambda` has one for each of its clauses.
+    pub(crate) clauses: Span<'id, Clause<'id>>,
+    /// Where each upvalue of the closure comes from. The clauses share them.
     pub(crate) captures: Span<'id, UpvalSource>,
+}
+
+/// A clause of a [`Closure`]: its parameters and its body.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clause<'id> {
+    /// Number of trailing entries in `params` that a call may omit.
+    pub(crate) optional: u32,
+    pub(crate) params: Span<'id, Var>,
+    /// Receives the arguments past `params` as a list, if any.
+    pub(crate) rest: Option<Var>,
     pub(crate) body: Id<'id>,
+}
+
+impl<'id, 'gc> L4<'id, 'gc> {
+    /// Returns the clause of `fun`, if it has exactly one.
+    #[allow(dead_code)]
+    pub(crate) fn single(&self, fun: Fun<'id>) -> Option<Clause<'id>> {
+        match self[self[fun].clauses] {
+            [clause] => Some(clause),
+            _ => None,
+        }
+    }
 }
 
 impl<'id, 'gc> L4<'id, 'gc> {
@@ -185,19 +210,22 @@ impl<'id, 'gc> L4<'id, 'gc> {
                             return Err(format!("{fun:?} captures {src:?}, which isn't in scope"));
                         }
                     }
-                    let params = &self[clos.params];
-                    if clos.optional as usize > params.len() {
-                        return Err(format!("{fun:?} has more optional parameters than parameters"));
-                    }
-                    let mut inner = Scope { upvalues: count(self[clos.captures].len()), closure: true, ..Scope::default() };
-                    for &var in params.iter().chain(&clos.rest) {
-                        if !bound.insert(var) {
-                            return Err(format!("{var:?} is bound twice"));
+                    // Each clause is checked in a scope of its own, with the closure's upvalues.
+                    for clause in &self[clos.clauses] {
+                        let params = &self[clause.params];
+                        if clause.optional as usize > params.len() {
+                            return Err(format!("{fun:?} has more optional parameters than parameters"));
                         }
-                        inner.locals.insert(var);
+                        let mut inner = Scope { upvalues: count(self[clos.captures].len()), closure: true, ..Scope::default() };
+                        for &var in params.iter().chain(&clause.rest) {
+                            if !bound.insert(var) {
+                                return Err(format!("{var:?} is bound twice"));
+                            }
+                            inner.locals.insert(var);
+                        }
+                        scopes.push(inner);
+                        todo.extend([Task::Leave, Task::Expr(clause.body)]);
                     }
-                    scopes.push(inner);
-                    todo.extend([Task::Leave, Task::Expr(clos.body)]);
                 }
                 Task::Expr(id) => {
                     if std::mem::replace(&mut owned[id.0 as usize], true) {

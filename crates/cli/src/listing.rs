@@ -17,7 +17,8 @@ use ragwort_printer_scheme::{Mode, to_string};
 use ragwort_types::constant::Constants;
 use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_vm::Op;
-use ragwort_vm::objects::{Bytecode, BytecodeFields, Closure, ClosureFields};
+use ragwort_vm::frame::Shape;
+use ragwort_vm::objects::{Bytecode, BytecodeFields, ClauseTableFields, Closure, ClosureFields};
 
 /// The maximum length, in bytes, of the text shown for a constant.
 const LIMIT: usize = 200;
@@ -65,9 +66,22 @@ pub fn list<'gc>(mc: &Mutation<'gc>, name: &str, thunks: &[Value<'gc>], out: &mu
     }
 }
 
+/// Returns the encoded arity `arity` as the listing prints it. A procedure without clauses takes no number of arguments.
+fn arity_text(arity: i64) -> String {
+    if arity == Shape::NONE {
+        return "none".into();
+    }
+    arity.to_string()
+}
+
 fn function<'gc>(mc: &Mutation<'gc>, number: usize, code: Gc<'gc, Bytecode>, functions: &mut Functions<'gc>, out: &mut String) {
     let captured = code.captures(mc).map_or(0, |captures| captures.len());
-    let _ = writeln!(out, "    fn{number}: arity {}, {captured} captured", code.arity(mc));
+    let _ = writeln!(out, "    fn{number}: arity {}, {captured} captured", arity_text(code.arity(mc)));
+    if let Some(clauses) = code.clauses(mc).and_then(|table| table.clauses(mc)) {
+        for clause in clauses.list() {
+            let _ = writeln!(out, "      clause: arity {} at {}", clause.arity, clause.pc);
+        }
+    }
     fn constant<'gc>(mc: &Mutation<'gc>, constants: Option<Constants<'gc>>, functions: &mut Functions<'gc>, index: u32) -> String {
         match constants.and_then(|constants| constants.get(mc, index)) {
             Some(value) => functions.constant(mc, value),

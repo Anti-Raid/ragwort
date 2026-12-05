@@ -41,10 +41,20 @@ objects! {
         hints: Member<Hints>,
         /// The runs of instructions that guards cover, or none if the code has no guard.
         guards: Member<GuardTable>,
+        /// The clauses of a procedure that a `case-lambda` made, or none for a procedure with one clause. See [`ClauseTable`].
+        clauses: Member<ClauseTable>,
     }
     /// The runs of instructions of one [`Bytecode`] that guards cover, ordered by their first instruction. The runs do not overlap. An
     /// instruction is in the run of the innermost guard around it.
     pub struct GuardTable { ranges: Frozen<std::boxed::Box<[crate::GuardRange]>> }
+    /// The clauses of one [`Bytecode`], in the order they are tried. A call runs the first clause that takes its number of arguments.
+    ///
+    /// The first clause starts at instruction 0, and its arity is the arity of the code. So a call that the first clause takes is
+    /// entered as any other call, and only a call that it refuses looks at this table. The frame's link is past the parameters of
+    /// the widest clause. See [`frame::link_slot_of_code`](crate::frame::link_slot_of_code).
+    ///
+    /// A procedure that a `case-lambda` without clauses made has no table. Its arity is [`Shape::NONE`](crate::frame::Shape::NONE).
+    pub struct ClauseTable { clauses: Frozen<crate::Clauses> }
     /// The hints of the hinted table instructions of one [`Bytecode`]. Each instruction has [`HINT_WAYS`] places where it found its key before, the most recent first. A place is two slots:
     ///
     /// - The shape of the table in which the key was found, or `#f` if that table had no shape.

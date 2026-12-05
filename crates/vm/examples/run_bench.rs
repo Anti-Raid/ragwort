@@ -151,7 +151,7 @@ fn time(name: &str, ops: &'static [Op], callee: Callee, n: i64, runs: usize) {
     }
     fn closure<'gc>(mc: &Mutation<'gc>, owner: Gc<'gc, Module>, ops: &'static [Op], constants: Value<'gc>) -> Value<'gc> {
         let captures = mc.frozen(Box::from([])).expect("alloc");
-        let code = Bytecode::new(mc, mc.frozen(Box::from(ops)).expect("alloc"), constants, captures, 1, Some(owner), Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None).expect("alloc");
+        let code = Bytecode::new(mc, mc.frozen(Box::from(ops)).expect("alloc"), constants, captures, 1, Some(owner), Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None, None).expect("alloc");
         Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID).expect("alloc"))
     }
     let mut arena = Arena::new(1 << 28, 0);

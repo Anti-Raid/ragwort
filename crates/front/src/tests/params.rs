@@ -17,7 +17,6 @@ fn kind(node: Node<'_, '_>) -> &'static str {
     match node {
         Node::OptionalLambda(..) => "optional",
         Node::KeywordApp(..) => "keyword call",
-        Node::Case(..) => "case",
         Node::Lambda(..) => "lambda",
         Node::Intrinsic(Prim::Request(Request::KeywordApply), _) => "keyword-apply",
         Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeKeywordProcedure), _) => "keyword procedure",
@@ -87,7 +86,7 @@ fn lower_keeps_the_forms_and_params_expands_them() {
     }
     let kinds_of_let = kinds(by_let);
     assert!(kinds_of_let.after.contains(&"keyword-apply"), "{:?}", kinds_of_let.after);
-    // `(case-lambda [(x) x] [(x y) y])` becomes one lambda that calls the lambda of each clause.
+    // `(case-lambda [(x) x] [(x y) y])` is one lambda with two clauses, which the pass keeps.
     fn case<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
         let one = Lambda { id: 1, optional: 0, params: vec![Var(1)], rest: None, body: Box::new(local(1)), name: None, at: None };
         let two = Lambda { id: 2, optional: 0, params: vec![Var(2), Var(3)], rest: None, body: Box::new(local(3)), name: None, at: None };
@@ -95,7 +94,6 @@ fn lower_keeps_the_forms_and_params_expands_them() {
     }
     let kinds_of_case = kinds(case);
     let shapes: Vec<&str> = kinds_of_case.before.iter().copied().filter(|&kind| kind != "other").collect();
-    assert_eq!(shapes, ["case", "lambda", "lambda"]);
-    assert!(!kinds_of_case.after.contains(&"case"), "{:?}", kinds_of_case.after);
-    assert_eq!(kinds_of_case.after.iter().filter(|&&kind| kind == "lambda").count(), 3);
+    assert_eq!(shapes, ["lambda"]);
+    assert_eq!(kinds_of_case.before, kinds_of_case.after);
 }

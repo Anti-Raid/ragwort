@@ -62,8 +62,33 @@ fn a_call_that_no_clause_takes_is_an_arity_error() {
 }
 
 #[test]
+fn a_later_clause_runs_in_a_frame_of_its_own() {
+    // A traceback names the procedure and the line in the clause that ran.
+    let text = "(define f (case-lambda\n  [(a) (+ 1 (car a))]\n  [(a b)\n   (+ 1 (car b))]))\n(define (outer x) (+ 1 (f 1 x)))\n(guard (e (#t (error-object-traceback e)))\n  (outer 5))";
+    // `outer` is inlined into the guard's body, so its entry has the line of the call.
+    assert_eq!(eval(text), "((f #f 4) (outer #f 7) (#f #f 7))");
+    // `debug/info` reads the frame of a later clause.
+    let info = "(define g (case-lambda [(a) 0] [(a b) (call-with-values (lambda () (debug/info 2 \"nl\")) list)]))
+                (define call #f)
+                (set! call (lambda (f . a) (let ((r (apply f a))) r)))";
+    assert_eq!(eval(&format!("{info} (call g 1 2)")), "(\"g\" 1)");
+    // The body of a coroutine runs the clause that takes the arguments of its first resume.
+    let body = "(define body (case-lambda [() 'none] [(a) (list 'one a (co/yield a))] [(a b) 'two]))";
+    let resumed = format!("{body} (define co (make-coroutine body)) (list (co/resume co 5) (co/resume co 6) (co/resume (make-coroutine body)))");
+    assert_eq!(eval(&resumed), "(5 (one 5 6) none)");
+}
+
+#[test]
+fn a_case_lambda_without_clauses_refuses_every_call() {
+    assert_eq!(eval("(procedure? (case-lambda))"), "#t");
+    assert_eq!(raised("((case-lambda))"), "wrong number of arguments (takes no number of arguments, got 0)");
+    assert_eq!(raised("(define none (case-lambda)) (none 1)"), "none: wrong number of arguments (takes no number of arguments, got 1)");
+    assert_eq!(raised("(define none (case-lambda)) (apply none '(1 2))"), "none: wrong number of arguments (takes no number of arguments, got 2)");
+    assert_eq!(eval("(define none (case-lambda)) (guard (e (#t (error-object-kind e))) (none))"), "arity");
+}
+
+#[test]
 fn a_case_lambda_that_is_not_one_is_reported() {
-    assert_eq!(error("(case-lambda)"), (ExpandErrorKind::BadSyntax, "(case-lambda)"));
     assert_eq!(error("(case-lambda [(a)])"), (ExpandErrorKind::BadSyntax, "[(a)]"));
     assert_eq!(error("(case-lambda [(a) a] 5)"), (ExpandErrorKind::BadSyntax, "5"));
     // A clause takes plain parameters and a rest parameter, and no default or keyword.
@@ -89,20 +114,56 @@ fn clauses_have_any_number_of_parameters() {
         let message = format!("f: wrong number of arguments (expected 0 or 16, got {count})");
         assert_eq!(raised(&format!("{spread} (f {})", many(count).1)), message);
     }
-    // A wider clause does not fit the registers. The procedure then counts its arguments itself.
+    // A wider clause does not fit the registers. Its arguments past the registers come as a list.
     let (twenty, numbers) = many(20);
     let wide = format!("(define g (case-lambda [(a) (list 'one a)] [({twenty}) (list p1 p17 p20)] [(a b c . more) (list 'more c more)]))");
     assert_eq!(eval(&format!("{wide} (list (g 1) (g {numbers}) (g 1 2 3) (g 1 2 3 4 5) (apply g '(7)))")), "((one 1) (1 17 20) (more 3 ()) (more 3 (4 5)) (one 7))");
     assert_eq!(eval(&format!("{wide} (g {} 21 22)", numbers)), "(more 3 (4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22))");
-    // Its arity error names it and the number that it got. It does not list the numbers that it takes.
-    assert_eq!(raised(&format!("{wide} (g 1 2)")), "g: wrong number of arguments (got 2)");
-    assert_eq!(raised(&format!("{wide} (g)")), "g: wrong number of arguments (got 0)");
-    assert_eq!(eval(&format!("{wide} (guard (e (#t (list (error-object-kind e) (error-object-who e)))) (g 1 2))")), "(arity #f)");
+    // Its arity error lists the numbers that it takes, as for any procedure.
+    assert_eq!(raised(&format!("{wide} (g 1 2)")), "g: wrong number of arguments (expected 1 or at least 3, got 2)");
+    assert_eq!(raised(&format!("{wide} (g)")), "g: wrong number of arguments (expected 1 or at least 3, got 0)");
     // A wide procedure with a rest clause and with captured variables.
     let (thirty, numbers) = many(30);
     let captured = format!("(define (make base) (case-lambda [({thirty} . more) (list base p30 more)] [() base]))
                             (define h (make 'kept))");
     assert_eq!(eval(&format!("{captured} (list (h) (h {numbers}) (h {numbers} 31))")), "(kept (kept 30 ()) (kept 30 (31)))");
     // The procedure was made by a call, so it has no name of its own.
-    assert_eq!(raised(&format!("{captured} (h 1 2 3)")), "wrong number of arguments (got 3)");
+    assert_eq!(raised(&format!("{captured} (h 1 2 3)")), "wrong number of arguments (expected 0 or at least 30, got 3)");
+}
+
+#[test]
+fn local_case_procedures_run_the_clause_of_each_call() {
+    // An internal definition that calls itself, a `let` binding, and a group whose members call each other.
+    let defined = "(define (total items) (define sum (case-lambda [(xs) (sum xs 0)] [(xs acc) (if (null? xs) acc (sum (cdr xs) (+ acc (car xs))))])) (sum items))";
+    assert_eq!(eval(&format!("{defined} (total '(1 2 3 4))")), "10");
+    let bound = "(let ([f (case-lambda [() 'none] [(a) (list 'one a)] [(a . more) (list 'more a more)])]) (list (f) (f 1) (f 1 2) (f 1 2 3)))";
+    assert_eq!(eval(bound), "(none (one 1) (more 1 (2)) (more 1 (2 3)))");
+    let group = "(letrec ([even (case-lambda [(n) (even n 'yes)] [(n tag) (if (= n 0) tag (odd (- n 1) tag))])]
+                          [odd (lambda (n tag) (if (= n 0) 'no (even (- n 1) tag)))])
+                   (list (even 10) (even 7) (even 4 'sure)))";
+    assert_eq!(eval(group), "(yes no sure)");
+    // A deep loop through a local clause does not grow the stack, and a refused count is still an arity error.
+    assert_eq!(eval("(let loop ([n 300000]) (define count (case-lambda [(n) (count n 0)] [(n acc) (if (= n 0) acc (count (- n 1) (+ acc 1)))])) (count n))"), "300000");
+    assert!(raised("(let ([f (case-lambda [(a) a] [(a b) b])]) (f 1 2 3))").contains("expected 1 or 2"), "{}", raised("(let ([f (case-lambda [(a) a] [(a b) b])]) (f 1 2 3))"));
+}
+
+#[test]
+fn each_later_clause_starts_a_row_of_the_line_table() {
+    use ragwort_vm::objects::{BytecodeFields, ClauseTableFields, Closure, ClosureFields, Sites, SitesFields};
+    // Rows map each instruction to the row at or before it. A clause whose first instructions have no position of their own must not
+    // take the last row of the clause before it.
+    let text = "(define f (case-lambda [(a) (car a)] [(a b) (let ([v (make-vector 3 a)]) (vector-ref v b))] [(a b c) (list 'x a b c)])) f";
+    arena().mutate(|mc| {
+        let mut value = Value::VOID;
+        for thunk in load_text(mc, text).unwrap() {
+            value = run(mc, thunk).unwrap();
+        }
+        let code = value.downcast::<Closure>(mc).unwrap().code(mc).unwrap();
+        let clauses = code.clauses(mc).unwrap().clauses(mc).unwrap();
+        let table = code.sites(mc).downcast::<Sites>(mc).unwrap().table(mc).unwrap();
+        let rows = &table.lines[code.lines_start(mc) as usize..][..code.lines_len(mc) as usize];
+        for clause in &clauses.list()[1..] {
+            assert!(rows.iter().any(|row| row.pc == clause.pc), "{rows:?} {clauses:?}");
+        }
+    });
 }

@@ -4,8 +4,7 @@
 //! A call is kept as written. If its callee is a module variable or an import, the call is also listed as a [`Call`]. The
 //! [auxiliary passes](crate::auxopts) expand such calls from templates.
 //!
-//! `lower` keeps three forms as they are written: [`Node::OptionalLambda`], [`Node::KeywordApp`] and [`Node::Case`]. A checker
-//! reads them so. The `params` pass then expands them into plain nodes, before any other pass runs. A back end never sees them.
+//! `lower` keeps two forms as they are written: [`Node::OptionalLambda`] and [`Node::KeywordApp`]. A checker reads them so. The `params` pass then expands them into plain nodes, before any other pass runs. A back end never sees them.
 
 use ragwort_types::gc::Value;
 use ragwort_types::symbol::Keyword;
@@ -36,12 +35,10 @@ language! {
         OptionalLambda(fun: Fun<'id>, formals: Span<'id, Formal<'id, 'gc>>),
         /// A call with keyword arguments, in the order written. See [`Core::KeywordApp`](crate::Core::KeywordApp).
         KeywordApp(callee: Id<'id>, args: Span<'id, Labeled<'id, 'gc>>),
-        /// A `case-lambda`: its ID, and the [`Node::Lambda`] of each clause, as written. See [`Core::CaseLambda`](crate::Core::CaseLambda).
-        Case(id: u32, clauses: Span<'id, Id<'id>>),
         Intrinsic(prim: Prim, args: Span<'id, Id<'id>>),
         ApplyIntrinsic(prim: Prim, args: Span<'id, Id<'id>>),
     }
-    functions functions: Function<'id>, Fun, function, body body;
+    functions functions: Function<'id>, Fun, function, clauses clauses: Clause<'id>;
     lists { ids: Id<'id>, binds: (Var, Id<'id>), vars: Var, formals: Formal<'id, 'gc>, labeled: Labeled<'id, 'gc> }
     leaves { Value<'gc>, Var, Prim, bool, u32 }
 }
@@ -114,10 +111,32 @@ pub enum Callee<'gc> {
 pub struct Function<'id> {
     /// Distinguishes this lambda from every other in the expression being compiled.
     pub id: u32,
+    /// The clauses of the function. A call runs the first one that takes its number of arguments. A lambda has one clause, and a
+    /// `case-lambda` has one for each of its clauses.
+    pub clauses: Span<'id, Clause<'id>>,
+}
+
+impl<'id, 'gc> L0<'id, 'gc> {
+    /// Adds a function with the one clause `clause`, and returns it.
+    pub fn lambda(&mut self, id: u32, clause: Clause<'id>) -> Fun<'id> {
+        let clauses = self.list([clause]);
+        self.function(Function { id, clauses })
+    }
+
+    /// Returns the clause of `fun`, if it has exactly one.
+    pub fn single(&self, fun: Fun<'id>) -> Option<Clause<'id>> {
+        match self[self[fun].clauses] {
+            [clause] => Some(clause),
+            _ => None,
+        }
+    }
+}
+
+/// A clause of a [`Function`]: its parameters and its body.
+#[derive(Clone, Copy, Debug)]
+pub struct Clause<'id> {
     /// Number of trailing entries in `params` that a call may omit.
     pub optional: u32,
-    /// The argument counts that the function refuses although `optional` allows them, as in `Shape::refused` of the VM. A function made from a `case-lambda` has them.
-    pub refused: u16,
     pub params: Span<'id, Var>,
     /// Receives the arguments past `params` as a list, if any.
     pub rest: Option<Var>,

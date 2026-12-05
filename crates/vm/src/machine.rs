@@ -132,7 +132,8 @@ impl Machine {
     }
 
     /// Executes the task until it finishes, yields, exhausts its fuel, or pauses because a GC collection
-    /// step is due ([`Mutation::step_due`]). If previously paused on a yield or a deferred host call, it
+    /// step is due ([`Mutation::step_due`]). The run first pays fuel for the collector work done since the last run of any machine
+    /// in the arena ([`Mutation::take_collector_work`]): one unit for each 1,024 bytes of it. If previously paused on a yield or a deferred host call, it
     /// automatically resumes (with an empty value list or void, respectively). Returns
     /// `Err(Fault::Finished)` if called on an already completed machine.
     ///
@@ -157,9 +158,17 @@ impl Machine {
         let mut task = coroutine::current(mc, self.task.get(mc).expect("a machine runs in its own arena"));
         let mut regs = Regs { fp: self.fp, pc: self.pc, acc: task.acc(mc), values: task.values(mc), code: None };
         let mut fuel = Fuel { run: self.fuel, rest: 0 };
-        let outcome = match self.drive(mc, &mut task, &mut regs, &mut fuel) {
-            Ok(Outcome::Paused) if fuel.left() == 0 => Err(Fault::OutOfFuel),
-            outcome => outcome,
+        // The collections since the last run did work for the task. It pays for that work as it pays for copying text.
+        let collected = mc.take_collector_work(crate::equal::PER_FUEL as usize) as u64;
+        let outcome = match fuel.spend(collected) {
+            Err(fault) => {
+                fuel = Fuel { run: 0, rest: 0 };
+                Err(fault)
+            }
+            Ok(()) => match self.drive(mc, &mut task, &mut regs, &mut fuel) {
+                Ok(Outcome::Paused) if fuel.left() == 0 => Err(Fault::OutOfFuel),
+                outcome => outcome,
+            },
         };
         self.fuel = fuel.left();
         self.finished = matches!(outcome, Ok(Outcome::Done(_) | Outcome::Raised(_)) | Err(Fault::OutOfFuel));
@@ -848,14 +857,22 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::NotProcedure)?;
         // The outer loop independently checks whether a GC step is due, so fuel tracking is omitted here.
         let mut fuel = Fuel { run: 0, rest: 0 };
-        if let Err(fault) = bind(mc, frame, closure.code(mc).ok_or(Fault::Malformed)?.arity(mc), argc, rest, &mut fuel) {
-            if fault == Fault::Arity {
-                self.refused = Some(Refused::new(mc, frame.get(CLOSURE), argc, rest));
+        let code = closure.code(mc).ok_or(Fault::Malformed)?;
+        let bound = match frame::clauses_of(mc, code)? {
+            None => bind(mc, frame, code.arity(mc), argc, rest, &mut fuel).map(|()| 0),
+            Some(clauses) => run::bind_clause(mc, frame, clauses, argc, rest, &mut fuel),
+        };
+        let pc = match bound {
+            Ok(start) => start as usize,
+            Err(fault) => {
+                if fault == Fault::Arity {
+                    self.refused = Some(Refused::new(mc, frame.get(CLOSURE), argc, rest));
+                }
+                return Err(fault);
             }
-            return Err(fault);
-        }
+        };
         frame::set_link(mc, frame, link)?;
-        (self.regs.fp, self.regs.pc) = (fp, 0);
+        (self.regs.fp, self.regs.pc) = (fp, pc);
         Ok(())
     }
 }

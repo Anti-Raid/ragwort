@@ -42,7 +42,7 @@ pub(crate) fn analyze<'id>(tree: &L0<'id, '_>, root: Id<'id>) -> Result<Analysis
             Node::Let(binds, _) => lets.push(binds),
             Node::Letrec(binds, _) => letrecs.push(binds),
             Node::Lambda(fun) => lambdas.push(fun),
-            Node::OptionalLambda(..) | Node::KeywordApp(..) | Node::Case(..) => return Err(CompileError::Unexpanded),
+            Node::OptionalLambda(..) | Node::KeywordApp(..) => return Err(CompileError::Unexpanded),
             _ => {}
         }
     }
@@ -75,11 +75,11 @@ fn candidates<'id>(tree: &L0<'id, '_>, forms: impl Iterator<Item = Span<'id, (Va
         for &(var, init) in &tree[binds] {
             if let Node::Lambda(fun) = tree[init]
                 && !boxed.contains(&var)
+                && let Some(function) = tree.single(fun)
+                && function.optional == 0
+                && function.rest.is_none()
             {
-                let function = tree[fun];
-                if function.optional == 0 && function.rest.is_none() && function.refused == 0 {
-                    joins.insert(var, fun);
-                }
+                joins.insert(var, fun);
             }
         }
     }
@@ -146,7 +146,9 @@ fn demote<'id>(tree: &L0<'id, '_>, root: Id<'id>, joins: &mut HashMap<Var, Fun<'
                     match joins.get(&var) {
                         Some(&fun) => {
                             bound.insert(var, token);
-                            todo.push((tree[fun].body, token));
+                            for clause in &tree[tree[fun].clauses] {
+                                todo.push((clause.body, token));
+                            }
                         }
                         None => todo.push((init, tokens.fresh(0))),
                     }
@@ -157,7 +159,7 @@ fn demote<'id>(tree: &L0<'id, '_>, root: Id<'id>, joins: &mut HashMap<Var, Fun<'
                 if let Node::Ref(var) = tree[callee]
                     && let Some(&fun) = joins.get(&var)
                 {
-                    if bound.get(&var) != Some(&token) || tree[tree[fun].params].len() != tree[args].len() {
+                    if bound.get(&var) != Some(&token) || tree.single(fun).is_none_or(|clause| tree[clause.params].len() != tree[args].len()) {
                         demoted.push(var);
                     }
                 } else {
@@ -167,13 +169,17 @@ fn demote<'id>(tree: &L0<'id, '_>, root: Id<'id>, joins: &mut HashMap<Var, Fun<'
                     todo.push((arg, tokens.fresh(0)));
                 }
             }
-            Node::Lambda(fun) => todo.push((tree[fun].body, tokens.fresh(0))),
+            Node::Lambda(fun) => {
+                for clause in &tree[tree[fun].clauses] {
+                    todo.push((clause.body, tokens.fresh(0)));
+                }
+            }
             Node::Intrinsic(_, args) | Node::ApplyIntrinsic(_, args) => {
                 for &arg in tree[args].iter().rev() {
                     todo.push((arg, tokens.fresh(0)));
                 }
             }
-            Node::OptionalLambda(..) | Node::KeywordApp(..) | Node::Case(..) => {}
+            Node::OptionalLambda(..) | Node::KeywordApp(..) => {}
         }
     }
     let mut changed = false;
@@ -192,11 +198,12 @@ fn free_variables<'id>(tree: &L0<'id, '_>, lambdas: &[Fun<'id>], joins: &HashMap
         if join_funs.contains(&fun.index()) {
             continue;
         }
-        let function = tree[fun];
-        let mut bound: HashSet<Var> = tree[function.params].iter().copied().chain(function.rest).collect();
+        // The clauses share the closure, so its free variables are those of every clause.
+        let clauses = &tree[tree[fun].clauses];
+        let mut bound: HashSet<Var> = clauses.iter().flat_map(|clause| tree[clause.params].iter().copied().chain(clause.rest)).collect();
         let mut used = Vec::new();
         let mut seen = HashSet::default();
-        let mut todo = vec![function.body];
+        let mut todo: Vec<Id<'id>> = clauses.iter().map(|clause| clause.body).collect();
         while let Some(id) = todo.pop() {
             match tree[id] {
                 Node::Ref(var) | Node::Set(var, _) => {
@@ -212,8 +219,10 @@ fn free_variables<'id>(tree: &L0<'id, '_>, lambdas: &[Fun<'id>], joins: &HashMap
             }
             match tree[id] {
                 Node::Lambda(inner) if join_funs.contains(&inner.index()) => {
-                    bound.extend(tree[tree[inner].params].iter().copied());
-                    todo.push(tree[inner].body);
+                    for clause in &tree[tree[inner].clauses] {
+                        bound.extend(tree[clause.params].iter().copied());
+                        todo.push(clause.body);
+                    }
                 }
                 Node::Lambda(inner) => {
                     for &var in free.get(&inner.index()).into_iter().flatten() {

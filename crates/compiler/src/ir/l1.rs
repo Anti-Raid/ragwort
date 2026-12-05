@@ -29,7 +29,7 @@ language! {
         Intrinsic(prim: Prim, args: Span<'id, Id<'id>>),
         ApplyIntrinsic(prim: Prim, args: Span<'id, Id<'id>>),
     }
-    functions functions: Function<'id>, Fun, function, body body;
+    functions functions: Function<'id>, Fun, function, clauses clauses: Clause<'id>;
     lists { ids: Id<'id>, binds: (Var, Id<'id>), vars: Var }
     leaves { Value<'gc>, Var, Prim, bool, u32 }
 }
@@ -49,14 +49,36 @@ impl<'id, 'gc> Bodies<'id, 'gc> for (Var, Id<'id>) {
 pub(crate) struct Function<'id> {
     /// Distinguishes this lambda from every other in the expression being compiled.
     pub(crate) id: u32,
+    /// The clauses of the function. A call runs the first one that takes its number of arguments. A lambda has one clause, and a
+    /// `case-lambda` has one for each of its clauses.
+    pub(crate) clauses: Span<'id, Clause<'id>>,
+}
+
+/// A clause of a [`Function`]: its parameters and its body.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clause<'id> {
     /// Number of trailing entries in `params` that a call may omit.
     pub(crate) optional: u32,
-    /// The argument counts that the function refuses although `optional` allows them, as in `Shape::refused` of the VM. A function made from a `case-lambda` has them.
-    pub(crate) refused: u16,
     pub(crate) params: Span<'id, Var>,
     /// Receives the arguments past `params` as a list, if any.
     pub(crate) rest: Option<Var>,
     pub(crate) body: Id<'id>,
+}
+
+impl<'id, 'gc> L1<'id, 'gc> {
+    /// Returns the positional parameters and the rest parameter of every clause of `fun`.
+    pub(crate) fn params(&self, fun: Fun<'id>) -> impl Iterator<Item = Var> + '_ {
+        self[self[fun].clauses].iter().flat_map(move |clause| self[clause.params].iter().copied().chain(clause.rest))
+    }
+
+    /// Returns the clause of `fun`, if it has exactly one.
+    #[allow(dead_code)]
+    pub(crate) fn single(&self, fun: Fun<'id>) -> Option<Clause<'id>> {
+        match self[self[fun].clauses] {
+            [clause] => Some(clause),
+            _ => None,
+        }
+    }
 }
 
 /// Copies the `L0` form `from`, whose root is `root`, into the empty table `tree`, and returns the root's ID there. The nodes,
@@ -87,7 +109,7 @@ pub(crate) fn copy<'id, 'gc>(from: &L0<'_, 'gc>, root: l0::Id<'_>, tree: &mut L1
             l0::Node::Lambda(fun) => Node::Lambda(Fun(fun.index(), std::marker::PhantomData)),
             l0::Node::Intrinsic(prim, args) => Node::Intrinsic(prim, span(args)),
             l0::Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, span(args)),
-            l0::Node::OptionalLambda(..) | l0::Node::KeywordApp(..) | l0::Node::Case(..) => return Err(CompileError::Unexpanded),
+            l0::Node::OptionalLambda(..) | l0::Node::KeywordApp(..) => return Err(CompileError::Unexpanded),
         })
     }
     for &from_node in from.nodes() {
@@ -95,8 +117,11 @@ pub(crate) fn copy<'id, 'gc>(from: &L0<'_, 'gc>, root: l0::Id<'_>, tree: &mut L1
     }
     tree.sites.extend_from_slice(from.sites());
     for function in from.functions() {
-        let l0::Function { id: lambda, optional, refused, params, rest, body } = *function;
-        tree.functions.push(Function { id: lambda, optional, refused, params: span(params), rest, body: id(body) });
+        tree.functions.push(Function { id: function.id, clauses: span(function.clauses) });
+    }
+    for clause in from.items::<l0::Clause<'_>>() {
+        let l0::Clause { optional, params, rest, body } = *clause;
+        tree.clauses.push(Clause { optional, params: span(params), rest, body: id(body) });
     }
     for &item in from.items::<l0::Id<'_>>() {
         tree.ids.push(id(item));

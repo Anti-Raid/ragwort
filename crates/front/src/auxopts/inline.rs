@@ -13,7 +13,7 @@ use ragwort_vm::Intrinsic;
 
 use super::Form;
 use crate::hash::HashMap;
-use crate::ir::l0::{Callee, Function, Id, L0, Node, Span};
+use crate::ir::l0::{Callee, Clause, Id, L0, Node, Span};
 use crate::ir::{Sites, Supply};
 use crate::module::{Import, Inline, Target, Unit, interned};
 use crate::{CompileError, Place, Position, Prim, SlotOp, Var};
@@ -127,9 +127,9 @@ fn own_call<'id, 'gc>(form: &mut Form<'_, 'id, 'gc>, unit: &Unit<'_, 'gc>, at: I
 /// parameters that takes that many arguments. A call of it is then the same as a `let` of the bindings around the body.
 pub(super) fn plain_call<'id>(tree: &L0<'id, '_>, function: Id<'id>, args: &[Id<'id>]) -> Option<(Vec<(Var, Id<'id>)>, Id<'id>)> {
     let Node::Lambda(fun) = tree[function] else { return None };
-    let fun = tree[fun];
+    let fun = tree.single(fun)?;
     let params = &tree[fun.params];
-    if fun.optional != 0 || fun.refused != 0 || fun.rest.is_some() || params.len() != args.len() {
+    if fun.optional != 0 || fun.rest.is_some() || params.len() != args.len() {
         return None;
     }
     Some((params.iter().copied().zip(args.iter().copied()).collect(), fun.body))
@@ -372,7 +372,7 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
         for (var, params, procedure) in procedures {
             let id = self.supply.fresh_lambda();
             let params = self.tree.list(params);
-            let fun = self.tree.function(Function { id, optional: 0, refused: 0, params, rest: None, body: procedure });
+            let fun = self.tree.lambda(id, Clause { optional: 0, params, rest: None, body: procedure });
             binds.push((var, self.tree.add(Node::Lambda(fun))));
         }
         let binds = self.tree.list(binds);

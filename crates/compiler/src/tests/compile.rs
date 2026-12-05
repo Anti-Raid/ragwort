@@ -13,7 +13,7 @@ use ragwort_types::symbol::{Keyword, Symbols};
 use ragwort_types::syntax::SyntaxSpan;
 
 use super::*;
-use ragwort_front::{Arg, Core, Formal, GlobalError, Lambda, OptionalLambda, Place, structs};
+use ragwort_front::{Arg, CaseLambda, Core, Formal, GlobalError, Lambda, OptionalLambda, Place, structs};
 use crate::module::{BuildError, Description, Filter, Form, Import, Imports, Item, Locals, ModuleBuilder, ModuleError, NoModules, Provide, Require, RequireSpec, Unusable};
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
@@ -62,11 +62,29 @@ fn lambda<'gc>(params: &[u32], rest: Option<u32>, body: Core<'gc>) -> Core<'gc> 
     optional_lambda(params, 0, rest, body)
 }
 
+/// Returns a lambda ID distinct from every other test lambda.
+fn lambda_id() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Builds a lambda with `optional` trailing optional parameters.
 fn optional_lambda<'gc>(params: &[u32], optional: u32, rest: Option<u32>, body: Core<'gc>) -> Core<'gc> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    Core::Lambda(Lambda { id, params: params.iter().map(|&v| Var(v)).collect(), optional, rest: rest.map(Var), body: Box::new(body), name: None, at: None })
+    Core::Lambda(clause_with(params, optional, rest, body))
+}
+
+/// Builds the lambda of a clause.
+fn clause<'gc>(params: &[u32], rest: Option<u32>, body: Core<'gc>) -> Lambda<'gc> {
+    clause_with(params, 0, rest, body)
+}
+
+fn clause_with<'gc>(params: &[u32], optional: u32, rest: Option<u32>, body: Core<'gc>) -> Lambda<'gc> {
+    Lambda { id: lambda_id(), params: params.iter().map(|&v| Var(v)).collect(), optional, rest: rest.map(Var), body: Box::new(body), name: None, at: None }
+}
+
+/// Builds a `case-lambda` with `clauses`.
+fn case<'gc>(clauses: Vec<Lambda<'gc>>) -> Core<'gc> {
+    Core::CaseLambda(CaseLambda { id: lambda_id(), clauses, name: None, at: None })
 }
 
 fn app<'gc>(f: Core<'gc>, args: Vec<Core<'gc>>) -> Core<'gc> {
@@ -2591,4 +2609,61 @@ fn guard_handlers_read_values_that_spilled() {
         // The guard saves the `dynamic-wind` state with an instruction of its own.
         assert!(all_ops(mc, thunk).iter().any(|op| matches!(op, Op::LoadWinders { .. })));
     });
+}
+
+/// Counts the calls and the closures made in the ops of `thunk`.
+fn calls_and_closures(ops: &[Op]) -> (usize, usize) {
+    let calls = ops.iter().filter(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. })).count();
+    let closures = ops.iter().filter(|op| matches!(op, Op::NewClosure { .. })).count();
+    (calls, closures)
+}
+
+/// `(letrec ([count (case-lambda [(n) (count n 0)] [(n acc) (if (eq? n 0) acc (count (+ n -1) (+ acc 2)))])]) body)`.
+fn counting<'gc>(body: Core<'gc>) -> Core<'gc> {
+    let start = clause(&[1], None, app(var(0), vec![var(1), q(0)]));
+    let step = clause(&[2, 3], None, when(eq(var(2), q(0)), var(3), app(var(0), vec![add(var(2), q(-1)), add(var(3), q(2))])));
+    letrec(vec![(0, case(vec![start, step]))], body)
+}
+
+#[test]
+fn a_local_case_procedure_called_with_known_counts_becomes_a_procedure_for_each_clause() {
+    // Each clause is a procedure of its own. The second one calls itself in tail position, so it is a loop.
+    let mut arena = Arena::new(1 << 24, 0);
+    let ops = arena.mutate(|mc| all_ops(mc, compile(mc, None, &counting(app(var(0), vec![q(5)]))).unwrap()));
+    assert_eq!(calls_and_closures(&ops), (0, 0), "{ops:?}");
+    assert_eq!(number(|_| counting(app(var(0), vec![q(5)]))), Ok(10));
+    // A clause that no call runs is dropped, and calls with different counts can run the same rest clause.
+    eval(
+        |_| {
+            let pick = case(vec![clause(&[], None, q(1)), clause(&[4], Some(5), var(5)), clause(&[6, 7], None, q(2))]);
+            let both = prim(Cons, vec![prim(Car, vec![app(var(8), vec![q(1), q(2)])]), app(var(8), vec![q(1), q(2), q(3)])]);
+            let_(vec![(8, pick)], both)
+        },
+        |mc, result| assert_eq!(items(mc, result.unwrap()), [2, 2, 3]),
+    );
+}
+
+#[test]
+fn a_local_case_procedure_stays_whole_unless_every_reference_is_a_call_some_clause_takes() {
+    // The procedure is also a value: the pair holds it, and the call of its `car` goes through the VM.
+    assert_eq!(number(|_| counting(let_(vec![(9, prim(Cons, vec![var(0), q(0)]))], app(prim(Car, vec![var(9)]), vec![q(4)])))), Ok(8));
+    // An assigned procedure stays whole too.
+    assert_eq!(number(|_| counting(seq(9, set(0, var(0)), app(var(0), vec![q(3)])))), Ok(6));
+    // No clause takes three arguments. The call compiles, and fails when it runs.
+    assert_eq!(number(|_| counting(when(eq(q(1), q(2)), app(var(0), vec![q(1), q(2), q(3)]), app(var(0), vec![q(2)])))), Ok(4));
+    assert_eq!(number(|_| counting(app(var(0), vec![q(1), q(2), q(3)]))), Err(Fault::Arity));
+}
+
+#[test]
+fn a_small_clause_of_an_escaping_case_procedure_is_inlined_even_if_another_clause_is_big() {
+    // `(let ([f (case-lambda [(a) (+ a 1)] [(a b) (+ b (+ b ... a))])]) (car (cons (f 5) f)))`: `f` is a value too, so it stays whole.
+    fn build<'gc>() -> Core<'gc> {
+        let big = (0..20).fold(var(2), |sum, _| add(var(3), sum));
+        let f = case(vec![clause(&[1], None, add(var(1), q(1))), clause(&[2, 3], None, big)]);
+        let_(vec![(0, f)], prim(Car, vec![prim(Cons, vec![app(var(0), vec![q(5)]), var(0)])]))
+    }
+    let mut arena = Arena::new(1 << 24, 0);
+    let ops = arena.mutate(|mc| all_ops(mc, compile(mc, None, &build()).unwrap()));
+    assert_eq!(calls_and_closures(&ops).0, 0, "{ops:?}");
+    assert_eq!(number(|_| build()), Ok(6));
 }

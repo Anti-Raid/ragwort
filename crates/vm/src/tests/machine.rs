@@ -5,9 +5,10 @@ use ragwort_types::vector::Vectors;
 
 use super::*;
 use crate::Intrinsic::{Add, Car, Cons, Eq, MakeBox, MakePromptTag, MarkValue, SetBox, Unbox, Winders};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, GuardTable, Tag};
+use crate::frame::{ExpectedArity, MAX_PARAMS, Shape};
+use crate::objects::{Bytecode, BytecodeFields, ClauseTable, Closure, ClosureFields, Condition, ConditionFields, GuardTable, Tag};
 use crate::objects::Module;
-use crate::{Capture, Fault, GuardRange, HostArgs, HostContext, HostDef, Op, Purity, Reply, Request};
+use crate::{Capture, Clause, Fault, GuardRange, HostArgs, HostContext, HostDef, Op, Purity, Reply, Request};
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).unwrap()
@@ -32,7 +33,7 @@ fn module_in<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, Module>>, constants:
         .iter()
         .map(|&(arity, captures, ops)| {
             let (ops, captures) = (mc.frozen(Box::from(ops)).unwrap(), mc.frozen(Box::from(captures)).unwrap());
-            Bytecode::new(mc, ops, Value::VOID, captures, arity, owner, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None).unwrap()
+            Bytecode::new(mc, ops, Value::VOID, captures, arity, owner, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None, None).unwrap()
         })
         .collect();
     let mut table = constants.to_vec();
@@ -45,6 +46,11 @@ fn module_in<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, Module>>, constants:
 /// Gives `code` a guard table of `ranges`.
 fn with_guards<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, ranges: &[GuardRange]) {
     code.set_guards(mc, Some(GuardTable::new(mc, mc.frozen(Box::from(ranges)).unwrap()).unwrap()));
+}
+
+/// Gives `code` the clause table `clauses`.
+fn with_clauses<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, clauses: &[Clause]) {
+    code.set_clauses(mc, Some(ClauseTable::new(mc, mc.frozen(crate::Clauses::new(Box::from(clauses))).unwrap()).unwrap()));
 }
 
 /// Sentinel constant value (`i64::MIN`) that [`call`] and [`outcome`] map to a consistent, shared prompt tag object in the constant table.
@@ -1476,7 +1482,7 @@ fn hinted<'gc>(mc: &Mutation<'gc>, constants: &[Value<'gc>], ops: &[Op], keys: O
         }
         hints
     });
-    let code = Bytecode::new(mc, frozen_ops, Value::VOID, captures, 0, None, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, hints, None).unwrap();
+    let code = Bytecode::new(mc, frozen_ops, Value::VOID, captures, 0, None, Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, hints, None, None).unwrap();
     code.set_constants(mc, Vectors::new(mc).immutable_from_slice(constants).unwrap().value(mc));
     code
 }
@@ -1577,5 +1583,115 @@ fn equal_spends_fuel_for_the_string_keys_of_tables() {
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
         machine.set_fuel(100);
         assert_eq!(to_end(mc, &mut machine), Err(Fault::OutOfFuel));
+    });
+}
+
+/// The calls of a case procedure that `a_case_procedure_runs_the_first_clause_that_takes_the_arguments` makes from code: `(f a b)` and
+/// `(f a)` from a frame, and `(f a b)` in tail position. Function 0 of the module is the case procedure.
+const CALLERS: [Func<'static>; 3] = [
+    (2, &[], &[Op::NewClosure { dst: 4, count: 1, code: 0 }, Op::Move2 { dst1: 5, src1: 1, dst2: 6, src2: 2 }, Op::Call { base: 4, args: 2 }, Op::LoadAcc { dst: 4 }, Op::Return { src: 4 }]),
+    (1, &[], &[Op::NewClosure { dst: 3, count: 1, code: 0 }, Op::Move { dst: 4, src: 1 }, Op::Call { base: 3, args: 1 }, Op::LoadAcc { dst: 3 }, Op::Return { src: 3 }]),
+    (2, &[], &[Op::NewClosure { dst: 4, count: 1, code: 0 }, Op::Move2 { dst1: 5, src1: 1, dst2: 6, src2: 2 }, Op::TailCall { base: 4, args: 2 }]),
+];
+
+#[test]
+fn a_case_procedure_runs_the_first_clause_that_takes_the_arguments() {
+    // `(case-lambda [(a) (identity a)] [(a b) (+ a b)] [(a b c . rest) rest])`. The first clause makes a call. Its frame has the link
+    // past the parameters of the widest clause, as every frame of the procedure has, so the call starts above it.
+    let case = [
+        Op::Move { dst: 7, src: 1 },
+        Op::NewClosure { dst: 6, count: 1, code: 4 },
+        Op::Call { base: 6, args: 1 },
+        Op::LoadAcc { dst: 6 },
+        Op::Return { src: 6 },
+        Op::TailCallIntrinsic { base: 1, args: 2, intrinsic: Add },
+        Op::Return { src: 4 },
+    ];
+    let identity: Func<'_> = (1, &[], &[Op::Return { src: 1 }]);
+    let tail_apply: Func<'_> = (3, &[], &[Op::TailCallRequest { base: 1, args: 3, request: Request::Apply }]);
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let codes = module(mc, &[], &[(1, &[], &case), CALLERS[0], CALLERS[1], CALLERS[2], identity, tail_apply]);
+        with_clauses(mc, codes[0], &[Clause { arity: 1, pc: 0 }, Clause { arity: 2, pc: 5 }, Clause { arity: -4, pc: 6 }]);
+        let procedure = closure(mc, codes[0]);
+        // Calls that the machine starts.
+        assert_eq!(run(mc, codes[0], &[fix(7)]), Ok(vec![7]));
+        assert_eq!(run(mc, codes[0], &[fix(1), fix(2)]), Ok(vec![3]));
+        assert_eq!(run(mc, codes[0], &[fix(1), fix(2), fix(3), fix(4), fix(5)]), Ok(vec![45]));
+        assert_eq!(run(mc, codes[0], &[]), Err(Fault::Arity));
+        // Calls from code, in a frame and in tail position.
+        assert_eq!(run(mc, codes[1], &[fix(1), fix(2)]), Ok(vec![3]));
+        assert_eq!(run(mc, codes[2], &[fix(7)]), Ok(vec![7]));
+        assert_eq!(run(mc, codes[3], &[fix(1), fix(2)]), Ok(vec![3]));
+        // Calls through `apply`, with some arguments in a list.
+        assert_eq!(run(mc, codes[5], &[procedure, fix(1), list(mc, &[2])]), Ok(vec![3]));
+        assert_eq!(run(mc, codes[5], &[procedure, fix(7), Value::NULL]), Ok(vec![7]));
+        assert_eq!(run(mc, codes[5], &[procedure, fix(1), list(mc, &[2, 3, 4, 5])]), Ok(vec![45]));
+        assert_eq!(run(mc, codes[5], &[procedure, fix(1), fix(2)]), Err(Fault::WrongType));
+        assert_eq!(crate::report::procedure_expected_arity(mc, procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(1) }));
+    });
+}
+
+#[test]
+fn a_wide_first_clause_leaves_the_arguments_for_the_next_clause() {
+    // The first clause takes more arguments than the registers hold, so binding gathers them into a list. A call that it refuses
+    // goes to the second clause, `(lambda all all)`, with the arguments as they were passed.
+    let ops = [Op::Return { src: 1 }, Op::Return { src: 1 }];
+    let tail_apply: Func<'_> = (3, &[], &[Op::TailCallRequest { base: 1, args: 3, request: Request::Apply }]);
+    let wide = i64::from(MAX_PARAMS) + 2;
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let codes = module(mc, &[], &[(wide, &[], &ops), tail_apply]);
+        with_clauses(mc, codes[0], &[Clause { arity: wide, pc: 0 }, Clause { arity: -1, pc: 1 }]);
+        let procedure = closure(mc, codes[0]);
+        assert_eq!(run(mc, codes[0], &[fix(1), fix(2), fix(3)]), Ok(vec![123]));
+        assert_eq!(run(mc, codes[1], &[procedure, fix(1), list(mc, &[2, 3])]), Ok(vec![123]));
+        assert_eq!(crate::report::procedure_expected_arity(mc, procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(0) }));
+    });
+}
+
+#[test]
+fn a_procedure_without_clauses_refuses_every_call() {
+    let caller: Func<'_> = (0, &[], &[Op::NewClosure { dst: 2, count: 1, code: 0 }, Op::Call { base: 2, args: 0 }, Op::LoadAcc { dst: 2 }, Op::Return { src: 2 }]);
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let codes = module(mc, &[], &[(Shape::NONE, &[], &[Op::Return { src: 0 }]), caller]);
+        assert_eq!(run(mc, codes[0], &[]), Err(Fault::Arity));
+        assert_eq!(run(mc, codes[0], &[fix(1)]), Err(Fault::Arity));
+        assert_eq!(run(mc, codes[1], &[]), Err(Fault::Arity));
+        let expected = crate::report::procedure_expected_arity(mc, closure(mc, codes[0]));
+        assert_eq!(expected, Some(ExpectedArity::OneOf { counts: 0, at_least: None }));
+        assert_eq!(expected.map(|expected| expected.to_string()).as_deref(), Some("takes no number of arguments"));
+    });
+}
+
+
+#[test]
+fn a_run_pays_fuel_for_the_collections_before_it() {
+    let main = [Op::LoadConst { dst: 2, index: 0 }, Op::Return { src: 2 }];
+    let mut arena = Arena::new(1 << 24, 1);
+    // A live vector of 1 MiB, which each full collection traces.
+    let mut machines = arena.mutate(|mc| {
+        let items: Vec<_> = (0..1 << 17).map(fix).collect();
+        mc.set_root(0, Vectors::new(mc).from_slice(&items).unwrap().value(mc));
+        let codes = module(mc, &[fix(7)], &[(0, &[], &main)]);
+        let made = [(); 2].map(|()| Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap());
+        mc.take_collector_work(1);
+        made
+    });
+    let [paying, short] = &mut machines;
+    arena.collect();
+    arena.mutate(|mc| {
+        paying.set_fuel(1 << 20);
+        assert_eq!(to_end(mc, paying).unwrap(), Outcome::Done(fix(7)));
+        // One unit pays for 1,024 bytes of work, so tracing the vector costs at least 1,024 units.
+        assert!(paying.fuel() <= (1 << 20) - 1024, "{} left", paying.fuel());
+    });
+    // A machine without fuel for the work of the collections before its run stops before its task starts.
+    arena.collect();
+    arena.mutate(|mc| {
+        short.set_fuel(10);
+        assert_eq!(to_end(mc, short), Err(Fault::OutOfFuel));
+        assert_eq!(short.fuel(), 0);
     });
 }

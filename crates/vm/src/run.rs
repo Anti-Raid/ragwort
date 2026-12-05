@@ -15,7 +15,7 @@ use crate::module::{Deferred, HostArgs, HostContext, HostDef, Reply};
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
 use crate::prompts;
 use crate::segments;
-use crate::{Context, Control, Fault, Op, Request, coroutine, structs};
+use crate::{Clauses, Context, Control, Fault, Op, Request, coroutine, structs};
 
 /// The maximum number of arguments a call can pass directly in registers; arguments and the
 /// subsequent frame link occupy the remainder of the frame window.
@@ -140,7 +140,7 @@ fn takes<'gc>(mc: &Mutation<'gc>, closure: Gc<'gc, Closure>, argc: u8, rest: Val
 #[inline(never)]
 fn takes_slow<'gc>(mc: &Mutation<'gc>, closure: Gc<'gc, Closure>, argc: u8, rest: Value<'gc>) -> bool {
     let given = Pairs::new(mc).list_len(rest).map(|listed| listed + u64::from(argc));
-    closure.code(mc).zip(given).is_some_and(|(code, given)| Shape::of(code.arity(mc)).takes(given))
+    closure.code(mc).zip(given).is_some_and(|(code, given)| matches!(frame::clause_for(mc, code, given), Ok(Some(_))))
 }
 
 /// Returns the exit for a call that argument binding failed with `fault`. `frame` is the frame of the callee, and `call` is the call as it was made.
@@ -386,16 +386,52 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let mc = self.cx.mc;
         let code = closure.code(mc).ok_or(Fault::Malformed)?;
         let arity = code.arity(mc);
-        if let Err(fault) = bind(mc, frame, arity, call.argc, call.rest, &mut self.cx.fuel) {
-            // Because a tail call overwrites the current frame with the callee, write the return link
-            // immediately so fault unwinding finds a valid linkage.
-            frame.set(frame::link_slot(arity), link);
-            return Err(bind_failed(mc, frame, call, fault));
+        let mut pc = 0;
+        if code.clauses(mc).is_none() {
+            if let Err(fault) = bind(mc, frame, arity, call.argc, call.rest, &mut self.cx.fuel) {
+                // Because a tail call overwrites the current frame with the callee, write the return link
+                // immediately so fault unwinding finds a valid linkage.
+                frame.set(frame::link_slot(arity), link);
+                return Err(bind_failed(mc, frame, call, fault));
+            }
+        } else if arity != i64::from(call.argc) || call.argc > MAX_PARAMS || call.rest != Value::NULL {
+            // With every argument in a register, the jump table gives the clause. A clause that takes exactly those arguments needs no
+            // binding.
+            let clauses = self.recent.load(mc, code)?.clauses.ok_or(Fault::Malformed)?;
+            pc = match clauses.of_count(u64::from(call.argc)) {
+                Some(clause) if call.argc <= MAX_PARAMS && call.rest == Value::NULL => {
+                    if clause.arity != i64::from(call.argc)
+                        && let Err(fault) = bind(mc, frame, clause.arity, call.argc, call.rest, &mut self.cx.fuel)
+                    {
+                        frame.set(frame::link_slot_of_code(mc, code)?, link);
+                        return Err(bind_failed(mc, frame, call, fault));
+                    }
+                    clause.pc as usize
+                }
+                _ => self.bind_clause(frame, code, clauses, call, link)?,
+            };
         }
         self.switch(closure, code)?;
         frame.set(self.link, link);
-        (self.cx.frame, self.fp, self.pc) = (frame, fp, 0);
+        (self.cx.frame, self.fp, self.pc) = (frame, fp, pc);
         Ok(())
+    }
+
+    /// Binds the arguments of `call` for `code`, which has a clause table, when no clause takes exactly the arguments in the registers.
+    /// Returns the instruction where the clause that takes them starts. A frame that refuses them gets its return `link`, so that the
+    /// fault finds the caller.
+    #[inline(never)]
+    fn bind_clause(&mut self, frame: Frame<'s, 'gc>, code: Gc<'gc, Bytecode>, clauses: &Clauses, call: Call<'gc>, link: Value<'gc>) -> Result<usize, Exit<'gc>> {
+        let mc = self.cx.mc;
+        match bind_clause(mc, frame, clauses, call.argc, call.rest, &mut self.cx.fuel) {
+            Ok(start) => Ok(start as usize),
+            Err(fault) => {
+                // Because a tail call overwrites the current frame with the callee, write the return link
+                // immediately so fault unwinding finds a valid linkage.
+                frame.set(frame::link_slot_of_code(mc, code)?, link);
+                Err(bind_failed(mc, frame, call, fault))
+            }
+        }
     }
 
     /// Switches execution context to `closure` with bytecode `code`. Avoids reloading bytecode metadata
@@ -1213,7 +1249,7 @@ fn fits(call: Call<'_>) -> Result<(), Fault> {
 #[inline(always)]
 fn load<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<(&'gc [Op], Constants<'gc>, u8), Fault> {
     let ops = code.ops(mc).ok_or(Fault::Malformed)?;
-    let link = frame::link_slot(code.arity(mc));
+    let link = frame::link_slot_of_code(mc, code)?;
     Ok((ops, Constants::of(code.constants(mc)).ok_or(Fault::Malformed)?, link))
 }
 
@@ -1225,6 +1261,8 @@ struct Loaded<'gc> {
     constants: Constants<'gc>,
     variables: Option<Slots<'gc>>,
     link: u8,
+    /// The clauses of the code, read when a call is not one that the first clause takes. Code without a clause table has none.
+    clauses: Option<&'gc Clauses>,
 }
 
 /// What the loop keeps for one run of the machine: the code it loaded last, and what it needs to switch between coroutines.
@@ -1246,13 +1284,13 @@ impl<'gc> Recent<'gc> {
     /// Returns the loaded parts of `code`. Code that is not among the last two is loaded, and it becomes the newest.
     #[inline(always)]
     fn load(&mut self, mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<Loaded<'gc>, Fault> {
-        for loaded in self.loaded.into_iter().flatten() {
+        for loaded in self.loaded.iter().flatten() {
             if loaded.code == code {
-                return Ok(loaded);
+                return Ok(*loaded);
             }
         }
         let (ops, constants, link) = load(mc, code)?;
-        let loaded = Loaded { code, ops, constants, variables: variables(mc, code), link };
+        let loaded = Loaded { code, ops, constants, variables: variables(mc, code), link, clauses: frame::clauses_of(mc, code)? };
         self.loaded = [Some(loaded), self.loaded[0]];
         Ok(loaded)
     }
@@ -1278,15 +1316,29 @@ pub(crate) fn bind<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, arity: i64, a
     Ok(())
 }
 
+/// Binds the arguments for the first of `clauses` that takes them, and returns the instruction where that clause starts.
+#[inline(always)]
+pub(crate) fn bind_clause<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, clauses: &Clauses, argc: u8, rest: Value<'gc>, fuel: &mut Fuel) -> Result<u32, Fault> {
+    let given = if rest == Value::NULL {
+        u64::from(argc)
+    } else {
+        Pairs::new(mc).list_len(rest).ok_or(Fault::WrongType)? + u64::from(argc)
+    };
+    let clause = clauses.of_count(given).ok_or(Fault::Arity)?;
+    bind(mc, frame, clause.arity, argc, rest, fuel)?;
+    Ok(clause.pc)
+}
+
 #[inline(never)]
 fn bind_slow<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, arity: i64, mut argc: u8, mut rest: Value<'gc>) -> Result<(), Fault> {
+    if arity == Shape::NONE {
+        return Err(Fault::Arity);
+    }
     let shape = Shape::of(arity);
     if shape.slots() > u64::from(MAX_PARAMS) {
         return bind_spread(mc, frame, shape, argc, rest);
     }
     let (required, fixed) = counts(shape)?;
-    // Whether the arguments have run out, so the remaining parameters are unsupplied. A procedure without gaps has nothing to check then.
-    let mut out = shape.refused == 0;
     while argc < fixed {
         let item = match Pair::of(rest) {
             Some(pair) => {
@@ -1295,12 +1347,7 @@ fn bind_slow<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, arity: i64, mut arg
             }
             None if rest != Value::NULL => return Err(Fault::WrongType),
             None if argc < required => return Err(Fault::Arity),
-            // When the arguments run out, `argc` is their number. A procedure made from a `case-lambda` refuses some numbers.
-            None if !out && shape.refuses(u64::from(argc)) => return Err(Fault::Arity),
-            None => {
-                out = true;
-                Value::UNSUPPLIED
-            }
+            None => Value::UNSUPPLIED,
         };
         frame.set(ARGS + argc, item);
         argc += 1;
@@ -1358,14 +1405,15 @@ fn bind_spread<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, shape: Shape, mut
         frame.set(ARGS + argc, pair.head(mc));
         (rest, argc) = (pair.tail(mc), argc + 1);
     }
+    // The count is checked before the list is built, so a refused call leaves the arguments as they were.
     let pairs = Pairs::new(mc);
-    for i in (keep..argc).rev() {
-        rest = pairs.cons(frame.get(ARGS + i), rest)?.value(mc);
-    }
-    let count = pairs.list_len(rest).ok_or(Fault::WrongType)?;
+    let count = pairs.list_len(rest).ok_or(Fault::WrongType)? + u64::from(argc - keep);
     let required = slots - u64::from(variadic) - u64::from(keep);
     if count < required || (!variadic && count > required) {
         return Err(Fault::Arity);
+    }
+    for i in (keep..argc).rev() {
+        rest = pairs.cons(frame.get(ARGS + i), rest)?.value(mc);
     }
     frame.set(ARGS + keep, rest);
     Ok(())

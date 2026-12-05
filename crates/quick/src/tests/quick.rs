@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ragwort_front::{Core, Guard, Lambda, Place, Prim, Var};
+use ragwort_front::{CaseLambda, Core, Guard, Lambda, Place, Prim, Var};
 use ragwort_types::gc::{Arena, Gc, Mutation, Value};
 use ragwort_types::syntax::SyntaxSpan;
 use ragwort_vm::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields};
@@ -67,10 +67,25 @@ fn seq<'gc>(unused: u32, first: Core<'gc>, then: Core<'gc>) -> Core<'gc> {
     let_(vec![(unused, first)], then)
 }
 
-fn lambda<'gc>(params: &[u32], rest: Option<u32>, body: Core<'gc>) -> Core<'gc> {
+/// Returns a lambda ID that no other lambda of the tests has.
+fn fresh_lambda() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    Core::Lambda(Lambda { id, optional: 0, params: params.iter().map(|&number| Var(number)).collect(), rest: rest.map(Var), body: Box::new(body), name: None, at: None })
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lambda<'gc>(params: &[u32], rest: Option<u32>, body: Core<'gc>) -> Core<'gc> {
+    Core::Lambda(clause(params, rest, body))
+}
+
+/// The lambda of a clause of a `case-lambda`.
+fn clause<'gc>(params: &[u32], rest: Option<u32>, body: Core<'gc>) -> Lambda<'gc> {
+    let id = fresh_lambda();
+    Lambda { id, optional: 0, params: params.iter().map(|&number| Var(number)).collect(), rest: rest.map(Var), body: Box::new(body), name: None, at: None }
+}
+
+/// A `case-lambda` of `clauses`.
+fn case<'gc>(clauses: Vec<Lambda<'gc>>) -> Core<'gc> {
+    Core::CaseLambda(CaseLambda { id: fresh_lambda(), clauses, name: None, at: None })
 }
 
 fn app<'gc>(callee: Core<'gc>, args: Vec<Core<'gc>>) -> Core<'gc> {
@@ -380,6 +395,46 @@ fn wide_calls_and_parameters() {
         app(lambda(&params, Some(120), prim(Intrinsic::Car, vec![var(120)])), (0..25).map(q).collect())
     }
     assert_eq!(number(rest), 18);
+}
+
+#[test]
+fn a_case_lambda_runs_the_clause_that_takes_the_arguments() {
+    // `(case-lambda [(a) (+ a 100)] [(a b) (+ a b)] [(a b . more) (car more)])`, defined in a module variable.
+    fn clauses<'gc>() -> Core<'gc> {
+        case(vec![clause(&[1], None, add(var(1), q(100))), clause(&[2, 3], None, add(var(2), var(3))), clause(&[4, 5], Some(6), prim(Intrinsic::Car, vec![var(6)]))])
+    }
+    fn called<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+        let calls = add(app(slot(0), vec![q(1)]), add(app(slot(0), vec![q(1), q(2)]), app(slot(0), vec![q(1), q(2), q(3), q(4)])));
+        seq(0, define(0, clauses()), calls)
+    }
+    assert_eq!(number(called), 107);
+    // The compiler picks the clause of a direct call.
+    assert_eq!(number(|_| app(clauses(), vec![q(5), q(6)])), 11);
+    // `(apply f '(5 6 7))`
+    fn applied<'gc>(mc: &Mutation<'gc>) -> Core<'gc> {
+        let list = ragwort_types::pair::Pairs::new(mc).list(&[fix(5), fix(6), fix(7)]).unwrap();
+        seq(0, define(0, clauses()), request(Request::Apply, vec![slot(0), Core::Quote(list)]))
+    }
+    assert_eq!(number(applied), 7);
+    // A count that no clause takes, and a `case-lambda` without clauses.
+    assert_eq!(both(|_| seq(0, define(0, clauses()), app(slot(0), vec![]))), Got::Fault(Fault::Arity));
+    assert_eq!(both(|_| seq(0, define(0, case(Vec::new())), app(slot(0), vec![]))), Got::Fault(Fault::Arity));
+    assert_eq!(both(|_| app(case(Vec::new()), vec![q(1)])), Got::Fault(Fault::Arity));
+}
+
+#[test]
+fn a_narrow_clause_keeps_the_link_of_the_widest() {
+    // The first clause spills. The second clause has 20 parameters, so the frame's link is past the registers of all of them.
+    fn clauses<'gc>() -> Core<'gc> {
+        let params: Vec<u32> = (100..120).collect();
+        let spilled = add(var(150), sixty(sum_of_sixty()));
+        case(vec![clause(&[150], None, spilled), clause(&params, None, add(var(100), var(119)))])
+    }
+    fn called<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+        let calls = add(app(slot(0), vec![q(1)]), app(slot(0), (0..20).map(q).collect()));
+        seq(200, define(0, clauses()), calls)
+    }
+    assert_eq!(number(called), 1771 + 19);
 }
 
 #[test]

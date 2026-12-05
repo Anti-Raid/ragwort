@@ -86,8 +86,8 @@ use std::fmt;
 
 use ragwort_types::gc::{Frame, Gc, Mutation, Slots, Value, WINDOW};
 
-use crate::Fault;
-use crate::objects::{BytecodeFields, Closure, ClosureFields};
+use crate::{Clause, Clauses, Fault};
+use crate::objects::{Bytecode, BytecodeFields, ClauseTableFields, Closure, ClosureFields};
 
 #[cfg(test)]
 #[path = "tests/frame.rs"]
@@ -103,7 +103,59 @@ pub const MAX_PARAMS: u8 = (WINDOW / 4) as u8;
 
 /// Computes the register slot index where the return [`Link`] is placed for a procedure with the given encoded `arity`, situated immediately after its parameter registers.
 pub fn link_slot(arity: i64) -> u8 {
+    if arity == Shape::NONE {
+        return ARGS;
+    }
     ARGS + Shape::of(arity).slots().min(u64::from(MAX_PARAMS)) as u8
+}
+
+/// Returns the register slot where the return [`Link`] is placed for a frame running `code`. For code with clauses, it is past the
+/// parameters of the widest clause, so every clause finds it at the same place.
+pub fn link_slot_of_code<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<u8, Fault> {
+    let Some(clauses) = clauses_of(mc, code)? else { return Ok(link_slot(code.arity(mc))) };
+    Ok(link_slot_of_clauses(clauses.list().iter().map(|clause| clause.arity)))
+}
+
+/// Returns the register slot of the return [`Link`] for code whose clauses have the encoded arities `arities`. It is past the
+/// parameters of the widest clause. A compiler places the registers of every clause around it.
+pub fn link_slot_of_clauses(arities: impl IntoIterator<Item = i64>) -> u8 {
+    arities.into_iter().map(link_slot).max().unwrap_or(ARGS)
+}
+
+/// Returns the clause of `code` that a call with `count` arguments runs: the first one that takes them. Code without a clause table
+/// has one clause, which starts at instruction 0. Returns `None` if no clause takes `count` arguments.
+pub fn clause_for<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, count: u64) -> Result<Option<Clause>, Fault> {
+    let arity = code.arity(mc);
+    let Some(clauses) = clauses_of(mc, code)? else {
+        if arity != Shape::NONE && Shape::of(arity).takes(count) {
+            return Ok(Some(Clause { arity, pc: 0 }));
+        }
+        return Ok(None);
+    };
+    Ok(clauses.of_count(count))
+}
+
+/// Returns the clauses of `code`, or `None` for code without a clause table. Such code has one clause: its arity.
+pub fn clauses_of<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<Option<&'gc Clauses>, Fault> {
+    let Some(table) = code.clauses(mc) else { return Ok(None) };
+    Ok(Some(table.clauses(mc).ok_or(Fault::Malformed)?))
+}
+
+/// Returns the numbers of arguments that a call of `code` may pass: those that any of its clauses takes.
+pub fn expected_of_code<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<ExpectedArity, Fault> {
+    let arity = code.arity(mc);
+    let Some(clauses) = clauses_of(mc, code)? else {
+        if arity == Shape::NONE {
+            return Ok(ExpectedArity::OneOf { counts: 0, at_least: None });
+        }
+        return Ok(ExpectedArity::from(Shape::of(arity)));
+    };
+    let clauses = clauses.list();
+    if let [clause] = clauses {
+        return Ok(ExpectedArity::from(Shape::of(clause.arity)));
+    }
+    let shapes: Vec<Shape> = clauses.iter().map(|clause| Shape::of(clause.arity)).collect();
+    Ok(ExpectedArity::union(&shapes))
 }
 
 /// Describes the parameter arity of a procedure: the number of `required` positional parameters, up to `optional` additional parameters (defaulting to [`Value::UNSUPPLIED`] when omitted), and a boolean `rest` indicating whether further arguments are gathered into a rest list.
@@ -112,10 +164,6 @@ pub struct Shape {
     pub required: u64,
     pub optional: u64,
     pub rest: bool,
-    /// The argument counts between `required` and `required + optional` that the procedure refuses. Bit `i - 1` is set if it refuses
-    /// `required + i` arguments. A procedure made from a `case-lambda` has such gaps: one with clauses for one and for three arguments refuses two.
-    /// The mask holds [`Shape::GAPS`] bits, so `i` is at most that.
-    pub refused: u16,
 }
 
 /// Describes the expected number of arguments for a procedure, intrinsic, request, or host function.
@@ -135,6 +183,36 @@ pub enum ExpectedArity {
 }
 
 impl ExpectedArity {
+    /// Returns the numbers of arguments that any of `shapes` takes. The numbers below 32 are listed one by one, and the numbers from the
+    /// smallest that a rest parameter takes on are one run. A shape without a rest parameter may take a number of 32 or more that the
+    /// run does not hold. The list cannot hold it, so the result is then the range from the smallest number to the largest.
+    pub fn union(shapes: &[Shape]) -> Self {
+        let run = shapes.iter().filter(|shape| shape.rest).map(|shape| shape.required).min();
+        let least = shapes.iter().map(|shape| shape.required).min().unwrap_or(0);
+        let most = shapes.iter().map(|shape| shape.required + shape.optional).max().unwrap_or(0);
+        let unlisted = shapes.iter().any(|shape| !shape.rest && shape.required + shape.optional >= 32 && run.is_none_or(|from| shape.required.max(32) < from));
+        if unlisted {
+            let min = u32::try_from(least).unwrap_or(u32::MAX);
+            if run.is_some() {
+                return ExpectedArity::AtLeast(min);
+            }
+            return ExpectedArity::Range { min, max: u32::try_from(most).unwrap_or(u32::MAX) };
+        }
+        let mut counts = 0u32;
+        for count in 0..32u64 {
+            if run.is_none_or(|from| count < from) && shapes.iter().any(|shape| shape.takes(count)) {
+                counts |= 1 << count;
+            }
+        }
+        // The listed numbers just below the run join it.
+        let mut at_least = run.map(|from| u32::try_from(from).unwrap_or(u32::MAX));
+        while let Some(least) = at_least.filter(|&least| least > 0 && least <= 32 && counts >> (least - 1) & 1 == 1) {
+            counts &= !(1 << (least - 1));
+            at_least = Some(least - 1);
+        }
+        ExpectedArity::OneOf { counts, at_least }
+    }
+
     /// Returns whether `count` satisfies this expected arity.
     #[inline]
     pub fn takes(self, count: usize) -> bool {
@@ -151,25 +229,6 @@ impl ExpectedArity {
 impl From<Shape> for ExpectedArity {
     fn from(shape: Shape) -> Self {
         let min = u32::try_from(shape.required).unwrap_or(u32::MAX);
-        if shape.refused != 0 && shape.required + shape.optional < 32 {
-            let mut counts = 0u32;
-            for count in shape.required..=shape.required + shape.optional {
-                if !shape.refuses(count) {
-                    counts |= 1 << count;
-                }
-            }
-            // With a rest parameter, every count above the largest listed one is accepted. The listed counts just below join that run.
-            let mut at_least = if shape.rest {
-                Some((shape.required + shape.optional + 1) as u32)
-            } else {
-                None
-            };
-            while let Some(least) = at_least.filter(|&least| least > 0 && counts >> (least - 1) & 1 == 1) {
-                counts &= !(1 << (least - 1));
-                at_least = Some(least - 1);
-            }
-            return ExpectedArity::OneOf { counts, at_least };
-        }
         if shape.rest {
             ExpectedArity::AtLeast(min)
         } else if shape.optional == 0 {
@@ -189,6 +248,9 @@ impl fmt::Display for ExpectedArity {
             ExpectedArity::AtLeast(min) => write!(formatter, "expected at least {min}"),
             ExpectedArity::Even => formatter.write_str("expected an even number"),
             ExpectedArity::OneOf { counts, at_least } => {
+                if counts == 0 && at_least.is_none() {
+                    return formatter.write_str("takes no number of arguments");
+                }
                 let mut listed: Vec<String> = (0..32).filter(|count| counts >> count & 1 == 1).map(|count| count.to_string()).collect();
                 listed.extend(at_least.map(|least| format!("at least {least}")));
                 let last = listed.pop().unwrap_or_default();
@@ -202,46 +264,32 @@ impl fmt::Display for ExpectedArity {
     }
 }
 
-/// Bit flag (bit 48) marking an encoded arity integer that contains optional parameters, with parameter counts stored in the lower bits. The counts
-/// that the procedure refuses are in the bits from [`REFUSED`] up.
+/// Bit flag (bit 48) marking an encoded arity integer that contains optional parameters, with parameter counts stored in the lower bits.
 const OPTIONAL: i64 = 1 << 48;
-/// The position of the lowest bit of [`Shape::refused`] in an encoded arity.
-const REFUSED: u32 = 33;
 
 impl Shape {
+    /// The encoded arity of a procedure that takes no number of arguments, which a `case-lambda` without clauses makes. No shape has it.
+    pub const NONE: i64 = i64::MIN;
+
     /// Encodes this parameter shape as an `i64` arity representation stored in [`crate::objects::Bytecode`]. Without optional parameters, it follows Chez Scheme encoding: `n >= 0` for exactly `n` arguments, and `-(n + 1)` for at least `n` arguments with a rest list. With optional parameters, required and optional counts (16 bits each) and the rest flag are tagged with the high `OPTIONAL` bit, ensuring calls take the general arity-checking path. Returns `None` if counts exceed 16 bits.
     pub fn encode(self) -> Option<i64> {
         let required = i64::try_from(self.required).ok()?;
         Some(match (self.optional, self.rest) {
-            _ if u32::from(self.refused) >> Self::GAPS != 0 || (self.optional == 0 && self.refused != 0) => return None,
             (0, false) => required,
             (0, true) => -required - 1,
-            (optional, rest) if self.required <= 0xFFFF && optional <= 0xFFFF => {
-                OPTIONAL | required | (optional as i64) << 16 | i64::from(rest) << 32 | i64::from(self.refused) << REFUSED
-            }
+            (optional, rest) if self.required <= 0xFFFF && optional <= 0xFFFF => OPTIONAL | required | (optional as i64) << 16 | i64::from(rest) << 32,
             _ => return None,
         })
     }
 
     pub fn of(arity: i64) -> Self {
         if arity < 0 {
-            return Self { required: (-(arity + 1)) as u64, optional: 0, rest: true, refused: 0 };
+            return Self { required: (-(arity + 1)) as u64, optional: 0, rest: true };
         }
         if arity & OPTIONAL == 0 {
-            return Self { required: arity as u64, optional: 0, rest: false, refused: 0 };
+            return Self { required: arity as u64, optional: 0, rest: false };
         }
-        let refused = (arity >> REFUSED) as u16 & ((1 << Self::GAPS) - 1);
-        Self { required: (arity & 0xFFFF) as u64, optional: (arity >> 16 & 0xFFFF) as u64, rest: arity >> 32 & 1 == 1, refused }
-    }
-
-    /// The number of bits of [`Shape::refused`] that an encoded arity holds.
-    pub const GAPS: u32 = 15;
-
-    /// Returns whether the procedure refuses `count` arguments, although `count` is between `required` and `required + optional`.
-    #[inline]
-    pub fn refuses(self, count: u64) -> bool {
-        let extra = count.wrapping_sub(self.required);
-        extra >= 1 && extra <= u64::from(Self::GAPS) && extra <= self.optional && self.refused >> (extra - 1) & 1 == 1
+        Self { required: (arity & 0xFFFF) as u64, optional: (arity >> 16 & 0xFFFF) as u64, rest: arity >> 32 & 1 == 1 }
     }
 
     /// Returns the total number of parameter slots bound by this shape, counting the rest list parameter as a single slot if present.
@@ -251,7 +299,7 @@ impl Shape {
 
     /// Returns `true` if this parameter shape accepts `count` positional arguments.
     pub fn takes(self, count: u64) -> bool {
-        count >= self.required && (self.rest || count <= self.required + self.optional) && !self.refuses(count)
+        count >= self.required && (self.rest || count <= self.required + self.optional)
     }
 }
 
@@ -317,7 +365,7 @@ impl Link {
 
 /// Computes the register slot index where the return link is located for a frame executing `closure`.
 pub(crate) fn link_slot_of<'gc>(mc: &Mutation<'gc>, closure: Gc<'gc, Closure>) -> Result<u8, Fault> {
-    closure.code(mc).map(|code| link_slot(code.arity(mc))).ok_or(Fault::Malformed)
+    link_slot_of_code(mc, closure.code(mc).ok_or(Fault::Malformed)?)
 }
 
 /// Extracts and decodes the return [`Link`] for the frame located at offset `fp` within `slots`.

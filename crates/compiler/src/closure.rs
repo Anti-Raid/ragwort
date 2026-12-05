@@ -185,9 +185,10 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
                 self.make(Node::Lambda(fun));
             }
             Task::Enter(fun, self_closure) => self.envs.push(Env::new(from.params(fun).collect(), self_closure)),
+            // The clauses share the closure, so they share its environment and its upvalues.
             Task::Leave(fun) => {
                 let env = self.envs.pop().expect("a function's own");
-                let body = self.pop();
+                let bodies = self.vals.split_off(self.vals.len() - from[from[fun].clauses].len());
                 let parent = self.env();
                 let captures: Vec<UpvalSource> = env
                     .upvalues
@@ -198,9 +199,13 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
                         VarRef::SelfClosure => UpvalSource::SelfClosure,
                     })
                     .collect();
-                let closure = from[fun];
-                let (captures, params) = (self.tree.list(captures), self.tree.list(from[closure.params].iter().copied()));
-                let fun = self.tree.closure(l4::Closure { id: closure.id, optional: closure.optional, refused: closure.refused, params, rest: closure.rest, captures, body });
+                let mut clauses = Vec::with_capacity(bodies.len());
+                for (clause, body) in from[from[fun].clauses].iter().zip(bodies) {
+                    let params = self.tree.list(from[clause.params].iter().copied());
+                    clauses.push(l4::Clause { optional: clause.optional, params, rest: clause.rest, body });
+                }
+                let (captures, clauses) = (self.tree.list(captures), self.tree.list(clauses));
+                let fun = self.tree.closure(l4::Closure { id: from[fun].id, clauses, captures });
                 self.funs.push(fun);
             }
             Task::Val(var) => {
@@ -240,7 +245,7 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
                 for param in from.params(code.fun) {
                     env.locals.remove(&param);
                 }
-                let params = self.tree.list(from[from[code.fun].params].iter().copied());
+                let params = self.tree.list(from[from.single(code.fun).expect("a join has one clause").params].iter().copied());
                 self.codes.push(JoinCode { id: code.id, params, body });
             }
             Task::Join(count) => {
@@ -300,17 +305,27 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
                 all(from, args, todo);
                 todo.extend([Task::At(site), Task::ApplyIntrinsic(prim, from[args].len())]);
             }
-            l3::Node::Lambda(fun) => todo.extend([Task::Enter(fun, None), Task::Expr(from[fun].body), Task::Leave(fun), Task::Lambda]),
+            l3::Node::Lambda(fun) => {
+                todo.push(Task::Enter(fun, None));
+                todo.extend(from[from[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                todo.extend([Task::Leave(fun), Task::Lambda]);
+            }
             l3::Node::Let(binds, body) => {
                 for &bind in &from[binds] {
                     match bind {
                         l3::Bind::Val(var, init) => todo.extend([Task::Expr(init), Task::Val(var)]),
                         l3::Bind::Fix(group) => match from[group] {
-                            [(var, fun)] => todo.extend([Task::Enter(fun, Some(var)), Task::Expr(from[fun].body), Task::Leave(fun), Task::One(var)]),
+                            [(var, fun)] => {
+                                todo.push(Task::Enter(fun, Some(var)));
+                                todo.extend(from[from[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                                todo.extend([Task::Leave(fun), Task::One(var)]);
+                            }
                             _ => {
                                 todo.push(Task::Group(group));
                                 for &(_, fun) in &from[group] {
-                                    todo.extend([Task::Enter(fun, None), Task::Expr(from[fun].body), Task::Leave(fun)]);
+                                    todo.push(Task::Enter(fun, None));
+                                    todo.extend(from[from[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                                    todo.push(Task::Leave(fun));
                                 }
                                 todo.push(Task::Fix(group));
                             }
@@ -321,7 +336,8 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
             }
             l3::Node::Join(scope, codes) => {
                 for &code in &from[codes] {
-                    todo.extend([Task::Code(code), Task::Expr(from[code.fun].body), Task::Coded(code)]);
+                    let body = from.single(code.fun).expect("a join has one clause").body;
+                    todo.extend([Task::Code(code), Task::Expr(body), Task::Coded(code)]);
                 }
                 todo.extend([Task::Expr(scope), Task::Join(from[codes].len())]);
             }

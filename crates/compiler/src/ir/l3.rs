@@ -39,7 +39,7 @@ language! {
         Intrinsic(prim: Prim, args: Span<'id, Id<'id>>),
         ApplyIntrinsic(prim: Prim, args: Span<'id, Id<'id>>),
     }
-    functions functions: Function<'id>, Fun, function, body body;
+    functions functions: Function<'id>, Fun, function, clauses clauses: Clause<'id>;
     lists { ids: Id<'id>, binds: Bind<'id>, joins: JoinCode<'id>, groups: (Var, Fun<'id>), vars: Var }
     leaves { Value<'gc>, Var, Prim, bool, u32 }
 }
@@ -63,7 +63,11 @@ impl<'id, 'gc> Children<'id, 'gc> for Bind<'id> {
 impl<'id, 'gc> Bodies<'id, 'gc> for Bind<'id> {
     fn bodies(self, tree: &L3<'id, 'gc>, visit: &mut impl FnMut(Id<'id>)) {
         if let Bind::Fix(group) = self {
-            tree[group].iter().for_each(|&(_, fun)| visit(tree[fun].body));
+            for &(_, fun) in &tree[group] {
+                for clause in &tree[tree[fun].clauses] {
+                    visit(clause.body);
+                }
+            }
         }
     }
 }
@@ -78,7 +82,9 @@ pub(crate) struct JoinCode<'id> {
 
 impl<'id, 'gc> Children<'id, 'gc> for JoinCode<'id> {
     fn each(self, tree: &L3<'id, 'gc>, visit: &mut impl FnMut(Id<'id>)) {
-        visit(tree[self.fun].body);
+        for clause in &tree[tree[self.fun].clauses] {
+            visit(clause.body);
+        }
     }
 }
 
@@ -91,14 +97,31 @@ impl<'id, 'gc> Bodies<'id, 'gc> for JoinCode<'id> {
 pub(crate) struct Function<'id> {
     /// Distinguishes this lambda from every other in the expression being compiled.
     pub(crate) id: u32,
+    /// The clauses of the function. A call runs the first one that takes its number of arguments. A lambda has one clause, and a
+    /// `case-lambda` has one for each of its clauses.
+    pub(crate) clauses: Span<'id, Clause<'id>>,
+}
+
+/// A clause of a [`Function`]: its parameters and its body.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clause<'id> {
     /// Number of trailing entries in `params` that a call may omit.
     pub(crate) optional: u32,
-    /// The argument counts that the function refuses although `optional` allows them, as in `Shape::refused` of the VM. A function made from a `case-lambda` has them.
-    pub(crate) refused: u16,
     pub(crate) params: Span<'id, Var>,
     /// Receives the arguments past `params` as a list, if any.
     pub(crate) rest: Option<Var>,
     pub(crate) body: Id<'id>,
+}
+
+impl<'id, 'gc> L3<'id, 'gc> {
+    /// Returns the clause of `fun`, if it has exactly one.
+    #[allow(dead_code)]
+    pub(crate) fn single(&self, fun: Fun<'id>) -> Option<Clause<'id>> {
+        match self[self[fun].clauses] {
+            [clause] => Some(clause),
+            _ => None,
+        }
+    }
 }
 
 impl<'id, 'gc> L3<'id, 'gc> {
@@ -111,9 +134,14 @@ impl<'id, 'gc> L3<'id, 'gc> {
         one.into_iter().chain(group.iter().map(|&(var, _)| var))
     }
 
-    /// Returns `fun`'s positional parameters and optional rest parameter.
+    /// Returns the positional parameters and the rest parameter of every clause of `fun`.
     pub(crate) fn params(&self, fun: Fun<'id>) -> impl Iterator<Item = Var> + '_ {
-        self[self[fun].params].iter().copied().chain(self[fun].rest)
+        self[self[fun].clauses].iter().flat_map(move |clause| self.clause_params(*clause))
+    }
+
+    /// Returns the positional parameters and the rest parameter of `clause`.
+    pub(crate) fn clause_params(&self, clause: Clause<'id>) -> impl Iterator<Item = Var> + '_ {
+        self[clause.params].iter().copied().chain(clause.rest)
     }
 
     /// Panics if the tree rooted at `root` is malformed. Used by debug-build checks.
@@ -153,8 +181,10 @@ impl<'id, 'gc> L3<'id, 'gc> {
             if std::mem::replace(&mut funs[fun.0 as usize], true) {
                 return Err(format!("{fun:?} has two parents"));
             }
-            if tree[fun].optional as usize > tree[tree[fun].params].len() {
-                return Err(format!("{fun:?} has more optional parameters than parameters"));
+            for clause in &tree[tree[fun].clauses] {
+                if clause.optional as usize > tree[clause.params].len() {
+                    return Err(format!("{fun:?} has more optional parameters than parameters"));
+                }
             }
             Ok(())
         }
@@ -171,7 +201,7 @@ impl<'id, 'gc> L3<'id, 'gc> {
                 Task::Joins(codes) => {
                     for code in &self[codes] {
                         own(self, &mut funs, code.fun)?;
-                        let fun = self[code.fun];
+                        let Some(fun) = self.single(code.fun) else { return Err(format!("join {:?} has several clauses", code.id)) };
                         if fun.optional != 0 || fun.rest.is_some() {
                             return Err(format!("join {:?} takes optional or rest values", code.id));
                         }
@@ -186,9 +216,11 @@ impl<'id, 'gc> L3<'id, 'gc> {
                     own(self, &mut funs, fun)?;
                     frames.push(HashMap::default());
                     todo.push(Task::Leave);
-                    todo.extend(self.params(fun).map(Task::Unbind));
-                    todo.push(Task::Expr(self[fun].body));
-                    todo.extend(self.params(fun).map(Task::Bind));
+                    for clause in &self[self[fun].clauses] {
+                        todo.extend(self.clause_params(*clause).map(Task::Unbind));
+                        todo.push(Task::Expr(clause.body));
+                        todo.extend(self.clause_params(*clause).map(Task::Bind));
+                    }
                 }
                 Task::Expr(id) => {
                     if std::mem::replace(&mut owned[id.0 as usize], true) {
@@ -221,9 +253,11 @@ impl<'id, 'gc> L3<'id, 'gc> {
                         Node::Join(scope, codes) => {
                             then.extend([Task::Joins(codes), Task::Expr(scope)]);
                             for code in &self[codes] {
-                                then.extend(self.params(code.fun).map(Task::Bind));
-                                then.push(Task::Expr(self[code.fun].body));
-                                then.extend(self.params(code.fun).map(Task::Unbind));
+                                for clause in &self[self[code.fun].clauses] {
+                                    then.extend(self.clause_params(*clause).map(Task::Bind));
+                                    then.push(Task::Expr(clause.body));
+                                    then.extend(self.clause_params(*clause).map(Task::Unbind));
+                                }
                             }
                             then.push(Task::Unjoin(codes));
                         }

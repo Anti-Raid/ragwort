@@ -50,6 +50,7 @@ mod licm;
 mod locals;
 mod merge;
 mod select;
+mod split;
 
 #[cfg(test)]
 #[path = "tests/compile.rs"]
@@ -126,7 +127,8 @@ fn to_l5<'a, 'gc>(
         let root = ir::l1::copy(&tree, root, &mut l1)?;
         drop(tree);
         ir::l2::scope_sized(l1.sizes(), move |mut src| {
-            let (root, supply) = letrec::fix_letrec(mc, &l1, root, &mut src, supply);
+            let (root, mut supply) = letrec::fix_letrec(mc, &l1, root, &mut src, supply);
+            split::split(&mut src, root, &mut supply, names);
             drop(l1);
             #[cfg(debug_assertions)]
             src.check(root);

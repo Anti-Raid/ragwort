@@ -62,7 +62,11 @@ pub(crate) fn fix_letrec<'s, 'id, 'gc>(mc: &Mutation<'gc>, from: &L1<'s, 'gc>, r
                     usage.assigned.insert(var);
                     then.extend([Task::Expr(value), Task::Make(id)]);
                 }
-                l1::Node::Lambda(fun) => then.extend([Task::Open, Task::Expr(from[fun].body), Task::Make(id)]),
+                l1::Node::Lambda(fun) => {
+                    then.push(Task::Open);
+                    then.extend(from[from[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                    then.push(Task::Make(id));
+                }
                 l1::Node::Let(binds, body) | l1::Node::Letrec(binds, body) => {
                     for &(_, init) in &from[binds] {
                         then.extend([Task::Open, Task::Expr(init), Task::Keep]);
@@ -102,13 +106,17 @@ pub(crate) fn fix_letrec<'s, 'id, 'gc>(mc: &Mutation<'gc>, from: &L1<'s, 'gc>, r
                     l1::Node::Intrinsic(prim, args) => Node::Intrinsic(prim, cx.tree.list(last(&mut vals, from[args].len()))),
                     l1::Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, cx.tree.list(last(&mut vals, from[args].len()))),
                     l1::Node::Lambda(fun) => {
-                        let body = last(&mut vals, 1)[0];
+                        let clauses = &from[from[fun].clauses];
+                        let bodies = last(&mut vals, clauses.len());
                         let inner = usages.pop().expect("opened");
-                        let function = from[fun];
-                        let params = &from[function.params];
-                        usages.last_mut().expect("the root's usage is never closed").absorb(inner.bind(params.iter().copied().chain(function.rest)));
-                        let params = cx.tree.list(params.iter().copied());
-                        Node::Lambda(cx.tree.function(l2::Function { id: function.id, optional: function.optional, refused: function.refused, params, rest: function.rest, body }))
+                        usages.last_mut().expect("the root's usage is never closed").absorb(inner.bind(from.params(fun)));
+                        let mut made = Vec::with_capacity(clauses.len());
+                        for (clause, body) in clauses.iter().zip(bodies) {
+                            let params = cx.tree.list(from[clause.params].iter().copied());
+                            made.push(l2::Clause { optional: clause.optional, params, rest: clause.rest, body });
+                        }
+                        let clauses = cx.tree.list(made);
+                        Node::Lambda(cx.tree.function(l2::Function { id: from[fun].id, clauses }))
                     }
                     l1::Node::Let(binds, _) | l1::Node::Letrec(binds, _) => {
                         let body = last(&mut vals, 1)[0];
@@ -236,7 +244,9 @@ pub(crate) fn prune<'id, 'gc>(mc: &Mutation<'gc>, tree: &mut l2::L2<'id, 'gc>, r
                     l2::Bind::Fix(group) => {
                         if tree[group].iter().any(|&(var, _)| usage.mentions(var)) {
                             for &(_, fun) in &tree[group] {
-                                then.extend([Task::Open, Task::Expr(tree[fun].body), Task::Function(fun)]);
+                                then.push(Task::Open);
+                                then.extend(tree[tree[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                                then.push(Task::Function(fun));
                             }
                             then.push(Task::Forget(group));
                             kept.last_mut().expect("in a let").push(l2::Bind::Fix(group));
@@ -266,7 +276,11 @@ pub(crate) fn prune<'id, 'gc>(mc: &Mutation<'gc>, tree: &mut l2::L2<'id, 'gc>, r
                     usage.assigned.insert(var);
                     then.push(Task::Expr(value));
                 }
-                l2::Node::Lambda(fun) => then.extend([Task::Open, Task::Expr(tree[fun].body), Task::Function(fun)]),
+                l2::Node::Lambda(fun) => {
+                    then.push(Task::Open);
+                    then.extend(tree[tree[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                    then.push(Task::Function(fun));
+                }
                 l2::Node::Let(binds, body) => {
                     kept.push(Vec::new());
                     then.extend([Task::Open, Task::Expr(body)]);

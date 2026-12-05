@@ -34,10 +34,15 @@ pub(crate) fn lower<'s, 'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, from: &L2<'s, 'gc
     let mut vals: std::vec::Vec<Id<'id>> = std::vec::Vec::new();
     let mut todo = vec![Task::Expr(root)];
     let mut then = std::vec::Vec::new();
-    fn function<'s, 'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, from: &L2<'s, 'gc>, fun: l2::Fun<'s>, body: Id<'id>) -> Fun<'id> {
-        let original = from[fun];
-        let params = tree.list(from[original.params].iter().copied());
-        tree.function(l3::Function { id: original.id, optional: original.optional, refused: original.refused, params, rest: original.rest, body })
+    /// Builds the function of `fun` with the lowered `bodies` of its clauses.
+    fn function<'s, 'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, from: &L2<'s, 'gc>, fun: l2::Fun<'s>, bodies: std::vec::Vec<Id<'id>>) -> Fun<'id> {
+        let mut clauses = std::vec::Vec::with_capacity(bodies.len());
+        for (clause, body) in from[from[fun].clauses].iter().zip(bodies) {
+            let params = tree.list(from[clause.params].iter().copied());
+            clauses.push(l3::Clause { optional: clause.optional, params, rest: clause.rest, body });
+        }
+        let clauses = tree.list(clauses);
+        tree.function(l3::Function { id: from[fun].id, clauses })
     }
     fn pop<'id>(vals: &mut std::vec::Vec<Id<'id>>) -> Id<'id> {
         vals.pop().expect("a lowered child")
@@ -66,8 +71,8 @@ pub(crate) fn lower<'s, 'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, from: &L2<'s, 'gc
                         Node::Set(var, pop(&mut vals))
                     }
                     l2::Node::Lambda(fun) => {
-                        let body = pop(&mut vals);
-                        Node::Lambda(function(tree, from, fun, body))
+                        let bodies = vals.split_off(vals.len() - from[from[fun].clauses].len());
+                        Node::Lambda(function(tree, from, fun, bodies))
                     }
                     l2::Node::Guard(var, traced, ..) => {
                         let handler = pop(&mut vals);
@@ -87,10 +92,14 @@ pub(crate) fn lower<'s, 'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, from: &L2<'s, 'gc
                             lowered.push(match bind {
                                 l2::Bind::Val(var, _) => l3::Bind::Val(var, vals.pop().expect("a lowered init")),
                                 l2::Bind::Fix(group) => {
-                                    let bodies = vals.drain(vals.len() - from[group].len()..).collect::<std::vec::Vec<_>>();
-                                    let group: std::vec::Vec<(Var, Fun<'id>)> =
-                                        from[group].iter().zip(bodies).map(|(&(var, fun), body)| (var, function(tree, from, fun, body))).collect();
-                                    l3::Bind::Fix(tree.list(group))
+                                    let count: usize = from[group].iter().map(|&(_, fun)| from[from[fun].clauses].len()).sum();
+                                    let mut bodies = vals.split_off(vals.len() - count).into_iter();
+                                    let mut made = std::vec::Vec::with_capacity(from[group].len());
+                                    for &(var, fun) in &from[group] {
+                                        let taken: std::vec::Vec<Id<'id>> = bodies.by_ref().take(from[from[fun].clauses].len()).collect();
+                                        made.push((var, function(tree, from, fun, taken)));
+                                    }
+                                    l3::Bind::Fix(tree.list(made))
                                 }
                             });
                         }
@@ -106,12 +115,19 @@ pub(crate) fn lower<'s, 'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, from: &L2<'s, 'gc
         match from[id] {
             l2::Node::Quote(value) => vals.push(tree.add(Node::Quote(value))),
             l2::Node::Ref(var) => vals.push(tree.add(Node::Ref(var))),
-            l2::Node::Lambda(fun) => then.extend([Task::Expr(from[fun].body), Task::Make(id)]),
+            l2::Node::Lambda(fun) => {
+                then.extend(from[from[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                then.push(Task::Make(id));
+            }
             l2::Node::Let(binds, body) => {
                 for &bind in &from[binds] {
                     match bind {
                         l2::Bind::Val(_, init) => then.push(Task::Expr(init)),
-                        l2::Bind::Fix(group) => then.extend(from[group].iter().map(|&(_, fun)| Task::Expr(from[fun].body))),
+                        l2::Bind::Fix(group) => {
+                            for &(_, fun) in &from[group] {
+                                then.extend(from[from[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                            }
+                        }
                     }
                 }
                 then.extend([Task::Expr(body), Task::Make(id)]);
@@ -263,7 +279,7 @@ impl<'id> Survey<'_, '_, 'id, '_> {
             // The upper slot is the highest capture count reached at the end of the scope or of any join body.
             // `Step::Code` reads the lower slot, `Step::Coded` updates the upper slot, and `Step::Joined` pops both and continues with the count from the upper slot.
             Step::Joins(codes, tail) => {
-                let again = tree[codes].iter().any(|code| captures(tree, tree[code.fun].body, tail));
+                let again = tree[codes].iter().any(|code| tree[tree[code.fun].clauses].iter().any(|clause| captures(tree, clause.body, tail)));
                 let start = self.captures + u32::from(again);
                 self.saved.extend([start, start]);
             }
@@ -315,14 +331,21 @@ impl<'id> Survey<'_, '_, 'id, '_> {
                         l3::Bind::Val(var, init) => todo.extend([Step::Expr(init, false), Step::Bind(var)]),
                         l3::Bind::Fix(group) => {
                             for &(_, fun) in &tree[group] {
-                                todo.extend([Step::Enter(fun), Step::Expr(tree[fun].body, true), Step::Leave]);
+                                for clause in &tree[tree[fun].clauses] {
+                                    todo.extend([Step::Enter(fun), Step::Expr(clause.body, true), Step::Leave]);
+                                }
                             }
                         }
                     }
                 }
                 todo.push(Step::Expr(body, tail));
             }
-            Node::Lambda(fun) => todo.extend([Step::Enter(fun), Step::Expr(tree[fun].body, true), Step::Leave]),
+            // Each clause is entered as a frame of its own.
+            Node::Lambda(fun) => {
+                for clause in &tree[tree[fun].clauses] {
+                    todo.extend([Step::Enter(fun), Step::Expr(clause.body, true), Step::Leave]);
+                }
+            }
             Node::App(function, args) => {
                 let all: std::vec::Vec<Id<'id>> = std::iter::once(function).chain(tree[args].iter().copied()).collect();
                 exprs(&all, todo);
@@ -342,7 +365,9 @@ impl<'id> Survey<'_, '_, 'id, '_> {
             Node::Join(scope, codes) => {
                 todo.extend([Step::Expr(scope, tail), Step::Joins(codes, tail)]);
                 for code in &tree[codes] {
-                    todo.extend([Step::Code(code.fun), Step::Expr(tree[code.fun].body, tail), Step::Coded]);
+                    for clause in &tree[tree[code.fun].clauses] {
+                        todo.extend([Step::Code(code.fun), Step::Expr(clause.body, tail), Step::Coded]);
+                    }
                 }
                 todo.push(Step::Joined);
             }
@@ -569,7 +594,9 @@ fn captures<'id>(tree: &l3::L3<'id, '_>, expr: Id<'id>, tail: bool) -> bool {
             Node::Jump(_, operands) => args(&tree[operands], &mut todo),
             Node::Join(scope, codes) => {
                 todo.push((scope, tail));
-                todo.extend(tree[codes].iter().map(|code| (tree[code.fun].body, tail)));
+                for code in &tree[codes] {
+                    todo.extend(tree[tree[code.fun].clauses].iter().map(|clause| (clause.body, tail)));
+                }
             }
         }
     }
@@ -601,8 +628,11 @@ fn rewrite<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, root: Id<'id>, boxed: &HashSet
         binds.push(l3::Bind::Val(param, tree.add(init)));
         raw
     }
-    fn body<'id>(fun: Fun<'id>, tree: &l3::L3<'id, '_>) -> [Redo<'id>; 2] {
-        [Redo::Node(tree[fun].body), Redo::Function(fun)]
+    /// Returns the tasks that rewrite the bodies of the clauses of `fun`, and then its parameters.
+    fn body<'id>(fun: Fun<'id>, tree: &l3::L3<'id, '_>) -> std::vec::Vec<Redo<'id>> {
+        let mut redo: std::vec::Vec<Redo<'id>> = tree[tree[fun].clauses].iter().map(|clause| Redo::Node(clause.body)).collect();
+        redo.push(Redo::Function(fun));
+        redo
     }
     let mut todo = vec![Redo::Node(root)];
     let mut then = std::vec::Vec::new();
@@ -610,14 +640,24 @@ fn rewrite<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, root: Id<'id>, boxed: &HashSet
         let id = match redo {
             Redo::Node(id) => id,
             Redo::Function(fun) => {
-                let mut binds = std::vec::Vec::new();
-                let function = tree[fun];
-                let params: std::vec::Vec<Var> = (0..tree[function.params].len()).map(|i| fresh(tree[function.params][i], tree, boxed, supply, &mut binds)).collect();
-                let rest = function.rest.map(|param| fresh(param, tree, boxed, supply, &mut binds));
-                if !binds.is_empty() {
+                let clauses: std::vec::Vec<l3::Clause<'id>> = tree[tree[fun].clauses].to_vec();
+                let mut changed = false;
+                let mut rebuilt = std::vec::Vec::with_capacity(clauses.len());
+                for clause in clauses {
+                    let mut binds = std::vec::Vec::new();
+                    let params: std::vec::Vec<Var> = (0..tree[clause.params].len()).map(|i| fresh(tree[clause.params][i], tree, boxed, supply, &mut binds)).collect();
+                    let rest = clause.rest.map(|param| fresh(param, tree, boxed, supply, &mut binds));
+                    if binds.is_empty() {
+                        rebuilt.push(clause);
+                        continue;
+                    }
+                    changed = true;
                     let (params, binds) = (tree.list(params), tree.list(binds));
-                    let body = tree.add(Node::Let(binds, function.body));
-                    tree[fun] = l3::Function { params, rest, body, ..function };
+                    let body = tree.add(Node::Let(binds, clause.body));
+                    rebuilt.push(l3::Clause { params, rest, body, ..clause });
+                }
+                if changed {
+                    tree[fun].clauses = tree.list(rebuilt);
                 }
                 continue;
             }

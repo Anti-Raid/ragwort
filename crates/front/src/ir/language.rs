@@ -7,7 +7,9 @@
 /// - `table` names the table type, after the visibility of the generated items; `scope` creates a table with a fresh lifetime brand.
 /// - `node` declares named node fields. Field order determines the traversal order of children
 ///   within the current frame.
-/// - `functions` declares the function records, their ID type, insertion method, and body field.
+/// - `functions` declares the function records, their ID type, insertion method, and the list of their clauses. A function record
+///   has a field of that name: a span of its clauses. Each clause has a `body` field. The clauses get a list of their own, sized
+///   like the functions, as most functions have one clause.
 /// - `lists` declares the element types supported by spans.
 /// - `leaves` declares field types with no children in the current frame.
 ///
@@ -23,7 +25,7 @@ macro_rules! language {
         node $node:ident {
             $( $(#[$variant_meta:meta])* $variant:ident ( $($field:ident: $ty:ty),* ) ),* $(,)?
         }
-        functions $functions:ident: $function:ty, $fun:ident, $add_function:ident, body $body:ident;
+        functions $functions:ident: $function:ty, $fun:ident, $add_function:ident, clauses $clauses:ident: $clause:ty;
         lists { $($list:ident: $item:ty),* $(,)? }
         leaves { $($leaf:ty),* $(,)? }
     ) => {
@@ -110,6 +112,7 @@ macro_rules! language {
             /// The site given to each node as it is added.
             current: u32,
             $functions: Vec<$function>,
+            $clauses: Vec<$clause>,
             $($list: Vec<$item>,)*
         }
 
@@ -117,6 +120,15 @@ macro_rules! language {
         $vis trait Item<'id, 'gc>: Copy {
             fn all<'t>(tree: &'t $table<'id, 'gc>) -> &'t Vec<Self>;
             fn all_mut<'t>(tree: &'t mut $table<'id, 'gc>) -> &'t mut Vec<Self>;
+        }
+
+        impl<'id, 'gc> Item<'id, 'gc> for $clause {
+            fn all<'t>(tree: &'t $table<'id, 'gc>) -> &'t Vec<Self> {
+                &tree.$clauses
+            }
+            fn all_mut<'t>(tree: &'t mut $table<'id, 'gc>) -> &'t mut Vec<Self> {
+                &mut tree.$clauses
+            }
         }
 
         $(
@@ -170,7 +182,9 @@ macro_rules! language {
 
         impl<'id, 'gc> Bodies<'id, 'gc> for $fun<'id> {
             fn bodies(self, tree: &$table<'id, 'gc>, visit: &mut impl FnMut(Id<'id>)) {
-                visit(tree[self].$body);
+                for clause in &tree[tree[self].$clauses] {
+                    visit(clause.body);
+                }
             }
         }
 
@@ -202,6 +216,7 @@ macro_rules! language {
                 sites: Vec::with_capacity(sizes.nodes),
                 current: 0,
                 $functions: Vec::with_capacity(sizes.functions),
+                $clauses: Vec::with_capacity(sizes.functions),
                 $($list: Vec::with_capacity(sizes.items),)*
             })
         }

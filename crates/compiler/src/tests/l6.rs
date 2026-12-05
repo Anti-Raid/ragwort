@@ -46,7 +46,7 @@ fn l6_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>, near: bool) -
         let mut text = String::new();
         for function in &program.functions {
             let scratch = ragwort_alloc::Arena::new();
-            text.push_str(&select(&scratch, function, near).to_string());
+            text.push_str(&select(&scratch, function, near, (0, 0)).to_string());
         }
         text
     })

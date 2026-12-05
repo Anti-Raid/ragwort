@@ -58,7 +58,7 @@ use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_types::vector::AnyVector;
 
 use crate::hash::{HashMap, HashSet};
-use crate::ir::l0::{self, Call, Fun, Function, Id, L0, Node};
+use crate::ir::l0::{self, Call, Clause, Fun, Id, L0, Node};
 use crate::ir::{Origins, Supply};
 use crate::module::{Binding, Import, Unit};
 use crate::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Var};
@@ -125,15 +125,10 @@ pub(crate) fn lower<'id, 'gc>(
                 let id = pass.optional(lambda, &mut vals);
                 vals.push(id);
             }
-            Task::Clause(clause) => {
-                let id = pass.clause(clause, &mut vals);
-                vals.push(id);
-            }
+            Task::Clause(clause) => pass.clause(clause),
             Task::Case(case) => {
-                let clauses = vals.split_off(vals.len() - case.clauses.len());
-                let clauses = pass.tree.list(clauses);
-                pass.names.describe(case.id, case.name, case.at);
-                vals.push(pass.tree.add(Node::Case(case.id, clauses)));
+                let id = pass.case(case, &mut vals);
+                vals.push(id);
             }
             Task::Keyword(labels) => {
                 let id = pass.keyword_call(labels, &mut vals);
@@ -224,9 +219,9 @@ enum Task<'c, 'gc> {
     Bind(Var),
     /// Builds the [`Node::OptionalLambda`] of an optional lambda. Runs after its defaults and body are lowered.
     Optional(&'c OptionalLambda<'gc>),
-    /// Builds the lambda of one clause of a `case-lambda`. Runs after the clause's body is lowered.
+    /// Ends the scope of one clause of a `case-lambda`. Runs after the clause's body is lowered.
     Clause(&'c Lambda<'gc>),
-    /// Builds the [`Node::Case`] of a `case-lambda`. Runs after every clause is built.
+    /// Builds the lambda of a `case-lambda`, with a clause for each clause. Runs after every clause's body is lowered.
     Case(&'c CaseLambda<'gc>),
     /// Builds the [`Node::KeywordApp`] of a call with keyword arguments. Runs after the callee and the arguments are lowered.
     ///
@@ -453,9 +448,6 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                     return Err(CompileError::SameLambda(case.id));
                 }
                 self.max_lambda = self.max_lambda.max(case.id.saturating_add(1));
-                if case.clauses.is_empty() {
-                    return Err(CompileError::Formals(case.id));
-                }
                 let framed = !self.loops.is_empty();
                 for clause in &case.clauses {
                     if !self.lambdas.insert(clause.id) {
@@ -614,7 +606,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 }
                 let params = self.tree.list(lambda.params.iter().copied());
                 self.names.describe(lambda.id, lambda.name, lambda.at);
-                Node::Lambda(self.tree.function(Function { id: lambda.id, params, optional: lambda.optional, refused: 0, rest: lambda.rest, body }))
+                Node::Lambda(self.tree.lambda(lambda.id, Clause { params, optional: lambda.optional, rest: lambda.rest, body }))
             }
             Core::Intrinsic(prim, args, _) => Node::Intrinsic(*prim, self.tree.list(last(vals, args.len()))),
             Core::ApplyIntrinsic(prim, args, _) => Node::ApplyIntrinsic(*prim, self.tree.list(last(vals, args.len()))),
@@ -792,7 +784,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     /// Returns a lambda with the parameters `params` and the lowered `body`. It is the code of a loop or of a join.
     fn procedure_of(&mut self, params: crate::ir::l0::Span<'id, Var>, body: Id<'id>) -> Id<'id> {
         let id = self.fresh_lambda();
-        let fun = self.tree.function(Function { id, params, optional: 0, refused: 0, rest: None, body });
+        let fun = self.tree.lambda(id, Clause { params, optional: 0, rest: None, body });
         self.tree.add(Node::Lambda(fun))
     }
 
@@ -838,19 +830,28 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
         let (params, formals) = (self.tree.list(lambda.params.iter().map(|formal| formal.var)), self.tree.list(formals));
         self.names.describe(lambda.id, lambda.name, lambda.at);
-        let fun = self.tree.function(Function { id: lambda.id, params, optional: 0, refused: 0, rest: lambda.rest, body });
+        let fun = self.tree.lambda(lambda.id, Clause { params, optional: 0, rest: lambda.rest, body });
         self.tree.add(Node::OptionalLambda(fun, formals))
     }
 
-    /// Builds the lambda of `clause`, a clause of a `case-lambda`, from its lowered body.
-    fn clause(&mut self, clause: &Lambda<'gc>, vals: &mut Vec<Id<'id>>) -> Id<'id> {
-        let body = vals.pop().expect("a clause's body is lowered");
+    /// Ends the scope of `clause`, a clause of a `case-lambda`. Its lowered body stays on the stack for [`Lower::case`].
+    fn clause(&mut self, clause: &Lambda<'gc>) {
         for var in clause.params.iter().chain(&clause.rest) {
             self.scope.remove(var);
         }
-        self.names.describe(clause.id, clause.name, clause.at);
-        let params = self.tree.list(clause.params.iter().copied());
-        let fun = self.tree.function(Function { id: clause.id, params, optional: 0, refused: 0, rest: clause.rest, body });
+    }
+
+    /// Builds the lambda of `case` from the lowered bodies of its clauses. It is one function with a clause for each clause.
+    fn case(&mut self, case: &CaseLambda<'gc>, vals: &mut Vec<Id<'id>>) -> Id<'id> {
+        let bodies = vals.split_off(vals.len() - case.clauses.len());
+        let mut clauses = Vec::with_capacity(bodies.len());
+        for (clause, body) in case.clauses.iter().zip(bodies) {
+            let params = self.tree.list(clause.params.iter().copied());
+            clauses.push(Clause { params, optional: 0, rest: clause.rest, body });
+        }
+        self.names.describe(case.id, case.name, case.at);
+        let clauses = self.tree.list(clauses);
+        let fun = self.tree.function(l0::Function { id: case.id, clauses });
         self.tree.add(Node::Lambda(fun))
     }
 

@@ -37,6 +37,22 @@
 (define null? (lambda (x) (rg/intr null? x)))
 (define pair? (lambda (x) (rg/intr pair? x)))
 (define list (lambda xs xs))
+; Returns the arguments as a list whose tail is the last argument, as Racket's `list*`. For example, `(list* 1 2 '(3))` is `(1 2 3)`, and
+; `(list* 1)` is `1`. A call with up to four arguments runs a clause that conses them directly. With more, it walks a reversed copy of the
+; arguments, so a long list needs no deep recursion.
+(define list*
+  (case-lambda
+    ((a) a)
+    ((a b) (rg/intr cons a b))
+    ((a b c) (rg/intr cons a (rg/intr cons b c)))
+    ((a b c d) (rg/intr cons a (rg/intr cons b (rg/intr cons c d))))
+    ((a b c d . rest)
+     (let ((backwards (rg/intr reverse (rg/intr cons d rest))))
+       (letrec ((each (lambda (ys acc)
+                         (if (rg/intr null? ys)
+                              acc
+                              (each (rg/intr cdr ys) (rg/intr cons (rg/intr car ys) acc))))))
+         (rg/intr cons a (rg/intr cons b (rg/intr cons c (each (rg/intr cdr backwards) (rg/intr car backwards))))))))))
 (define list? (lambda (x) (rg/intr list? x)))
 (define length (lambda (xs) (rg/intr length xs)))
 (define reverse (lambda (xs) (rg/intr reverse xs)))

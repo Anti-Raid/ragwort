@@ -35,7 +35,7 @@ use ragwort_vm::{Fuel, Intrinsic, Purity, Request, structs};
 
 use crate::ir::{Origins, Supply};
 use crate::module::Unit;
-use crate::ir::l2::{Bind, Fun, Function, Id, L2, Node, Span};
+use crate::ir::l2::{Bind, Clause, Fun, Function, Id, L2, Node, Span};
 use crate::{Prim, SlotOp, Var};
 
 /// Maximum fuel (execution step limit) permitted during compile-time constant folding.
@@ -486,8 +486,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return self.bound(var, init);
             }
             Task::Fix(group) => {
-                let bodies = self.last(self.src[group].len());
-                let funs: Vec<(Var, Fun<'d>)> = (0..bodies.len()).map(|i| (self.src[group][i].0, self.function(self.src[group][i].1, bodies[i]))).collect();
+                let count: usize = self.src[group].iter().map(|&(_, fun)| self.src[self.src[fun].clauses].len()).sum();
+                let mut bodies = self.last(count).into_iter();
+                let mut funs: Vec<(Var, Fun<'d>)> = Vec::with_capacity(self.src[group].len());
+                for i in 0..self.src[group].len() {
+                    let (var, fun) = self.src[group][i];
+                    let taken: Vec<Id<'d>> = bodies.by_ref().take(self.src[self.src[fun].clauses].len()).collect();
+                    funs.push((var, self.function(fun, taken)));
+                }
                 let group = self.out.list(funs);
                 return self.frame().kept.push(Bind::Fix(group));
             }
@@ -503,8 +509,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 self.finish_let(frame.kept, body)
             }
             Task::Function(fun) => {
-                let body = self.pop();
-                let fun = self.function(fun, body);
+                let bodies = self.last(self.src[self.src[fun].clauses].len());
+                let fun = self.function(fun, bodies);
                 self.out.add(Node::Lambda(fun))
             }
             Task::Callee(args, site) => {
@@ -624,11 +630,16 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.vals.push(made);
     }
 
-    /// Constructs an optimized function record in `out` from source function `fun` with optimized body `body`.
-    fn function(&mut self, fun: Fun<'s>, body: Id<'d>) -> Fun<'d> {
-        let func = self.src[fun];
-        let params = self.out.list(self.src[func.params].iter().copied());
-        self.out.function(Function { id: func.id, optional: func.optional, refused: func.refused, params, rest: func.rest, body })
+    /// Constructs an optimized function record in `out` from source function `fun` with the optimized `bodies` of its clauses.
+    fn function(&mut self, fun: Fun<'s>, bodies: Vec<Id<'d>>) -> Fun<'d> {
+        let mut clauses = Vec::with_capacity(bodies.len());
+        for (index, body) in bodies.into_iter().enumerate() {
+            let clause = self.src[self.src[fun].clauses][index];
+            let params = self.out.list(self.src[clause.params].iter().copied());
+            clauses.push(Clause { optional: clause.optional, params, rest: clause.rest, body });
+        }
+        let clauses = self.out.list(clauses);
+        self.out.function(Function { id: self.src[fun].id, clauses })
     }
 
     fn restore(&mut self, var: Var, prev: Option<Subst<'gc>>) {
@@ -799,7 +810,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             if stats.total == 0 {
                 return;
             }
-            if stats.total == 1 && stats.valid_calls == 1 && takes(self.src, fun, stats.call_arity) {
+            if stats.total == 1 && stats.valid_calls == 1 && chosen(self.src, fun, stats.call_arity).is_some() {
                 self.single_use.insert(var, (fun, self.lets.len() - 1));
                 return;
             }
@@ -949,10 +960,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let call = self.src.add(Node::App(body, args));
                 return then.push(Task::Expr(self.src.add(Node::Let(binds, call))));
             }
-            Node::Lambda(fun) if takes(self.src, fun, self.src[args].len()) => {
-                let binds = self.bind_src(fun, args);
-                self.inlined_src(self.src[fun].id, self.src[fun].body, site);
-                return self.open_let(binds, self.src[fun].body, then);
+            Node::Lambda(fun) if let Some(index) = chosen(self.src, fun, self.src[args].len()) => {
+                let clause = self.src[self.src[fun].clauses][index];
+                let binds = self.bind_src(clause, args);
+                self.inlined_src(self.src[fun].id, clause.body, site);
+                return self.open_let(binds, clause.body, then);
             }
             _ => {}
         }
@@ -974,10 +986,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 then.extend(self.src[args].iter().map(|&arg| Task::Expr(arg)));
                 return then.extend([Task::At(site), Task::Call(count)]);
             }
-            if takes(self.src, fun, count) {
-                let binds = self.bind_src(fun, args);
-                self.inlined_src(self.src[fun].id, self.src[fun].body, site);
-                return self.open_let(binds, self.src[fun].body, then);
+            if let Some(index) = chosen(self.src, fun, count) {
+                let clause = self.src[self.src[fun].clauses][index];
+                let binds = self.bind_src(clause, args);
+                self.inlined_src(self.src[fun].id, clause.body, site);
+                return self.open_let(binds, clause.body, then);
             }
             then.extend(self.body_tasks(fun, false).into_iter().chain([Task::Function(fun)]));
             then.extend(self.src[args].iter().map(|&arg| Task::Expr(arg)));
@@ -989,13 +1002,19 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     /// Schedules worklist tasks to optimize the body of `fun`: stashes module-slot facts before entry, evaluates the body, and rolls back local facts learned within it upon exit.
-    fn body_tasks(&self, fun: Fun<'s>, small: bool) -> [Task<'s, 'd, 'gc>; 6] {
-        [Task::Enter(small), Task::Hide, Task::Expr(self.src[fun].body), Task::Forget(self.learned.len()), Task::Show, Task::Leave]
+    fn body_tasks(&self, fun: Fun<'s>, small: bool) -> Vec<Task<'s, 'd, 'gc>> {
+        let mut tasks = Vec::with_capacity(6 * self.src[self.src[fun].clauses].len());
+        for &clause in &self.src[self.src[fun].clauses] {
+            // Only a clause that can be cloned is kept small.
+            let small = small && small_clause(self.src, &self.assigned, clause);
+            tasks.extend([Task::Enter(small), Task::Hide, Task::Expr(clause.body), Task::Forget(self.learned.len()), Task::Show, Task::Leave]);
+        }
+        tasks
     }
 
-    /// Creates source-level `Let` bindings pairing `fun`'s formal parameters with actual argument expressions `args`.
-    fn bind_src(&mut self, fun: Fun<'s>, args: Span<'s, Id<'s>>) -> Vec<BindIn<'s, 'd>> {
-        let func = self.src[fun];
+    /// Creates source-level `Let` bindings pairing the formal parameters of `clause` with actual argument expressions `args`.
+    fn bind_src(&mut self, clause: Clause<'s>, args: Span<'s, Id<'s>>) -> Vec<BindIn<'s, 'd>> {
+        let func = clause;
         let params = self.src[func.params].to_vec();
         let mut args = self.src[args].to_vec();
         // Missing optional parameters are bound to `#<unsupplied>`, matching the VM calling convention.
@@ -1078,10 +1097,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         let made = match self.out[function] {
             // Direct beta-reduction of an already-optimized lambda: binds parameters to arguments around the existing body without re-optimizing it.
-            Node::Lambda(fun) if takes(self.out, fun, args.len()) => {
-                let func = self.out[fun];
+            Node::Lambda(fun) if let Some(index) = chosen(self.out, fun, args.len()) => {
+                let func = self.out[self.out[fun].clauses][index];
                 let params = self.out[func.params].to_vec();
-                self.inlined_out(func.id, func.body, self.out.current());
+                self.inlined_out(self.out[fun].id, func.body, self.out.current());
                 let binds = self.bind_done(params, func.rest, args).into_iter().map(|(var, expr)| Bind::Val(var, expr)).collect();
                 // The pre-optimized lambda body may contain arbitrary calls with side effects; clear module-slot facts.
                 self.slot_derived.clear();
@@ -1092,12 +1111,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 if self.inline_depth < MAX_INLINE_DEPTH
                     && self.small_bodies.last() != Some(&true)
                     && let Some(&fun) = self.small_funcs.get(&var)
-                    && takes(self.out, fun, args.len()) =>
+                    && let Some(index) = chosen(self.out, fun, args.len())
+                    && self.small_clause_of(fun, index) =>
             {
-                let renamed = self.alpha_rename(fun);
+                let func = self.alpha_rename(fun, index);
                 self.inline_depth += 1;
-                let func = self.src[renamed];
-                self.inlined_src(func.id, func.body, self.out.current());
+                self.inlined_src(self.out[fun].id, func.body, self.out.current());
                 let params = self.src[func.params].to_vec();
                 let binds = self.bind_done(params, func.rest, args).into_iter().map(|(var, expr)| BindIn::Val(var, Init::Done(expr))).collect();
                 self.open_let(binds, func.body, then);
@@ -1124,7 +1143,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let prim = Prim::Request(Request::Receive);
         let direct = match *args.as_slice() {
             [consumer, producer] if matches!(self.out[consumer], Node::Lambda(_) | Node::Ref(_) | Node::Quote(_)) => self.lambda(producer).and_then(|fun| {
-                let function = self.out[fun];
+                let function = self.out[self.out[fun].clauses][chosen(self.out, fun, 0)?];
                 if self.out[function.params].is_empty() && function.rest.is_none() {
                     Some((consumer, producer, function.body))
                 } else {
@@ -1186,8 +1205,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Builds a call of `consumer` with the arguments `values`. If the consumer is a lambda with exactly `values.len()` required parameters and no optional or rest parameter, no call is built. Instead, a `Let` around the lambda's body binds the parameters to the values.
     fn pass(&mut self, consumer: Id<'d>, values: Vec<Id<'d>>) -> Id<'d> {
-        if let Some(fun) = self.lambda(consumer) {
-            let function = self.out[fun];
+        if let Some(fun) = self.lambda(consumer)
+            && let Some(index) = chosen(self.out, fun, values.len())
+        {
+            let function = self.out[self.out[fun].clauses][index];
             if function.optional == 0 && function.rest.is_none() && self.out[function.params].len() == values.len() {
                 self.taken(consumer);
                 if values.is_empty() {
@@ -1601,7 +1622,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     ///
     /// For example, given `(lambda () (if (point? x) (matched) (next)))`, if `x` is known not to be a `point`, a call resolves directly to `(next)`.
     fn picked(&self, fun: Fun<'d>) -> Option<Id<'d>> {
-        let func = self.out[fun];
+        let index = chosen(self.out, fun, 0)?;
+        if !self.small_clause_of(fun, index) {
+            return None;
+        }
+        let func = self.out[self.out[fun].clauses][index];
         if !self.out[func.params].is_empty() || func.rest.is_some() {
             return None;
         }
@@ -1956,41 +1981,39 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Checks whether source function `fun` is small enough (by AST node count) to be cloned at its call sites.
+    /// Checks whether some clause of source function `fun` is small enough (by AST node count) to be cloned at its call sites.
     fn small_as_written(&self, fun: Fun<'s>) -> bool {
-        let params_unassigned = !self.src.params(fun).any(|param| self.assigned.contains(&param));
-        params_unassigned && small(self.src, &self.assigned, self.src[fun].body, &mut 0)
+        self.src[self.src[fun].clauses].iter().any(|&clause| small_clause(self.src, &self.assigned, clause))
     }
 
+    /// Checks whether some clause of `fun` is small enough to be cloned at the calls that run it. See [`Cp0::small_clause_of`].
     fn is_small_inlinable(&self, fun: Fun<'d>) -> bool {
-        if self.out.params(fun).any(|param| self.assigned.contains(&param)) {
-            return false;
-        }
-        small(self.out, &self.assigned, self.out[fun].body, &mut 0)
+        self.out[self.out[fun].clauses].iter().any(|&clause| small_clause(self.out, &self.assigned, clause))
     }
 
-    /// Clones small function `fun` into the source table, assigning fresh variables to avoid capture during inlining.
-    fn alpha_rename(&mut self, fun: Fun<'d>) -> Fun<'s> {
-        let func = self.out[fun];
+    /// Checks whether clause `index` of `fun` is small enough to be cloned at a call that runs it.
+    fn small_clause_of(&self, fun: Fun<'d>, index: usize) -> bool {
+        small_clause(self.out, &self.assigned, self.out[self.out[fun].clauses][index])
+    }
+
+    /// Clones clause `index` of small function `fun` into the source table, assigning fresh variables to avoid capture during inlining.
+    fn alpha_rename(&mut self, fun: Fun<'d>, index: usize) -> Clause<'s> {
         let mut map = HashMap::default();
-        let params: Vec<Var> = self.out[func.params]
-            .iter()
-            .map(|&param| {
-                let fresh = self.supply.fresh_var();
-                map.insert(param, fresh);
-                fresh
-            })
-            .collect();
-        let rest = func.rest.map(|rest| {
+        let clause = self.out[self.out[fun].clauses][index];
+        let mut params = Vec::with_capacity(self.out[clause.params].len());
+        for position in 0..self.out[clause.params].len() {
+            let fresh = self.supply.fresh_var();
+            map.insert(self.out[clause.params][position], fresh);
+            params.push(fresh);
+        }
+        let rest = clause.rest.map(|rest| {
             let fresh = self.supply.fresh_var();
             map.insert(rest, fresh);
             fresh
         });
-        let body = self.rename(func.body, &mut map);
+        let body = self.rename(clause.body, &mut map);
         let params = self.src.list(params);
-        let id = self.supply.fresh_lambda();
-        self.names.copy(func.id, id);
-        self.src.function(Function { id, params, optional: func.optional, refused: func.refused, rest, body })
+        Clause { optional: clause.optional, params, rest, body }
     }
 
     /// Recursively copies expression `expr` into the source AST table while substituting variables according to `map`.
@@ -2053,6 +2076,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 }
 
 /// Counts AST nodes in `expr` to determine if it is small enough for inlining, short-circuiting as soon as the accumulated size exceeds [`MAX_INLINE_SIZE`].
+/// Returns whether `clause` is small enough to be cloned at a call that runs it: its parameters are never assigned, and its body is
+/// [`small`].
+fn small_clause<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, clause: Clause<'x>) -> bool {
+    let mut size = 0;
+    let params_unassigned = !tree[clause.params].iter().chain(&clause.rest).any(|param| assigned.contains(param));
+    params_unassigned && small(tree, assigned, clause.body, &mut size)
+}
+
 fn small<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, expr: Id<'x>, size: &mut usize) -> bool {
     *size += 1;
     if *size > MAX_INLINE_SIZE {
@@ -2074,19 +2105,15 @@ fn small<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, expr: Id<'x>, size: &mu
     }
 }
 
-/// Verifies that function `fun` accepts `argc` arguments, ensuring that any rest list expansion does not exceed [`MAX_REST_INLINE`].
-fn takes<'x>(tree: &L2<'x, '_>, fun: Fun<'x>, argc: usize) -> bool {
-    let func = tree[fun];
-    let (most, least) = (tree[func.params].len(), tree[func.params].len() - func.optional as usize);
-    // A function made from a `case-lambda` refuses some counts between `least` and `most`. A call with such a count is left to the VM, which raises the error.
-    let extra = argc.wrapping_sub(least);
-    if (1..=16).contains(&extra) && extra <= func.optional as usize && func.refused >> (extra - 1) & 1 == 1 {
-        return false;
+/// Returns the index of the clause of `fun` that a call with `argc` arguments runs: the first one that takes them. Returns `None` if no
+/// clause takes them, or if the list of the clause's rest parameter would hold more than [`MAX_REST_INLINE`] of them.
+fn chosen<'x>(tree: &L2<'x, '_>, fun: Fun<'x>, argc: usize) -> Option<usize> {
+    let index = tree.clause_taking(fun, argc)?;
+    let clause = tree[tree[fun].clauses][index];
+    if clause.rest.is_some() && argc.saturating_sub(tree[clause.params].len()) > MAX_REST_INLINE {
+        return None;
     }
-    match func.rest {
-        None => (least..=most).contains(&argc),
-        Some(_) => argc >= least && argc.saturating_sub(most) <= MAX_REST_INLINE,
-    }
+    Some(index)
 }
 
 #[derive(Clone, Copy, Default)]

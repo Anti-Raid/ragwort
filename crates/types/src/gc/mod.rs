@@ -1683,6 +1683,10 @@ struct Meta {
     /// `cycle_work` is the work done so far in the current cycle, in bytes. `last_work` is the total work of the last finished cycle.
     cycle_work: Cell<usize>,
     last_work: Cell<usize>,
+    /// Whether the last full collection that the reserve forced left too little memory free. See [`STARVED_FREE`].
+    starved: Cell<bool>,
+    /// The bytes of collector work that no one has paid for yet. See [`Mutation::take_collector_work`].
+    unpaid: Cell<usize>,
     collections: Cell<u64>,
     minors: Cell<u64>,
     /// The number of collections that moved objects. Identity tables rehash after each one.
@@ -1744,14 +1748,31 @@ impl Meta {
     /// do not count as used, because they are kept for new objects to fill. The objects allocated since the
     /// last sweep do count, because they fill those pages.
     fn room(&self) -> usize {
+        self.budget.room_past(self.charged())
+    }
+
+    /// Returns the bytes charged against the limit, without the committed pages that hold no object, and with the objects
+    /// allocated since the last sweep. See [`Meta::room`].
+    fn charged(&self) -> usize {
         let pages = (self.committed.get() - self.occupied.get().min(self.committed.get())) * PAGE_COST;
-        self.budget.room_past(self.budget.used().saturating_sub(pages) + self.young.get())
+        self.budget.used().saturating_sub(pages) + self.young.get()
     }
 
     /// Lowers the count of pages handed out, so that it ends at the last page still committed. The pages after it are handed out again as fresh pages.
     fn drop_released_end(&self) {
         let used = self.used.get();
         self.used.set((1..used).rev().find(|&page| !self.released.contains(page)).map_or(1, |page| page + 1));
+    }
+
+    /// Adds `work` bytes of collector work to the work that is not paid for.
+    fn pay_later(&self, work: usize) {
+        self.unpaid.set(self.unpaid.get().saturating_add(work));
+    }
+
+    /// Returns whether less than the limit divided by [`STARVED_FREE`] is free. After a full collection, this means that live data
+    /// nearly fills the heap.
+    fn short_of_free(&self) -> bool {
+        self.budget.limit().saturating_sub(self.charged()) < self.budget.limit() / STARVED_FREE
     }
 
     /// Returns whether a major cycle must start now to finish before the room runs out, when it is paced at up to `MAX_PACE`.
@@ -1801,6 +1822,11 @@ const SWEEP_COST: usize = PAGE;
 const MIN_SLICE: usize = 64 << 10;
 const STEP_MUL: usize = 2;
 const MAX_PACE: usize = 16;
+/// A full collection that the reserve forces must leave at least the limit divided by this free. Otherwise the live data nearly
+/// fills the heap, and each collection would trace the whole heap to free room for a few allocations. The arena is then starved,
+/// and steps fail with [`OutOfMemory`]. See [`Arena::step`]. At 8, a 64 MiB heap must have 8 MiB free: the default reserve and 4 MiB
+/// past it. Near the limit, failing early is better than running slowly.
+const STARVED_FREE: usize = 8;
 /// The most dead host values, and the most dead frozen values, that are freed after one step.
 const FREE_BATCH: usize = 1024;
 
@@ -1886,6 +1912,8 @@ impl Arena {
             debt: Cell::new(0),
             cycle_work: Cell::new(0),
             last_work: Cell::new(0),
+            starved: Cell::new(false),
+            unpaid: Cell::new(0),
             collections: Cell::new(0),
             minors: Cell::new(0),
             evacuations: Cell::new(0),
@@ -1993,11 +2021,23 @@ impl Arena {
     /// or more when room is short. The debt is paid in slices of at least `MIN_SLICE`. One batch of dead host and frozen
     /// values is freed after each step.
     ///
-    /// If `body` drew on the reserve, a full collection runs instead. If an allocation failed,
+    /// If `body` drew on the reserve, a full collection runs instead. If that collection leaves too little memory free, the arena is
+    /// starved. The next step then runs a full collection first, and fails without running its body unless that collection leaves
+    /// enough free. A program whose live data fills the heap would otherwise run a full collection every few allocations and never
+    /// end. A host that drops some of its values can step again. Too little is less than an eighth of the limit.
+    ///
+    /// If an allocation failed,
     /// even one that `body` then did without, the result is dropped, a full collection runs, and the
     /// step fails. Everything `body` did before the failure stays done, so the caller continues from
     /// there. An interpreter, for example, runs the failed instruction again.
     pub fn step<R>(&mut self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, OutOfMemory> {
+        if self.meta.starved.get() {
+            self.collect();
+            self.meta.starved.set(self.meta.short_of_free());
+            if self.meta.starved.get() {
+                return Err(OutOfMemory);
+            }
+        }
         self.meta.budget.clear_failed();
         let before = self.meta.made();
         let result = self.mutate(body);
@@ -2008,6 +2048,7 @@ impl Arena {
         }
         if self.meta.budget.due() {
             self.collect();
+            self.meta.starved.set(self.meta.short_of_free());
             return Ok(result);
         }
         let allocated = self.meta.made().saturating_sub(before);
@@ -2364,6 +2405,16 @@ impl<'gc> Mutation<'gc> {
     pub fn step_due(&self) -> bool {
         let meta = self.heap.m;
         meta.made() >= meta.step_end.get() || meta.budget.due()
+    }
+
+    /// Returns how many `unit`s of collector work were done since the last call, and keeps the rest of the work for the next. The
+    /// work is counted in bytes: those of the objects traced, and a page's worth for each page swept. A machine pays fuel for it. Collections
+    /// run between steps, so the work is paid by the next one to take it.
+    pub fn take_collector_work(&self, unit: usize) -> usize {
+        let meta = self.heap.m;
+        let units = meta.unpaid.get() / unit.max(1);
+        meta.unpaid.set(meta.unpaid.get() - units * unit.max(1));
+        units
     }
 
     /// Returns an empty [`Charge`] against the budget, for memory kept outside the arena.
@@ -2899,7 +2950,9 @@ impl<'a> Heap<'a> {
         let mut work = std::mem::take(&mut *self.m.work.borrow_mut());
         self.mark_roots(&mut work);
         self.scan_cards(&mut work);
-        self.drain(&mut work, usize::MAX);
+        // A minor collection traces the young objects that survive and sweeps the young ones.
+        let traced = usize::MAX - self.drain(&mut work, usize::MAX).unwrap_or(0);
+        self.m.pay_later(traced.saturating_add(self.m.young_bytes()));
         self.trace_ephemerons(&mut work);
         self.clear_weaks(&mut work);
         self.m.frozen.sweep_young();
@@ -2996,6 +3049,7 @@ impl<'a> Heap<'a> {
 
     fn count_work(self, done: usize) {
         self.m.cycle_work.set(self.m.cycle_work.get().saturating_add(done));
+        self.m.pay_later(done);
     }
 
     /// Traces gray objects until `budget` bytes of work are done. Returns the budget that is left if no gray object
