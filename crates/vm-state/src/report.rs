@@ -111,17 +111,21 @@ pub fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'gc, Byte
             let Some(name) = names.and_then(|names| names.get(mc, slot as usize)) else { return Ok(unknown) };
             (None, list(mc, [name].into_iter())?)
         }
-        Op::Intrinsic { base, args, group, operation } | Op::TailIntrinsic { base, args, group, operation } | Op::CallIntrinsic { base, args, group, operation } | Op::TailCallIntrinsic { base, args, group, operation } | Op::ApplyIntrinsic { base, args, group, operation } => {
-            let Some(intrinsic) = groups.op(group, operation) else { return Ok(unknown) };
+        Op::Intrinsic { base, args, index } | Op::TailIntrinsic { base, args, index } | Op::CallIntrinsic { base, args, index } | Op::TailCallIntrinsic { base, args, index } | Op::ApplyIntrinsic { base, args, index } => {
+            let Some(intrinsic) = groups.at(index) else { return Ok(unknown) };
             (Some(Operation::Intrinsic(intrinsic)), list(mc, (0..args).map(|i| frame.get(base.wrapping_add(i))))?)
         }
-        Op::Intrinsic1 { a, group, operation, .. } => {
-            let Some(intrinsic) = groups.op(group, operation) else { return Ok(unknown) };
+        Op::Intrinsic1 { a, index, .. } => {
+            let Some(intrinsic) = groups.at(index) else { return Ok(unknown) };
             (Some(Operation::Intrinsic(intrinsic)), list(mc, [frame.get(a)].into_iter())?)
         }
-        Op::Intrinsic2 { a, b, group, operation, .. } => {
-            let Some(intrinsic) = groups.op(group, operation) else { return Ok(unknown) };
+        Op::Intrinsic2 { a, b, index, .. } => {
+            let Some(intrinsic) = groups.at(index) else { return Ok(unknown) };
             (Some(Operation::Intrinsic(intrinsic)), list(mc, [frame.get(a), frame.get(b)].into_iter())?)
+        }
+        Op::Intrinsic3 { a, b, c, index, .. } => {
+            let Some(intrinsic) = groups.at(index) else { return Ok(unknown) };
+            (Some(Operation::Intrinsic(intrinsic)), list(mc, [frame.get(a), frame.get(b), frame.get(c)].into_iter())?)
         }
         _ => return Ok(unknown),
     };

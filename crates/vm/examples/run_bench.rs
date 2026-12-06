@@ -13,7 +13,7 @@ use ragwort_types::gc::{Arena, Gc, Mutation, Value};
 use ragwort_types::vector::Vectors;
 use ragwort_vm::CoreIntrinsic::{Add, Eq};
 use ragwort_vm::objects::{Bytecode, Closure, Module, ModuleFields};
-use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, HostArgs, HostContext, Machine, Op, Operands, Outcome, Reply, SEGMENT, Traits, module};
+use ragwort_vm::{Fault, HostArgs, HostContext, Machine, Op, Outcome, Reply, SEGMENT, module};
 
 /// `(define (count n) (if (eq? 0 n) 0 (count (+ n -1))))`
 const COUNT: &[Op] = &[
@@ -79,7 +79,7 @@ const HOST_CALLS: &[Op] = &[
     Op::JumpIfFalse { test: 5, offset: 1 },
     Op::Return { src: 3 },
     Op::Move { dst: 6, src: 1 },
-    Op::CallIntrinsic { base: 6, args: 1, group: 0, operation: 0 },
+    Op::CallIntrinsic { base: 6, args: 1, index: 0 },
     Op::LoadConst { dst: 4, index: 1 },
     Op::Move { dst: 3, src: 1 },
     Op::CallCore { base: 3, args: 2, intrinsic: Add },
@@ -123,30 +123,23 @@ const CHECKED_COUNT: &[Op] = &[
 /// `(lambda (x) x)`
 const IDENTITY: &[Op] = &[Op::Return { src: 1 }];
 
-/// A group of two reply operations: `identity` returns its argument and `defer` waits for the host.
-struct Bench;
-
-impl Group for Bench {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable {
-        name: "bench",
-        ops: &[IntrinsicOp::reply("identity", 1, Traits::empty()), IntrinsicOp::reply("defer", 1, Traits::empty())],
-    };
-
-    fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        Err(Fault::Malformed)
-    }
-
-    fn reply<'s, 'gc>(op: u16, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-        if op == REPLY_IDENTITY {
-            Ok(Reply::Value(args.get(0).ok_or(Fault::Arity)?))
-        } else {
-            Ok(Reply::Defer(Box::new(())))
-        }
+ragwort_vm::group! {
+    /// A group of two reply operations: `identity` returns its argument and `defer` waits for the host.
+    enum Bench in "bench" replies reply {
+        Identity = reply("identity", 1),
+        Defer = reply("defer", 1),
     }
 }
 
-const REPLY_IDENTITY: u16 = 0;
-const REPLY_DEFER: u16 = 1;
+fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    match op {
+        Bench::Identity => Ok(Reply::Value(args.get(0).ok_or(Fault::Arity)?)),
+        Bench::Defer => Ok(Reply::Defer(Box::new(()))),
+    }
+}
+
+const REPLY_IDENTITY: u16 = Bench::Identity.op();
+const REPLY_DEFER: u16 = Bench::Defer.op();
 
 type Groups = ragwort_vm::intrinsics!(Bench);
 
@@ -160,12 +153,13 @@ enum Callee {
     Slot,
 }
 
-/// Returns [`HOST_CALLS`] with its call of operation 0 replaced by a call of `operation`.
+/// Returns [`HOST_CALLS`] with its call of operation 0 replaced by a call of `operation`. The machine has only the [`Bench`] group,
+/// so the index of an operation is its number.
 fn reply_calls(operation: u16) -> Vec<Op> {
     let mut ops = HOST_CALLS.to_vec();
     for op in &mut ops {
-        if let Op::CallIntrinsic { base, args, group, .. } = *op {
-            *op = Op::CallIntrinsic { base, args, group, operation };
+        if let Op::CallIntrinsic { base, args, .. } = *op {
+            *op = Op::CallIntrinsic { base, args, index: operation };
         }
     }
     ops

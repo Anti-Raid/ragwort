@@ -216,11 +216,13 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` of the group.
+#[inline(always)]
 fn run<'gc>(op: ListsGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     run_root(op, cx.mc, operands, &mut *cx.fuel)
 }
 
 /// Runs the operations of the group that have no function of their own.
+#[inline(always)]
 fn run_root<'gc>(op: ListsGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         ListsGroup::Caar => car(mc, car(mc, operands.get(0))?)?,

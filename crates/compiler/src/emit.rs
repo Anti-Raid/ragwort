@@ -693,17 +693,20 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         }
         if !spread && let Prim::Intrinsic(intrinsic) = prim
             && !intrinsic.def().calls()
-            && let [first, ref rest @ ..] = *args
-            && rest.len() <= 1
+            && (1..=3).contains(&args.len())
         {
-            // A value intrinsic with one or two arguments reads them from any registers.
-            let (group, operation) = (intrinsic.group(), intrinsic.op());
-            let first = self.read(first, 0);
-            let second = rest.first().map(|&second| self.read(second, 1));
+            // A value intrinsic with up to three arguments reads them from any registers.
+            let index = intrinsic.index();
+            let mut registers = [0; 3];
+            for (position, &arg) in args.iter().enumerate() {
+                registers[position] = self.read(arg, position as u8);
+            }
+            let [a, b, c] = registers;
             let target = self.target(dst);
-            self.ops.push(match second {
-                None => Op::Intrinsic1 { dst: target, a: first, group, operation },
-                Some(second) => Op::Intrinsic2 { dst: target, a: first, b: second, group, operation },
+            self.ops.push(match args.len() {
+                1 => Op::Intrinsic1 { dst: target, a, index },
+                2 => Op::Intrinsic2 { dst: target, a, b, index },
+                _ => Op::Intrinsic3 { dst: target, a, b, c, index },
             });
             self.store(dst);
             return Ok(());
@@ -732,11 +735,11 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             (Prim::Request(request), false, Some(base)) => Op::CallRequest { base, args: count, request },
             (Prim::Request(request), true, Some(base)) => Op::ApplyRequest { base, args: count, request },
             (Prim::Request(request), _, None) => Op::ApplyRequest { base: self.spread(args, spread), args: 1, request },
-            (Prim::Intrinsic(intrinsic), false, Some(base)) if intrinsic.def().calls() => Op::CallIntrinsic { base, args: count, group: intrinsic.group(), operation: intrinsic.op() },
-            (Prim::Intrinsic(intrinsic), false, Some(base)) => Op::Intrinsic { base, args: count, group: intrinsic.group(), operation: intrinsic.op() },
-            (Prim::Intrinsic(intrinsic), true, Some(base)) if !intrinsic.def().calls() => Op::ApplyIntrinsic { base, args: count, group: intrinsic.group(), operation: intrinsic.op() },
+            (Prim::Intrinsic(intrinsic), false, Some(base)) if intrinsic.def().calls() => Op::CallIntrinsic { base, args: count, index: intrinsic.index() },
+            (Prim::Intrinsic(intrinsic), false, Some(base)) => Op::Intrinsic { base, args: count, index: intrinsic.index() },
+            (Prim::Intrinsic(intrinsic), true, Some(base)) if !intrinsic.def().calls() => Op::ApplyIntrinsic { base, args: count, index: intrinsic.index() },
             (Prim::Intrinsic(intrinsic), _, None) if !intrinsic.def().calls() => {
-                Op::ApplyIntrinsic { base: self.spread(args, spread), args: 1, group: intrinsic.group(), operation: intrinsic.op() }
+                Op::ApplyIntrinsic { base: self.spread(args, spread), args: 1, index: intrinsic.index() }
             }
             (Prim::Intrinsic(_), false, None) => return Err(CompileError::TooManyArguments),
             (Prim::Intrinsic(_) | Prim::Slot(..), true, _) | (Prim::Slot(..), false, _) => {
@@ -969,7 +972,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             }
             End::TailPrim { prim: Prim::Intrinsic(intrinsic), args, .. } => {
                 let base = self.stage(self.places.first, None, args, false).ok_or(CompileError::TooManyArguments)?;
-                self.ops.push(Op::TailCallIntrinsic { base, args: args.len() as u8, group: intrinsic.group(), operation: intrinsic.op() });
+                self.ops.push(Op::TailCallIntrinsic { base, args: args.len() as u8, index: intrinsic.index() });
             }
             End::TailPrim { .. } => unreachable!("only requests and reply intrinsics are tail ends"),
         }
@@ -992,7 +995,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         }
         match (prim, self.stage(first, None, args, true)) {
             (Prim::Core(intrinsic), Some(base)) => self.ops.push(Op::TailCallCore { base, args: count, intrinsic }),
-            (Prim::Intrinsic(intrinsic), Some(base)) => self.ops.push(Op::TailIntrinsic { base, args: count, group: intrinsic.group(), operation: intrinsic.op() }),
+            (Prim::Intrinsic(intrinsic), Some(base)) => self.ops.push(Op::TailIntrinsic { base, args: count, index: intrinsic.index() }),
             (Prim::Core(intrinsic), None) => {
                 let base = self.list(args, None);
                 self.ops.extend([Op::ApplyCore { base, args: 1, intrinsic }, Op::ReturnReceived]);

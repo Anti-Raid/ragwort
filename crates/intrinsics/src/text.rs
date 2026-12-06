@@ -562,6 +562,7 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` of the group.
+#[inline(always)]
 fn run<'gc>(op: TextGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     match op {
         TextGroup::CharCiEq | TextGroup::CharCiGe | TextGroup::CharCiGt | TextGroup::CharCiLe | TextGroup::CharCiLt | TextGroup::CharDowncase | TextGroup::CharFoldcase | TextGroup::CharUpcase | TextGroup::DigitValue | TextGroup::IsCharAlphabetic | TextGroup::IsCharLowerCase | TextGroup::IsCharNumeric | TextGroup::IsCharUpperCase | TextGroup::IsCharWhitespace | TextGroup::IsStringContains | TextGroup::IsStringPrefix | TextGroup::IsStringSuffix | TextGroup::ListToString | TextGroup::MakeString | TextGroup::StringByteLength | TextGroup::StringByteRef | TextGroup::StringCiEq | TextGroup::StringCiGe | TextGroup::StringCiGt | TextGroup::StringCiLe | TextGroup::StringCiLt | TextGroup::StringCursorLt | TextGroup::StringCursorOffset | TextGroup::StringCursorPrev | TextGroup::StringCursorToIndex | TextGroup::StringDowncase | TextGroup::StringFind | TextGroup::StringFindCursor | TextGroup::StringFindLast | TextGroup::StringFindLastCursor | TextGroup::StringFoldcase | TextGroup::StringIndexToCursor | TextGroup::StringOffsetToCursor | TextGroup::StringReplace | TextGroup::StringSplit | TextGroup::StringToUtf8 | TextGroup::StringToVector | TextGroup::StringTrim | TextGroup::StringUpcase | TextGroup::Utf8ToString | TextGroup::VectorToString => run_text(op, cx.mc, operands, &mut *cx.fuel),
@@ -571,9 +572,8 @@ fn run<'gc>(op: TextGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operand
     }
 }
 
-/// Evaluates `string-ref` and the intrinsics that a loop over a string with cursors calls on each step. They are kept apart from
-/// the other text intrinsics, so that a call of one does little more than its work.
-#[inline(never)]
+/// Evaluates `string-ref` and the intrinsics that a loop over a string with cursors calls on each step.
+#[inline(always)]
 fn run_cursors<'gc>(op: TextGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     let strings = Strings::new(mc);
     let string = strings.string(operands.get(0)).ok_or(Fault::WrongType)?;
@@ -600,7 +600,7 @@ fn run_cursors<'gc>(op: TextGroup, mc: &Mutation<'gc>, operands: impl Operands<'
 }
 
 /// Evaluates advanced character and string manipulation intrinsics on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_text<'gc>(op: TextGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     #[inline(always)]
     fn string_of<'gc>(strings: &Strings<'_, 'gc>, value: Value<'gc>) -> Result<Str<'gc>, Fault> {
@@ -838,7 +838,7 @@ fn run_text<'gc>(op: TextGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>
 }
 
 /// Evaluates a symbol or keyword conversion on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_names<'gc>(op: TextGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         TextGroup::SymbolToString => Symbol::of(operands.get(0)).ok_or(Fault::WrongType)?.name(mc).value(),
@@ -864,6 +864,7 @@ fn run_names<'gc>(op: TextGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc
 }
 
 /// Runs the operations of the group that have no function of their own.
+#[inline(always)]
 fn run_root<'gc>(op: TextGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         TextGroup::StringLength => {

@@ -53,6 +53,7 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` with `args`.
+#[inline(always)]
 fn run<'gc>(op: WeakGroup, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc;
     Ok(match op {

@@ -601,7 +601,7 @@ fn prompts_take_aborts() {
 
     // Verifies that aborting to a tag without an active prompt or aborting to a non-tag value results in an appropriate fault.
     let fresh = [
-        Op::Intrinsic { base: 3, args: 0, group: control(), operation: ControlGroup::MakePromptTag.op() },
+        Op::Intrinsic { base: 3, args: 0, index: control(ControlGroup::MakePromptTag.op()) },
         Op::LoadAcc { dst: 3 },
         Op::CallRequest { base: 3, args: 1, request: Request::Abort },
     ];
@@ -696,11 +696,11 @@ fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
         Op::LoadAcc { dst: 2 },
         Op::LoadConst { dst: 3, index: 0 },
         Op::LoadConst { dst: 4, index: 2 },
-        Op::Intrinsic { base: 3, args: 2, group: control(), operation: ControlGroup::MarkValue.op() },
+        Op::Intrinsic { base: 3, args: 2, index: control(ControlGroup::MarkValue.op()) },
         Op::LoadAcc { dst: 3 },
         Op::ReturnValues { src: 2, count: 2 },
     ];
-    let get = [Op::LoadConst { dst: 2, index: 0 }, Op::LoadConst { dst: 3, index: 2 }, Op::TailIntrinsic { base: 2, args: 2, group: control(), operation: ControlGroup::MarkValue.op() }];
+    let get = [Op::LoadConst { dst: 2, index: 0 }, Op::LoadConst { dst: 3, index: 2 }, Op::TailIntrinsic { base: 2, args: 2, index: control(ControlGroup::MarkValue.op()) }];
     let constants = [TAG, 1, 0, 100_000, -1];
     assert_eq!(call(&constants, &[(0, &[], &main), (0, &[], &get)], &[]), Ok(vec![1, 0]));
 
@@ -713,7 +713,7 @@ fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
         Op::TailCallRequest { base: 3, args: 3, request: Request::WithMark },
     ];
     let inner = [
-        Op::Intrinsic { base: 2, args: 0, group: control(), operation: ControlGroup::MakePromptTag.op() },
+        Op::Intrinsic { base: 2, args: 0, index: control(ControlGroup::MakePromptTag.op()) },
         Op::LoadAcc { dst: 2 },
         Op::NewClosure { dst: 3, count: 2, code: 7 },
         Op::TailCallRequest { base: 2, args: 3, request: Request::CallWithPrompt },
@@ -734,7 +734,7 @@ fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
         Op::JumpIfFalse { test: 5, offset: 3 },
         Op::LoadConst { dst: 3, index: 0 },
         Op::LoadConst { dst: 4, index: 2 },
-        Op::TailIntrinsic { base: 3, args: 2, group: control(), operation: ControlGroup::MarkValue.op() },
+        Op::TailIntrinsic { base: 3, args: 2, index: control(ControlGroup::MarkValue.op()) },
         Op::LoadConst { dst: 3, index: 0 },
         Op::Move { dst: 4, src: 1 },
         Op::NewClosure { dst: 5, count: 1, code: 7 },
@@ -1169,8 +1169,8 @@ type State = (Dropped, std::cell::Cell<i64>);
 fn the_values_marker_is_not_a_value_a_host_can_pass() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        let tail: Func<'_> = (0, &[], &[Op::TailCallIntrinsic { base: 2, args: 0, group: 0, operation: REPLY_MARKER }]);
-        let loaded: Func<'_> = (0, &[], &[Op::CallIntrinsic { base: 2, args: 0, group: 0, operation: REPLY_MARKER }, Op::LoadAcc { dst: 2 }, Op::Return { src: 2 }]);
+        let tail: Func<'_> = (0, &[], &[Op::TailCallIntrinsic { base: 2, args: 0, index: REPLY_MARKER }]);
+        let loaded: Func<'_> = (0, &[], &[Op::CallIntrinsic { base: 2, args: 0, index: REPLY_MARKER }, Op::LoadAcc { dst: 2 }, Op::Return { src: 2 }]);
         let same: Func<'_> = (1, &[], &[Op::Return { src: 1 }]);
         let codes = module(mc, &[], &[tail, loaded, same]);
         assert_eq!(run_in::<Calc0>(mc, codes[0], &[]), Err(Fault::WrongType));
@@ -1186,7 +1186,7 @@ fn deferred_intrinsic_calls_wait_for_the_host() {
         // Tests calling a reply operation that defers execution: `(+ 1 (defer 10))`.
         let code: &[Op] = &[
             Op::LoadConst { dst: 2, index: 0 },
-            Op::CallIntrinsic { base: 2, args: 1, group: 0, operation: DEFER },
+            Op::CallIntrinsic { base: 2, args: 1, index: DEFER },
             Op::LoadAcc { dst: 3 },
             Op::AddImm { dst: 3, a: 3, imm: 1 },
             Op::Return { src: 3 },
@@ -1211,7 +1211,7 @@ fn deferred_intrinsic_calls_wait_for_the_host() {
 #[test]
 fn intrinsics_spend_the_machines_fuel() {
     fn call(index: u32) -> [Op; 2] {
-        [Op::LoadConst { dst: 2, index }, Op::TailIntrinsic { base: 2, args: 1, group: 0, operation: BURN }]
+        [Op::LoadConst { dst: 2, index }, Op::TailIntrinsic { base: 2, args: 1, index: BURN }]
     }
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
@@ -1232,8 +1232,10 @@ fn intrinsics_spend_the_machines_fuel() {
 
 /// Applies `intrinsic` to `args` outside any machine.
 /// Returns the number of the group `control` among the standard groups that every machine has.
-fn control() -> u8 {
-    ragwort_intrinsics::STANDARD.number("control").unwrap()
+/// Returns the index of operation `op` of the control group of the standard set.
+fn control(op: u16) -> u16 {
+    let standard = ragwort_intrinsics::STANDARD;
+    standard.op(standard.number("control").unwrap(), op).unwrap().index()
 }
 
 fn apply<'gc>(mc: &Mutation<'gc>, intrinsic: crate::CoreIntrinsic, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
@@ -1297,7 +1299,7 @@ fn external_references_tell_their_kind() {
 #[test]
 fn external_refs_hold_the_hosts_data_and_trace_their_value() {
     fn call(index: u32) -> [Op; 2] {
-        [Op::LoadConst { dst: 2, index }, Op::TailIntrinsic { base: 2, args: 1, group: 0, operation: COUNT }]
+        [Op::LoadConst { dst: 2, index }, Op::TailIntrinsic { base: 2, args: 1, index: COUNT }]
     }
     let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
     let mut arena = Arena::new(1 << 24, 1);
@@ -1333,7 +1335,7 @@ fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
         // `(+ 1 (defer 10))`
         let code: &[Op] = &[
             Op::LoadConst { dst: 2, index: 0 },
-            Op::CallIntrinsic { base: 2, args: 1, group: 0, operation: DEFER },
+            Op::CallIntrinsic { base: 2, args: 1, index: DEFER },
             Op::LoadAcc { dst: 3 },
             Op::AddImm { dst: 3, a: 3, imm: 1 },
             Op::Return { src: 3 },
@@ -1363,7 +1365,7 @@ fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
 #[test]
 fn what_the_host_raises_goes_to_the_raise_handler() {
     fn call(operation: u16) -> [Op; 3] {
-        [Op::LoadConst { dst: 2, index: 0 }, Op::CallIntrinsic { base: 2, args: 1, group: 0, operation }, Op::Return { src: 2 }]
+        [Op::LoadConst { dst: 2, index: 0 }, Op::CallIntrinsic { base: 2, args: 1, index: operation }, Op::Return { src: 2 }]
     }
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
@@ -1608,67 +1610,62 @@ fn a_run_pays_fuel_for_the_collections_before_it() {
     });
 }
 
-/// An intrinsic group for the tests. Its operations are those of the test host functions, plus `double` and one that returns the
-/// marker of several values.
-struct Calc;
-
-impl crate::Group for Calc {
-    const TABLE: &'static crate::IntrinsicTable = &crate::IntrinsicTable {
-        name: "calc",
-        ops: &[
-            crate::IntrinsicOp::value("sum", -1, crate::Traits::FOLD),
-            crate::IntrinsicOp::value("double", 1, crate::Traits::FOLD),
-            crate::IntrinsicOp::reply("call-with", 2, crate::Traits::empty()),
-            crate::IntrinsicOp::reply("raise", 1, crate::Traits::empty()),
-            crate::IntrinsicOp::reply("defer", 1, crate::Traits::empty()),
-            crate::IntrinsicOp::value("marker", 0, crate::Traits::empty()),
-            crate::IntrinsicOp::reply("reply-marker", 0, crate::Traits::empty()),
-            crate::IntrinsicOp::value("burn", 1, crate::Traits::empty()),
-            crate::IntrinsicOp::value("count", 1, crate::Traits::empty()),
-        ],
-    };
-
-    fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, args: impl crate::Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        match op {
-            0 => {
-                cx.charge(args.count() as u64)?;
-                let mut sum = 0;
-                for value in args.from(0) {
-                    sum += value.as_fixnum().ok_or(Fault::WrongType)?;
-                }
-                Ok(fix(sum))
-            }
-            1 => Ok(fix(args.get(0).as_fixnum().ok_or(Fault::WrongType)? * 2)),
-            5 => Ok(Value::VALUES),
-            BURN => {
-                cx.charge(args.get(0).as_fixnum().ok_or(Fault::WrongType)? as u64)?;
-                Ok(Value::VOID)
-            }
-            COUNT => {
-                let (_, counted) = ExternalRef::of(args.get(0)).and_then(|external| external.data::<State>(cx.mc())).ok_or(Fault::WrongType)?;
-                counted.set(counted.get() + 1);
-                Ok(fix(counted.get()))
-            }
-            _ => Err(Fault::Malformed),
-        }
-    }
-
-    fn reply<'s, 'gc>(op: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-        match op {
-            2 => call_with(cx, args),
-            CALC_RAISE => raise_host(cx, args),
-            DEFER => defer_host(cx, args),
-            REPLY_MARKER => Ok(Reply::Value(Value::VALUES)),
-            _ => Err(Fault::Malformed),
-        }
+crate::group! {
+    /// An intrinsic group for the tests. Its operations are those of the test host functions, plus `double` and one that returns the
+    /// marker of several values.
+    enum Calc in "calc" calls calc, replies calc_reply {
+        Sum = value("sum", -1, FOLD),
+        Double = value("double", 1, FOLD),
+        CallWith = reply("call-with", 2),
+        Raise = reply("raise", 1),
+        Defer = reply("defer", 1),
+        Marker = value("marker", 0),
+        ReplyMarker = reply("reply-marker", 0),
+        Burn = value("burn", 1),
+        Count = value("count", 1),
     }
 }
 
-const CALC_RAISE: u16 = 3;
-const DEFER: u16 = 4;
-const REPLY_MARKER: u16 = 6;
-const BURN: u16 = 7;
-const COUNT: u16 = 8;
+fn calc<'gc>(op: Calc, cx: &mut HostContext<'_, 'gc>, args: impl crate::Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    match op {
+        Calc::Sum => {
+            cx.charge(args.count() as u64)?;
+            let mut sum = 0;
+            for value in args.from(0) {
+                sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+            }
+            Ok(fix(sum))
+        }
+        Calc::Double => Ok(fix(args.get(0).as_fixnum().ok_or(Fault::WrongType)? * 2)),
+        Calc::Marker => Ok(Value::VALUES),
+        Calc::Burn => {
+            cx.charge(args.get(0).as_fixnum().ok_or(Fault::WrongType)? as u64)?;
+            Ok(Value::VOID)
+        }
+        Calc::Count => {
+            let (_, counted) = ExternalRef::of(args.get(0)).and_then(|external| external.data::<State>(cx.mc())).ok_or(Fault::WrongType)?;
+            counted.set(counted.get() + 1);
+            Ok(fix(counted.get()))
+        }
+        Calc::CallWith | Calc::Raise | Calc::Defer | Calc::ReplyMarker => Err(Fault::Malformed),
+    }
+}
+
+fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    match op {
+        Calc::CallWith => call_with(cx, args),
+        Calc::Raise => raise_host(cx, args),
+        Calc::Defer => defer_host(cx, args),
+        Calc::ReplyMarker => Ok(Reply::Value(Value::VALUES)),
+        Calc::Sum | Calc::Double | Calc::Marker | Calc::Burn | Calc::Count => Err(Fault::Malformed),
+    }
+}
+
+const CALC_RAISE: u16 = Calc::Raise.op();
+const DEFER: u16 = Calc::Defer.op();
+const REPLY_MARKER: u16 = Calc::ReplyMarker.op();
+const BURN: u16 = Calc::Burn.op();
+const COUNT: u16 = Calc::Count.op();
 
 /// The groups of the tests: `calc` is group 0.
 type Calc0 = crate::intrinsics!(Calc);
@@ -1689,21 +1686,21 @@ fn value_intrinsics_run_in_their_instruction() {
         let summed: Func<'_> = (0, &[], &[
             Op::LoadConst { dst: 2, index: 0 },
             Op::LoadConst { dst: 3, index: 1 },
-            Op::Intrinsic { base: 2, args: 2, group: 0, operation: 0 },
+            Op::Intrinsic { base: 2, args: 2, index: 0 },
             Op::LoadAcc { dst: 4 },
             Op::AddImm { dst: 4, a: 4, imm: 1 },
             Op::Return { src: 4 },
         ]);
         assert_eq!(run_calc(mc, &constants, &[summed]), Ok(Outcome::Done(fix(31))));
         // `(sum)` in tail position.
-        let empty: Func<'_> = (0, &[], &[Op::TailIntrinsic { base: 2, args: 0, group: 0, operation: 0 }]);
+        let empty: Func<'_> = (0, &[], &[Op::TailIntrinsic { base: 2, args: 0, index: 0 }]);
         assert_eq!(run_calc(mc, &constants, &[empty]), Ok(Outcome::Done(fix(0))));
         // `(sum (double 10) 20)` with register operands.
         let doubled: Func<'_> = (0, &[], &[
             Op::LoadConst { dst: 2, index: 0 },
             Op::LoadConst { dst: 3, index: 1 },
-            Op::Intrinsic1 { dst: 2, a: 2, group: 0, operation: 1 },
-            Op::Intrinsic2 { dst: 4, a: 2, b: 3, group: 0, operation: 0 },
+            Op::Intrinsic1 { dst: 2, a: 2, index: 1 },
+            Op::Intrinsic2 { dst: 4, a: 2, b: 3, index: 0 },
             Op::Return { src: 4 },
         ]);
         assert_eq!(run_calc(mc, &constants, &[doubled]), Ok(Outcome::Done(fix(40))));
@@ -1720,7 +1717,7 @@ fn reply_intrinsics_call_raise_and_defer() {
         let called: Func<'_> = (0, &[], &[
             Op::NewClosure { dst: 2, count: 1, code: 3 },
             Op::LoadConst { dst: 3, index: 0 },
-            Op::CallIntrinsic { base: 2, args: 2, group: 0, operation: 2 },
+            Op::CallIntrinsic { base: 2, args: 2, index: 2 },
             Op::LoadAcc { dst: 4 },
             Op::AddImm { dst: 4, a: 4, imm: 100 },
             Op::Return { src: 4 },
@@ -1729,16 +1726,16 @@ fn reply_intrinsics_call_raise_and_defer() {
         let tail: Func<'_> = (0, &[], &[
             Op::NewClosure { dst: 2, count: 1, code: 3 },
             Op::LoadConst { dst: 3, index: 0 },
-            Op::TailCallIntrinsic { base: 2, args: 2, group: 0, operation: 2 },
+            Op::TailCallIntrinsic { base: 2, args: 2, index: 2 },
         ]);
         assert_eq!(run_calc(mc, &constants, &[tail, inc]), Ok(Outcome::Done(fix(11))));
         // `(raise 1)`.
-        let raised: Func<'_> = (0, &[], &[Op::LoadConst { dst: 2, index: 1 }, Op::CallIntrinsic { base: 2, args: 1, group: 0, operation: 3 }, Op::Return { src: 2 }]);
+        let raised: Func<'_> = (0, &[], &[Op::LoadConst { dst: 2, index: 1 }, Op::CallIntrinsic { base: 2, args: 1, index: 3 }, Op::Return { src: 2 }]);
         assert_eq!(run_calc(mc, &constants, &[raised]), Ok(Outcome::Raised(fix(1))));
         // `(+ 1 (defer 10))` waits for the host, then goes on with its reply.
         let deferred: Func<'_> = (0, &[], &[
             Op::LoadConst { dst: 2, index: 0 },
-            Op::CallIntrinsic { base: 2, args: 1, group: 0, operation: 4 },
+            Op::CallIntrinsic { base: 2, args: 1, index: 4 },
             Op::LoadAcc { dst: 3 },
             Op::AddImm { dst: 3, a: 3, imm: 1 },
             Op::Return { src: 3 },
@@ -1770,15 +1767,15 @@ fn failed_calc(ops: &[Op]) -> (Fault, Option<&'static str>) {
 #[test]
 fn a_intrinsic_call_that_does_not_fit_its_operation_fails() {
     // `(double #t)` faults in the group, and the report names `double`.
-    assert_eq!(failed_calc(&[Op::LoadConst { dst: 2, index: 0 }, Op::Intrinsic1 { dst: 2, a: 2, group: 0, operation: 1 }, Op::Return { src: 2 }]), (Fault::WrongType, Some("double")));
+    assert_eq!(failed_calc(&[Op::LoadConst { dst: 2, index: 0 }, Op::Intrinsic1 { dst: 2, a: 2, index: 1 }, Op::Return { src: 2 }]), (Fault::WrongType, Some("double")));
     // `double` takes one argument.
-    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, group: 0, operation: 1 }]), (Fault::Arity, Some("double")));
-    assert_eq!(failed_calc(&[Op::TailCallIntrinsic { base: 2, args: 0, group: 0, operation: 3 }]), (Fault::Arity, Some("raise")));
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, index: 1 }]), (Fault::Arity, Some("double")));
+    assert_eq!(failed_calc(&[Op::TailCallIntrinsic { base: 2, args: 0, index: 3 }]), (Fault::Arity, Some("raise")));
     // The marker of several values is not a value.
-    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, group: 0, operation: 5 }]), (Fault::WrongType, Some("marker")));
-    // Malformed code is fatal: a value operation run as a reply operation, the other way round, operation 9 and group 1.
-    assert_eq!(failed_calc(&[Op::TailCallIntrinsic { base: 2, args: 0, group: 0, operation: 0 }]), (Fault::Malformed, None));
-    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 1, group: 0, operation: 3 }]), (Fault::Malformed, None));
-    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, group: 0, operation: 9 }]), (Fault::Malformed, None));
-    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, group: 1, operation: 0 }]), (Fault::Malformed, None));
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, index: 5 }]), (Fault::WrongType, Some("marker")));
+    // Malformed code is fatal: a value operation run as a reply operation, the other way round, and indexes past the operations.
+    assert_eq!(failed_calc(&[Op::TailCallIntrinsic { base: 2, args: 0, index: 0 }]), (Fault::Malformed, None));
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 1, index: 3 }]), (Fault::Malformed, None));
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, index: 9 }]), (Fault::Malformed, None));
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, index: u16::MAX }]), (Fault::Malformed, None));
 }

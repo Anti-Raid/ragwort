@@ -2,7 +2,7 @@ use ragwort_types::gc::{Arena, Value};
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::string::Strings;
 use ragwort_vm::objects::{Condition, ConditionFields};
-use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome, Traits};
+use ragwort_vm::{IntrinsicTable, Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome};
 use ragwort_front::Callable;
 
 use super::*;
@@ -85,15 +85,15 @@ fn module_calling(arena: &mut Arena, name: &str, visible: &'static [&'static Int
     })
 }
 
-/// A group with one operation: `add` adds two fixnums.
-struct Calc;
-
-impl Group for Calc {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "calc", ops: &[IntrinsicOp::value("add", 2, Traits::empty())] };
-
-    fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        sum(args)
+ragwort_vm::group! {
+    /// A group with one operation: `add` adds two fixnums.
+    enum Calc in "calc" calls add {
+        Add = value("add", 2),
     }
+}
+
+fn add<'gc>(_: Calc, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    sum(args)
 }
 
 /// Returns the sum of the fixnums `args`.
@@ -217,13 +217,20 @@ fn count(ops: &str, name: &str) -> usize {
 /// Returns the number of calls in `ops` of the intrinsic operation named `name`.
 fn intrinsic_calls(ops: &str, name: &str) -> usize {
     let mut found = 0;
-    for part in ops.split("group: ").skip(1) {
-        let Some((group, rest)) = part.split_once(", operation: ") else {
+    for op in ops.split("}, ") {
+        let op = op.trim_start_matches(['[', ' ']);
+        let Some((kind, fields)) = op.split_once(" { ") else {
             continue;
         };
-        let operation: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        if let (Ok(group), Ok(operation)) = (group.parse(), operation.parse())
-            && GROUPS.op(group, operation).is_some_and(|op| op.name() == name)
+        if !kind.contains("Intrinsic") || kind.contains("Core") {
+            continue;
+        }
+        let Some((_, index)) = fields.split_once("index: ") else {
+            continue;
+        };
+        let index: String = index.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(index) = index.parse()
+            && GROUPS.at(index).is_some_and(|op| op.name() == name)
         {
             found += 1;
         }
@@ -850,23 +857,22 @@ mod events {
         }
     }
 
-    /// The group whose operations make the host's tables: `message`, `counters` and `numbers`.
-    pub struct Events;
-
-    impl Group for Events {
-        const TABLE: &'static IntrinsicTable = &IntrinsicTable {
-            name: "events",
-            ops: &[IntrinsicOp::value("message", 0, Traits::empty()), IntrinsicOp::value("counters", 0, Traits::empty()), IntrinsicOp::value("numbers", 0, Traits::empty())],
-        };
-
-        fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-            let mc = cx.mc();
-            Ok(match op {
-                0 => Tables::new(mc).external(Message, 0)?.value(mc),
-                1 => Tables::new(mc).external(Counters::default(), 0)?.value(mc),
-                _ => Vectors::new(mc).external(Numbers(vec![1, 2, 3]), 24)?.value(mc),
-            })
+    ragwort_vm::group! {
+        /// The group whose operations make the host's tables.
+        pub enum Events in "events" calls make {
+            Message = value("message", 0),
+            Counters = value("counters", 0),
+            Numbers = value("numbers", 0),
         }
+    }
+
+    fn make<'gc>(op: Events, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        let mc = cx.mc();
+        Ok(match op {
+            Events::Message => Tables::new(mc).external(Message, 0)?.value(mc),
+            Events::Counters => Tables::new(mc).external(Counters::default(), 0)?.value(mc),
+            Events::Numbers => Vectors::new(mc).external(Numbers(vec![1, 2, 3]), 24)?.value(mc),
+        })
     }
 
     pub static VISIBLE: [&IntrinsicTable; 1] = [Events::TABLE];
@@ -946,14 +952,14 @@ fn programs_use_tables_the_host_holds() {
 mod sums {
     use super::*;
 
-    pub struct Sums;
-
-    impl Group for Sums {
-        const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "sums", ops: &[IntrinsicOp::value("combine", 2, Traits::empty())] };
-
-        fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-            sum(args)
+    ragwort_vm::group! {
+        pub enum Sums in "sums" calls combine {
+            Combine = value("combine", 2),
         }
+    }
+
+    fn combine<'gc>(_: Sums, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        sum(args)
     }
 
     pub static VISIBLE: [&IntrinsicTable; 1] = [Sums::TABLE];
@@ -962,18 +968,18 @@ mod sums {
 mod products {
     use super::*;
 
-    pub struct Products;
-
-    impl Group for Products {
-        const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "products", ops: &[IntrinsicOp::value("combine", 2, Traits::empty())] };
-
-        fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-            let mut product = 1;
-            for value in args.from(0) {
-                product *= value.as_fixnum().ok_or(Fault::WrongType)?;
-            }
-            Value::fixnum(product).ok_or(Fault::OutOfRange)
+    ragwort_vm::group! {
+        pub enum Products in "products" calls combine {
+            Combine = value("combine", 2),
         }
+    }
+
+    fn combine<'gc>(_: Products, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        let mut product = 1;
+        for value in args.from(0) {
+            product *= value.as_fixnum().ok_or(Fault::WrongType)?;
+        }
+        Value::fixnum(product).ok_or(Fault::OutOfRange)
     }
 
     pub static VISIBLE: [&IntrinsicTable; 1] = [Products::TABLE];
@@ -1528,32 +1534,30 @@ mod shaped {
         }
     }
 
-    /// The group of the shaped events. `event-shape` makes the shape of the events of the kind that the caller passes. The module
-    /// that names the group calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind `kind`
-    /// with the shape that the caller passes.
-    pub struct Shaped;
-
-    impl Group for Shaped {
-        const TABLE: &'static IntrinsicTable = &IntrinsicTable {
-            name: "shaped",
-            ops: &[IntrinsicOp::value("event-shape", 1, Traits::empty()), IntrinsicOp::value("event", 3, Traits::empty())],
-        };
-
-        fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-            let mc = cx.mc();
-            if op == 0 {
-                let symbols = Symbols::of_arena(mc)?;
-                let mut keys = Vec::new();
-                for name in fields(args.get(0).as_fixnum())? {
-                    keys.push(symbols.intern_str(&Strings::new(mc), name)?.value(mc));
-                }
-                return Ok(Tables::new(mc).shape(&keys).map_err(|_| Fault::OutOfMemory)?.value(mc));
-            }
-            let shape = Shape::of(args.get(0)).ok_or(Fault::WrongType)?;
-            let names = fields(args.get(1).as_fixnum())?;
-            let number = args.get(2).as_fixnum().ok_or(Fault::WrongType)?;
-            Ok(Tables::new(mc).external_shaped(shape, Event(number, names), 0)?.value(mc))
+    ragwort_vm::group! {
+        /// The group of the shaped events. `event-shape` makes the shape of the events of the kind that the caller passes. The module
+        /// that names the group calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind
+        /// `kind` with the shape that the caller passes.
+        pub enum Shaped in "shaped" calls make {
+            EventShape = value("event-shape", 1),
+            Event = value("event", 3),
         }
+    }
+
+    fn make<'gc>(op: Shaped, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        let mc = cx.mc();
+        if op == Shaped::EventShape {
+            let symbols = Symbols::of_arena(mc)?;
+            let mut keys = Vec::new();
+            for name in fields(args.get(0).as_fixnum())? {
+                keys.push(symbols.intern_str(&Strings::new(mc), name)?.value(mc));
+            }
+            return Ok(Tables::new(mc).shape(&keys).map_err(|_| Fault::OutOfMemory)?.value(mc));
+        }
+        let shape = Shape::of(args.get(0)).ok_or(Fault::WrongType)?;
+        let names = fields(args.get(1).as_fixnum())?;
+        let number = args.get(2).as_fixnum().ok_or(Fault::WrongType)?;
+        Ok(Tables::new(mc).external_shaped(shape, Event(number, names), 0)?.value(mc))
     }
 
     pub static VISIBLE: [&IntrinsicTable; 1] = [Shaped::TABLE];

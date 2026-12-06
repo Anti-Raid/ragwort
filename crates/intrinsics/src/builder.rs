@@ -170,12 +170,13 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` of the group.
+#[inline(always)]
 fn run<'gc>(op: BuilderGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     run_builder(op, cx.mc, operands, &mut *cx.fuel)
 }
 
 /// Evaluates a string builder intrinsic on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_builder<'gc>(op: BuilderGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         BuilderGroup::StringBuilderAdd => {

@@ -480,6 +480,7 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` of the group.
+#[inline(always)]
 fn run<'gc>(op: NumericGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     match op {
         NumericGroup::Abs | NumericGroup::Acos | NumericGroup::Angle | NumericGroup::Asin | NumericGroup::Atan | NumericGroup::Ceiling | NumericGroup::Cos | NumericGroup::Denominator | NumericGroup::Exact | NumericGroup::Exp | NumericGroup::Floor | NumericGroup::Gcd | NumericGroup::ImagPart | NumericGroup::Inexact | NumericGroup::IntegerSqrt | NumericGroup::IsEven | NumericGroup::IsExact | NumericGroup::IsFinite | NumericGroup::IsInexact | NumericGroup::IsInfinite | NumericGroup::IsNan | NumericGroup::IsNegative | NumericGroup::IsOdd | NumericGroup::IsPositive | NumericGroup::IsZero | NumericGroup::Lcm | NumericGroup::Log | NumericGroup::Magnitude | NumericGroup::MakePolar | NumericGroup::MakeRectangular | NumericGroup::Max | NumericGroup::Min | NumericGroup::Numerator | NumericGroup::RealPart | NumericGroup::Round | NumericGroup::Sin | NumericGroup::Sqrt | NumericGroup::StringToNumber | NumericGroup::Tan | NumericGroup::Truncate => run_numeric(op, cx.mc, operands, &mut *cx.fuel),
@@ -489,7 +490,7 @@ fn run<'gc>(op: NumericGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Oper
 }
 
 /// Evaluates advanced numeric intrinsics (beyond basic arithmetic) on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_numeric<'gc>(op: NumericGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     #[inline(always)]
     fn number<'gc>(nums: &Nums<'_, 'gc>, value: Value<'gc>) -> Result<Number<'gc>, Fault> {
@@ -667,7 +668,7 @@ fn run_numeric<'gc>(op: NumericGroup, mc: &Mutation<'gc>, operands: impl Operand
 }
 
 /// Evaluates a bitwise intrinsic on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_bits<'gc>(op: NumericGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         NumericGroup::BitwiseAnd => bitwise(mc, fuel, op, -1, operands.from(0))?,
@@ -743,6 +744,7 @@ fn run_bits<'gc>(op: NumericGroup, mc: &Mutation<'gc>, operands: impl Operands<'
 }
 
 /// Runs the operations of the group that have no function of their own.
+#[inline(always)]
 fn run_root<'gc>(op: NumericGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         NumericGroup::Div if operands.count() == 0 => return Err(Fault::Arity),

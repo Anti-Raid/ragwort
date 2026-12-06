@@ -16,7 +16,7 @@ use crate::module::{Deferred, HostArgs, HostContext, Reply};
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
 use crate::prompts;
 use crate::segments;
-use crate::intrinsics::{self, Entry};
+use crate::intrinsics::{self, OpFns};
 use crate::{Clauses, Context, Control, Fault, Op, Request, coroutine, structs};
 
 /// The maximum number of arguments a call can pass directly in registers; arguments and the
@@ -191,8 +191,8 @@ pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task:
 #[derive(Clone, Copy)]
 pub(crate) struct Borrowed<'s> {
     pub(crate) stack: &'s Stack,
-    /// The functions of the machine's intrinsic groups, by group number.
-    pub(crate) intrinsics: &'s [Entry],
+    /// The functions of the operations of the machine's intrinsic groups, by index.
+    pub(crate) intrinsics: &'s [OpFns],
 }
 
 /// Represents an invocation of the procedure at register `base`, passing `argc` consecutive
@@ -260,35 +260,55 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 Control::Next => {}
                 Control::Pause => return Err(Exit::Paused),
                 Control::Return => self.ret()?,
-                Control::Call { base, args } => {
-                    self.charge()?;
-                    self.call(Call::new(base, args), false)?;
-                }
-                Control::TailCall { base, args } => {
-                    self.charge()?;
-                    self.tail_call(Call::new(base, args))?;
-                }
-                Control::CallReceived { base, tail } => {
-                    self.charge()?;
-                    self.received(base, tail)?;
-                }
-                Control::CallRequest { base, args, request, spread } => {
-                    self.charge()?;
-                    self.request(base, args, request, spread, false)?;
-                }
-                Control::TailCallRequest { base, args, request, spread } => {
-                    self.charge()?;
-                    self.request(base, args, request, spread, true)?;
-                }
-                Control::Intrinsic { base, args, group, operation, tail } => {
-                    self.charge()?;
-                    self.intrinsic(base, args, group, operation, tail)?;
-                }
-                Control::TableRef { dst, table, default, hint } => self.table_ref(dst, table, default, hint)?,
-                Control::TableSet { dst, table, value, hint } => self.table_set(dst, table, value, hint)?,
-                Control::TableHas { dst, table, hint } => self.table_has(dst, table, hint)?,
-                Control::DotRef { dst, object, hint, owner } => self.dot_ref(dst, object, hint, owner)?,
-                Control::DotSet { dst, object, value, hint, owner } => self.dot_set(dst, object, value, hint, owner)?,
+                Control::Out(op) => match op {
+                    Op::Call { base, args } => {
+                        self.charge()?;
+                        self.call(Call::new(base, args), false)?;
+                    }
+                    Op::TailCall { base, args } => {
+                        self.charge()?;
+                        self.tail_call(Call::new(base, args))?;
+                    }
+                    Op::CallReceived { base } => {
+                        self.charge()?;
+                        self.received(base, false)?;
+                    }
+                    Op::TailCallReceived { base } => {
+                        self.charge()?;
+                        self.received(base, true)?;
+                    }
+                    Op::CallRequest { base, args, request } => {
+                        self.charge()?;
+                        self.request(base, args, request, false, false)?;
+                    }
+                    Op::TailCallRequest { base, args, request } => {
+                        self.charge()?;
+                        self.request(base, args, request, false, true)?;
+                    }
+                    Op::ApplyRequest { base, args, request } => {
+                        self.charge()?;
+                        self.request(base, args, request, true, false)?;
+                    }
+                    Op::TailApplyRequest { base, args, request } => {
+                        self.charge()?;
+                        self.request(base, args, request, true, true)?;
+                    }
+                    Op::CallIntrinsic { base, args, index } => {
+                        self.charge()?;
+                        self.intrinsic(base, args, index, false)?;
+                    }
+                    Op::TailCallIntrinsic { base, args, index } => {
+                        self.charge()?;
+                        self.intrinsic(base, args, index, true)?;
+                    }
+                    Op::TableRefHinted { dst, table, hint } => self.table_ref(dst, table, None, hint)?,
+                    Op::TableRefOrHinted { dst, table, default, hint } => self.table_ref(dst, table, Some(default), hint)?,
+                    Op::TableHasHinted { dst, table, hint } => self.table_has(dst, table, hint)?,
+                    Op::TableSetHinted { dst, table, value, hint } => self.table_set(dst, table, value, hint)?,
+                    Op::DotRefHinted { dst, object, hint, owner } => self.dot_ref(dst, object, hint, owner)?,
+                    Op::DotSetHinted { dst, object, value, hint, owner } => self.dot_set(dst, object, value, hint, owner)?,
+                    _ => return Err(Fault::Malformed.into()),
+                },
             }
         }
     }
@@ -517,11 +537,11 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(())
     }
 
-    /// Runs reply operation `operation` of intrinsic group `group` using `args` registers starting at `base`, and handles its reply.
+    /// Runs the reply operation at `index` using `args` registers starting at `base`, and handles its reply.
     #[inline(never)]
-    fn intrinsic(&mut self, base: u8, args: u8, group: u8, operation: u16, tail: bool) -> Result<(), Exit<'gc>> {
+    fn intrinsic(&mut self, base: u8, args: u8, index: u16, tail: bool) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
-        let reply = intrinsics::reply(self.cx.intrinsics, group, operation, &mut HostContext { mc, fuel: &mut self.cx.fuel, task: Some(self.cx.task) }, HostArgs::registers(self.cx.frame, base, args))?;
+        let reply = intrinsics::reply(self.cx.intrinsics, index, &mut HostContext { mc, fuel: &mut self.cx.fuel, task: Some(self.cx.task) }, HostArgs::registers(self.cx.frame, base, args))?;
         if mc.step_due() {
             self.cx.fuel.pause();
         }

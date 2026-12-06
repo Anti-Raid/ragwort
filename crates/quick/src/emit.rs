@@ -34,7 +34,7 @@ use ragwort_types::vector::Vectors;
 use ragwort_vm_core::frame::{self, ARGS, MAX_PARAMS, Shape};
 use ragwort_vm_core::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, ModuleFields, Sites, SitesFields};
 use ragwort_vm_core::positions::{Line, Scope, Table};
-use ragwort_vm_core::{Capture, Clause as Entry, Clauses, ExpectedArity, GuardRange, CoreIntrinsic, Op, Request};
+use ragwort_vm_core::{Capture, Clause as Entry, Clauses, ExpectedArity, GuardRange, CoreIntrinsic, IntrinsicRef, Op, Request};
 
 use crate::analyze::{Analysis, is_group};
 
@@ -414,6 +414,8 @@ enum Task<'id> {
     Prim { prim: Prim, base: u32, count: u32, spread: bool, dest: Dest, leave: u32 },
     /// Runs an intrinsic of one to three arguments, from home `first`, with an instruction of its own.
     Core { intrinsic: CoreIntrinsic, first: u32, count: u32, dest: Dest },
+    /// Runs a value intrinsic of one to three arguments, from home `first`, with an instruction of its own.
+    Intrinsic { intrinsic: IntrinsicRef, first: u32, count: u32, dest: Dest },
     /// Moves the arguments from home `first` into the parameters of a join and jumps to its body, outside the innermost guards, as
     /// many as `leave`.
     Jumps { join: usize, first: u32, leave: u32 },
@@ -927,27 +929,27 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 self.restore();
             }
             Task::Core { intrinsic, first, count, dest } => {
-                self.top = first;
-                let a = self.read(first, 0);
-                let op = match count {
-                    1 => {
-                        let home = self.result_home(dest);
-                        Op::intrinsic1(self.target(home), a, intrinsic)
-                    }
-                    2 => {
-                        let b = self.read(first + 1, 1);
-                        let home = self.result_home(dest);
-                        Op::intrinsic2(self.target(home), a, b, intrinsic)
-                    }
-                    _ => {
-                        let b = self.read(first + 1, 1);
-                        let c = self.read(first + 2, 2);
-                        let home = self.result_home(dest);
-                        Op::CallCore3 { dst: self.target(home), a, b, c, intrinsic }
-                    }
-                };
-                self.op(op);
+                let [a, b, c] = self.direct_args(first, count);
                 let home = self.result_home(dest);
+                let dst = self.target(home);
+                self.op(match count {
+                    1 => Op::intrinsic1(dst, a, intrinsic),
+                    2 => Op::intrinsic2(dst, a, b, intrinsic),
+                    _ => Op::CallCore3 { dst, a, b, c, intrinsic },
+                });
+                self.store(home);
+                self.deliver(dest, home);
+            }
+            Task::Intrinsic { intrinsic, first, count, dest } => {
+                let [a, b, c] = self.direct_args(first, count);
+                let home = self.result_home(dest);
+                let dst = self.target(home);
+                let index = intrinsic.index();
+                self.op(match count {
+                    1 => Op::Intrinsic1 { dst, a, index },
+                    2 => Op::Intrinsic2 { dst, a, b, index },
+                    _ => Op::Intrinsic3 { dst, a, b, c, index },
+                });
                 self.store(home);
                 self.deliver(dest, home);
             }
@@ -1264,9 +1266,23 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
             Prim::Core(intrinsic) if leave == 0 && !spread && (1..=3).contains(&count) && !(intrinsic == CoreIntrinsic::Values && dest == Dest::Return) => {
                 then.push(Task::Core { intrinsic, first, count, dest });
             }
+            Prim::Intrinsic(intrinsic) if leave == 0 && !spread && (1..=3).contains(&count) && !intrinsic.def().calls() => {
+                then.push(Task::Intrinsic { intrinsic, first, count, dest });
+            }
             _ => then.push(Task::Prim { prim, base: first, count, spread, dest, leave }),
         }
         Ok(())
+    }
+
+    /// Reads the `count` arguments of an instruction with up to three arguments from home `first` on. An argument that is not there
+    /// is register 0.
+    fn direct_args(&mut self, first: u32, count: u32) -> [u8; 3] {
+        self.top = first;
+        let mut registers = [0; 3];
+        for position in 0..count.min(3) {
+            registers[position as usize] = self.read(first + position, position as u8);
+        }
+        registers
     }
 
     /// Runs `prim` on the `count` arguments from home `base`, in its general form.
@@ -1352,11 +1368,11 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 }
             }
             (Prim::Intrinsic(intrinsic), Row::At(at)) if !spread => {
-                let (group, operation) = (intrinsic.group(), intrinsic.op());
+                let index = intrinsic.index();
                 let op = match (intrinsic.def().calls(), tail) {
-                    (true, true) => Op::TailCallIntrinsic { base: at, args, group, operation },
-                    (true, false) => Op::CallIntrinsic { base: at, args, group, operation },
-                    (false, _) => Op::Intrinsic { base: at, args, group, operation },
+                    (true, true) => Op::TailCallIntrinsic { base: at, args, index },
+                    (true, false) => Op::CallIntrinsic { base: at, args, index },
+                    (false, _) => Op::Intrinsic { base: at, args, index },
                 };
                 self.op(op);
                 if !(tail && intrinsic.def().calls()) {
@@ -1364,12 +1380,12 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 }
             }
             (Prim::Intrinsic(intrinsic), Row::At(at)) if !intrinsic.def().calls() => {
-                self.op(Op::ApplyIntrinsic { base: at, args, group: intrinsic.group(), operation: intrinsic.op() });
+                self.op(Op::ApplyIntrinsic { base: at, args, index: intrinsic.index() });
                 self.take(dest);
             }
             (Prim::Intrinsic(intrinsic), Row::List) if !intrinsic.def().calls() => {
                 let list = list.ok_or(CompileError::TooManyArguments)?;
-                self.op(Op::ApplyIntrinsic { base: list, args: 1, group: intrinsic.group(), operation: intrinsic.op() });
+                self.op(Op::ApplyIntrinsic { base: list, args: 1, index: intrinsic.index() });
                 self.take(dest);
             }
             (Prim::Intrinsic(intrinsic), _) => {

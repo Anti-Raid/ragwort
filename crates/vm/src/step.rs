@@ -12,7 +12,6 @@ use ragwort_types::vector::AnyVector;
 
 use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, StructFields, TaskFields};
 use ragwort_intrinsics::{Apply, Run};
-use crate::core_intrinsic::Registers;
 use crate::{Capture, Context, Control, Fault, Fuel, CoreIntrinsic, Op, intrinsics, structs};
 
 /// The parts of the loop that read and write a [`Context`].
@@ -303,10 +302,7 @@ impl Step for Op {
                     return Ok(Control::Pause);
                 }
             }
-            Op::Call { base, args } => return Ok(Control::Call { base, args }),
-            Op::TailCall { base, args } => return Ok(Control::TailCall { base, args }),
-            Op::CallReceived { base } => return Ok(Control::CallReceived { base, tail: false }),
-            Op::TailCallReceived { base } => return Ok(Control::CallReceived { base, tail: true }),
+            Op::Call { .. } | Op::TailCall { .. } | Op::CallReceived { .. } | Op::TailCallReceived { .. } => return Ok(Control::Out(self)),
             Op::Return { src } => {
                 cx.acc = frame.get(src);
                 return Ok(Control::Return);
@@ -495,29 +491,29 @@ impl Step for Op {
             // A hinted table instruction is finished here if the first place of its hint has the key. Otherwise it leaves the loop.
             Op::TableRefHinted { dst, table, hint } => match cx.read_hinted(table, hint) {
                 Some(value) => frame.set(dst, value),
-                None => return Ok(Control::TableRef { dst, table, default: None, hint }),
+                None => return Ok(Control::Out(self)),
             },
-            Op::TableRefOrHinted { dst, table, default, hint } => match cx.read_hinted(table, hint) {
+            Op::TableRefOrHinted { dst, table, hint, .. } => match cx.read_hinted(table, hint) {
                 Some(value) => frame.set(dst, value),
-                None => return Ok(Control::TableRef { dst, table, default: Some(default), hint }),
+                None => return Ok(Control::Out(self)),
             },
             Op::TableHasHinted { dst, table, hint } => match cx.has_hinted(table, hint) {
                 Some(has) => frame.set(dst, has),
-                None => return Ok(Control::TableHas { dst, table, hint }),
+                None => return Ok(Control::Out(self)),
             },
             Op::TableSetHinted { dst, table, value, hint } => {
                 if !cx.write_hinted(table, value, hint) {
-                    return Ok(Control::TableSet { dst, table, value, hint });
+                    return Ok(Control::Out(self));
                 }
                 frame.set(dst, Value::VOID);
             }
-            Op::DotRefHinted { dst, object, hint, owner } => match cx.read_dot(object, hint) {
+            Op::DotRefHinted { dst, object, hint, .. } => match cx.read_dot(object, hint) {
                 Some(value) => frame.set(dst, value),
-                None => return Ok(Control::DotRef { dst, object, hint, owner }),
+                None => return Ok(Control::Out(self)),
             },
-            Op::DotSetHinted { dst, object, value, hint, owner } => {
+            Op::DotSetHinted { dst, object, value, hint, .. } => {
                 if !cx.write_dot(object, value, hint) {
-                    return Ok(Control::DotSet { dst, object, value, hint, owner });
+                    return Ok(Control::Out(self));
                 }
                 frame.set(dst, Value::VOID);
             }
@@ -525,41 +521,42 @@ impl Step for Op {
                 if usize::from(base) + usize::from(args) > WINDOW || !request.takes(usize::from(args)) {
                     return Err(Fault::Malformed);
                 }
-                return Ok(match self {
-                    Op::CallRequest { .. } => Control::CallRequest { base, args, request, spread: false },
-                    _ => Control::TailCallRequest { base, args, request, spread: false },
-                });
+                return Ok(Control::Out(self));
             }
-            Op::Intrinsic { base, args, group, operation } | Op::TailIntrinsic { base, args, group, operation } => {
+            Op::Intrinsic { base, args, index } | Op::TailIntrinsic { base, args, index } => {
                 if usize::from(base) + usize::from(args) > WINDOW {
                     return Err(Fault::Malformed);
                 }
-                cx.acc = intrinsics::value_in_registers(cx, group, operation, Registers { frame, base, count: args })?;
+                cx.acc = intrinsics::value_in_registers(cx, index, frame, base, args)?;
                 if matches!(self, Op::TailIntrinsic { .. }) {
                     return Ok(Control::Return);
                 }
             }
-            Op::Intrinsic1 { dst, a, group, operation } => {
-                let value = intrinsics::value(cx, group, operation, &[frame.get(a)])?;
+            Op::Intrinsic1 { dst, a, index } => {
+                let value = intrinsics::value1(cx, index, frame.get(a))?;
                 frame.set(dst, value);
             }
-            Op::Intrinsic2 { dst, a, b, group, operation } => {
-                let value = intrinsics::value(cx, group, operation, &[frame.get(a), frame.get(b)])?;
+            Op::Intrinsic2 { dst, a, b, index } => {
+                let value = intrinsics::value2(cx, index, frame.get(a), frame.get(b))?;
                 frame.set(dst, value);
             }
-            Op::CallIntrinsic { base, args, group, operation } | Op::TailCallIntrinsic { base, args, group, operation } => {
+            Op::Intrinsic3 { dst, a, b, c, index } => {
+                let value = intrinsics::value3(cx, index, frame.get(a), frame.get(b), frame.get(c))?;
+                frame.set(dst, value);
+            }
+            Op::CallIntrinsic { base, args, .. } | Op::TailCallIntrinsic { base, args, .. } => {
                 if usize::from(base) + usize::from(args.max(1)) > WINDOW {
                     return Err(Fault::Malformed);
                 }
-                return Ok(Control::Intrinsic { base, args, group, operation, tail: matches!(self, Op::TailCallIntrinsic { .. }) });
+                return Ok(Control::Out(self));
             }
-            Op::ApplyIntrinsic { base, args, group, operation } => {
+            Op::ApplyIntrinsic { base, args, index } => {
                 if args == 0 || usize::from(base) + usize::from(args) > WINDOW {
                     return Err(Fault::Malformed);
                 }
                 let mut values: Vec<_> = (0..args - 1).map(|i| frame.get(base + i)).collect();
                 values.extend(list(mc, frame.get(base + args - 1))?);
-                cx.acc = intrinsics::value(cx, group, operation, &values)?;
+                cx.acc = intrinsics::value(cx, index, &values)?;
             }
             Op::ApplyCore { base, args, intrinsic } => {
                 if args == 0 || usize::from(base) + usize::from(args) > WINDOW {
@@ -569,14 +566,11 @@ impl Step for Op {
                 values.extend(list(mc, frame.get(base + args - 1))?);
                 cx.acc = intrinsic.run_in(mc, Some(cx.task), &values, &mut cx.fuel)?;
             }
-            Op::ApplyRequest { base, args, request } | Op::TailApplyRequest { base, args, request } => {
+            Op::ApplyRequest { base, args, .. } | Op::TailApplyRequest { base, args, .. } => {
                 if args == 0 || usize::from(base) + usize::from(args) > WINDOW {
                     return Err(Fault::Malformed);
                 }
-                return Ok(match self {
-                    Op::ApplyRequest { .. } => Control::CallRequest { base, args, request, spread: true },
-                    _ => Control::TailCallRequest { base, args, request, spread: true },
-                });
+                return Ok(Control::Out(self));
             }
             Op::NewSpill { dst, count } => {
                 frame.set(dst, Value::object(mc, objects::Spill::new(mc, count as usize, Value::VOID)?));

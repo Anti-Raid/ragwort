@@ -2022,7 +2022,7 @@ fn intrinsics_on_the_task_get_register_forms_and_unused_ones_go() {
         // Retain faulting `FrameMarks` and effectful `SetWinders` operations even when their results are
         // unused.
         let faulting = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("frame-marks", vec![var(0), q(0), var(0)]))], q(1))));
-        assert!(faulting.iter().any(|op| matches!(op, Op::Intrinsic { args: 3, .. }) && runs(op, "frame-marks")), "{faulting:?}");
+        assert!(faulting.iter().any(|op| matches!(op, Op::Intrinsic3 { .. }) && runs(op, "frame-marks")), "{faulting:?}");
         let setting = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("set-winders!", vec![var(0)]))], q(1))));
         assert!(setting.iter().any(|op| matches!(op, Op::Intrinsic1 { .. }) && runs(op, "set-winders!")), "{setting:?}");
         // Do not fold `MarkValue` even with constant arguments: its result depends on the runtime task.
@@ -2032,36 +2032,31 @@ fn intrinsics_on_the_task_get_register_forms_and_unused_ones_go() {
     assert_eq!(error(|_| std_call("mark-value", vec![q(1)])), CompileError::Arity { prim: standard("mark-value"), expected: ragwort_vm::ExpectedArity::Exactly(2), got: 1 });
 }
 
-/// The group of the tests. `add` adds fixnums, `add-discardable` does too and may be dropped when unused, and `call-with` calls a
-/// procedure with a value.
-struct Calc;
-
-impl ragwort_vm::Group for Calc {
-    const TABLE: &'static ragwort_vm::IntrinsicTable = &ragwort_vm::IntrinsicTable {
-        name: "calc",
-        ops: &[
-            ragwort_vm::IntrinsicOp::value("add", -1, ragwort_vm::Traits::empty()),
-            ragwort_vm::IntrinsicOp::value("add-discardable", -1, ragwort_vm::Traits::DISCARD),
-            ragwort_vm::IntrinsicOp::reply("call-with", 2, ragwort_vm::Traits::empty()),
-        ],
-    };
-
-    fn call<'gc>(_: u16, _: &mut ragwort_vm::HostContext<'_, 'gc>, args: impl ragwort_vm::Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        let mut sum = 0;
-        for value in args.from(0) {
-            sum += value.as_fixnum().ok_or(Fault::WrongType)?;
-        }
-        Ok(fix(sum))
-    }
-
-    fn reply<'s, 'gc>(_: u16, cx: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-        Ok(ragwort_vm::Reply::Call(args.get(0).unwrap(), Pairs::new(cx.mc()).list(&[args.get(1).unwrap()])?))
+ragwort_vm::group! {
+    /// The group of the tests. `add` adds fixnums, `add-discardable` does too and may be dropped when unused, and `call-with` calls a
+    /// procedure with a value.
+    enum Calc in "calc" calls sum, replies call_with {
+        Add = value("add", -1),
+        AddDiscardable = value("add-discardable", -1, DISCARD),
+        CallWith = reply("call-with", 2),
     }
 }
 
-const ADD: u16 = 0;
-const ADD_DISCARDABLE: u16 = 1;
-const CALL_WITH: u16 = 2;
+fn sum<'gc>(_: Calc, _: &mut ragwort_vm::HostContext<'_, 'gc>, args: impl ragwort_vm::Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    let mut sum = 0;
+    for value in args.from(0) {
+        sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+    }
+    Ok(fix(sum))
+}
+
+fn call_with<'s, 'gc>(_: Calc, cx: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
+    Ok(ragwort_vm::Reply::Call(args.get(0).unwrap(), Pairs::new(cx.mc()).list(&[args.get(1).unwrap()])?))
+}
+
+const ADD: u16 = Calc::Add.op();
+const ADD_DISCARDABLE: u16 = Calc::AddDiscardable.op();
+const CALL_WITH: u16 = Calc::CallWith.op();
 
 /// The groups of the machines that the tests run.
 type Calc0 = ragwort_vm::Standard<ragwort_vm::intrinsics!(Calc, rules::Rules)>;
@@ -2086,13 +2081,14 @@ fn standard(name: &str) -> Prim {
 fn runs(op: &Op, name: &str) -> bool {
     let found = standard_ref(name);
     match *op {
-        Op::Intrinsic { group, operation, .. }
-        | Op::TailIntrinsic { group, operation, .. }
-        | Op::Intrinsic1 { group, operation, .. }
-        | Op::Intrinsic2 { group, operation, .. }
-        | Op::CallIntrinsic { group, operation, .. }
-        | Op::TailCallIntrinsic { group, operation, .. }
-        | Op::ApplyIntrinsic { group, operation, .. } => group == found.group() && operation == found.op(),
+        Op::Intrinsic { index, .. }
+        | Op::TailIntrinsic { index, .. }
+        | Op::Intrinsic1 { index, .. }
+        | Op::Intrinsic2 { index, .. }
+        | Op::Intrinsic3 { index, .. }
+        | Op::CallIntrinsic { index, .. }
+        | Op::TailCallIntrinsic { index, .. }
+        | Op::ApplyIntrinsic { index, .. } => index == found.index(),
         _ => false,
     }
 }
@@ -2104,7 +2100,7 @@ fn std_call<'gc>(name: &str, args: Vec<Core<'gc>>) -> Core<'gc> {
 
 /// Returns whether `op` runs an intrinsic operation.
 fn is_intrinsic_op(op: &Op) -> bool {
-    matches!(op, Op::Intrinsic { .. } | Op::TailIntrinsic { .. } | Op::Intrinsic1 { .. } | Op::Intrinsic2 { .. } | Op::CallIntrinsic { .. } | Op::TailCallIntrinsic { .. } | Op::ApplyIntrinsic { .. })
+    matches!(op, Op::Intrinsic { .. } | Op::TailIntrinsic { .. } | Op::Intrinsic1 { .. } | Op::Intrinsic2 { .. } | Op::Intrinsic3 { .. } | Op::CallIntrinsic { .. } | Op::TailCallIntrinsic { .. } | Op::ApplyIntrinsic { .. })
 }
 
 /// Creates the test module with three uninitialized variables.

@@ -12,25 +12,25 @@ use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::vector::Vectors;
 use ragwort_vm::CoreIntrinsic::{Add, Eq};
 use ragwort_vm::objects::{Bytecode, Closure, ModuleFields};
-use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, HostArgs, HostContext, Machine, Op, Operands, Outcome, Reply, SEGMENT, Traits, module};
+use ragwort_vm::{Fault, HostArgs, HostContext, Machine, Op, Operands, Outcome, Reply, SEGMENT, module};
 
 /// The rounds of the loop.
 const ROUNDS: i64 = 10_000_000;
 
-/// A group with two operations that are `eq?` of two values: `same?`, a value operation, and `reply-same?`, a reply operation.
-struct Same;
-
-impl Group for Same {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "same", ops: &[IntrinsicOp::value("same?", 2, Traits::FOLD.union(Traits::DISCARD)), IntrinsicOp::reply("reply-same?", 2, Traits::empty())] };
-
-    #[inline]
-    fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        Ok(same(args.get(0), args.get(1)))
+ragwort_vm::group! {
+    /// A group with two operations that are `eq?` of two values: `same?`, a value operation, and `reply-same?`, a reply operation.
+    enum Same in "same" calls call, replies reply {
+        IsSame = value("same?", 2, FOLD | DISCARD),
+        ReplySame = reply("reply-same?", 2),
     }
+}
 
-    fn reply<'s, 'gc>(_: u16, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-        Ok(Reply::Value(same(args.get(0).unwrap_or(Value::VOID), args.get(1).unwrap_or(Value::VOID))))
-    }
+fn call<'gc>(_: Same, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    Ok(same(args.get(0), args.get(1)))
+}
+
+fn reply<'s, 'gc>(_: Same, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    Ok(Reply::Value(same(args.get(0).unwrap_or(Value::VOID), args.get(1).unwrap_or(Value::VOID))))
 }
 
 type Groups = ragwort_vm::intrinsics!(Same);
@@ -86,8 +86,8 @@ fn main() {
     let body: Vec<Op> = match variant.as_str() {
         "none" => vec![],
         "core" => vec![Op::CallCore2 { dst: 6, a: 1, b: 1, intrinsic: Eq }],
-        "value" => vec![Op::Intrinsic2 { dst: 6, a: 1, b: 1, group: 0, operation: 0 }],
-        "reply" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, group: 0, operation: 1 }, Op::LoadAcc { dst: 6 }],
+        "value" => vec![Op::Intrinsic2 { dst: 6, a: 1, b: 1, index: 0 }],
+        "reply" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 1 }, Op::LoadAcc { dst: 6 }],
         _ => {
             eprintln!("usage: intrinsic_bench none|core|value|reply");
             std::process::exit(2);

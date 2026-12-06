@@ -7,34 +7,31 @@ use std::io::Write;
 
 use ragwort_printer_scheme::{Mode, PrintError, to_string};
 use ragwort_types::gc::Value;
-use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, Groups, HostContext, Operands, Traits};
+use ragwort_vm::{IntrinsicTable, Fault, Group, Groups, HostContext, Operands};
 
 pub const NAME: &str = "repl";
 pub const SOURCE: &str = include_str!("repl.rg");
 
-/// The group of the `repl` module's operations. They write to the standard output, so the compiler keeps every call.
-pub struct Repl;
-
-impl Group for Repl {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable {
-        name: "repl",
-        ops: &[IntrinsicOp::value("display", 1, Traits::empty()), IntrinsicOp::value("write", 1, Traits::empty()), IntrinsicOp::value("newline", 0, Traits::empty())],
-    };
-
-    fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        match op {
-            DISPLAY => show(cx, args.get(0), Mode::Display),
-            WRITE => show(cx, args.get(0), Mode::Write),
-            _ => {
-                put("\n");
-                Ok(Value::VOID)
-            }
-        }
+ragwort_vm::group! {
+    /// The group of the `repl` module's operations. They write to the standard output, so the compiler keeps every call.
+    pub enum Repl in "repl" calls run {
+        Display = value("display", 1),
+        Write = value("write", 1),
+        Newline = value("newline", 0),
     }
 }
 
-const DISPLAY: u16 = 0;
-const WRITE: u16 = 1;
+/// Runs operation `op` of the group.
+fn run<'gc>(op: Repl, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    match op {
+        Repl::Display => show(cx, args.get(0), Mode::Display),
+        Repl::Write => show(cx, args.get(0), Mode::Write),
+        Repl::Newline => {
+            put("\n");
+            Ok(Value::VOID)
+        }
+    }
+}
 
 /// The intrinsic groups of the machines that the command line runs.
 pub type Intrinsics = ragwort_vm::Standard<ragwort_vm::intrinsics!(Repl)>;

@@ -1,54 +1,44 @@
 use ragwort_front::Callable;
 use ragwort_front::libraries::BuildError;
-use ragwort_vm::{IntrinsicOp, IntrinsicTable, Group, Groups, HostArgs, Operands, Reply, Traits};
+use ragwort_vm::{Group, Groups, HostArgs, Operands, Reply};
 
 use super::*;
 
-/// A group for the tests: `calc-twice` doubles a fixnum, `calc-call` calls a procedure with a value, `calc-raise` raises its
-/// argument and `calc-wait` waits for the host.
-struct Calc;
-
-impl Group for Calc {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable {
-        name: "calc",
-        ops: &[
-            IntrinsicOp::value("calc-twice", 1, Traits::FOLD.union(Traits::DISCARD)),
-            IntrinsicOp::reply("calc-call", 2, Traits::empty()),
-            IntrinsicOp::reply("calc-raise", 1, Traits::empty()),
-            IntrinsicOp::reply("calc-wait", 0, Traits::empty()),
-        ],
-    };
-
-    fn call<'gc>(op: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        match op {
-            0 => {
-                let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
-                Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
-            }
-            _ => Err(Fault::Malformed),
-        }
-    }
-
-    fn reply<'s, 'gc>(op: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-        let first = args.get(0).unwrap_or(Value::VOID);
-        match op {
-            1 => Ok(Reply::Call(first, ragwort_types::pair::Pairs::new(cx.mc()).list(&[args.get(1).unwrap_or(Value::VOID)])?)),
-            2 => Ok(Reply::Raise(first)),
-            3 => Ok(Reply::Defer(Box::new(()))),
-            _ => Err(Fault::Malformed),
-        }
+ragwort_vm::group! {
+    /// A group for the tests: `calc-twice` doubles a fixnum, `calc-call` calls a procedure with a value, `calc-raise` raises its
+    /// argument and `calc-wait` waits for the host.
+    enum Calc in "calc" calls calc, replies calc_reply {
+        Twice = value("calc-twice", 1, FOLD | DISCARD),
+        Call = reply("calc-call", 2),
+        Raise = reply("calc-raise", 1),
+        Wait = reply("calc-wait", 0),
     }
 }
 
-/// Another group, which a machine can have after `calc`.
-struct Other;
+fn calc<'gc>(_: Calc, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
+    Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
+}
 
-impl Group for Other {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "other", ops: &[IntrinsicOp::value("other-zero", 0, Traits::empty())] };
-
-    fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        Value::fixnum(0).ok_or(Fault::OutOfRange)
+fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    let first = args.get(0).unwrap_or(Value::VOID);
+    match op {
+        Calc::Call => Ok(Reply::Call(first, ragwort_types::pair::Pairs::new(cx.mc()).list(&[args.get(1).unwrap_or(Value::VOID)])?)),
+        Calc::Raise => Ok(Reply::Raise(first)),
+        Calc::Wait => Ok(Reply::Defer(Box::new(()))),
+        Calc::Twice => Err(Fault::Malformed),
     }
+}
+
+ragwort_vm::group! {
+    /// Another group, which a machine can have after `calc`.
+    enum Other in "other" calls other {
+        Zero = value("other-zero", 0),
+    }
+}
+
+fn other<'gc>(_: Other, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    Value::fixnum(0).ok_or(Fault::OutOfRange)
 }
 
 type CalcOnly = ragwort_vm::Standard<ragwort_vm::intrinsics!(Calc)>;
@@ -158,23 +148,22 @@ fn an_image_loads_where_its_groups_come_first() {
     assert!(!loads(&bytes, Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Reordered)>>()));
 }
 
-/// `calc` with its first two operations swapped.
-struct Reordered;
-
-impl Group for Reordered {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable {
-        name: "calc",
-        ops: &[
-            IntrinsicOp::reply("calc-call", 2, Traits::empty()),
-            IntrinsicOp::value("calc-twice", 1, Traits::FOLD.union(Traits::DISCARD)),
-            IntrinsicOp::reply("calc-raise", 1, Traits::empty()),
-            IntrinsicOp::reply("calc-wait", 0, Traits::empty()),
-        ],
-    };
-
-    fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        Err(Fault::Malformed)
+ragwort_vm::group! {
+    /// `calc` with its first two operations swapped. The image test never runs them.
+    enum Reordered in "calc" calls refuse, replies refuse_reply {
+        Call = reply("calc-call", 2),
+        Twice = value("calc-twice", 1, FOLD | DISCARD),
+        Raise = reply("calc-raise", 1),
+        Wait = reply("calc-wait", 0),
     }
+}
+
+fn refuse<'gc>(_: Reordered, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    Err(Fault::Malformed)
+}
+
+fn refuse_reply<'s, 'gc>(_: Reordered, _: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    Err(Fault::Malformed)
 }
 
 /// Returns whether the image in `bytes` loads into a new arena for a machine with the groups `groups`.

@@ -92,9 +92,9 @@ fn steps_run_against_the_frame() {
         step(Op::LoadAcc { dst: 7 }, &mut cx).unwrap();
         assert_eq!((cx.acc, frame.get(7)), (fix(7), fix(7)));
 
-        assert_eq!(step(Op::Call { base: 8, args: 2 }, &mut cx), Ok(Control::Call { base: 8, args: 2 }));
+        assert_eq!(step(Op::Call { base: 8, args: 2 }, &mut cx), Ok(Control::Out(Op::Call { base: 8, args: 2 })));
         let request = Op::TailCallRequest { base: 8, args: 1, request: Request::Abort };
-        assert_eq!(step(request, &mut cx), Ok(Control::TailCallRequest { base: 8, args: 1, request: Request::Abort, spread: false }));
+        assert_eq!(step(request, &mut cx), Ok(Control::Out(request)));
     });
 }
 

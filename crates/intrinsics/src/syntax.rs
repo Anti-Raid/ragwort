@@ -64,12 +64,13 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` of the group.
+#[inline(always)]
 fn run<'gc>(op: SyntaxGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     run_syntax(op, cx.mc, operands, &mut *cx.fuel)
 }
 
 /// Evaluates a syntax-object intrinsic on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_syntax<'gc>(op: SyntaxGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         SyntaxGroup::SyntaxE => ragwort_vm_core::syntax::unwrap(mc, operands.get(0))?,

@@ -96,12 +96,13 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` of the group.
+#[inline(always)]
 fn run<'gc>(op: FixnumGroup, _: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     run_fixnums(op, operands)
 }
 
 /// Evaluates a fixnum intrinsic on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_fixnums<'gc>(op: FixnumGroup, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     let left = number(operands.get(0))?;
     match op {

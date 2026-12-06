@@ -1,9 +1,9 @@
 //! Intrinsic groups: the primitives that a program calls, grouped and dispatched statically.
 //!
-//! A [`Group`] is a table of operations and the Rust functions that run them. A machine runs code that calls the groups of a set,
-//! its [`Groups`]. Each call names its group and operation by number. The machine finds the group's functions in a table and calls
-//! them through function pointers. So the run loop is compiled once, in this crate, whatever the groups are. Within a group, the
-//! operation is chosen by a `match` on its number.
+//! A [`Group`] is a table of operations. Each operation holds the Rust function that runs it. A machine runs code that calls the
+//! groups of a set, its [`Groups`]. Each call names its group and operation by number. The machine finds the operation in its
+//! group's table and calls its function through a function pointer. So the run loop is compiled once, in this crate, whatever the
+//! groups are, and every group is called the same way.
 //!
 //! A set is written as a type, a [`Intrinsics`]. Groups compose as nested pairs, ending in `()`. The [`intrinsics!`](crate::intrinsics!)
 //! macro writes the type, and [`Groups::of`] gives its groups:
@@ -15,9 +15,9 @@
 //! An operation is one of two kinds. A value operation returns a value and runs inside the instruction that calls it. A reply
 //! operation returns a [`Reply`]: a value, a call, a raise or a deferral.
 
-use ragwort_types::gc::{Mutation, Value};
+use ragwort_types::gc::{Frame, Gc, Mutation, Value};
 
-use crate::core_intrinsic::Registers;
+use crate::objects::Task;
 use crate::simplify::Rule;
 use crate::{Context, Fault, Fuel};
 use crate::frame::{ExpectedArity, Shape};
@@ -55,11 +55,62 @@ bitflags::bitflags! {
     }
 }
 
-/// Whether an operation returns a value or a [`Reply`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IntrinsicKind {
-    Value,
-    Reply,
+/// Runs a value operation with the arguments in a slice. See [`ValueFns`].
+pub type SliceFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, Option<Gc<'gc, Task>>, &mut Fault, &[Value<'gc>]) -> Value<'gc>;
+
+/// Runs a value operation with one argument. See [`ValueFns`].
+pub type OneFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, Option<Gc<'gc, Task>>, &mut Fault, Value<'gc>) -> Value<'gc>;
+
+/// Runs a value operation with two arguments. See [`ValueFns`].
+pub type TwoFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, Option<Gc<'gc, Task>>, &mut Fault, Value<'gc>, Value<'gc>) -> Value<'gc>;
+
+/// Runs a value operation with three arguments. See [`ValueFns`].
+pub type ThreeFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, Option<Gc<'gc, Task>>, &mut Fault, Value<'gc>, Value<'gc>, Value<'gc>) -> Value<'gc>;
+
+/// The functions that run a value operation. A call with one, two or three arguments goes to `one`, `two` or `three`, which take
+/// the arguments in registers. Any other call goes to `slice`.
+///
+/// Each function takes the machine's [`Mutation`], its fuel and its running task, which is `None` when the compiler folds a call.
+/// It returns the value of the call. On a fault, it writes the fault to its `&mut Fault` and returns [`Value::VALUES`]. A value
+/// operation never returns that marker, so the caller makes one test. If the operation does not take that many arguments, the
+/// fault is [`Fault::Arity`].
+#[derive(Clone, Copy, Debug)]
+pub struct ValueFns {
+    pub slice: SliceFn,
+    pub one: OneFn,
+    pub two: TwoFn,
+    pub three: ThreeFn,
+}
+
+/// The functions of one operation, as a machine calls them. Those of the other kind of operation fail with [`Fault::Malformed`].
+#[derive(Clone, Copy, Debug)]
+pub struct OpFns {
+    pub values: ValueFns,
+    pub reply: ReplyFn,
+}
+
+impl OpFns {
+    /// The functions that fail, for no operation.
+    const REFUSED: ValueFns = ValueFns { slice: refuse_slice, one: refuse_one, two: refuse_two, three: refuse_three };
+
+    /// Returns the functions of `op`.
+    pub fn of(op: &IntrinsicOp) -> OpFns {
+        match op.run {
+            IntrinsicFn::Value(values) => OpFns { values, reply: refuse_reply },
+            IntrinsicFn::Reply(reply) => OpFns { values: OpFns::REFUSED, reply },
+        }
+    }
+}
+
+/// Runs a reply operation with its arguments. It fails with [`Fault::Arity`] if the operation does not take that many arguments.
+pub type ReplyFn = for<'s, 'gc> fn(&mut HostContext<'s, 'gc>, HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault>;
+
+/// The function that runs an operation. A value operation returns a value and runs inside the instruction that calls it. A reply
+/// operation returns a [`Reply`].
+#[derive(Clone, Copy, Debug)]
+pub enum IntrinsicFn {
+    Value(ValueFns),
+    Reply(ReplyFn),
 }
 
 /// One operation of a group.
@@ -69,22 +120,22 @@ pub struct IntrinsicOp {
     /// The numbers of arguments it takes, encoded as a [`crate::objects::Bytecode`] encodes them.
     pub arity: i64,
     pub traits: Traits,
-    pub kind: IntrinsicKind,
+    pub run: IntrinsicFn,
     /// The rule that simplifies its calls when code is compiled. See [`crate::simplify`].
     pub rule: Option<Rule>,
 }
 
 impl IntrinsicOp {
-    /// Returns an operation that returns a value.
+    /// Returns an operation that returns a value. `run` runs it, and checks the number of arguments against `arity`.
     #[inline]
-    pub const fn value(name: &'static str, arity: i64, traits: Traits) -> Self {
-        IntrinsicOp { name, arity, traits, kind: IntrinsicKind::Value, rule: None }
+    pub const fn value(name: &'static str, arity: i64, traits: Traits, run: ValueFns) -> Self {
+        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Value(run), rule: None }
     }
 
-    /// Returns an operation that returns a [`Reply`].
+    /// Returns an operation that returns a [`Reply`]. `run` runs it, and checks the number of arguments against `arity`.
     #[inline]
-    pub const fn reply(name: &'static str, arity: i64, traits: Traits) -> Self {
-        IntrinsicOp { name, arity, traits, kind: IntrinsicKind::Reply, rule: None }
+    pub const fn reply(name: &'static str, arity: i64, traits: Traits, run: ReplyFn) -> Self {
+        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Reply(run), rule: None }
     }
 
     /// Returns the operation with the rule `rule`.
@@ -106,7 +157,7 @@ impl IntrinsicOp {
     /// Returns whether a call can call a procedure. Only a reply operation can.
     #[inline]
     pub const fn calls(&self) -> bool {
-        matches!(self.kind, IntrinsicKind::Reply)
+        matches!(self.run, IntrinsicFn::Reply(_))
     }
 
     /// Returns whether the flag `flag` holds. A reply operation has none.
@@ -183,43 +234,8 @@ pub struct IntrinsicRef {
     list: &'static GroupList,
     group: u8,
     op: u16,
-}
-
-/// Runs a value operation of one group with arguments in a slice.
-type RunSlice = for<'gc> fn(u16, &mut HostContext<'_, 'gc>, &[Value<'gc>]) -> Result<Value<'gc>, Fault>;
-
-/// Runs a value operation of one group with arguments in registers.
-type RunRegisters = for<'f, 'gc> fn(u16, &mut HostContext<'_, 'gc>, Registers<'f, 'gc>) -> Result<Value<'gc>, Fault>;
-
-/// Runs a reply operation of one group.
-type RunReply = for<'s, 'gc> fn(u16, &mut HostContext<'s, 'gc>, HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault>;
-
-/// Runs value operation `op` of `G` with `args`. Fails with [`Fault::Malformed`] if `G` has no such value operation, and with
-/// [`Fault::Arity`] if the operation does not take that many arguments.
-fn run_slice<'gc, G: Group>(op: u16, cx: &mut HostContext<'_, 'gc>, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
-    check(G::TABLE, op, IntrinsicKind::Value, args.len())?;
-    G::call(op, cx, args)
-}
-
-/// Runs value operation `op` of `G` with `args` outside the loop, with no task. Fails as [`IntrinsicRef::run`] does.
-pub fn run_outside<'gc, G: Group>(op: u16, mc: &Mutation<'gc>, args: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    let value = run_slice::<G>(op, &mut HostContext { mc, fuel, task: None }, args)?;
-    if value == Value::VALUES {
-        return Err(Fault::WrongType);
-    }
-    Ok(value)
-}
-
-/// Works like [`run_slice`], for arguments in registers.
-fn run_registers<'gc, G: Group>(op: u16, cx: &mut HostContext<'_, 'gc>, args: Registers<'_, 'gc>) -> Result<Value<'gc>, Fault> {
-    check(G::TABLE, op, IntrinsicKind::Value, args.count())?;
-    G::call(op, cx, args)
-}
-
-/// Runs reply operation `op` of `G` with `args`. Fails as [`run_slice`] does.
-fn run_reply<'s, 'gc, G: Group>(op: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    check(G::TABLE, op, IntrinsicKind::Reply, args.len())?;
-    G::reply(op, cx, args)
+    /// The index of the group's first operation among the operations of all the groups of the set.
+    first: u16,
 }
 
 impl IntrinsicRef {
@@ -231,13 +247,20 @@ impl IntrinsicRef {
     /// Returns the table of the group.
     #[inline]
     pub fn table(self) -> &'static IntrinsicTable {
-        self.list.entry.table
+        self.list.table
     }
 
     /// Returns the number of the operation in its group.
     #[inline]
     pub fn op(self) -> u16 {
         self.op
+    }
+
+    /// Returns the index of the operation among the operations of all the groups of the set, in order. An instruction names the
+    /// operation by it. See [`Groups::at`].
+    #[inline]
+    pub fn index(self) -> u16 {
+        self.first + self.op
     }
 
     /// Returns the operation.
@@ -254,11 +277,7 @@ impl IntrinsicRef {
     /// does, and with [`Fault::Malformed`] for a reply operation.
     #[inline]
     pub fn run<'gc>(self, mc: &Mutation<'gc>, args: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        let value = (self.list.entry.slice)(self.op, &mut HostContext { mc, fuel, task: None }, args)?;
-        if value == Value::VALUES {
-            return Err(Fault::WrongType);
-        }
-        Ok(value)
+        run_outside(self.def(), mc, args, fuel)
     }
 
     /// Returns operation `op` of the same group.
@@ -284,43 +303,41 @@ impl PartialEq for IntrinsicRef {
 
 impl Eq for IntrinsicRef {}
 
-/// A group of operations and the functions that run them.
+/// A group of operations. The [`group!`](crate::group!) macro declares one.
 pub trait Group: 'static {
     const TABLE: &'static IntrinsicTable;
-
-    /// Runs value operation `op` with `args`. The caller has checked that `op` is a value operation of the table and takes that
-    /// many arguments.
-    fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault>;
-
-    /// Runs reply operation `op` with `args`. The caller has checked it as for [`Group::call`]. A group without reply operations
-    /// keeps this default.
-    fn reply<'s, 'gc>(op: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-        let _ = (op, cx, args);
-        Err(Fault::Malformed)
-    }
 }
 
-/// The groups of a set, as a list in order: each group's table and the functions that run its operations. [`Intrinsics::GROUPS`] is
-/// one.
+/// The groups of a set, as a list of their tables in order. [`Intrinsics::GROUPS`] is one.
 #[derive(Debug)]
 pub struct GroupList {
-    entry: Entry,
+    table: &'static IntrinsicTable,
     next: Option<&'static GroupList>,
 }
 
-/// One group of a set: its table and the functions that run its operations.
-#[derive(Clone, Copy, Debug)]
-pub struct Entry {
-    table: &'static IntrinsicTable,
-    slice: RunSlice,
-    registers: RunRegisters,
-    reply: RunReply,
+/// Fails with [`Fault::Malformed`]. It is the [`ValueFns`] function of a reply operation.
+fn refuse_slice<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: &[Value<'gc>]) -> Value<'gc> {
+    failed(fault, Fault::Malformed)
 }
 
-impl Entry {
-    const fn of<G: Group>() -> Entry {
-        Entry { table: G::TABLE, slice: run_slice::<G>, registers: run_registers::<G>, reply: run_reply::<G> }
-    }
+/// Works like [`refuse_slice`], for one argument.
+fn refuse_one<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>) -> Value<'gc> {
+    failed(fault, Fault::Malformed)
+}
+
+/// Works like [`refuse_slice`], for two arguments.
+fn refuse_two<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>, _: Value<'gc>) -> Value<'gc> {
+    failed(fault, Fault::Malformed)
+}
+
+/// Fails with [`Fault::Malformed`]. It is the [`ReplyFn`] of a value operation.
+fn refuse_reply<'s, 'gc>(_: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    Err(Fault::Malformed)
+}
+
+/// Works like [`refuse_slice`], for three arguments.
+fn refuse_three<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>, _: Value<'gc>, _: Value<'gc>) -> Value<'gc> {
+    failed(fault, Fault::Malformed)
 }
 
 /// A set of groups, numbered from 0 in order. See the [module documentation](self).
@@ -336,58 +353,136 @@ impl Intrinsics for () {
 
 /// Group `First` as group 0, followed by the groups of `Others`.
 impl<First: Group, Others: Intrinsics> Intrinsics for (First, Others) {
-    const GROUPS: Option<&'static GroupList> = Some(&GroupList { entry: Entry::of::<First>(), next: Others::GROUPS });
+    const GROUPS: Option<&'static GroupList> = Some(&GroupList { table: First::TABLE, next: Others::GROUPS });
 }
 
-/// Checks that `table` has an operation `op` of kind `kind` that takes `count` arguments.
+/// Runs value operation `def` with `args` outside the loop, with no task. Fails as [`IntrinsicRef::run`] does.
+pub fn run_outside<'gc>(def: &IntrinsicOp, mc: &Mutation<'gc>, args: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+    let IntrinsicFn::Value(values) = def.run else { return Err(Fault::Malformed) };
+    let mut fault = Fault::WrongType;
+    checked((values.slice)(mc, fuel, None, &mut fault, args), fault)
+}
+
+/// Returns the value of `result`, or writes its fault to `fault` and returns the marker of several values. The functions that
+/// [`group!`](crate::group!) writes return what it returns. See [`ValueFns`].
+#[doc(hidden)]
 #[inline(always)]
-fn check(table: &IntrinsicTable, op: u16, kind: IntrinsicKind, count: usize) -> Result<(), Fault> {
-    let def = table.ops.get(usize::from(op)).ok_or(Fault::Malformed)?;
-    if def.kind != kind {
-        return Err(Fault::Malformed);
+pub fn returned<'gc>(result: Result<Value<'gc>, Fault>, fault: &mut Fault) -> Value<'gc> {
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            *fault = error;
+            Value::VALUES
+        }
     }
-    if !def.takes(count) {
-        return Err(Fault::Arity);
-    }
-    Ok(())
 }
 
-/// Runs value operation `op` of group `group` with the arguments in registers, for an instruction of the loop. Fails with
-/// [`Fault::Malformed`] if the machine has no such group.
-#[inline(always)]
-pub fn value_in_registers<'gc>(cx: &mut Context<'_, 'gc>, group: u8, op: u16, args: Registers<'_, 'gc>) -> Result<Value<'gc>, Fault> {
-    let entry = *cx.intrinsics.get(usize::from(group)).ok_or(Fault::Malformed)?;
-    let value = (entry.registers)(op, &mut HostContext { mc: cx.mc, fuel: &mut cx.fuel, task: Some(cx.task) }, args);
-    returned(cx, value)
+/// Writes `error` to `fault` and returns the marker of several values. See [`returned`].
+#[doc(hidden)]
+#[cold]
+pub fn failed<'gc>(fault: &mut Fault, error: Fault) -> Value<'gc> {
+    *fault = error;
+    Value::VALUES
 }
 
-/// Works like [`value_in_registers`], for arguments in a slice.
+/// Returns `value`, which a function of [`ValueFns`] returned, or the fault that it wrote to `fault`. The caller sets `fault` to
+/// [`Fault::WrongType`] before the call, so that is the fault if an operation returned the marker of several values itself.
 #[inline(always)]
-pub fn value<'gc>(cx: &mut Context<'_, 'gc>, group: u8, op: u16, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
-    let entry = *cx.intrinsics.get(usize::from(group)).ok_or(Fault::Malformed)?;
-    let value = (entry.slice)(op, &mut HostContext { mc: cx.mc, fuel: &mut cx.fuel, task: Some(cx.task) }, args);
-    returned(cx, value)
-}
-
-/// Runs reply operation `op` of group `group` of `intrinsics`. Fails as [`value_in_registers`] does.
-#[inline(always)]
-pub fn reply<'s, 'gc>(intrinsics: &[Entry], group: u8, op: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    let entry = intrinsics.get(usize::from(group)).ok_or(Fault::Malformed)?;
-    (entry.reply)(op, cx, args)
-}
-
-/// Checks the value that a value operation returned. The marker of several values is not a value, so an operation that returns it
-/// fails.
-#[inline(always)]
-fn returned<'gc>(cx: &mut Context<'_, 'gc>, value: Result<Value<'gc>, Fault>) -> Result<Value<'gc>, Fault> {
-    let value = value?;
+fn checked<'gc>(value: Value<'gc>, fault: Fault) -> Result<Value<'gc>, Fault> {
     if value == Value::VALUES {
-        return Err(Fault::WrongType);
-    }
-    if cx.mc.step_due() {
-        cx.fuel.pause();
+        return Err(fault);
     }
     Ok(value)
+}
+
+/// Returns whether an operation of encoded arity `arity` takes `count` arguments. The functions that [`group!`](crate::group!) writes
+/// call it with constants, so it runs at compile time.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn accepts(arity: i64, count: u64) -> bool {
+    Shape::of(arity).takes(count)
+}
+
+/// Returns whether an operation of encoded arity `arity` takes only one, two or three arguments. A call of it always has its
+/// arguments in an array of a size known at compile time.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn in_arrays(arity: i64) -> bool {
+    let shape = Shape::of(arity);
+    shape.required >= 1 && !shape.rest && shape.required + shape.optional <= 3
+}
+
+/// Returns the functions of the operation at `index` of `intrinsics`. Fails with [`Fault::Malformed`] if there is none.
+#[inline(always)]
+fn find(intrinsics: &[OpFns], index: u16) -> Result<&OpFns, Fault> {
+    intrinsics.get(usize::from(index)).ok_or(Fault::Malformed)
+}
+
+/// Runs the value operation at `index` (see [`IntrinsicRef::index`]) with `args`, for an instruction of the loop. Fails with
+/// [`Fault::Malformed`] if the machine has no such value operation, and with [`Fault::Arity`] if the operation does not take that
+/// many arguments.
+#[inline(always)]
+pub fn value<'gc>(cx: &mut Context<'_, 'gc>, index: u16, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
+    let run = find(cx.intrinsics, index)?.values.slice;
+    let mut fault = Fault::WrongType;
+    checked(run(cx.mc, &mut cx.fuel, Some(cx.task), &mut fault, args), fault)
+}
+
+/// Works like [`value`], for one argument.
+#[inline(always)]
+pub fn value1<'gc>(cx: &mut Context<'_, 'gc>, index: u16, first: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    let run = find(cx.intrinsics, index)?.values.one;
+    let mut fault = Fault::WrongType;
+    checked(run(cx.mc, &mut cx.fuel, Some(cx.task), &mut fault, first), fault)
+}
+
+/// Works like [`value`], for two arguments.
+#[inline(always)]
+pub fn value2<'gc>(cx: &mut Context<'_, 'gc>, index: u16, first: Value<'gc>, second: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    let run = find(cx.intrinsics, index)?.values.two;
+    let mut fault = Fault::WrongType;
+    checked(run(cx.mc, &mut cx.fuel, Some(cx.task), &mut fault, first, second), fault)
+}
+
+/// Works like [`value`], for three arguments.
+#[inline(always)]
+pub fn value3<'gc>(cx: &mut Context<'_, 'gc>, index: u16, first: Value<'gc>, second: Value<'gc>, third: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    let run = find(cx.intrinsics, index)?.values.three;
+    let mut fault = Fault::WrongType;
+    checked(run(cx.mc, &mut cx.fuel, Some(cx.task), &mut fault, first, second, third), fault)
+}
+
+/// The number of arguments in registers that [`value_in_registers`] copies to an array on the stack. More go to a vector.
+const ON_STACK: usize = 8;
+
+/// Works like [`value`], for the `count` arguments in the registers of `frame` from `base` on.
+#[inline(always)]
+pub fn value_in_registers<'gc>(cx: &mut Context<'_, 'gc>, index: u16, frame: Frame<'_, 'gc>, base: u8, count: u8) -> Result<Value<'gc>, Fault> {
+    match count {
+        1 => return value1(cx, index, frame.get(base)),
+        2 => return value2(cx, index, frame.get(base), frame.get(base.wrapping_add(1))),
+        3 => return value3(cx, index, frame.get(base), frame.get(base.wrapping_add(1)), frame.get(base.wrapping_add(2))),
+        _ => {}
+    }
+    let count = usize::from(count);
+    if count <= ON_STACK {
+        let mut values = [Value::VOID; ON_STACK];
+        for (offset, slot) in values[..count].iter_mut().enumerate() {
+            *slot = frame.get(base.wrapping_add(offset as u8));
+        }
+        return value(cx, index, &values[..count]);
+    }
+    let mut values = Vec::with_capacity(count);
+    for offset in 0..count {
+        values.push(frame.get(base.wrapping_add(offset as u8)));
+    }
+    value(cx, index, &values)
+}
+
+/// Runs the reply operation at `index` of `intrinsics`. Fails as [`value`] does.
+#[inline(always)]
+pub fn reply<'s, 'gc>(intrinsics: &[OpFns], index: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    (find(intrinsics, index)?.reply)(cx, args)
 }
 
 /// The groups of a set, numbered from 0 in order. It holds [`Intrinsics::GROUPS`]. A machine runs code that calls them, and the
@@ -408,13 +503,18 @@ impl Groups {
 
     /// Returns the tables of the groups, in order.
     pub fn iter(self) -> impl Iterator<Item = &'static IntrinsicTable> {
-        self.lists().map(|list| list.entry.table)
+        self.lists().map(|list| list.table)
     }
 
-    /// Returns the groups as the table that a machine calls them through.
-    #[inline]
-    pub fn entries(self) -> Box<[Entry]> {
-        self.lists().map(|list| list.entry).collect()
+    /// Returns the functions of the operations of all the groups, in order, as a machine calls them. See [`IntrinsicRef::index`].
+    pub fn calls(self) -> Box<[OpFns]> {
+        let mut calls = Vec::new();
+        for table in self.iter() {
+            for op in table.ops {
+                calls.push(OpFns::of(op));
+            }
+        }
+        calls.into_boxed_slice()
     }
 
     fn lists(self) -> impl Iterator<Item = &'static GroupList> {
@@ -449,9 +549,30 @@ impl Groups {
     /// Returns a reference to operation `op` of group `group`, if there is one.
     #[inline]
     pub fn op(self, group: u8, op: u16) -> Option<IntrinsicRef> {
-        let list = self.lists().nth(usize::from(group))?;
-        list.entry.table.ops.get(usize::from(op))?;
-        Some(IntrinsicRef { list, group, op })
+        let mut first = 0usize;
+        for (number, list) in self.lists().enumerate() {
+            if number == usize::from(group) {
+                list.table.ops.get(usize::from(op))?;
+                u16::try_from(first + usize::from(op)).ok()?;
+                return Some(IntrinsicRef { list, group, op, first: first as u16 });
+            }
+            first += list.table.ops.len();
+        }
+        None
+    }
+
+    /// Returns a reference to the operation at `index` among the operations of all the groups, if there is one. See
+    /// [`IntrinsicRef::index`].
+    pub fn at(self, index: u16) -> Option<IntrinsicRef> {
+        let mut first = 0usize;
+        for (number, list) in self.lists().enumerate() {
+            let count = list.table.ops.len();
+            if usize::from(index) < first + count {
+                return self.op(u8::try_from(number).ok()?, (usize::from(index) - first) as u16);
+            }
+            first += count;
+        }
+        None
     }
 }
 
@@ -476,11 +597,14 @@ macro_rules! intrinsics {
 }
 
 /// Declares a group: an enum with one variant per operation, numbered in order, and its [`Group`] impl. `calls` names the function
-/// that runs the value operations, and the optional `replies` the one that runs the reply operations. They take the operation as
-/// the enum.
+/// that runs the value operations, and `replies` the one that runs the reply operations. A group names at least one of them. They
+/// take the operation as the enum.
 ///
 /// Each operation is `Variant = value(name, arity, FLAG | FLAG)` or `reply(...)`, as [`IntrinsicOp::value`] and [`IntrinsicOp::reply`]
 /// take them, with the flags of [`Traits`]. `rule f` after it gives it a [`Rule`].
+///
+/// The macro writes one function for each operation, which calls `calls` or `replies` with that operation. The operation is a
+/// constant there, so the compiler can leave out the `match` on it. The table holds these functions.
 ///
 /// ```ignore
 /// ragwort_vm_core::group! {
@@ -496,11 +620,28 @@ macro_rules! intrinsics {
 macro_rules! group {
     (
         $(#[$meta:meta])*
-        $vis:vis enum $name:ident in $group:literal calls $call:path $(, replies $reply:path)? {
+        $vis:vis enum $name:ident in $group:literal calls $call:path, replies $reply:path { $($body:tt)* }
+    ) => {
+        $crate::group!(@define [$(#[$meta])*] $vis $name $group [$call] [$reply] { $($body)* });
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident in $group:literal calls $call:path { $($body:tt)* }
+    ) => {
+        $crate::group!(@define [$(#[$meta])*] $vis $name $group [$call] [] { $($body)* });
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident in $group:literal replies $reply:path { $($body:tt)* }
+    ) => {
+        $crate::group!(@define [$(#[$meta])*] $vis $name $group [] [$reply] { $($body)* });
+    };
+    (
+        @define [$($meta:tt)*] $vis:vis $name:ident $group:literal [$($call:path)?] [$($reply:path)?] {
             $($(#[$doc:meta])* $variant:ident = $kind:ident($text:literal, $arity:expr $(, $($flag:ident)|+)?) $(rule $rule:path)?),* $(,)?
         }
     ) => {
-        $(#[$meta])*
+        $($meta)*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u16)]
         $vis enum $name {
@@ -537,38 +678,124 @@ macro_rules! group {
 
             /// Runs the operation with `args` outside the loop, as [`IntrinsicRef::run`](crate::IntrinsicRef::run) does.
             pub fn run<'gc>(self, mc: &$crate::gc::Mutation<'gc>, args: &[$crate::gc::Value<'gc>], fuel: &mut $crate::Fuel) -> Result<$crate::gc::Value<'gc>, $crate::Fault> {
-                $crate::intrinsics::run_outside::<$name>(self.op(), mc, args, fuel)
-            }
-        }
-
-        impl $crate::Group for $name {
-            const TABLE: &'static $crate::IntrinsicTable = &$crate::IntrinsicTable {
-                name: $group,
-                ops: &[$($crate::group!(@op $kind, $text, $arity, [$($($flag)|+)?] $(, $rule)?)),*],
-            };
-
-            #[inline]
-            fn call<'gc>(op: u16, cx: &mut $crate::HostContext<'_, 'gc>, args: impl $crate::Operands<'gc>) -> Result<$crate::gc::Value<'gc>, $crate::Fault> {
-                match $name::of(op) {
-                    Some(op) => $call(op, cx, args),
-                    None => Err($crate::Fault::Malformed),
-                }
+                $crate::intrinsics::run_outside(self.def(), mc, args, fuel)
             }
 
             $(
-                fn reply<'s, 'gc>(op: u16, cx: &mut $crate::HostContext<'s, 'gc>, args: $crate::HostArgs<'s, 'gc>) -> Result<$crate::Reply<'gc>, $crate::Fault> {
-                    match $name::of(op) {
-                        Some(op) => $reply(op, cx, args),
-                        None => Err($crate::Fault::Malformed),
+                /// Runs value operation `OP`, which takes the numbers of arguments that `ARITY` encodes, with the arguments in a
+                /// slice. See [`ValueFns`](crate::ValueFns). An operation that takes only one, two or three arguments runs in the
+                /// function for that number.
+                #[inline(never)]
+                fn call_slice<'gc, const OP: u16, const ARITY: i64>(
+                    mc: &$crate::gc::Mutation<'gc>,
+                    fuel: &mut $crate::Fuel,
+                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
+                    fault: &mut $crate::Fault,
+                    args: &[$crate::gc::Value<'gc>],
+                ) -> $crate::gc::Value<'gc> {
+                    if !$crate::intrinsics::accepts(ARITY, args.len() as u64) {
+                        return $crate::intrinsics::failed(fault, $crate::Fault::Arity);
                     }
+                    if $crate::intrinsics::in_arrays(ARITY) {
+                        return match *args {
+                            [first] => $name::call_one::<OP, ARITY>(mc, fuel, task, fault, first),
+                            [first, second] => $name::call_two::<OP, ARITY>(mc, fuel, task, fault, first, second),
+                            [first, second, third] => $name::call_three::<OP, ARITY>(mc, fuel, task, fault, first, second, third),
+                            _ => $crate::intrinsics::failed(fault, $crate::Fault::Arity),
+                        };
+                    }
+                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::failed(fault, $crate::Fault::Malformed) };
+                    $crate::intrinsics::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, args), fault)
+                }
+
+                /// Runs value operation `OP` with one argument. See [`ValueFns`](crate::ValueFns).
+                #[inline(never)]
+                fn call_one<'gc, const OP: u16, const ARITY: i64>(
+                    mc: &$crate::gc::Mutation<'gc>,
+                    fuel: &mut $crate::Fuel,
+                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
+                    fault: &mut $crate::Fault,
+                    first: $crate::gc::Value<'gc>,
+                ) -> $crate::gc::Value<'gc> {
+                    if !$crate::intrinsics::accepts(ARITY, 1) {
+                        return $crate::intrinsics::failed(fault, $crate::Fault::Arity);
+                    }
+                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::failed(fault, $crate::Fault::Malformed) };
+                    $crate::intrinsics::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first]), fault)
+                }
+
+                /// Runs value operation `OP` with two arguments. See [`ValueFns`](crate::ValueFns).
+                #[inline(never)]
+                fn call_two<'gc, const OP: u16, const ARITY: i64>(
+                    mc: &$crate::gc::Mutation<'gc>,
+                    fuel: &mut $crate::Fuel,
+                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
+                    fault: &mut $crate::Fault,
+                    first: $crate::gc::Value<'gc>,
+                    second: $crate::gc::Value<'gc>,
+                ) -> $crate::gc::Value<'gc> {
+                    if !$crate::intrinsics::accepts(ARITY, 2) {
+                        return $crate::intrinsics::failed(fault, $crate::Fault::Arity);
+                    }
+                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::failed(fault, $crate::Fault::Malformed) };
+                    $crate::intrinsics::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first, second]), fault)
+                }
+
+                /// Runs value operation `OP` with three arguments. See [`ValueFns`](crate::ValueFns).
+                #[inline(never)]
+                fn call_three<'gc, const OP: u16, const ARITY: i64>(
+                    mc: &$crate::gc::Mutation<'gc>,
+                    fuel: &mut $crate::Fuel,
+                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
+                    fault: &mut $crate::Fault,
+                    first: $crate::gc::Value<'gc>,
+                    second: $crate::gc::Value<'gc>,
+                    third: $crate::gc::Value<'gc>,
+                ) -> $crate::gc::Value<'gc> {
+                    if !$crate::intrinsics::accepts(ARITY, 3) {
+                        return $crate::intrinsics::failed(fault, $crate::Fault::Arity);
+                    }
+                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::failed(fault, $crate::Fault::Malformed) };
+                    $crate::intrinsics::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first, second, third]), fault)
+                }
+            )?
+
+            $(
+                /// Runs reply operation `OP`, which takes the numbers of arguments that `ARITY` encodes.
+                fn reply_op<'s, 'gc, const OP: u16, const ARITY: i64>(cx: &mut $crate::HostContext<'s, 'gc>, args: $crate::HostArgs<'s, 'gc>) -> Result<$crate::Reply<'gc>, $crate::Fault> {
+                    let Some(op) = $name::of(OP) else { return Err($crate::Fault::Malformed) };
+                    if !$crate::intrinsics::accepts(ARITY, args.len() as u64) {
+                        return Err($crate::Fault::Arity);
+                    }
+                    $reply(op, cx, args)
                 }
             )?
         }
+
+        impl $crate::Group for $name {
+            // The table is a static, so the functions of the operations are compiled once, in this crate, and not in each crate that
+            // reads the table.
+            const TABLE: &'static $crate::IntrinsicTable = {
+                static TABLE: $crate::IntrinsicTable = $crate::IntrinsicTable {
+                    name: $group,
+                    ops: &[$($crate::group!(@op $name, $variant, $kind, $text, $arity, [$($($flag)|+)?] $(, $rule)?)),*],
+                };
+                &TABLE
+            };
+        }
     };
-    (@op $kind:ident, $text:literal, $arity:expr, [$($flag:ident)|*]) => {
-        $crate::IntrinsicOp::$kind($text, $arity, $crate::Traits::from_bits_truncate(0 $(| $crate::Traits::$flag.bits())*))
+    (@op $name:ident, $variant:ident, value, $text:literal, $arity:expr, [$($flag:ident)|*]) => {
+        $crate::IntrinsicOp::value($text, $arity, $crate::Traits::from_bits_truncate(0 $(| $crate::Traits::$flag.bits())*), $crate::ValueFns {
+            slice: $name::call_slice::<{ $name::$variant as u16 }, { $arity }>,
+            one: $name::call_one::<{ $name::$variant as u16 }, { $arity }>,
+            two: $name::call_two::<{ $name::$variant as u16 }, { $arity }>,
+            three: $name::call_three::<{ $name::$variant as u16 }, { $arity }>,
+        })
     };
-    (@op $kind:ident, $text:literal, $arity:expr, [$($flag:ident)|*], $rule:path) => {
-        $crate::group!(@op $kind, $text, $arity, [$($flag)|*]).with_rule($rule)
+    (@op $name:ident, $variant:ident, reply, $text:literal, $arity:expr, [$($flag:ident)|*]) => {
+        $crate::IntrinsicOp::reply($text, $arity, $crate::Traits::from_bits_truncate(0 $(| $crate::Traits::$flag.bits())*), $name::reply_op::<{ $name::$variant as u16 }, { $arity }>)
+    };
+    (@op $name:ident, $variant:ident, $kind:ident, $text:literal, $arity:expr, [$($flag:ident)|*], $rule:path) => {
+        $crate::group!(@op $name, $variant, $kind, $text, $arity, [$($flag)|*]).with_rule($rule)
     };
 }

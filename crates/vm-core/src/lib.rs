@@ -25,7 +25,7 @@ pub mod syntax_case;
 /// For [`group!`].
 #[doc(hidden)]
 pub use ragwort_types::gc;
-pub use intrinsics::{IntrinsicKind, IntrinsicOp, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
+pub use intrinsics::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
 pub use frame::ExpectedArity;
 pub use core_intrinsic::CoreIntrinsic;
 pub use module::{Deferred, HostArgs, HostContext, Reply};

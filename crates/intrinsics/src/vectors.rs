@@ -100,6 +100,7 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` of the group.
+#[inline(always)]
 fn run<'gc>(op: VectorsGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     match op {
         VectorsGroup::BytevectorCopy | VectorsGroup::BytevectorLength | VectorsGroup::BytevectorRef | VectorsGroup::BytevectorSet | VectorsGroup::IsBytevectorMutable | VectorsGroup::MakeBytevector => run_bytevector(op, cx.mc, operands, &mut *cx.fuel),
@@ -109,7 +110,7 @@ fn run<'gc>(op: VectorsGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Oper
 }
 
 /// Evaluates an intrinsic that makes or converts a vector on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_vector<'gc>(op: VectorsGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         VectorsGroup::MakeVector => {
@@ -153,7 +154,7 @@ fn run_vector<'gc>(op: VectorsGroup, mc: &Mutation<'gc>, operands: impl Operands
 }
 
 /// Evaluates a bytevector intrinsic on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_bytevector<'gc>(op: VectorsGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         VectorsGroup::MakeBytevector => {
@@ -230,6 +231,7 @@ fn run_bytevector<'gc>(op: VectorsGroup, mc: &Mutation<'gc>, operands: impl Oper
 }
 
 /// Runs the operations of the group that have no function of their own.
+#[inline(always)]
 fn run_root<'gc>(op: VectorsGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         VectorsGroup::VectorLength => {

@@ -162,28 +162,32 @@ named! {
         /// Stores register `src` into top-level variable index `slot` of the enclosing [`crate::objects::Module`] (as in `set!`), raising [`Fault::Unbound`] if the variable is currently `UNDEFINED`.
         StoreSlotChecked { src: u8, slot: u32 } = "store-slot-checked",
         /// Invokes host function index `host` from the enclosing module's host table on `args` argument registers starting at `base`. Arguments are laid out like a procedure call, allowing a returned [`crate::Reply::Call`] to invoke a procedure in place.
-        /// Runs value operation `operation` of intrinsic group `group` on `args` argument registers starting at `base`, and writes the
-        /// result into the accumulator. See [`crate::intrinsics`](mod@crate::intrinsics).
-        Intrinsic { base: u8, args: u8, group: u8, operation: u16 } = "intrinsic",
+        /// Runs the value operation at `index` on `args` argument registers starting at `base`, and writes the result into the
+        /// accumulator. `index` counts the operations of all the machine's intrinsic groups in order. See
+        /// [`crate::IntrinsicRef::index`] and [`crate::intrinsics`](mod@crate::intrinsics).
+        Intrinsic { base: u8, args: u8, index: u16 } = "intrinsic",
         /// Runs a value operation as [`Op::Intrinsic`] does, then returns its result to the caller.
-        TailIntrinsic { base: u8, args: u8, group: u8, operation: u16 } = "tail-intrinsic",
-        /// Runs value operation `operation` of intrinsic group `group` on register `a`, and writes the result into `dst`.
-        Intrinsic1 { dst: u8, a: u8, group: u8, operation: u16 } = "intrinsic1",
-        /// Runs value operation `operation` of intrinsic group `group` on registers `a` and `b`, and writes the result into `dst`.
-        Intrinsic2 { dst: u8, a: u8, b: u8, group: u8, operation: u16 } = "intrinsic2",
-        /// Runs reply operation `operation` of intrinsic group `group` on `args` argument registers starting at `base`. The arguments are
+        TailIntrinsic { base: u8, args: u8, index: u16 } = "tail-intrinsic",
+        /// Runs the value operation at `index` on register `a`, and writes the result into `dst`.
+        Intrinsic1 { dst: u8, a: u8, index: u16 } = "intrinsic1",
+        /// Runs the value operation at `index` on registers `a` and `b`, and writes the result into `dst`.
+        Intrinsic2 { dst: u8, a: u8, b: u8, index: u16 } = "intrinsic2",
+        /// Runs the value operation at `index` on registers `a`, `b` and `c`, and writes the result into `dst`.
+        Intrinsic3 { dst: u8, a: u8, b: u8, c: u8, index: u16 } = "intrinsic3",
+        /// Runs the reply operation at `index` on `args` argument registers starting at `base`. The arguments are
         /// laid out like a procedure call, so a [`crate::Reply::Call`] calls its procedure in place. A value goes to the accumulator.
-        CallIntrinsic { base: u8, args: u8, group: u8, operation: u16 } = "call-intrinsic",
+        CallIntrinsic { base: u8, args: u8, index: u16 } = "call-intrinsic",
         /// Runs a reply operation as [`Op::CallIntrinsic`] does, in tail position.
-        TailCallIntrinsic { base: u8, args: u8, group: u8, operation: u16 } = "tail-call-intrinsic",
-        /// Runs value operation `operation` of intrinsic group `group` with its arguments spread as in `apply`, and writes the result
+        TailCallIntrinsic { base: u8, args: u8, index: u16 } = "tail-call-intrinsic",
+        /// Runs the value operation at `index` with its arguments spread as in `apply`, and writes the result
         /// into the accumulator. The registers before the last of the `args` registers at `base` are passed as they are. The last
         /// holds a list of the remaining arguments.
-        ApplyIntrinsic { base: u8, args: u8, group: u8, operation: u16 } = "apply-intrinsic",
+        ApplyIntrinsic { base: u8, args: u8, index: u16 } = "apply-intrinsic",
     }
 }
 
 const _: () = assert!(size_of::<Op>() == 8);
+const _: () = assert!(size_of::<Result<Control, Fault>>() == 8);
 
 impl Op {
     /// Returns the instruction that runs `intrinsic` on register `a` into `dst`: its own instruction if it has one.
@@ -399,8 +403,8 @@ pub struct Context<'s, 'gc> {
     /// The list of values the last call returned, when `acc` is [`Value::VALUES`].
     pub values: Value<'gc>,
     pub fuel: Fuel,
-    /// The functions of the machine's intrinsic groups, by group number.
-    pub intrinsics: &'s [crate::intrinsics::Entry],
+    /// The functions of the operations of the machine's intrinsic groups, by index. See [`crate::IntrinsicRef::index`].
+    pub intrinsics: &'s [crate::intrinsics::OpFns],
 }
 
 /// Tracks remaining execution fuel for cooperative multitasking and bounded execution: calls and branches consume one unit from `run`, pausing execution when exhausted. Computationally heavy intrinsics deduct from `run` and then `rest`. Pausing execution (e.g. for GC step cycles) transfers remaining `run` fuel to `rest`.
@@ -453,29 +457,13 @@ pub enum Control {
     Next,
     /// Pauses the run after a jump. The jump has already moved the program counter.
     Pause,
-    /// Transfers control to a procedure call starting at register `base` with `args` arguments.
-    Call { base: u8, args: u8 },
-    TailCall { base: u8, args: u8 },
-    /// Calls the procedure in register `base` with the values in the accumulator, as a tail call if `tail` is set.
-    CallReceived { base: u8, tail: bool },
-    /// Dispatches a control operation `request` with `args` argument registers starting at `base`, unpacking trailing list elements if `spread` is true.
-    CallRequest { base: u8, args: u8, request: Request, spread: bool },
-    TailCallRequest { base: u8, args: u8, request: Request, spread: bool },
-    /// Invokes host function index `host` from the active module with `args` registers starting at `base`.
-    /// Runs reply operation `operation` of intrinsic group `group` with `args` registers starting at `base`.
-    Intrinsic { base: u8, args: u8, group: u8, operation: u16, tail: bool },
     /// Returns from the current frame to the caller, passing the accumulator value.
     Return,
-    /// Finishes a hinted table read whose first remembered place did not have the key. `default` is the register of the value for a missing key, or `None` if that value is `#f`. See [`Op::TableRefHinted`].
-    TableRef { dst: u8, table: u8, default: Option<u8>, hint: u16 },
-    /// Finishes a hinted table write whose first remembered place did not have the key. See [`Op::TableSetHinted`].
-    TableSet { dst: u8, table: u8, value: u8, hint: u16 },
-    /// Finishes a hinted test for a key whose first remembered place did not have the key. See [`Op::TableHasHinted`].
-    TableHas { dst: u8, table: u8, hint: u16 },
-    /// Finishes a dot read whose first remembered place did not have the field. See [`Op::DotRefHinted`].
-    DotRef { dst: u8, object: u8, hint: u16, owner: u16 },
-    /// Finishes a dot write whose first remembered place did not have the field. See [`Op::DotSetHinted`].
-    DotSet { dst: u8, object: u8, value: u8, hint: u16, owner: u16 },
+    /// Finishes instruction `0` outside the loop body, in the run loop, which reads its operands again. It is a call, a request, a
+    /// reply operation, or a hinted table or dot instruction whose first remembered place did not have the key. Carrying the
+    /// instruction keeps `Control` in one 8-byte layout. A variant per instruction made LLVM's register allocation in the loop
+    /// depend on the fields of each variant: one change of them cost every instruction 40% more on arm64.
+    Out(Op),
 }
 
 /// Represents virtual machine runtime faults and errors. Non-fatal faults are raised within the Scheme program as [`crate::objects::Condition`] objects and terminate execution only if unhandled.

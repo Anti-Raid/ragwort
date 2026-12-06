@@ -299,7 +299,7 @@ impl Shape {
     }
 
     #[inline]
-    pub fn of(arity: i64) -> Self {
+    pub const fn of(arity: i64) -> Self {
         if arity < 0 {
             return Self { required: (-(arity + 1)) as u64, optional: 0, rest: true };
         }
@@ -317,7 +317,7 @@ impl Shape {
 
     /// Returns `true` if this parameter shape accepts `count` positional arguments.
     #[inline]
-    pub fn takes(self, count: u64) -> bool {
+    pub const fn takes(self, count: u64) -> bool {
         count >= self.required && (self.rest || count <= self.required + self.optional)
     }
 }

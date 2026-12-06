@@ -12,10 +12,10 @@ mod step;
 mod switch;
 mod wind;
 
-pub use ragwort_vm_core::{intrinsics, frame, image, module, objects, printer, simplify, structs, syntax_case};
-use ragwort_vm_core::{core_intrinsic, equal, op};
+pub use ragwort_vm_core::{group, intrinsics, frame, image, module, objects, printer, simplify, structs, syntax_case};
+use ragwort_vm_core::{equal, op};
 
-pub use ragwort_vm_core::{IntrinsicKind, IntrinsicOp, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
+pub use ragwort_vm_core::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
 pub use ragwort_vm_core::{Capture, Clause, Clauses, Compare, Context, Control, Fault, Fuel, GuardRange, Op};
 pub use ragwort_vm_core::{Deferred, ExpectedArity, HostArgs, HostContext, CoreIntrinsic, PrinterDef, Reply, Request};
 pub use ragwort_vm_state::report;

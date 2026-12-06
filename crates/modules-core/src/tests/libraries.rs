@@ -1,5 +1,5 @@
 use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome, Traits};
+use ragwort_vm::{Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome};
 use ragwort_front::Callable;
 use ragwort_front::libraries::BuildError;
 
@@ -7,16 +7,16 @@ use super::*;
 use ragwort_front::libraries::{Libraries, Shelf};
 use crate::{Error, load};
 
-/// A group with one operation: `twice` doubles a fixnum.
-struct Twice;
-
-impl Group for Twice {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "twice", ops: &[IntrinsicOp::value("twice", 1, Traits::empty())] };
-
-    fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
-        Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
+ragwort_vm::group! {
+    /// A group with one operation: `twice` doubles a fixnum.
+    enum Twice in "twice" calls twice {
+        Twice = value("twice", 1),
     }
+}
+
+fn twice<'gc>(_: Twice, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
+    Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
 }
 
 /// The groups of the machines that run the libraries of the tests.

@@ -131,12 +131,13 @@ ragwort_vm_core::group! {
 }
 
 /// Runs operation `op` of the group.
+#[inline(always)]
 fn run<'gc>(op: TablesGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     run_table(op, cx.mc, operands, &mut *cx.fuel)
 }
 
 /// Evaluates a table intrinsic on `operands`.
-#[inline(never)]
+#[inline(always)]
 fn run_table<'gc>(op: TablesGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
     Ok(match op {
         TablesGroup::MakeTable => {

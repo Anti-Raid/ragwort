@@ -31,7 +31,7 @@ use ragwort_types::syntax::SyntaxSession;
 use ragwort_types::table::{ExternalTable, Key, Shape, Tables};
 use ragwort_vm::objects::Module;
 use ragwort_front::Callable;
-use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome, Traits};
+use ragwort_vm::{Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome};
 
 /// The number of loop iterations that each timed line runs.
 const N: usize = 1_000_000;
@@ -165,34 +165,28 @@ fn reversed_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fa
     Ok(Tables::new(mc).external_shaped(shape(mc, true)?, Positional { reversed: true }, 0)?.value(mc))
 }
 
-/// The group of the operations that make the tables: `zero`, `message`, `record`, `shaped-record`, `shaped-message`,
-/// `positional-message` and `reversed-message`, in that order.
-struct Events;
+ragwort_vm::group! {
+    /// The group of the operations that make the tables.
+    enum Events in "events" calls make {
+        Zero = value("zero", 0),
+        Message = value("message", 0),
+        Record = value("record", 0),
+        ShapedRecord = value("shaped-record", 0),
+        ShapedMessage = value("shaped-message", 0),
+        PositionalMessage = value("positional-message", 0),
+        ReversedMessage = value("reversed-message", 0),
+    }
+}
 
-impl Group for Events {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable {
-        name: "events",
-        ops: &[
-            IntrinsicOp::value("zero", 0, Traits::empty()),
-            IntrinsicOp::value("message", 0, Traits::empty()),
-            IntrinsicOp::value("record", 0, Traits::empty()),
-            IntrinsicOp::value("shaped-record", 0, Traits::empty()),
-            IntrinsicOp::value("shaped-message", 0, Traits::empty()),
-            IntrinsicOp::value("positional-message", 0, Traits::empty()),
-            IntrinsicOp::value("reversed-message", 0, Traits::empty()),
-        ],
-    };
-
-    fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        match op {
-            0 => zero(cx),
-            1 => message(cx),
-            2 => record(cx),
-            3 => shaped_record(cx),
-            4 => shaped_message(cx),
-            5 => positional_message(cx),
-            _ => reversed_message(cx),
-        }
+fn make<'gc>(op: Events, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    match op {
+        Events::Zero => zero(cx),
+        Events::Message => message(cx),
+        Events::Record => record(cx),
+        Events::ShapedRecord => shaped_record(cx),
+        Events::ShapedMessage => shaped_message(cx),
+        Events::PositionalMessage => positional_message(cx),
+        Events::ReversedMessage => reversed_message(cx),
     }
 }
 

@@ -1,71 +1,66 @@
 //! Tests of the rules of intrinsic operations in cp0, and of folding intrinsic calls.
 
 use ragwort_vm::simplify::{Callee, Known, Rewrite, Simplify};
-use ragwort_vm::{IntrinsicOp, IntrinsicRef, IntrinsicTable, Group, Groups, HostContext, Operands, Traits};
+use ragwort_vm::{IntrinsicRef, Groups, HostContext, Operands};
 
 use super::*;
 
-/// The group whose operations have rules. Each operation's comment says what it does when it runs, then what its rule does.
-pub struct Rules;
+ragwort_vm::group! {
+    /// The group whose operations have rules. Each operation's constant says what it does when it runs, then what its rule does.
+    pub enum Rules in "rules" calls run {
+        Pair = value("pair", 2, DISCARD | CONSTRUCTS),
+        Left = value("left", 1, DISCARD) rule left,
+        FirstOf = value("first-of", 2) rule first_of,
+        SecondOf = value("second-of", 2) rule second_of,
+        Twice = value("twice", 1) rule twice,
+        SwapSub = value("swap-sub", 2) rule swap_sub,
+        Ping = value("ping", 1) rule ping,
+        Pong = value("pong", 1) rule pong,
+        Seven = value("seven", 0) rule seven,
+        Opaque = value("opaque", 1) rule opaque,
+        Malformed = value("malformed", 1) rule malformed,
+        Double = value("double", 1, FOLD | DISCARD),
+    }
+}
 
 /// Makes a pair. Its calls can be taken apart.
-const PAIR: u16 = 0;
+const PAIR: u16 = Rules::Pair.op();
 /// Returns the head of a pair. A call on a `pair` call becomes its first argument.
-const LEFT: u16 = 1;
+const LEFT: u16 = Rules::Left.op();
 /// Returns its first argument. A call becomes that argument.
-const FIRST_OF: u16 = 2;
+const FIRST_OF: u16 = Rules::FirstOf.op();
 /// Returns its second argument. A call becomes that argument.
-const SECOND_OF: u16 = 3;
+const SECOND_OF: u16 = Rules::SecondOf.op();
 /// Doubles a fixnum. A call becomes `(+ x x)`.
-const TWICE: u16 = 4;
+const TWICE: u16 = Rules::Twice.op();
 /// Returns `b - a`. A call becomes `(- b a)`.
-const SWAP_SUB: u16 = 5;
+const SWAP_SUB: u16 = Rules::SwapSub.op();
 /// Returns its argument. A call becomes a call of `pong`.
-const PING: u16 = 6;
+const PING: u16 = Rules::Ping.op();
 /// Returns its argument. A call becomes a call of `ping`.
-const PONG: u16 = 7;
+const PONG: u16 = Rules::Pong.op();
 /// Returns 7. A call becomes 7.
-const SEVEN: u16 = 8;
+const SEVEN: u16 = Rules::Seven.op();
 /// Returns its argument. The rule keeps the call.
-const OPAQUE: u16 = 9;
+const OPAQUE: u16 = Rules::Opaque.op();
 /// Returns its argument. The rule gives a rewrite that names an argument the call does not have.
-const MALFORMED: u16 = 10;
+const MALFORMED: u16 = Rules::Malformed.op();
 /// Doubles a fixnum. It has no rule, but folds.
-const DOUBLE: u16 = 11;
+const DOUBLE: u16 = Rules::Double.op();
 
-impl Group for Rules {
-    const TABLE: &'static IntrinsicTable = &IntrinsicTable {
-        name: "rules",
-        ops: &[
-            IntrinsicOp::value("pair", 2, Traits::DISCARD.union(Traits::CONSTRUCTS)),
-            IntrinsicOp::value("left", 1, Traits::DISCARD).with_rule(left),
-            IntrinsicOp::value("first-of", 2, Traits::empty()).with_rule(first_of),
-            IntrinsicOp::value("second-of", 2, Traits::empty()).with_rule(second_of),
-            IntrinsicOp::value("twice", 1, Traits::empty()).with_rule(twice),
-            IntrinsicOp::value("swap-sub", 2, Traits::empty()).with_rule(swap_sub),
-            IntrinsicOp::value("ping", 1, Traits::empty()).with_rule(ping),
-            IntrinsicOp::value("pong", 1, Traits::empty()).with_rule(pong),
-            IntrinsicOp::value("seven", 0, Traits::empty()).with_rule(seven),
-            IntrinsicOp::value("opaque", 1, Traits::empty()).with_rule(opaque),
-            IntrinsicOp::value("malformed", 1, Traits::empty()).with_rule(malformed),
-            IntrinsicOp::value("double", 1, Traits::FOLD.union(Traits::DISCARD)),
-        ],
-    };
-
-    fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        let first = args.get(0);
-        match op {
-            PAIR => Ok(Pairs::new(cx.mc()).list_with_tail(vec![first], args.get(1))?),
-            LEFT => Ok(Pair::of(first).ok_or(Fault::WrongType)?.head(cx.mc())),
-            SECOND_OF => Ok(args.get(1)),
-            TWICE | DOUBLE => Value::fixnum(first.as_fixnum().ok_or(Fault::WrongType)? * 2).ok_or(Fault::OutOfRange),
-            SWAP_SUB => {
-                let difference = args.get(1).as_fixnum().ok_or(Fault::WrongType)? - first.as_fixnum().ok_or(Fault::WrongType)?;
-                Value::fixnum(difference).ok_or(Fault::OutOfRange)
-            }
-            SEVEN => Ok(fix(7)),
-            _ => Ok(first),
+fn run<'gc>(op: Rules, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    let first = args.get(0);
+    match op {
+        Rules::Pair => Ok(Pairs::new(cx.mc()).list_with_tail(vec![first], args.get(1))?),
+        Rules::Left => Ok(Pair::of(first).ok_or(Fault::WrongType)?.head(cx.mc())),
+        Rules::SecondOf => Ok(args.get(1)),
+        Rules::Twice | Rules::Double => Value::fixnum(first.as_fixnum().ok_or(Fault::WrongType)? * 2).ok_or(Fault::OutOfRange),
+        Rules::SwapSub => {
+            let difference = args.get(1).as_fixnum().ok_or(Fault::WrongType)? - first.as_fixnum().ok_or(Fault::WrongType)?;
+            Value::fixnum(difference).ok_or(Fault::OutOfRange)
         }
+        Rules::Seven => Ok(fix(7)),
+        Rules::FirstOf | Rules::Ping | Rules::Pong | Rules::Opaque | Rules::Malformed => Ok(first),
     }
 }
 
@@ -144,17 +139,20 @@ fn rules<'gc>(op: u16, args: Vec<Core<'gc>>) -> Core<'gc> {
 /// Returns the operations of [`Rules`] that `ops` call.
 fn called(ops: &[Op]) -> Vec<u16> {
     let rules_group = rule(0).group();
+    let groups = Groups::of::<Calc0>();
     let mut called = Vec::new();
     for op in ops {
-        if let Op::Intrinsic { group, operation, .. }
-        | Op::TailIntrinsic { group, operation, .. }
-        | Op::Intrinsic1 { group, operation, .. }
-        | Op::Intrinsic2 { group, operation, .. }
-        | Op::CallIntrinsic { group, operation, .. }
-        | Op::TailCallIntrinsic { group, operation, .. } = *op
-            && group == rules_group
+        if let Op::Intrinsic { index, .. }
+        | Op::TailIntrinsic { index, .. }
+        | Op::Intrinsic1 { index, .. }
+        | Op::Intrinsic2 { index, .. }
+        | Op::Intrinsic3 { index, .. }
+        | Op::CallIntrinsic { index, .. }
+        | Op::TailCallIntrinsic { index, .. } = *op
+            && let Some(intrinsic) = groups.at(index)
+            && intrinsic.group() == rules_group
         {
-            called.push(operation);
+            called.push(intrinsic.op());
         }
     }
     called

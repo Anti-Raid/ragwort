@@ -124,19 +124,19 @@ fn define<'gc>(slot: u32, value: Core<'gc>) -> Core<'gc> {
     Core::Set(Place::Slot { slot, checked: false }, Box::new(value))
 }
 
-/// The group of the tests, with one operation: `add` adds fixnums.
-struct Calc;
-
-impl ragwort_vm::Group for Calc {
-    const TABLE: &'static ragwort_vm::IntrinsicTable = &ragwort_vm::IntrinsicTable { name: "calc", ops: &[ragwort_vm::IntrinsicOp::value("add", -1, ragwort_vm::Traits::empty())] };
-
-    fn call<'gc>(_: u16, _: &mut ragwort_vm::HostContext<'_, 'gc>, args: impl ragwort_vm::Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        let mut sum = 0;
-        for value in args.from(0) {
-            sum += value.as_fixnum().ok_or(Fault::WrongType)?;
-        }
-        Ok(fix(sum))
+ragwort_vm::group! {
+    /// The group of the tests, with one operation: `add` adds fixnums.
+    enum Calc in "calc" calls sum {
+        Add = value("add", -1),
     }
+}
+
+fn sum<'gc>(_: Calc, _: &mut ragwort_vm::HostContext<'_, 'gc>, args: impl ragwort_vm::Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    let mut sum = 0;
+    for value in args.from(0) {
+        sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+    }
+    Ok(fix(sum))
 }
 
 /// The groups of the machines that the tests run.

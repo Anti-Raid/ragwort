@@ -14,7 +14,7 @@ use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
 use crate::wind::Kind;
 use crate::module::Deferred;
 use crate::report::{self, Failure, Origin};
-use crate::intrinsics::{Entry, Groups};
+use crate::intrinsics::{Groups, OpFns};
 use crate::{Fault, Fuel, GuardRange, Request, coroutine, keyword, prompts};
 
 #[cfg(test)]
@@ -56,8 +56,8 @@ pub struct Machine {
     /// task even if a step is still due.
     held: bool,
     groups: Groups,
-    /// The functions of `groups`, by group number.
-    intrinsics: Box<[Entry]>,
+    /// The functions of the operations of `groups`, by index. See [`crate::IntrinsicRef::index`].
+    intrinsics: Box<[OpFns]>,
 }
 
 impl Machine {
@@ -74,7 +74,7 @@ impl Machine {
         let task = coroutine::root(mc)?;
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
         Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups }).begin(procedure, args)?;
-        let intrinsics = groups.entries();
+        let intrinsics = groups.calls();
         let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, groups, intrinsics };
         machine.save(mc, task, &regs);
         Ok(machine)
