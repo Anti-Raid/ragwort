@@ -1,49 +1,27 @@
 
+
 use ragwort_types::gc::raw::Raw;
 use ragwort_types::gc::{Gc, Mutation, Root, Segment, Slots, Stack, Value, WINDOW};
 use ragwort_types::pair::{Pair, Pairs};
 
+use crate::requests::Execute;
 use crate::passed::{Passed, Taken};
 use crate::frame::{self, ARGS, CLOSURE, Link};
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, Continuation, KeywordProcedure, Native, NativeFields, Task, TaskFields};
 use crate::run::{self, Exit, HostThen, MAX_ARGS, Refused, Regs, bind};
-use crate::segments::{self, CHUNK, Resume, Segments};
+use crate::segments::{self, Resume, Segments};
+use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
 use crate::wind::Kind;
 use crate::module::Deferred;
 use crate::report::{self, Failure, Origin};
+use crate::intrinsics::{Entry, Groups};
 use crate::{Fault, Fuel, GuardRange, Request, coroutine, keyword, prompts};
 
 #[cfg(test)]
 #[path = "tests/machine.rs"]
 mod tests;
 
-/// The minimum stack segment capacity required by a machine: allocates enough space for a
-/// continuation chunk (`CHUNK`) and two frame windows (`2 * WINDOW`).
-pub const MIN_SEGMENT: usize = CHUNK + 2 * WINDOW;
-/// The default stack segment capacity (16,384 slots), used when no custom segment size is
-/// specified.
-pub const SEGMENT: usize = 1 << 14;
 
-
-/// The outcome of executing a VM task run.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome<'gc> {
-    /// The task completed successfully and produced this return value. If it returned several values, this is the first. If it returned none, this is void.
-    Done(Value<'gc>),
-    /// The run stopped because a collection step is due. A later run continues the task. A run that
-    /// stops with no fuel left fails with [`Fault::OutOfFuel`] instead.
-    Paused,
-    /// An unhandled exception or condition raised by the task, returned after executing all intervening
-    /// `dynamic-wind` `after` thunks. For VM faults, this contains a `Condition` object.
-    Raised(Value<'gc>),
-    /// The root task yielded directly via `co/yield` (rather than an inner resumed coroutine). This is
-    /// the list of the values it yielded. Can be resumed by calling [`Machine::resume`].
-    Yielded(Value<'gc>),
-    /// A host function returned [`Reply::Defer`](crate::Reply::Defer), suspending execution. Resumed by
-    /// calling [`Machine::reply`] with the result or [`Machine::raise`] to raise an exception at the
-    /// call site.
-    Deferred(Deferred),
-}
 
 /// Tracks the state from which the next execution run should resume if the previous run did not
 /// pause normally.
@@ -60,6 +38,8 @@ enum Waiting {
 
 /// An execution machine for running Scheme tasks on a segmented stack. Holds no GC lifetime
 /// parameters, allowing it to exist outside the garbage-collected arena.
+///
+/// The code it runs can call the operations of its intrinsic groups. See [`crate::intrinsics`](mod@crate::intrinsics).
 pub struct Machine {
     stack: Stack,
     task: Root<Task>,
@@ -75,18 +55,27 @@ pub struct Machine {
     /// the machine is waiting for its host and a collection step is due. The next run resumes the
     /// task even if a step is still due.
     held: bool,
+    groups: Groups,
+    /// The functions of `groups`, by group number.
+    intrinsics: Box<[Entry]>,
 }
 
 impl Machine {
-    /// Creates a new machine initialized to call `procedure` with `args`, allocating stack segments of
-    /// at least `MIN_SEGMENT` slots (or `segment` if larger).
+    /// Creates a machine with the standard groups. See [`Machine::start`].
     pub fn new<'gc>(mc: &Mutation<'gc>, segment: usize, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Self, Fault> {
+        Self::start(mc, ragwort_intrinsics::STANDARD, segment, procedure, args)
+    }
+
+    /// Creates a new machine initialized to call `procedure` with `args`, allocating stack segments of
+    /// at least `MIN_SEGMENT` slots (or `segment` if larger). The code it runs can call the operations of `groups`.
+    pub fn start<'gc>(mc: &Mutation<'gc>, groups: Groups, segment: usize, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Self, Fault> {
         let segment = segment.max(MIN_SEGMENT);
         let mut stack = mc.stack(Segment::new(mc, segment)?)?;
         let task = coroutine::root(mc)?;
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
-        Outer::new(mc, &mut stack, task, task, &mut regs, segment, coroutine::IDLE).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false };
+        Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups }).begin(procedure, args)?;
+        let intrinsics = groups.entries();
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, groups, intrinsics };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
@@ -103,10 +92,15 @@ impl Machine {
         let last = self.task.get(mc).expect("a machine runs in its own arena");
         task.set_idle(mc, last.idle(mc));
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
-        Outer::new(mc, &mut self.stack, task, task, &mut regs, self.segment, self.idle).begin(procedure, args)?;
+        let setup = self.setup();
+        Outer::new(mc, &mut self.stack, task, task, &mut regs, setup).begin(procedure, args)?;
         (self.task, self.finished, self.waiting, self.held) = (Root::new(mc, task)?, false, Waiting::No, false);
         self.save(mc, task, &regs);
         Ok(())
+    }
+
+    fn setup(&self) -> Setup {
+        Setup { size: self.segment, idle: self.idle, groups: self.groups }
     }
 
     /// Sets the number of suspended coroutines that keep the stack segment they ran on. The default is 4.
@@ -276,9 +270,10 @@ impl Machine {
     /// terminates.
     fn drive<'gc>(&mut self, mc: &Mutation<'gc>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel) -> Result<Outcome<'gc>, Fault> {
         let root = self.task.get(mc).expect("a machine runs in its own arena");
+        let setup = self.setup();
         let waiting = std::mem::replace(&mut self.waiting, Waiting::No);
         if waiting != Waiting::No {
-            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, self.segment, self.idle);
+            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup);
             let step = if waiting == Waiting::Raise {
                 outer.raise(outer.regs.acc)
             } else {
@@ -292,8 +287,8 @@ impl Machine {
         let mut deferred = None;
         let mut recent = run::Recent::new(root, self.idle);
         loop {
-            let exit = run::exec(mc, &self.stack, task, regs, fuel, &mut deferred, &mut recent);
-            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, self.segment, self.idle);
+            let exit = run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &mut deferred, &mut recent);
+            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup);
             let step = outer.exit(exit, &mut deferred);
             *task = outer.task();
             if let Some(outcome) = step? {
@@ -342,6 +337,64 @@ pub(crate) enum Then<'gc> {
     Uncaught(Value<'gc>, bool),
 }
 
+/// The [`Runner`] of a machine with the groups `groups`. It keeps one machine and reuses it for each call.
+pub struct Runs {
+    machine: Option<Machine>,
+    groups: Groups,
+    segment: usize,
+    /// The fuel that a new machine starts with.
+    fuel: u64,
+}
+
+impl Runs {
+    /// Returns a runner whose machine runs code that calls `groups`. It has stack segments of at least `segment` slots and starts
+    /// with `fuel` units of fuel.
+    pub fn new(groups: Groups, segment: usize, fuel: u64) -> Self {
+        Runs { machine: None, groups, segment, fuel }
+    }
+
+    /// Works like [`Runs::new`], and hides the runner behind [`Runner`].
+    pub fn boxed(groups: Groups, segment: usize, fuel: u64) -> Box<dyn Runner> {
+        Box::new(Runs::new(groups, segment, fuel))
+    }
+}
+
+impl Runner for Runs {
+    fn groups(&self) -> Groups {
+        self.groups
+    }
+
+    fn start<'gc>(&mut self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<(), Fault> {
+        let machine = match self.machine.take() {
+            Some(mut machine) => {
+                machine.restart(mc, procedure, args)?;
+                machine
+            }
+            None => {
+                let mut machine = Machine::start(mc, self.groups, self.segment, procedure, args)?;
+                machine.set_fuel(self.fuel);
+                machine
+            }
+        };
+        self.machine = Some(machine);
+        Ok(())
+    }
+
+    fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
+        self.machine.as_mut().ok_or(Fault::NotPending)?.run(mc)
+    }
+}
+
+/// What the outer loop needs to know about its machine.
+#[derive(Clone, Copy)]
+struct Setup {
+    /// The size of a new stack segment.
+    size: usize,
+    /// The number of suspended coroutines that keep their stack segment. See [`Machine::set_idle_coroutines`].
+    idle: usize,
+    groups: Groups,
+}
+
 /// State for the outer execution loop between inner loop invocations, providing access to the stack,
 /// current task, and VM registers.
 pub(crate) struct Outer<'a, 'gc> {
@@ -356,11 +409,14 @@ pub(crate) struct Outer<'a, 'gc> {
     /// Whether the current exit saved the frames for a call or request in tail position. A procedure that the exit starts at the
     /// bottom of the stack then has `tail` set in its link. See [`Link`].
     pub(crate) tailed: bool,
+    /// The intrinsic groups of the machine.
+    groups: Groups,
 }
 
 impl<'a, 'gc> Outer<'a, 'gc> {
-    fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, size: usize, idle: usize) -> Self {
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, tailed: false }
+    fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, setup: Setup) -> Self {
+        let Setup { size, idle, groups } = setup;
+        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, tailed: false, groups }
     }
 
     pub(crate) fn mc(&self) -> &'a Mutation<'gc> {
@@ -432,7 +488,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                     Some(1)
                 };
                 let received = received.and_then(|received| i64::try_from(received).ok()).and_then(Value::fixnum).unwrap_or(Value::VOID);
-                report::origin(mc, frame, code, self.regs.pc, received, fault)
+                report::origin(mc, frame, code, self.regs.pc, received, fault, self.groups)
             }
             Blame::Callee(callee) => Ok(Origin { operation: None, irritants: Pairs::new(mc).cons(callee, Value::NULL)?.value(mc) }),
             Blame::Nothing => Ok(Origin { operation: None, irritants: Value::NULL }),

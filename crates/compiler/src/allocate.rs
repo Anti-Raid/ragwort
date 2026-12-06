@@ -20,7 +20,7 @@
 
 use ragwort_alloc::{Arena, CollectIn, Vec as AVec};
 use ragwort_types::gc::WINDOW;
-use ragwort_vm::frame::{ARGS, CLOSURE, MAX_PARAMS};
+use ragwort_vm_core::frame::{ARGS, CLOSURE, MAX_PARAMS};
 
 use crate::Prim;
 use crate::l5::{self, Val};
@@ -488,7 +488,9 @@ impl Aiming<'_, '_, '_> {
         let staged = match inst.kind {
             Kind::Call => true,
             // An intrinsic with up to three arguments reads them from any registers. Every other call takes its arguments from a row of registers.
-            Kind::Prim { prim: Prim::Intrinsic(_), spread: false } => inst.args.len() > 3,
+            Kind::Prim { prim: Prim::Core(_), spread: false } => inst.args.len() > 3,
+            // A value intrinsic with up to two arguments reads them from any registers too.
+            Kind::Prim { prim: Prim::Intrinsic(intrinsic), spread: false } if !intrinsic.def().calls() => inst.args.len() > 2,
             Kind::Prim { .. } => true,
             _ => false,
         };

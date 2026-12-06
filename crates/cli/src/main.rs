@@ -2,7 +2,7 @@
 //! compiled modules as an image. See [`args`] for the command line.
 
 mod args;
-mod hosts;
+mod output;
 mod listing;
 mod program;
 mod repl;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::args::{Command, Source, USAGE};
-use crate::hosts::{flush, put};
+use crate::output::{flush, put};
 use crate::program::Program;
 
 /// Flushes the standard output, then writes each of `errors` to the standard error. Returns the failure exit code.

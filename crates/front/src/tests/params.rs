@@ -19,7 +19,7 @@ fn kind(node: Node<'_, '_>) -> &'static str {
         Node::KeywordApp(..) => "keyword call",
         Node::Lambda(..) => "lambda",
         Node::Intrinsic(Prim::Request(Request::KeywordApply), _) => "keyword-apply",
-        Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeKeywordProcedure), _) => "keyword procedure",
+        Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeKeywordProcedure), _) => "keyword procedure",
         _ => "other",
     }
 }

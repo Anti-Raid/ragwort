@@ -4,11 +4,11 @@
 //! fields of each table once. So the cost that matters is the first read of a field of a new table, and the
 //! memory that each table takes. The lines printed:
 //!
-//! - `loop + host call`: the loop that every other line runs, with a host call that returns a number.
-//! - `external ...`: a table whose entries the host holds, made by a host call.
+//! - `loop + intrinsic call`: the loop that every other line runs, with an intrinsic call that returns a number.
+//! - `external ...`: a table whose entries the host holds, made by an intrinsic call.
 //! - `external with shape ...`: the same table, made with a shape that the host built once. The host is still asked by key.
 //! - `external by position ...`: the same, for a host that also looks its fields up by position.
-//! - `record ...`: a table in the arena that a host call fills with the same six fields, key by key.
+//! - `record ...`: a table in the arena that an intrinsic call fills with the same six fields, key by key.
 //! - `shaped record ...`: the same table, made by the host from a shape that it built once.
 //! - `literal ...`: a table in the arena that the program makes with `(table 'id 1 ...)`.
 //! - `... same table`: one table made before the loop and read in the loop.
@@ -30,7 +30,8 @@ use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
 use ragwort_types::table::{ExternalTable, Key, Shape, Tables};
 use ragwort_vm::objects::Module;
-use ragwort_vm::{Fault, HostArgs, HostContext, HostDef, MIN_SEGMENT, Machine, Outcome, Purity, Reply, host};
+use ragwort_front::Callable;
+use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome, Traits};
 
 /// The number of loop iterations that each timed line runs.
 const N: usize = 1_000_000;
@@ -122,16 +123,16 @@ fn shape<'gc>(mc: &Mutation<'gc>, reversed: bool) -> Result<Shape<'gc>, Fault> {
     Ok(shape)
 }
 
-fn zero<'s, 'gc>(_: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    Ok(Reply::Value(Value::fixnum(0).expect("a small number")))
+fn zero<'gc>(_: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
+    Ok(Value::fixnum(0).expect("a small number"))
 }
 
-fn message<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    Ok(Reply::Value(Tables::new(cx.mc()).external(Message, 0)?.value(cx.mc())))
+fn message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
+    Ok(Tables::new(cx.mc()).external(Message, 0)?.value(cx.mc()))
 }
 
 /// Makes a table in the arena with the fields of a [`Message`].
-fn record<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+fn record<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
     let symbols = Symbols::of_arena(mc)?;
     let table = Tables::new(mc).with_room(FIELDS.len())?;
@@ -140,43 +141,67 @@ fn record<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Resul
         let value = Message::field(name).and_then(Value::fixnum).expect("a field has a small number");
         table.set(mc, key, value).map_err(|_| Fault::OutOfMemory)?;
     }
-    Ok(Reply::Value(table.value(mc)))
+    Ok(table.value(mc))
 }
 
 /// Makes the same table as [`record`] from the shape of a [`Message`].
-fn shaped_record<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+fn shaped_record<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
-    Ok(Reply::Value(Tables::new(mc).shaped(shape(mc, false)?, (1..=FIELDS.len() as i64).map(Value::fixnum))?.value(mc)))
+    Ok(Tables::new(mc).shaped(shape(mc, false)?, (1..=FIELDS.len() as i64).map(Value::fixnum))?.value(mc))
 }
 
-fn shaped_message<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+fn shaped_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
-    Ok(Reply::Value(Tables::new(mc).external_shaped(shape(mc, false)?, Message, 0)?.value(mc)))
+    Ok(Tables::new(mc).external_shaped(shape(mc, false)?, Message, 0)?.value(mc))
 }
 
-fn positional_message<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+fn positional_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
-    Ok(Reply::Value(Tables::new(mc).external_shaped(shape(mc, false)?, Positional { reversed: false }, 0)?.value(mc)))
+    Ok(Tables::new(mc).external_shaped(shape(mc, false)?, Positional { reversed: false }, 0)?.value(mc))
 }
 
-fn reversed_message<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+fn reversed_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
-    Ok(Reply::Value(Tables::new(mc).external_shaped(shape(mc, true)?, Positional { reversed: true }, 0)?.value(mc)))
+    Ok(Tables::new(mc).external_shaped(shape(mc, true)?, Positional { reversed: true }, 0)?.value(mc))
 }
 
-static HOSTS: [HostDef; 7] = [
-    host!("zero", 0, Purity::Impure, zero),
-    host!("message", 0, Purity::Impure, message),
-    host!("record", 0, Purity::Impure, record),
-    host!("shaped-record", 0, Purity::Impure, shaped_record),
-    host!("shaped-message", 0, Purity::Impure, shaped_message),
-    host!("positional-message", 0, Purity::Impure, positional_message),
-    host!("reversed-message", 0, Purity::Impure, reversed_message),
-];
+/// The group of the operations that make the tables: `zero`, `message`, `record`, `shaped-record`, `shaped-message`,
+/// `positional-message` and `reversed-message`, in that order.
+struct Events;
 
-const BINDINGS: &str = "(define (zero) (rg/host zero)) (define (message) (rg/host message)) (define (record) (rg/host record)) \
-                        (define (shaped-record) (rg/host shaped-record)) (define (shaped-message) (rg/host shaped-message)) \
-                        (define (positional-message) (rg/host positional-message)) (define (reversed-message) (rg/host reversed-message)) \
+impl Group for Events {
+    const TABLE: &'static IntrinsicTable = &IntrinsicTable {
+        name: "events",
+        ops: &[
+            IntrinsicOp::value("zero", 0, Traits::empty()),
+            IntrinsicOp::value("message", 0, Traits::empty()),
+            IntrinsicOp::value("record", 0, Traits::empty()),
+            IntrinsicOp::value("shaped-record", 0, Traits::empty()),
+            IntrinsicOp::value("shaped-message", 0, Traits::empty()),
+            IntrinsicOp::value("positional-message", 0, Traits::empty()),
+            IntrinsicOp::value("reversed-message", 0, Traits::empty()),
+        ],
+    };
+
+    fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        match op {
+            0 => zero(cx),
+            1 => message(cx),
+            2 => record(cx),
+            3 => shaped_record(cx),
+            4 => shaped_message(cx),
+            5 => positional_message(cx),
+            _ => reversed_message(cx),
+        }
+    }
+}
+
+/// The groups of the machines that run the benchmark.
+type BenchGroups = ragwort_vm::Standard<ragwort_vm::intrinsics!(Events)>;
+
+const BINDINGS: &str = "(define (zero) (rg/intr zero)) (define (message) (rg/intr message)) (define (record) (rg/intr record)) \
+                        (define (shaped-record) (rg/intr shaped-record)) (define (shaped-message) (rg/intr shaped-message)) \
+                        (define (positional-message) (rg/intr positional-message)) (define (reversed-message) (rg/intr reversed-message)) \
                         (provide (all-defined-out))";
 
 /// A [`Resolver`] that finds the modules registered in root 2, a list of `(name . module)` pairs.
@@ -191,7 +216,7 @@ impl<'gc> Resolver<'gc> for Registry {
 }
 
 fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) {
-    let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).expect("machine");
+    let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<BenchGroups>(), MIN_SEGMENT, thunk, &[]).expect("machine");
     loop {
         match machine.run(mc).expect("run") {
             Outcome::Paused => {}
@@ -208,7 +233,7 @@ fn loaded(arena: &mut Arena, name: &str, text: &str) -> Machine {
         let all = mc.root(1).downcast::<Module>(mc).expect("the `scheme` module");
         let session = SyntaxSession::new(mc, text).expect("session");
         let files = [&session];
-        let loaded = load(mc, symbols, &Source { name, hosts: &HOSTS, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[all] }, &mut Registry).expect("load");
+        let loaded = load(mc, symbols, &Source { name, callable: Callable::new(Groups::of::<BenchGroups>(), &[Events::TABLE]), printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[all] }, &mut Registry).expect("load");
         let (last, first) = loaded.thunks.split_last().expect("a form");
         for &thunk in first {
             run(mc, thunk);
@@ -216,11 +241,11 @@ fn loaded(arena: &mut Arena, name: &str, text: &str) -> Machine {
         let name = symbols.intern_str(&Strings::new(mc), name).expect("name").value(mc);
         let entry = Pairs::new(mc).list_with_tail(vec![name], Value::object(mc, loaded.module)).expect("entry");
         mc.set_root(2, Pairs::new(mc).list_with_tail(vec![entry], mc.root(2)).expect("registry"));
-        Machine::new(mc, MIN_SEGMENT, *last, &[]).expect("machine")
+        Machine::start(mc, ragwort_vm::Groups::of::<BenchGroups>(), MIN_SEGMENT, *last, &[]).expect("machine")
     })
 }
 
-/// Makes an arena that holds Scheme's libraries and the `events` module, whose procedures call the host functions. Root 1 holds the `scheme` module, which every module here requires implicitly.
+/// Makes an arena that holds Scheme's libraries and the `events` module, whose procedures call the operations of [`Events`]. Root 1 holds the `scheme` module, which every module here requires implicitly.
 fn arena() -> Arena {
     let mut arena = Arena::new(256 << 20, 5);
     arena.mutate(|mc| {
@@ -330,7 +355,7 @@ fn main() {
     ];
     let only = std::env::args().nth(1).unwrap_or_default();
     let nanos = base.as_secs_f64() * 1e9 / N as f64;
-    println!("{:<42} {nanos:6.1} ns per iteration", "loop + host call");
+    println!("{:<42} {nanos:6.1} ns per iteration", "loop + intrinsic call");
     for (name, setup, body) in lines {
         if !name.contains(&only) {
             continue;

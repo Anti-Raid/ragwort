@@ -349,6 +349,17 @@ impl<'gc> Saver<'_, 'gc> {
     }
 }
 
+/// Returns the stamp that the image in `bytes` was saved with, or `None` if `bytes` do not start as an image does. The stamp is not
+/// checked against anything.
+pub fn stamp_of(bytes: &[u8]) -> Option<u64> {
+    let start = bytes.get(..MAGIC.len())?;
+    if start != MAGIC {
+        return None;
+    }
+    let stamp = bytes.get(MAGIC.len()..MAGIC.len() + 8)?;
+    Some(u64::from_le_bytes(stamp.try_into().ok()?))
+}
+
 /// Serializes every object reachable from `roots` into bytes that [`load`] accepts. `stamp` identifies the build, and
 /// `load` must be given the same stamp. See [`shape`]. `kinds` lists the kinds of frozen value that
 /// can occur, and `load` must be given the same kinds in the same order.

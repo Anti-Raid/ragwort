@@ -6,15 +6,16 @@ edition = "2024"
 [dependencies]
 ragwort-front = { path = "../front", default-features = false }
 ragwort-types = { path = "../types", default-features = false }
-ragwort-vm = { path = "../vm", default-features = false }
+ragwort-vm-core = { path = "../vm-core" }
 
 [dev-dependencies]
+ragwort-vm = { path = "../vm" }
 # The tests run each form through both back ends and compare.
 ragwort-compiler = { path = "../compiler" }
 
 [features]
 default = ["mmap"]
-mmap = ["ragwort-types/mmap", "ragwort-vm/mmap", "ragwort-front/mmap"]
+mmap = ["ragwort-types/mmap", "ragwort-front/mmap"]
 
 [lints]
 workspace = true

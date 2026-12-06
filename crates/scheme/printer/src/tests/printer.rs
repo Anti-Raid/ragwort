@@ -6,7 +6,7 @@ use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::{SyntaxMeta, SyntaxSpan};
 use ragwort_types::table::Tables;
 use ragwort_types::vector::Vectors;
-use ragwort_vm::Intrinsic;
+use ragwort_vm::{CoreIntrinsic, Run};
 
 use super::*;
 
@@ -90,7 +90,7 @@ fn lists_vectors_and_bytevectors_nest() {
     });
 }
 
-fn run<'gc>(mc: &Mutation<'gc>, op: Intrinsic, args: &[Value<'gc>]) -> Value<'gc> {
+fn run<'gc>(mc: &Mutation<'gc>, op: CoreIntrinsic, args: &[Value<'gc>]) -> Value<'gc> {
     op.run(mc, args, &mut ragwort_vm::Fuel { run: u64::MAX, rest: 0 }).unwrap()
 }
 
@@ -99,18 +99,18 @@ fn structs_are_written_with_their_fields() {
     with(|mc| {
         let pairs = Pairs::new(mc);
         let (fields, mutable) = (pairs.list(&[symbol(mc, "x"), symbol(mc, "y")]).unwrap(), pairs.list(&[number(mc, "1"), number(mc, "1")]).unwrap());
-        let point = run(mc, Intrinsic::MakeStructType, &[symbol(mc, "point"), Value::FALSE, fields, mutable, number(mc, "0")]);
-        let unit = run(mc, Intrinsic::MakeStructType, &[symbol(mc, "unit"), Value::FALSE, Value::NULL, Value::NULL, number(mc, "0")]);
-        let p = run(mc, Intrinsic::MakeStruct, &[point, number(mc, "1"), text(mc, "two")]);
-        let nested = run(mc, Intrinsic::MakeStruct, &[point, p, run(mc, Intrinsic::MakeStruct, &[unit])]);
+        let point = run(mc, CoreIntrinsic::MakeStructType, &[symbol(mc, "point"), Value::FALSE, fields, mutable, number(mc, "0")]);
+        let unit = run(mc, CoreIntrinsic::MakeStructType, &[symbol(mc, "unit"), Value::FALSE, Value::NULL, Value::NULL, number(mc, "0")]);
+        let p = run(mc, CoreIntrinsic::MakeStruct, &[point, number(mc, "1"), text(mc, "two")]);
+        let nested = run(mc, CoreIntrinsic::MakeStruct, &[point, p, run(mc, CoreIntrinsic::MakeStruct, &[unit])]);
         assert_eq!(write(mc, nested), r#"#(struct:point #(struct:point 1 "two") #(struct:unit))"#);
         assert_eq!(display(mc, p), "#(struct:point 1 two)");
         // A struct that contains itself is labelled, as a vector is.
-        run(mc, Intrinsic::StructSet, &[p, point, number(mc, "1"), p]);
+        run(mc, CoreIntrinsic::StructSet, &[p, point, number(mc, "1"), p]);
         assert_eq!(write(mc, p), "#0=#(struct:point 1 #0#)");
         // A struct of an identity-eq type is written the same way.
-        let session = run(mc, Intrinsic::MakeStructType, &[symbol(mc, "session"), Value::FALSE, fields, mutable, number(mc, "1")]);
-        let s = run(mc, Intrinsic::MakeStruct, &[session, text(mc, "tok"), number(mc, "7")]);
+        let session = run(mc, CoreIntrinsic::MakeStructType, &[symbol(mc, "session"), Value::FALSE, fields, mutable, number(mc, "1")]);
+        let s = run(mc, CoreIntrinsic::MakeStruct, &[session, text(mc, "tok"), number(mc, "7")]);
         assert_eq!(write(mc, pairs.list(&[s, point, session]).unwrap()), r#"(#(struct:session "tok" 7) #<struct-type:point> #<struct-type:session>)"#);
     });
 }

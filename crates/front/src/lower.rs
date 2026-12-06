@@ -491,13 +491,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 }
             }
             Core::Intrinsic(prim, args, _) => {
-                let expected = match *prim {
-                    Prim::Intrinsic(intrinsic) => intrinsic.arity().map(|arity| ragwort_vm::ExpectedArity::Exactly(u32::from(arity))),
-                    Prim::Request(request) => Some(request.expected_arity()),
-                    Prim::Host(host) => Some(host.expected_arity()),
-                    Prim::Slot(op, _) => Some(ragwort_vm::ExpectedArity::Exactly(op.arity() as u32)),
-                };
-                if let Some(expected) = expected
+                if let Some(expected) = prim.expected_arity()
                     && !expected.takes(args.len())
                 {
                     return Err(CompileError::Arity { prim: *prim, expected, got: args.len() });
@@ -505,12 +499,17 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 all(args, then);
             }
             Core::ApplyIntrinsic(prim, args, _) => {
-                // Host functions and slot primitives cannot be invoked via dynamic apply intrinsics; arguments must fit a VM call frame.
-                if args.is_empty() || matches!(prim, Prim::Host(_) | Prim::Slot(..)) {
-                    let expected = match *prim {
-                        Prim::Host(host) => host.expected_arity(),
-                        Prim::Slot(op, _) => ragwort_vm::ExpectedArity::Exactly(op.arity() as u32),
-                        _ => ragwort_vm::ExpectedArity::AtLeast(1),
+                // Reply intrinsics and slot primitives cannot be applied: their arguments are laid out like a call's.
+                let fixed = match *prim {
+                    Prim::Intrinsic(intrinsic) => intrinsic.def().calls(),
+                    Prim::Slot(..) => true,
+                    Prim::Core(_) | Prim::Request(_) => false,
+                };
+                if args.is_empty() || fixed {
+                    let expected = if fixed {
+                        prim.expected_arity().unwrap_or(ragwort_vm_core::ExpectedArity::AtLeast(0))
+                    } else {
+                        ragwort_vm_core::ExpectedArity::AtLeast(1)
                     };
                     return Err(CompileError::Arity { prim: *prim, expected, got: args.len() });
                 }

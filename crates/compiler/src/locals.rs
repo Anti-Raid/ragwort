@@ -9,8 +9,8 @@
 //! return, store, comparison, or truth test.
 
 use ragwort_types::gc::{Gc, Mutation, Value};
-use ragwort_vm::objects::{StructType, StructTypeFields};
-use ragwort_vm::{Intrinsic, structs};
+use ragwort_vm_core::objects::{StructType, StructTypeFields};
+use ragwort_vm_core::{CoreIntrinsic, structs};
 
 use crate::hash::{HashMap, HashSet};
 use crate::ir::Supply;
@@ -69,7 +69,7 @@ pub(crate) fn replace<'id, 'gc>(mc: &Mutation<'gc>, tree: &mut L2<'id, 'gc>, roo
 /// Recognizes a nonfaulting field operation at `id` on a struct in `made`, returning its variable
 /// and field operation.
 fn field_use<'id, 'gc>(mc: &Mutation<'gc>, tree: &L2<'id, 'gc>, made: &HashMap<Var, Made<'id, 'gc>>, id: Id<'id>) -> Option<(Var, Use<'id>)> {
-    let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = tree[id] else { return None };
+    let Node::Intrinsic(Prim::Core(intrinsic), args) = tree[id] else { return None };
     let args = &tree[args];
     let Node::Ref(var) = tree[*args.first()?] else { return None };
     let made_as = made.get(&var)?.kind;
@@ -89,9 +89,9 @@ fn field_use<'id, 'gc>(mc: &Mutation<'gc>, tree: &L2<'id, 'gc>, made: &HashMap<V
         index(tree, field).filter(|&position| structs::derives(mc, made_as, kind) && position < kind.fields(mc) as usize)
     }
     let field = match (intrinsic, args.len()) {
-        (Intrinsic::StructField | Intrinsic::StructFixedField, 2) => Use::Read(index(tree, args[1]).filter(|&position| position < made_as.fields(mc) as usize)?),
-        (Intrinsic::StructRef, 3) => Use::Read(by_type(mc, tree, made_as, args[1], args[2])?),
-        (Intrinsic::StructSet, 4) => Use::Write(by_type(mc, tree, made_as, args[1], args[2]).filter(|&position| structs::is_mutable(mc, made_as, position))?, args[3]),
+        (CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField, 2) => Use::Read(index(tree, args[1]).filter(|&position| position < made_as.fields(mc) as usize)?),
+        (CoreIntrinsic::StructRef, 3) => Use::Read(by_type(mc, tree, made_as, args[1], args[2])?),
+        (CoreIntrinsic::StructSet, 4) => Use::Write(by_type(mc, tree, made_as, args[1], args[2]).filter(|&position| structs::is_mutable(mc, made_as, position))?, args[3]),
         _ => return None,
     };
     Some((var, field))

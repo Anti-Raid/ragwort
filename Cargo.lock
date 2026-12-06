@@ -85,8 +85,10 @@ version = "0.1.0"
 dependencies = [
  "ragwort-alloc",
  "ragwort-front",
+ "ragwort-intrinsics",
  "ragwort-types",
  "ragwort-vm",
+ "ragwort-vm-core",
 ]
 
 [[package]]
@@ -106,7 +108,7 @@ dependencies = [
  "ragwort-front",
  "ragwort-reader-scheme",
  "ragwort-types",
- "ragwort-vm",
+ "ragwort-vm-core",
 ]
 
 [[package]]
@@ -114,8 +116,9 @@ name = "ragwort-front"
 version = "0.1.0"
 dependencies = [
  "ragwort-alloc",
+ "ragwort-intrinsics",
  "ragwort-types",
- "ragwort-vm",
+ "ragwort-vm-core",
 ]
 
 [[package]]
@@ -124,6 +127,15 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "memmap2",
+]
+
+[[package]]
+name = "ragwort-intrinsics"
+version = "0.1.0"
+dependencies = [
+ "ragwort-types",
+ "ragwort-vm-core",
+ "ragwort-vm-state",
 ]
 
 [[package]]
@@ -179,6 +191,7 @@ dependencies = [
  "ragwort-front",
  "ragwort-types",
  "ragwort-vm",
+ "ragwort-vm-core",
 ]
 
 [[package]]
@@ -234,7 +247,26 @@ name = "ragwort-vm"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "ragwort-intrinsics",
  "ragwort-types",
+ "ragwort-vm-core",
+ "ragwort-vm-state",
+]
+
+[[package]]
+name = "ragwort-vm-core"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "ragwort-types",
+]
+
+[[package]]
+name = "ragwort-vm-state"
+version = "0.1.0"
+dependencies = [
+ "ragwort-types",
+ "ragwort-vm-core",
 ]
 
 [[package]]

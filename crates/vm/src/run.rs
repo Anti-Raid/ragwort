@@ -10,11 +10,13 @@ use ragwort_types::table::{Place, Table};
 use ragwort_types::pair::{Pair, Pairs};
 
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
-use crate::op::{Fuel, absent, remembered};
-use crate::module::{Deferred, HostArgs, HostContext, HostDef, Reply};
+use crate::op::Fuel;
+use crate::step::{Helpers, Step, absent, remembered};
+use crate::module::{Deferred, HostArgs, HostContext, Reply};
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
 use crate::prompts;
 use crate::segments;
+use crate::intrinsics::{self, Entry};
 use crate::{Clauses, Context, Control, Fault, Op, Request, coroutine, structs};
 
 /// The maximum number of arguments a call can pass directly in registers; arguments and the
@@ -161,8 +163,8 @@ fn bind_failed<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, call: Call<'gc>, 
 ///
 /// A `co/resume` or `co/yield` can switch `task` to another coroutine without leaving. See [`Run::switch_task`].
 #[inline(always)]
-pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, stack: &'s Stack, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, deferred: &'s mut Option<Deferred>, recent: &'s mut Recent<'gc>) -> Exit<'gc> {
-    let mut run = match Run::new(mc, stack, *task, regs, *fuel, deferred, recent) {
+pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, deferred: &'s mut Option<Deferred>, recent: &'s mut Recent<'gc>) -> Exit<'gc> {
+    let mut run = match Run::new(mc, borrowed, *task, regs, *fuel, deferred, recent) {
         Ok(run) => run,
         Err(fault) => return Exit::Fault(fault),
     };
@@ -183,6 +185,14 @@ pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, stack: &'s Stack, task: &mut 
     regs.code = Some(run.cx.code);
     *task = run.cx.task;
     exit
+}
+
+/// What the loop borrows from its machine.
+#[derive(Clone, Copy)]
+pub(crate) struct Borrowed<'s> {
+    pub(crate) stack: &'s Stack,
+    /// The functions of the machine's intrinsic groups, by group number.
+    pub(crate) intrinsics: &'s [Entry],
 }
 
 /// Represents an invocation of the procedure at register `base`, passing `argc` consecutive
@@ -206,9 +216,8 @@ struct Run<'s, 'gc> {
     cx: Context<'s, 'gc>,
     stack: &'s Stack,
     /// The instruction slice of the active closure's bytecode object, which is `cx.code`. Then the
-    /// lazily loaded module host functions table, and the next program counter.
+    /// next program counter.
     ops: &'gc [Op],
-    hosts: Option<&'gc [&'static HostDef]>,
     /// Mutable reference where a deferred host function stores its suspension data.
     deferred: &'s mut Option<Deferred>,
     /// The code that the loop loaded last.
@@ -222,17 +231,17 @@ struct Run<'s, 'gc> {
 }
 
 impl<'s, 'gc> Run<'s, 'gc> {
-    fn new(mc: &'s Mutation<'gc>, stack: &'s Stack, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, deferred: &'s mut Option<Deferred>, recent: &'s mut Recent<'gc>) -> Result<Self, Fault> {
+    fn new(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, deferred: &'s mut Option<Deferred>, recent: &'s mut Recent<'gc>) -> Result<Self, Fault> {
+        let Borrowed { stack, intrinsics } = borrowed;
         let frame = stack.frame(mc, regs.fp).ok_or(Fault::Malformed)?;
         let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
         let code = closure.code(mc).ok_or(Fault::Malformed)?;
         let (ops, constants, link) = load(mc, code)?;
         let variables = variables(mc, code);
         Ok(Run {
-            cx: Context { mc, task, frame, constants, code, upvalues: closure.items(mc), variables, acc: regs.acc, values: regs.values, fuel },
+            cx: Context { mc, task, frame, constants, code, upvalues: closure.items(mc), variables, acc: regs.acc, values: regs.values, fuel, intrinsics },
             stack,
             ops,
-            hosts: None,
             deferred,
             recent,
             pc: regs.pc,
@@ -271,9 +280,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
                     self.charge()?;
                     self.request(base, args, request, spread, true)?;
                 }
-                Control::Host { base, args, host, tail } => {
+                Control::Intrinsic { base, args, group, operation, tail } => {
                     self.charge()?;
-                    self.host(base, args, host, tail)?;
+                    self.intrinsic(base, args, group, operation, tail)?;
                 }
                 Control::TableRef { dst, table, default, hint } => self.table_ref(dst, table, default, hint)?,
                 Control::TableSet { dst, table, value, hint } => self.table_set(dst, table, value, hint)?,
@@ -441,7 +450,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if code != self.cx.code {
             let Loaded { ops, constants, variables, link, .. } = self.recent.load(self.cx.mc, code)?;
             (self.ops, self.cx.constants, self.link, self.cx.variables) = (ops, constants, link, variables);
-            (self.cx.code, self.hosts) = (code, None);
+            self.cx.code = code;
         }
         self.cx.upvalues = closure.items(self.cx.mc);
         Ok(())
@@ -508,23 +517,19 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(())
     }
 
-    /// Invokes module host function `host` using `args` registers starting at `base`, handling its reply.
-    /// Marked `#[inline(never)]` because the indirect function call dominates execution cost.
+    /// Runs reply operation `operation` of intrinsic group `group` using `args` registers starting at `base`, and handles its reply.
     #[inline(never)]
-    fn host(&mut self, base: u8, args: u8, host: u32, tail: bool) -> Result<(), Exit<'gc>> {
+    fn intrinsic(&mut self, base: u8, args: u8, group: u8, operation: u16, tail: bool) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
-        let hosts = match self.hosts {
-            Some(hosts) => hosts,
-            None => *self.hosts.insert(self.cx.code.module(mc).and_then(|module| module.hosts(mc)).map_or(&[][..], |defs| &defs[..])),
-        };
-        let def = *hosts.get(host as usize).ok_or(Fault::Malformed)?;
-        if !def.takes(usize::from(args)) {
-            return Err(Fault::Arity.into());
-        }
-        let reply = (def.function)(&mut HostContext { mc, fuel: &mut self.cx.fuel }, HostArgs::registers(self.cx.frame, base, args))?;
+        let reply = intrinsics::reply(self.cx.intrinsics, group, operation, &mut HostContext { mc, fuel: &mut self.cx.fuel, task: Some(self.cx.task) }, HostArgs::registers(self.cx.frame, base, args))?;
         if mc.step_due() {
             self.cx.fuel.pause();
         }
+        self.replied(reply, base, tail)
+    }
+
+    /// Handles the reply of a reply operation called with its arguments at `base`.
+    fn replied(&mut self, reply: Reply<'gc>, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
         match reply {
             // `Value::VALUES` is the multiple-values marker, not a value. If a host returned it, the accumulator would claim a list of values that does not exist.
             Reply::Value(Value::VALUES) => Err(Fault::WrongType.into()),
@@ -1124,7 +1129,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             };
         }
         let thunk = frame.get(base + 1);
-        if args != 2 || !crate::intrinsic::is_procedure(mc, thunk) {
+        if args != 2 || !ragwort_vm_core::is_procedure(mc, thunk) {
             return None;
         }
         coroutine::reset(mc, task, thunk);

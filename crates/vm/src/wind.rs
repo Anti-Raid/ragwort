@@ -21,55 +21,7 @@ use crate::objects::{Bytecode, Continuation, ContinuationFields, FramesFields, G
 use crate::prompts::{self, Wind, default_tag};
 use crate::segments::{Catcher, Cut, catcher_in};
 
-/// Specifies the action to execute when a [`Native`] continuation frame returns, parameterized by
-/// stored values `a` and `b`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    /// The guarded thunk for [`Guard`] `a` returned normally; returns its result, or returns `(#t .
-    /// result)` if `b` indicates it was wrapped by `co/try-resume`.
-    Guarded,
-    /// Executes the first `(thunk . winders)` pair in list `a` with active winders set to `winders`, then
-    /// processes the remaining pairs; once exhausted, completes the action specified by record `b`.
-    Winds,
-    /// Aborts to the nearest prompt matching tag `a`, passing the values in list `b`.
-    Abort,
-    /// Reinstates escape continuation `a` in place of the current continuation up to the nearest default
-    /// prompt, passing values `b`.
-    Escape,
-    /// Composes continuation `a` on top of the current continuation, passing values `b`.
-    ComposeContinuation,
-    /// Value `a` was raised without a handler, and all intervening `after` thunks have finished running.
-    Uncaught,
-    /// Value `b` was raised, and the `after` thunks up to the guard that catches it have run. Cuts the chain at that guard.
-    Catch,
-    /// The producer of a `receive` request returned. Calls consumer `a` with the values it returned.
-    Receive,
-    /// The producer of a `collect` request returned. Returns the list of the values it returned.
-    Collect,
-    /// The `after` winders of the coroutine that `co/close` or `co/reset` is closing have all run. Ends
-    /// the coroutine and returns to the task that closed it. The new body for a reset is stored in
-    /// the task's `body` field.
-    Closed,
-}
-
-impl Kind {
-    const ALL: [Kind; 10] = [
-        Kind::Guarded,
-        Kind::Winds,
-        Kind::Abort,
-        Kind::Escape,
-        Kind::ComposeContinuation,
-        Kind::Uncaught,
-        Kind::Catch,
-        Kind::Receive,
-        Kind::Collect,
-        Kind::Closed,
-    ];
-
-    fn of(index: u32) -> Result<Kind, Fault> {
-        Kind::ALL.get(index as usize).copied().ok_or(Fault::Malformed)
-    }
-}
+pub(crate) use ragwort_vm_state::wind::Kind;
 
 impl<'gc> Outer<'_, 'gc> {
     /// Pushes a [`Native`] record of type `kind` onto the continuation chain as the return destination for
@@ -120,7 +72,7 @@ impl<'gc> Outer<'_, 'gc> {
             Kind::Closed => {
                 let (to, renew) = (coroutine::of(mc, task.resumer(mc)).ok_or(Fault::Malformed)?, task.body(mc));
                 self.end(task, coroutine::DEAD, to)?;
-                coroutine::closed(mc, task, renew)
+                crate::switch::closed(mc, task, renew)
             }
         })
     }

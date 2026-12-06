@@ -9,8 +9,8 @@ use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::{Abbreviation, SyntaxContext, SyntaxMeta, SyntaxScope, SyntaxSpan};
 use ragwort_types::vector::{AnyVector, Vector, Vectors};
-use ragwort_vm::{Intrinsic, Machine, Request};
-use ragwort_vm::objects::{Module, ModuleFields};
+use ragwort_vm_core::{CoreIntrinsic, MakeRunner, Request, Runner};
+use ragwort_vm_core::objects::{Module, ModuleFields};
 
 use crate::forms::CoreForm;
 use crate::scope::{BASE, CORE, INTERNAL, Map, Op, Scope, Set, TOP};
@@ -119,9 +119,12 @@ pub struct Engine<'a, 'gc, K> {
     pub(crate) quoted: Vec<Value<'gc>>,
     /// Whether the expression being expanded is the transformer of a macro defined at the top level.
     pub(crate) in_transformer: bool,
-    /// The machine that runs the transformers. It is created when the first transformer runs, and reused for the later ones.
-    pub machine: Option<Machine>,
-    /// The fuel that `machine` gets when it is created. All transformers of the load share it.
+    /// The runner of the machine that runs the transformers. It is created when the first transformer runs, and reused for the later
+    /// ones. Its machine has the intrinsic groups of the module's machine.
+    pub runner: Option<Box<dyn Runner>>,
+    /// Makes [`Engine::runner`].
+    pub make_runner: MakeRunner,
+    /// The fuel that the machine gets when it is created. All transformers of the load share it.
     pub fuel: u64,
     /// Maps the raw bits of each syntax object created from the tree to the node it was created from.
     pub unwrapped: Map<u64, Stx>,
@@ -193,8 +196,9 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// - `base` is the language's base module, if it has one. Its exports are the base bindings, which an identifier with the `BASE`
     ///   scope refers to. The module must have run. Without a base module, such an identifier refers only to a keyword.
     /// - `language` is the tag of the module's language. A module can use only the macros of its own language.
+    /// - `make_runner` makes the machine that runs the module's transformers.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, module: ModuleBuilder<'gc>, keywords: &[(&str, K)], ellipsis: Option<K>, underscore: Option<K>, base: Option<Gc<'gc, Module>>, language: u8) -> Result<Self, ExpandError> {
+    pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, module: ModuleBuilder<'gc>, keywords: &[(&str, K)], ellipsis: Option<K>, underscore: Option<K>, base: Option<Gc<'gc, Module>>, language: u8, make_runner: MakeRunner) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
         let mut core_names = Map::default();
         for &form in CoreForm::ALL {
@@ -245,7 +249,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             quoting: false,
             quoted: Vec::new(),
             in_transformer: false,
-            machine: None,
+            runner: None,
+            make_runner,
             fuel: MACRO_FUEL,
             unwrapped: Map::default(),
             metas: Map::default(),
@@ -788,8 +793,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// Returns the intrinsic or the request that the identifier `id` names.
     pub fn primitive(&mut self, id: Stx) -> Result<Option<Prim>, ExpandError> {
         if self.prims.is_empty() {
-            for &intrinsic in Intrinsic::ALL {
-                self.prims.insert(key(self.symbols.intern_str(&self.strings, intrinsic.name())?, self.mc), Prim::Intrinsic(intrinsic));
+            for &intrinsic in CoreIntrinsic::ALL {
+                self.prims.insert(key(self.symbols.intern_str(&self.strings, intrinsic.name())?, self.mc), Prim::Core(intrinsic));
             }
             for &request in Request::ALL {
                 self.prims.insert(key(self.symbols.intern_str(&self.strings, request.name())?, self.mc), Prim::Request(request));

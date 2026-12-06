@@ -1,16 +1,31 @@
 use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_vm::{Fault, HostArgs, HostContext, HostDef, MIN_SEGMENT, Machine, Outcome, Purity, Reply, host};
+use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome, Traits};
+use ragwort_front::Callable;
+use ragwort_front::libraries::BuildError;
 
 use super::*;
 use ragwort_front::libraries::{Libraries, Shelf};
 use crate::{Error, load};
 
-fn twice<'s, 'gc>(_: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    let number = args.get(0).and_then(Value::as_fixnum).ok_or(Fault::WrongType)?;
-    Ok(Reply::Value(Value::fixnum(number * 2).ok_or(Fault::OutOfRange)?))
+/// A group with one operation: `twice` doubles a fixnum.
+struct Twice;
+
+impl Group for Twice {
+    const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "twice", ops: &[IntrinsicOp::value("twice", 1, Traits::empty())] };
+
+    fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
+        Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
+    }
 }
 
-static HOSTS: [HostDef; 1] = [host!("twice", 1, Purity::Pure, twice)];
+/// The groups of the machines that run the libraries of the tests.
+type TwiceOnly = ragwort_vm::Standard<ragwort_vm::intrinsics!(Twice)>;
+
+/// Builds `libraries` for machines with the groups [`TwiceOnly`].
+fn build(libraries: &[&'static Library]) -> Result<Libraries, BuildError<Located>> {
+    Libraries::build_with(&SchemeLoader, libraries, 64 << 20, Groups::of::<TwiceOnly>(), ragwort_vm::Runs::boxed)
+}
 
 /// A library with state: each arena counts the counters that it made. It requires the two libraries of Scheme that its code uses.
 static COUNTER: Library = Library {
@@ -27,7 +42,7 @@ static COUNTER: Library = Library {
            (let ((n start)) (lambda () (set! n (+ n 1)) n)))
          (define (counters-made) (table-ref made 'count 0))",
     )],
-    hosts: &[],
+    intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[scheme::library("scheme/number"), scheme::library("scheme/table")],
 };
@@ -37,7 +52,7 @@ static TEXT: Library = Library {
     name: "lib/text",
     implicit: &[],
     files: &[
-        LibraryFile::scheme("host.rg", "(define (twice n) (rg/host twice n))"),
+        LibraryFile::scheme("host.rg", "(define (twice n) (rg/intr twice n))"),
         LibraryFile::scheme(
             "text.rg",
             "(require lib/counter scheme/string)
@@ -47,7 +62,7 @@ static TEXT: Library = Library {
              (define (doubled-counter start) (let ((next (make-counter start))) (lambda () (twice (next)))))",
         ),
     ],
-    hosts: &HOSTS,
+    intrinsics: &[Twice::TABLE],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&COUNTER, scheme::library("scheme/string")],
 };
@@ -57,7 +72,7 @@ static LARGE: Library = Library {
     name: "lib/large",
     implicit: &[],
     files: &[LibraryFile::scheme("large.rg", "(require scheme/vector) (provide large) (define large (make-vector 5000 0))")],
-    hosts: &[],
+    intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[scheme::library("scheme/vector")],
 };
@@ -67,7 +82,7 @@ static POINTS: Library = Library {
     name: "lib/points",
     implicit: &[],
     files: &[LibraryFile::scheme("points.rg", "(provide point) (define (point x y) {'x x 'y y})")],
-    hosts: &[],
+    intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
 };
@@ -78,7 +93,7 @@ static ORIGIN: Library = Library {
     name: "lib/origin",
     implicit: &[],
     files: &[LibraryFile::scheme("origin.rg", "(require lib/points scheme/table) (provide origin) (define origin (table-freeze! (point 0 0)))")],
-    hosts: &[],
+    intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&POINTS, scheme::library("scheme/table")],
 };
@@ -91,7 +106,7 @@ fn started(libraries: &Libraries) -> Arena {
 }
 
 fn finish<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
-    let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+    let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<TwiceOnly>(), MIN_SEGMENT, thunk, &[]).unwrap();
     loop {
         match machine.run(mc).unwrap() {
             Outcome::Paused => {}
@@ -109,7 +124,7 @@ fn program(arena: &mut Arena, libraries: &Libraries, allowed: Option<&[&str]>, t
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [&session];
         let mut resolver = libraries.resolver(shelf, allowed);
-        let source = Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
+        let source = Source { name: "main", callable: Callable::new(Groups::of::<TwiceOnly>(), &[]), printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver)?;
         assert!(resolver.failed().is_none());
         let mut last = Value::VOID;
@@ -128,7 +143,7 @@ fn loaded(arena: &mut Arena) -> usize {
 /// arena makes with the same keys are not frozen.
 #[test]
 fn a_frozen_table_of_a_library_stays_frozen() {
-    let libraries = Libraries::build(&SchemeLoader, &[&ORIGIN, scheme::library("scheme/error"), scheme::library("scheme/core"), scheme::library("scheme/list")], 64 << 20).unwrap();
+    let libraries = build(&[&ORIGIN, scheme::library("scheme/error"), scheme::library("scheme/core"), scheme::library("scheme/list")]).unwrap();
     let text = "(require lib/origin lib/points scheme/table scheme/error scheme/core scheme/list)
                 (define made (point 1 2))
                 (table-set! made 'x 10)
@@ -146,7 +161,7 @@ fn a_frozen_table_of_a_library_stays_frozen() {
 /// state of a library. An arena does not hold a library that it never requires.
 #[test]
 fn an_arena_loads_a_library_when_its_code_requires_it() {
-    let libraries = Libraries::build(&SchemeLoader, &[&TEXT, &LARGE], 64 << 20).unwrap();
+    let libraries = build(&[&TEXT, &LARGE]).unwrap();
     // A library is built after the libraries that it requires, which join the set by themselves. That includes the libraries of Scheme that are used.
     assert_eq!(libraries.names().collect::<Vec<_>>(), ["scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text", "scheme/vector", "lib/large"]);
 
@@ -198,7 +213,7 @@ fn an_arena_loads_a_library_when_its_code_requires_it() {
 /// The embedder chooses the libraries that an arena's code can require.
 #[test]
 fn code_requires_only_the_libraries_that_it_is_allowed() {
-    let libraries = Libraries::build(&SchemeLoader, &[&TEXT, &LARGE], 64 << 20).unwrap();
+    let libraries = build(&[&TEXT, &LARGE]).unwrap();
     let mut arena = started(&libraries);
     assert!(program(&mut arena, &libraries, Some(&["lib/counter"]), "(require lib/text) (shout \"no\")").is_err());
     // Nothing was loaded.
@@ -207,40 +222,40 @@ fn code_requires_only_the_libraries_that_it_is_allowed() {
     // A name that no library has is not found either.
     assert!(program(&mut arena, &libraries, None, "(require lib/missing) 1").is_err());
     // A set that was built without a library does not have it.
-    let small = Libraries::build(&SchemeLoader, &[&COUNTER], 64 << 20).unwrap();
+    let small = build(&[&COUNTER]).unwrap();
     let mut other = started(&small);
     assert!(program(&mut other, &small, None, "(require lib/large) 1").is_err());
     assert_eq!(program(&mut other, &small, None, "(require lib/counter) (counters-made)").unwrap(), "0");
 }
 
-static FIRST_OF_TWO: Library = Library { name: "lib/first", implicit: &[&SCHEME], files: &[], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&SECOND_OF_TWO] };
-static SECOND_OF_TWO: Library = Library { name: "lib/second", implicit: &[&SCHEME], files: &[], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&FIRST_OF_TWO] };
-static FAILING: Library = Library { name: "lib/failing", implicit: &[&SCHEME], files: &[LibraryFile::scheme("failing.rg", "(car 5)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
-static FAILING_LATER: Library = Library { name: "lib/later", implicit: &[&SCHEME], files: &[LibraryFile::scheme("later.rg", "(define (fail) (car 5))")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
-static UNBOUND: Library = Library { name: "lib/unbound", implicit: &[&SCHEME], files: &[LibraryFile::scheme("unbound.rg", "(define x 1)\n(no-such-procedure x)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
-static OTHER_COUNTER: Library = Library { name: "lib/counter", implicit: &[&SCHEME], files: &[LibraryFile::scheme("other.rg", "(provide one) (define one 1)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static FIRST_OF_TWO: Library = Library { name: "lib/first", implicit: &[&SCHEME], files: &[], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&SECOND_OF_TWO] };
+static SECOND_OF_TWO: Library = Library { name: "lib/second", implicit: &[&SCHEME], files: &[], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&FIRST_OF_TWO] };
+static FAILING: Library = Library { name: "lib/failing", implicit: &[&SCHEME], files: &[LibraryFile::scheme("failing.rg", "(car 5)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static FAILING_LATER: Library = Library { name: "lib/later", implicit: &[&SCHEME], files: &[LibraryFile::scheme("later.rg", "(define (fail) (car 5))")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static UNBOUND: Library = Library { name: "lib/unbound", implicit: &[&SCHEME], files: &[LibraryFile::scheme("unbound.rg", "(define x 1)\n(no-such-procedure x)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static OTHER_COUNTER: Library = Library { name: "lib/counter", implicit: &[&SCHEME], files: &[LibraryFile::scheme("other.rg", "(provide one) (define one 1)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 /// A Scheme library that uses only the forms of the language needs no other library.
-static BARE: Library = Library { name: "lib/bare", implicit: &[], files: &[LibraryFile::scheme("bare.rg", "(provide x) (define x 'bare)")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static BARE: Library = Library { name: "lib/bare", implicit: &[], files: &[LibraryFile::scheme("bare.rg", "(provide x) (define x 'bare)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 
 #[test]
 fn a_set_that_cannot_be_built_says_which_library_is_wrong() {
-    assert!(matches!(Libraries::build(&SchemeLoader, &[&FIRST_OF_TWO], 64 << 20), Err(BuildError::Cycle(_))));
-    assert!(matches!(Libraries::build(&SchemeLoader, &[&COUNTER, &FAILING], 64 << 20), Err(BuildError::Raised { library: "lib/failing", fault: Some(Fault::WrongType) })));
-    assert!(matches!(Libraries::build(&SchemeLoader, &[&UNBOUND], 64 << 20), Err(BuildError::Load { library: "lib/unbound", error: Located { file: Some(0), .. } })));
-    assert!(matches!(Libraries::build(&SchemeLoader, &[&COUNTER, &OTHER_COUNTER], 64 << 20), Err(BuildError::SameName("lib/counter"))));
-    assert_eq!(Libraries::build(&SchemeLoader, &[&BARE], 64 << 20).unwrap().names().collect::<Vec<_>>(), ["lib/bare"]);
+    assert!(matches!(build(&[&FIRST_OF_TWO]), Err(BuildError::Cycle(_))));
+    assert!(matches!(build(&[&COUNTER, &FAILING]), Err(BuildError::Raised { library: "lib/failing", fault: Some(Fault::WrongType) })));
+    assert!(matches!(build(&[&UNBOUND]), Err(BuildError::Load { library: "lib/unbound", error: Located { file: Some(0), .. } })));
+    assert!(matches!(build(&[&COUNTER, &OTHER_COUNTER]), Err(BuildError::SameName("lib/counter"))));
+    assert_eq!(build(&[&BARE]).unwrap().names().collect::<Vec<_>>(), ["lib/bare"]);
     // The same library twice is one library. The libraries that it requires join by themselves.
-    assert_eq!(Libraries::build(&SchemeLoader, &[&COUNTER, &TEXT, &COUNTER], 64 << 20).unwrap().names().collect::<Vec<_>>(), ["scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
+    assert_eq!(build(&[&COUNTER, &TEXT, &COUNTER]).unwrap().names().collect::<Vec<_>>(), ["scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
     // A library that uses all of Scheme without requiring it brings the `scheme` library and the fifteen that it passes on.
-    assert_eq!(Libraries::build(&SchemeLoader, &[&FAILING_LATER], 64 << 20).unwrap().names().count(), 17);
+    assert_eq!(build(&[&FAILING_LATER]).unwrap().names().count(), 17);
 }
 
 /// A library that stands for the base library of another language. It uses no library of Scheme: it calls an intrinsic and a host function itself.
 static OTHER_BASE: Library = Library {
     name: "other/base",
     implicit: &[],
-    files: &[LibraryFile::scheme("base.rg", "(provide add twice) (define (add a b) (rg/intr + a b)) (define (twice n) (rg/host twice n))")],
-    hosts: &HOSTS,
+    files: &[LibraryFile::scheme("base.rg", "(provide add twice) (define (add a b) (rg/intr + a b)) (define (twice n) (rg/intr twice n))")],
+    intrinsics: &[Twice::TABLE],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
 };
@@ -250,7 +265,7 @@ static OTHER_LIBRARY: Library = Library {
     name: "other/math",
     implicit: &[],
     files: &[LibraryFile::scheme("math.rg", "(require other/base) (provide add-twice) (define (add-twice a b) (twice (add a b)))")],
-    hosts: &[],
+    intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&OTHER_BASE],
 };
@@ -259,7 +274,7 @@ static OTHER_LIBRARY: Library = Library {
 /// only those does not hold the libraries of Scheme.
 #[test]
 fn code_that_needs_no_library_of_scheme_loads_none() {
-    let libraries = Libraries::build(&SchemeLoader, &[&OTHER_LIBRARY, &TEXT], 64 << 20).unwrap();
+    let libraries = build(&[&OTHER_LIBRARY, &TEXT]).unwrap();
     assert_eq!(libraries.names().collect::<Vec<_>>(), ["other/base", "other/math", "scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
     let mut arena = started(&libraries);
     arena.collect();
@@ -298,7 +313,7 @@ static LOOPS: Library = Library {
          (define (notes) count)
          (provide while tally)",
     )],
-    hosts: &[],
+    intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
 };
@@ -316,7 +331,7 @@ static REPEAT: Library = Library {
            (syntax-rules (times)
              ((_ count times body ...) (let ((n 0)) (while (< n count) body ... (set! n (step n)))))))",
     )],
-    hosts: &[],
+    intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&LOOPS],
 };
@@ -324,7 +339,7 @@ static REPEAT: Library = Library {
 /// A library's macros are saved in its image. An arena that loads the library can use them, and their output refers to the library's own bindings.
 #[test]
 fn a_librarys_macros_work_from_its_image() {
-    let libraries = Libraries::build(&SchemeLoader, &[&REPEAT], 64 << 20).unwrap();
+    let libraries = build(&[&REPEAT]).unwrap();
     let mut arena = started(&libraries);
     let text = "(require lib/repeat lib/loops scheme)
                 (define (step n) 'mine)
@@ -338,11 +353,14 @@ fn a_librarys_macros_work_from_its_image() {
 }
 
 /// A library whose `match` has a clause that never runs.
-static WARNED: Library = Library { name: "lib/warned", implicit: &[&SCHEME], files: &[LibraryFile::scheme("warned.rg", "(define (f x) (match x [y 1] [_ 2]))")], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static WARNED: Library = Library { name: "lib/warned", implicit: &[&SCHEME], files: &[LibraryFile::scheme("warned.rg", "(define (f x) (match x [y 1] [_ 2]))")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 
 #[test]
 fn a_library_with_warnings_is_built_and_keeps_them() {
-    let libraries = Libraries::build(&SchemeLoader, &[&WARNED], 64 << 20).unwrap();
+    let libraries = build(&[&WARNED]).unwrap();
     let warning = ("lib/warned", "warned.rg:1:30: warning: this clause never runs: a clause before it matches every value".to_string());
     assert_eq!(libraries.warnings(), [warning]);
 }
+
+#[path = "intrinsics.rs"]
+mod intrinsics;

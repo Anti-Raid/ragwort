@@ -6,7 +6,7 @@
 //! Module-variable loads can reuse an earlier value only when every incoming path provides that
 //! value and no intervening operation could assign the variable. A loop's header knows no value,
 //! so each round loads the variable again: a jump can pause the run, and another task can assign
-//! the variable during the pause. Calls, requests, host calls, and
+//! the variable during the pause. Calls, requests, reply intrinsics, and
 //! stores invalidate the relevant facts. For example, the branch in `(if (point? origin) (point-x
 //! origin) 0)` can reuse the test's load of `origin`.
 //!
@@ -15,7 +15,7 @@
 //! `string-length`. A constant argument is compared by its value, and the arguments of a commutative
 //! intrinsic in either order. An intrinsic that reads something a program can change, such as
 //! `vector-ref`, can reuse an earlier call in the same block when nothing between them can write.
-//! See [`Intrinsic::is_stable`].
+//! See [`CoreIntrinsic::is_stable`].
 //!
 //! Repeated loads of a captured variable identify the same captured value, allowing field-read
 //! reuse across those loads. The upvalue loads themselves are not merged: loading costs as much as
@@ -25,8 +25,8 @@
 //! control register pressure.
 
 use ragwort_types::gc::{Mutation, Value};
-use ragwort_vm::objects::{StructType, StructTypeFields};
-use ragwort_vm::{Intrinsic, structs};
+use ragwort_vm_core::objects::{StructType, StructTypeFields};
+use ragwort_vm_core::{CoreIntrinsic, structs};
 
 use crate::hash::HashMap;
 use crate::l5::{End, Flow, Function, Inst, Val};
@@ -42,8 +42,15 @@ enum Fixed {
     Upvalue(u32),
     /// An immutable struct field.
     Field(Val, usize),
-    /// A call of a [`FOLD`](Intrinsic::is_pure_foldable) intrinsic with up to three arguments.
-    Op(Intrinsic, [Option<Arg>; 3]),
+    /// A call of a [`FOLD`](CoreIntrinsic::is_pure_foldable) core intrinsic or intrinsic with up to three arguments.
+    Op(Operation, [Option<Arg>; 3]),
+}
+
+/// The operation of a [`Fixed::Op`]: a core intrinsic, or the numbers of an intrinsic's group and operation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Operation {
+    Core(CoreIntrinsic),
+    Intrinsic(u8, u16),
 }
 
 /// An argument of a [`Fixed::Op`]: a value, or the bits of a constant.
@@ -53,12 +60,12 @@ enum Arg {
     Const(u64),
 }
 
-/// Returns whether `inst` can change what an intrinsic that is not [stable](Intrinsic::is_stable) reads.
+/// Returns whether `inst` can change what an intrinsic that is not [stable](CoreIntrinsic::is_stable) reads.
 pub(crate) fn writes(inst: &Inst<'_, '_>) -> bool {
     match inst {
         Inst::Call { .. } => true,
-        Inst::Prim { prim: Prim::Intrinsic(intrinsic), .. } => !intrinsic.is_reorderable() && !intrinsic.is_pure_foldable(),
-        Inst::Prim { prim: Prim::Request(_) | Prim::Host(_), .. } => true,
+        Inst::Prim { prim: Prim::Slot(..), .. } => false,
+        Inst::Prim { prim, .. } => prim.calls() || (!prim.is_reorderable() && !prim.is_pure_foldable()),
         _ => false,
     }
 }
@@ -78,7 +85,8 @@ enum Step {
 /// equivalent value.
 fn slot_step(slots: &mut Slots, inst: &Inst<'_, '_>) -> Option<(Val, Val)> {
     match inst {
-        Inst::Call { .. } | Inst::Prim { prim: Prim::Request(_) | Prim::Host(_), .. } => slots.clear(),
+        Inst::Call { .. } => slots.clear(),
+        Inst::Prim { prim, .. } if prim.calls() => slots.clear(),
         Inst::Prim { prim: Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, slot), .. } => _ = slots.remove(slot),
         Inst::Prim { dst, prim: Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), .. } => {
             if let Some(&earlier) = slots.get(slot) {
@@ -179,14 +187,14 @@ pub(crate) fn merge<'gc>(mc: &Mutation<'gc>, function: &mut Function<'_, 'gc>, f
         for (i, inst) in function.blocks[block].insts.iter().enumerate() {
             let (dst, read, checks) = match inst {
                 Inst::Upvalue(dst, index) => (*dst, Fixed::Upvalue(*index), false),
-                Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::StructFixedField), args, spread: false } => {
+                Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::StructFixedField), args, spread: false } => {
                     let &[object, field] = args.as_slice() else { continue };
                     let Some(field) = fixnum(&constants, field) else { continue };
                     (*dst, Fixed::Field(of(&loaded, of(&same, object)), field), false)
                 }
                 // A successful typed read identifies the field, but the instruction must remain to perform its type
                 // check.
-                Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::StructRef), args, spread: false } => {
+                Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::StructRef), args, spread: false } => {
                     let &[object, kind, field] = args.as_slice() else { continue };
                     let kind = constants[kind.0 as usize].and_then(|kind| kind.downcast::<StructType>(mc));
                     let Some((kind, field)) = kind.zip(fixnum(&constants, field)) else { continue };
@@ -195,7 +203,7 @@ pub(crate) fn merge<'gc>(mc: &Mutation<'gc>, function: &mut Function<'_, 'gc>, f
                     }
                     (*dst, Fixed::Field(of(&loaded, of(&same, object)), field), true)
                 }
-                Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, spread: false } if intrinsic.is_pure_foldable() && args.len() <= 3 => {
+                Inst::Prim { dst, prim: prim @ (Prim::Core(_) | Prim::Intrinsic(_)), args, spread: false } if prim.is_pure_foldable() && args.len() <= 3 => {
                     let mut keyed = [None; 3];
                     for (slot, &arg) in keyed.iter_mut().zip(args.iter()) {
                         let arg = match constants[arg.0 as usize] {
@@ -204,11 +212,16 @@ pub(crate) fn merge<'gc>(mc: &Mutation<'gc>, function: &mut Function<'_, 'gc>, f
                         };
                         *slot = Some(arg);
                     }
-                    if intrinsic.is_commutative_binary() && args.len() == 2 && keyed[1] < keyed[0] {
+                    let (operation, commutes) = match *prim {
+                        Prim::Intrinsic(intrinsic) => (Operation::Intrinsic(intrinsic.group(), intrinsic.op()), intrinsic.def().is_commutative_binary()),
+                        Prim::Core(intrinsic) => (Operation::Core(intrinsic), intrinsic.is_commutative_binary()),
+                        Prim::Request(_) | Prim::Slot(..) => continue,
+                    };
+                    if commutes && args.len() == 2 && keyed[1] < keyed[0] {
                         keyed.swap(0, 1);
                     }
-                    let read = Fixed::Op(*intrinsic, keyed);
-                    if intrinsic.is_stable() {
+                    let read = Fixed::Op(operation, keyed);
+                    if prim.is_stable() {
                         (*dst, read, false)
                     } else {
                         match changing.get(&read) {

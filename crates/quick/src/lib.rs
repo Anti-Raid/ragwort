@@ -26,7 +26,7 @@ use ragwort_front::ir::Origins;
 use ragwort_front::module::Unit;
 use ragwort_front::{Backend, CompileError, Compiled, Core, Lowered};
 use ragwort_types::gc::{Gc, Mutation, Value};
-use ragwort_vm::objects::Module;
+use ragwort_vm_core::objects::Module;
 
 /// The quick compiler.
 pub struct Quick;

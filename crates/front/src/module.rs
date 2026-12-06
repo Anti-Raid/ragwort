@@ -23,14 +23,14 @@ use ragwort_types::wire::{Malformed, Reader, Writer, mix, shape_of};
 use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Keyword, Symbol, Symbols};
 use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
-use ragwort_vm::objects::{Module, ModuleFields};
-use ragwort_vm::{HostDef, Intrinsic, PrinterDef, Request};
+use ragwort_vm_core::objects::{Module, ModuleFields};
+use ragwort_vm_core::{CoreIntrinsic, PrinterDef, Request};
 
 use crate::ir::Sites;
 use crate::ir::l0::{Fun, Id, L0, Node, Span};
 use crate::keyword::{self, CallShape};
 use crate::structs::{self, Call, Declared, Member};
-use crate::{Backend, CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var, compile_in};
+use crate::{Backend, Callable, CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var, compile_in};
 
 /// Maximum number of AST nodes permitted in the body of an inlined export.
 const MAX_INLINE: usize = 48;
@@ -232,7 +232,7 @@ pub struct StructDef {
 
 /// Retrieves the compiled [`Interface`] of `module`, if compilation has completed.
 pub fn interface<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, Module>) -> Option<&'gc Interface> {
-    ragwort_vm::module::interface(mc, module)
+    ragwort_vm_core::module::interface(mc, module)
 }
 
 /// Resolves imported module names to compiled [`Module`] instances.
@@ -334,7 +334,7 @@ impl<'gc> Import<'gc> {
         if self.export.mutable {
             let index = Value::fixnum(i64::from(slot)).expect("slots are fixnums");
             let read = vec![Core::Quote(Value::object(mc, self.module)), Core::Quote(index)];
-            return Ok(Core::Intrinsic(Prim::Intrinsic(Intrinsic::ModuleRef), read, None));
+            return Ok(Core::Intrinsic(Prim::Core(CoreIntrinsic::ModuleRef), read, None));
         }
         self.variable(mc, slot).map(Core::Quote).ok_or(Unusable::Uninitialized)
     }
@@ -824,7 +824,7 @@ impl Inline {
     }
 
     /// Constructs an [`Inline`] template for a procedure with `params` parameters that delegates directly to `intrinsic` with `operands` (e.g. struct getters/setters/constructors).
-    pub fn of_call(intrinsic: Intrinsic, params: u32, operands: &[Operand]) -> Self {
+    pub fn of_call(intrinsic: CoreIntrinsic, params: u32, operands: &[Operand]) -> Self {
         fn operand(operand: &Operand) -> Template {
             match *operand {
                 Operand::Param(param) => Template::Param(param),
@@ -832,7 +832,7 @@ impl Inline {
                 Operand::Index(index) => Template::Immediate(Value::fixnum(i64::from(index)).and_then(Value::immediate).expect("an index is a fixnum")),
             }
         }
-        let body = Template::Prim(Prim::Intrinsic(intrinsic), operands.iter().map(operand).collect(), 0);
+        let body = Template::Prim(Prim::Core(intrinsic), operands.iter().map(operand).collect(), 0);
         Self::of_clauses(vec![InlineClause::new(params, 0, false, 0, Some(body))])
     }
 
@@ -955,7 +955,7 @@ impl InlineClause {
                 }
                 let mut list = target.quote(Value::NULL);
                 for item in items.into_iter().rev() {
-                    list = target.prim(Prim::Intrinsic(Intrinsic::Cons), vec![item, list]);
+                    list = target.prim(Prim::Core(CoreIntrinsic::Cons), vec![item, list]);
                 }
                 // An empty list is a constant, which is copied to each use.
                 if self.linear || list_uses == 1 || target.is_constant(&list) {
@@ -1001,15 +1001,6 @@ impl<E> Arg<E> {
     }
 }
 
-/// Checks whether the primitive `prim` accepts an argument count of `count`.
-fn takes(prim: Prim, count: usize) -> bool {
-    match prim {
-        Prim::Intrinsic(intrinsic) => intrinsic.arity().is_none_or(|arity| usize::from(arity) == count),
-        Prim::Request(request) => request.takes(count),
-        Prim::Host(host) => host.takes(count),
-        Prim::Slot(op, _) => op.arity() == count,
-    }
-}
 
 impl Template {
     /// Converts node `id` of `tree` into a `Template`. `params` are the lambda's parameters, and `locals` are the variables bound so far. Returns `None` if the node cannot be part of a template, or if the template would exceed the remaining size budget `left`.
@@ -1021,7 +1012,7 @@ impl Template {
             return Self::of(tree, call, params, locals, left, lines, plain);
         }
         lines.note(tree.site(id));
-        // Host functions are transitively propagated into the host table of any requiring module, so they may be safely inlined.
+        // Intrinsic operations are the same in every module of a machine, so calls of them may be inlined.
         fn closed(prim: Prim) -> bool {
             !matches!(prim, Prim::Slot(..))
         }
@@ -1308,7 +1299,7 @@ impl Template {
             Self::Guard(_, _, parts) => of(&parts[..], rest, count),
             Self::Prim(_, args, _) | Self::Call(args, _) => of(args, rest, count),
             Self::Apply(prim, args, _) => match args.split_last() {
-                Some((Self::Param(param), fixed)) if *param == rest => usize::from(!takes(*prim, fixed.len() + count)) + of(fixed, rest, count),
+                Some((Self::Param(param), fixed)) if *param == rest => usize::from(!prim.takes(fixed.len() + count)) + of(fixed, rest, count),
                 _ => of(args, rest, count),
             },
         }
@@ -1377,7 +1368,7 @@ impl Template {
                 Some((Self::Param(param), fixed)) if *param == rest && cx.rest.is_some() => {
                     let count = cx.rest.as_ref().map_or(0, |extras| extras.len());
                     let mut all: Vec<T::Expr> = fixed.iter().map(|arg| arg.build(target, cx, rest)).collect();
-                    if takes(*prim, all.len() + count) {
+                    if prim.takes(all.len() + count) {
                         for arg in cx.rest.iter_mut().flatten() {
                             all.push(arg.take(target));
                         }
@@ -1571,12 +1562,11 @@ pub enum Provide<'gc> {
 /// ```text
 /// let mut locals = Locals::default();
 /// let items = forms.map(|form| lower(&mut locals, form));
-/// Description { name, hosts, locals, items }.build(mc, resolver, backend)
+/// Description { name, locals, items }.build(mc, resolver, backend)
 /// ```
 pub struct Description<'gc> {
     /// The module's name, a symbol.
     pub name: Value<'gc>,
-    pub hosts: &'static [HostDef],
     /// The allocator that produced the local variables and lambda IDs used in `items`.
     pub locals: Locals<'gc>,
     pub items: Vec<Item<'gc>>,
@@ -1605,7 +1595,7 @@ impl<'gc> From<(ModuleError, SyntaxSpan<'gc>)> for BuildError<'gc> {
 impl<'gc> Description<'gc> {
     /// Builds the module. `resolver` finds the modules that it requires, and `backend` compiles its forms. Returns the module and the thunks of its forms, in order. Running the thunks in order initializes the module.
     pub fn build(self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, backend: &'static dyn Backend) -> Result<Loaded<'gc>, BuildError<'gc>> {
-        let mut builder = ModuleBuilder::new(self.name, self.hosts, backend);
+        let mut builder = ModuleBuilder::new(self.name, backend);
         builder.locals = self.locals;
         fn index(position: usize) -> Result<u32, CompileError> {
             u32::try_from(position).map_err(|_| CompileError::OutOfMemory)
@@ -1762,12 +1752,13 @@ struct Reached<'gc> {
 /// to publish the module's [`Interface`].
 pub struct ModuleBuilder<'gc> {
     name: Value<'gc>,
-    hosts: &'static [HostDef],
+    /// The intrinsic groups that the code names. See [`ModuleBuilder::set_callable`].
+    callable: Callable,
     /// Compiles each form once it is lowered.
     backend: &'static dyn Backend,
     /// The printer for the module's interpolated strings. `None` if the module has none.
     printer: Option<&'static PrinterDef>,
-    /// The [`Printer`](ragwort_vm::objects::Printer) object of `printer`, once an interpolated string has asked for it. The module's
+    /// The [`Printer`](ragwort_vm_core::objects::Printer) object of `printer`, once an interpolated string has asked for it. The module's
     /// interpolated strings share it.
     printer_object: Option<Value<'gc>>,
     /// The module's token, once a struct type or a `p.x` has asked for it. See [`ModuleBuilder::owner`].
@@ -1853,11 +1844,11 @@ pub struct FrozenTable<'gc> {
 }
 
 impl<'gc> ModuleBuilder<'gc> {
-    /// Creates a new `ModuleBuilder` for a module named `name` with host function bindings `hosts`.
-    pub fn new(name: Value<'gc>, hosts: &'static [HostDef], backend: &'static dyn Backend) -> Self {
+    /// Creates a new `ModuleBuilder` for a module named `name`.
+    pub fn new(name: Value<'gc>, backend: &'static dyn Backend) -> Self {
         Self {
             name,
-            hosts,
+            callable: Callable::default(),
             backend,
             printer: None,
             printer_object: None,
@@ -1954,8 +1945,14 @@ impl<'gc> ModuleBuilder<'gc> {
         self.name
     }
 
-    pub fn hosts(&self) -> &'static [HostDef] {
-        self.hosts
+    /// Sets the intrinsic groups that the module's code names and the groups of the machine that runs it. By default there are none.
+    pub fn set_callable(&mut self, callable: Callable) {
+        self.callable = callable;
+    }
+
+    /// Returns the intrinsic groups that the module's code names. See [`ModuleBuilder::set_callable`].
+    pub fn callable(&self) -> Callable {
+        self.callable
     }
 
     /// Sets the printer that the module's interpolated strings write values with. `None` means none: then every part must be a string.
@@ -1964,13 +1961,13 @@ impl<'gc> ModuleBuilder<'gc> {
     }
 
     /// Returns the value that the module's interpolated strings pass as their printer: a
-    /// [`Printer`](ragwort_vm::objects::Printer) object, or `#f` if the module has no printer.
+    /// [`Printer`](ragwort_vm_core::objects::Printer) object, or `#f` if the module has no printer.
     pub fn printer(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, OutOfMemory> {
         let Some(printer) = self.printer else { return Ok(Value::FALSE) };
         if let Some(object) = self.printer_object {
             return Ok(object);
         }
-        let object = ragwort_vm::printer::new(mc, printer)?;
+        let object = ragwort_vm_core::printer::new(mc, printer)?;
         self.printer_object = Some(object);
         Ok(object)
     }
@@ -2265,28 +2262,9 @@ impl<'gc> ModuleBuilder<'gc> {
         self.bindings.get(&key).copied().or_else(|| self.implicit.get(&key).copied().map(Binding::Import))
     }
 
-    /// Allocates and initializes the runtime [`Module`] once all definitions are declared. Combines the module's own host functions
-    /// with all host functions transitively required by imported modules, ensuring host calls in inlined functions resolve correctly.
+    /// Allocates and initializes the runtime [`Module`] once all definitions are declared.
     pub fn start(&mut self, mc: &Mutation<'gc>) -> Result<Gc<'gc, Module>, OutOfMemory> {
-        let mut hosts: Vec<&'static HostDef> = self.hosts.iter().collect();
-        let imported = self.bindings.values().filter_map(|binding| if let Binding::Import(import) = binding {
-            Some(import)
-        } else {
-            None
-        }).chain(self.implicit.values());
-        let mut seen = Vec::new();
-        for import in imported {
-            if seen.contains(&import.module) {
-                continue;
-            }
-            seen.push(import.module);
-            for &def in import.module.hosts(mc).map_or(&[][..], |defs| &defs[..]) {
-                if !hosts.contains(&def) {
-                    hosts.push(def);
-                }
-            }
-        }
-        let module = ragwort_vm::module::new(mc, self.name, &self.names, hosts)?;
+        let module = ragwort_vm_core::module::new(mc, self.name, &self.names)?;
         for &(held, holder) in &self.holders {
             module.items(mc).set(mc, holder as usize, Value::object(mc, held));
         }
@@ -2664,7 +2642,7 @@ impl<'gc> ModuleBuilder<'gc> {
             };
             hidden.insert(slot, (self.text(mc, slot).into(), export));
         }
-        ragwort_vm::module::set_interface(mc, module, Interface { exports, locals, forwards, hidden })?;
+        ragwort_vm_core::module::set_interface(mc, module, Interface { exports, locals, forwards, hidden })?;
         Ok(module)
     }
 }

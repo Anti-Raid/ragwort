@@ -12,7 +12,7 @@
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::symbol::Keyword;
-use ragwort_vm::{Intrinsic, Request};
+use ragwort_vm_core::{CoreIntrinsic, Request};
 
 use crate::hash::{HashMap, HashSet};
 use crate::ir::Supply;
@@ -254,7 +254,7 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
             let Some(default) = formal.default else { continue };
             let operands = [self.tree.add(Node::Ref(raw)), self.tree.add(Node::Quote(Value::UNSUPPLIED))];
             let operands = self.tree.list(operands);
-            let missing = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Eq), operands));
+            let missing = self.tree.add(Node::Intrinsic(Prim::Core(CoreIntrinsic::Eq), operands));
             let given = self.tree.add(Node::Ref(raw));
             let value = self.tree.add(Node::If(missing, default, given));
             let binds = self.tree.list([(var, value)]);
@@ -325,7 +325,7 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
         let (all, required) = (Node::Quote(pairs.list(&all)?), Node::Quote(pairs.list(&required)?));
         let parts = [plain, self.read(core), self.tree.add(all), self.tree.add(required)];
         let parts = self.tree.list(parts);
-        Ok(self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeKeywordProcedure), parts)))
+        Ok(self.tree.add(Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeKeywordProcedure), parts)))
     }
 
     /// Builds a read of `place`.
@@ -451,7 +451,7 @@ impl<'id, 'gc> Params<'_, 'id, 'gc> {
                     let &(_, var) = keyword_vars.iter().find(|&&(given, _)| given == *keyword).expect("a keyword the call gives");
                     let pair = [self.tree.add(Node::Ref(var)), values];
                     let pair = self.tree.list(pair);
-                    values = self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Cons), pair));
+                    values = self.tree.add(Node::Intrinsic(Prim::Core(CoreIntrinsic::Cons), pair));
                 }
                 let keywords = Node::Quote(Pairs::new(mc).list(&keywords)?);
                 let mut all = vec![self.tree.add(Node::Ref(procedure)), self.tree.add(keywords), values];

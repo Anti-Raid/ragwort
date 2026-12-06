@@ -1,33 +1,28 @@
 //! Ragwort's virtual machine: executes register-based bytecode using segmented stacks allocated in the garbage-collected arena.
+//!
+//! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 
-mod coroutine;
 mod debug;
-mod equal;
-pub mod image;
-pub mod frame;
-mod intrinsic;
 pub mod keyword;
 mod machine;
-pub mod module;
-pub mod objects;
-mod op;
 mod passed;
-pub mod printer;
-mod prompts;
-pub mod report;
-pub mod structs;
-mod request;
+mod requests;
 mod run;
-mod segments;
-mod syntax;
-pub mod syntax_case;
+mod step;
+mod switch;
 mod wind;
 
-pub use frame::ExpectedArity;
+pub use ragwort_vm_core::{intrinsics, frame, image, module, objects, printer, simplify, structs, syntax_case};
+use ragwort_vm_core::{core_intrinsic, equal, op};
+
+pub use ragwort_vm_core::{IntrinsicKind, IntrinsicOp, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
+pub use ragwort_vm_core::{Capture, Clause, Clauses, Compare, Context, Control, Fault, Fuel, GuardRange, Op};
+pub use ragwort_vm_core::{Deferred, ExpectedArity, HostArgs, HostContext, CoreIntrinsic, PrinterDef, Reply, Request};
+pub use ragwort_vm_state::report;
+use ragwort_vm_state::{coroutine, prompts, segments};
 pub use segments::CHUNK;
-pub use intrinsic::{Intrinsic, is_procedure};
-pub use machine::{MIN_SEGMENT, Machine, Outcome, SEGMENT};
-pub use module::{Deferred, HostArgs, HostContext, HostDef, HostFn, Purity, Reply};
-pub use op::{Capture, Clause, Clauses, Compare, Context, Control, Fault, Fuel, GuardRange, Op};
-pub use printer::PrinterDef;
-pub use request::Request;
+pub use ragwort_intrinsics::Run;
+pub use ragwort_vm_core::is_procedure;
+pub use machine::{Machine, Runs};
+pub use ragwort_intrinsics::{STANDARD, Standard};
+pub use ragwort_vm_core::{MIN_SEGMENT, MakeRunner, Outcome, Runner, SEGMENT};

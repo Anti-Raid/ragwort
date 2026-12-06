@@ -14,7 +14,7 @@ pub mod libraries;
 #[path = "tests/modules.rs"]
 mod tests;
 
-use ragwort_front::{Backend, CompileError};
+use ragwort_front::{Backend, Callable, CompileError};
 use ragwort_front::module::{Loaded, NoModules, Resolver};
 use ragwort_types::gc::Value;
 use ragwort_reader_scheme::{ReadError, Reading};
@@ -23,7 +23,7 @@ use ragwort_scheme::{ExpandError, Expander, Top};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::{HostDef, PrinterDef};
+use ragwort_vm::PrinterDef;
 use ragwort_vm::objects::Module;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,7 +124,7 @@ pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'
 /// A module to build.
 ///
 /// - `name`: the module's name.
-/// - `hosts`: the host functions that its code can call with `rg/host`.
+/// - `callable`: the intrinsic groups that its code names with `rg/intr`, and the groups of the machine that runs it.
 /// - `printer`: the printer that writes the values in its interpolated strings, such as `ragwort_printer_scheme::PRINTER`. With `None`,
 ///   every value in one must be a string.
 /// - `files`: its files, in order.
@@ -133,7 +133,7 @@ pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'
 ///   requires shadow all of them.
 pub struct Source<'a, 'gc> {
     pub name: &'a str,
-    pub hosts: &'static [HostDef],
+    pub callable: Callable,
     pub printer: Option<&'static PrinterDef>,
     pub files: &'a [&'a SyntaxSession],
     pub implicit: &'a [Gc<'gc, Module>],
@@ -191,7 +191,8 @@ fn load_from<'gc>(
     backend: &'static dyn Backend,
     at: &mut Option<usize>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, source.name, source.hosts, source.printer, source.implicit, backend)?;
+    let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, backend, ragwort_vm::Runs::boxed)?;
+    expander.builder().set_callable(source.callable);
     let mut forms: Vec<(usize, Top)> = Vec::new();
     let mut tops = Vec::new();
     for (file_index, session) in source.files.iter().enumerate() {

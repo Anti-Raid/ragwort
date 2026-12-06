@@ -19,10 +19,10 @@ use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_types::string::Strings;
 use ragwort_types::table::Tables;
 use ragwort_types::vector::Vectors;
-use ragwort_vm::frame::{self, ARGS, MAX_PARAMS, Shape};
-use ragwort_vm::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
-use ragwort_vm::report::{Line, Scope, Table};
-use ragwort_vm::{Capture, Clause, Clauses, Compare, GuardRange, HostDef, Intrinsic, Op, Request};
+use ragwort_vm_core::frame::{self, ARGS, MAX_PARAMS, Shape};
+use ragwort_vm_core::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
+use ragwort_vm_core::positions::{Line, Scope, Table};
+use ragwort_vm_core::{Capture, Clause, Clauses, Compare, GuardRange, CoreIntrinsic, Op, Request};
 
 use crate::allocate::{self, LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
@@ -84,7 +84,7 @@ struct Pending {
 /// Compilation context holding the constant pool and bytecode generated during module code emission.
 struct Module<'a, 'gc> {
     mc: &'a Mutation<'gc>,
-    /// The owning runtime module whose imported variables and host function tables are accessed.
+    /// The owning runtime module whose imported variables are accessed.
     owner: Option<Gc<'gc, objects::Module>>,
     names: &'a Origins<'gc>,
     /// The position table rows of every function emitted so far. The rows refer to sources and procedure names by index into `items`.
@@ -143,13 +143,6 @@ impl<'a, 'gc> Module<'a, 'gc> {
         let index = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
         self.constants.push(table.value(mc));
         Ok(index)
-    }
-
-    /// Returns the index of host function `def` in the host table of the owning module. Returns `CompileError::UnknownHost` if the table does not contain `def`.
-    fn host(&self, def: &'static HostDef) -> Result<u32, CompileError> {
-        let hosts = self.owner.and_then(|module| module.hosts(self.mc)).map_or(&[][..], |table| &table[..]);
-        let i = hosts.iter().position(|&host| host == def).ok_or(CompileError::UnknownHost(def))?;
-        u32::try_from(i).map_err(|_| CompileError::TooManyConstants)
     }
 
     /// Allocates a constant pool slot for deferred compilation of `function` (or a constant closure if `closure` is true).
@@ -388,7 +381,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
             let offset = i32::try_from(starts[to.0 as usize] as isize - (at as isize + 1)).expect("functions are shorter than 2^31 ops");
             match &mut ops[at] {
                 Op::Jump { offset: jump } | Op::JumpIfFalse { offset: jump, .. } => *jump = offset,
-                Op::BranchIntrinsic1 { offset: jump, .. } | Op::BranchIntrinsic2 { offset: jump, .. } | Op::BranchCmp { offset: jump, .. } | Op::BranchCmpImm { offset: jump, .. } | Op::LoopNext { offset: jump, .. } | Op::LoopNextImm { offset: jump, .. } => match i16::try_from(offset) {
+                Op::BranchCore1 { offset: jump, .. } | Op::BranchCore2 { offset: jump, .. } | Op::BranchCmp { offset: jump, .. } | Op::BranchCmpImm { offset: jump, .. } | Op::LoopNext { offset: jump, .. } | Op::LoopNextImm { offset: jump, .. } => match i16::try_from(offset) {
                     Ok(offset) => *jump = offset,
                     Err(_) => return Ok(false),
                 },
@@ -670,16 +663,16 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         Ok(())
     }
 
-    /// Emits an intrinsic, request or host call in its general form.
+    /// Emits a core intrinsic, request or intrinsic call in its general form.
     fn prim(&mut self, dst: Val, prim: Prim, args: &[Val], spread: bool, base: u8) -> Result<(), CompileError> {
         // `winders` has an instruction of its own, because a guard reads it.
-        if !spread && args.is_empty() && prim == Prim::Intrinsic(Intrinsic::Winders) {
+        if !spread && args.is_empty() && prim == Prim::Core(CoreIntrinsic::Winders) {
             let target = self.target(dst);
             self.ops.push(Op::LoadWinders { dst: target });
             self.store(dst);
             return Ok(());
         }
-        if !spread && let Prim::Intrinsic(intrinsic) = prim {
+        if !spread && let Prim::Core(intrinsic) = prim {
             // An intrinsic with up to three arguments reads them from any registers.
             let op = match *args {
                 [a0] => Some((self.read(a0, 0), 0, 0)),
@@ -692,19 +685,31 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.ops.push(match args.len() {
                     1 => Op::intrinsic1(target, first, intrinsic),
                     2 => Op::intrinsic2(target, first, second, intrinsic),
-                    _ => Op::CallIntrinsic3 { dst: target, a: first, b: second, c: third, intrinsic },
+                    _ => Op::CallCore3 { dst: target, a: first, b: second, c: third, intrinsic },
                 });
                 self.store(dst);
                 return Ok(());
             }
         }
-        let host = if let Prim::Host(def) = prim {
-            Some(self.module.host(def)?)
-        } else {
-            None
-        };
+        if !spread && let Prim::Intrinsic(intrinsic) = prim
+            && !intrinsic.def().calls()
+            && let [first, ref rest @ ..] = *args
+            && rest.len() <= 1
+        {
+            // A value intrinsic with one or two arguments reads them from any registers.
+            let (group, operation) = (intrinsic.group(), intrinsic.op());
+            let first = self.read(first, 0);
+            let second = rest.first().map(|&second| self.read(second, 1));
+            let target = self.target(dst);
+            self.ops.push(match second {
+                None => Op::Intrinsic1 { dst: target, a: first, group, operation },
+                Some(second) => Op::Intrinsic2 { dst: target, a: first, b: second, group, operation },
+            });
+            self.store(dst);
+            return Ok(());
+        }
         let count = args.len() as u8;
-        let staged = self.stage(base, None, args, matches!(prim, Prim::Intrinsic(_)));
+        let staged = self.stage(base, None, args, !prim.calls());
         // A `collect` is a call whose values are loaded as a list.
         if let (Prim::Request(Request::Collect), false, Some(base)) = (prim, spread, staged) {
             self.ops.push(Op::Call { base, args: count - 1 });
@@ -721,16 +726,21 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.ops.push(Op::Call { base: base + 1, args: count - 2 });
                 Op::CallReceived { base }
             }
-            (Prim::Intrinsic(intrinsic), false, Some(base)) => Op::CallIntrinsic { base, args: count, intrinsic },
-            (Prim::Intrinsic(intrinsic), true, Some(base)) => Op::ApplyIntrinsic { base, args: count, intrinsic },
-            (Prim::Intrinsic(intrinsic), _, None) => Op::ApplyIntrinsic { base: self.spread(args, spread), args: 1, intrinsic },
+            (Prim::Core(intrinsic), false, Some(base)) => Op::CallCore { base, args: count, intrinsic },
+            (Prim::Core(intrinsic), true, Some(base)) => Op::ApplyCore { base, args: count, intrinsic },
+            (Prim::Core(intrinsic), _, None) => Op::ApplyCore { base: self.spread(args, spread), args: 1, intrinsic },
             (Prim::Request(request), false, Some(base)) => Op::CallRequest { base, args: count, request },
             (Prim::Request(request), true, Some(base)) => Op::ApplyRequest { base, args: count, request },
             (Prim::Request(request), _, None) => Op::ApplyRequest { base: self.spread(args, spread), args: 1, request },
-            (Prim::Host(_), false, Some(base)) => Op::CallHost { base, args: count, host: host.expect("looked up") },
-            (Prim::Host(_), false, None) => return Err(CompileError::TooManyArguments),
-            (Prim::Host(_) | Prim::Slot(..), true, _) | (Prim::Slot(..), false, _) => {
-                unreachable!("lowering spreads no host function, and a slot access has its own instruction form")
+            (Prim::Intrinsic(intrinsic), false, Some(base)) if intrinsic.def().calls() => Op::CallIntrinsic { base, args: count, group: intrinsic.group(), operation: intrinsic.op() },
+            (Prim::Intrinsic(intrinsic), false, Some(base)) => Op::Intrinsic { base, args: count, group: intrinsic.group(), operation: intrinsic.op() },
+            (Prim::Intrinsic(intrinsic), true, Some(base)) if !intrinsic.def().calls() => Op::ApplyIntrinsic { base, args: count, group: intrinsic.group(), operation: intrinsic.op() },
+            (Prim::Intrinsic(intrinsic), _, None) if !intrinsic.def().calls() => {
+                Op::ApplyIntrinsic { base: self.spread(args, spread), args: 1, group: intrinsic.group(), operation: intrinsic.op() }
+            }
+            (Prim::Intrinsic(_), false, None) => return Err(CompileError::TooManyArguments),
+            (Prim::Intrinsic(_) | Prim::Slot(..), true, _) | (Prim::Slot(..), false, _) => {
+                unreachable!("lowering spreads no reply intrinsic, and a slot access has its own instruction form")
             }
         };
         self.ops.push(op);
@@ -915,12 +925,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 let alone = self.ops.len() == self.fence;
                 let op = match (args, imm) {
                     (&[a0], Some((compare, imm))) => Op::BranchCmpImm { a: self.read(a0, 0), imm, compare, branch_if, offset: 0 },
-                    (&[a0], None) => Op::BranchIntrinsic1 { a: self.read(a0, 0), intrinsic, branch_if, offset: 0 },
+                    (&[a0], None) => Op::BranchCore1 { a: self.read(a0, 0), intrinsic, branch_if, offset: 0 },
                     (&[a0, a1], _) => {
                         let (left, right) = (self.read(a0, 0), self.read(a1, 1));
                         match Compare::of(intrinsic) {
                             Some(compare) => Op::BranchCmp { a: left, b: right, compare, branch_if, offset: 0 },
-                            None => Op::BranchIntrinsic2 { a: left, b: right, intrinsic, branch_if, offset: 0 },
+                            None => Op::BranchCore2 { a: left, b: right, intrinsic, branch_if, offset: 0 },
                         }
                     }
                     _ => unreachable!("a fused test takes 1 or 2 arguments"),
@@ -957,12 +967,11 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                     }
                 }
             }
-            End::TailPrim { prim: Prim::Host(def), args, .. } => {
-                let host = self.module.host(def)?;
+            End::TailPrim { prim: Prim::Intrinsic(intrinsic), args, .. } => {
                 let base = self.stage(self.places.first, None, args, false).ok_or(CompileError::TooManyArguments)?;
-                self.ops.push(Op::TailCallHost { base, args: args.len() as u8, host });
+                self.ops.push(Op::TailCallIntrinsic { base, args: args.len() as u8, group: intrinsic.group(), operation: intrinsic.op() });
             }
-            End::TailPrim { .. } => unreachable!("only requests and host calls are tail ends"),
+            End::TailPrim { .. } => unreachable!("only requests and reply intrinsics are tail ends"),
         }
         Ok(())
     }
@@ -972,7 +981,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         let count = args.len() as u8;
         let first = self.places.first;
         // `values` in tail position returns its arguments as values. With one argument, this is an ordinary return.
-        if prim == Prim::Intrinsic(Intrinsic::Values) {
+        if prim == Prim::Core(CoreIntrinsic::Values) {
             let op = match (self.stage(first, None, args, true), spread) {
                 (Some(base), false) => Op::ReturnValues { src: base, count },
                 (Some(base), true) => Op::ReturnSpread { base, args: count },
@@ -982,10 +991,11 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             return;
         }
         match (prim, self.stage(first, None, args, true)) {
-            (Prim::Intrinsic(intrinsic), Some(base)) => self.ops.push(Op::TailCallIntrinsic { base, args: count, intrinsic }),
-            (Prim::Intrinsic(intrinsic), None) => {
+            (Prim::Core(intrinsic), Some(base)) => self.ops.push(Op::TailCallCore { base, args: count, intrinsic }),
+            (Prim::Intrinsic(intrinsic), Some(base)) => self.ops.push(Op::TailIntrinsic { base, args: count, group: intrinsic.group(), operation: intrinsic.op() }),
+            (Prim::Core(intrinsic), None) => {
                 let base = self.list(args, None);
-                self.ops.extend([Op::ApplyIntrinsic { base, args: 1, intrinsic }, Op::ReturnReceived]);
+                self.ops.extend([Op::ApplyCore { base, args: 1, intrinsic }, Op::ReturnReceived]);
             }
             _ => unreachable!("only intrinsics return their own values"),
         }
@@ -1000,7 +1010,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             (tested.target, tested.fall)
         } else {
             // The copy jumps where the branch falls through, so it tests the opposite way.
-            if let Op::BranchIntrinsic1 { branch_if, .. } | Op::BranchIntrinsic2 { branch_if, .. } | Op::BranchCmp { branch_if, .. } | Op::BranchCmpImm { branch_if, .. } = &mut back {
+            if let Op::BranchCore1 { branch_if, .. } | Op::BranchCore2 { branch_if, .. } | Op::BranchCmp { branch_if, .. } | Op::BranchCmpImm { branch_if, .. } = &mut back {
                 *branch_if = !*branch_if;
             }
             (tested.fall, tested.target)
@@ -1096,7 +1106,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         }
         for &value in vals.iter().rev() {
             self.mov(Loc::Reg(SCRATCH), self.loc(value));
-            self.ops.push(Op::CallIntrinsic2 { dst: list, a: SCRATCH, b: list, intrinsic: Intrinsic::Cons });
+            self.ops.push(Op::CallCore2 { dst: list, a: SCRATCH, b: list, intrinsic: CoreIntrinsic::Cons });
         }
         list
     }

@@ -1,6 +1,6 @@
 //! Libraries: modules that are built once and shared by many arenas.
 //!
-//! A [`Library`] describes a module in the program's own code: its name, its source files and the host functions that it calls. A
+//! A [`Library`] describes a module in the program's own code: its name, its source files and the intrinsic groups that it calls. A
 //! [`Libraries`] is a set of libraries that has been built. An arena that starts from the set gets a library when it first needs it,
 //! and pays nothing for a library that it never needs.
 //!
@@ -8,10 +8,10 @@
 //! `ragwort-modules-core` has one for the files of every language.
 //!
 //! ```text
-//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
 //! // Once, when the program starts:
-//! let libraries = Libraries::build(&SchemeLoader, &[&QUEUE], 64 << 20)?;
+//! let libraries = Libraries::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::Runs::boxed)?;
 //! // In each new arena:
 //! let shelf = arena.mutate(|mc| libraries.start(mc))?;
 //! // To compile code in the arena: a resolver that loads what the code requires.
@@ -49,11 +49,12 @@ use ragwort_types::gc::image::{Exports, Known, SaveError};
 use ragwort_types::gc::{Arena, Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::vector::{ImmutableVector, Vector, Vectors};
-use ragwort_vm::objects::{Condition, ConditionFields, Module};
-use ragwort_vm::{Fault, HostDef, Machine, Outcome, PrinterDef, SEGMENT};
+use ragwort_vm_core::objects::{Condition, ConditionFields, Module};
+use ragwort_vm_core::{IntrinsicTable, Fault, Groups, MakeRunner, Outcome, PrinterDef, SEGMENT};
 
 use crate::image::{self, ImageError, Template};
 use crate::module::{Loaded, Resolver};
+use crate::Callable;
 
 /// A module of the program's own that arenas share. See the [module docs](self). `F` describes one source file. The [`Load`] that
 /// builds the library reads it.
@@ -62,7 +63,7 @@ use crate::module::{Loaded, Resolver};
 /// - `implicit`: the libraries that its code uses without requiring them, in order. An export of a later one shadows the same name from an earlier
 ///   one. They are built before it, and are part of every set that it is part of.
 /// - `files`: its files, in order. They make up one body.
-/// - `hosts`: the host functions that its code can call.
+/// - `intrinsics`: the intrinsic groups whose operations its code names with `rg/intr`. The machine that builds the set must have them.
 /// - `printer`: the printer that writes the values in its interpolated strings.
 /// - `requires`: the libraries that its code requires. They are built before it, and are part of every set that it is part of.
 #[derive(Debug)]
@@ -70,7 +71,7 @@ pub struct Library<F: 'static> {
     pub name: &'static str,
     pub implicit: &'static [&'static Library<F>],
     pub files: &'static [F],
-    pub hosts: &'static [HostDef],
+    pub intrinsics: &'static [&'static IntrinsicTable],
     pub printer: Option<&'static PrinterDef>,
     pub requires: &'static [&'static Library<F>],
 }
@@ -92,13 +93,15 @@ pub trait Load {
     /// The build that the images of the libraries belong to. See [`image::stamp`].
     const BUILD: &'static str;
 
-    /// Builds the module of `library` and compiles its forms. Names are interned in `symbols`. `implicit` holds the modules of
-    /// [`Library::implicit`], in order. `resolver` finds the libraries that the code requires.
+    /// Builds the module of `library` and compiles its forms. Names are interned in `symbols`. `callable` holds the intrinsic groups of
+    /// [`Library::intrinsics`] and of the machine that runs the code. `implicit` holds the modules of [`Library::implicit`], in order.
+    /// `resolver` finds the libraries that the code requires.
     fn load<'gc>(
         &self,
         mc: &Mutation<'gc>,
         symbols: Symbols<'gc>,
         library: &'static Library<Self::File>,
+        callable: Callable,
         implicit: &[Gc<'gc, Module>],
         resolver: &mut dyn Resolver<'gc>,
     ) -> Result<Loaded<'gc>, Self::Error>;
@@ -164,10 +167,15 @@ const ROOTS: usize = 4;
 impl Libraries {
     /// Builds the libraries in `libraries`, their bases and the libraries that they require, in an arena with a limit of `limit`
     /// bytes that is dropped afterwards. Each library is built and run once, after the libraries that it uses. `loader` compiles the
-    /// files of each one.
-    pub fn build<L: Load>(loader: &L, libraries: &[&'static Library<L::File>], limit: usize) -> Result<Self, BuildError<L::Error>> {
+    /// files of each one. The code runs in machines with the standard groups, which `runner` makes.
+    pub fn build<L: Load>(loader: &L, libraries: &[&'static Library<L::File>], limit: usize, runner: MakeRunner) -> Result<Self, BuildError<L::Error>> {
+        Self::build_with(loader, libraries, limit, ragwort_intrinsics::STANDARD, runner)
+    }
+
+    /// Works like [`Libraries::build`] for code that runs in machines with the intrinsic groups `groups`. The images of the libraries
+    /// load only for machines whose first groups are `groups`. See [`crate::image::stamp_for`].
+    pub fn build_with<L: Load>(loader: &L, libraries: &[&'static Library<L::File>], limit: usize, groups: Groups, runner: MakeRunner) -> Result<Self, BuildError<L::Error>> {
         let order = ordered(libraries)?;
-        let hosts: Vec<&'static HostDef> = order.iter().flat_map(|library| library.hosts.iter()).collect();
         let printers: Vec<&'static PrinterDef> = order.iter().filter_map(|library| library.printer).collect();
         let mut arena = Arena::new(limit, ROOTS);
         arena.mutate(|mc| {
@@ -179,9 +187,10 @@ impl Libraries {
         let mut imports: Vec<Imports> = Vec::with_capacity(order.len());
         let mut warnings = Vec::new();
         for (position, library) in order.iter().enumerate() {
-            let thunks = arena.mutate(|mc| compile(mc, loader, library, &order[..position], &mut warnings))?;
-            run(&mut arena, thunks, library.name)?;
-            let (bytes, imported) = save(&mut arena, L::BUILD, library.name)?;
+            let callable = Callable::new(groups, library.intrinsics);
+            let thunks = arena.mutate(|mc| compile(mc, loader, library, callable, &order[..position], &mut warnings))?;
+            run(&mut arena, thunks, library.name, groups, runner)?;
+            let (bytes, imported) = save(&mut arena, L::BUILD, groups, library.name)?;
             saved.push(bytes);
             imports.push(imported);
         }
@@ -190,7 +199,7 @@ impl Libraries {
             let mut exports: Vec<u32> = imports.iter().flatten().filter(|&&(image, _)| image as usize == position).map(|&(_, place)| place).collect();
             exports.sort_unstable();
             exports.dedup();
-            let image = Linked { template: Template::new(L::BUILD, &saved[position], hosts.iter().copied(), printers.iter().copied()).map_err(BuildError::Image)?, exports };
+            let image = Linked { template: Template::new(L::BUILD, groups, &saved[position], printers.iter().copied()).map_err(BuildError::Image)?, exports };
             // The libraries that this one refers to, and those that they need. An earlier library's needs are complete already.
             let mut needs: Vec<usize> = imports[position].iter().map(|&(image, _)| image as usize).collect();
             for required in library.requires.iter().chain(library.implicit.iter()) {
@@ -387,6 +396,7 @@ fn compile<'gc, L: Load>(
     mc: &Mutation<'gc>,
     loader: &L,
     library: &'static Library<L::File>,
+    callable: Callable,
     built: &[&'static Library<L::File>],
     warnings: &mut Vec<(&'static str, String)>,
 ) -> Result<usize, BuildError<L::Error>> {
@@ -396,7 +406,7 @@ fn compile<'gc, L: Load>(
     for used in library.implicit {
         implicit.push(module_of(mc, built, used.name).expect("a library is built after the libraries that it uses"));
     }
-    let loaded = loader.load(mc, symbols, library, &implicit, &mut resolver).map_err(|error| BuildError::Load { library: library.name, error })?;
+    let loaded = loader.load(mc, symbols, library, callable, &implicit, &mut resolver).map_err(|error| BuildError::Load { library: library.name, error })?;
     for warning in &loaded.warnings {
         warnings.push((library.name, warning.describe(mc)));
     }
@@ -429,22 +439,21 @@ impl<'gc, F: 'static> Resolver<'gc> for Earlier<'_, F> {
 }
 
 /// Runs the thunks in the `THUNKS` root in order, one step of the arena at a time, and then collects. `library` names what is running.
+/// The machine has the intrinsic groups `groups`. `make` makes it.
 ///
 /// One machine runs them all. A machine has a stack of its own, and a collection may not come between two thunks, so a machine for each thunk would add up.
-fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str) -> Result<(), BuildError<E>> {
-    let mut earlier: Option<Machine> = None;
+fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str, groups: Groups, make: MakeRunner) -> Result<(), BuildError<E>> {
+    let mut runner = make(groups, SEGMENT, u64::MAX);
     for index in 0..thunks {
-        let reused = earlier.take();
-        let mut machine = arena.mutate(|mc| {
+        let started = arena.mutate(|mc| {
             let thunk = Vector::of(mc.root(THUNKS)).expect("the thunks").items(mc).get(index);
-            match reused {
-                Some(mut machine) => machine.restart(mc, thunk, &[]).map(|()| machine),
-                None => Machine::new(mc, SEGMENT, thunk, &[]),
-            }
+            runner.start(mc, thunk, &[])
         });
+        if let Err(fault) = started {
+            return Err(BuildError::Raised { library, fault: Some(fault) });
+        }
         loop {
-            let Ok(running) = &mut machine else { return Err(BuildError::Raised { library, fault: machine.err() }) };
-            let step = arena.step(|mc| match running.run(mc) {
+            let step = arena.step(|mc| match runner.run(mc) {
                 Ok(Outcome::Paused) => Ok(false),
                 Ok(Outcome::Done(_)) => Ok(true),
                 Ok(Outcome::Raised(raised)) => Err(raised.downcast::<Condition>(mc).and_then(|condition| condition.failure(mc)).map(|failure| failure.fault)),
@@ -458,9 +467,8 @@ fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str) -> Result<(),
                 Err(_) => return Err(BuildError::OutOfMemory),
             }
         }
-        earlier = machine.ok();
     }
-    drop(earlier);
+    drop(runner);
     arena.mutate(|mc| mc.set_root(THUNKS, Value::NULL));
     arena.collect();
     Ok(())
@@ -468,7 +476,7 @@ fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str) -> Result<(),
 
 /// Saves an image of the module that was built last. The image refers to the objects of the images saved before it. Returns the
 /// image's bytes and its imports. `build` identifies the build. `name` is the library's name.
-fn save<E>(arena: &mut Arena, build: &str, name: &'static str) -> Result<(Vec<u8>, Imports), BuildError<E>> {
+fn save<E>(arena: &mut Arena, build: &str, groups: Groups, name: &'static str) -> Result<(Vec<u8>, Imports), BuildError<E>> {
     arena.mutate(|mc| {
         let (pairs, vectors) = (ragwort_types::pair::Pairs::new(mc), Vectors::new(mc));
         // The newest image is first in the list, and the first library's image is number 0.
@@ -479,7 +487,7 @@ fn save<E>(arena: &mut Arena, build: &str, name: &'static str) -> Result<(Vec<u8
             known.add((earlier.len() - 1 - back) as u32, (0..objects.len()).map(|at| objects.get(at)));
         }
         let module = pairs.elements(mc.root(MODULES)).next().expect("the module that was built");
-        let saved = image::save_linked(mc, build, &[module], &known).map_err(|error| BuildError::Save { library: name, error })?;
+        let saved = image::save_linked(mc, build, groups, &[module], &known).map_err(|error| BuildError::Save { library: name, error })?;
         let objects = vectors.from_slice(&saved.objects)?;
         mc.set_root(SAVED, pairs.cons(objects.value(mc), mc.root(SAVED))?.value(mc));
         Ok((saved.bytes, saved.imports))

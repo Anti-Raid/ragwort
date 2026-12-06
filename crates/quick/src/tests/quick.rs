@@ -6,7 +6,7 @@ use ragwort_front::{CaseLambda, Core, Guard, Lambda, Place, Prim, Var};
 use ragwort_types::gc::{Arena, Gc, Mutation, Value};
 use ragwort_types::syntax::SyntaxSpan;
 use ragwort_vm::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields};
-use ragwort_vm::{Fault, HostDef, Intrinsic, MIN_SEGMENT, Machine, Op, Outcome, Purity, Request};
+use ragwort_vm::{Fault, CoreIntrinsic, MIN_SEGMENT, Machine, Op, Outcome, Request};
 
 use super::*;
 
@@ -30,8 +30,8 @@ fn set<'gc>(number: u32, value: Core<'gc>) -> Core<'gc> {
     Core::Set(Place::Local(Var(number)), Box::new(value))
 }
 
-fn prim<'gc>(intrinsic: Intrinsic, args: Vec<Core<'gc>>) -> Core<'gc> {
-    Core::Intrinsic(Prim::Intrinsic(intrinsic), args, None)
+fn prim<'gc>(intrinsic: CoreIntrinsic, args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Core(intrinsic), args, None)
 }
 
 fn request<'gc>(request: Request, args: Vec<Core<'gc>>) -> Core<'gc> {
@@ -39,15 +39,15 @@ fn request<'gc>(request: Request, args: Vec<Core<'gc>>) -> Core<'gc> {
 }
 
 fn add<'gc>(a: Core<'gc>, b: Core<'gc>) -> Core<'gc> {
-    prim(Intrinsic::Add, vec![a, b])
+    prim(CoreIntrinsic::Add, vec![a, b])
 }
 
 fn eq<'gc>(a: Core<'gc>, b: Core<'gc>) -> Core<'gc> {
-    prim(Intrinsic::Eq, vec![a, b])
+    prim(CoreIntrinsic::Eq, vec![a, b])
 }
 
 fn less<'gc>(a: Core<'gc>, b: Core<'gc>) -> Core<'gc> {
-    prim(Intrinsic::Lt, vec![a, b])
+    prim(CoreIntrinsic::Lt, vec![a, b])
 }
 
 fn when<'gc>(test: Core<'gc>, then: Core<'gc>, other: Core<'gc>) -> Core<'gc> {
@@ -124,15 +124,32 @@ fn define<'gc>(slot: u32, value: Core<'gc>) -> Core<'gc> {
     Core::Set(Place::Slot { slot, checked: false }, Box::new(value))
 }
 
-fn add_host<'s, 'gc>(_: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-    Ok(ragwort_vm::Reply::Value(fix(args.iter().map(|value| value.as_fixnum().unwrap()).sum())))
+/// The group of the tests, with one operation: `add` adds fixnums.
+struct Calc;
+
+impl ragwort_vm::Group for Calc {
+    const TABLE: &'static ragwort_vm::IntrinsicTable = &ragwort_vm::IntrinsicTable { name: "calc", ops: &[ragwort_vm::IntrinsicOp::value("add", -1, ragwort_vm::Traits::empty())] };
+
+    fn call<'gc>(_: u16, _: &mut ragwort_vm::HostContext<'_, 'gc>, args: impl ragwort_vm::Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        let mut sum = 0;
+        for value in args.from(0) {
+            sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+        }
+        Ok(fix(sum))
+    }
 }
 
-static HOSTS: [HostDef; 1] = [ragwort_vm::host!("add", -1, Purity::Impure, add_host)];
+/// The groups of the machines that the tests run.
+type Calc0 = ragwort_vm::intrinsics!(Calc);
 
-/// A module with three variables, named 0, 1 and 2, and the host functions of [`HOSTS`].
+/// Returns a call of `add` of `calc` with `args`.
+fn calc_add<'gc>(args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Intrinsic(ragwort_vm::Groups::of::<Calc0>().op(0, 0).unwrap()), args, None)
+}
+
+/// A module with three variables, named 0, 1 and 2.
 fn hosting<'gc>(mc: &Mutation<'gc>) -> Gc<'gc, ragwort_vm::objects::Module> {
-    ragwort_vm::module::new(mc, Value::FALSE, &[fix(0), fix(1), fix(2)], &HOSTS).unwrap()
+    ragwort_vm::module::new(mc, Value::FALSE, &[fix(0), fix(1), fix(2)]).unwrap()
 }
 
 /// What a form gave: a fixnum, a fault, or some other value.
@@ -149,7 +166,7 @@ fn run_with(backend: &'static dyn ragwort_front::Backend, build: for<'gc> fn(&Mu
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let thunk = ragwort_front::compile(mc, Some(hosting(mc)), &build(mc), backend).unwrap();
-        let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+        let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
         loop {
             match machine.run(mc).unwrap() {
                 Outcome::Paused => {}
@@ -203,8 +220,8 @@ fn quick_ops(build: for<'gc> fn(&Mutation<'gc>) -> Core<'gc>) -> Vec<Op> {
 #[test]
 fn quotes_branches_and_intrinsics() {
     assert_eq!(number(|_| when(eq(q(1), q(1)), add(q(2), q(3)), q(0))), 5);
-    assert_eq!(number(|_| when(eq(q(1), q(2)), q(0), prim(Intrinsic::Car, vec![prim(Intrinsic::Cons, vec![q(4), q(5)])]))), 4);
-    assert_eq!(both(|_| prim(Intrinsic::Car, vec![q(5)])), run_with(&ragwort_compiler::Compiler, |_| prim(Intrinsic::Car, vec![q(5)])));
+    assert_eq!(number(|_| when(eq(q(1), q(2)), q(0), prim(CoreIntrinsic::Car, vec![prim(CoreIntrinsic::Cons, vec![q(4), q(5)])]))), 4);
+    assert_eq!(both(|_| prim(CoreIntrinsic::Car, vec![q(5)])), run_with(&ragwort_compiler::Compiler, |_| prim(CoreIntrinsic::Car, vec![q(5)])));
 }
 
 #[test]
@@ -217,7 +234,7 @@ fn assigned_variables_are_shared_boxes() {
 fn recursion_and_tail_calls() {
     // `(letrec ((fact (lambda (n) (if (eq? n 0) 1 (* n (fact (+ n -1))))))) (fact 10))`
     fn fact<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
-        let body = when(eq(var(1), q(0)), q(1), prim(Intrinsic::Mul, vec![var(1), app(var(0), vec![add(var(1), q(-1))])]));
+        let body = when(eq(var(1), q(0)), q(1), prim(CoreIntrinsic::Mul, vec![var(1), app(var(0), vec![add(var(1), q(-1))])]));
         letrec(vec![(0, lambda(&[1], None, body))], app(var(0), vec![q(10)]))
     }
     assert_eq!(number(fact), 3_628_800);
@@ -272,7 +289,7 @@ fn breaks_of_blocks_give_their_value() {
 
 #[test]
 fn guards_catch_raises_and_faults() {
-    assert_eq!(number(|_| add(q(1), guard(0, prim(Intrinsic::Car, vec![q(5)]), q(7)))), 8);
+    assert_eq!(number(|_| add(q(1), guard(0, prim(CoreIntrinsic::Car, vec![q(5)]), q(7)))), 8);
     assert_eq!(number(|_| guard(0, raise(q(5)), var(0))), 5);
     // A raise from a callee, two frames down.
     fn deep<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
@@ -310,23 +327,23 @@ fn jumps_leave_guards() {
 fn multiple_values() {
     // `(call-with-values (lambda () (guard e (values 1 2) 0)) (lambda (a b) (+ a b)))`
     fn received<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
-        let producer = lambda(&[], None, guard(0, prim(Intrinsic::Values, vec![q(1), q(2)]), q(0)));
+        let producer = lambda(&[], None, guard(0, prim(CoreIntrinsic::Values, vec![q(1), q(2)]), q(0)));
         let consumer = lambda(&[1, 2], None, add(var(1), var(2)));
         request(Request::Receive, vec![consumer, producer])
     }
     assert_eq!(number(received), 3);
     // A call's values pass through a guard in tail position.
     fn through<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
-        let two = lambda(&[], None, prim(Intrinsic::Values, vec![q(3), q(4)]));
+        let two = lambda(&[], None, prim(CoreIntrinsic::Values, vec![q(3), q(4)]));
         let producer = lambda(&[], None, guard(0, app(var(5), vec![]), q(0)));
         let consumer = lambda(&[1, 2], None, add(var(1), var(2)));
         let_(vec![(5, two)], request(Request::Receive, vec![consumer, producer]))
     }
     assert_eq!(number(through), 7);
     // A value that nothing uses is not checked: `(begin (values) (values 1 2) 5)`.
-    assert_eq!(number(|_| seq(0, prim(Intrinsic::Values, vec![]), seq(1, prim(Intrinsic::Values, vec![q(1), q(2)]), q(5)))), 5);
+    assert_eq!(number(|_| seq(0, prim(CoreIntrinsic::Values, vec![]), seq(1, prim(CoreIntrinsic::Values, vec![q(1), q(2)]), q(5)))), 5);
     fn unused_call<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
-        let none = lambda(&[], None, prim(Intrinsic::Values, vec![]));
+        let none = lambda(&[], None, prim(CoreIntrinsic::Values, vec![]));
         let_(vec![(5, none)], seq(0, app(var(5), vec![]), q(6)))
     }
     assert_eq!(number(unused_call), 6);
@@ -392,7 +409,7 @@ fn wide_calls_and_parameters() {
     // A rest parameter after many parameters.
     fn rest<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
         let params: Vec<u32> = (100..118).collect();
-        app(lambda(&params, Some(120), prim(Intrinsic::Car, vec![var(120)])), (0..25).map(q).collect())
+        app(lambda(&params, Some(120), prim(CoreIntrinsic::Car, vec![var(120)])), (0..25).map(q).collect())
     }
     assert_eq!(number(rest), 18);
 }
@@ -401,7 +418,7 @@ fn wide_calls_and_parameters() {
 fn a_case_lambda_runs_the_clause_that_takes_the_arguments() {
     // `(case-lambda [(a) (+ a 100)] [(a b) (+ a b)] [(a b . more) (car more)])`, defined in a module variable.
     fn clauses<'gc>() -> Core<'gc> {
-        case(vec![clause(&[1], None, add(var(1), q(100))), clause(&[2, 3], None, add(var(2), var(3))), clause(&[4, 5], Some(6), prim(Intrinsic::Car, vec![var(6)]))])
+        case(vec![clause(&[1], None, add(var(1), q(100))), clause(&[2, 3], None, add(var(2), var(3))), clause(&[4, 5], Some(6), prim(CoreIntrinsic::Car, vec![var(6)]))])
     }
     fn called<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
         let calls = add(app(slot(0), vec![q(1)]), add(app(slot(0), vec![q(1), q(2)]), app(slot(0), vec![q(1), q(2), q(3), q(4)])));
@@ -438,15 +455,15 @@ fn a_narrow_clause_keeps_the_link_of_the_widest() {
 }
 
 #[test]
-fn module_variables_and_hosts() {
+fn module_variables_and_intrinsics() {
     // `(define v0 (lambda (x) (+ x 1)))`, `(define v2 41)`, then `(v0 v2)`.
     fn defined<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
         let calls = app(slot(0), vec![slot(2)]);
         seq(0, define(0, lambda(&[1], None, add(var(1), q(1)))), seq(2, define(2, q(41)), calls))
     }
     assert_eq!(number(defined), 42);
-    assert_eq!(number(|_| Core::Intrinsic(Prim::Host(&HOSTS[0]), vec![q(1), q(2), q(3)], None)), 6);
-    assert_eq!(number(|_| add(q(1), Core::Intrinsic(Prim::Host(&HOSTS[0]), vec![q(4)], None))), 5);
+    assert_eq!(number(|_| calc_add(vec![q(1), q(2), q(3)])), 6);
+    assert_eq!(number(|_| add(q(1), calc_add(vec![q(4)]))), 5);
 }
 
 #[test]
@@ -459,7 +476,7 @@ fn switches_and_apply() {
     // `(apply + 1 '(2 3))`
     fn applied<'gc>(mc: &Mutation<'gc>) -> Core<'gc> {
         let list = ragwort_types::pair::Pairs::new(mc).list(&[fix(2), fix(3)]).unwrap();
-        Core::ApplyIntrinsic(Prim::Intrinsic(Intrinsic::Add), vec![q(1), Core::Quote(list)], None)
+        Core::ApplyIntrinsic(Prim::Core(CoreIntrinsic::Add), vec![q(1), Core::Quote(list)], None)
     }
     assert_eq!(number(applied), 6);
 }

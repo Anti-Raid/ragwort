@@ -3,12 +3,13 @@ use ragwort_types::gc::{Arena, Gc, Mutation, Value};
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::vector::Vectors;
 
+use ragwort_intrinsics::{ControlGroup, TextGroup};
 use super::*;
-use crate::Intrinsic::{Add, Car, Cons, Eq, MakeBox, MakePromptTag, MarkValue, SetBox, Unbox, Winders};
+use crate::CoreIntrinsic::{Add, Car, Cons, Eq, MakeBox, SetBox, Unbox, Winders};
 use crate::frame::{ExpectedArity, MAX_PARAMS, Shape};
 use crate::objects::{Bytecode, BytecodeFields, ClauseTable, Closure, ClosureFields, Condition, ConditionFields, GuardTable, Tag};
 use crate::objects::Module;
-use crate::{Capture, Clause, Fault, GuardRange, HostArgs, HostContext, HostDef, Op, Purity, Reply, Request};
+use crate::{Intrinsics, Capture, Clause, Fault, GuardRange, HostArgs, HostContext, Op, Reply, Request, Run};
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).unwrap()
@@ -20,11 +21,6 @@ type Func<'a> = (i64, &'a [Capture], &'a [Op]);
 /// Compiles functions that share a single constant table. The provided `constants` are placed first in the table, followed by the function closures themselves, such that function `i` is located at index `constants.len() + i`.
 fn module<'gc>(mc: &Mutation<'gc>, constants: &[Value<'gc>], funcs: &[Func<'_>]) -> Vec<Gc<'gc, Bytecode>> {
     module_in(mc, None, constants, funcs)
-}
-
-/// Like [`module`], but sets up the functions within an owner module that has no module-level variables and exposes the specified host function definitions (`hosts`).
-fn module_calling<'gc>(mc: &Mutation<'gc>, constants: &[Value<'gc>], hosts: &'static [HostDef], funcs: &[Func<'_>]) -> Vec<Gc<'gc, Bytecode>> {
-    module_in(mc, Some(crate::module::new(mc, Value::FALSE, &[], hosts).unwrap()), constants, funcs)
 }
 
 /// Like [`module`], but attaches the resulting bytecode functions to the specified owning `Module` (if provided).
@@ -95,7 +91,7 @@ fn spread<'gc>(mc: &Mutation<'gc>, list: Value<'gc>) -> Vec<Value<'gc>> {
 }
 
 /// Creates a machine that calls `procedure` with `args` and finishes with the list of all the values it returned. A machine finishes with one value, so a test uses this function to observe several values.
-fn collecting<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Machine, Fault> {
+fn collecting<'gc, B: Intrinsics>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Machine, Fault> {
     // `(lambda (f . args) (receive (lambda all all) f . args))`
     let all: Func<'_> = (-1, &[], &[Op::Return { src: 1 }]);
     let collect = [
@@ -105,7 +101,7 @@ fn collecting<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>
         Op::TailApplyRequest { base: 5, args: 3, request: Request::Receive },
     ];
     let collector = closure(mc, module(mc, &[], &[(-2, &[], &collect), all])[0]);
-    Machine::new(mc, MIN_SEGMENT, collector, &[&[procedure][..], args].concat())
+    Machine::start(mc, crate::Groups::of::<B>(), MIN_SEGMENT, collector, &[&[procedure][..], args].concat())
 }
 
 /// Retrieves the underlying [`Fault`] code from an active or raised [`Condition`] object.
@@ -125,7 +121,12 @@ fn to_end<'gc>(mc: &Mutation<'gc>, machine: &mut Machine) -> Result<Outcome<'gc>
 
 /// Executes `code` with `args` to completion in a single GC step. Fixnum returns are preserved directly, while linked lists representing digit sequences (e.g. `(1 2 3)`) are flattened into integers (e.g. `123`).
 fn run<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, args: &[Value<'gc>]) -> Result<Vec<i64>, Fault> {
-    let mut machine = collecting(mc, closure(mc, code), args)?;
+    run_in::<()>(mc, code, args)
+}
+
+/// Works like [`run`] in a machine with the groups `B`.
+fn run_in<'gc, B: Intrinsics>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, args: &[Value<'gc>]) -> Result<Vec<i64>, Fault> {
+    let mut machine = collecting::<B>(mc, closure(mc, code), args)?;
     let values = match to_end(mc, &mut machine)? {
         Outcome::Done(value) => spread(mc, value),
         Outcome::Raised(raised) => return Err(fault(mc, raised)),
@@ -164,7 +165,7 @@ fn call(constants: &[i64], funcs: &[Func<'_>], args: &[i64]) -> Result<Vec<i64>,
         let constants = table(mc, constants);
         let codes = module(mc, &constants, funcs);
         let args: Vec<_> = args.iter().map(|&n| fix(n)).collect();
-        let mut machine = collecting(mc, closure(mc, codes[0]), &args)?;
+        let mut machine = collecting::<crate::Standard>(mc, closure(mc, codes[0]), &args)?;
         match to_end(mc, &mut machine)? {
             Outcome::Done(value) => Ok(fixnums(mc, value)),
             Outcome::Raised(raised) => Err(fault(mc, raised)),
@@ -188,18 +189,18 @@ fn outcome(constants: &[i64], funcs: &[Func<'_>], check: impl for<'gc> FnOnce(&M
 const SUM: &[Op] = &[
     Op::LoadConst { dst: 3, index: 0 },
     Op::Move { dst: 4, src: 1 },
-    Op::CallIntrinsic { base: 3, args: 2, intrinsic: Eq },
+    Op::CallCore { base: 3, args: 2, intrinsic: Eq },
     Op::LoadAcc { dst: 5 },
     Op::JumpIfFalse { test: 5, offset: 1 },
     Op::Return { src: 3 },
     Op::LoadConst { dst: 4, index: 1 },
     Op::Move { dst: 3, src: 1 },
-    Op::CallIntrinsic { base: 3, args: 2, intrinsic: Add },
+    Op::CallCore { base: 3, args: 2, intrinsic: Add },
     Op::LoadAcc { dst: 9 },
     Op::Move { dst: 8, src: 0 },
     Op::Call { base: 8, args: 1 },
     Op::LoadAcc { dst: 4 },
-    Op::CallIntrinsic { base: 3, args: 2, intrinsic: Add },
+    Op::CallCore { base: 3, args: 2, intrinsic: Add },
     Op::LoadAcc { dst: 3 },
     Op::Return { src: 3 },
 ];
@@ -284,22 +285,22 @@ fn runs_pause_so_the_arena_can_collect() {
     let looping = [
         Op::LoadConst { dst: 4, index: 0 },
         Op::Move { dst: 5, src: 1 },
-        Op::CallIntrinsic { base: 4, args: 2, intrinsic: Eq },
+        Op::CallCore { base: 4, args: 2, intrinsic: Eq },
         Op::LoadAcc { dst: 6 },
         Op::JumpIfFalse { test: 6, offset: 1 },
         Op::Return { src: 2 },
         Op::Move { dst: 4, src: 2 },
         Op::LoadConst { dst: 5, index: 1 },
-        Op::CallIntrinsic { base: 4, args: 2, intrinsic: Add },
+        Op::CallCore { base: 4, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 4 },
         Op::Move { dst: 5, src: 1 },
-        Op::CallIntrinsic { base: 4, args: 2, intrinsic: Cons },
+        Op::CallCore { base: 4, args: 2, intrinsic: Cons },
         Op::LoadAcc { dst: 4 },
-        Op::CallIntrinsic { base: 4, args: 1, intrinsic: Car },
+        Op::CallCore { base: 4, args: 1, intrinsic: Car },
         Op::LoadAcc { dst: 7 },
         Op::Move { dst: 4, src: 1 },
         Op::LoadConst { dst: 5, index: 2 },
-        Op::CallIntrinsic { base: 4, args: 2, intrinsic: Add },
+        Op::CallCore { base: 4, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 6 },
         Op::Move { dst: 5, src: 0 },
         Op::TailCall { base: 5, args: 2 },
@@ -319,8 +320,8 @@ fn runs_pause_so_the_arena_can_collect() {
 #[test]
 fn rest_arguments_and_apply() {
     // Tests variadic rest arguments `(lambda (a . rest) (cons a rest))` and fixed-arity calls `(lambda (a b c) (+ a b c))`, followed by both non-tail and tail invocations of `(apply f x list)`.
-    let variadic: Func<'_> = (-2, &[], &[Op::TailCallIntrinsic { base: 1, args: 2, intrinsic: Cons }]);
-    let exact: Func<'_> = (3, &[], &[Op::TailCallIntrinsic { base: 1, args: 3, intrinsic: Add }]);
+    let variadic: Func<'_> = (-2, &[], &[Op::TailCallCore { base: 1, args: 2, intrinsic: Cons }]);
+    let exact: Func<'_> = (3, &[], &[Op::TailCallCore { base: 1, args: 3, intrinsic: Add }]);
     let tail_apply: Func<'_> = (3, &[], &[Op::TailCallRequest { base: 1, args: 3, request: Request::Apply }]);
     let apply = [
         Op::Move { dst: 5, src: 1 },
@@ -373,7 +374,7 @@ fn several_values_are_returned_but_not_loaded() {
         Op::Call { base: 5, args: 0 },
         Op::LoadAcc { dst: 2 },
         Op::LoadConst { dst: 3, index: 0 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
@@ -402,7 +403,7 @@ fn a_consumer_receives_what_a_producer_returns() {
             ],
         );
         let one: Func<'_> = (0, &[], &[Op::LoadConst { dst: 2, index: 3 }, Op::Return { src: 2 }]);
-        let sum: Func<'_> = (-1, &[], &[Op::ApplyIntrinsic { base: 1, args: 1, intrinsic: Add }, Op::LoadAcc { dst: 3 }, Op::Return { src: 3 }]);
+        let sum: Func<'_> = (-1, &[], &[Op::ApplyCore { base: 1, args: 1, intrinsic: Add }, Op::LoadAcc { dst: 3 }, Op::Return { src: 3 }]);
         let constants = [1, 2, 3, 7];
         let mut main = vec![Op::NewClosure { dst: 5, count: 1, code: consumer }, Op::NewClosure { dst: 6, count: 1, code: producer }];
         main.extend_from_slice(receive);
@@ -489,7 +490,7 @@ fn prelude<'gc>(mc: &Mutation<'gc>) -> (Value<'gc>, Vec<Value<'gc>>) {
     let call_upvalue = [Op::LoadUpvalue { dst: 2, index: 0 }, Op::LoadUpvalue { dst: 3, index: 1 }, Op::TailCall { base: 2, args: 1 }];
     // `(guard thunk handler)` calls `thunk` under a guard of its own code. It saves the `dynamic-wind` state in register 4.
     let guard = [
-        Op::CallIntrinsic { base: 4, args: 0, intrinsic: Winders },
+        Op::CallCore { base: 4, args: 0, intrinsic: Winders },
         Op::LoadAcc { dst: 4 },
         Op::Move { dst: 5, src: 1 },
         Op::Call { base: 5, args: 0 },
@@ -555,7 +556,7 @@ fn prelude_call(constants: &[i64], funcs: &[Func<'_>]) -> Vec<i64> {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let (run, main) = prelude_main(mc, constants, funcs);
-        let mut machine = collecting(mc, run, &[main]).unwrap();
+        let mut machine = collecting::<crate::Standard>(mc, run, &[main]).unwrap();
         match to_end(mc, &mut machine).unwrap() {
             Outcome::Done(value) => fixnums(mc, value),
             outcome => panic!("{outcome:?}"),
@@ -576,11 +577,11 @@ fn prompts_take_aborts() {
         Op::CallRequest { base: 3, args: 3, request: Request::CallWithPrompt },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 1 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
-    let handler = [Op::TailCallIntrinsic { base: 1, args: 2, intrinsic: Add }];
+    let handler = [Op::TailCallCore { base: 1, args: 2, intrinsic: Add }];
     let thunk = [
         Op::LoadConst { dst: 3, index: 0 },
         Op::LoadConst { dst: 4, index: 2 },
@@ -588,7 +589,7 @@ fn prompts_take_aborts() {
         Op::CallRequest { base: 3, args: 3, request: Request::Abort },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 4 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
@@ -600,7 +601,7 @@ fn prompts_take_aborts() {
 
     // Verifies that aborting to a tag without an active prompt or aborting to a non-tag value results in an appropriate fault.
     let fresh = [
-        Op::CallIntrinsic { base: 3, args: 0, intrinsic: MakePromptTag },
+        Op::Intrinsic { base: 3, args: 0, group: control(), operation: ControlGroup::MakePromptTag.op() },
         Op::LoadAcc { dst: 3 },
         Op::CallRequest { base: 3, args: 1, request: Request::Abort },
     ];
@@ -618,7 +619,7 @@ fn composable_continuations_go_on_where_theyre_called() {
         Op::CallRequest { base: 3, args: 3, request: Request::CallWithPrompt },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 1 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
@@ -629,7 +630,7 @@ fn composable_continuations_go_on_where_theyre_called() {
         Op::CallRequest { base: 3, args: 2, request: Request::Capture },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 2 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
@@ -642,7 +643,7 @@ fn composable_continuations_go_on_where_theyre_called() {
         Op::LoadConst { dst: 6, index: 3 },
         Op::Call { base: 5, args: 1 },
         Op::LoadAcc { dst: 4 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: Add },
+        Op::CallCore { base: 3, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 3 },
         Op::Return { src: 3 },
     ];
@@ -656,25 +657,25 @@ fn composable_continuations_go_on_where_theyre_called() {
     // Verifies that `k` resumes execution correctly in the outer caller context without an enclosing prompt.
     let main = [
         Op::LoadConst { dst: 2, index: 5 },
-        Op::CallIntrinsic { base: 2, args: 1, intrinsic: MakeBox },
+        Op::CallCore { base: 2, args: 1, intrinsic: MakeBox },
         Op::LoadAcc { dst: 2 },
         Op::LoadConst { dst: 3, index: 0 },
         Op::NewClosure { dst: 4, count: 2, code: 7 },
         Op::CallRequest { base: 3, args: 3, request: Request::CallWithPrompt },
         Op::LoadAcc { dst: 3 },
-        Op::CallIntrinsic { base: 2, args: 1, intrinsic: Unbox },
+        Op::CallCore { base: 2, args: 1, intrinsic: Unbox },
         Op::LoadAcc { dst: 4 },
         Op::LoadConst { dst: 5, index: 4 },
         Op::Call { base: 4, args: 1 },
         Op::LoadAcc { dst: 4 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: Add },
+        Op::CallCore { base: 3, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 3 },
         Op::Return { src: 3 },
     ];
     let keep = [
         Op::LoadUpvalue { dst: 3, index: 0 },
         Op::Move { dst: 4, src: 1 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: SetBox },
+        Op::CallCore { base: 3, args: 2, intrinsic: SetBox },
         Op::LoadConst { dst: 4, index: 5 },
         Op::Return { src: 4 },
     ];
@@ -695,11 +696,11 @@ fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
         Op::LoadAcc { dst: 2 },
         Op::LoadConst { dst: 3, index: 0 },
         Op::LoadConst { dst: 4, index: 2 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: MarkValue },
+        Op::Intrinsic { base: 3, args: 2, group: control(), operation: ControlGroup::MarkValue.op() },
         Op::LoadAcc { dst: 3 },
         Op::ReturnValues { src: 2, count: 2 },
     ];
-    let get = [Op::LoadConst { dst: 2, index: 0 }, Op::LoadConst { dst: 3, index: 2 }, Op::TailCallIntrinsic { base: 2, args: 2, intrinsic: MarkValue }];
+    let get = [Op::LoadConst { dst: 2, index: 0 }, Op::LoadConst { dst: 3, index: 2 }, Op::TailIntrinsic { base: 2, args: 2, group: control(), operation: ControlGroup::MarkValue.op() }];
     let constants = [TAG, 1, 0, 100_000, -1];
     assert_eq!(call(&constants, &[(0, &[], &main), (0, &[], &get)], &[]), Ok(vec![1, 0]));
 
@@ -712,7 +713,7 @@ fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
         Op::TailCallRequest { base: 3, args: 3, request: Request::WithMark },
     ];
     let inner = [
-        Op::CallIntrinsic { base: 2, args: 0, intrinsic: MakePromptTag },
+        Op::Intrinsic { base: 2, args: 0, group: control(), operation: ControlGroup::MakePromptTag.op() },
         Op::LoadAcc { dst: 2 },
         Op::NewClosure { dst: 3, count: 2, code: 7 },
         Op::TailCallRequest { base: 2, args: 3, request: Request::CallWithPrompt },
@@ -728,12 +729,12 @@ fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
     let looping = [
         Op::LoadConst { dst: 3, index: 2 },
         Op::Move { dst: 4, src: 1 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: Eq },
+        Op::CallCore { base: 3, args: 2, intrinsic: Eq },
         Op::LoadAcc { dst: 5 },
         Op::JumpIfFalse { test: 5, offset: 3 },
         Op::LoadConst { dst: 3, index: 0 },
         Op::LoadConst { dst: 4, index: 2 },
-        Op::TailCallIntrinsic { base: 3, args: 2, intrinsic: MarkValue },
+        Op::TailIntrinsic { base: 3, args: 2, group: control(), operation: ControlGroup::MarkValue.op() },
         Op::LoadConst { dst: 3, index: 0 },
         Op::Move { dst: 4, src: 1 },
         Op::NewClosure { dst: 5, count: 1, code: 7 },
@@ -743,7 +744,7 @@ fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
         Op::LoadUpvalue { dst: 2, index: 0 },
         Op::LoadUpvalue { dst: 4, index: 1 },
         Op::LoadConst { dst: 5, index: 4 },
-        Op::CallIntrinsic { base: 4, args: 2, intrinsic: Add },
+        Op::CallCore { base: 4, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 3 },
         Op::TailCall { base: 2, args: 1 },
     ];
@@ -763,7 +764,7 @@ fn deep_continuations_come_back_in_chunks() {
     let sum = [
         Op::LoadConst { dst: 3, index: 0 },
         Op::Move { dst: 4, src: 1 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: Eq },
+        Op::CallCore { base: 3, args: 2, intrinsic: Eq },
         Op::LoadAcc { dst: 5 },
         Op::JumpIfFalse { test: 5, offset: 3 },
         Op::LoadConst { dst: 6, index: 6 },
@@ -771,47 +772,47 @@ fn deep_continuations_come_back_in_chunks() {
         Op::TailCallRequest { base: 6, args: 2, request: Request::Capture },
         Op::LoadConst { dst: 4, index: 1 },
         Op::Move { dst: 3, src: 1 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: Add },
+        Op::CallCore { base: 3, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 9 },
         Op::Move { dst: 8, src: 0 },
         Op::Call { base: 8, args: 1 },
         Op::LoadAcc { dst: 4 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: Add },
+        Op::CallCore { base: 3, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 3 },
         Op::Return { src: 3 },
     ];
     let keep = [
         Op::LoadUpvalue { dst: 3, index: 0 },
         Op::Move { dst: 4, src: 1 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: SetBox },
+        Op::CallCore { base: 3, args: 2, intrinsic: SetBox },
         Op::LoadConst { dst: 4, index: 0 },
         Op::Return { src: 4 },
     ];
     let main = [
         Op::LoadConst { dst: 2, index: 2 },
-        Op::CallIntrinsic { base: 2, args: 1, intrinsic: MakeBox },
+        Op::CallCore { base: 2, args: 1, intrinsic: MakeBox },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 0 },
-        Op::CallIntrinsic { base: 2, args: 1, intrinsic: MakeBox },
+        Op::CallCore { base: 2, args: 1, intrinsic: MakeBox },
         Op::LoadAcc { dst: 4 },
         Op::LoadConst { dst: 7, index: 6 },
         Op::NewClosure { dst: 8, count: 2, code: 8 },
         Op::LoadConst { dst: 10, index: 3 },
         Op::CallRequest { base: 7, args: 4, request: Request::CallWithPrompt },
         Op::LoadAcc { dst: 2 },
-        Op::CallIntrinsic { base: 4, args: 1, intrinsic: Unbox },
+        Op::CallCore { base: 4, args: 1, intrinsic: Unbox },
         Op::LoadAcc { dst: 5 },
         Op::LoadConst { dst: 6, index: 4 },
-        Op::CallIntrinsic { base: 5, args: 2, intrinsic: Add },
+        Op::CallCore { base: 5, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 6 },
         Op::Move { dst: 5, src: 4 },
-        Op::CallIntrinsic { base: 5, args: 2, intrinsic: SetBox },
+        Op::CallCore { base: 5, args: 2, intrinsic: SetBox },
         Op::Move { dst: 5, src: 6 },
         Op::LoadConst { dst: 6, index: 4 },
-        Op::CallIntrinsic { base: 5, args: 2, intrinsic: Eq },
+        Op::CallCore { base: 5, args: 2, intrinsic: Eq },
         Op::LoadAcc { dst: 5 },
         Op::JumpIfFalse { test: 5, offset: 4 },
-        Op::CallIntrinsic { base: 3, args: 1, intrinsic: Unbox },
+        Op::CallCore { base: 3, args: 1, intrinsic: Unbox },
         Op::LoadAcc { dst: 7 },
         Op::LoadConst { dst: 8, index: 5 },
         Op::TailCall { base: 7, args: 1 },
@@ -840,7 +841,7 @@ fn call_cc_from_the_prelude() {
         Op::Call { base: 4, args: 1 },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 0 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
@@ -850,7 +851,7 @@ fn call_cc_from_the_prelude() {
         Op::Call { base: 5, args: 1 },
         Op::LoadAcc { dst: 4 },
         Op::LoadConst { dst: 3, index: 2 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: Add },
+        Op::CallCore { base: 3, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 3 },
         Op::Return { src: 3 },
     ];
@@ -861,40 +862,40 @@ fn call_cc_from_the_prelude() {
     // Re-invokes `kb` until the mutation counter `n` reaches 3, accumulating the result.
     let reenter = [
         Op::LoadConst { dst: 2, index: 0 },
-        Op::CallIntrinsic { base: 2, args: 1, intrinsic: MakeBox },
+        Op::CallCore { base: 2, args: 1, intrinsic: MakeBox },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 1 },
-        Op::CallIntrinsic { base: 2, args: 1, intrinsic: MakeBox },
+        Op::CallCore { base: 2, args: 1, intrinsic: MakeBox },
         Op::LoadAcc { dst: 4 },
         Op::LoadUpvalue { dst: 6, index: CALL_CC },
         Op::NewClosure { dst: 7, count: 1, code: 6 },
         Op::Call { base: 6, args: 1 },
         Op::LoadAcc { dst: 5 },
-        Op::CallIntrinsic { base: 3, args: 1, intrinsic: Unbox },
+        Op::CallCore { base: 3, args: 1, intrinsic: Unbox },
         Op::LoadAcc { dst: 8 },
         Op::LoadConst { dst: 9, index: 2 },
-        Op::CallIntrinsic { base: 8, args: 2, intrinsic: Add },
+        Op::CallCore { base: 8, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 9 },
         Op::Move { dst: 8, src: 3 },
-        Op::CallIntrinsic { base: 8, args: 2, intrinsic: SetBox },
+        Op::CallCore { base: 8, args: 2, intrinsic: SetBox },
         Op::Move { dst: 8, src: 9 },
         Op::LoadConst { dst: 9, index: 3 },
-        Op::CallIntrinsic { base: 8, args: 2, intrinsic: Eq },
+        Op::CallCore { base: 8, args: 2, intrinsic: Eq },
         Op::LoadAcc { dst: 8 },
         Op::JumpIfFalse { test: 8, offset: 1 },
         Op::Return { src: 5 },
         Op::Move { dst: 8, src: 5 },
         Op::LoadConst { dst: 9, index: 4 },
-        Op::CallIntrinsic { base: 8, args: 2, intrinsic: Add },
+        Op::CallCore { base: 8, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 12 },
-        Op::CallIntrinsic { base: 4, args: 1, intrinsic: Unbox },
+        Op::CallCore { base: 4, args: 1, intrinsic: Unbox },
         Op::LoadAcc { dst: 11 },
         Op::TailCall { base: 11, args: 1 },
     ];
     let keep = [
         Op::LoadUpvalue { dst: 3, index: 0 },
         Op::Move { dst: 4, src: 1 },
-        Op::CallIntrinsic { base: 3, args: 2, intrinsic: SetBox },
+        Op::CallCore { base: 3, args: 2, intrinsic: SetBox },
         Op::LoadConst { dst: 4, index: 0 },
         Op::Return { src: 4 },
     ];
@@ -911,7 +912,7 @@ fn exceptions_from_the_prelude() {
         Op::Call { base: 4, args: 2 },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 3 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
@@ -921,11 +922,11 @@ fn exceptions_from_the_prelude() {
         Op::Call { base: 4, args: 1 },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 2 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
-    let handler = [Op::Move { dst: 3, src: 1 }, Op::LoadConst { dst: 4, index: 1 }, Op::TailCallIntrinsic { base: 3, args: 2, intrinsic: Add }];
+    let handler = [Op::Move { dst: 3, src: 1 }, Op::LoadConst { dst: 4, index: 1 }, Op::TailCallCore { base: 3, args: 2, intrinsic: Add }];
     let funcs = [(0, &[][..], &main[..]), (0, &[Upvalue(RAISE)], &thunk), (1, &[], &handler)];
     assert_eq!(prelude_call(&[5, 10, 100, 1], &funcs), [16]);
 
@@ -938,25 +939,25 @@ fn exceptions_from_the_prelude() {
         Op::Call { base: 3, args: 2 },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 1 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
-    let outer_handler = [Op::Move { dst: 3, src: 1 }, Op::LoadConst { dst: 4, index: 0 }, Op::TailCallIntrinsic { base: 3, args: 2, intrinsic: Add }];
+    let outer_handler = [Op::Move { dst: 3, src: 1 }, Op::LoadConst { dst: 4, index: 0 }, Op::TailCallCore { base: 3, args: 2, intrinsic: Add }];
     let inner_thunk = [
         Op::LoadUpvalue { dst: 3, index: 0 },
         Op::LoadConst { dst: 4, index: 2 },
         Op::Call { base: 3, args: 1 },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 1 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::CallCore { base: 2, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 2 },
         Op::Return { src: 2 },
     ];
     let inner_handler = [
         Op::Move { dst: 4, src: 1 },
         Op::LoadConst { dst: 5, index: 1 },
-        Op::CallIntrinsic { base: 4, args: 2, intrinsic: Add },
+        Op::CallCore { base: 4, args: 2, intrinsic: Add },
         Op::LoadAcc { dst: 5 },
         Op::LoadUpvalue { dst: 4, index: 0 },
         Op::TailCall { base: 4, args: 1 },
@@ -978,7 +979,7 @@ fn exceptions_from_the_prelude() {
         Op::Move { dst: 5, src: 1 },
         Op::TailCall { base: 3, args: 2 },
     ];
-    let body = [Op::LoadConst { dst: 2, index: 0 }, Op::TailCallIntrinsic { base: 2, args: 1, intrinsic: Car }];
+    let body = [Op::LoadConst { dst: 2, index: 0 }, Op::TailCallCore { base: 2, args: 1, intrinsic: Car }];
     let main = [Op::LoadUpvalue { dst: 2, index: CALL_CC }, Op::NewClosure { dst: 3, count: 1, code: 2 }, Op::TailCall { base: 2, args: 1 }];
     prelude_outcome(&[5], &[(0, &[], &main), (1, &[Upvalue(GUARD)], &f), (0, &[], &body)], |mc, outcome| {
         let Outcome::Done(value) = outcome else { panic!("{outcome:?}") };
@@ -993,7 +994,7 @@ fn exceptions_from_the_prelude() {
 #[test]
 fn faults_go_to_the_raise_handler() {
     // Triggering a fault via `(car 5)` without an installed exception handler terminates execution, yielding `Outcome::Raised` containing a `Fault::WrongType` condition.
-    let main = [Op::LoadConst { dst: 2, index: 0 }, Op::TailCallIntrinsic { base: 2, args: 1, intrinsic: Car }];
+    let main = [Op::LoadConst { dst: 2, index: 0 }, Op::TailCallCore { base: 2, args: 1, intrinsic: Car }];
     outcome(&[5], &[(0, &[], &main)], |mc, outcome| {
         let Outcome::Raised(value) = outcome else { panic!("{outcome:?}") };
         assert_eq!(fault(mc, value), Fault::WrongType);
@@ -1015,7 +1016,7 @@ fn faults_go_to_the_raise_handler() {
         Op::Call { base: 3, args: 0 },
         Op::LoadAcc { dst: 3 },
         Op::LoadConst { dst: 2, index: 1 },
-        Op::TailCallIntrinsic { base: 2, args: 2, intrinsic: Add },
+        Op::TailCallCore { base: 2, args: 2, intrinsic: Add },
     ];
     let handler = [Op::LoadConst { dst: 4, index: 2 }, Op::Return { src: 4 }];
     arena.mutate(|mc| {
@@ -1034,7 +1035,7 @@ fn equal_spends_fuel_as_it_goes() {
     let main = [
         Op::LoadConst { dst: 2, index: 0 },
         Op::LoadConst { dst: 3, index: 1 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: crate::Intrinsic::Equal },
+        Op::CallCore { base: 2, args: 2, intrinsic: crate::CoreIntrinsic::Equal },
         Op::LoadAcc { dst: 4 },
         Op::Jump { offset: 0 },
         Op::Return { src: 4 },
@@ -1065,22 +1066,22 @@ fn equal_spends_fuel_as_it_goes() {
 
 #[test]
 fn a_branch_whose_test_ends_the_step_runs_it_once() {
-    // Evaluates `(if (make-vector 50000 0) 50000 0)`.
-    // Allocating the 50,000-element vector exhausts available arena memory, causing the execution step to pause at the branch instruction;
+    // Evaluates `(if (make-string-builder 400000) 400000 0)`.
+    // Allocating the 400,000-byte builder exhausts available arena memory, causing the execution step to pause at the branch instruction;
     // resuming execution steps past the branch without re-executing the condition allocation.
     let main = [
         Op::LoadConst { dst: 2, index: 0 },
         Op::LoadConst { dst: 3, index: 1 },
-        Op::BranchIntrinsic2 { a: 2, b: 3, intrinsic: crate::Intrinsic::MakeVector, branch_if: true, offset: 1 },
+        Op::BranchCore1 { a: 2, intrinsic: crate::CoreIntrinsic::MakeStringBuilder, branch_if: true, offset: 1 },
         Op::Return { src: 3 },
         Op::Return { src: 2 },
     ];
     let mut arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
-        let codes = module(mc, &[fix(50_000), fix(0)], &[(0, &[], &main)]);
+        let codes = module(mc, &[fix(400_000), fix(0)], &[(0, &[], &main)]);
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
         assert_eq!(machine.run(mc), Ok(Outcome::Paused));
-        assert_eq!(machine.run(mc), Ok(Outcome::Done(fix(50_000))));
+        assert_eq!(machine.run(mc), Ok(Outcome::Done(fix(400_000))));
     });
 }
 
@@ -1101,7 +1102,7 @@ fn running_out_of_fuel_finishes_the_task() {
 fn module_variables_are_checked_until_defined() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        let instance = crate::module::new(mc, Value::FALSE, &[fix(0), fix(1)], &[]).unwrap();
+        let instance = crate::module::new(mc, Value::FALSE, &[fix(0), fix(1)]).unwrap();
         let constants = [Value::VOID, fix(5), fix(6)];
         let funcs: [Func<'_>; 6] = [
             (0, &[], &[Op::LoadSlotChecked { dst: 2, slot: 0 }, Op::Return { src: 2 }]),
@@ -1138,14 +1139,7 @@ fn module_variables_are_checked_until_defined() {
 }
 
 
-/// Host function implementing variadic addition `(add n ...)`, consuming 1 unit of execution fuel per argument.
-fn add_host<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    cx.charge(args.len() as u64)?;
-    let sum = args.iter().map(|v| v.as_fixnum().ok_or(Fault::WrongType)).sum::<Result<i64, _>>()?;
-    Ok(Reply::Value(fix(sum)))
-}
-
-/// Host function implementing `(call-with f x)`: tail-invokes procedure `f` with argument `x`.
+/// Implements `(call-with f x)` of `calc`: tail-invokes procedure `f` with argument `x`.
 fn call_with<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
     Ok(Reply::Call(args.get(0).unwrap(), Pairs::new(cx.mc()).list(&[args.get(1).unwrap()])?))
 }
@@ -1154,153 +1148,78 @@ fn raise_host<'s, 'gc>(_: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) ->
     Ok(Reply::Raise(args.get(0).unwrap()))
 }
 
-/// Host function that defers execution, returning its fixnum argument packaged inside [`Outcome::Deferred`].
+/// Implements `defer` of `calc`, which defers execution, returning its fixnum argument packaged inside [`Outcome::Deferred`].
 fn defer_host<'s, 'gc>(_: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
     Ok(Reply::Defer(Box::new(args.get(0).unwrap().as_fixnum())))
 }
 
-/// Host function implementing `(burn n)`, consuming `n` units of execution fuel.
-fn burn<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    cx.charge(args.get(0).unwrap().as_fixnum().unwrap() as u64)?;
-    Ok(Reply::Value(Value::VOID))
+/// The data of the external references that `count` of `calc` counts with. It notes when it is dropped.
+struct Dropped(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
 }
 
-static HOSTS: [HostDef; 5] = [
-    crate::host!("add", -1, Purity::Pure, add_host),
-    crate::host!("call-with", 2, Purity::Impure, call_with),
-    crate::host!("raise", 1, Purity::Impure, raise_host),
-    crate::host!("defer", 1, Purity::Impure, defer_host),
-    crate::host!("burn", 1, Purity::Impure, burn),
-];
-const DEFER: u32 = 3;
-
-fn marker_host<'s, 'gc>(_: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    Ok(Reply::Value(Value::VALUES))
-}
-
-static MARKER: [HostDef; 1] = [crate::host!("marker", 0, Purity::Impure, marker_host)];
+type State = (Dropped, std::cell::Cell<i64>);
 
 /// `Value::VALUES`, the marker the accumulator holds for several values, is not a value. A host cannot return it or pass it to a machine.
 #[test]
 fn the_values_marker_is_not_a_value_a_host_can_pass() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        let tail: Func<'_> = (0, &[], &[Op::TailCallHost { base: 2, args: 0, host: 0 }]);
-        let loaded: Func<'_> = (0, &[], &[Op::CallHost { base: 2, args: 0, host: 0 }, Op::LoadAcc { dst: 2 }, Op::Return { src: 2 }]);
+        let tail: Func<'_> = (0, &[], &[Op::TailCallIntrinsic { base: 2, args: 0, group: 0, operation: REPLY_MARKER }]);
+        let loaded: Func<'_> = (0, &[], &[Op::CallIntrinsic { base: 2, args: 0, group: 0, operation: REPLY_MARKER }, Op::LoadAcc { dst: 2 }, Op::Return { src: 2 }]);
         let same: Func<'_> = (1, &[], &[Op::Return { src: 1 }]);
-        let codes = module_calling(mc, &[], &MARKER, &[tail, loaded, same]);
-        assert_eq!(run(mc, codes[0], &[]), Err(Fault::WrongType));
-        assert_eq!(run(mc, codes[1], &[]), Err(Fault::WrongType));
+        let codes = module(mc, &[], &[tail, loaded, same]);
+        assert_eq!(run_in::<Calc0>(mc, codes[0], &[]), Err(Fault::WrongType));
+        assert_eq!(run_in::<Calc0>(mc, codes[1], &[]), Err(Fault::WrongType));
         assert!(matches!(Machine::new(mc, MIN_SEGMENT, closure(mc, codes[2]), &[Value::VALUES]), Err(Fault::WrongType)));
     });
 }
 
 #[test]
-fn host_functions_are_the_same_when_their_functions_are() {
-    assert_eq!(HOSTS[0], crate::host!("add", -1, Purity::Pure, add_host));
-    assert_ne!(HOSTS[0], crate::host!("add", -1, Purity::Pure, burn));
-    assert_ne!(HOSTS[0], crate::host!("add", -1, Purity::Impure, add_host));
-}
-const BURN: u32 = 4;
-
-#[test]
-fn host_functions_run_where_theyre_called() {
+fn deferred_intrinsic_calls_wait_for_the_host() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        let constants = [fix(10), fix(20), fix(1)];
-        let inc = 3 + 7;
-        let funcs: [Func<'_>; 9] = [
-            // Tests host addition calls with multiple, single, and zero arguments: `(+ 1 (add 10 20))`, `(add 10)`, and `(add)`.
-            (
-                0,
-                &[],
-                &[
-                    Op::LoadConst { dst: 2, index: 0 },
-                    Op::LoadConst { dst: 3, index: 1 },
-                    Op::CallHost { base: 2, args: 2, host: 0 },
-                    Op::LoadAcc { dst: 4 },
-                    Op::AddImm { dst: 4, a: 4, imm: 1 },
-                    Op::Return { src: 4 },
-                ],
-            ),
-            (0, &[], &[Op::LoadConst { dst: 2, index: 0 }, Op::TailCallHost { base: 2, args: 1, host: 0 }]),
-            (0, &[], &[Op::TailCallHost { base: 2, args: 0, host: 0 }]),
-            // Tests calling `(call-with 10)` with insufficient arguments, expecting a malformed call fault.
-            (0, &[], &[Op::LoadConst { dst: 2, index: 0 }, Op::TailCallHost { base: 2, args: 1, host: 1 }]),
-            // Tests `(call-with inc 10)` in non-tail position (`(+ 100 ...)`) and in tail position.
-            (
-                0,
-                &[],
-                &[
-                    Op::NewClosure { dst: 2, count: 1, code: inc },
-                    Op::LoadConst { dst: 3, index: 0 },
-                    Op::CallHost { base: 2, args: 2, host: 1 },
-                    Op::LoadAcc { dst: 4 },
-                    Op::AddImm { dst: 4, a: 4, imm: 100 },
-                    Op::Return { src: 4 },
-                ],
-            ),
-            (0, &[], &[Op::NewClosure { dst: 2, count: 1, code: inc }, Op::LoadConst { dst: 3, index: 0 }, Op::TailCallHost { base: 2, args: 2, host: 1 }]),
-            // Invokes host function `raise_host` with argument 1: `(raise 1)`.
-            (0, &[], &[Op::LoadConst { dst: 2, index: 2 }, Op::CallHost { base: 2, args: 1, host: 2 }, Op::Return { src: 2 }]),
-            // Bytecode closure incrementing its argument: `(lambda (x) (+ x 1))`.
-            (1, &[], &[Op::AddImm { dst: 1, a: 1, imm: 1 }, Op::Return { src: 1 }]),
-            // Invokes a host function index that is out of bounds for the current module, expecting a fault.
-            (0, &[], &[Op::TailCallHost { base: 2, args: 0, host: 5 }]),
-        ];
-        let codes = module_calling(mc, &constants, &HOSTS, &funcs);
-        assert_eq!(run(mc, codes[0], &[]), Ok(vec![31]));
-        assert_eq!(run(mc, codes[1], &[]), Ok(vec![10]));
-        assert_eq!(run(mc, codes[2], &[]), Ok(vec![0]));
-        assert_eq!(run(mc, codes[3], &[]), Err(Fault::Arity));
-        assert_eq!(run(mc, codes[4], &[]), Ok(vec![111]));
-        assert_eq!(run(mc, codes[5], &[]), Ok(vec![11]));
-        let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[6]), &[]).unwrap();
-        assert_eq!(to_end(mc, &mut machine), Ok(Outcome::Raised(fix(1))));
-        assert_eq!(run(mc, codes[8], &[]), Err(Fault::Malformed));
-    });
-}
-
-#[test]
-fn deferred_host_calls_wait_for_the_host() {
-    let mut arena = Arena::new(1 << 24, 0);
-    arena.mutate(|mc| {
-        // Tests calling a host function that defers execution: `(+ 1 (defer 10))`.
+        // Tests calling a reply operation that defers execution: `(+ 1 (defer 10))`.
         let code: &[Op] = &[
             Op::LoadConst { dst: 2, index: 0 },
-            Op::CallHost { base: 2, args: 1, host: DEFER },
+            Op::CallIntrinsic { base: 2, args: 1, group: 0, operation: DEFER },
             Op::LoadAcc { dst: 3 },
             Op::AddImm { dst: 3, a: 3, imm: 1 },
             Op::Return { src: 3 },
         ];
-        let code = module_calling(mc, &[fix(10)], &HOSTS, &[(0, &[], code)])[0];
-        let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, code), &[]).unwrap();
+        let code = module(mc, &[fix(10)], &[(0, &[], code)])[0];
+        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
         let Ok(Outcome::Deferred(deferred)) = to_end(mc, &mut machine) else { panic!("not deferred") };
         assert_eq!(deferred.into_inner().downcast::<Option<i64>>().ok().map(|b| *b), Some(Some(10)));
-        // Resuming execution without supplying a return value for the deferred host call defaults to replying with void, triggering a type fault upon addition.
+        // Resuming execution without supplying a return value for the deferred call defaults to replying with void, triggering a type fault upon addition.
         let Ok(Outcome::Raised(raised)) = machine.run(mc) else { panic!("not raised") };
         assert_eq!(fault(mc, raised), Fault::WrongType);
-        let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, code), &[]).unwrap();
+        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
         assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Deferred(_))));
         assert_eq!(machine.reply(mc, fix(41)), Ok(Outcome::Done(fix(42))));
         assert_eq!(machine.raise(mc, fix(1)).err(), Some(Fault::Finished));
-        let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, code), &[]).unwrap();
+        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
         assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Deferred(_))));
         assert_eq!(machine.raise(mc, fix(7)), Ok(Outcome::Raised(fix(7))));
     });
 }
 
 #[test]
-fn host_functions_spend_the_machines_fuel() {
+fn intrinsics_spend_the_machines_fuel() {
     fn call(index: u32) -> [Op; 2] {
-        [Op::LoadConst { dst: 2, index }, Op::TailCallHost { base: 2, args: 1, host: BURN }]
+        [Op::LoadConst { dst: 2, index }, Op::TailIntrinsic { base: 2, args: 1, group: 0, operation: BURN }]
     }
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let (fifty, five_hundred) = (call(0), call(1));
-        let codes = module_calling(mc, &[fix(50), fix(500)], &HOSTS, &[(0, &[], &fifty), (0, &[], &five_hundred)]);
-        for (code, left) in [(codes[0], Some(50)), (codes[1], None)] {
-            let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, code), &[]).unwrap();
+        let codes = module(mc, &[fix(50), fix(500)], &[(0, &[], &fifty), (0, &[], &five_hundred)]);
+        // A value operation runs in its instruction, as an intrinsic does, so only what `burn` charges is spent.
+        for (code, left) in [(codes[0], Some(51)), (codes[1], None)] {
+            let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
             machine.set_fuel(101);
             let outcome = to_end(mc, &mut machine);
             match left {
@@ -1312,7 +1231,12 @@ fn host_functions_spend_the_machines_fuel() {
 }
 
 /// Applies `intrinsic` to `args` outside any machine.
-fn apply<'gc>(mc: &Mutation<'gc>, intrinsic: crate::Intrinsic, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
+/// Returns the number of the group `control` among the standard groups that every machine has.
+fn control() -> u8 {
+    ragwort_intrinsics::STANDARD.number("control").unwrap()
+}
+
+fn apply<'gc>(mc: &Mutation<'gc>, intrinsic: crate::CoreIntrinsic, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
     intrinsic.run(mc, args, &mut crate::Fuel { run: u64::MAX, rest: 0 })
 }
 
@@ -1339,19 +1263,19 @@ fn external_references_are_equal_as_their_kind_says() {
         let externals = ExternalRefs::new(mc);
         let (ann, again, bo) = (user(mc, externals, 7), user(mc, externals, 7), user(mc, externals, 8));
         for (first, second, equal) in [(ann, again, true), (ann, ann, true), (ann, bo, false), (ann, handle(mc, externals, 7), false), (handle(mc, externals, 7), handle(mc, externals, 7), false), (ann, fix(7), false)] {
-            assert_eq!(apply(mc, crate::Intrinsic::Equal, &[first, second]), Ok(truth(equal)));
-            assert_eq!(apply(mc, crate::Intrinsic::Eqv, &[first, second]), Ok(truth(first == second)));
-            assert_eq!(apply(mc, crate::Intrinsic::Eq, &[first, second]), Ok(truth(first == second)));
+            assert_eq!(apply(mc, crate::CoreIntrinsic::Equal, &[first, second]), Ok(truth(equal)));
+            assert_eq!(apply(mc, crate::CoreIntrinsic::Eqv, &[first, second]), Ok(truth(first == second)));
+            assert_eq!(apply(mc, crate::CoreIntrinsic::Eq, &[first, second]), Ok(truth(first == second)));
         }
         // The same holds inside other data. Lists of equal references are equal, and a table finds a key when given an equal reference.
         let (one, other) = (Pairs::new(mc).list(&[ann, bo]).unwrap(), Pairs::new(mc).list(&[again, user(mc, externals, 8)]).unwrap());
-        assert_eq!(apply(mc, crate::Intrinsic::Equal, &[one, other]), Ok(Value::TRUE));
-        let table = apply(mc, crate::Intrinsic::MakeTableOf, &[ann, fix(1), handle(mc, externals, 7), fix(2)]).unwrap();
-        assert_eq!(apply(mc, crate::Intrinsic::TableRef, &[table, again, Value::FALSE]), Ok(fix(1)));
-        assert_eq!(apply(mc, crate::Intrinsic::TableRef, &[table, handle(mc, externals, 7), Value::FALSE]), Ok(Value::FALSE));
-        assert_eq!(apply(mc, crate::Intrinsic::TableHas, &[table, bo]), Ok(Value::FALSE));
-        let same_entries = apply(mc, crate::Intrinsic::MakeTableOf, &[fix(0), again]).unwrap();
-        assert_eq!(apply(mc, crate::Intrinsic::Equal, &[apply(mc, crate::Intrinsic::MakeTableOf, &[fix(0), ann]).unwrap(), same_entries]), Ok(Value::TRUE));
+        assert_eq!(apply(mc, crate::CoreIntrinsic::Equal, &[one, other]), Ok(Value::TRUE));
+        let table = apply(mc, crate::CoreIntrinsic::MakeTableOf, &[ann, fix(1), handle(mc, externals, 7), fix(2)]).unwrap();
+        assert_eq!(apply(mc, crate::CoreIntrinsic::TableRef, &[table, again, Value::FALSE]), Ok(fix(1)));
+        assert_eq!(apply(mc, crate::CoreIntrinsic::TableRef, &[table, handle(mc, externals, 7), Value::FALSE]), Ok(Value::FALSE));
+        assert_eq!(apply(mc, crate::CoreIntrinsic::TableHas, &[table, bo]), Ok(Value::FALSE));
+        let same_entries = apply(mc, crate::CoreIntrinsic::MakeTableOf, &[fix(0), again]).unwrap();
+        assert_eq!(apply(mc, crate::CoreIntrinsic::Equal, &[apply(mc, crate::CoreIntrinsic::MakeTableOf, &[fix(0), ann]).unwrap(), same_entries]), Ok(Value::TRUE));
     });
 }
 
@@ -1361,32 +1285,19 @@ fn external_references_tell_their_kind() {
     Arena::new(1 << 24, 0).mutate(|mc| {
         let user = ExternalRefs::new(mc).make(&USER_ID, 7, 0, Value::NULL).unwrap().value(mc);
         let name = ragwort_types::symbol::Symbols::of_arena(mc).unwrap().intern_str(&ragwort_types::string::Strings::new(mc), "user-id").unwrap().value(mc);
-        assert_eq!(apply(mc, crate::Intrinsic::IsExternal, &[user]), Ok(Value::TRUE));
-        assert_eq!(apply(mc, crate::Intrinsic::ExternalKind, &[user]), Ok(name));
+        assert_eq!(apply(mc, crate::CoreIntrinsic::IsExternal, &[user]), Ok(Value::TRUE));
+        assert_eq!(TextGroup::ExternalKind.run(mc, &[user], &mut crate::Fuel { run: u64::MAX, rest: 0 }), Ok(name));
         for other in [fix(7), name, Value::NULL] {
-            assert_eq!(apply(mc, crate::Intrinsic::IsExternal, &[other]), Ok(Value::FALSE));
-            assert_eq!(apply(mc, crate::Intrinsic::ExternalKind, &[other]), Err(Fault::WrongType));
+            assert_eq!(apply(mc, crate::CoreIntrinsic::IsExternal, &[other]), Ok(Value::FALSE));
+            assert_eq!(TextGroup::ExternalKind.run(mc, &[other], &mut crate::Fuel { run: u64::MAX, rest: 0 }), Err(Fault::WrongType));
         }
     });
 }
 
 #[test]
 fn external_refs_hold_the_hosts_data_and_trace_their_value() {
-    struct Dropped(std::rc::Rc<std::cell::Cell<bool>>);
-    impl Drop for Dropped {
-        fn drop(&mut self) {
-            self.0.set(true);
-        }
-    }
-    type State = (Dropped, std::cell::Cell<i64>);
-    fn count<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-        let (_, n) = args.get(0).and_then(ExternalRef::of).and_then(|external| external.data::<State>(cx.mc())).ok_or(Fault::WrongType)?;
-        n.set(n.get() + 1);
-        Ok(Reply::Value(fix(n.get())))
-    }
-    static COUNT: [HostDef; 1] = [crate::host!("count", 1, Purity::Impure, count)];
     fn call(index: u32) -> [Op; 2] {
-        [Op::LoadConst { dst: 2, index }, Op::TailCallHost { base: 2, args: 1, host: 0 }]
+        [Op::LoadConst { dst: 2, index }, Op::TailIntrinsic { base: 2, args: 1, group: 0, operation: COUNT }]
     }
     let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
     let mut arena = Arena::new(1 << 24, 1);
@@ -1401,9 +1312,9 @@ fn external_refs_hold_the_hosts_data_and_trace_their_value() {
     arena.mutate(|mc| {
         let external = mc.root(0);
         let (counted, wrong) = (call(0), call(1));
-        let codes = module_calling(mc, &[external, fix(3)], &COUNT, &[(0, &[], &counted), (0, &[], &wrong)]);
-        assert_eq!((run(mc, codes[0], &[]), run(mc, codes[0], &[])), (Ok(vec![1]), Ok(vec![2])));
-        assert_eq!(run(mc, codes[1], &[]), Err(Fault::WrongType));
+        let codes = module(mc, &[external, fix(3)], &[(0, &[], &counted), (0, &[], &wrong)]);
+        assert_eq!((run_in::<Calc0>(mc, codes[0], &[]), run_in::<Calc0>(mc, codes[0], &[])), (Ok(vec![1]), Ok(vec![2])));
+        assert_eq!(run_in::<Calc0>(mc, codes[1], &[]), Err(Fault::WrongType));
         assert_eq!(items(mc, ExternalRef::of(external).unwrap().kept(mc)), [1, 2]);
         assert!(ExternalRef::of(external).unwrap().data::<i64>(mc).is_none());
         mc.set_root(0, Value::NULL);
@@ -1422,14 +1333,14 @@ fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
         // `(+ 1 (defer 10))`
         let code: &[Op] = &[
             Op::LoadConst { dst: 2, index: 0 },
-            Op::CallHost { base: 2, args: 1, host: DEFER },
+            Op::CallIntrinsic { base: 2, args: 1, group: 0, operation: DEFER },
             Op::LoadAcc { dst: 3 },
             Op::AddImm { dst: 3, a: 3, imm: 1 },
             Op::Return { src: 3 },
         ];
-        let code = module_calling(mc, &[fix(10)], &HOSTS, &[(0, &[], code)])[0];
+        let code = module(mc, &[fix(10)], &[(0, &[], code)])[0];
         let mut waiting = [0; 3].map(|_| {
-            let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, code), &[]).unwrap();
+            let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
             assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Deferred(_))));
             machine
         });
@@ -1451,18 +1362,18 @@ fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
 
 #[test]
 fn what_the_host_raises_goes_to_the_raise_handler() {
-    fn call(host: u32) -> [Op; 3] {
-        [Op::LoadConst { dst: 2, index: 0 }, Op::CallHost { base: 2, args: 1, host }, Op::Return { src: 2 }]
+    fn call(operation: u16) -> [Op; 3] {
+        [Op::LoadConst { dst: 2, index: 0 }, Op::CallIntrinsic { base: 2, args: 1, group: 0, operation }, Op::Return { src: 2 }]
     }
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        let (raising, deferring) = (call(2), call(DEFER));
+        let (raising, deferring) = (call(CALC_RAISE), call(DEFER));
         let handler = [Op::Return { src: 1 }];
-        let codes = module_calling(mc, &[fix(1)], &HOSTS, &[(0, &[], &raising), (0, &[], &deferring), (1, &[], &handler)]);
+        let codes = module(mc, &[fix(1)], &[(0, &[], &raising), (0, &[], &deferring), (1, &[], &handler)]);
         // The guard's handler returns the raised value.
         for (code, raised) in [(codes[0], fix(1)), (codes[1], fix(7))] {
             let thunk = guarded(mc, closure(mc, codes[2]), closure(mc, code));
-            let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+            let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
             let mut outcome = to_end(mc, &mut machine).unwrap();
             if let Outcome::Deferred(_) = outcome {
                 outcome = machine.raise(mc, raised).unwrap();
@@ -1561,7 +1472,7 @@ fn equal_spends_fuel_for_the_string_keys_of_tables() {
     let main = [
         Op::LoadConst { dst: 2, index: 0 },
         Op::LoadConst { dst: 3, index: 1 },
-        Op::CallIntrinsic { base: 2, args: 2, intrinsic: crate::Intrinsic::Equal },
+        Op::CallCore { base: 2, args: 2, intrinsic: crate::CoreIntrinsic::Equal },
         Op::LoadAcc { dst: 4 },
         Op::Jump { offset: 0 },
         Op::Return { src: 4 },
@@ -1605,7 +1516,7 @@ fn a_case_procedure_runs_the_first_clause_that_takes_the_arguments() {
         Op::Call { base: 6, args: 1 },
         Op::LoadAcc { dst: 6 },
         Op::Return { src: 6 },
-        Op::TailCallIntrinsic { base: 1, args: 2, intrinsic: Add },
+        Op::TailCallCore { base: 1, args: 2, intrinsic: Add },
         Op::Return { src: 4 },
     ];
     let identity: Func<'_> = (1, &[], &[Op::Return { src: 1 }]);
@@ -1695,4 +1606,179 @@ fn a_run_pays_fuel_for_the_collections_before_it() {
         assert_eq!(to_end(mc, short), Err(Fault::OutOfFuel));
         assert_eq!(short.fuel(), 0);
     });
+}
+
+/// An intrinsic group for the tests. Its operations are those of the test host functions, plus `double` and one that returns the
+/// marker of several values.
+struct Calc;
+
+impl crate::Group for Calc {
+    const TABLE: &'static crate::IntrinsicTable = &crate::IntrinsicTable {
+        name: "calc",
+        ops: &[
+            crate::IntrinsicOp::value("sum", -1, crate::Traits::FOLD),
+            crate::IntrinsicOp::value("double", 1, crate::Traits::FOLD),
+            crate::IntrinsicOp::reply("call-with", 2, crate::Traits::empty()),
+            crate::IntrinsicOp::reply("raise", 1, crate::Traits::empty()),
+            crate::IntrinsicOp::reply("defer", 1, crate::Traits::empty()),
+            crate::IntrinsicOp::value("marker", 0, crate::Traits::empty()),
+            crate::IntrinsicOp::reply("reply-marker", 0, crate::Traits::empty()),
+            crate::IntrinsicOp::value("burn", 1, crate::Traits::empty()),
+            crate::IntrinsicOp::value("count", 1, crate::Traits::empty()),
+        ],
+    };
+
+    fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, args: impl crate::Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        match op {
+            0 => {
+                cx.charge(args.count() as u64)?;
+                let mut sum = 0;
+                for value in args.from(0) {
+                    sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+                }
+                Ok(fix(sum))
+            }
+            1 => Ok(fix(args.get(0).as_fixnum().ok_or(Fault::WrongType)? * 2)),
+            5 => Ok(Value::VALUES),
+            BURN => {
+                cx.charge(args.get(0).as_fixnum().ok_or(Fault::WrongType)? as u64)?;
+                Ok(Value::VOID)
+            }
+            COUNT => {
+                let (_, counted) = ExternalRef::of(args.get(0)).and_then(|external| external.data::<State>(cx.mc())).ok_or(Fault::WrongType)?;
+                counted.set(counted.get() + 1);
+                Ok(fix(counted.get()))
+            }
+            _ => Err(Fault::Malformed),
+        }
+    }
+
+    fn reply<'s, 'gc>(op: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+        match op {
+            2 => call_with(cx, args),
+            CALC_RAISE => raise_host(cx, args),
+            DEFER => defer_host(cx, args),
+            REPLY_MARKER => Ok(Reply::Value(Value::VALUES)),
+            _ => Err(Fault::Malformed),
+        }
+    }
+}
+
+const CALC_RAISE: u16 = 3;
+const DEFER: u16 = 4;
+const REPLY_MARKER: u16 = 6;
+const BURN: u16 = 7;
+const COUNT: u16 = 8;
+
+/// The groups of the tests: `calc` is group 0.
+type Calc0 = crate::intrinsics!(Calc);
+
+/// Runs function 0 of `funcs` with the test groups to its end.
+fn run_calc<'gc>(mc: &Mutation<'gc>, constants: &[Value<'gc>], funcs: &[Func<'_>]) -> Result<Outcome<'gc>, Fault> {
+    let codes = module(mc, constants, funcs);
+    let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, codes[0]), &[])?;
+    to_end(mc, &mut machine)
+}
+
+#[test]
+fn value_intrinsics_run_in_their_instruction() {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let constants = [fix(10), fix(20)];
+        // `(+ 1 (sum 10 20))`, with the result in the accumulator.
+        let summed: Func<'_> = (0, &[], &[
+            Op::LoadConst { dst: 2, index: 0 },
+            Op::LoadConst { dst: 3, index: 1 },
+            Op::Intrinsic { base: 2, args: 2, group: 0, operation: 0 },
+            Op::LoadAcc { dst: 4 },
+            Op::AddImm { dst: 4, a: 4, imm: 1 },
+            Op::Return { src: 4 },
+        ]);
+        assert_eq!(run_calc(mc, &constants, &[summed]), Ok(Outcome::Done(fix(31))));
+        // `(sum)` in tail position.
+        let empty: Func<'_> = (0, &[], &[Op::TailIntrinsic { base: 2, args: 0, group: 0, operation: 0 }]);
+        assert_eq!(run_calc(mc, &constants, &[empty]), Ok(Outcome::Done(fix(0))));
+        // `(sum (double 10) 20)` with register operands.
+        let doubled: Func<'_> = (0, &[], &[
+            Op::LoadConst { dst: 2, index: 0 },
+            Op::LoadConst { dst: 3, index: 1 },
+            Op::Intrinsic1 { dst: 2, a: 2, group: 0, operation: 1 },
+            Op::Intrinsic2 { dst: 4, a: 2, b: 3, group: 0, operation: 0 },
+            Op::Return { src: 4 },
+        ]);
+        assert_eq!(run_calc(mc, &constants, &[doubled]), Ok(Outcome::Done(fix(40))));
+    });
+}
+
+#[test]
+fn reply_intrinsics_call_raise_and_defer() {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let constants = [fix(10), fix(1)];
+        let inc: Func<'_> = (1, &[], &[Op::AddImm { dst: 1, a: 1, imm: 1 }, Op::Return { src: 1 }]);
+        // `(+ 100 (call-with inc 10))`, then the same call in tail position.
+        let called: Func<'_> = (0, &[], &[
+            Op::NewClosure { dst: 2, count: 1, code: 3 },
+            Op::LoadConst { dst: 3, index: 0 },
+            Op::CallIntrinsic { base: 2, args: 2, group: 0, operation: 2 },
+            Op::LoadAcc { dst: 4 },
+            Op::AddImm { dst: 4, a: 4, imm: 100 },
+            Op::Return { src: 4 },
+        ]);
+        assert_eq!(run_calc(mc, &constants, &[called, inc]), Ok(Outcome::Done(fix(111))));
+        let tail: Func<'_> = (0, &[], &[
+            Op::NewClosure { dst: 2, count: 1, code: 3 },
+            Op::LoadConst { dst: 3, index: 0 },
+            Op::TailCallIntrinsic { base: 2, args: 2, group: 0, operation: 2 },
+        ]);
+        assert_eq!(run_calc(mc, &constants, &[tail, inc]), Ok(Outcome::Done(fix(11))));
+        // `(raise 1)`.
+        let raised: Func<'_> = (0, &[], &[Op::LoadConst { dst: 2, index: 1 }, Op::CallIntrinsic { base: 2, args: 1, group: 0, operation: 3 }, Op::Return { src: 2 }]);
+        assert_eq!(run_calc(mc, &constants, &[raised]), Ok(Outcome::Raised(fix(1))));
+        // `(+ 1 (defer 10))` waits for the host, then goes on with its reply.
+        let deferred: Func<'_> = (0, &[], &[
+            Op::LoadConst { dst: 2, index: 0 },
+            Op::CallIntrinsic { base: 2, args: 1, group: 0, operation: 4 },
+            Op::LoadAcc { dst: 3 },
+            Op::AddImm { dst: 3, a: 3, imm: 1 },
+            Op::Return { src: 3 },
+        ]);
+        let codes = module(mc, &constants, &[deferred]);
+        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
+        let Ok(Outcome::Deferred(waiting)) = to_end(mc, &mut machine) else { panic!("not deferred") };
+        assert_eq!(waiting.into_inner().downcast::<Option<i64>>().ok().map(|boxed| *boxed), Some(Some(10)));
+        assert_eq!(machine.reply(mc, fix(41)), Ok(Outcome::Done(fix(42))));
+    });
+}
+
+/// Runs `ops` with the test groups and returns the fault it raised and the name of the operation that its report names. A fatal
+/// fault names no operation.
+fn failed_calc(ops: &[Op]) -> (Fault, Option<&'static str>) {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        match run_calc(mc, &[Value::TRUE], &[(0, &[], ops)]) {
+            Ok(Outcome::Raised(raised)) => {
+                let failure = raised.downcast::<Condition>(mc).unwrap().failure(mc).unwrap();
+                (failure.fault, failure.operation.map(crate::report::Operation::name))
+            }
+            Err(fatal) => (fatal, None),
+            Ok(other) => panic!("not raised: {other:?}"),
+        }
+    })
+}
+
+#[test]
+fn a_intrinsic_call_that_does_not_fit_its_operation_fails() {
+    // `(double #t)` faults in the group, and the report names `double`.
+    assert_eq!(failed_calc(&[Op::LoadConst { dst: 2, index: 0 }, Op::Intrinsic1 { dst: 2, a: 2, group: 0, operation: 1 }, Op::Return { src: 2 }]), (Fault::WrongType, Some("double")));
+    // `double` takes one argument.
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, group: 0, operation: 1 }]), (Fault::Arity, Some("double")));
+    assert_eq!(failed_calc(&[Op::TailCallIntrinsic { base: 2, args: 0, group: 0, operation: 3 }]), (Fault::Arity, Some("raise")));
+    // The marker of several values is not a value.
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, group: 0, operation: 5 }]), (Fault::WrongType, Some("marker")));
+    // Malformed code is fatal: a value operation run as a reply operation, the other way round, operation 9 and group 1.
+    assert_eq!(failed_calc(&[Op::TailCallIntrinsic { base: 2, args: 0, group: 0, operation: 0 }]), (Fault::Malformed, None));
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 1, group: 0, operation: 3 }]), (Fault::Malformed, None));
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, group: 0, operation: 9 }]), (Fault::Malformed, None));
+    assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, group: 1, operation: 0 }]), (Fault::Malformed, None));
 }

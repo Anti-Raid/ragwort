@@ -14,8 +14,8 @@ use ragwort_front::{CompileError, Core};
 use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::pair::Pair;
 use ragwort_types::syntax::{Syntax, SyntaxSpan};
-use ragwort_vm::objects::{Closure, Condition, ConditionFields};
-use ragwort_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
+use ragwort_vm_core::objects::{Closure, Condition, ConditionFields};
+use ragwort_vm_core::{Fault, MIN_SEGMENT, Outcome};
 
 use crate::engine::Engine;
 use crate::scope::Op;
@@ -66,25 +66,25 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// is collected during expansion, so a separate stack for each transformer would add up.
     pub fn run(&mut self, procedure: Value<'gc>, args: &[Value<'gc>], at: Stx) -> Result<Value<'gc>, ExpandError> {
         let mc = self.mc;
-        let started = match self.machine.take() {
-            Some(mut machine) => machine.restart(mc, procedure, args).map(|()| machine),
-            None => Machine::new(mc, MIN_SEGMENT, procedure, args).map(|mut machine| {
-                machine.set_fuel(self.fuel);
-                machine
-            }),
+        let mut runner = match self.runner.take() {
+            Some(runner) => runner,
+            None => (self.make_runner)(self.module.callable().groups, MIN_SEGMENT, self.fuel),
         };
-        let mut machine = started.map_err(|fault| self.failed(fault, at))?;
-        let mut outcome = machine.run(mc);
+        if let Err(fault) = runner.start(mc, procedure, args) {
+            self.runner = Some(runner);
+            return Err(self.failed(fault, at));
+        }
+        let mut outcome = runner.run(mc);
         let result = loop {
             match outcome {
-                Ok(Outcome::Paused) => outcome = machine.run(mc),
+                Ok(Outcome::Paused) => outcome = runner.run(mc),
                 Ok(Outcome::Done(value)) => break Ok(value),
                 Ok(Outcome::Raised(raised)) => break Err(self.raised(raised, at)),
                 Err(fault) => break Err(self.failed(fault, at)),
                 Ok(_) => break Err(self.error(ExpandErrorKind::Transformer, at)),
             }
         };
-        self.machine = Some(machine);
+        self.runner = Some(runner);
         result
     }
 

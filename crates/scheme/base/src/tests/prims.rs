@@ -24,6 +24,4 @@ fn each_form_names_only_its_own_kind() {
     assert_eq!(error("(rg/intr struct-ref 1 2 3)"), (ExpandErrorKind::UnknownIntrinsic, "struct-ref"));
     assert_eq!(error("(rg/intr 5)"), (ExpandErrorKind::BadSyntax, "5"));
     assert!(matches!(error("(rg/intr car 1 2)").0, ExpandErrorKind::Arity { got: 2, .. }));
-    // A host function needs the module to be loaded with it.
-    assert_eq!(error("(rg/host nope)"), (ExpandErrorKind::UnknownHost, "nope"));
 }

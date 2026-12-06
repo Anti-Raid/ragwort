@@ -32,7 +32,7 @@
 //! the call and its body adds marks, handlers or winders: they would need a lambda. So the continuation is used at most once, and never
 //! after the call returned, as `call/ec` and `call/1cc` require.
 
-use ragwort_vm::Request;
+use ragwort_vm_core::Request;
 
 use super::Form;
 use crate::Prim;

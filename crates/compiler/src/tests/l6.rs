@@ -1,5 +1,5 @@
 use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_vm::Intrinsic::{Add, Cons, Eq, TableRef, TableSet};
+use ragwort_vm::CoreIntrinsic::{Add, Cons, Eq, TableRef, TableSet};
 use ragwort_vm::frame::MAX_PARAMS;
 
 use std::vec::Vec;
@@ -21,8 +21,8 @@ fn slot<'gc>(slot: u32) -> Core<'gc> {
     Core::Ref(Place::Slot { slot, checked: false })
 }
 
-fn prim<'gc>(intrinsic: Intrinsic, args: Vec<Core<'gc>>) -> Core<'gc> {
-    Core::Intrinsic(Prim::Intrinsic(intrinsic), args, None)
+fn prim<'gc>(intrinsic: CoreIntrinsic, args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Core(intrinsic), args, None)
 }
 
 fn when<'gc>(test: Core<'gc>, then: Core<'gc>, other: Core<'gc>) -> Core<'gc> {

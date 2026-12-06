@@ -31,10 +31,10 @@ use ragwort_front::ir::{Inlined, Origins, Site};
 use ragwort_front::{CompileError, Prim, SlotOp, Var};
 use ragwort_types::gc::{Gc, Mutation, Value, WINDOW};
 use ragwort_types::vector::Vectors;
-use ragwort_vm::frame::{self, ARGS, MAX_PARAMS, Shape};
-use ragwort_vm::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, ModuleFields, Sites, SitesFields};
-use ragwort_vm::report::{Line, Scope, Table};
-use ragwort_vm::{Capture, Clause as Entry, Clauses, ExpectedArity, GuardRange, HostDef, Intrinsic, Op, Request};
+use ragwort_vm_core::frame::{self, ARGS, MAX_PARAMS, Shape};
+use ragwort_vm_core::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, ModuleFields, Sites, SitesFields};
+use ragwort_vm_core::positions::{Line, Scope, Table};
+use ragwort_vm_core::{Capture, Clause as Entry, Clauses, ExpectedArity, GuardRange, CoreIntrinsic, Op, Request};
 
 use crate::analyze::{Analysis, is_group};
 
@@ -158,13 +158,6 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
         self.constants.push(Value::VOID);
         self.pending.push(Pending { slot, fun, captures, closure });
         Ok(slot)
-    }
-
-    /// Returns the index of `def` in the host table of the owning module.
-    fn host(&self, def: &'static HostDef) -> Result<u32, CompileError> {
-        let hosts = self.owner.and_then(|module| module.hosts(self.mc)).map_or(&[][..], |table| &table[..]);
-        let position = hosts.iter().position(|&host| host == def).ok_or(CompileError::UnknownHost(def))?;
-        u32::try_from(position).map_err(|_| CompileError::TooManyConstants)
     }
 
     /// Returns the index of `value` among the items of the position table, adding it if it is new.
@@ -417,10 +410,10 @@ enum Task<'id> {
     Switch { index: u32, arms: Span<'id, Id<'id>>, other: Id<'id>, dest: Dest },
     /// Calls the procedure in home `base` with the `count` arguments after it.
     Call { base: u32, count: u32, dest: Dest, leave: u32 },
-    /// Runs an intrinsic, a request or a host function on the `count` arguments from home `base`.
+    /// Runs a core intrinsic, a request or an intrinsic on the `count` arguments from home `base`.
     Prim { prim: Prim, base: u32, count: u32, spread: bool, dest: Dest, leave: u32 },
     /// Runs an intrinsic of one to three arguments, from home `first`, with an instruction of its own.
-    Intrinsic { intrinsic: Intrinsic, first: u32, count: u32, dest: Dest },
+    Core { intrinsic: CoreIntrinsic, first: u32, count: u32, dest: Dest },
     /// Moves the arguments from home `first` into the parameters of a join and jumps to its body, outside the innermost guards, as
     /// many as `leave`.
     Jumps { join: usize, first: u32, leave: u32 },
@@ -608,7 +601,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
     fn box_in_place(&mut self, home: u32) {
         let value = self.read(home, 0);
         let dst = self.target(home);
-        self.op(Op::intrinsic1(dst, value, Intrinsic::MakeBox));
+        self.op(Op::intrinsic1(dst, value, CoreIntrinsic::MakeBox));
         self.store(home);
     }
 
@@ -685,7 +678,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 continue;
             }
             match self.env.get(&var).copied() {
-                Some(Loc::Reg(register)) => self.op(Op::intrinsic1(register, register, Intrinsic::MakeBox)),
+                Some(Loc::Reg(register)) => self.op(Op::intrinsic1(register, register, CoreIntrinsic::MakeBox)),
                 Some(Loc::Home(home)) => self.box_in_place(home),
                 _ => return Err(CompileError::Unbound(var)),
             }
@@ -791,7 +784,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         }
         for home in (first..first + count).rev() {
             self.load_into(SCRATCH, home);
-            self.op(Op::CallIntrinsic2 { dst: list, a: SCRATCH, b: list, intrinsic: Intrinsic::Cons });
+            self.op(Op::CallCore2 { dst: list, a: SCRATCH, b: list, intrinsic: CoreIntrinsic::Cons });
         }
         Ok(list)
     }
@@ -933,7 +926,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 self.prim(prim, base, count, spread, dest)?;
                 self.restore();
             }
-            Task::Intrinsic { intrinsic, first, count, dest } => {
+            Task::Core { intrinsic, first, count, dest } => {
                 self.top = first;
                 let a = self.read(first, 0);
                 let op = match count {
@@ -950,7 +943,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                         let b = self.read(first + 1, 1);
                         let c = self.read(first + 2, 2);
                         let home = self.result_home(dest);
-                        Op::CallIntrinsic3 { dst: self.target(home), a, b, c, intrinsic }
+                        Op::CallCore3 { dst: self.target(home), a, b, c, intrinsic }
                     }
                 };
                 self.op(op);
@@ -986,7 +979,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 let register = self.read(value, 1);
                 let home = self.result_home(dest);
                 let dst = self.target(home);
-                self.op(Op::intrinsic2(dst, cell, register, Intrinsic::SetBox));
+                self.op(Op::intrinsic2(dst, cell, register, CoreIntrinsic::SetBox));
                 self.store(home);
                 self.deliver(dest, home);
             }
@@ -1030,7 +1023,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         // A call leaves the guards itself, after its arguments are computed inside them.
         let leaves = match node {
             Node::App(..) => true,
-            Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => !matches!(prim, Prim::Slot(..) | Prim::Intrinsic(Intrinsic::Winders)),
+            Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => !matches!(prim, Prim::Slot(..) | Prim::Core(CoreIntrinsic::Winders)),
             _ => false,
         };
         if leave > 0 && !leaves {
@@ -1047,7 +1040,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 if self.boxed(var) {
                     let home = self.result_home(dest);
                     let dst = self.target(home);
-                    self.op(Op::intrinsic1(dst, raw, Intrinsic::Unbox));
+                    self.op(Op::intrinsic1(dst, raw, CoreIntrinsic::Unbox));
                     self.store(home);
                     self.deliver(dest, home);
                 } else {
@@ -1245,13 +1238,13 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
             return Ok(());
         }
         // `values` makes nothing of its own, so for its effect only its arguments run. Their number is not checked.
-        if !spread && dest == Dest::Effect && prim == Prim::Intrinsic(Intrinsic::Values) {
+        if !spread && dest == Dest::Effect && prim == Prim::Core(CoreIntrinsic::Values) {
             for &arg in &tree[args] {
                 then.push(Task::Expr(arg, Dest::Effect, 0));
             }
             return Ok(());
         }
-        if !spread && count == 0 && prim == Prim::Intrinsic(Intrinsic::Winders) {
+        if !spread && count == 0 && prim == Prim::Core(CoreIntrinsic::Winders) {
             if dest != Dest::Effect {
                 let home = self.result_home(dest);
                 let dst = self.target(home);
@@ -1268,8 +1261,8 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         }
         let count = count as u32;
         match prim {
-            Prim::Intrinsic(intrinsic) if leave == 0 && !spread && (1..=3).contains(&count) && !(intrinsic == Intrinsic::Values && dest == Dest::Return) => {
-                then.push(Task::Intrinsic { intrinsic, first, count, dest });
+            Prim::Core(intrinsic) if leave == 0 && !spread && (1..=3).contains(&count) && !(intrinsic == CoreIntrinsic::Values && dest == Dest::Return) => {
+                then.push(Task::Core { intrinsic, first, count, dest });
             }
             _ => then.push(Task::Prim { prim, base: first, count, spread, dest, leave }),
         }
@@ -1288,7 +1281,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         let args = count as u8;
         match (prim, row) {
             // `values` for the caller returns its arguments as values.
-            (Prim::Intrinsic(Intrinsic::Values), _) if dest == Dest::Return => {
+            (Prim::Core(CoreIntrinsic::Values), _) if dest == Dest::Return => {
                 let op = match (row, list) {
                     (Row::At(at), _) if spread => Op::ReturnSpread { base: at, args },
                     (Row::At(at), _) => Op::ReturnValues { src: at, count: args },
@@ -1298,17 +1291,17 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 self.op(op);
                 return Ok(());
             }
-            (Prim::Intrinsic(intrinsic), Row::At(at)) => {
+            (Prim::Core(intrinsic), Row::At(at)) => {
                 if spread {
-                    self.op(Op::ApplyIntrinsic { base: at, args, intrinsic });
+                    self.op(Op::ApplyCore { base: at, args, intrinsic });
                 } else {
-                    self.op(Op::CallIntrinsic { base: at, args, intrinsic });
+                    self.op(Op::CallCore { base: at, args, intrinsic });
                 }
                 self.take(dest);
             }
-            (Prim::Intrinsic(intrinsic), Row::List) => {
+            (Prim::Core(intrinsic), Row::List) => {
                 let list = list.ok_or(CompileError::TooManyArguments)?;
-                self.op(Op::ApplyIntrinsic { base: list, args: 1, intrinsic });
+                self.op(Op::ApplyCore { base: list, args: 1, intrinsic });
                 self.take(dest);
             }
             // A `collect` is a call whose values are taken as a list.
@@ -1358,17 +1351,29 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                     self.take(dest);
                 }
             }
-            (Prim::Host(def), Row::At(at)) if !spread => {
-                let host = self.unit.host(def)?;
-                if tail {
-                    self.op(Op::TailCallHost { base: at, args, host });
-                } else {
-                    self.op(Op::CallHost { base: at, args, host });
+            (Prim::Intrinsic(intrinsic), Row::At(at)) if !spread => {
+                let (group, operation) = (intrinsic.group(), intrinsic.op());
+                let op = match (intrinsic.def().calls(), tail) {
+                    (true, true) => Op::TailCallIntrinsic { base: at, args, group, operation },
+                    (true, false) => Op::CallIntrinsic { base: at, args, group, operation },
+                    (false, _) => Op::Intrinsic { base: at, args, group, operation },
+                };
+                self.op(op);
+                if !(tail && intrinsic.def().calls()) {
                     self.take(dest);
                 }
             }
-            (Prim::Host(def), _) => {
-                return Err(CompileError::Arity { prim, expected: def.expected_arity(), got: count as usize });
+            (Prim::Intrinsic(intrinsic), Row::At(at)) if !intrinsic.def().calls() => {
+                self.op(Op::ApplyIntrinsic { base: at, args, group: intrinsic.group(), operation: intrinsic.op() });
+                self.take(dest);
+            }
+            (Prim::Intrinsic(intrinsic), Row::List) if !intrinsic.def().calls() => {
+                let list = list.ok_or(CompileError::TooManyArguments)?;
+                self.op(Op::ApplyIntrinsic { base: list, args: 1, group: intrinsic.group(), operation: intrinsic.op() });
+                self.take(dest);
+            }
+            (Prim::Intrinsic(intrinsic), _) => {
+                return Err(CompileError::Arity { prim, expected: intrinsic.def().expected_arity(), got: count as usize });
             }
             (Prim::Slot(op, _), _) => {
                 return Err(CompileError::Arity { prim, expected: ExpectedArity::Exactly(op.arity() as u32), got: count as usize });

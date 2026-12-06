@@ -955,7 +955,7 @@ fn items_start<T: Object>(gc: Gc<'_, T>) -> usize {
 
 /// Returns the target of a member or weak field, or `None` for index 0. If the field's declared type
 /// has a fixed number, the target's type is checked against it with one load and compare. A mismatch panics.
-#[inline]
+#[inline(always)]
 fn target<'gc, U: Object>(region: &RegionWords, index: u32) -> Option<Gc<'gc, U>> {
     if index == 0 {
         return None;

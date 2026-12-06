@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 
 use ragwort_front::module::{Loaded, Resolver};
 use ragwort_modules_core::image::{self, ImageError};
-use ragwort_front::Backend;
+use ragwort_front::{Backend, Callable};
 use ragwort_modules_core::{Error, Located, Source, library_of, load_with, scheme};
 use ragwort_printer_scheme::{Mode, render, to_string};
 use ragwort_reader_scheme::{ErrorKind, Reader};
@@ -53,10 +53,10 @@ use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::{Syntax, SyntaxKind, SyntaxSession};
 use ragwort_vm::objects::Module;
 use ragwort_vm::report::Report;
-use ragwort_vm::{Fault, HostDef, MIN_SEGMENT, Machine, Outcome};
+use ragwort_vm::{IntrinsicTable, Fault, MIN_SEGMENT, Machine, Outcome};
 
 use crate::args::{ModuleDir, is_source};
-use crate::{hosts, listing};
+use crate::{listing, output};
 
 /// The default memory limit of a program, in bytes: the capacity of the object region.
 pub const HEAP: usize = REGION;
@@ -297,10 +297,11 @@ fn read_file(path: &Path) -> Result<SourceFile, String> {
     Ok(SourceFile { path: path.to_path_buf(), text })
 }
 
-/// A module to build: its name, the host functions its files call with `rg/host`, its files, and the back end that compiles it.
+/// A module to build: its name, the intrinsic groups whose operations its files name with `rg/intr`, its files, and the back end that
+/// compiles it.
 struct Plan<'p> {
     name: &'p str,
-    hosts: &'static [HostDef],
+    intrinsics: &'static [&'static IntrinsicTable],
     files: &'p [SourceFile],
     backend: &'static dyn Backend,
 }
@@ -308,7 +309,7 @@ struct Plan<'p> {
 /// Builds the module that `plan` describes. An error is added to `modules.errors`. The exception is a `require`
 /// of a module that is not loaded yet, which is returned as `Missed::Needs`.
 fn load_module<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, modules: &mut Modules, plan: &Plan<'_>, implicit: &[Gc<'gc, Module>]) -> Result<Loaded<'gc>, Missed> {
-    let Plan { name, hosts, files, backend } = *plan;
+    let Plan { name, intrinsics, files, backend } = *plan;
     let mut sessions = Vec::with_capacity(files.len());
     for file in files {
         let Ok(session) = SyntaxSession::named(mc, &file.path.to_string_lossy(), &file.text) else {
@@ -318,14 +319,15 @@ fn load_module<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, modules: &mut Mod
         sessions.push(session);
     }
     let parts: Vec<&SyntaxSession> = sessions.iter().collect();
-    let source = Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &parts, implicit };
+    let callable = Callable::new(output::GROUPS, intrinsics);
+    let source = Source { name, callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &parts, implicit };
     modules.wanted = None;
     match load_with(mc, symbols, &source, &mut Finder { modules }, backend) {
         Ok(loaded) => {
             // A module's warnings come before anything that it writes when it runs.
             for warning in &loaded.warnings {
                 let text = warning.describe(mc);
-                hosts::flush();
+                output::flush();
                 eprintln!("{text}");
                 modules.warnings.push(text);
             }
@@ -412,10 +414,9 @@ fn restore<'gc>(mc: &Mutation<'gc>, bytes: &[u8], modules: &mut Modules) -> Resu
     fn damaged() -> String {
         "image does not contain valid module data".to_string()
     }
-    let roots = image::load(mc, bytes, hosts::HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).map_err(|error| match error {
-        ImageError::Host(name) => format!("image requires unknown host function `{name}`"),
+    let roots = image::load_with(mc, output::GROUPS, bytes, [&ragwort_printer_scheme::PRINTER]).map_err(|error| match error {
+        ImageError::Intrinsic(name) => format!("image requires unknown intrinsic operation `{name}`"),
         ImageError::Printer(name) => format!("image requires unknown printer `{name}`"),
-        ImageError::SameHost(path) => format!("duplicate host function `{path}`"),
         ImageError::Load(LoadError::Stamp) => "image was created by a different build of ragwort".to_string(),
         ImageError::Load(LoadError::OutOfMemory) => OUT_OF_MEMORY.to_string(),
         ImageError::Load(_) => "invalid or corrupted ragwort image".to_string(),
@@ -450,7 +451,7 @@ fn run(arena: &mut Arena, machine: &mut Option<Machine>, thunk: &ValueRoot, mut 
         {
             return Ok(earlier);
         }
-        Machine::new(mc, MIN_SEGMENT, thunk, &[]).map_err(fault)
+        Machine::start(mc, output::GROUPS, MIN_SEGMENT, thunk, &[]).map_err(fault)
     })?;
     loop {
         let step = arena.step(|mc| match ran(mc, running.run(mc)) {
@@ -500,10 +501,10 @@ impl Program {
             run(&mut arena, &mut machine, thunk, None).map_err(|message| vec![format!("the libraries of Scheme: {message}")])?;
         }
         let mut program = Self { arena, symbols, scheme_module: built.module, modules, inputs: Vec::new(), required: Vec::new(), quick: false, show: false, machine };
-        let files = [SourceFile { path: "repl.rg".into(), text: hosts::SOURCE.to_string() }];
-        let Some(built) = program.build(hosts::NAME, &hosts::HOSTS, &files, false) else { return Err(program.take_errors()) };
+        let files = [SourceFile { path: "repl.rg".into(), text: output::SOURCE.to_string() }];
+        let Some(built) = program.build(output::NAME, output::VISIBLE, &files, false) else { return Err(program.take_errors()) };
         program.inputs.push(built.module.clone());
-        program.finish(hosts::NAME, built).map_err(|message| vec![message])?;
+        program.finish(output::NAME, built).map_err(|message| vec![message])?;
         Ok(program)
     }
 
@@ -524,7 +525,7 @@ impl Program {
     /// Makes one attempt to build the module `name` from `files`. The attempt stops at a `require` of a module
     /// that is not loaded. If `input` is true, the module is a REPL input. It implicitly requires the `scheme` module, then the modules in `inputs`.
     /// Any other module starts with no procedure and requires what it uses.
-    fn attempt(&mut self, name: &str, hosts: &'static [HostDef], files: &[SourceFile], input: bool) -> Result<Built, Missed> {
+    fn attempt(&mut self, name: &str, intrinsics: &'static [&'static IntrinsicTable], files: &[SourceFile], input: bool) -> Result<Built, Missed> {
         let Self { arena, symbols, scheme_module, modules, inputs, quick, .. } = self;
         // The REPL's inputs are compiled by the quick compiler, and so is everything else with `--quick`.
         let backend: &'static dyn Backend = if input || *quick {
@@ -548,7 +549,7 @@ impl Program {
                 let Ok(module) = module.get(mc) else { return Ok(None) };
                 required.push(module);
             }
-            let plan = Plan { name, hosts, files, backend };
+            let plan = Plan { name, intrinsics, files, backend };
             let loaded = load_module(mc, symbols, modules, &plan, &required)?;
             Ok(rooted(mc, &loaded))
         })?;
@@ -560,9 +561,9 @@ impl Program {
 
     /// Builds the module `name` from `files`. Each module that it requires and that is not
     /// loaded yet is loaded first.
-    fn build(&mut self, name: &str, hosts: &'static [HostDef], files: &[SourceFile], input: bool) -> Option<Built> {
+    fn build(&mut self, name: &str, intrinsics: &'static [&'static IntrinsicTable], files: &[SourceFile], input: bool) -> Option<Built> {
         loop {
-            match self.attempt(name, hosts, files, input) {
+            match self.attempt(name, intrinsics, files, input) {
                 Ok(built) => return Some(built),
                 Err(Missed::Failed) => return None,
                 Err(Missed::Needs(module, asked)) => self.ensure(module, Some(asked))?,
@@ -630,8 +631,8 @@ impl Program {
         let mut arena = Arena::new(heap, 0);
         let mut modules = Modules { dirs, loaded: Vec::new(), wanted: None, errors: Vec::new(), warnings: Vec::new(), listing: None };
         let (symbols, scheme_module) = arena.mutate(|mc| with_printer(mc, restore(mc, bytes, &mut modules))).map_err(|message| vec![message])?;
-        let repl = modules.loaded.iter().find(|(name, _)| name == hosts::NAME).map(|(_, module)| module.clone());
-        let Some(repl) = repl else { return Err(vec![format!("an image without the `{}` module", hosts::NAME)]) };
+        let repl = modules.loaded.iter().find(|(name, _)| name == output::NAME).map(|(_, module)| module.clone());
+        let Some(repl) = repl else { return Err(vec![format!("an image without the `{}` module", output::NAME)]) };
         Ok(Self { arena, symbols, scheme_module, modules, inputs: vec![repl], required: Vec::new(), quick: false, show: false, machine: None })
     }
 
@@ -647,7 +648,7 @@ impl Program {
                 roots.push(from_str(&strings, name).ok()?.value());
                 roots.push(Value::object(mc, module.get(mc).ok()?));
             }
-            Some(image::save(mc, &roots))
+            Some(image::save_with(mc, output::GROUPS, &roots))
         });
         match saved {
             None => Err(vec![OUT_OF_MEMORY.to_string()]),
@@ -684,7 +685,7 @@ impl Program {
         let name = path.file_stem().map_or_else(|| "main".to_string(), |stem| stem.to_string_lossy().into_owned());
         let Some(built) = self.build(&name, &[], &[file], false) else { return Err(self.take_errors()) };
         fn shown(text: &str) {
-            hosts::put(&format!("{text}\n"));
+            output::put(&format!("{text}\n"));
         }
         if running {
             for thunk in &built.thunks {

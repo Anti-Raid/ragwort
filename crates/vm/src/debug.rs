@@ -42,6 +42,7 @@ use ragwort_types::pair::Pairs;
 use ragwort_types::string::{self, Strings};
 use ragwort_types::symbol::Symbol;
 
+use crate::report::GAP;
 use crate::frame::{self, Caller, Link, Shape};
 use crate::machine::Then;
 use crate::objects::{BytecodeFields, Closure, ClosureFields, FramesFields, KeywordProcedure, KeywordProcedureFields, PromptFields, Task, TaskFields};
@@ -60,8 +61,6 @@ enum Level<'gc> {
     Gap,
 }
 
-/// The source of a [`Level::Gap`], and its line in a traceback.
-pub(crate) const GAP: &str = "(...tail calls...)";
 
 /// Runs `(debug-info ...)` for the task `running`.
 ///
@@ -316,7 +315,7 @@ fn describe<'gc>(mc: &Mutation<'gc>, level: Option<&Level<'gc>>, options: &[u8],
 /// Appends the values that `options` asks for about `procedure` to `values`. A procedure that is not compiled code has the source
 /// `"[native]"` and the line -1.
 fn procedure<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, options: &[u8], values: &mut Vec<Value<'gc>>) -> Result<(), Fault> {
-    if !crate::intrinsic::is_procedure(mc, procedure) {
+    if !ragwort_vm_core::is_procedure(mc, procedure) {
         return Err(Fault::WrongType);
     }
     let strings = Strings::new(mc);

@@ -3,7 +3,7 @@
 use std::io::{BufRead, IsTerminal};
 use std::process::ExitCode;
 
-use crate::hosts::{flush, put};
+use crate::output::{flush, put};
 use crate::program::Program;
 
 /// Reads the standard input and runs it one input at a time, until the standard input ends. Prompts are shown if the standard input

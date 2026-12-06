@@ -9,7 +9,7 @@
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::string::{self, Strings};
 use ragwort_types::symbol::Symbols;
-use ragwort_vm::Intrinsic;
+use ragwort_vm_core::CoreIntrinsic;
 
 use super::Form;
 use crate::hash::HashMap;
@@ -112,7 +112,7 @@ fn own_call<'id, 'gc>(form: &mut Form<'_, 'id, 'gc>, unit: &Unit<'_, 'gc>, at: I
     let function = tree.add(Node::Ref(callee_var));
     let expected = tree.add(Node::Quote(closure));
     let operands = tree.list([function, expected]);
-    let test = tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Eq), operands));
+    let test = tree.add(Node::Intrinsic(Prim::Core(CoreIntrinsic::Eq), operands));
     let function = tree.add(Node::Ref(callee_var));
     let call_args: Vec<Id<'id>> = held.iter().map(|&var| tree.add(Node::Ref(var))).collect();
     let call_args = tree.list(call_args);
@@ -336,7 +336,7 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
     /// When unfolding, answers `null?` of a constant at once, so that a test of an empty rest list selects a branch.
     fn prim(&mut self, prim: Prim, args: Vec<Id<'id>>) -> Id<'id> {
         if self.unfolding
-            && let (Prim::Intrinsic(Intrinsic::IsNull), [arg]) = (prim, args.as_slice())
+            && let (Prim::Core(CoreIntrinsic::IsNull), [arg]) = (prim, args.as_slice())
             && let Node::Quote(value) = self.tree[*arg]
         {
             let answer = if value == Value::NULL {

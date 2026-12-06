@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ragwort_types::constant::Constants;
 use ragwort_types::gc::{Arena, Gc, Mutation, Value, WINDOW};
 use ragwort_types::pair::{Pair, Pairs};
-use ragwort_vm::Intrinsic::{Add, Car, Cons, Eq, FrameMarks, MakeBox, MakePromptTag, MarkValue, ModuleRef, Not, Running, SetBox, SetWinders, Unbox};
+use ragwort_vm::CoreIntrinsic::{Add, Car, Cons, Eq, MakeBox, ModuleRef, Not, SetBox, Unbox};
 use ragwort_vm::frame::{ARGS, MAX_PARAMS};
 use ragwort_vm::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, GuardTableFields};
-use ragwort_vm::{Fault, HostDef, Intrinsic, MIN_SEGMENT, Machine, Op, Outcome, Purity, Request};
+use ragwort_vm::{Fault, CoreIntrinsic, MIN_SEGMENT, Machine, Op, Outcome, Request};
 
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::{Keyword, Symbols};
@@ -28,8 +28,8 @@ fn var<'gc>(v: u32) -> Core<'gc> {
     Core::Ref(Place::Local(Var(v)))
 }
 
-fn prim<'gc>(i: Intrinsic, args: Vec<Core<'gc>>) -> Core<'gc> {
-    Core::Intrinsic(Prim::Intrinsic(i), args, None)
+fn prim<'gc>(i: CoreIntrinsic, args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Core(i), args, None)
 }
 
 fn add<'gc>(a: Core<'gc>, b: Core<'gc>) -> Core<'gc> {
@@ -105,7 +105,7 @@ fn eval(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>, check: impl fo
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let thunk = compile(mc, Some(hosting(mc)), &build(mc)).unwrap();
-        let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+        let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
         let result = loop {
             match machine.run(mc).unwrap() {
                 Outcome::Paused => {}
@@ -237,12 +237,12 @@ fn lambdas_only_called_in_tail_position_are_jumps() {
             fn call<'gc>(argument: i64) -> Core<'gc> {
                 app(var(9), vec![q(argument)])
             }
-            let all = add(prim(Intrinsic::Mul, vec![call(0), q(1_000_000)]), add(prim(Intrinsic::Mul, vec![call(1), q(1000)]), call(2)));
+            let all = add(prim(CoreIntrinsic::Mul, vec![call(0), q(1_000_000)]), add(prim(CoreIntrinsic::Mul, vec![call(1), q(1000)]), call(2)));
             let thunk = compile(mc, None, &letrec(vec![(9, lambda(&[0], None, body(mc)))], all)).unwrap();
             let ops = all_ops(mc, thunk);
             let made = ops.iter().filter(|op| matches!(op, Op::NewClosure { .. })).count();
             assert_eq!(made, closures, "{name}: {ops:?}");
-            let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+            let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
             let Outcome::Done(value) = machine.run(mc).unwrap() else { panic!("{name}") };
             assert_eq!(value.as_fixnum(), Some(expect), "{name}");
         });
@@ -286,7 +286,7 @@ fn lambdas_only_called_in_tail_position_are_jumps() {
     // (* 10 (h 1)))))`: `k` can be placed as a join inside `g`. `g` then captures the variables that `k` uses, instead of `k` itself.
     fn inside<'gc>(k: Core<'gc>, c: Core<'gc>) -> Core<'gc> {
         let g = lambda(&[4], None, when(eq(var(4), c), app(var(1), vec![q(1)]), app(var(1), vec![q(2)])));
-        let calls = add(app(var(6), vec![q(0)]), prim(Intrinsic::Mul, vec![app(var(6), vec![q(1)]), q(10)]));
+        let calls = add(app(var(6), vec![q(0)]), prim(CoreIntrinsic::Mul, vec![app(var(6), vec![q(1)]), q(10)]));
         let_(vec![(1, k)], let_(vec![(3, g), (6, q(0))], seq(10, set(6, var(3)), calls)))
     }
     check("in the lambda that calls it", |_| inside(big(2), q(0)), 63_096_129, 1);
@@ -320,7 +320,7 @@ fn letrec_groups_only_called_in_tail_position_are_jumps() {
             assert_eq!(ops.iter().filter(|op| matches!(op, Op::NewClosure { .. })).count(), closures, "{name}: {ops:?}");
             assert_eq!(ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. })), calls, "{name}: {ops:?}");
             assert!(!ops.contains(&Op::Jump { offset: 0 }), "{name}: {ops:?}");
-            let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+            let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
             let value = loop {
                 match machine.run(mc).unwrap() {
                     Outcome::Paused => {}
@@ -348,7 +348,7 @@ fn letrec_groups_only_called_in_tail_position_are_jumps() {
             let lp = lambda(&[2, 3], None, when(eq(var(2), q(0)), add(var(3), var(0)), app(var(1), vec![add(var(2), q(-1)), add(var(3), var(2))])));
             let started = letrec(vec![(1, lp)], when(eq(var(0), q(1)), app(var(1), vec![q(10), q(0)]), app(var(1), vec![q(3), q(0)])));
             let f = lambda(&[0], None, add(q(100), started));
-            letrec(vec![(9, f)], add(prim(Intrinsic::Mul, vec![app(var(9), vec![q(1)]), q(1000)]), app(var(9), vec![q(0)])))
+            letrec(vec![(9, f)], add(prim(CoreIntrinsic::Mul, vec![app(var(9), vec![q(1)]), q(1000)]), app(var(9), vec![q(0)])))
         },
         156_106,
         0,
@@ -361,7 +361,7 @@ fn letrec_groups_only_called_in_tail_position_are_jumps() {
         "a loop called from a join in a join",
         |_| {
             // `(+ (+ z z) (+ z 1) (* (+ z z) -1))` computes `(+ z 1)`, but is too big to inline.
-            let next = add(add(add(var(6), var(6)), add(var(6), q(1))), prim(Intrinsic::Mul, vec![add(var(6), var(6)), q(-1)]));
+            let next = add(add(add(var(6), var(6)), add(var(6), q(1))), prim(CoreIntrinsic::Mul, vec![add(var(6), var(6)), q(-1)]));
             let u = lambda(&[6], None, app(var(1), vec![next]));
             let w = lambda(&[4], None, let_(vec![(5, u)], when(eq(var(4), q(3)), app(var(5), vec![add(var(4), q(1))]), app(var(5), vec![var(4)]))));
             let body = when(eq(var(2), q(10)), var(2), let_(vec![(3, w)], when(eq(var(2), q(5)), app(var(3), vec![add(var(2), q(1))]), app(var(3), vec![var(2)]))));
@@ -374,7 +374,7 @@ fn letrec_groups_only_called_in_tail_position_are_jumps() {
     // If any function in a recursive group escapes, retain the group's closures.
     check(
         "escaping",
-        |_| letrec(vec![(0, state(2, 1, 1)), (1, state(3, 0, 0))], when(prim(Intrinsic::IsProcedure, vec![var(1)]), app(var(0), vec![q(10)]), q(5))),
+        |_| letrec(vec![(0, state(2, 1, 1)), (1, state(3, 0, 0))], when(prim(CoreIntrinsic::IsProcedure, vec![var(1)]), app(var(0), vec![q(10)]), q(5))),
         1,
         1,
         true,
@@ -553,7 +553,7 @@ fn requests() {
     assert_eq!(
         number(|_| {
             let thunk = lambda(&[], None, add(q(100), request(Request::Abort, vec![var(0), q(5)])));
-            let_(vec![(0, prim(MakePromptTag, vec![]))], request(Request::CallWithPrompt, vec![var(0), lambda(&[1], None, add(var(1), q(1))), thunk]))
+            let_(vec![(0, std_call("make-continuation-prompt-tag", vec![]))], request(Request::CallWithPrompt, vec![var(0), lambda(&[1], None, add(var(1), q(1))), thunk]))
         }),
         Ok(6)
     );
@@ -565,7 +565,7 @@ fn bad_forms_dont_compile() {
     // (let ((_ (let ((x 1)) x))) x): x is out of scope.
     assert_eq!(error(|_| seq(1, let_(vec![(0, q(1))], var(0)), var(0))), CompileError::Unbound(Var(0)));
     assert_eq!(error(|_| let_(vec![(0, q(1))], let_(vec![(0, q(2))], var(0)))), CompileError::Rebound(Var(0)));
-    assert_eq!(error(|_| prim(Car, vec![])), CompileError::Arity { prim: Prim::Intrinsic(Car), expected: ragwort_vm::ExpectedArity::Exactly(1), got: 0 });
+    assert_eq!(error(|_| prim(Car, vec![])), CompileError::Arity { prim: Prim::Core(Car), expected: ragwort_vm::ExpectedArity::Exactly(1), got: 0 });
     // ((lambda () 1) (lambda () 2)), both numbered 7.
     fn numbered<'gc>(body: Core<'gc>) -> Core<'gc> {
         Core::Lambda(Lambda { id: 7, params: Vec::new(), optional: 0, rest: None, body: Box::new(body), name: None, at: None })
@@ -627,7 +627,7 @@ fn big_frames_spill() {
     assert_eq!(
         number(|_| {
             let boxes: Vec<(u32, Core)> = (1..=250).map(|v| (v, prim(MakeBox, vec![q(i64::from(v))]))).collect();
-            let marked = prim(MarkValue, vec![var(0), prim(Unbox, vec![var(5)])]);
+            let marked = std_call("mark-value", vec![var(0), prim(Unbox, vec![var(5)])]);
             let all = std::iter::once(marked).chain((1..=250).map(|v| prim(Unbox, vec![var(v)]))).collect();
             let thunk = lambda(&[], None, let_(boxes, prim(Add, all)));
             let_(vec![(0, prim(MakeBox, vec![q(0)]))], Core::Intrinsic(Prim::Request(Request::WithMark), vec![var(0), q(7), thunk], None))
@@ -719,7 +719,7 @@ fn requests_take_any_number_of_arguments() {
                     add(q(1), abort)
                 };
                 let thunk = lambda(&[], None, body);
-                let_(vec![(0, prim(MakePromptTag, vec![]))], request(Request::CallWithPrompt, vec![var(0), lambda(&[], Some(1), var(1)), thunk]))
+                let_(vec![(0, std_call("make-continuation-prompt-tag", vec![]))], request(Request::CallWithPrompt, vec![var(0), lambda(&[], Some(1), var(1)), thunk]))
             },
             |mc, result| assert_eq!(items(mc, result.unwrap()), (0..300).collect::<Vec<_>>()),
         );
@@ -750,11 +750,11 @@ fn has_box_op(ops: &[Op]) -> bool {
     ops.iter().any(|op| {
         matches!(
             op,
-            Op::CallIntrinsic { intrinsic: MakeBox | Unbox | SetBox, .. }
-                | Op::CallIntrinsic1 { intrinsic: MakeBox | Unbox | SetBox, .. }
-                | Op::CallIntrinsic2 { intrinsic: MakeBox | Unbox | SetBox, .. }
-                | Op::TailCallIntrinsic { intrinsic: MakeBox | Unbox | SetBox, .. }
-                | Op::ApplyIntrinsic { intrinsic: MakeBox | Unbox | SetBox, .. }
+            Op::CallCore { intrinsic: MakeBox | Unbox | SetBox, .. }
+                | Op::CallCore1 { intrinsic: MakeBox | Unbox | SetBox, .. }
+                | Op::CallCore2 { intrinsic: MakeBox | Unbox | SetBox, .. }
+                | Op::TailCallCore { intrinsic: MakeBox | Unbox | SetBox, .. }
+                | Op::ApplyCore { intrinsic: MakeBox | Unbox | SetBox, .. }
         )
     })
 }
@@ -827,13 +827,13 @@ fn many_effects_fold_without_deep_recursion() {
     // (let ((n 0)) (void (set! n (+ n 1)) ...) n): the effects of the arguments of `void` are kept as one flat sequence, not a deeply nested one.
     let n = number(|_| {
         let effects = (0..10_000).map(|_| set(0, add(var(0), q(1)))).collect();
-        let_(vec![(0, q(0))], seq(1, prim(Intrinsic::Void, effects), var(0)))
+        let_(vec![(0, q(0))], seq(1, prim(CoreIntrinsic::Void, effects), var(0)))
     });
     assert_eq!(n, Ok(10_000));
     // (let ((n 0)) (vector (set! n (+ n 1)) ...) n): the vector is unused, so only the effects of its elements remain.
     let n = number(|_| {
         let effects = (0..10_000).map(|_| set(0, add(var(0), q(1)))).collect();
-        let_(vec![(0, q(0))], seq(1, prim(Intrinsic::MakeVectorOf, effects), var(0)))
+        let_(vec![(0, q(0))], seq(1, std_call("vector", effects), var(0)))
     });
     assert_eq!(n, Ok(10_000));
 }
@@ -959,7 +959,7 @@ fn joins_go_where_they_are_called_however_deep() {
         let thunk = compile(mc, None, &expr).unwrap();
         let ops = all_ops(mc, thunk);
         assert!(!ops.iter().any(|op| matches!(op, Op::NewClosure { .. })) && !has_box_op(&ops), "{ops:?}");
-        let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+        let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
         let Outcome::Done(value) = machine.run(mc).unwrap() else { panic!("the code only adds") };
         assert_eq!(value.as_fixnum(), Some(2 * height + 2));
     });
@@ -976,7 +976,7 @@ fn values_are_made_where_they_go() {
     }
     // (lambda (x) (car x)): the argument is already in the register that the intrinsic reads.
     let ops = ops_of(|_| lambda(&[0], None, prim(Car, vec![var(0)])));
-    assert!(moves(&ops) == 0 && ops.contains(&Op::TailCallIntrinsic { base: ARGS, args: 1, intrinsic: Car }), "{ops:?}");
+    assert!(moves(&ops) == 0 && ops.contains(&Op::TailCallCore { base: ARGS, args: 1, intrinsic: Car }), "{ops:?}");
     // (let loop ((xs '(1 2 3)) (acc '())) (if (null? xs) acc (loop (cdr xs) (cons (car xs) acc)))):
     // reuse each parameter's register for its next value only after all reads of the old value.
     fn reverse<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
@@ -984,8 +984,8 @@ fn values_are_made_where_they_go() {
             Core::Quote(Value::NULL)
         }
         let list = prim(Cons, vec![q(1), prim(Cons, vec![q(2), prim(Cons, vec![q(3), nil()])])]);
-        let step = app(var(0), vec![prim(Intrinsic::Cdr, vec![var(1)]), prim(Cons, vec![prim(Car, vec![var(1)]), var(2)])]);
-        let body = when(prim(Intrinsic::IsNull, vec![var(1)]), var(2), step);
+        let step = app(var(0), vec![prim(CoreIntrinsic::Cdr, vec![var(1)]), prim(Cons, vec![prim(Car, vec![var(1)]), var(2)])]);
+        let body = when(prim(CoreIntrinsic::IsNull, vec![var(1)]), var(2), step);
         letrec(vec![(0, lambda(&[1, 2], None, body))], app(var(0), vec![list, nil()]))
     }
     eval(reverse, |mc, result| assert_eq!(items(mc, result.unwrap()), [3, 2, 1]));
@@ -997,34 +997,34 @@ fn values_are_made_where_they_go() {
 fn forwarded_pairs_mean_what_they_did() {
     // (let ((p (cons 1 2))) (+ (car p) (cdr p)))
     fn sum<'gc>() -> Core<'gc> {
-        let parts = add(prim(Intrinsic::Car, vec![var(2)]), prim(Intrinsic::Cdr, vec![var(2)]));
-        app(lambda(&[0, 1], None, let_(vec![(2, prim(Intrinsic::Cons, vec![var(0), var(1)]))], parts)), vec![q(1), q(2)])
+        let parts = add(prim(CoreIntrinsic::Car, vec![var(2)]), prim(CoreIntrinsic::Cdr, vec![var(2)]));
+        app(lambda(&[0, 1], None, let_(vec![(2, prim(CoreIntrinsic::Cons, vec![var(0), var(1)]))], parts)), vec![q(1), q(2)])
     }
     assert_eq!(number(|_| sum()), Ok(3));
     // ((lambda (f) (car (let ((x (f))) (cons x 1)))) (lambda () 5))
     fn in_let<'gc>() -> Core<'gc> {
-        let car = prim(Intrinsic::Car, vec![let_(vec![(1, app(var(0), vec![]))], prim(Intrinsic::Cons, vec![var(1), q(1)]))]);
+        let car = prim(CoreIntrinsic::Car, vec![let_(vec![(1, app(var(0), vec![]))], prim(CoreIntrinsic::Cons, vec![var(1), q(1)]))]);
         app(lambda(&[0], None, car), vec![lambda(&[], None, q(5))])
     }
     assert_eq!(number(|_| in_let()), Ok(5));
     // ((lambda (f) (let ((p (cons (f) 1))) (car p))) (lambda () 7)): a part of the pair that is not a constant
     // or a variable is not forwarded. It stays where it is evaluated.
     fn called<'gc>() -> Core<'gc> {
-        let body = let_(vec![(1, prim(Intrinsic::Cons, vec![app(var(0), vec![]), q(1)]))], prim(Intrinsic::Car, vec![var(1)]));
+        let body = let_(vec![(1, prim(CoreIntrinsic::Cons, vec![app(var(0), vec![]), q(1)]))], prim(CoreIntrinsic::Car, vec![var(1)]));
         app(lambda(&[0], None, body), vec![lambda(&[], None, q(7))])
     }
     assert_eq!(number(|_| called()), Ok(7));
     // ((lambda (a) (let ((p (cons a 0))) (set! a 9) (car p))) 1): a part that is assigned later is not forwarded.
     fn assigned<'gc>() -> Core<'gc> {
         let set = Core::Set(Place::Local(Var(0)), Box::new(q(9)));
-        let body = let_(vec![(1, prim(Intrinsic::Cons, vec![var(0), q(0)]))], seq(2, set, prim(Intrinsic::Car, vec![var(1)])));
+        let body = let_(vec![(1, prim(CoreIntrinsic::Cons, vec![var(0), q(0)]))], seq(2, set, prim(CoreIntrinsic::Car, vec![var(1)])));
         app(lambda(&[0], None, body), vec![q(1)])
     }
     assert_eq!(number(|_| assigned()), Ok(1));
     // (let ((b (box 1))) (set-box! b 2) (unbox b)): boxes aren't forwarded through variables.
     fn boxed<'gc>() -> Core<'gc> {
-        let body = seq(1, prim(Intrinsic::SetBox, vec![var(0), q(2)]), prim(Intrinsic::Unbox, vec![var(0)]));
-        let_(vec![(0, prim(Intrinsic::MakeBox, vec![q(1)]))], body)
+        let body = seq(1, prim(CoreIntrinsic::SetBox, vec![var(0), q(2)]), prim(CoreIntrinsic::Unbox, vec![var(0)]));
+        let_(vec![(0, prim(CoreIntrinsic::MakeBox, vec![q(1)]))], body)
     }
     assert_eq!(number(|_| boxed()), Ok(2));
 }
@@ -1059,19 +1059,19 @@ fn micropass_optimizations() {
         assert_eq!(ops.len(), 2, "expected constant-folded [LoadConst, Return], got {ops:?}");
         assert!(matches!(ops.as_slice(), [Op::LoadConst { .. }, Op::Return { .. }]));
         //    Comparisons fold too: (if (< 1 2 3) (<= 2 1) 0) -> #f
-        let compared = when(prim(Intrinsic::Lt, vec![q(1), q(2), q(3)]), prim(Intrinsic::Le, vec![q(2), q(1)]), q(0));
+        let compared = when(prim(CoreIntrinsic::Lt, vec![q(1), q(2), q(3)]), prim(CoreIntrinsic::Le, vec![q(2), q(1)]), q(0));
         let ops = all_ops(mc, compile(mc, None, &compared).unwrap());
         assert!(matches!(ops.as_slice(), [Op::LoadConst { .. }, Op::Return { .. }]), "{ops:?}");
         // Fold a small exponentiation, but leave an expensive one for runtime evaluation.
-        let ops = all_ops(mc, compile(mc, None, &prim(Intrinsic::Expt, vec![q(2), q(10)])).unwrap());
+        let ops = all_ops(mc, compile(mc, None, &std_call("expt", vec![q(2), q(10)])).unwrap());
         assert!(matches!(ops.as_slice(), [Op::LoadConst { .. }, Op::Return { .. }]), "{ops:?}");
-        let ops = all_ops(mc, compile(mc, None, &prim(Intrinsic::Expt, vec![q(3), q(1_000_000)])).unwrap());
+        let ops = all_ops(mc, compile(mc, None, &std_call("expt", vec![q(3), q(1_000_000)])).unwrap());
         assert!(ops.len() > 2, "{ops:?}");
 
         // 4. Inline imported intrinsic wrappers. `(+ x 1)` and calls to imported `add1` become `AddImm`
         // without procedure calls.
         let lib = exporting(mc, vec![
-            ("add", lambda(&[], Some(0), Core::ApplyIntrinsic(Prim::Intrinsic(Add), vec![var(0)], None)), false),
+            ("add", lambda(&[], Some(0), Core::ApplyIntrinsic(Prim::Core(Add), vec![var(0)], None)), false),
             ("add1", lambda(&[0], None, add(var(0), q(1))), false),
         ]);
         let call_import = call(imported(mc, lib, "add"), vec![var(0), q(1)]);
@@ -1092,12 +1092,12 @@ fn micropass_optimizations() {
         for (expr, imm) in [
             (add(var(0), q(1)), 1),
             (add(q(1), var(0)), 1),
-            (prim(Intrinsic::Sub, vec![var(0), q(1)]), -1),
-            (prim(Intrinsic::Sub, vec![var(0), q(-1)]), 1),
+            (prim(CoreIntrinsic::Sub, vec![var(0), q(1)]), -1),
+            (prim(CoreIntrinsic::Sub, vec![var(0), q(-1)]), 1),
             (add(var(0), q(2)), 2),
-            (prim(Intrinsic::Sub, vec![var(0), q(2)]), -2),
+            (prim(CoreIntrinsic::Sub, vec![var(0), q(2)]), -2),
             (add(var(0), q(i64::from(i16::MAX))), i16::MAX),
-            (prim(Intrinsic::Sub, vec![var(0), q(i64::from(i16::MAX))]), -i16::MAX),
+            (prim(CoreIntrinsic::Sub, vec![var(0), q(i64::from(i16::MAX))]), -i16::MAX),
             (add(var(0), q(i64::from(i16::MIN))), i16::MIN),
         ] {
             let thunk = compile(mc, None, &lambda(&[0], None, expr)).unwrap();
@@ -1109,17 +1109,17 @@ fn micropass_optimizations() {
         }
         for (expr, want) in [
             (add(var(0), q(i64::from(i16::MAX) + 1)), Add),
-            (prim(Intrinsic::Sub, vec![var(0), q(i64::from(i16::MIN))]), Add),
-            (prim(Intrinsic::Sub, vec![q(1), var(0)]), Intrinsic::Sub),
-            (prim(Intrinsic::Sub, vec![var(0), q(0)]), Intrinsic::Sub),
+            (prim(CoreIntrinsic::Sub, vec![var(0), q(i64::from(i16::MIN))]), Add),
+            (prim(CoreIntrinsic::Sub, vec![q(1), var(0)]), CoreIntrinsic::Sub),
+            (prim(CoreIntrinsic::Sub, vec![var(0), q(0)]), CoreIntrinsic::Sub),
             (add(var(0), var(0)), Add),
         ] {
             let thunk = compile(mc, None, &lambda(&[0], None, expr)).unwrap();
             let ops = all_ops(mc, thunk);
             assert!(!ops.iter().any(|op| matches!(op, Op::AddImm { .. })), "expected no AddImm: {ops:?}");
             assert!(
-                ops.iter().any(|op| matches!(op, Op::TailCallIntrinsic { intrinsic, .. } if *intrinsic == want)),
-                "expected TailCallIntrinsic({want:?}): {ops:?}"
+                ops.iter().any(|op| matches!(op, Op::TailCallCore { intrinsic, .. } if *intrinsic == want)),
+                "expected TailCallCore({want:?}): {ops:?}"
             );
         }
 
@@ -1128,14 +1128,14 @@ fn micropass_optimizations() {
         let effect_first = add(seq(9, app(var(1), vec![]), q(1)), var(0));
         let ops = all_ops(mc, compile(mc, None, &lambda(&[0, 1], None, effect_first)).unwrap());
         assert!(ops.iter().any(|op| matches!(op, Op::AddImm { imm: 1, .. })), "expected AddImm: {ops:?}");
-        assert!(!ops.iter().any(|op| matches!(op, Op::TailCallIntrinsic { intrinsic: Add, .. })), "{ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, Op::TailCallCore { intrinsic: Add, .. })), "{ops:?}");
         let folds = add(seq(9, app(var(1), vec![]), q(2)), q(3));
         let ops = all_ops(mc, compile(mc, None, &lambda(&[0, 1], None, folds)).unwrap());
-        assert!(!ops.iter().any(|op| matches!(op, Op::AddImm { .. } | Op::TailCallIntrinsic { intrinsic: Add, .. })), "{ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, Op::AddImm { .. } | Op::TailCallCore { intrinsic: Add, .. })), "{ops:?}");
 
         // 5. Store-to-load forwarding on `cadr`/`cons` and `unbox`/`box` eliminates allocations.
         //    (lambda (x y) (+ (cadr (cons x (cons y '()))) (unbox (box 1)))) -> (lambda (x y) (+ y 1))
-        let cadr_cons = prim(Intrinsic::Cadr, vec![prim(Cons, vec![var(0), prim(Cons, vec![var(1), Core::Quote(Value::NULL)])])]);
+        let cadr_cons = std_call("cadr", vec![prim(Cons, vec![var(0), prim(Cons, vec![var(1), Core::Quote(Value::NULL)])])]);
         let unbox_box = prim(Unbox, vec![prim(MakeBox, vec![q(1)])]);
         let forwarded = lambda(&[0, 1], None, add(cadr_cons, unbox_box));
         let thunk = compile(mc, None, &forwarded).unwrap();
@@ -1144,10 +1144,8 @@ fn micropass_optimizations() {
         assert!(
             !ops.iter().any(|op| matches!(
                 op,
-                Op::CallIntrinsic { intrinsic: Cons | Intrinsic::Cadr, .. }
-                    | Op::CallIntrinsic1 { intrinsic: Cons | Intrinsic::Cadr, .. }
-                    | Op::CallIntrinsic2 { intrinsic: Cons | Intrinsic::Cadr, .. }
-            )),
+                Op::CallCore { intrinsic: Cons, .. } | Op::CallCore1 { intrinsic: Cons, .. } | Op::CallCore2 { intrinsic: Cons, .. }
+            ) || runs(op, "cadr")),
             "expected (cadr (cons x (cons y '()))) to forward without Cons/Cadr: {ops:?}"
         );
         fn conses(ops: &[Op]) -> usize {
@@ -1155,27 +1153,27 @@ fn micropass_optimizations() {
                 .filter(|op| {
                     matches!(
                         op,
-                        Op::CallIntrinsic { intrinsic: Cons, .. }
-                            | Op::CallIntrinsic1 { intrinsic: Cons, .. }
-                            | Op::CallIntrinsic2 { intrinsic: Cons, .. }
-                            | Op::TailCallIntrinsic { intrinsic: Cons, .. }
+                        Op::CallCore { intrinsic: Cons, .. }
+                            | Op::CallCore1 { intrinsic: Cons, .. }
+                            | Op::CallCore2 { intrinsic: Cons, .. }
+                            | Op::TailCallCore { intrinsic: Cons, .. }
                     )
                 })
                 .count()
         }
         // Forward fields from a pair bound to a variable, then remove the allocation when no uses remain:
         // (lambda (x y) (let ((p (cons x y))) (+ (car p) (cdr p)))) -> (lambda (x y) (+ x y))
-        let parts = add(prim(Intrinsic::Car, vec![var(2)]), prim(Intrinsic::Cdr, vec![var(2)]));
+        let parts = add(prim(CoreIntrinsic::Car, vec![var(2)]), prim(CoreIntrinsic::Cdr, vec![var(2)]));
         let bound = lambda(&[0, 1], None, let_(vec![(2, prim(Cons, vec![var(0), var(1)]))], parts));
         let ops = all_ops(mc, compile(mc, None, &bound).unwrap());
         assert_eq!(conses(&ops), 0, "expected the bound pair to go: {ops:?}");
         // Forward through a `let` left by inlining:
         // (lambda (f) (car (let ((x (f))) (cons x 1)))) -> (lambda (f) (f))
-        let in_let = lambda(&[0], None, prim(Intrinsic::Car, vec![let_(vec![(1, app(var(0), vec![]))], prim(Cons, vec![var(1), q(1)]))]));
+        let in_let = lambda(&[0], None, prim(CoreIntrinsic::Car, vec![let_(vec![(1, app(var(0), vec![]))], prim(Cons, vec![var(1), q(1)]))]));
         let ops = all_ops(mc, compile(mc, None, &in_let).unwrap());
         assert_eq!(conses(&ops), 0, "expected the pair in the let to go: {ops:?}");
         // `list?` must reuse the existing pair rather than allocate it again.
-        let listy = lambda(&[0], None, let_(vec![(1, prim(Cons, vec![var(0), Core::Quote(Value::NULL)]))], prim(Intrinsic::IsList, vec![var(1)])));
+        let listy = lambda(&[0], None, let_(vec![(1, prim(Cons, vec![var(0), Core::Quote(Value::NULL)]))], prim(CoreIntrinsic::IsList, vec![var(1)])));
         let ops = all_ops(mc, compile(mc, None, &listy).unwrap());
         assert_eq!(conses(&ops), 1, "{ops:?}");
 
@@ -1216,13 +1214,13 @@ fn micropass_optimizations() {
     // 8. `procedure?` and `continuation?` fold on lambdas and dominating predicate branches.
     arena.mutate(|mc| {
         // (procedure? (lambda (x) x)) -> #t
-        let proc_lam = prim(Intrinsic::IsProcedure, vec![lambda(&[0], None, var(0))]);
+        let proc_lam = prim(CoreIntrinsic::IsProcedure, vec![lambda(&[0], None, var(0))]);
         let thunk = compile(mc, None, &proc_lam).unwrap();
         let ops = all_ops(mc, thunk);
         assert_eq!(ops.len(), 2, "expected (procedure? (lambda ...)) to fold to #t: {ops:?}");
 
         // (continuation? (lambda (x) x)) -> #f
-        let cont_lam = prim(Intrinsic::IsContinuation, vec![lambda(&[0], None, var(0))]);
+        let cont_lam = prim(CoreIntrinsic::IsContinuation, vec![lambda(&[0], None, var(0))]);
         let thunk = compile(mc, None, &cont_lam).unwrap();
         let ops = all_ops(mc, thunk);
         assert_eq!(ops.len(), 2, "expected (continuation? (lambda ...)) to fold to #f: {ops:?}");
@@ -1234,13 +1232,13 @@ fn micropass_optimizations() {
         //       (if (procedure? x) (if x 1 2) 3)
         //       (if (procedure? x) 4 (if (continuation? x) 5 6))))
         // -> (lambda (x) (if (continuation? x) 1 (if (procedure? x) 4 6)))
-        let inner_then = when(prim(Intrinsic::IsProcedure, vec![var(0)]), when(var(0), q(1), q(2)), q(3));
+        let inner_then = when(prim(CoreIntrinsic::IsProcedure, vec![var(0)]), when(var(0), q(1), q(2)), q(3));
         let inner_else = when(
-            prim(Intrinsic::IsProcedure, vec![var(0)]),
+            prim(CoreIntrinsic::IsProcedure, vec![var(0)]),
             q(4),
-            when(prim(Intrinsic::IsContinuation, vec![var(0)]), q(5), q(6)),
+            when(prim(CoreIntrinsic::IsContinuation, vec![var(0)]), q(5), q(6)),
         );
-        let dom = lambda(&[0], None, when(prim(Intrinsic::IsContinuation, vec![var(0)]), inner_then, inner_else));
+        let dom = lambda(&[0], None, when(prim(CoreIntrinsic::IsContinuation, vec![var(0)]), inner_then, inner_else));
         let thunk = compile(mc, None, &dom).unwrap();
         let ops = all_ops(mc, thunk);
         let pred_calls = ops
@@ -1248,15 +1246,15 @@ fn micropass_optimizations() {
             .filter(|op| {
                 matches!(
                     op,
-                    Op::CallIntrinsic { intrinsic: Intrinsic::IsProcedure | Intrinsic::IsContinuation, .. }
-                        | Op::CallIntrinsic1 { intrinsic: Intrinsic::IsProcedure | Intrinsic::IsContinuation, .. }
-                        | Op::BranchIntrinsic1 { intrinsic: Intrinsic::IsProcedure | Intrinsic::IsContinuation, .. }
+                    Op::CallCore { intrinsic: CoreIntrinsic::IsProcedure | CoreIntrinsic::IsContinuation, .. }
+                        | Op::CallCore1 { intrinsic: CoreIntrinsic::IsProcedure | CoreIntrinsic::IsContinuation, .. }
+                        | Op::BranchCore1 { intrinsic: CoreIntrinsic::IsProcedure | CoreIntrinsic::IsContinuation, .. }
                 )
             })
             .count();
         assert_eq!(pred_calls, 2, "expected redundant dominating predicate checks to fold away: {ops:?}");
 
-        // 8b. Fused `BranchIntrinsic1`, `CallIntrinsic1`/`2`, and branch inversion compile a
+        // 8b. Fused `BranchCore1`, `CallCore1`/`2`, and branch inversion compile a
         //     list-length loop body to 3 instructions with zero `Move`s or `LoadAcc`s. The test is copied to the end of the loop.
         let list_len_loop = lambda(
             &[0, 1],
@@ -1268,9 +1266,9 @@ fn micropass_optimizations() {
                         &[3, 4],
                         None,
                         when(
-                            prim(Intrinsic::IsNull, vec![var(3)]),
+                            prim(CoreIntrinsic::IsNull, vec![var(3)]),
                             var(4),
-                            app(var(2), vec![prim(Intrinsic::Cdr, vec![var(3)]), add(var(4), var(1))]),
+                            app(var(2), vec![prim(CoreIntrinsic::Cdr, vec![var(3)]), add(var(4), var(1))]),
                         ),
                     ),
                 )],
@@ -1283,10 +1281,10 @@ fn micropass_optimizations() {
             ops.windows(5).any(|w| matches!(
                 w,
                 [
-                    Op::BranchIntrinsic1 { intrinsic: Intrinsic::IsNull, branch_if: true, offset: 3, .. },
+                    Op::BranchCore1 { intrinsic: CoreIntrinsic::IsNull, branch_if: true, offset: 3, .. },
                     Op::Cdr { .. },
                     Op::Add { .. },
-                    Op::BranchIntrinsic1 { intrinsic: Intrinsic::IsNull, branch_if: false, offset: -3, .. },
+                    Op::BranchCore1 { intrinsic: CoreIntrinsic::IsNull, branch_if: false, offset: -3, .. },
                     Op::Return { .. },
                 ]
             )),
@@ -1326,7 +1324,7 @@ fn micropass_optimizations() {
         );
         let back_jumps = ops.iter().filter(|op| jumps_back(op)).count();
         assert_eq!(back_jumps, 2, "expected 2 backward branches for nested contified loops: {ops:?}");
-        let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+        let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
         let Outcome::Done(val) = machine.run(mc).unwrap() else { panic!() };
         assert_eq!(val.as_fixnum(), Some(220));
     });
@@ -1366,7 +1364,7 @@ fn micropass_optimizations() {
     assert_eq!(
         number(|_| {
             let calls = (0..12_000).map(|_| app(var(1), vec![])).collect();
-            let far = lambda(&[0, 1], None, when(prim(Intrinsic::IsNull, vec![var(0)]), prim(Add, calls), q(0)));
+            let far = lambda(&[0, 1], None, when(prim(CoreIntrinsic::IsNull, vec![var(0)]), prim(Add, calls), q(0)));
             app(far, vec![Core::Quote(Value::NULL), lambda(&[], None, q(1))])
         }),
         Ok(12_000)
@@ -1379,9 +1377,9 @@ fn micropass_optimizations() {
             &[3, 4],
             None,
             when(
-                prim(Intrinsic::IsNull, vec![var(3)]),
+                prim(CoreIntrinsic::IsNull, vec![var(3)]),
                 var(4),
-                app(var(2), vec![prim(Intrinsic::Cdr, vec![var(3)]), add(var(4), q(1))]),
+                app(var(2), vec![prim(CoreIntrinsic::Cdr, vec![var(3)]), add(var(4), q(1))]),
             ),
         );
         let length = lambda(&[0], None, letrec(vec![(2, body)], app(var(2), vec![var(0), q(0)])));
@@ -1392,10 +1390,10 @@ fn micropass_optimizations() {
             ops.windows(5).any(|w| matches!(
                 w,
                 [
-                    Op::BranchIntrinsic1 { a: xs, intrinsic: Intrinsic::IsNull, branch_if: true, offset: 3 },
+                    Op::BranchCore1 { a: xs, intrinsic: CoreIntrinsic::IsNull, branch_if: true, offset: 3 },
                     Op::Cdr { dst: xs2, a: xs3 },
                     Op::AddImm { dst: len, a: len2, imm: 1 },
-                    Op::BranchIntrinsic1 { a: xs4, intrinsic: Intrinsic::IsNull, branch_if: false, offset: -3 },
+                    Op::BranchCore1 { a: xs4, intrinsic: CoreIntrinsic::IsNull, branch_if: false, offset: -3 },
                     Op::Return { src: len3 },
                 ] if xs == xs2 && xs == xs3 && xs == xs4 && len == len2 && len == len3
             )),
@@ -1403,12 +1401,12 @@ fn micropass_optimizations() {
         );
 
         // Run the compiled `length` on lists with 0, 1, and 1000 elements.
-        let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+        let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
         let Outcome::Done(length) = machine.run(mc).unwrap() else { panic!() };
         let pairs = Pairs::new(mc);
         for n in [0, 1, 1000] {
             let list = pairs.list(&(0..n).map(fix).collect::<Vec<_>>()).unwrap();
-            let mut machine = Machine::new(mc, MIN_SEGMENT, length, &[list]).unwrap();
+            let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, length, &[list]).unwrap();
             let Outcome::Done(len) = machine.run(mc).unwrap() else { panic!() };
             assert_eq!(len.as_fixnum(), Some(n));
         }
@@ -1423,13 +1421,12 @@ fn symbol<'gc>(mc: &Mutation<'gc>, name: &str) -> Value<'gc> {
 /// Builds and runs a module that defines and exports `defs`, including assignments for definitions
 /// marked mutable.
 fn exporting<'gc>(mc: &Mutation<'gc>, defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<'gc, ragwort_vm::objects::Module> {
-    exporting_with(mc, &[], &[], defs)
+    exporting_with(mc, &[], defs)
 }
 
-/// Builds a module as [`exporting`] does, with host functions `hosts` and named dependencies
-/// `imports`.
-fn exporting_with<'gc>(mc: &Mutation<'gc>, hosts: &'static [HostDef], imports: &[(&str, Import<'gc>)], defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<'gc, ragwort_vm::objects::Module> {
-    let mut builder = ModuleBuilder::new(Value::FALSE, hosts, &Compiler);
+/// Builds a module as [`exporting`] does, with named dependencies `imports`.
+fn exporting_with<'gc>(mc: &Mutation<'gc>, imports: &[(&str, Import<'gc>)], defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<'gc, ragwort_vm::objects::Module> {
+    let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler);
     let symbols = Symbols::with_seed(mc, 1).unwrap();
     for &(name, import) in imports {
         builder.import(symbols.intern_str(&Strings::new(mc), name).unwrap().value(mc), import).unwrap();
@@ -1463,7 +1460,7 @@ fn items_refer_to_the_module_by_name() {
         fn global<'gc>(name: Value<'gc>) -> Core<'gc> {
             Core::Global(name, SyntaxSpan::default())
         }
-        let lib = exporting_with(mc, &[], &[], vec![("plus", lambda(&[0, 1], None, add(var(0), var(1))), false)]);
+        let lib = exporting_with(mc, &[], vec![("plus", lambda(&[0, 1], None, add(var(0), var(1))), false)]);
         // (define g (lambda () (f 1 #:k 2))), which calls the core of `f` although `f` is defined later.
         // (define f (lambda (a #:k [k 10]) (plus a k)))
         // (define x (g))
@@ -1478,7 +1475,7 @@ fn items_refer_to_the_module_by_name() {
             Item::Define(name, SyntaxSpan::default(), value)
         }
         let items = vec![define(g, lambda(&[], None, call)), define(f, made), define(x, app(global(g), vec![])), Item::Expr(assign), Item::Expr(global(x))];
-        let mut builder = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
+        let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler);
         builder.import(plus, imported(mc, lib, "plus")).unwrap();
         for (i, item) in items.iter().enumerate() {
             builder.declare(mc, &mut NoModules, i as u32, item).unwrap();
@@ -1531,7 +1528,7 @@ fn a_description_builds_a_whole_module() {
         fn global<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, span: SyntaxSpan<'gc>, text: &str) -> Core<'gc> {
             Core::Global(name(mc, symbols, text), span)
         }
-        let lib = exporting_with(mc, &[], &[], vec![("plus", lambda(&[0, 1], None, add(var(0), var(1))), false), ("minus", lambda(&[0], None, var(0)), false)]);
+        let lib = exporting_with(mc, &[], vec![("plus", lambda(&[0, 1], None, add(var(0), var(1))), false), ("minus", lambda(&[0], None, var(0)), false)]);
         fn require<'gc>(span: SyntaxSpan<'gc>, filters: Vec<Filter<SyntaxSpan<'gc>>>) -> Item<'gc> {
             Item::Require(vec![Require { spec: RequireSpec::module("lib".into(), span, filters), span }])
         }
@@ -1570,7 +1567,7 @@ fn a_description_builds_a_whole_module() {
                 Item::Define(name(mc, symbols, "total"), span, total),
                 Item::Expr(global(mc, symbols, span, "total")),
             ];
-            Description { name: name(mc, symbols, "made"), hosts: &[], locals, items }
+            Description { name: name(mc, symbols, "made"), locals, items }
         }
         let built = items(mc, symbols, span, "total", None).build(mc, &mut OnlyLib(lib), &Compiler).unwrap();
         let mut last = Value::VOID;
@@ -1587,10 +1584,10 @@ fn a_description_builds_a_whole_module() {
         assert_eq!(items(mc, symbols, span, "missing", None).build(mc, &mut OnlyLib(lib), &Compiler).unwrap_err(), BuildError::Declare(ModuleError::NotDefined, span));
         assert_eq!(items(mc, symbols, span, "total", Some("plus")).build(mc, &mut OnlyLib(lib), &Compiler).unwrap_err(), BuildError::Declare(ModuleError::Supertype, span));
         assert_eq!(items(mc, symbols, span, "total", None).build(mc, &mut NoModules, &Compiler).unwrap_err(), BuildError::Declare(ModuleError::Resolve, span));
-        let unprovided = Description { name: name(mc, symbols, "made"), hosts: &[], locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("times".into(), span)])])] };
+        let unprovided = Description { name: name(mc, symbols, "made"), locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("times".into(), span)])])] };
         assert_eq!(unprovided.build(mc, &mut OnlyLib(lib), &Compiler).unwrap_err(), BuildError::Declare(ModuleError::NotProvided, span));
         // The require leaves out `minus`, so the name is unbound.
-        let unbound = Description { name: name(mc, symbols, "made"), hosts: &[], locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("plus".into(), span)])]), Item::Expr(global(mc, symbols, span, "minus"))] };
+        let unbound = Description { name: name(mc, symbols, "made"), locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("plus".into(), span)])]), Item::Expr(global(mc, symbols, span, "minus"))] };
         assert_eq!(unbound.build(mc, &mut OnlyLib(lib), &Compiler).unwrap_err(), BuildError::Compile(CompileError::Global { kind: GlobalError::Unbound, start: span.start(), end: span.end() }));
     });
 }
@@ -1630,7 +1627,7 @@ fn an_enum_declares_its_type_and_its_variants() {
             Item::Define(name(mc, symbols, "picked"), span, app(global(mc, symbols, "Option:Some"), vec![q(5)])),
         ];
         items.extend(checks.into_iter().map(Item::Expr));
-        let built = Description { name: name(mc, symbols, "options"), hosts: &[], locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler).unwrap();
+        let built = Description { name: name(mc, symbols, "options"), locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler).unwrap();
         let mut results = Vec::new();
         for &thunk in &built.thunks {
             results.push(run_to_end(mc, thunk).unwrap());
@@ -1651,7 +1648,7 @@ fn an_enum_declares_its_type_and_its_variants() {
         // No struct can extend the enum.
         let extending = structs::Form { name: (name(mc, symbols, "Other"), span), span, parent: Some((name(mc, symbols, "Option"), span)), fields: Vec::new(), flags: ragwort_vm::structs::TypeFlags::empty(), constructors: Vec::new() };
         let items = vec![Item::Enum(option(mc, symbols)), Item::Struct(extending)];
-        let refused = Description { name: name(mc, symbols, "other"), hosts: &[], locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler);
+        let refused = Description { name: name(mc, symbols, "other"), locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler);
         assert_eq!(refused.unwrap_err(), BuildError::Declare(ModuleError::Supertype, span));
     });
 }
@@ -1662,7 +1659,7 @@ fn imported<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, ragwort_vm::objects::Module
 }
 
 fn run_to_end<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+    let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
     loop {
         match machine.run(mc).unwrap() {
             Outcome::Paused => {}
@@ -1677,8 +1674,8 @@ fn run_to_end<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Result<Value<'gc>, 
 fn modules_export_what_code_that_requires_them_needs() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        fn spread<'gc>(intrinsic: Intrinsic) -> Core<'gc> {
-            Core::ApplyIntrinsic(Prim::Intrinsic(intrinsic), vec![var(0)], None)
+        fn spread<'gc>(intrinsic: CoreIntrinsic) -> Core<'gc> {
+            Core::ApplyIntrinsic(Prim::Core(intrinsic), vec![var(0)], None)
         }
         let lib = exporting(mc, vec![
             ("sum", lambda(&[], Some(0), spread(Add)), false),
@@ -1716,7 +1713,7 @@ fn modules_export_what_code_that_requires_them_needs() {
         // A reference to an immutable export is its value. A reference to a mutable export is a `module-ref` read.
         assert_eq!(imported(mc, lib, "five").reference(mc), Ok(Core::Quote(fix(5))));
         let counter = imported(mc, lib, "counter").reference(mc).unwrap();
-        assert!(matches!(counter, Core::Intrinsic(Prim::Intrinsic(ModuleRef), _, None)), "{counter:?}");
+        assert!(matches!(counter, Core::Intrinsic(Prim::Core(ModuleRef), _, None)), "{counter:?}");
         ragwort_vm::objects::ModuleFields::items(lib, mc).set(mc, 3, fix(9));
         assert_eq!(run_to_end(mc, compile(mc, None, &counter).unwrap()), Ok(fix(9)));
         // An arity mismatch bypasses the template and remains an ordinary call that faults.
@@ -1728,7 +1725,7 @@ fn modules_export_what_code_that_requires_them_needs() {
             ("swap", lambda(&[0, 1], None, prim(Cons, vec![var(1), var(0)])), false),
             ("rest-first", lambda(&[0], Some(1), prim(Cons, vec![var(1), var(0)])), false),
         ]);
-        let faulting = vec![prim(Car, vec![q(1)]), prim(ragwort_vm::Intrinsic::VectorRef, vec![constant(mc, &[]), q(0)])];
+        let faulting = vec![prim(Car, vec![q(1)]), prim(ragwort_vm::CoreIntrinsic::VectorRef, vec![constant(mc, &[]), q(0)])];
         let swapped = call(imported(mc, lib2, "swap"), faulting);
         assert_eq!(run_to_end(mc, compile(mc, None, &swapped).unwrap()), Err(Fault::WrongType));
         let ok = call(imported(mc, lib2, "swap"), vec![q(1), add(q(1), q(1))]);
@@ -1750,11 +1747,11 @@ fn modules_export_what_code_that_requires_them_needs() {
         let ops = all_ops(mc, compile(mc, None, &lambda(&[0], None, one)).unwrap());
         assert!(matches!(ops.as_slice(), [.., Op::AddImm { imm: 100, .. }, Op::Return { .. }]), "expected the default to fold: {ops:?}");
         // Bind an argument used in both an `if` test and a branch so it is evaluated only once.
-        let lib4 = exporting(mc, vec![("car-or", lambda(&[0], None, when(prim(ragwort_vm::Intrinsic::IsPair, vec![var(0)]), prim(Car, vec![var(0)]), var(0))), false)]);
+        let lib4 = exporting(mc, vec![("car-or", lambda(&[0], None, when(prim(ragwort_vm::CoreIntrinsic::IsPair, vec![var(0)]), prim(Car, vec![var(0)]), var(0))), false)]);
         let call = call(imported(mc, lib4, "car-or"), vec![prim(Cons, vec![q(1), q(2)])]);
         assert_eq!(run_to_end(mc, compile(mc, None, &call).unwrap()), Ok(fix(1)));
         // Reject references to immutable exports that have not been initialized.
-        let mut builder = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
+        let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler);
         builder.define(symbol(mc, "x"), 0).unwrap();
         builder.provide_all(mc).unwrap();
         let unrun = builder.finish(mc).unwrap();
@@ -1763,24 +1760,23 @@ fn modules_export_what_code_that_requires_them_needs() {
 }
 
 #[test]
-fn host_calls_inline_into_the_modules_that_require_them() {
+fn intrinsic_calls_inline_into_the_modules_that_require_them() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        // Test transitive host-function imports: the first module exports a host-call wrapper, the second
-        // inlines that wrapper, and the third imports only the second with no host functions of its own.
-        let lib = exporting_with(mc, &HOSTS, &[], vec![("plus", lambda(&[0, 1], None, host(ADD_HOST, vec![var(0), var(1)])), false)]);
+        // The first module exports a wrapper of an intrinsic call, the second inlines that wrapper, and the third imports only the second.
+        let lib = exporting_with(mc, &[], vec![("plus", lambda(&[0, 1], None, intrinsic(ADD, vec![var(0), var(1)])), false)]);
         let plus = imported(mc, lib, "plus");
         let body = call(plus, vec![var(0), q(10)]);
-        let mid = exporting_with(mc, &[], &[("plus", plus)], vec![("add10", lambda(&[0], None, body), false)]);
+        let mid = exporting_with(mc, &[("plus", plus)], vec![("add10", lambda(&[0], None, body), false)]);
         let add10 = imported(mc, mid, "add10");
         assert!(ragwort_compiler_interface(mc, mid).get("add10").unwrap().inline.is_some());
-        let mut user = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
+        let mut user = ModuleBuilder::new(Value::FALSE, &Compiler);
         user.import(symbol(mc, "add10"), add10).unwrap();
         user.start(mc).unwrap();
         let call = call(add10, vec![q(5)]);
         let thunk = user.compile(mc, 0, Form::Expr(call)).unwrap();
         let ops = all_ops(mc, thunk);
-        assert!(ops.iter().any(|op| matches!(op, Op::CallHost { .. } | Op::TailCallHost { .. })), "{ops:?}");
+        assert!(ops.iter().any(is_intrinsic_op), "{ops:?}");
         assert!(!ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. })), "{ops:?}");
         assert_eq!(run_to_end(mc, thunk), Ok(fix(15)));
     });
@@ -1798,7 +1794,7 @@ fn procedures_with_strings_and_thunks_inline() {
         let lib = exporting(mc, vec![("pick", lambda(&[0], None, body), false)]);
         let pick = imported(mc, lib, "pick");
         assert!(ragwort_compiler_interface(mc, lib).get("pick").unwrap().inline.is_some());
-        let mut user = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
+        let mut user = ModuleBuilder::new(Value::FALSE, &Compiler);
         user.import(symbol(mc, "pick"), pick).unwrap();
         user.start(mc).unwrap();
         let thunk = user.compile(mc, 0, Form::Expr(call(pick, vec![q(0)]))).unwrap();
@@ -1835,15 +1831,15 @@ impl Backend for AsWritten {
 fn without_the_auxiliary_passes_calls_stay_calls() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        let lib = exporting_with(mc, &HOSTS, &[], vec![("plus", lambda(&[0, 1], None, host(ADD_HOST, vec![var(0), var(1)])), false)]);
+        let lib = exporting_with(mc, &[], vec![("plus", lambda(&[0, 1], None, intrinsic(ADD, vec![var(0), var(1)])), false)]);
         let plus = imported(mc, lib, "plus");
-        let mid = exporting_with(mc, &[], &[("plus", plus)], vec![("add10", lambda(&[0], None, call(plus, vec![var(0), q(10)])), false)]);
+        let mid = exporting_with(mc, &[("plus", plus)], vec![("add10", lambda(&[0], None, call(plus, vec![var(0), q(10)])), false)]);
         let add10 = imported(mc, mid, "add10");
         for expanded in [true, false] {
             let mut user = if expanded {
-                ModuleBuilder::new(Value::FALSE, &[], &Compiler)
+                ModuleBuilder::new(Value::FALSE, &Compiler)
             } else {
-                ModuleBuilder::new(Value::FALSE, &[], &AsWritten)
+                ModuleBuilder::new(Value::FALSE, &AsWritten)
             };
             user.import(symbol(mc, "add10"), add10).unwrap();
             user.start(mc).unwrap();
@@ -1866,7 +1862,7 @@ fn module_builders_check_names_and_where_variables_are_defined() {
     arena.mutate(|mc| {
         let lib = exporting(mc, vec![("a", q(1), false), ("b", q(2), false)]);
         let (a, b, c) = (symbol(mc, "a"), symbol(mc, "b"), symbol(mc, "c"));
-        let mut builder = ModuleBuilder::new(Value::FALSE, &[], &Compiler);
+        let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler);
         assert_eq!(builder.define(a, 0), Ok(0));
         assert_eq!(builder.define(a, 1), Err(ModuleError::Duplicate));
         assert_eq!(builder.import(a, imported(mc, lib, "a")), Err(ModuleError::Conflict));
@@ -1909,23 +1905,23 @@ fn module_builders_check_names_and_where_variables_are_defined() {
 fn jumps_back(op: &Op) -> bool {
     match *op {
         Op::Jump { offset } => offset < 0,
-        Op::BranchIntrinsic1 { offset, .. } | Op::BranchIntrinsic2 { offset, .. } | Op::BranchCmp { offset, .. } | Op::BranchCmpImm { offset, .. } | Op::LoopNext { offset, .. } | Op::LoopNextImm { offset, .. } => offset < 0,
+        Op::BranchCore1 { offset, .. } | Op::BranchCore2 { offset, .. } | Op::BranchCmp { offset, .. } | Op::BranchCmpImm { offset, .. } | Op::LoopNext { offset, .. } | Op::LoopNextImm { offset, .. } => offset < 0,
         _ => false,
     }
 }
 
 /// Counts all bytecode instruction forms that invoke `intrinsic`.
-fn calls(ops: &[Op], intrinsic: Intrinsic) -> usize {
+fn calls(ops: &[Op], intrinsic: CoreIntrinsic) -> usize {
     ops.iter()
         .filter(|op| match **op {
-            Op::CallIntrinsic { intrinsic: i, .. }
-            | Op::CallIntrinsic1 { intrinsic: i, .. }
-            | Op::CallIntrinsic2 { intrinsic: i, .. }
-            | Op::CallIntrinsic3 { intrinsic: i, .. }
-            | Op::TailCallIntrinsic { intrinsic: i, .. }
-            | Op::ApplyIntrinsic { intrinsic: i, .. }
-            | Op::BranchIntrinsic1 { intrinsic: i, .. }
-            | Op::BranchIntrinsic2 { intrinsic: i, .. } => i == intrinsic,
+            Op::CallCore { intrinsic: i, .. }
+            | Op::CallCore1 { intrinsic: i, .. }
+            | Op::CallCore2 { intrinsic: i, .. }
+            | Op::CallCore3 { intrinsic: i, .. }
+            | Op::TailCallCore { intrinsic: i, .. }
+            | Op::ApplyCore { intrinsic: i, .. }
+            | Op::BranchCore1 { intrinsic: i, .. }
+            | Op::BranchCore2 { intrinsic: i, .. } => i == intrinsic,
             _ => op.own_intrinsic() == Some(intrinsic),
         })
         .count()
@@ -1943,17 +1939,17 @@ fn folds<'gc>(mc: &Mutation<'gc>, core: Core<'gc>) -> bool {
 }
 
 /// Counts remaining calls to `asked` in a one-parameter procedure with body `test`.
-fn asked_in<'gc>(mc: &Mutation<'gc>, test: Core<'gc>, asked: Intrinsic) -> usize {
+fn asked_in<'gc>(mc: &Mutation<'gc>, test: Core<'gc>, asked: CoreIntrinsic) -> usize {
     calls(&all_ops(mc, compile(mc, None, &lambda(&[0], None, test)).unwrap()), asked)
 }
 
 #[test]
 fn reads_of_constant_vectors_fold() {
-    use Intrinsic::{IsPair, IsVector, MakeVectorOf, VectorLength, VectorRef};
+    use CoreIntrinsic::{IsPair, IsVector, VectorRef};
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         assert!(folds(mc, prim(VectorRef, vec![constant(mc, &[1, 2]), q(1)])));
-        assert!(folds(mc, prim(VectorLength, vec![constant(mc, &[1, 2, 3])])));
+        assert!(folds(mc, std_call("vector-length", vec![constant(mc, &[1, 2, 3])])));
         assert!(folds(mc, prim(IsVector, vec![constant(mc, &[])])));
         assert!(folds(mc, prim(IsVector, vec![q(1)])));
 
@@ -1962,13 +1958,13 @@ fn reads_of_constant_vectors_fold() {
         assert_eq!(calls(&past, VectorRef), 1, "{past:?}");
 
         // Vectors created by `vector` are mutable, so their element reads cannot be constant-folded.
-        let made = prim(VectorRef, vec![prim(MakeVectorOf, vec![q(1), q(2)]), q(0)]);
+        let made = prim(VectorRef, vec![std_call("vector", vec![q(1), q(2)]), q(0)]);
         let ops = all_ops(mc, compile(mc, None, &made).unwrap());
         assert_eq!(calls(&ops, VectorRef), 1, "{ops:?}");
 
         // Under `(pair? x)`, `(vector? x)` is false, and under `(vector? x)`, it's true:
         // (lambda (x) (if (pair? x) (vector? x) (if (vector? x) (vector? x) 0))) has one test left.
-        fn is<'gc>(intrinsic: Intrinsic) -> Core<'gc> {
+        fn is<'gc>(intrinsic: CoreIntrinsic) -> Core<'gc> {
             prim(intrinsic, vec![var(0)])
         }
         let tests = when(is(IsPair), is(IsVector), when(is(IsVector), is(IsVector), q(0)));
@@ -1978,7 +1974,7 @@ fn reads_of_constant_vectors_fold() {
         // Infer related type predicates: an integer is a real and a number, but not a pair; a non-number
         // cannot be an integer. Integer status alone does not determine exactness, and number status does
         // not imply integer status.
-        use Intrinsic::{IsExactInteger, IsIdentifier, IsInteger, IsList, IsNull, IsNumber, IsReal, IsSyntax};
+        use CoreIntrinsic::{IsExactInteger, IsIdentifier, IsInteger, IsList, IsNull, IsNumber, IsReal, IsSyntax};
         for (known, asked) in [
             (IsInteger, IsNumber),
             (IsInteger, IsReal),
@@ -1987,10 +1983,10 @@ fn reads_of_constant_vectors_fold() {
             (IsNull, IsList),
             (IsInteger, IsPair),
             (IsSyntax, IsNumber),
-            (Intrinsic::IsStruct, IsPair),
-            (IsVector, Intrinsic::IsStruct),
-            (Intrinsic::IsStructType, Intrinsic::IsStruct),
-            (Intrinsic::IsStruct, Intrinsic::IsStructType),
+            (CoreIntrinsic::IsStruct, IsPair),
+            (IsVector, CoreIntrinsic::IsStruct),
+            (CoreIntrinsic::IsStructType, CoreIntrinsic::IsStruct),
+            (CoreIntrinsic::IsStruct, CoreIntrinsic::IsStructType),
         ] {
             assert_eq!(asked_in(mc, when(is(known), is(asked), q(0)), asked), 0, "{asked:?} under {known:?}");
         }
@@ -2003,7 +1999,7 @@ fn reads_of_constant_vectors_fold() {
         }
     });
     assert_eq!(number(|mc| prim(VectorRef, vec![constant(mc, &[1, 2]), q(1)])), Ok(2));
-    assert_eq!(number(|mc| prim(VectorLength, vec![constant(mc, &[1, 2, 3])])), Ok(3));
+    assert_eq!(number(|mc| std_call("vector-length", vec![constant(mc, &[1, 2, 3])])), Ok(3));
     assert_eq!(number(|mc| prim(VectorRef, vec![constant(mc, &[1]), q(1)])), Err(Fault::OutOfRange));
     eval(|mc| prim(IsVector, vec![constant(mc, &[])]), |_, v| assert_eq!(v, Ok(Value::TRUE)));
 }
@@ -2016,47 +2012,104 @@ fn ops<'gc>(mc: &Mutation<'gc>, core: Core<'gc>) -> Vec<Op> {
 fn intrinsics_on_the_task_get_register_forms_and_unused_ones_go() {
     let mut arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
-        let tail = ops(mc, lambda(&[0], None, prim(MarkValue, vec![var(0), q(0)])));
-        assert!(tail.iter().any(|op| matches!(op, Op::TailCallIntrinsic { args: 2, intrinsic: MarkValue, .. })), "{tail:?}");
-        let used = ops(mc, lambda(&[0], None, prim(Cons, vec![prim(MarkValue, vec![var(0), q(0)]), prim(Running, vec![])])));
-        assert!(used.iter().any(|op| matches!(op, Op::CallIntrinsic2 { intrinsic: MarkValue, .. })), "{used:?}");
-        assert!(used.iter().any(|op| matches!(op, Op::CallIntrinsic { args: 0, intrinsic: Running, .. })), "{used:?}");
-        let unused = ops(mc, lambda(&[0], None, let_(vec![(1, prim(MarkValue, vec![var(0), q(0)]))], q(1))));
-        assert!(!unused.iter().any(|op| matches!(op, Op::CallIntrinsic2 { .. } | Op::CallIntrinsic { .. })), "{unused:?}");
+        let tail = ops(mc, lambda(&[0], None, std_call("mark-value", vec![var(0), q(0)])));
+        assert!(tail.iter().any(|op| matches!(op, Op::TailIntrinsic { args: 2, .. }) && runs(op, "mark-value")), "{tail:?}");
+        let used = ops(mc, lambda(&[0], None, prim(Cons, vec![std_call("mark-value", vec![var(0), q(0)]), std_call("co/running", vec![])])));
+        assert!(used.iter().any(|op| matches!(op, Op::Intrinsic2 { .. }) && runs(op, "mark-value")), "{used:?}");
+        assert!(used.iter().any(|op| matches!(op, Op::Intrinsic { args: 0, .. }) && runs(op, "co/running")), "{used:?}");
+        let unused = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("mark-value", vec![var(0), q(0)]))], q(1))));
+        assert!(!unused.iter().any(|op| runs(op, "mark-value")), "{unused:?}");
         // Retain faulting `FrameMarks` and effectful `SetWinders` operations even when their results are
         // unused.
-        let faulting = ops(mc, lambda(&[0], None, let_(vec![(1, prim(FrameMarks, vec![var(0), q(0), var(0)]))], q(1))));
-        assert!(faulting.iter().any(|op| matches!(op, Op::CallIntrinsic3 { intrinsic: FrameMarks, .. })), "{faulting:?}");
-        let setting = ops(mc, lambda(&[0], None, let_(vec![(1, prim(SetWinders, vec![var(0)]))], q(1))));
-        assert!(setting.iter().any(|op| matches!(op, Op::CallIntrinsic1 { intrinsic: SetWinders, .. })), "{setting:?}");
+        let faulting = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("frame-marks", vec![var(0), q(0), var(0)]))], q(1))));
+        assert!(faulting.iter().any(|op| matches!(op, Op::Intrinsic { args: 3, .. }) && runs(op, "frame-marks")), "{faulting:?}");
+        let setting = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("set-winders!", vec![var(0)]))], q(1))));
+        assert!(setting.iter().any(|op| matches!(op, Op::Intrinsic1 { .. }) && runs(op, "set-winders!")), "{setting:?}");
         // Do not fold `MarkValue` even with constant arguments: its result depends on the runtime task.
-        let constant = ops(mc, lambda(&[], None, prim(MarkValue, vec![q(1), q(2)])));
-        assert!(constant.iter().any(|op| matches!(op, Op::TailCallIntrinsic { intrinsic: MarkValue, .. })), "{constant:?}");
+        let constant = ops(mc, lambda(&[], None, std_call("mark-value", vec![q(1), q(2)])));
+        assert!(constant.iter().any(|op| matches!(op, Op::TailIntrinsic { .. }) && runs(op, "mark-value")), "{constant:?}");
     });
-    assert_eq!(error(|_| prim(MarkValue, vec![q(1)])), CompileError::Arity { prim: Prim::Intrinsic(MarkValue), expected: ragwort_vm::ExpectedArity::Exactly(2), got: 1 });
+    assert_eq!(error(|_| std_call("mark-value", vec![q(1)])), CompileError::Arity { prim: standard("mark-value"), expected: ragwort_vm::ExpectedArity::Exactly(2), got: 1 });
 }
 
-fn add_host<'s, 'gc>(_: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-    Ok(ragwort_vm::Reply::Value(fix(args.iter().map(|v| v.as_fixnum().unwrap()).sum())))
+/// The group of the tests. `add` adds fixnums, `add-discardable` does too and may be dropped when unused, and `call-with` calls a
+/// procedure with a value.
+struct Calc;
+
+impl ragwort_vm::Group for Calc {
+    const TABLE: &'static ragwort_vm::IntrinsicTable = &ragwort_vm::IntrinsicTable {
+        name: "calc",
+        ops: &[
+            ragwort_vm::IntrinsicOp::value("add", -1, ragwort_vm::Traits::empty()),
+            ragwort_vm::IntrinsicOp::value("add-discardable", -1, ragwort_vm::Traits::DISCARD),
+            ragwort_vm::IntrinsicOp::reply("call-with", 2, ragwort_vm::Traits::empty()),
+        ],
+    };
+
+    fn call<'gc>(_: u16, _: &mut ragwort_vm::HostContext<'_, 'gc>, args: impl ragwort_vm::Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        let mut sum = 0;
+        for value in args.from(0) {
+            sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+        }
+        Ok(fix(sum))
+    }
+
+    fn reply<'s, 'gc>(_: u16, cx: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
+        Ok(ragwort_vm::Reply::Call(args.get(0).unwrap(), Pairs::new(cx.mc()).list(&[args.get(1).unwrap()])?))
+    }
 }
 
-fn call_with<'s, 'gc>(cx: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-    Ok(ragwort_vm::Reply::Call(args.get(0).unwrap(), Pairs::new(cx.mc()).list(&[args.get(1).unwrap()])?))
+const ADD: u16 = 0;
+const ADD_DISCARDABLE: u16 = 1;
+const CALL_WITH: u16 = 2;
+
+/// The groups of the machines that the tests run.
+type Calc0 = ragwort_vm::Standard<ragwort_vm::intrinsics!(Calc, rules::Rules)>;
+
+/// Returns the reference to operation `op` of `calc`.
+fn calc(op: u16) -> ragwort_vm::IntrinsicRef {
+    let groups = ragwort_vm::Groups::of::<Calc0>();
+    groups.op(groups.number("calc").unwrap(), op).unwrap()
 }
 
-static HOSTS: [HostDef; 3] = [
-    ragwort_vm::host!("add", -1, Purity::Impure, add_host),
-    ragwort_vm::host!("add", -1, Purity::Discardable, add_host),
-    ragwort_vm::host!("call-with", 2, Purity::Impure, call_with),
-];
-static ADD_HOST: &HostDef = &HOSTS[0];
-static ADD_DISCARDABLE: &HostDef = &HOSTS[1];
-static CALL_WITH: &HostDef = &HOSTS[2];
-static ELSEWHERE: HostDef = ragwort_vm::host!("elsewhere", 0, Purity::Impure, add_host);
+/// Returns the standard operation named `name`.
+fn standard_ref(name: &str) -> ragwort_vm::IntrinsicRef {
+    ragwort_front::Callable::default().find(name).unwrap().unwrap()
+}
 
-/// Creates the test module with three uninitialized variables and access to [`HOSTS`].
+/// Returns the standard operation named `name` as a primitive.
+fn standard(name: &str) -> Prim {
+    Prim::Intrinsic(standard_ref(name))
+}
+
+/// Returns whether `op` runs the standard operation named `name`.
+fn runs(op: &Op, name: &str) -> bool {
+    let found = standard_ref(name);
+    match *op {
+        Op::Intrinsic { group, operation, .. }
+        | Op::TailIntrinsic { group, operation, .. }
+        | Op::Intrinsic1 { group, operation, .. }
+        | Op::Intrinsic2 { group, operation, .. }
+        | Op::CallIntrinsic { group, operation, .. }
+        | Op::TailCallIntrinsic { group, operation, .. }
+        | Op::ApplyIntrinsic { group, operation, .. } => group == found.group() && operation == found.op(),
+        _ => false,
+    }
+}
+
+/// Calls the standard operation named `name`.
+fn std_call<'gc>(name: &str, args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::Intrinsic(standard(name), args, None)
+}
+
+/// Returns whether `op` runs an intrinsic operation.
+fn is_intrinsic_op(op: &Op) -> bool {
+    matches!(op, Op::Intrinsic { .. } | Op::TailIntrinsic { .. } | Op::Intrinsic1 { .. } | Op::Intrinsic2 { .. } | Op::CallIntrinsic { .. } | Op::TailCallIntrinsic { .. } | Op::ApplyIntrinsic { .. })
+}
+
+/// Creates the test module with three uninitialized variables.
 fn hosting<'gc>(mc: &Mutation<'gc>) -> Gc<'gc, ragwort_vm::objects::Module> {
-    ragwort_vm::module::new(mc, Value::FALSE, &[fix(0), fix(1), fix(2)], &HOSTS).unwrap()
+    ragwort_vm::module::new(mc, Value::FALSE, &[fix(0), fix(1), fix(2)]).unwrap()
 }
 
 fn slot<'gc>(slot: u32) -> Core<'gc> {
@@ -2119,7 +2172,7 @@ fn module_variables_are_slots() {
 #[test]
 fn other_modules_variables_are_read_with_module_ref() {
     fn module_ref<'gc>(mc: &Mutation<'gc>, defined: bool, k: Core<'gc>) -> Core<'gc> {
-        let other = ragwort_vm::module::new(mc, Value::FALSE, &[fix(0)], &[]).unwrap();
+        let other = ragwort_vm::module::new(mc, Value::FALSE, &[fix(0)]).unwrap();
         if defined {
             ragwort_vm::objects::ModuleFields::items(other, mc).set(mc, 0, fix(9));
         }
@@ -2131,34 +2184,33 @@ fn other_modules_variables_are_read_with_module_ref() {
     assert_eq!(number(|_| prim(ModuleRef, vec![q(0), q(0)])), Err(Fault::WrongType));
 }
 
-fn host<'gc>(def: &'static HostDef, args: Vec<Core<'gc>>) -> Core<'gc> {
-    Core::Intrinsic(Prim::Host(def), args, None)
+fn intrinsic<'gc>(op: u16, args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Intrinsic(calc(op)), args, None)
 }
 
 #[test]
-fn host_functions_are_called_in_the_loop() {
-    assert_eq!(number(|_| add(q(1), host(ADD_HOST, vec![q(10), q(20)]))), Ok(31));
-    assert_eq!(number(|_| host(CALL_WITH, vec![lambda(&[0], None, add(var(0), q(1))), q(10)])), Ok(11));
-    // Host functions are called only through direct primitives, so their arguments must fit in a frame
-    // and cannot be spread.
-    assert_eq!(error(|_| host(ADD_HOST, (1..=60).map(q).collect())), CompileError::TooManyArguments);
-    assert_eq!(error(|_| host(CALL_WITH, vec![q(1)])), CompileError::Arity { prim: Prim::Host(CALL_WITH), expected: CALL_WITH.expected_arity(), got: 1 });
-    assert_eq!(error(|_| Core::ApplyIntrinsic(Prim::Host(ADD_HOST), vec![q(1)], None)), CompileError::Arity { prim: Prim::Host(ADD_HOST), expected: ADD_HOST.expected_arity(), got: 1 });
-    assert_eq!(error(|_| host(&ELSEWHERE, vec![])), CompileError::UnknownHost(&ELSEWHERE));
-    let mut arena = Arena::new(1 << 22, 0);
-    arena.mutate(|mc| assert_eq!(compile(mc, None, &host(ADD_HOST, vec![])), Err(CompileError::UnknownHost(ADD_HOST))));
+fn intrinsics_are_called_in_the_loop() {
+    assert_eq!(number(|_| add(q(1), intrinsic(ADD, vec![q(10), q(20)]))), Ok(31));
+    assert_eq!(number(|_| intrinsic(CALL_WITH, vec![lambda(&[0], None, add(var(0), q(1))), q(10)])), Ok(11));
+    // A value intrinsic can be applied to a list. Arguments that do not fit in a frame are passed as one.
+    assert_eq!(number(|_| Core::ApplyIntrinsic(Prim::Intrinsic(calc(ADD)), vec![q(1), prim(Cons, vec![q(2), Core::Quote(Value::NULL)])], None)), Ok(3));
+    assert_eq!(number(|_| intrinsic(ADD, (1..=60).map(q).collect())), Ok(1830));
+    let expected = calc(CALL_WITH).def().expected_arity();
+    assert_eq!(error(|_| intrinsic(CALL_WITH, vec![q(1)])), CompileError::Arity { prim: Prim::Intrinsic(calc(CALL_WITH)), expected, got: 1 });
+    let expected = calc(CALL_WITH).def().expected_arity();
+    assert_eq!(error(|_| Core::ApplyIntrinsic(Prim::Intrinsic(calc(CALL_WITH)), vec![q(1)], None)), CompileError::Arity { prim: Prim::Intrinsic(calc(CALL_WITH)), expected, got: 1 });
     let mut arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
-        let called = ops(mc, add(q(1), host(ADD_HOST, vec![q(10), q(20)])));
-        assert!(called.iter().any(|op| matches!(op, Op::CallHost { args: 2, .. })), "{called:?}");
-        let tail = ops(mc, lambda(&[0], None, host(ADD_HOST, vec![var(0)])));
-        assert!(tail.iter().any(|op| matches!(op, Op::TailCallHost { args: 1, .. })), "{tail:?}");
-        // Remove an unused host call only when its metadata permits discarding it.
-        fn unused(mc: &Mutation<'_>, def: &'static HostDef) -> Vec<Op> {
-            ops(mc, lambda(&[0], None, let_(vec![(1, host(def, vec![var(0)]))], q(1))))
+        let called = ops(mc, add(q(1), intrinsic(ADD, vec![q(10), q(20)])));
+        assert!(called.iter().any(|op| matches!(op, Op::Intrinsic2 { .. })), "{called:?}");
+        let tail = ops(mc, lambda(&[0], None, intrinsic(CALL_WITH, vec![var(0), q(1)])));
+        assert!(tail.iter().any(|op| matches!(op, Op::TailCallIntrinsic { args: 2, .. })), "{tail:?}");
+        // An unused call is removed only when its operation may be dropped.
+        fn unused(mc: &Mutation<'_>, op: u16) -> Vec<Op> {
+            ops(mc, lambda(&[0], None, let_(vec![(1, intrinsic(op, vec![var(0)]))], q(1))))
         }
-        assert!(unused(mc, ADD_HOST).iter().any(|op| matches!(op, Op::CallHost { .. })));
-        assert!(!unused(mc, ADD_DISCARDABLE).iter().any(|op| matches!(op, Op::CallHost { .. })));
+        assert!(unused(mc, ADD).iter().any(is_intrinsic_op));
+        assert!(!unused(mc, ADD_DISCARDABLE).iter().any(is_intrinsic_op));
     });
 }
 
@@ -2303,7 +2355,7 @@ fn continue_<'gc>(label: u32) -> Core<'gc> {
 }
 
 fn less<'gc>(a: Core<'gc>, b: Core<'gc>) -> Core<'gc> {
-    prim(Intrinsic::Lt, vec![a, b])
+    prim(CoreIntrinsic::Lt, vec![a, b])
 }
 
 fn void<'gc>() -> Core<'gc> {
@@ -2328,7 +2380,7 @@ fn looped(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> i64 {
         let outside = ops.iter().filter(|op| matches!(op, Op::NewClosure { .. } | Op::Call { .. } | Op::TailCall { .. })).count();
         assert_eq!(outside, 0, "{ops:?}");
         assert!(ops.iter().any(jumps_back), "{ops:?}");
-        let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+        let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
         let Outcome::Done(value) = machine.run(mc).unwrap() else { panic!("the loop did not finish") };
         value.as_fixnum().unwrap()
     })
@@ -2409,13 +2461,13 @@ fn lambdas_in_a_loop_capture_and_cannot_jump() {
         fn nth<'gc>(skip: usize) -> Core<'gc> {
             let mut list = var(1);
             for _ in 0..skip {
-                list = prim(Intrinsic::Cdr, vec![list]);
+                list = prim(CoreIntrinsic::Cdr, vec![list]);
             }
             app(prim(Car, vec![list]), vec![])
         }
         let round = let_(vec![(3, var(0))], block(20, vec![set(1, prim(Cons, vec![lambda(&[], None, var(3)), var(1)])), set(0, add(var(0), q(1)))]));
         let body = when(less(var(0), q(3)), round, break_(10));
-        let sum = add(prim(Intrinsic::Mul, vec![nth(0), q(100)]), add(prim(Intrinsic::Mul, vec![nth(1), q(10)]), nth(2)));
+        let sum = add(prim(CoreIntrinsic::Mul, vec![nth(0), q(100)]), add(prim(CoreIntrinsic::Mul, vec![nth(1), q(10)]), nth(2)));
         let_(vec![(0, q(0)), (1, Core::Quote(Value::NULL))], seq(2, loop_(10, body), sum))
     }
     assert_eq!(number(capturing), Ok(210));
@@ -2579,7 +2631,7 @@ fn guards_catch_raises_and_faults() {
     // `(let ((x 1)) (+ (guard (e) (begin (set! x 2) (car 5)) x) (* 10 x)))`.
     fn assigned<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
         let body = seq(2, set(0, q(2)), prim(Car, vec![q(5)]));
-        let_(vec![(0, q(1))], add(guard(1, body, var(0)), prim(Intrinsic::Mul, vec![q(10), var(0)])))
+        let_(vec![(0, q(1))], add(guard(1, body, var(0)), prim(CoreIntrinsic::Mul, vec![q(10), var(0)])))
     }
     assert_eq!(number(assigned), Ok(22));
 }
@@ -2667,3 +2719,6 @@ fn a_small_clause_of_an_escaping_case_procedure_is_inlined_even_if_another_claus
     assert_eq!(calls_and_closures(&ops).0, 0, "{ops:?}");
     assert_eq!(number(|_| build()), Ok(6));
 }
+
+#[path = "rules.rs"]
+mod rules;

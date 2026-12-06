@@ -10,8 +10,8 @@ use std::rc::Rc;
 use ragwort_front::steps::{self, Step};
 use ragwort_front::{Core, Lambda, Prim, Var};
 use ragwort_types::gc::Value;
-use ragwort_vm::syntax_case;
-use ragwort_vm::{Intrinsic, Request};
+use ragwort_vm_core::syntax_case;
+use ragwort_vm_core::{CoreIntrinsic, Request};
 
 use crate::case::local;
 use crate::engine::{Binding, Engine};
@@ -119,7 +119,7 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
     /// Expands the clauses from index `at` on. Each clause is tried if the clauses before it do not match. If no clause matches, the code raises a syntax error with the input.
     fn clauses(&mut self, input: Var, literals: Rc<[Stx]>, clauses: Rc<[Stx]>, at: usize) -> Result<Ex<'a, 'gc, Self>, ExpandError> {
         let Some(&clause) = clauses.get(at) else {
-            let error = Core::Intrinsic(Prim::Intrinsic(Intrinsic::MakeSyntaxError), vec![Core::Quote(Value::VOID), local(input)], None);
+            let error = Core::Intrinsic(Prim::Core(CoreIntrinsic::MakeSyntaxError), vec![Core::Quote(Value::VOID), local(input)], None);
             return Ok(Step::Done(Core::Intrinsic(Prim::Request(Request::Raise), vec![error], None)));
         };
         let (pattern, fender, output) = match *self.proper(clause)?.as_slice() {
@@ -131,7 +131,7 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         let mut shape = self.pattern(pattern, &literals, &mut vars, &mut items)?;
         shape.vars = u32::try_from(vars.len()).expect("fewer than 2^32 variables");
         let pattern = Core::Quote(syntax_case::pattern(self.mc, shape, &items)?);
-        let asked = Core::Intrinsic(Prim::Intrinsic(Intrinsic::SyntaxMatch), vec![pattern, local(input)], None);
+        let asked = Core::Intrinsic(Prim::Core(CoreIntrinsic::SyntaxMatch), vec![pattern, local(input)], None);
         let scope = self.tree.scopes.fresh()?;
         let ids = vars.iter().map(|&(id, _)| self.tree.with(id, scope, Op::Add)).collect::<Result<Vec<_>, _>>()?;
         self.distinct(&ids)?;
@@ -141,7 +141,7 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
             let var = self.fresh();
             self.bind(id, Binding::Pattern { var, depth })?;
             let at = Core::Quote(Value::fixnum(slot as i64).expect("a fixnum"));
-            binds.push((var, Core::Intrinsic(Prim::Intrinsic(Intrinsic::VectorRef), vec![local(matched), at], None)));
+            binds.push((var, Core::Intrinsic(Prim::Core(CoreIntrinsic::VectorRef), vec![local(matched), at], None)));
         }
         let output = self.tree.with(output, scope, Op::Add)?;
         let fender = fender.map(|fender| self.tree.with(fender, scope, Op::Add)).transpose()?;

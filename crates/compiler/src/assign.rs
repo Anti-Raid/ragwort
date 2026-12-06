@@ -14,7 +14,7 @@
 
 use crate::hash::{HashMap, HashSet};
 
-use ragwort_vm::Intrinsic;
+use ragwort_vm_core::CoreIntrinsic;
 
 use crate::ir::l2::{self, L2};
 use crate::ir::l3::{self, Fun, Id, JoinCode, Node, Span};
@@ -355,7 +355,7 @@ impl<'id> Survey<'_, '_, 'id, '_> {
             }
             Node::Intrinsic(prim, args) | Node::ApplyIntrinsic(prim, args) => {
                 exprs(&tree[args], todo);
-                if !tail && !matches!(prim, Prim::Intrinsic(_) | Prim::Slot(..)) {
+                if !tail && prim.calls() {
                     todo.push(Step::Capture);
                 }
             }
@@ -586,7 +586,7 @@ fn captures<'id>(tree: &l3::L3<'id, '_>, expr: Id<'id>, tail: bool) -> bool {
                 args(&tree[operands], &mut todo);
             }
             Node::Intrinsic(prim, operands) | Node::ApplyIntrinsic(prim, operands) => {
-                if !tail && !matches!(prim, Prim::Intrinsic(_) | Prim::Slot(..)) {
+                if !tail && prim.calls() {
                     return true;
                 }
                 args(&tree[operands], &mut todo);
@@ -613,9 +613,9 @@ enum Redo<'id> {
 /// Rewrites the AST rooted at `root` in place, replacing accesses and assignments to variables in `boxed`
 /// with heap box operations (`MakeBox`, `Unbox`, and `SetBox`).
 fn rewrite<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, root: Id<'id>, boxed: &HashSet<Var>, supply: &mut Supply) {
-    fn boxing<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, intrinsic: Intrinsic, args: &[Id<'id>]) -> Node<'id, 'gc> {
+    fn boxing<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, intrinsic: CoreIntrinsic, args: &[Id<'id>]) -> Node<'id, 'gc> {
         let args = tree.list(args.iter().copied());
-        Node::Intrinsic(Prim::Intrinsic(intrinsic), args)
+        Node::Intrinsic(Prim::Core(intrinsic), args)
     }
     /// Returns the variable that takes the place of `param` in the parameter list. A boxed parameter gets a fresh variable, and `binds` gains a binding of `param` to a box that holds it.
     fn fresh<'id, 'gc>(param: Var, tree: &mut l3::L3<'id, 'gc>, boxed: &HashSet<Var>, supply: &mut Supply, binds: &mut std::vec::Vec<l3::Bind<'id>>) -> Var {
@@ -624,7 +624,7 @@ fn rewrite<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, root: Id<'id>, boxed: &HashSet
         }
         let raw = supply.fresh_var();
         let reference = tree.add(Node::Ref(raw));
-        let init = boxing(tree, Intrinsic::MakeBox, &[reference]);
+        let init = boxing(tree, CoreIntrinsic::MakeBox, &[reference]);
         binds.push(l3::Bind::Val(param, tree.add(init)));
         raw
     }
@@ -665,12 +665,12 @@ fn rewrite<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, root: Id<'id>, boxed: &HashSet
         match tree[id] {
             Node::Ref(var) if boxed.contains(&var) => {
                 let reference = tree.add(Node::Ref(var));
-                let node = boxing(tree, Intrinsic::Unbox, &[reference]);
+                let node = boxing(tree, CoreIntrinsic::Unbox, &[reference]);
                 tree.set(id, node);
             }
             Node::Set(var, value) if boxed.contains(&var) => {
                 let reference = tree.add(Node::Ref(var));
-                let node = boxing(tree, Intrinsic::SetBox, &[reference, value]);
+                let node = boxing(tree, CoreIntrinsic::SetBox, &[reference, value]);
                 tree.set(id, node);
                 then.push(Redo::Node(value));
             }
@@ -679,7 +679,7 @@ fn rewrite<'id, 'gc>(tree: &mut l3::L3<'id, 'gc>, root: Id<'id>, boxed: &HashSet
                     match tree[binds][i] {
                         l3::Bind::Val(var, init) if boxed.contains(&var) => {
                             let value = tree.add(tree[init]);
-                            let node = boxing(tree, Intrinsic::MakeBox, &[value]);
+                            let node = boxing(tree, CoreIntrinsic::MakeBox, &[value]);
                             tree.set(init, node);
                             then.push(Redo::Node(value));
                         }

@@ -2,9 +2,9 @@
 //! arenas. This module describes their files and compiles them: [`SchemeLoader`] is the [`Load`] that reads them.
 //!
 //! ```text
-//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
-//! let libraries = Libraries::build(&SchemeLoader, &[&QUEUE], 64 << 20)?;
+//! let libraries = Libraries::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::Runs::boxed)?;
 //! ```
 //!
 //! # The libraries of Scheme
@@ -18,6 +18,7 @@
 //! The `QUEUE` above is written against all of Scheme in this way. An embedder gives a program the same convenience with
 //! [`Source::implicit`](crate::Source::implicit).
 
+use ragwort_front::Callable;
 use ragwort_front::libraries::{self, Load};
 use ragwort_front::module::{Loaded, Resolver};
 use ragwort_types::gc::{Gc, Mutation};
@@ -44,8 +45,8 @@ impl LibraryFile {
     }
 }
 
-/// A library of Scheme files. Its `hosts` are the host functions that its code can call with `rg/host`. Its `printer` is as in
-/// [`Source`].
+/// A library of Scheme files. Its `intrinsics` are the intrinsic groups whose operations its code names with `rg/intr`. Its `printer` is
+/// as in [`Source`].
 pub type Library = libraries::Library<LibraryFile>;
 
 /// The reason why a build of libraries with [`SchemeLoader`] failed.
@@ -64,6 +65,7 @@ impl Load for SchemeLoader {
         mc: &Mutation<'gc>,
         symbols: Symbols<'gc>,
         library: &'static Library,
+        callable: Callable,
         implicit: &[Gc<'gc, Module>],
         resolver: &mut dyn Resolver<'gc>,
     ) -> Result<Loaded<'gc>, Located> {
@@ -72,7 +74,7 @@ impl Load for SchemeLoader {
             sessions.push(SyntaxSession::named(mc, file.path, file.text).map_err(|error| Located { error: error.into(), file: None })?);
         }
         let files: Vec<&SyntaxSession> = sessions.iter().collect();
-        let source = Source { name: library.name, hosts: library.hosts, printer: library.printer, files: &files, implicit };
+        let source = Source { name: library.name, callable, printer: library.printer, files: &files, implicit };
         load_located(mc, symbols, &source, resolver)
     }
 }
@@ -106,7 +108,7 @@ pub mod scheme {
     }
 
     const fn libraries() -> [Library; COUNT] {
-        let mut libraries = [Library { name: "", implicit: &[], files: &[], hosts: &[], printer: None, requires: &[] }; COUNT];
+        let mut libraries = [Library { name: "", implicit: &[], files: &[], intrinsics: &[], printer: None, requires: &[] }; COUNT];
         let mut index = 0;
         while index < COUNT {
             libraries[index].name = ragwort_scheme::LIBRARIES[index].0;
@@ -168,7 +170,7 @@ pub static SCHEME: Library = Library {
     name: ragwort_scheme::SCHEME.0,
     implicit: &[],
     files: &[LibraryFile::scheme(ragwort_scheme::SCHEME.0, ragwort_scheme::SCHEME.1)],
-    hosts: &[],
+    intrinsics: &[],
     printer: None,
     requires: &scheme::ALL,
 };

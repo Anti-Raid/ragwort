@@ -20,7 +20,7 @@ use std::slice;
 
 use ragwort_alloc::Vec as AVec;
 use ragwort_types::gc::Value;
-use ragwort_vm::{Compare, Intrinsic};
+use ragwort_vm_core::{Compare, CoreIntrinsic};
 
 use crate::l5::{self, Block, Captured, Code, Val};
 use crate::{Prim, SlotOp};
@@ -91,7 +91,7 @@ pub(crate) enum Kind<'t, 'gc> {
     DotSet(u16, u16),
     /// A read or write of a module variable.
     Slot(SlotOp, u32),
-    /// An intrinsic, request or host call in its general form. If `spread` is true, the last argument is a list whose elements are passed as arguments.
+    /// A core intrinsic, request or intrinsic call in its general form. If `spread` is true, the last argument is a list whose elements are passed as arguments.
     Prim { prim: Prim, spread: bool },
     /// A call of `head` with `args`.
     Call,
@@ -115,12 +115,12 @@ pub(crate) enum End<'t, 'gc> {
     Switch { index: Val, on: On<'t, 'gc>, targets: &'t [Block], default: Block },
     /// A test of one or two arguments fused with the branch on its result. The VM instruction jumps when the result is true if `branch_if` is set, and when it is false otherwise. The other target is fallen through to.
     /// A comparison with a small integer constant has `imm`: the comparison and the constant. Its `args` then hold only the other operand.
-    BranchPrim { intrinsic: Intrinsic, args: &'t [Val], imm: Option<(Compare, i16)>, then: Block, other: Block, branch_if: bool },
+    BranchPrim { intrinsic: CoreIntrinsic, args: &'t [Val], imm: Option<(Compare, i16)>, then: Block, other: Block, branch_if: bool },
     Return(Val),
     /// An intrinsic fused with the return of its result.
     ReturnPrim { prim: Prim, args: &'t [Val], spread: bool },
     TailCall { f: Val, args: &'t [Val] },
-    /// A request or a host call in tail position.
+    /// A request or a reply intrinsic in tail position.
     TailPrim { prim: Prim, args: &'t [Val], spread: bool },
 }
 

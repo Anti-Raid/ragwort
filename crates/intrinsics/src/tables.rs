@@ -1,0 +1,194 @@
+//! Table intrinsics.
+
+use ragwort_types::gc::{Mutation, Value};
+use ragwort_types::string::{self, Strings};
+use ragwort_types::symbol::Symbol;
+use ragwort_types::table::{Shape, Table, Tables};
+use ragwort_types::vector::Vectors;
+use ragwort_vm_core::HostContext;
+
+use crate::op::Fuel;
+use crate::{Fault, equal};
+
+use super::{CoreIntrinsic, Operands, boolean, index, made};
+
+/// The intrinsics of this area.
+pub(super) trait TablesOps {
+    fn table<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault>;
+}
+
+impl TablesOps for CoreIntrinsic {
+    /// Evaluates a table intrinsic on `operands`.
+    #[inline(never)]
+    fn table<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match self {
+            CoreIntrinsic::MakeTableOf => {
+                let count = operands.count();
+                if count % 2 != 0 {
+                    return Err(Fault::Arity);
+                }
+                fuel.spend(count as u64 / equal::PER_FUEL)?;
+                // A table whose first key is a symbol is likely a record, so it starts with a shape, which it keeps while its keys are symbols. Any other table gets room for its entries as a map.
+                let tables = Tables::new(mc);
+                let table = if count > 0 && Symbol::of(operands.get(0)).is_some() {
+                    tables.make()?
+                } else {
+                    tables.with_room(count / 2)?
+                };
+                for position in (0..count).step_by(2) {
+                    let key = operands.get(position);
+                    charge(mc, table, key, fuel)?;
+                    table.set(mc, key, operands.get(position + 1))?;
+                }
+                made(mc, fuel, table.value(mc))
+            }
+            CoreIntrinsic::MakeShapedTable => {
+                let count = operands.count();
+                if count == 0 {
+                    return Err(Fault::Arity);
+                }
+                let shape = Shape::of(operands.get(0)).ok_or(Fault::WrongType)?;
+                // The compiler passes exactly one value for each key of the shape.
+                if shape.len(mc) != count - 1 {
+                    return Err(Fault::Arity);
+                }
+                fuel.spend(count as u64 / equal::PER_FUEL)?;
+                let table = Tables::new(mc).shaped(shape, (1..count).map(|position| Some(operands.get(position))))?;
+                made(mc, fuel, table.value(mc))
+            }
+            CoreIntrinsic::TableRef | CoreIntrinsic::TableSet | CoreIntrinsic::TableHas => {
+                let table = table_of(operands.get(0))?;
+                let key = operands.get(1);
+                charge(mc, table, key, fuel)?;
+                let result = match self {
+                    CoreIntrinsic::TableRef => table.get(mc, key)?.unwrap_or(operands.get(2)),
+                    CoreIntrinsic::TableSet => {
+                        table.set(mc, key, operands.get(2))?;
+                        Value::VOID
+                    }
+                    _ => boolean(table.has(mc, key)?),
+                };
+                // Each of these operations can allocate. A table rebuilds a stale index, and an external table caches the values it reads from its host.
+                made(mc, fuel, result)
+            }
+            CoreIntrinsic::TableFreeze => {
+                table_of(operands.get(0))?.freeze(mc)?;
+                operands.get(0)
+            }
+            _ => unreachable!("{self:?} isn't a table procedure"),
+        })
+    }
+}
+
+fn table_of(value: Value<'_>) -> Result<Table<'_>, Fault> {
+    Table::of(value).ok_or(Fault::WrongType)
+}
+
+/// Returns the number of entries of the table `value`, for `table-length`.
+#[inline(never)]
+pub(super) fn length<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    Ok(Value::fixnum(table_of(value)?.len(mc) as i64).expect("lengths are fixnums"))
+}
+
+/// Returns whether the table `value` is frozen, for `table-frozen?`.
+#[inline(never)]
+pub(super) fn frozen<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    Ok(boolean(table_of(value)?.is_frozen(mc)))
+}
+
+/// Spends the fuel that a lookup of `key` in `table` costs beyond one step. Hashing and comparing
+/// a string key reads all its characters. A table with a stale index rebuilds the index first,
+/// in time proportional to the number of entries.
+pub(super) fn charge<'gc>(mc: &Mutation<'gc>, table: Table<'gc>, key: Value<'gc>, fuel: &mut Fuel) -> Result<(), Fault> {
+    let strings = Strings::new(mc);
+    if let Some(text) = strings.string(key) {
+        fuel.spend(string::len(&strings, text) as u64 / equal::PER_FUEL)?;
+    }
+    if table.is_stale(mc) {
+        fuel.spend(table.len(mc) as u64 / equal::PER_FUEL)?;
+    }
+    Ok(())
+}
+
+ragwort_vm_core::group! {
+    /// The operations of the group `tables`.
+    pub enum TablesGroup in "tables" calls run {
+        /// `(make-table [room])`: allocates an empty table. With `room`, the table can take that many
+        /// entries before it has to grow.
+        MakeTable = value("make-table", ragwort_vm_core::frame::between(0, 1), TRUTHY),
+        /// `(table-delete! t key)`: removes the entry of `key` from table `t`. Returns `#t` if `t` had
+        /// one, and `#f` otherwise.
+        TableDelete = value("table-delete!", 2),
+        /// `(table-clear! t)`: removes every entry from table `t`, returning `#<void>`.
+        TableClear = value("table-clear!", 1, TRUTHY),
+        /// `(table->vector t)`: allocates a mutable vector of the keys and values of table `t`: each key
+        /// followed by its value, in the order the entries were added.
+        TableToVector = value("table->vector", 1, TRUTHY),
+        /// `(table-copy t)`: allocates a table with the entries of table `t`, in the same order. The new
+        /// table can be changed, whatever `t` is. If `t` has a shape, the new table has it too.
+        TableCopy = value("table-copy", 1, TRUTHY),
+    }
+}
+
+/// Runs operation `op` of the group.
+fn run<'gc>(op: TablesGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    run_table(op, cx.mc, operands, &mut *cx.fuel)
+}
+
+/// Evaluates a table intrinsic on `operands`.
+#[inline(never)]
+fn run_table<'gc>(op: TablesGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+    Ok(match op {
+        TablesGroup::MakeTable => {
+            let room = match operands.count() {
+                0 => 0,
+                1 => index(operands.get(0))?,
+                _ => return Err(Fault::Arity),
+            };
+            made(mc, fuel, Tables::new(mc).with_room(room)?.value(mc))
+        }
+        TablesGroup::TableDelete => {
+            let table = table_of(operands.get(0))?;
+            let key = operands.get(1);
+            charge(mc, table, key, fuel)?;
+            // Deleting can allocate. A table rebuilds a stale index, and an external table caches the values it reads from its host.
+            made(mc, fuel, boolean(table.delete(mc, key)?))
+        }
+        TablesGroup::TableClear => {
+            table_of(operands.get(0))?.clear(mc)?;
+            Value::VOID
+        }
+        TablesGroup::TableToVector => {
+            let table = table_of(operands.get(0))?;
+            fuel.spend(table.len(mc) as u64 / equal::PER_FUEL)?;
+            let entries = table.entries(mc)?;
+            // The host of an external table can list fewer entries than the table's length, so the listed entries are counted.
+            let count = if table.is_external() {
+                entries.count()
+            } else {
+                table.len(mc)
+            };
+            let vector = Vectors::new(mc).make(2 * count, Value::VOID)?;
+            let items = vector.items(mc);
+            for (position, (key, value)) in entries.take(count).enumerate() {
+                items.set(mc, 2 * position, key);
+                items.set(mc, 2 * position + 1, value);
+            }
+            made(mc, fuel, vector.value(mc))
+        }
+        TablesGroup::TableCopy => {
+            let table = table_of(operands.get(0))?;
+            fuel.spend(table.len(mc) as u64 / equal::PER_FUEL)?;
+            // A table with a shape is copied without a look at its keys. Any other copy hashes every key, and hashing a string key reads all its characters.
+            if table.is_external() || table.shape(mc).is_none() {
+                let strings = Strings::new(mc);
+                for (key, _) in table.entries(mc)? {
+                    if let Some(text) = strings.string(key) {
+                        fuel.spend(string::len(&strings, text) as u64 / equal::PER_FUEL)?;
+                    }
+                }
+            }
+            made(mc, fuel, table.copy(mc)?.value(mc))
+        }
+    })
+}

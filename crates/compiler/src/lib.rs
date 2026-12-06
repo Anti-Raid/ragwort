@@ -1,5 +1,5 @@
 //! A Chez-style micropass compiler: the [`Compiler`] back end, which compiles the `L0` form of each top-level form into
-//! [`ragwort_vm`] [`Bytecode`](ragwort_vm::objects::Bytecode). The front crate, `ragwort-front`, makes `L0` from the [`Core`]
+//! `ragwort_vm` [`Bytecode`](ragwort_vm_core::objects::Bytecode). The front crate, `ragwort-front`, makes `L0` from the [`Core`]
 //! forms of a front end.
 //!
 //! Each pass either optimizes code within an intermediate representation or simplifies the grammar by
@@ -58,7 +58,7 @@ mod tests;
 
 use ragwort_alloc::Arena;
 use ragwort_types::gc::{Gc, Mutation, Value};
-use ragwort_vm::objects::Module;
+use ragwort_vm_core::objects::Module;
 
 // The front crate's forms and module system, under the names the passes use.
 pub(crate) use ragwort_front::{CompileError, Prim, SlotOp, Var, hash, module};
@@ -98,7 +98,7 @@ impl Backend for Compiler {
 }
 
 /// Compiles AST expression `core` in the context of `module` through the micropass pipeline into a
-/// zero-argument [`Closure`](ragwort_vm::objects::Closure) ready for execution by [`ragwort_vm::Machine::new`].
+/// zero-argument [`Closure`](ragwort_vm_core::objects::Closure) ready for execution by `ragwort_vm::Machine::new`.
 pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &Core<'gc>) -> Result<Value<'gc>, CompileError> {
     ragwort_front::compile(mc, module, core, &Compiler)
 }

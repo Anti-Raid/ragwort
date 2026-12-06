@@ -5,14 +5,14 @@
 //! The VM binds omitted optional positional arguments to `#<unsupplied>`; generated code evaluates
 //! their defaults. A keyword procedure has a core procedure that receives keyword values sorted by
 //! name, followed by positional arguments, and a plain procedure for calls without keywords. See
-//! [`ragwort_vm::keyword`].
+//! [`ragwort_vm_core::keyword`].
 //!
 //! Keyword calls use `keyword-apply` unless the caller knows the keyword procedure's core and can
 //! call it directly.
 
 use ragwort_types::gc::Mutation;
 use ragwort_types::symbol::Keyword;
-use ragwort_vm::keyword;
+use ragwort_vm_core::keyword;
 
 use crate::module::Import;
 use crate::Core;

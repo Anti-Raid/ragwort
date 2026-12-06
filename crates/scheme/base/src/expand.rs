@@ -15,7 +15,7 @@ use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
 use ragwort_vm::objects::Module;
-use ragwort_vm::{HostDef, Intrinsic, PrinterDef};
+use ragwort_vm::{CoreIntrinsic, MakeRunner, PrinterDef};
 
 use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
@@ -38,7 +38,7 @@ pub enum Form {
     /// `(rg/dot object name ...)`: reads a field of a table or a struct, as the core form `dot` does. The reader writes it for
     /// `object.name`.
     Dot,
-    /// `rg/intr`, `rg/intr/apply`, `rg/req`, `rg/req/apply` and `rg/host`: the core forms that call primitives. See
+    /// `rg/intr`, `rg/intr/apply`, `rg/req` and `rg/req/apply`: the core forms that call primitives. See
     /// [`CoreForm::Intrinsic`] and the forms after it.
     Primitive(CoreForm),
     Define,
@@ -121,7 +121,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 64] = [
+const KEYWORDS: [(&str, Keyword); 63] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -135,7 +135,6 @@ const KEYWORDS: [(&str, Keyword); 64] = [
     ("rg/intr/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyIntrinsic))),
     ("rg/req", Keyword::Form(Form::Primitive(CoreForm::Request))),
     ("rg/req/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyRequest))),
-    ("rg/host", Keyword::Form(Form::Primitive(CoreForm::CallHost))),
     ("rg/interpolate", Keyword::Form(Form::Interpolate)),
     ("define", Keyword::Form(Form::Define)),
     ("set!", Keyword::Form(Form::Set)),
@@ -285,27 +284,26 @@ impl<'a, 'gc> Host<'a, 'gc> for Expander<'a, 'gc> {
 }
 
 impl<'a, 'gc> Expander<'a, 'gc> {
-    /// Creates an expander for the Scheme files of the module named `name`. `hosts` are the host functions that the module's code
-    /// calls with `rg/host`. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
+    /// Creates an expander for the Scheme files of the module named `name`. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
     /// module shadows the same name from an earlier one. Without implicit modules, the module starts with Scheme's forms and no procedure.
-    /// `backend` compiles the module's forms.
+    /// `backend` compiles the module's forms, and `make_runner` makes the machine that runs its transformers.
     pub fn new(
         mc: &'a Mutation<'gc>,
         symbols: Symbols<'gc>,
         name: &str,
-        hosts: &'static [HostDef],
         printer: Option<&'static PrinterDef>,
         implicit: &[Gc<'gc, Module>],
         backend: &'static dyn Backend,
+        make_runner: MakeRunner,
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
-        let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), hosts, backend);
+        let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), backend);
         builder.set_printer(printer);
         for &module in implicit {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;
         }
         let (ellipsis, underscore) = (Keyword::Aux(Aux::Ellipsis), Keyword::Aux(Aux::Underscore));
-        let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE)?;
+        let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE, make_runner)?;
         engine.bind_internal("struct-ref", Keyword::Form(Form::StructRef))?;
         Ok(Self { engine, provides: Vec::new(), form: 0, defining: None })
     }
@@ -698,7 +696,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
             (Form::QuoteSyntax, &[datum]) => Ok(Step::Done(Core::Quote(self.quote(datum)?))),
             (Form::Unsupported, _) => Err(self.error(ExpandErrorKind::Unsupported, stx)),
-            (Form::StructRef, &[instance, kind, index]) => Self::exprs(vec![instance, kind, index], move |this, parts| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::StructRef), parts, this.position(stx))))),
+            (Form::StructRef, &[instance, kind, index]) => Self::exprs(vec![instance, kind, index], move |this, parts| Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::StructRef), parts, this.position(stx))))),
             _ => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
         }
     }

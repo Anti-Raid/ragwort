@@ -8,7 +8,7 @@
 //! can pass arguments to basic blocks; conditional branches target blocks without parameters.
 //!
 //! A block terminator that performs an operation capable of capturing the current continuation or modifying
-//! continuation marks (such as a function call, VM request, or host call) remains a tail call when in tail
+//! continuation marks (such as a function call, VM request, or reply intrinsic) remains a tail call when in tail
 //! position. In contrast, intrinsics and memory reads cannot capture continuations; in tail position, they
 //! are lowered into an instruction followed by an explicit [`End::Return`].
 //!
@@ -40,7 +40,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::ir::l4::{Bind, Fun, Id, JoinCode, L4, Node, Span};
 use crate::ir::{UpvalSource, VarRef};
 use crate::{CompileError, Prim, SlotOp, Var};
-use ragwort_vm::Intrinsic;
+use ragwort_vm_core::CoreIntrinsic;
 
 #[cfg(test)]
 #[path = "tests/l5.rs"]
@@ -171,7 +171,7 @@ pub(crate) enum End<'a, 'gc> {
     Switch { index: Val, keys: Keys<'a, 'gc>, targets: Vec<'a, Block>, default: Block },
     Return(Val),
     TailCall { f: Val, args: Vec<'a, Val> },
-    /// A VM request or host function invocation occurring in tail position.
+    /// A VM request or reply intrinsic occurring in tail position.
     TailPrim { prim: Prim, args: Vec<'a, Val>, spread: bool },
     /// Starts a guard: goes on to `body`, the first block of its body. `handler` is the guard's handler. It is a successor of
     /// this block only.
@@ -964,19 +964,19 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
     /// Pushes the constants it holds for onto `constants`.
     fn tested(&self, test: Id<'id>, constants: &mut std::vec::Vec<Value<'gc>>) -> Option<(Id<'id>, bool)> {
         let tree = self.tree;
-        let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = tree[test] else { return None };
+        let Node::Intrinsic(Prim::Core(intrinsic), args) = tree[test] else { return None };
         let &[first, second] = &tree[args] else { return None };
-        let equal = matches!(intrinsic, Intrinsic::Equal | Intrinsic::Member);
+        let equal = matches!(intrinsic, CoreIntrinsic::Equal | CoreIntrinsic::Member);
         match (intrinsic, tree[first], tree[second]) {
-            (Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal, Node::Ref(_), Node::Quote(constant)) => {
+            (CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal, Node::Ref(_), Node::Quote(constant)) => {
                 constants.push(self.key(constant)?);
                 Some((first, equal))
             }
-            (Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal, Node::Quote(constant), Node::Ref(_)) => {
+            (CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal, Node::Quote(constant), Node::Ref(_)) => {
                 constants.push(self.key(constant)?);
                 Some((second, equal))
             }
-            (Intrinsic::Memq | Intrinsic::Memv | Intrinsic::Member, Node::Ref(_), Node::Quote(list)) => {
+            (CoreIntrinsic::Memq | CoreIntrinsic::Memv | CoreIntrinsic::Member, Node::Ref(_), Node::Quote(list)) => {
                 let pairs = Pairs::new(self.mc);
                 let length = usize::try_from(pairs.list_len(list)?).ok()?;
                 if length > MAX_LISTED {
@@ -1045,7 +1045,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 self.todo.push(Task::Callee { args, tail: ctx == Ctx::Tail, site: self.site });
                 self.todo.push(Task::Expr(callee, Ctx::Value));
             }
-            (Node::Intrinsic(prim @ (Prim::Request(_) | Prim::Host(_)), args), Ctx::Tail) => self.args(args, None, Use::TailPrim(prim, false)),
+            (Node::Intrinsic(prim, args), Ctx::Tail) if prim.calls() => self.args(args, None, Use::TailPrim(prim, false)),
             (Node::ApplyIntrinsic(prim @ Prim::Request(_), args), Ctx::Tail) => self.args(args, None, Use::TailPrim(prim, true)),
             (_, Ctx::Tail) => {
                 self.todo.push(Task::Return);
@@ -1086,7 +1086,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         // Only a call can change the `dynamic-wind` state. The VM restores the state from this value when it catches a raise.
         let winders = if makes_calls(self.tree, body) {
             let args = arena.vec();
-            Some(self.def(|dst| Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::Winders), args, spread: false }))
+            Some(self.def(|dst| Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::Winders), args, spread: false }))
         } else {
             None
         };
@@ -1405,9 +1405,13 @@ fn order<'a, 'id>(arena: &'a Arena, tree: &L4<'id, '_>, args: &[Id<'id>], params
     Some(order)
 }
 
-/// Returns whether `expr` calls a procedure, a request or a host procedure in its own frame.
+/// Returns whether `expr` calls a procedure, or a primitive that can call one, in its own frame. See [`Prim::calls`].
 fn makes_calls<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
-    tree.frame(expr).any(|id| matches!(tree[id], Node::App(..) | Node::Intrinsic(Prim::Request(_) | Prim::Host(_), _) | Node::ApplyIntrinsic(Prim::Request(_) | Prim::Host(_), _)))
+    tree.frame(expr).any(|id| match tree[id] {
+        Node::App(..) => true,
+        Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => prim.calls(),
+        _ => false,
+    })
 }
 
 /// Determines whether `expr` is pure and side-effect free, allowing its evaluation order to be reordered
@@ -1416,9 +1420,8 @@ pub(crate) fn reorderable<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
     tree.frame(expr).all(|id| match tree[id] {
         Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::If(..) | Node::Switch(..) | Node::Seq(..) => true,
         Node::Let(binds, _) => tree[binds].iter().all(|bind| matches!(bind, Bind::Val(..))),
-        Node::Intrinsic(Prim::Host(host), _) => host.purity.is_reorderable(),
         Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _), _) => true,
-        Node::Intrinsic(Prim::Intrinsic(intrinsic), _) => intrinsic.is_reorderable(),
+        Node::Intrinsic(prim @ (Prim::Core(_) | Prim::Intrinsic(_)), _) => prim.is_reorderable(),
         _ => false,
     })
 }
@@ -1810,9 +1813,9 @@ pub(crate) struct PrimName(pub(crate) Prim);
 impl fmt::Display for PrimName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
-            Prim::Intrinsic(intrinsic) => formatter.write_str(intrinsic.name()),
+            Prim::Core(intrinsic) => formatter.write_str(intrinsic.name()),
             Prim::Request(request) => formatter.write_str(request.name()),
-            Prim::Host(host) => write!(formatter, "host {}", host.name),
+            Prim::Intrinsic(intrinsic) => write!(formatter, "{}/{}", intrinsic.table().name, intrinsic.name()),
             Prim::Slot(op, slot) => {
                 let name = match op {
                     SlotOp::Load => "load-slot",

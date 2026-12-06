@@ -1,5 +1,5 @@
 //! Generates the bindings for a top-level `struct` declaration, shared by all front ends. Runtime
-//! struct types are implemented in [`ragwort_vm::structs`].
+//! struct types are implemented in [`ragwort_vm_core::structs`].
 //!
 //! A declaration defines the type, a constructor bearing the struct's name, any extra constructors,
 //! a predicate, accessors for declared fields, and mutators for mutable declared fields, in that order.
@@ -15,7 +15,7 @@
 //! # Enums
 //!
 //! An [`Enum`] declares a sum type: `Option`, with the variants `None` and `(Some value)`, is declared
-//! as a type and one subtype for each variant. See [`ragwort_vm::structs::make_enum`].
+//! as a type and one subtype for each variant. See [`ragwort_vm_core::structs::make_enum`].
 //!
 //! A variant's name is the enum's name, a colon and the name in the declaration: `Option:Some`. The
 //! bare name `Some` is not defined.
@@ -31,8 +31,8 @@ use ragwort_types::pair::Pairs;
 use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::SyntaxSpan;
-use ragwort_vm::structs::{self, FieldFlags, TypeFlags};
-use ragwort_vm::{Fault, Intrinsic};
+use ragwort_vm_core::structs::{self, FieldFlags, TypeFlags};
+use ragwort_vm_core::{Fault, CoreIntrinsic};
 
 use crate::module::{Binding, Field, Inline, Locals, ModuleBuilder, ModuleError, Operand, StructDef};
 use crate::{Core, Lambda, Place, Prim, Var};
@@ -109,10 +109,10 @@ pub fn inline(member: Member, kind: u32, fields: u32) -> Option<Inline> {
     let kind = Operand::Slot(kind);
     Some(match member {
         Member::Type | Member::Unit => return None,
-        Member::Make => Inline::of_call(Intrinsic::MakeStruct, fields, &std::iter::once(kind).chain((0..fields).map(Operand::Param)).collect::<Vec<_>>()),
-        Member::Is => Inline::of_call(Intrinsic::IsStructDerivedFrom, 1, &[Operand::Param(0), kind]),
-        Member::Ref(position) => Inline::of_call(Intrinsic::StructRef, 1, &[Operand::Param(0), kind, Operand::Index(position)]),
-        Member::Set(position) => Inline::of_call(Intrinsic::StructSet, 2, &[Operand::Param(0), kind, Operand::Index(position), Operand::Param(1)]),
+        Member::Make => Inline::of_call(CoreIntrinsic::MakeStruct, fields, &std::iter::once(kind).chain((0..fields).map(Operand::Param)).collect::<Vec<_>>()),
+        Member::Is => Inline::of_call(CoreIntrinsic::IsStructDerivedFrom, 1, &[Operand::Param(0), kind]),
+        Member::Ref(position) => Inline::of_call(CoreIntrinsic::StructRef, 1, &[Operand::Param(0), kind, Operand::Index(position)]),
+        Member::Set(position) => Inline::of_call(CoreIntrinsic::StructSet, 2, &[Operand::Param(0), kind, Operand::Index(position), Operand::Param(1)]),
     })
 }
 
@@ -128,22 +128,22 @@ pub fn value<'gc>(member: Member, kind: Core<'gc>, unit: Option<Value<'gc>>, fie
         Member::Make => {
             let params: Vec<Var> = (0..fields).map(|_| fresh.fresh()).collect();
             let args = std::iter::once(kind).chain(params.iter().map(local)).collect();
-            (params, Intrinsic::MakeStruct, args)
+            (params, CoreIntrinsic::MakeStruct, args)
         }
         Member::Is => {
             let operand = fresh.fresh();
-            (vec![operand], Intrinsic::IsStructDerivedFrom, vec![local(&operand), kind])
+            (vec![operand], CoreIntrinsic::IsStructDerivedFrom, vec![local(&operand), kind])
         }
         Member::Ref(position) => {
             let instance = fresh.fresh();
-            (vec![instance], Intrinsic::StructRef, vec![local(&instance), kind, index(position)])
+            (vec![instance], CoreIntrinsic::StructRef, vec![local(&instance), kind, index(position)])
         }
         Member::Set(position) => {
             let (instance, operand) = (fresh.fresh(), fresh.fresh());
-            (vec![instance, operand], Intrinsic::StructSet, vec![local(&instance), kind, index(position), local(&operand)])
+            (vec![instance, operand], CoreIntrinsic::StructSet, vec![local(&instance), kind, index(position), local(&operand)])
         }
     };
-    let body = Box::new(Core::Intrinsic(Prim::Intrinsic(prim), args, None));
+    let body = Box::new(Core::Intrinsic(Prim::Core(prim), args, None));
     Core::Lambda(Lambda { id: fresh.lambda(), optional: 0, params, rest: None, body, name: None, at: None })
 }
 

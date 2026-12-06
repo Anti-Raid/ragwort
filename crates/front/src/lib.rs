@@ -31,8 +31,8 @@ use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::symbol::Keyword;
 use ragwort_types::syntax::SyntaxSpan;
 use ragwort_types::vector::AnyVector;
-use ragwort_vm::objects::{Module, ModuleFields};
-use ragwort_vm::{HostDef, Intrinsic, Request};
+use ragwort_vm_core::objects::{Module, ModuleFields};
+use ragwort_vm_core::{IntrinsicRef, IntrinsicTable, ExpectedArity, Groups, CoreIntrinsic, Request};
 
 /// A local variable identifier, numbered uniquely by the expander so no two bindings share the same ID.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -49,12 +49,136 @@ pub enum Place {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub enum Prim {
-    Intrinsic(Intrinsic),
+    Core(CoreIntrinsic),
     Request(Request),
-    /// An invocation of a host function defined in the enclosing module's static host table.
-    Host(&'static HostDef),
+    /// An operation of an intrinsic group. See [`ragwort_vm_core::intrinsics`](mod@ragwort_vm_core::intrinsics).
+    Intrinsic(IntrinsicRef),
     /// An access to module variable slot `slot`, lowered from a [`Place::Slot`].
     Slot(SlotOp, u32),
+}
+
+impl Prim {
+    /// Returns the numbers of arguments the primitive takes. `None` means any number.
+    pub fn expected_arity(self) -> Option<ExpectedArity> {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.arity().map(|arity| ExpectedArity::Exactly(u32::from(arity))),
+            Prim::Request(request) => Some(request.expected_arity()),
+            Prim::Intrinsic(intrinsic) => Some(intrinsic.def().expected_arity()),
+            Prim::Slot(op, _) => Some(ExpectedArity::Exactly(op.arity() as u32)),
+        }
+    }
+
+    /// Returns whether the primitive takes `count` arguments.
+    pub fn takes(self, count: usize) -> bool {
+        self.expected_arity().is_none_or(|expected| expected.takes(count))
+    }
+
+    /// Returns whether a call can call a procedure. Such a call needs a frame of its own, and a continuation captured in the
+    /// procedure includes it. Requests and reply intrinsics can call one.
+    pub fn calls(self) -> bool {
+        match self {
+            Prim::Request(_) => true,
+            Prim::Intrinsic(intrinsic) => intrinsic.def().calls(),
+            Prim::Core(_) | Prim::Slot(..) => false,
+        }
+    }
+
+    /// Returns whether the result of a call can be dropped with the call. See [`CoreIntrinsic::is_discardable`].
+    pub fn is_discardable(self) -> bool {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.is_discardable(),
+            Prim::Intrinsic(intrinsic) => intrinsic.def().is_discardable(),
+            Prim::Request(_) | Prim::Slot(..) => false,
+        }
+    }
+
+    /// Returns whether calls can run in another order. See [`CoreIntrinsic::is_reorderable`].
+    pub fn is_reorderable(self) -> bool {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.is_reorderable(),
+            Prim::Intrinsic(intrinsic) => intrinsic.def().is_reorderable(),
+            Prim::Request(_) | Prim::Slot(..) => false,
+        }
+    }
+
+    /// Returns whether a call with constant arguments can run at compile time. See [`CoreIntrinsic::is_pure_foldable`].
+    pub fn is_pure_foldable(self) -> bool {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.is_pure_foldable(),
+            Prim::Intrinsic(intrinsic) => intrinsic.def().is_pure_foldable(),
+            Prim::Request(_) | Prim::Slot(..) => false,
+        }
+    }
+
+    /// Returns whether a second call with the same arguments gives the same result. See [`CoreIntrinsic::is_stable`].
+    pub fn is_stable(self) -> bool {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.is_stable(),
+            Prim::Intrinsic(intrinsic) => intrinsic.def().is_stable(),
+            Prim::Request(_) | Prim::Slot(..) => false,
+        }
+    }
+
+    /// Returns whether a call reads or changes the state of the running task. See [`CoreIntrinsic::is_dynamic`].
+    pub fn is_dynamic(self) -> bool {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.is_dynamic(),
+            Prim::Intrinsic(intrinsic) => intrinsic.def().is_dynamic(),
+            Prim::Request(_) => true,
+            Prim::Slot(..) => false,
+        }
+    }
+
+    /// Returns whether the result is never false. See [`CoreIntrinsic::is_always_truthy`].
+    pub fn is_always_truthy(self) -> bool {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.is_always_truthy(),
+            Prim::Intrinsic(intrinsic) => intrinsic.def().is_always_truthy(),
+            Prim::Request(_) | Prim::Slot(..) => false,
+        }
+    }
+
+    /// Returns whether source code may name the primitive. See [`CoreIntrinsic::is_compiler_only`].
+    pub fn is_compiler_only(self) -> bool {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.is_compiler_only(),
+            Prim::Request(_) | Prim::Intrinsic(_) | Prim::Slot(..) => false,
+        }
+    }
+}
+
+/// The intrinsic groups whose operations a module's code names, and the groups of the machine that runs the code.
+#[derive(Clone, Copy, Debug)]
+pub struct Callable {
+    /// The groups of the machine. An operation is compiled with the number of its group here.
+    pub groups: Groups,
+    /// The groups whose operations `rg/intr` names, in the order they are searched. The standard groups are searched after them.
+    pub visible: &'static [&'static IntrinsicTable],
+}
+
+/// The standard groups, and no others.
+impl Default for Callable {
+    fn default() -> Self {
+        Callable::new(ragwort_intrinsics::STANDARD, &[])
+    }
+}
+
+impl Callable {
+    /// Returns the groups `groups` of the machine, with the operations of `visible` named.
+    pub const fn new(groups: Groups, visible: &'static [&'static IntrinsicTable]) -> Callable {
+        Callable { groups, visible }
+    }
+
+    /// Returns the operation named `name` of the first visible group that has one. Fails with the group's name if the machine
+    /// lacks that group.
+    pub fn find(self, name: &str) -> Result<Option<IntrinsicRef>, &'static str> {
+        for table in self.visible.iter().chain(ragwort_intrinsics::TABLES) {
+            let Some(op) = table.find(name) else { continue };
+            let Some(group) = self.groups.number(table.name) else { return Err(table.name) };
+            return Ok(self.groups.op(group, op));
+        }
+        Ok(None)
+    }
 }
 
 /// The operation performed by a [`Prim::Slot`]: load operations take 0 arguments, while store operations
@@ -191,7 +315,7 @@ pub enum Core<'gc> {
     If(Box<Core<'gc>>, Box<Core<'gc>>, Box<Core<'gc>>),
     /// `Switch(index, arms, default)` evaluates `index`. If it is the fixnum `k`, and `k` is a position in `arms`, the switch
     /// evaluates arm `k`. Otherwise it evaluates `default`. The node reaches the back end, which jumps to the arm by a table. See
-    /// [`Op::Switch`](ragwort_vm::Op::Switch).
+    /// [`Op::Switch`](ragwort_vm_core::Op::Switch).
     Switch(Box<Core<'gc>>, Vec<Core<'gc>>, Box<Core<'gc>>),
     /// Parallel lexical bindings: none of the bound `Var`s are in scope within the initialization expressions.
     Let(Vec<(Var, Core<'gc>)>, Box<Core<'gc>>),
@@ -396,11 +520,9 @@ pub enum CompileError {
     /// A [`Core::KeywordApp`] passes two arguments by the same keyword.
     SameKeyword,
     /// An intrinsic was invoked with an unsupported number of arguments.
-    Arity { prim: Prim, expected: ragwort_vm::ExpectedArity, got: usize },
+    Arity { prim: Prim, expected: ragwort_vm_core::ExpectedArity, got: usize },
     /// The number of constants in the compilation unit exceeded the 2^32 indexable limit.
     TooManyConstants,
-    /// Attempted to call a host function not registered in the target module's host table.
-    UnknownHost(&'static HostDef),
     /// Attempted to access a variable slot not present in the target module.
     UnknownSlot(u32),
     /// A function needs more frame registers than are available. Its optional parameters do not fit in the parameter registers, its parameter counts cannot be encoded, or a group of mutually recursive closures is larger than the scratch registers.
@@ -467,12 +589,11 @@ impl fmt::Display for CompileError {
             Self::Formals(id) => write!(formatter, "lambda {id} repeats a keyword, or has a required parameter after an optional one"),
             Self::SameKeyword => write!(formatter, "duplicate keyword argument in call"),
             Self::Jump { .. } => write!(formatter, "break or continue where a value is needed, or continue of a block"),
-            Self::Arity { prim: Prim::Intrinsic(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),
+            Self::Arity { prim: Prim::Core(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),
             Self::Arity { prim: Prim::Request(request), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", request.name()),
-            Self::Arity { prim: Prim::Host(host), expected, got } => write!(formatter, "wrong number of arguments to host function {} ({expected}, got {got})", host.name),
+            Self::Arity { prim: Prim::Intrinsic(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),
             Self::Arity { prim: Prim::Slot(_, slot), expected, got } => write!(formatter, "wrong number of arguments to module variable {slot} ({expected}, got {got})"),
             Self::TooManyConstants => write!(formatter, "too many constants (exceeds 2^32)"),
-            Self::UnknownHost(host) => write!(formatter, "host function {} is not defined in this module", host.name),
             Self::UnknownSlot(slot) => write!(formatter, "module variable {slot} does not exist"),
             Self::TooManyRegisters => write!(formatter, "too many local variables (exceeds 2^32)"),
             Self::TooManyArguments => write!(formatter, "too many arguments for host call frame"),

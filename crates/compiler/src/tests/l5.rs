@@ -1,5 +1,5 @@
 use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_vm::Intrinsic::{Add, Car, Cons, Eq};
+use ragwort_vm::CoreIntrinsic::{Add, Car, Cons, Eq};
 use ragwort_vm::Request;
 
 use std::vec::Vec;
@@ -29,7 +29,7 @@ fn prim<'gc>(prim: Prim, args: Vec<Core<'gc>>) -> Core<'gc> {
 }
 
 fn add<'gc>(a: Core<'gc>, b: Core<'gc>) -> Core<'gc> {
-    prim(Prim::Intrinsic(Add), vec![a, b])
+    prim(Prim::Core(Add), vec![a, b])
 }
 
 fn when<'gc>(test: Core<'gc>, then: Core<'gc>, other: Core<'gc>) -> Core<'gc> {
@@ -75,7 +75,7 @@ fn l5_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
 /// (let ((total s0)) (let loop ((i 10)) (if (eq? i 0) total (begin (set! total (+ total i)) (loop (+ i -1))))))
 fn summed<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
     let step = seq(3, set(0, add(var(0), var(2))), app(var(1), vec![add(var(2), q(-1))]));
-    let loop_ = lambda(0, &[2], when(prim(Prim::Intrinsic(Eq), vec![var(2), q(0)]), var(0), step));
+    let loop_ = lambda(0, &[2], when(prim(Prim::Core(Eq), vec![var(2), q(0)]), var(0), step));
     let_(vec![(0, slot(0))], letrec(vec![(1, loop_)], app(var(1), vec![q(10)])))
 }
 
@@ -86,21 +86,21 @@ fn merged<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
 
 /// (+ 1 (let loop ((i s0)) (if (eq? i 0) 10 (loop (+ i -1)))))
 fn inner_loop<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
-    let loop_ = lambda(1, &[1], when(prim(Prim::Intrinsic(Eq), vec![var(1), q(0)]), q(10), app(var(0), vec![add(var(1), q(-1))])));
+    let loop_ = lambda(1, &[1], when(prim(Prim::Core(Eq), vec![var(1), q(0)]), q(10), app(var(0), vec![add(var(1), q(-1))])));
     add(q(1), letrec(vec![(0, loop_)], app(var(0), vec![slot(0)])))
 }
 
 /// (let ((x s0)) (letrec ((even (lambda (n) (if (eq? n 0) x (odd (+ n -1))))) (odd (lambda (n) (even (+ n -1))))) (cons even odd)))
 fn peers<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
-    let even = lambda(2, &[3], when(prim(Prim::Intrinsic(Eq), vec![var(3), q(0)]), var(0), app(var(2), vec![add(var(3), q(-1))])));
+    let even = lambda(2, &[3], when(prim(Prim::Core(Eq), vec![var(3), q(0)]), var(0), app(var(2), vec![add(var(3), q(-1))])));
     let odd = lambda(3, &[4], app(var(1), vec![add(var(4), q(-1))]));
-    let_(vec![(0, slot(0))], letrec(vec![(1, even), (2, odd)], prim(Prim::Intrinsic(Cons), vec![var(1), var(2)])))
+    let_(vec![(0, slot(0))], letrec(vec![(1, even), (2, odd)], prim(Prim::Core(Cons), vec![var(1), var(2)])))
 }
 
 /// (let ((n 0)) (+ (let loop ((i s0)) (if (eq? i 0) n (begin (when s1 (set! n (+ n 1))) (loop (+ i -1))))) n))
 fn counted<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
     let step = seq(3, when(slot(1), set(0, add(var(0), q(1))), q(0)), app(var(1), vec![add(var(2), q(-1))]));
-    let loop_ = lambda(4, &[2], when(prim(Prim::Intrinsic(Eq), vec![var(2), q(0)]), var(0), step));
+    let loop_ = lambda(4, &[2], when(prim(Prim::Core(Eq), vec![var(2), q(0)]), var(0), step));
     let_(vec![(0, q(0))], add(letrec(vec![(1, loop_)], app(var(1), vec![slot(0)])), var(0)))
 }
 
@@ -276,7 +276,7 @@ fn the_verifier_finds_what_is_malformed() {
     assert_eq!(check(function(a, 2, vec![block(a, &[], vec![], End::Return(Val(1)))])), "v1, used in b0, isn't defined");
     assert_eq!(check(function(a, 2, vec![block(a, &[], vec![one(), one()], End::Return(Val(1)))])), "v1 is defined twice");
     assert_eq!(check(function(a, 1, vec![block(a, &[], vec![one()], End::Return(Val(0)))])), "v1 is past the function's values");
-    let used_first = vec![Inst::Prim { dst: Val(2), prim: Prim::Intrinsic(Add), args: vals(a, &[Val(1), Val(1)]), spread: false }, one()];
+    let used_first = vec![Inst::Prim { dst: Val(2), prim: Prim::Core(Add), args: vals(a, &[Val(1), Val(1)]), spread: false }, one()];
     assert_eq!(check(function(a, 3, vec![block(a, &[], used_first, End::Return(Val(2)))])), "v1, used in b0, isn't defined on every way there");
     // b0 branches to b1 and b2, which both go to b3; v2 is defined only in b1.
     fn diamond<'a, 'gc>(arena: &'a Trees, returned: u32) -> Function<'a, 'gc> {
@@ -323,7 +323,7 @@ fn deep<'id, 'gc>(t: &mut L4<'id, 'gc>) -> Id<'id> {
         }
         let one = quote(t, Value::fixnum(1).unwrap());
         let args = t.list([adds, one]);
-        adds = t.add(Node::Intrinsic(Prim::Intrinsic(Add), args));
+        adds = t.add(Node::Intrinsic(Prim::Core(Add), args));
     }
     let mut lambdas = quote(t, Value::fixnum(0).unwrap());
     for id in 0..LAMBDAS {
@@ -386,12 +386,12 @@ fn guarded_call<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
 
 /// (guard (e) (car s0) 7), in tail position.
 fn guarded_tail<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
-    guard(0, prim(Prim::Intrinsic(Car), vec![slot(0)]), q(7))
+    guard(0, prim(Prim::Core(Car), vec![slot(0)]), q(7))
 }
 
 /// (guard (e) (cons s0 s1) 7)
 fn guarded_pure<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
-    guard(0, prim(Prim::Intrinsic(Cons), vec![slot(0), slot(1)]), q(7))
+    guard(0, prim(Prim::Core(Cons), vec![slot(0), slot(1)]), q(7))
 }
 
 /// (let ((x 1)) (guard (e) (begin (set! x 2) (s0)) x) x)
@@ -484,7 +484,7 @@ fn outside_call<'id, 'gc>(t: &mut L4<'id, 'gc>, guards: u32, outer: u32, add: bo
     }
     let one = quote(t, Value::fixnum(1).unwrap());
     let args = t.list([one, expr]);
-    t.add(Node::Intrinsic(Prim::Intrinsic(Add), args))
+    t.add(Node::Intrinsic(Prim::Core(Add), args))
 }
 
 fn lowered_outside(guards: u32, outer: u32, add: bool) -> String {

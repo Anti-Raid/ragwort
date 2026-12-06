@@ -10,9 +10,9 @@
 //! `ragwort-modules-core` computes it and passes it on.
 //!
 //! ```text
-//! let bytes = arena.mutate(|mc| image::save(mc, BUILD, &[symbols, scheme, library]))?;
+//! let bytes = arena.mutate(|mc| image::save(mc, BUILD, GROUPS, &[symbols, scheme, library]))?;
 //! // In another arena, or another run of the program:
-//! let roots = arena.mutate(|mc| image::load(mc, BUILD, &bytes, HOSTS.iter(), PRINTERS.iter().copied()))?;
+//! let roots = arena.mutate(|mc| image::load(mc, BUILD, GROUPS, &bytes, PRINTERS.iter().copied()))?;
 //! ```
 //!
 //! # Many arenas
@@ -21,7 +21,7 @@
 //! The arenas then share the instructions and the other read-only data of the modules, and each holds only its own objects.
 //!
 //! ```text
-//! let template = image::Template::new(BUILD, &bytes, HOSTS.iter(), PRINTERS.iter().copied())?;
+//! let template = image::Template::new(BUILD, GROUPS, &bytes, PRINTERS.iter().copied())?;
 //! let roots = arena.mutate(|mc| template.load(mc))?;
 //! ```
 //!
@@ -32,37 +32,36 @@
 //!   such as calls of host functions, are not repeated either.
 //! - An image is valid only for the build that saved it. [`load`] rejects an image from another build. A build is identified by its source. See
 //!   [`stamp`].
+//! - An image's code calls the operations of intrinsic groups by their numbers. An image loads only for a machine whose first groups are
+//!   the groups it was saved for. See [`stamp_for`].
 //! - An image must be one that the program itself wrote, because an image is trusted. See [`ragwort_types::gc::image`].
 
 use crate::module::INTERFACE;
 use ragwort_types::gc::image::{self, Exports, Kind, Known, LoadError, Loaded, SaveError, Saved};
 use ragwort_types::gc::{Desc, Mutation, Value};
 use ragwort_types::wire::{mix, shape_of};
-use ragwort_vm::{HostDef, PrinterDef};
-use ragwort_vm::image::Hosts;
+use ragwort_vm_core::{IntrinsicTable, Groups, PrinterDef};
+use ragwort_vm_core::image::Registry;
 
 /// The reason an image could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageError {
     Load(LoadError),
-    /// The image's code calls a host function with this name, and that function is not among the host functions given to [`load`].
-    Host(String),
+    /// The image's code calls an intrinsic operation, named `group/name`, that is not in the groups given to [`load`].
+    Intrinsic(String),
     /// The image's code uses the printer with this name, and that printer is not among the printers given to [`load`].
     Printer(String),
-    /// Two different host functions given to [`load`] have this same [`HostDef::path`],
-    /// so an image could not identify which of them it means.
-    SameHost(&'static str),
 }
 
 fn descs() -> Vec<&'static Desc> {
     let mut descs = image::descs();
-    descs.extend(ragwort_vm::image::descs());
+    descs.extend(ragwort_vm_core::image::descs());
     descs
 }
 
 fn kinds() -> Vec<Kind> {
     let mut kinds = image::KINDS.to_vec();
-    kinds.extend(ragwort_vm::image::kinds());
+    kinds.extend(ragwort_vm_core::image::kinds());
     kinds.push(INTERFACE);
     kinds
 }
@@ -74,44 +73,78 @@ fn kinds() -> Vec<Kind> {
 /// `build` does not cover the program that ragwort is built into. If that program changes what its host functions do,
 /// it must keep its old and new images apart itself.
 pub fn stamp(build: &str) -> u64 {
-    let shape = mix(image::shape(&descs(), &kinds()), ragwort_vm::image::SHAPE);
+    let shape = mix(image::shape(&descs(), &kinds()), ragwort_vm_core::image::SHAPE);
     mix(shape, shape_of(build))
 }
 
+/// Returns the stamp of the images of a build whose code runs in machines with the intrinsic groups `groups`. It adds the name of each
+/// group and the names, arities and kinds of its operations to [`stamp`]. Without groups, it is the stamp of the build.
+pub fn stamp_for(build: &str, groups: Groups) -> u64 {
+    let mut stamp = stamp(build);
+    for table in groups.iter() {
+        stamp = with_group(stamp, table);
+    }
+    stamp
+}
+
+/// Adds the group of `table` to `stamp`.
+fn with_group(stamp: u64, table: &IntrinsicTable) -> u64 {
+    let mut stamp = mix(stamp, shape_of(table.name));
+    for op in table.ops {
+        stamp = mix(mix(stamp, shape_of(op.name)), mix(op.arity as u64, u64::from(op.calls())));
+    }
+    stamp
+}
+
+/// Returns the stamp that the image in `bytes` is loaded with, for a machine with the groups `groups`. It is the stamp for the first
+/// groups of `groups` that the image was saved for. If no first groups match, it is the stamp for all of them, and the load fails.
+fn stamp_in(build: &str, groups: Groups, bytes: &[u8]) -> u64 {
+    let found = image::stamp_of(bytes);
+    let mut stamp = stamp(build);
+    for table in groups.iter() {
+        if found == Some(stamp) {
+            return stamp;
+        }
+        stamp = with_group(stamp, table);
+    }
+    stamp
+}
+
 /// Serializes every object reachable from `roots` into bytes that [`load`] accepts. Run a collection first, so that dead objects are not saved.
-/// `build` identifies the build. See [`stamp`].
-pub fn save<'gc>(mc: &Mutation<'gc>, build: &str, roots: &[Value<'gc>]) -> Result<Vec<u8>, SaveError> {
-    image::save(mc, stamp(build), roots, &kinds())
+/// `build` identifies the build. `groups` are the intrinsic groups of the machines that run its code. See [`stamp_for`].
+pub fn save<'gc>(mc: &Mutation<'gc>, build: &str, groups: Groups, roots: &[Value<'gc>]) -> Result<Vec<u8>, SaveError> {
+    image::save(mc, stamp_for(build, groups), roots, &kinds())
 }
 
 /// Works like [`save`], for an image that builds on images saved earlier. See [`image::save_linked`].
-pub fn save_linked<'gc>(mc: &Mutation<'gc>, build: &str, roots: &[Value<'gc>], known: &Known) -> Result<Saved<'gc>, SaveError> {
-    image::save_linked(mc, stamp(build), roots, &kinds(), known)
+pub fn save_linked<'gc>(mc: &Mutation<'gc>, build: &str, groups: Groups, roots: &[Value<'gc>], known: &Known) -> Result<Saved<'gc>, SaveError> {
+    image::save_linked(mc, stamp_for(build, groups), roots, &kinds(), known)
 }
 
 /// Deserializes the image in `bytes` into the arena and returns the roots that the image was
-/// saved with. `build` identifies the build. See [`stamp`]. `hosts` are the host functions that the image's code can call. `printers` are
-/// the printers that its interpolated strings use.
+/// saved with. `build` identifies the build. See [`stamp`]. `groups` are the intrinsic groups of the machines that run the image's code.
+/// `printers` are the printers that its interpolated strings use.
 ///
 /// The arena hashes with its own seed, which is random in a new arena. The image holds no seed, so two arenas that load one image do
 /// not share one.
 pub fn load<'gc>(
     mc: &Mutation<'gc>,
     build: &str,
+    groups: Groups,
     bytes: &[u8],
-    hosts: impl IntoIterator<Item = &'static HostDef>,
     printers: impl IntoIterator<Item = &'static PrinterDef>,
 ) -> Result<Vec<Value<'gc>>, ImageError> {
-    let hosts = Hosts::new(hosts).map_err(ImageError::SameHost)?.with_printers(printers);
-    image::load(mc, stamp(build), bytes, &descs(), &kinds(), &hosts).map_err(|error| missing(&hosts, error))
+    let registry = Registry::new(groups).with_printers(printers);
+    image::load(mc, stamp_in(build, groups, bytes), bytes, &descs(), &kinds(), &registry).map_err(|error| missing(&registry, error))
 }
 
-/// Returns the error for a load that failed with `error`. It names the host function or printer that `hosts` lacked, if one was missing.
-fn missing(hosts: &Hosts, error: LoadError) -> ImageError {
-    if let Some(name) = hosts.missing() {
-        return ImageError::Host(name);
+/// Returns the error for a load that failed with `error`. It names the intrinsic operation or printer that `registry` lacked, if one was
+/// missing.
+fn missing(registry: &Registry, error: LoadError) -> ImageError {
+    if let Some(name) = registry.missing() {
+        return ImageError::Intrinsic(name);
     }
-    if let Some(name) = hosts.missing_printer() {
+    if let Some(name) = registry.missing_printer() {
         return ImageError::Printer(name);
     }
     ImageError::Load(error)
@@ -122,13 +155,13 @@ fn missing(hosts: &Hosts, error: LoadError) -> ImageError {
 pub struct Template(image::Template);
 
 impl Template {
-    /// Reads the image in `bytes`, which [`save`] wrote. `build` identifies the build. See [`stamp`]. `hosts` are the host functions that
-    /// the image's code can call. `printers` are the printers that its interpolated strings use.
-    pub fn new(build: &str, bytes: &[u8], hosts: impl IntoIterator<Item = &'static HostDef>, printers: impl IntoIterator<Item = &'static PrinterDef>) -> Result<Self, ImageError> {
-        let hosts = Hosts::new(hosts).map_err(ImageError::SameHost)?.with_printers(printers);
-        match image::Template::new(stamp(build), bytes, &kinds(), &hosts) {
+    /// Reads the image in `bytes`, which [`save`] wrote. `build` identifies the build. See [`stamp`]. `groups` are the intrinsic groups of
+    /// the machines that run the image's code. `printers` are the printers that its interpolated strings use.
+    pub fn new(build: &str, groups: Groups, bytes: &[u8], printers: impl IntoIterator<Item = &'static PrinterDef>) -> Result<Self, ImageError> {
+        let registry = Registry::new(groups).with_printers(printers);
+        match image::Template::new(stamp_in(build, groups, bytes), bytes, &kinds(), &registry) {
             Ok(template) => Ok(Self(template)),
-            Err(error) => Err(missing(&hosts, error)),
+            Err(error) => Err(missing(&registry, error)),
         }
     }
 

@@ -2,7 +2,8 @@ use ragwort_types::gc::{Arena, Value};
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::string::Strings;
 use ragwort_vm::objects::{Condition, ConditionFields};
-use ragwort_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
+use ragwort_vm::{IntrinsicOp, IntrinsicTable, Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome, Traits};
+use ragwort_front::Callable;
 
 use super::*;
 
@@ -33,7 +34,7 @@ fn arena() -> Arena {
 }
 
 fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let mut machine = Machine::new(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+    let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<TestGroups>(), MIN_SEGMENT, thunk, &[]).unwrap();
     loop {
         match machine.run(mc).unwrap() {
             Outcome::Paused => {}
@@ -58,17 +59,18 @@ impl<'gc> Resolver<'gc> for Registry {
 /// Loads the module `name` from `files`, runs it, and registers it so that modules loaded later
 /// can require it. Returns the written form of the last form's value, or the fault that a form raised.
 fn module_in(arena: &mut Arena, name: &str, files: &[&str]) -> Result<Result<String, Fault>, Error> {
-    module_hosting(arena, name, &[], files)
+    module_calling(arena, name, &[], files)
 }
 
-/// Works like [`module_in`], for a module whose files can call `hosts` with `rg/host`.
-fn module_hosting(arena: &mut Arena, name: &str, hosts: &'static [HostDef], files: &[&str]) -> Result<Result<String, Fault>, Error> {
+/// Works like [`module_in`], for a module whose files name the operations of the groups `visible` with `rg/intr`.
+fn module_calling(arena: &mut Arena, name: &str, visible: &'static [&'static IntrinsicTable], files: &[&str]) -> Result<Result<String, Fault>, Error> {
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let prelude = mc.root(1).downcast::<Module>(mc).unwrap();
         let sessions: Vec<SyntaxSession> = files.iter().map(|text| SyntaxSession::new(mc, text).unwrap()).collect();
         let files: Vec<&SyntaxSession> = sessions.iter().collect();
-        let loaded = load(mc, symbols, &Source { name, hosts, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry)?;
+        let callable = Callable::new(GROUPS, visible);
+        let loaded = load(mc, symbols, &Source { name, callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry)?;
         let mut last = Value::VOID;
         for thunk in loaded.thunks {
             match run(mc, thunk) {
@@ -83,30 +85,52 @@ fn module_hosting(arena: &mut Arena, name: &str, hosts: &'static [HostDef], file
     })
 }
 
-fn add_host<'s, 'gc>(_: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-    let sum = args.iter().map(|v| v.as_fixnum().ok_or(Fault::WrongType)).sum::<Result<i64, _>>()?;
-    Ok(ragwort_vm::Reply::Value(Value::fixnum(sum).ok_or(Fault::OutOfRange)?))
+/// A group with one operation: `add` adds two fixnums.
+struct Calc;
+
+impl Group for Calc {
+    const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "calc", ops: &[IntrinsicOp::value("add", 2, Traits::empty())] };
+
+    fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        sum(args)
+    }
 }
 
-static HOSTS: [HostDef; 1] = [ragwort_vm::host!("add", 2, ragwort_vm::Purity::Impure, add_host)];
+/// Returns the sum of the fixnums `args`.
+fn sum<'gc>(args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    let mut sum = 0;
+    for value in args.from(0) {
+        sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+    }
+    Value::fixnum(sum).ok_or(Fault::OutOfRange)
+}
+
+/// The groups of the machines that run the tests' code.
+type TestGroups = ragwort_vm::Standard<ragwort_vm::intrinsics!(Calc, events::Events, sums::Sums, products::Products, shaped::Shaped)>;
+
+/// The groups of [`TestGroups`], for compiling and saving.
+const GROUPS: Groups = Groups::of::<TestGroups>();
+
+/// The groups that a module which calls `add` names.
+static CALC: [&IntrinsicTable; 1] = [Calc::TABLE];
 
 #[test]
-fn scheme_calls_host_functions_with_rg_host() {
+fn scheme_calls_intrinsics_with_rg_intr() {
     let mut arena = arena();
-    let bindings = "(provide add) (define (add a b) (rg/host add a b)) (add 2 3)";
-    assert_eq!(module_hosting(&mut arena, "host", &HOSTS, &[bindings]), Ok(Ok("5".into())));
+    let bindings = "(provide add) (define (add a b) (rg/intr add a b)) (add 2 3)";
+    assert_eq!(module_calling(&mut arena, "host", &CALC, &[bindings]), Ok(Ok("5".into())));
     assert_eq!(module_in(&mut arena, "bot", &["(require \"host\") (add 4 5)"]), Ok(Ok("9".into())));
-    // A module that was not loaded with the host function cannot call it.
-    let unknown = module_in(&mut arena, "plain", &["(rg/host add 1 2)"]);
-    assert!(matches!(&unknown, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::UnknownHost), "{unknown:?}");
+    // A module that does not name the group cannot call its operations.
+    let unknown = module_in(&mut arena, "plain", &["(rg/intr add 1 2)"]);
+    assert!(matches!(&unknown, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::UnknownIntrinsic), "{unknown:?}");
 }
 
 #[test]
-fn host_wrappers_inline_into_the_modules_that_require_them() {
+fn intrinsic_wrappers_inline_into_the_modules_that_require_them() {
     let mut arena = arena();
-    let bindings = "(define (add a b) (rg/host add a b)) (provide (all-defined-out))";
-    assert_eq!(module_hosting(&mut arena, "host", &HOSTS, &[bindings]), Ok(Ok("#<void>".into())));
-    // A module with no host functions of its own requires `host` and calls the wrapper. A third module
+    let bindings = "(define (add a b) (rg/intr add a b)) (provide (all-defined-out))";
+    assert_eq!(module_calling(&mut arena, "host", &CALC, &[bindings]), Ok(Ok("#<void>".into())));
+    // A module that names no group requires `host` and calls the wrapper. A third module
     // requires the second and calls a procedure that wraps the wrapper.
     let wrapper = "(require \"host\") (define (add10 n) (add n 10)) (provide add10) (add 1 2)";
     assert_eq!(module_in(&mut arena, "mid", &[wrapper]), Ok(Ok("3".into())));
@@ -152,7 +176,7 @@ fn keyword_procedures_are_called_across_modules_and_files() {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
         let sessions = [SyntaxSession::new(mc, first).unwrap(), SyntaxSession::new(mc, second).unwrap()];
         let files = [&sessions[0], &sessions[1]];
-        let loaded = load(mc, symbols, &Source { name: "main", hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
+        let loaded = load(mc, symbols, &Source { name: "main", callable: Callable::new(GROUPS, &[]), printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
         }
@@ -174,7 +198,7 @@ fn closure_ops(arena: &mut Arena, name: &str, text: &str) -> String {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [&session];
-        let loaded = load(mc, symbols, &Source { name, hosts: &[], printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
+        let loaded = load(mc, symbols, &Source { name, callable: Callable::new(GROUPS, &[]), printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
         }
@@ -188,6 +212,23 @@ fn closure_ops(arena: &mut Arena, name: &str, text: &str) -> String {
 /// Returns how many times `name` occurs in `ops` as a whole word. The name of an instruction or of an intrinsic is a whole word.
 fn count(ops: &str, name: &str) -> usize {
     ops.split(|c: char| !c.is_alphanumeric()).filter(|&word| word == name).count()
+}
+
+/// Returns the number of calls in `ops` of the intrinsic operation named `name`.
+fn intrinsic_calls(ops: &str, name: &str) -> usize {
+    let mut found = 0;
+    for part in ops.split("group: ").skip(1) {
+        let Some((group, rest)) = part.split_once(", operation: ") else {
+            continue;
+        };
+        let operation: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if let (Ok(group), Ok(operation)) = (group.parse(), operation.parse())
+            && GROUPS.op(group, operation).is_some_and(|op| op.name() == name)
+        {
+            found += 1;
+        }
+    }
+    found
 }
 
 /// Returns the number of procedure calls in `ops`. Calls of intrinsics are not counted.
@@ -260,11 +301,11 @@ fn calls_with_the_same_arguments_are_made_once() {
     let mut arena = arena();
     // A call whose result depends only on its arguments reuses a dominating call with the same arguments.
     for (text, name, calls) in [
-        ("(define (f s) (+ (string-length s) (string-length s)))", "StringLength", 1),
+        ("(define (f s) (+ (string-length s) (string-length s)))", "string-length", 1),
         ("(define (f x y) (list (* x y) (* y x) (* x 3) (* 3 x)))", "Mul", 2),
-        ("(define (f s) (if (> (string-length s) 3) (string-length s) 0))", "StringLength", 1),
+        ("(define (f s) (if (> (string-length s) 3) (string-length s) 0))", "string-length", 1),
         // A call in one branch does not dominate the code after the branches.
-        ("(define (f s c) (if c (string-length s) 0) (string-length s))", "StringLength", 2),
+        ("(define (f s c) (if c (string-length s) 0) (string-length s))", "string-length", 2),
         // A read of a vector is reused in its block, until something may write.
         ("(define (f v i) (+ (vector-ref v i) (vector-ref v i)))", "VectorRef", 1),
         ("(define (f v i) (let ([a (vector-ref v i)]) (vector-set! v i 9) (+ a (vector-ref v i))))", "VectorRef", 2),
@@ -272,7 +313,7 @@ fn calls_with_the_same_arguments_are_made_once() {
         ("(define (f v w) (let ([a (equal? v w)]) (vector-set! v 0 9) (list a (equal? v w))))", "Equal", 2),
     ] {
         let ops = closure_ops(&mut arena, "reused", text);
-        assert_eq!(count(&ops, name), calls, "{text}: {ops}");
+        assert_eq!(count(&ops, name) + intrinsic_calls(&ops, name), calls, "{text}: {ops}");
     }
     let changed = "(let* ([v (vector 1 2)] [a (vector-ref v 0)]) (vector-set! v 0 5) (list a (vector-ref v 0) (equal? v (vector 5 2))))";
     assert_eq!(module_in(&mut arena, "changed", &[changed]), Ok(Ok("(1 5 #t)".into())));
@@ -300,8 +341,8 @@ fn around_loop(ops: &str, name: &str) -> (Vec<usize>, usize) {
 fn code_that_gives_the_same_value_in_each_round_runs_before_the_loop() {
     let mut arena = arena();
     let moved = [
-        ("(define (f v) (let loop ([i 0] [acc 0]) (if (< i (vector-length v)) (loop (+ i 1) (+ acc (vector-ref v i))) acc)))", "CallIntrinsic1"),
-        ("(define (f s c) (let loop ([i 0] [n 0]) (if (= i (string-length s)) n (loop (+ i 1) (if (char=? (string-ref s i) c) (+ n 1) n)))))", "CallIntrinsic1"),
+        ("(define (f v) (let loop ([i 0] [acc 0]) (if (< i (vector-length v)) (loop (+ i 1) (+ acc (vector-ref v i))) acc)))", "Intrinsic1"),
+        ("(define (f s c) (let loop ([i 0] [n 0]) (if (= i (string-length s)) n (loop (+ i 1) (if (char=? (string-ref s i) c) (+ n 1) n)))))", "Intrinsic1"),
         ("(define (f v) (let loop ([i 0] [acc 0]) (if (= i 10) acc (loop (+ i 1) (+ acc (* 3 (vector-ref v i)))))))", "LoadConst"),
     ];
     for (text, name) in moved {
@@ -311,8 +352,8 @@ fn code_that_gives_the_same_value_in_each_round_runs_before_the_loop() {
     }
     // An instruction that can fault stays in the loop unless it runs in every round before anything that writes.
     let kept = [
-        ("(define (f v n) (let loop ([i 0]) (if (= i n) 'done (begin (vector-length v) (loop (+ i 1))))))", "CallIntrinsic1"),
-        ("(define (f v) (let loop ([i 0]) (vector-set! v 0 i) (if (< i (vector-length v)) (loop (+ i 1)) i)))", "CallIntrinsic1"),
+        ("(define (f v n) (let loop ([i 0]) (if (= i n) 'done (begin (vector-length v) (loop (+ i 1))))))", "Intrinsic1"),
+        ("(define (f v) (let loop ([i 0]) (vector-set! v 0 i) (if (< i (vector-length v)) (loop (+ i 1)) i)))", "Intrinsic1"),
     ];
     for (text, name) in kept {
         let ops = closure_ops(&mut arena, "kept", text);
@@ -383,7 +424,7 @@ fn an_image_holds_modules_for_another_arena() {
                    (define (area p) (match p [(point x y) (* x y)]))
                    (define pick (case-lambda [(a) (list 'one a)] [(a b) (list 'two b)] [(a b . more) more]))
                    (define none (case-lambda))";
-    let hosted = "(define (total a b) (rg/host add a b))";
+    let hosted = "(define (total a b) (rg/intr add a b))";
     let user = "(require library)
                 (define p (point 3 4))
                 (set-point-y! p 5)
@@ -392,16 +433,16 @@ fn an_image_holds_modules_for_another_arena() {
                       (string->symbol \"apple\") (eq? (string->symbol \"apple\") (car table)))";
     let expected = "(15 \"ann\" \"hello, bo\" \"hi, cy\" 2 3 #t (apple \"a string that is too long to fit in a word\" #(1 2 3) #\\x 1.5 #(struct:point 1 2)) 1267650600228229401496703205377 42 #(struct:point 9 5) #t apple #t)";
     let mut arena = arena();
-    assert_eq!(module_hosting(&mut arena, "library", &HOSTS, &[library, hosted]).map(|ran| ran.is_ok()), Ok(true));
+    assert_eq!(module_calling(&mut arena, "library", &CALC, &[library, hosted]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| image::save_with(mc, GROUPS, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     // The arena that saved the image keeps working as before.
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
 
     fn restored(bytes: &[u8]) -> Arena {
         let mut arena = Arena::new(1 << 24, 3);
         arena.mutate(|mc| {
-            let roots = image::load(mc, bytes, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).unwrap();
+            let roots = image::load_with(mc, GROUPS, bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             assert_eq!(roots.len(), 3);
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
@@ -419,16 +460,16 @@ fn an_image_holds_modules_for_another_arena() {
     assert!(matches!(&wrong, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::NoConstructor), "{wrong:?}");
     // An arena that loaded an image can save an image in turn. The new image includes the modules that were loaded after the first image.
     other.collect();
-    let more = other.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let more = other.mutate(|mc| image::save_with(mc, GROUPS, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     let mut third = restored(&more);
     assert_eq!(module_in(&mut third, "last", &["(require library again) (next!)"]), Ok(Ok("5".into())));
 
-    // An image identifies the host functions that its code calls. Loading fails if one of them is not supplied.
-    let hostless = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, &bytes, [], [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()));
-    assert_eq!(hostless, Err(image::ImageError::Host("add".into())));
+    // An image's stamp names the groups that its code calls. A machine without them does not load it.
+    let without = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, &bytes, [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()));
+    assert_eq!(without, Err(image::ImageError::Load(ragwort_types::gc::image::LoadError::Stamp)));
     let mut cut = bytes.clone();
     cut.truncate(bytes.len() / 2);
-    let cut = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, &cut, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()));
+    let cut = Arena::new(1 << 24, 3).mutate(|mc| image::load_with(mc, GROUPS, &cut, [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()));
     assert_eq!(cut, Err(image::ImageError::Load(ragwort_types::gc::image::LoadError::Malformed)));
 }
 
@@ -452,12 +493,12 @@ fn an_image_keeps_tables_and_their_keys() {
     let mut arena = arena();
     assert_eq!(module_in(&mut arena, "library", &[library]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| image::save_with(mc, GROUPS, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).unwrap();
+            let roots = image::load_with(mc, GROUPS, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();
@@ -473,10 +514,10 @@ fn a_test_of_a_variable_known_to_be_false_is_compiled_away() {
                  (define (a x) (if (nil? x) (if x 'yes 'no) 'other))
                  (define (b x) (if (none? x) (if x 'yes 'no) 'other))";
     let ops = closure_ops(&mut arena, "known", known);
-    assert_eq!((count(&ops, "JumpIfFalse"), count(&ops, "BranchIntrinsic1")), (0, 2), "{ops}");
+    assert_eq!((count(&ops, "JumpIfFalse"), count(&ops, "BranchCore1")), (0, 2), "{ops}");
     let unknown = "(provide a) (define (a x) (if (pair? x) (if x 'yes 'no) (if x 'true 'false)))";
     let ops = closure_ops(&mut arena, "unknown", unknown);
-    assert_eq!((count(&ops, "JumpIfFalse"), count(&ops, "BranchIntrinsic1")), (1, 1), "{ops}");
+    assert_eq!((count(&ops, "JumpIfFalse"), count(&ops, "BranchCore1")), (1, 1), "{ops}");
 }
 
 /// A table read or write whose key is a constant is compiled to an instruction with a hint, whatever kind of value the key is. A key that is computed uses the plain operation.
@@ -809,31 +850,34 @@ mod events {
         }
     }
 
-    fn message<'s, 'gc>(cx: &mut ragwort_vm::HostContext<'s, 'gc>, _: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-        Ok(ragwort_vm::Reply::Value(Tables::new(cx.mc()).external(Message, 0)?.value(cx.mc())))
+    /// The group whose operations make the host's tables: `message`, `counters` and `numbers`.
+    pub struct Events;
+
+    impl Group for Events {
+        const TABLE: &'static IntrinsicTable = &IntrinsicTable {
+            name: "events",
+            ops: &[IntrinsicOp::value("message", 0, Traits::empty()), IntrinsicOp::value("counters", 0, Traits::empty()), IntrinsicOp::value("numbers", 0, Traits::empty())],
+        };
+
+        fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+            let mc = cx.mc();
+            Ok(match op {
+                0 => Tables::new(mc).external(Message, 0)?.value(mc),
+                1 => Tables::new(mc).external(Counters::default(), 0)?.value(mc),
+                _ => Vectors::new(mc).external(Numbers(vec![1, 2, 3]), 24)?.value(mc),
+            })
+        }
     }
 
-    fn counters<'s, 'gc>(cx: &mut ragwort_vm::HostContext<'s, 'gc>, _: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-        Ok(ragwort_vm::Reply::Value(Tables::new(cx.mc()).external(Counters::default(), 0)?.value(cx.mc())))
-    }
-
-    fn numbers<'s, 'gc>(cx: &mut ragwort_vm::HostContext<'s, 'gc>, _: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-        Ok(ragwort_vm::Reply::Value(Vectors::new(cx.mc()).external(Numbers(vec![1, 2, 3]), 24)?.value(cx.mc())))
-    }
-
-    pub static HOSTS: [HostDef; 3] = [
-        ragwort_vm::host!("message", 0, ragwort_vm::Purity::Impure, message),
-        ragwort_vm::host!("counters", 0, ragwort_vm::Purity::Impure, counters),
-        ragwort_vm::host!("numbers", 0, ragwort_vm::Purity::Impure, numbers),
-    ];
+    pub static VISIBLE: [&IntrinsicTable; 1] = [Events::TABLE];
 }
 
 /// A program uses a host-owned table as it uses a table of its own: it can read it, iterate over it, compare it and print it. It can modify the table only if the host's type is writable.
 #[test]
 fn programs_use_tables_the_host_holds() {
     let mut arena = arena();
-    let bindings = "(define (message) (rg/host message)) (define (counters) (rg/host counters)) (define (numbers) (rg/host numbers)) (provide (all-defined-out))";
-    assert_eq!(module_hosting(&mut arena, "events", &events::HOSTS, &[bindings]), Ok(Ok("#<void>".into())));
+    let bindings = "(define (message) (rg/intr message)) (define (counters) (rg/intr counters)) (define (numbers) (rg/intr numbers)) (provide (all-defined-out))";
+    assert_eq!(module_calling(&mut arena, "events", &events::VISIBLE, &[bindings]), Ok(Ok("#<void>".into())));
     let reading = "(require \"events\")
                    (define msg (message))
                    (list (table? msg) (table-length msg) (table-ref msg 'id) (table-ref msg 'content) (table-ref (table-ref msg 'author) 'name) (vector-ref (table-ref msg 'mentions) 1)
@@ -897,76 +941,61 @@ fn programs_use_tables_the_host_holds() {
     assert_eq!(module_in(&mut arena, "counting", &[counting]), Ok(Ok("(((\"hits\" . 2) (\"misses\" . 1)) 2 wrong-type wrong-type 2 #t #f (\"misses\") ((\"misses\" . 1)) (0 #table()))".into())));
 }
 
-/// `sums` and `products` each define a host function named `combine`. The two functions do different things, and each belongs to one module.
+/// The groups `sums` and `products` each have an operation named `combine`. The two operations do different things, and each module
+/// names one of the groups.
 mod sums {
     use super::*;
 
-    fn combine<'s, 'gc>(_: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-        let sum = args.iter().map(|v| v.as_fixnum().ok_or(Fault::WrongType)).sum::<Result<i64, _>>()?;
-        Ok(ragwort_vm::Reply::Value(Value::fixnum(sum).ok_or(Fault::OutOfRange)?))
+    pub struct Sums;
+
+    impl Group for Sums {
+        const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "sums", ops: &[IntrinsicOp::value("combine", 2, Traits::empty())] };
+
+        fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+            sum(args)
+        }
     }
 
-    pub static HOSTS: [HostDef; 1] = [ragwort_vm::host!("combine", 2, ragwort_vm::Purity::Impure, combine)];
+    pub static VISIBLE: [&IntrinsicTable; 1] = [Sums::TABLE];
 }
 
 mod products {
     use super::*;
 
-    fn combine<'s, 'gc>(_: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-        let product = args.iter().map(|v| v.as_fixnum().ok_or(Fault::WrongType)).product::<Result<i64, _>>()?;
-        Ok(ragwort_vm::Reply::Value(Value::fixnum(product).ok_or(Fault::OutOfRange)?))
+    pub struct Products;
+
+    impl Group for Products {
+        const TABLE: &'static IntrinsicTable = &IntrinsicTable { name: "products", ops: &[IntrinsicOp::value("combine", 2, Traits::empty())] };
+
+        fn call<'gc>(_: u16, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+            let mut product = 1;
+            for value in args.from(0) {
+                product *= value.as_fixnum().ok_or(Fault::WrongType)?;
+            }
+            Value::fixnum(product).ok_or(Fault::OutOfRange)
+        }
     }
 
-    pub static HOSTS: [HostDef; 1] = [ragwort_vm::host!("combine", 2, ragwort_vm::Purity::Impure, combine)];
+    pub static VISIBLE: [&IntrinsicTable; 1] = [Products::TABLE];
 }
 
-/// Two different host functions with the same name and the same module path. Their [`HostDef::path`]s are equal,
-/// so the path cannot tell them apart.
-static TWINS: [HostDef; 2] = [
-    {
-        fn twin<'s, 'gc>(_: &mut ragwort_vm::HostContext<'s, 'gc>, _: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-            Ok(ragwort_vm::Reply::Value(Value::TRUE))
-        }
-        ragwort_vm::host!("twin", 0, ragwort_vm::Purity::Impure, twin)
-    },
-    {
-        fn twin<'s, 'gc>(_: &mut ragwort_vm::HostContext<'s, 'gc>, _: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-            Ok(ragwort_vm::Reply::Value(Value::FALSE))
-        }
-        ragwort_vm::host!("twin", 0, ragwort_vm::Purity::Impure, twin)
-    },
-];
-
 #[test]
-fn an_image_names_each_host_function_by_where_it_is() {
-    assert_ne!(sums::HOSTS[0].path, products::HOSTS[0].path);
-    assert!(sums::HOSTS[0].path.ends_with("tests::sums::combine"), "{}", sums::HOSTS[0].path);
-    let wrapper = "(provide combine) (define (combine a b) (rg/host combine a b))";
+fn an_image_names_each_intrinsic_by_its_group() {
+    let wrapper = "(provide combine) (define (combine a b) (rg/intr combine a b))";
     let user = "(require (prefix-in s: sums) (prefix-in p: products)) (list (s:combine 3 4) (p:combine 3 4) (map s:combine '(1 2) '(3 4)) (map p:combine '(1 2) '(3 4)))";
     let mut arena = arena();
-    module_hosting(&mut arena, "sums", &sums::HOSTS, &[wrapper]).unwrap().unwrap();
-    module_hosting(&mut arena, "products", &products::HOSTS, &[wrapper]).unwrap().unwrap();
+    module_calling(&mut arena, "sums", &sums::VISIBLE, &[wrapper]).unwrap().unwrap();
+    module_calling(&mut arena, "products", &products::VISIBLE, &[wrapper]).unwrap().unwrap();
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
-    // Each module calls its own host function, in whichever order the host functions are supplied.
-    for hosts in [[&sums::HOSTS[0], &products::HOSTS[0]], [&products::HOSTS[0], &sums::HOSTS[0]]] {
-        let mut other = Arena::new(1 << 24, 3);
-        other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, hosts, [&ragwort_printer_scheme::PRINTER]).unwrap();
-            roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
-        });
-        assert_eq!(module_in(&mut other, "after", &[user]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
-    }
-    fn load(bytes: &[u8], hosts: Vec<&'static HostDef>) -> Result<usize, image::ImageError> {
-        Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, bytes, hosts, [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()))
-    }
-    // A host function that is supplied twice counts once. A host function that is not supplied is reported by its name.
-    assert_eq!(load(&bytes, vec![&sums::HOSTS[0], &products::HOSTS[0], &sums::HOSTS[0]]), Ok(3));
-    assert_eq!(load(&bytes, vec![&sums::HOSTS[0]]), Err(image::ImageError::Host("combine".into())));
-    // Two host functions that an image could not tell apart are rejected.
-    assert_eq!(TWINS[0].path, TWINS[1].path);
-    assert_eq!(load(&bytes, vec![&sums::HOSTS[0], &products::HOSTS[0], &TWINS[0], &TWINS[1]]), Err(image::ImageError::SameHost(TWINS[0].path)));
+    let bytes = arena.mutate(|mc| image::save_with(mc, GROUPS, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    // Each module calls the operation of its own group.
+    let mut other = Arena::new(1 << 24, 3);
+    other.mutate(|mc| {
+        let roots = image::load_with(mc, GROUPS, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
+        roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
+    });
+    assert_eq!(module_in(&mut other, "after", &[user]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
 }
 
 #[test]
@@ -1402,12 +1431,12 @@ fn an_image_keeps_frozen_tables_frozen() {
     let mut arena = arena();
     assert_eq!(module_in(&mut arena, "library", &[library]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| image::save_with(mc, GROUPS, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).unwrap();
+            let roots = image::load_with(mc, GROUPS, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();
@@ -1428,12 +1457,12 @@ fn an_image_keeps_the_shapes_of_table_calls() {
     let mut arena = arena();
     assert_eq!(module_in(&mut arena, "library", &[library]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| image::save_with(mc, GROUPS, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, HOSTS.iter(), [&ragwort_printer_scheme::PRINTER]).unwrap();
+            let roots = image::load_with(mc, GROUPS, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();
@@ -1499,27 +1528,35 @@ mod shaped {
         }
     }
 
-    /// Makes the shape of the events of the kind that the caller passes. The module that binds the host functions calls it once for each kind and keeps the shapes in variables.
-    fn event_shape<'s, 'gc>(cx: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-        let mc = cx.mc();
-        let symbols = Symbols::of_arena(mc)?;
-        let mut keys = Vec::new();
-        for name in fields(args.iter().next().and_then(|kind| kind.as_fixnum()))? {
-            keys.push(symbols.intern_str(&Strings::new(mc), name)?.value(mc));
+    /// The group of the shaped events. `event-shape` makes the shape of the events of the kind that the caller passes. The module
+    /// that names the group calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind `kind`
+    /// with the shape that the caller passes.
+    pub struct Shaped;
+
+    impl Group for Shaped {
+        const TABLE: &'static IntrinsicTable = &IntrinsicTable {
+            name: "shaped",
+            ops: &[IntrinsicOp::value("event-shape", 1, Traits::empty()), IntrinsicOp::value("event", 3, Traits::empty())],
+        };
+
+        fn call<'gc>(op: u16, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+            let mc = cx.mc();
+            if op == 0 {
+                let symbols = Symbols::of_arena(mc)?;
+                let mut keys = Vec::new();
+                for name in fields(args.get(0).as_fixnum())? {
+                    keys.push(symbols.intern_str(&Strings::new(mc), name)?.value(mc));
+                }
+                return Ok(Tables::new(mc).shape(&keys).map_err(|_| Fault::OutOfMemory)?.value(mc));
+            }
+            let shape = Shape::of(args.get(0)).ok_or(Fault::WrongType)?;
+            let names = fields(args.get(1).as_fixnum())?;
+            let number = args.get(2).as_fixnum().ok_or(Fault::WrongType)?;
+            Ok(Tables::new(mc).external_shaped(shape, Event(number, names), 0)?.value(mc))
         }
-        Ok(ragwort_vm::Reply::Value(Tables::new(mc).shape(&keys).map_err(|_| Fault::OutOfMemory)?.value(mc)))
     }
 
-    /// Makes event `number` of kind `kind` with the shape that the caller passes.
-    fn event<'s, 'gc>(cx: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-        let mut args = args.iter();
-        let shape = args.next().and_then(Shape::of).ok_or(Fault::WrongType)?;
-        let names = fields(args.next().and_then(|kind| kind.as_fixnum()))?;
-        let number = args.next().and_then(|number| number.as_fixnum()).ok_or(Fault::WrongType)?;
-        Ok(ragwort_vm::Reply::Value(Tables::new(cx.mc()).external_shaped(shape, Event(number, names), 0)?.value(cx.mc())))
-    }
-
-    pub static HOSTS: [HostDef; 2] = [ragwort_vm::host!("event-shape", 1, ragwort_vm::Purity::Impure, event_shape), ragwort_vm::host!("event", 3, ragwort_vm::Purity::Impure, event)];
+    pub static VISIBLE: [&IntrinsicTable; 1] = [Shaped::TABLE];
 }
 
 /// A program reads a new external table of a shape for each event. An instruction with a constant key remembers the position of its key from the first event, and from then on asks the host by position.
@@ -1527,11 +1564,11 @@ mod shaped {
 fn programs_read_the_events_of_a_shape_by_position() {
     use std::sync::atomic::Ordering;
     let mut arena = arena();
-    let bindings = "(define message-shape (rg/host event-shape 0)) (define reaction-shape (rg/host event-shape 1))
-                    (define (event number) (rg/host event message-shape 0 number))
-                    (define (reaction number) (rg/host event reaction-shape 1 number))
+    let bindings = "(define message-shape (rg/intr event-shape 0)) (define reaction-shape (rg/intr event-shape 1))
+                    (define (event number) (rg/intr event message-shape 0 number))
+                    (define (reaction number) (rg/intr event reaction-shape 1 number))
                     (provide event reaction)";
-    assert_eq!(module_hosting(&mut arena, "shaped", &shaped::HOSTS, &[bindings]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_calling(&mut arena, "shaped", &shaped::VISIBLE, &[bindings]), Ok(Ok("#<void>".into())));
     let reading = "(require \"shaped\")
                    (define (sum number) (let ((e (event number))) (+ (table-ref e 'id) (table-ref e 'pinned) (table-ref e 'pinned) (table-ref e 'missing 1000))))
                    (define (by-name number key) (table-ref (event number) key))
