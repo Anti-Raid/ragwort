@@ -40,7 +40,7 @@ use ragwort_types::syntax::{Abbreviation, Syntax, SyntaxKind};
 use ragwort_types::table::Table;
 use ragwort_types::vector::{EveryVector, ExternVector, Vector};
 use ragwort_vm::{Fault, Fuel, PrinterDef};
-use ragwort_vm::report::{Failure, Raised, Report, decode, procedure_name};
+use ragwort_vm::report::{Failure, Name, Operation, Raised, Report, decode, named, subject};
 use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_vm::structs::{self, TypeFlags};
@@ -440,16 +440,18 @@ impl<'gc> Printer<'_, 'gc> {
             self.out.push_str("#<error>");
             return Ok(());
         };
-        let (message, irritants) = (condition.message(mc), condition.irritants(mc));
+        // An operation that ran for its first value is called by that value's name, and the value is not listed.
+        let (name, irritants) = subject(mc, operation, condition.irritants(mc));
+        let message = condition.message(mc);
         if self.mode == Mode::Display
             && fault == Fault::Arity
             && message == Value::VOID
             && let Raised::Arity { operation, procedure, expected, given } = decode(mc, Value::object(mc, condition))
         {
-            if let Some(operation) = operation {
-                self.out.push_str(operation.name());
+            if let Some(name) = operation.and_then(Operation::name) {
+                self.out.push_str(name);
                 self.out.push_str(": ");
-            } else if let Some(name) = procedure.and_then(|proc| procedure_name(mc, proc)) {
+            } else if let Some(name) = procedure.and_then(|proc| named(mc, proc)) {
                 self.symbol(name, false)?;
                 self.out.push_str(": ");
             }
@@ -480,8 +482,10 @@ impl<'gc> Printer<'_, 'gc> {
         } else {
             work.push(Work::Value(message));
         }
-        if let Some(operation) = operation {
-            work.extend([Work::Text(": "), Work::Text(operation.name())]);
+        match name {
+            Some(Name::Operation(name)) => work.extend([Work::Text(": "), Work::Text(name)]),
+            Some(Name::Symbol(name)) => work.extend([Work::Text(": "), Work::Value(name.value(mc))]),
+            None => {}
         }
         Ok(())
     }

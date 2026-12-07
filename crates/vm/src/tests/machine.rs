@@ -1756,7 +1756,7 @@ fn failed_calc(ops: &[Op]) -> (Fault, Option<&'static str>) {
         match run_calc(mc, &[Value::TRUE], &[(0, &[], ops)]) {
             Ok(Outcome::Raised(raised)) => {
                 let failure = raised.downcast::<Condition>(mc).unwrap().failure(mc).unwrap();
-                (failure.fault, failure.operation.map(crate::report::Operation::name))
+                (failure.fault, failure.operation.and_then(crate::report::Operation::name))
             }
             Err(fatal) => (fatal, None),
             Ok(other) => panic!("not raised: {other:?}"),

@@ -507,13 +507,15 @@ pub enum Fault {
     NoField,
     /// A host function replied with a yield outside any coroutine. Only the resumer of a coroutine takes the values of such a yield.
     NoCoroutine,
+    /// The host cancelled the machine. See `ragwort_vm::CancelToken`.
+    Cancelled,
     Num(NumError),
     Str(StrError),
 }
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 24] = [
+    pub const KINDS: [&str; 25] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -538,10 +540,11 @@ impl Fault {
         "continuation-used",
         "no-field",
         "no-coroutine",
+        "cancelled",
     ];
 
     /// A short description of each fault kind, indexed as [`Fault::KINDS`] is. An error report shows it after the name of the failed operation, as in `car: wrong type of argument: 5`.
-    pub const MESSAGES: [&str; 24] = [
+    pub const MESSAGES: [&str; 25] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -566,6 +569,7 @@ impl Fault {
         "continuation already used",
         "no such field",
         "yield outside a coroutine",
+        "the program was cancelled",
     ];
 
     /// Returns the short description of this fault from [`Fault::MESSAGES`].
@@ -600,13 +604,14 @@ impl Fault {
             Fault::ContinuationUsed => 21,
             Fault::NoField => 22,
             Fault::NoCoroutine => 23,
+            Fault::Cancelled => 24,
         }
     }
 
-    /// Returns `true` if this fault is fatal. A fatal fault ends the run immediately and is not raised as a condition in the program. The fatal faults are corrupt bytecode, an exhausted heap, an already-finished task, and fuel exhaustion.
+    /// Returns `true` if this fault is fatal. A fatal fault ends the run immediately and is not raised as a condition in the program. The fatal faults are corrupt bytecode, an exhausted heap, an already-finished task, fuel exhaustion, and a cancel by the host.
     #[inline]
     pub fn is_fatal(self) -> bool {
-        matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::Finished | Fault::OutOfFuel)
+        matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::Finished | Fault::OutOfFuel | Fault::Cancelled)
     }
 }
 

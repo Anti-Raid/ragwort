@@ -14,6 +14,7 @@ use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
 use crate::wind::Kind;
 use crate::module::Deferred;
 use crate::report::{self, Failure, Origin};
+use crate::cancel::CancelToken;
 use crate::intrinsics::{Groups, OpFns};
 use crate::{Fault, Fuel, GuardRange, Request, coroutine, keyword, prompts};
 
@@ -51,6 +52,9 @@ enum Entry {
     Close,
 }
 
+/// The default length of a slice, in units of fuel. See [`Machine::set_slice`].
+pub const SLICE: u64 = 16_384;
+
 /// An execution machine for running Scheme tasks on a segmented stack. Holds no GC lifetime
 /// parameters, allowing it to exist outside the garbage-collected arena.
 ///
@@ -75,6 +79,10 @@ pub struct Machine {
     /// Whether the next coroutine that the host enters can use the root task again. It can after a coroutine yielded to the host or
     /// ended. After anything else, tasks that never ended may still refer to the root task.
     reusable: bool,
+    /// The fuel of one run. See [`Machine::set_slice`].
+    slice: u64,
+    /// The token that cancels the machine, if it has one. See [`Machine::set_cancel_token`].
+    cancel: Option<CancelToken>,
     /// The fault that the last run ended with, if [`Machine::unwind`] can still end the tasks that it left running.
     stuck: Option<Fault>,
     /// The fault that stopped the machine, while [`Machine::unwind`] ends its tasks.
@@ -100,7 +108,7 @@ impl Machine {
         let intrinsics = groups.calls();
         let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &intrinsics };
         Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups, hosted: false, abandoning: None }, calls).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, stuck: None, abandoning: None, groups, intrinsics };
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, groups, intrinsics };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
@@ -113,7 +121,7 @@ impl Machine {
         let task = coroutine::root(mc)?;
         coroutine::set_state(mc, task, coroutine::DEAD);
         let intrinsics = groups.calls();
-        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, stuck: None, abandoning: None, groups, intrinsics })
+        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, groups, intrinsics })
     }
 
     /// Restarts a completed machine with a new procedure call and arguments, reusing the existing stack
@@ -215,8 +223,8 @@ impl Machine {
         self.run(mc)
     }
 
-    /// Ends the tasks that a run left running when it failed with [`Fault::OutOfFuel`], with `fuel` units of fuel for their
-    /// cleanup. Call it before the machine gets other work: [`Machine::restart`] and [`Machine::resume_coroutine`] leave those
+    /// Ends the tasks that a run left running when it failed with [`Fault::OutOfFuel`] or [`Fault::Cancelled`], with `fuel` units
+    /// of fuel for their cleanup. Call it before the machine gets other work: [`Machine::restart`] and [`Machine::resume_coroutine`] leave those
     /// tasks as they are for good, and nothing can end them afterwards. Fails with [`Fault::NotPending`] if the last run did not
     /// end that way.
     ///
@@ -274,6 +282,33 @@ impl Machine {
         self.fuel
     }
 
+    /// Sets the length of a slice: the fuel that one run spends at most. A run that has spent a slice returns
+    /// [`Outcome::Paused`], and the next run goes on. The default is [`SLICE`].
+    ///
+    /// A slice bounds the time that a run takes, so a host can stop a machine or give others a turn between two runs. A long
+    /// operation that spends much fuel at once, such as a search in a long text, ends the slice that it runs in.
+    pub fn set_slice(&mut self, units: u64) {
+        self.slice = units.max(1);
+    }
+
+    /// Gives the machine the token that cancels it. A run that starts while the token's flag is set fails with
+    /// [`Fault::Cancelled`], and the machine is finished. Nothing more of the program runs, also none of its `dynamic-wind`
+    /// exits. [`Machine::unwind`] runs them, as after [`Fault::OutOfFuel`].
+    ///
+    /// The flag stays set until [`CancelToken::reset`]. Until then, every run of the machine fails the same way, except the runs of
+    /// [`Machine::unwind`].
+    pub fn set_cancel_token(&mut self, token: CancelToken) {
+        self.cancel = Some(token);
+    }
+
+    /// Ends the machine for a cancel. It keeps its tasks as the last run left them, for [`Machine::unwind`].
+    fn cancelled<'gc>(&mut self, mc: &Mutation<'gc>) -> Fault {
+        (self.finished, self.waiting, self.held) = (true, Waiting::No, false);
+        (self.reusable, self.stuck) = (false, Some(Fault::Cancelled));
+        coroutine::set_state(mc, self.task.get(mc).expect("a machine runs in its own arena"), coroutine::FAILED);
+        Fault::Cancelled
+    }
+
     /// Executes the task until it finishes, yields, exhausts its fuel, or pauses because a GC collection
     /// step is due ([`Mutation::step_due`]). The run first pays fuel for the collector work done since the last run of any machine
     /// in the arena ([`Mutation::take_collector_work`]): one unit for each 1,024 bytes of it. If previously paused on a yield or a deferred host call, it
@@ -291,6 +326,10 @@ impl Machine {
         if self.finished {
             return Err(Fault::Finished);
         }
+        // The cleanup of a machine that was cancelled runs although the flag is still set.
+        if self.abandoning.is_none() && self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(self.cancelled(mc));
+        }
         if self.waiting != Waiting::No {
             let held = std::mem::replace(&mut self.held, false);
             if !held && mc.step_due() {
@@ -300,7 +339,9 @@ impl Machine {
         }
         let mut task = coroutine::current(mc, self.task.get(mc).expect("a machine runs in its own arena"));
         let mut regs = Regs { fp: self.fp, pc: self.pc, acc: task.acc(mc), values: task.values(mc), code: None };
-        let mut fuel = Fuel { run: self.fuel, rest: 0 };
+        // The run ends when it has spent a slice. The inner loop pauses when `run` is spent.
+        let slice = self.slice.min(self.fuel);
+        let mut fuel = Fuel { run: slice, rest: self.fuel - slice };
         // The collections since the last run did work for the task. It pays for that work as it pays for copying text.
         let collected = mc.take_collector_work(crate::equal::PER_FUEL as usize) as u64;
         let outcome = match fuel.spend(collected) {

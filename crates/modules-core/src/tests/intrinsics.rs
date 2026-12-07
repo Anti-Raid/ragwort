@@ -20,12 +20,31 @@ ragwort_vm::group! {
         EachNext = reply("calc-each-next", 2),
         Then = reply("calc-then", 2),
         ThenNext = reply("calc-then-next", -2),
+        For = value("calc-for", -2, FOR_FIRST),
+        ForReply = reply("calc-for-reply", -2, FOR_FIRST),
     }
 }
 
-fn calc<'gc>(_: Calc, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+fn calc<'gc>(op: Calc, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    if op == Calc::For {
+        let rest: Vec<Value<'gc>> = args.from(1).collect();
+        return sum_for(&rest);
+    }
     let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
     Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
+}
+
+/// Adds up the fixnums `rest`, for `calc-for` and `calc-for-reply`. They run for their first argument, which they ignore. No
+/// number at all is a wrong number of arguments.
+fn sum_for<'gc>(rest: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
+    if rest.is_empty() {
+        return Err(Fault::Arity);
+    }
+    let mut sum = 0;
+    for value in rest {
+        sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+    }
+    Value::fixnum(sum).ok_or(Fault::OutOfRange)
 }
 
 fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
@@ -48,7 +67,11 @@ fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'
         }
         Calc::Then => Ok(Reply::CallThen { procedure: first, args: Value::NULL, then: Calc::ThenNext as u16, state: args.get(1).unwrap_or(Value::VOID) }),
         Calc::ThenNext => then_next(cx, first, args.after(1)),
-        Calc::Twice => Err(Fault::Malformed),
+        Calc::ForReply => {
+            let rest: Vec<Value<'gc>> = args.after(1).iter().collect();
+            Ok(Reply::Value(sum_for(&rest)?))
+        }
+        Calc::Twice | Calc::For => Err(Fault::Malformed),
     }
 }
 
@@ -145,6 +168,11 @@ enum Ended {
 
 /// Compiles `text` as a module and runs it in a machine with the groups `B`. Its code names the operations of `calc` too.
 fn run_calc<B: ragwort_vm::Intrinsics>(libraries: &Libraries, text: &str) -> Ended {
+    run_calc_in::<B>(libraries, text, ragwort_printer_scheme::Mode::Write)
+}
+
+/// Works like [`run_calc`], and writes or displays the value that the program ended with, as `mode` says.
+fn run_calc_in<B: ragwort_vm::Intrinsics>(libraries: &Libraries, text: &str, mode: ragwort_printer_scheme::Mode) -> Ended {
     let mut arena = started(libraries);
     arena.mutate(|mc| {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
@@ -160,8 +188,8 @@ fn run_calc<B: ragwort_vm::Intrinsics>(libraries: &Libraries, text: &str) -> End
             last = loop {
                 match machine.run(mc).unwrap() {
                     Outcome::Paused => {}
-                    Outcome::Done(value) => break Ended::Done(written(mc, value)),
-                    Outcome::Raised(raised) => break Ended::Raised(written(mc, raised)),
+                    Outcome::Done(value) => break Ended::Done(ragwort_printer_scheme::to_string(mc, value, mode, usize::MAX).unwrap()),
+                    Outcome::Raised(raised) => break Ended::Raised(ragwort_printer_scheme::to_string(mc, raised, mode, usize::MAX).unwrap()),
                     Outcome::Deferred(_) => break Ended::Waiting,
                     Outcome::Yielded(_) => panic!("the program yielded"),
                 }
@@ -233,8 +261,25 @@ enum Host {
     /// Raises a fixnum at a deferred call.
     Fail(i64),
     Fuel(u64),
-    /// Ends the tasks of a run that ran out of fuel, with this much fuel.
+    /// Ends the tasks of a run that ran out of fuel or was cancelled, with this much fuel.
     Unwind(u64),
+    /// Sets the length of a slice.
+    Slice(u64),
+    /// Cancels the machine after this many more pauses of a run.
+    CancelAfter(usize),
+    /// Cancels the machine from another thread, after this many milliseconds.
+    CancelFromThread(u64),
+    /// Clears the cancel flag.
+    Reset,
+    /// Reports the number of pauses since the last report.
+    Pauses,
+}
+
+/// What [`hosted`] keeps between its steps.
+struct Harness {
+    token: ragwort_vm::CancelToken,
+    cancel_after: Option<usize>,
+    pauses: usize,
 }
 
 const HEAD: &str = "(require lib/calc scheme/number scheme/list scheme/coro scheme/error scheme/core scheme/vector scheme/dynamic-wind scheme/cont) ";
@@ -250,6 +295,7 @@ fn hosted(text: &str, steps: &[Host], collect: bool) -> Vec<String> {
     let libraries = calc_libraries(Groups::of::<CalcOnly>()).unwrap();
     let text = format!("{HEAD}{text}");
     let mut arena = Arena::new(1 << 24, 2);
+    let token = ragwort_vm::CancelToken::new();
     let mut machine = arena.mutate(|mc| {
         mc.set_root(0, libraries.start(mc).unwrap().value(mc));
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
@@ -260,6 +306,7 @@ fn hosted(text: &str, steps: &[Host], collect: bool) -> Vec<String> {
         let source = Source { name: "main", callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).unwrap();
         let mut machine = Machine::empty(mc, Groups::of::<CalcOnly>(), MIN_SEGMENT).unwrap();
+        machine.set_cancel_token(token.clone());
         assert_eq!(machine.run(mc), Err(Fault::Finished));
         for thunk in loaded.thunks {
             machine.restart(mc, thunk, &[]).unwrap();
@@ -272,12 +319,13 @@ fn hosted(text: &str, steps: &[Host], collect: bool) -> Vec<String> {
         }
         machine
     });
+    let mut harness = Harness { token, cancel_after: None, pauses: 0 };
     let mut seen = Vec::new();
     for &step in steps {
         if collect {
             arena.collect();
         }
-        seen.push(arena.mutate(|mc| host_step(mc, &mut machine, step)));
+        seen.push(arena.mutate(|mc| host_step(mc, &mut machine, step, &mut harness)));
     }
     seen
 }
@@ -291,7 +339,7 @@ fn element<'gc>(mc: &Mutation<'gc>, index: usize) -> Value<'gc> {
     ragwort_types::pair::Pairs::new(mc).elements(mc.root(1)).nth(index).unwrap()
 }
 
-fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host) -> String {
+fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host, harness: &mut Harness) -> String {
     let mut outcome = match step {
         Host::Resume(index, args) => {
             let args: Vec<Value<'gc>> = args.iter().map(|&number| fix(number)).collect();
@@ -308,8 +356,38 @@ fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host) -> Stri
             machine.set_fuel(fuel);
             return "fuel".to_string();
         }
+        Host::Slice(units) => {
+            machine.set_slice(units);
+            return "slice".to_string();
+        }
+        Host::CancelAfter(pauses) => {
+            harness.cancel_after = Some(pauses);
+            return "cancel".to_string();
+        }
+        Host::CancelFromThread(milliseconds) => {
+            let token = harness.token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+                token.cancel();
+            });
+            return "cancel".to_string();
+        }
+        Host::Reset => {
+            harness.token.reset();
+            return "reset".to_string();
+        }
+        Host::Pauses => return format!("pauses {}", std::mem::take(&mut harness.pauses)),
     };
     while outcome == Ok(Outcome::Paused) {
+        harness.pauses += 1;
+        match harness.cancel_after {
+            Some(0) => {
+                harness.token.cancel();
+                harness.cancel_after = None;
+            }
+            Some(left) => harness.cancel_after = Some(left - 1),
+            None => {}
+        }
         outcome = machine.run(mc);
     }
     match outcome {
@@ -510,6 +588,78 @@ fn a_machine_out_of_fuel_runs_the_exits_of_its_tasks() {
     // The machine's own procedure is ended the same way.
     let steps = [Fuel(10_000), Call(2), Unwind(5000), Unwind(100_000), Fuel(u64::MAX), Resume(1, &[])];
     assert_eq!(hosted(&text, &steps, true), ["fuel", "fault OutOfFuel", "fault OutOfFuel", out, "fuel", "done ((stuck raises (handled inside) last))"]);
+}
+
+/// Runs `text` after [`HEAD`] and returns the value that it raised, as an error message shows it.
+fn displayed(text: &str) -> String {
+    let report = "(guard (e (#t (raise (list (error-object-message e) (error-object-who e) (error-object-irritants e)))))";
+    let Ended::Raised(parts) = run_main(&format!("{report} {text})")) else { panic!("nothing was raised") };
+    parts
+}
+
+const DEFINED: &str = "(define (double x) (* x 2)) (define (spread first . others) others) ";
+
+/// Runs `text` after [`HEAD`] and [`DEFINED`], and returns the message of the error that it raised.
+fn shown(text: &str) -> String {
+    let libraries = calc_libraries(Groups::of::<CalcOnly>()).unwrap();
+    let Ended::Raised(message) = run_calc_in::<CalcOnly>(&libraries, &format!("{HEAD}{DEFINED}{text}"), ragwort_printer_scheme::Mode::Display) else { panic!("nothing was raised") };
+    message
+}
+
+#[test]
+fn an_error_names_what_an_operation_ran_for() {
+    let defined = DEFINED;
+    // A named procedure, a symbol, and a procedure without a name. The first argument is not listed.
+    assert_eq!(displayed(&format!("{defined}(rg/intr calc-for double \"hi\" 2)")), "(\"wrong type of argument\" double (\"hi\" 2))");
+    assert_eq!(displayed("(rg/intr calc-for 'send-message 'x)"), "(\"wrong type of argument\" send-message (x))");
+    // A pair of a name and what the host keeps with it, such as the number of a function.
+    assert_eq!(displayed("(rg/intr calc-for '(send-message . 17) 'x)"), "(\"wrong type of argument\" send-message (x))");
+    assert_eq!(displayed("(rg/intr calc-for '(17 . send-message) 'x)"), "(\"wrong type of argument\" calc-for ((17 . send-message) x))");
+    assert_eq!(displayed("(rg/intr calc-for (lambda (x) x) 'x)"), "(\"wrong type of argument\" #f (x))");
+    // A reply operation with the flag.
+    assert_eq!(displayed(&format!("{defined}(rg/intr calc-for-reply double 'x)")), "(\"wrong type of argument\" double (x))");
+    // A first argument that names nothing: the error names the operation, and lists every argument.
+    assert_eq!(displayed("(rg/intr calc-for 5 'x)"), "(\"wrong type of argument\" calc-for (5 x))");
+    // The whole message, as a host shows it. A wrong number of arguments is reported as for a call of the procedure.
+    assert_eq!(shown("(rg/intr calc-for double \"hi\")"), "double: wrong type of argument: \"hi\"");
+    assert_eq!(shown("(rg/intr calc-for (lambda (x) x) \"hi\")"), "wrong type of argument: \"hi\"");
+    assert_eq!(shown("(rg/intr calc-for double)"), "double: wrong number of arguments (expected 1, got 0)");
+    assert_eq!(shown("(rg/intr calc-for spread)"), "spread: wrong number of arguments (expected at least 1, got 0)");
+    assert_eq!(shown("(rg/intr calc-for 'send-message)"), "send-message: wrong number of arguments (got 0)");
+    assert_eq!(shown("(rg/intr calc-for '(send-message . 17))"), "send-message: wrong number of arguments (got 0)");
+    assert_eq!(shown("(rg/intr calc-for '(send-message . 17) \"hi\")"), "send-message: wrong type of argument: \"hi\"");
+    assert_eq!(shown("(rg/intr calc-twice 'a)"), "calc-twice: wrong type of argument: a");
+}
+
+#[test]
+fn a_run_ends_after_a_slice_and_a_cancel_stops_the_machine() {
+    use Host::*;
+    let out = "raised #<error the program was cancelled>";
+    let text = "(define seen (vector 0))
+                (define (work) (dynamic-wind (lambda () #f) (lambda () (let loop () (loop))) (lambda () (vector-set! seen 0 'out))))
+                (list (make-coroutine work)
+                      (make-coroutine (lambda () (vector-ref seen 0)))
+                      (make-coroutine (lambda () (let loop ((i 0)) (if (< i 10000) (loop (+ i 1)) 'counted))))
+                      (make-coroutine work))";
+    // A loop of 10,000 rounds takes about ten slices of 1,000 units, with a pause between two of them.
+    let seen = hosted(text, &[Slice(1000), Resume(2, &[]), Pauses], false);
+    assert_eq!(seen[..2], ["slice", "done (counted)"]);
+    let pauses: usize = seen[2].strip_prefix("pauses ").unwrap().parse().unwrap();
+    assert!((9..20).contains(&pauses), "{pauses} pauses");
+    // The flag is set while an endless loop runs. The next run fails, and nothing more of the program runs: not its exit, and no
+    // other coroutine, until the flag is cleared.
+    let steps = [Slice(1000), CancelAfter(3), Resume(0, &[]), Pauses, Resume(1, &[]), Reset, Resume(1, &[]), Resume(0, &[])];
+    assert_eq!(hosted(text, &steps, true), ["slice", "cancel", "fault Cancelled", "pauses 4", "fault Cancelled", "reset", "done (0)", "fault NotPending"]);
+    // The host asks for the exits of the cancelled tasks to run, while the flag is still set.
+    let steps = [Slice(1000), CancelAfter(3), Resume(0, &[]), Unwind(100_000), Unwind(1000), Resume(1, &[]), Reset, Resume(1, &[])];
+    assert_eq!(hosted(text, &steps, true), ["slice", "cancel", "fault Cancelled", out, "fault NotPending", "fault Cancelled", "reset", "done (out)"]);
+    // A flag that is set before a coroutine is entered: the coroutine does not start, and it can be resumed later.
+    let steps = [CancelAfter(0), Resume(2, &[]), Reset, Resume(2, &[]), Reset, Resume(2, &[])];
+    let seen = hosted(text, &steps, false);
+    assert_eq!(seen[..3], ["cancel", "done (counted)", "reset"]);
+    // Another thread sets the flag, with slices of the default length.
+    let steps = [CancelFromThread(20), Resume(3, &[]), Unwind(100_000), Reset, Resume(1, &[])];
+    assert_eq!(hosted(text, &steps, false), ["cancel", "fault Cancelled", out, "reset", "done (out)"]);
 }
 
 #[test]

@@ -44,6 +44,55 @@ pub fn procedure_name<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<
     Symbol::of(procedure.downcast::<Closure>(mc)?.code(mc)?.name(mc))
 }
 
+/// What an error calls the operation that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Name<'gc> {
+    /// The name of a built-in operation.
+    Operation(&'static str),
+    /// The name of a procedure, or a symbol that an operation ran for.
+    Symbol(Symbol<'gc>),
+}
+
+/// Returns whether `value` is something that an operation can run for, as [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST) has
+/// it: a procedure, a symbol, or a pair whose first element is a symbol. A host keeps what it needs in the rest of such a pair,
+/// for example the number of a function in a table of its own.
+pub fn runs_for<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
+    Symbol::of(value).is_some() || Pair::of(value).is_some_and(|entry| Symbol::of(entry.head(mc)).is_some()) || ragwort_vm_core::is_procedure(mc, value)
+}
+
+/// Returns the name that `value` gives to an operation that runs for it. See [`runs_for`]. A symbol is the name. A pair gives its
+/// first element. A procedure gives its own name, if it has one.
+pub fn named<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Symbol<'gc>> {
+    if let Some(symbol) = Symbol::of(value) {
+        return Some(symbol);
+    }
+    if let Some(entry) = Pair::of(value) {
+        return Symbol::of(entry.head(mc));
+    }
+    procedure_name(mc, value)
+}
+
+/// Returns what an error calls the operation `operation` of a condition, and the values that the error lists. `irritants` are the
+/// values of the condition.
+///
+/// For [`Operation::First`], the first value names the operation and is not listed. See [`named`].
+pub fn subject<'gc>(mc: &Mutation<'gc>, operation: Option<Operation>, irritants: Value<'gc>) -> (Option<Name<'gc>>, Value<'gc>) {
+    match operation {
+        Some(Operation::First) => {
+            let Some(cell) = Pair::of(irritants) else { return (None, irritants) };
+            (named(mc, cell.head(mc)).map(Name::Symbol), cell.tail(mc))
+        }
+        Some(operation) => (operation.name().map(Name::Operation), irritants),
+        None => (None, irritants),
+    }
+}
+
+/// Returns the values that an error of `condition` lists. See [`subject`].
+pub fn irritants<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Value<'gc> {
+    let operation = condition.failure(mc).and_then(|failure| failure.operation);
+    subject(mc, operation, condition.irritants(mc)).1
+}
+
 /// The operation blamed for a fault, when it has a name, and the values it was given.
 pub struct Origin<'gc> {
     pub operation: Option<Operation>,
@@ -129,6 +178,24 @@ pub fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'gc, Byte
         }
         _ => return Ok(unknown),
     };
+    // An operation that runs for its first argument is reported as that argument, if the argument has a name to give.
+    if let Some(Operation::Intrinsic(intrinsic)) = operation
+        && intrinsic.def().runs_for_first()
+    {
+        // The last operand of a spread call is the list of the arguments that follow. They are listed one by one.
+        let irritants = if matches!(op, Op::ApplyIntrinsic { .. }) {
+            let mut values: Vec<Value<'gc>> = Pairs::new(mc).elements(irritants).collect();
+            let spread = values.pop().unwrap_or(Value::NULL);
+            values.extend(Pairs::new(mc).elements(spread));
+            list(mc, values.into_iter())?
+        } else {
+            irritants
+        };
+        if Pair::of(irritants).is_some_and(|cell| runs_for(mc, cell.head(mc))) {
+            return Ok(Origin { operation: Some(Operation::First), irritants });
+        }
+        return Ok(Origin { operation, irritants });
+    }
     // The third operand of a call of `dot-ref` or `dot-set!` is the token of the module of the code. A program never wrote it, so it is
     // left out.
     let hinted = matches!(op, Op::DotRefHinted { .. } | Op::DotSetHinted { .. });
@@ -481,6 +548,16 @@ pub fn decode<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Raised<'gc> {
         Fault::Immutable => Raised::Immutable { operation, operands },
         Fault::Num(error) => Raised::Number { error, operation, operands },
         Fault::Str(error) => Raised::String { error, operation, operands },
+        // The operation ran for the first value. The fault is reported as for a call of it: what it takes, and the number of the other values.
+        Fault::Arity if operation == Some(Operation::First) => {
+            let given = Pair::of(operands).and_then(|cell| Pairs::new(mc).list_len(cell.tail(mc)));
+            Raised::Arity {
+                operation: None,
+                procedure: first,
+                expected: first.and_then(|proc| procedure_expected_arity(mc, proc)),
+                given: given.and_then(|given| usize::try_from(given).ok()).unwrap_or(0),
+            }
+        }
         Fault::Arity if operation.is_some() => Raised::Arity {
             operation,
             procedure: None,
@@ -511,8 +588,12 @@ pub fn decode<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Raised<'gc> {
 
 /// Returns the name of the operation that raised `condition` as a symbol, or `#f` when the VM identified none.
 pub fn who<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Result<Value<'gc>, Fault> {
-    let Some(operation) = condition.failure(mc).and_then(|failure| failure.operation) else { return Ok(Value::FALSE) };
-    Ok(ragwort_types::symbol::Symbols::of_arena(mc)?.intern_str(&Strings::new(mc), operation.name())?.value(mc))
+    let operation = condition.failure(mc).and_then(|failure| failure.operation);
+    match subject(mc, operation, condition.irritants(mc)).0 {
+        Some(Name::Operation(name)) => Ok(ragwort_types::symbol::Symbols::of_arena(mc)?.intern_str(&Strings::new(mc), name)?.value(mc)),
+        Some(Name::Symbol(symbol)) => Ok(symbol.value(mc)),
+        None => Ok(Value::FALSE),
+    }
 }
 
 /// Returns the key of hinted table instruction `hint` of `code`, or `#<void>` if the code has no such hint.

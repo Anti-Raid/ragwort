@@ -207,7 +207,7 @@ fn run_condition<'gc>(op: ControlGroup, mc: &Mutation<'gc>, operands: impl Opera
                 message => message,
             }
         }
-        ControlGroup::ErrorObjectIrritants => operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?.irritants(mc),
+        ControlGroup::ErrorObjectIrritants => crate::report::irritants(mc, operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?),
         ControlGroup::ErrorObjectWho => {
             let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
             made(mc, fuel, crate::report::who(mc, condition)?)

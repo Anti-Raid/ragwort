@@ -18,7 +18,7 @@ It was revised on 2026-12-06, after host functions became intrinsic groups. `Hos
 - **No async runtime is chosen for embedders.** The base API hands the embedder a request. An optional driver uses `std::future` only. The command line is an embedder like any other, and it chooses tokio.
 - **Libraries can be built at compile time.** A build script builds a set of libraries and saves it. The program includes the saved set and starts without compiling them. Building a set when the process starts stays possible.
 - **There is one mechanism for prebuilt libraries.** `ragwort-prebuilt-scheme` becomes a prebuilt set that holds only Scheme's libraries. It stops being one image that an arena loads whole.
-- **Host functions can also be registered when the process starts.** They are plain functions in a group whose table is made then, not closures. The compiler knows them as it knows a static one.
+- **Host functions that are registered when the process starts are a crate of their own, later, and only if a program needs them.** The VM gets no support for them. The crate sits on the embedder API. See "Registration at run time" under step 5a. A pool of groups inside the VM was built and measured on 2026-12-06, and taken out again: it is kept in `~/rgy/late-groups`. (User, 2026-12-06.)
 - **Standard libraries are crates of their own.** Each is a folder under `crates/std` that holds one `Library`. The `task` library is the first. A program chooses which of them its set holds.
 - **Procedures made of Rust closures are dropped.** The prototype is kept outside the tree (`host.rs`). It returns only if a program must register host functions at run time.
 - **The scheduler is a crate of its own, `ragwort-scheduler`, above the `ragwort` crate.** The `ragwort` crate has no queue, no timers and no loop of turns. It runs one task when the embedder resumes it, as mluau resumes a thread. The scheduler crate is built on that, as `mlua_scheduler` is built on mluau. An embedder that wants another scheduler writes one on the same interface. (User, 2026-12-06.)
@@ -39,7 +39,7 @@ Every step follows the same routine.
 
 | Step | What | Crates |
 |---|---|---|
-| 0 | Errors of a host function that runs for a procedure | `vm-core`, `vm-state`, `scheme/printer` |
+| 0 | Errors of a host function that runs for what its first argument names | `vm-core`, `vm-state`, `scheme/printer` |
 | 1 | Benchmarks with saved baselines | `bench/`, `cli` |
 | 2 | Cancelling a running program | `vm` |
 | 3 | Conversions between Rust and arena values | `ragwort` |
@@ -47,7 +47,7 @@ Every step follows the same routine.
 | 4a | A host function replies with a yield, and the host resumes a coroutine | `vm-core`, `vm` |
 | 4b | Arenas that share the code of Scheme's libraries | `scheme/prebuilt`, `ragwort`, `cli` |
 | 5 | The `hosts!` macro | `ragwort`, `vm-core` |
-| 5a | Replies that call a procedure and go on, and groups made at run time | `vm-core`, `vm`, `front` |
+| 5a | Replies that call a procedure and go on | `vm-core`, `vm` |
 | 6 | The scheduler: the queue, timers, requests, the `task` library and the async driver | `scheduler`, `cli` |
 | 7 | Bytecode verification | `vm`, `front` |
 | 8 | Hot reload | `modules-core`, `compiler`, `ragwort` |
@@ -56,7 +56,7 @@ Every step follows the same routine.
 
 The steps that change the VM come first. The `ragwort` crate's API is built on them afterwards.
 
-1. **The VM.** Steps 4a, 5a, 0, 2 and 7, in that order. Step 4a comes first, because the waiting functions of every later step reply with a yield. Step 4a was built on 2026-12-06.
+1. **The VM.** Steps 4a, 5a, 0, 2 and 7, in that order. Steps 4a, 5a, 0 and 2 are built. Step 4a comes first, because the waiting functions of every later step reply with a yield. Step 4a was built on 2026-12-06.
 2. **The API.** Steps 3, 4, 4b, 5 and 6. They build on each other.
 3. **Hot reload.** Step 8, when it is needed.
 
@@ -84,7 +84,9 @@ The wanted message is `double: wrong type of argument: "hi"`.
 - `report::decode` reports a wrong number of arguments as it does for a direct call: the procedure, what it takes, and the number given.
 - The printer shows the procedure's name in front of the message when the error is displayed. `error-object-who` returns that name.
 
-**Open.** Nothing in the tree uses the flag yet. The step is tested with a group that exists only in the tests. Step 5a's replies that call a procedure are its first users.
+**Open.** Nothing in the tree uses the flag yet. The step is tested with a group that exists only in the tests. Its user is the crate for registration at run time (see step 5a), whose one operation runs for the entry in its first argument.
+
+**Built (2026-12-06).** `Traits::FOR_FIRST`, for value and reply operations. `Operation::First` in a condition: the first value names the operation and is not listed. The first argument is a procedure, a symbol, or a pair whose first element is a symbol. The pair is for a host that keeps something with the name, such as the number of a function: `'(send-message . 17)`. A procedure without a name gives a message without a name. A first argument that is neither is reported as today: the error names the operation and lists every argument. `report::subject` gives the name and the listed values, and the printer, `error-object-who` and `error-object-irritants` use it. `Operation::name` now returns an `Option`. Only the paths that report an error changed, so a call costs what it did.
 
 **Done when.** A test shows the wanted message for a named procedure, for an anonymous one, for a wrong number of arguments, and for a procedure with a rest parameter. The instruction count of a plain intrinsic call does not change.
 
@@ -136,6 +138,12 @@ The wanted message is `double: wrong type of argument: "hi"`.
 **Open.** Nothing so far.
 
 **Done when.** A test cancels an endless loop from a second thread and the machine ends within one slice. The benchmarks of step 1 show no change for calls and loops.
+
+**Built (2026-12-06).** `Machine::set_slice`, with `SLICE` (16,384) as the default: a run starts with one slice as its fuel for the inner loop, and the rest waits. `CancelToken` (`vm/src/cancel.rs`): a shared flag, with `cancel`, `is_cancelled` and `reset`. `Machine::set_cancel_token`. A run that starts while the flag is set fails with the fatal `Fault::Cancelled` (`cancelled`), also a run that would answer a wait or enter a coroutine. The flag stays set until `reset`. `Machine::unwind` runs the exits of the cancelled tasks, although the flag is set.
+
+- The instruction loop did not change. A slice costs one return from a run and one entry.
+- Measured: a loop benchmark of 5.3 G instructions takes 1,220 slices and 0.02% more instructions. A slice takes about 120 microseconds in that loop, so a cancel lands within that time.
+- A host's resume of a coroutine and its yield back cost 12 instructions more, for the check of the flag and the slice.
 
 ---
 
@@ -234,6 +242,8 @@ scheduler.run().await?;
   - A task that runs out of fuel is stopped with an error. It does not come back as paused.
   - The runtime then ends the task with `Machine::unwind` and a second, small budget of fuel: the cleanup fuel, which the embedder sets with the limits. The `dynamic-wind` exits of the task and of the coroutines that it was running get to run, and the other tasks go on afterwards. If the cleanup fuel runs out too, the runtime reports that, and the embedder should give the arena up: a task was stopped halfway, and its exits did not all run.
   - This does not undo a change that the task had half made to a shared table. A program protects such a change with `dynamic-wind`.
+  - Only `dynamic-wind` exits run in the cleanup. The guards that the task had set up do not see the stop. Inside an exit, a new guard works as usual. (User, 2026-12-06.)
+  - An exit is code of the program, so it can leave the cleanup, for example through a continuation. The runtime takes any result of the cleanup other than "raised, every task ended" as a failed cleanup, and stops the program as it does when the cleanup fuel runs out.
   - `close` ends a task that waits, and runs its `dynamic-wind` exits.
 - **Turns.** A task gives the others a turn only where it waits. A task that must run long without a request of its own calls `task/wait` to let the others go on. A task that never waits holds the machine until its fuel is gone.
 - **Host state.** A host function can reach state of the embedder that is not one of its arguments. A function such as `task/wait` or a logger has no object to take its state from.
@@ -361,7 +371,7 @@ hosts! {
 
 ---
 
-## Step 5a: replies that call a procedure and go on, and groups made at run time
+## Step 5a: replies that call a procedure and go on
 
 **Goal.** A host function can call a procedure and use its results. A program that learns its host functions only when it starts can register them then, and they behave as static ones do.
 
@@ -378,26 +388,25 @@ hosts! {
   - A continuation that is entered again inside the procedure runs the second operation again. So what it needs is in the state value, which the collector sees, and not in Rust data that it changes.
   - Each call of the procedure leaves the instruction loop and comes back. A loop that is written in ragwort is faster, where one will do.
   - Errors of such an operation name the procedure (step 0).
-- **Groups made at run time.** A builder makes a group's table when the process starts. Its operations are plain `fn`s, as static ones are, and none is a closure.
-  - The set of libraries owns the tables it was built with, and frees them with itself. Nothing is leaked.
-  - A machine's flat table of functions is made from its groups when it starts, as today. A group made at run time costs the same per call as a static one. The step measures this.
-  - One Rust function can serve many registered names. It learns which entry it was called as from its operation number, which the machine passes to it. This changes the signature of the functions of a value operation, and the step measures that a call costs the same.
-  - `Libraries::extend` adds libraries to a set that exists, such as a prebuilt one. It loads the libraries that the new ones need into an arena of its own, compiles and runs each new library against them, saves its image, and adds it to the set. A set is extended before any arena starts from it.
-  - An image names an operation by its group's name and its own, so the builder gives each group a name of its own.
-  - Everything else is as for a static group: the compiler knows the arity and the flags, a call is compiled to an intrinsic instruction, an error names the function, and arenas share the library.
+**Open.** Nothing so far.
 
-**Open.**
+**Registration at run time (not a step: an optional crate, later).** A program that learns the names of its host functions only when it starts can register them without support from the VM. A crate on top of the embedder API does this:
 
-- How a table made at run time gets into `Groups`, which holds `&'static` tables today: the set owns it and lends it to the machines that start from it, or the type of `Groups` changes.
+- One declared group with one operation that means "call entry N", in a plain form and in a form with the flags of a pure function. The entry is the first argument.
+- A table of plain `fn`s that the crate fills when the program starts. It is host state of the runtime (step 4), so the runtime owns it and frees it. One function can serve many entries: it is called with the entry's number.
+- A wrapper procedure for each function, written by the crate as source and loaded as a module: `(define (send-message channel text) (rg/intr host-call entry channel text))`. The wrapper has the real parameters, so a call with a wrong number of arguments fails as for any procedure. A pure function's wrapper uses the pure form, so the compiler folds and merges its calls.
+- An error names the function, through step 0's flag. The entry in the first argument is a constant pair of the name and the number, such as `'(send-message . 17)`. The operation reads the number from it, so no call looks a function up by name.
+- The wrappers are compiled for each arena, unless the crate saves them once as an image.
+
+A pool of groups inside the VM was built first and taken out (`~/rgy/late-groups`): 64 groups and 512 operations in static cells, with an entry function for each place. A call cost 119 instructions against 57 for a declared operation, a binary that used it grew by 430 KB, and libraries of such groups would have needed the same machinery again.
 
 **Built (2026-12-06), calling and going on.** `Reply::CallThen { procedure, args, then, state }`. `then` is the number of the second operation in its group. The call is made in the outer loop, on a record of kind `Kind::Reply` (`vm/src/replies.rs`). The second operation gets the state and then the returned values as its arguments. Its reply can be any reply: a value, a call, a raise, a yield, a deferral, or another `CallThen`.
 
 - A fault of the second operation names the operation that the program called, and lists the values that the procedure returned. A wrong number of returned values is `value-count`.
 - A fault that happens when the host's answer returns to a record is now raised in the program. Before, `Machine::reply` and `Machine::resume` gave it to the host as a bare fault.
 - One call of the procedure and going on costs 1,810 instructions (`yield_bench each`).
-- Step 0's flag has no user left: errors inside the procedure are the procedure's own, and errors of the second operation are reported as above. Whether step 0 is still wanted is open.
 
-**Done when.** A test calls a procedure many times from a host function and goes on after each call, also when the procedure waits. A test registers functions under names that are made at run time, with one Rust function behind several names, and checks a call, an error message, and that the call is compiled to an intrinsic instruction.
+**Done when.** A test calls a procedure many times from a host function and goes on after each call, also when the procedure waits.
 
 ---
 

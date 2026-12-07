@@ -8,6 +8,9 @@
 //!
 //! The variants are `none` (the loop alone), `core`, `value` and `reply`. Two more defer each call to the host, which answers it:
 //! `defer` answers in the same step, and `defer-step` in the next step, as an async host does.
+//!
+//! With the environment variable `SLICES` set, the run prints the number of times that it paused and the time that it took. A run
+//! pauses after each slice of fuel.
 
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::vector::Vectors;
@@ -104,6 +107,8 @@ fn main() {
     let mut machine = arena.mutate(|mc| start(mc, countdown(&body)));
     let same_step = variant == "defer";
     let mut waiting = false;
+    let mut pauses = 0u64;
+    let started = std::time::Instant::now();
     while !arena
         .step(|mc| {
             let mut outcome = if waiting {
@@ -116,6 +121,7 @@ fn main() {
                     Outcome::Done(_) => return true,
                     Outcome::Paused => {
                         waiting = false;
+                        pauses += 1;
                         return false;
                     }
                     Outcome::Deferred(_) if same_step => outcome = machine.reply(mc, Value::TRUE).expect("reply"),
@@ -129,4 +135,8 @@ fn main() {
         })
         .expect("room")
     {}
+    if std::env::var_os("SLICES").is_some() {
+        let elapsed = started.elapsed();
+        eprintln!("{pauses} pauses in {elapsed:?}: {:.1} microseconds for each", elapsed.as_secs_f64() * 1e6 / pauses.max(1) as f64);
+    }
 }

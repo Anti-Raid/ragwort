@@ -52,6 +52,10 @@ bitflags::bitflags! {
         /// The result is a new object of a kind of the group's own, so no type predicate of the core holds for it. For example,
         /// `(pair? (make-weak x))` is `#f`. The operation must also be [`Traits::DISCARD`].
         const OWN_KIND = 1 << 11;
+        /// The operation runs for what its first argument names: a procedure, a symbol, or a pair whose first element is a symbol.
+        /// An error of the operation names that, and not the operation, and lists the other arguments. See [`Operation::First`](crate::failure::Operation::First). A
+        /// reply operation can have this flag too. It tells the compiler nothing.
+        const FOR_FIRST = 1 << 12;
     }
 }
 
@@ -158,6 +162,12 @@ impl IntrinsicOp {
     #[inline]
     pub const fn calls(&self) -> bool {
         matches!(self.run, IntrinsicFn::Reply(_))
+    }
+
+    /// Returns whether an error of the operation names what its first argument names. See [`Traits::FOR_FIRST`].
+    #[inline]
+    pub const fn runs_for_first(&self) -> bool {
+        self.traits.contains(Traits::FOR_FIRST)
     }
 
     /// Returns whether the flag `flag` holds. A reply operation has none.

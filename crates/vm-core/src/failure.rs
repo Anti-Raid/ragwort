@@ -11,15 +11,22 @@ use crate::{Fault, CoreIntrinsic};
 pub enum Operation {
     Core(CoreIntrinsic),
     Intrinsic(IntrinsicRef),
+    /// An operation ran for what its first argument names, and that is what failed. The first of the values of the condition is
+    /// that argument: a procedure, a symbol, or a pair whose first element is a symbol. The other values are the arguments that it
+    /// was given. See
+    /// [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST).
+    First,
 }
 
 impl Operation {
-    /// Returns the name programs call the operation by, such as `car`.
+    /// Returns the name programs call the operation by, such as `car`. [`Operation::First`] has none of its own: the first value
+    /// of the condition names it.
     #[inline]
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> Option<&'static str> {
         match self {
-            Operation::Core(intrinsic) => intrinsic.name(),
-            Operation::Intrinsic(intrinsic) => intrinsic.name(),
+            Operation::Core(intrinsic) => Some(intrinsic.name()),
+            Operation::Intrinsic(intrinsic) => Some(intrinsic.name()),
+            Operation::First => None,
         }
     }
 
@@ -28,6 +35,7 @@ impl Operation {
         match self {
             Operation::Core(intrinsic) => intrinsic.expected_arity(),
             Operation::Intrinsic(intrinsic) => Some(intrinsic.def().expected_arity()),
+            Operation::First => None,
         }
     }
 }

@@ -2,6 +2,7 @@
 //!
 //! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 
+mod cancel;
 mod debug;
 pub mod keyword;
 mod machine;
@@ -24,6 +25,7 @@ use ragwort_vm_state::{coroutine, prompts, segments};
 pub use segments::CHUNK;
 pub use ragwort_intrinsics::Run;
 pub use ragwort_vm_core::is_procedure;
-pub use machine::{Machine, Runs};
+pub use cancel::CancelToken;
+pub use machine::{Machine, Runs, SLICE};
 pub use ragwort_intrinsics::{STANDARD, Standard};
 pub use ragwort_vm_core::{MIN_SEGMENT, MakeRunner, Outcome, Runner, SEGMENT};
