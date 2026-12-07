@@ -150,3 +150,70 @@ fn a_name_that_starts_with_percent_is_private() {
     module_in(&mut arena, "named", "(provide (all-defined-out) %hidden) (define %hidden 3)").unwrap().unwrap();
     assert_eq!(module_in(&mut arena, "named-user", "(require named) %hidden"), Ok(Ok("3".into())));
 }
+
+#[test]
+fn names_required_for_syntax_are_for_transformers() {
+    let mut arena = with_lib();
+    fn eval(arena: &mut Arena, text: &str) -> String {
+        module_in(arena, "main", text).unwrap().unwrap()
+    }
+    fn error(arena: &mut Arena, text: &str) -> (ExpandErrorKind, String) {
+        match module_in(arena, "main", text) {
+            Err(Error::Expand(e)) => (e.kind, text[e.start as usize..e.end as usize].to_string()),
+            other => panic!("{text} expanded: {other:?}"),
+        }
+    }
+    let quadruple = "(define-syntax quadruple (lambda (stx) (syntax-case stx () ((_ n) (datum->syntax stx (twice (twice (syntax->datum #'n))))))))";
+    // A transformer, a `define-for-syntax` definition and a `let-syntax` transformer use the names.
+    assert_eq!(eval(&mut arena, &format!("(require (for-syntax lib)) {quadruple} (quadruple 3)")), "12");
+    assert_eq!(eval(&mut arena, "(require (for-syntax (only-in lib twice))) (define-for-syntax four (twice 2)) (let-syntax ((m (lambda (stx) (datum->syntax stx (twice four))))) (m))"), "8");
+    // Run-time code does not, also not the code of a macro's output.
+    assert_eq!(error(&mut arena, "(require (for-syntax lib)) (twice 2)"), (ForSyntax, "twice".into()));
+    assert_eq!(error(&mut arena, "(require (for-syntax lib)) (define (f) twice)"), (ForSyntax, "twice".into()));
+    assert_eq!(error(&mut arena, "(require (for-syntax lib)) (define-syntax m (lambda (stx) #'(twice 2))) (m)"), (ForSyntax, "twice".into()));
+    assert_eq!(error(&mut arena, "(require (for-syntax (prefix-in l: lib))) (l:twice 2)"), (ForSyntax, "l:twice".into()));
+    // A name that the module also requires plainly is for both, whichever comes first. A local variable of the same name is no import.
+    assert_eq!(eval(&mut arena, &format!("(require (for-syntax lib) lib) {quadruple} (list (quadruple 3) (twice 1))")), "(12 2)");
+    assert_eq!(eval(&mut arena, &format!("(require lib (for-syntax lib)) {quadruple} (list (quadruple 3) (twice 1))")), "(12 2)");
+    assert_eq!(eval(&mut arena, "(require (for-syntax lib) (only-in lib bump!)) (let ((twice 5)) (list twice (bump!)))"), "(5 1)");
+    assert_eq!(error(&mut arena, "(require (for-syntax lib) (only-in lib bump!)) (list (bump!) (twice 1))"), (ForSyntax, "twice".into()));
+    assert_eq!(error(&mut arena, "(require (for-syntax nowhere))"), (Resolve, "nowhere".into()));
+}
+
+#[test]
+fn compile_time_variables_are_shared_by_files_and_modules() {
+    let mut arena = arena();
+    // The second file of the module uses what the first one defines.
+    let first = "(define-for-syntax (twice x) (* 2 x)) (define-for-syntax count 100)";
+    let second = "(provide doubled next (for-syntax twice))
+                  (define-syntax doubled (lambda (stx) (syntax-case stx () ((_ n) (datum->syntax stx (twice (syntax->datum #'n)))))))
+                  (define-syntax next (lambda (stx) (set! count (+ count 1)) (datum->syntax stx count)))
+                  (list (doubled 4) (next))";
+    let value = arena.mutate(|mc| {
+        let symbols = Symbols::of(mc.root(0)).unwrap();
+        let libraries: Vec<Gc<Module>> = Pairs::new(mc).elements(mc.root(2)).map(|module| module.downcast::<Module>(mc).unwrap()).collect();
+        let sessions = [SyntaxSession::new(mc, first).unwrap(), SyntaxSession::new(mc, second).unwrap()];
+        let loaded = load(mc, symbols, "two", Some(&ragwort_printer_scheme::PRINTER), &[&sessions[0], &sessions[1]], &libraries, &mut Registry).unwrap();
+        run_and_register(mc, "two", loaded).unwrap()
+    });
+    assert_eq!(value, "(8 101)");
+    fn error(arena: &mut Arena, text: &str) -> (ExpandErrorKind, String) {
+        match module_in(arena, "main", text) {
+            Err(Error::Expand(e)) => (e.kind, text[e.start as usize..e.end as usize].to_string()),
+            other => panic!("{text} expanded: {other:?}"),
+        }
+    }
+    // A module that requires it gets a provided compile-time variable for its own transformers. The variable is one: the count goes on.
+    let quad = "(require two) (define-syntax quad (lambda (stx) (syntax-case stx () ((_ n) (datum->syntax stx (twice (twice (syntax->datum #'n))))))))
+                (list (quad 3) (next) (doubled 1))";
+    assert_eq!(module_in(&mut arena, "main", quad).unwrap().unwrap(), "(12 102 2)");
+    assert_eq!(error(&mut arena, "(require two) (twice 3)"), (ForSyntax, "twice".into()));
+    // Only the module that defines a compile-time variable assigns it, as with any other variable.
+    assert_eq!(error(&mut arena, "(require two) (define-syntax m (lambda (stx) (set! twice 1) stx))"), (Immutable, "twice".into()));
+    // `count` is not provided.
+    assert_eq!(error(&mut arena, "(require two) (define-syntax m (lambda (stx) (datum->syntax stx count))) (m)"), (Unbound, "count".into()));
+    // `all-defined-out` provides the compile-time variables too, so each input of a REPL sees those of the inputs before it.
+    module_in(&mut arena, "all", "(provide (all-defined-out)) (define-for-syntax (thrice x) (* 3 x)) (define plain 1)").unwrap().unwrap();
+    assert_eq!(module_in(&mut arena, "main", "(require all) (define-syntax m (lambda (stx) (datum->syntax stx (thrice 2)))) (list (m) plain)").unwrap().unwrap(), "(6 1)");
+    assert_eq!(error(&mut arena, "(provide (for-syntax (nested)))"), (BadSyntax, "(nested)".into()));
+}

@@ -58,12 +58,17 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
 
     /// Binds `id` to a new compile-time variable and returns its index. The variable holds void until
     /// [`Engine::set_compile_time`] gives it a value. So a definition can refer to itself and to the ones bound with it.
-    pub fn compile_time_variable(&mut self, id: Stx) -> Result<u32, ExpandError> {
-        let index = u32::try_from(self.compile_vars.len()).map_err(|_| self.error(OutOfMemory, id))?;
-        let cell = objects::Box::new(self.mc, Value::VOID)?;
-        self.tree.scopes.charge(size_of::<Value<'gc>>())?;
-        self.compile_vars.push(Value::object(self.mc, cell));
+    ///
+    /// The module keeps a variable that the code names, so the module's other files can use it and the module can export it. `form`
+    /// is the index of the top-level form that defines it.
+    pub fn compile_time_variable(&mut self, id: Stx, form: u32) -> Result<u32, ExpandError> {
+        let cell = Value::object(self.mc, objects::Box::new(self.mc, Value::VOID)?);
+        let index = self.kept_compile_time(cell, false, id)?;
         self.bind(id, Binding::CompileTime(index))?;
+        if self.tree.scopes_of(id)? == self.top {
+            let name = self.tree.symbol(id).expect("only identifiers are bound").value(self.mc);
+            self.module.define_compile_time(name, form, cell).map_err(|error| self.module_error(error, id))?;
+        }
         Ok(index)
     }
 
@@ -79,8 +84,18 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         if !self.compile_time {
             return Err(self.error(ExpandErrorKind::ForSyntax, id));
         }
-        self.used_compile_var = true;
         Ok(Core::Quote(self.compile_vars[index as usize]))
+    }
+
+    /// Returns the box of compile-time variable `index` for the code of an assignment to `id`. Fails as
+    /// [`Engine::compile_time_box`] does, and with `Immutable` if another module defines the variable: only the module that
+    /// defines a variable assigns it.
+    pub fn compile_time_box_to_assign(&mut self, index: u32, id: Stx) -> Result<Core<'gc>, ExpandError> {
+        let cell = self.compile_time_box(index, id)?;
+        if self.compile_imported[index as usize] {
+            return Err(self.error(ExpandErrorKind::Immutable, id));
+        }
+        Ok(cell)
     }
 
     /// Expands `stx`, a use of the macro with index `macro_index`, by one step.

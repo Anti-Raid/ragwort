@@ -48,5 +48,8 @@ mod value;
 #[path = "tests/values.rs"]
 mod tests;
 
-pub use handle::{Bytevector, Coroutine, External, Keyword, Number, Other, Pair, Procedure, String, Struct, Symbol, Table, Vector, Weak};
+pub use handle::{
+    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, String, StringBuffer, StringBuilder, StringCursor,
+    Struct, StructType, Symbol, Syntax, Table, Vector, Weak, WeakRef,
+};
 pub use value::{Error, Value};

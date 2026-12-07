@@ -200,6 +200,9 @@ pub struct Export {
     /// Language tag if this export is a macro; `slot` then holds its transformer closure (not a runtime value).
     /// Only modules with a matching language tag can expand the macro.
     pub transformer: Option<u8>,
+    /// Whether this export is a compile-time variable, which `define-for-syntax` defines. `slot` then holds the variable's box, and
+    /// only code that runs during expansion can use the export.
+    pub for_syntax: bool,
 }
 
 /// Field descriptor of an exported struct type. Private fields are accessible via `p.x` only within the defining module.
@@ -1391,6 +1394,8 @@ enum Provided<'gc> {
     Matching(u32),
     /// Exports macro transformer `(slot, language_tag)`.
     Macro(u32, u8),
+    /// Exports the compile-time variable whose box is in the slot.
+    CompileTime(u32),
     /// Re-exports `Import` via holder module slot `.1`.
     Forward(Import<'gc>, u32),
 }
@@ -1747,6 +1752,11 @@ pub struct ModuleBuilder<'gc> {
     referenced: Vec<Value<'gc>>,
     /// Unnamed slots referenced by quoted syntax (see [`ModuleBuilder::refer_slot`]).
     referenced_slots: Vec<u32>,
+    /// The compile-time variables that the module binds by name, keyed by symbol bits: the slot of each and its box. The files of the
+    /// module share them, and the module can export them.
+    compile_vars: HashMap<u64, (u32, Value<'gc>)>,
+    /// Module bindings (symbol names or slot fixnums) that the quoted syntax of compile-time definitions refers to.
+    compile_refs: Vec<Value<'gc>>,
     locals: Locals<'gc>,
     module: Option<Gc<'gc, Module>>,
     /// Whether `assigned` is complete (see [`ModuleBuilder::settle`]).
@@ -1814,6 +1824,8 @@ impl<'gc> ModuleBuilder<'gc> {
             holders: Vec::new(),
             referenced: Vec::new(),
             referenced_slots: Vec::new(),
+            compile_vars: HashMap::default(),
+            compile_refs: Vec::new(),
             locals: Locals::default(),
             module: None,
             owner: None,
@@ -1955,6 +1967,30 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(slot)
     }
 
+    /// Declares the compile-time variable `name`, whose value is in the box `cell`, and returns its slot. A later definition of the
+    /// name replaces an earlier one.
+    pub fn define_compile_time(&mut self, name: Value<'gc>, form: u32, cell: Value<'gc>) -> Result<u32, ModuleError> {
+        let slot = self.define_private(name, form)?;
+        self.compile_vars.insert(name.to_bits(), (slot, cell));
+        Ok(slot)
+    }
+
+    /// Returns the slot of the compile-time variable `name`, if the module binds one by that name.
+    pub fn compile_time_named(&self, name: Value<'gc>) -> Option<u32> {
+        self.compile_vars.get(&name.to_bits()).map(|&(slot, _)| slot)
+    }
+
+    /// Returns the box of the compile-time variable in `slot`.
+    pub fn compile_time_at(&self, slot: u32) -> Option<Value<'gc>> {
+        self.compile_vars.values().find(|&&(held, _)| held == slot).map(|&(_, cell)| cell)
+    }
+
+    /// Records the module bindings that the quoted syntax of a compile-time definition refers to. [`ModuleBuilder::finish`] keeps
+    /// them if the module exports a macro or a compile-time variable, since the output of either can hold that syntax.
+    pub fn compile_refers(&mut self, to: Vec<Value<'gc>>) {
+        self.compile_refs.extend(to);
+    }
+
     /// Returns whether the module defines a named macro `name`.
     pub fn defines_macro(&self, name: Value<'gc>) -> bool {
         self.macros.contains_key(&name.to_bits())
@@ -2066,6 +2102,9 @@ impl<'gc> ModuleBuilder<'gc> {
         if let Some(&(slot, language)) = self.macros.get(&name.to_bits()) {
             return self.provide_as(external, Provided::Macro(slot, language));
         }
+        if let Some(&(slot, _)) = self.compile_vars.get(&name.to_bits()) {
+            return self.provide_as(external, Provided::CompileTime(slot));
+        }
         match self.binding(name) {
             Some(Binding::Slot(slot)) => self.provide_as(external, Provided::Variable(slot)),
             Some(Binding::Import(import)) => {
@@ -2162,7 +2201,10 @@ impl<'gc> ModuleBuilder<'gc> {
         let strings = Strings::new(mc);
         let public = self.names.iter().enumerate().filter(|&(slot, name)| match self.macros.get(&name.to_bits()) {
             Some(&(defined, _)) => defined as usize == slot,
-            None => matches!(self.bindings.get(&name.to_bits()), Some(&Binding::Slot(bound)) if bound as usize == slot),
+            None => {
+                let variable = matches!(self.bindings.get(&name.to_bits()), Some(&Binding::Slot(bound)) if bound as usize == slot);
+                variable || matches!(self.compile_vars.get(&name.to_bits()), Some(&(defined, _)) if defined as usize == slot)
+            }
         });
         for name in public.map(|(_, &name)| name).collect::<Vec<_>>() {
             let symbol = Symbol::of(name).expect("variables are named by symbols");
@@ -2414,12 +2456,18 @@ impl<'gc> ModuleBuilder<'gc> {
         for &slot in &self.referenced_slots {
             todo.push(Value::fixnum(i64::from(slot)).expect("slots are fixnums"));
         }
+        let mut expands = false;
         for &(_, provided) in &self.exports {
+            expands |= matches!(provided, Provided::Macro(..) | Provided::CompileTime(_));
             if let Provided::Macro(slot, _) = provided
                 && reached.macros.insert(slot)
             {
                 todo.extend(self.macro_refs.get(&slot).into_iter().flatten().copied());
             }
+        }
+        // A macro's transformer can call a compile-time procedure, so its output can hold the syntax that the procedure quotes.
+        if expands {
+            todo.extend(self.compile_refs.iter().copied());
         }
         let mut seen = HashSet::default();
         while let Some(key) = todo.pop() {
@@ -2459,7 +2507,7 @@ impl<'gc> ModuleBuilder<'gc> {
         } else {
             self.procedures.get(&slot).map(|(inline, _)| inline).or(self.inlines.get(&slot)).filter(|inline| inline.slots().all(|read| !self.assigned.contains(&read))).cloned()
         };
-        Export { slot, mutable, inline, core: None, structure: self.structs.get(&slot).cloned().map(Box::new), transformer: None }
+        Export { slot, mutable, inline, core: None, structure: self.structs.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false }
     }
 
     /// Builds an [`Export`] for `slot`, attaching its `core` export if it is an immutable keyword procedure.
@@ -2473,7 +2521,12 @@ impl<'gc> ModuleBuilder<'gc> {
 
     /// Builds a macro [`Export`] for transformer `slot` and `language` tag.
     fn transformer(slot: u32, language: u8) -> Export {
-        Export { slot, mutable: false, inline: None, core: None, structure: None, transformer: Some(language) }
+        Export { slot, mutable: false, inline: None, core: None, structure: None, transformer: Some(language), for_syntax: false }
+    }
+
+    /// Builds the [`Export`] of the compile-time variable whose box is in `slot`.
+    fn compile_time(slot: u32) -> Export {
+        Export { slot, mutable: false, inline: None, core: None, structure: None, transformer: None, for_syntax: true }
     }
 
     /// Returns the name of variable `slot` as text.
@@ -2498,12 +2551,20 @@ impl<'gc> ModuleBuilder<'gc> {
                 module.items(mc).set(mc, slot as usize, transformer);
             }
         }
+        for &(_, provided) in &self.exports {
+            if let Provided::CompileTime(slot) = provided
+                && let Some(cell) = self.compile_time_at(slot)
+            {
+                module.items(mc).set(mc, slot as usize, cell);
+            }
+        }
         let mut exports = HashMap::default();
         let mut forwards = HashMap::default();
         for &(ref name, provided) in &self.exports {
             let out = match provided {
                 Provided::Variable(slot) => self.variable(slot),
                 Provided::Macro(slot, language) => Self::transformer(slot, language),
+                Provided::CompileTime(slot) => Self::compile_time(slot),
                 Provided::Forward(import, holder) => {
                     forwards.insert(name.clone(), Forward { holder, name: import.name.into() });
                     continue;
@@ -2521,7 +2582,7 @@ impl<'gc> ModuleBuilder<'gc> {
         let mut locals: HashMap<Box<str>, Export> = HashMap::default();
         for &(ref external, provided) in &self.exports {
             let slot = match provided {
-                Provided::Variable(slot) | Provided::Macro(slot, _) => slot,
+                Provided::Variable(slot) | Provided::Macro(slot, _) | Provided::CompileTime(slot) => slot,
                 Provided::Matching(_) | Provided::Forward(..) => continue,
             };
             let internal = self.text(mc, slot);

@@ -137,7 +137,7 @@ fn tables_structs_procedures_and_coroutines_have_handle_types() {
     let coroutine = kept(&mut arena, "(make-coroutine (lambda () 1))");
     let condition = kept(&mut arena, "(guard (e [#t e]) (car 5))");
     let names = [&table, &instance, &procedure, &keyword_procedure, &coroutine, &condition].map(Value::type_name);
-    assert_eq!(names, ["table", "struct", "procedure", "procedure", "coroutine", "value"]);
+    assert_eq!(names, ["table", "struct", "procedure", "procedure", "coroutine", "error object"]);
     arena.set_evacuate_all(true);
     arena.collect();
     arena.mutate(|mc| {
@@ -225,4 +225,51 @@ fn a_weak_handle_gives_its_typed_handle_while_the_object_lives() {
     arena.collect();
     assert!(weak.upgrade().is_none() && copy.upgrade().is_none());
     assert_eq!((arena.handles(), arena.objects()), (0, 0));
+}
+
+#[test]
+fn the_other_kinds_of_a_program_have_handle_types_too() {
+    let mut arena = arena();
+    let cases = [
+        ("(box 1)", "box"),
+        ("(string-cursor-start \"a string that is longer than a value word\")", "string cursor"),
+        ("(make-string-builder)", "string builder"),
+        ("(make-string-buffer)", "string buffer"),
+        ("(make-continuation-prompt-tag)", "prompt tag"),
+        ("(default-continuation-prompt-tag)", "prompt tag"),
+        ("(guard (e (#t e)) (error \"boom\" 1))", "error object"),
+        ("(syntax (a b))", "syntax object"),
+        ("(struct point (x y)) (struct-type (point 1 2))", "struct type"),
+        ("(make-weak (cons 1 2))", "weak reference"),
+        ("(make-ephemeron-table)", "ephemeron table"),
+    ];
+    let mut values = Vec::new();
+    for (text, name) in cases {
+        let value = kept(&mut arena, text);
+        assert_eq!(value.type_name(), name, "{text}");
+        values.push(value);
+    }
+    // A cursor and the default tag are no objects.
+    assert!(matches!(values[1], Value::StringCursor(cursor) if cursor.offset() == 0));
+    arena.collect_minor();
+    arena.set_evacuate_all(true);
+    arena.collect();
+    arena.collect();
+    // Each value is still of its kind, and gives the same value back.
+    for (value, (text, name)) in values.iter().zip(cases) {
+        let again = arena.mutate(|mc| Value::from_gc(mc, value.to_gc(mc).unwrap()).unwrap());
+        assert_eq!((again.type_name(), &again), (name, value), "{text}");
+    }
+    arena.mutate(|mc| {
+        let Value::Box(boxed) = &values[0] else { panic!("a box") };
+        assert_eq!(ragwort_vm::objects::BoxFields::value(boxed.get(mc).unwrap(), mc).as_fixnum(), Some(1));
+        // A typed handle is only made of a value of its kind.
+        let pair = values[9].to_gc(mc).unwrap();
+        assert!(crate::WeakRef::of(mc, pair).unwrap().is_some());
+        assert!(crate::BoxRef::of(mc, pair).unwrap().is_none());
+        assert!(crate::PromptTag::of(mc, gc::Value::DEFAULT_TAG).unwrap().is_some());
+        assert!(crate::ErrorObject::of(mc, gc::Value::NULL).unwrap().is_none());
+    });
+    drop(values);
+    assert_eq!(arena.handles(), 0);
 }

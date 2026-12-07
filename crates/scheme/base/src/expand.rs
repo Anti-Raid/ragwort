@@ -50,6 +50,10 @@ pub enum Form {
     Require,
     Provide,
     DefineSyntax,
+    /// `(define-for-syntax name value)`: defines a variable for code that runs during expansion. See [`Expander::for_syntax`].
+    DefineForSyntax,
+    /// `(begin-for-syntax form ...)`: runs the forms during expansion. A `define` among them is a `define-for-syntax`.
+    BeginForSyntax,
     LetSyntax,
     LetrecSyntax,
     SyntaxCase,
@@ -122,7 +126,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 63] = [
+const KEYWORDS: [(&str, Keyword); 65] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -146,6 +150,8 @@ const KEYWORDS: [(&str, Keyword); 63] = [
     ("require", Keyword::Form(Form::Require)),
     ("provide", Keyword::Form(Form::Provide)),
     ("define-syntax", Keyword::Form(Form::DefineSyntax)),
+    ("define-for-syntax", Keyword::Form(Form::DefineForSyntax)),
+    ("begin-for-syntax", Keyword::Form(Form::BeginForSyntax)),
     ("let-syntax", Keyword::Form(Form::LetSyntax)),
     ("letrec-syntax", Keyword::Form(Form::LetrecSyntax)),
     ("syntax-case", Keyword::Form(Form::SyntaxCase)),
@@ -223,6 +229,8 @@ pub(crate) type Call<'a, 'gc> = ragwort_expander::Call<'a, 'gc, Expander<'a, 'gc
 enum Head {
     Define(Stx),
     DefineSyntax(Stx),
+    DefineForSyntax(Stx),
+    BeginForSyntax(Vec<Stx>),
     Require(Stx),
     Provide(Stx),
     Begin(Vec<Stx>),
@@ -258,6 +266,8 @@ pub struct Expander<'a, 'gc> {
     pub(crate) defining: Option<u32>,
     /// The local variables bound to the name of a value's kind, as by `(let ((kind (type-of x))) ...)`. See [`Expander::names_kind`].
     kinds: HashSet<Var>,
+    /// The names that the module requires only `for-syntax`, as the bits of their symbols. Run-time code can't use them.
+    for_syntax: HashSet<u64>,
     /// The names that [`Expander::check_kind_names`] looks for.
     kind_names: KindNames<'gc>,
 }
@@ -327,7 +337,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             compares: [engine.symbol("eq?")?, engine.symbol("eqv?")?, engine.symbol("equal?")?],
             members: [engine.symbol("memq")?, engine.symbol("memv")?, engine.symbol("member")?],
         };
-        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), kind_names })
+        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), for_syntax: HashSet::new(), kind_names })
     }
 
     /// Returns the module's builder, which other front ends use to add to the same module.
@@ -360,15 +370,23 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
                     self.bind_macro(id, macro_index, index)?;
                 }
+                Head::DefineForSyntax(form) => {
+                    let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
+                    self.for_syntax(vec![form], index)?;
+                }
+                Head::BeginForSyntax(forms) => {
+                    let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, node))?;
+                    self.for_syntax(forms, index)?;
+                }
                 Head::Require(form) => {
                     for spec in self.proper(form)?.into_iter().skip(1) {
-                        let parsed = self.require_spec(spec)?;
-                        let parts = parsed.imports(self.engine.mc, resolver, self.engine.module.name()).map_err(|error| match error {
-                            SpecError::Resolve(at) => self.error(ExpandErrorKind::Resolve, at),
-                            SpecError::NotProvided(at) => self.error(ExpandErrorKind::NotProvided, at),
-                        })?;
-                        for (module, imports) in parts {
-                            self.engine.module.require(self.engine.mc, self.engine.symbols, &module, imports).map_err(|error| self.module_error(error, spec))?;
+                        match self.for_syntax_specs(spec)? {
+                            Some(specs) => {
+                                for spec in specs {
+                                    self.require(spec, true, resolver)?;
+                                }
+                            }
+                            None => self.require(spec, false, resolver)?,
                         }
                     }
                 }
@@ -386,6 +404,90 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
                 Head::Expr(expr) => out.push(Top(TopForm::Expr(expr))),
             }
+        }
+        Ok(())
+    }
+
+    /// Runs `forms` during expansion: the forms of a `begin-for-syntax`, or one `define-for-syntax` form. A definition among them
+    /// defines a compile-time variable, which only a macro transformer and other compile-time code can use. Every name is bound
+    /// before any form runs, so the definitions can refer to each other. Then the forms run in order.
+    ///
+    /// ```text
+    /// (define-for-syntax (twice items) (map (lambda (item) (* 2 item)) items))
+    /// (define-syntax doubled
+    ///   (lambda (stx) (syntax-case stx () [(_ n ...) (datum->syntax stx (cons 'list (twice (syntax->datum #'(n ...)))))])))
+    /// ```
+    ///
+    /// The module keeps a compile-time variable that the code names. So the module's other files can use it, and a module that
+    /// requires it gets it as a compile-time variable. `index` is the index of the top-level form that holds `forms`.
+    fn for_syntax(&mut self, forms: Vec<Stx>, index: u32) -> Result<(), ExpandError> {
+        let mut queue = forms;
+        queue.reverse();
+        let mut items = Vec::new();
+        while let Some(form) = queue.pop() {
+            match self.head(form)? {
+                Head::Define(form) | Head::DefineForSyntax(form) => {
+                    let (id, value) = self.definition(form)?;
+                    items.push((Some(self.compile_time_variable(id, index)?), value, form));
+                }
+                Head::Begin(forms) | Head::BeginForSyntax(forms) => queue.extend(forms.into_iter().rev()),
+                Head::Expr(expr) => items.push((None, expr, expr)),
+                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+            }
+        }
+        for (variable, expr, form) in items {
+            let value = self.run_now(expr, form)?;
+            if let Some(variable) = variable {
+                self.set_compile_time(variable, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the specs of `spec`, if it is `(for-syntax spec ...)`.
+    fn for_syntax_specs(&mut self, spec: Stx) -> Result<Option<Vec<Stx>>, ExpandError> {
+        let Some(head) = self.engine.tree.first(spec)? else { return Ok(None) };
+        if !self.is_id(head) || self.text(head).as_deref() != Some("for-syntax") {
+            return Ok(None);
+        }
+        Ok(Some(after_head(self.proper(spec)?)))
+    }
+
+    /// Requires what `spec` names. A module is loaded once, and code of every phase sees it. So `for_syntax` only restricts the
+    /// names: run-time code that uses one is an error, unless the module also requires the name without `for-syntax`.
+    fn require(&mut self, spec: Stx, for_syntax: bool, resolver: &mut dyn Resolver<'gc>) -> Result<(), ExpandError> {
+        let parsed = self.require_spec(spec)?;
+        let parts = parsed.imports(self.engine.mc, resolver, self.engine.module.name()).map_err(|error| match error {
+            SpecError::Resolve(at) => self.error(ExpandErrorKind::Resolve, at),
+            SpecError::NotProvided(at) => self.error(ExpandErrorKind::NotProvided, at),
+        })?;
+        for (module, imports) in parts {
+            if for_syntax || !self.for_syntax.is_empty() {
+                for (name, import) in &imports.0 {
+                    let key = self.engine.symbol(name)?.value(self.engine.mc);
+                    if !for_syntax {
+                        self.for_syntax.remove(&key.to_bits());
+                        continue;
+                    }
+                    let plain = matches!(self.engine.module.binding(key), Some(module::Binding::Import(bound)) if bound == *import);
+                    if !plain {
+                        self.for_syntax.insert(key.to_bits());
+                    }
+                }
+            }
+            self.engine.module.require(self.engine.mc, self.engine.symbols, &module, imports).map_err(|error| self.module_error(error, spec))?;
+        }
+        Ok(())
+    }
+
+    /// Fails with `ForSyntax` if `id` names an import that the module requires only `for-syntax`, and the code runs at run time.
+    fn check_phase(&mut self, id: Stx) -> Result<(), ExpandError> {
+        if self.for_syntax.is_empty() || self.engine.compile_time {
+            return Ok(());
+        }
+        let Some(symbol) = self.engine.tree.symbol(id) else { return Ok(()) };
+        if self.for_syntax.contains(&symbol.value(self.engine.mc).to_bits()) && self.engine.names_import(id)? {
+            return Err(self.error(ExpandErrorKind::ForSyntax, id));
         }
         Ok(())
     }
@@ -463,6 +565,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         };
         match (word.as_deref(), args) {
             (Some("all-defined-out"), []) => self.engine.module.provide_all(self.engine.mc).map_err(|error| self.module_error(error, spec))?,
+            // A compile-time variable is provided by its name, as any definition is. This form says so, as in Racket.
+            (Some("for-syntax"), names) => {
+                for &name in names {
+                    if !self.is_id(name) {
+                        return Err(self.error(ExpandErrorKind::BadSyntax, name));
+                    }
+                    let symbol = self.engine.tree.symbol(name).expect("an identifier");
+                    let external = self.text(name).expect("an identifier");
+                    self.engine.module.provide(&external, symbol.value(self.engine.mc)).map_err(|error| self.module_error(error, name))?;
+                }
+            }
             (Some("all-var-defined-out"), []) => self.engine.module.provide_all_variables(self.engine.mc).map_err(|error| self.module_error(error, spec))?,
             (Some("all-from-out"), modules) => {
                 for &module in modules {
@@ -570,6 +683,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Keyword(Keyword::Macro(kind)) => self.transform(kind, form)?,
                 Binding::Keyword(Keyword::Form(Form::Define)) => return Ok(Head::Define(form)),
                 Binding::Keyword(Keyword::Form(Form::DefineSyntax)) => return Ok(Head::DefineSyntax(form)),
+                Binding::Keyword(Keyword::Form(Form::DefineForSyntax)) => return Ok(Head::DefineForSyntax(form)),
+                Binding::Keyword(Keyword::Form(Form::BeginForSyntax)) => return Ok(Head::BeginForSyntax(self.proper(form)?[1..].to_vec())),
                 Binding::Keyword(Keyword::Form(Form::Require)) => return Ok(Head::Require(form)),
                 Binding::Keyword(Keyword::Form(Form::Provide)) => return Ok(Head::Provide(form)),
                 Binding::Keyword(Keyword::Form(Form::Begin)) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
@@ -656,6 +771,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     fn compound(&mut self, stx: Stx, items: Vec<Stx>, tail: Option<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
         let Some(&head) = items.first() else { return Err(self.error(ExpandErrorKind::BadSyntax, stx)) };
         if self.is_id(head) {
+            self.check_phase(head)?;
             match self.resolve(head)? {
                 Binding::Keyword(Keyword::Form(form)) => return self.form(form, stx, items, tail),
                 Binding::Keyword(Keyword::Macro(kind)) => return Ok(Step::Tail(Call::Expr(self.transform(kind, stx)?))),
@@ -715,7 +831,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::Begin, &[_, ..]) => self.sequence(items[1..].to_vec()),
             (Form::Let, &[name, _, _, ..]) if self.is_id(name) => Ok(Step::Tail(Call::Expr(self.transform(Macro::NamedLet, stx)?))),
             (Form::Let | Form::Letrec, &[binds, ref body @ ..]) => self.binding(stx, binds, body.to_vec(), form == Form::Letrec),
-            (Form::DefineSyntax, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
+            (Form::DefineSyntax | Form::DefineForSyntax | Form::BeginForSyntax, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::LetSyntax | Form::LetrecSyntax, &[binds, ref body @ ..]) => self.let_syntax(stx, binds, body.to_vec(), form == Form::LetrecSyntax),
             (Form::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
             (Form::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
@@ -811,7 +927,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     fn reference(&mut self, id: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
+        self.check_phase(id)?;
         let place = match self.resolve(id)? {
+            Binding::CompileTime(index) => {
+                let cell = self.compile_time_box(index, id)?;
+                return Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::Unbox), vec![cell], self.position(id))));
+            }
             Binding::Local(var) => Place::Local(var),
             Binding::Slot(slot) => match self.engine.module.constant(slot, self.form) {
                 Some(value) => return Ok(Step::Done(Core::Quote(value))),
@@ -846,6 +967,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Binding::Slot(slot) => {
                 self.engine.module.assign(slot).map_err(|error| self.module_error(error, id))?;
                 self.engine.module.place(slot, self.form, self.defining)
+            }
+            Binding::CompileTime(index) => {
+                let cell = self.compile_time_box_to_assign(index, id)?;
+                return Self::expr(value, move |this, value| Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::SetBox), vec![cell, value], this.position(id)))));
             }
             Binding::Import(_) => return Err(self.error(ExpandErrorKind::Immutable, id)),
             Binding::Free => return Err(self.error(ExpandErrorKind::Unbound, id)),
@@ -986,7 +1111,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         this.scan(scan)
                     });
                 }
-                Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::Enum(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::BeginForSyntax(_) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::Begin(forms) => scan.queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => scan.items.push(Item::Expr(expr)),
             }

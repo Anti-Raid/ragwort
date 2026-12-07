@@ -47,6 +47,12 @@
 //! transformer can refer to the names that the module requires. It cannot refer to the module's
 //! own variables, because they are not defined yet when the transformer runs.
 //!
+//! `(define-for-syntax name value)` defines a variable for transformers, at the top level. `(begin-for-syntax form ...)` runs
+//! forms during expansion, and a `define` among them is such a definition. Run-time code cannot use these variables. A module is
+//! loaded once for code of every phase, so `(require (for-syntax spec))` requires as `(require spec)` does. But run-time code
+//! cannot use a name that the module requires only that way. The files of a module share its compile-time variables. A module
+//! provides one by name, or with `(provide (for-syntax name ...))`, and `all-defined-out` includes them.
+//!
 //! A module can provide a macro that it defines at the top level, and another Scheme module can require it. The names in the macro's
 //! output refer to the bindings of the module that defines the macro, whether or not that module provides them.
 //!

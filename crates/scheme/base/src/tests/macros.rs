@@ -195,3 +195,50 @@ fn macro_mistakes_point_at_themselves() {
     // A transformer that runs forever runs out of fuel.
     assert_eq!(error("(define-syntax spin (lambda (s) (let f () (f)))) (spin)"), (Transformer, "(spin)"));
 }
+
+#[test]
+fn compile_time_definitions_are_for_transformers() {
+    // A `define-for-syntax` procedure is one that transformers call. Several macros can share it.
+    let shared = "(define-for-syntax (twice items) (map (lambda (item) (* 2 item)) items))
+                  (define-syntax doubled (lambda (stx) (syntax-case stx () ((_ n ...) (datum->syntax stx (list 'quote (twice (syntax->datum #'(n ...)))))))))
+                  (define-syntax doubled-twice (lambda (stx) (syntax-case stx () ((_ n ...) (datum->syntax stx (list 'quote (twice (twice (syntax->datum #'(n ...))))))))))
+                  (list (doubled 1 2 3) (doubled-twice 1 2))";
+    assert_eq!(eval(shared), "((2 4 6) (4 8))");
+    // A compile-time variable can be assigned. The transformers of a load run in the order of their uses.
+    let counter = "(define-for-syntax count 10)
+                   (define-syntax next (lambda (stx) (set! count (+ count 1)) (datum->syntax stx count)))
+                   (list (next) (next) (let-syntax ((peek (lambda (stx) (datum->syntax stx count)))) (peek)))";
+    assert_eq!(eval(counter), "(11 12 12)");
+    // The definitions of a `begin-for-syntax` see each other, and its expressions run during expansion.
+    let group = "(begin-for-syntax
+                   (define (even-count? n) (if (= n 0) #t (odd-count? (- n 1))))
+                   (define (odd-count? n) (if (= n 0) #f (even-count? (- n 1))))
+                   (define seen 0)
+                   (set! seen (+ seen 5)))
+                 (define-syntax even-args? (lambda (stx) (syntax-case stx () ((_ a ...) (datum->syntax stx (even-count? (length (syntax->datum #'(a ...)))))))))
+                 (define-syntax seen-so-far (lambda (stx) (datum->syntax stx seen)))
+                 (list (even-args? a b) (even-args? a) (seen-so-far))";
+    assert_eq!(eval(group), "(#t #f 5)");
+    // A compile-time procedure can build the output with templates, and a later definition can use an earlier one.
+    let templates = "(define-for-syntax (pair-of stx) (syntax-case stx () ((_ a) #'(cons a a))))
+                     (define-for-syntax (nested stx) (pair-of stx))
+                     (define-syntax dup (lambda (stx) (nested stx)))
+                     (dup 4)";
+    assert_eq!(eval(templates), "(4 . 4)");
+}
+
+#[test]
+fn compile_time_bindings_do_not_exist_at_run_time() {
+    assert_eq!(error("(define-for-syntax (twice x) (* 2 x)) (twice 4)"), (ForSyntax, "twice"));
+    assert_eq!(error("(define-for-syntax count 0) (define (f) count)"), (ForSyntax, "count"));
+    assert_eq!(error("(define-for-syntax count 0) (set! count 1)"), (ForSyntax, "count"));
+    // A template that names a compile-time variable gives run-time code, which can't use it.
+    assert_eq!(error("(define-for-syntax (twice x) (* 2 x)) (define-syntax m (lambda (stx) #'(twice 4))) (m)"), (ForSyntax, "twice"));
+    // Compile-time code runs before the module's variables are defined, as a transformer does.
+    assert_eq!(error("(define base 1) (define-for-syntax (f) base)"), (Phase, "(define-for-syntax (f) base)"));
+    assert_eq!(error("(define-for-syntax (boom) (car 1)) (begin-for-syntax (boom))"), (Transformer, "(boom)"));
+    // The forms belong to the top level.
+    assert_eq!(error("(let () (define-for-syntax x 1) 2)"), (Definition, "(define-for-syntax x 1)"));
+    assert_eq!(error("(define (f) (begin-for-syntax (define x 1)) 2)"), (Definition, "(begin-for-syntax (define x 1))"));
+    assert_eq!(error("(begin-for-syntax (define-syntax m (lambda (stx) stx)))"), (Definition, "(define-syntax m (lambda (stx) stx))"));
+}

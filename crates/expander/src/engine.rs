@@ -64,6 +64,8 @@ pub(crate) enum Found<'gc, K> {
     Bound(Binding<'gc, K>),
     /// Macro defined in another file of this module (slot holding its transformer).
     ModuleMacro(u32),
+    /// Compile-time variable that another file of this module defines (slot holding its box).
+    ModuleCompileTime(u32),
 }
 
 /// Per-load macro expansion state; `K` is the front end's keyword type.
@@ -117,11 +119,12 @@ pub struct Engine<'a, 'gc, K> {
     pub compile_time: bool,
     /// The box of each compile-time variable. Code reads and assigns the variable through its box, which is a constant of the code.
     pub compile_vars: Vec<Value<'gc>>,
-    /// Module bindings that the quoted syntax of the compile-time definitions refers to. A macro that uses a compile-time variable
-    /// refers to all of them. See [`Engine::macro_refs`].
-    pub(crate) compile_refs: Vec<Value<'gc>>,
-    /// True if the code expanded since the flag was cleared uses a compile-time variable.
-    pub(crate) used_compile_var: bool,
+    /// Parallel to `compile_vars`: whether another module defines the variable. Such a variable can't be assigned, as any import.
+    pub(crate) compile_imported: Vec<bool>,
+    /// Cache mapping `slot` to `compile_vars` index for compile-time variables of other files of this module.
+    shared_vars: Map<u32, u32>,
+    /// Cache mapping `(module_bits, slot)` to `compile_vars` index for imported compile-time variables.
+    imported_vars: Map<(u64, u32), u32>,
     /// Lazily created VM runner reused across all macro transformers in this load.
     pub runner: Option<Box<dyn Runner>>,
     /// Factory for [`Engine::runner`].
@@ -249,8 +252,9 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             in_transformer: false,
             compile_time: false,
             compile_vars: Vec::new(),
-            compile_refs: Vec::new(),
-            used_compile_var: false,
+            compile_imported: Vec::new(),
+            shared_vars: Map::default(),
+            imported_vars: Map::default(),
             runner: None,
             make_runner,
             fuel: MACRO_FUEL,
@@ -461,7 +465,9 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         let origin = self.origin(id, set);
         match self.find(symbol, set, origin).map_err(|Ambiguous| self.error(ExpandErrorKind::Ambiguous, id))? {
             Found::Bound(Binding::Import(import)) if import.export.transformer.is_some() => Ok(Binding::Macro(self.imported_macro(import, id)?)),
+            Found::Bound(Binding::Import(import)) if import.export.for_syntax => Ok(Binding::CompileTime(self.imported_compile_time(import, id)?)),
             Found::ModuleMacro(slot) => Ok(Binding::Macro(self.module_macro(symbol, slot, id)?)),
+            Found::ModuleCompileTime(slot) => Ok(Binding::CompileTime(self.module_compile_time(slot, id)?)),
             Found::Bound(binding) => Ok(binding),
         }
     }
@@ -489,6 +495,43 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.macro_names.push(Some((self.module.name(), bound_as)));
         self.shared.insert(slot, macro_index);
         Ok(macro_index)
+    }
+
+    /// Returns the index in `compile_vars` of the compile-time variable that another file of this module keeps in `slot`.
+    fn module_compile_time(&mut self, slot: u32, at: Stx) -> Result<u32, ExpandError> {
+        if let Some(&index) = self.shared_vars.get(&slot) {
+            return Ok(index);
+        }
+        let Some(cell) = self.module.compile_time_at(slot) else { return Err(self.error(ExpandErrorKind::Unbound, at)) };
+        let index = self.kept_compile_time(cell, false, at)?;
+        self.shared_vars.insert(slot, index);
+        Ok(index)
+    }
+
+    /// Returns the index in `compile_vars` of the compile-time variable that `import` names.
+    fn imported_compile_time(&mut self, import: Import<'gc>, at: Stx) -> Result<u32, ExpandError> {
+        let mc = self.mc;
+        let imported_key = (Value::object(mc, import.module).to_bits(), import.export.slot);
+        if let Some(&index) = self.imported_vars.get(&imported_key) {
+            return Ok(index);
+        }
+        let items = import.module.items(mc);
+        if import.export.slot as usize >= items.len() {
+            return Err(self.error(ExpandErrorKind::Unbound, at));
+        }
+        let index = self.kept_compile_time(items.get(import.export.slot as usize), true, at)?;
+        self.imported_vars.insert(imported_key, index);
+        Ok(index)
+    }
+
+    /// Adds `cell`, the box of a compile-time variable, to `compile_vars`, and returns its index. `imported` says whether another
+    /// module defines the variable.
+    pub(crate) fn kept_compile_time(&mut self, cell: Value<'gc>, imported: bool, at: Stx) -> Result<u32, ExpandError> {
+        let index = u32::try_from(self.compile_vars.len()).map_err(|_| self.error(OutOfMemory, at))?;
+        self.tree.scopes.charge(size_of::<Value<'gc>>() + size_of::<(u64, u32, u32)>())?;
+        self.compile_vars.push(cell);
+        self.compile_imported.push(imported);
+        Ok(index)
     }
 
     /// Returns whether `id` carries `TOP` (originated from this module's source or its own macros).
@@ -619,6 +662,9 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         if own && !base && let Some(slot) = self.module.macro_named(symbol.value(self.mc)) {
             return Ok(Found::ModuleMacro(slot));
         }
+        if own && !base && let Some(slot) = self.module.compile_time_named(symbol.value(self.mc)) {
+            return Ok(Found::ModuleCompileTime(slot));
+        }
         if own && !base && let Some(binding) = self.module.binding(symbol.value(self.mc)) {
             return Ok(Found::Bound(match binding {
                 module::Binding::Slot(slot) => Binding::Slot(slot),
@@ -632,6 +678,19 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             return Ok(Found::Bound(Binding::Import(import)));
         }
         Ok(Found::Bound(Binding::Free))
+    }
+
+    /// Returns whether `id` refers to an import of the module by its name. It does not if a binding in the code shadows the name, or
+    /// if `id` comes from the expansion of another module's macro.
+    pub fn names_import(&mut self, id: Stx) -> Result<bool, ExpandError> {
+        let symbol = self.tree.symbol(id).expect("only identifiers resolve");
+        let set = self.tree.scopes_of(id)?;
+        let shadowed = self.bindings.resolve(&self.tree.scopes, key(symbol, self.mc), set).map_err(|Ambiguous| self.error(ExpandErrorKind::Ambiguous, id))?;
+        if shadowed.is_some() || !self.tree.scopes.contains(set, TOP) || self.tree.scopes.contains(set, BASE) || self.tree.scopes.contains(set, CORE) {
+            return Ok(false);
+        }
+        let name = symbol.value(self.mc);
+        Ok(self.module.macro_named(name).is_none() && matches!(self.module.binding(name), Some(module::Binding::Import(_))))
     }
 
     pub fn bind(&mut self, id: Stx, binding: Binding<'gc, K>) -> Result<(), ExpandError> {

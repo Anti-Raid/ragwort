@@ -6,7 +6,10 @@ use ragwort_types::gc::{self, ForeignRoot, Mutation, OutOfMemory};
 use ragwort_types::num::{Nums, int};
 use ragwort_vm::kind::Kind;
 
-use crate::handle::{Bytevector, Coroutine, External, Keyword, Number, Other, Pair, Procedure, String, Struct, Symbol, Table, Vector};
+use crate::handle::{
+    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, String, StringBuffer, StringBuilder, StringCursor,
+    Struct, StructType, Symbol, Syntax, Table, Vector, WeakRef,
+};
 
 /// The error of a conversion to a value of the arena.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,7 +79,20 @@ pub enum Value {
     Procedure(Procedure),
     Coroutine(Coroutine),
     External(External),
-    /// A value of any other kind, such as a string cursor, a condition or a syntax object.
+    Box(BoxRef),
+    /// A position in the text of a string. It is plain data.
+    StringCursor(StringCursor),
+    StringBuilder(StringBuilder),
+    StringBuffer(StringBuffer),
+    PromptTag(PromptTag),
+    /// An error object.
+    Error(ErrorObject),
+    Syntax(Syntax),
+    StructType(StructType),
+    /// A weak reference that a program made.
+    WeakRef(WeakRef),
+    EphemeronTable(EphemeronTable),
+    /// A value of any other kind: an object that the VM uses for itself. A program does not get one in normal use.
     Other(Other),
 }
 
@@ -118,18 +134,20 @@ impl Value {
             Kind::Procedure => Self::Procedure(Procedure::known(mc, value)?),
             Kind::Coroutine => Self::Coroutine(Coroutine::known(mc, value)?),
             Kind::External => Self::External(External::known(mc, value)?),
-            // The kinds that have no variant of their own.
-            Kind::Box
-            | Kind::StringCursor
-            | Kind::StringBuilder
-            | Kind::StringBuffer
-            | Kind::PromptTag
-            | Kind::Error
-            | Kind::Syntax
-            | Kind::StructType
-            | Kind::Weak
-            | Kind::EphemeronTable
-            | Kind::Object => Self::Other(Other::known(mc, value)?),
+            Kind::Box => Self::Box(BoxRef::known(mc, value)?),
+            Kind::StringCursor => match StringCursor::of(value) {
+                Some(cursor) => Self::StringCursor(cursor),
+                None => Self::Other(Other::known(mc, value)?),
+            },
+            Kind::StringBuilder => Self::StringBuilder(StringBuilder::known(mc, value)?),
+            Kind::StringBuffer => Self::StringBuffer(StringBuffer::known(mc, value)?),
+            Kind::PromptTag => Self::PromptTag(PromptTag::known(mc, value)?),
+            Kind::Error => Self::Error(ErrorObject::known(mc, value)?),
+            Kind::Syntax => Self::Syntax(Syntax::known(mc, value)?),
+            Kind::StructType => Self::StructType(StructType::known(mc, value)?),
+            Kind::Weak => Self::WeakRef(WeakRef::known(mc, value)?),
+            Kind::EphemeronTable => Self::EphemeronTable(EphemeronTable::known(mc, value)?),
+            Kind::Object => Self::Other(Other::known(mc, value)?),
         })
     }
 
@@ -184,6 +202,16 @@ impl Value {
             Self::Procedure(procedure) => procedure.value(mc)?,
             Self::Coroutine(coroutine) => coroutine.value(mc)?,
             Self::External(external) => external.value(mc)?,
+            Self::Box(boxed) => boxed.value(mc)?,
+            Self::StringCursor(cursor) => cursor.value(),
+            Self::StringBuilder(builder) => builder.value(mc)?,
+            Self::StringBuffer(buffer) => buffer.value(mc)?,
+            Self::PromptTag(tag) => tag.value(mc)?,
+            Self::Error(error) => error.value(mc)?,
+            Self::Syntax(syntax) => syntax.value(mc)?,
+            Self::StructType(kind) => kind.value(mc)?,
+            Self::WeakRef(weak) => weak.value(mc)?,
+            Self::EphemeronTable(table) => table.value(mc)?,
             Self::Other(other) => other.value(mc)?,
         })
     }
@@ -211,6 +239,16 @@ impl Value {
             Self::Procedure(_) => "procedure",
             Self::Coroutine(_) => "coroutine",
             Self::External(_) => "external value",
+            Self::Box(_) => "box",
+            Self::StringCursor(_) => "string cursor",
+            Self::StringBuilder(_) => "string builder",
+            Self::StringBuffer(_) => "string buffer",
+            Self::PromptTag(_) => "prompt tag",
+            Self::Error(_) => "error object",
+            Self::Syntax(_) => "syntax object",
+            Self::StructType(_) => "struct type",
+            Self::WeakRef(_) => "weak reference",
+            Self::EphemeronTable(_) => "ephemeron table",
             Self::Other(_) => "value",
         }
     }
@@ -244,5 +282,15 @@ from! {
     Procedure(Procedure),
     Coroutine(Coroutine),
     External(External),
+    Box(BoxRef),
+    StringCursor(StringCursor),
+    StringBuilder(StringBuilder),
+    StringBuffer(StringBuffer),
+    PromptTag(PromptTag),
+    Error(ErrorObject),
+    Syntax(Syntax),
+    StructType(StructType),
+    WeakRef(WeakRef),
+    EphemeronTable(EphemeronTable),
     Other(Other),
 }

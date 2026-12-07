@@ -10,7 +10,7 @@ use ragwort_types::num::Nums;
 use ragwort_types::string::{Str, Strings};
 use ragwort_types::table;
 use ragwort_types::vector::EveryVector;
-use ragwort_types::{pair, symbol};
+use ragwort_types::{pair, symbol, syntax};
 use ragwort_vm::objects;
 
 mod sealed {
@@ -126,8 +126,70 @@ handles! {
     /// A handle of a value of a host type.
     External: ExternalRef<'gc>, "external value", (_mc, value) { ExternalRef::of(value) }
 
+    /// A handle of a box.
+    BoxRef: Gc<'gc, objects::Box>, "box", (mc, value) { value.downcast::<objects::Box>(mc) }
+
+    /// A handle of a string builder.
+    StringBuilder: Gc<'gc, objects::StringBuilder>, "string builder", (mc, value) { value.downcast::<objects::StringBuilder>(mc) }
+
+    /// A handle of a string buffer.
+    StringBuffer: Gc<'gc, objects::StringBuffer>, "string buffer", (mc, value) { value.downcast::<objects::StringBuffer>(mc) }
+
+    /// A handle of a prompt tag: one that a program made, or the default tag.
+    PromptTag: gc::Value<'gc>, "prompt tag", (mc, value) { if value == gc::Value::DEFAULT_TAG || value.downcast::<objects::Tag>(mc).is_some() {
+        Some(value)
+    } else {
+        None
+    } }
+
+    /// A handle of an error object.
+    ErrorObject: Gc<'gc, objects::Condition>, "error object", (mc, value) { value.downcast::<objects::Condition>(mc) }
+
+    /// A handle of a syntax object.
+    Syntax: syntax::Syntax<'gc>, "syntax object", (_mc, value) { syntax::Syntax::of(value) }
+
+    /// A handle of a struct type.
+    StructType: Gc<'gc, objects::StructType>, "struct type", (mc, value) { value.downcast::<objects::StructType>(mc) }
+
+    /// A handle of a weak reference that a program made. It keeps the reference alive, not what the reference refers to. It is not a
+    /// [`Weak`], which is a handle that keeps nothing alive.
+    WeakRef: Gc<'gc, objects::WeakRef>, "weak reference", (mc, value) { value.downcast::<objects::WeakRef>(mc) }
+
+    /// A handle of an ephemeron table.
+    EphemeronTable: Gc<'gc, objects::EphemeronTable>, "ephemeron table", (mc, value) { value.downcast::<objects::EphemeronTable>(mc) }
+
     /// A handle of a value of any kind. [`Value`](crate::Value) uses it for the kinds that have no handle type of their own.
     Other: gc::Value<'gc>, "value", (_mc, value) { Some(value) }
+}
+
+/// A string cursor: a position in the text of a string. It is no object, so it is plain data.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StringCursor {
+    offset: usize,
+    text: u32,
+}
+
+impl StringCursor {
+    /// Returns `value` as a cursor, or `None` if `value` is of another kind.
+    pub fn of(value: gc::Value<'_>) -> Option<Self> {
+        let (offset, text) = value.as_cursor()?;
+        Some(Self { offset, text })
+    }
+
+    /// Returns the cursor as a value of an arena. It needs no step.
+    pub fn value<'gc>(self) -> gc::Value<'gc> {
+        gc::Value::cursor(self.offset, self.text).expect("the parts come from a cursor")
+    }
+
+    /// Returns the position, as a count of bytes from the start of the text.
+    pub fn offset(self) -> usize {
+        self.offset
+    }
+
+    /// Returns the hash of the text that the cursor is a position in. An operation refuses a cursor of another text by it.
+    pub fn text(self) -> u32 {
+        self.text
+    }
 }
 
 /// A handle that does not keep its value alive. `T` is the handle type that it was made of.

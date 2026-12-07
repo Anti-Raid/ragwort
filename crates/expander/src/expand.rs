@@ -79,16 +79,10 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         let outer = std::mem::take(&mut self.quoted);
         self.in_transformer = true;
         let outer_time = std::mem::replace(&mut self.compile_time, true);
-        let outer_used = std::mem::replace(&mut self.used_compile_var, false);
         let core = self.expand_now(expr);
         self.compile_time = outer_time;
-        let used = std::mem::replace(&mut self.used_compile_var, outer_used);
         self.in_transformer = false;
-        let mut refers_to = std::mem::replace(&mut self.quoted, outer);
-        // The macro's output can hold syntax that a compile-time procedure quoted.
-        if used {
-            refers_to.extend(self.compile_refs.iter().copied());
-        }
+        let refers_to = std::mem::replace(&mut self.quoted, outer);
         let macro_index = self.made_transformer(&core?, expr, form)?;
         self.macro_refs[macro_index as usize] = refers_to;
         Ok((id, macro_index))
@@ -104,7 +98,7 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         self.in_transformer = outer_transformer;
         self.compile_time = outer_time;
         let quoted = std::mem::replace(&mut self.quoted, outer);
-        self.compile_refs.extend(quoted);
+        self.module.compile_refers(quoted);
         self.run_core(&core?, expr, at)
     }
 

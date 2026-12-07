@@ -74,6 +74,20 @@ fn the_repl_keeps_what_each_input_defines() {
 }
 
 #[test]
+fn the_repl_keeps_the_compile_time_definitions_of_each_input() {
+    let mut program = Program::new(HEAP, Vec::new()).unwrap();
+    assert_eq!(eval(&mut program, "(define-for-syntax (twice x) (* 2 x))"), values(&[]));
+    assert_eq!(eval(&mut program, "(define-syntax doubled (lambda (stx) (syntax-case stx () ((_ n) (datum->syntax stx (twice (syntax->datum #'n)))))))"), values(&[]));
+    // The macro of the input that defines a compile-time variable assigns it. The value stays for the inputs after it.
+    assert_eq!(eval(&mut program, "(define-for-syntax count 0) (define-syntax next (lambda (stx) (set! count (+ count 1)) (datum->syntax stx count)))"), values(&[]));
+    assert_eq!(eval(&mut program, "(list (doubled 21) (next) (next))"), values(&["(42 1 2)"]));
+    assert_eq!(eval(&mut program, "(define-syntax seen (lambda (stx) (datum->syntax stx count))) (list (next) (seen))"), values(&["(3 3)"]));
+    // An input after it can't, as it can't assign any variable of an earlier input.
+    assert_eq!(eval(&mut program, "(define-syntax reset (lambda (stx) (set! count 0) stx))"), Err(vec!["<input>:1:42: cannot assign to imported binding".to_string()]));
+    assert_eq!(eval(&mut program, "(twice 1)"), Err(vec!["<input>:1:2: for-syntax binding used in runtime code".to_string()]));
+}
+
+#[test]
 fn an_input_is_whole_once_what_it_opens_is_closed() {
     let mut program = Program::new(HEAP, Vec::new()).unwrap();
     for (text, unfinished) in [("(define (f a)\n", true), ("(f \"a", true), ("#| note", true), ("(f 1) (g", true), ("(f 1)\n", false), ("x", false), ("", false), ("(f 1))", false)] {

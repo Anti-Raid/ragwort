@@ -135,7 +135,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         // A macro of another file of the module has the binding value of a name that the module binds.
         let binding = match self.find(symbol, set, origin) {
             Ok(Found::Bound(binding)) => binding,
-            Ok(Found::ModuleMacro(_)) => Binding::Free,
+            Ok(Found::ModuleMacro(_) | Found::ModuleCompileTime(_)) => Binding::Free,
             Err(_) => return Ok(None),
         };
         if let Some(origin) = origin
