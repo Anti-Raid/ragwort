@@ -228,6 +228,33 @@ fn a_weak_handle_gives_its_typed_handle_while_the_object_lives() {
 }
 
 #[test]
+fn a_weak_handle_is_made_of_a_value_without_a_strong_one() {
+    use crate::{Table, Weak};
+    let mut arena = Arena::new(1 << 20, 1);
+    // The pair is kept alive by root 0, not by a handle.
+    let (weak, short) = arena.mutate(|mc| {
+        let pair = ragwort_types::pair::Pairs::new(mc).cons(gc::Value::fixnum(9).unwrap(), gc::Value::NULL).unwrap().value(mc);
+        mc.set_root(0, pair);
+        // A value of another kind gives no weak handle of this kind.
+        assert!(Weak::<Table>::of(mc, pair).unwrap().is_none());
+        let short = ragwort_types::string::from_str(&Strings::new(mc), "abc").unwrap().value();
+        (Weak::<Pair>::of(mc, pair).unwrap().unwrap(), crate::String::weak_of(mc, short).unwrap().unwrap())
+    });
+    assert_eq!(arena.handles(), 0);
+    arena.set_evacuate_all(true);
+    arena.collect();
+    let pair = weak.upgrade().unwrap();
+    arena.mutate(|mc| assert_eq!(pair.get(mc).unwrap().head(mc).as_fixnum(), Some(9)));
+    drop(pair);
+    arena.mutate(|mc| mc.set_root(0, gc::Value::NULL));
+    arena.collect();
+    assert!(weak.upgrade().is_none());
+    // A value that is no object never dies.
+    assert!(short.upgrade().is_some());
+    assert_eq!((arena.handles(), arena.objects()), (0, 0));
+}
+
+#[test]
 fn the_other_kinds_of_a_program_have_handle_types_too() {
     let mut arena = arena();
     let cases = [

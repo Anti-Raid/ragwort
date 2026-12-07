@@ -274,6 +274,21 @@ pub struct WeakHandle {
 }
 
 impl WeakHandle {
+    /// Creates a weak handle of `value`. It takes a weak slot only, so nothing keeps the object alive on its account.
+    pub fn new<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Self, OutOfMemory> {
+        let (meta, word) = (mc.heap.m, value.to_bits());
+        if word & TAG != OBJECT {
+            return Ok(Self { table: None, word });
+        }
+        let table = &meta.rooted;
+        // Growing the table allocates outside the region and is subject to the arena budget.
+        if table.weak.free.borrow().is_empty() {
+            meta.budget.count_allocation()?;
+            meta.budget.ensure(size_of::<Cell<u64>>())?;
+        }
+        Ok(Self { table: Some(table.clone()), word: u64::from(table.weak.take(word)) })
+    }
+
     /// Upgrades to a strong [`Handle`] without needing a step, or returns `None` if collected.
     pub fn upgrade(&self) -> Option<Handle> {
         let Some(table) = &self.table else { return Some(Handle { table: None, word: self.word }) };

@@ -269,18 +269,38 @@ pub struct Expander<'a, 'gc> {
     /// The names that the module requires only `for-syntax`, as the bits of their symbols. Run-time code can't use them.
     for_syntax: HashSet<u64>,
     /// The names that [`Expander::check_kind_names`] looks for.
-    kind_names: KindNames<'gc>,
+    kind_names: KindNames,
 }
 
 /// The names of the prelude that a comparison with the name of a kind is written with.
-struct KindNames<'gc> {
+///
+/// Each is kept as a [`Named`], not as a symbol. So a module that names none of them adds no symbol to its arena.
+struct KindNames {
     /// The names of the modules scheme/core and scheme/list, which define them.
-    modules: [Value<'gc>; 2],
-    type_of: Symbol<'gc>,
+    modules: [Named; 2],
+    type_of: Named,
     /// `eq?`, `eqv?` and `equal?`, which compare with one name.
-    compares: [Symbol<'gc>; 3],
+    compares: [Named; 3],
     /// `memq`, `memv` and `member`, which look in a list of names.
-    members: [Symbol<'gc>; 3],
+    members: [Named; 3],
+}
+
+/// A name, with the hash that the arena's symbol of that name has.
+#[derive(Clone, Copy)]
+struct Named {
+    hash: u64,
+    text: &'static str,
+}
+
+impl Named {
+    fn new<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, text: &'static str) -> Self {
+        Self { hash: symbols.hash_of_str(mc, text), text }
+    }
+
+    /// Returns whether `symbol` has this name. The hash settles nearly every case, and the text is compared only if it matches.
+    fn is<'gc>(self, mc: &Mutation<'gc>, symbol: Symbol<'gc>) -> bool {
+        symbol.hash(mc) == self.hash && ragwort_types::string::chars(&Strings::new(mc), symbol.name(mc)).eq(self.text.chars())
+    }
 }
 
 impl<'a, 'gc> Deref for Expander<'a, 'gc> {
@@ -332,10 +352,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE, make_runner)?;
         engine.bind_internal("struct-ref", Keyword::Form(Form::StructRef))?;
         let kind_names = KindNames {
-            modules: [engine.symbol("scheme/core")?.value(mc), engine.symbol("scheme/list")?.value(mc)],
-            type_of: engine.symbol("type-of")?,
-            compares: [engine.symbol("eq?")?, engine.symbol("eqv?")?, engine.symbol("equal?")?],
-            members: [engine.symbol("memq")?, engine.symbol("memv")?, engine.symbol("member")?],
+            modules: [Named::new(mc, symbols, "scheme/core"), Named::new(mc, symbols, "scheme/list")],
+            type_of: Named::new(mc, symbols, "type-of"),
+            compares: [Named::new(mc, symbols, "eq?"), Named::new(mc, symbols, "eqv?"), Named::new(mc, symbols, "equal?")],
+            members: [Named::new(mc, symbols, "memq"), Named::new(mc, symbols, "memv"), Named::new(mc, symbols, "member")],
         };
         Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), for_syntax: HashSet::new(), kind_names })
     }
@@ -851,7 +871,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             return Ok(matches!(self.resolve(stx)?, Binding::Local(var) if self.kinds.contains(&var)));
         }
         let Some(head) = self.engine.tree.first(stx)? else { return Ok(false) };
-        if self.engine.tree.symbol(head) != Some(self.kind_names.type_of) {
+        let mc = self.engine.mc;
+        if !self.engine.tree.symbol(head).is_some_and(|symbol| self.kind_names.type_of.is(mc, symbol)) {
             return Ok(false);
         }
         let View::List(items, None) = self.engine.tree.view(stx)? else { return Ok(false) };
@@ -863,7 +884,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Returns whether `import` is a binding of scheme/core or scheme/list.
     fn is_core(&self, import: module::Import<'gc>) -> bool {
-        self.kind_names.modules.contains(&import.module.name(self.engine.mc))
+        let mc = self.engine.mc;
+        let Some(name) = Symbol::of(import.module.name(mc)) else { return false };
+        self.kind_names.modules.iter().any(|module| module.is(mc, name))
     }
 
     /// Warns about each name that the call `(head first second)` compares the name of a kind with and that names no kind. Such a
@@ -876,8 +899,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// and the same with `eqv?`, `equal?`, `memv` and `member`. `case` and `match` check their own names.
     fn check_kind_names(&mut self, head: Stx, import: module::Import<'gc>, first: Stx, second: Stx) -> Result<(), ExpandError> {
         let Some(name) = self.engine.tree.symbol(head) else { return Ok(()) };
-        let listed = self.kind_names.members.contains(&name);
-        if !listed && !self.kind_names.compares.contains(&name) {
+        let mc = self.engine.mc;
+        let listed = self.kind_names.members.iter().any(|member| member.is(mc, name));
+        if !listed && !self.kind_names.compares.iter().any(|compare| compare.is(mc, name)) {
             return Ok(());
         }
         if !self.is_core(import) {

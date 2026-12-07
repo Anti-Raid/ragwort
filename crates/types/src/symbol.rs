@@ -168,6 +168,12 @@ impl<'gc> Symbols<'gc> {
         self.0.seed(mc)
     }
 
+    /// Returns the hash that the interned symbol named `name` has in this arena, whether or not there is such a symbol. A caller
+    /// can look for a name by it without making the symbol.
+    pub fn hash_of_str(self, mc: &Mutation<'gc>, name: &str) -> u64 {
+        string::hash_str(name, self.seed(mc)) & !UNIQUE
+    }
+
     pub fn intern(self, strings: &Strings<'_, 'gc>, name: Str<'gc>) -> Result<Symbol<'gc>, Error> {
         string::intern(strings, &self.interner(strings), name).map(Symbol)
     }

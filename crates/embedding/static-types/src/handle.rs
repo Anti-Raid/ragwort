@@ -14,11 +14,14 @@ use ragwort_types::{pair, symbol, syntax};
 use ragwort_vm::objects;
 
 mod sealed {
-    use ragwort_types::gc::Handle;
+    use ragwort_types::gc::{Handle, Mutation, OutOfMemory, Value};
 
     /// Makes a handle type of a handle that is known to hold a value of the type's kind.
     pub trait Wrap: Sized {
         fn wrap(handle: Handle) -> Self;
+
+        /// Returns a weak handle of `value`, or `None` if `value` is of another kind.
+        fn weak_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Option<super::Weak<Self>>, OutOfMemory>;
     }
 }
 
@@ -75,11 +78,24 @@ macro_rules! handles {
             pub fn downgrade(&self) -> Weak<Self> {
                 Weak { handle: self.0.downgrade(), kind: PhantomData }
             }
+
+            /// Returns a weak handle of `value`, or `None` if `value` is of another kind. No handle that keeps the value alive is
+            /// made on the way.
+            pub fn weak_of<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Option<Weak<Self>>, OutOfMemory> {
+                if Self::view(mc, value).is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(Weak { handle: WeakHandle::new(mc, value)?, kind: PhantomData }))
+            }
         }
 
         impl sealed::Wrap for $name {
             fn wrap(handle: Handle) -> Self {
                 Self(handle)
+            }
+
+            fn weak_of<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Option<Weak<Self>>, OutOfMemory> {
+                $name::weak_of(mc, value)
             }
         }
     )*};
@@ -204,6 +220,14 @@ impl<T: sealed::Wrap> Weak<T> {
     /// Returns a handle that keeps the value alive, or `None` if the object has been freed. It needs no step.
     pub fn upgrade(&self) -> Option<T> {
         self.handle.upgrade().map(T::wrap)
+    }
+}
+
+impl<T: sealed::Wrap> Weak<T> {
+    /// Returns a weak handle of `value`, or `None` if `value` is not of the kind of `T`. It is `T::weak_of`, written from this side:
+    /// `Weak::<Table>::of(mc, value)`.
+    pub fn of<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Option<Self>, OutOfMemory> {
+        T::weak_of(mc, value)
     }
 }
 
