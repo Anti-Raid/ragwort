@@ -5,8 +5,8 @@
 //!
 //! - Level 0 of the running task is the request itself, as Luau's level 0 is `debug.info`. Its source is `"[native]"` and its line is -1.
 //! - Level 1 is the procedure that made the request. Each level after it is the procedure that called the one before.
-//! - A procedure that the compiler inlined is a level of its own, as in error tracebacks. It has no closure, so `f` and `a` give
-//!   `#nil` for it.
+//! - A procedure that the compiler inlined is a level of its own, as in error tracebacks. It has no closure, so `a` gives `#nil`
+//!   for it.
 //! - Level 0 of a coroutine that is not running is the procedure it is suspended in.
 //! - The levels stay in the task: its parked frames, its chain and the chains of its prompts. They do not go on into the task that
 //!   resumed it.
@@ -24,7 +24,9 @@
 //! - `l`: the line in progress at the level, or the line where the procedure is defined. It is -1 if it is unknown.
 //! - `n`: the procedure's name as a string, or `#nil` for an anonymous procedure and for top-level code.
 //! - `a`: two values, the number of parameters and whether the procedure takes any number of arguments after them.
-//! - `f`: the procedure, or `#nil` if there is none.
+//!
+//! Luau's `f`, the procedure itself, is left out on purpose. With it, code could take the procedures of its callers off the stack
+//! and call them, also the ones that a library does not export.
 //!
 //! A letter can appear once. Past the last level, each value is `#nil`. For example, `(debug-info 1 "sln")` returns the file, the
 //! line and the name of the procedure that called it.
@@ -158,18 +160,18 @@ fn level(value: Value<'_>) -> Result<usize, Fault> {
     usize::try_from(level).map_err(|_| Fault::OutOfRange)
 }
 
-/// Returns the letters of the string `options`. Each must be one of `s`, `l`, `n`, `a` and `f`, and appear once.
+/// Returns the letters of the string `options`. Each must be one of `s`, `l`, `n` and `a`, and appear once.
 fn letters<'gc>(mc: &Mutation<'gc>, options: Value<'gc>) -> Result<Vec<u8>, Fault> {
     let strings = Strings::new(mc);
     let options = strings.string(options).ok_or(Fault::WrongType)?;
     // A longer string repeats a letter. It is refused before it is copied.
-    if string::byte_len(&strings, options) > 5 {
+    if string::byte_len(&strings, options) > 4 {
         return Err(Fault::OutOfRange);
     }
     let text = string::to_string(&strings, options);
     let mut letters = Vec::with_capacity(text.len());
     for letter in text.bytes() {
-        if !b"slnaf".contains(&letter) || letters.contains(&letter) {
+        if !b"slna".contains(&letter) || letters.contains(&letter) {
             return Err(Fault::OutOfRange);
         }
         letters.push(letter);
@@ -306,7 +308,7 @@ fn describe<'gc>(mc: &Mutation<'gc>, level: Option<&Level<'gc>>, options: &[u8],
             (Some(Level::Code { entry, .. }), b'l') => values.push(line(report::place(mc, entry.source, entry.offset).1)),
             (Some(Level::Code { entry, .. }), b'n') => values.push(name(mc, entry.name)),
             (Some(Level::Code { closure, .. }), b'a') => arity(mc, *closure, values),
-            (Some(Level::Code { closure, .. }), _) => values.push(*closure),
+            (Some(Level::Code { .. }), _) => values.push(Value::NIL),
         }
     }
     Ok(())
@@ -333,7 +335,7 @@ fn procedure<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, options: &[u8], val
                 values.push(name(mc, symbol));
             }
             (_, b'a') => arity(mc, procedure, values),
-            (_, _) => values.push(procedure),
+            (_, _) => values.push(Value::NIL),
         }
     }
     Ok(())

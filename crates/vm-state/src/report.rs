@@ -53,7 +53,7 @@ pub enum Name<'gc> {
     Symbol(Symbol<'gc>),
 }
 
-/// Returns whether `value` is something that an operation can run for, as [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST) has
+/// Returns whether `value` is something that an operation can run for, as [`Traits::FOR_FIRST`](ragwort_vm_core::Traits::FOR_FIRST) has
 /// it: a procedure, a symbol, or a pair whose first element is a symbol. A host keeps what it needs in the rest of such a pair,
 /// for example the number of a function in a table of its own.
 pub fn runs_for<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
@@ -586,9 +586,16 @@ pub fn decode<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Raised<'gc> {
     }
 }
 
-/// Returns the name of the operation that raised `condition` as a symbol, or `#f` when the VM identified none.
+/// Returns the name of the operation that raised `condition` as a symbol, or `#f` when the VM identified none. For a call with a
+/// wrong number of arguments, it is the name of the procedure that was called.
 pub fn who<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Result<Value<'gc>, Fault> {
-    let operation = condition.failure(mc).and_then(|failure| failure.operation);
+    let Some(failure) = condition.failure(mc) else { return Ok(Value::FALSE) };
+    let operation = failure.operation;
+    // A call with a wrong number of arguments names no operation. Its first value is the procedure that was called.
+    if operation.is_none() && failure.fault == Fault::Arity {
+        let name = Pair::of(condition.irritants(mc)).and_then(|cell| procedure_name(mc, cell.head(mc)));
+        return Ok(name.map_or(Value::FALSE, |name| name.value(mc)));
+    }
     match subject(mc, operation, condition.irritants(mc)).0 {
         Some(Name::Operation(name)) => Ok(ragwort_types::symbol::Symbols::of_arena(mc)?.intern_str(&Strings::new(mc), name)?.value(mc)),
         Some(Name::Symbol(symbol)) => Ok(symbol.value(mc)),

@@ -78,6 +78,8 @@ const SYMBOLS: u8 = 3;
 const STRING: u8 = 4;
 /// An object of an image that was saved earlier. It is saved as the number of that image and the object's position in it.
 const IMPORT: u8 = 5;
+/// A symbol that is not interned. It is saved as its name, and loaded as a new symbol of that kind.
+const UNIQUE: u8 = 6;
 
 /// A kind of frozen value that can be saved.
 #[derive(Clone, Copy)]
@@ -313,7 +315,8 @@ impl<'gc> Saver<'_, 'gc> {
             }
             let ty = header & TYPE_BITS;
             let object = Value::from_bits(u64::from(index) << 32 | ty << 16 | OBJECT);
-            if let Some(symbol) = Symbol::of(object) {
+            // A symbol that is not interned is one object. It is saved below, after the objects of earlier images: it can be one of them.
+            if let Some(symbol) = Symbol::of(object).filter(|symbol| symbol.is_interned(self.mc)) {
                 table.u8(SYMBOL);
                 let name: String = chars(&Strings::new(self.mc), symbol.name(self.mc)).collect();
                 table.bytes(name.as_bytes());
@@ -332,6 +335,10 @@ impl<'gc> Saver<'_, 'gc> {
                 table.u32(image);
                 table.u32(place);
                 self.imports.push((image, place));
+            } else if let Some(symbol) = Symbol::of(object) {
+                table.u8(UNIQUE);
+                let name: String = chars(&Strings::new(self.mc), symbol.name(self.mc)).collect();
+                table.bytes(name.as_bytes());
             } else {
                 let desc = self.heap.desc(header).filter(|desc| desc.number.is_some()).ok_or(SaveError::Unnumbered)?;
                 table.u8(PLAIN);
@@ -567,6 +574,8 @@ impl Loader<'_> {
 enum Entry {
     Plain(&'static Desc, usize),
     Symbol,
+    /// A symbol that is not interned.
+    Unique,
     /// A keyword, with the position of its symbol.
     Keyword(u32),
     Symbols,
@@ -744,6 +753,10 @@ fn build<'gc>(mc: &Mutation<'gc>, moved: u64, frozen: &[u64], rest: &[u8], descs
             SYMBOL => {
                 let name = std::str::from_utf8(table.bytes()?).map_err(|_| Malformed)?;
                 (Entry::Symbol, index_of(symbols.intern_str(&strings, name)?.value(mc)))
+            }
+            UNIQUE => {
+                let name = std::str::from_utf8(table.bytes()?).map_err(|_| Malformed)?;
+                (Entry::Unique, index_of(symbols.unique_str(&strings, name)?.value(mc)))
             }
             STRING => {
                 let text = std::str::from_utf8(table.bytes()?).map_err(|_| Malformed)?;

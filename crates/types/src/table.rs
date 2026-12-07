@@ -2143,6 +2143,11 @@ impl HostKey {
         }
         let strings = Strings::new(mc);
         if let Some(symbol) = Symbol::of(key) {
+            // A host gets a symbol as its name, which stands for the interned symbol. A symbol that is not interned is one object, and
+            // no plain data stands for that.
+            if !symbol.is_interned(mc) {
+                return None;
+            }
             return Some(Self::Symbol(Text::copy(&strings, symbol.name(mc))));
         }
         if let Some(text) = strings.string(key) {

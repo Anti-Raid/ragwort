@@ -35,6 +35,11 @@
 //! - `#:constructor-name id` and `#:extra-constructor-name id`: also define `id` as a
 //!   constructor. The struct's own name stays a constructor either way.
 //! - `#:sealed`: the struct cannot be the supertype of another.
+//! - `#:fold-const`: an instance has no identity of its own. The compiler may then make a constant of a call of the constructor
+//!   whose arguments are all constants, and the call allocates nothing when it runs. Whether two such instances are `eq?` is
+//!   not specified: `(eq? (origin) (origin))` can be true or false for `(define (origin) (point 0 0))`. Without the option, every
+//!   call of a constructor gives a new instance. The struct must have no mutable field, its own or inherited, and cannot be
+//!   `#:identity-eq?`. A subtype does not inherit the option.
 //! - `#:transparent`: accepted and ignored, since every struct is already printed with its
 //!   fields.
 //!
@@ -143,10 +148,10 @@
 //! # Enums
 //!
 //! ```text
-//! (enum name variant ...)
+//! (enum name variant ... [#:fold-const])
 //! ```
 //!
-//! An enum is a type whose values are its variants. A variant is written as its name, or as
+//! An enum is a type whose values are its variants. `#:fold-const` is as for a struct, for every variant with fields. A variant is written as its name, or as
 //! `(name field ...)`. `(name)` with no fields is the same as `name`: a variant with one value.
 //! A variant's fields are immutable. Like `struct`, the form only goes at a module's top level.
 //!
@@ -290,11 +295,16 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
         self.distinct(&fields.iter().map(|field| field.id).collect::<Vec<_>>())?;
         let (mut constructors, mut flags) = (Vec::new(), TypeFlags::empty());
+        let mut fold = None;
         while let Some(option) = rest.next() {
             match self.keyword_name(option).as_deref() {
                 Some("mutable") => fields.iter_mut().for_each(|field| field.mutable = true),
                 Some("identity-eq?") => flags |= TypeFlags::IDENTITY,
                 Some("sealed") => flags |= TypeFlags::SEALED,
+                Some("fold-const") => {
+                    flags |= TypeFlags::FOLD_CONST;
+                    fold = Some(option);
+                }
                 Some("transparent") => {}
                 Some("constructor-name" | "extra-constructor-name") => {
                     let Some(id) = rest.next().filter(|&id| self.is_id(id)) else { return Err(self.error(BAD, option)) };
@@ -302,6 +312,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
                 _ => return Err(self.error(BAD, option)),
             }
+        }
+        // An instance that can change, or that is equal only to itself, has an identity. An inherited field is checked when the
+        // type is made.
+        if let Some(option) = fold
+            && (flags.contains(TypeFlags::IDENTITY) || fields.iter().any(|field| field.mutable))
+        {
+            return Err(self.error(BAD, option));
         }
         Ok(Form { name, parent, fields, constructors, flags })
     }
@@ -378,9 +395,19 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     pub(crate) fn declare_enum(&mut self, form: Stx, index: u32) -> Result<Declared, ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let items = self.proper(form)?;
-        let Some((&name, variants)) = items[1..].split_first().filter(|&(&name, variants)| self.is_id(name) && !variants.is_empty()) else {
+        let Some((&name, mut variants)) = items[1..].split_first().filter(|&(&name, _)| self.is_id(name)) else {
             return Err(self.error(BAD, form));
         };
+        // The option comes last.
+        let mut fold = false;
+        if let Some((&last, before)) = variants.split_last()
+            && self.keyword_name(last).as_deref() == Some("fold-const")
+        {
+            (fold, variants) = (true, before);
+        }
+        if variants.is_empty() {
+            return Err(self.error(BAD, form));
+        }
         let mut names = Vec::with_capacity(variants.len());
         let mut declared = Vec::with_capacity(variants.len());
         for &variant in variants {
@@ -399,7 +426,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             names.push(id);
         }
         self.distinct(&names)?;
-        let whole = structs::Enum { name: self.symbol_and_span(name), span: self.engine.tree.span(form), variants: declared };
+        let whole = structs::Enum { name: self.symbol_and_span(name), span: self.engine.tree.span(form), variants: declared, fold };
         let planned = whole.plan(self.engine.mc).map_err(|error| self.module_error(error, form))?;
         let mut slots = Vec::with_capacity(planned.parts.len());
         for (i, part) in planned.parts.iter().enumerate() {

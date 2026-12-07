@@ -75,6 +75,10 @@ bitflags::bitflags! {
         const SEALED = 1 << 1;
         /// Marks a variant of an enum. Only [`make_enum`] sets it.
         const VARIANT = 1 << 2;
+        /// An instance has no identity of its own, so the compiler may make one constant of a constructor call whose arguments are
+        /// constants. Each run of the call then gives the same object. The type has no mutable field and is not
+        /// [`TypeFlags::IDENTITY`]. Subtypes do not inherit the flag.
+        const FOLD_CONST = 1 << 3;
     }
 
     /// Configuration flags declared for an individual struct field.
@@ -137,7 +141,8 @@ fn fields_of<'gc>(mc: &Mutation<'gc>, above: Option<Gc<'gc, StructType>>, own: V
 /// - `parent`: An unsealed struct type descriptor to inherit from, or `#f` for a base type.
 /// - `fields`: A list of symbols specifying direct field names added by this type.
 /// - `field_flags`: A list of fixnum bitmasks representing the [`FieldFlags`] for each direct field.
-/// - `flags`: A fixnum bitmask representing the declared [`TypeFlags`]. Inherits `IDENTITY` if `parent` is an identity type.
+/// - `flags`: A fixnum bitmask representing the declared [`TypeFlags`]. Inherits `IDENTITY` if `parent` is an identity type. Fails
+///   for [`TypeFlags::FOLD_CONST`] on a type that is `IDENTITY` or has a mutable field, its own or inherited.
 /// - `owner`: The token of the declaring module, or `#f`. See [`field_named`].
 pub fn make_type<'gc>(
     mc: &Mutation<'gc>,
@@ -157,7 +162,7 @@ pub fn make_type<'gc>(
 
 /// Makes the types of an enum named `name`. `variants` holds each variant's name and the list of its field names. Returns the enum's type
 /// and the variants' types, in order. See [Enums](self#enums).
-pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'gc>, Value<'gc>)]) -> Result<(Gc<'gc, StructType>, Vec<Gc<'gc, StructType>>), Fault> {
+pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'gc>, Value<'gc>)], fold: bool) -> Result<(Gc<'gc, StructType>, Vec<Gc<'gc, StructType>>), Fault> {
     let base = type_with(mc, name, Value::FALSE, Value::NULL, Value::NULL, TypeFlags::empty(), Value::FALSE)?;
     let pairs = Pairs::new(mc);
     let mut made = Vec::with_capacity(variants.len());
@@ -165,7 +170,9 @@ pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'
     for (position, &(variant, fields)) in variants.iter().enumerate() {
         let count = pairs.list_len(fields).and_then(|count| usize::try_from(count).ok()).ok_or(Fault::WrongType)?;
         let immutable = pairs.list(&vec![Value::fixnum(0).expect("zero is a fixnum"); count])?;
-        let kind = type_with(mc, variant, Value::object(mc, base), fields, immutable, TypeFlags::SEALED | TypeFlags::VARIANT, Value::FALSE)?;
+        let mut flags = TypeFlags::SEALED | TypeFlags::VARIANT;
+        flags.set(TypeFlags::FOLD_CONST, fold);
+        let kind = type_with(mc, variant, Value::object(mc, base), fields, immutable, flags, Value::FALSE)?;
         let position = i64::try_from(position).ok().and_then(Value::fixnum).ok_or(Fault::OutOfRange)?;
         kind.set_variants(mc, position);
         made.push(kind);
@@ -225,11 +232,20 @@ fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fiel
     }
     flags |= above & TypeFlags::IDENTITY;
     let (names, field_flags, count) = fields_of(mc, parent, fields, field_flags)?;
-    let Some(parent) = parent else { return Ok(StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, 0, Value::VOID)?) };
-    let above = parent.items(mc);
-    let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, above.len() + 1, Value::object(mc, parent))?;
-    let supertypes = kind.items(mc);
-    (0..above.len()).for_each(|i| supertypes.set(mc, i, above.get(i)));
+    let kind = match parent {
+        None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, 0, Value::VOID)?,
+        Some(parent) => {
+            let above = parent.items(mc);
+            let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, above.len() + 1, Value::object(mc, parent))?;
+            let supertypes = kind.items(mc);
+            (0..above.len()).for_each(|i| supertypes.set(mc, i, above.get(i)));
+            kind
+        }
+    };
+    // An instance that can change, or that is equal only to itself, has an identity. Its type cannot give that up.
+    if flags.contains(TypeFlags::FOLD_CONST) && (flags.contains(TypeFlags::IDENTITY) || (0..kind.fields(mc) as usize).any(|index| is_mutable(mc, kind, index))) {
+        return Err(Fault::WrongType);
+    }
     Ok(kind)
 }
 

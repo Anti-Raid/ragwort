@@ -15,14 +15,16 @@ crate::gc::objects! {
     /// Every object type defined in this module. Strings and numbers are in their own groups.
     pub(crate) kind Data after crate::num::Numbers;
 
-    /// A symbol. `name` is a flat string, and `hash` is the hash of the name.
+    /// A symbol. `name` is a flat string, and `hash` is the hash of the name. For a symbol that is not interned, `hash` holds a mark
+    /// and the symbol's number. See [`crate::symbol::Symbols::unique`].
     pub(crate) struct Sym { name: Value, hash: u64 }
     /// The intern table. `seed` seeds its hashes. `table` holds the symbols and `keywords` holds the keywords, both weakly.
     /// `shapes` is the root of the arena's tree of table shapes: the shape with no keys. It is created when the first shape is.
     ///
     /// `strings` is the table of the interned strings, which it holds weakly. It is `None` until the first string object is made. See the string module.
     /// `used` is the number of slots of `strings` that have held a string since the array was made. A slot whose string has died still counts.
-    pub(crate) struct Interned { seed: u64, table: Member<TableHead>, keywords: Member<TableHead>, shapes: Member<TableShape>, strings: Member<InternSlots>, used: u64 }
+    /// `uniques` is the number of symbols that were made without being interned. Each of them has its count as its number.
+    pub(crate) struct Interned { seed: u64, table: Member<TableHead>, keywords: Member<TableHead>, shapes: Member<TableShape>, strings: Member<InternSlots>, used: u64, uniques: u64 }
     /// The slots of the table of interned strings. A slot holds a weak reference to a string object in its lower half and the string's hash in its upper half.
     pub(crate) struct InternSlots {} items Tagged
     /// A keyword, `#:name`. `symbol` is the symbol with the same name.

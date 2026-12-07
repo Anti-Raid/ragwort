@@ -993,6 +993,62 @@ fn structs_equal_only_to_themselves() {
 }
 
 #[test]
+fn gensym_makes_a_symbol_that_is_equal_only_to_itself() {
+    let text = "(define a (gensym)) (define b (gensym)) (define c (gensym \"tmp\")) (define d (gensym 'tmp))
+                (define u (string->uninterned-symbol \"id\"))
+                (define t (make-table))
+                (table-set! t u 1)
+                (table-set! t 'id 2)
+                (list (list (symbol? a) (eq? a a) (eq? a b) (equal? a b) (equal? (symbol->string a) (symbol->string b)))
+                      (list (string-prefix? (symbol->string a) \"g\") (string-prefix? (symbol->string c) \"tmp\") (string-prefix? (symbol->string d) \"tmp\") (eq? c d))
+                      (list u (eq? u 'id) (eq? u (string->uninterned-symbol \"id\")) (symbol->string u) (eq? (string->symbol (symbol->string u)) 'id))
+                      (list (symbol-interned? a) (symbol-interned? u) (symbol-interned? 'id) (symbol-interned? (string->symbol \"made\")))
+                      (list (table-ref t u) (table-ref t 'id) (table-ref t (string->uninterned-symbol \"id\"))))";
+    assert_eq!(eval(text), "((#t #t #f #f #f) (#t #t #t #f) (id #f #f \"id\" #t) (#f #f #t #t) (1 2 #f))");
+    assert_eq!(eval("(guard (e (#t (list (error-object-kind e) (error-object-who e)))) (gensym 5))"), "(wrong-type gensym)");
+    assert_eq!(eval("(guard (e (#t (error-object-kind e))) (symbol-interned? \"id\"))"), "wrong-type");
+}
+
+#[test]
+fn a_fold_const_struct_with_constant_fields_is_one_constant() {
+    // Each run of a constructor call gives a new instance, unless the type gives up identity and the arguments are constants. The
+    // procedures are assigned, so that no call of them is inlined: an inlined call is a constructor call of its own, with a
+    // constant of its own.
+    let assigned = "(define origin #f) (set! origin (lambda () (point 0 0))) (define at #f) (set! at (lambda (x) (point x 0)))";
+    let plain = format!("(struct point (x y)) {assigned} (list (eq? (origin) (origin)) (equal? (origin) (origin)))");
+    assert_eq!(eval(&plain), "(#f #t)");
+    let folded = format!(
+        "(struct point (x y) #:fold-const) {assigned}
+         (list (eq? (origin) (origin)) (origin) (point-y (origin)) (eq? (at 1) (at 1)) (equal? (at 1) (at 1)) (point? (origin)))"
+    );
+    assert_eq!(eval(&folded), "(#t #(struct:point 0 0) 0 #f #t #t)");
+    // A subtype does not inherit the option. It can declare it too.
+    let subtypes = "(struct point (x y) #:fold-const)
+                    (struct point3 point (z))
+                    (struct pixel point (colour) #:fold-const)
+                    (define deep #f) (set! deep (lambda () (point3 0 0 0)))
+                    (define red #f) (set! red (lambda () (pixel 0 0 'red)))
+                    (list (eq? (deep) (deep)) (eq? (red) (red)) (pixel-colour (red)) (point-x (red)))";
+    assert_eq!(eval(subtypes), "(#f #t red 0)");
+    // The variants of an enum with fields.
+    let variants = "(enum Option None (Some value) #:fold-const)
+                    (enum Fresh (Box value))
+                    (define one #f) (set! one (lambda () (Option:Some 1)))
+                    (define boxed #f) (set! boxed (lambda () (Fresh:Box 1)))
+                    (list (eq? (one) (one)) (Option:Some-value (one)) (eq? (boxed) (boxed)) (eq? Option:None Option:None))";
+    assert_eq!(eval(variants), "(#t 1 #f #t)");
+    // An instance that can change, or that is equal only to itself, has an identity.
+    assert_eq!(error("(struct cell (v) #:mutable #:fold-const)"), (BadSyntax, "#:fold-const"));
+    assert_eq!(error("(struct cell ((v #:mutable)) #:fold-const)"), (BadSyntax, "#:fold-const"));
+    assert_eq!(error("(struct token (v) #:fold-const #:identity-eq?)"), (BadSyntax, "#:fold-const"));
+    let inherited = "(struct cell (v) #:mutable) (struct named cell (name) #:fold-const)";
+    assert!(matches!(eval_in(&mut arena(), inherited), Err(Error::Expand(_))), "a mutable field is inherited");
+    let pinned = "(struct token (v) #:identity-eq?) (struct named token (name) #:fold-const)";
+    assert!(matches!(eval_in(&mut arena(), pinned), Err(Error::Expand(_))), "`#:identity-eq?` is inherited");
+    assert_eq!(error("(enum Option #:fold-const)"), (BadSyntax, "(enum Option #:fold-const)"));
+}
+
+#[test]
 fn struct_parts_are_the_forms_alone() {
     let account = "(struct account (id [balance #:mutable] owner))";
     // A macro cannot name `struct-ref`, the field read that `match` and `struct-copy` expand to. That holds even for an identifier with the scopes
@@ -3930,6 +3986,10 @@ fn scripts_read_which_operation_failed() {
     assert_eq!(eval("(guard (e (#t (error-object-who e))) (vector-ref (vector) 1))"), "vector-ref");
     assert_eq!(eval("(guard (e (#t (error-object-who e))) (error \"mine\"))"), "#f");
     assert_eq!(eval("(guard (e (#t (error-object-who e))) ((lambda (x) x)))"), "#f");
+    // A call with a wrong number of arguments names the procedure that was called.
+    let called = "(define (double x) (* x 2)) (define call #f) (set! call (lambda (f . a) (apply f a)))
+                  (guard (e (#t (list (error-object-kind e) (error-object-who e)))) (call double 1 2))";
+    assert_eq!(eval(called), "(arity double)");
     assert_eq!(uncaught("(error-object-who 'x)"), "#<error error-object-who: wrong type of argument x>");
 }
 
@@ -4198,21 +4258,23 @@ fn debug_info_reads_levels_as_luau_does() {
     let text = "(define call #f)
                 (set! call (lambda (f . a) (let ((r (apply f a))) r)))
                 (define (here) (let ((r (debug/info 1 \"l\"))) r))
-                (define (named) (call-with-values (lambda () (debug/info 2 \"nf\")) list))
+                (define (named) (call-with-values (lambda () (debug/info 2 \"na\")) list))
                 (define (user) (let ((r (named))) r))
                 (define (small-n) (debug/info 1 \"n\"))
-                (define (small-f) (debug/info 1 \"f\"))
-                (define (inlining) (list (let ((r (small-n))) r) (let ((r (small-f))) r)))
+                (define (inlining) (list (let ((r (small-n))) r)))
                 (define (caller) (let ((r (debug/info 2 \"n\"))) r))
                 (define (outer) (let ((r (call caller))) r))
                 (define (via-apply) (let ((r (apply debug/info (list 1 \"n\")))) r))
                 (define (via-value) (let* ((f debug/info) (r (f 1 \"n\"))) r))
                 (list (call here) (user) (call inlining) (outer) (call via-apply) (call via-value)
-                      (call-with-values (lambda () (debug/info 0 \"slnaf\")) list)
-                      (call-with-values (lambda () (debug/info 50 \"sanf\")) list))";
-    // `small-n` and `small-f` are inlined. Each is still a level, but it has no procedure.
-    let want = "(3 (\"named\" #<procedure named>) (\"small-n\" #nil) \"call\" \"via-apply\" \"via-value\" (\"[native]\" -1 \"info\" 0 #t #nil) (#nil #nil #nil #nil #nil))";
+                      (call-with-values (lambda () (debug/info 0 \"slna\")) list)
+                      (call-with-values (lambda () (debug/info 50 \"san\")) list))";
+    // `small-n` is inlined. It is still a level.
+    let want = "(3 (\"named\" 0 #f) (\"small-n\") \"call\" \"via-apply\" \"via-value\" (\"[native]\" -1 \"info\" 0 #t) (#nil #nil #nil #nil))";
     assert_eq!(eval(text), want);
+    // The procedure of a level is not given out: code could call the procedures of its callers with it.
+    assert_eq!(eval("(guard (e (#t (error-object-kind e))) (debug/info 1 \"f\"))"), "out-of-range");
+    assert_eq!(eval("(guard (e (#t (error-object-kind e))) (debug/info car \"nf\"))"), "out-of-range");
 }
 
 #[test]
@@ -4232,11 +4294,11 @@ fn debug_info_marks_tail_calls() {
 fn debug_info_describes_procedures() {
     let text = "(define (f a b . c) 0)
                 (define g (case-lambda ((a) 1) ((a b c) 3)))
-                (list (call-with-values (lambda () (debug/info f \"slnaf\")) list)
+                (list (call-with-values (lambda () (debug/info f \"slna\")) list)
                       (call-with-values (lambda () (debug/info (lambda (x) x) \"na\")) list)
                       (call-with-values (lambda () (debug/info g \"a\")) list)
                       (call-with-values (lambda () (debug/info car \"na\")) list))";
-    assert_eq!(eval(text), "((\"?\" 1 \"f\" 2 #t #<procedure f>) (#nil 1 #f) (3 #f) (\"car\" 1 #f))");
+    assert_eq!(eval(text), "((\"?\" 1 \"f\" 2 #t) (#nil 1 #f) (3 #f) (\"car\" 1 #f))");
 }
 
 #[test]

@@ -1834,6 +1834,21 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let res = self.variant_value(found)?;
                 Some(self.seq_all(self.out[made][1..].to_vec(), res))
             }
+            // A type that is declared `#:fold-const` gives its instances no identity. A constructor call whose arguments are all constants
+            // is then one constant, made here.
+            (CoreIntrinsic::MakeStruct, [kind, values @ ..]) => {
+                let kind = self.struct_type(*kind)?;
+                if !structs::type_flags(mc, kind).contains(structs::TypeFlags::FOLD_CONST) || values.len() != kind.fields(mc) as usize {
+                    return None;
+                }
+                let mut constants = Vec::with_capacity(values.len());
+                for &value in values {
+                    let Node::Quote(constant) = self.out[value] else { return None };
+                    constants.push(constant);
+                }
+                let made = structs::make(mc, kind, constants.into_iter()).ok()?;
+                Some(self.quote(Value::object(mc, made)))
+            }
             // `p.x` on a struct whose exact type is known reads the field by its index, as an accessor does. The struct rules then apply
             // to the read. The field is found as `dot-ref` finds it, with the site's owner. A field that is missing or cannot be set is
             // left to fail when the code runs.

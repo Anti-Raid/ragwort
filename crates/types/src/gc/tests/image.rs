@@ -447,6 +447,79 @@ fn read_keyed<'gc>(mc: &Mutation<'gc>, again: bool) {
     }
 }
 
+/// A symbol that is not interned is saved as a symbol of its own, and loaded as a new one. Every reference to it in the image is to
+/// that one object. It is not the interned symbol of its name, and not a symbol of that kind that the loading arena has.
+#[test]
+fn a_symbol_that_is_not_interned_stays_one_object_in_an_image() {
+    let bytes = Arena::new(1 << 22, 0)
+        .mutate(|mc| {
+            let (symbols, strings, pairs) = (Symbols::of_arena(mc).unwrap(), Strings::new(mc), Pairs::new(mc));
+            let unique = symbols.unique_str(&strings, "tag").unwrap().value(mc);
+            let other = symbols.unique_str(&strings, "tag").unwrap().value(mc);
+            let interned = symbols.intern_str(&strings, "tag").unwrap().value(mc);
+            save(mc, STAMP, &[pairs.list(&[unique, unique, other, interned]).unwrap()], &kinds())
+        })
+        .unwrap();
+    let mut arena = Arena::new(1 << 22, 0);
+    arena.mutate(|mc| {
+        let (symbols, strings, pairs) = (Symbols::of_arena(mc).unwrap(), Strings::new(mc), Pairs::new(mc));
+        let own = symbols.unique_str(&strings, "tag").unwrap();
+        let roots = load(mc, STAMP, &bytes, &descs(), &kinds(), &()).unwrap();
+        let items: Vec<Value> = pairs.elements(roots[0]).collect();
+        let interned = symbols.intern_str(&strings, "tag").unwrap();
+        assert_eq!((items.len(), items[0] == items[1], items[0] == items[2], items[3] == interned.value(mc)), (4, true, false, true));
+        let mut numbers = vec![own.unique_number(mc).unwrap()];
+        for &item in &items[..3] {
+            let symbol = Symbol::of(item).unwrap();
+            assert!(!symbol.is_interned(mc) && item != interned.value(mc) && item != own.value(mc));
+            assert_eq!(string::to_string(&strings, symbol.name(mc)), "tag");
+            numbers.push(symbol.unique_number(mc).unwrap());
+        }
+        // The two loaded symbols and the arena's own one have three numbers.
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!((numbers.len(), interned.is_interned(mc), interned.unique_number(mc)), (3, true, None));
+    });
+}
+
+/// A later image refers to a symbol that is not interned of an earlier image, as it refers to any object of it.
+#[test]
+fn a_later_image_refers_to_a_symbol_that_is_not_interned() {
+    let mut saving = Arena::new(1 << 22, 2);
+    let base = saving.mutate(|mc| {
+        let (symbols, strings, vectors) = (Symbols::of_arena(mc).unwrap(), Strings::new(mc), Vectors::new(mc));
+        let root = vectors.from_slice(&[symbols.unique_str(&strings, "shared").unwrap().value(mc)]).unwrap().value(mc);
+        mc.set_root(0, root);
+        let saved = save_linked(mc, STAMP, &[root], &kinds(), &Known::default()).unwrap();
+        mc.set_root(1, vectors.from_slice(&saved.objects).unwrap().value(mc));
+        saved.bytes
+    });
+    let (library, imports) = saving.mutate(|mc| {
+        let (symbols, strings, vectors) = (Symbols::of_arena(mc).unwrap(), Strings::new(mc), Vectors::new(mc));
+        let shared = vectors.vector(mc.root(0)).unwrap().get(mc, 0).unwrap();
+        let root = vectors.from_slice(&[shared, symbols.unique_str(&strings, "shared").unwrap().value(mc)]).unwrap().value(mc);
+        let mut known = Known::default();
+        let objects = vectors.vector(mc.root(1)).unwrap();
+        known.add(0, (0..objects.len(mc)).map(|at| objects.get(mc, at).unwrap()));
+        let saved = save_linked(mc, STAMP, &[root], &kinds(), &known).unwrap();
+        (saved.bytes, saved.imports)
+    });
+    assert_eq!(imports.len(), 1, "{imports:?}");
+    let templates = [Template::new(STAMP, &base, &kinds(), &()).unwrap(), Template::new(STAMP, &library, &kinds(), &()).unwrap()];
+    let exports = wanted(0, &[&imports]);
+    let mut arena = Arena::new(1 << 22, 0);
+    arena.mutate(|mc| {
+        let vectors = Vectors::new(mc);
+        let loaded = templates[0].load_linked(mc, &descs(), &[], &exports).unwrap();
+        let shared = vectors.vector(loaded.roots[0]).unwrap().get(mc, 0).unwrap();
+        let exported = crate::vector::ImmutableVector::of(vectors.immutable_from_slice(&loaded.exported).unwrap().value(mc)).unwrap();
+        let later = templates[1].load_linked(mc, &descs(), &[Some(Exports { places: &exports, objects: exported })], &[]).unwrap();
+        let held = vectors.vector(later.roots[0]).unwrap();
+        let (first, second) = (held.get(mc, 0).unwrap(), held.get(mc, 1).unwrap());
+        assert_eq!((first == shared, second == shared, Symbol::of(second).map(|symbol| symbol.is_interned(mc))), (true, false, Some(false)));
+    });
+}
+
 /// Returns the positions of image `image` that the given imports refer to, in ascending order and without repeats.
 fn wanted(image: u32, imports: &[&[(u32, u32)]]) -> Vec<u32> {
     let mut places: Vec<u32> = imports.iter().flat_map(|list| list.iter()).filter(|&&(from, _)| from == image).map(|&(_, place)| place).collect();

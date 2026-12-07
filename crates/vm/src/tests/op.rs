@@ -751,7 +751,7 @@ fn enums_are_sealed_types_of_sealed_variants() {
             ragwort_types::symbol::Symbols::of_arena(mc).unwrap().intern_str(&Strings::new(mc), name).unwrap().value(mc)
         }
         let value_field = pairs.list(&[symbol(mc, "value")]).unwrap();
-        let (option, made) = crate::structs::make_enum(mc, symbol(mc, "Option"), &[(symbol(mc, "None"), Value::NULL), (symbol(mc, "Some"), value_field)]).unwrap();
+        let (option, made) = crate::structs::make_enum(mc, symbol(mc, "Option"), &[(symbol(mc, "None"), Value::NULL), (symbol(mc, "Some"), value_field)], false).unwrap();
         let [none, some] = made[..] else { panic!("two variants") };
         assert_eq!(crate::structs::variants(mc, option), [none, some]);
         assert_eq!(crate::structs::variant_of(mc, some), Some((option, 1)));
@@ -765,7 +765,7 @@ fn enums_are_sealed_types_of_sealed_variants() {
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[one, option]), Ok(fix(1)));
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[none, option]), Ok(fix(0)));
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[fix(5), option]), Ok(Value::FALSE));
-        let (other, _) = crate::structs::make_enum(mc, symbol(mc, "Other"), &[(symbol(mc, "None"), Value::NULL)]).unwrap();
+        let (other, _) = crate::structs::make_enum(mc, symbol(mc, "Other"), &[(symbol(mc, "None"), Value::NULL)], false).unwrap();
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[none, Value::object(mc, other)]), Ok(Value::FALSE));
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[one, some]), Err(Fault::WrongType));
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[one, fix(1)]), Err(Fault::WrongType));

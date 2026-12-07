@@ -639,7 +639,15 @@ fn a_writable_external_table_changes_its_hosts_entries() {
         assert_eq!(table.set(mc, text(mc, "hits"), text(mc, "many")), Err(TableError::Refused));
         assert_eq!(table.set(mc, symbol(mc, "hits"), fix(1)), Err(TableError::Refused));
         assert_eq!(table.set(mc, Pairs::new(mc).list(&[fix(1)]).unwrap(), fix(1)), Err(TableError::Refused));
+        // A symbol that is not interned is one object. A host gets its keys as plain data, so it has no entry for such a symbol.
+        let unique = Symbols::of_arena(mc).unwrap().unique_str(&Strings::new(mc), "hits").unwrap().value(mc);
+        assert_eq!((table.set(mc, unique, fix(1)), table.get(mc, unique), table.has(mc, unique)), (Err(TableError::Refused), Ok(None), Ok(false)));
         assert_eq!((counts(mc, table), table.get(mc, text(mc, "hits"))), (vec![10, 2, 3], Ok(Some(fix(10)))));
+        // A table of the arena has it as a key of its own, beside the interned symbol of the same name.
+        let own = Tables::new(mc).make().unwrap();
+        own.set(mc, unique, fix(1)).unwrap();
+        own.set(mc, symbol(mc, "hits"), fix(2)).unwrap();
+        assert_eq!((own.len(mc), own.get(mc, unique), own.get(mc, symbol(mc, "hits"))), (2, Ok(Some(fix(1))), Ok(Some(fix(2)))));
         // Removing an entry removes it from the host and from the cache.
         assert_eq!((table.delete(mc, fix(404)), table.delete(mc, fix(404)), table.delete(mc, symbol(mc, "hits"))), (Ok(true), Ok(false), Ok(false)));
         assert_eq!((table.len(mc), table.get(mc, fix(404)), table.has(mc, fix(404)), entries(mc, table).len()), (2, Ok(None), Ok(false), 2));

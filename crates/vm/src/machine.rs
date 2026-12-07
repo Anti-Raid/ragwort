@@ -722,6 +722,10 @@ impl<'a, 'gc> Outer<'a, 'gc> {
 
     /// Raises each fault of `step` that is not fatal as a condition in the running task, also a fault of raising one. `blame` is the
     /// source of the first fault.
+    ///
+    /// It is inlined, because every exit from the instruction loop passes through it and a step is too large to pass in registers:
+    /// as a call it cost a host's resume of a coroutine 76 instructions.
+    #[inline(always)]
     fn raised(&mut self, mut step: Step<'gc>, mut blame: Blame<'gc>) -> Step<'gc> {
         while let Err(fault) = step
             && !fault.is_fatal()

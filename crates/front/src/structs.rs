@@ -279,6 +279,8 @@ pub struct Enum<'gc> {
     /// The span of the whole declaration.
     pub span: SyntaxSpan<'gc>,
     pub variants: Vec<Variant<'gc>>,
+    /// Whether the variants are declared `#:fold-const`. See [`TypeFlags::FOLD_CONST`].
+    pub fold: bool,
 }
 
 /// One variant of an [`Enum`]: its name as declared and its span, and the names of its fields (symbols). Its fields are immutable.
@@ -314,7 +316,7 @@ impl<'gc> Enum<'gc> {
             listed.push((symbol, pairs.list(&variant.fields)?));
             names.push(full);
         }
-        let (base, kinds) = structs::make_enum(mc, self.name.0, &listed).map_err(module_error)?;
+        let (base, kinds) = structs::make_enum(mc, self.name.0, &listed, self.fold).map_err(module_error)?;
         let own = vec![(Named::Own, Member::Type), (Named::Derived(format!("{name}?")), Member::Is)];
         let mut parts = vec![Planned { kind: Value::object(mc, base), fields: Vec::new(), sealed: true, unit: None, members: own }];
         for ((variant, kind), name) in self.variants.iter().zip(kinds).zip(names) {

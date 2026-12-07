@@ -1607,7 +1607,7 @@ fn an_enum_declares_its_type_and_its_variants() {
             let span = SyntaxSpan::default();
             let none = structs::Variant { name: (name(mc, symbols, "None"), span), fields: Vec::new() };
             let some = structs::Variant { name: (name(mc, symbols, "Some"), span), fields: vec![name(mc, symbols, "value")] };
-            structs::Enum { name: (name(mc, symbols, "Option"), span), span, variants: vec![none, some] }
+            structs::Enum { name: (name(mc, symbols, "Option"), span), span, variants: vec![none, some], fold: false }
         }
         let span = SyntaxSpan::default();
         // (provide (enum-out Option))

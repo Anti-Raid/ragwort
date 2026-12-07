@@ -551,6 +551,13 @@ ragwort_vm_core::group! {
         SymbolToString = value("symbol->string", 1),
         /// `(string->symbol s)`: interns string `s` and returns the corresponding canonical symbol.
         StringToSymbol = value("string->symbol", 1),
+        /// `(gensym [base])`: returns a new symbol that is not interned, so it is `eq?` to no other symbol. Its name is `base`, a
+        /// string or a symbol, and a number. Without `base` it starts with `g`.
+        Gensym = value("gensym", ragwort_vm_core::frame::between(0, 1), TRUTHY),
+        /// `(string->uninterned-symbol s)`: returns a new symbol named `s` that is not interned.
+        StringToUninternedSymbol = value("string->uninterned-symbol", 1, TRUTHY),
+        /// `(symbol-interned? symbol)`: whether `symbol` is the interned symbol of its name.
+        IsSymbolInterned = value("symbol-interned?", 1, FOLD),
         /// `(keyword->string k)`: returns the string name of keyword `k`, excluding its leading `#:`. 
         KeywordToString = value("keyword->string", 1),
         /// `(string->keyword s)`: constructs an interned keyword corresponding to identifier string
@@ -566,7 +573,7 @@ ragwort_vm_core::group! {
 fn run<'gc>(op: TextGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     match op {
         TextGroup::CharCiEq | TextGroup::CharCiGe | TextGroup::CharCiGt | TextGroup::CharCiLe | TextGroup::CharCiLt | TextGroup::CharDowncase | TextGroup::CharFoldcase | TextGroup::CharUpcase | TextGroup::DigitValue | TextGroup::IsCharAlphabetic | TextGroup::IsCharLowerCase | TextGroup::IsCharNumeric | TextGroup::IsCharUpperCase | TextGroup::IsCharWhitespace | TextGroup::IsStringContains | TextGroup::IsStringPrefix | TextGroup::IsStringSuffix | TextGroup::ListToString | TextGroup::MakeString | TextGroup::StringByteLength | TextGroup::StringByteRef | TextGroup::StringCiEq | TextGroup::StringCiGe | TextGroup::StringCiGt | TextGroup::StringCiLe | TextGroup::StringCiLt | TextGroup::StringCursorLt | TextGroup::StringCursorOffset | TextGroup::StringCursorPrev | TextGroup::StringCursorToIndex | TextGroup::StringDowncase | TextGroup::StringFind | TextGroup::StringFindCursor | TextGroup::StringFindLast | TextGroup::StringFindLastCursor | TextGroup::StringFoldcase | TextGroup::StringIndexToCursor | TextGroup::StringOffsetToCursor | TextGroup::StringReplace | TextGroup::StringSplit | TextGroup::StringToUtf8 | TextGroup::StringToVector | TextGroup::StringTrim | TextGroup::StringUpcase | TextGroup::Utf8ToString | TextGroup::VectorToString => run_text(op, cx.mc, operands, &mut *cx.fuel),
-        TextGroup::ExternalKind | TextGroup::KeywordToString | TextGroup::StringToKeyword | TextGroup::StringToSymbol | TextGroup::SymbolToString => run_names(op, cx.mc, operands, &mut *cx.fuel),
+        TextGroup::ExternalKind | TextGroup::KeywordToString | TextGroup::StringToKeyword | TextGroup::StringToSymbol | TextGroup::SymbolToString | TextGroup::Gensym | TextGroup::StringToUninternedSymbol | TextGroup::IsSymbolInterned => run_names(op, cx.mc, operands, &mut *cx.fuel),
         TextGroup::StringCursorEnd | TextGroup::StringCursorNext | TextGroup::StringCursorStart | TextGroup::StringRef => run_cursors(op, cx.mc, operands),
         TextGroup::StringLength | TextGroup::StringAppend | TextGroup::Substring | TextGroup::StringToList | TextGroup::StringEq | TextGroup::StringLt | TextGroup::StringGt | TextGroup::StringLe | TextGroup::StringGe | TextGroup::StringJoin | TextGroup::CharToInteger | TextGroup::IntegerToChar => run_root(op, cx.mc, operands, &mut *cx.fuel),
     }
@@ -847,6 +854,27 @@ fn run_names<'gc>(op: TextGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc
             let name = strings.string(operands.get(0)).ok_or(Fault::WrongType)?;
             made(mc, fuel, Symbols::of_arena(mc)?.intern(&strings, name)?.value(mc))
         }
+        TextGroup::StringToUninternedSymbol => {
+            let strings = Strings::new(mc);
+            let name = strings.string(operands.get(0)).ok_or(Fault::WrongType)?;
+            made(mc, fuel, Symbols::of_arena(mc)?.unique(&strings, name)?.value(mc))
+        }
+        TextGroup::Gensym => {
+            let strings = Strings::new(mc);
+            let symbols = Symbols::of_arena(mc)?;
+            // The name is joined in the arena. The base is a text of the program, of any length.
+            let base = if operands.count() == 0 {
+                string::from_str(&strings, "g")?
+            } else if let Some(symbol) = Symbol::of(operands.get(0)) {
+                symbol.name(mc)
+            } else {
+                strings.string(operands.get(0)).ok_or(Fault::WrongType)?
+            };
+            let number = string::from_str(&strings, &symbols.next_unique(mc).to_string())?;
+            let name = string::concat(&strings, base, number)?;
+            made(mc, fuel, symbols.unique(&strings, name)?.value(mc))
+        }
+        TextGroup::IsSymbolInterned => boolean(Symbol::of(operands.get(0)).ok_or(Fault::WrongType)?.is_interned(mc)),
         TextGroup::KeywordToString => Keyword::of(operands.get(0)).ok_or(Fault::WrongType)?.symbol(mc).name(mc).value(),
         TextGroup::StringToKeyword => {
             let strings = Strings::new(mc);
