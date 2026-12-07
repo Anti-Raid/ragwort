@@ -1,17 +1,13 @@
-//! A lexer that turns Scheme text into tokens. It does not need an arena.
+//! Arena-free R7RS Scheme lexer.
 //!
-//! The tokens are brackets, abbreviations, datum comments, dots and atoms, in the
-//! syntax of R7RS. Escapes in strings and `|`-quoted identifiers are decoded.
+//! Decodes string and `|`-quoted identifier escapes, skips `;` line comments and nested `#| |#`
+//! block comments, and applies `#!fold-case` / `#!no-fold-case` directives.
 //!
-//! - `;` line comments and nested `#| |#` block comments are skipped.
-//! - The `#!fold-case` and `#!no-fold-case` directives are skipped. After `#!fold-case`,
-//!   identifiers, keywords and character names are returned in lower case.
-//! - [`number`] parses number tokens. It works with any `ragwort-num` host.
-//! - `#~"` opens an interpolated string, such as `#~"hello {name}"`. The reader reads its text in pieces with [`Lexer::piece`], and the datum in
-//!   each `{}` as usual. In the text, `{{` and `}}` stand for one brace each.
+//! - [`number`] parses numeric tokens for any `ragwort-num` host.
+//! - `#~"` opens an interpolated string (e.g. `#~"hello {name}"`); text segments are read via
+//!   [`Lexer::piece`] with `{{`/`}}` as escaped braces, and holes are lexed normally.
 //!
-//! The lexer does not build data from the tokens and does not check that brackets match. The
-//! reader that consumes the tokens does both.
+//! Bracket matching and datum construction are handled by the reader.
 
 pub use ragwort_num::literal as number;
 
@@ -27,10 +23,10 @@ fn is_space(byte: u8) -> bool {
     byte < 64 && SPACES >> byte & 1 != 0
 }
 
-/// Lookup table of the bytes that end an identifier. See [`ends_name`].
+/// Lookup table of identifier-terminating bytes. See [`ends_name`].
 const ENDS_NAME: [bool; 256] = byte_set(b" \t\n\r\x0b\x0c()[]{}\"';`,|");
 
-/// Builds a lookup table that is true for each of `bytes`. A table is faster here than `matches!`. The loop is a `while` because `for` is not allowed in a `const fn`.
+/// Builds a byte lookup table (faster than `matches!`; uses `while` since `for` is disallowed in `const fn`).
 const fn byte_set(bytes: &[u8]) -> [bool; 256] {
     let mut set = [false; 256];
     let mut i = 0;
@@ -41,7 +37,7 @@ const fn byte_set(bytes: &[u8]) -> [bool; 256] {
     set
 }
 
-/// Returns whether `byte` ends an identifier. The bytes that do are whitespace, brackets, braces, `"`, `'`, `;`, a backquote, `,` and `|`.
+/// Returns `true` if `byte` terminates an identifier (whitespace, brackets, braces, quotes, `;`, `,`, or `|`).
 pub fn ends_name(byte: u8) -> bool {
     ENDS_NAME[byte as usize]
 }
@@ -52,11 +48,11 @@ pub enum Bracket {
     Round,
     /// `[` and `]`.
     Square,
-    /// `{` and `}`, around the keys and values of a table.
+    /// `{` and `}` (table literals).
     Curly,
 }
 
-/// An abbreviation prefix. The prefix and the datum after it stand for a two-element list: `'x` stands for `(quote x)`.
+/// Abbreviation prefix for a two-element list (e.g. `'x` -> `(quote x)`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Prefix {
     /// `'`
@@ -84,34 +80,33 @@ pub enum Token<'a> {
     OpenVector,
     /// `#u8(`, closed by `)`.
     OpenBytevector,
-    /// `#~"`, which opens an interpolated string. Its text is read with [`Lexer::piece`].
+    /// `#~"`, opening an interpolated string (text pieces are read via [`Lexer::piece`]).
     OpenInterpolation,
     Close(Bracket),
     Prefix(Prefix),
-    /// `#;`, which comments out the datum after it.
+    /// `#;`, commenting out the following datum.
     DatumComment,
-    /// A `.` on its own, before a list's tail.
+    /// Standalone `.` separating a dotted list tail.
     Dot,
     Boolean(bool),
-    /// `#nil`, which denotes the absence of a value.
+    /// `#nil` (absence of a value).
     Nil,
-    /// `#none`, a value that is present and means "none".
+    /// `#none` (explicit "none" value).
     NoneValue,
     Char(char),
     String(Cow<'a, str>),
     Identifier(Cow<'a, str>),
-    /// A name with dots inside it, such as `a.b.c`. The reader reads it as `(rg/dot a b c)`. See [`is_dotted`].
+    /// Dotted identifier such as `a.b.c`, read as `(rg/dot a b c)`. See [`is_dotted`].
     Dotted(Cow<'a, str>),
-    /// `#:name`, the keyword named `name`.
+    /// `#:name` keyword.
     Keyword(Cow<'a, str>),
-    /// A token that must be a number. It starts as only a number can (see [`starts_numeric`]), or with a radix or exactness prefix such as `#x`. The reader reports an error if the text is not a valid number.
+    /// Token that must parse as a number (starts numerically per [`starts_numeric`] or has a `#` radix/exactness prefix).
     Number(&'a str),
-    /// A token that is a number if `text` parses as one, as `+i` and `-inf.0` do. Otherwise it is
-    /// the identifier `name`, as `+inf.0x` is.
+    /// Ambiguous token parsed as a number if valid (e.g. `+i`, `-inf.0`), otherwise as identifier `name` (e.g. `+inf.0x`).
     NumberOr { text: &'a str, name: Cow<'a, str> },
 }
 
-/// A token and the byte range `start..end` of the text that it was read from.
+/// A token with its source byte range `start..end`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Lexeme<'a> {
     pub token: Token<'a>,
@@ -121,37 +116,36 @@ pub struct Lexeme<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// The text ended inside a string, a `|`-quoted identifier or a block comment. The error's
-    /// range is where that string, identifier or comment opened.
+    /// Input ended inside a string, `|`-quoted identifier, or block comment; range points to the opening delimiter.
     Unclosed,
-    /// The text used syntax that the lexer does not support: a brace, or a `#` form that the lexer does not know.
+    /// Unsupported syntax (e.g. an unrecognized `#` form).
     Unsupported,
-    /// A `#\` was followed by a name that is not a character name.
+    /// Unknown character name after `#\`.
     BadChar,
-    /// A backslash in a string or a `|`-quoted identifier did not start a valid escape.
+    /// Invalid backslash escape in a string or `|`-quoted identifier.
     BadEscape,
-    /// An interpolated string had a `}` that was not doubled and closed no hole.
+    /// Unmatched `}` inside an interpolated string.
     LoneBrace,
 }
 
-/// A piece of an interpolated string's text, read by [`Lexer::piece`].
+/// Text segment of an interpolated string, returned by [`Lexer::piece`].
 #[derive(Clone, PartialEq, Debug)]
 pub struct Piece<'a> {
-    /// The text, with escapes decoded and doubled braces made single.
+    /// Decoded text with escapes resolved and doubled braces collapsed.
     pub text: Cow<'a, str>,
     pub end: PieceEnd,
 }
 
-/// What ends a [`Piece`].
+/// Delimiter that terminated a [`Piece`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PieceEnd {
-    /// A `{`, which opens a hole. The datum in the hole comes next, then a `}`.
+    /// Opening `{` of an interpolation hole (followed by a datum and `}`).
     Hole,
-    /// The `"` that closes the string.
+    /// Closing `"` of the interpolated string.
     Close,
 }
 
-/// A lexical error: its kind, and the byte range `start..end` of the text where it occurred.
+/// Lexical error with its source byte range `start..end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LexError {
     pub kind: ErrorKind,
@@ -174,11 +168,11 @@ impl fmt::Display for LexError {
 
 impl std::error::Error for LexError {}
 
-/// Produces the tokens of a text one at a time. It is also an iterator over the tokens.
+/// Streaming Scheme lexer (also implements [`Iterator`]).
 pub struct Lexer<'a> {
     text: &'a str,
     at: usize,
-    /// Whether `#!fold-case` is in effect.
+    /// Whether `#!fold-case` is active.
     fold: bool,
 }
 
@@ -187,12 +181,12 @@ impl<'a> Lexer<'a> {
         Self { text, at: 0, fold: false }
     }
 
-    /// Returns the byte offset at which the search for the next token starts.
+    /// Returns the current byte offset in the input.
     pub fn position(&self) -> usize {
         self.at
     }
 
-    /// Skips the rest of the text, so the lexer returns no more tokens.
+    /// Advances to the end of the input so no further tokens are produced.
     pub fn finish(&mut self) {
         self.at = self.text.len();
     }
@@ -232,7 +226,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Returns the offset where the name that starts at `start` ends. That is the next delimiter, or the end of the text.
+    /// Returns the byte offset of the next delimiter after `start`, or end of input.
     #[inline]
     fn name_end(&self, start: usize) -> usize {
         let rest = &self.text.as_bytes()[start..];
@@ -256,7 +250,7 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// Skips a `#| |#` block comment, including the block comments nested in it.
+    /// Skips a nested `#| ... |#` block comment.
     fn block_comment(&mut self) -> Result<(), LexError> {
         let (bytes, start) = (self.text.as_bytes(), self.at);
         let (mut depth, mut at) = (0usize, start);
@@ -276,8 +270,7 @@ impl<'a> Lexer<'a> {
         Err(self.error(ErrorKind::Unclosed, start, start + 2))
     }
 
-    /// Returns the abbreviation that `byte` starts. `which` holds the prefixes for `'`, `` ` ``, `,` and `,@`,
-    /// in that order. For `,@`, the `@` is consumed too.
+    /// Consumes an abbreviation prefix (`'`, `` ` ``, `,`, or `,@`) mapped through `which`.
     fn prefix(&mut self, byte: u8, which: [Prefix; 4]) -> Prefix {
         match byte {
             b'\'' => which[0],
@@ -290,9 +283,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Lexes the token that begins with the `#` at `start`. The token is an abbreviation such as `#'`, the opening of a vector or
-    /// bytevector, a datum comment, a character, a keyword, a boolean, `#nil`, `#none`, or a
-    /// number with prefixes. Returns `None` for a directive, which produces no token.
+    /// Lexes a `#`-prefixed token starting at `start`, returning `None` for directives.
     fn hash(&mut self, start: usize) -> Result<Option<Token<'a>>, LexError> {
         let rest = &self.text.as_bytes()[self.at..];
         let (token, len) = match *rest {
@@ -312,7 +303,7 @@ impl<'a> Lexer<'a> {
         Ok(Some(token))
     }
 
-    /// Lexes a boolean, `#nil`, `#none`, a directive or a prefixed number that begins with the `#` at `start`. Returns `None` for a directive.
+    /// Lexes a `#`-prefixed literal, directive, or prefixed number starting at `start`, returning `None` for directives.
     fn hash_name(&mut self, start: usize) -> Result<Option<Token<'a>>, LexError> {
         self.at = self.name_end(self.at);
         let token = &self.text[start..self.at];
@@ -339,7 +330,7 @@ impl<'a> Lexer<'a> {
         Ok(Some(token))
     }
 
-    /// Lexes the `#:` keyword at `start`. The keyword's name is read as an identifier is, or it is quoted between `|`s.
+    /// Lexes a `#:` keyword starting at `start` (plain or `|`-quoted).
     fn keyword(&mut self, start: usize) -> Result<Token<'a>, LexError> {
         let from = start + 2;
         if self.text.as_bytes().get(from) == Some(&b'|') {
@@ -359,7 +350,7 @@ impl<'a> Lexer<'a> {
         Ok(Token::Keyword(folded))
     }
 
-    /// Lexes the `#\` character at `start`. The text after `#\` is a single character or a character name.
+    /// Lexes a `#\` character literal starting at `start`.
     fn character(&mut self, start: usize) -> Result<Token<'a>, LexError> {
         let from = start + 2;
         let Some(first) = self.text[from..].chars().next() else { return Err(self.error(ErrorKind::BadChar, start, from)) };
@@ -380,21 +371,17 @@ impl<'a> Lexer<'a> {
         character.map(Token::Char).ok_or(self.error(ErrorKind::BadChar, start, self.at))
     }
 
-    /// Returns the characters between the opening `quote` at `start` and the closing `quote`, with escapes decoded.
-    /// A string also allows line continuations. The result borrows from the text if the text has no escapes.
+    /// Lexes a `quote`-delimited string or `|`-quoted identifier starting at `start`, borrowing when unescaped.
     fn quoted(&mut self, start: usize, quote: char) -> Result<Cow<'a, str>, LexError> {
         Ok(self.text_until(start, quote, false)?.text)
     }
 
-    /// Reads the next piece of an interpolated string's text. It starts after the `#~"` or after the `}` of a hole. It ends at a `{` that opens a
-    /// hole, or at the closing `"`. Escapes are decoded as in a string, and `{{` and `}}` stand for one brace each. `start` is where the
-    /// string opened. An error that the string is unclosed points there.
+    /// Reads the next text segment of an interpolated string opened at `start`, stopping at `{` or closing `"`. Unclosed errors point to `start`.
     pub fn piece(&mut self, start: usize) -> Result<Piece<'a>, LexError> {
         self.text_until(start, '"', true)
     }
 
-    /// Reads quoted text up to the closing `quote`, as [`Lexer::quoted`] does. If `holes` is true, the text also ends at a `{` that opens a
-    /// hole, as [`Lexer::piece`] reads it.
+    /// Reads text up to closing `quote` (or an unescaped `{` when `holes` is true).
     fn text_until(&mut self, start: usize, quote: char, holes: bool) -> Result<Piece<'a>, LexError> {
         let text = self.text;
         let bytes = text.as_bytes();
@@ -411,7 +398,7 @@ impl<'a> Lexer<'a> {
                 return Ok(Piece { text: Cow::Borrowed(&text[from..from + length]), end });
             }
         }
-        // The error that the text is unclosed covers the opening: `"` or `|`, or the `#~"` of an interpolated string.
+        // Unclosed error span covers the opening delimiter (`"`, `|`, or `#~"`).
         let opening = if holes {
             3
         } else {
@@ -456,7 +443,7 @@ impl<'a> Lexer<'a> {
                             let character = u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32).filter(|_| semicolon.is_some());
                             out.push(character.ok_or(self.error(ErrorKind::BadEscape, at, to))?);
                         }
-                        // A line continuation is dropped: the backslash, the spaces and tabs after it, one line ending (\n, \r\n or \r), and the spaces and tabs after that.
+                        // Line continuation: drop backslash, trailing spaces/tabs, one newline, and leading spaces/tabs.
                         ' ' | '\t' | '\n' | '\r' if quote == '"' => {
                             let mut escape = escape;
                             while escape == ' ' || escape == '\t' {
@@ -482,15 +469,14 @@ impl<'a> Lexer<'a> {
         Ok(Piece { text: Cow::Owned(out), end: stop })
     }
 
-    /// Returns the token for the text from `start` to the lexer's position: a dot, an identifier or a number.
+    /// Classifies the atom spanning `start..self.at` as a dot, number, dotted name, or identifier.
     #[inline]
     fn atom(&self, start: usize) -> Token<'a> {
         let token = &self.text[start..self.at];
         if token == "." {
             return Token::Dot;
         }
-        // A token that starts as only a number can must be a number. A token that is `+i` or `-i`, or that starts
-        // with a signed infinity or NaN, might be an identifier instead, as `+inf.0x` is.
+        // Numerically prefixed tokens must be numbers; `±i`/`±inf.0`/`±nan.0` prefixes may fall back to identifiers.
         if starts_numeric(token) {
             return Token::Number(token);
         }
@@ -509,20 +495,19 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Returns whether the name `token` is read as a dot form: it has a `.` inside it, and no part around the dots is empty. So `a.b.c`
-/// is one, and `...`, `a.` and `.a` are names of their own. A name between `|`s is never one.
+/// Returns `true` if `token` is a dotted identifier with non-empty segments (e.g. `a.b.c`, not `...`, `a.`, or `.a`).
 #[inline]
 pub fn is_dotted(token: &str) -> bool {
     token.contains('.') && token.split('.').all(|part| !part.is_empty())
 }
 
-/// Returns whether `token` starts as only a number can: with a digit, optionally preceded by a sign, a `.`, or a sign and a `.`.
+/// Returns `true` if `token` starts unambiguously like a number (optional sign and/or `.` followed by a digit).
 #[inline]
 pub fn starts_numeric(token: &str) -> bool {
     matches!(token.as_bytes(), [b'0'..=b'9', ..] | [b'+' | b'-' | b'.', b'0'..=b'9', ..] | [b'+' | b'-', b'.', b'0'..=b'9', ..])
 }
 
-/// Returns whether `token` is `+i` or `-i`, or starts with a signed `inf.0` or `nan.0`. Such a token might be a number or an identifier.
+/// Returns `true` if `token` is `±i` or starts with `±inf.0` or `±nan.0` (potentially a number or identifier).
 #[inline]
 pub fn might_be_number(token: &str) -> bool {
     let after_sign = token.strip_prefix(['+', '-']).unwrap_or("");
@@ -532,7 +517,7 @@ pub fn might_be_number(token: &str) -> bool {
     after_sign.eq_ignore_ascii_case("i") || special(after_sign, "inf.0") || special(after_sign, "nan.0")
 }
 
-/// Returns the character that `name` denotes after `#\`. `name` is a character name such as `space`, or `x` or `u` followed by hex digits.
+/// Resolves a `#\` character name (e.g. `space`) or hex scalar (`x...` / `u...`).
 pub fn named_char(name: &str) -> Option<char> {
     match name {
         "alarm" => Some('\x07'),

@@ -637,7 +637,7 @@ fn counted<'gc>(cx: &mut Context<'_, 'gc>, counter: u8, step: i8) -> Result<Valu
 #[inline(always)]
 fn switch(cx: &mut Context<'_, '_>, pc: &mut usize, picked: usize) -> Result<bool, Fault> {
     let entry = pc.checked_add(picked).ok_or(Fault::Malformed)?;
-    let Some(&Op::Jump { offset }) = cx.code.ops(cx.mc).and_then(|ops| ops.get(entry)) else { return Err(Fault::Malformed) };
+    let Some(&Op::Jump { offset }) = cx.ops.get(entry) else { return Err(Fault::Malformed) };
     *pc = entry + 1;
     jump(pc, offset, &mut cx.fuel)
 }

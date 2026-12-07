@@ -55,6 +55,8 @@ pub enum Binding<'gc, K> {
     /// `syntax-case` pattern variable (valid only in `syntax` templates), holding its match local `var`
     /// and ellipsis nesting `depth`.
     Pattern { var: Var, depth: u32 },
+    /// Variable that `define-for-syntax` defines (index into `Engine::compile_vars`). Only code that runs during expansion can use it.
+    CompileTime(u32),
 }
 
 /// Internal lookup result before resolving cross-file macros into `Engine::macros`.
@@ -111,6 +113,15 @@ pub struct Engine<'a, 'gc, K> {
     pub(crate) quoted: Vec<Value<'gc>>,
     /// True while expanding a top-level macro transformer expression.
     pub(crate) in_transformer: bool,
+    /// True while expanding code that runs during expansion: a transformer expression or a `define-for-syntax` definition.
+    pub compile_time: bool,
+    /// The box of each compile-time variable. Code reads and assigns the variable through its box, which is a constant of the code.
+    pub compile_vars: Vec<Value<'gc>>,
+    /// Module bindings that the quoted syntax of the compile-time definitions refers to. A macro that uses a compile-time variable
+    /// refers to all of them. See [`Engine::macro_refs`].
+    pub(crate) compile_refs: Vec<Value<'gc>>,
+    /// True if the code expanded since the flag was cleared uses a compile-time variable.
+    pub(crate) used_compile_var: bool,
     /// Lazily created VM runner reused across all macro transformers in this load.
     pub runner: Option<Box<dyn Runner>>,
     /// Factory for [`Engine::runner`].
@@ -236,6 +247,10 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             quoting: false,
             quoted: Vec::new(),
             in_transformer: false,
+            compile_time: false,
+            compile_vars: Vec::new(),
+            compile_refs: Vec::new(),
+            used_compile_var: false,
             runner: None,
             make_runner,
             fuel: MACRO_FUEL,
@@ -317,6 +332,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.metas.retain(|&(set, _), _| scopes.keeps_set(set));
         self.contexts.retain(|&set, _| scopes.keeps_set(set));
         self.tree.roll_back(&mark.tree);
+        // A form that failed can leave the flag set.
+        self.compile_time = false;
     }
 
     /// Adds the `TOP` scope to `form`, a form that the reader built in the tree.

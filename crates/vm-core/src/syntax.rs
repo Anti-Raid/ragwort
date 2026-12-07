@@ -125,7 +125,7 @@ impl<'gc> Walk<'gc> {
         self.made(mc, list, meta)
     }
 
-    /// Pushes the steps that convert `vector` onto `todo`: the step that gathers its elements, and above it a visit for each element, the first on top. The room for them is charged before they are pushed.
+    /// Charges scratch-stack space and pushes a `Step::Vector` followed by `Step::Visit` for each element of `vector` in reverse order.
     fn elements(&mut self, mc: &Mutation<'gc>, todo: &mut Vec<Step<'gc>>, vector: AnyVector<'gc>) -> Result<(), Fault> {
         let len = vector.len(mc);
         self.fit(todo.len() + len + 1)?;
@@ -243,14 +243,12 @@ pub fn same_identifier<'gc>(mc: &Mutation<'gc>, left: Value<'gc>, right: Value<'
 
 /// Returns `true` if identifiers `left` and `right` refer to the same lexical or module binding (implements `free-identifier=?`).
 ///
-/// Compares the binding values that the expander gave the identifiers:
+/// Compares expander-assigned binding metadata:
 ///
-/// - A local binding has an object of its own, and a keyword has its symbol. Two such values are the same binding if they are the same value.
-/// - A module-level name has a vector of two items: the module that the name is bound in, and the name. Two such vectors are the same
-///   binding if their items are the same. The first item is not a module if the name has no binding, or if its module is still being
-///   expanded. Two names with such an item are the same binding if the names are the same.
+/// - Local bindings use unique objects and keywords use symbols; these match by value identity.
+/// - Module-level bindings use a 2-element vector `#(module name)`, matching when both elements are equal. Unresolved or still-expanding bindings have a non-`Module` first element and match by `name` alone.
 ///
-/// Two identifiers without a binding value are compared by their symbols.
+/// Identifiers with no binding metadata compare by symbol name.
 pub fn same_binding<'gc>(mc: &Mutation<'gc>, left: Value<'gc>, right: Value<'gc>) -> Result<bool, Fault> {
     if !is_identifier(mc, left) || !is_identifier(mc, right) {
         return Err(Fault::WrongType);
@@ -269,7 +267,7 @@ pub fn same_binding<'gc>(mc: &Mutation<'gc>, left: Value<'gc>, right: Value<'gc>
     })
 }
 
-/// Returns the two items of `binding` if it is the binding value of a module-level name.
+/// Extracts `(module, name)` from a 2-element module-level binding vector.
 fn named<'gc>(mc: &Mutation<'gc>, binding: Value<'gc>) -> Option<(Value<'gc>, Value<'gc>)> {
     let vector = AnyVector::of(binding).filter(|vector| vector.len(mc) == 2)?;
     Some((vector.get(mc, 0)?, vector.get(mc, 1)?))

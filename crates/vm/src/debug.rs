@@ -1,42 +1,37 @@
-//! The requests `debug-info` and `debug-traceback`. They tell what a task runs, level by level, as Luau's `debug.info` and
-//! `debug.traceback` do.
+//! Stack inspection requests `debug-info` and `debug-traceback` (modeled after Luau's `debug.info`
+//! and `debug.traceback`).
 //!
 //! # Levels
 //!
-//! - Level 0 of the running task is the request itself, as Luau's level 0 is `debug.info`. Its source is `"[native]"` and its line is -1.
-//! - Level 1 is the procedure that made the request. Each level after it is the procedure that called the one before.
-//! - A procedure that the compiler inlined is a level of its own, as in error tracebacks. It has no closure, so `a` gives `#nil`
-//!   for it.
-//! - Level 0 of a coroutine that is not running is the procedure it is suspended in.
-//! - The levels stay in the task: its parked frames, its chain and the chains of its prompts. They do not go on into the task that
-//!   resumed it.
-//! - A tail call leaves no frame for the procedure that made it. A level that a tail call entered is followed by a level for the gap:
-//!   its source is `"(...tail calls...)"`, its line is -1, and its other values are `#nil`.
-//! - A request in tail position is such a tail call too. Level 1 is then the gap. The library procedures `debug/info` and
-//!   `debug/traceback` apply their request in tail position, and their own frame makes no gap.
+//! - Level 0 of the running task is the request itself (source `"[native]"`, line `-1`).
+//! - Level 1 is the caller of the request, and subsequent levels walk up the call chain.
+//! - Inlined procedures occupy their own levels (matching error tracebacks) with `#nil` for `a`.
+//! - Level 0 of a suspended coroutine is its suspended procedure.
+//! - Levels stay within the target task (parked frames, continuation chain, and prompt chains) and
+//!   do not cross into its resumer.
+//! - Tail-call-entered frames are followed by a gap level (source `"(...tail calls...)"`, line `-1`,
+//!   other fields `#nil`). Tail-position requests produce a gap at level 1, except when invoked via
+//!   the library wrappers `debug/info` and `debug/traceback`.
 //!
 //! # `debug-info`
 //!
-//! `(debug-info [co] level options)` or `(debug-info procedure options)` returns one value for each letter of the string `options`,
-//! in order:
+//! `(debug-info [co] level options)` or `(debug-info procedure options)` returns one value per
+//! character in `options` (no duplicates allowed; out-of-range levels return `#nil`):
 //!
-//! - `s`: the name of the source file, `"[native]"` for the request itself, or `"?"` if it is unknown.
-//! - `l`: the line in progress at the level, or the line where the procedure is defined. It is -1 if it is unknown.
-//! - `n`: the procedure's name as a string, or `#nil` for an anonymous procedure and for top-level code.
-//! - `a`: two values, the number of parameters and whether the procedure takes any number of arguments after them.
+//! - `s`: source filename, `"[native]"` for native/request frames, or `"?"` if unknown.
+//! - `l`: active line number (or definition line for a procedure), or `-1` if unknown.
+//! - `n`: procedure name string, or `#nil` for anonymous procedures and top-level code.
+//! - `a`: two values: fixed+optional parameter count and variadic flag (`#t`/`#f`).
 //!
-//! Luau's `f`, the procedure itself, is left out on purpose. With it, code could take the procedures of its callers off the stack
-//! and call them, also the ones that a library does not export.
-//!
-//! A letter can appear once. Past the last level, each value is `#nil`. For example, `(debug-info 1 "sln")` returns the file, the
-//! line and the name of the procedure that called it.
+//! Luau's `f` option (returning the closure) is intentionally omitted to prevent callers from
+//! extracting unexported procedures off the stack.
 //!
 //! # `debug-traceback`
 //!
-//! `(debug-traceback [co] [message [level]])` returns a string. It is the message and a newline, if there is a message, and then one
-//! line for each level from `level` on. A line is `file:line function name`, and it ends with a newline. The line number is left out
-//! if it is unknown, and the name for an anonymous procedure. The request itself has no line. A gap is the line `(...tail calls...)`.
-//! `level` is 1 by default, or 0 for another coroutine.
+//! `(debug-traceback [co] [message [level]])` formats an optional `message` line followed by one
+//! `file:line function name` line per level from `level` (default `1` for the running task, `0` for
+//! another coroutine), omitting unknown line numbers, anonymous names, and the request itself.
+//! Tail-call gaps render as `(...tail calls...)`.
 
 use ragwort_types::gc::raw::Raw;
 use ragwort_types::gc::{Gc, Mutation, Value};
@@ -57,16 +52,16 @@ use crate::{ExpectedArity, Fault, coroutine, prompts};
 enum Level<'gc> {
     /// The request itself.
     Request(&'static str),
-    /// A procedure. `closure` is `#nil` for a procedure that the compiler inlined.
+    /// Compiled or inlined procedure (`closure` is `#nil` when inlined).
     Code { closure: Value<'gc>, entry: Entry<'gc> },
-    /// The procedures whose frames tail calls replaced, under the level before.
+    /// Omitted caller frames replaced by tail calls.
     Gap,
 }
 
 
 /// Runs `(debug-info ...)` for the task `running`.
 ///
-/// `replaced` is set if the request replaced the frame of the procedure that made it.
+/// `replaced` is `true` if the request was invoked in tail position.
 pub(crate) fn info<'gc>(mc: &Mutation<'gc>, running: Gc<'gc, Task>, args: Passed<'gc>, replaced: bool) -> Result<Then<'gc>, Fault> {
     let count = args.len(mc).ok_or(Fault::Malformed)?;
     let first = args.get(mc, 0)?;
@@ -92,8 +87,7 @@ pub(crate) fn info<'gc>(mc: &Mutation<'gc>, running: Gc<'gc, Task>, args: Passed
 
 /// Runs `(debug-traceback ...)` for the task `running`.
 ///
-/// `replaced` is set if the request replaced the frame of the procedure that made it. The text is joined in the arena, so the message
-/// and the names are not copied. It lists at most [`report::TRACE`] levels and then a line `...`.
+/// `replaced` is `true` if the request was invoked in tail position. Concatenates arena strings without copying and caps output at [`report::TRACE`] levels (appending `...` if truncated).
 pub(crate) fn traceback<'gc>(mc: &Mutation<'gc>, running: Gc<'gc, Task>, args: Passed<'gc>, replaced: bool) -> Result<Then<'gc>, Fault> {
     let strings = Strings::new(mc);
     let count = usize::try_from(args.len(mc).ok_or(Fault::Malformed)?).map_err(|_| Fault::Malformed)?;
@@ -154,17 +148,17 @@ pub(crate) fn traceback<'gc>(mc: &Mutation<'gc>, running: Gc<'gc, Task>, args: P
     Ok(Then::Return(string::concat_all(&strings, &parts)?.value()))
 }
 
-/// Returns the level `value` names: a fixnum that is not negative.
+/// Parses a non-negative fixnum stack level.
 fn level(value: Value<'_>) -> Result<usize, Fault> {
     let level = value.as_fixnum().ok_or(Fault::WrongType)?;
     usize::try_from(level).map_err(|_| Fault::OutOfRange)
 }
 
-/// Returns the letters of the string `options`. Each must be one of `s`, `l`, `n` and `a`, and appear once.
+/// Parses `options` into unique option bytes from `s`, `l`, `n`, `a`.
 fn letters<'gc>(mc: &Mutation<'gc>, options: Value<'gc>) -> Result<Vec<u8>, Fault> {
     let strings = Strings::new(mc);
     let options = strings.string(options).ok_or(Fault::WrongType)?;
-    // A longer string repeats a letter. It is refused before it is copied.
+    // Any string longer than 4 bytes must repeat or contain an invalid option; reject before copying.
     if string::byte_len(&strings, options) > 4 {
         return Err(Fault::OutOfRange);
     }
@@ -179,13 +173,13 @@ fn letters<'gc>(mc: &Mutation<'gc>, options: Value<'gc>) -> Result<Vec<u8>, Faul
     Ok(letters)
 }
 
-/// A walk down the levels of a task. It counts the levels before `skip` and keeps the next `keep`.
+/// Stack-level collector that skips the first `skip` levels and retains up to `keep`.
 struct Walk<'gc> {
     levels: Vec<Level<'gc>>,
     skip: usize,
     keep: usize,
     seen: usize,
-    /// Whether the last level was a gap. A gap right after another adds nothing.
+    /// Coalesces consecutive tail-call gaps.
     gap: bool,
     /// Whether the walk starts at the request itself.
     running: bool,
@@ -198,7 +192,7 @@ impl<'gc> Walk<'gc> {
         Walk { levels: Vec::new(), skip, keep, seen: 0, gap: false, running, replaced }
     }
 
-    /// Adds `level`. Returns whether the walk goes on.
+    /// Records `level` and returns `true` if more levels are needed.
     fn add(&mut self, level: Level<'gc>) -> bool {
         let gap = matches!(level, Level::Gap);
         if gap && self.gap {
@@ -212,8 +206,7 @@ impl<'gc> Walk<'gc> {
         self.levels.len() < self.keep
     }
 
-    /// Adds the levels of a frame of `closure` that resumes at `pc`: the procedures inlined there, and the closure's own. A gap
-    /// follows if a tail call entered the frame. Returns whether the walk goes on.
+    /// Records inlined and outer levels for `closure` at `pc`, plus a tail-call gap if `tail` is set. Returns `true` if more levels are needed.
     fn frame(&mut self, mc: &Mutation<'gc>, closure: Value<'gc>, pc: usize, tail: bool) -> bool {
         let Some(code) = closure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)) else { return true };
         let mut entries = Vec::new();
@@ -232,9 +225,7 @@ impl<'gc> Walk<'gc> {
     }
 }
 
-/// Returns the levels of `task` that `walk` keeps, innermost first. The first level is the request `name` itself if the walk is
-/// `running`, then a gap if the request `replaced` the frame that made it. Then come the parked frames, the frames of the task's
-/// chain, and those of the chains of its prompts.
+/// Collects up to `walk.keep` levels of `task` (innermost first) across parked frames, `task.chain`, and prompt chains.
 fn levels<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, mut walk: Walk<'gc>, name: &'static str) -> Result<Vec<Level<'gc>>, Fault> {
     if (walk.running && !walk.add(Level::Request(name))) || (walk.replaced && !walk.add(Level::Gap)) || !parked(mc, task, &mut walk)? || !chained(mc, task.chain(mc), &mut walk)? {
         return Ok(walk.levels);
@@ -247,7 +238,7 @@ fn levels<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, mut walk: Walk<'gc>, nam
     Ok(walk.levels)
 }
 
-/// Adds the levels of the parked frames of `task` to `walk`. Returns whether the walk goes on.
+/// Walks parked frames of `task`; returns `true` if more levels are needed.
 fn parked<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, walk: &mut Walk<'gc>) -> Result<bool, Fault> {
     let (true, Some(segment)) = (coroutine::is_parked(mc, task), task.segment(mc)) else { return Ok(true) };
     let slots = segment.slots(mc);
@@ -268,13 +259,13 @@ fn parked<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, walk: &mut Walk<'gc>) ->
     Ok(true)
 }
 
-/// Adds the levels of the frames of the records of `chain` to `walk`. Returns whether the walk goes on.
+/// Walks continuation records in `chain`; returns `true` if more levels are needed.
 fn chained<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>, walk: &mut Walk<'gc>) -> Result<bool, Fault> {
     for record in records(mc, chain) {
-        // A one-shot continuation used the frames of a record without a segment.
+        // A one-shot record whose segment was reclaimed has no remaining frames.
         let Some(segment) = record.segment(mc) else { return Ok(true) };
         let link = Link::of(record.link(mc)).ok_or(Fault::Malformed)?;
-        // The link of the frame above the record's frames. That frame is gone if a request in tail position replaced it.
+        // Link of the frame above this record; if `tail` is set, that caller frame was replaced by a tail-position request.
         if link.tail && !walk.add(Level::Gap) {
             return Ok(false);
         }
@@ -289,7 +280,7 @@ fn chained<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>, walk: &mut Walk<'gc>) -> 
     Ok(true)
 }
 
-/// Appends the values that `options` asks for about `level` to `values`. A missing level gives `#nil` for each value.
+/// Appends `debug-info` option values for `level` (or `#nil` if past the stack) to `values`.
 fn describe<'gc>(mc: &Mutation<'gc>, level: Option<&Level<'gc>>, options: &[u8], values: &mut Vec<Value<'gc>>) -> Result<(), Fault> {
     let strings = Strings::new(mc);
     for &option in options {
@@ -314,8 +305,7 @@ fn describe<'gc>(mc: &Mutation<'gc>, level: Option<&Level<'gc>>, options: &[u8],
     Ok(())
 }
 
-/// Appends the values that `options` asks for about `procedure` to `values`. A procedure that is not compiled code has the source
-/// `"[native]"` and the line -1.
+/// Appends `debug-info` option values for `procedure` to `values` (native procedures report source `"[native]"` and line `-1`).
 fn procedure<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, options: &[u8], values: &mut Vec<Value<'gc>>) -> Result<(), Fault> {
     if !ragwort_vm_core::is_procedure(mc, procedure) {
         return Err(Fault::WrongType);
@@ -341,10 +331,9 @@ fn procedure<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, options: &[u8], val
     Ok(())
 }
 
-/// Appends the number of parameters of `procedure` and whether it takes more arguments after them, or two `#nil`s if it is no
-/// procedure.
+/// Appends `(param_count, is_variadic)` for `procedure`, or `(#nil, #nil)` if unavailable.
 fn arity<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, values: &mut Vec<Value<'gc>>) {
-    // Code with clauses takes the numbers of all of them, which the expected arity lists.
+    // Multi-clause procedures derive arity from their combined `ExpectedArity`.
     let simple = procedure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)).filter(|code| code.clauses(mc).is_none() && code.arity(mc) != Shape::NONE);
     let (count, more) = match simple {
         Some(code) => {
@@ -386,7 +375,7 @@ fn line<'gc>(line: u32) -> Value<'gc> {
     }
 }
 
-/// Returns the name of the symbol `name` as a string, or `#nil` if `name` is no symbol.
+/// Returns the symbol's string name, or `#nil` if `name` is not a symbol.
 fn name<'gc>(mc: &Mutation<'gc>, name: Value<'gc>) -> Value<'gc> {
     Symbol::of(name).map_or(Value::NIL, |symbol| symbol.name(mc).value())
 }

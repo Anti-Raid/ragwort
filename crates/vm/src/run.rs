@@ -218,9 +218,6 @@ impl<'gc> Call<'gc> {
 struct Run<'s, 'gc> {
     cx: Context<'s, 'gc>,
     stack: &'s Stack,
-    /// The instruction slice of the active closure's bytecode object, which is `cx.code`. Then the
-    /// next program counter.
-    ops: &'gc [Op],
     /// Mutable reference where a deferred host function stores its suspension data.
     deferred: &'s mut Option<Deferred>,
     /// The code that the loop loaded last.
@@ -242,9 +239,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let (ops, constants, link) = load(mc, code)?;
         let variables = variables(mc, code);
         Ok(Run {
-            cx: Context { mc, task, frame, constants, code, upvalues: closure.items(mc), variables, acc: regs.acc, values: regs.values, fuel, intrinsics },
+            cx: Context { mc, task, frame, constants, code, ops, upvalues: closure.items(mc), variables, acc: regs.acc, values: regs.values, fuel, intrinsics },
             stack,
-            ops,
             deferred,
             recent,
             pc: regs.pc,
@@ -257,7 +253,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     #[inline(always)]
     fn go(&mut self) -> Result<Infallible, Exit<'gc>> {
         loop {
-            let op = *self.ops.get(self.pc).ok_or(Fault::Malformed)?;
+            let op = *self.cx.ops.get(self.pc).ok_or(Fault::Malformed)?;
             self.pc += 1;
             match op.step(&mut self.cx, &mut self.pc)? {
                 Control::Next => {}
@@ -469,7 +465,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     fn switch(&mut self, closure: Gc<'gc, Closure>, code: Gc<'gc, Bytecode>) -> Result<(), Fault> {
         if code != self.cx.code {
             let Loaded { ops, constants, variables, link, .. } = self.recent.load(self.cx.mc, code)?;
-            (self.ops, self.cx.constants, self.link, self.cx.variables) = (ops, constants, link, variables);
+            (self.cx.ops, self.cx.constants, self.link, self.cx.variables) = (ops, constants, link, variables);
             self.cx.code = code;
         }
         self.cx.upvalues = closure.items(self.cx.mc);

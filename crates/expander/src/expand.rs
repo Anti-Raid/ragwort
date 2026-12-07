@@ -78,19 +78,43 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         // The syntax quoted from here on belongs to this transformer. See `Engine::macro_refs`.
         let outer = std::mem::take(&mut self.quoted);
         self.in_transformer = true;
+        let outer_time = std::mem::replace(&mut self.compile_time, true);
+        let outer_used = std::mem::replace(&mut self.used_compile_var, false);
         let core = self.expand_now(expr);
+        self.compile_time = outer_time;
+        let used = std::mem::replace(&mut self.used_compile_var, outer_used);
         self.in_transformer = false;
-        let refers_to = std::mem::replace(&mut self.quoted, outer);
+        let mut refers_to = std::mem::replace(&mut self.quoted, outer);
+        // The macro's output can hold syntax that a compile-time procedure quoted.
+        if used {
+            refers_to.extend(self.compile_refs.iter().copied());
+        }
         let macro_index = self.made_transformer(&core?, expr, form)?;
         self.macro_refs[macro_index as usize] = refers_to;
         Ok((id, macro_index))
+    }
+
+    /// Expands `expr` as code that runs during expansion, then compiles and runs it for the form `at`. Returns its value. A
+    /// `define-for-syntax` definition and an expression of `begin-for-syntax` run this way.
+    fn run_now(&mut self, expr: Stx, at: Stx) -> Result<Value<'gc>, ExpandError> {
+        let outer = std::mem::take(&mut self.quoted);
+        let outer_time = std::mem::replace(&mut self.compile_time, true);
+        let outer_transformer = std::mem::replace(&mut self.in_transformer, true);
+        let core = self.expand_now(expr);
+        self.in_transformer = outer_transformer;
+        self.compile_time = outer_time;
+        let quoted = std::mem::replace(&mut self.quoted, outer);
+        self.compile_refs.extend(quoted);
+        self.run_core(&core?, expr, at)
     }
 
     /// Expands `expr`, the transformer expression of a macro that the form `at` defines. Then compiles and runs
     /// the expansion, stores the transformer, and passes its index to `then`.
     fn transformer(&mut self, expr: Stx, at: Stx, then: impl FnOnce(&mut Self, u32) -> Result<Ex<'a, 'gc, Self>, ExpandError> + 'a) -> Result<Ex<'a, 'gc, Self>, ExpandError> {
         let outer = std::mem::take(&mut self.quoted);
+        let outer_time = std::mem::replace(&mut self.compile_time, true);
         Self::expr(expr, move |this, core| {
+            this.compile_time = outer_time;
             let macro_index = this.made_transformer(&core, expr, at)?;
             // A macro defined in a body is used only in that body, so its templates do not leave the module. Inside the transformer of a top-level
             // macro, they are counted with that transformer.

@@ -105,15 +105,11 @@ named! {
         IsNone = ("none?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(void? x)`: returns `#t` if `x` is the void value, and `#f` otherwise.
         IsVoid = ("void?", takes(1, FOLD | DISCARD | PREDICATE)),
-        /// `(type-of x)`: returns the name of the kind of `x` as a symbol, such as `pair` or `string`. Every value has one kind. See
-        /// [`crate::kind::Kind`].
+        /// `(type-of x)`: returns the type-kind symbol of `x` (e.g. `pair`, `string`). See [`crate::kind::Kind`].
         TypeOf = ("type-of", takes(1, FOLD | DISCARD | TRUTHY)),
-        /// `(kind-index x)`: returns the number of the kind of `x`. Only the compiler makes this call: it switches on the number.
-        /// The numbers can change from one version to the next. A program asks with `type-of`, which gives a name that stays.
+        /// `(kind-index x)`: returns the numeric kind discriminant of `x` for compiler `switch` dispatch. Discriminants are unstable across versions; user code should use `type-of`.
         KindIndex = ("kind-index", takes(1, FOLD | DISCARD | TRUTHY | COMPILER_ONLY)),
-        /// `(kind-in? x kinds)`: returns whether the kind of `x` is in the set `kinds`: a fixnum with one bit for each kind, at
-        /// the kind's number. Only the compiler makes this call, from a comparison of `(type-of x)` with names or from an `or` of
-        /// type predicates. A second argument that is no set of kinds is the empty set, so the call never fails.
+        /// `(kind-in? x kinds)`: returns `#t` if `x`'s kind discriminant bit is set in fixnum bitmask `kinds` (compiler-emitted for `type-of` comparisons and type-predicate disjunctions). Non-fixnum `kinds` acts as an empty bitmask and never faults.
         IsKindIn = ("kind-in?", takes(2, FOLD | DISCARD | COMPILER_ONLY)),
         /// `(boolean? x)`: returns `#t` if `x` is a boolean (`#t` or `#f`), and `#f` otherwise.
         IsBoolean = ("boolean?", takes(1, FOLD | DISCARD | PREDICATE)),
@@ -123,21 +119,15 @@ named! {
         IsSymbol = ("symbol?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(string? x)`: returns `#t` if `x` is a string, and `#f` otherwise.
         IsString = ("string?", takes(1, FOLD | DISCARD | PREDICATE)),
-        /// `(string-interpolate printer part ...)`: joins the parts into one string. A part that is a string is used as it is. The
-        /// printer writes any other part as text, as `display` does. `printer` is `#f` for code compiled without one. Then the
-        /// arena's printer writes the parts, or every part must be a string if the arena has none. The expander writes it for an
-        /// interpolated string. See [`crate::printer`].
+        /// `(string-interpolate printer part ...)`: concatenates `part ...` into a string, passing non-string parts through `printer` (like `display`). If `printer` is `#f`, falls back to the arena's printer (or requires all parts to be strings if none is configured). Emitted by the expander for interpolated strings; see [`crate::printer`].
         StringInterpolate = ("string-interpolate", any(TRUTHY)),
         /// `char?`: returns `#t` if `x` is a character (Unicode scalar value), and `#f` otherwise.
         IsChar = ("char?", takes(1, FOLD | DISCARD | PREDICATE)),
-        /// `(string-cursor? x)`: returns `#t` if `x` is a string cursor, and `#f` otherwise. A string cursor is a position in a string
-        /// that takes constant time to use, whatever characters the string has. A cursor belongs to the text of the string that it was made for:
-        /// every procedure that takes a cursor raises an error if it is given with a string that has other characters.
+        /// `(string-cursor? x)`: returns `#t` if `x` is a string cursor (an O(1) position tied to a specific string's text; passing it to a different string raises an error), and `#f` otherwise.
         IsStringCursor = ("string-cursor?", takes(1, FOLD | DISCARD | PREDICATE)),
-        /// `(string-cursor=? a b)`: returns `#t` if cursors `a` and `b` are the same position of the same text. `eqv?` gives the same answer for two cursors.
+        /// `(string-cursor=? a b)`: returns `#t` if cursors `a` and `b` denote the same position in the same text (equivalent to `eqv?`).
         StringCursorEq = ("string-cursor=?", takes(2, DIRECT)),
-        /// `(string-cursor-after cursor c)`: returns the cursor after character `c`, which must be the character at `cursor`. It reads
-        /// no string, so it is cheaper than `string-cursor-next`.
+        /// `(string-cursor-after cursor c)`: returns the cursor immediately following character `c` (which must be the character at `cursor`), avoiding a string read.
         StringCursorAfter = ("string-cursor-after", takes(2, FOLD | DISCARD | TRUTHY | DIRECT)),
         /// `(char=? c1 c2 ...)`: returns `#t` if all character arguments have identical Unicode code
         /// points; validates character types across all arguments even if an inequality is found.
@@ -175,8 +165,7 @@ named! {
         /// `(struct-derived-from? v type)`: returns `#t` if `v` is an instance of `type` or any
         /// descendant subtype in its inheritance hierarchy, and `#f` otherwise.
         IsStructDerivedFrom = ("struct-derived-from?", takes(2, FOLD | REORDER)),
-        /// `(variant-index v type)`: returns the position of `v`'s variant among the variants of the enum whose type is `type`, or `#f`
-        /// if `v` is not an instance of one of them. See [`crate::structs::variant_index`].
+        /// `(variant-index v type)`: returns `v`'s 0-based variant index within enum `type`, or `#f` if `v` is not an instance of `type`. See [`crate::structs::variant_index`].
         VariantIndex = ("variant-index", takes(2, FOLD | REORDER)),
         /// `(struct-ref s type k)`: internal compiler intrinsic reading field index `k` of struct
         /// instance `s`, validating that `s` instantiates `type`. Flagged as
@@ -194,13 +183,9 @@ named! {
         /// instance `s` to `v`, validating `type` conformance and raising [`Fault::Immutable`](crate::Fault::Immutable) if the
         /// field is not mutable. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
         StructSet = ("struct-set!", takes(4, COMPILER_ONLY)),
-        /// `(dot-ref v name owner)`: `v.name`. For a table, the value of the key `name`, or `#nil` if the table has none. For a struct,
-        /// the value of its field `name`. `owner` is the token of the module of the code, which lets it read the private fields of
-        /// its own struct types. See [`crate::structs::field_named`]. Fails with [`Fault::NoField`](crate::Fault::NoField) for a struct without the field.
-        /// Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
+        /// `(dot-ref v name owner)`: evaluates `v.name`. For tables, returns the entry for `name` or `#nil` if absent. For structs, returns field `name` (using module token `owner` to permit private field access; see [`crate::structs::field_named`]), failing with [`Fault::NoField`](crate::Fault::NoField) if absent. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
         DotRef = ("dot-ref", takes(3, REORDER | COMPILER_ONLY)),
-        /// `(dot-set! v name owner value)`: sets `v.name` to `value`, as `dot-ref` finds it. A table gets the key if it has none. A
-        /// struct's field must be mutable. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
+        /// `(dot-set! v name owner value)`: sets `v.name` to `value` using the same lookup rules as `dot-ref`, inserting missing keys into tables and requiring mutable fields on structs. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
         DotSet = ("dot-set!", takes(4, TRUTHY | COMPILER_ONLY)),
         /// `(external? x)`: returns `#t` if `x` is an external reference, a value of a host type, and `#f` otherwise.
         IsExternal = ("external?", takes(1, FOLD | DISCARD | PREDICATE)),
@@ -217,21 +202,18 @@ named! {
         /// `(table key value ...)`: allocates a table with an entry for each `key` and `value`, in that
         /// order. A key given twice keeps its first position and takes its last value.
         MakeTableOf = ("table", any(TRUTHY)),
-        /// `(make-shaped-table shape value ...)`: allocates a table with the keys of `shape` and one
-        /// `value` for each key, in the order of the keys. The compiler emits it for a `table` call
-        /// whose keys are all constants. See `ragwort_types::table::Shape`.
+        /// `(make-shaped-table shape value ...)`: allocates a table with the keys of `shape` and corresponding `value ...` in key order. Compiler-emitted for `table` calls with constant keys; see `ragwort_types::table::Shape`.
         MakeShapedTable = ("make-shaped-table", any(TRUTHY | COMPILER_ONLY)),
         /// `(table-ref t key default)`: returns the value of `key` in table `t`, or `default` if `t` has
         /// no such key.
         TableRef = ("table-ref", takes(3, REORDER)),
-        /// `(table-set! t key value)`: sets the value of `key` in table `t`, returning `#<void>`. A key
-        /// that `t` does not have yet becomes its last entry.
+        /// `(table-set! t key value)`: sets `key` to `value` in table `t` (appending new keys at the end), returning `#<void>`.
         TableSet = ("table-set!", takes(3, TRUTHY)),
         /// `(table-has? t key)`: returns `#t` if table `t` has an entry for `key`, and `#f` otherwise.
         TableHas = ("table-has?", takes(2, REORDER)),
         /// `(table-length t)`: returns the number of entries in table `t`.
         TableLength = ("table-length", takes(1, REORDER | TRUTHY)),
-        /// `(table-freeze! t)`: freezes table `t` and returns it. A frozen table rejects every change, and stays frozen.
+        /// `(table-freeze! t)`: permanently freezes table `t` against further mutation and returns it.
         TableFreeze = ("table-freeze!", takes(1, TRUTHY)),
         /// `(table-frozen? t)`: returns `#t` if table `t` is frozen, and `#f` otherwise.
         IsTableFrozen = ("table-frozen?", takes(1, REORDER)),
@@ -241,9 +223,7 @@ named! {
         Unbox = ("unbox", takes(1, REORDER)),
         /// `(set-box! b x)`: mutates box `b` to store value `x`, returning `#<void>`.
         SetBox = ("set-box!", takes(2, TRUTHY)),
-        /// `(values x)`: returns `x`. With any other number of arguments it fails with
-        /// [`Fault::ValueCount`](crate::Fault::ValueCount), because an intrinsic returns one value. The compiler emits
-        /// [`Op::ReturnValues`](crate::Op::ReturnValues) for a `values` call in tail position instead.
+        /// `(values x)`: returns `x`; fails with [`Fault::ValueCount`](crate::Fault::ValueCount) for any other argument count because intrinsics return a single value. Tail-position `values` compiles to [`Op::ReturnValues`](crate::Op::ReturnValues) instead.
         Values = ("values", any(DISCARD)),
         /// `(module-ref m k)`: retrieves exported variable `k` from [`objects::Module`](crate::objects::Module) `m`, or raises
         /// [`Fault::Unbound`](crate::Fault::Unbound) if undefined (used when referencing exported mutable bindings across module
@@ -252,15 +232,13 @@ named! {
         /// `(make-syntax-error message form subform ...)`: constructs a macro syntax error condition
         /// with explanatory `message`, identifying malformed `form` and relevant `subform` context.
         MakeSyntaxError = ("make-syntax-error", any(TRUTHY)),
-        /// `(make-string-builder bytes)`: allocates a string builder with room for `bytes` bytes. A builder is used with a length:
-        /// the number of its bytes that belong to the string being built. A new builder starts with length 0.
+        /// `(make-string-builder bytes)`: allocates a string builder with initial capacity `bytes` and committed length 0.
         MakeStringBuilder = ("make-string-builder", takes(1, DISCARD | TRUTHY)),
         /// `(string-builder? x)`: returns `#t` if `x` is a string builder, and `#f` otherwise.
         IsStringBuilder = ("string-builder?", takes(1, FOLD | DISCARD | PREDICATE)),
-        /// `(string-builder-length-after length x)`: returns `length` plus the number of bytes of character or string `x`.
+        /// `(string-builder-length-after length x)`: returns `length` plus the UTF-8 byte length of character or string `x`.
         StringBuilderLengthAfter = ("string-builder-length-after", takes(2, FOLD | DISCARD | TRUTHY | DIRECT)),
-        /// `(make-string-buffer bytes)`: allocates an empty string buffer with room for `bytes` bytes. A buffer keeps its builder and
-        /// its length itself, so `string-buffer-add!` changes it in place.
+        /// `(make-string-buffer bytes)`: allocates an empty mutable string buffer with initial capacity `bytes`.
         MakeStringBuffer = ("make-string-buffer", takes(1, DISCARD | TRUTHY)),
         /// `(string-buffer? x)`: returns `#t` if `x` is a string buffer, and `#f` otherwise.
         IsStringBuffer = ("string-buffer?", takes(1, FOLD | DISCARD | PREDICATE)),
@@ -349,9 +327,7 @@ const DISCARD: u16 = 1 << 1;
 /// Flag indicating that calls have no observable side effects and can be evaluated in any
 /// order, even if a call may fault on invalid operands; see [`CoreIntrinsic::is_reorderable`].
 ///
-/// A read of something that can change has the flag too, such as a read of a table. Two reads can change places, because neither changes
-/// what the other reads. The flag does not say that a read can move past a write: the compiler reorders an operation only among
-/// operations that all have the flag, and no write has it.
+/// Includes reads of mutable state (e.g. table lookups): two reads can swap safely because neither modifies what the other reads, and the compiler only reorders within runs of `REORDER` ops (writes never carry this flag).
 const REORDER: u16 = 1 << 2;
 /// Flag indicating that the intrinsic is a unary type predicate that inspects a value's type and
 /// never faults; see [`CoreIntrinsic::is_type_predicate`].
@@ -359,8 +335,7 @@ const PREDICATE: u16 = 1 << 3;
 /// Flag indicating that normal execution of the intrinsic never returns a false value (`#f`,
 /// `#nil` or `#none`); see [`CoreIntrinsic::is_always_truthy`].
 const TRUTHY: u16 = 1 << 4;
-/// Flag marking an intrinsic that only the compiler and the expander's own forms emit. No source can name it; see
-/// [`CoreIntrinsic::is_compiler_only`].
+/// Flag marking an intrinsic emitted only by the compiler or expander and inaccessible from user source; see [`CoreIntrinsic::is_compiler_only`].
 const COMPILER_ONLY: u16 = 1 << 5;
 /// Flag indicating that the intrinsic inspects or mutates dynamic execution state of the
 /// current task (such as continuation marks or winders); see [`CoreIntrinsic::is_dynamic`].
@@ -368,11 +343,9 @@ const DYNAMIC: u16 = 1 << 6;
 /// Flag indicating that binary applications of the intrinsic are commutative
 /// (`f(a, b) == f(b, a)`); see [`CoreIntrinsic::is_commutative_binary`].
 const COMMUTE: u16 = 1 << 7;
-/// Flag indicating that the instructions with one or two operands run the intrinsic directly on simple operands, without
-/// the general dispatch; see `Apply::small1` and `Apply::small` in `ragwort-intrinsics`.
+/// Flag indicating that 1- or 2-operand instructions execute the intrinsic on a fast path for simple operands; see `Apply::small1` and `Apply::small` in `ragwort-intrinsics`.
 const DIRECT: u16 = 1 << 8;
-/// Flag indicating that the result of a [`FOLD`] intrinsic can depend on state that a program can change, such as the elements of a
-/// vector that an argument is. Constant arguments are immutable, so a call with them still folds. See [`CoreIntrinsic::is_stable`].
+/// Flag indicating that a [`FOLD`] intrinsic reads mutable state (e.g. vector elements) and is only foldable on immutable constant arguments; see [`CoreIntrinsic::is_stable`].
 const CHANGES: u16 = 1 << 9;
 
 /// Lookup table mapping each intrinsic to its [`Traits`] descriptor indexed by its discriminant
@@ -463,17 +436,12 @@ impl CoreIntrinsic {
         [(CoreIntrinsic::IsNull, Value::NULL), (CoreIntrinsic::IsNil, Value::NIL), (CoreIntrinsic::IsNone, Value::NONE), (CoreIntrinsic::IsVoid, Value::VOID)]
     }
 
-    /// Returns the only value for which type predicate `self` holds, or `None` if `self` holds for
-    /// several values or is not a type predicate. For example, `null?` holds only for the empty
-    /// list. A variable that passed such a test can be replaced by the value.
+    /// Returns the unique value satisfying type predicate `self` (e.g. `'()` for `null?`), or `None` if `self` matches multiple values or is not a predicate.
     pub fn sole_value<'gc>(self) -> Option<Value<'gc>> {
         Self::singletons().into_iter().find(|&(predicate, _)| predicate == self).map(|(_, value)| value)
     }
 
-    /// Returns the type predicate that holds for `value` and for no other value, or `None` if
-    /// there is none. It is the inverse of [`CoreIntrinsic::sole_value`]: `(eq? x '())` tests the same
-    /// thing as `(null? x)`. There is no such predicate for `#f`, because `not` also holds for
-    /// `#nil` and `#none`.
+    /// Inverse of [`CoreIntrinsic::sole_value`]: returns the singleton type predicate for `value`, or `None` if none exists (`#f` has none because `not` also matches `#nil` and `#none`).
     pub fn predicate_of(value: Value<'_>) -> Option<Self> {
         Self::singletons().into_iter().find(|&(_, sole)| sole == value).map(|(predicate, _)| predicate)
     }
@@ -542,9 +510,7 @@ impl CoreIntrinsic {
         self.has(DYNAMIC)
     }
 
-    /// Returns whether the result of a call depends only on its arguments, so a second call with the same arguments gives the same
-    /// result: a [foldable](CoreIntrinsic::is_pure_foldable) intrinsic that reads nothing a program can change. A call can still fault, but a second call faults only if
-    /// the first one did.
+    /// Returns whether the result depends solely on arguments (i.e. [foldable](CoreIntrinsic::is_pure_foldable) and reading no mutable state), so repeated calls with identical arguments either return the same value or fault identically.
     pub const fn is_stable(self) -> bool {
         self.has(FOLD) && !self.has(CHANGES)
     }
@@ -555,8 +521,7 @@ impl CoreIntrinsic {
         self.has(COMMUTE)
     }
 
-    /// Returns `(true, None)` for `car` and `(false, None)` for `cdr`. The composite accessors such as `cadr` are in the group
-    /// `lists`, whose rules split them into these two.
+    /// Returns `(true, None)` for `car` and `(false, None)` for `cdr`. Composite accessors (e.g. `cadr`) live in the `lists` group and rewrite into these.
     pub const fn cxr_step(self) -> Option<(bool, Option<CoreIntrinsic>)> {
         use CoreIntrinsic::*;
         Some(match self {
@@ -566,7 +531,7 @@ impl CoreIntrinsic {
         })
     }
 
-    /// Returns whether the instructions with one or two operands run the intrinsic directly on simple operands.
+    /// Returns whether 1- or 2-operand instructions dispatch this intrinsic via the fast path.
     #[inline(always)]
     pub const fn is_direct(self) -> bool {
         self.has(DIRECT)

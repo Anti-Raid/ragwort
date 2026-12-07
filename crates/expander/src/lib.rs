@@ -93,6 +93,9 @@ pub enum ExpandErrorKind {
     /// A macro transformer refers to a variable of the surrounding code. The variable does not
     /// exist when the transformer runs, because the code is still being expanded.
     Phase,
+    /// Run-time code refers to a binding that exists only during expansion: a `define-for-syntax` variable, or a name that the
+    /// module requires only `for-syntax`.
+    ForSyntax,
     /// A list is where an expression goes, and it does not start with the name of a form. Reported by a language that writes a call with a form.
     NotAForm,
     /// An `rg/intr` or a form that applies it names something that is not an intrinsic available to the code.
@@ -169,6 +172,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::Unsupported => "unsupported syntax",
             ExpandErrorKind::Transformer => "macro transformer failed",
             ExpandErrorKind::Phase => "macro transformer references runtime variable",
+            ExpandErrorKind::ForSyntax => "for-syntax binding used in runtime code",
             ExpandErrorKind::NotAForm => "list does not start with a form name",
             ExpandErrorKind::UnknownIntrinsic => "unknown intrinsic",
             ExpandErrorKind::UnknownRequest => "unknown request",

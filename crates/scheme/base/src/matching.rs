@@ -1,39 +1,13 @@
-//! `match`, as in Racket. `(match e clause ...)` tries the pattern of each clause on the value of `e`, in
-//! order. It runs the body of the first clause whose pattern matches, with the pattern's variables bound. A
-//! clause is `[pattern body ...+]`, or `[pattern #:when test body ...+]`, which also requires `test`
-//! to be true, or `[pattern (=> id) body ...+]`, which binds `id` to a procedure of no arguments that
-//! continues with the next clause. If no clause matches, `match` raises an error with the value.
-//! A clause after one that matches every value never runs. The compiler warns about it. A `match` over the variants of an enum
-//! must handle each of them. See the `structs` module.
+//! Racket-style `match` macro.
 //!
-//! The patterns:
-//! - `_` matches any value. An identifier matches any value and binds it. An identifier that is already
-//!   bound in the pattern matches a value that is `equal?` to its binding. `(var id)` binds `id` too.
-//! - The name of an enum's variant without fields, such as `Option:None`, matches that variant. The compiler warns about a variable whose
-//!   name starts with a capital letter, since it may be a misspelled variant.
-//! - A number, string, character, boolean, keyword, `()`, `'datum` or vector literal matches
-//!   a value that is `equal?` to it.
-//! - `(list p ...)` matches a list with one element for each `p`. `(list-rest p ... rest)` and `(cons p rest)` match a pair chain
-//!   whose remaining tail matches `rest`. The last pattern of a list can be followed by `...`. It then matches
-//!   each remaining element of the list, and each of its variables is bound to the list of its matches.
-//! - `(vector p ...)` matches a vector with one element for each `p`.
-//! - `(name p ...)`, where `name` is the name of a struct, matches an instance of that struct type or of a subtype. There is one
-//!   `p` for each field, for all fields, the supertype's first. One `p` can be followed by `...`.
-//!   That `p` is matched against each field that the other patterns do not take, and each of its
-//!   variables is bound to a list. `(user name _ ...)` examines the first field only, and
-//!   `(point3 x rest ...)` binds `rest` to the list of the other two fields.
-//! - `(? pred p ...)` matches a value for which `pred` returns true and which each `p` matches. `(and p ...)` matches a value that each `p`
-//!   matches. `(or p ...)` matches a value that any `p` matches, and each `p` must bind the same variables. `(not p ...)` matches a value that
-//!   no `p` matches, and binds nothing.
-//! - `(app f p)` matches a value `x` if `p` matches `(f x)`. `(== v)` matches a value that is `equal?` to `v`.
-//!   `(== v same?)` matches a value `x` for which `(same? v x)` is true.
+//! `(match e clause ...)` evaluates `e` and runs the first matching clause body (supporting
+//! `[pattern body ...+]`, `[pattern #:when test body ...+]`, and `[pattern (=> id) body ...+]`),
+//! raising an error if none match. Unreachable clauses and capitalized non-variant pattern
+//! variables trigger warnings; enum matches must be exhaustive (see `structs`).
 //!
-//! `match` rewrites its use into simpler syntax in one step, as the other built-in macros do. Each pattern is compiled to a list of
-//! [`Step`]s, and [`Matching::emit`] turns the steps into `if` and `let` forms. A clause that fails calls a
-//! procedure of no arguments that tries the next clause. The compiler turns that call into a jump. As in
-//! Racket, the variables of a pattern are bound only in the body of the clause. Adjacent clauses
-//! that start with the same tests and reads of the value share those steps. So
-//! a part of the value can be read fewer times than the patterns suggest, which a predicate that changes the value can observe.
+//! Patterns compile to a sequence of [`Step`]s, which [`Matching::emit`] lowers to `if`/`let`
+//! forms with failure thunks (contified into jumps by the compiler). Adjacent clauses sharing a
+//! pure leading step are grouped so tests and reads are shared.
 
 use std::collections::HashMap;
 
@@ -51,14 +25,14 @@ use crate::scope::Set;
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
-/// A temporary variable. Two temporaries with the same number `n` are the same variable.
+/// Temporary variable identified by unique index `n`.
 #[derive(Clone, Copy)]
 struct Temp {
     n: u32,
     stx: Stx,
 }
 
-/// A property of a temporary's value that a test without side effects checks.
+/// Pure shape predicate tested on a temporary.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
     Pair,
@@ -66,13 +40,13 @@ enum Shape {
     List,
     Vector,
     Length(usize),
-    /// An instance of the struct type at this index in `Matcher::structs`.
+    /// Struct type at this index in `Matcher::structs`.
     Struct(usize),
-    /// The instance of a variant without fields at this index in `Matcher::units`.
+    /// Unit variant instance at this index in `Matcher::units`.
     Unit(usize),
 }
 
-/// A component of a value: the car or cdr of a pair, an element of a vector, or a field of a struct. `Field(of, index)` is field `index` of the struct type at index `of` in `Matcher::structs`.
+/// Extracted component of a value; `Field(of, index)` is field `index` of `Matcher::structs[of]`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
     Car,
@@ -81,8 +55,7 @@ enum Part {
     Field(usize, usize),
 }
 
-/// A sub-pattern of a struct pattern, and the indices of the fields it is matched against. There is one field, except for a sub-pattern
-/// followed by `...`, which gets the fields that the other sub-patterns leave.
+/// Sub-pattern of a struct pattern with its target field indices (multiple if followed by `...`).
 #[derive(Clone)]
 struct FieldPat {
     pat: Stx,
@@ -90,35 +63,34 @@ struct FieldPat {
     repeats: bool,
 }
 
-/// A struct type that a pattern names: an expression for the type, and the type's value, which identifies it.
+/// Struct type referenced by a pattern: syntax expression and GC type descriptor.
 struct Named<'gc> {
     kind: Stx,
     key: Value<'gc>,
 }
 
-/// One step of matching a pattern. The steps of a pattern run in order.
+/// Single step in a compiled pattern, executed in order.
 enum Step {
-    /// Continues if the temporary has the shape. Otherwise the match fails.
+    /// Fails unless the temporary satisfies `Shape`.
     Is(Shape, Temp),
-    /// Binds the first temporary to the given part of the second. A given part of a given temporary is always bound to the same temporary.
+    /// Binds the first temporary to a component of the second (memoized per `(target, Part)`).
     Get(Temp, Part, Temp),
-    /// Continues if the expression is true. Otherwise the match fails.
+    /// Fails unless the expression evaluates to truthy.
     Test(Stx),
-    /// Binds the temporary to the value of the expression, for the steps after this one.
+    /// Binds a temporary to an expression for subsequent steps.
     Bind(Temp, Stx),
-    /// Binds the pattern variable to the value of the expression, for the code after this step.
+    /// Binds a pattern variable to an expression.
     Var(Stx, Stx),
-    /// Continues if any of `alts` matches. `results` are then bound to the `values` of the alternative that matched.
+    /// Succeeds on the first matching alternative, binding `results` to its `values`.
     Or { alts: Vec<Vec<Step>>, values: Vec<Vec<Stx>>, results: Vec<Stx> },
-    /// Continues if the steps do not match.
+    /// Succeeds if the nested steps fail.
     Not(Vec<Step>),
-    /// Continues if `list` is a list and each of its elements matches `steps`. `item` is bound to each element in turn. Each
-    /// of `results` is then bound to a list that holds the value of the corresponding expression of `values` for each element.
+    /// Matches each element of `list` (bound to `item`) against `steps`, collecting `values` into `results`.
     Each { list: Temp, item: Temp, steps: Vec<Step>, values: Vec<Stx>, results: Vec<Stx> },
 }
 
 impl Step {
-    /// Returns whether this step is the same as `other` and has no side effects, so that clauses can share it.
+    /// Returns `true` if `self` and `other` are identical pure steps that adjacent clauses can share.
     fn shares(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Is(shape, temp), Self::Is(other, other_temp)) => shape == other && temp.n == other_temp.n,
@@ -128,8 +100,7 @@ impl Step {
     }
 }
 
-/// The body of a clause. `body` runs if `guard` is true or absent. `escape`, if present, is bound to the procedure that continues
-/// with the next clause.
+/// Parsed clause body with optional `#:when` guard and `(=> id)` failure continuation.
 struct Body {
     clause: Stx,
     guard: Option<Stx>,
@@ -137,12 +108,10 @@ struct Body {
     body: Vec<Stx>,
 }
 
-/// The identity of a pattern variable: its name and its scope set.
+/// Hygienic pattern variable key: `(symbol, scope_set)`.
 type Key<'gc> = (Symbol<'gc>, Set);
 
-/// The state of expanding one `match` form. `at` is the form. `temps` is the number of temporaries created. `parts` maps
-/// a temporary's number and a part to the temporary for that part. `seen` holds the pattern variables of the current pattern so far.
-/// `structs` holds the struct types that the patterns name, and `units` the instances of variants without fields.
+/// Per-`match` expansion state: temporary counter, memoized part reads, current pattern bindings, and referenced struct/unit types.
 struct Matcher<'gc> {
     at: Stx,
     temps: u32,
@@ -150,9 +119,11 @@ struct Matcher<'gc> {
     seen: Vec<Seen<'gc>>,
     structs: Vec<Named<'gc>>,
     units: Vec<Value<'gc>>,
+    /// The number of the temporary that holds the subject, if the subject is the name of a kind. See `Expander::names_kind`.
+    kind_subject: Option<u32>,
 }
 
-/// A pattern variable: its identifier, its name and scope set, and the expression for the value it is bound to.
+/// Bound pattern variable with its identifier, hygienic key, and bound value expression.
 #[derive(Clone, Copy)]
 struct Seen<'gc> {
     id: Stx,
@@ -167,8 +138,7 @@ impl<'gc> Seen<'gc> {
     }
 }
 
-// Dropping a step moves its nested steps to a work list, and the loop drops them one by one. So the native stack
-// does not grow with the nesting depth of the pattern.
+// Iterative drop to avoid stack overflow on deeply nested patterns.
 impl Drop for Step {
     fn drop(&mut self) {
         let mut todo = Vec::new();
@@ -191,36 +161,33 @@ impl Step {
     }
 }
 
-/// The expander, with the state of the `match` form being expanded. `out` is a stack of the step lists of the patterns being compiled, with the
-/// innermost pattern last.
+/// Active `match` expander; `out` is a stack of step lists for nested pattern compilation.
 struct Matching<'e, 'a, 'gc> {
     ex: &'e mut Expander<'a, 'gc>,
     m: Matcher<'gc>,
     out: Vec<Vec<Step>>,
 }
 
-/// The next step of compiling a pattern. See [`steps`]. Each call holds a temporary and a pattern, and adds the steps that match the pattern
-/// against the temporary.
+/// Trampoline step for pattern compilation (see [`steps`]).
 type Pat<'e, 'a, 'gc> = Next<'e, Matching<'e, 'a, 'gc>, (Temp, Stx), (), ExpandError>;
 
-/// The next step of generating the code of a `match`. Each call produces syntax.
+/// Trampoline step for `match` code generation.
 type Em<'s, 'e, 'a, 'gc> = Next<'s, Matching<'e, 'a, 'gc>, Code<'s>, Stx, ExpandError>;
 
-/// The remaining steps of a clause, and its body.
+/// Remaining steps of a clause paired with its body.
 type Clause<'s> = (&'s [Step], &'s Body);
 
-/// A call that generates a part of the code of a `match`.
+/// Dispatch tag for `match` code generation.
 enum Code<'s> {
-    /// The arguments of [`Matching::emit`].
+    /// Arguments to [`Matching::emit`].
     Emit(&'s [Step], Stx, Stx),
-    /// The arguments of [`Matching::tries`].
+    /// Arguments to [`Matching::tries`].
     Tries(Vec<Clause<'s>>, Stx),
-    /// The arguments of [`Matching::match_run`].
+    /// Arguments to [`Matching::match_run`].
     Run(Vec<Clause<'s>>, Stx),
 }
 
-/// The state of compiling an `or` pattern. `x` is the temporary to match. `alts` are the alternatives. `before` is `Matcher::seen` as it was before the pattern. `steps` and `bound` hold,
-/// for each alternative compiled so far, its steps and the variables it binds.
+/// State while compiling an `or` pattern (`before` snapshots `Matcher::seen` prior to the pattern).
 struct Or<'gc> {
     x: Temp,
     alts: Vec<Stx>,
@@ -229,8 +196,7 @@ struct Or<'gc> {
     bound: Vec<Vec<Seen<'gc>>>,
 }
 
-/// The state of generating the code of an `or` step. The alternatives are handled from the last to the first. `left` is the number still to handle, and `next` is the code
-/// of the alternatives after them.
+/// State while emitting an `or` step in reverse order from last alternative to first.
 struct Alternatives<'s> {
     alts: &'s [Vec<Step>],
     values: &'s [Vec<Stx>],
@@ -241,42 +207,38 @@ struct Alternatives<'s> {
     fail: Stx,
 }
 
-/// What the pattern of a clause covers, for the check that a `match` over an enum handles every variant.
+/// Coverage summary for a clause pattern, used for enum exhaustiveness checking.
 enum Cover<'gc> {
-    /// Every value.
+    /// Matches every value.
     All,
-    /// Variants of the enum whose type this is. Each entry is a variant's position, and whether the pattern matches every instance of it.
+    /// Matches `(variant_index, irrefutable)` pairs of the given enum.
     Variants(Gc<'gc, StructType>, Vec<(usize, bool)>),
-    /// Anything else. A `match` with such a clause is not checked.
+    /// Non-variant pattern; disables strict exhaustiveness checking.
     Other,
 }
 
-/// A pattern, or the patterns of an `and` or `or` pattern, for [`Matching::cover`].
+/// Result of classifying one pattern for [`Matching::cover`].
 enum Covering<'gc> {
     Done(Cover<'gc>),
-    /// The patterns of an `and` pattern (`true`) or an `or` pattern (`false`).
+    /// Nested `and` (`true`) or `or` (`false`) sub-patterns.
     Nested(bool, Vec<Stx>),
 }
 
-/// An `and` or `or` pattern whose patterns [`Matching::cover`] is going through.
+/// Stack frame for iteratively combining `and`/`or` coverage in [`Matching::cover`].
 struct Combine<'gc> {
     and: bool,
-    /// The patterns still to go through, the next one last.
+    /// Remaining sub-patterns in reverse order.
     rest: Vec<Stx>,
-    /// What the patterns so far cover together. `None` before the first pattern.
+    /// Accumulated coverage so far (`None` before the first sub-pattern).
     found: Option<Cover<'gc>>,
-    /// How many variables the clause had bound before this pattern. Each alternative of an `or` starts from them.
+    /// Number of bound variables before this pattern (restored between `or` branches).
     seen: usize,
-    /// Whether a pattern of an `and` can fail on a value that its pattern of variants matches, such as `(? positive?)`.
+    /// Whether an `and` contains a refutable sub-pattern that narrows variant coverage.
     refined: bool,
 }
 
 impl<'gc> Combine<'gc> {
-    /// Adds what the next pattern covers. Returns the result of the whole pattern if it is already known.
-    ///
-    /// - For `and`, patterns that match every value add nothing. Of the others, one must be a pattern of variants. The rest refine it:
-    ///   it then covers its variants only partly, as a variant's pattern with a sub-pattern that can fail does.
-    /// - For `or`, one alternative that matches every value is enough. The variants of the others must be of one enum.
+    /// Incorporates the next sub-pattern's coverage, returning early if the combined result is already determined.
     fn add(&mut self, cover: Cover<'gc>) -> Option<Cover<'gc>> {
         let found = self.found.take();
         match (self.and, cover, found) {
@@ -312,8 +274,7 @@ impl<'gc> Combine<'gc> {
         }
     }
 
-    /// Returns what the whole pattern covers, once each of its patterns is added. An `and` of no patterns matches every value, and an
-    /// `or` of none matches nothing.
+    /// Finalizes the combined coverage (empty `and` matches everything; empty `or` matches nothing).
     fn finish(self) -> Cover<'gc> {
         match (self.and, self.found) {
             (true, Some(Cover::Variants(kind, variants))) if self.refined => Cover::Variants(kind, variants.into_iter().map(|(position, _)| (position, false)).collect()),
@@ -325,12 +286,10 @@ impl<'gc> Combine<'gc> {
     }
 }
 
-/// The least number of variants that the first clauses of a `match` must name for [`Matching::dispatch`] to pick the clauses by a
-/// table.
+/// Minimum distinct enum variants in leading clauses before [`Matching::dispatch`] emits a jump-table `switch`.
 const MIN_VARIANTS: usize = 3;
 
-/// Returns whether a clause with `steps` and `body` matches every value: its pattern only binds variables, and it has no guard and
-/// no escape. Every later clause is then unreachable.
+/// Returns `true` if the clause matches every value unconditionally (making all following clauses unreachable).
 fn matches_all(steps: &[Step], body: &Body) -> bool {
     body.guard.is_none() && body.escape.is_none() && steps.iter().all(|step| matches!(step, Step::Var(..)))
 }
@@ -339,7 +298,7 @@ impl<'gc> Expander<'_, 'gc> {
     /// Expands `match` to `(let ((x expr)) (let ((none (lambda () (error ...)))) clauses))`.
     /// [`Matching::tries`] generates the code of the clauses.
     pub(crate) fn match_form(&mut self, stx: Stx, expr: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
-        let matcher = Matcher { at: stx, temps: 0, parts: HashMap::new(), seen: Vec::new(), structs: Vec::new(), units: Vec::new() };
+        let matcher = Matcher { at: stx, temps: 0, parts: HashMap::new(), seen: Vec::new(), structs: Vec::new(), units: Vec::new(), kind_subject: None };
         Matching { ex: self, m: matcher, out: Vec::new() }.form(stx, expr, clauses)
     }
 }
@@ -347,6 +306,9 @@ impl<'gc> Expander<'_, 'gc> {
 impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
     fn form(&mut self, stx: Stx, expr: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
         let target = self.temp()?;
+        if self.ex.names_kind(expr)? {
+            self.m.kind_subject = Some(target.n);
+        }
         let none = self.temp()?.stx;
         let mut parsed = Vec::with_capacity(clauses.len());
         let mut covered = false;
@@ -374,13 +336,9 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         self.ex.with_temp(stx, target.stx, expr, code)
     }
 
-    /// Generates the code of the clauses `parsed` as a switch on the variant of `target`, if at least [`MIN_VARIANTS`] variants of one
-    /// enum start the clauses. Returns `None` otherwise.
-    ///
-    /// The first clauses whose patterns are variants of the enum are grouped by variant, in order. The code is
-    /// `(switch (variant-index target 'enum) clauses-of-0 clauses-of-1 ... #:else (rest))`, which jumps by a table. A variant without
-    /// clauses gets `(rest)`. When the clauses of a variant fail, `rest` tries the clauses after the grouped ones. The clauses of other
-    /// variants in between would fail anyway: each starts with a test of its variant, which has no side effects.
+    /// Emits a jump-table `(switch (variant-index target 'enum) ... #:else (rest))` when at least
+    /// [`MIN_VARIANTS`] distinct variants of a single enum lead `parsed`, grouping clauses by variant.
+    /// Intervening clauses for other variants are safely skipped because variant tests are pure.
     fn dispatch(&mut self, target: Temp, parsed: &[(Vec<Step>, Body)], none: Stx) -> Result<Option<Stx>, ExpandError> {
         let at = self.m.at;
         let mut base = None;
@@ -392,7 +350,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                 break;
             }
             base = Some(kind);
-            // The test of the variant is left out. The switch has made it.
+            // Variant check is already performed by the switch.
             let clause = (&steps[1..], body);
             match groups.iter_mut().find(|(seen, _)| *seen == position) {
                 Some((_, clauses)) => clauses.push(clause),
@@ -430,7 +388,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         Ok(Some(code))
     }
 
-    /// Returns the enum and the position of the variant that `steps` test `target` for first, if they start with such a test.
+    /// Returns `(enum_type, variant_index)` if `steps` begins with a variant check on `target`.
     fn variant(&self, steps: &[Step], target: Temp) -> Option<(Gc<'gc, StructType>, usize)> {
         let mc = self.ex.engine.mc;
         let kind = match *steps.first()? {
@@ -441,16 +399,9 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         structs::variant_of(mc, kind)
     }
 
-    /// Fails with [`ExpandErrorKind::MissingVariant`] if `match` form `stx`, whose clauses are `parsed`, is over the variants of
-    /// an enum and misses one. That is the case when each clause's pattern names variants of the same enum, no clause matches every
-    /// value, and some variant has no clause that matches all its instances.
-    ///
-    /// The check is cautious. A clause with a guard or an escape covers no variant, and neither does a variant's pattern with a
-    /// sub-pattern that can fail. A `_` clause after them is enough. Nested patterns are not checked.
-    ///
-    /// A match that names variants but also has other clauses, such as a literal, is not checked. It gets an
-    /// [`WarningKind::UncheckedMatch`] warning instead if the clauses of variants miss a variant. So does a match that names variants
-    /// of more than one enum and misses a variant of any of them.
+    /// Checks enum exhaustiveness for `match` form `stx`, failing with [`ExpandErrorKind::MissingVariant`]
+    /// when a pure single-enum match omits any variant (guarded/escaped clauses and refutable sub-patterns
+    /// do not count as covering a variant). Mixed or multi-enum matches emit [`WarningKind::UncheckedMatch`] instead.
     fn check_variants(&mut self, stx: Stx, parsed: &[(Vec<Step>, Body)]) -> Result<(), ExpandError> {
         let mut enums: Vec<(Gc<'gc, StructType>, Vec<usize>)> = Vec::new();
         let mut unchecked = false;
@@ -502,8 +453,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         Err(self.ex.error(ExpandErrorKind::MissingVariant { missing: missing.join(", ").into() }, stx))
     }
 
-    /// Returns what `pattern`, the pattern of a clause, covers. See [`Matching::check_variants`]. Nested `and` and `or` patterns are
-    /// walked with a stack of [`Combine`] frames, not by recursion, since a pattern can nest without limit.
+    /// Computes coverage of `pattern` iteratively via [`Combine`] frames (see [`Matching::check_variants`]).
     fn cover(&mut self, pattern: Stx) -> Result<Cover<'gc>, ExpandError> {
         let mut frames: Vec<Combine<'gc>> = Vec::new();
         let mut seen = Vec::new();
@@ -544,8 +494,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         }
     }
 
-    /// Returns what `pattern` covers, or the patterns of an `and` or `or` pattern for [`Matching::cover`] to combine. `seen` holds the
-    /// variables that the clause has bound so far.
+    /// Classifies a single `pattern` node for [`Matching::cover`], tracking bound variables in `seen`.
     fn cover_one(&mut self, pattern: Stx, seen: &mut Vec<Key<'gc>>) -> Result<Covering<'gc>, ExpandError> {
         let mc = self.ex.engine.mc;
         let items = match self.ex.engine.tree.view(pattern)? {
@@ -587,8 +536,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         Ok(Covering::Done(Cover::Variants(base, vec![(position, whole)])))
     }
 
-    /// Returns whether the sub-pattern `pattern` matches every value: it is `_`, `...`, a variable or `(var id)`. A variable that `seen`
-    /// already holds is a test of equality, which can fail. `seen` collects the variables of the sub-patterns.
+    /// Returns `true` if `pattern` matches every value (`_`, `...`, or a fresh variable / `(var id)`), recording new variables in `seen`.
     fn irrefutable(&mut self, pattern: Stx, seen: &mut Vec<Key<'gc>>) -> Result<bool, ExpandError> {
         let id = match self.ex.engine.tree.view(pattern)? {
             View::Id if self.ex.is_aux(pattern, Aux::Underscore)? || self.ex.is_aux(pattern, Aux::Ellipsis)? => return Ok(true),
@@ -620,7 +568,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         Ok(Temp { n: self.m.temps, stx: self.ex.introduce(&format!("x{}", self.m.temps), self.m.at)? })
     }
 
-    /// Returns the temporary for `part` of `target`. Each call with the same arguments returns the same temporary.
+    /// Returns the memoized temporary for `part` of `target`.
     fn part(&mut self, target: Temp, part: Part) -> Result<Temp, ExpandError> {
         if let Some(&temp) = self.m.parts.get(&(target.n, part)) {
             return Ok(temp);
@@ -638,15 +586,9 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         }
     }
 
-    /// Generates the code of `clauses`: the body of the first clause whose steps match, or `(fail)` if none does. Adjacent
-    /// clauses that start with the same step without side effects form a run, and share that step. A run
-    /// that fails calls a procedure that tries the clauses after the run.
-    ///
-    /// A run that starts with a test, such as `(point? x)`, becomes two procedures. `matched`
-    /// is the rest of the run. The other procedure is only `(if test (matched) (next))`. Where the
-    /// optimizer already knows the result of the test, it replaces a call of that small procedure with a call of the procedure that the test picks.
-    /// So a clause that failed because the value is not a `point`
-    /// skips all later `point` clauses without testing again.
+    /// Emits code for `clauses` (falling back to `(fail)`), grouping adjacent clauses that share a pure
+    /// leading step. Runs starting with a shape test split into a small dispatcher `(if test (matched) (next))`
+    /// so `cp0` can skip subsequent clauses whose test is already decided.
     fn tries<'s>(&mut self, clauses: Vec<Clause<'s>>, fail: Stx) -> Result<Em<'s, 'e, 'a, 'gc>, ExpandError> {
         let mut runs = Vec::new();
         let mut rest = clauses.as_slice();
@@ -665,13 +607,11 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         self.runs(runs, Vec::new(), fail)
     }
 
-    /// Generates the code of the remaining `runs`, starting with the last. A run that fails calls `next`. `later` holds the
-    /// procedures of the runs generated so far, each with its name, starting with those of the last
-    /// run. Each procedure is bound around the procedures after it in `later` and around the code of the first run.
+    /// Emits `runs` from last to first, binding each run's failure thunk in `later` around earlier runs.
     fn runs<'s>(&mut self, mut runs: Vec<Vec<Clause<'s>>>, mut later: Vec<(Stx, Stx)>, next: Stx) -> Result<Em<'s, 'e, 'a, 'gc>, ExpandError> {
         let at = self.m.at;
         let run = runs.pop().expect("a run left");
-        // The first run needs no procedure. Its code runs in place, where the `match` form is.
+        // Emit the first run inline without a wrapper thunk.
         if runs.is_empty() {
             return Ok(Next::then(Code::Run(run, next), move |this: &mut Self, mut code| {
                 for (name, body) in later.into_iter().rev() {
@@ -687,7 +627,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                 matching.runs(runs, later, tries)
             }));
         };
-        // A run that starts with a test becomes two procedures: the test, which picks a procedure to call, and the rest of the run.
+        // Split test-headed runs into a small dispatcher thunk and a body thunk for `cp0` resolution.
         let matched = self.temp()?.stx;
         let test = self.shape_test(shape, temp)?;
         let (to_matched, to_next) = (self.ex.list(&[matched], at)?, self.ex.list(&[next], at)?);
@@ -794,8 +734,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         Ok(steps)
     }
 
-    /// Compiles `pattern`, a part of another pattern, against `target`, and passes the steps to `then`. The steps bind none of the pattern's
-    /// variables. The expression for the value of each variable is in `m.seen`.
+    /// Compiles a sub-pattern against `target` without emitting `Step::Var` bindings (leaving bindings in `m.seen`).
     fn inner_pattern(&mut self, target: Temp, pattern: Stx, then: impl FnOnce(&mut Self, Vec<Step>) -> Result<Pat<'e, 'a, 'gc>, ExpandError> + 'e) -> Result<Pat<'e, 'a, 'gc>, ExpandError> {
         self.out.push(Vec::new());
         Ok(Next::then((target, pattern), move |this: &mut Self, ()| {
@@ -809,8 +748,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         self.out.last_mut().expect("a pattern's steps").push(step);
     }
 
-    /// Binds the variables of `m.seen` from index `first` on to `results`. `results` are the temporaries that hold the
-    /// values of the variables once an `or` or a repeat has matched.
+    /// Binds `m.seen[first..]` to `results` after an `or` or repeat step matches.
     fn bind_results(&mut self, first: usize, results: &[Stx]) {
         let out = self.out.last_mut().expect("a pattern's steps");
         for (seen, &result) in self.m.seen[first..].iter_mut().zip(results) {
@@ -841,6 +779,9 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                 return Ok(Next::Done(()));
             }
             View::Datum(value) => {
+                if self.m.kind_subject == Some(target.n) {
+                    self.ex.check_kind_name(pattern);
+                }
                 let same = if value.immediate().is_some() {
                     "eqv?"
                 } else {
@@ -869,7 +810,12 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         };
         let args = &items[1..];
         let step = match (name.as_str(), args) {
-            ("quote", [_]) => Step::Test(self.ex.build(pattern, "equal?", &[&[target.stx, pattern]])?),
+            ("quote", &[datum]) => {
+                if self.m.kind_subject == Some(target.n) {
+                    self.ex.check_kind_name(datum);
+                }
+                Step::Test(self.ex.build(pattern, "equal?", &[&[target.stx, pattern]])?)
+            }
             ("var", &[id]) if self.ex.is_id(id) => {
                 self.variable(target, id)?;
                 return Ok(Next::Done(()));
@@ -932,9 +878,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         Ok(Next::then((target, pat), move |this: &mut Self, ()| this.each_pattern(target, pats, i + 1)))
     }
 
-    /// Assigns fields to `pats`, the sub-patterns of the struct pattern `pattern`.
-    /// `fields` lists the indices of the fields that the pattern stands for, in order. At most one sub-pattern can be followed by `...`.
-    /// Each other sub-pattern gets exactly one field.
+    /// Assigns visible `fields` to struct sub-patterns `pats` (at most one may be followed by `...`).
     fn field_pats(&mut self, pattern: Stx, pats: &[Stx], fields: &[usize]) -> Result<Vec<FieldPat>, ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let mut dots = None;
@@ -973,16 +917,14 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         Ok(out)
     }
 
-    /// Adds a step that reads field `index` of `target`, and returns the temporary that holds the field. `target` is an instance of the struct type at index `of` in `m.structs`.
+    /// Emits a read of field `index` of struct `target` (`m.structs[of]`) and returns its temporary.
     fn field(&mut self, target: Temp, of: usize, index: usize) -> Result<Temp, ExpandError> {
         let field = self.part(target, Part::Field(of, index))?;
         self.push(Step::Get(field, Part::Field(of, index), target));
         Ok(field)
     }
 
-    /// Matches the fields of `target` against `pats` from index `i` on. `target` is an instance of the struct type at index `of` in `m.structs`.
-    /// A sub-pattern followed by `...` is matched against the list of its fields, in the way the last
-    /// pattern of a list is matched against the rest of the list. `_ ...` reads no field.
+    /// Matches struct `target` (`m.structs[of]`) against `pats[i..]`; `_ ...` skips field reads.
     fn field_pattern(&mut self, target: Temp, of: usize, pats: Vec<FieldPat>, i: usize) -> Result<Pat<'e, 'a, 'gc>, ExpandError> {
         let Some(FieldPat { pat, fields, repeats }) = pats.get(i).cloned() else { return Ok(Next::Done(())) };
         if !repeats {
@@ -1007,8 +949,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         self.repeat_pattern(all, pat, move |this| this.field_pattern(target, of, pats, i + 1))
     }
 
-    /// Returns a `Duplicate` error if the pattern so far already binds the variable `id`. A variable that is bound to a list of
-    /// matches cannot also be an equality test against an earlier binding.
+    /// Fails with `Duplicate` if `id` is already bound (repeated bindings cannot act as equality tests).
     fn not_bound(&mut self, id: Stx) -> Result<(), ExpandError> {
         let key = (self.ex.engine.tree.symbol(id).expect("an identifier"), self.ex.engine.tree.scopes_of(id)?);
         if self.m.seen.iter().any(|seen| seen.key() == key) {
@@ -1087,10 +1028,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         })
     }
 
-    /// Compiles the variable pattern `id`. It matches any value and binds `id` to it. If the pattern already binds `id`, it instead matches a value that is
-    /// `equal?` to that binding.
-    /// Binds the pattern variable `id` to `target`, as [`Matching::variable`] does. Warns if `id` is a new variable whose name starts with a
-    /// capital letter, since it may be a variant that is misspelled or not in scope.
+    /// Binds pattern variable `id` (or tests `equal?` if already bound), warning on fresh capitalized names that may be misspelled unit variants.
     fn named(&mut self, target: Temp, id: Stx) -> Result<(), ExpandError> {
         let fresh = self.variable(target, id)?;
         if fresh && self.ex.text(id).is_some_and(|name| name.starts_with(char::is_uppercase)) {
@@ -1115,8 +1053,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         }
     }
 
-    /// Matches `at`, the remainder of a list, against `items` from index `i` on. The last item can be
-    /// followed by `...`. The tail after the items is matched against `rest`. Without `rest`, the tail must be the empty list.
+    /// Matches list remainder `at` against `items[i..]` (allowing `...` on the last item) and optional tail `rest`.
     fn list_pattern(&mut self, at: Temp, items: Vec<Stx>, i: usize, rest: Option<Stx>) -> Result<Pat<'e, 'a, 'gc>, ExpandError> {
         let Some(&item) = items.get(i) else {
             return match rest {

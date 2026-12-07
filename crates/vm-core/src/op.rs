@@ -178,7 +178,7 @@ impl Op {
         }
     }
 
-    /// Returns the instruction that runs `intrinsic` on registers `a` and `b` into `dst`: its own instruction if it has one.
+    /// Returns the specialized binary instruction for `intrinsic` if one exists, otherwise [`Op::CallCore2`].
     pub fn intrinsic2(dst: u8, a: u8, b: u8, intrinsic: CoreIntrinsic) -> Op {
         match intrinsic {
             CoreIntrinsic::Add => Op::Add { dst, a, b },
@@ -189,7 +189,7 @@ impl Op {
         }
     }
 
-    /// Returns the intrinsic that an instruction of its own runs when its operands are not simple, such as `+` for [`Op::Add`].
+    /// Returns the fallback [`CoreIntrinsic`] for a specialized instruction (e.g. `Add` -> `CoreIntrinsic::Add`), or `None`.
     #[inline]
     pub fn own_intrinsic(self) -> Option<CoreIntrinsic> {
         Some(match self {
@@ -216,7 +216,7 @@ pub enum Capture {
     Spill { spill: u8, slot: u32 },
 }
 
-/// The comparison of an [`Op::BranchCmpImm`]. Each is the test of the intrinsic with the same name, with a constant second operand.
+/// Comparison predicate for [`Op::BranchCmp`] and [`Op::BranchCmpImm`], matching the corresponding [`CoreIntrinsic`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub enum Compare {
     NumEq,
@@ -232,7 +232,7 @@ pub enum Compare {
 }
 
 impl Compare {
-    /// Returns the comparison of `intrinsic`, if it has one.
+    /// Maps a comparison [`CoreIntrinsic`] to its [`Compare`] variant, if any.
     #[inline]
     pub fn of(intrinsic: CoreIntrinsic) -> Option<Self> {
         Some(match intrinsic {
@@ -250,7 +250,7 @@ impl Compare {
         })
     }
 
-    /// Returns the intrinsic whose test this is.
+    /// Returns the corresponding [`CoreIntrinsic`] for this comparison.
     #[inline]
     pub fn intrinsic(self) -> CoreIntrinsic {
         match self {
@@ -280,19 +280,18 @@ impl Compare {
     }
 }
 
-/// One clause of a procedure that a `case-lambda` made: the encoded arity of the clause (see [`Shape`]), and the
-/// instruction where its code starts. See [`ClauseTable`](crate::objects::ClauseTable).
+/// A single `case-lambda` clause: its encoded arity (see [`Shape`]) and entry PC. See [`ClauseTable`](crate::objects::ClauseTable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub struct Clause {
     pub arity: i64,
     pub pc: u32,
 }
 
-/// The clauses of a procedure, in the order they are tried, with a jump table that says which one a number of arguments runs.
+/// `case-lambda` clauses in declaration order paired with an arity dispatch table.
 ///
-/// Entry `n` of the table is the index of the first clause that takes `n` arguments, or [`Clauses::NO_CLAUSE`]. The table ends one past
-/// the largest number of parameters without the rest parameter of any clause. From there on every clause without a rest parameter
-/// refuses the call and every clause with one takes it, so the last entry stands for every larger number.
+/// `counts[n]` stores the index of the first clause accepting `n` arguments, or [`Clauses::NO_CLAUSE`].
+/// The table extends one slot past the largest fixed+optional parameter count; that final entry
+/// handles all larger argument counts (matching the first variadic clause, if any).
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 pub struct Clauses {
     list: Box<[Clause]>,
@@ -302,10 +301,10 @@ pub struct Clauses {
 }
 
 impl Clauses {
-    /// The entry of the jump table for a number of arguments that no clause takes.
+    /// Sentinel dispatch-table entry indicating no clause accepts that argument count.
     pub const NO_CLAUSE: u32 = u32::MAX;
 
-    /// Returns the clauses `list` with their jump table.
+    /// Builds a [`Clauses`] dispatch table for `list`.
     pub fn new(list: Box<[Clause]>) -> Self {
         let mut widest = 0;
         for clause in &list {
@@ -323,7 +322,7 @@ impl Clauses {
         Clauses { list, counts: counts.into_boxed_slice(), link }
     }
 
-    /// Returns the register slot of the return link: past the parameters of the widest clause.
+    /// Returns the return-link register slot (placed past the widest clause's parameters).
     #[inline]
     pub fn link(&self) -> u8 {
         self.link
@@ -335,7 +334,7 @@ impl Clauses {
         &self.list
     }
 
-    /// Returns the first clause that takes `count` arguments, if one does.
+    /// Returns the first clause accepting `count` arguments, or `None`.
     #[inline(always)]
     pub fn of_count(&self, count: u64) -> Option<Clause> {
         let last = self.counts.len().checked_sub(1)?;
@@ -345,22 +344,20 @@ impl Clauses {
     }
 }
 
-/// A run of instructions of a [`Bytecode`](crate::objects::Bytecode) that the body of a guard covers. A raise in the run goes on
-/// at `handler` in the same frame. The handler starts by loading the raised value from the accumulator.
-///
-/// A frame's instruction is the one before its `pc`. That is the call for a frame that waits for a call to return, and the
-/// faulting instruction for the frame that faulted.
+/// Guarded PC range within a [`Bytecode`](crate::objects::Bytecode). A raise while active at
+/// `pc - 1` (the pending call or faulting instruction) inside `start..end` jumps to `handler`
+/// in the same frame with the raised value in the accumulator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub struct GuardRange {
-    /// The first instruction of the run.
+    /// Start PC of the guarded instruction range (inclusive).
     pub start: u32,
-    /// The instruction after the run.
+    /// End PC of the guarded instruction range (exclusive).
     pub end: u32,
+    /// Handler entry PC jumped to when a raise is caught in `start..end`.
     pub handler: u32,
-    /// Where the frame holds the `dynamic-wind` state of the start of the guard: a register or a spill slot, never an upvalue. It is
-    /// `None` if the body makes no call, as the state then stays the same.
+    /// Register or spill slot holding the saved `dynamic-wind` stack at guard entry (`None` if the body makes no calls).
     pub winders: Option<Capture>,
-    /// Whether a value that the guard catches gets a traceback when it is raised.
+    /// Whether catching a condition here captures a stack traceback (`false` for `rg/guard/no-traceback`).
     pub traced: bool,
 }
 
@@ -372,17 +369,19 @@ pub struct Context<'s, 'gc> {
     pub frame: Frame<'s, 'gc>,
     /// The active module's constant pool table, indexed by `LoadConst` and struct instructions.
     pub constants: Constants<'gc>,
-    /// The running code. A hinted table instruction reads its hint from it. See [`objects::Hints`].
+    /// Running bytecode, used by hinted table instructions to access [`objects::Hints`].
     pub code: Gc<'gc, objects::Bytecode>,
+    /// Instruction slice of `code`, used by `Switch` to read jump-table entries.
+    pub ops: &'gc [Op],
     /// Captured upvalues belonging to the currently executing closure.
     pub upvalues: Slots<'gc>,
-    /// The variables of the module that `code` belongs to. `None` if the code belongs to no module.
+    /// Enclosing module's top-level variable slots, or `None` if not in a module.
     pub variables: Option<Slots<'gc>>,
     pub acc: Value<'gc>,
     /// The list of values the last call returned, when `acc` is [`Value::VALUES`].
     pub values: Value<'gc>,
     pub fuel: Fuel,
-    /// The functions of the operations of the machine's intrinsic groups, by index. See [`crate::IntrinsicRef::index`].
+    /// Flat intrinsic dispatch table indexed by [`crate::IntrinsicRef::index`].
     pub intrinsics: &'s [crate::intrinsics::OpFns],
 }
 
@@ -406,7 +405,7 @@ impl Fuel {
         (self.run, self.rest) = (0, self.left());
     }
 
-    /// Returns the bytes of text that the remaining fuel pays for. One unit pays for 1,024 bytes, as for copying text.
+    /// Returns how many bytes of text the remaining fuel covers (1 unit per 1,024 bytes).
     #[inline]
     pub fn bytes_left(self) -> u64 {
         self.left().saturating_mul(crate::equal::PER_FUEL)
@@ -438,10 +437,9 @@ pub enum Control {
     Pause,
     /// Returns from the current frame to the caller, passing the accumulator value.
     Return,
-    /// Finishes instruction `0` outside the loop body, in the run loop, which reads its operands again. It is a call, a request, a
-    /// reply operation, or a hinted table or dot instruction whose first remembered place did not have the key. Carrying the
-    /// instruction keeps `Control` in one 8-byte layout. A variant per instruction made LLVM's register allocation in the loop
-    /// depend on the fields of each variant: one change of them cost every instruction 40% more on arm64.
+    /// Exits the inner dispatch loop to finish instruction `0` in the outer loop (calls, requests,
+    /// reply ops, or hinted table/dot cache misses). Carrying `Op` keeps `Control` within an 8-byte
+    /// layout; per-instruction variants caused LLVM register-allocation regressions (~40% slowdown on arm64).
     Out(Op),
 }
 
@@ -477,14 +475,13 @@ pub enum Fault {
     Syntax,
     /// Keyword argument error: an unsupported keyword was supplied or a required keyword parameter was omitted.
     Keyword,
-    /// A place that takes exactly one value was given none or several, as in `(+ 1 (values 2 3))`.
+    /// Single-value context received zero or multiple values (e.g. `(+ 1 (values 2 3))`).
     ValueCount,
-    /// A continuation was called that can no longer be used. A continuation from `call/1cc` can be used once: by calling it, or by
-    /// returning from the procedure that `call/1cc` called. A continuation from `call/ec` can be used only until `call/ec` returns.
+    /// Invoked an expired continuation (`call/1cc` already resumed or returned; `call/ec` already exited).
     ContinuationUsed,
-    /// `p.x` named a field that the struct `p` does not have, or that is private to another module.
+    /// Struct field lookup (`p.x`) named a missing field or a field private to another module.
     NoField,
-    /// A host function replied with a yield outside any coroutine. Only the resumer of a coroutine takes the values of such a yield.
+    /// Host function yielded outside a coroutine.
     NoCoroutine,
     /// The host cancelled the machine. See `ragwort_vm::CancelToken`.
     Cancelled,
@@ -522,7 +519,7 @@ impl Fault {
         "cancelled",
     ];
 
-    /// A short description of each fault kind, indexed as [`Fault::KINDS`] is. An error report shows it after the name of the failed operation, as in `car: wrong type of argument: 5`.
+    /// Short human-readable descriptions indexed by [`Fault::kind`], shown after the operation name (e.g. `car: wrong type of argument: 5`).
     pub const MESSAGES: [&str; 25] = [
         "malformed bytecode",
         "out of memory",
@@ -587,7 +584,7 @@ impl Fault {
         }
     }
 
-    /// Returns `true` if this fault is fatal. A fatal fault ends the run immediately and is not raised as a condition in the program. The fatal faults are corrupt bytecode, an exhausted heap, an already-finished task, fuel exhaustion, and a cancel by the host.
+    /// Returns `true` for fatal faults that terminate execution immediately rather than raising a catchable condition (`Malformed`, `OutOfMemory`, `Finished`, `OutOfFuel`, `Cancelled`).
     #[inline]
     pub fn is_fatal(self) -> bool {
         matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::Finished | Fault::OutOfFuel | Fault::Cancelled)
@@ -606,7 +603,7 @@ impl From<VectorError> for Fault {
     fn from(error: VectorError) -> Self {
         match error {
             VectorError::Immutable => Self::Immutable,
-            // The host of an external vector rejected the value. The program sees a value of the wrong type.
+            // External vector host rejected the value; surface as WrongType.
             VectorError::Refused => Self::WrongType,
             VectorError::OutOfRange => Self::OutOfRange,
             VectorError::Arena(error) => error.into(),
@@ -619,7 +616,7 @@ impl From<TableError> for Fault {
     fn from(error: TableError) -> Self {
         match error {
             TableError::Immutable => Self::Immutable,
-            // The host of an external table rejected the key or the value. The program sees a value of the wrong type.
+            // External table host rejected the key or value; surface as WrongType.
             TableError::Refused => Self::WrongType,
             TableError::Arena(error) => error.into(),
         }

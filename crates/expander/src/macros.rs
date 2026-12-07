@@ -14,10 +14,10 @@ use ragwort_front::{CompileError, Core};
 use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::pair::Pair;
 use ragwort_types::syntax::{Syntax, SyntaxSpan};
-use ragwort_vm_core::objects::{Closure, Condition, ConditionFields};
+use ragwort_vm_core::objects::{self, BoxFields, Closure, Condition, ConditionFields};
 use ragwort_vm_core::{Fault, MIN_SEGMENT, Outcome};
 
-use crate::engine::Engine;
+use crate::engine::{Binding, Engine};
 use crate::scope::Op;
 use crate::tree::Stx;
 use crate::{ExpandError, ExpandErrorKind};
@@ -34,13 +34,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// Compiles and runs `core`, the expansion of the transformer expression `expr` of a macro that the form `at`
     /// defines. Stores the resulting transformer in `macros` and returns its index.
     pub fn made_transformer(&mut self, core: &Core<'gc>, expr: Stx, at: Stx) -> Result<u32, ExpandError> {
-        let thunk = compile(self.mc, None, core).map_err(|error| match error {
-            // The transformer refers to a variable of the surrounding code, which does not exist yet.
-            CompileError::Unbound(_) | CompileError::UnknownSlot(_) | CompileError::Global { .. } => self.error(ExpandErrorKind::Phase, expr),
-            CompileError::OutOfMemory => self.error(OutOfMemory, at),
-            _ => self.error(ExpandErrorKind::Transformer, at),
-        })?;
-        let transformer = self.run(thunk, &[], at)?;
+        let transformer = self.run_core(core, expr, at)?;
         if transformer.downcast::<Closure>(self.mc).is_none() {
             return Err(self.error(ExpandErrorKind::Transformer, at));
         }
@@ -49,6 +43,44 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.macro_names.push(None);
         self.macro_refs.push(Vec::new());
         Ok(macro_index)
+    }
+
+    /// Compiles and runs `core`, the expansion of `expr`, which is code of the form `at` that runs during expansion. Returns its value.
+    pub fn run_core(&mut self, core: &Core<'gc>, expr: Stx, at: Stx) -> Result<Value<'gc>, ExpandError> {
+        let thunk = compile(self.mc, None, core).map_err(|error| match error {
+            // The transformer refers to a variable of the surrounding code, which does not exist yet.
+            CompileError::Unbound(_) | CompileError::UnknownSlot(_) | CompileError::Global { .. } => self.error(ExpandErrorKind::Phase, expr),
+            CompileError::OutOfMemory => self.error(OutOfMemory, at),
+            _ => self.error(ExpandErrorKind::Transformer, at),
+        })?;
+        self.run(thunk, &[], at)
+    }
+
+    /// Binds `id` to a new compile-time variable and returns its index. The variable holds void until
+    /// [`Engine::set_compile_time`] gives it a value. So a definition can refer to itself and to the ones bound with it.
+    pub fn compile_time_variable(&mut self, id: Stx) -> Result<u32, ExpandError> {
+        let index = u32::try_from(self.compile_vars.len()).map_err(|_| self.error(OutOfMemory, id))?;
+        let cell = objects::Box::new(self.mc, Value::VOID)?;
+        self.tree.scopes.charge(size_of::<Value<'gc>>())?;
+        self.compile_vars.push(Value::object(self.mc, cell));
+        self.bind(id, Binding::CompileTime(index))?;
+        Ok(index)
+    }
+
+    /// Sets compile-time variable `index` to `value`.
+    pub fn set_compile_time(&mut self, index: u32, value: Value<'gc>) {
+        let cell = self.compile_vars[index as usize].downcast::<objects::Box>(self.mc).expect("a compile-time variable is a box");
+        cell.set_value(self.mc, value);
+    }
+
+    /// Returns the box of compile-time variable `index` as a constant, for the code of the reference `id`. Fails with
+    /// `ForSyntax` if that code runs at run time.
+    pub fn compile_time_box(&mut self, index: u32, id: Stx) -> Result<Core<'gc>, ExpandError> {
+        if !self.compile_time {
+            return Err(self.error(ExpandErrorKind::ForSyntax, id));
+        }
+        self.used_compile_var = true;
+        Ok(Core::Quote(self.compile_vars[index as usize]))
     }
 
     /// Expands `stx`, a use of the macro with index `macro_index`, by one step.

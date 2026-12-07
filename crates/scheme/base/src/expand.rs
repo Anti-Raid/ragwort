@@ -4,6 +4,7 @@
 //! from the syntax that it was given. An identifier refers to the binding of its name whose
 //! scope set is the largest subset of the identifier's own scope set.
 
+use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 
 use ragwort_front::module::{self, ModuleBuilder, Resolver, SpecError};
@@ -13,8 +14,8 @@ use ragwort_front::{Backend, Core, Lambda, Place, Position, Prim, Var};
 use ragwort_expander::{CoreForm, Engine, Expand, Forms, Host};
 use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::Strings;
-use ragwort_types::symbol::Symbols;
-use ragwort_vm::objects::Module;
+use ragwort_types::symbol::{Symbol, Symbols};
+use ragwort_vm::objects::{Module, ModuleFields};
 use ragwort_vm::{CoreIntrinsic, MakeRunner, PrinterDef};
 
 use crate::scope::{Op, Scope};
@@ -255,6 +256,21 @@ pub struct Expander<'a, 'gc> {
     pub(crate) form: u32,
     /// The slot of the module variable that the form defines, if the form defines it as a `lambda`.
     pub(crate) defining: Option<u32>,
+    /// The local variables bound to the name of a value's kind, as by `(let ((kind (type-of x))) ...)`. See [`Expander::names_kind`].
+    kinds: HashSet<Var>,
+    /// The names that [`Expander::check_kind_names`] looks for.
+    kind_names: KindNames<'gc>,
+}
+
+/// The names of the prelude that a comparison with the name of a kind is written with.
+struct KindNames<'gc> {
+    /// The names of the modules scheme/core and scheme/list, which define them.
+    modules: [Value<'gc>; 2],
+    type_of: Symbol<'gc>,
+    /// `eq?`, `eqv?` and `equal?`, which compare with one name.
+    compares: [Symbol<'gc>; 3],
+    /// `memq`, `memv` and `member`, which look in a list of names.
+    members: [Symbol<'gc>; 3],
 }
 
 impl<'a, 'gc> Deref for Expander<'a, 'gc> {
@@ -305,7 +321,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let (ellipsis, underscore) = (Keyword::Aux(Aux::Ellipsis), Keyword::Aux(Aux::Underscore));
         let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE, make_runner)?;
         engine.bind_internal("struct-ref", Keyword::Form(Form::StructRef))?;
-        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None })
+        let kind_names = KindNames {
+            modules: [engine.symbol("scheme/core")?.value(mc), engine.symbol("scheme/list")?.value(mc)],
+            type_of: engine.symbol("type-of")?,
+            compares: [engine.symbol("eq?")?, engine.symbol("eqv?")?, engine.symbol("equal?")?],
+            members: [engine.symbol("memq")?, engine.symbol("memv")?, engine.symbol("member")?],
+        };
+        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), kind_names })
     }
 
     /// Returns the module's builder, which other front ends use to add to the same module.
@@ -641,6 +663,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Core(form) => return self.core_form(form, stx, items, tail),
                 Binding::Macro(macro_index) => return Ok(Step::Tail(Call::Expr(self.expand_macro(macro_index, stx)?))),
                 Binding::Import(import) if tail.is_none() && !self.has_keyword_args(&items[1..]) => {
+                    if let &[_, first, second] = items.as_slice() {
+                        self.check_kind_names(head, import, first, second)?;
+                    }
                     return Self::exprs(after_head(items), move |this, args| {
                         import.callable(this.engine.mc, args.len()).map_err(|error| this.import_error(error, head))?;
                         Ok(Step::Done(Core::App(Box::new(Core::Import(import)), args, this.position(stx))))
@@ -701,6 +726,90 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
+    /// Returns whether `stx` gives the name of a value's kind: a call of `type-of` of the prelude, or a variable bound to one.
+    pub(crate) fn names_kind(&mut self, stx: Stx) -> Result<bool, ExpandError> {
+        if self.is_id(stx) {
+            if self.kinds.is_empty() {
+                return Ok(false);
+            }
+            return Ok(matches!(self.resolve(stx)?, Binding::Local(var) if self.kinds.contains(&var)));
+        }
+        let Some(head) = self.engine.tree.first(stx)? else { return Ok(false) };
+        if self.engine.tree.symbol(head) != Some(self.kind_names.type_of) {
+            return Ok(false);
+        }
+        let View::List(items, None) = self.engine.tree.view(stx)? else { return Ok(false) };
+        if items.len() != 2 {
+            return Ok(false);
+        }
+        Ok(matches!(self.resolve(head)?, Binding::Import(import) if self.is_core(import)))
+    }
+
+    /// Returns whether `import` is a binding of scheme/core or scheme/list.
+    fn is_core(&self, import: module::Import<'gc>) -> bool {
+        self.kind_names.modules.contains(&import.module.name(self.engine.mc))
+    }
+
+    /// Warns about each name that the call `(head first second)` compares the name of a kind with and that names no kind. Such a
+    /// comparison is never true. The call is one of these, where `kind` is as [`Expander::names_kind`] says:
+    ///
+    /// ```text
+    /// (eq? kind 'name)    (eq? 'name kind)    (memq kind '(name ...))
+    /// ```
+    ///
+    /// and the same with `eqv?`, `equal?`, `memv` and `member`. `case` and `match` check their own names.
+    fn check_kind_names(&mut self, head: Stx, import: module::Import<'gc>, first: Stx, second: Stx) -> Result<(), ExpandError> {
+        let Some(name) = self.engine.tree.symbol(head) else { return Ok(()) };
+        let listed = self.kind_names.members.contains(&name);
+        if !listed && !self.kind_names.compares.contains(&name) {
+            return Ok(());
+        }
+        if !self.is_core(import) {
+            return Ok(());
+        }
+        let names = if self.names_kind(first)? {
+            second
+        } else if !listed && self.names_kind(second)? {
+            first
+        } else {
+            return Ok(());
+        };
+        let Some(datum) = self.quoted_datum(names)? else { return Ok(()) };
+        if !listed {
+            self.check_kind_name(datum);
+            return Ok(());
+        }
+        if let View::List(items, None) = self.engine.tree.view(datum)? {
+            for item in items {
+                self.check_kind_name(item);
+            }
+        }
+        Ok(())
+    }
+
+    /// Warns if `datum` is not a symbol that names a kind.
+    pub(crate) fn check_kind_name(&mut self, datum: Stx) {
+        let known = match self.engine.text(datum) {
+            Some(name) => self.is_id(datum) && ragwort_vm::kind::Kind::named(&name).is_some(),
+            None => false,
+        };
+        if !known {
+            self.engine.warn(module::WarningKind::UnknownKind, datum);
+        }
+    }
+
+    /// Returns the datum of `stx`, if `stx` is `(quote datum)`.
+    fn quoted_datum(&mut self, stx: Stx) -> Result<Option<Stx>, ExpandError> {
+        let Some(head) = self.engine.tree.first(stx)? else { return Ok(None) };
+        if !self.is_id(head) || !matches!(self.resolve(head)?, Binding::Keyword(Keyword::Form(Form::Quote))) {
+            return Ok(None);
+        }
+        match *self.proper(stx)?.as_slice() {
+            [_, datum] => Ok(Some(datum)),
+            _ => Ok(None),
+        }
+    }
+
     fn reference(&mut self, id: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
         let place = match self.resolve(id)? {
             Binding::Local(var) => Place::Local(var),
@@ -730,7 +839,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     fn set(&mut self, id: Stx, value: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
         let place = match self.resolve(id)? {
-            Binding::Local(var) => Place::Local(var),
+            Binding::Local(var) => {
+                self.kinds.remove(&var);
+                Place::Local(var)
+            }
             Binding::Slot(slot) => {
                 self.engine.module.assign(slot).map_err(|error| self.module_error(error, id))?;
                 self.engine.module.place(slot, self.form, self.defining)
@@ -811,8 +923,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             let inits = self.scoped(&inits, scope)?;
             Self::exprs(inits, move |this, inits| this.binding_body(stx, body, scope, recursive, vars, inits))
         } else {
+            let mut kinded = Vec::new();
+            for (index, &init) in inits.iter().enumerate() {
+                if self.names_kind(init)? {
+                    kinded.push(index);
+                }
+            }
             Self::exprs(inits, move |this, inits| {
-                let vars = ids.iter().map(|&id| this.local(id)).collect::<Result<_, _>>()?;
+                let vars: Vec<Var> = ids.iter().map(|&id| this.local(id)).collect::<Result<_, _>>()?;
+                for index in kinded {
+                    this.kinds.insert(vars[index]);
+                }
                 this.binding_body(stx, body, scope, recursive, vars, inits)
             })
         }
@@ -851,7 +972,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     let (id, value) = self.definition(form)?;
                     scan.defined.push(id);
                     scan.names.push(id);
-                    scan.items.push(Item::Define(self.local(id)?, value));
+                    let var = self.local(id)?;
+                    if self.names_kind(value)? {
+                        self.kinds.insert(var);
+                    }
+                    scan.items.push(Item::Define(var, value));
                 }
                 Head::DefineSyntax(form) => {
                     let (id, expr) = self.syntax_definition(form)?;

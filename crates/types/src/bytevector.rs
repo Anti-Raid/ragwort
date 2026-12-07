@@ -1,18 +1,14 @@
-//! Bytevectors. A bytevector's length is fixed when it is made. [`AnyBytevector`] reads any of
-//! the three kinds:
+//! Fixed-length bytevectors. [`AnyBytevector`] provides read access across all three kinds:
 //!
-//! - [`Bytevector`]: writable. Its bytes are in the arena, packed eight to a word, or in a
-//!   buffer the host handed over.
-//! - [`ImmutableBytevector`]: read-only and in the arena, such as a literal.
-//! - [`ExternalBytevector`]: read-only, with bytes the host owns.
+//! - [`Bytevector`]: mutable, backed by arena words (8 bytes/word) or a host-provided buffer.
+//! - [`ImmutableBytevector`]: read-only, stored in the arena (e.g., literals).
+//! - [`ExternalBytevector`]: read-only view over host-owned bytes.
 //!
-//! # External bytes
+//! # External buffers
 //!
-//! The host passes external bytes as an [`ExternalBuffer`], for a read-only bytevector, or an
-//! [`ExternalBufferMut`], for a writable one. The arena relies on two promises it cannot check:
-//!
-//! - The number of bytes never changes.
-//! - For an [`ExternalBuffer`], the values of the bytes never change either.
+//! Hosts pass [`ExternalBuffer`] (read-only) or [`ExternalBufferMut`] (mutable) buffers.
+//! The arena relies on two unchecked invariants: the byte length never changes, and
+//! [`ExternalBuffer`] contents never mutate.
 
 use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
@@ -31,7 +27,7 @@ fn words(len: usize) -> usize {
     len.div_ceil(8)
 }
 
-/// A writable bytevector. Its bytes are stored in the arena, or outside it in a buffer that the host handed over.
+/// Mutable bytevector backed by arena words or a host-provided buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Bytevector<'gc>(Kept<'gc>);
 
@@ -41,7 +37,7 @@ enum Kept<'gc> {
     Outside(Gc<'gc, objects::ExternMutBytevector>),
 }
 
-/// Borrows the bytes of `bytevector`'s buffer for one read or write. The slice is limited to the length the buffer had when `bytevector` was created.
+/// Borrows `bytevector`'s external buffer, clamped to its initial length.
 fn outside<'gc>(mc: &Mutation<'gc>, bytevector: Gc<'gc, objects::ExternMutBytevector>) -> Option<RefMut<'gc, [u8]>> {
     let len = bytevector.bytes(mc) as usize;
     Some(RefMut::map(bytevector.buffer(mc)?.borrow_mut(), |buffer| {
@@ -51,7 +47,7 @@ fn outside<'gc>(mc: &Mutation<'gc>, bytevector: Gc<'gc, objects::ExternMutByteve
     }))
 }
 
-/// Returns word `index` of `len` bytes: the eight bytes from `index * 8`, each read by calling `byte`, with the first byte in the lowest bits. Bytes past `len` are zero.
+/// Packs up to 8 bytes starting at `index * 8` into a little-endian `u64` (zero-padded past `len`).
 fn word_of(len: usize, index: usize, byte: impl Fn(usize) -> u8) -> u64 {
     let mut word = [0; 8];
     for (i, out) in word.iter_mut().enumerate().take(len.saturating_sub(index * 8)) {
@@ -84,8 +80,7 @@ impl<'gc> Bytevector<'gc> {
         true
     }
 
-    /// Sets the `size` bytes from `index` to the low `size` bytes of `value`, least significant
-    /// first. `size` is 1 to 8. Returns `false` if the bytes are not all within the bytevector.
+    /// Writes the low `size` (1..=8) little-endian bytes of `value` at `index`. Returns `false` if out of range.
     pub fn set_uint(self, mc: &Mutation<'gc>, index: usize, size: usize, value: u64) -> bool {
         let bytevector = match self.0 {
             Kept::Inside(bytevector) => bytevector,
@@ -113,35 +108,21 @@ impl<'gc> Bytevector<'gc> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ImmutableBytevector<'gc>(Gc<'gc, objects::ImmutableBytevector>);
 
-/// Bytes the host owns, for a read-only bytevector.
+/// Host-owned immutable byte buffer for read-only external bytevectors.
 ///
-/// Implementing this trait is a promise that, for as long as the value lives:
+/// Implementors guarantee that while alive, `as_ref` always returns the same slice with constant
+/// length and contents (do not use for memory-mapped files or shared mutable buffers). Violating
+/// this returns stale/wrong data, never memory unsafety (reads are clamped to the initial length).
 ///
-/// - `as_ref` returns the same bytes on every call;
-/// - the number of bytes never changes;
-/// - the value of each byte never changes.
-///
-/// Code that has read the bytes may keep what it read, as it would for a literal. So the trait
-/// is not for bytes that something else can change, such as a file mapped into memory, or for a
-/// shared owner whose other holders can write to them.
-///
-/// Breaking the promise makes the bytevector return wrong data. It cannot cause memory
-/// unsafety: the bytevector never reads past the length it had when it was made.
-///
-/// The trait is implemented here for the standard owners. A host wraps any other type, such as
-/// `bytes::Bytes`, in a type of its own and implements the trait for that.
+/// Implemented for standard byte owners; wrap custom types (e.g., `bytes::Bytes`) in a newtype.
 pub trait ExternalBuffer: AsRef<[u8]> + 'static {}
 
-/// A buffer the host hands over, for a writable bytevector. The arena owns it from then on.
+/// Host-owned mutable byte buffer transferred to the arena for a writable external bytevector.
 ///
-/// Implementing this trait is a promise that, for as long as the value lives:
+/// Implementors guarantee that while alive, `as_mut` always returns the same slice with constant
+/// length and no external mutation.
 ///
-/// - `as_mut` returns the same bytes on every call;
-/// - the number of bytes never changes;
-/// - nothing but the bytevector writes to them.
-///
-/// The trait is implemented here for the standard buffers. A host wraps any other type, such
-/// as `bytes::BytesMut`, in a type of its own and implements the trait for that.
+/// Implemented for standard mutable buffers; wrap custom types (e.g., `bytes::BytesMut`) in a newtype.
 pub trait ExternalBufferMut: AsMut<[u8]> + 'static {}
 
 impl ExternalBuffer for Vec<u8> {}
@@ -158,27 +139,27 @@ impl ExternalBufferMut for Vec<u8> {}
 impl ExternalBufferMut for Box<[u8]> {}
 impl<const N: usize> ExternalBufferMut for [u8; N] {}
 
-/// External buffers of fewer bytes than this are copied into the arena. Keeping them outside would cost more than the bytes.
+/// Buffers shorter than this are copied into the arena rather than held externally.
 const COPY_EXTERNAL: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExternalBytevector<'gc>(Gc<'gc, objects::ExternBytevector>);
 
 impl<'gc> ExternalBytevector<'gc> {
-    /// Returns the bytes: the part of the store that the bytevector is a view of.
+    /// Returns the slice of the backing store viewed by this bytevector.
     fn bytes(self, mc: &Mutation<'gc>) -> &'gc [u8] {
         let (start, len) = range_of(self.0.bytes(mc));
         self.0.owner(mc).and_then(|store| store.bytes().get(start..start + len)).unwrap_or(&[])
     }
 
-    /// Returns the store that the bytevector reads from, the start of its part in the store, and the number of bytes of the whole store.
+    /// Returns `(store, start_offset, store_len)` for this view.
     pub(crate) fn store(self, mc: &Mutation<'gc>) -> Option<(FrozenRef<'gc, Store>, usize, usize)> {
         let store = self.0.frozen_ref(mc, objects::ExternBytevector::OWNER)?;
         Some((store, range_of(self.0.bytes(mc)).0, self.0.owner(mc)?.bytes().len()))
     }
 }
 
-/// Any kind of bytevector, for reading.
+/// Read-only view over any bytevector kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnyBytevector<'gc> {
     Mutable(Bytevector<'gc>),
@@ -240,7 +221,7 @@ impl<'gc> AnyBytevector<'gc> {
         }
     }
 
-    /// Returns the number of bytes and the words that they are packed in, or `None` if the bytes are not stored in the arena.
+    /// Returns `(byte_len, packed_words)` for arena-backed bytevectors, or `None` if external.
     #[inline(always)]
     fn inside(self, mc: &Mutation<'gc>) -> Option<(usize, Slots<'gc, slot::u64>)> {
         match self {
@@ -250,8 +231,7 @@ impl<'gc> AnyBytevector<'gc> {
         }
     }
 
-    /// Calls `read` with the bytes, which are stored outside the arena, and returns its result. It
-    /// is kept out of line so that the code for reading bytes in the arena stays small.
+    /// Out-of-line slow path reading external bytes so the arena fast path stays small.
     #[inline(never)]
     fn outside<R>(self, mc: &Mutation<'gc>, read: impl FnOnce(&[u8]) -> R) -> R {
         match self {
@@ -274,7 +254,7 @@ impl<'gc> AnyBytevector<'gc> {
         }
     }
 
-    /// Returns the `size` bytes from `index` as an integer, least significant first. `size` is 1 to 8. Returns `None` if the bytes are not all within the bytevector.
+    /// Reads `size` (1..=8) little-endian bytes from `index` as a `u64`, or `None` if out of range.
     #[inline]
     pub fn get_uint(self, mc: &Mutation<'gc>, index: usize, size: usize) -> Option<u64> {
         let Some((len, words)) = self.inside(mc) else {
@@ -302,8 +282,7 @@ impl<'gc> AnyBytevector<'gc> {
         self.bytes(mc, 0, self.len(mc)).into_owned()
     }
 
-    /// Returns the bytes from `start` up to `end`, which must be within the bytevector. The bytes
-    /// of a read-only external bytevector are borrowed. The bytes of any other kind are copied.
+    /// Returns `start..end` (borrowing directly for read-only external bytevectors, copying otherwise).
     pub fn bytes(self, mc: &Mutation<'gc>, start: usize, end: usize) -> Cow<'gc, [u8]> {
         match self {
             Self::External(bytevector) => return Cow::Borrowed(&bytevector.bytes(mc)[start..end]),
@@ -316,13 +295,13 @@ impl<'gc> AnyBytevector<'gc> {
         Cow::Owned(bytes)
     }
 
-    /// Returns whether the two bytevectors hold the same bytes. Bytes in the arena are compared a word at a time.
+    /// Compares two bytevectors for byte-for-byte equality (word-at-a-time for arena-backed ones).
     pub fn same_bytes(self, mc: &Mutation<'gc>, other: Self) -> bool {
         let len = self.len(mc);
         if len != other.len(mc) {
             return false;
         }
-        // Reading host-owned bytes word by word would go through the host for every word. So they are read once, as a slice.
+        // Compare external buffers as slices to avoid repeated host borrows per word.
         if self.is_external() || other.is_external() {
             return self.bytes(mc, 0, len) == other.bytes(mc, 0, len);
         }
@@ -330,7 +309,7 @@ impl<'gc> AnyBytevector<'gc> {
     }
 }
 
-/// Bytevector operations for one step.
+/// Scoped bytevector operations for an arena step.
 #[derive(Clone, Copy)]
 pub struct Bytevectors<'a, 'gc> {
     mc: &'a Mutation<'gc>,
@@ -345,7 +324,7 @@ impl<'a, 'gc> Bytevectors<'a, 'gc> {
         AnyBytevector::of(value)
     }
 
-    /// Returns `value` as a writable bytevector, or `None` if it is not one.
+    /// Downcasts `value` to a mutable [`Bytevector`].
     pub fn mutable(&self, value: Value<'gc>) -> Option<Bytevector<'gc>> {
         match AnyBytevector::of(value) {
             Some(AnyBytevector::Mutable(bytevector)) => Some(bytevector),
@@ -367,7 +346,7 @@ impl<'a, 'gc> Bytevectors<'a, 'gc> {
         Ok(Bytevector(Kept::Inside(bytevector)))
     }
 
-    /// Returns a read-only bytevector that is a view of `len` bytes of `store` from byte `start`. Nothing is copied.
+    /// Creates a zero-copy read-only view of `store[start..start + len]`.
     pub(crate) fn view(&self, store: FrozenRef<'gc, Store>, start: usize, len: usize) -> Result<AnyBytevector<'gc>, OutOfMemory> {
         let bytevector = objects::ExternBytevector::new(self.mc, range_word(start, len), store)?;
         Ok(AnyBytevector::External(ExternalBytevector(bytevector)))
@@ -379,12 +358,8 @@ impl<'a, 'gc> Bytevectors<'a, 'gc> {
         Ok(AnyBytevector::Immutable(ImmutableBytevector(bytevector)))
     }
 
-    /// Makes a read-only bytevector whose bytes stay in `bytes`, outside the arena.
-    ///
-    /// - Fewer than 64 bytes are copied into the arena instead, as an ordinary immutable
-    ///   bytevector.
-    /// - The arena's budget is charged for the bytes until the bytevector is collected, which
-    ///   drops `bytes`.
+    /// Creates a read-only bytevector backed by `bytes` outside the arena (charging the budget until collected).
+    /// Buffers shorter than `COPY_EXTERNAL` (64 bytes) are copied into the arena instead.
     pub fn external(&self, bytes: impl ExternalBuffer) -> Result<AnyBytevector<'gc>, OutOfMemory> {
         let len = bytes.as_ref().len();
         if len < COPY_EXTERNAL {
@@ -396,12 +371,8 @@ impl<'a, 'gc> Bytevectors<'a, 'gc> {
         Ok(AnyBytevector::External(ExternalBytevector(bytevector)))
     }
 
-    /// Makes a writable bytevector over `buffer`, which the arena takes ownership of.
-    ///
-    /// - The bytevector's length is the buffer's length now, and never changes.
-    /// - The buffer is never copied, however short it is.
-    /// - The arena's budget is charged for the bytes until the bytevector is collected, which
-    ///   drops the buffer.
+    /// Creates a mutable bytevector taking ownership of `buffer` (never copied; fixed to its current
+    /// length; charged to the arena budget until collected).
     pub fn external_mutable(&self, mut buffer: impl ExternalBufferMut) -> Result<Bytevector<'gc>, OutOfMemory> {
         let len = buffer.as_mut().len();
         let buffer: RefCell<Box<dyn ExternalBufferMut>> = RefCell::new(Box::new(buffer));
@@ -424,8 +395,7 @@ fn pack<'gc>(mc: &Mutation<'gc>, words: Slots<'gc, slot::u64>, bytes: &[u8]) {
     }
 }
 
-/// Zeroes the bytes past `len` in the last word of `words`. Every word was initialized to
-/// `fill`. Equal bytevectors then have equal words.
+/// Zeroes trailing slack bytes past `len` in the final word so equal bytevectors have equal words.
 fn clear_slack<'gc>(mc: &Mutation<'gc>, words: Slots<'gc, slot::u64>, len: usize, fill: u64) {
     if !len.is_multiple_of(8) {
         words.set(mc, len / 8, fill & (u64::MAX >> (64 - len % 8 * 8)));

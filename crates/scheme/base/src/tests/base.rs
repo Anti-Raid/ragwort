@@ -1019,6 +1019,24 @@ fn a_case_on_type_of_warns_about_a_name_of_no_kind() {
 }
 
 #[test]
+fn every_comparison_with_type_of_warns_about_a_name_of_no_kind() {
+    use module::WarningKind::UnknownKind;
+    let warned = [(UnknownKind, "strng".to_string())];
+    assert_eq!(warnings_of("(define (f x) (eq? (type-of x) 'strng))"), warned);
+    assert_eq!(warnings_of("(define (f x) (equal? 'strng (type-of x)))"), warned);
+    assert_eq!(warnings_of("(define (f x) (memq (type-of x) '(pair strng null)))"), warned);
+    assert_eq!(warnings_of("(define (f x) (member (type-of x) '(strng)))"), warned);
+    // The name of the kind can be in a variable.
+    assert_eq!(warnings_of("(define (f x) (let ((kind (type-of x))) (case kind [(strng) 1] [(string) 2] [else 3])))"), warned);
+    assert_eq!(warnings_of("(define (f x) (define kind (type-of x)) (if (eqv? kind 'strng) 1 2))"), warned);
+    assert_eq!(warnings_of("(define (f x) (match (type-of x) ['strng 1] [(or 'pair 'nul) 2] [_ 3]))"), [warned[0].clone(), (UnknownKind, "nul".to_string())]);
+    // Nothing is known about a variable that is assigned, or about a value that is not the name of a kind.
+    assert_eq!(warnings_of("(define (f x) (let ((kind (type-of x))) (set! kind 'strng) (eq? kind 'strng)))"), []);
+    assert_eq!(warnings_of("(define (f x) (list (eq? x 'strng) (memq x '(strng)) (eq? (type-of x) 'string)))"), []);
+    assert_eq!(warnings_of("(define (f x) (match x ['strng 1] [_ 3]))"), []);
+}
+
+#[test]
 fn chains_of_kind_tests_pick_the_first_arm_that_holds() {
     let values = "(list '() '(1) \"s\" 5 1.5 'a '#:k #\\c #t (vector 1) car (void))";
     // The first test that holds wins, also when a later test would hold too.

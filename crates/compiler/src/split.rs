@@ -1,11 +1,9 @@
-//! Pass 3a (`L2 -> L2`, in place): splits a local procedure with several clauses into one procedure per clause.
+//! Pass 3a (`L2 -> L2`, in place): splits local multi-clause (`case-lambda`) procedures into
+//! single-clause procedures when every reference is a direct call with a matching arity.
 //!
-//! A call runs the first clause that takes its number of arguments. So when every reference to a `let` or `letrec` variable bound to
-//! a `case-lambda` is a call, the clause of each call is known. The pass then binds each clause that some call runs to a variable of
-//! its own, and points each call at the variable of its clause. Clauses that no call runs are dropped.
-//!
-//! The later passes see ordinary procedures. cp0 can inline them, and contify turns a clause that calls itself in tail position into
-//! a loop. For example, in
+//! Each reachable clause gets its own fresh variable, call sites are retargeted to their matching
+//! clause, and uncalled clauses are dropped. Subsequent passes (`cp0`, `contify`) can then inline
+//! or contify each clause into a loop:
 //!
 //! ```scheme
 //! (letrec ([len (case-lambda
@@ -14,39 +12,36 @@
 //!   (len list))
 //! ```
 //!
-//! the two clauses become two procedures, and the second one a loop.
-//!
-//! The procedure stays whole if it is assigned, used as a value, or called with a number of arguments that no clause takes. Such a
-//! call fails at run time, as written.
+//! Procedures that are mutated, escape as values, or receive an unmatched arity remain intact.
 
 use crate::Var;
 use crate::hash::HashMap;
 use crate::ir::l2::{Bind, Fun, Function, Id, L2, Node};
 use crate::ir::{Origins, Supply};
 
-/// A variable bound to a function with several clauses, and what the pass has learned about its references.
+/// Local multi-clause procedure and its gathered reference/call statistics.
 struct Candidate<'id> {
     fun: Fun<'id>,
     refs: usize,
     calls: usize,
-    /// Set when the function must stay whole.
+    /// Disqualifies splitting when mutated or called with an unmatched arity.
     whole: bool,
-    /// Whether some call runs each clause.
+    /// Per-clause flag indicating whether at least one call targets that clause.
     used: Vec<bool>,
-    /// The variable and function of each used clause, once the function is split.
+    /// Fresh `(var, single_clause_fun)` bindings generated for each used clause.
     parts: Vec<(Var, Fun<'id>)>,
 }
 
-/// A call of a candidate: its callee node, the candidate, and the clause the call runs.
+/// Recorded direct call to a [`Candidate`].
 struct Call<'id> {
     callee: Id<'id>,
     candidate: usize,
     clause: usize,
 }
 
-/// Splits the functions in `root` that can be split. See the module documentation.
+/// Splits eligible multi-clause local procedures in `root` in place (see module docs).
 pub(crate) fn split<'id, 'gc>(tree: &mut L2<'id, 'gc>, root: Id<'id>, supply: &mut Supply, names: &mut Origins<'gc>) {
-    // Most forms have no function with several clauses. Their records say so without a walk of the tree.
+    // Fast path: skip the tree walk when no function has multiple clauses.
     if tree.functions().iter().all(|function| tree[function.clauses].len() < 2) {
         return;
     }
@@ -142,7 +137,7 @@ pub(crate) fn split<'id, 'gc>(tree: &mut L2<'id, 'gc>, root: Id<'id>, supply: &m
     }
 }
 
-/// Makes `var` a candidate if `fun` has several clauses.
+/// Registers `var` as a split candidate if `fun` has multiple clauses.
 fn consider<'id>(tree: &L2<'id, '_>, var: Var, fun: Fun<'id>, candidates: &mut Vec<Candidate<'id>>, index_of: &mut HashMap<Var, usize>) {
     let count = tree[tree[fun].clauses].len();
     if count < 2 {
@@ -152,7 +147,7 @@ fn consider<'id>(tree: &L2<'id, '_>, var: Var, fun: Fun<'id>, candidates: &mut V
     candidates.push(Candidate { fun, refs: 0, calls: 0, whole: false, used: vec![false; count], parts: Vec::new() });
 }
 
-/// Replaces each binding of a split function in the `let` at `at` with bindings of its parts.
+/// Replaces each split function binding in `let` node `at` with bindings for its split clauses.
 fn rebind<'id>(tree: &mut L2<'id, '_>, at: Id<'id>, candidates: &[Candidate<'id>], index_of: &HashMap<Var, usize>) {
     let Node::Let(binds, body) = tree[at] else { return };
     let mut changed = false;

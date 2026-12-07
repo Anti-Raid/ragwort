@@ -139,7 +139,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             Err(_) => return Ok(None),
         };
         if let Some(origin) = origin
-            && !matches!(binding, Binding::Local(_) | Binding::Macro(_) | Binding::Pattern { .. } | Binding::Slot(_))
+            && !matches!(binding, Binding::Local(_) | Binding::Macro(_) | Binding::Pattern { .. } | Binding::Slot(_) | Binding::CompileTime(_))
         {
             // The origin can be a binding of this module, from a file in another language.
             if self.quoting
@@ -160,6 +160,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                 None => (Stamp::Own(1, macro_index), None),
             },
             Binding::Pattern { var, .. } => (Stamp::Own(2, var.0), None),
+            Binding::CompileTime(index) => (Stamp::Own(3, index), None),
             Binding::Slot(slot) if !matches!(self.module.binding(symbol.value(mc)), Some(module::Binding::Slot(bound)) if bound == slot) => {
                 let (module, slot) = (self.module.name(), Value::fixnum(i64::from(slot)).expect("slots are fixnums"));
                 (Stamp::Named(module.to_bits(), slot.to_bits()), Some((module, slot)))

@@ -1,12 +1,10 @@
-//! Handles that keep an object alive across steps, from outside the arena.
+//! Unbranded handles that keep arena values alive across steps from outside the arena.
 //!
-//! There are two kinds:
-//!
-//! - A [`Root`] or a [`ValueRoot`] has a record of its own, which is allocated when the root is made. Clones share the record.
-//!   Use one for a value that is rooted once and kept, such as a loaded module.
-//! - A [`Handle`] takes a slot in the arena's root table. Making, cloning and dropping one allocates nothing.
-//!   Use one for values that come and go, such as the arguments of a call into the host.
-//! - A [`WeakHandle`] takes a slot too, and does not keep its value alive.
+//! - [`Root`] / [`ValueRoot`]: allocate a shared `Rc` record per root (shared across clones).
+//!   Best for long-lived roots such as loaded modules.
+//! - [`Handle`]: uses a slot in the arena's root table so creating, cloning, and dropping avoid
+//!   allocation. Best for short-lived values such as host call arguments.
+//! - [`WeakHandle`]: uses a weak root-table slot and does not keep its target alive.
 
 use std::cell::{Cell, Ref, RefCell};
 use std::fmt;
@@ -15,18 +13,17 @@ use std::rc::Rc;
 
 use crate::gc::{Gc, Mutation, OBJECT, Object, OutOfMemory, TAG, Value};
 
-/// The bytes charged for a root.
+/// Bytes charged per root record.
 pub(crate) const ROOT_COST: usize = 32;
 
-/// The collector's record of a rooted object. `word` is the object's value word, which is rewritten when the object moves. The arena holds one reference to the record and each
-/// [`Root`] holds another. So the next collection removes a record whose roots were all dropped.
+/// Collector record for a rooted object. `word` is updated on evacuation; the arena drops the
+/// record on the next GC once all [`Root`] clones are gone.
 pub(crate) struct RootRecord {
     pub(crate) word: Cell<u64>,
 }
 
-/// A handle that keeps an object alive across steps. It has no brand, so it can live outside the arena,
-/// such as in a task. [`Root::get`] returns the object inside a step. Once the last
-/// clone is dropped, the next collection can free the object.
+/// Unbranded strong handle keeping an object alive across steps (e.g., in a task).
+/// Call [`Root::get`] inside a step to access it; once the last clone is dropped, the next GC can collect it.
 pub struct Root<T> {
     arena: u64,
     record: Rc<RootRecord>,
@@ -39,7 +36,7 @@ impl<T> Clone for Root<T> {
     }
 }
 
-/// The error for a root that is used with an arena other than its own.
+/// Error returned when a root is used with a different arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForeignRoot;
 
@@ -69,9 +66,8 @@ impl<T: Object> Root<T> {
     }
 }
 
-/// A handle that keeps any value alive across steps, as a [`Root`] does for an object. Use it for code outside the arena that holds values of
-/// any kind. A value that is not an object is stored in the handle itself, which costs the
-/// arena nothing.
+/// Unbranded strong handle keeping any [`Value`] alive across steps (like [`Root`] for arbitrary
+/// values). Immediate (non-object) values are stored inline at no arena cost.
 #[derive(Clone)]
 pub struct ValueRoot {
     arena: u64,
@@ -108,19 +104,19 @@ impl ValueRoot {
     }
 }
 
-/// The table of the values that [`Handle`]s keep alive. The arena and every handle hold it.
+/// Table of strong and weak root slots shared by the arena and all [`Handle`] / [`WeakHandle`] instances.
 ///
-/// A slot holds the value word of one handle's value, or 0 while it is free. The collector marks from the slots and rewrites a word when its object moves.
+/// Each slot holds a value word, or `0` when free; the collector marks strong slots and updates words on evacuation.
 pub(crate) struct RootTable {
-    /// The id of the arena that the table belongs to.
+    /// Arena ID owning this table.
     arena: u64,
-    /// The slots of the handles. The collector marks from them.
+    /// Strong handle slots traced as GC roots.
     strong: Slots,
-    /// The slots of the weak handles. The collector does not mark from them, and empties the slot of an object that has died.
+    /// Weak handle slots; not traced as roots and cleared to `0` when their target is collected.
     weak: Slots,
 }
 
-/// Slots of one kind, with the numbers of the free ones. A slot holds the value word of one handle's value, or 0 while it is free or once its object has died.
+/// Free-list-managed slot array holding value words (or `0` when free or cleared).
 struct Slots {
     words: RefCell<Vec<Cell<u64>>>,
     free: RefCell<Vec<u32>>,
@@ -135,7 +131,7 @@ impl Slots {
         self.words.borrow().capacity() * size_of::<Cell<u64>>() + self.free.borrow().capacity() * size_of::<u32>()
     }
 
-    /// Puts `word` in a slot and returns the number of the slot. A free slot is used if there is one, and the slots grow otherwise.
+    /// Stores `word` in a free slot (growing the table if needed) and returns its index.
     fn take(&self, word: u64) -> u32 {
         if let Some(slot) = self.free.borrow_mut().pop() {
             self.words.borrow()[slot as usize].set(word);
@@ -161,37 +157,37 @@ impl RootTable {
         Self { arena, strong: Slots::new(), weak: Slots::new() }
     }
 
-    /// Returns the slots of the handles, for the collector.
+    /// Strong handle slots for GC tracing.
     pub(crate) fn slots(&self) -> Ref<'_, Vec<Cell<u64>>> {
         self.strong.words.borrow()
     }
 
-    /// Returns the slots of the weak handles, for the collector.
+    /// Weak handle slots for GC clearing and fixup.
     pub(crate) fn weak_slots(&self) -> Ref<'_, Vec<Cell<u64>>> {
         self.weak.words.borrow()
     }
 
-    /// Returns the bytes that the table takes outside the region.
+    /// Out-of-region bytes currently used by this table.
     pub(crate) fn bytes(&self) -> usize {
         self.strong.bytes() + self.weak.bytes()
     }
 
-    /// Returns the number of slots that keep a value alive.
+    /// Number of active strong handle slots.
     pub(crate) fn held(&self) -> usize {
         self.strong.words.borrow().len() - self.strong.free.borrow().len()
     }
 }
 
-/// A handle that keeps a value alive across steps, in a slot of the arena's root table. It has no brand, so it can live outside the arena.
+/// Unbranded strong handle backed by a slot in the arena's root table.
 ///
-/// Making a handle allocates nothing: it takes a free slot of the table, which grows only when every slot is in use. A clone takes a slot of its own with the same
-/// value, and dropping a handle frees its slot at once. A value that is not an object is stored in the handle itself and takes no slot.
+/// Creating a handle reuses a free slot without allocating (growing only when full). Clones take
+/// separate slots and drop independently; immediate values are stored inline without taking a slot.
 ///
-/// [`Handle::get`] returns the value inside a step. A handle of an object belongs to one arena, and is refused by any other.
+/// Call [`Handle::get`] inside a step to access the value. Object handles are rejected by other arenas.
 pub struct Handle {
-    /// The table of the arena, or `None` for a value that is not an object.
+    /// Owning arena's root table, or `None` for immediate values.
     table: Option<Rc<RootTable>>,
-    /// The number of the slot, or the value word of a value that is not an object.
+    /// Slot index (for objects) or raw value word (for immediates).
     word: u64,
 }
 
@@ -202,7 +198,7 @@ impl Handle {
             return Ok(Self { table: None, word });
         }
         let table = &meta.rooted;
-        // The table grows only if no slot is free. Growth is an allocation outside the region, so it can fail as one does.
+        // Growing the table allocates outside the region and is subject to the arena budget.
         if table.strong.free.borrow().is_empty() {
             meta.budget.count_allocation()?;
             meta.budget.ensure(size_of::<Cell<u64>>())?;
@@ -210,7 +206,7 @@ impl Handle {
         Ok(Self { table: Some(table.clone()), word: u64::from(table.strong.take(word)) })
     }
 
-    /// Returns the value. Fails if the handle keeps an object of another arena.
+    /// Returns the rooted value, or [`ForeignRoot`] if the object belongs to another arena.
     #[inline]
     pub fn get<'gc>(&self, mc: &Mutation<'gc>) -> Result<Value<'gc>, ForeignRoot> {
         let Some(table) = &self.table else { return Ok(Value::from_bits(self.word)) };
@@ -220,7 +216,7 @@ impl Handle {
         Ok(Value::from_bits(table.strong.word(self.word as u32)))
     }
 
-    /// Returns a weak handle of the same value. It does not keep the value alive.
+    /// Creates a [`WeakHandle`] to the same value without keeping it alive.
     pub fn downgrade(&self) -> WeakHandle {
         match &self.table {
             Some(table) => WeakHandle { table: Some(table.clone()), word: u64::from(table.weak.take(table.strong.word(self.word as u32))) },
@@ -228,12 +224,12 @@ impl Handle {
         }
     }
 
-    /// Returns whether the value is an object. An object is kept in the root table of its arena, and any other value is kept in the handle.
+    /// Returns `true` if the value is a heap object (stored in the root table rather than inline).
     pub fn is_object(&self) -> bool {
         self.table.is_some()
     }
 
-    /// Returns the value word that the handle keeps now. The word of an object changes when a collection moves the object.
+    /// Returns the current value word (updated on GC evacuation for objects).
     fn current(&self) -> u64 {
         match &self.table {
             Some(table) => table.strong.word(self.word as u32),
@@ -243,7 +239,7 @@ impl Handle {
 }
 
 impl Clone for Handle {
-    /// Returns a handle of the same value. For an object it takes a slot of its own, so the two handles are dropped independently.
+    /// Clones the handle. For objects, allocates a separate root-table slot so clones drop independently.
     fn clone(&self) -> Self {
         match &self.table {
             Some(table) => Self { table: Some(table.clone()), word: u64::from(table.strong.take(table.strong.word(self.word as u32))) },
@@ -260,26 +256,25 @@ impl Drop for Handle {
     }
 }
 
-/// A handle that does not keep its value alive. Once nothing else holds the object, a collection frees it, and the weak handle then holds nothing.
+/// Unbranded weak handle that does not keep its target alive; once collected, lookups return `None`.
 ///
-/// [`WeakHandle::upgrade`] returns a [`Handle`] while the object is alive. A value that is not an object never dies, so its weak handle always upgrades.
+/// Call [`WeakHandle::upgrade`] to obtain a strong [`Handle`] while alive. Immediate values never
+/// die and always upgrade.
 ///
-/// # When to hold a weak handle
+/// # Avoiding reference cycles
 ///
-/// A [`Handle`] keeps its value alive for as long as the handle exists, whatever else happens in the arena. So a handle that is itself owned by an
-/// object of the arena can keep that object alive for good. For example, a host function that is stored in a table, and whose Rust code holds a
-/// handle of that table, is never collected: the table holds the function, and the function holds the table through a root.
-///
-/// Code that an arena object owns should hold weak handles, and make a [`Handle`] of one only for as long as it uses the value.
+/// A strong [`Handle`] owned by an arena object (e.g., a host function stored in a table holding a
+/// handle to that table) creates an uncollectable cycle. Store a `WeakHandle` instead and upgrade
+/// it only while in use.
 pub struct WeakHandle {
-    /// The table of the arena, or `None` for a value that is not an object.
+    /// Owning arena's root table, or `None` for immediate values.
     table: Option<Rc<RootTable>>,
-    /// The number of the weak slot, or the value word of a value that is not an object.
+    /// Weak slot index (for objects) or raw value word (for immediates).
     word: u64,
 }
 
 impl WeakHandle {
-    /// Returns a handle that keeps the value alive, or `None` if the object has been freed. It needs no step.
+    /// Upgrades to a strong [`Handle`] without needing a step, or returns `None` if collected.
     pub fn upgrade(&self) -> Option<Handle> {
         let Some(table) = &self.table else { return Some(Handle { table: None, word: self.word }) };
         let word = table.weak.word(self.word as u32);
@@ -289,7 +284,7 @@ impl WeakHandle {
         Some(Handle { table: Some(table.clone()), word: u64::from(table.strong.take(word)) })
     }
 
-    /// Returns the value, or `None` if the object has been freed. Fails if the handle is of an object of another arena.
+    /// Returns the value, `None` if collected, or [`ForeignRoot`] if it belongs to another arena.
     pub fn get<'gc>(&self, mc: &Mutation<'gc>) -> Result<Option<Value<'gc>>, ForeignRoot> {
         let Some(table) = &self.table else { return Ok(Some(Value::from_bits(self.word))) };
         if table.arena != mc.heap.m.id {
@@ -330,7 +325,7 @@ impl fmt::Debug for WeakHandle {
     }
 }
 
-/// Two handles are equal if they keep the same value: the same object of the same arena, or the same value that is not an object. This is the comparison of `eq?`, and reads nothing in the arena.
+/// Compares handles by `eq?` identity (same object in the same arena, or identical immediate word) without reading the heap.
 impl PartialEq for Handle {
     fn eq(&self, other: &Self) -> bool {
         match (&self.table, &other.table) {

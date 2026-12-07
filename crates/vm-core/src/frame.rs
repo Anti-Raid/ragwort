@@ -36,14 +36,14 @@
 //!
 //! # Guards
 //!
-//! A guard's body and handler are code of the procedure that holds the guard. The procedure's
-//! bytecode lists the runs of instructions that guards cover (see [`GuardRange`](crate::GuardRange)).
-//! A raise looks for the first frame whose instruction is in such a run. The instruction is the one
-//! before the frame's `pc`: the call that the frame waits for, or the instruction that faulted.
+//! A guard's body and handler live in the enclosing procedure's bytecode, which records guarded PC
+//! ranges in [`GuardRange`](crate::GuardRange). On raise, the VM finds the first frame whose
+//! active instruction (`pc - 1`, either the pending call or the faulting instruction) falls in a
+//! guarded range.
 //!
-//! The raise cuts the stack at that frame and resumes it at the handler. The handler's first
-//! instruction takes the raised value from the accumulator, as if a call had returned it. A fault in
-//! the guarding frame itself goes to the handler at once, without the cut.
+//! Control unwinds to that frame and jumps to the handler, which reads the raised value from the
+//! accumulator. Faults within the guarding frame itself jump directly to the handler without
+//! unwinding.
 //!
 //! # Arguments
 //!
@@ -56,28 +56,27 @@
 //!   [`Fault::Arity`].
 //! - A missing optional argument is bound to [`Value::UNSUPPLIED`].
 //! - Arguments past the fixed parameters are gathered into the rest parameter's list.
-//! - The list a call passes must be a proper list, or the call fails with [`Fault::WrongType`].
+//! - A trailing argument list must be a proper list, or the call fails with [`Fault::WrongType`].
 //!
-//! The caller checks nothing. A call whose procedure is not a closure leaves the inner loop, and the
-//! outer loop decides what calling that value means.
+//! The caller performs no validation. Non-closure callees exit the inner loop so the outer loop
+//! can dispatch them.
 //!
 //! # Returned values
 //!
 //! A procedure returns through the accumulator, which is not a register of any frame.
 //!
-//! - One value is the common case. The accumulator holds the value itself.
-//! - No value, or several values, is the other case. The accumulator holds the marker
-//!   [`Value::VALUES`], and the values are in a list beside it. Only the instructions for
-//!   `(values x ...)` in tail position produce this.
+//! - Single value (common case): the accumulator holds the value directly.
+//! - Zero or multiple values: the accumulator holds [`Value::VALUES`] and the values live in a side
+//!   list. Only tail-position `(values x ...)` instructions produce this.
 //!
-//! The side that takes the values checks how many there are:
+//! The consumer validates value counts:
 //!
-//! - A place that takes one value loads the accumulator into a register. That load fails with
-//!   [`Fault::ValueCount`] when the accumulator holds the marker.
-//! - A receiving call, as `call-with-values` compiles to, passes the values to its consumer as
-//!   arguments. The consumer's shape is then checked as for any call.
-//! - A return of what a call just returned passes the accumulator on unchanged.
-//! - A result that nothing uses is not checked.
+//! - Single-value contexts load the accumulator into a register, failing with [`Fault::ValueCount`]
+//!   if it holds [`Value::VALUES`].
+//! - Receiving calls (compiled from `call-with-values`) pass the values directly as arguments to
+//!   the consumer, checking its arity normally.
+//! - Tail returns forward the accumulator unchanged.
+//! - Discarded results are not checked.
 //!
 //! For example, `(+ 1 (f))` loads the result of `(f)` and fails if `f` returned two values, while
 //! `(call-with-values f list)` and a tail call `(f)` take whatever `f` returned.
@@ -110,22 +109,19 @@ pub fn link_slot(arity: i64) -> u8 {
     ARGS + Shape::of(arity).slots().min(u64::from(MAX_PARAMS)) as u8
 }
 
-/// Returns the register slot where the return [`Link`] is placed for a frame running `code`. For code with clauses, it is past the
-/// parameters of the widest clause, so every clause finds it at the same place.
+/// Returns the return [`Link`] register slot for `code`. For `case-lambda`, this sits past the widest clause's parameters so all clauses share the same slot.
 #[inline]
 pub fn link_slot_of_code<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<u8, Fault> {
     let Some(clauses) = clauses_of(mc, code)? else { return Ok(link_slot(code.arity(mc))) };
     Ok(clauses.link())
 }
 
-/// Returns the register slot of the return [`Link`] for code whose clauses have the encoded arities `arities`. It is past the
-/// parameters of the widest clause. A compiler places the registers of every clause around it.
+/// Returns the return [`Link`] register slot for a `case-lambda` with clause arities `arities` (placed past the widest clause's parameters).
 pub fn link_slot_of_clauses(arities: impl IntoIterator<Item = i64>) -> u8 {
     arities.into_iter().map(link_slot).max().unwrap_or(ARGS)
 }
 
-/// Returns the clause of `code` that a call with `count` arguments runs: the first one that takes them. Code without a clause table
-/// has one clause, which starts at instruction 0. Returns `None` if no clause takes `count` arguments.
+/// Returns the first clause of `code` accepting `count` arguments, or `None` if none matches. Single-clause code has one implicit clause at PC 0.
 #[inline]
 pub fn clause_for<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, count: u64) -> Result<Option<Clause>, Fault> {
     let arity = code.arity(mc);
@@ -138,14 +134,14 @@ pub fn clause_for<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, count: u64) 
     Ok(clauses.of_count(count))
 }
 
-/// Returns the clauses of `code`, or `None` for code without a clause table. Such code has one clause: its arity.
+/// Returns the clause table of `code`, or `None` for single-clause code.
 #[inline]
 pub fn clauses_of<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<Option<&'gc Clauses>, Fault> {
     let Some(table) = code.clauses(mc) else { return Ok(None) };
     Ok(Some(table.clauses(mc).ok_or(Fault::Malformed)?))
 }
 
-/// Returns the numbers of arguments that a call of `code` may pass: those that any of its clauses takes.
+/// Returns the combined [`ExpectedArity`] accepted by any clause of `code`.
 #[inline]
 pub fn expected_of_code<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<ExpectedArity, Fault> {
     let arity = code.arity(mc);
@@ -182,15 +178,12 @@ pub enum ExpectedArity {
     AtLeast(u32),
     /// An even number of arguments (e.g. key/value pairs).
     Even,
-    /// One of several counts, as a procedure made from a `case-lambda` takes. Bit `n` of `counts` is set if exactly `n` arguments are
-    /// accepted. With `at_least`, every count from that number on is accepted too.
+    /// Union of discrete counts (bit `n` of `counts` for `n < 32`) plus all counts `>= at_least`, used for `case-lambda`.
     OneOf { counts: u32, at_least: Option<u32> },
 }
 
 impl ExpectedArity {
-    /// Returns the numbers of arguments that any of `shapes` takes. The numbers below 32 are listed one by one, and the numbers from the
-    /// smallest that a rest parameter takes on are one run. A shape without a rest parameter may take a number of 32 or more that the
-    /// run does not hold. The list cannot hold it, so the result is then the range from the smallest number to the largest.
+    /// Computes the union of accepted argument counts across `shapes`. Counts `< 32` are stored in a bitmask and variadic tails merge into `at_least`. If any non-variadic shape accepts a count `>= 32` outside `at_least`, falls back to `AtLeast` or `Range`.
     pub fn union(shapes: &[Shape]) -> Self {
         let run = shapes.iter().filter(|shape| shape.rest).map(|shape| shape.required).min();
         let least = shapes.iter().map(|shape| shape.required).min().unwrap_or(0);
@@ -209,7 +202,7 @@ impl ExpectedArity {
                 counts |= 1 << count;
             }
         }
-        // The listed numbers just below the run join it.
+        // Absorb contiguous bitmask counts immediately below `at_least` into the open-ended range.
         let mut at_least = run.map(|from| u32::try_from(from).unwrap_or(u32::MAX));
         while let Some(least) = at_least.filter(|&least| least > 0 && least <= 32 && counts >> (least - 1) & 1 == 1) {
             counts &= !(1 << (least - 1));
@@ -273,18 +266,18 @@ impl fmt::Display for ExpectedArity {
 /// Bit flag (bit 48) marking an encoded arity integer that contains optional parameters, with parameter counts stored in the lower bits.
 const OPTIONAL: i64 = 1 << 48;
 
-/// Returns the encoded arity of an operation that takes from `min` to `max` arguments. See [`Shape::encode`].
+/// Encodes an arity accepting `min..=max` arguments. See [`Shape::encode`].
 pub const fn between(min: u16, max: u16) -> i64 {
     OPTIONAL | min as i64 | ((max - min) as i64) << 16
 }
 
-/// Returns the encoded arity of an operation that takes `min` arguments or more. See [`Shape::encode`].
+/// Encodes an arity accepting at least `min` arguments. See [`Shape::encode`].
 pub const fn at_least(min: u16) -> i64 {
     -(min as i64) - 1
 }
 
 impl Shape {
-    /// The encoded arity of a procedure that takes no number of arguments, which a `case-lambda` without clauses makes. No shape has it.
+    /// Sentinel encoded arity for a zero-clause `case-lambda` that accepts no argument count.
     pub const NONE: i64 = i64::MIN;
 
     /// Encodes this parameter shape as an `i64` arity representation stored in [`crate::objects::Bytecode`]. Without optional parameters, it follows Chez Scheme encoding: `n >= 0` for exactly `n` arguments, and `-(n + 1)` for at least `n` arguments with a rest list. With optional parameters, required and optional counts (16 bits each) and the rest flag are tagged with the high `OPTIONAL` bit, ensuring calls take the general arity-checking path. Returns `None` if counts exceed 16 bits.
@@ -324,8 +317,7 @@ impl Shape {
 
 /// Represents a frame's return address and restoration metadata: specifies that the caller resumes at instruction `pc` within its frame located `base` slots below this frame. If `marks` is true (set by a non-tail `with-mark`), returning restores the caller's continuation marks, which are preserved [`SAVED_MARKS`] slots beneath the frame. Corresponds to the return address record in Chez Scheme.
 ///
-/// `tail` is set in the link of a frame that a tail call entered. The frame of the procedure that made the tail call is gone, so a
-/// traceback marks the gap under the frame.
+/// `tail` marks frames entered via tail call so tracebacks can report the omitted caller frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub pc: usize,
@@ -334,7 +326,7 @@ pub struct Link {
     pub tail: bool,
 }
 
-/// The number of slots below a frame whose link has `marks`. They held the key and the value of the mark. The caller stores its own continuation marks in the lower one.
+/// Slots reserved below a frame with `marks` set (originally holding the mark key and value; the lower slot stores the caller's saved marks).
 pub const SAVED_MARKS: u8 = 2;
 
 /// The slot beneath a callee frame where a caller that established continuation marks saves its own marks.
@@ -379,11 +371,10 @@ impl Link {
         Some(Link { pc: usize::try_from(bits >> 10).ok()?, base: bits as u8, marks: bits & 256 != 0, tail: bits & 512 != 0 })
     }
 
-    /// Returns the link `value` with `tail` set. See [`Link`].
+    /// Returns encoded link `value` with the `tail` bit set.
     #[inline]
     pub fn tailed(value: Value<'_>) -> Value<'_> {
-        // A fixnum's word is twice its number, so the bit is set in the word, with no range check. A slot that holds no fixnum still
-        // holds none, and [`Link::of`] rejects it on return.
+        // Fixnums are left-shifted by 1, so set bit 9 in the shifted payload without a range check; non-fixnums remain invalid and fail in `Link::of`.
         Value::from_bits(value.to_bits() | 512 << 1)
     }
 }
@@ -405,20 +396,20 @@ pub fn link_at<'gc>(mc: &Mutation<'gc>, slots: Slots<'gc>, fp: usize) -> Result<
     Link::of(slots.get(at)).ok_or(Fault::Malformed)
 }
 
-/// Returns the frames below the frame at `at`, which returns through `link`, nearest caller first. The walk stays within `slots` and at or above slot `floor`, and ends at a bottom frame.
+/// Iterates caller frames below `at` (returning via `link`), nearest first, within `slots[floor..]` down to a bottom frame.
 #[inline]
 pub fn callers<'m, 'gc>(mc: &'m Mutation<'gc>, slots: Slots<'gc>, floor: usize, at: usize, link: Link) -> Callers<'m, 'gc> {
     Callers { mc, slots, floor, at, link }
 }
 
-/// A frame that a walk down the links reached: its base, the instruction it resumes at, and the link it returns through itself.
+/// A caller frame visited by [`Callers`]: its base offset `at`, resume PC `pc`, and own return `link`.
 pub struct Caller {
     pub at: usize,
     pub pc: usize,
     pub link: Link,
 }
 
-/// Walks down the links of the frames in one run of stack slots, as [`callers`] describes. A frame that cannot be read ends the walk with [`Fault::Malformed`].
+/// Iterator walking caller frames within a stack slice (see [`callers`]). Yields [`Fault::Malformed`] on corrupt frames.
 pub struct Callers<'m, 'gc> {
     mc: &'m Mutation<'gc>,
     slots: Slots<'gc>,

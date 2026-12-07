@@ -1,36 +1,24 @@
-//! Turns a call of `call/cc`, `call/ec` or `call/1cc` with a lambda into a block, when the lambda uses the continuation only to leave
-//! its body with a value. The call then captures nothing, and a call of the continuation is a jump:
+//! Converts escape-only `call/cc`, `call/ec`, and `call/1cc` invocations into local control flow
+//! (avoiding continuation capture):
 //!
 //! ```text
 //! (call/cc (lambda (k) (let ((_ (if (bad? x) (k #f) (void)))) (work x))))
 //!     =>   (let ((j (lambda (_) (work x)))) (if (bad? x) #f (j (void))))
 //! ```
 //!
-//! The lambda must have one plain parameter, the continuation. Its body may call the continuation only with one argument, and only
-//! where the call ends a part of the body on the way to the body's value. The body may also call it in the lambdas of a `let` or a
-//! `letrec` of lambdas that are themselves only called in such places, each time where the `let` goes on the same way as the call.
-//! The loops that `lower` and [`unfold`](super::unfold) make are such lambdas, and so are the joins of `lower`. Those lambdas then run
-//! in the frame, as the body of a loop does.
+//! Applies when the lambda takes a single plain continuation parameter `k` and every use of `k` is
+//! a 1-argument call in a statement/exit position (including inside local `let`/`letrec` lambdas
+//! such as `lower` loops/joins and [`unfold`](super::unfold) loops that are only called in matching
+//! exit positions). Calls to an outer candidate continuation are preserved so enclosing `call/cc`
+//! forms can also be converted.
 //!
-//! A call of a variable whose one argument calls the continuation is the same as that call: reading the variable does nothing, and the
-//! continuation does not return. `lower` makes such calls where a statement passes its value to a join.
+//! Rewriting replaces `(k v)` with `v` and splits any `let` whose initializer calls `k` by turning
+//! the remainder of the `let` into a local join procedure (wrapping calls that cross guards in
+//! [`Node::Outside`]). Subsequent contification turns the joins and carried lambdas into jumps.
 //!
-//! A call of the continuation of a `call/cc` around the lambda, in a place where it ends a part of the body, is left there. It then
-//! ends a part of the outer block's body too, so the outer `call/cc` can become a block as well.
-//!
-//! The body becomes the value of the call:
-//!
-//! - A call of the continuation becomes its argument.
-//! - A `let` whose initial value calls the continuation is split there. The rest of the `let` becomes a join: a local procedure that
-//!   the initial value calls where it ends with a value. A call of the join from inside guards that are not around it leaves them:
-//!   it is put in an [`Node::Outside`].
-//!
-//! So every call of the continuation ends up where the body's value is made. The compiler's contification pass turns the joins and the
-//! lambdas into code of the frame, and their calls into jumps.
-//!
-//! The block is the same program. The continuation is used only while the body runs, and only to leave it with a value. Nothing between
-//! the call and its body adds marks, handlers or winders: they would need a lambda. So the continuation is used at most once, and never
-//! after the call returned, as `call/ec` and `call/1cc` require.
+//! Soundness: no marks, handlers, or dynamic-wind winders can intervene between the call and its
+//! body without introducing a non-carried lambda, so the continuation is never invoked after return
+//! or more than once.
 
 use ragwort_vm_core::Request;
 
@@ -41,8 +29,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::ir::Supply;
 use crate::ir::l0::{Callee, Clause, Id, L0, Node, Span};
 
-/// Turns each call of `call/cc` with a lambda into a block where it can. Inner calls are turned first, so an outer call sees their
-/// bodies.
+/// Eliminates escape-only `call/cc` invocations bottom-up so outer calls see rewritten inner bodies.
 pub fn run(form: &mut Form<'_, '_, '_>) {
     let mut listed = HashSet::default();
     for call in form.calls {
@@ -71,17 +58,17 @@ pub fn run(form: &mut Form<'_, '_, '_>) {
     }
 }
 
-/// The continuations that a block's body can leave by.
+/// Escape continuations reachable from the current block.
 #[derive(Clone, Copy)]
 struct Exits<'e> {
-    /// The continuation of the block.
+    /// Current block's continuation parameter.
     own: Var,
-    /// The continuations of every `call/cc` that may become a block. Those of the `call/cc`s around this one are among them.
+    /// Continuation parameters of all candidate `call/cc` blocks (including enclosing ones).
     outer: &'e HashSet<Var>,
 }
 
 impl Exits<'_> {
-    /// Returns whether `id` calls a continuation of the set with one argument, and which: `Some(true)` for the block's own.
+    /// Returns `Some(true)` if `id` is a 1-arg call to `self.own`, `Some(false)` for an outer exit, or `None`.
     fn calls<'id>(self, tree: &L0<'id, '_>, id: Id<'id>) -> Option<bool> {
         let Node::App(callee, args) = tree[id] else { return None };
         let Node::Ref(var) = tree[callee] else { return None };
@@ -96,8 +83,7 @@ impl Exits<'_> {
         }
     }
 
-    /// Returns the call of a continuation that `id` amounts to: `id` itself, or the argument of a call of a variable with that one
-    /// argument, inside an [`Node::Outside`] or not.
+    /// Unwraps an exit call from `id`, allowing an enclosing [`Node::Outside`] or a single-argument call to a variable (e.g. `(join (k v))`).
     fn leaves<'id>(self, tree: &L0<'id, '_>, id: Id<'id>) -> Option<Id<'id>> {
         let call = match tree[id] {
             Node::Outside(_, call) => call,
@@ -112,13 +98,12 @@ impl Exits<'_> {
     }
 }
 
-/// Returns whether `request` calls a procedure with the continuation of the call: `call/cc`, `call/ec` or `call/1cc`.
+/// Returns `true` for continuation-capturing requests (`call/cc`, `call/ec`, `call/1cc`).
 fn captures(request: Request) -> bool {
     matches!(request, Request::CallCc | Request::CallEc | Request::CallOneShot)
 }
 
-/// Returns the clause of the lambda of `id` if `id` passes a lambda of one clause with one plain parameter to `call/cc`. `listed` holds the calls of imports that
-/// only pass their argument to `call/cc`.
+/// Returns the single 1-parameter clause if `id` invokes `call/cc` (directly or via a `listed` import) on a plain 1-arg lambda.
 fn escaping<'id>(tree: &L0<'id, '_>, id: Id<'id>, listed: &HashSet<Id<'id>>) -> Option<Clause<'id>> {
     let args = match tree[id] {
         Node::Intrinsic(Prim::Request(request), args) if captures(request) => args,
@@ -134,7 +119,7 @@ fn escaping<'id>(tree: &L0<'id, '_>, id: Id<'id>, listed: &HashSet<Id<'id>>) -> 
     Some(function)
 }
 
-/// Returns the nodes in `body` that hold a call of a continuation of `exits`, lambdas included.
+/// Returns all nodes in `body` (including nested lambdas) that contain an exit call.
 fn breaking<'id>(tree: &L0<'id, '_>, body: Id<'id>, exits: Exits<'_>) -> HashSet<Id<'id>> {
     let mut parents = HashMap::default();
     let mut calls = Vec::new();
@@ -165,20 +150,19 @@ fn breaking<'id>(tree: &L0<'id, '_>, body: Id<'id>, exits: Exits<'_>) -> HashSet
     marked
 }
 
-/// A place in the body of the lambda.
+/// Control-flow position within the block body.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Spot {
-    /// A place where a call of the continuation can be. Places with the same number go on the same way when they end with a value.
-    /// The body goes on as way 0: its value is the value of the block.
+    /// Exit/statement position with continuation ID (`0` returns from the block).
     Statement(u32),
-    /// A place whose value is used.
+    /// Value position where an exit call is disallowed.
     Value,
-    /// A place inside a lambda that is not carried.
+    /// Inside a non-carried lambda.
     Lambda,
 }
 
 impl Spot {
-    /// Returns the spot of a part of a whole at `self` whose value is used. A part of a lambda stays in the lambda.
+    /// Transitions to a value-position subexpression, preserving `Spot::Lambda`.
     fn value(self) -> Spot {
         if self == Spot::Lambda {
             Spot::Lambda
@@ -188,40 +172,40 @@ impl Spot {
     }
 }
 
-/// The groups of lambdas that a block carries: the ID of the first lambda of each group, and the variables of the lambdas.
+/// Local lambda groups carried into the block: first-lambda IDs and bound variables.
 struct Carried {
     groups: HashSet<u32>,
     members: HashSet<Var>,
 }
 
-/// Checks whether a `call/cc` can become a block, and finds the groups of lambdas that the block carries.
+/// Verifies escape-only usage of `exits.own` and computes the maximal set of carried lambda groups.
 ///
-/// A group is the lambdas of one `let` or `letrec` that binds only lambdas with plain parameters. It is carried if the group is in a
-/// statement, and the body only calls its variables, each time where the group itself goes on the same way as the call. A group that
-/// turns out not to be is refused, and the body is checked again with its lambdas as lambdas.
+/// A `let`/`letrec` of plain-parameter lambdas in statement position is carried if every reference
+/// is a call in the same continuation context; groups that violate this are added to `refused` and
+/// the scan repeats until fixed point.
 struct Check<'t, 'id, 'gc> {
     tree: &'t L0<'id, 'gc>,
     exits: Exits<'t>,
-    /// The nodes that hold a call of the continuation. An initial value of a `let` that is one of them goes on its own way, to a join.
+    /// Nodes containing an exit call; `let` initializers in this set split into a new join continuation.
     breaking: &'t HashSet<Id<'id>>,
-    /// The groups that cannot be carried, by the ID of their first lambda.
+    /// First-lambda IDs of groups disqualified from carrying.
     refused: HashSet<u32>,
-    /// The variables of the groups being carried, each with its group and the way the group goes on.
+    /// Carried lambda variables mapped to `(group_id, continuation_id)`.
     members: HashMap<Var, (u32, u32)>,
-    /// The groups refused in this pass.
+    /// Groups disqualified during the current scan pass.
     newly_refused: Vec<u32>,
-    /// The groups carried in this pass.
+    /// Groups accepted during the current scan pass.
     groups: HashSet<u32>,
-    /// The number of ways handed out so far.
+    /// Next continuation ID counter.
     ways: u32,
-    /// For the way of the body of each guard in a statement, the way of the guard.
+    /// Maps each guard body's continuation ID to its enclosing guard's continuation ID.
     outer: HashMap<u32, u32>,
-    /// The ways that go on to a join.
+    /// Continuation IDs that exit to a synthetic join rather than returning directly.
     joined: HashSet<u32>,
 }
 
 impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
-    /// Returns the groups that the block carries, or `None` if the `call/cc` cannot become a block.
+    /// Returns the carried lambda groups, or `None` if `exits.own` escapes illegally.
     fn carried(tree: &'t L0<'id, 'gc>, exits: Exits<'t>, body: Id<'id>, breaking: &'t HashSet<Id<'id>>) -> Option<Carried> {
         let mut refused = HashSet::default();
         loop {
@@ -248,13 +232,13 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
         }
     }
 
-    /// Returns a new way to go on.
+    /// Allocates a fresh continuation ID.
     fn fresh(&mut self) -> u32 {
         self.ways += 1;
         self.ways
     }
 
-    /// Returns the group of `binds` if it can be carried in a place at `spot`.
+    /// Returns the group ID of `binds` if eligible for carrying at `spot`.
     fn group(&self, binds: Span<'id, (Var, Id<'id>)>, spot: Spot) -> Option<u32> {
         let Spot::Statement(_) = spot else { return None };
         let first = first_lambda(self.tree, binds)?;
@@ -265,7 +249,7 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
         }
     }
 
-    /// Starts carrying the group `group` of `binds`, which is in a statement of way `way`. Pushes its lambdas' bodies onto `todo`.
+    /// Registers `binds` as carried group `group` with continuation `way` and queues its lambda bodies.
     fn carry(&mut self, group: u32, binds: Span<'id, (Var, Id<'id>)>, way: u32, todo: &mut Vec<(Id<'id>, Spot)>) {
         self.groups.insert(group);
         for &(var, init) in &self.tree[binds] {
@@ -278,7 +262,7 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
         }
     }
 
-    /// Refuses the group of member `var`.
+    /// Marks the carried group containing `var` as refused for the next pass.
     fn refuse(&mut self, var: Var) {
         if let Some(&(group, _)) = self.members.get(&var)
             && !self.newly_refused.contains(&group)
@@ -287,12 +271,12 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
         }
     }
 
-    /// Returns whether `call` calls a member of a group being carried.
+    /// Returns `true` if `call` directly invokes a carried lambda member.
     fn is_member_call(&self, call: Id<'id>) -> bool {
         matches!(self.tree[call], Node::App(callee, _) if matches!(self.tree[callee], Node::Ref(var) if self.members.contains_key(&var)))
     }
 
-    /// Returns the spot that a call from a statement of way `way` reaches when it leaves `count` guards.
+    /// Returns the `Spot` reached after leaving `count` enclosing guards from continuation `way`.
     fn outside(&self, way: u32, count: u32) -> Spot {
         let mut way = way;
         for _ in 0..count {
@@ -304,13 +288,12 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
         Spot::Statement(way)
     }
 
-    /// Scans the body once. Returns `false` if the continuation is used where it cannot be.
+    /// Scans `body` once, returning `false` if `exits.own` is used illegally.
     fn scan(&mut self, body: Id<'id>) -> bool {
         let tree = self.tree;
         let mut todo = vec![(body, Spot::Statement(0))];
         while let Some((id, spot)) = todo.pop() {
-            // A call of a continuation where a part of the body ends. The block's own continuation passes its value on as the block
-            // does. An outer one is left to the outer block.
+            // Exit call in statement position: `own` returns its argument from the block; outer exits are left intact.
             if let Spot::Statement(_) = spot
                 && let Some(call) = self.exits.leaves(tree, id)
             {
@@ -376,8 +359,7 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
                     todo.extend(tree[arms].iter().map(|&arm| (arm, spot)));
                     todo.push((other, spot));
                 }
-                // A call of a carried lambda in the body would be made in the guard, so the body goes on its own way. A call of the
-                // continuation leaves the guard.
+                // A carried lambda called inside the guard body runs under the guard, so the body gets its own continuation ID.
                 Node::Guard(_, _, body, handler) => {
                     let body_spot = match spot {
                         Spot::Statement(way) => {
@@ -392,8 +374,7 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
                     };
                     todo.extend([(body, body_spot), (handler, spot)]);
                 }
-                // A call that leaves guards goes on as the place outside them does. Only a call of a carried lambda can stay where a
-                // join would have to be called instead.
+                // Calls leaving guards target the continuation outside them; non-member calls cannot stay in a joined continuation.
                 Node::Outside(count, call) => {
                     if self.is_member_call(call) {
                         let target = match spot {
@@ -420,7 +401,7 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
     }
 }
 
-/// Returns the ID of the first lambda of `binds`, if `binds` binds only lambdas with plain parameters.
+/// Returns the first lambda's ID if `binds` consists solely of single-clause plain-parameter lambdas.
 fn first_lambda<'id>(tree: &L0<'id, '_>, binds: Span<'id, (Var, Id<'id>)>) -> Option<u32> {
     let mut first = None;
     for &(_, init) in &tree[binds] {
@@ -434,16 +415,16 @@ fn first_lambda<'id>(tree: &L0<'id, '_>, binds: Span<'id, (Var, Id<'id>)>) -> Op
     first
 }
 
-/// How a part of the body goes on when it ends with a value.
+/// Destination for a statement's normal result value.
 #[derive(Clone, Copy)]
 enum Exit {
-    /// The value is the value of the block.
+    /// Return directly as the block's result.
     Return,
-    /// The value is passed to this join, which is bound inside the given number of guards.
+    /// Pass to join variable `Var`, bound at guard nesting depth `u32`.
     Call(Var, u32),
 }
 
-/// Rewrites the body of a lambda that becomes a block. See the [module docs](self).
+/// In-place rewriter converting a verified `call/cc` body into a local block (see [module docs](self)).
 struct Rewrite<'r, 'id, 'gc> {
     tree: &'r mut L0<'id, 'gc>,
     supply: &'r mut Supply,
@@ -453,12 +434,12 @@ struct Rewrite<'r, 'id, 'gc> {
 }
 
 impl<'id> Rewrite<'_, 'id, '_> {
-    /// Rewrites the statements of `body`, from the outside in. Each node is changed in place.
+    /// Rewrites statement positions in `body` top-down in place.
     fn run(&mut self, body: Id<'id>) {
         let mut todo = vec![(body, Exit::Return, 0)];
         while let Some((id, exit, guards)) = todo.pop() {
             if let Some(call) = self.exits.leaves(self.tree, id) {
-                // The block's own continuation is left with the value. An outer one stays a call.
+                // Replace `own` exit calls with their argument; preserve outer exit calls.
                 if let Node::App(_, args) = self.tree[call]
                     && self.exits.calls(self.tree, call) == Some(true)
                 {
@@ -502,7 +483,7 @@ impl<'id> Rewrite<'_, 'id, '_> {
         first_lambda(self.tree, binds).is_some_and(|first| self.carried.groups.contains(&first))
     }
 
-    /// Pushes the bodies of the lambdas of the carried group `binds`. They go on as the group does.
+    /// Queues the bodies of carried lambda group `binds` with the group's exit destination.
     fn carry(&self, binds: Span<'id, (Var, Id<'id>)>, exit: Exit, guards: u32, todo: &mut Vec<(Id<'id>, Exit, u32)>) {
         for &(_, init) in &self.tree[binds] {
             if let Node::Lambda(fun) = self.tree[init] {
@@ -513,15 +494,14 @@ impl<'id> Rewrite<'_, 'id, '_> {
         }
     }
 
-    /// Puts the node of `from` at `id`, with its site.
+    /// Overwrites node `id` (and its source site) with `from`.
     fn replace(&mut self, id: Id<'id>, from: Id<'id>) {
         let (node, site) = (self.tree[from], self.tree.site(from));
         self.tree.set(id, node);
         self.tree.set_site(id, site);
     }
 
-    /// Splits the `let` at `id` at its binding `index`, whose initial value calls the continuation. The rest of the `let` becomes a
-    /// join, which the initial value calls where it ends with a value.
+    /// Splits `let` node `id` at breaking binding `index`, wrapping the remaining bindings and body in a join lambda.
     fn split(&mut self, id: Id<'id>, index: usize, exit: Exit, guards: u32, todo: &mut Vec<(Id<'id>, Exit, u32)>) {
         let Node::Let(binds, body) = self.tree[id] else { return };
         let binds = self.tree[binds].to_vec();
@@ -549,7 +529,7 @@ impl<'id> Rewrite<'_, 'id, '_> {
         todo.extend([(rest, exit, guards), (init, Exit::Call(join, guards), guards)]);
     }
 
-    /// Makes the value of the node at `id` go on as `exit` says.
+    /// Rewrites terminal expression `id` to pass its value to `exit` (wrapping in `Outside` if leaving guards).
     fn leave(&mut self, id: Id<'id>, exit: Exit, guards: u32) {
         let Exit::Call(join, depth) = exit else { return };
         self.tree.at(self.tree.site(id));

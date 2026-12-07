@@ -499,8 +499,9 @@ enum Task<'a, 'id, 'gc> {
 const MIN_ARMS: usize = 3;
 
 /// Minimum kind-test arms required for [`Builder::kind_chain`] to emit a switch.
-/// Benchmarks show switches (~135 insns) break even with branch chains around 4 arms (172 vs 132 avg insns).
-const MIN_KIND_ARMS: usize = 4;
+/// Benchmarks: a switch costs ~68 insns; a chain costs 43 / 98 / 168 by the arm that matches. With 2 arms the
+/// chain wins whenever the first arm matches more than half the time, so switches start at 3.
+const MIN_KIND_ARMS: usize = 3;
 
 /// Maximum constant list length in a single `memv`/`memq`/`member` test before stopping chain collection.
 const MAX_LISTED: usize = 256;

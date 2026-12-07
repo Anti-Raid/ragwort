@@ -3,13 +3,12 @@
 //! the continuation chain before calling a procedure; upon return, the record's [`Kind`] determines
 //! the subsequent action (such as executing additional thunks or completing an unwind).
 //!
-//! A raise walks the continuation chain to the first frame whose code has a guard around the
-//! instruction the frame runs (see [`GuardRange`](crate::GuardRange)), or to the [`Guard`] record of a
-//! `co/try-resume`. It runs the `after` thunks in between, cuts the chain there, and goes on at the
-//! guard's handler in that frame. `dynamic-wind`
-//! establishes [`Winder`](crate::objects::Winder) records around its thunk; non-local jumps out of its
-//! dynamic extent run its `after` thunks, and jumps into its extent run its `before` thunks, each
-//! executed with the task's active winders restricted to those enclosing the winder.
+//! A raise walks the continuation chain to the first frame guarded around its active instruction
+//! (see [`GuardRange`](crate::GuardRange)) or a `co/try-resume` [`Guard`] record, runs intervening
+//! `after` thunks, cuts the chain there, and transfers control to the handler. `dynamic-wind`
+//! registers [`Winder`](crate::objects::Winder) records around its thunk; non-local jumps run
+//! exited `after` thunks and entered `before` thunks with the task's winders restricted to those
+//! enclosing each thunk.
 
 use ragwort_types::gc::{Gc, Value};
 use ragwort_types::pair::{Pair, Pairs};
@@ -95,7 +94,7 @@ impl<'gc> Outer<'_, 'gc> {
     pub(crate) fn raising(&mut self, obj: Value<'gc>, first: Option<(Gc<'gc, Bytecode>, usize)>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         let found = self.catcher()?;
-        // The call trace is recorded before any unwinding, unless the guard that catches the condition opted out of it.
+        // Record the call trace before unwinding unless the catching guard opts out.
         let traced = match &found {
             Some(Found { catcher: Catcher::Frame { traced, .. }, .. }) => *traced,
             Some(Found { catcher: Catcher::Record(guard), .. }) => guard.traced(mc),
@@ -110,11 +109,11 @@ impl<'gc> Outer<'_, 'gc> {
         if todo == Value::NULL {
             return self.catch(found, obj);
         }
-        // The `after` thunks run on top of the chain. Once they are done, the chain is the same again, and `Kind::Catch` finds the catcher anew.
+        // Run `after` thunks atop the chain; once they return, the chain is unchanged and `Kind::Catch` re-locates the catcher.
         self.unwind(todo, Kind::Catch, Value::VOID, obj)
     }
 
-    /// Finds what catches a raise: the first catcher in the task's chain, or else in the chains of its prompts, innermost first.
+    /// Finds the innermost exception catcher in the task's chain or its enclosing prompts.
     fn catcher(&self) -> Result<Option<Found<'gc>>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         let (mut chain, mut under, mut winders) = (task.chain(mc), task.prompts(mc), task.winders(mc));
@@ -122,7 +121,7 @@ impl<'gc> Outer<'_, 'gc> {
         let mut part = 0;
         loop {
             if let Some((catcher, cut)) = catcher_in(mc, chain)? {
-                // A guard whose body makes no call saved no state: the state of its part of the task is unchanged.
+                // A guard whose body makes no calls cannot alter winders, so use the current part's winders.
                 let winders = match catcher {
                     Catcher::Frame { winders: Some(saved), .. } => saved,
                     Catcher::Frame { winders: None, .. } => winders,
@@ -137,8 +136,7 @@ impl<'gc> Outer<'_, 'gc> {
         }
     }
 
-    /// Cuts the chain at the catcher `found`, and passes it `obj`. A frame goes on at its guard's handler, which takes `obj` as a
-    /// returned value. The record of a `co/try-resume` calls its handler with `obj`, or returns `#f` and `obj` if it has none.
+    /// Cuts the continuation chain at `found` and delivers `obj`: frame guards jump to their handler with `obj` in the accumulator; `co/try-resume` guards call their handler or return `(#f obj)` when handlerless.
     fn catch(&mut self, found: Found<'gc>, obj: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         let Found { catcher, cut: Cut { chain, marks, free, split }, part, under, winders } = found;
@@ -146,8 +144,9 @@ impl<'gc> Outer<'_, 'gc> {
             record.set_one_shot(mc, false);
         }
         let stack = &mut self.segments.stack;
-        // `free` is set when the head record of the remaining chain is one-shot. The frames above the cut are discarded, so the stack takes back their slots from `at` up, if they are on its current segment.
-        // This is done only when the catcher was in the task's own chain (`part == 0`). In one chain, every record above a one-shot record is also one-shot, so no continuation holds those slots. A record in an enclosing prompt's chain can be one-shot while a captured continuation still holds frames above it.
+        // Reclaim discarded stack slots when the remaining chain's head is one-shot and on the current segment.
+        // Only valid within the task's own chain (`part == 0`): records above a one-shot record in one chain are also one-shot,
+        // whereas an enclosing prompt's chain can be one-shot while a captured continuation still references frames above it.
         if let Some((segment, at)) = free
             && part == 0
             && segment == stack.segment(mc)
@@ -174,22 +173,19 @@ impl<'gc> Outer<'_, 'gc> {
         self.unwind(todo, Kind::Uncaught, obj, Value::VOID)
     }
 
-    /// Runs all the `after` winders of the running task, which is a coroutine being closed, and then
-    /// finishes the close. See [`Kind::Closed`].
+    /// Runs all remaining `after` winders for a closing coroutine, then finishes closing (see [`Kind::Closed`]).
     ///
-    /// An `after` thunk that raises with no handler is treated as any uncaught error. The remaining
-    /// winders run, the coroutine fails, and the value is raised in the task that closed it.
+    /// Uncaught raises from `after` thunks unwind remaining winders, fail the coroutine, and propagate to the closer.
     pub(crate) fn unwind_closing(&mut self) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
         let todo = winds_todo(mc, &prompts::winds(mc, self.task(), None)?, &[])?;
         self.unwind(todo, Kind::Closed, Value::VOID, Value::VOID)
     }
 
-    /// Ends the running task for [`Machine::unwind`](crate::Machine::unwind). Its frames, its chain, its marks and its prompts are
-    /// dropped, so no more of its code runs and none of its guards catches anything. Then its `after` winders run, innermost first,
-    /// and [`Kind::Abandoned`] goes on to the task that resumed it.
+    /// Abandons the running task for [`Machine::unwind`](crate::Machine::unwind): drops its frames, chain, marks, and prompts
+    /// so no code or guards can run, executes its `after` winders innermost-first, and chains to [`Kind::Abandoned`].
     ///
-    /// An `after` thunk that raises with no handler of its own stops, and the remaining winders run.
+    /// Uncaught raises from `after` thunks abort that thunk and continue with remaining winders.
     pub(crate) fn abandon(&mut self) -> Step<'gc> {
         let (mc, task) = (self.mc(), self.task());
         let todo = winds_todo(mc, &prompts::winds(mc, task, None)?, &[])?;
@@ -203,9 +199,8 @@ impl<'gc> Outer<'_, 'gc> {
         self.then(then)
     }
 
-    /// Goes on after the `after` winders of an abandoned task have run. The task ends as failed, and the task that resumed it is
-    /// abandoned in turn: it was waiting for this one. After the machine's first task, the run ends with a condition of the fault
-    /// that stopped the machine.
+    /// Completes abandonment after a task's `after` winders finish: marks the task failed and abandons its resumer,
+    /// or terminates the machine with a condition for the triggering fault at the root task.
     pub(crate) fn abandoned(&mut self) -> Step<'gc> {
         let (mc, task) = (self.mc(), self.task());
         let Some(to) = coroutine::of(mc, task.resumer(mc)) else {
@@ -217,8 +212,7 @@ impl<'gc> Outer<'_, 'gc> {
         self.abandon()
     }
 
-    /// Pushes the [`Guard`] record of a `co/try-resume` onto the chain, for the coroutine switch that follows. It catches every value
-    /// raised into the task that resumed the coroutine, and returns `#f` and the value.
+    /// Pushes a handlerless `co/try-resume` [`Guard`] record onto the chain to catch raises and return `(#f value)`.
     pub(crate) fn try_guard(&mut self) -> Result<(), Fault> {
         let (mc, task) = (self.mc(), self.task());
         let guard = Value::object(mc, Guard::new(mc, Value::FALSE, task.winders(mc), true)?);
@@ -228,10 +222,8 @@ impl<'gc> Outer<'_, 'gc> {
     /// Aborts to the nearest prompt matching `tag` with `args`, after unwinding all `after` winders up to
     /// that prompt.
     ///
-    /// `base` and `tail` give the position of the abort request, as for [`Outer::keep`]. An abort
-    /// discards the frames up to the prompt, so the caller's frames are not saved first. They are
-    /// saved in two cases. The first is when a winder has to run, because it runs on top of them.
-    /// The second is when the abort fails, so that the error's trace includes the caller.
+    /// `base` and `tail` identify the abort request frame (see [`Outer::keep`]). Caller frames are
+    /// saved only if winders must run on top of them, or if the abort fails and needs a traceback.
     pub(crate) fn abort(&mut self, tag: Value<'gc>, args: Passed<'gc>, base: u8, tail: bool) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
         let winds = prompts::tag_of(mc, tag).and_then(|tag| prompts::winds(mc, self.task(), Some(tag)));
@@ -251,7 +243,7 @@ impl<'gc> Outer<'_, 'gc> {
     fn abort_now(&mut self, tag: Value<'gc>, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
         Ok(match prompts::abort(mc, self.task(), tag)? {
-            // The prompt of `call/ec` has no handler. Its call returns the values.
+            // `call/ec` prompts have no handler and return the aborted values directly.
             Some(Value::FALSE) => args.returned(mc)?,
             Some(handler) => Then::Call(handler, args),
             None => Then::Call(args.get(mc, 0)?, args.skip(mc, 1)?),
@@ -262,8 +254,8 @@ impl<'gc> Outer<'_, 'gc> {
     /// escape continuations unwind winders exited up to the common ancestor and rewind newly entered
     /// winders, while composable continuations rewind all of their own winders.
     ///
-    /// An exit continuation, from `call/ec`, aborts to the prompt that its `call/ec` pushed. A continuation that can no longer be used
-    /// fails with [`Fault::ContinuationUsed`] before any winder runs.
+    /// Exit continuations (`call/ec`) abort to their prompt. Expired continuations fail with
+    /// [`Fault::ContinuationUsed`] before running any winders.
     pub(crate) fn go_to(&mut self, continuation: Gc<'gc, Continuation>, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
         if continuation.kind(mc) == prompts::EXIT {
@@ -301,8 +293,8 @@ impl<'gc> Outer<'_, 'gc> {
     }
 }
 
-/// What catches a raise, as [`Outer::catcher`] finds it. `part` is the number of the prompt whose chain holds the catcher, counted
-/// from 0 for the task's own chain, and `under` holds the prompts below that chain. `winders` is the `dynamic-wind` state to restore.
+/// Exception catcher located by [`Outer::catcher`]. `part` is the prompt depth (0 for the task's
+/// own chain), `under` holds prompts below that chain, and `winders` is the `dynamic-wind` state to restore.
 struct Found<'gc> {
     catcher: Catcher<'gc>,
     cut: Cut<'gc>,

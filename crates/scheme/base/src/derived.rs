@@ -1,7 +1,8 @@
-//! The built-in macros, written in Rust. They implement the derived expression types of R7RS. Each macro rewrites a use into
-//! simpler syntax in one step, and the expander then expands the result. The identifiers that a macro introduces refer to the base
-//! bindings, which the macro's input cannot shadow. The scope that the expander flips on each step keeps
-//! the temporaries that a macro binds apart from the variables of its input.
+//! Built-in R7RS derived expression macros.
+//!
+//! Each macro rewrites a form into simpler syntax in one step for further expansion. Introduced
+//! identifiers resolve to base bindings (unshadowable by macro input), and per-step scope flips
+//! keep macro temporaries hygienic.
 
 use ragwort_front::steps::{self, Step};
 use ragwort_types::gc::Value;
@@ -12,7 +13,7 @@ use crate::expand::{Aux, Binding, Expander, Keyword, Macro};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
-/// The kind of a tagged form inside a quasiquoted template: `unquote`, `unquote-splicing` or a nested `quasiquote`.
+/// Tagged form inside a quasiquote template.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tag {
     Unquote,
@@ -20,12 +21,10 @@ enum Tag {
     Quasiquote,
 }
 
-/// The next step of building a quasiquoted template. See [`steps`]. Each call holds a template and
-/// its quasiquote nesting depth, and produces the result of [`Expander::quasi`].
+/// Trampoline step for [`Expander::quasi`] (see [`steps`]).
 type Quasi<'a, 'gc> = Step<'a, Expander<'a, 'gc>, (Stx, usize), Option<Stx>, ExpandError>;
 
-/// The state of building a quasiquoted list at nesting `depth`. `built` holds a [`Part`] for each item
-/// processed so far. `any` records whether any of them is not constant.
+/// Accumulator for building a quasiquoted list at nesting `depth`; `any` tracks whether any item is non-constant.
 struct Built {
     template: Stx,
     depth: usize,
@@ -35,18 +34,18 @@ struct Built {
     any: bool,
 }
 
-/// The result of building one item of a quasiquoted list.
+/// Lowered representation of one item in a quasiquoted list.
 #[derive(Clone, Copy)]
 enum Part {
-    /// The item has nothing unquoted, so it is quoted as it is.
+    /// Constant item, quoted directly.
     Constant,
-    /// The expression that builds the item.
+    /// Runtime expression constructing the item.
     Built(Stx),
-    /// The operand of an `unquote-splicing`, whose elements are spliced in.
+    /// Operand of `unquote-splicing`, spliced via `append`.
     Spliced(Stx),
 }
 
-/// The procedures that the built-in macros call, each with the intrinsic or the request that does its work with the same arguments.
+/// Mapping from Scheme procedure names used by built-in macros to their underlying intrinsic or request names.
 const PRIMITIVES: [(&str, &str); 23] = [
     ("eq?", "eq?"),
     ("equal?", "equal?"),
@@ -97,7 +96,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Macro::DefineValues, &[formals, init]) => self.define_values(stx, formals, init),
             (Macro::And, []) => self.value(Value::TRUE, stx),
             (Macro::And | Macro::Or, &[expr]) => Ok(expr),
-            // `and` returns the first false value itself, which can be `#f`, `#nil` or `#none`. So the value is kept in a temporary, as `or` keeps its first true value.
+            // Preserve the first false value (`#f`, `#nil`, or `#none`) in a temporary, matching `or`.
             (Macro::And, &[expr, ref rest @ ..]) => {
                 let temp = self.introduce("t", stx)?;
                 let rest = self.build(stx, "and", &[rest])?;
@@ -125,7 +124,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Macro::Do, &[specs, end, ref commands @ ..]) => self.do_loop(stx, specs, end, commands),
             (Macro::Guard, &[spec, ref body @ ..]) if !body.is_empty() => self.guard(stx, spec, body),
             (Macro::SyntaxRules, &[literals, ref rules @ ..]) if !self.is_id(literals) => self.syntax_rules(stx, literals, rules),
-            // An identifier before the literals list names a custom ellipsis, which is not supported yet.
+            // Custom ellipsis before the literals list is not yet supported.
             (Macro::SyntaxRules, &[ellipsis, ..]) => Err(self.error(ExpandErrorKind::Unsupported, ellipsis)),
             // Expands to `(syntax-case (list e ...) () ((pattern ...) (let () body ...)))`.
             (Macro::WithSyntax, &[binds, ref body @ ..]) if !body.is_empty() => {
@@ -141,15 +140,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let clause = self.list(&[patterns, body], stx)?;
                 self.build(stx, "syntax-case", &[&[exprs, none, clause]])
             }
-            // Expands to `(call-with-mark key value (lambda () body))`. As in Racket, the body is in tail
-            // position. So a `with-continuation-mark` in tail position replaces the mark of its frame.
+            // Expands to `(call-with-mark key value (lambda () body))`, keeping `body` in tail position.
             (Macro::WithMark, &[key, value, body]) => {
                 let none = self.list(&[], stx)?;
                 let thunk = self.build(stx, "lambda", &[&[none, body]])?;
                 self.build(stx, "call-with-mark", &[&[key, value, thunk]])
             }
-            // Expands `(let/cc k body ...)` to `(call/cc (lambda (k) body ...))`, as in Racket. `let/ec` and `let/1cc` do the same with
-            // `call/ec` and `call/1cc`.
+            // Expands `(let/cc k body ...)` to `(call/cc (lambda (k) body ...))` (likewise for `let/ec` and `let/1cc`).
             (Macro::LetCc | Macro::LetEc | Macro::LetOneShot, &[name, ref body @ ..]) if !body.is_empty() && self.is_id(name) => {
                 let formals = self.list(&[name], stx)?;
                 let lambda = self.build(stx, "lambda", &[&[formals], body])?;
@@ -160,9 +157,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 };
                 self.build(stx, procedure, &[&[lambda]])
             }
-            // `(rg/loop name body ...)` runs its body again and again. `(rg/block name body ...)` runs it once. `(rg/break name)` or
-            // `(rg/break name value)` leaves the loop or block of that name, and `(rg/continue name)` starts the loop's next round. Each is
-            // the core form of the same name, so a jump is always a jump. A break inside a lambda within its loop is an error.
+            // Loop/block control forms lower directly to core forms so breaks/continues compile to jumps (breaking across a lambda is an error).
             (Macro::Block | Macro::Loop, &[name, ref body @ ..]) if !body.is_empty() => {
                 let form = if kind == Macro::Loop {
                     CoreForm::Loop
@@ -181,10 +176,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let head = self.core_form_id(form, stx)?;
                 self.list(&[&[head], args].concat(), stx)
             }
-            // `(rg/guard var body handler)` evaluates `body`. If `body` raises a value, it evaluates `handler` instead, with `var` bound to the value.
-            // Unlike `guard`, it has no clauses and raises nothing again. `(rg/guard var #:no-traceback body handler)` records no traceback.
-            // `(rg/switch index [body ...] ... [else body ...])` evaluates `index`. If it is the fixnum `k`, it runs the body of clause `k`.
-            // Otherwise it runs the `else` clause, or evaluates to `#<void>` if there is none. The compiler always jumps to the clause by a table.
+            // `rg/switch` lowers to a jump-table `switch`; `rg/guard` lowers to the core `guard` / `guard/no-traceback` form without re-raising.
             (Macro::RgSwitch, &[index, ref clauses @ ..]) => self.switch_form(stx, index, clauses),
             (Macro::RgGuard, &[var, body, handler]) => {
                 let head = self.core_form_id(CoreForm::Guard, stx)?;
@@ -213,11 +205,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    /// Builds a use of `name` with the span of `at`. The parts are the slices of `parts`, concatenated in order.
-    ///
-    /// - If `name` is a form or a macro, the result is `(name part ...)`, and `name` becomes an introduced identifier.
-    /// - If `name` is one of the procedures that the built-in macros call, the result is the core form that does the procedure's work. So the
-    ///   macros work in a module that requires no library. See [`PRIMITIVES`].
+    /// Builds a syntax form for `name` with the span of `at`, concatenating `parts`.
+    /// Built-in [`PRIMITIVES`] lower directly to core forms so macros work without library imports.
     pub(crate) fn build(&mut self, at: Stx, name: &str, parts: &[&[Stx]]) -> Result<Stx, ExpandError> {
         let parts = parts.concat();
         match name {
@@ -246,8 +235,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    /// Builds a call of the primitive `name` with the span of `at`. It is the core form `(request name arg ...)` for a request such as
-    /// `raise`, and `(intrinsic name arg ...)` for an intrinsic.
+    /// Builds a `(request name arg ...)` or `(intrinsic name arg ...)` core form with the span of `at`.
     fn intrinsic(&mut self, at: Stx, name: &str, args: &[Stx]) -> Result<Stx, ExpandError> {
         let is_request = ragwort_vm::Request::ALL.iter().any(|request| request.name() == name);
         let form = if is_request {
@@ -288,9 +276,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.build(at, "call-with-values", &[&[producer, consumer]])
     }
 
-    /// Returns formals of the same shape as `formals` with a temporary in place of each variable, and
-    /// the list of each variable with its temporary. `prefix` is part of each temporary's name. It keeps the temporaries of one clause distinct from
-    /// those of another clause.
+    /// Replaces each formal in `formals` with a fresh temporary prefixed by `prefix` (preventing collisions across clauses), returning the rewritten formals and `(var, temp)` pairs.
     fn temporaries(&mut self, formals: Stx, prefix: usize) -> Result<(Stx, Vec<(Stx, Stx)>), ExpandError> {
         let (vars, tail) = match self.engine.tree.view(formals)? {
             View::Id => (Vec::new(), Some(formals)),
@@ -314,12 +300,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok((shaped, pairs))
     }
 
-    /// Expands `let-values` and `let*-values`. Each clause becomes a `call-with-values` whose consumer takes
-    /// the clause's formals.
-    ///
-    /// The clauses of `let*-values` nest, so each sees the variables before it. The inits of
-    /// `let-values` see none of its variables, so with several clauses the consumers take
-    /// temporaries and a `let` innermost binds the variables.
+    /// Expands `let-values` (parallel, binding via temporaries when multiple clauses exist) and `let*-values` (sequentially nested `call-with-values`).
     fn let_values(&mut self, stx: Stx, sequential: bool, binds: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
         let mut clauses = Vec::new();
         for bind in self.proper(binds)? {
@@ -372,7 +353,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.build(stx, "begin", &[&forms])
     }
 
-    /// Returns the variables and the init expressions of `((var init) ...)`.
+    /// Extracts `(vars, inits)` from a `((var init) ...)` binding list.
     fn bindings_of(&mut self, binds: Stx) -> Result<(Vec<Stx>, Vec<Stx>), ExpandError> {
         let mut vars = Vec::new();
         let mut inits = Vec::new();
@@ -388,7 +369,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok((vars, inits))
     }
 
-    /// Expands `cond` one clause at a time: a test of the first clause, with a `cond` of the remaining clauses as the alternative.
+    /// Expands `cond` one clause at a time into nested `if`/`or` forms.
     fn cond(&mut self, stx: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
         let Some((&clause, rest)) = clauses.split_first() else { return self.value(Value::VOID, stx) };
         let parts = self.proper(clause)?;
@@ -416,8 +397,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    /// Expands `syntax-rules` to `(lambda (x) (syntax-case x (literal ...) ((_ . pattern) (syntax template)) ...))`, for
-    /// rules of the form `((keyword . pattern) template)`. The keyword of a rule is not matched.
+    /// Expands `syntax-rules` into `(lambda (x) (syntax-case x (literal ...) ((_ . pattern) (syntax template)) ...))`, ignoring each rule's leading keyword.
     fn syntax_rules(&mut self, stx: Stx, literals: Stx, rules: &[Stx]) -> Result<Stx, ExpandError> {
         let input = self.introduce("x", stx)?;
         let mut clauses = Vec::with_capacity(rules.len());
@@ -438,10 +418,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.build(stx, "lambda", &[&[formals, case]])
     }
 
-    /// Expands `guard` to the core form `(guard var (let () body ...) (cond clause ... (else (raise var))))`. The `else` clause is added only if the clauses have
-    /// none. The handler runs after the body has been left, so the clauses run in the context of the `guard` form.
-    ///
-    /// `(guard (var #:no-traceback clause ...) body ...)` expands to `guard/no-traceback` instead, so a condition this guard catches records no call trace when it is raised.
+    /// Expands `guard` to `(guard var (let () body ...) (cond clause ... (else (raise var))))`, appending a re-raising `else` if omitted.
+    /// `#:no-traceback` selects `guard/no-traceback`.
     fn guard(&mut self, stx: Stx, spec: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
         let parts = self.proper(spec)?;
         let Some((&var, clauses)) = parts.split_first().filter(|(var, _)| self.is_id(**var)) else {
@@ -477,11 +455,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.list(&[form, var, body, cond], stx)
     }
 
-    /// Expands `case` to `(let ((t key)) (cond ((member t '(datum ...)) body ...) ...))`. A clause body `=> f` becomes `(f t)`.
-    /// The key is compared with `equal?`, as in Racket, so a string matches a datum with its characters.
+    /// Expands `case` using `member` (`equal?` comparison, matching Racket), rewriting `=> f` clauses to `(f t)`.
     fn case(&mut self, stx: Stx, key: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
         let temp = self.introduce("t", stx)?;
-        let kinds = self.is_type_of(key)?;
+        let kinds = self.names_kind(key)?;
         let mut tests = Vec::with_capacity(clauses.len());
         for &clause in clauses {
             let parts = self.proper(clause)?;
@@ -495,12 +472,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 data
             } else {
                 let listed = self.proper(data)?;
-                // The key is the name of a kind. A datum that is no such name never matches, which is most likely a mistake.
                 if kinds {
                     for datum in listed {
-                        if !self.engine.text(datum).is_some_and(|name| self.engine.tree.symbol(datum).is_some() && ragwort_vm::kind::Kind::named(&name).is_some()) {
-                            self.engine.warn(ragwort_front::module::WarningKind::UnknownKind, datum);
-                        }
+                        self.check_kind_name(datum);
                     }
                 }
                 let quoted = self.quoted(data, clause)?;
@@ -512,19 +486,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.with_temp(stx, temp, key, cond)
     }
 
-    /// Returns whether `key` is a call of the library procedure `type-of`: a list of two items whose first is the identifier
-    /// `type-of`, bound by an import.
-    fn is_type_of(&mut self, key: Stx) -> Result<bool, ExpandError> {
-        let View::List(items, None) = self.engine.tree.view(key)? else { return Ok(false) };
-        let &[head, _] = items.as_slice() else { return Ok(false) };
-        if self.engine.text(head).as_deref() != Some("type-of") || !self.is_id(head) {
-            return Ok(false);
-        }
-        Ok(matches!(self.resolve(head)?, Binding::Import(_)))
-    }
-
-    /// Expands `do` to `(let loop ((var init) ...) (if test (begin void result ...) (begin command ... (loop
-    /// step ...))))`. A variable without a step expression is passed to the next iteration unchanged.
+    /// Expands `do` into a named `let` loop, passing variables without a step expression unchanged.
     fn do_loop(&mut self, stx: Stx, specs: Stx, end: Stx, commands: &[Stx]) -> Result<Stx, ExpandError> {
         let mut binds = Vec::new();
         let mut steps = Vec::new();
@@ -553,7 +515,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.build(stx, "let", &[&[name, binds, body]])
     }
 
-    /// Returns the tag and the operand `x` if `items` are `(unquote x)`, `(unquote-splicing x)` or `(quasiquote x)`.
+    /// Recognizes `(unquote x)`, `(unquote-splicing x)`, or `(quasiquote x)`.
     fn tag(&mut self, items: &[Stx]) -> Result<Option<(Tag, Stx)>, ExpandError> {
         let &[head, operand] = items else { return Ok(None) };
         if !self.is_id(head) {
@@ -601,7 +563,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.switch(stx, index, &arms, default)
     }
 
-    /// Builds `(switch index arm ... #:else default)`, or the same without `#:else` if `default` is `None`.
+    /// Builds `(switch index arm ... [#:else default])`.
     pub(crate) fn switch(&mut self, at: Stx, index: Stx, arms: &[Stx], default: Option<Stx>) -> Result<Stx, ExpandError> {
         let mut parts = vec![self.core_form_id(CoreForm::Switch, at)?, index];
         parts.extend_from_slice(arms);
@@ -614,8 +576,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.list(&parts, at)
     }
 
-    /// Returns an expression that builds `template` at quasiquote nesting `depth`. Returns `None` if `template` has
-    /// nothing unquoted, in which case it can be quoted as it is.
+    /// Expands quasiquote `template` at nesting `depth`, returning `None` if entirely constant.
     fn quasi(&mut self, (template, depth): (Stx, usize)) -> Result<Quasi<'a, 'gc>, ExpandError> {
         match self.engine.tree.view(template)? {
             View::List(items, tail) => {
@@ -680,7 +641,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    /// Finishes a quasiquoted list whose items are built. `rest` is the tail: `Ok` holds the expression that builds it, and `Err` holds a constant tail.
+    /// Finishes building a quasiquoted list given `rest` (`Ok` for a runtime expression, `Err` for a constant tail).
     fn quasi_list(&mut self, list: Built, rest: Result<Stx, Stx>) -> Result<Quasi<'a, 'gc>, ExpandError> {
         let Built { template, items, built, any, .. } = list;
         if !any && rest.is_err() {
@@ -703,8 +664,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(Step::Done(Some(acc)))
     }
 
-    /// Checks that the items of a quasiquoted vector from index `i` on have nothing unquoted. An unquote inside a vector is not
-    /// supported.
+    /// Verifies that no item from index `i` onward in a quasiquoted vector is unquoted (unsupported).
     fn quasi_vector(&mut self, template: Stx, depth: usize, items: Vec<Stx>, i: usize) -> Result<Quasi<'a, 'gc>, ExpandError> {
         let Some(&item) = items.get(i) else { return Ok(Step::Done(None)) };
         let spliced = match self.engine.tree.view(item)? {

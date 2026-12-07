@@ -54,10 +54,10 @@ const MAX_INLINE_DEPTH: usize = 4;
 /// Optimizes the L2 expression rooted at `root` in `src`, writing the optimized AST into `out`
 /// and returning the new root expression ID. Cloned functions during inlining are temporarily added to `src`.
 ///
-/// `unit` is the module context of the form, if it has one. It tells which module variables hold frozen tables of constants.
+/// `unit` provides module context (when present) for folding immutable frozen-table slots.
 pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, root: Id<'s>, out: &mut L2<'d, 'gc>, supply: Supply, names: &mut Origins<'gc>, unit: Option<&Unit<'_, 'gc>>) -> (Id<'d>, Supply) {
     let (mut uses, mut used, mut assigned) = (HashMap::<Var, UseStats>::default(), HashSet::default(), HashSet::default());
-    // The call of an `Outside` is made after leaving guards. Its callee is never inlined there, so the call does not count as one.
+    // `Outside` calls run after leaving guards; their callees are never inlined, so exclude them from call counts.
     let mut outside = HashSet::default();
     for id in src.deep(root) {
         if let Node::Outside(_, call) = src[id] {
@@ -144,11 +144,11 @@ struct Known<'gc> {
     isnt: Vec<Gc<'gc, StructType>>,
 }
 
-/// A frozen table whose entries the optimizer knows. See [`Cp0::frozen_rules`].
+/// Statically known frozen table (see [`Cp0::frozen_rules`]).
 enum Frozen<'d, 'gc> {
-    /// A table that is a constant, such as an immutable variable imported from another module.
+    /// Constant frozen table (e.g. from an immutable module import).
     Table(Table<'gc>),
-    /// A table made from a shape and frozen at once, with the value of each key of the shape, in order.
+    /// Shaped frozen table with recorded value nodes in shape key order.
     Made(Value<'gc>, Vec<Node<'d, 'gc>>),
 }
 
@@ -190,21 +190,21 @@ enum Task<'s, 'd, 'gc> {
     Expr(Id<'s>),
     /// Optimizes a source lambda expression as a small function that is cloned at its call sites. See `small_bodies`.
     Small(Id<'s>),
-    /// Sets the source site for the nodes that the next task builds.
+    /// Sets the active source site for subsequently emitted nodes.
     At(u32),
     Arm(usize),
     /// Evaluates the branches of an `if` once its test expression has been constructed.
     Test(usize, usize),
-    /// Evaluates the arms of the source switch once its index has been constructed. A constant index picks one arm.
+    /// Optimizes the arms of a `switch` once its index is built (folding constant indices to a single arm).
     Switch(Id<'s>),
-    /// Builds a switch on the given index from the arms and the default, the most recently constructed expressions.
+    /// Assembles a `Switch` node from its index and `count + 1` built arms (including default).
     SwitchDone(Id<'d>, usize),
     /// Sequences `first` for side effects before the most recently constructed expression.
     Then(Id<'d>),
     /// Wraps the most recently constructed expression in a `let` binding `binds`.
     Within(Span<'d, Bind<'d>>),
     Seq,
-    /// Builds a guard of the variable once its body and its handler have been constructed. The flag says whether the guard is traced.
+    /// Assembles a `Guard` node from built body and handler (`bool` indicates traceback recording).
     Guard(Var, bool),
     Set(Var),
     /// Handles the `else` branch of `(if v ...)`, where `v` is known to be false (`#f`, `#nil` or `#none`), after finishing the `then` branch where `v` was truthy.
@@ -244,7 +244,7 @@ enum Task<'s, 'd, 'gc> {
     Call(usize),
     /// Emits a direct application node `App(f, args)` without further simplification once operator and arguments are constructed.
     App(usize),
-    /// Builds an [`Node::Outside`] of the call built last.
+    /// Wraps the last built call in [`Node::Outside`].
     Outside(u32),
     Intrinsic(Prim, usize),
     ApplyIntrinsic(Prim, usize),
@@ -276,9 +276,9 @@ struct Cp0<'m, 't, 's, 'd, 'gc> {
     small_bodies: Vec<bool>,
     /// Small, unassigned, leaf lambdas (containing no nested lambdas) eligible for inlining via cloning at call sites.
     small_funcs: HashMap<Var, Fun<'d>>,
-    /// The shapes made for table literals, by the value words of their keys.
+    /// Interned table shapes for constant-key table literals, keyed by key value bits.
     shapes: HashMap<Vec<u64>, Value<'gc>>,
-    /// Unassigned variables bound to a lambda and referenced exactly once, each with its function and the index of the `let` frame that holds its binding. A rule that moves the function's body into another expression removes the binding. See `taken`.
+    /// Single-reference unassigned lambda bindings `(fun, let_frame)` whose body can be moved directly (see [`Cp0::taken`]).
     lone_funcs: HashMap<Var, (Fun<'d>, usize)>,
     /// Unassigned variables bound to `(cons a b)` where `a` and `b` are constants or unassigned variables.
     /// Because pairs are immutable, car and cdr accesses throughout the variable's scope resolve directly to `a` and `b`.
@@ -303,9 +303,9 @@ struct Cp0<'m, 't, 's, 'd, 'gc> {
     /// Chronological log of learned struct type facts (`(subject, is_instance)`), used to undo scoped facts when exiting branches.
     learned: Vec<(Subject, bool)>,
     inline_depth: usize,
-    /// How many rewrites of intrinsic rules enclose the call being simplified. See [`intrinsics::MAX_RULE_DEPTH`].
+    /// Current intrinsic-rule rewrite nesting depth (see [`intrinsics::MAX_RULE_DEPTH`]).
     rule_depth: usize,
-    /// How many more rewrites of intrinsic rules may apply. See [`intrinsics::RULE_BUDGET`].
+    /// Remaining intrinsic-rule rewrites allowed in this form (see [`intrinsics::RULE_BUDGET`]).
     rule_budget: usize,
     arms: Vec<Arm<'s, 'd>>,
     /// Stack of currently active `let` expressions being optimized, ordered from outermost to innermost.
@@ -607,7 +607,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             Node::Switch(index, ..) => return then.extend([Task::Expr(index), Task::Switch(id)]),
             Node::Seq(first, second) => return then.extend([Task::Expr(first), Task::Expr(second), Task::Seq]),
-            // The body can stop anywhere, so what it taught holds neither in the handler nor after the guard. Nor does what the handler taught.
+            // Guard body may exit early, so facts learned in the body or handler do not escape.
             Node::Guard(var, traced, body, handler) => {
                 let mark = self.learned.len();
                 return then.extend([Task::Expr(body), Task::Forget(mark), Task::Expr(handler), Task::Forget(mark), Task::Guard(var, traced)]);
@@ -623,7 +623,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return self.open_let(binds, body, then);
             }
             Node::Set(var, value) => return then.extend([Task::Expr(value), Task::Set(var)]),
-            // The call is built as it is. Inlining the callee would move code that runs after the guards into them.
+            // Keep `Outside` calls uninlined so post-guard code is not moved back inside guards.
             Node::Outside(guards, call) => {
                 let Node::App(function, args) = self.src[call] else { unreachable!("an outside node holds a call") };
                 then.push(Task::Expr(function));
@@ -795,14 +795,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let mut after = Vec::new();
         loop {
             let node = self.out[test];
-            // A comparison of the name of a value's kind with names is a test of the kind. Only its truth matters in a test.
+            // Rewrite `(eq? (type-of x) 'kind)` and `(member (type-of x) '(...))` in test position to direct kind checks.
             if let Node::Intrinsic(Prim::Core(intrinsic), args) = node
                 && let Some(kind_test) = self.kind_named(intrinsic, args)
             {
                 test = kind_test;
                 continue;
             }
-            // An `or` of tests of the kind of one variable is one test of the kind.
+            // Collapse an `or`-chain of kind predicates on one variable into a single kind check.
             if let Node::Let(..) = node
                 && let Some(kind_test) = self.kinds_joined(test)
             {
@@ -837,9 +837,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     test = second;
                     continue;
                 }
-                // Normalizes `and` in test position. `(and a b)` is `(let ((t a)) (if t b t))`, which gives the false value of `a` itself when `a` is false.
-                // As a test, it only matters that the value is false: `(if (let ((t a)) (if t b t)) then other) -> (if a (if b then other) other)`.
-                // This needs `t` to have no other use, and `other` to be a duplicate-safe expression (constant or variable).
+                // Normalize `(and a b)` in test position: `(if (let ((t a)) (if t b t)) then other) -> (if a (if b then other) other)` when `t` has no other uses and `other` is copyable.
                 Node::Let(binds, body)
                     if let [Bind::Val(temp, init)] = self.out[binds]
                         && let Node::If(inner_test, inner_then, inner_else) = self.out[body]
@@ -872,7 +870,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     test = inner_test;
                     continue;
                 }
-                // Records dominating variable truthiness: `v` is known truthy in `then`, and false in `other`. The fact does not say which false value `v` holds in `other`, so uses of `v` in `other` are not replaced by a constant.
+                // Record dominating truthiness of `v` (`other` knows `v` is falsy, though not which false value).
                 Node::Ref(var) if !self.assigned.contains(&var) => {
                     let newly = self.truthy_vars.insert(var);
                     then.extend([Task::Arm(consequent), Task::VarElse { v: var, newly, other, test }]);
@@ -969,7 +967,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             if let Node::Intrinsic(Prim::Core(CoreIntrinsic::TypeOf), args) = self.out[init]
                 && let &[subject] = &self.out[args]
             {
-                // The value whose kind is named becomes a variable, so that a test of the name can test the value itself.
+                // Bind the argument of `(type-of expr)` to a variable so later tests on the kind name can test the value directly.
                 let named = match self.out[subject] {
                     Node::Ref(named) if !self.assigned.contains(&named) => named,
                     _ => {
@@ -997,7 +995,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 init = self.make(Prim::Core(CoreIntrinsic::MakeStruct), args);
             }
             if let Some((shape, values)) = self.frozen_literal(init) {
-                // Each part becomes a constant or a variable, as for a struct above, so that a read can copy it.
+                // Bind non-copyable table values to fresh variables (as for structs) so reads can copy them.
                 let mut parts = Vec::with_capacity(values.len() + 1);
                 parts.push(self.quote(shape));
                 for value in values {
@@ -1014,7 +1012,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let made = self.make(Prim::Core(CoreIntrinsic::MakeShapedTable), parts);
                 init = self.make(Prim::Core(CoreIntrinsic::TableFreeze), vec![made]);
             }
-            // A variable bound to a read of a module variable that holds a frozen table of constants, as an inlined procedure binds its parameter.
+            // Propagate frozen-table facts through module-slot loads (e.g. inlined procedure parameters).
             if let Node::Intrinsic(Prim::Slot(..), _) = self.out[init]
                 && let Some(Frozen::Made(shape, parts)) = self.frozen(init)
             {
@@ -1192,7 +1190,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         params.into_iter().zip(args).chain(rest).collect()
     }
 
-    /// Strips the `Seq` prefixes and `Let` bindings that wrap output expression `expr`, and returns the expression inside them. A [`Task::Then`] or [`Task::Within`] is pushed onto `wraps` for each form stripped, the outermost first.
+    /// Strips leading `Seq`/`Let` wrappers from `expr`, pushing corresponding [`Task::Then`]/[`Task::Within`] entries onto `wraps` outermost-first.
     fn peel(&self, mut expr: Id<'d>, wraps: &mut Vec<Task<'s, 'd, 'gc>>) -> Id<'d> {
         loop {
             match self.out[expr] {
@@ -1209,7 +1207,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Wraps `made` in the forms that [`Cp0::peel`] stripped, the innermost first. A `Let` that has lost all its bindings is dropped.
+    /// Reapplies wrappers stripped by [`Cp0::peel`] innermost-first, dropping empty `Let`s.
     fn rewrap(&mut self, wraps: Vec<Task<'s, 'd, 'gc>>, mut made: Id<'d>) -> Id<'d> {
         for wrap in wraps.into_iter().rev() {
             made = match wrap {
@@ -1335,7 +1333,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.rewrap(wraps, made)
     }
 
-    /// Returns the function of `expr` if `expr` is a lambda. Also returns the function if `expr` is a variable in `lone_funcs`: a variable bound to a lambda and referenced exactly once.
+    /// Returns the `Fun` if `expr` is a lambda or a single-reference variable in `lone_funcs`.
     fn lambda(&self, expr: Id<'d>) -> Option<Fun<'d>> {
         match self.out[expr] {
             Node::Lambda(fun) => Some(fun),
@@ -1344,7 +1342,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Records that a rule moved the body of the function that [`lambda`](Self::lambda) found for `expr` into another expression. If `expr` is a variable, this removes the variable's binding from its `let` frame. The binding is no longer needed, because `expr` was the only reference to the variable.
+    /// Removes a consumed `lone_funcs` binding from its `let` frame after moving its body.
     fn taken(&mut self, expr: Id<'d>) {
         let Node::Ref(var) = self.out[expr] else { return };
         let Some((_, frame)) = self.lone_funcs.remove(&var) else { return };
@@ -1352,7 +1350,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.lets[frame].kept.retain(|bind| !matches!(bind, Bind::Val(bound, _) if *bound == var));
     }
 
-    /// Builds a call of `consumer` with the arguments `values`. If the consumer is a lambda with exactly `values.len()` required parameters and no optional or rest parameter, no call is built. Instead, a `Let` around the lambda's body binds the parameters to the values.
+    /// Calls `consumer` with `values`, beta-reducing directly when `consumer` is an exact-arity plain lambda.
     fn pass(&mut self, consumer: Id<'d>, values: Vec<Id<'d>>) -> Id<'d> {
         if let Some(fun) = self.lambda(consumer)
             && let Some(index) = chosen(self.out, fun, values.len())
@@ -1380,7 +1378,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if let Prim::Intrinsic(intrinsic) = prim
             && (intrinsic.def().rule.is_some() || intrinsic.def().is_pure_foldable())
         {
-            // Hoists the effects of the first argument, as for an intrinsic below.
+            // Hoist leading `Seq`/`Let` wrappers from the first argument, matching core intrinsics below.
             let mut wraps = Vec::new();
             if let Some(first) = args.first_mut() {
                 *first = self.peel(*first, &mut wraps);
@@ -1441,8 +1439,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         Some(self.make(Prim::Core(CoreIntrinsic::StringInterpolate), kept))
     }
 
-    /// Moves the parts in `run` to the end of `kept`, as one string if they can be joined. Returns whether they were joined. A run of
-    /// one string stays as it is.
+    /// Folds `run` into a single constant string and appends to `kept`, returning `true` if folded (a lone string stays unchanged).
     fn join_run(&mut self, printer: Value<'gc>, run: &mut Vec<Id<'d>>, kept: &mut Vec<Id<'d>>) -> bool {
         let parts = std::mem::take(run);
         if parts.is_empty() || matches!(parts[..], [only] if self.is_string_constant(only)) {
@@ -1685,7 +1682,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
         }
 
-        // Rule 6b: A read of a frozen table whose entries are known is a constant. See `Cp0::frozen_rules`.
+        // Rule 6b: Fold reads on statically known frozen tables (see `Cp0::frozen_rules`).
         if let Some(made) = self.frozen_rules(intrinsic, &args) {
             return made;
         }
@@ -1700,8 +1697,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         {
             self.learn(subject, kind, true);
         }
-        // Rule 8: A table literal whose keys are constants takes its keys from a shape. `(table 'id x 'name y)` becomes
-        // `(make-shaped-table shape x y)`, where `shape` is a constant that holds the keys and their index. See `ragwort_types::table::Shape`.
+        // Rule 8: Lower constant-key table literals to `(make-shaped-table shape val ...)` (see `ragwort_types::table::Shape`).
         if intrinsic == CoreIntrinsic::MakeTableOf
             && let Some(shape) = self.shape_of(&args)
         {
@@ -1713,9 +1709,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.make(prim, args)
     }
 
-    /// Returns the shape of a `table` call with arguments `args`, a key and then a value for each entry. Returns `None` if a key is not a constant, or if the keys cannot be a shape: a key occurs twice, or a key is compared by identity.
-    ///
-    /// Table literals with the same constants as keys share one shape.
+    /// Returns a cached [`Shape`] for a `table` literal's alternating key/value `args`, or `None` if any key is non-constant, duplicated, or identity-hashed.
     fn shape_of(&mut self, args: &[Id<'d>]) -> Option<Value<'gc>> {
         if args.is_empty() || !args.len().is_multiple_of(2) {
             return None;
@@ -1813,7 +1807,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         Some((self.subject(tested)?, structs::variants(self.mc, self.struct_type(kind)?)))
     }
 
-    /// Returns what `variant-index` gives for the variant at `position`, or for a value of no variant.
+    /// Encodes a statically known `variant-index` result (fixnum index or `#f`).
     fn variant_value(&mut self, position: Option<usize>) -> Option<Id<'d>> {
         let value = match position {
             Some(position) => Value::fixnum(i64::try_from(position).ok()?)?,
@@ -1917,7 +1911,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         known.is.iter().copied().find(|&kind| structs::type_flags(mc, kind).contains(structs::TypeFlags::SEALED) && structs::variants(mc, kind).is_empty())
     }
 
-    /// Returns the field index that `expr` holds, if it is a constant index.
+    /// Extracts a constant non-negative field index from `expr`.
     fn index(&self, expr: Id<'d>) -> Option<usize> {
         match self.out[expr] {
             Node::Quote(value) => value.as_fixnum().and_then(|number| usize::try_from(number).ok()),
@@ -1938,7 +1932,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let res = self.truth(structs::derives(mc, made_as, kind));
                 Some(self.seq_all(self.out[made][1..].to_vec(), res))
             }
-            // The variant is known when the subject's type is known to be one variant, or known to be none of them.
+            // Fold `variant-index` when the subject is statically known to be one variant or none of them.
             (CoreIntrinsic::VariantIndex, &[tested, kind]) => {
                 let variants = structs::variants(mc, self.struct_type(kind)?);
                 if variants.is_empty() {
@@ -1962,8 +1956,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let res = self.variant_value(found)?;
                 Some(self.seq_all(self.out[made][1..].to_vec(), res))
             }
-            // A type that is declared `#:fold-const` gives its instances no identity. A constructor call whose arguments are all constants
-            // is then one constant, made here.
+            // Fold `#:fold-const` struct constructors with all-constant arguments at compile time.
             (CoreIntrinsic::MakeStruct, [kind, values @ ..]) => {
                 let kind = self.struct_type(*kind)?;
                 if !structs::type_flags(mc, kind).contains(structs::TypeFlags::FOLD_CONST) || values.len() != kind.fields(mc) as usize {
@@ -1977,9 +1970,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let made = structs::make(mc, kind, constants.into_iter()).ok()?;
                 Some(self.quote(Value::object(mc, made)))
             }
-            // `p.x` on a struct whose exact type is known reads the field by its index, as an accessor does. The struct rules then apply
-            // to the read. The field is found as `dot-ref` finds it, with the site's owner. A field that is missing or cannot be set is
-            // left to fail when the code runs.
+            // Lower `dot-ref`/`dot-set!` on an exact struct type to `struct-ref`/`struct-set!` (leaving missing or immutable fields to fail at runtime).
             (CoreIntrinsic::DotRef | CoreIntrinsic::DotSet, &[read, name, owner, ..]) => {
                 let exact = self.exact_type(read)?;
                 let (Node::Quote(name), Node::Quote(owner)) = (self.out[name], self.out[owner]) else { return None };
@@ -2051,8 +2042,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Returns the shape and the value expressions of `expr` if it makes a table with constant keys and freezes it at once:
-    /// `(table-freeze! (make-shaped-table shape value ...))`. The values are in the order of the shape's keys.
+    /// Extracts `(shape, value_exprs)` from `(table-freeze! (make-shaped-table shape value ...))`.
     fn frozen_literal(&self, expr: Id<'d>) -> Option<(Value<'gc>, Vec<Id<'d>>)> {
         let (true, args) = self.out.made_table(self.mc, expr)? else { return None };
         let (&shape, values) = self.out[args].split_first()?;
@@ -2060,8 +2050,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         Some((shape, values.to_vec()))
     }
 
-    /// Tells the module that this form stores `stored` in variable `slot`. If `stored` is a frozen table of constants, the module records it,
-    /// and later forms fold reads of the variable. See [`Unit::defines_frozen_table`].
+    /// Registers a constant frozen table stored in module `slot` for folding in subsequent forms (see [`Unit::defines_frozen_table`]).
     fn stored(&mut self, slot: u32, stored: Id<'d>) {
         let Some(unit) = self.unit else { return };
         let Some((shape, values)) = self.frozen_literal(stored) else { return };
@@ -2097,8 +2086,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Looks up the constant `key` in the frozen table `known`. Returns the expression of its value, or `None` inside if the table has no
-    /// such key. Returns `None` if the lookup fails.
+    /// Looks up constant `key` in `known`, returning `Some(Some(node))` if present, `Some(None)` if absent, or `None` on lookup error.
     fn entry(&self, known: &Frozen<'d, 'gc>, key: Value<'gc>) -> Option<Option<Node<'d, 'gc>>> {
         match known {
             Frozen::Table(table) => Some(table.get(self.mc, key).ok()?.map(Node::Quote)),
@@ -2150,12 +2138,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.src[self.src[fun].clauses].iter().any(|&clause| small_clause(self.src, &self.assigned, clause))
     }
 
-    /// Checks whether some clause of `fun` is small enough to be cloned at the calls that run it. See [`Cp0::small_clause_of`].
+    /// Returns `true` if any clause of `fun` is small enough to inline (see [`Cp0::small_clause_of`]).
     fn is_small_inlinable(&self, fun: Fun<'d>) -> bool {
         self.out[self.out[fun].clauses].iter().any(|&clause| small_clause(self.out, &self.assigned, clause))
     }
 
-    /// Checks whether clause `index` of `fun` is small enough to be cloned at a call that runs it.
+    /// Returns `true` if clause `index` of `fun` is small enough to inline.
     fn small_clause_of(&self, fun: Fun<'d>, index: usize) -> bool {
         small_clause(self.out, &self.assigned, self.out[self.out[fun].clauses][index])
     }
@@ -2267,8 +2255,7 @@ fn small<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, expr: Id<'x>, size: &mu
     }
 }
 
-/// Returns the index of the clause of `fun` that a call with `argc` arguments runs: the first one that takes them. Returns `None` if no
-/// clause takes them, or if the list of the clause's rest parameter would hold more than [`MAX_REST_INLINE`] of them.
+/// Returns the first clause of `fun` accepting `argc` arguments, or `None` if none matches or the rest list exceeds [`MAX_REST_INLINE`].
 fn chosen<'x>(tree: &L2<'x, '_>, fun: Fun<'x>, argc: usize) -> Option<usize> {
     let index = tree.clause_taking(fun, argc)?;
     let clause = tree[tree[fun].clauses][index];
@@ -2289,7 +2276,7 @@ struct UseStats {
 fn kind_named_by<'gc>(mc: &Mutation<'gc>, constant: Value<'gc>) -> Kinds {
     let Some(symbol) = Symbol::of(constant).filter(|symbol| symbol.is_interned(mc)) else { return Kinds::NONE };
     let strings = Strings::new(mc);
-    // No kind has a long name. A long name is not copied.
+    // Skip copying long symbol names since all `Kind` names are short.
     if ragwort_types::string::byte_len(&strings, symbol.name(mc)) > 32 {
         return Kinds::NONE;
     }

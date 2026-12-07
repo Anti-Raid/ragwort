@@ -1,71 +1,67 @@
-//! The rules of intrinsic operations, as cp0 applies them. See [`ragwort_vm_core::simplify`].
+//! Applies intrinsic simplification rules during `cp0` (see [`ragwort_vm_core::simplify`]).
 //!
-//! cp0 shows a rule what it knows about each argument, and turns the [`Rewrite`] it returns into code. Each expression that the
-//! rewrite uses becomes a slot. A slot is an argument, or an argument of an argument that the rewrite takes apart. The slots are in
-//! the order the call evaluates them. A slot is placed in one of three ways:
+//! Each argument (or sub-argument of an unpacked constructor call) becomes an ordered slot placed
+//! in one of three ways while preserving evaluation order (pure slots may still read mutable
+//! variables assigned by later slots):
 //!
-//! - A constant or an unassigned variable is copied to each use.
-//! - A slot used once is placed at its use, if that keeps the order of the slots.
-//! - Any other slot is bound to a new variable before the rewrite. An unused slot with an effect is bound too, so it still runs.
-//!
-//! A slot without effects keeps its order too, because it may read a variable that a later slot assigns.
+//! - Constants and unassigned variables are copied directly to each use.
+//! - Single-use slots are inlined at their use site if evaluation order is preserved.
+//! - All other slots (including unused effectful slots) are bound to fresh `let` temporaries upfront.
 
 use ragwort_vm_core::IntrinsicRef;
 use ragwort_vm_core::simplify::{self, Callee, Part, Rewrite, Simplify};
 
 use super::*;
 
-/// How many rewrites deep cp0 simplifies the calls of a rewrite again.
+/// Maximum recursive depth for re-simplifying calls produced by an intrinsic rewrite.
 pub(super) const MAX_RULE_DEPTH: usize = 8;
-/// How many rewrites cp0 applies in one form.
+/// Maximum intrinsic rewrites applied per top-level form.
 pub(super) const RULE_BUDGET: usize = 4096;
 
-/// What an argument of a call is, for a rule.
+/// Known provenance of a call argument exposed to simplification rules.
 enum Source<'d, 'gc> {
     Plain,
     Constant(Value<'gc>),
-    /// A call that can be dropped, with its arguments.
+    /// Discardable call expression with its arguments.
     Call(Callee, Vec<Id<'d>>),
-    /// A variable bound to a call that makes an object. Each argument of the call is a constant or an unassigned variable.
+    /// Variable bound to a constructing call whose arguments are copyable.
     Bound(Callee, Vec<Node<'d, 'gc>>),
 }
 
-/// How a rewrite reaches the arguments of one argument that it takes apart.
+/// How a rewrite accesses sub-arguments of an unpacked argument.
 enum Opened<'d, 'gc> {
-    /// It does not take the argument apart.
+    /// Argument is not unpacked.
     No,
-    /// The argument is a call. Its arguments are slots of their own, and the call does not run. A use of the whole argument makes
-    /// the call from those slots.
+    /// Inline call unpacked into individual slots (eliding the original call; whole-argument uses reconstruct it).
     Split(Callee, usize),
-    /// The argument is a variable bound to a call. A use of an argument of the call copies it.
+    /// Variable bound to a known call; sub-argument uses copy directly from its recorded nodes.
     Known(Vec<Node<'d, 'gc>>),
 }
 
-/// An expression that a rewrite uses.
+/// Expression slot tracked for placement during rewrite emission.
 struct Slot<'d> {
     expr: Id<'d>,
     uses: usize,
     home: Home,
 }
 
-/// Where the uses of a slot find its value.
+/// Storage strategy for a [`Slot`].
 #[derive(Clone, Copy)]
 enum Home {
-    /// The first use takes the expression. Later uses copy it, which only a constant or a variable has.
+    /// Emitted inline on first use; duplicated on subsequent uses (only for copyable expressions).
     Expr { taken: bool },
     Var(Var),
 }
 
-/// A step of the evaluation of a rewrite.
+/// Evaluation event in a rewrite body, used to check slot ordering against faulting calls.
 enum Event {
     Slot(usize),
-    /// A call, which may fault.
+    /// Potentially faulting call.
     Call,
 }
 
 impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
-    /// Simplifies a call of `intrinsic` with the optimized arguments `args`. The operation's rule may rewrite it. Otherwise a call of
-    /// a [`Traits::FOLD`](ragwort_vm_core::Traits::FOLD) operation with constant arguments runs now.
+    /// Simplifies a call to `intrinsic` with optimized `args` via its rule or [`Traits::FOLD`](ragwort_vm_core::Traits::FOLD) constant folding.
     pub(super) fn intrinsic_call(&mut self, intrinsic: IntrinsicRef, args: Vec<Id<'d>>) -> Id<'d> {
         let def = intrinsic.def();
         if let Some(rule) = def.rule
@@ -98,7 +94,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if def.is_pure_foldable()
             && let Some(values) = self.all_constants(&args)
         {
-            // A call that faults, or runs out of fuel, is left to fault when it runs.
+            // Leave faulting or out-of-fuel calls to run at runtime.
             let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
             if let Ok(value) = intrinsic.run(self.mc, &values, &mut fuel) {
                 return self.quote(value);
@@ -108,13 +104,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.make(Prim::Intrinsic(intrinsic), args)
     }
 
-    /// Returns what each of the arguments `args` is.
+    /// Classifies each argument expression into a [`Source`].
     fn sources(&self, args: &[Id<'d>]) -> Vec<Source<'d, 'gc>> {
         let mut sources = Vec::with_capacity(args.len());
         for &arg in args {
             let source = match self.out[arg] {
                 Node::Quote(value) => Source::Constant(value),
-                // A call that reads the state of the running task is not taken apart. Made again later, it could read other state.
+                // Do not unpack dynamic calls; reconstructing them later could observe different task state.
                 Node::Intrinsic(prim, parts) if prim.is_discardable() && !prim.is_dynamic() && let Some(callee) = callee_of(prim) => Source::Call(callee, self.out[parts].to_vec()),
                 Node::Ref(var) => self.bound_source(var),
                 _ => Source::Plain,
@@ -124,7 +120,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         sources
     }
 
-    /// Returns what variable `var` is bound to, if it is a call that makes an object.
+    /// Returns [`Source::Bound`] if `var` is bound to a known constructing call, else [`Source::Plain`].
     fn bound_source(&self, var: Var) -> Source<'d, 'gc> {
         if let Some(&[head, tail]) = self.known_pairs.get(&var) {
             return Source::Bound(Callee::Core(CoreIntrinsic::Cons), vec![head, tail]);
@@ -135,7 +131,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Returns the arguments of the call that `source` is, each if it is a constant.
+    /// Extracts constant values (if any) for each sub-argument of `source`.
     fn part_constants(&self, source: &Source<'d, 'gc>) -> Vec<Option<Value<'gc>>> {
         let mut constants = Vec::new();
         match source {
@@ -154,7 +150,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         constants
     }
 
-    /// Returns the values of `args` if every one is a constant.
+    /// Returns all constant values of `args`, or `None` if any argument is non-constant.
     fn all_constants(&self, args: &[Id<'d>]) -> Option<Vec<Value<'gc>>> {
         let mut values = Vec::with_capacity(args.len());
         for &arg in args {
@@ -163,8 +159,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         Some(values)
     }
 
-    /// Records the facts of a new variable `var` bound to `init`: the arguments of a call that makes an object, if each is a
-    /// constant or an unassigned variable.
+    /// Records `var = init` in `known_pairs` or `known_made` when `init` is a constructing call with copyable arguments.
     pub(super) fn remember_made(&mut self, var: Var, init: Id<'d>) {
         let Node::Intrinsic(prim, parts) = self.out[init] else { return };
         if !self.out[parts].iter().all(|&part| self.copyable(part)) {
@@ -185,7 +180,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Returns the code of `rewrite`, for a call with the arguments `args` that are `sources`. See the [module documentation](self).
+    /// Materializes `rewrite` for `args` and their `sources` (see [module documentation](self)).
     fn rewritten(&mut self, rewrite: &Rewrite<'gc>, args: Vec<Id<'d>>, sources: Vec<Source<'d, 'gc>>) -> Id<'d> {
         let parts = rewrite.parts();
         let mut opens = vec![false; args.len()];
@@ -237,7 +232,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     Opened::No | Opened::Known(_) => self.use_slot(&mut slots[first_slot[arg]]),
                 },
                 Part::Constant(value) => self.quote(value),
-                // `Rewrite::fits` checked that the argument is known to be made by a call, so `opened` holds its arguments.
+                // `Rewrite::fits` guarantees this argument comes from a known call.
                 Part::Part { arg, index } => match &opened[arg] {
                     Opened::Known(nodes) => {
                         let node = nodes[index];
@@ -266,7 +261,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.out.add(Node::Let(binds, value))
     }
 
-    /// Chooses the home of each slot, and returns the bindings that run before the rewrite, in order.
+    /// Assigns each slot's [`Home`] and returns any upfront `let` bindings in evaluation order.
     fn place(&mut self, slots: &mut [Slot<'d>], events: &[Event]) -> Vec<Bind<'d>> {
         let mut effects = Vec::with_capacity(slots.len());
         let mut copied = Vec::with_capacity(slots.len());
@@ -274,8 +269,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             effects.push(!self.out.is_pure(self.mc, slot.expr));
             copied.push(self.copyable(slot.expr));
         }
-        // A slot used once stays at its use if nothing that may fault runs before it in the rewrite, and the slots placed this way
-        // run in their order.
+        // Inline a single-use slot only if no faulting call precedes it and inlined slots stay in index order.
         let mut inline = vec![false; slots.len()];
         let mut blocked = false;
         let mut last = None;
@@ -290,7 +284,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
             }
         }
-        // The bindings run first. If one comes after a slot left in the rewrite, the rewrite would reorder them.
+        // Prefix bindings evaluate before the body; cancel inlining if any later slot needs a prefix binding.
         if let Some(first) = inline.iter().position(|&inlined| inlined)
             && (first..slots.len()).any(|slot| !copied[slot] && !inline[slot] && (slots[slot].uses > 0 || effects[slot]))
         {
@@ -318,7 +312,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         prefix
     }
 
-    /// Returns the code of one use of `slot`.
+    /// Emits one use of `slot`.
     fn use_slot(&mut self, slot: &mut Slot<'d>) -> Id<'d> {
         match slot.home {
             Home::Var(var) => self.out.add(Node::Ref(var)),
@@ -334,7 +328,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 }
 
-/// Returns the steps of evaluating `rewrite` in order: the slots it reads and the calls it makes.
+/// Records slot reads and calls in evaluation order for `rewrite`.
 fn events(rewrite: &Rewrite<'_>, opened: &[Opened<'_, '_>], first_slot: &[usize]) -> Vec<Event> {
     let parts = rewrite.parts();
     let mut events = Vec::new();
@@ -371,8 +365,8 @@ fn events(rewrite: &Rewrite<'_>, opened: &[Opened<'_, '_>], first_slot: &[usize]
     events
 }
 
-/// Returns whether `rewrite` takes apart an argument that is a call, and also uses the whole argument more than once. cp0 would
-/// make the call again for each use, so the uses would not be the same object.
+/// Returns `true` if `rewrite` both unpacks a `Source::Call` argument and reuses the whole argument
+/// more than once (which would duplicate the call and break object identity).
 fn remakes(rewrite: &Rewrite<'_>, sources: &[Source<'_, '_>]) -> bool {
     let mut opens = vec![false; sources.len()];
     let mut wholes = vec![0usize; sources.len()];
@@ -395,7 +389,7 @@ fn remakes(rewrite: &Rewrite<'_>, sources: &[Source<'_, '_>]) -> bool {
     remakes
 }
 
-/// Returns the operation that `prim` calls, if it is a core intrinsic or an intrinsic.
+/// Extracts a [`Callee`] if `prim` is a core or value intrinsic.
 fn callee_of(prim: Prim) -> Option<Callee> {
     match prim {
         Prim::Core(intrinsic) => Some(Callee::Core(intrinsic)),

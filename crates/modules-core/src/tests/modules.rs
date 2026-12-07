@@ -250,8 +250,10 @@ fn chains_of_tests_of_the_kind_jump_by_a_table() {
     let chain = closure_ops(&mut arena, "chain", "(define (f x) (cond [(null? x) 'a] [(pair? x) 'b] [(string? x) 'c] [(number? x) 'd] [else 'e]))");
     let tests = count(&chain, "IsNull") + count(&chain, "IsPair") + count(&chain, "IsString") + count(&chain, "IsNumber");
     assert_eq!((count(&chain, "SwitchKind"), tests), (1, 0), "{chain}");
-    // Three tests stay branches: on average they cost less than a switch.
-    let short = closure_ops(&mut arena, "short", "(define (f x) (cond [(null? x) 'a] [(pair? x) 'b] [(string? x) 'c] [else 'd]))");
+    // Three tests are a switch too. Two stay branches.
+    let three = closure_ops(&mut arena, "three", "(define (f x) (cond [(null? x) 'a] [(pair? x) 'b] [(string? x) 'c] [else 'd]))");
+    assert_eq!(count(&three, "SwitchKind"), 1, "{three}");
+    let short = closure_ops(&mut arena, "short", "(define (f x) (cond [(null? x) 'a] [(pair? x) 'b] [else 'd]))");
     assert_eq!(count(&short, "SwitchKind"), 0, "{short}");
     // An `or` of tests and a `not` of one are tests of the kind too.
     let joined = "(define (f x) (cond [(or (null? x) (pair? x)) 'a] [(string? x) 'b] [(symbol? x) 'c] [(not (number? x)) 'd] [else 'e]))";

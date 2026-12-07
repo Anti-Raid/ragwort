@@ -405,7 +405,7 @@ impl<'gc> Imports<'gc> {
     pub fn all(mc: &Mutation<'gc>, module: Gc<'gc, Module>) -> Option<Self> {
         let interface = interface(mc, module)?;
         let mut imports: Vec<_> = interface.iter().map(|(name, export)| (name.to_owned(), Import { module, export, name })).collect();
-        // An export that the module passes on is an import of the module that defines the binding.
+        // Forwarded re-exports resolve directly to their originating module.
         for (name, forward) in &interface.forwards {
             let origin = module.items(mc).get(forward.holder as usize).downcast::<Module>(mc)?;
             let (origin_name, export) = self::interface(mc, origin)?.exports.get_key_value(&forward.name)?;
@@ -431,12 +431,12 @@ impl<'gc> Imports<'gc> {
         Self(self.0.into_iter().map(|(name, import)| (format!("{prefix}{name}"), import)).collect())
     }
 
-    /// Keeps the imports whose names are in `names` if `listed` is true, and the others if it is false. It does not check that every name is an import.
+    /// Retains imports in `names` when `listed` is true, or excludes them when false (without checking for missing names).
     fn keep<L>(self, names: &[(String, L)], listed: bool) -> Self {
         Self(self.0.into_iter().filter(|(name, _)| names.iter().any(|(wanted, _)| wanted == name) == listed).collect())
     }
 
-    /// Renames the imports according to `renames`, each an old name, a new name and a location. It does not check that every old name is an import.
+    /// Renames imports per `(old, new, loc)` entries without checking for missing names.
     fn renamed<L>(self, renames: &[(String, String, L)]) -> Self {
         let renamed = self.0.into_iter().map(|(name, import)| match renames.iter().find(|(old, _, _)| *old == name) {
             Some((_, new, _)) => (new.clone(), import),
@@ -502,18 +502,17 @@ pub enum SpecError<L> {
 }
 
 impl<L: Copy> RequireSpec<L> {
-    /// Returns the spec of the module `name` with `filters` around it, innermost first.
+    /// Builds a spec for module `name` wrapped in `filters` (innermost first).
     pub fn module(name: String, at: L, filters: Vec<Filter<L>>) -> Self {
         let mut steps = vec![RequireStep::Module(name, at)];
         steps.extend(filters.into_iter().map(RequireStep::Filter));
         Self { steps }
     }
 
-    /// Resolves the modules of the spec with `resolver`, for a requiring module named `from`, and applies the filters. Returns the imports of each
-    /// module with the module's name as the spec wrote it. A filter around a group applies to the imports of every module of the group, and
-    /// the names that it mentions can come from any of them.
+    /// Evaluates this spec against `resolver` for module `from`, returning `(written_module_name, Imports)` pairs.
+    /// Group filters apply across all member modules.
     pub fn imports<'gc>(&self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, from: Value<'gc>) -> Result<Vec<(String, Imports<'gc>)>, SpecError<L>> {
-        /// Returns the error for the first of `names` that none of `parts` has.
+        /// Returns `SpecError::NotProvided` for the first name absent from all `parts`.
         fn missing<'gc, L: Copy>(parts: &[(String, Imports<'gc>)], names: &[(String, L)]) -> Option<SpecError<L>> {
             names.iter().find(|(name, _)| !parts.iter().any(|(_, imports)| imports.0.iter().any(|(imported, _)| imported == name))).map(|&(_, at)| SpecError::NotProvided(at))
         }
@@ -879,14 +878,13 @@ impl InlineClause {
         count >= (self.params - self.optional) as usize && (self.rest || count <= self.params as usize)
     }
 
-    /// Returns whether a call with `count` arguments that runs this clause can be inlined: the clause has a body, and any rest-argument
-    /// list that it builds does not exceed `MAX_REST`.
+    /// Returns `true` if `count` matches this clause, it has a body, and any materialized rest list fits within `MAX_REST`.
     fn inlines(&self, count: usize) -> bool {
         let rest = count.saturating_sub(self.params as usize);
         self.body.as_ref().is_some_and(|body| self.takes(count) && (!self.rest || rest <= MAX_REST || !body.uses_list(self.params, rest)))
     }
 
-    /// Expands the clause for a call with arguments `args`, and builds the result with `target`. Extra arguments go to the rest parameter: they are spread into the operation that takes them, or gathered into a list.
+    /// Expands this clause for `args` via `target`, spreading or materializing excess rest arguments.
     fn expand<'gc, T: Target<'gc>>(&self, target: &mut T, mut args: Vec<T::Expr>) -> T::Expr {
         let body = self.body.as_ref().expect("a template expands only a clause with a body");
         while args.len() < self.params as usize {
@@ -966,16 +964,15 @@ impl<E> Arg<E> {
 
 
 impl Template {
-    /// Converts node `id` of `tree` into a `Template`. `params` are the lambda's parameters, and `locals` are the variables bound so far. Returns `None` if the node cannot be part of a template, or if the template would exceed the remaining size budget `left`.
+    /// Lowers `L0` node `id` into a [`Template`] within node budget `left`, returning `None` if unsupported or over budget.
     fn of<'id, 'gc>(tree: &L0<'id, 'gc>, id: Id<'id>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Self> {
         *left = left.checked_sub(1)?;
-        // An inlined call of an own procedure becomes the plain call again. A guarded call holds the procedure's closure, which a template
-        // cannot hold. A template also keeps no trace entry for a call inlined into its body.
+        // Revert inlined same-module calls to plain calls; templates cannot capture closures or nested traceback entries.
         if let Some(&call) = plain.get(&id) {
             return Self::of(tree, call, params, locals, left, lines, plain);
         }
         lines.note(tree.site(id));
-        // Intrinsic operations are the same in every module of a machine, so calls of them may be inlined.
+        // Non-slot primitives are module-independent and safe to inline.
         fn closed(prim: Prim) -> bool {
             !matches!(prim, Prim::Slot(..))
         }
@@ -1114,13 +1111,13 @@ impl Template {
         }
     }
 
-    /// Returns the body of the procedure that `function` names, if `function` refers to a procedure found by [`Template::thunk`].
+    /// Returns the body of a single-use thunk recorded by [`Template::thunk`] if `function` references it.
     fn thunk_body<'id>(tree: &L0<'id, '_>, function: Id<'id>, lines: &Lines<'_, 'id, '_>) -> Option<Id<'id>> {
         let Node::Ref(var) = tree[function] else { return None };
         lines.thunks.borrow().iter().find(|&&(thunk, _)| thunk == var).map(|&(_, body)| body)
     }
 
-    /// Returns the name of `symbol`, or `None` if it is longer than [`MAX_TEXT`] characters.
+    /// Returns the name of `symbol`, or `None` if it exceeds [`MAX_TEXT`] characters.
     fn name<'gc>(mc: &Mutation<'gc>, symbol: Symbol<'gc>) -> Option<Box<str>> {
         let name: String = chars(&Strings::new(mc), symbol.name(mc)).take(MAX_TEXT + 1).collect();
         if name.chars().count() > MAX_TEXT {
@@ -1129,7 +1126,7 @@ impl Template {
         Some(name.into())
     }
 
-    /// Converts each node of `ids` into a `Template`, as [`Template::of`] does. Returns `None` if any of them cannot be converted.
+    /// Lowers each node in `ids` via [`Template::of`], returning `None` if any fails.
     fn of_all<'id, 'gc>(tree: &L0<'id, 'gc>, ids: Span<'id, Id<'id>>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Vec<Self>> {
         let mut parts = Vec::with_capacity(tree[ids].len());
         for &id in &tree[ids] {
@@ -1158,7 +1155,7 @@ impl Template {
                 body.events(out);
             }
             Self::Procedure(_, _, body) => body.events(out),
-            // An argument used in the body is not put there in place of its parameter: the guard would catch a raise in it.
+            // Prevent substituting an argument into a guard body where the guard could catch a raise from it.
             Self::Guard(_, _, parts) => {
                 out.push(Event::Other);
                 for part in &**parts {
@@ -1203,7 +1200,7 @@ impl Template {
         }
     }
 
-    /// Returns whether the template uses the locals in `bound` only as the procedure of a call.
+    /// Returns `true` if every reference to locals in `bound` appears in callee position.
     fn only_calls(&self, bound: &std::ops::Range<u32>) -> bool {
         match self {
             Self::Local(local) => !bound.contains(local),
@@ -1264,7 +1261,7 @@ impl Template {
         }
     }
 
-    /// Builds the code this template stands for with `target`, substituting the arguments held in `cx`. `rest` is the index of the rest parameter.
+    /// Instantiates this template via `target` with argument context `cx` (`rest` is the rest-parameter index).
     fn build<'gc, T: Target<'gc>>(&self, target: &mut T, cx: &mut Instance<T::Expr>, rest: u32) -> T::Expr {
         match self {
             Self::Param(param) if *param == rest && cx.rest.is_some() => cx.list.as_mut().expect("the rest's list is made when it's used").take(target),
@@ -1362,11 +1359,11 @@ pub enum ModuleError {
     Immutable,
     /// A required module could not be found.
     Resolve,
-    /// A required module does not export a name that the requirement asks for.
+    /// Requested identifier is not exported by the required module.
     NotProvided,
-    /// The supertype named by a struct declaration is not a struct type that can be extended.
+    /// Supertype in a struct declaration cannot be extended.
     Supertype,
-    /// The type of a struct declaration cannot be created, for example because it has too many fields.
+    /// Struct type could not be created (e.g. too many fields).
     Struct,
     OutOfMemory,
 }
@@ -1392,9 +1389,9 @@ enum Provided<'gc> {
     Variable(u32),
     /// Exports the struct type descriptor for pattern matching only, omitting its constructor.
     Matching(u32),
-    /// Exports the macro whose transformer is in the slot. The second field is the tag of the macro's language.
+    /// Exports macro transformer `(slot, language_tag)`.
     Macro(u32, u8),
-    /// Passes on an import. The second field is the slot that holds the module of the import.
+    /// Re-exports `Import` via holder module slot `.1`.
     Forward(Import<'gc>, u32),
 }
 
@@ -1542,7 +1539,7 @@ impl<'gc> From<(ModuleError, SyntaxSpan<'gc>)> for BuildError<'gc> {
 }
 
 impl<'gc> Description<'gc> {
-    /// Builds the module. `resolver` finds the modules that it requires, and `backend` compiles its forms. Returns the module and the thunks of its forms, in order. Running the thunks in order initializes the module.
+    /// Compiles all items into a [`Loaded`] module and ordered initialization thunks.
     pub fn build(self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, backend: &'static dyn Backend) -> Result<Loaded<'gc>, BuildError<'gc>> {
         let mut builder = ModuleBuilder::new(self.name, backend);
         builder.locals = self.locals;
@@ -1564,51 +1561,51 @@ impl<'gc> Description<'gc> {
     }
 }
 
-/// The context for compiling one top-level form of a module. Lowering uses it to resolve names, calls of the module's struct procedures, and calls of its keyword procedures.
+/// Per-form compilation context used during lowering to resolve module bindings, struct procedures, and keyword procedures.
 pub struct Unit<'b, 'gc> {
     builder: &'b ModuleBuilder<'gc>,
     form: u32,
     defining: Option<u32>,
-    /// Slots that the form assigns with [`Core::SetGlobal`]. The builder marks them as assigned after the form is compiled.
+    /// Slots assigned via [`Core::SetGlobal`] in this form, merged into the builder after compilation.
     assigned: RefCell<Vec<u32>>,
-    /// The variables that the form defines as frozen tables of constants. The builder records them after the form is compiled.
+    /// Frozen constant tables defined by this form, merged into the builder after compilation.
     frozen: RefCell<Vec<(u32, FrozenTable<'gc>)>>,
 }
 
 impl<'b, 'gc> Unit<'b, 'gc> {
-    /// Returns the builder of the module that the form belongs to.
+    /// Returns the enclosing [`ModuleBuilder`].
     pub(crate) fn builder(&self) -> &'b ModuleBuilder<'gc> {
         self.builder
     }
 
-    /// Returns the place of the core procedure and the call shape, if `slot` holds a keyword procedure of this module. A call that matches the shape can call the core directly.
+    /// Returns `(core_place, call_shape)` if `slot` is a keyword procedure of this module.
     pub(crate) fn keyword_core(&self, slot: u32) -> Option<(Place, &CallShape<'gc>)> {
         let (core, shape) = self.builder.keyword_def(slot)?;
         Some((self.builder.place(core, self.form, self.defining), shape))
     }
 
-    /// Returns the data needed to define keyword procedure `slot`: the slot of the core procedure, the place to read the core from, and the call shape. Returns `None` if `slot` was not declared as a keyword procedure.
+    /// Returns `(core_slot, core_place, call_shape)` for keyword procedure `slot`, or `None` if not declared as one.
     pub(crate) fn keyword_definition(&self, slot: u32) -> Option<(u32, Place, &CallShape<'gc>)> {
         let (core, shape) = self.builder.keyword_def(slot)?;
         Some((core, self.builder.place(core, self.form, self.defining), shape))
     }
 
-    /// Returns the name of local variable `var`, if it has one.
+    /// Returns the symbol name of local variable `var`, if named.
     pub(crate) fn local_name(&self, var: Var) -> Option<Value<'gc>> {
         self.builder.locals.name(var)
     }
 
-    /// Returns the module-level binding of `name`: a slot of this module, or an import.
+    /// Returns the module-level binding of `name`: a local slot or an import.
     pub(crate) fn binding(&self, name: Value<'gc>) -> Option<Binding<'gc>> {
         self.builder.binding(name)
     }
 
-    /// Returns the value of variable `slot` if it is a known constant when the form runs. A struct's type object is a constant after its declaration.
+    /// Returns the compile-time constant for `slot` if initialized before this form (e.g. a struct type or unit variant).
     pub(crate) fn constant(&self, slot: u32) -> Option<Value<'gc>> {
         self.builder.constant(slot, self.form)
     }
 
-    /// Returns the place for reading or writing variable `slot` in this form. The access is checked unless the variable is certainly defined when the form runs.
+    /// Returns the [`Place`] for accessing `slot` in this form (unchecked if already defined).
     pub(crate) fn place(&self, slot: u32) -> Place {
         self.builder.place(slot, self.form, self.defining)
     }
@@ -1658,36 +1655,36 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         assignable
     }
 
-    /// Returns the slot of the procedure that this form defines, if it defines one. For a keyword procedure, this is the slot of its core. The lambda lowered for this slot becomes the procedure's inline template.
+    /// Returns the procedure slot defined by this form (for keyword procedures, the core slot) whose lambda becomes its inline template.
     pub(crate) fn defining(&self) -> Option<u32> {
         self.defining
     }
 
-    /// Returns the inline expansion for a call of struct procedure `slot` with `args` arguments. Returns `None` if `slot` is not a struct procedure, or if it does not accept `args` arguments.
+    /// Returns the inline expansion for struct procedure `slot` if it accepts `args` arguments.
     pub(crate) fn struct_call(&self, slot: u32, args: usize) -> Option<Call<'gc>> {
         self.builder.struct_call(slot, self.form).filter(|call| call.takes(args))
     }
 }
 
-/// Returns the position `slot` of a variable in a module's list of names as a slot number.
+/// Converts a variable index into a `u32` slot number.
 fn bound_slot(slot: usize) -> u32 {
     u32::try_from(slot).expect("a module has fewer than 2^32 variables")
 }
 
-/// A name that a require bound in the module: as text, and as a symbol.
+/// Binding imported by a `require`: external name and interned symbol.
 #[derive(Clone)]
 struct Required<'gc> {
     external: Box<str>,
     name: Value<'gc>,
 }
 
-/// What another module can reach of a module. See [`ModuleBuilder::finish`].
+/// Reachable macros and referenced bindings retained by [`ModuleBuilder::finish`].
 struct Reached<'gc> {
-    /// The slots of the macros whose transformers the module keeps.
+    /// Macro slots whose transformers must be kept.
     macros: HashSet<u32>,
-    /// The names of bindings that reachable syntax refers to.
+    /// Named bindings referenced by reachable syntax.
     names: Vec<Value<'gc>>,
-    /// The slots of bindings without a name that reachable syntax refers to.
+    /// Unnamed slots referenced by reachable syntax.
     slots: Vec<u32>,
 }
 
@@ -1697,16 +1694,14 @@ struct Reached<'gc> {
 /// to publish the module's [`Interface`].
 pub struct ModuleBuilder<'gc> {
     name: Value<'gc>,
-    /// The intrinsic groups that the code names. See [`ModuleBuilder::set_callable`].
+    /// Enabled intrinsic groups (see [`ModuleBuilder::set_callable`]).
     callable: Callable,
-    /// Compiles each form once it is lowered.
     backend: &'static dyn Backend,
-    /// The printer for the module's interpolated strings. `None` if the module has none.
+    /// Printer definition for interpolated strings, if configured.
     printer: Option<&'static PrinterDef>,
-    /// The [`Printer`](ragwort_vm_core::objects::Printer) object of `printer`, once an interpolated string has asked for it. The module's
-    /// interpolated strings share it.
+    /// Lazily allocated [`Printer`](ragwort_vm_core::objects::Printer) shared by this module's interpolated strings.
     printer_object: Option<Value<'gc>>,
-    /// The module's token, once a struct type or a `p.x` has asked for it. See [`ModuleBuilder::owner`].
+    /// Lazily allocated module ownership token (see [`ModuleBuilder::owner`]).
     owner: Option<Value<'gc>>,
     /// Names of module variables and the index of the top-level form that defines each.
     names: Vec<Value<'gc>>,
@@ -1714,9 +1709,9 @@ pub struct ModuleBuilder<'gc> {
     /// Top-level bindings declared by definitions and explicit imports, as well as fallback implicit imports shadowed by them.
     bindings: HashMap<u64, Binding<'gc>>,
     implicit: HashMap<u64, Import<'gc>>,
-    /// The modules that the module requires implicitly.
+    /// Implicitly required modules.
     implicit_modules: Vec<Gc<'gc, Module>>,
-    /// The names that each explicit require bound, keyed by the required module's name as written.
+    /// Bindings from each explicit `require`, keyed by the written module name.
     required: Vec<(Box<str>, Vec<Required<'gc>>)>,
     exports: Vec<(Box<str>, Provided<'gc>)>,
     assigned: HashSet<u32>,
@@ -1728,40 +1723,37 @@ pub struct ModuleBuilder<'gc> {
     structs: HashMap<u32, StructDef>,
     /// Maps struct procedure slots to their inline templates and associated struct type objects.
     procedures: HashMap<u32, (Inline, Value<'gc>)>,
-    /// Maps the slot of each variant without fields to its one instance.
+    /// Maps unit variant slots to their singleton instances.
     units: HashMap<u32, Value<'gc>>,
-    /// Maps the slot of each enum's type to the slots named after its variants, in order.
+    /// Maps enum type slots to their variant slots in declaration order.
     enums: HashMap<u32, Vec<u32>>,
-    /// Declared struct items, keyed by the index of their top-level form. An entry is removed when its form is compiled.
+    /// Declared struct/enum items keyed by form index, removed when compiled.
     declared: HashMap<u32, Declared>,
-    /// Pending exports from declared [`Item::Provide`]s. [`ModuleBuilder::provide_items`] applies them.
+    /// Pending exports from declared [`Item::Provide`]s, applied by [`ModuleBuilder::provide_items`].
     provides: Vec<Provide<'gc>>,
-    /// The external names that exports leave out, each with whether an export had it. See [`ModuleBuilder::except`].
+    /// Suppressed export names and whether each matched an export (see [`ModuleBuilder::except`]).
     excepted: Vec<(Box<str>, bool)>,
-    /// The macros that the module defines by name, keyed by the bits of the name's symbol. Each entry is the slot that holds the transformer, and the tag of the macro's language.
+    /// Named macros keyed by symbol bits -> `(transformer_slot, language_tag)`.
     macros: HashMap<u64, (u32, u8)>,
-    /// The macros that the module does not bind by name, keyed by the slot that holds the transformer. The value is the tag of the macro's language.
+    /// Unnamed macros keyed by `transformer_slot` -> `language_tag`.
     private_macros: HashMap<u32, u8>,
-    /// The transformer of each macro that the module defines, with the slot that holds it once the module is finished. A slot gets its transformer only if
-    /// another module can reach the macro. See [`ModuleBuilder::finish`].
+    /// `(slot, transformer)` pairs installed by [`ModuleBuilder::finish`] if reachable.
     presets: Vec<(u32, Value<'gc>)>,
-    /// For each macro, by the slot of its transformer: the bindings of the module that the macro's output can refer to. An entry is a name, or the slot of a binding
-    /// that the module does not bind by name, as a fixnum.
+    /// Bindings (symbol names or slot fixnums) referenced by each macro's output, keyed by transformer slot.
     macro_refs: HashMap<u32, Vec<Value<'gc>>>,
-    /// The modules whose exports the module passes on, each with the slot that holds it.
+    /// Origin modules for forwarded re-exports paired with their hidden holder slots.
     holders: Vec<(Gc<'gc, Module>, u32)>,
-    /// The names that the module's syntax refers to. See [`ModuleBuilder::refer`].
+    /// Named bindings referenced by quoted syntax (see [`ModuleBuilder::refer`]).
     referenced: Vec<Value<'gc>>,
-    /// The slots that the module's syntax refers to. See [`ModuleBuilder::refer_slot`].
+    /// Unnamed slots referenced by quoted syntax (see [`ModuleBuilder::refer_slot`]).
     referenced_slots: Vec<u32>,
     locals: Locals<'gc>,
     module: Option<Gc<'gc, Module>>,
-    /// Whether `assigned` holds every variable that the module assigns. See [`ModuleBuilder::settle`].
+    /// Whether `assigned` is complete (see [`ModuleBuilder::settle`]).
     settled: bool,
-    /// The variables that are defined as a frozen table of constants, by slot. See [`FrozenTable`].
+    /// Slots defined as frozen constant tables (see [`FrozenTable`]).
     frozen_tables: HashMap<u32, FrozenTable<'gc>>,
-    /// The procedures that the module's own forms can inline, by slot, with the closure that each definition stores if it is known. See
-    /// [`Unit::own_inline`].
+    /// Same-module inlineable procedure slots mapped to their known closure value, if any (see [`Unit::own_inline`]).
     own_inlines: HashMap<u32, Option<Value<'gc>>>,
 }
 
@@ -2226,29 +2218,28 @@ impl<'gc> ModuleBuilder<'gc> {
         self.procedures.insert(slot, (inline, kind));
     }
 
-    /// Records that variable `slot` holds `unit`, the one instance of a variant without fields.
+    /// Registers `unit` as the singleton instance of a unit variant in `slot`.
     pub fn define_unit(&mut self, slot: u32, unit: Value<'gc>) {
         self.units.insert(slot, unit);
     }
 
-    /// Returns the variable that always holds `value`, if `value` is one of the module's struct types or one of its variants without fields.
-    /// Such a variable is never assigned.
+    /// Returns the immutable slot holding `value` if it is a struct type descriptor or unit variant of this module.
     pub(crate) fn constant_slot(&self, value: Value<'gc>) -> Option<u32> {
         let kind = self.kinds.iter().find(|&(_, &(kind, _))| kind == value).map(|(&slot, _)| slot);
         kind.or_else(|| self.units.iter().find(|&(_, &unit)| unit == value).map(|(&slot, _)| slot))
     }
 
-    /// Returns the instance that variable `slot` holds, if it is a variant without fields of this module.
+    /// Returns the unit variant singleton stored in `slot`, if any.
     pub fn unit(&self, slot: u32) -> Option<Value<'gc>> {
         self.units.get(&slot).copied()
     }
 
-    /// Records that the enum whose type is in slot `kind` has the variants named by the slots `variants`.
+    /// Associates enum type slot `kind` with its variant slots.
     pub fn define_enum(&mut self, kind: u32, variants: Vec<u32>) {
         self.enums.insert(kind, variants);
     }
 
-    /// Exports every binding of the enum whose type is in slot `kind`, and of its variants.
+    /// Exports all bindings of enum `kind` and its variants.
     pub fn provide_enum(&mut self, mc: &Mutation<'gc>, kind: u32) -> Result<(), ModuleError> {
         let variants = self.enums.get(&kind).ok_or(ModuleError::NotDefined)?.clone();
         self.provide_struct(mc, kind, true)?;
@@ -2298,19 +2289,13 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(())
     }
 
-    /// Returns whether variable `slot` can be assigned. Keyword procedures and the bindings of a struct declaration are immutable.
+    /// Returns `true` if `slot` is mutable (not a keyword procedure or struct binding).
     fn assignable(&self, slot: u32) -> bool {
         !(self.cores.contains_key(&slot) || self.procedures.contains_key(&slot) || self.kinds.contains_key(&slot) || self.units.contains_key(&slot))
     }
 
-    /// Declares the bindings of `item`, which is top-level form number `form`. Every item must be declared before the module starts.
-    ///
-    /// - A definition declares its variable. If the value is a lambda with keyword parameters, the variable is declared as a keyword procedure, so that calls anywhere in the module can call its core directly.
-    /// - A struct item declares the type and all its bindings.
-    /// - A require imports the bindings that `resolver` finds.
-    /// - A provide is recorded, and [`ModuleBuilder::provide_items`] applies it later.
-    ///
-    /// An error is returned with the span of the name at fault.
+    /// Declares bindings, requires, structs, enums, and pending provides for top-level form `form` (must run before [`ModuleBuilder::start`]).
+    /// Keyword-parameter lambda definitions also register their core slot for direct dispatch.
     pub fn declare(&mut self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, form: u32, item: &Item<'gc>) -> Result<(), (ModuleError, SyntaxSpan<'gc>)> {
         match item {
             Item::Expr(_) => {}
@@ -2374,7 +2359,7 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(())
     }
 
-    /// Compiles `item`, which is top-level form number `form` and was declared with [`ModuleBuilder::declare`]. Returns the thunk that runs the form, or `None` for an item with no code (a require or a provide).
+    /// Compiles declared `item` for top-level form `form`, returning `None` for non-executable items (`Require`/`Provide`).
     pub fn compile_item(&mut self, mc: &Mutation<'gc>, form: u32, item: Item<'gc>) -> Result<Option<Value<'gc>>, CompileError> {
         let top = match item {
             Item::Require(_) | Item::Provide(_) => return Ok(None),
@@ -2391,9 +2376,8 @@ impl<'gc> ModuleBuilder<'gc> {
         self.compile(mc, form, top).map(Some)
     }
 
-    /// Compiles `top`, which is top-level form number `form`, and returns the thunk that runs it.
-    ///
-    /// For a definition whose value is a lambda, this also records the procedure's inline template, which modules that require this one use. If the variable was declared with [`ModuleBuilder::keyword_core`], the compiled code sets the core's variable too.
+    /// Compiles top-level form `top` at index `form`, returning its initialization thunk and recording inline templates for lambda definitions.
+    /// Keyword procedures declared via [`ModuleBuilder::keyword_core`] also initialize their core slot.
     pub fn compile(&mut self, mc: &Mutation<'gc>, form: u32, top: Form<'gc>) -> Result<Value<'gc>, CompileError> {
         let (core, defining) = match top {
             Form::Expr(core) => (core, None),
@@ -2423,7 +2407,7 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(thunk)
     }
 
-    /// Returns what another module can reach of the module's macros and of the bindings that they refer to.
+    /// Computes the transitive closure of macros and referenced bindings reachable from outside this module.
     fn reached(&self) -> Reached<'gc> {
         let mut reached = Reached { macros: HashSet::default(), names: Vec::new(), slots: Vec::new() };
         let mut todo: Vec<Value<'gc>> = self.referenced.clone();
@@ -2442,7 +2426,7 @@ impl<'gc> ModuleBuilder<'gc> {
             if !seen.insert(key.to_bits()) {
                 continue;
             }
-            // A fixnum is the slot of a binding without a name. Anything else is a name.
+            // Fixnums encode unnamed slots; symbols encode named bindings.
             let held = match key.as_fixnum().and_then(|slot| u32::try_from(slot).ok()) {
                 Some(slot) => {
                     reached.slots.push(slot);
@@ -2466,7 +2450,7 @@ impl<'gc> ModuleBuilder<'gc> {
         reached
     }
 
-    /// Returns the export of variable `slot`. The `core` field is left as `None`, even for a keyword procedure.
+    /// Builds an [`Export`] for `slot` (leaving `core` as `None`).
     fn export(&self, slot: u32) -> Export {
         let mutable = self.assigned.contains(&slot);
         // Do not inline procedures that read mutated module slots; otherwise callers would observe stale values captured at import time.
@@ -2478,7 +2462,7 @@ impl<'gc> ModuleBuilder<'gc> {
         Export { slot, mutable, inline, core: None, structure: self.structs.get(&slot).cloned().map(Box::new), transformer: None }
     }
 
-    /// Returns the export of variable `slot`, with the export of its core if it is a keyword procedure.
+    /// Builds an [`Export`] for `slot`, attaching its `core` export if it is an immutable keyword procedure.
     fn variable(&self, slot: u32) -> Export {
         let mut out = self.export(slot);
         if !out.mutable {
@@ -2487,7 +2471,7 @@ impl<'gc> ModuleBuilder<'gc> {
         out
     }
 
-    /// Returns the export of the macro whose transformer is in `slot`.
+    /// Builds a macro [`Export`] for transformer `slot` and `language` tag.
     fn transformer(slot: u32, language: u8) -> Export {
         Export { slot, mutable: false, inline: None, core: None, structure: None, transformer: Some(language) }
     }

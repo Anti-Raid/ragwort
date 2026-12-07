@@ -221,16 +221,17 @@ mod root_tests;
 #[path = "tests/fuzz.rs"]
 mod fuzz_tests;
 
-/// The capacity of an arena's object region, in bytes. The default is 64 MiB.
+/// Compile-time object region capacity in bytes (default 64 MiB).
 ///
-/// The capacity is a compile-time constant, so an object access masks its index with a constant and needs no bounds check. To build with another capacity, set the `RAGWORT_REGION_MB` environment variable to a power of two from 16 to 8192, in mebibytes:
+/// Being a constant lets object accesses mask indices without bounds checks. Override via
+/// `RAGWORT_REGION_MB` (a power of two in `16..=8192`):
 ///
 /// ```text
 /// RAGWORT_REGION_MB=128 cargo build --release
 /// ```
 ///
-/// - Every arena reserves `2 * REGION` bytes of address space. The system commits memory only for the pages an arena uses.
-/// - An arena's own limit, given to [`Arena::new`], still bounds how much of the region it uses.
+/// Each arena reserves `2 * REGION` bytes of virtual address space (committing only used pages)
+/// and still enforces the per-arena limit passed to [`Arena::new`].
 pub const REGION: usize = region();
 
 const REGION_SETTING: &str = "RAGWORT_REGION_MB must be a power of two from 16 to 8192";
@@ -295,28 +296,26 @@ const _: () = assert!(WINDOW.is_power_of_two() && WINDOW >= 32 && WINDOW <= 256)
 pub(crate) const TAG: u64 = 0b1111;
 pub(crate) const OBJECT: u64 = 0b0001;
 const CONSTANT: u64 = 0b1101;
-/// The bits of a constant's id in which the false constants differ. See [`Value::is_false`].
+/// Constant-ID bitmask where the false constants differ (see [`Value::is_false`]).
 const FALSE_IDS: u64 = (8 | 16) << 32;
-/// The bit of a constant's id that makes it a character.
+/// Constant-ID bit marking a `char` immediate.
 const CHAR: u64 = 1 << 31;
-/// The tag of an inline string, which holds at most [`crate::string::INLINE_BYTES`] bytes of UTF-8. The next
-/// four bits hold the number of bytes. The bytes follow, with the first byte lowest.
+/// Tag for inline UTF-8 strings (up to [`crate::string::INLINE_BYTES`] bytes; next 4 bits hold byte length, followed by bytes little-endian).
 pub(crate) const INLINE_STRING: u64 = 0b0101;
-/// The tag of a string cursor: a position in a string, as a byte offset. The offset is in bits 4 to 31, and the hash of the string's text is in bits 32 to 63.
+/// Tag for string cursors: byte offset in bits 4..32, string text hash in bits 32..64.
 const CURSOR: u64 = 0b1001;
-/// The low two bits of an inline flonum. An inline flonum is a double with two redundant exponent bits dropped.
+/// Low 2-bit tag for inline flonums (IEEE-754 `f64` with two redundant exponent bits elided).
 const FLONUM: u64 = 0b11;
-/// The special doubles: ±0, ±infinity, and the default NaNs of ARM and x86. Their words are the words of the six smallest inline doubles,
-/// ±1.7272337110188889e-77 and the two doubles above each. Those six doubles are boxed instead.
+/// Special `f64` bit patterns (`±0`, `±inf`, default ARM/x86 NaNs) mapped onto the six smallest inline flonum encodings (those six doubles are boxed instead).
 const SPECIALS: [u64; 6] = [0, 1 << 63, 0x7FF0 << 48, 0xFFF0 << 48, 0x7FF8 << 48, 0xFFF8 << 48];
-/// The word of the first special. The word of each later special is 4 above the word before it.
+/// Encoded word of `SPECIALS[0]`; subsequent entries step by `+4`.
 const ZERO: u64 = 0x8000_0000_0000_0003;
 const LAST_SPECIAL: u64 = 4 * (SPECIALS.len() as u64 - 1);
 
 #[inline]
 fn encode(double: f64) -> Option<u64> {
     let bits = double.to_bits();
-    // A double is stored inline if its exponent starts with 011 or 100. The third exponent bit then determines the first two. The rotation moves those two to the low bits, and the tag replaces them.
+    // Doubles whose exponent starts with `011` or `100` encode inline: the 3rd exponent bit determines the top two, which are rotated out and replaced by `FLONUM`.
     let top = bits >> 60 & 0b111;
     if top == 0b011 || top == 0b100 {
         let word = bits.rotate_left(3) | FLONUM;
@@ -336,25 +335,22 @@ fn decode(word: u64) -> f64 {
     if special <= LAST_SPECIAL {
         return f64::from_bits(SPECIALS[special as usize / 4]);
     }
-    // `first` is the exponent bit that was kept, now the top bit of the word. The two dropped exponent bits are its inverse and then a copy of it: `10` if it is 0 and `01` if it is 1. That is `2 - first`.
+    // `first` is the retained 3rd exponent bit (now MSB); the two elided bits are `2 - first` (`10` if 0, `01` if 1).
     let first = word >> 63;
     f64::from_bits((word & !FLONUM | (2 - first)).rotate_right(3))
 }
 
-/// A boxed double, for a double that has no inline encoding. These are the magnitudes outside about 1e-77 to 1e77, and the NaNs that are not in
-/// `SPECIALS`. Every arena registers `Boxed` first, as type 0.
+/// Boxed `f64` for doubles outside the inline range (`~1e-77..1e77`) or non-canonical NaNs. Always registered as type 0.
 struct Boxed;
 
 impl Object for Boxed {
     const DESC: Desc = Desc::of::<Boxed>(1).numbered(0);
 }
 
-/// The first type number that other crates can use. The numbers below it belong to this crate's types: `Boxed`, `Segment`, the containers, strings,
-/// numbers, and the data types. An `objects!` group declared without a base starts here.
+/// First type ID available to downstream `objects!` groups (lower IDs are reserved for `ragwort-types`).
 #[doc(hidden)]
 pub const FIRST_TYPE: u16 = crate::objects::Data::END;
-/// A header holds the type index, the `FORWARDED` flag, and the item count in the upper half. A forwarded header
-/// holds the object's new index in the upper half instead.
+/// Header layout: low 16 bits = type ID, bit 16 = `FORWARDED`, upper 32 bits = item count (or forwarding index when `FORWARDED`).
 const TYPE_BITS: u64 = 0xFFFF;
 const FORWARDED: u64 = 1 << 16;
 const TYPES: usize = 1 << 16;
@@ -406,39 +402,35 @@ pub enum Items {
     None,
     Values,
     Words,
-    /// Pairs of a key and a value, which behave like the fields in `Desc::ephemerons`. The item count is in words, two per pair.
+    /// `(key, value)` ephemeron pairs (item count is in words, 2 per pair; see `Desc::ephemerons`).
     Ephemerons,
-    /// Object indices that keep their targets alive. Index 0 means no object.
+    /// Strong object indices (`0` = null).
     Members,
-    /// Object indices that do not keep their targets alive. An index is set to 0 once its target dies. Index 0 means no object.
+    /// Weak object indices (`0` = null; cleared to `0` when the target is collected).
     Weaks,
 }
 
-/// The collector's descriptor of a type: the number of fixed fields, the fields that hold references, and the kind of items.
+/// GC type descriptor: fixed field count, reference-field bitmasks, and variable item kind.
 pub struct Desc {
     pub type_id: TypeId,
     pub fields: u32,
-    /// Bit mask of the fields that hold a `Value`.
+    /// Bitmask of `Value` fields.
     pub values: u64,
-    /// Bit mask of the fields that hold an object index. Index 0 means no object.
+    /// Bitmask of strong object-index fields (`0` = null).
     pub members: u64,
-    /// Bit mask of the fields that hold a host reference, as the word from [`HostRef::to_word`]. Word 0 means no host value.
+    /// Bitmask of host-reference fields ([`HostRef::to_word`]; `0` = null).
     pub hosts: u64,
-    /// Bit mask of the fields that hold an object index without keeping the object alive. Index 0 means no object.
+    /// Bitmask of weak object-index fields (`0` = null).
     pub weaks: u64,
-    /// Bit mask of the fields that hold a frozen value's id plus one, where 0 means no value. A frozen value is a write-once value stored outside the
-    /// region.
+    /// Bitmask of frozen-value fields (`id + 1`; `0` = null).
     pub frozen: u64,
-    /// Bit mask of the fields that hold an ephemeron's key. The ephemeron's value is in the next field. The value is kept
-    /// alive only while the key is reachable in some other way. Once the key dies, both fields become
-    /// `Value::BROKEN`. A key that is not an object never dies.
+    /// Bitmask of ephemeron key fields (the value is in the immediately following field).
+    /// Values stay alive only while their key is otherwise reachable; dead pairs become `Value::BROKEN`.
     pub ephemerons: u64,
     pub items: Items,
-    /// A fixed type number. `objects!` gives one to each of its types, so that type checks compare against a
-    /// constant. Each arena numbers a type that has no fixed number when it first sees the type.
+    /// Optional fixed type ID (assigned by `objects!` for constant-time type checks; otherwise assigned dynamically per arena).
     pub number: Option<u16>,
-    /// Whether an object of the type holds anything for marking to trace. Every builder method keeps the flag up to
-    /// date. Marking reads it for each object, and computing it each time costs 4%.
+    /// Cached flag indicating whether instances require GC tracing (kept in sync by builders; avoids ~4% marking overhead).
     traces: bool,
 }
 
@@ -459,7 +451,7 @@ impl Desc {
         }
     }
 
-    /// Returns a descriptor whose fields have the roles in `roles`, in order, and whose items are `items`. An ephemeron role takes two fields.
+    /// Builds a descriptor from ordered field `roles` (ephemerons consume two fields) and `items`.
     #[doc(hidden)]
     pub const fn layout<T: 'static>(roles: &[Role], items: Items) -> Self {
         let mut desc = Self::of::<T>(0).items(items);
@@ -489,7 +481,7 @@ impl Desc {
         desc.settled()
     }
 
-    /// Returns the role of field `field`. Returns `None` if `field` is out of range or is the value field of an ephemeron. An ephemeron key in the last field has no value field, so `role` also returns `None` for it.
+    /// Returns the [`Role`] of `field`, or `None` if out of range, an ephemeron value slot, or a trailing ephemeron key without a value slot.
     pub const fn role(&self, field: usize) -> Option<Role> {
         if field >= self.fields as usize {
             return None;
@@ -579,14 +571,12 @@ impl Desc {
     }
 }
 
-/// A type that lives in the arena. Implementing it is safe: a wrong `DESC` can only give wrong
-/// results.
+/// Arena-allocated GC object type. Safe to implement: a wrong `DESC` can only produce wrong results, never UB.
 pub trait Object: 'static {
     const DESC: Desc;
 }
 
-/// A value in one word: a fixnum shifted left by one, an inline flonum, an object's index and type, a short string,
-/// or a constant.
+/// Tagged 64-bit value: fixnum (`n << 1`), inline flonum, object `(index, type)`, inline string, cursor, or constant.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Value<'gc> {
     word: u64,
@@ -596,25 +586,23 @@ pub struct Value<'gc> {
 impl<'gc> Value<'gc> {
     pub const FALSE: Self = Self::constant(0);
     pub const TRUE: Self = Self::constant(1);
-    /// The empty list.
+    /// Empty list `()`.
     pub const NULL: Self = Self::constant(2);
-    /// The void value. A stack slot above `top` is reset to it.
+    /// Void value; dead stack slots above `top` are cleared to this.
     pub const VOID: Self = Self::constant(3);
-    /// The value of a module variable that is not defined yet.
+    /// Sentinel for uninitialized module variables.
     pub const UNDEFINED: Self = Self::constant(4);
-    /// The value bound to an optional parameter when the call passes no argument for it.
+    /// Sentinel for omitted optional arguments.
     pub const UNSUPPLIED: Self = Self::constant(5);
-    /// The marker that the VM's accumulator holds when a call returned no value or several values. The values are then in a list beside the accumulator. The marker is never stored in a variable.
+    /// Accumulator marker for multi-value (0 or 2+) returns; never stored in variables.
     pub const VALUES: Self = Self::constant(6);
-    /// The value that replaces an ephemeron's key and value once the key dies.
+    /// Sentinel replacing dead ephemeron pairs and tombstoned table slots.
     pub const BROKEN: Self = Self::constant(7);
-    /// `#nil`: the absence of a value. For example, a table read returns it for a key that the table does not
-    /// have. It is false in a conditional. See [`Value::is_false`].
+    /// `#nil`: absent value (e.g., missing table key); falsy in conditionals (see [`Value::is_false`]).
     pub const NIL: Self = Self::constant(8);
-    /// The default continuation prompt tag. A program can hold it like any other value.
+    /// Default continuation prompt tag.
     pub const DEFAULT_TAG: Self = Self::constant(9);
-    /// `#none`: a value that is present and means "none". For example, a host returns it for a `null`. It is false in
-    /// a conditional. See [`Value::is_false`].
+    /// `#none`: explicit "none" value (e.g., host `null`); falsy in conditionals (see [`Value::is_false`]).
     pub const NONE: Self = Self::constant(16);
 
     /// Returns whether a conditional treats `self` as false (`#f`, `#nil`, or `#none`).
@@ -675,7 +663,7 @@ impl<'gc> Value<'gc> {
         }
     }
 
-    /// Returns the value with the bits `word`. Every word is a valid value. An object reference that matches no object reads as some other object or as no object.
+    /// Constructs a `Value` from raw bits (every bit pattern is memory-safe).
     pub const fn from_bits(word: u64) -> Self {
         Self { word, _brand: PhantomData }
     }
@@ -727,7 +715,7 @@ impl<'gc> Value<'gc> {
         (self.word as i64).checked_sub(other.word as i64).map(|word| Self::from_bits(word as u64))
     }
 
-    /// Returns the product of two fixnums, or `None` if it overflows or an operand is not a fixnum. A fixnum's word is twice its number, and `2a * b` is twice the product. So only one operand is shifted back.
+    /// Multiplies two fixnums (`(2a) * b == 2ab`, so only one operand is unshifted). Returns `None` on overflow or non-fixnum operands.
     #[inline]
     pub fn fixnum_mul(self, other: Self) -> Option<Self> {
         if (self.word | other.word) & 1 != 0 {
@@ -736,7 +724,7 @@ impl<'gc> Value<'gc> {
         (self.word as i64).checked_mul(other.word as i64 >> 1).map(|word| Self::from_bits(word as u64))
     }
 
-    /// Returns `double` as a value. The double is stored in the word if it has an inline encoding, and boxed otherwise.
+    /// Encodes `double` inline if representable, or boxes it in the arena otherwise.
     #[inline]
     pub fn flonum(mc: &Mutation<'gc>, double: f64) -> Result<Self, OutOfMemory> {
         match encode(double) {
@@ -745,13 +733,13 @@ impl<'gc> Value<'gc> {
         }
     }
 
-    /// Returns `double` as a value without allocating, or `None` if `double` has no inline encoding.
+    /// Encodes `double` inline without allocating, or returns `None` if it requires boxing.
     #[inline]
     pub fn inline_flonum(double: f64) -> Option<Self> {
         encode(double).map(Self::from_bits)
     }
 
-    /// Returns whether the value is a flonum: an inline flonum, or a reference to a boxed one. `Boxed` is type 0 in every arena.
+    /// Returns `true` for inline or boxed flonums (`Boxed` is always type 0).
     #[inline]
     pub fn is_flonum(self) -> bool {
         self.word & FLONUM == FLONUM || self.word & (TYPE_BITS << 16 | TAG) == OBJECT
@@ -783,7 +771,7 @@ impl<'gc> Value<'gc> {
         self.downcast_tag(mc.type_tag::<T>()?)
     }
 
-    /// Returns the object if the value refers to a `T`. Compares the type number stored in the value with `tag`, without reading the object.
+    /// Downcasts `self` to `Gc<T>` by comparing the inline type tag against `tag` without reading memory.
     #[inline]
     pub fn downcast_tag<T: Object>(self, tag: TypeTag<'gc, T>) -> Option<Gc<'gc, T>> {
         if self.word & (TYPE_BITS << 16 | TAG) == u64::from(tag.ty) << 16 | OBJECT {
@@ -920,15 +908,13 @@ impl<'gc, T: Object> Gc<'gc, T> {
         Self { index, _marker: PhantomData }
     }
 
-    /// Returns the object at `index` as a `T`, without a type check. For `objects!` kinds, which have already checked the
-    /// type number stored in the value.
+    /// Unchecked constructor from a region index (used by `objects!` enums after tag dispatch).
     #[doc(hidden)]
     pub const fn forge(index: u32) -> Self {
         Self::new(index)
     }
 
-    /// Returns a reference to the frozen value that `field` holds, or `None` if it holds none. Another object can then hold the same value: store the
-    /// reference in it during this step. The value lives while any object that holds it lives.
+    /// Extracts the [`FrozenRef`] stored in `field`, if set, allowing another object to share the same frozen value.
     pub fn frozen_ref<U: Any>(self, mc: &Mutation<'gc>, field: Field<T, slot::Frozen<U>>) -> Option<FrozenRef<'gc, U>> {
         let id = (self.word(mc, field.index) as u32).checked_sub(1)?;
         Some(FrozenRef::new(id))
@@ -972,8 +958,7 @@ impl<'gc, T: Object> Gc<'gc, T> {
     }
 }
 
-/// Returns the word index of field `field`. Panics if `field` is not a declared field, so a write cannot reach the next
-/// object. The check folds away when the field number is a constant.
+/// Returns the region word index of `field`, panicking if out of bounds (folds away for constant `field`).
 #[inline]
 fn field_slot<T: Object>(gc: Gc<'_, T>, field: usize) -> usize {
     assert!(field < T::DESC.fields as usize, "field {field} of {}", T::DESC.fields);
@@ -985,8 +970,7 @@ fn items_start<T: Object>(gc: Gc<'_, T>) -> usize {
     mask(gc.index as usize) + 1 + T::DESC.fields as usize
 }
 
-/// Returns the target of a member or weak field, or `None` for index 0. If the field's declared type
-/// has a fixed number, the target's type is checked against it with one load and compare. A mismatch panics.
+/// Resolves a member or weak index (`0` = `None`), verifying the target's fixed type ID if `U` has one.
 #[inline(always)]
 fn target<'gc, U: Object>(region: &RegionWords, index: u32) -> Option<Gc<'gc, U>> {
     if index == 0 {
@@ -1000,7 +984,7 @@ fn target<'gc, U: Object>(region: &RegionWords, index: u32) -> Option<Gc<'gc, U>
     Some(Gc::new(index))
 }
 
-/// Returns the value that refers to the object at `index`, or `None` for index 0. The type number of the value is read from the object.
+/// Builds a `Value` for the object at `index` (`0` = `None`), reading its type ID from the header.
 #[inline]
 fn object_at<'gc>(region: &RegionWords, index: u32) -> Option<Value<'gc>> {
     if index == 0 {
@@ -1016,8 +1000,7 @@ fn wrong_target(index: u32, ty: u16) -> ! {
     panic!("object {index} isn't of type {ty}, which the field it was read from declares")
 }
 
-/// A typed handle to field `index` of a `T`, which holds an `S`. `objects!` makes the handles. A handle
-/// whose kind does not match `T`'s descriptor does not compile.
+/// Typed field handle generated by `objects!`; mismatched slot kinds fail at compile time.
 pub struct Field<T, S> {
     index: usize,
     _marker: PhantomData<fn() -> (T, S)>,
@@ -1210,14 +1193,13 @@ impl<T> Clone for HostRef<'_, T> {
 impl<T> Copy for HostRef<'_, T> {}
 
 impl<'gc, T: Any> HostRef<'gc, T> {
-    /// Returns the value, or `None` once the value has been freed. A stale reference never reads the value that
-    /// reused its slot. While the `Ref` is held, `Mutation::host` fails with `HostError::InUse`.
+    /// Borrows the host value, or returns `None` if freed. While held, [`Mutation::host`] returns [`HostError::InUse`].
     #[inline]
     pub fn get(self, mc: &Mutation<'gc>) -> Option<Ref<'gc, T>> {
         self.erase().downcast_ref(mc)
     }
 
-    /// Returns the same reference with its type erased. Each read then checks the type.
+    /// Erases the type parameter; subsequent reads check the type dynamically.
     pub fn erase(self) -> AnyHostRef<'gc> {
         AnyHostRef { id: self.id, generation: self.generation, _brand: PhantomData }
     }
@@ -1227,8 +1209,7 @@ impl<'gc, T: Any> HostRef<'gc, T> {
         self.erase().set_owned_bytes(mc, bytes)
     }
 
-    /// Returns the word that a field declared in `Desc::hosts` holds. The upper half is the slot's generation. The lower half is the slot's id plus
-    /// one, so that 0 means no host value.
+    /// Encodes as `(generation << 32) | (id + 1)` for `Desc::hosts` fields (`0` = null).
     pub fn to_word(self) -> u64 {
         self.erase().to_word()
     }
@@ -1246,8 +1227,7 @@ impl<'gc, T: Any> From<HostRef<'gc, T>> for AnyHostRef<'gc> {
     }
 }
 
-/// A reference to a host value of any type, for a field that can hold several types. Each read checks
-/// the type. As with [`HostRef`], a stale reference reads nothing.
+/// Type-erased host-value reference; reads verify both generation and dynamic type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AnyHostRef<'gc> {
     id: u32,
@@ -1325,14 +1305,14 @@ fn host_parts(word: u64) -> Option<(u32, u32)> {
 struct HostSlot {
     generation: u32,
     marked: bool,
-    /// The bytes charged for the value, which are refunded when it is freed: its size, `HOST_COST`, and `owned`.
+    /// Total bytes charged for this slot (`size_of::<T>() + HOST_COST + owned`), refunded on collection.
     cost: usize,
-    /// The bytes that the value owns outside the arena, as last set by `AnyHostRef::set_owned_bytes`.
+    /// Out-of-arena bytes reported via [`AnyHostRef::set_owned_bytes`].
     owned: usize,
     value: Option<Box<dyn Any>>,
 }
 
-/// The bytes charged for a host value beyond its size. They cover its slot and the box's header.
+/// Fixed overhead charged per host slot (slot + `Box` header).
 const HOST_COST: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1348,12 +1328,11 @@ impl From<OutOfMemory> for HostError {
     }
 }
 
-/// A table of `C * N` entries that grows one chunk at a time, so an arena pays only for the chunks it uses.
-/// The first `C` entries are allocated up front, and each later chunk on first use. Indexing with
-/// a `u16` needs no bounds check when `C * N` is 65536.
+/// Lazily chunked table of `C * N` entries (first `C` allocated up front; remaining chunks on demand).
+/// `u16` indexing elides bounds checks when `C * N == 65536`.
 struct Chunked<T, const C: usize, const N: usize> {
     first: Box<[T; C]>,
-    /// The chunks after the first. Slot 0 is unused, because `first` holds the first chunk.
+    /// Subsequent chunks (`chunks[0]` is unused because `first` holds chunk 0).
     chunks: Box<[OnceCell<Box<[T; C]>>; N]>,
 }
 
@@ -1383,26 +1362,24 @@ impl<T: Default, const C: usize, const N: usize> Chunked<T, C, N> {
     }
 }
 
-/// Which of the two line masks of a page. The value is where the mask starts in the page's record.
+/// Page line-mask selector; discriminant is the word offset within a [`Page`] record.
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum Lines {
-    /// The lines that hold marked objects. It is built while marking.
+    /// Lines containing marked objects (built during marking).
     Marked = 2 * (PAGE / 64) + 1,
-    /// The lines that the allocator cannot use. A sweep sets it to the marked lines, and the allocator adds the lines of each hole it claims.
+    /// Lines unavailable for allocation (initialized from `Marked` on sweep; updated as holes are claimed).
     Used = 2 * (PAGE / 64) + 3,
 }
 
-/// The record of one page: `PAGE_WORDS` words in the part of the region after the objects.
+/// Per-page metadata (`PAGE_WORDS` words at the end of the mmap region):
+/// - `0..PAGE/64`: object-start bitmap (`Bits::Starts`)
+/// - `PAGE/64..2*(PAGE/64)`: mark bitmap (`Bits::Marks`)
+/// - `2*(PAGE/64)`: dirty-card bitmask
+/// - next 4 words: `Marked` and `Used` 128-bit line masks ([`Lines`])
+/// - last word: flags (`EVACUATING`/`SWEPT`/`COUNTED`/`LARGE`) and large-object start page in upper 32 bits
 ///
-/// - Words 0 to 31 are a bitmap with a bit for each word of the page where an object starts.
-/// - Words 32 to 63 are a bitmap with a bit for each marked object.
-/// - Word 64 has a bit for each dirty card.
-/// - Words 65 and 66 are the mask of the lines that hold marked objects. Words 67 and 68 are the mask of the lines in use. See [`Lines`].
-/// - Word 69 holds the flags, and in its upper half the first page of a large object.
-///
-/// A record that was never written is all zero, which is the record of a page that holds nothing. Whether a page's memory has been released
-/// is not in its record. See `Meta::released`.
+/// An all-zero record represents an empty page. Release status is tracked separately in `Meta::released`.
 #[derive(Clone, Copy)]
 struct Page<'a>(&'a [Cell<u64>; PAGE_WORDS]);
 
@@ -1529,9 +1506,8 @@ impl Flag<'_> {
     }
 }
 
-/// Releases the free pages among `pages` to the system, in runs of adjacent pages. `pages` is in ascending order. The first `warm` free pages
-/// are kept. Only a page that the system released completely is refunded. Every other page stays
-/// committed.
+/// Releases contiguous runs of free pages in ascending `pages` to the OS, keeping `warm` free pages committed.
+/// Only pages fully released by the OS are refunded.
 fn give_back(memory: &mut Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
     let mut run: Option<Range<usize>> = None;
     for index in pages.map(Some).chain([None]) {
@@ -1627,117 +1603,114 @@ pub enum Phase {
     Sweeping,
 }
 
-/// A collection's work lists.
+/// Collection work lists.
 #[derive(Default)]
 struct Work {
     gray: Vec<u32>,
-    /// Slots that refer to objects on pages being evacuated. Each entry is the object that owns the slot, and the slot's word offset from that object's header. The offset is the field or item number plus one.
+    /// Slots pointing into evacuating pages: `(owner_index, word_offset_from_header)`.
     fixups: Vec<(u32, u32)>,
-    /// Traced objects that have weak fields or weak items.
+    /// Traced objects containing weak fields or weak items.
     holders: Vec<u32>,
-    /// Runs of weak items on dirty cards, as ranges of word indices. A minor collection clears the dead references in a run without visiting the rest of
-    /// the object.
+    /// Word ranges `(from, to)` of weak items on dirty cards for minor-GC clearing.
     weak_runs: Vec<(u32, u32)>,
-    /// Traced objects that have ephemerons.
+    /// Traced objects containing ephemerons.
     ephemerons: Vec<u32>,
 }
 
-/// The arena's state, apart from the words of the region.
+/// Arena metadata outside the mmap region.
 struct Meta {
-    /// The number of pages that the arena can hand out: enough for twice its limit.
+    /// Maximum pages this arena can hand out (covers `2x` the budget limit for evacuation).
     page_count: usize,
-    /// The pages whose memory has been released to the system. Only a free page is released.
+    /// Free pages whose physical memory has been released to the OS.
     released: PageSet,
-    /// The number of pages handed out, counted from the start of the region. The pages among them that are not released are charged.
+    /// High-water page count handed out from the start of the region.
     used: Cell<usize>,
     budget: Budget,
-    /// The hole that allocation bumps into. `cursor` is the next free word and `hole_end` is the end of the hole. `end` is the limit that the fast path checks. It equals `hole_end`, except while failures are injected. Then `end` is kept at `cursor`,
-    /// so every allocation takes the slow path, which counts the allocation.
+    /// Current bump-allocation hole (`cursor..hole_end`). `end` equals `hole_end` normally, or
+    /// `cursor` during failure injection so every allocation takes `reserve_slow`.
     cursor: Cell<usize>,
     end: Cell<usize>,
     hole_end: Cell<usize>,
-    /// The line where the search for the next hole starts, as `page * LINES + line`.
+    /// Line index (`page * LINES + line`) where the next hole search resumes.
     scan: Cell<usize>,
-    /// The range that evacuation copies objects into. `to_cursor` is the next free word and `to_end` is the end of the range.
+    /// Evacuation copy-target bump range (`to_cursor..to_end`).
     to_cursor: Cell<usize>,
     to_end: Cell<usize>,
     /// Bytes allocated since the last collection.
     young: Cell<usize>,
-    /// The number of pages that held an object when they were last swept.
+    /// Count of pages that held live objects at their last sweep.
     occupied: Cell<usize>,
-    /// The pages allocated into since the allocator was last reset. Only these pages can hold young objects.
-    /// Every other page holds only marked objects, so a minor collection has nothing to sweep there.
+    /// Pages allocated into since the last allocator reset (the only pages that can hold young objects).
     young_pages: PageSet,
     /// Pages with dirty cards.
     dirty_pages: PageSet,
-    /// The pages that a minor collection left free. `Arena::settle` releases them to the system, except for one nursery's worth.
+    /// Pages emptied by minor GC, pending OS release in `Arena::settle`.
     emptied: RefCell<Vec<u32>>,
-    /// The number of pages charged to the budget: the pages handed out and not released.
+    /// Count of handed-out, unreleased pages currently charged to the budget.
     committed: Cell<usize>,
-    /// Every page before this page has been swept.
+    /// Lazy-sweep cursor: all pages below this index have been swept.
     sweep_cursor: Cell<usize>,
-    /// Whether a major cycle has swept every page since free pages were last released.
+    /// Set when a major cycle finishes sweeping and free pages need OS release.
     settle: Cell<bool>,
-    /// The size of the nursery in bytes. See [`Meta::size_nursery`].
+    /// Nursery size in bytes (see [`Meta::size_nursery`]).
     nursery: Cell<usize>,
-    /// The largest size that the nursery takes by itself.
+    /// Upper bound for automatic nursery sizing.
     nursery_cap: usize,
-    /// Whether [`Arena::set_nursery`] has fixed the size of the nursery.
+    /// True if [`Arena::set_nursery`] pinned a fixed nursery size.
     nursery_fixed: Cell<bool>,
-    /// A major cycle starts once `paced_bytes` reaches this many bytes.
+    /// Major-cycle start threshold on `paced_bytes`.
     threshold: Cell<usize>,
     phase: Cell<Phase>,
-    /// Whether this cycle evacuates the pages flagged at its start.
+    /// True if the active cycle is evacuating candidate pages.
     evacuating: Cell<bool>,
     evacuate_all: Cell<bool>,
-    /// The descriptor of each registered type, by type number. Fixed type numbers count up from 0. The other numbers are assigned downwards from the top.
+    /// Registered type descriptors by type ID (fixed IDs grow up from 0; dynamic IDs grow down from `TYPES - 1`).
     descs: Chunked<Cell<Option<&'static Desc>>, 256, { TYPES / 256 }>,
-    /// One past the highest fixed number in use.
+    /// One past the highest fixed type ID registered.
     low: Cell<usize>,
-    /// The next number to assign to a type that has no fixed number.
+    /// Next dynamic type ID to assign.
     next: Cell<usize>,
-    /// A cache of the type numbers of types that have no fixed number. The entry of a type is at [`cache_slot`] of its `TypeId`.
+    /// Direct-mapped cache for dynamic `TypeId -> u16` lookups (indexed via [`cache_slot`]).
     cache: [Cell<Option<(TypeId, u16)>>; 64],
     roots: Box<[Cell<u64>]>,
     stacks: RefCell<Vec<Rc<StackRecord>>>,
     handles: RefCell<Vec<Rc<RootRecord>>>,
-    /// The values that [`Handle`]s keep alive. Each handle holds the table too.
+    /// Root table shared with all [`Handle`] / [`WeakHandle`] instances.
     rooted: Rc<RootTable>,
-    /// An id that is unique to this arena. A handle that lives outside the arena stores it, to check that it is used with its own arena.
+    /// Unique arena ID checked by external handles.
     id: u64,
     hosts: RefCell<Vec<HostSlot>>,
     free_hosts: RefCell<Vec<u32>>,
-    /// Host values that a collection found dead. They are dropped after the collection has returned.
+    /// Dead host values queued for deferred dropping outside the collector.
     dead_hosts: RefCell<Vec<Box<dyn Any>>>,
     frozen: FrozenTable,
     work: RefCell<Work>,
-    /// The bytes last charged for the work lists and for the tables outside the region.
+    /// Last charged byte total for out-of-region collector tables and work lists.
     tables: Cell<usize>,
-    /// For testing barriers. If set, every step ends with a minor collection and a cycle slice of this many bytes.
+    /// Test-only stress mode: runs a minor GC and a major slice of this many bytes every step.
     stress: Cell<Option<usize>>,
-    /// The bytes of work that a running cycle does for each byte that steps allocate.
+    /// Major-cycle work bytes performed per byte allocated.
     pace: Cell<usize>,
-    /// The bytes of work that steps owe the running cycle. The work is done once the debt reaches `MIN_SLICE`.
+    /// Accumulated major-cycle work debt (flushed once `>= MIN_SLICE`).
     debt: Cell<usize>,
-    /// The value of `made` at which the current step owes the collector work. It is computed when the step starts.
+    /// `made()` threshold at which the current step owes GC work.
     step_end: Cell<usize>,
-    /// `cycle_work` is the work done so far in the current cycle, in bytes. `last_work` is the total work of the last finished cycle.
+    /// Work bytes completed in the current (`cycle_work`) and previous (`last_work`) major cycles.
     cycle_work: Cell<usize>,
     last_work: Cell<usize>,
-    /// Whether the last full collection that the reserve forced left too little memory free. See [`STARVED_FREE`].
+    /// True if the last reserve-triggered full GC left less than `1 / STARVED_FREE` free (see [`STARVED_FREE`]).
     starved: Cell<bool>,
-    /// Whether the last step failed an allocation. See [`Arena::step`].
+    /// True if the previous [`Arena::step`] failed an allocation.
     failed_last: Cell<bool>,
-    /// The bytes of collector work that no one has paid for yet. See [`Mutation::take_collector_work`].
+    /// Unaccounted collector work bytes for VM fuel (see [`Mutation::take_collector_work`]).
     unpaid: Cell<usize>,
     collections: Cell<u64>,
     minors: Cell<u64>,
-    /// The number of collections that moved objects. Identity tables rehash after each one.
+    /// Count of evacuating collections (invalidates identity-hashed tables).
     evacuations: Cell<u64>,
-    /// The bytes charged for live host values.
+    /// Bytes charged for live host values.
     host_bytes: Cell<usize>,
-    /// The generation at which a new host slot starts. It is at least the generation of every slot removed from the table, which is already above the generation of every reference to that slot. So a stale
-    /// reference to a removed slot never reads a value that later gets the same id.
+    /// Minimum starting generation for newly appended host slots (exceeds all truncated slots so stale refs never alias).
     host_floor: Cell<u32>,
 }
 
@@ -1747,8 +1720,7 @@ struct Heap<'a> {
     m: &'a Meta,
 }
 
-/// Wraps `index` into the region, so that indexing the region with the result needs no bounds check. A bad index reads
-/// some other word, as a forged index would anyway. A small offset added to the result lands in `SLACK` at worst.
+/// Masks `index` to `0..WORDS` to elide bounds checks (small constant field offsets land in `SLACK` at worst).
 #[inline]
 fn mask(index: usize) -> usize {
     index & (WORDS - 1)
@@ -1868,14 +1840,12 @@ pub struct Arena {
 }
 
 impl Arena {
-    /// Creates an arena with a limit of `limit` bytes and `roots` value roots. The page table covers twice the limit. The record of a page
-    /// is allocated when the page is first handed out. The roots are charged. Objects in the region take at
-    /// most [`REGION`] bytes, whatever the limit is. Frozen and host values can use the rest of the limit.
+    /// Creates an arena with a `limit`-byte budget and `roots` value roots.
+    /// Region objects are capped at [`REGION`] bytes; host and frozen values may use the remainder.
     ///
     /// # Panics
     ///
-    /// Panics if the system cannot reserve the region's address space. [`Arena::try_new`] returns an error
-    /// instead.
+    /// Panics if the OS cannot reserve virtual address space (use [`Arena::try_new`] to handle errors).
     pub fn new(limit: usize, roots: usize) -> Self {
         Self::try_new(limit, roots).expect("reserve the arena's memory")
     }
@@ -1956,11 +1926,8 @@ impl Arena {
         view(&mut self.memory, &self.meta)
     }
 
-    /// Runs at the end of every collection entry point. Releases free pages to the system, and drops dead host values, so that
-    /// their destructors run outside the collector.
-    ///
-    /// Drops at most `free` dead host values and at most `free` dead frozen values. The rest are dropped later. A cycle
-    /// can leave a great many, and dropping them all at once would be a pause of its own.
+    /// Finalizes a collection: releases excess free pages, drops up to `free` dead host and frozen
+    /// values (bounding drop pauses), and reconciles collector-table budget charges.
     fn finish(&mut self, free: usize) {
         self.settle();
         let dead = {
@@ -1974,8 +1941,7 @@ impl Arena {
         self.charge_tables();
     }
 
-    /// Charges the budget for the current capacity of the work lists and of the tables outside the region. They grow
-    /// during collections, which cannot fail, so they are charged afterwards.
+    /// Reconciles budget charges for out-of-region collector tables and work lists (which grow infallibly during GC).
     fn charge_tables(&self) {
         let meta = &self.meta;
         let work = meta.work.borrow();
@@ -1996,9 +1962,7 @@ impl Arena {
         }
     }
 
-    /// Runs once a collection has swept. Releases the pages that the collection freed, except for one nursery's
-    /// worth, which the next steps would fill again. Then lowers the count of pages handed out, so that it ends at the last
-    /// page still committed. A major cycle may have freed any page. A minor collection may have freed only the pages in `emptied`.
+    /// Releases freed pages to the OS after sweeping (keeping one nursery's worth warm) and trims `used`.
     fn settle(&mut self) {
         let Self { memory, meta } = self;
         if meta.phase.get() != Phase::Idle {
@@ -2127,8 +2091,7 @@ impl Arena {
         self.finish(usize::MAX);
     }
 
-    /// Starts a cycle if none is running, then does about `work` bytes of work on it. Like a step, it
-    /// frees only one batch of the dead host and frozen values.
+    /// Starts a major cycle if idle, performs ~`work` bytes of GC work, and drops one batch of dead host/frozen values.
     pub fn collect_slice(&mut self, work: usize) {
         self.heap().start();
         self.heap().work(work);
@@ -2143,19 +2106,19 @@ impl Arena {
         (self.meta.collections.get(), self.meta.minors.get())
     }
 
-    /// Returns the bytes of the pages handed out, counted from the start of the region. The count drops when the pages at its end are released to the system.
+    /// Bytes covered by handed-out pages (`0..used`), dropping when trailing pages are released.
     pub fn pages_bytes(&self) -> usize {
         (self.meta.used.get() - 1) * PAGE * 8
     }
 
-    /// Returns the bytes of the pages handed out and not released. This is about the memory that the arena holds.
+    /// Bytes of committed (handed-out, unreleased) pages.
     pub fn committed_bytes(&self) -> usize {
         let meta = &self.meta;
         let used = meta.used.get();
         (used - 1 - (1..used).filter(|&page| meta.released.contains(page)).count()) * PAGE * 8
     }
 
-    /// Returns the bytes of the pages that held an object when they were last swept.
+    /// Bytes of pages that held live objects at their last sweep.
     pub fn occupied_bytes(&self) -> usize {
         self.meta.occupied.get() * PAGE * 8
     }
@@ -2244,14 +2207,12 @@ impl Arena {
         }
     }
 
-    /// Sets the reserve to `bytes`. The reserve is the last part of the limit. It lets a step finish once the rest is used.
-    /// Optional allocations do not draw on it. The default is a sixteenth of the limit.
+    /// Sets the reserve size (default 1/16 of the limit) used to let a step finish once the main budget fills; optional allocations never draw on it.
     pub fn set_reserve(&mut self, bytes: usize) {
         self.meta.budget.set_reserve(bytes);
     }
 
-    /// For testing. Lets `allocations` more allocations succeed, then fails the next one, once. `None` turns failure injection off.
-    /// Allocations of objects, host values, frozen values, stacks and roots count.
+    /// Test helper: lets `allocations` more allocations succeed, then injects a single OOM (`None` disables).
     pub fn fail_after(&mut self, allocations: Option<u64>) {
         let meta = &self.meta;
         meta.budget.fail_after(allocations);
@@ -2286,8 +2247,7 @@ impl<'gc> Mutation<'gc> {
         self.heap.alloc_fixed(&T::DESC, &fields).map(Gc::new)
     }
 
-    /// Like `alloc_items`, with every item set to the zero word. The zero word reads as fixnum 0, as no object, or as the word 0, depending on the kind of items. The function is small
-    /// enough to inline, for objects that are allocated often with few items.
+    /// Like `alloc_items` with zero-initialized items; kept small enough to inline for frequent small allocations.
     #[doc(hidden)]
     #[inline]
     pub fn alloc_zeroed<T: Object, const N: usize>(&self, fields: [u64; N], len: usize) -> Result<Gc<'gc, T>, OutOfMemory> {
@@ -2346,15 +2306,14 @@ impl<'gc> Mutation<'gc> {
         self.heap.m.evacuations.get()
     }
 
-    /// Stores `value` as a host value and returns a reference to it. The value is charged its size plus `HOST_COST`. Memory that the value owns elsewhere, such as a
-    /// `String`'s bytes, can be counted with [`HostRef::set_owned_bytes`].
+    /// Stores `value` in the host table, charging `size_of::<T>() + HOST_COST`. Use [`HostRef::set_owned_bytes`] for out-of-line allocations.
     pub fn host<T: Any>(&self, value: T) -> Result<HostRef<'gc, T>, HostError> {
         let meta = self.heap.m;
         let mut hosts = meta.hosts.try_borrow_mut().map_err(|_| HostError::InUse)?;
         meta.budget.count_allocation()?;
         let cost = size_of::<T>() + HOST_COST;
         meta.budget.ensure(cost)?;
-        // A host value created while marking starts marked, so it survives the cycle, as a new object does.
+        // Allocate black during marking so the new host value survives the active cycle.
         let marked = meta.phase.get() == Phase::Marking;
         let value: Box<dyn Any> = Box::new(value);
         let id = match meta.free_hosts.borrow_mut().pop() {
@@ -2364,7 +2323,7 @@ impl<'gc> Mutation<'gc> {
                     return Err(meta.budget.fail().into());
                 };
                 if hosts.len() == hosts.capacity() {
-                    // The table is charged as it grows, so growing it can fail as an allocation can.
+                    // Charge table growth up front so it respects the arena budget.
                     let more = hosts.capacity().max(16);
                     meta.budget.ensure(cost + more * size_of::<HostSlot>())?;
                     let before = hosts.capacity();
@@ -2387,15 +2346,13 @@ impl<'gc> Mutation<'gc> {
         Ok(HostRef { id, generation: slot.generation, _marker: PhantomData })
     }
 
-    /// Stores `value` outside the region as a frozen value, which is read as `&'gc T` and never changes. A
-    /// `Frozen<T>` field holds the returned reference. Store the reference in an object during this step. The
-    /// next collection frees a frozen value that no object holds.
+    /// Stores an immutable `value` outside the region as a `Frozen<T>` (read as `&'gc T`).
+    /// Must be stored into a reachable object during this step or it will be collected.
     pub fn frozen<T: Any>(&self, value: T) -> Result<FrozenRef<'gc, T>, OutOfMemory> {
         self.frozen_owning(value, 0)
     }
 
-    /// Like [`Mutation::frozen`], and also charges `bytes` for memory that `value` owns outside the arena, such
-    /// as a string's characters. The charge lasts until the value is freed.
+    /// Like [`Mutation::frozen`], charging `bytes` for heap memory owned by `value` until freed.
     pub fn frozen_owning<T: Any>(&self, value: T, bytes: usize) -> Result<FrozenRef<'gc, T>, OutOfMemory> {
         let meta = self.heap.m;
         meta.frozen.alloc(&meta.budget, false, value, bytes).map(FrozenRef::new)
@@ -2436,7 +2393,7 @@ impl<'gc> Mutation<'gc> {
         Charge::new(self)
     }
 
-    /// Checks whether `bytes` more bytes fit in the budget, as an allocation of `bytes` does, without charging them.
+    /// Checks whether `bytes` fit in the budget without charging them.
     pub fn ensure(&self, bytes: usize) -> Result<(), OutOfMemory> {
         self.heap.m.budget.ensure(bytes)
     }
@@ -2453,7 +2410,7 @@ impl<'gc> Mutation<'gc> {
 /// The roots after the program's roots: the arena's printer, then its intern table.
 const RESERVED_ROOTS: usize = 2;
 
-/// Returns the index in `Meta::cache` for `type_id`. A `TypeId` is already a hash, so the index comes from the bits that the `TypeId`'s `Hash` impl writes, with no further mixing.
+/// Maps `type_id` to a `Meta::cache` slot (reads `TypeId`'s pre-hashed bits directly without extra mixing).
 #[inline]
 fn cache_slot(type_id: TypeId) -> usize {
     struct Bits(u64);
@@ -2589,8 +2546,7 @@ impl<'a> Heap<'a> {
         Ok(at as u32)
     }
 
-    /// Like `alloc`, for an object without items. This is the common case. It is small enough to inline at every call site.
-    /// LLVM stops inlining `alloc` once there are a few dozen call sites.
+    /// Fixed-size fast path of `alloc` (kept small so LLVM inlines it at every call site).
     #[inline(always)]
     fn alloc_fixed(self, desc: &'static Desc, fields: &[u64]) -> Result<u32, OutOfMemory> {
         let ty = self.type_index(desc).ok_or_else(|| self.m.budget.fail())?;
@@ -2608,8 +2564,7 @@ impl<'a> Heap<'a> {
         Ok(at as u32)
     }
 
-    /// Marks the new object at `at`. An object allocated while marking is marked. It is also queued for tracing, in case it is stored in an object
-    /// that has already been traced.
+    /// Marks and grays a newly allocated object during an active marking phase.
     #[cold]
     fn color_marked(self, at: usize) {
         self.mark(at as u32, &mut self.m.work.borrow_mut());
@@ -2632,7 +2587,7 @@ impl<'a> Heap<'a> {
     fn reserve_slow(self, size: usize) -> Result<usize, OutOfMemory> {
         let meta = self.m;
         meta.budget.count_allocation()?;
-        // The object still fits in the hole if failures are being injected, or if injection has just stopped. In both cases `end` was below `hole_end`.
+        // During or right after failure injection, `end` was clamped below `hole_end`; check actual hole room.
         let at = meta.cursor.get();
         if at + size <= meta.hole_end.get() {
             meta.cursor.set(at + size);
@@ -2679,7 +2634,7 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Claims the next run of free lines in the pages handed out. Returns the run's word range, or `None` if no page from `scan` on has a free line.
+    /// Claims the next contiguous run of free lines starting from `scan`, returning its word range or `None`.
     fn next_hole(self) -> Result<Option<(usize, usize)>, OutOfMemory> {
         let mut scan = self.m.scan.get();
         while scan < self.m.used.get() * LINES {
@@ -2695,8 +2650,7 @@ impl<'a> Heap<'a> {
             }
             self.recommit(page..page + 1)?;
             self.m.young_pages.insert(page);
-            // `free` holds the free lines at or after `line`. The hole runs from the first free line, `start`, to the next used line, `end`. If no used line follows, `end` is `LINES`.
-            // The last mask has bits `start..end` set, which marks the hole's lines as used. `end` is above `start`, so the shift by `128 - end` is at most 127.
+            // Claim free lines `start..end` (`end > start`, so `128 - end <= 127`).
             let start = free.trailing_zeros() as usize;
             let end = ((used | !FULL) & (u128::MAX << start)).trailing_zeros() as usize;
             entry.used().set(used | (u128::MAX >> (128 - end)) & (u128::MAX << start));
@@ -2718,8 +2672,7 @@ impl<'a> Heap<'a> {
         Ok(())
     }
 
-    /// Returns the first page of a run of `count` adjacent free pages among the pages handed out, or `None` if there is no such run. If `evacuation` is true, pages being evacuated
-    /// are skipped, because evacuation cannot copy onto them.
+    /// Finds `count` adjacent free pages among handed-out pages (skipping evacuating pages when `evacuation` is true).
     fn free_run(self, count: usize, evacuation: bool) -> Result<Option<usize>, OutOfMemory> {
         let mut run = 0;
         for index in 1..self.m.used.get() {
@@ -2758,7 +2711,7 @@ impl<'a> Heap<'a> {
         Ok(first)
     }
 
-    /// Sweeps `page` if the lazy sweep has not reached it yet. The allocator calls this before it reads the page's lines, so it never sees stale lines.
+    /// Sweeps `page` lazily before the allocator inspects its line masks.
     #[inline]
     fn sweep_before_use(self, page: usize) {
         if self.m.phase.get() == Phase::Sweeping && !self.page(page).swept().get() {
@@ -2926,8 +2879,7 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Marks the cards under `slots` dirty. `at` is the word index of the first slot. While marking, also shades the target of each slot. `refs` tells
-    /// how to read the target from a slot's word.
+    /// Marks dirty cards for `slots` starting at `at` and shades targets during marking according to `refs`.
     fn barrier_range(self, at: usize, slots: &[Cell<u64>], owner: u32, refs: Refs) {
         if slots.is_empty() {
             return;
@@ -3081,8 +3033,8 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Ends marking in one atomic phase. Rescans the roots, because a write to a root applies no barrier. Then clears dead weak references,
-    /// moves the objects being evacuated, and frees dead host values. Sweeping follows.
+    /// Finishes marking atomically: rescans roots (no root write barriers), processes ephemerons and
+    /// weak refs, evacuates candidate pages, sweeps hosts/frozen tables, and enters `Phase::Sweeping`.
     fn atomic(self, work: &mut Work) {
         let meta = self.m;
         self.mark_roots(work);
@@ -3112,9 +3064,8 @@ impl<'a> Heap<'a> {
         work.ephemerons.clear();
     }
 
-    /// Frees the host values that marking did not reach. Then removes the free slots at the end of the table,
-    /// and shrinks the table's capacity. The free list hands out the lowest ids
-    /// first, so live values gather at the front and the end of the table keeps emptying.
+    /// Frees unmarked host values, trims trailing free slots, and rebuilds `free_hosts` lowest-ID-first
+    /// so live slots compact toward the front.
     fn sweep_hosts(self) {
         #[inline(always)]
         fn free(host: &HostSlot) -> bool {
@@ -3187,9 +3138,7 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Sweeps all young pages at once and clears the dirty cards, for a minor collection. The
-    /// allocator then searches again from the first young page with a free line, if that page is before `scan`. The pages before it that the allocator
-    /// has already passed were full, and they still are.
+    /// Sweeps young pages and clears dirty cards for a minor GC, rewinding `scan` to the earliest young page with free lines.
     fn sweep_young(self) {
         let meta = self.m;
         for page in meta.dirty_pages.iter(true) {
@@ -3466,7 +3415,7 @@ impl<'a> Heap<'a> {
         size
     }
 
-    /// Records a fixup for field or item `at` of the object at `index`, if `target` is on a page being evacuated. The stored position is `at + 1`, which is the slot's word offset from the object's header.
+    /// Records an evacuation fixup `(index, at + 1)` if `target` lies on an evacuating page.
     #[inline(always)]
     fn note(self, work: &mut Work, evacuating: bool, index: usize, at: usize, target: u32) {
         if evacuating && self.in_evacuation(target) {
@@ -3485,8 +3434,8 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Moves the marked objects off the pages being evacuated, then updates every reference
-    /// to them. The roots, root handles and stacks are rescanned. Every other reference is in the fixups recorded while marking.
+    /// Evacuates marked objects off candidate pages, then rewrites all references (roots, stacks,
+    /// handles, recorded fixups, weaks, and ephemerons).
     fn evacuate(self, work: &mut Work) {
         let used = self.m.used.get();
         for index in 0..used {
@@ -3664,9 +3613,8 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Traces the references of an old object that overlaps a dirty card. If the items hold references, only the items on
-    /// the card are traced, so a store into a large vector does not rescan the whole vector. The rest of the
-    /// object is traced once, for its first dirty card.
+    /// Traces an old object overlapping a dirty card. For reference-holding items, scans only the
+    /// items on `card` to avoid rescanning large vectors; fixed fields are traced once on `first`.
     fn trace_card(self, index: usize, card: Range<usize>, first: bool, work: &mut Work) {
         let header = self.words()[mask(index)].get();
         let Some(desc) = self.desc(header) else { return };
@@ -3731,8 +3679,8 @@ impl<'a> Heap<'a> {
     }
 }
 
-/// The barrier's slow path. It takes the heap's parts rather than a `Heap`, which is too big to
-/// pass in registers: the caller would copy it to the stack on every store, slow path or not.
+/// Write-barrier slow path. Takes `whole` and `meta` separately rather than `Heap` so callers
+/// avoid spilling `Heap` to the stack on the fast path.
 #[cold]
 #[inline(never)]
 fn shade(whole: &WholeRegion, meta: &Meta, slot: usize, owner: u32, target: u32) {

@@ -45,16 +45,12 @@
 //!
 //! # Enums
 //!
-//! [`make_enum`] makes the types of an enum, such as `Option` with the variants `None` and `(Some value)`:
-//! - The enum's own type has no fields. Its `variants` field lists the variants' types.
-//! - Each variant is a sealed subtype of it, with the [`TypeFlags::VARIANT`] flag. Its fields are immutable. Its `variants` field
-//!   holds its position among the variants, as a fixnum.
-//! - The enum's type is sealed once its variants exist. So no other type can extend it.
+//! [`make_enum`] creates an enum base type and its variant subtypes (e.g. `Option` with `None` and `(Some value)`):
+//! - The base type has no fields, stores its variant types in `variants`, and is sealed once all variants are created.
+//! - Each variant is a sealed subtype with [`TypeFlags::VARIANT`], immutable fields, and its 0-based variant index (as a fixnum) in `variants`.
 //!
-//! [`variant_index`] returns the position of a value's variant. Code that picks a branch for each variant jumps on it with
-//! [`Op::Switch`](crate::Op::Switch).
-//!
-//! A variant's instance is written as `(Some 1)`. A variant without fields is written as its name, `None`.
+//! [`variant_index`] returns a value's variant index for [`Op::Switch`](crate::Op::Switch) dispatch.
+//! Variant instances display as `(Some 1)`, or `None` when fieldless.
 
 use ragwort_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_types::gc::{Gc, Mutation, ScratchVec, Value};
@@ -75,9 +71,7 @@ bitflags::bitflags! {
         const SEALED = 1 << 1;
         /// Marks a variant of an enum. Only [`make_enum`] sets it.
         const VARIANT = 1 << 2;
-        /// An instance has no identity of its own, so the compiler may make one constant of a constructor call whose arguments are
-        /// constants. Each run of the call then gives the same object. The type has no mutable field and is not
-        /// [`TypeFlags::IDENTITY`]. Subtypes do not inherit the flag.
+        /// Permits compile-time constant folding of constructor calls with constant arguments, sharing a single instance across evaluations. Requires no mutable fields and no [`TypeFlags::IDENTITY`]; not inherited by subtypes.
         const FOLD_CONST = 1 << 3;
     }
 
@@ -86,7 +80,7 @@ bitflags::bitflags! {
     pub struct FieldFlags: u8 {
         /// Indicates that the field is mutable and can be modified after initialization.
         const MUTABLE = 1;
-        /// The field is private to the module that declares it. `p.x` finds it only in code of that module. See [`field_named`].
+        /// Restricts `p.x` field access to the declaring module. See [`field_named`].
         const PRIVATE = 1 << 1;
     }
 }
@@ -141,9 +135,8 @@ fn fields_of<'gc>(mc: &Mutation<'gc>, above: Option<Gc<'gc, StructType>>, own: V
 /// - `parent`: An unsealed struct type descriptor to inherit from, or `#f` for a base type.
 /// - `fields`: A list of symbols specifying direct field names added by this type.
 /// - `field_flags`: A list of fixnum bitmasks representing the [`FieldFlags`] for each direct field.
-/// - `flags`: A fixnum bitmask representing the declared [`TypeFlags`]. Inherits `IDENTITY` if `parent` is an identity type. Fails
-///   for [`TypeFlags::FOLD_CONST`] on a type that is `IDENTITY` or has a mutable field, its own or inherited.
-/// - `owner`: The token of the declaring module, or `#f`. See [`field_named`].
+/// - `flags`: Fixnum bitmask of [`TypeFlags`]. Inherits `IDENTITY` from `parent`. Rejects [`TypeFlags::FOLD_CONST`] if the type is `IDENTITY` or has any direct or inherited mutable field.
+/// - `owner`: Declaring module token, or `#f`. See [`field_named`].
 pub fn make_type<'gc>(
     mc: &Mutation<'gc>,
     name: Value<'gc>,
@@ -160,8 +153,7 @@ pub fn make_type<'gc>(
     type_with(mc, name, parent, fields, field_flags, flags, owner)
 }
 
-/// Makes the types of an enum named `name`. `variants` holds each variant's name and the list of its field names. Returns the enum's type
-/// and the variants' types, in order. See [Enums](self#enums).
+/// Creates an enum base type `name` and its variant subtypes from `(variant_name, field_names)` pairs. Returns `(base, variants)` in declaration order. See [Enums](self#enums).
 pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'gc>, Value<'gc>)], fold: bool) -> Result<(Gc<'gc, StructType>, Vec<Gc<'gc, StructType>>), Fault> {
     let base = type_with(mc, name, Value::FALSE, Value::NULL, Value::NULL, TypeFlags::empty(), Value::FALSE)?;
     let pairs = Pairs::new(mc);
@@ -183,7 +175,7 @@ pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'
     Ok((base, made))
 }
 
-/// Returns the enum that `kind` is a variant of, and the position of `kind` among its variants. Returns `None` if `kind` is not a variant.
+/// Returns `(enum_type, variant_index)` if `kind` is an enum variant, or `None` otherwise.
 pub fn variant_of<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Option<(Gc<'gc, StructType>, usize)> {
     if !type_flags(mc, kind).contains(TypeFlags::VARIANT) {
         return None;
@@ -194,10 +186,9 @@ pub fn variant_of<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Option<
     Some((base, position))
 }
 
-/// Returns the position of `value`'s variant among the variants of the enum whose type is `kind`, as a fixnum. Returns `#f` if `value` is
-/// not an instance of one of those variants. This is the intrinsic `variant-index`.
+/// Returns `value`'s 0-based variant index (as a fixnum) within enum `kind`, or `#f` if `value` is not an instance of `kind` (implements `variant-index`).
 ///
-/// Fails with [`Fault::WrongType`] if `kind` is not an enum's type.
+/// Fails with [`Fault::WrongType`] if `kind` is not an enum base type.
 #[inline]
 pub fn variant_index<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, kind: Value<'gc>) -> Result<Value<'gc>, Fault> {
     let base = type_of(mc, kind)?;
@@ -212,13 +203,13 @@ pub fn variant_index<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, kind: Value<'gc
     }
 }
 
-/// Returns the variants' types of the enum whose type is `kind`, in order. Returns an empty list if `kind` is not an enum's type.
+/// Returns the variant types of enum `kind` in declaration order, or an empty vector if `kind` is not an enum.
 pub fn variants<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Vec<Gc<'gc, StructType>> {
     let Some(listed) = AnyVector::of(kind.variants(mc)) else { return Vec::new() };
     (0..listed.len(mc)).filter_map(|i| listed.get(mc, i)?.downcast::<StructType>(mc)).collect()
 }
 
-/// Implements [`make_type`] without its check of `flags`.
+/// Shared implementation of [`make_type`] and [`make_enum`] without rejecting [`TypeFlags::VARIANT`].
 fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fields: Value<'gc>, field_flags: Value<'gc>, mut flags: TypeFlags, owner: Value<'gc>) -> Result<Gc<'gc, StructType>, Fault> {
     Symbol::of(name).ok_or(Fault::WrongType)?;
     let parent = if parent == Value::FALSE {
@@ -242,21 +233,20 @@ fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fiel
             kind
         }
     };
-    // An instance that can change, or that is equal only to itself, has an identity. Its type cannot give that up.
+    // Mutable or identity-equality types have observable object identity and cannot be constant-folded.
     if flags.contains(TypeFlags::FOLD_CONST) && (flags.contains(TypeFlags::IDENTITY) || (0..kind.fields(mc) as usize).any(|index| is_mutable(mc, kind, index))) {
         return Err(Fault::WrongType);
     }
     Ok(kind)
 }
 
-/// Returns whether field index `index` of struct type `kind` is private. Reflection leaves such a field out.
+/// Returns `true` if field `index` of `kind` is private (excluded from reflection).
 #[inline]
 pub fn is_private<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> bool {
     field_flags(mc, kind, index).contains(FieldFlags::PRIVATE)
 }
 
-/// Returns the index of the field that is at position `position` among the fields of `kind` that are not private. Returns `None` if
-/// there are fewer such fields.
+/// Returns the field index of the `position`-th non-private field of `kind`, or `None` if out of bounds.
 #[inline]
 pub fn public_field<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, position: usize) -> Option<usize> {
     let mut left = position;
@@ -291,18 +281,16 @@ pub fn field_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, kind: Value<'gc>, in
     Ok(fields.get(index))
 }
 
-/// Returns the index of the field named `name` of the struct type `kind`, for `p.x`. Returns `None` if `kind` has no such field.
+/// Returns the index of the most-derived field named `name` on `kind` visible to module token `owner` (for `p.x`), or `None` if not found.
 ///
-/// `owner` is the token of the module whose code reads the field. A private field counts only if `owner` is the owner of the type
-/// that declares the field. A subtype can declare a field with the name of an inherited one. The newest field that counts is found.
+/// Private fields are visible only when `owner` matches the declaring type's owner.
 #[inline]
 pub fn field_named<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, name: Value<'gc>, owner: Value<'gc>) -> Option<usize> {
     let names = AnyVector::of(kind.names(mc))?;
     (0..names.len(mc)).rev().find(|&index| names.get(mc, index) == Some(name) && is_visible(mc, kind, index, owner))
 }
 
-/// Returns whether code of the module with the token `owner` sees the field at `index` of `kind`. A field that is not private is
-/// seen everywhere. A private field is seen only if `owner` is the owner of the type that declares the field.
+/// Returns `true` if field `index` of `kind` is public or declared by a type owned by `owner`.
 pub fn is_visible<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize, owner: Value<'gc>) -> bool {
     if !is_private(mc, kind, index) {
         return true;
@@ -310,7 +298,7 @@ pub fn is_visible<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usi
     owner != Value::FALSE && declaring(mc, kind, index).owner(mc) == owner
 }
 
-/// Returns the type that declares the field at `index` of `kind`: `kind` itself or one of its supertypes.
+/// Returns the type (`kind` or an ancestor) that declared field `index`.
 fn declaring<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> Gc<'gc, StructType> {
     let supertypes = kind.items(mc);
     for depth in 0..supertypes.len() {
