@@ -4829,3 +4829,95 @@ fn syntax_kept_by_a_transformer_does_not_bind_in_a_later_form() {
         (list (g1 'local) (g2 'other))";
     assert_eq!(eval(text), "(local top)");
 }
+
+#[test]
+fn a_field_predicate_checks_every_value_of_its_field() {
+    let caught = "(define (try thunk) (guard (e (#t (if (error-object? e) (list (error-object-message e) (error-object-irritants e)) e))) (thunk)))";
+    let user = "(struct user ([name string?] [age integer?] [nick (or/c string? none?) #:mutable] [tags (lambda (v) (list? v))] plain))";
+    // A value that its predicate accepts is stored. A field without a predicate takes any value.
+    assert_eq!(eval(&format!("{user} (struct->list (user \"ann\" 30 #none '(a) 'anything))")), "(\"ann\" 30 #none (a) anything)");
+    // The constructor, the mutator and `struct-copy` all refuse a value that the predicate refuses. The error names the type and the field.
+    let refused = format!("{caught} {user} (define u (user \"ann\" 30 #none '() 1))
+        (list (try (lambda () (user 5 30 #none '() 1)))
+              (try (lambda () (user \"bo\" 3.5 #none '() 1)))
+              (try (lambda () (user \"bo\" 3 #none 'x 1)))
+              (try (lambda () (set-user-nick! u 7)))
+              (try (lambda () (struct-copy user u [age \"old\"])))
+              (begin (set-user-nick! u \"annie\") (user-nick (struct-copy user u [age 31]))))");
+    let rejected = |field: &str, value: &str| format!("(\"user.{field}: value rejected by field predicate\" ({value}))");
+    assert_eq!(eval(&refused), format!("({} {} {} {} {} \"annie\")", rejected("name", "5"), rejected("age", "3.5"), rejected("tags", "x"), rejected("nick", "7"), rejected("age", "\"old\"")));
+    // A predicate is any procedure. It runs once per value, and an error that it raises is the error of the call.
+    let counted = format!("{caught} (define calls 0) (struct box1 ([v (lambda (v) (set! calls (+ calls 1)) (if (eq? v 'boom) (error \"mine\") (symbol? v)))]))
+        (list (box1-v (box1 'a)) (try (lambda () (box1 'boom))) (try (lambda () (box1 5))) calls)");
+    assert_eq!(eval(&counted), "(a (\"mine\" ()) (\"box1.v: value rejected by field predicate\" (5)) 3)");
+    // The predicate's expression runs once, when the struct is defined.
+    assert_eq!(eval("(define made 0) (define (make-check) (set! made (+ made 1)) integer?) (struct n ([v (make-check)])) (n 1) (n 2) made"), "1");
+    // A subtype's constructor checks the fields that it inherits, with the predicates of the supertype.
+    let derived = format!("{caught} (struct point ([x integer?] [y (lambda (v) (and (integer? v) (> v 0))) #:mutable])) (struct point3 point ([z number?]))
+        (define p (point3 1 2 3.5))
+        (list (struct->list p) (try (lambda () (point3 1 -2 3))) (try (lambda () (point3 'a 2 3))) (try (lambda () (point3 1 2 \"z\"))) (try (lambda () (set-point-y! p 0))))");
+    assert_eq!(eval(&derived), "((1 2 3.5) (\"point3.y: value rejected by field predicate\" (-2)) (\"point3.x: value rejected by field predicate\" (a)) (\"point3.z: value rejected by field predicate\" (\"z\")) (\"point.y: value rejected by field predicate\" (0)))");
+    // A variant's field takes a predicate too.
+    let shapes = format!("{caught} (enum Shape (Circle [r number?]) (Label [text string?] size) Empty)
+        (list (Shape:Circle-r (Shape:Circle 2)) (try (lambda () (Shape:Circle \"big\"))) (try (lambda () (Shape:Label 5 1))) (Shape:Label-size (Shape:Label \"hi\" 'any)))");
+    assert_eq!(eval(&shapes), "(2 (\"Shape:Circle.r: value rejected by field predicate\" (\"big\")) (\"Shape:Label.text: value rejected by field predicate\" (5)) any)");
+}
+
+#[test]
+fn a_field_with_a_predicate_is_assigned_by_its_mutator() {
+    // `(set! p.y v)` would skip the predicate, so it is refused, whether the compiler knows the struct's type or not. The mutator
+    // tests the value. A field without a predicate and a table are assigned as before.
+    let text = "(struct point (x [y integer? #:mutable] [z #:mutable]))
+                (define p (point 1 2 3))
+                (define t (make-table))
+                (define (assign q v) (set! q.y v) q.y)
+                (define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+                (set! p.z 30)
+                (set-point-y! p 20)
+                (list (kind (lambda () (assign p 9))) (kind (lambda () (set! p.y 9))) (assign t 'any) p.y p.z)";
+    assert_eq!(eval(text), "(checked-field checked-field any 20 30)");
+    // The option that folds constructor calls runs no predicate, so the two don't go together.
+    assert_eq!(error("(struct point ([x integer?]) #:fold-const)").0, BadSyntax);
+    assert_eq!(error("(struct point ([x integer? integer?]))"), (BadSyntax, "[x integer? integer?]"));
+    assert_eq!(error("(enum Shape (Circle [r number? #:mutable]))"), (BadSyntax, "[r number? #:mutable]"));
+}
+
+#[test]
+fn field_predicates_of_every_shape_test_alike() {
+    let caught = "(define (try thunk) (guard (e (#t (error-object-message e))) (thunk)))";
+    // Combinators inside combinators, a `lambda` with a variable of its own, a negation, and a subtype that inherits them.
+    let text = format!("{caught}
+        (struct item ([id (or/c string? (and/c integer? positive?))]
+                      [size (lambda (v) (let ((limit 100)) (and (integer? v) (< v limit))))]
+                      [tag (not/c (or/c string? null?))]))
+        (struct special item ([extra symbol?]))
+        (list (item-id (item \"a\" 5 'x)) (item-id (item 7 5 'x))
+              (try (lambda () (item -7 5 'x))) (try (lambda () (item 'sym 5 'x))) (try (lambda () (item 1 500 'x)))
+              (try (lambda () (item 1 5 \"s\"))) (try (lambda () (item 1 5 '())))
+              (special-extra (special 3 5 'x 'e))
+              (try (lambda () (special -3 5 'x 'e))) (try (lambda () (special 3 5000 'x 'e))) (try (lambda () (special 3 5 'x \"e\"))))");
+    let rejected = |field: &str| format!("\"{field}: value rejected by field predicate\"");
+    let expected = format!("(\"a\" 7 {} {} {} {} {} e {} {} {})", rejected("item.id"), rejected("item.id"), rejected("item.size"), rejected("item.tag"), rejected("item.tag"), rejected("special.id"), rejected("special.size"), rejected("special.extra"));
+    assert_eq!(eval(&text), expected);
+    // An argument that is a call runs once, when the struct is defined, and the combinator is then called as any procedure is.
+    let once = "(define made 0) (define (make-check) (set! made (+ made 1)) integer?) (struct n ([v (or/c (make-check) string?)])) (list (n-v (n 1)) (n-v (n \"s\")) made)";
+    assert_eq!(eval(once), "(1 \"s\" 1)");
+    // The constructor of a struct with much to test is one procedure that every call calls. Its name is still no variable to assign.
+    let large = "(struct item ([a (or/c string? (and/c integer? positive?))] [b (not/c (or/c string? null?))] [c (or/c symbol? keyword? char?)] [d (and/c integer? positive? even?)]))";
+    assert_eq!(eval(&format!("{large} (struct->list (item 5 'x #\\c 4))")), "(5 x #\\c 4)");
+    assert_eq!(error(&format!("{large} (set! item 5)")).0, Immutable);
+    assert_eq!(error("(struct point ([x integer?])) (set! point 5)").0, Immutable);
+}
+
+#[test]
+fn predicates_are_combined_with_procedures() {
+    assert_eq!(eval("(map (or/c string? symbol?) (list \"a\" 'b 5))"), "(#t #t #f)");
+    assert_eq!(eval("(map (or/c string? symbol? null? char?) (list \"a\" 'b '() #\\c 5))"), "(#t #t #t #t #f)");
+    assert_eq!(eval("(map (and/c integer? positive?) (list 5 -5 'a))"), "(#t #f #f)");
+    assert_eq!(eval("(map (and/c number? integer? positive? even?) (list 4 5 -4 2.5))"), "(#t #f #f #f)");
+    assert_eq!(eval("(map (not/c string?) (list \"a\" 5))"), "(#f #t)");
+    assert_eq!(eval("(list ((or/c string?) \"a\") ((and/c string?) 5))"), "(#t #f)");
+    // `or` of two predicates is the first one. A field predicate written that way gets a warning.
+    use module::WarningKind::CombinedPredicate;
+    assert_eq!(warnings_of("(struct user ([nick (or string? none?)] [age (and integer? positive?)] [name (or/c string? none?)]))"), [(CombinedPredicate, "(or string? none?)".to_string()), (CombinedPredicate, "(and integer? positive?)".to_string())]);
+}

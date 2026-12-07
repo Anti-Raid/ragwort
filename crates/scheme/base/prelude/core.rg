@@ -86,3 +86,19 @@
 (define struct->list (lambda (s) (rg/intr struct->list s)))
 (define struct-fields (lambda (type) (rg/intr struct-fields type)))
 (define struct-field-mutable? (lambda (type k) (rg/intr struct-field-mutable? type k)))
+
+; `(or/c pred ...)` returns a predicate that is true for a value if one of the predicates is. `(and/c pred ...)` is true if all are,
+; and `(not/c pred)` if `pred` is not. They are for the predicate of a struct field, such as `[nick (or/c string? none?)]`.
+(define or/c
+  (case-lambda
+    ((p) p)
+    ((p q) (lambda (v) (if (p v) #t (if (q v) #t #f))))
+    ((p q r) (lambda (v) (if (p v) #t (if (q v) #t (if (r v) #t #f)))))
+    ((p . more) (let ((rest (rg/req apply or/c more))) (lambda (v) (if (p v) #t (rest v)))))))
+(define and/c
+  (case-lambda
+    ((p) p)
+    ((p q) (lambda (v) (if (p v) (if (q v) #t #f) #f)))
+    ((p q r) (lambda (v) (if (p v) (if (q v) (if (r v) #t #f) #f) #f)))
+    ((p . more) (let ((rest (rg/req apply and/c more))) (lambda (v) (if (p v) (rest v) #f))))))
+(define not/c (lambda (p) (lambda (v) (if (p v) #f #t))))

@@ -8,11 +8,33 @@
 //! The second form makes a subtype of the struct `super`. Its instances have `super`'s fields
 //! followed by its own.
 //!
-//! A field is written as its name, or as `(name option ...)`. The field options are:
+//! A field is written as its name, or as `(name option ...)`, or with a [predicate](#field-predicates) after the name. The field
+//! options are:
 //!
 //! - `#:mutable`: the field can be set.
 //! - `#:private`: only the module that declares the struct sees the field by name. See
 //!   [Private fields](#private-fields).
+//!
+//! # Field predicates
+//!
+//! A field can have a predicate: `[name predicate option ...]`. The predicate is any expression that gives a procedure of one
+//! argument. It runs once, when the struct is defined.
+//!
+//! ```text
+//! (struct user ([name string?] [age integer?] [nick (or/c string? none?) #:mutable]))
+//! ```
+//!
+//! - Every value of the field is tested: by each constructor, by `struct-copy`, by the mutator, and by the constructor of a
+//!   subtype, in any module. A value that the predicate refuses raises an error such as
+//!   `user.age: value rejected by field predicate`, with the value.
+//! - `(set! u.nick v)` is refused for a field with a predicate, since it would skip the test. The mutator `set-user-nick!` tests.
+//! - A call of the constructor is still expanded where it is written. A predicate that is a type predicate of the prelude, such
+//!   as `integer?`, is tested in place. Any other predicate is called.
+//! - `or/c`, `and/c` and `not/c` combine predicates. A predicate written `(or string? none?)` is `string?` alone, and gets a
+//!   warning.
+//! - A struct with a field predicate cannot be `#:fold-const`.
+//!
+//! A field of an `enum` variant takes a predicate the same way: `(enum Shape (Circle [r number?]))`.
 //!
 //! The form only goes at a module's top level, as `require` and `provide` do. So every struct
 //! type exists before any code runs, and the compiler knows each one where it's used.
@@ -205,6 +227,7 @@
 use ragwort_front::module::{Field, ModuleError, StructDef};
 use ragwort_front::structs::{self, Declaration, Declared, Named, Supertype};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
+use ragwort_expander::Expand;
 use ragwort_front::Core;
 use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::string::chars;
@@ -215,19 +238,31 @@ use crate::expand::{Binding, Expander};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
+/// One of the procedures of the prelude that combine predicates. See [`Expander::combined_predicate`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    Or,
+    And,
+    Not,
+}
+
 /// A field declaration of a `struct` form.
-struct FieldSpec {
+pub(crate) struct FieldSpec {
     id: Stx,
     mutable: bool,
     private: bool,
+    /// The expression for the field's predicate, if the field has one.
+    pub(crate) check: Option<Stx>,
+    /// The predicate, if the expression names a core type predicate such as `integer?`.
+    predicate: Option<ragwort_vm::CoreIntrinsic>,
 }
 
 /// The parsed parts of a `struct` form. `constructors` holds the names of the extra constructors, and
 /// `flags` holds the flags that the options set.
-struct Form {
+pub(crate) struct Form {
     name: Stx,
     parent: Option<Stx>,
-    fields: Vec<FieldSpec>,
+    pub(crate) fields: Vec<FieldSpec>,
     constructors: Vec<Stx>,
     flags: TypeFlags,
 }
@@ -258,7 +293,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     /// Parses `form`, a `struct` form.
-    fn struct_form(&mut self, form: Stx) -> Result<Form, ExpandError> {
+    pub(crate) fn struct_form(&mut self, form: Stx) -> Result<Form, ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let items = self.proper(form)?;
         let mut rest = items[1..].iter().copied();
@@ -277,13 +312,21 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let mut fields = Vec::with_capacity(specs.len());
         for spec in specs {
             if self.is_id(spec) {
-                fields.push(FieldSpec { id: spec, mutable: false, private: false });
+                fields.push(FieldSpec { id: spec, mutable: false, private: false, check: None, predicate: None });
                 continue;
             }
             let parts = self.proper(spec)?;
-            let mut options = parts.iter().copied();
+            let mut options = parts.iter().copied().peekable();
             let Some(id) = options.next().filter(|&id| self.is_id(id)) else { return Err(self.error(BAD, spec)) };
-            let mut field = FieldSpec { id, mutable: false, private: false };
+            let mut field = FieldSpec { id, mutable: false, private: false, check: None, predicate: None };
+            // What follows the name is the predicate, unless it is an option.
+            if let Some(&check) = options.peek()
+                && self.keyword_name(check).is_none()
+            {
+                options.next();
+                let check = self.combined_predicate(check)?;
+                (field.check, field.predicate) = (Some(check), self.field_predicate(check)?);
+            }
             for option in options {
                 match self.keyword_name(option).as_deref() {
                     Some("mutable") => field.mutable = true,
@@ -344,7 +387,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             name: self.symbol_and_span(form.name),
             span: self.engine.tree.span(whole),
             parent: form.parent.map(|parent| self.symbol_and_span(parent)),
-            fields: form.fields.iter().map(|field| Declaration { name: self.symbol_and_span(field.id).0, mutable: field.mutable, private: field.private }).collect(),
+            fields: form.fields.iter().map(|field| Declaration { name: self.symbol_and_span(field.id).0, mutable: field.mutable, private: field.private, checked: field.check.is_some(), predicate: field.predicate }).collect(),
             flags: form.flags,
             constructors: form.constructors.iter().map(|&id| self.symbol_and_span(id)).collect(),
         }
@@ -361,8 +404,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// The compiler plans the declaration: it creates the type and lists the bindings. This method does the two steps that depend on scopes:
     /// - It resolves the supertype's identifier.
     /// - It defines each binding as an identifier with the scopes of the struct's name. A `struct` form written by a macro therefore keeps its bindings private to that macro.
-    pub(crate) fn declare_struct(&mut self, form: Stx, index: u32) -> Result<Declared, ExpandError> {
-        let parts = self.struct_form(form)?;
+    ///
+    /// Also returns the form's field predicates, for [`Expander::lower_struct`]: the index of the type (0), the index of the field among
+    /// all fields of the type, and the predicate's expression.
+    ///
+    /// `parts` is the form as [`Expander::struct_form`] parsed it. The caller has made a definition of each predicate that is no
+    /// identifier, and put the definition's name in its place. See `Expander::hidden_predicate`.
+    pub(crate) fn declare_struct(&mut self, parts: Form, form: Stx, index: u32) -> Result<(Declared, Vec<(usize, u32, Stx)>), ExpandError> {
         let parent = match parts.parent {
             None => None,
             Some(id) => match self.struct_info(id)? {
@@ -370,6 +418,14 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 None => return Err(self.error(ExpandErrorKind::BadSyntax, id)),
             },
         };
+        let inherited = parent.as_ref().map_or(0, |parent| parent.fields.len());
+        let mut predicates = Vec::new();
+        for (position, field) in parts.fields.iter().enumerate() {
+            if let Some(check) = field.check {
+                let at = u32::try_from(inherited + position).map_err(|_| self.error(OutOfMemory, form))?;
+                predicates.push((0, at, check));
+            }
+        }
         let owner = self.engine.module.owner(self.engine.mc)?;
         let planned = self.struct_item(&parts, form).plan(self.engine.mc, parent, owner).map_err(|error| match (error, parts.parent) {
             (ModuleError::Supertype, Some(id)) => self.error(ExpandErrorKind::BadSyntax, id),
@@ -384,7 +440,140 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             };
             slots.push(self.define_top(id, index)?);
         }
-        Ok(planned.declare(&mut self.engine.module, slots))
+        Ok((planned.declare(&mut self.engine.module, slots), predicates))
+    }
+
+    /// Returns the predicate expression `check` as a `lambda`, if it is a use of `or/c`, `and/c` or `not/c` of the prelude.
+    /// Otherwise returns `check`. The `lambda` tests as the call's result does, and the compiler sees into it:
+    ///
+    /// ```text
+    /// (or/c string? (and/c integer? positive?))
+    ///   =>   (lambda (v) (if (string? v) #t (if (if (integer? v) (if (positive? v) #t #f) #f) #t #f)))
+    /// ```
+    ///
+    /// An argument is a name, a `lambda`, or another use of the three. With any other argument `check` is returned as it is, since
+    /// the argument must run once and not at every test.
+    pub(crate) fn combined_predicate(&mut self, check: Stx) -> Result<Stx, ExpandError> {
+        if self.combinator(check)?.is_none() {
+            return Ok(check);
+        }
+        enum Task {
+            Visit(Stx),
+            Build(Combinator, usize),
+        }
+        let value = self.introduce("v", check)?;
+        let (yes, no) = (self.value(Value::TRUE, check)?, self.value(Value::FALSE, check)?);
+        let mut todo = vec![Task::Visit(check)];
+        // The test of each part that is done, as an expression of `value`.
+        let mut tests: Vec<Stx> = Vec::new();
+        while let Some(task) = todo.pop() {
+            match task {
+                Task::Visit(part) => match self.combinator(part)? {
+                    Some((combinator, predicates)) => {
+                        todo.push(Task::Build(combinator, predicates.len()));
+                        todo.extend(predicates.into_iter().rev().map(Task::Visit));
+                    }
+                    None => {
+                        if !self.is_id(part) && !self.is_lambda(part)? {
+                            return Ok(check);
+                        }
+                        tests.push(self.list(&[part, value], check)?);
+                    }
+                },
+                Task::Build(combinator, count) => {
+                    let parts = tests.split_off(tests.len() - count);
+                    let mut body = if combinator == Combinator::And {
+                        yes
+                    } else {
+                        no
+                    };
+                    for test in parts.into_iter().rev() {
+                        let (then, other) = match combinator {
+                            Combinator::Or => (yes, body),
+                            Combinator::And => (body, no),
+                            Combinator::Not => (no, yes),
+                        };
+                        body = self.build(check, "if", &[&[test, then, other]])?;
+                    }
+                    tests.push(body);
+                }
+            }
+        }
+        let body = tests.pop().expect("the form's test is built last");
+        let formals = self.list(&[value], check)?;
+        self.build(check, "lambda", &[&[formals, body]])
+    }
+
+    /// Returns the combinator and the arguments of `stx`, if `stx` is a use of `or/c`, `and/c` or `not/c` of the prelude with at
+    /// least one argument, and one only for `not/c`.
+    fn combinator(&mut self, stx: Stx) -> Result<Option<(Combinator, Vec<Stx>)>, ExpandError> {
+        let Some(head) = self.engine.tree.first(stx)? else { return Ok(None) };
+        if !self.is_id(head) {
+            return Ok(None);
+        }
+        let Binding::Import(import) = self.resolve(head)? else { return Ok(None) };
+        if !self.is_core(import) {
+            return Ok(None);
+        }
+        let combinator = match import.name {
+            "or/c" => Combinator::Or,
+            "and/c" => Combinator::And,
+            "not/c" => Combinator::Not,
+            _ => return Ok(None),
+        };
+        let View::List(items, None) = self.engine.tree.view(stx)? else { return Ok(None) };
+        let predicates = items[1..].to_vec();
+        if predicates.is_empty() || (combinator == Combinator::Not && predicates.len() != 1) {
+            return Ok(None);
+        }
+        Ok(Some((combinator, predicates)))
+    }
+
+    /// Returns whether `stx` is a `lambda` form.
+    fn is_lambda(&mut self, stx: Stx) -> Result<bool, ExpandError> {
+        let Some(head) = self.engine.tree.first(stx)? else { return Ok(false) };
+        if !self.is_id(head) {
+            return Ok(false);
+        }
+        Ok(matches!(self.resolve(head)?, Binding::Keyword(crate::expand::Keyword::Form(crate::expand::Form::Lambda))))
+    }
+
+    /// Returns the predicate expressions of the fields of `form`, an `enum` form, in the order of the form. A predicate written
+    /// with `or/c`, `and/c` or `not/c` is returned as [`Expander::combined_predicate`] rewrites it.
+    pub(crate) fn enum_predicates(&mut self, form: Stx) -> Result<Vec<Stx>, ExpandError> {
+        let mut found = Vec::new();
+        for &variant in self.proper(form)?.iter().skip(2) {
+            if self.is_id(variant) || self.keyword_name(variant).is_some() {
+                continue;
+            }
+            for &spec in self.proper(variant)?.iter().skip(1) {
+                if self.is_id(spec) {
+                    continue;
+                }
+                if let &[_, check] = self.proper(spec)?.as_slice() {
+                    found.push(self.combined_predicate(check)?);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Returns the core type predicate that the predicate expression `check` names, if it names one: an identifier that the module
+    /// imports, bound to a procedure that only applies such a predicate. Warns if `check` is written with `or` or `and`.
+    fn field_predicate(&mut self, check: Stx) -> Result<Option<ragwort_vm::CoreIntrinsic>, ExpandError> {
+        if self.is_id(check) {
+            return Ok(match self.resolve(check)? {
+                Binding::Import(import) => import.export.inline.as_ref().and_then(|inline| inline.as_type_predicate()),
+                _ => None,
+            });
+        }
+        if let Some(head) = self.engine.tree.first(check)?
+            && self.is_id(head)
+            && matches!(self.resolve(head)?, Binding::Keyword(crate::expand::Keyword::Macro(crate::expand::Macro::Or | crate::expand::Macro::And)))
+        {
+            self.engine.warn(ragwort_front::module::WarningKind::CombinedPredicate, check);
+        }
+        Ok(None)
     }
 
     /// Declares the bindings of `form`, an `enum` form that is the module's top-level form `index`. Also creates the enum's types and the
@@ -392,7 +581,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     ///
     /// Each binding is defined with the scopes of the name it is derived from: the enum's name for `Option?`, a variant's name for
     /// `Option:Some` and `Option:Some-value`.
-    pub(crate) fn declare_enum(&mut self, form: Stx, index: u32) -> Result<Declared, ExpandError> {
+    ///
+    /// A field of a variant is its name, or `[name predicate]`. Also returns the field predicates, as [`Expander::declare_struct`]
+    /// does. The type of variant `i` has the index `i + 1`.
+    ///
+    /// `checks` holds the field predicates in the order of the form, as [`Expander::enum_predicates`] lists them. The caller has put
+    /// a definition's name in the place of each one that is no identifier.
+    pub(crate) fn declare_enum(&mut self, form: Stx, index: u32, checks: &[Stx]) -> Result<(Declared, Vec<(usize, u32, Stx)>), ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let items = self.proper(form)?;
         let Some((&name, mut variants)) = items[1..].split_first().filter(|&(&name, _)| self.is_id(name)) else {
@@ -410,18 +605,37 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
         let mut names = Vec::with_capacity(variants.len());
         let mut declared = Vec::with_capacity(variants.len());
+        let mut predicates = Vec::new();
         for &variant in variants {
-            let (id, fields) = if self.is_id(variant) {
-                (variant, Vec::new())
+            let mut fields = Vec::new();
+            let id = if self.is_id(variant) {
+                variant
             } else {
                 let parts = self.proper(variant)?;
-                let Some((&id, fields)) = parts.split_first().filter(|&(&id, fields)| self.is_id(id) && fields.iter().all(|&field| self.is_id(field))) else {
-                    return Err(self.error(BAD, variant));
-                };
-                self.distinct(fields)?;
-                (id, fields.to_vec())
+                let Some((&id, specs)) = parts.split_first().filter(|&(&id, _)| self.is_id(id)) else { return Err(self.error(BAD, variant)) };
+                let mut ids = Vec::with_capacity(specs.len());
+                for &spec in specs {
+                    let mut field = Declaration { name: Value::VOID, mutable: false, private: false, checked: false, predicate: None };
+                    let name = if self.is_id(spec) {
+                        spec
+                    } else {
+                        let &[name, _] = self.proper(spec)?.as_slice() else { return Err(self.error(BAD, spec)) };
+                        if !self.is_id(name) {
+                            return Err(self.error(BAD, spec));
+                        }
+                        let Some(&check) = checks.get(predicates.len()) else { return Err(self.error(BAD, spec)) };
+                        let at = u32::try_from(fields.len()).map_err(|_| self.error(OutOfMemory, form))?;
+                        predicates.push((declared.len() + 1, at, check));
+                        (field.checked, field.predicate) = (true, self.field_predicate(check)?);
+                        name
+                    };
+                    field.name = self.symbol_and_span(name).0;
+                    ids.push(name);
+                    fields.push(field);
+                }
+                self.distinct(&ids)?;
+                id
             };
-            let fields = fields.iter().map(|&field| self.symbol_and_span(field).0).collect();
             declared.push(structs::Variant { name: self.symbol_and_span(id), fields });
             names.push(id);
         }
@@ -444,7 +658,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             slots.push(part_slots);
         }
-        Ok(planned.declare(&mut self.engine.module, slots))
+        Ok((planned.declare(&mut self.engine.module, slots), predicates))
     }
 
     /// Returns the instance of a variant without fields that the identifier `id` refers to, if it refers to one. Such a name is
@@ -469,9 +683,22 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(unit)
     }
 
-    /// Returns the code of a declared `struct` form. The code defines each of the form's variables.
-    pub(crate) fn lower_struct(&mut self, declared: Declared) -> Core<'gc> {
-        declared.define(&mut self.engine.module)
+    /// Returns the code of a declared `struct` or `enum` form. The code defines each of the form's variables. `predicates` are the
+    /// form's field predicates. Each is an expression that runs once, before the constructors are defined.
+    pub(crate) fn lower_struct(&mut self, declared: Declared, predicates: Vec<(usize, u32, Stx)>) -> Result<Core<'gc>, ExpandError> {
+        let mut code = Vec::with_capacity(predicates.len());
+        for (kind, field, check) in predicates {
+            let expanded = self.expand_now(check)?;
+            // A definition that `hidden_predicate` made is assigned by nothing, and neither is an import of a variable that its
+            // module does not assign.
+            let constant = match &expanded {
+                Core::Ref(ragwort_front::Place::Slot { slot, .. }) => self.hidden_predicates.contains(slot),
+                Core::Import(import) => !import.export.mutable,
+                _ => false,
+            };
+            code.push((kind, field, expanded, constant));
+        }
+        Ok(declared.define(self.engine.mc, &mut self.engine.module, code)?)
     }
 
     /// Returns the indices of the fields of `info` that the module's code sees: all but the private fields of types that other modules

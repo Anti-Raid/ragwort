@@ -217,3 +217,25 @@ fn compile_time_variables_are_shared_by_files_and_modules() {
     assert_eq!(module_in(&mut arena, "main", "(require all) (define-syntax m (lambda (stx) (datum->syntax stx (thrice 2)))) (list (m) plain)").unwrap().unwrap(), "(6 1)");
     assert_eq!(error(&mut arena, "(provide (for-syntax (nested)))"), (BadSyntax, "(nested)".into()));
 }
+
+#[test]
+fn a_subtype_in_another_module_checks_the_fields_it_inherits() {
+    let mut arena = arena();
+    module_in(&mut arena, "lib", "(provide (struct-out base)) (struct base ([id (lambda (v) (and (integer? v) (>= v 100)))] [name string?]))").unwrap().unwrap();
+    let text = "(require lib) (struct derived base ([extra symbol?]))
+                (define (try thunk) (guard (e (#t (error-object-message e))) (thunk)))
+                (list (base-id (derived 100 \"n\" 's)) (try (lambda () (derived 5 \"n\" 's))) (try (lambda () (derived 100 7 's))) (try (lambda () (derived 100 \"n\" 7))) (try (lambda () (base 1 \"n\"))))";
+    let rejected = |field: &str| format!("\"{field}: value rejected by field predicate\"");
+    assert_eq!(module_in(&mut arena, "main", text).unwrap().unwrap(), format!("(100 {} {} {} {})", rejected("derived.id"), rejected("derived.name"), rejected("derived.extra"), rejected("base.id")));
+}
+
+#[test]
+fn a_checked_field_of_another_module_is_assigned_by_its_mutator() {
+    let mut arena = arena();
+    let lib = "(provide make-entity set-entity-hp! entity-hp) (struct entity ([hp (lambda (v) (and (integer? v) (>= v 0))) #:mutable])) (define (make-entity) (entity 10))";
+    module_in(&mut arena, "lib", lib).unwrap().unwrap();
+    let text = "(require lib) (define e (make-entity))
+                (define (kind thunk) (guard (e (#t (if (error-object? e) (error-object-kind e) e))) (thunk)))
+                (list (kind (lambda () (set! e.hp 5))) (begin (set-entity-hp! e 7) e.hp) (kind (lambda () (set-entity-hp! e -1))) e.hp)";
+    assert_eq!(module_in(&mut arena, "main", text).unwrap().unwrap(), "(checked-field 7 error 7)");
+}

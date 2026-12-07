@@ -9,6 +9,7 @@
 use ragwort_front::steps::Step;
 use ragwort_front::{Arg, CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var, keyword};
 use ragwort_types::gc::Value;
+use ragwort_vm_core::CoreIntrinsic;
 use ragwort_types::symbol::Keyword;
 
 use crate::engine::Binding;
@@ -608,7 +609,7 @@ pub fn set_dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: St
         let [object, value] = <[Core<'gc>; 2]>::try_from(parts).expect("two parts");
         let position = this.position(stx);
         let target = reads(object, &fields, owner, position);
-        Ok(Step::Done(Core::Intrinsic(Prim::Core(ragwort_vm_core::CoreIntrinsic::DotSet), vec![target, Core::Quote(last), Core::Quote(owner), value], position)))
+        Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::DotSet), vec![target, Core::Quote(last), Core::Quote(owner), value], position)))
     })
 }
 
@@ -647,9 +648,12 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     };
     let Some(prim) = found.filter(|&prim| kinds.names(prim)) else { return Err(this.error(kinds.unknown(), name)) };
     // A compiler-only intrinsic is unknown to every source. A form that needs one builds its call itself.
-    if let Prim::Core(found) = prim
-        && found.is_compiler_only()
-    {
+    let hidden = match prim {
+        Prim::Core(found) => found.is_compiler_only(),
+        Prim::Intrinsic(found) => found.def().is_compiler_only(),
+        _ => false,
+    };
+    if hidden {
         return Err(this.error(ExpandErrorKind::UnknownIntrinsic, name));
     }
     // A reply intrinsic's arguments are laid out like a call's, so they cannot be spread.

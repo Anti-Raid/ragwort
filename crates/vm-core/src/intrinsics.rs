@@ -50,6 +50,9 @@ bitflags::bitflags! {
         /// Blame faults on the first argument (procedure, symbol, or `(symbol . ...)` pair) and strip it from irritants.
         /// Allowed on reply ops too; ignored by the compiler. See [`Operation::First`](crate::failure::Operation::First).
         const FOR_FIRST = 1 << 12;
+        /// Only code that the compiler or a front end generates calls the operation. No source can name it, so it can trust its
+        /// arguments. Allowed on reply ops too.
+        const COMPILER_ONLY = 1 << 13;
     }
 }
 
@@ -158,6 +161,12 @@ impl IntrinsicOp {
     #[inline]
     pub const fn runs_for_first(&self) -> bool {
         self.traits.contains(Traits::FOR_FIRST)
+    }
+
+    /// Returns whether no source can name the operation. See [`Traits::COMPILER_ONLY`].
+    #[inline]
+    pub const fn is_compiler_only(&self) -> bool {
+        self.traits.contains(Traits::COMPILER_ONLY)
     }
 
     /// Returns whether the flag `flag` holds. A reply operation has none.

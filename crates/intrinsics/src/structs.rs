@@ -46,6 +46,15 @@ impl StructsOps for CoreIntrinsic {
                 fields.set(mc, field, operands.get(3));
                 Value::VOID
             }
+            CoreIntrinsic::SetStructFieldCheck => {
+                let kind = ragwort_vm_core::structs::type_of(mc, operands.get(0))?;
+                ragwort_vm_core::structs::set_field_check(mc, kind, index(operands.get(1))?, operands.get(2))?;
+                made(mc, fuel, Value::VOID)
+            }
+            CoreIntrinsic::StructFieldCheck => {
+                let kind = ragwort_vm_core::structs::type_of(mc, operands.get(0))?;
+                ragwort_vm_core::structs::field_check(mc, kind, index(operands.get(1))?)
+            }
             _ => unreachable!("{self:?} isn't a struct procedure"),
         })
     }
@@ -71,9 +80,7 @@ impl StructsOps for CoreIntrinsic {
         if self == CoreIntrinsic::DotRef {
             return Ok(fields.get(field));
         }
-        if !ragwort_vm_core::structs::is_mutable(mc, kind, field) {
-            return Err(Fault::Immutable);
-        }
+        ragwort_vm_core::structs::dot_assignable(mc, kind, field)?;
         fields.set(mc, field, operands.get(3));
         Ok(Value::VOID)
     }

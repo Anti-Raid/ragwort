@@ -56,7 +56,7 @@ use ragwort_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_types::gc::{Gc, Mutation, ScratchVec, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::symbol::Symbol;
-use ragwort_types::vector::{AnyVector, Vectors};
+use ragwort_types::vector::{AnyVector, Vector, Vectors};
 
 use crate::Fault;
 use crate::objects::{Struct, StructFields, StructType, StructTypeFields};
@@ -82,6 +82,8 @@ bitflags::bitflags! {
         const MUTABLE = 1;
         /// Restricts `p.x` field access to the declaring module. See [`field_named`].
         const PRIVATE = 1 << 1;
+        /// The field is declared with a predicate. Its constructor and its mutator call the predicate before they write the field.
+        const CHECKED = 1 << 2;
     }
 }
 
@@ -155,13 +157,26 @@ pub fn make_type<'gc>(
 
 /// Creates an enum base type `name` and its variant subtypes from `(variant_name, field_names)` pairs. Returns `(base, variants)` in declaration order. See [Enums](self#enums).
 pub fn make_enum<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'gc>, Value<'gc>)], fold: bool) -> Result<(Gc<'gc, StructType>, Vec<Gc<'gc, StructType>>), Fault> {
+    let pairs = Pairs::new(mc);
+    let mut flagged = Vec::with_capacity(variants.len());
+    for &(variant, fields) in variants {
+        let count = pairs.list_len(fields).and_then(|count| usize::try_from(count).ok()).ok_or(Fault::WrongType)?;
+        flagged.push((variant, fields, pairs.list(&vec![Value::fixnum(0).expect("zero is a fixnum"); count])?));
+    }
+    make_enum_with(mc, name, &flagged, fold)
+}
+
+/// As [`make_enum`], with the [`FieldFlags`] of each variant's fields as a list of fixnums: `(variant_name, field_names, field_flags)`.
+/// A field of a variant is immutable, so the flags only say which fields have a predicate.
+pub fn make_enum_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, variants: &[(Value<'gc>, Value<'gc>, Value<'gc>)], fold: bool) -> Result<(Gc<'gc, StructType>, Vec<Gc<'gc, StructType>>), Fault> {
     let base = type_with(mc, name, Value::FALSE, Value::NULL, Value::NULL, TypeFlags::empty(), Value::FALSE)?;
     let pairs = Pairs::new(mc);
     let mut made = Vec::with_capacity(variants.len());
     let mut values = Vec::with_capacity(variants.len());
-    for (position, &(variant, fields)) in variants.iter().enumerate() {
-        let count = pairs.list_len(fields).and_then(|count| usize::try_from(count).ok()).ok_or(Fault::WrongType)?;
-        let immutable = pairs.list(&vec![Value::fixnum(0).expect("zero is a fixnum"); count])?;
+    for (position, &(variant, fields, immutable)) in variants.iter().enumerate() {
+        if pairs.elements(immutable).any(|flags| flags.as_fixnum().is_none_or(|bits| bits & i64::from(FieldFlags::MUTABLE.bits()) != 0)) {
+            return Err(Fault::WrongType);
+        }
         let mut flags = TypeFlags::SEALED | TypeFlags::VARIANT;
         flags.set(TypeFlags::FOLD_CONST, fold);
         let kind = type_with(mc, variant, Value::object(mc, base), fields, immutable, flags, Value::FALSE)?;
@@ -224,10 +239,10 @@ fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fiel
     flags |= above & TypeFlags::IDENTITY;
     let (names, field_flags, count) = fields_of(mc, parent, fields, field_flags)?;
     let kind = match parent {
-        None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, 0, Value::VOID)?,
+        None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, 0, Value::VOID)?,
         Some(parent) => {
             let above = parent.items(mc);
-            let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, above.len() + 1, Value::object(mc, parent))?;
+            let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, above.len() + 1, Value::object(mc, parent))?;
             let supertypes = kind.items(mc);
             (0..above.len()).for_each(|i| supertypes.set(mc, i, above.get(i)));
             kind
@@ -235,6 +250,10 @@ fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fiel
     };
     // Mutable or identity-equality types have observable object identity and cannot be constant-folded.
     if flags.contains(TypeFlags::FOLD_CONST) && (flags.contains(TypeFlags::IDENTITY) || (0..kind.fields(mc) as usize).any(|index| is_mutable(mc, kind, index))) {
+        return Err(Fault::WrongType);
+    }
+    // A constructor call that is folded runs no predicate.
+    if flags.contains(TypeFlags::FOLD_CONST) && (0..kind.fields(mc) as usize).any(|index| is_checked(mc, kind, index)) {
         return Err(Fault::WrongType);
     }
     Ok(kind)
@@ -268,6 +287,52 @@ pub fn is_mutable<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usi
     field_flags(mc, kind, index).contains(FieldFlags::MUTABLE)
 }
 
+/// Returns `true` if field index `index` of struct type `kind` is declared with a predicate.
+#[inline]
+pub fn is_checked<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> bool {
+    field_flags(mc, kind, index).contains(FieldFlags::CHECKED)
+}
+
+/// Checks that `(set! p.name v)` may write field `index` of `kind`. An immutable field refuses it. So does a field with a predicate:
+/// only its mutator calls the predicate, and this write would skip it.
+#[inline]
+pub fn dot_assignable<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> Result<(), Fault> {
+    let flags = field_flags(mc, kind, index);
+    if !flags.contains(FieldFlags::MUTABLE) {
+        return Err(Fault::Immutable);
+    }
+    if flags.contains(FieldFlags::CHECKED) {
+        return Err(Fault::CheckedField);
+    }
+    Ok(())
+}
+
+/// Sets the predicate of field `index`, which `kind` itself declares with one. The code of a `struct` form does this once, when it
+/// runs, before it defines the constructor.
+pub fn set_field_check<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize, predicate: Value<'gc>) -> Result<(), Fault> {
+    let count = kind.fields(mc) as usize;
+    if index >= count || !is_checked(mc, kind, index) || declaring(mc, kind, index) != kind {
+        return Err(Fault::WrongType);
+    }
+    let checks = match Vector::of(kind.checks(mc)) {
+        Some(checks) => checks,
+        None => {
+            let made = Vectors::new(mc).make(count, Value::FALSE)?;
+            kind.set_checks(mc, made.value(mc));
+            made
+        }
+    };
+    checks.items(mc).set(mc, index, predicate);
+    Ok(())
+}
+
+/// Returns the predicate of field `index` of `kind`, or `#f` if the field has none, or none yet. The type that declares the field
+/// holds it, so a subtype finds the predicates of the fields that it inherits.
+pub fn field_check<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> Value<'gc> {
+    let checks = AnyVector::of(declaring(mc, kind, index).checks(mc));
+    checks.and_then(|checks| checks.get(mc, index)).unwrap_or(Value::FALSE)
+}
+
 /// Reads field index `index` from struct instance `value`, validating that `value` is an instance of `kind`
 /// and that `index` is a valid field index for `kind` (implements runtime `struct-ref`).
 #[inline]
@@ -299,7 +364,7 @@ pub fn is_visible<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usi
 }
 
 /// Returns the type (`kind` or an ancestor) that declared field `index`.
-fn declaring<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> Gc<'gc, StructType> {
+pub fn declaring<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usize) -> Gc<'gc, StructType> {
     let supertypes = kind.items(mc);
     for depth in 0..supertypes.len() {
         if let Some(above) = supertypes.get(depth).downcast::<StructType>(mc)

@@ -322,7 +322,7 @@ impl Apply for CoreIntrinsic {
             CoreIntrinsic::VariantIndex => ragwort_vm_core::structs::variant_index(mc, operands.get(0), operands.get(1))?,
             CoreIntrinsic::StructRef => ragwort_vm_core::structs::field_of(mc, operands.get(0), operands.get(1), index(operands.get(2))?)?,
             CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField => ragwort_vm_core::structs::field(mc, operands.get(0), index(operands.get(1))?)?,
-            CoreIntrinsic::MakeStructType | CoreIntrinsic::MakeStruct | CoreIntrinsic::IsStruct | CoreIntrinsic::IsStructType | CoreIntrinsic::StructSet => {
+            CoreIntrinsic::MakeStructType | CoreIntrinsic::MakeStruct | CoreIntrinsic::IsStruct | CoreIntrinsic::IsStructType | CoreIntrinsic::StructSet | CoreIntrinsic::SetStructFieldCheck | CoreIntrinsic::StructFieldCheck => {
                 self.structs(mc, operands, fuel)?
             }
             CoreIntrinsic::DotRef | CoreIntrinsic::DotSet => self.dot(mc, operands, fuel)?,

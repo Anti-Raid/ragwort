@@ -1977,7 +1977,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let field = structs::field_named(mc, exact, name, owner)?;
                 let position = Value::fixnum(i64::try_from(field).ok()?)?;
                 let set = intrinsic == CoreIntrinsic::DotSet;
-                if set && !structs::is_mutable(mc, exact, field) {
+                // A field with a predicate is assigned by its mutator only, which checks the value.
+                if set && structs::dot_assignable(mc, exact, field).is_err() {
                     return None;
                 }
                 let (kind, at) = (self.quote(Value::object(mc, exact)), self.quote(position));

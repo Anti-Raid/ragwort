@@ -247,7 +247,8 @@ enum TopForm {
     Define(u32, Stx),
     /// A definition of a keyword procedure: the slot of its variable, and its `lambda` expression.
     DefineKeyword { procedure: u32, lambda: Stx },
-    Struct(Declared),
+    /// A `struct` or `enum` form, and its field predicates. See [`Expander::lower_struct`].
+    Struct(Declared, Vec<(usize, u32, Stx)>),
     Expr(Stx),
 }
 
@@ -266,6 +267,8 @@ pub struct Expander<'a, 'gc> {
     pub(crate) defining: Option<u32>,
     /// The local variables bound to the name of a value's kind, as by `(let ((kind (type-of x))) ...)`. See [`Expander::names_kind`].
     kinds: HashSet<Var>,
+    /// The slots of the definitions that [`Expander::hidden_predicate`] made. No code names them, so nothing assigns them.
+    pub(crate) hidden_predicates: HashSet<u32>,
     /// The names that the module requires only `for-syntax`, as the bits of their symbols. Run-time code can't use them.
     for_syntax: HashSet<u64>,
     /// The names that [`Expander::check_kind_names`] looks for.
@@ -357,7 +360,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             compares: [Named::new(mc, symbols, "eq?"), Named::new(mc, symbols, "eqv?"), Named::new(mc, symbols, "equal?")],
             members: [Named::new(mc, symbols, "memq"), Named::new(mc, symbols, "memv"), Named::new(mc, symbols, "member")],
         };
-        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), for_syntax: HashSet::new(), kind_names })
+        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), hidden_predicates: HashSet::new(), for_syntax: HashSet::new(), kind_names })
     }
 
     /// Returns the module's builder, which other front ends use to add to the same module.
@@ -413,19 +416,47 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Head::Provide(form) => self.provides.push(form),
                 Head::Begin(forms) => queue.extend(forms.into_iter().rev()),
                 Head::Struct(form) => {
+                    let mut parts = self.struct_form(form)?;
+                    for field in &mut parts.fields {
+                        if let Some(check) = field.check {
+                            field.check = Some(self.hidden_predicate(check, first, out)?);
+                        }
+                    }
                     let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
-                    let declared = self.declare_struct(form, index)?;
-                    out.push(Top(TopForm::Struct(declared)));
+                    let (declared, predicates) = self.declare_struct(parts, form, index)?;
+                    out.push(Top(TopForm::Struct(declared, predicates)));
                 }
                 Head::Enum(form) => {
+                    let mut checks = self.enum_predicates(form)?;
+                    for check in &mut checks {
+                        *check = self.hidden_predicate(*check, first, out)?;
+                    }
                     let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
-                    let declared = self.declare_enum(form, index)?;
-                    out.push(Top(TopForm::Struct(declared)));
+                    let (declared, predicates) = self.declare_enum(form, index, &checks)?;
+                    out.push(Top(TopForm::Struct(declared, predicates)));
                 }
                 Head::Expr(expr) => out.push(Top(TopForm::Expr(expr))),
             }
         }
         Ok(())
+    }
+
+    /// Returns the name to use for the field predicate `check`. A predicate that is an expression, such as a `lambda`, becomes a
+    /// definition of its own before the struct's form, and its name is returned. So the predicate is compiled as any procedure of the
+    /// module is, and the compiler can test a value in place where the constructor is called. An identifier is returned as it is.
+    fn hidden_predicate(&mut self, check: Stx, first: u32, out: &mut Vec<Top>) -> Result<Stx, ExpandError> {
+        if self.is_id(check) {
+            return Ok(check);
+        }
+        let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, check))?;
+        // A scope of its own keeps the name apart from every other one.
+        let scope = self.engine.tree.scopes.fresh()?;
+        let name = self.introduce("%field-predicate", check)?;
+        let name = self.engine.tree.with(name, scope, Op::Add)?;
+        let slot = self.define_top(name, index)?;
+        self.hidden_predicates.insert(slot);
+        out.push(Top(TopForm::Define(slot, check)));
+        Ok(name)
     }
 
     /// Runs `forms` during expansion: the forms of a `begin-for-syntax`, or one `define-for-syntax` form. A definition among them
@@ -666,7 +697,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 self.defining = None;
                 Ok(module::Form::Define(procedure, value?))
             }
-            TopForm::Struct(declared) => Ok(module::Form::Expr(self.lower_struct(declared))),
+            TopForm::Struct(declared, predicates) => Ok(module::Form::Expr(self.lower_struct(declared, predicates)?)),
             TopForm::Expr(expr) => self.expand_now(expr).map(module::Form::Expr),
         }
     }
@@ -883,7 +914,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     /// Returns whether `import` is a binding of scheme/core or scheme/list.
-    fn is_core(&self, import: module::Import<'gc>) -> bool {
+    pub(crate) fn is_core(&self, import: module::Import<'gc>) -> bool {
         let mc = self.engine.mc;
         let Some(name) = Symbol::of(import.module.name(mc)) else { return false };
         self.kind_names.modules.iter().any(|module| module.is(mc, name))

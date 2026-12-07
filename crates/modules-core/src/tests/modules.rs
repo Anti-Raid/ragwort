@@ -274,6 +274,36 @@ fn chains_of_tests_of_the_kind_jump_by_a_table() {
 }
 
 #[test]
+fn a_checked_constructor_call_tests_its_fields_in_place() {
+    let mut arena = arena();
+    // Predicates are tested where the constructor is called, with no call of a procedure: a combinator, a `lambda` with a
+    // variable of its own, and the predicate of a field that a subtype inherits.
+    let text = "(struct item ([id (or/c string? integer?)] [size (lambda (v) (let ((limit 100)) (if (integer? v) (< v limit) #f)))]))
+                (struct special item ([extra symbol?]))
+                (define (f a b c) (special a b c))";
+    let ops = closure_ops(&mut arena, "checked", text);
+    let call = ops.lines().last().unwrap();
+    assert_eq!((count(call, "Call"), count(call, "StructFieldCheck"), count(call, "MakeStruct")), (0, 0, 1), "{call}");
+    // The tests are copied to every call only up to the size that any procedure is copied at. A call of a constructor with more
+    // to test is a call of the one procedure that tests.
+    let text = "(struct item ([id (or/c string? (and/c integer? positive?))]
+                              [size (lambda (v) (let ((limit 100)) (and (integer? v) (< v limit))))]
+                              [tag (not/c (or/c string? null?))]
+                              [more (or/c symbol? keyword? char?)]))
+                (define (f a b c d) (item a b c d))";
+    let ops = closure_ops(&mut arena, "large", text);
+    let call = ops.lines().last().unwrap();
+    assert_eq!((count(call, "TailCall"), count(call, "MakeStruct"), count(call, "BranchCore1")), (1, 0, 0), "{call}");
+    // An assignment `(set! q.y v)` is one instruction. On a struct whose type the compiler knows, it is a plain write.
+    let text = "(struct point (x (y #:mutable))) (define (f q v) (set! q.y v)) (define (g v) (let ((p (point 1 2))) (set! p.y v) p))";
+    let ops = closure_ops(&mut arena, "assigned", text);
+    let mut closures = ops.lines().rev();
+    let (known, unknown) = (closures.next().unwrap(), closures.next().unwrap());
+    assert_eq!((count(unknown, "DotSetHinted"), count(unknown, "Jump")), (1, 0), "{unknown}");
+    assert_eq!((count(known, "DotSetHinted"), count(known, "StructSet")), (0, 1), "{known}");
+}
+
+#[test]
 fn chains_of_tests_of_small_fixnums_jump_by_a_table() {
     let mut arena = arena();
     let switch = closure_ops(&mut arena, "switch", "(define (pick n) (rg/switch n ['a] ['b] ['c] [else 'd]))");

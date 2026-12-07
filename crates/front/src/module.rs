@@ -211,6 +211,34 @@ pub struct Field {
     pub name: Box<str>,
     pub mutable: bool,
     pub private: bool,
+    /// Whether the field is declared with a predicate. A constructor of the type or of a subtype calls it before the field is written.
+    pub checked: bool,
+    /// The predicate, if it is a core type predicate such as `integer?`. Code then tests the value in place.
+    pub predicate: Option<CoreIntrinsic>,
+    /// The template of the predicate, if the predicate is a procedure with one. The constructor of a subtype copies it to test
+    /// the field in place. It is known once the struct's form is compiled. See [`ModuleBuilder::set_field_test`].
+    pub test: Option<Box<Inline>>,
+}
+
+/// A check that the template of a struct procedure runs before its operation. See [`Inline::of_checked_call`].
+#[derive(Clone, Debug)]
+pub struct Tested {
+    /// The parameter that holds the field's value.
+    pub param: u32,
+    pub by: Tester,
+    /// The message of the error for a value that the predicate refuses.
+    pub message: Box<str>,
+}
+
+/// How a template gets the predicate of a field.
+#[derive(Clone, Debug)]
+pub enum Tester {
+    /// A core type predicate. The template applies it in place.
+    Core(CoreIntrinsic),
+    /// A procedure whose own template is a test of its argument. The template holds a copy of that test. See [`Inline::as_test`].
+    Procedure(Inline),
+    /// The predicate that the struct type in slot `kind` keeps for field `index`. The template calls it.
+    Field { kind: u32, index: u32 },
 }
 
 /// The structural definition and capabilities of an exported struct type.
@@ -273,6 +301,9 @@ pub enum WarningKind {
     UncheckedMatch,
     /// A `case` on `(type-of x)` contains a datum that is not a valid `Kind` name.
     UnknownKind,
+    /// A field predicate is written with `or` or `and`, as in `[nick (or string? none?)]`. That is one of the predicates, since a
+    /// procedure is a true value. `or/c` and `and/c` combine predicates.
+    CombinedPredicate,
 }
 
 impl std::fmt::Display for WarningKind {
@@ -280,6 +311,7 @@ impl std::fmt::Display for WarningKind {
         formatter.write_str(match self {
             WarningKind::UnreachableClause => "unreachable match clause: an earlier clause already matches all values",
             WarningKind::CapitalizedVariable => "capitalized pattern variable matches all values (no unit variant of this name is in scope); use (var Name) to silence",
+            WarningKind::CombinedPredicate => "or/and of predicates is just one of them: use or/c or and/c",
             WarningKind::UnknownKind => "unknown type-of kind: this datum will never match",
             WarningKind::UncheckedMatch => "enum match is not exhaustiveness-checked because it mixes non-variant clauses; add a `_` clause or match only variants",
         })
@@ -623,6 +655,38 @@ enum Template {
     Call(Vec<Template>, u32),
 }
 
+impl Template {
+    /// Returns a copy of the template of a procedure with one parameter, for use inside another template. The parameter is
+    /// renamed to `param`, and the template's own variables are numbered from `first` on.
+    fn embedded(&self, param: u32, first: u32) -> Template {
+        fn all(parts: &[Template], param: u32, first: u32) -> Vec<Template> {
+            parts.iter().map(|part| part.embedded(param, first)).collect()
+        }
+        match self {
+            Self::Param(_) => Self::Param(param),
+            Self::Local(local) => Self::Local(local + first),
+            Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Slot(_) => self.clone(),
+            Self::Let(start, values, body) => Self::Let(start + first, all(values, param, first), Box::new(body.embedded(param, first))),
+            Self::Letrec(start, values, body) => Self::Letrec(start + first, all(values, param, first), Box::new(body.embedded(param, first))),
+            Self::Procedure(start, count, body) => Self::Procedure(start + first, *count, Box::new(body.embedded(param, first))),
+            Self::If(parts) => Self::If(Box::new([parts[0].embedded(param, first), parts[1].embedded(param, first), parts[2].embedded(param, first)])),
+            Self::Switch(parts) => Self::Switch(all(parts, param, first)),
+            Self::Guard(raised, traced, parts) => Self::Guard(raised + first, *traced, Box::new([parts[0].embedded(param, first), parts[1].embedded(param, first)])),
+            Self::Prim(prim, args, line) => Self::Prim(*prim, all(args, param, first), *line),
+            Self::Apply(prim, args, line) => Self::Apply(*prim, all(args, param, first), *line),
+            Self::Call(args, line) => Self::Call(all(args, param, first), *line),
+        }
+    }
+
+    fn of_operand(operand: &Operand) -> Template {
+        match *operand {
+            Operand::Param(param) => Template::Param(param),
+            Operand::Slot(slot) => Template::Slot(slot),
+            Operand::Index(index) => Template::Immediate(Value::fixnum(i64::from(index)).and_then(Value::immediate).expect("an index is a fixnum")),
+        }
+    }
+}
+
 /// Interns `name` as a symbol or keyword in the arena's symbol table (see [`Template::Symbol`]).
 pub(crate) fn interned<'gc>(mc: &Mutation<'gc>, name: &str, keyword: bool) -> Option<Value<'gc>> {
     let symbols = Symbols::of_arena(mc).ok()?;
@@ -792,15 +856,85 @@ impl Inline {
 
     /// Constructs an [`Inline`] template for a procedure with `params` parameters that delegates directly to `intrinsic` with `operands` (e.g. struct getters/setters/constructors).
     pub fn of_call(intrinsic: CoreIntrinsic, params: u32, operands: &[Operand]) -> Self {
-        fn operand(operand: &Operand) -> Template {
-            match *operand {
-                Operand::Param(param) => Template::Param(param),
-                Operand::Slot(slot) => Template::Slot(slot),
-                Operand::Index(index) => Template::Immediate(Value::fixnum(i64::from(index)).and_then(Value::immediate).expect("an index is a fixnum")),
-            }
-        }
-        let body = Template::Prim(Prim::Core(intrinsic), operands.iter().map(operand).collect(), 0);
+        let body = Template::Prim(Prim::Core(intrinsic), operands.iter().map(Template::of_operand).collect(), 0);
         Self::of_clauses(vec![InlineClause::new(params, 0, false, 0, Some(body))])
+    }
+
+    /// As [`Inline::of_call`], for a procedure that runs `tests` first. Each test raises an error if its predicate refuses the value:
+    ///
+    /// ```text
+    /// (let ((_ (if (integer? x) (void) (raise (make-error "point.x: ..." x)))) ...) (make-struct point x y))
+    /// ```
+    ///
+    /// `make_error` is the operation that makes the error object. Without it, the message is raised. Returns `None` if a message is
+    /// too long for a template, or the template is larger than [`MAX_INLINE`].
+    pub fn of_checked_call(intrinsic: CoreIntrinsic, params: u32, operands: &[Operand], tests: &[Tested], make_error: Option<ragwort_vm_core::IntrinsicRef>) -> Option<Self> {
+        let void = Template::Immediate(Value::VOID.immediate().expect("void is no object"));
+        let mut checks = Vec::with_capacity(tests.len());
+        // The first variables hold the results of the tests. The variables of a copied predicate follow.
+        let mut locals = u32::try_from(tests.len()).ok()?;
+        for test in tests {
+            if test.message.chars().count() > MAX_TEXT {
+                return None;
+            }
+            let value = Template::Param(test.param);
+            let passes = match &test.by {
+                Tester::Core(predicate) => Template::Prim(Prim::Core(*predicate), vec![value.clone()], 0),
+                Tester::Procedure(inline) => {
+                    let (body, own) = inline.as_test()?;
+                    let first = locals;
+                    locals = locals.checked_add(own)?;
+                    body.embedded(test.param, first)
+                }
+                &Tester::Field { kind, index } => {
+                    let predicate = Template::Prim(Prim::Core(CoreIntrinsic::StructFieldCheck), vec![Template::Slot(kind), Template::of_operand(&Operand::Index(index))], 0);
+                    Template::Call(vec![predicate, value.clone()], 0)
+                }
+            };
+            let message = Template::Text(test.message.clone());
+            let error = match make_error {
+                Some(make_error) => Template::Prim(Prim::Intrinsic(make_error), vec![message, value], 0),
+                None => message,
+            };
+            let raise = Template::Prim(Prim::Request(Request::Raise), vec![error], 0);
+            checks.push(Template::If(Box::new([passes, void.clone(), raise])));
+        }
+        let call = Template::Prim(Prim::Core(intrinsic), operands.iter().map(Template::of_operand).collect(), 0);
+        let body = Template::Let(0, checks, Box::new(call));
+        // A copy of the tests goes to every call. Past the size that any procedure is copied at, a call stays a call of the one
+        // procedure that tests.
+        if body.nodes() > MAX_INLINE {
+            return None;
+        }
+        Some(Self::of_clauses(vec![InlineClause::new(params, 0, false, locals, Some(body))]))
+    }
+
+    /// Returns the body of the procedure's template and the number of its variables, if the procedure takes one argument. A copy
+    /// of such a body tests a value where the procedure would be called. See [`Template::embedded`].
+    fn as_test(&self) -> Option<(&Template, u32)> {
+        let [clause] = &*self.clauses else { return None };
+        if clause.params != 1 || clause.optional != 0 || clause.rest {
+            return None;
+        }
+        Some((clause.body.as_ref()?, clause.locals))
+    }
+
+    /// Returns whether a copy of the procedure's template can stand for a call of it with one argument, in a template of the
+    /// module `own`: [`Inline::as_test`] holds, and the template reads no slot unless `own` says that it is this module's.
+    pub fn tests_in_place(&self, own: bool) -> bool {
+        self.as_test().is_some() && (own || self.slots.is_empty())
+    }
+
+    /// Returns the core type predicate that the procedure is, if it only applies one to its argument, as `integer?` of the prelude does.
+    pub fn as_type_predicate(&self) -> Option<CoreIntrinsic> {
+        let [clause] = &*self.clauses else { return None };
+        if clause.params != 1 || clause.optional != 0 || clause.rest {
+            return None;
+        }
+        match clause.body.as_ref()? {
+            Template::Prim(Prim::Core(predicate), operands, _) if predicate.is_type_predicate() && matches!(operands.as_slice(), [Template::Param(0)]) => Some(*predicate),
+            _ => None,
+        }
     }
 
     /// Returns the template with `clauses`.
@@ -1222,6 +1356,21 @@ impl Template {
         }
     }
 
+    /// Returns the number of nodes of the template.
+    fn nodes(&self) -> usize {
+        fn of(parts: &[Template]) -> usize {
+            parts.iter().map(Template::nodes).sum::<usize>()
+        }
+        1 + match self {
+            Self::Param(_) | Self::Local(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Slot(_) => 0,
+            Self::Let(_, values, body) | Self::Letrec(_, values, body) => of(values) + body.nodes(),
+            Self::Procedure(_, _, body) => body.nodes(),
+            Self::If(parts) => of(&parts[..]),
+            Self::Guard(_, _, parts) => of(&parts[..]),
+            Self::Switch(parts) | Self::Prim(_, parts, _) | Self::Apply(_, parts, _) | Self::Call(parts, _) => of(parts),
+        }
+    }
+
     /// Appends all module slot indices referenced by this template to `out`.
     fn slots(&self, out: &mut Vec<u32>) {
         match self {
@@ -1583,6 +1732,7 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         self.builder
     }
 
+
     /// Returns `(core_place, call_shape)` if `slot` is a keyword procedure of this module.
     pub(crate) fn keyword_core(&self, slot: u32) -> Option<(Place, &CallShape<'gc>)> {
         let (core, shape) = self.builder.keyword_def(slot)?;
@@ -1726,6 +1876,11 @@ pub struct ModuleBuilder<'gc> {
     /// Maps struct type descriptor slots to their type object and member slots, and maps constructor slots to their struct definitions.
     kinds: HashMap<u32, (Value<'gc>, Vec<(u32, Member)>)>,
     structs: HashMap<u32, StructDef>,
+    /// The slots of the bindings that struct and enum forms define. A program cannot assign them.
+    struct_slots: HashSet<u32>,
+    /// The code that names the predicate of a field, by the slot of the field's type and the field's index, where that code can run
+    /// at every test: a read of a variable that nothing assigns. See [`ModuleBuilder::set_field_code`].
+    field_codes: HashMap<(u32, usize), Core<'gc>>,
     /// Maps struct procedure slots to their inline templates and associated struct type objects.
     procedures: HashMap<u32, (Inline, Value<'gc>)>,
     /// Maps unit variant slots to their singleton instances.
@@ -1811,6 +1966,8 @@ impl<'gc> ModuleBuilder<'gc> {
             cores: HashMap::default(),
             kinds: HashMap::default(),
             structs: HashMap::default(),
+            struct_slots: HashSet::default(),
+            field_codes: HashMap::default(),
             procedures: HashMap::default(),
             units: HashMap::default(),
             enums: HashMap::default(),
@@ -2251,13 +2408,55 @@ impl<'gc> ModuleBuilder<'gc> {
 
     /// Registers struct type metadata: associates type descriptor slot `def.kind` with runtime object `kind` and member slots `members`, and associates constructor slot `constructor` with `def`.
     pub fn define_struct(&mut self, constructor: u32, def: StructDef, kind: Value<'gc>, members: Vec<(u32, Member)>) {
+        self.struct_slots.extend(members.iter().map(|&(slot, _)| slot));
         self.kinds.insert(def.kind, (kind, members));
         self.structs.insert(constructor, def);
+    }
+
+    /// Records the template of the predicate of field `index` of the struct with the constructor in `constructor`. A subtype
+    /// declared later, in this module or another, then tests the field in place. See [`Field::test`].
+    pub fn set_field_test(&mut self, constructor: u32, index: usize, test: Inline) {
+        if let Some(field) = self.structs.get_mut(&constructor).and_then(|def| def.fields.get_mut(index)) {
+            field.test = Some(Box::new(test));
+        }
+    }
+
+    /// Records `code`, which names the predicate of field `index` of the struct type in slot `holder`. The constructor of a subtype
+    /// in this module calls the predicate by it, so the compiler sees which procedure is called.
+    pub fn set_field_code(&mut self, holder: u32, index: usize, code: Core<'gc>) {
+        self.field_codes.insert((holder, index), code);
+    }
+
+    /// Returns the code that names the predicate of field `index` of the struct type `kind`, if a type of this module declares the
+    /// field and [`ModuleBuilder::set_field_code`] recorded it.
+    pub fn field_code(&self, mc: &Mutation<'gc>, kind: Value<'gc>, index: usize) -> Option<Core<'gc>> {
+        let declaring = Value::object(mc, ragwort_vm_core::structs::declaring(mc, ragwort_vm_core::structs::type_of(mc, kind).ok()?, index));
+        self.field_codes.get(&(self.constant_slot(declaring)?, index)).cloned()
+    }
+
+    /// Returns the template of the predicate of field `index` of the struct type `kind`, if a type of this module declares the
+    /// field and its form is compiled. The copy of a field that a type keeps of its supertype's is made earlier, and does not
+    /// have the template yet.
+    pub fn declared_field_test(&self, mc: &Mutation<'gc>, kind: Value<'gc>, index: usize) -> Option<Inline> {
+        let declaring = Value::object(mc, ragwort_vm_core::structs::declaring(mc, ragwort_vm_core::structs::type_of(mc, kind).ok()?, index));
+        let slot = self.constant_slot(declaring)?;
+        let def = self.structs.values().find(|def| def.kind == slot)?;
+        def.fields.get(index)?.test.as_deref().cloned()
+    }
+
+    /// Returns the template of the procedure that an earlier form defined in `slot`, if it has one and nothing assigns the slot.
+    pub fn inline_of(&self, slot: u32) -> Option<&Inline> {
+        self.inlines.get(&slot).filter(|_| !self.assigned.contains(&slot))
     }
 
     /// Registers `slot` as an accessor or constructor for struct type `kind` with inlining template `inline`.
     pub fn struct_procedure(&mut self, slot: u32, inline: Inline, kind: Value<'gc>) {
         self.procedures.insert(slot, (inline, kind));
+    }
+
+    /// Removes the template of the struct procedure in `slot`. A call of the procedure is then an ordinary call.
+    pub fn drop_struct_procedure(&mut self, slot: u32) {
+        self.procedures.remove(&slot);
     }
 
     /// Registers `unit` as the singleton instance of a unit variant in `slot`.
@@ -2333,7 +2532,7 @@ impl<'gc> ModuleBuilder<'gc> {
 
     /// Returns `true` if `slot` is mutable (not a keyword procedure or struct binding).
     fn assignable(&self, slot: u32) -> bool {
-        !(self.cores.contains_key(&slot) || self.procedures.contains_key(&slot) || self.kinds.contains_key(&slot) || self.units.contains_key(&slot))
+        !(self.cores.contains_key(&slot) || self.procedures.contains_key(&slot) || self.kinds.contains_key(&slot) || self.units.contains_key(&slot) || self.struct_slots.contains(&slot))
     }
 
     /// Declares bindings, requires, structs, enums, and pending provides for top-level form `form` (must run before [`ModuleBuilder::start`]).
@@ -2408,7 +2607,7 @@ impl<'gc> ModuleBuilder<'gc> {
             Item::Expr(core) => Form::Expr(core),
             Item::Struct(_) | Item::Enum(_) => {
                 let declared = self.declared.remove(&form).expect("a struct item is declared before it is compiled");
-                Form::Expr(declared.define(self))
+                Form::Expr(declared.define(mc, self, Vec::new())?)
             }
             Item::Define(name, span, value) => match self.binding(name) {
                 Some(Binding::Slot(slot)) => Form::Define(slot, value),

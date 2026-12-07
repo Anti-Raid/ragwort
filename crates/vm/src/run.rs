@@ -1122,8 +1122,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
             None => {
                 let token = hints.len().checked_sub(1 + usize::from(owner)).map(|at| hints.get(at)).ok_or(Fault::Malformed)?;
                 let field = structs::field_named(mc, kind, hints.get(slot + HINT_KEY), token).ok_or(Fault::NoField)?;
-                if set && !structs::is_mutable(mc, kind, field) {
-                    return Err(Fault::Immutable);
+                if set {
+                    structs::dot_assignable(mc, kind, field)?;
                 }
                 field
             }

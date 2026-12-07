@@ -1537,7 +1537,7 @@ fn a_description_builds_a_whole_module() {
                 name: (name(mc, symbols, "point"), span),
                 span,
                 parent: parent.map(|parent| (name(mc, symbols, parent), span)),
-                fields: vec![structs::Declaration { name: name(mc, symbols, "x"), mutable: false, private: false }, structs::Declaration { name: name(mc, symbols, "y"), mutable: true, private: false }],
+                fields: vec![structs::Declaration { name: name(mc, symbols, "x"), mutable: false, private: false, checked: false, predicate: None }, structs::Declaration { name: name(mc, symbols, "y"), mutable: true, private: false, checked: false, predicate: None }],
                 flags: ragwort_vm::structs::TypeFlags::empty(),
                 constructors: Vec::new(),
             }
@@ -1606,7 +1606,7 @@ fn an_enum_declares_its_type_and_its_variants() {
         fn option<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> structs::Enum<'gc> {
             let span = SyntaxSpan::default();
             let none = structs::Variant { name: (name(mc, symbols, "None"), span), fields: Vec::new() };
-            let some = structs::Variant { name: (name(mc, symbols, "Some"), span), fields: vec![name(mc, symbols, "value")] };
+            let some = structs::Variant { name: (name(mc, symbols, "Some"), span), fields: vec![structs::Declaration { name: name(mc, symbols, "value"), mutable: false, private: false, checked: false, predicate: None }] };
             structs::Enum { name: (name(mc, symbols, "Option"), span), span, variants: vec![none, some], fold: false }
         }
         let span = SyntaxSpan::default();

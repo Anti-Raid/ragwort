@@ -183,6 +183,12 @@ named! {
         /// instance `s` to `v`, validating `type` conformance and raising [`Fault::Immutable`](crate::Fault::Immutable) if the
         /// field is not mutable. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
         StructSet = ("struct-set!", takes(4, COMPILER_ONLY)),
+        /// `(set-struct-field-check! type k predicate)`: sets the predicate of field `k`, which `type` declares with one. The code
+        /// of a `struct` form calls it once for each such field.
+        SetStructFieldCheck = ("set-struct-field-check!", takes(3, COMPILER_ONLY)),
+        /// `(struct-field-check type k)`: returns the predicate of field `k` of `type`, or `#f`. A constructor of a subtype gets the
+        /// predicates of the fields that it inherits this way.
+        StructFieldCheck = ("struct-field-check", takes(2, REORDER | COMPILER_ONLY)),
         /// `(dot-ref v name owner)`: evaluates `v.name`. For tables, returns the entry for `name` or `#nil` if absent. For structs, returns field `name` (using module token `owner` to permit private field access; see [`crate::structs::field_named`]), failing with [`Fault::NoField`](crate::Fault::NoField) if absent. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
         DotRef = ("dot-ref", takes(3, REORDER | COMPILER_ONLY)),
         /// `(dot-set! v name owner value)`: sets `v.name` to `value` using the same lookup rules as `dot-ref`, inserting missing keys into tables and requiring mutable fields on structs. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
