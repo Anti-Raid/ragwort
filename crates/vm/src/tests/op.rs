@@ -737,7 +737,7 @@ fn structs_are_of_their_types_and_equal_by_their_fields_or_themselves() {
         for bad in [fix(4), fix(-1), Value::FALSE] {
             assert_eq!(run(mc, CoreIntrinsic::MakeStructType, &[symbol(mc, "bad"), Value::FALSE, names(mc, &[]), flags(mc, 0, false), bad]), Err(Fault::WrongType));
         }
-        assert_eq!(run(mc, CoreIntrinsic::MakeStructType, &[symbol(mc, "bad"), Value::FALSE, names(mc, &["x"]), pairs.list(&[fix(4)]).unwrap(), plain]), Err(Fault::WrongType));
+        assert_eq!(run(mc, CoreIntrinsic::MakeStructType, &[symbol(mc, "bad"), Value::FALSE, names(mc, &["x"]), pairs.list(&[fix(8)]).unwrap(), plain]), Err(Fault::WrongType));
 
     });
 }
