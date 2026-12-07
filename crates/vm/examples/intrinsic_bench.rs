@@ -6,7 +6,7 @@
 //! /usr/bin/time -l target/release/examples/intrinsic_bench value
 //! ```
 //!
-//! The variants are `none` (the loop alone), `core`, `value` and `reply`. Two more defer each call to the host, which answers it:
+//! The variants are `none` (the loop alone), `core`, `value` and `reply`. `type-of` and `void?` call those core intrinsics on the counter. Two more defer each call to the host, which answers it:
 //! `defer` answers in the same step, and `defer-step` in the next step, as an async host does.
 //!
 //! With the environment variable `SLICES` set, the run prints the number of times that it paused and the time that it took. A run
@@ -95,11 +95,13 @@ fn main() {
     let body: Vec<Op> = match variant.as_str() {
         "none" => vec![],
         "core" => vec![Op::CallCore2 { dst: 6, a: 1, b: 1, intrinsic: Eq }],
+        "type-of" => vec![Op::CallCore1 { dst: 6, a: 1, intrinsic: ragwort_vm::CoreIntrinsic::TypeOf }],
+        "void?" => vec![Op::CallCore1 { dst: 6, a: 1, intrinsic: ragwort_vm::CoreIntrinsic::IsVoid }],
         "value" => vec![Op::Intrinsic2 { dst: 6, a: 1, b: 1, index: 0 }],
         "reply" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 1 }, Op::LoadAcc { dst: 6 }],
         "defer" | "defer-step" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 2 }, Op::LoadAcc { dst: 6 }],
         _ => {
-            eprintln!("usage: intrinsic_bench none|core|value|reply|defer|defer-step");
+            eprintln!("usage: intrinsic_bench none|core|type-of|void?|value|reply|defer|defer-step");
             std::process::exit(2);
         }
     };

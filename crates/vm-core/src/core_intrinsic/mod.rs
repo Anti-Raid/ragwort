@@ -103,6 +103,11 @@ named! {
         IsNil = ("nil?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(none? x)`: returns `#t` if `x` is `#none`, and `#f` otherwise.
         IsNone = ("none?", takes(1, FOLD | DISCARD | PREDICATE)),
+        /// `(void? x)`: returns `#t` if `x` is the void value, and `#f` otherwise.
+        IsVoid = ("void?", takes(1, FOLD | DISCARD | PREDICATE)),
+        /// `(type-of x)`: returns the name of the kind of `x` as a symbol, such as `pair` or `string`. Every value has one kind. See
+        /// [`crate::kind::Kind`].
+        TypeOf = ("type-of", takes(1, FOLD | DISCARD | TRUTHY)),
         /// `(boolean? x)`: returns `#t` if `x` is a boolean (`#t` or `#f`), and `#f` otherwise.
         IsBoolean = ("boolean?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(keyword? x)`: returns `#t` if `x` is a keyword (e.g. `#:name`), and `#f` otherwise.
@@ -447,8 +452,8 @@ impl CoreIntrinsic {
     }
 
     /// The type predicates that hold for exactly one value, each paired with that value.
-    const fn singletons<'gc>() -> [(Self, Value<'gc>); 3] {
-        [(CoreIntrinsic::IsNull, Value::NULL), (CoreIntrinsic::IsNil, Value::NIL), (CoreIntrinsic::IsNone, Value::NONE)]
+    const fn singletons<'gc>() -> [(Self, Value<'gc>); 4] {
+        [(CoreIntrinsic::IsNull, Value::NULL), (CoreIntrinsic::IsNil, Value::NIL), (CoreIntrinsic::IsNone, Value::NONE), (CoreIntrinsic::IsVoid, Value::VOID)]
     }
 
     /// Returns the only value for which type predicate `self` holds, or `None` if `self` holds for

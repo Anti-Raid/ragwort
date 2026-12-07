@@ -35,6 +35,12 @@ macro_rules! handles {
         impl $name {
             fn view<'gc>($mc: &Mutation<'gc>, $value: gc::Value<'gc>) -> Option<$view> $find
 
+            /// Returns a handle of `value`, which the caller knows to be of this kind.
+            pub(crate) fn known<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Self, OutOfMemory> {
+                debug_assert!(Self::view(mc, value).is_some(), concat!("the value is a ", $noun));
+                Ok(Self(Handle::new(mc, value)?))
+            }
+
             /// Returns a handle of `value`, or `None` if `value` is of another kind.
             pub fn of<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Option<Self>, OutOfMemory> {
                 if Self::view(mc, value).is_none() {

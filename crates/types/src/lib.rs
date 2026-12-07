@@ -17,6 +17,7 @@ pub mod bytevector;
 pub mod constant;
 pub mod external;
 pub mod gc;
+pub mod kind;
 pub mod num;
 mod objects;
 pub mod pair;

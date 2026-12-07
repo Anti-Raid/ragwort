@@ -24,7 +24,8 @@ crate::gc::objects! {
     /// `strings` is the table of the interned strings, which it holds weakly. It is `None` until the first string object is made. See the string module.
     /// `used` is the number of slots of `strings` that have held a string since the array was made. A slot whose string has died still counts.
     /// `uniques` is the number of symbols that were made without being interned. Each of them has its count as its number.
-    pub(crate) struct Interned { seed: u64, table: Member<TableHead>, keywords: Member<TableHead>, shapes: Member<TableShape>, strings: Member<InternSlots>, used: u64, uniques: u64 }
+    /// `kept` is a value that the VM keeps with the table, such as the symbols that it returns often. It is void until the VM sets it.
+    pub(crate) struct Interned { seed: u64, table: Member<TableHead>, keywords: Member<TableHead>, shapes: Member<TableShape>, strings: Member<InternSlots>, used: u64, uniques: u64, kept: Value }
     /// The slots of the table of interned strings. A slot holds a weak reference to a string object in its lower half and the string's hash in its upper half.
     pub(crate) struct InternSlots {} items Tagged
     /// A keyword, `#:name`. `symbol` is the symbol with the same name.

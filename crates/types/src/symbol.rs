@@ -116,7 +116,7 @@ impl<'gc> Symbols<'gc> {
         }
         let table = GcTable::<WeakObjects<objects::Sym>>::new(mc)?;
         let keywords = GcTable::<WeakObjects<objects::Keyword>>::new(mc)?;
-        let symbols = Self(objects::Interned::new(mc, seed, Some(table.head()), Some(keywords.head()), None, None, 0, 0)?);
+        let symbols = Self(objects::Interned::new(mc, seed, Some(table.head()), Some(keywords.head()), None, None, 0, 0, Value::VOID)?);
         mc.interned().set(symbols.value(mc).to_bits());
         Ok(symbols)
     }
@@ -178,6 +178,18 @@ impl<'gc> Symbols<'gc> {
     #[inline]
     pub fn intern_str(self, strings: &Strings<'_, 'gc>, name: &str) -> Result<Symbol<'gc>, Error> {
         string::intern_str(strings, &self.interner(strings), name).map(Symbol)
+    }
+
+    /// Returns the value that the VM keeps with the table, or void if it has set none. The table holds it strongly. The VM keeps
+    /// the symbols that it returns often there, so that it does not look each one up by its name every time.
+    #[inline]
+    pub fn kept(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        self.0.kept(mc)
+    }
+
+    /// Sets the value that [`Symbols::kept`] returns.
+    pub fn set_kept(self, mc: &Mutation<'gc>, value: Value<'gc>) {
+        self.0.set_kept(mc, value);
     }
 
     /// Returns the number that the next symbol made by [`Symbols::unique`] gets. `gensym` puts it in the symbol's name.

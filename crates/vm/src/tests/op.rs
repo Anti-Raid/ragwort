@@ -538,10 +538,10 @@ fn run_group<'gc>(mc: &Mutation<'gc>, op: StructsGroup, args: &[Value<'gc>]) -> 
 #[test]
 fn predicates_that_hold_for_one_value_name_that_value() {
     let sole: Vec<CoreIntrinsic> = CoreIntrinsic::ALL.iter().copied().filter(|predicate| predicate.sole_value().is_some()).collect();
-    assert_eq!(sole, [CoreIntrinsic::IsNull, CoreIntrinsic::IsNil, CoreIntrinsic::IsNone]);
+    assert_eq!(sole, [CoreIntrinsic::IsNull, CoreIntrinsic::IsNil, CoreIntrinsic::IsNone, CoreIntrinsic::IsVoid]);
     let mut arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
-        let others = [Value::FALSE, Value::TRUE, Value::VOID, Value::fixnum(0).unwrap()];
+        let others = [Value::FALSE, Value::TRUE, Value::fixnum(0).unwrap()];
         for &predicate in &sole {
             let value = predicate.sole_value().unwrap();
             assert!(predicate.is_type_predicate() && predicate.is_pure_foldable(), "{predicate:?}");

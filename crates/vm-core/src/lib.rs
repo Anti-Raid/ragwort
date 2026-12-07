@@ -10,6 +10,7 @@ pub mod frame;
 pub mod image;
 pub mod core_intrinsic;
 pub mod keyword;
+pub mod kind;
 pub mod module;
 pub mod objects;
 pub mod op;

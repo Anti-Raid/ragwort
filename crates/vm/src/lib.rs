@@ -14,7 +14,7 @@ mod step;
 mod switch;
 mod wind;
 
-pub use ragwort_vm_core::{group, intrinsics, frame, image, module, objects, printer, simplify, structs, syntax_case};
+pub use ragwort_vm_core::{group, intrinsics, frame, image, kind, module, objects, printer, simplify, structs, syntax_case};
 use ragwort_vm_core::{equal, op};
 
 pub use ragwort_vm_core::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};

@@ -815,6 +815,30 @@ impl<'gc> Value<'gc> {
         }
     }
 
+    /// Returns what the value's word says the value is. It reads no object.
+    #[inline]
+    pub fn tagged(self) -> Tagged {
+        if self.word & 1 == 0 {
+            return Tagged::Fixnum;
+        }
+        if self.word & FLONUM == FLONUM {
+            return Tagged::Flonum;
+        }
+        match self.word & TAG {
+            OBJECT => Tagged::Object((self.word >> 16 & TYPE_BITS) as u16),
+            INLINE_STRING => Tagged::InlineString,
+            CURSOR => Tagged::Cursor,
+            // The tag of a constant is the only one left. A character is a constant with a mark in its id.
+            _ => {
+                if self.word >> 32 & CHAR != 0 {
+                    Tagged::Char
+                } else {
+                    Tagged::Constant
+                }
+            }
+        }
+    }
+
     /// Returns the value as an [`Immediate`], or `None` if it refers to an object.
     #[inline]
     pub fn immediate(self) -> Option<Immediate> {
@@ -824,6 +848,23 @@ impl<'gc> Value<'gc> {
             None
         }
     }
+}
+
+/// What a value's word says the value is. See [`Value::tagged`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tagged {
+    Fixnum,
+    /// A flonum that is held in the word. A boxed flonum is an object of type 0.
+    Flonum,
+    Char,
+    /// One of the constants, such as `#t` or the empty list.
+    Constant,
+    /// A short string that is held in the word.
+    InlineString,
+    /// A string cursor.
+    Cursor,
+    /// An object, with its type number.
+    Object(u16),
 }
 
 /// A value that refers to no object, such as a fixnum, an inline flonum or `#t`. It has no

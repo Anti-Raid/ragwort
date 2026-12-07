@@ -43,7 +43,9 @@ fn one_symbol_per_name() {
             let name = first.name(mc);
             assert!(is_flat(&h, name));
             assert_eq!(display(&h, name).to_string(), text);
-            assert_eq!(first.hash(mc), hash_str(text, symbols.seed(mc)));
+            // An interned symbol stores the hash of its name without the top bit, which marks a symbol that is not interned.
+            assert_eq!(first.hash(mc), hash_str(text, symbols.seed(mc)) & !(1 << 63));
+            assert!(first.is_interned(mc));
             assert_eq!(Symbol::of(first.value(mc)), Some(first));
             assert_eq!(h.string(first.value(mc)), None);
             assert_eq!(Symbol::of(name.value()), None);

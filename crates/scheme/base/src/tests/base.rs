@@ -993,6 +993,38 @@ fn structs_equal_only_to_themselves() {
 }
 
 #[test]
+fn type_of_names_the_kind_of_a_value() {
+    let plain = "(map type-of (list #t #f '() #nil #none (void) 1 1.5 (expt 2 100) 1/2 #\\a \"s\" \"a string that is too long for a value word\" 'a (gensym) '#:k))";
+    assert_eq!(eval(plain), "(boolean boolean null nil none void number number number number char string string symbol symbol keyword)");
+    let held = "(struct point (x))
+                (map type-of (list '(1) (vector 1) (make-bytevector 1 0) (make-table) (box 1) car (lambda (x) x) (call/cc (lambda (k) k)) (make-coroutine car)
+                                   (point 1) struct:point (string-cursor-start \"abc\") (guard (e (#t e)) (car 5)) (default-continuation-prompt-tag)
+                                   (make-continuation-prompt-tag)))";
+    assert_eq!(eval(held), "(pair vector bytevector table box procedure procedure procedure coroutine struct struct-type string-cursor error prompt-tag prompt-tag)");
+    // The name is a symbol, so a `case` chooses by it. A call with a constant argument is a constant.
+    assert_eq!(eval("(define (f x) (case (type-of x) [(pair null) 'list] [(number) 'number] [else 'other])) (list (f '(1)) (f '()) (f 5) (f \"s\") (eq? (type-of 1) 'number))"), "(list list number other #t)");
+}
+
+#[test]
+fn core_has_small_helpers() {
+    assert_eq!(eval("(list (void? (void)) (void? #f) (void? '()) (identity 5) ((const 7)) ((const 7) 1 2 3))"), "(#t #f #f 5 7 7)");
+    assert_eq!(eval("(list ((negate odd?) 3) ((negate odd?) 4) ((negate <) 1 2 3) ((negate (lambda () #f))))"), "(#f #t #f #t)");
+    // `void?` is a test of one value, like `null?`. A test with `eq?` is the same test.
+    let tested = "(define (f x) (if (void? x) (list x (pair? x) (void? x)) (list 'no (void? x))))
+                  (define (g x) (if (eq? x (void)) 'void 'other))
+                  (list (f (void)) (f 1) (g (void)) (g '()) (void? (if #f #f)))";
+    assert_eq!(eval(tested), "((#<void> #f #t) (no #f) void other #t)");
+    // The order of keywords is the order that `keyword-apply` wants.
+    let ordered = "(define (f #:a a #:b b) (list a b))
+                   (list (keyword<? '#:a '#:b) (keyword<? '#:b '#:a) (keyword<? '#:a '#:a) (keyword<? '#:a '#:ab '#:b) (keyword<? '#:a '#:c '#:b)
+                         (keyword-apply f '(#:a #:b) '(1 2) '()))";
+    assert_eq!(eval(ordered), "(#t #f #f #t #f (1 2))");
+    assert_eq!(eval("(guard (e (#t (error-object-kind e))) (keyword<? '#:a 'b))"), "wrong-type");
+    // A composition of thunks is called with no arguments.
+    assert_eq!(eval("(list ((compose (lambda (x) (+ x 1)) (lambda () 41))) ((compose car list) 1 2) ((compose (lambda (a b) (+ a b)) (lambda () (values 1 2)))))"), "(42 1 3)");
+}
+
+#[test]
 fn gensym_makes_a_symbol_that_is_equal_only_to_itself() {
     let text = "(define a (gensym)) (define b (gensym)) (define c (gensym \"tmp\")) (define d (gensym 'tmp))
                 (define u (string->uninterned-symbol \"id\"))

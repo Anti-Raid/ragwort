@@ -15,6 +15,9 @@
 (define none? (lambda (x) (rg/intr none? x)))
 (define procedure? (lambda (x) (rg/intr procedure? x)))
 (define void (lambda args (rg/intr void)))
+(define void? (lambda (x) (rg/intr void? x)))
+; `(type-of x)` returns the kind of `x` as a symbol, such as `pair`, `string` or `procedure`. Every value has exactly one kind.
+(define type-of (lambda (x) (rg/intr type-of x)))
 (define box (lambda (x) (rg/intr box x)))
 (define box? (lambda (x) (rg/intr box? x)))
 (define unbox (lambda (b) (rg/intr unbox b)))
@@ -34,6 +37,7 @@
 (define compose
   (letrec ((two (lambda (f g)
                   (case-lambda
+                    (() (rg/req receive f g))
                     ((x) (rg/req receive f (lambda () (g x))))
                     (args (rg/req receive f (lambda () (rg/req apply g args)))))))
            (all (lambda (procedures)
@@ -45,7 +49,26 @@
       ((f) f)
       ((f g) (two f g))
       (procedures (all procedures)))))
+; `identity` returns its argument. `(const v)` returns a procedure that takes any arguments and returns `v`. `(negate f)` returns a
+; procedure that calls `f` with its arguments and returns `#t` if the result is false, and `#f` otherwise. They are as in Racket.
+(define identity (lambda (x) x))
+(define const (lambda (v) (lambda args v)))
+(define negate
+  (lambda (f)
+    (case-lambda
+      ((x) (rg/intr not (f x)))
+      (args (let ((result (rg/req apply f args))) (rg/intr not result))))))
 (define keyword? (lambda (x) (rg/intr keyword? x)))
+; `(keyword<? a b ...)` is true if each keyword comes before the next. That is the order that `keyword-apply` wants its keywords in:
+; by name, character by character.
+(define keyword<?
+  (letrec ((ordered (lambda (first others)
+                      (if (rg/intr null? others)
+                          #t
+                          (if (rg/intr string<? (rg/intr keyword->string first) (rg/intr keyword->string (rg/intr car others)))
+                              (ordered (rg/intr car others) (rg/intr cdr others))
+                              #f)))))
+    (lambda (first second . others) (ordered first (rg/intr cons second others)))))
 (define keyword->string (lambda (k) (rg/intr keyword->string k)))
 (define string->keyword (lambda (s) (rg/intr string->keyword s)))
 (define symbol? (lambda (x) (rg/intr symbol? x)))

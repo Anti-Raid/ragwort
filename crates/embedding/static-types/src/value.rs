@@ -4,6 +4,7 @@ use std::fmt;
 
 use ragwort_types::gc::{self, ForeignRoot, Mutation, OutOfMemory};
 use ragwort_types::num::{Nums, int};
+use ragwort_vm::kind::Kind;
 
 use crate::handle::{Bytevector, Coroutine, External, Keyword, Number, Other, Pair, Procedure, String, Struct, Symbol, Table, Vector};
 
@@ -81,36 +82,64 @@ pub enum Value {
 
 impl Value {
     /// Returns `value` as a static value. An object gets a handle, which can fail for lack of memory.
+    ///
+    /// The kind of the value is found once, from its word, and chooses the variant. So every kind costs the same here.
+    #[inline]
     pub fn from_gc<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Self, OutOfMemory> {
+        // A fixnum is the most common value, and one test of its word finds it. The rest is a function of its own, so that this
+        // test runs before any of that function's setup.
+        if let Some(integer) = value.as_fixnum() {
+            return Ok(Self::Integer(integer));
+        }
+        Self::of_kind(mc, value)
+    }
+
+    /// Returns `value`, which is no fixnum, as a static value.
+    fn of_kind<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Self, OutOfMemory> {
+        Ok(match Kind::of(value) {
+            Kind::Boolean => Self::Boolean(value == gc::Value::TRUE),
+            Kind::Null => Self::Null,
+            Kind::Nil => Self::Nil,
+            Kind::None => Self::None,
+            Kind::Void => Self::Void,
+            Kind::Number => return Self::number(mc, value),
+            Kind::Char => match value.as_char() {
+                Some(character) => Self::Char(character),
+                None => Self::Other(Other::known(mc, value)?),
+            },
+            Kind::String => Self::String(String::known(mc, value)?),
+            Kind::Symbol => Self::Symbol(Symbol::known(mc, value)?),
+            Kind::Keyword => Self::Keyword(Keyword::known(mc, value)?),
+            Kind::Bytevector => Self::Bytevector(Bytevector::known(mc, value)?),
+            Kind::Pair => Self::Pair(Pair::known(mc, value)?),
+            Kind::Vector => Self::Vector(Vector::known(mc, value)?),
+            Kind::Table => Self::Table(Table::known(mc, value)?),
+            Kind::Struct => Self::Struct(Struct::known(mc, value)?),
+            Kind::Procedure => Self::Procedure(Procedure::known(mc, value)?),
+            Kind::Coroutine => Self::Coroutine(Coroutine::known(mc, value)?),
+            Kind::External => Self::External(External::known(mc, value)?),
+            // The kinds that have no variant of their own.
+            Kind::Box
+            | Kind::StringCursor
+            | Kind::StringBuilder
+            | Kind::StringBuffer
+            | Kind::PromptTag
+            | Kind::Error
+            | Kind::Syntax
+            | Kind::StructType
+            | Kind::Weak
+            | Kind::EphemeronTable
+            | Kind::Object => Self::Other(Other::known(mc, value)?),
+        })
+    }
+
+    /// Returns the number `value` as a static value: an integer that fits in an `i64`, a flonum, or a handle of any other number.
+    fn number<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Self, OutOfMemory> {
         if let Some(integer) = value.as_fixnum() {
             return Ok(Self::Integer(integer));
         }
         if let Some(float) = value.as_flonum(mc) {
             return Ok(Self::Float(float));
-        }
-        if let Some(plain) = Self::plain(value) {
-            return Ok(plain);
-        }
-        if let Some(string) = String::of(mc, value)? {
-            return Ok(Self::String(string));
-        }
-        if let Some(pair) = Pair::of(mc, value)? {
-            return Ok(Self::Pair(pair));
-        }
-        if let Some(table) = Table::of(mc, value)? {
-            return Ok(Self::Table(table));
-        }
-        if let Some(procedure) = Procedure::of(mc, value)? {
-            return Ok(Self::Procedure(procedure));
-        }
-        if let Some(symbol) = Symbol::of(mc, value)? {
-            return Ok(Self::Symbol(symbol));
-        }
-        if let Some(vector) = Vector::of(mc, value)? {
-            return Ok(Self::Vector(vector));
-        }
-        if let Some(keyword) = Keyword::of(mc, value)? {
-            return Ok(Self::Keyword(keyword));
         }
         let nums = Nums::new(mc);
         if let Some(integer) = nums.integer(value)
@@ -118,41 +147,7 @@ impl Value {
         {
             return Ok(Self::Integer(small));
         }
-        if let Some(number) = Number::of(mc, value)? {
-            return Ok(Self::Number(number));
-        }
-        if let Some(bytevector) = Bytevector::of(mc, value)? {
-            return Ok(Self::Bytevector(bytevector));
-        }
-        if let Some(instance) = Struct::of(mc, value)? {
-            return Ok(Self::Struct(instance));
-        }
-        if let Some(coroutine) = Coroutine::of(mc, value)? {
-            return Ok(Self::Coroutine(coroutine));
-        }
-        if let Some(external) = External::of(mc, value)? {
-            return Ok(Self::External(external));
-        }
-        Ok(Self::Other(Other::of(mc, value)?.expect("any value has a handle")))
-    }
-
-    /// Returns `value` as plain data, if it is one of the constants or a character.
-    fn plain(value: gc::Value<'_>) -> Option<Self> {
-        if value == gc::Value::TRUE {
-            Some(Self::Boolean(true))
-        } else if value == gc::Value::FALSE {
-            Some(Self::Boolean(false))
-        } else if value == gc::Value::NULL {
-            Some(Self::Null)
-        } else if value == gc::Value::NIL {
-            Some(Self::Nil)
-        } else if value == gc::Value::NONE {
-            Some(Self::None)
-        } else if value == gc::Value::VOID {
-            Some(Self::Void)
-        } else {
-            value.as_char().map(Self::Char)
-        }
+        Ok(Self::Number(Number::known(mc, value)?))
     }
 
     /// Returns the value as a value of the arena. Fails if a handle is of an object of another arena. An integer or a flonum that does not

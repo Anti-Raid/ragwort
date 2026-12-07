@@ -295,6 +295,8 @@ impl Apply for CoreIntrinsic {
             CoreIntrinsic::Not => boolean(operands.get(0).is_false()),
             CoreIntrinsic::IsNil => boolean(operands.get(0) == Value::NIL),
             CoreIntrinsic::IsNone => boolean(operands.get(0) == Value::NONE),
+            CoreIntrinsic::IsVoid => boolean(operands.get(0) == Value::VOID),
+            CoreIntrinsic::TypeOf => ragwort_vm_core::kind::Kind::of(operands.get(0)).symbol(mc)?,
             CoreIntrinsic::IsBoolean => boolean(operands.get(0) == Value::TRUE || operands.get(0) == Value::FALSE),
             CoreIntrinsic::IsKeyword => boolean(Keyword::of(operands.get(0)).is_some()),
             CoreIntrinsic::IsSymbol => boolean(Symbol::of(operands.get(0)).is_some()),

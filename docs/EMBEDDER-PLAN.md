@@ -354,7 +354,8 @@ hosts! {
 ```
 
 - It expands to a `group!` declaration. The arity of each operation comes from its parameter list.
-- A function is impure unless it is declared `pure fn`. A pure function gets the trait flags that let the compiler fold, reorder or drop its calls.
+- A function is impure unless it is declared `pure fn`. A pure function gets the fold flag: the compiler runs a call with constant arguments when it compiles, and makes one call of two calls with the same arguments.
+- A pure function does not get the flag that lets the compiler drop or move a call. That flag is only for an operation that cannot fail. A typed host function can fail, on an argument of the wrong type at least. A call that is moved out of a `guard` fails where the guard does not see it: `symbol-interned?` did exactly that on 2026-12-07, with the flag set by mistake. A function that cannot fail declares so on its own, and only then gets the flag.
 - For the whole block: the `Library` static.
 - Arguments are unpacked with the conversions of step 3. A parameter of type `&T` reads an external reference.
 - A last parameter of type `MultiValue` takes the arguments that are left, and the function's arity says "this many or more". There is no other form for an argument that a call may leave out, and no keyword argument in the first version.
@@ -394,7 +395,7 @@ hosts! {
 
 - One declared group with one operation that means "call entry N", in a plain form and in a form with the flags of a pure function. The entry is the first argument.
 - A table of plain `fn`s that the crate fills when the program starts. It is host state of the runtime (step 4), so the runtime owns it and frees it. One function can serve many entries: it is called with the entry's number.
-- A wrapper procedure for each function, written by the crate as source and loaded as a module: `(define (send-message channel text) (rg/intr host-call entry channel text))`. The wrapper has the real parameters, so a call with a wrong number of arguments fails as for any procedure. A pure function's wrapper uses the pure form, so the compiler folds and merges its calls.
+- A wrapper procedure for each function, written by the crate as source and loaded as a module: `(define (send-message channel text) (rg/intr host-call entry channel text))`. The wrapper has the real parameters, so a call with a wrong number of arguments fails as for any procedure. A pure function's wrapper uses the pure form, which has the fold flag only (see step 5), so the compiler folds and merges its calls.
 - An error names the function, through step 0's flag. The entry in the first argument is a constant pair of the name and the number, such as `'(send-message . 17)`. The operation reads the number from it, so no call looks a function up by name.
 - The wrappers are compiled for each arena, unless the crate saves them once as an image.
 
