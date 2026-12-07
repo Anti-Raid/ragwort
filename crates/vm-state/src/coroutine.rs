@@ -236,6 +236,18 @@ pub fn unpark<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<(), Fault>
     Ok(())
 }
 
+/// Marks the running task `task` as abandoned: a machine that ran out of fuel is ending it, and only its `after` winders still
+/// run. It is in state [`CLOSING`], so it cannot yield. Its `body` field holds void, which no close stores there.
+pub fn abandon<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) {
+    set_state(mc, task, CLOSING);
+    task.set_body(mc, Value::VOID);
+}
+
+/// Returns whether `task` is being ended by [`abandon`].
+pub fn is_abandoned<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> bool {
+    state(mc, task) == CLOSING && task.body(mc) == Value::VOID
+}
+
 /// Makes `task`, which has ended and holds nothing, a pending coroutine again with the procedure `body`
 /// as its body.
 #[inline]

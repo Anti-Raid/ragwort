@@ -30,6 +30,9 @@ pub enum Outcome<'gc> {
     Raised(Value<'gc>),
     /// The root task yielded directly via `co/yield` (rather than an inner resumed coroutine). This is
     /// the list of the values it yielded. Can be resumed by calling `ragwort_vm::Machine::resume`.
+    ///
+    /// A coroutine that the host entered with `ragwort_vm::Machine::resume_coroutine` also ends its run this way when it yields. The
+    /// machine is finished then, and the host resumes the coroutine with the same call.
     Yielded(Value<'gc>),
     /// A host function returned [`Reply::Defer`](crate::Reply::Defer), suspending execution. Resumed by
     /// calling `ragwort_vm::Machine::reply` with the result or `ragwort_vm::Machine::raise` to raise an exception at the

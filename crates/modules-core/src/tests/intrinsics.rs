@@ -6,12 +6,20 @@ use super::*;
 
 ragwort_vm::group! {
     /// A group for the tests: `calc-twice` doubles a fixnum, `calc-call` calls a procedure with a value, `calc-raise` raises its
-    /// argument and `calc-wait` waits for the host.
+    /// argument, `calc-wait` waits for the host and `calc-yield` yields its arguments from the running coroutine.
+    ///
+    /// Two operations call a procedure and go on. `(calc-each f n)` calls `f` with each number below `n` and adds up the results.
+    /// `(calc-then f mode)` calls `f` with no arguments, and `mode` chooses the reply that it goes on with. See [`then_next`].
     enum Calc in "calc" calls calc, replies calc_reply {
         Twice = value("calc-twice", 1, FOLD | DISCARD),
         Call = reply("calc-call", 2),
         Raise = reply("calc-raise", 1),
         Wait = reply("calc-wait", 0),
+        Yield = reply("calc-yield", -1),
+        Each = reply("calc-each", 2),
+        EachNext = reply("calc-each-next", 2),
+        Then = reply("calc-then", 2),
+        ThenNext = reply("calc-then-next", -2),
     }
 }
 
@@ -26,8 +34,51 @@ fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'
         Calc::Call => Ok(Reply::Call(first, ragwort_types::pair::Pairs::new(cx.mc()).list(&[args.get(1).unwrap_or(Value::VOID)])?)),
         Calc::Raise => Ok(Reply::Raise(first)),
         Calc::Wait => Ok(Reply::Defer(Box::new(()))),
+        Calc::Yield => {
+            let values: Vec<Value<'gc>> = args.iter().collect();
+            Ok(Reply::Yield(ragwort_types::pair::Pairs::new(cx.mc()).list(&values)?))
+        }
+        Calc::Each => each(cx, first, args.get(1).unwrap_or(Value::VOID), 0, 0),
+        Calc::EachNext => {
+            // The state is the list `(f count next sum)`.
+            let state: Vec<Value<'gc>> = ragwort_types::pair::Pairs::new(cx.mc()).elements(first).collect();
+            let [procedure, count, next, sum] = state[..] else { return Err(Fault::Malformed) };
+            let result = args.get(1).and_then(Value::as_fixnum).ok_or(Fault::WrongType)?;
+            each(cx, procedure, count, next.as_fixnum().ok_or(Fault::Malformed)?, sum.as_fixnum().ok_or(Fault::Malformed)? + result)
+        }
+        Calc::Then => Ok(Reply::CallThen { procedure: first, args: Value::NULL, then: Calc::ThenNext as u16, state: args.get(1).unwrap_or(Value::VOID) }),
+        Calc::ThenNext => then_next(cx, first, args.after(1)),
         Calc::Twice => Err(Fault::Malformed),
     }
+}
+
+/// Calls `procedure` with `next` and goes on in `calc-each-next`, or replies with `sum` once `next` has reached `count`.
+fn each<'gc>(cx: &mut HostContext<'_, 'gc>, procedure: Value<'gc>, count: Value<'gc>, next: i64, sum: i64) -> Result<Reply<'gc>, Fault> {
+    let pairs = ragwort_types::pair::Pairs::new(cx.mc());
+    let number = Value::fixnum(next).ok_or(Fault::OutOfRange)?;
+    if next >= count.as_fixnum().ok_or(Fault::WrongType)? {
+        return Ok(Reply::Value(Value::fixnum(sum).ok_or(Fault::OutOfRange)?));
+    }
+    let state = pairs.list(&[procedure, count, Value::fixnum(next + 1).ok_or(Fault::OutOfRange)?, Value::fixnum(sum).ok_or(Fault::OutOfRange)?])?;
+    Ok(Reply::CallThen { procedure, args: pairs.list(&[number])?, then: Calc::EachNext as u16, state })
+}
+
+/// Goes on after the procedure of `calc-then` returned `results`. `mode` chooses the reply: 0 returns the list of the results, 1
+/// raises the first, 2 yields them, 3 calls the first as a procedure, 4 waits for the host, and 5 names an operation that the
+/// group does not have.
+fn then_next<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, mode: Value<'gc>, results: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    let values: Vec<Value<'gc>> = results.iter().collect();
+    let list = ragwort_types::pair::Pairs::new(cx.mc()).list(&values)?;
+    let first = results.get(0).unwrap_or(Value::VOID);
+    Ok(match mode.as_fixnum() {
+        Some(0) => Reply::Value(list),
+        Some(1) => Reply::Raise(first),
+        Some(2) => Reply::Yield(list),
+        Some(3) => Reply::Call(first, Value::NULL),
+        Some(4) => Reply::Defer(Box::new(())),
+        Some(5) => Reply::CallThen { procedure: first, args: Value::NULL, then: 999, state: Value::VOID },
+        _ => return Err(Fault::WrongType),
+    })
 }
 
 ragwort_vm::group! {
@@ -50,12 +101,18 @@ static CALC: Library = Library {
     implicit: &[],
     files: &[LibraryFile::scheme(
         "calc.rg",
-        "(provide twice call-with raise-it wait doubled)
+        "(provide twice call-with raise-it wait doubled yield0 yield1 yield3 yield1-then each then)
+         (define (each f n) (rg/intr calc-each f n))
+         (define (then f mode) (rg/intr calc-then f mode))
          (define (twice n) (rg/intr calc-twice n))
          (define (call-with f x) (rg/intr calc-call f x))
          (define (raise-it x) (rg/intr calc-raise x))
          (define (wait) (rg/intr calc-wait))
-         (define doubled (twice 21))",
+         (define doubled (twice 21))
+         (define (yield0) (rg/intr calc-yield))
+         (define (yield1 x) (rg/intr calc-yield x))
+         (define (yield3 a b c) (rg/intr calc-yield a b c))
+         (define (yield1-then x) (let ([got (rg/intr calc-yield x)]) (rg/intr cons 'got (rg/intr cons got '()))))",
     )],
     intrinsics: &[Calc::TABLE],
     printer: Some(&ragwort_printer_scheme::PRINTER),
@@ -64,7 +121,18 @@ static CALC: Library = Library {
 
 /// The libraries of the tests, built for machines with the groups `groups`.
 fn calc_libraries(groups: Groups) -> Result<Libraries, BuildError<crate::Located>> {
-    Libraries::build_with(&SchemeLoader, &[&CALC, scheme::library("scheme/number"), scheme::library("scheme/list")], 64 << 20, groups, ragwort_vm::Runs::boxed)
+    let libraries = [
+        &CALC,
+        scheme::library("scheme/number"),
+        scheme::library("scheme/list"),
+        scheme::library("scheme/coro"),
+        scheme::library("scheme/error"),
+        scheme::library("scheme/core"),
+        scheme::library("scheme/vector"),
+        scheme::library("scheme/dynamic-wind"),
+        scheme::library("scheme/cont"),
+    ];
+    Libraries::build_with(&SchemeLoader, &libraries, 64 << 20, groups, ragwort_vm::Runs::boxed)
 }
 
 /// What a program ended with: the written form of its value, a raised value, or a wait for the host.
@@ -117,6 +185,331 @@ fn a_library_calls_the_operations_of_its_groups() {
     assert_eq!(run_calc::<CalcOnly>(&libraries, "(require lib/calc) (wait)"), Ended::Waiting);
     // A machine with more groups after `calc` runs the same images.
     assert_eq!(run_calc::<CalcAndOther>(&libraries, "(require lib/calc) (twice 7)"), Ended::Done("14".into()));
+}
+
+#[test]
+fn a_reply_yields_from_the_running_coroutine() {
+    // One value, no value and three values go to the resumer. The values of each resume are the values of the call.
+    let values = "(define co (make-coroutine (lambda ()
+                    (let* ([a (yield1-then 1)] [b (call-with-values (lambda () (yield0)) list)])
+                      (yield3 'x 'y 'z)
+                      (list a b)))))
+                  (list (co/resume co)
+                        (call-with-values (lambda () (co/resume co 10)) list)
+                        (call-with-values (lambda () (co/resume co 20 30)) list)
+                        (co/resume co))";
+    assert_eq!(run_main(values), Ended::Done("(1 () (x y z) ((got 10) (20 30)))".into()));
+    // A yield in tail position: the value of the resume is the value that the coroutine returns.
+    assert_eq!(run_main("(define co (make-coroutine (lambda () (yield1 5)))) (list (co/resume co) (co/resume co 6))"), Ended::Done("(5 6)".into()));
+    // A value raised into the coroutine is raised at the call.
+    let raised = "(define co (make-coroutine (lambda () (guard (e (#t (list 'caught e))) (yield0) 'not-raised))))
+                  (co/resume co)
+                  (co/resume-error co 'boom)";
+    assert_eq!(run_main(raised), Ended::Done("(caught boom)".into()));
+    // Deep below the call, the frames do not fit a parked switch. The yield goes through the outer loop.
+    let deep = "(define (deep n) (if (= n 0) (yield1-then 'bottom) (car (list (deep (- n 1))))))
+                (define co (make-coroutine (lambda () (deep 200))))
+                (list (co/resume co) (co/resume co 'up))";
+    assert_eq!(run_main(deep), Ended::Done("(bottom (got up))".into()));
+    // Outside a coroutine, the call fails.
+    let outside = "(guard (e (#t (error-object-kind e))) (yield1 1))";
+    assert_eq!(run_main(outside), Ended::Done("no-coroutine".into()));
+}
+
+/// What the host does with a machine in one step of [`hosted`]. A number names an element of the list that the program ended with.
+#[derive(Clone, Copy)]
+enum Host {
+    /// Resumes the coroutine with fixnums.
+    Resume(usize, &'static [i64]),
+    /// Raises a fixnum in the coroutine.
+    Raise(usize, i64),
+    Close(usize),
+    /// Calls the procedure with no arguments, as a machine's own procedure.
+    Call(usize),
+    /// Answers a deferred call with a fixnum.
+    Reply(i64),
+    /// Answers a deferred call with the empty list.
+    ReplyNull,
+    /// Raises a fixnum at a deferred call.
+    Fail(i64),
+    Fuel(u64),
+    /// Ends the tasks of a run that ran out of fuel, with this much fuel.
+    Unwind(u64),
+}
+
+const HEAD: &str = "(require lib/calc scheme/number scheme/list scheme/coro scheme/error scheme/core scheme/vector scheme/dynamic-wind scheme/cont) ";
+
+/// Runs `text` after [`HEAD`] in a new machine for each form, and returns what the last form ended with.
+fn run_main(text: &str) -> Ended {
+    run_calc::<CalcOnly>(&calc_libraries(Groups::of::<CalcOnly>()).unwrap(), &format!("{HEAD}{text}"))
+}
+
+/// Runs the forms of `text` on one machine. The last form gives a list. Then takes `steps` on that machine, each in a step of the
+/// arena, and returns what each one ended with. With `collect`, a full collection runs before each step.
+fn hosted(text: &str, steps: &[Host], collect: bool) -> Vec<String> {
+    let libraries = calc_libraries(Groups::of::<CalcOnly>()).unwrap();
+    let text = format!("{HEAD}{text}");
+    let mut arena = Arena::new(1 << 24, 2);
+    let mut machine = arena.mutate(|mc| {
+        mc.set_root(0, libraries.start(mc).unwrap().value(mc));
+        let shelf = Shelf::of(mc, mc.root(0)).unwrap();
+        let session = SyntaxSession::new(mc, &text).unwrap();
+        let files = [&session];
+        let mut resolver = libraries.resolver(shelf, None);
+        let callable = Callable::new(Groups::of::<CalcOnly>(), &[Calc::TABLE]);
+        let source = Source { name: "main", callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
+        let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).unwrap();
+        let mut machine = Machine::empty(mc, Groups::of::<CalcOnly>(), MIN_SEGMENT).unwrap();
+        assert_eq!(machine.run(mc), Err(Fault::Finished));
+        for thunk in loaded.thunks {
+            machine.restart(mc, thunk, &[]).unwrap();
+            let mut outcome = machine.run(mc).unwrap();
+            while outcome == Outcome::Paused {
+                outcome = machine.run(mc).unwrap();
+            }
+            let Outcome::Done(value) = outcome else { panic!("a form did not finish: {outcome:?}") };
+            mc.set_root(1, value);
+        }
+        machine
+    });
+    let mut seen = Vec::new();
+    for &step in steps {
+        if collect {
+            arena.collect();
+        }
+        seen.push(arena.mutate(|mc| host_step(mc, &mut machine, step)));
+    }
+    seen
+}
+
+fn fix<'gc>(number: i64) -> Value<'gc> {
+    Value::fixnum(number).unwrap()
+}
+
+/// Returns element `index` of the list in root 1.
+fn element<'gc>(mc: &Mutation<'gc>, index: usize) -> Value<'gc> {
+    ragwort_types::pair::Pairs::new(mc).elements(mc.root(1)).nth(index).unwrap()
+}
+
+fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host) -> String {
+    let mut outcome = match step {
+        Host::Resume(index, args) => {
+            let args: Vec<Value<'gc>> = args.iter().map(|&number| fix(number)).collect();
+            machine.resume_coroutine(mc, element(mc, index), &args)
+        }
+        Host::Raise(index, raised) => machine.raise_in_coroutine(mc, element(mc, index), fix(raised)),
+        Host::Close(index) => machine.close_coroutine(mc, element(mc, index)),
+        Host::Call(index) => machine.restart(mc, element(mc, index), &[]).and_then(|()| machine.run(mc)),
+        Host::Reply(answer) => machine.reply(mc, fix(answer)),
+        Host::ReplyNull => machine.reply(mc, Value::NULL),
+        Host::Fail(raised) => machine.raise(mc, fix(raised)),
+        Host::Unwind(fuel) => machine.unwind(mc, fuel),
+        Host::Fuel(fuel) => {
+            machine.set_fuel(fuel);
+            return "fuel".to_string();
+        }
+    };
+    while outcome == Ok(Outcome::Paused) {
+        outcome = machine.run(mc);
+    }
+    match outcome {
+        Ok(Outcome::Yielded(list)) => format!("yielded {}", written(mc, list)),
+        Ok(Outcome::Done(_)) => format!("done {}", written(mc, machine.returned(mc).unwrap())),
+        Ok(Outcome::Raised(raised)) => format!("raised {}", written(mc, raised)),
+        Ok(Outcome::Deferred(_)) => "deferred".to_string(),
+        Ok(Outcome::Paused) => "paused".to_string(),
+        Err(fault) => format!("fault {fault:?}"),
+    }
+}
+
+#[test]
+fn the_host_resumes_a_coroutine() {
+    use Host::*;
+    // Yields of a host function and of `co/yield` go to the host. The values of each resume are the values of the yield.
+    let text = "(list (make-coroutine (lambda (a) (let* ([b (yield1 (+ a 1))] [c (co/yield 'x 'y)]) (yield0) (yield3 a b c) (values a b c))))
+                      5)";
+    let steps = [Resume(0, &[1]), Resume(0, &[10]), Resume(0, &[20]), Resume(0, &[]), Resume(0, &[]), Resume(0, &[]), Resume(1, &[]), Close(1)];
+    let seen = ["yielded (2)", "yielded (x y)", "yielded ()", "yielded (1 10 20)", "done (1 10 20)", "fault NotPending", "fault WrongType", "fault WrongType"];
+    assert_eq!(hosted(text, &steps, false), seen);
+    assert_eq!(hosted(text, &steps, true), seen);
+}
+
+#[test]
+fn the_host_raises_in_a_coroutine() {
+    use Host::*;
+    let text = "(list (make-coroutine (lambda () (let ([got (guard (e (#t (list 'caught e))) (yield0))]) (yield1 got) (yield0) 'end)))
+                      (make-coroutine (lambda () 'second))
+                      (make-coroutine (lambda () 'never)))";
+    // A raise that nothing catches fails the coroutine. The machine takes the next coroutine. A coroutine that has not started fails
+    // without running.
+    let steps = [Resume(0, &[]), Raise(0, 7), Resume(0, &[]), Raise(0, 8), Resume(0, &[]), Resume(1, &[]), Raise(2, 9), Resume(2, &[])];
+    let seen = ["yielded ()", "yielded ((caught 7))", "yielded ()", "raised 8", "fault NotPending", "done (second)", "raised 9", "fault NotPending"];
+    assert_eq!(hosted(text, &steps, false), seen);
+}
+
+#[test]
+fn the_host_resumes_a_coroutine_that_another_coroutine_suspended() {
+    use Host::*;
+    // The inner coroutine's yield goes to the outer one, which resumed it. Later the host resumes the inner one itself, as a scheduler does.
+    let text = "(define inner (make-coroutine (lambda () (let ([v (yield1 'waiting)]) (list 'inner-got v)))))
+                (define outer (make-coroutine (lambda () (let ([first (co/resume inner)]) (yield1 (list 'outer-saw first)) 'outer-done))))
+                (list outer inner (lambda () (co/resume (make-coroutine (lambda () (+ 1 (yield1 1)))))))";
+    // A procedure of the machine's own runs between two coroutines. Its yield from a host function goes to the procedure.
+    let steps = [Resume(0, &[]), Call(2), Resume(1, &[5]), Resume(0, &[])];
+    assert_eq!(hosted(text, &steps, true), ["yielded ((outer-saw waiting))", "done (1)", "done ((inner-got 5))", "done (outer-done)"]);
+}
+
+#[test]
+fn the_host_closes_a_coroutine() {
+    use Host::*;
+    let text = "(define state (vector 'open))
+                (list (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (yield0)) (lambda () (vector-set! state 0 'closed)))))
+                      (make-coroutine (lambda () (vector-ref state 0)))
+                      (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (yield0)) (lambda () (raise 'exit-failed))))))";
+    let steps = [Resume(0, &[]), Close(0), Resume(1, &[]), Close(0), Resume(0, &[]), Resume(2, &[]), Close(2), Close(1)];
+    let seen = hosted(text, &steps, false);
+    let void = "done (#<void>)";
+    assert_eq!(seen, ["yielded ()", void, "done (closed)", void, "fault NotPending", "yielded ()", "raised exit-failed", void]);
+}
+
+#[test]
+fn a_deferred_call_in_a_coroutine_is_answered() {
+    use Host::*;
+    // The host entered the coroutine. While its call waits, the machine takes no other coroutine.
+    let text = "(list (make-coroutine (lambda () (let ([v (wait)]) (yield1 (list 'answered v)) (guard (e (#t (list 'failed e))) (wait))))))";
+    let steps = [Resume(0, &[]), Resume(0, &[]), Reply(5), Resume(0, &[]), Fail(9)];
+    assert_eq!(hosted(text, &steps, true), ["deferred", "fault NotPending", "yielded ((answered 5))", "deferred", "done ((failed 9))"]);
+    // A coroutine that another coroutine resumed defers. Its frames stay in place while it waits, also across a collection.
+    let text = "(define inner (make-coroutine (lambda () (let ([v (wait)]) (co/yield (list 'inner v)) (guard (e (#t (list 'inner-caught e))) (wait))))))
+                (list (make-coroutine (lambda () (let* ([first (co/resume inner)] [second (co/resume inner)]) (list first second)))))";
+    let steps = [Resume(0, &[]), Reply(1), Fail(2)];
+    assert_eq!(hosted(text, &steps, true), ["deferred", "deferred", "done (((inner 1) (inner-caught 2)))"]);
+    // A call in tail position, and a call below more frames than a parked task keeps on its stack.
+    let text = "(define (deep n) (if (= n 0) (wait) (car (list (deep (- n 1))))))
+                (list (make-coroutine (lambda () (wait))) (make-coroutine (lambda () (deep 300))) (lambda () (+ 1 (deep 300))) (lambda () (wait)))";
+    let steps = [Resume(0, &[]), Reply(3), Resume(1, &[]), Reply(4), Resume(1, &[]), Call(2), Reply(5), Call(3), Fail(6), Call(2), Fail(7)];
+    let seen = ["deferred", "done (3)", "deferred", "done (4)", "fault NotPending", "deferred", "done (6)", "deferred", "raised 6", "deferred", "raised 7"];
+    assert_eq!(hosted(text, &steps, true), seen);
+}
+
+fn done(written: &str) -> Ended {
+    Ended::Done(written.into())
+}
+
+#[test]
+fn a_reply_calls_a_procedure_and_goes_on() {
+    // In tail position, in the middle of a frame, with no call at all, and inside the procedure of another such call.
+    assert_eq!(run_main("(define (sum n) (each (lambda (i) (* i 10)) n)) (list (sum 4) (+ 1 (sum 3)) (sum 0))"), done("(60 31 0)"));
+    assert_eq!(run_main("(each (lambda (i) (each (lambda (j) (+ i j)) 3)) 3)"), done("18"));
+    // The procedure raises. A guard around the first call catches the value.
+    assert_eq!(run_main("(guard (e (#t (list 'caught e))) (each (lambda (i) (if (= i 2) (raise 'stop) i)) 5))"), done("(caught stop)"));
+    // The second operation refuses the values that the procedure returned: their number, and then their kind.
+    // The error names the operation that the program called, and lists the values.
+    let report = "(guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e))))";
+    assert_eq!(run_main(&format!("{report} (each (lambda (i) (values 1 2)) 2))")), done("(value-count calc-each (1 2))"));
+    assert_eq!(run_main(&format!("{report} (each (lambda (i) (if (= i 1) 'x i)) 2))")), done("(wrong-type calc-each (x))"));
+    assert_eq!(run_main("(guard (e (#t (error-object-kind e))) (each 5 2))"), done("not-procedure"));
+    // A continuation that is entered again runs the second operation again, with the state of that call.
+    let again = "(define k #f)
+                 (define n 0)
+                 (let ([r (each (lambda (i) (call/cc (lambda (c) (if (= i 1) (set! k c) #f) i))) 3)])
+                   (set! n (+ n 1))
+                   (if (< n 3) (k 10) (list r n)))";
+    assert_eq!(run_main(again), done("(12 3)"));
+    // The replies of the second operation: values, a raise, and a call in its place.
+    assert_eq!(run_main("(list (then (lambda () (values 1 2)) 0) (then (lambda () 7) 0) (then (lambda () (values)) 0))"), done("((1 2) (7) ())"));
+    assert_eq!(run_main("(guard (e (#t (list 'caught e))) (then (lambda () 'thrown) 1))"), done("(caught thrown)"));
+    assert_eq!(run_main("(list (then (lambda () (lambda () 'called)) 3))"), done("(called)"));
+    // A yield outside a coroutine fails at the call.
+    assert_eq!(run_main("(guard (e (#t (error-object-kind e))) (then (lambda () 1) 2))"), done("no-coroutine"));
+}
+
+#[test]
+fn a_reply_goes_on_after_a_procedure_that_waits() {
+    use Host::*;
+    let text = "(list (make-coroutine (lambda () (each (lambda (i) (+ i (yield1 i))) 3)))
+                      (make-coroutine (lambda () (list 'after (then (lambda () 'v) 2))))
+                      (make-coroutine (lambda () (list 'answer (then (lambda () 1) 4))))
+                      (make-coroutine (lambda () (each (lambda (i) (wait)) 2)))
+                      (lambda () (then (lambda () 1) 4))
+                      (lambda () (then (lambda () (lambda () 1)) 5)))";
+    // The procedure yields from a host function, and the host resumes it.
+    let steps = [Resume(0, &[]), Resume(0, &[5]), Resume(0, &[6]), Resume(0, &[7])];
+    assert_eq!(hosted(text, &steps, true), ["yielded (0)", "yielded (1)", "yielded (2)", "done (21)"]);
+    // The second operation yields, and it waits for the host. The answer is the value of the first call.
+    let steps = [Resume(1, &[]), Resume(1, &[9]), Resume(2, &[]), Reply(8), Call(4), Fail(3)];
+    assert_eq!(hosted(text, &steps, true), ["yielded (v)", "done ((after 9))", "deferred", "done ((answer 8))", "deferred", "raised 3"]);
+    // The procedure waits for the host in each call.
+    let steps = [Resume(3, &[]), Reply(1), Reply(2)];
+    assert_eq!(hosted(text, &steps, true), ["deferred", "deferred", "done (3)"]);
+    // The host's answer is a value that the second operation refuses. The fault is raised in the program, where a guard catches it.
+    // The answer returns straight to the record of `each`, because the inner call is in tail position.
+    let caught = "(define (report e) (list 'caught (error-object-kind e) (error-object-who e)))
+                  (list (make-coroutine (lambda () (guard (e (#t (report e))) (each (lambda (i) (then (lambda () 1) 4)) 2))))
+                        (make-coroutine (lambda () (guard (e (#t (report e))) (each (lambda (i) (yield0)) 2)))))";
+    let steps = [Resume(0, &[]), ReplyNull, Resume(1, &[]), Resume(1, &[]), Raise(1, 5)];
+    let seen = ["deferred", "done ((caught wrong-type calc-each))", "yielded ()", "done ((caught value-count calc-each))", "fault NotPending"];
+    assert_eq!(hosted(caught, &steps, true), seen);
+    // An operation that names an operation outside its group is a fault of the host's code.
+    assert_eq!(hosted(text, &[Call(5)], false), ["fault Malformed"]);
+}
+
+#[test]
+fn a_machine_goes_on_after_a_coroutine_ran_out_of_fuel() {
+    use Host::*;
+    let text = "(define inner (make-coroutine (lambda () (let loop () (loop)))))
+                (list (make-coroutine (lambda () (co/resume inner))) (make-coroutine (lambda () (yield1 'ok) 'end)) inner)";
+    // The two coroutines that ran when the fuel ended never end. The machine runs others.
+    let steps = [Fuel(10_000), Resume(0, &[]), Fuel(u64::MAX), Resume(1, &[]), Resume(0, &[]), Resume(2, &[]), Resume(1, &[])];
+    let seen = ["fuel", "fault OutOfFuel", "fuel", "yielded (ok)", "fault NotPending", "fault NotPending", "done (end)"];
+    assert_eq!(hosted(text, &steps, true), seen);
+}
+
+#[test]
+fn a_machine_out_of_fuel_runs_the_exits_of_its_tasks() {
+    use Host::*;
+    let out = "raised #<error out of fuel>";
+    let seen = "(define seen (vector 0 0 0 0))
+                (define (note! at what) (vector-set! seen at what))
+                (define (show) (list (vector-ref seen 0) (vector-ref seen 1) (vector-ref seen 2) (vector-ref seen 3)))";
+    // The inner coroutine runs out of fuel. Its exit runs, then the exits of the coroutine that resumed it. No guard catches anything,
+    // and no code after the loop runs.
+    let text = format!(
+        "{seen}
+         (define inner (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (let loop () (loop))) (lambda () (note! 0 'inner-out))))))
+         (define (outer)
+           (guard (e (#t (note! 3 'caught)))
+             (dynamic-wind (lambda () #f)
+                           (lambda () (dynamic-wind (lambda () #f) (lambda () (co/resume inner) (note! 3 'went-on)) (lambda () (note! 1 'first-out))))
+                           (lambda () (note! 2 'second-out)))))
+         (list (make-coroutine outer) (make-coroutine show) inner)"
+    );
+    let steps = [Unwind(1000), Fuel(10_000), Resume(0, &[]), Unwind(100_000), Unwind(1000), Fuel(u64::MAX), Resume(1, &[]), Resume(0, &[]), Resume(2, &[]), Close(0)];
+    let expected = ["fault NotPending", "fuel", "fault OutOfFuel", out, "fault NotPending", "fuel", "done ((inner-out first-out second-out 0))", "fault NotPending", "fault NotPending", "done (#<void>)"];
+    assert_eq!(hosted(&text, &steps, true), expected);
+    // An exit that never ends spends the cleanup fuel. The next call drops it and runs the others. An exit that raises stops, and
+    // an exit with a guard of its own goes on after it.
+    let text = format!(
+        "{seen}
+         (define (task)
+           (dynamic-wind (lambda () #f)
+             (lambda ()
+               (dynamic-wind (lambda () #f)
+                 (lambda ()
+                   (dynamic-wind (lambda () #f)
+                     (lambda () (dynamic-wind (lambda () #f) (lambda () (let loop () (loop))) (lambda () (note! 0 'stuck) (let loop () (loop)))))
+                     (lambda () (note! 1 'raises) (raise 'failed) (note! 1 'went-on))))
+                 (lambda () (note! 2 (guard (e (#t (list 'handled e))) (raise 'inside))))))
+             (lambda () (note! 3 'last))))
+         (list (make-coroutine task) (make-coroutine show) task)"
+    );
+    let steps = [Fuel(10_000), Resume(0, &[]), Unwind(5000), Fuel(u64::MAX), Resume(1, &[])];
+    assert_eq!(hosted(&text, &steps, false), ["fuel", "fault OutOfFuel", "fault OutOfFuel", "fuel", "done ((stuck 0 0 0))"]);
+    let steps = [Fuel(10_000), Resume(0, &[]), Unwind(5000), Unwind(100_000), Fuel(u64::MAX), Resume(1, &[])];
+    assert_eq!(hosted(&text, &steps, true), ["fuel", "fault OutOfFuel", "fault OutOfFuel", out, "fuel", "done ((stuck raises (handled inside) last))"]);
+    // The machine's own procedure is ended the same way.
+    let steps = [Fuel(10_000), Call(2), Unwind(5000), Unwind(100_000), Fuel(u64::MAX), Resume(1, &[])];
+    assert_eq!(hosted(&text, &steps, true), ["fuel", "fault OutOfFuel", "fault OutOfFuel", out, "fuel", "done ((stuck raises (handled inside) last))"]);
 }
 
 #[test]

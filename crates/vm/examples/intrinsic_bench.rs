@@ -6,7 +6,8 @@
 //! /usr/bin/time -l target/release/examples/intrinsic_bench value
 //! ```
 //!
-//! The variants are `none` (the loop alone), `core`, `value` and `reply`.
+//! The variants are `none` (the loop alone), `core`, `value` and `reply`. Two more defer each call to the host, which answers it:
+//! `defer` answers in the same step, and `defer-step` in the next step, as an async host does.
 
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::vector::Vectors;
@@ -19,21 +20,26 @@ const ROUNDS: i64 = 10_000_000;
 
 ragwort_vm::group! {
     /// A group with two operations that are `eq?` of two values: `same?`, a value operation, and `reply-same?`, a reply operation.
-    enum Same in "same" calls call, replies reply {
+    /// `wait` defers to the host.
+    enum Bench in "same" calls call, replies reply {
         IsSame = value("same?", 2, FOLD | DISCARD),
         ReplySame = reply("reply-same?", 2),
+        Wait = reply("wait", 2),
     }
 }
 
-fn call<'gc>(_: Same, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+fn call<'gc>(_: Bench, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     Ok(same(args.get(0), args.get(1)))
 }
 
-fn reply<'s, 'gc>(_: Same, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    if op == Bench::Wait {
+        return Ok(Reply::Defer(Box::new(())));
+    }
     Ok(Reply::Value(same(args.get(0).unwrap_or(Value::VOID), args.get(1).unwrap_or(Value::VOID))))
 }
 
-type Groups = ragwort_vm::intrinsics!(Same);
+type Groups = ragwort_vm::intrinsics!(Bench);
 
 /// Returns `#t` if `first` and `second` are the same value, and `#f` otherwise.
 fn same<'gc>(first: Value<'gc>, second: Value<'gc>) -> Value<'gc> {
@@ -88,18 +94,38 @@ fn main() {
         "core" => vec![Op::CallCore2 { dst: 6, a: 1, b: 1, intrinsic: Eq }],
         "value" => vec![Op::Intrinsic2 { dst: 6, a: 1, b: 1, index: 0 }],
         "reply" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 1 }, Op::LoadAcc { dst: 6 }],
+        "defer" | "defer-step" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 2 }, Op::LoadAcc { dst: 6 }],
         _ => {
-            eprintln!("usage: intrinsic_bench none|core|value|reply");
+            eprintln!("usage: intrinsic_bench none|core|value|reply|defer|defer-step");
             std::process::exit(2);
         }
     };
     let mut arena = Arena::new(1 << 28, 0);
     let mut machine = arena.mutate(|mc| start(mc, countdown(&body)));
+    let same_step = variant == "defer";
+    let mut waiting = false;
     while !arena
-        .step(|mc| match machine.run(mc).expect("run") {
-            Outcome::Done(_) => true,
-            Outcome::Paused => false,
-            _ => panic!("the countdown stopped"),
+        .step(|mc| {
+            let mut outcome = if waiting {
+                machine.reply(mc, Value::TRUE).expect("reply")
+            } else {
+                machine.run(mc).expect("run")
+            };
+            loop {
+                match outcome {
+                    Outcome::Done(_) => return true,
+                    Outcome::Paused => {
+                        waiting = false;
+                        return false;
+                    }
+                    Outcome::Deferred(_) if same_step => outcome = machine.reply(mc, Value::TRUE).expect("reply"),
+                    Outcome::Deferred(_) => {
+                        waiting = true;
+                        return false;
+                    }
+                    _ => panic!("the countdown stopped"),
+                }
+            }
         })
         .expect("room")
     {}

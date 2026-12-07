@@ -164,6 +164,10 @@ impl<'gc> Outer<'_, 'gc> {
         {
             give(mc, to, segment);
         }
+        // The host entered the coroutine from a root task with no frames. The values go to the host.
+        if self.hosted && to == self.root {
+            return Ok(Some(Outcome::Yielded(yielded.list(mc)?)));
+        }
         self.returned(yielded)
     }
 

@@ -31,10 +31,17 @@ pub enum Kind {
     /// the coroutine and returns to the task that closed it. The new body for a reset is stored in
     /// the task's `body` field.
     Closed,
+    /// The procedure that a reply operation called with [`Reply::CallThen`](ragwort_vm_core::Reply::CallThen) returned. Runs the
+    /// reply operation whose index is in `a` with `b` and the values that the procedure returned. `a` also holds the index of the
+    /// operation that the program called.
+    Reply,
+    /// The `after` winders of a task that the machine is abandoning have all run. Ends the task as failed, and goes on to abandon
+    /// the task that resumed it. See `ragwort_vm::Machine::unwind`.
+    Abandoned,
 }
 
 impl Kind {
-    const ALL: [Kind; 10] = [
+    const ALL: [Kind; 12] = [
         Kind::Guarded,
         Kind::Winds,
         Kind::Abort,
@@ -45,6 +52,8 @@ impl Kind {
         Kind::Receive,
         Kind::Collect,
         Kind::Closed,
+        Kind::Reply,
+        Kind::Abandoned,
     ];
 
     #[inline]

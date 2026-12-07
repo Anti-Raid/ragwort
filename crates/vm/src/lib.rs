@@ -6,6 +6,7 @@ mod debug;
 pub mod keyword;
 mod machine;
 mod passed;
+mod replies;
 mod requests;
 mod run;
 mod step;

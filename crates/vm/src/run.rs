@@ -94,6 +94,9 @@ pub(crate) enum Exit<'gc> {
 pub(crate) enum HostThen<'gc> {
     Raise(Value<'gc>),
     Defer,
+    /// The operation at `index` replied with [`Reply::CallThen`], and `then` is the number of the operation to go on with. The
+    /// registers of the call hold the procedure, the list of its arguments and the state, in that order.
+    Call { index: u16, then: u16 },
 }
 
 impl From<Fault> for Exit<'_> {
@@ -545,11 +548,11 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if mc.step_due() {
             self.cx.fuel.pause();
         }
-        self.replied(reply, base, tail)
+        self.replied(reply, base, index, tail)
     }
 
-    /// Handles the reply of a reply operation called with its arguments at `base`.
-    fn replied(&mut self, reply: Reply<'gc>, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
+    /// Handles the reply of the reply operation at `index`, called with its arguments at `base`.
+    fn replied(&mut self, reply: Reply<'gc>, base: u8, index: u16, tail: bool) -> Result<(), Exit<'gc>> {
         match reply {
             // `Value::VALUES` is the multiple-values marker, not a value. If a host returned it, the accumulator would claim a list of values that does not exist.
             Reply::Value(Value::VALUES) => Err(Fault::WrongType.into()),
@@ -576,7 +579,45 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 *self.deferred = Some(Deferred::new(data));
                 Err(Exit::Host { base, tail, then: HostThen::Defer })
             }
+            Reply::Yield(values) => self.yield_reply(values, base, tail),
+            Reply::CallThen { procedure, args, then, state } => {
+                // The outer loop makes the call. The three values wait for it in the registers of this call, where a call's own
+                // values go. A frame's window has room for them past any register.
+                if usize::from(base) + 3 > WINDOW {
+                    return Err(Fault::Malformed.into());
+                }
+                let frame = self.cx.frame;
+                frame.set(base, procedure);
+                frame.set(base + 1, args);
+                frame.set(base + 2, state);
+                Err(Exit::Host { base, tail, then: HostThen::Call { index, then } })
+            }
         }
+    }
+
+    /// Yields the values in the list `values` from the running coroutine, for a reply operation whose registers start at `base`. It runs
+    /// as `co/yield` does. Zero values or one value switch to the resumer without leaving the loop. Several values are spread from the
+    /// list in the outer loop, as for `(apply co/yield values)`.
+    fn yield_reply(&mut self, values: Value<'gc>, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
+        let (mc, frame) = (self.cx.mc, self.cx.frame);
+        if coroutine::of(mc, self.cx.task.resumer(mc)).is_none() {
+            return Err(Fault::NoCoroutine.into());
+        }
+        if values == Value::NULL {
+            return self.switch_task(base, 0, Request::Yield, tail);
+        }
+        if let Some(cell) = Pair::of(values)
+            && cell.tail(mc) == Value::NULL
+        {
+            // As for `Reply::Value`: the marker is not a value.
+            if cell.head(mc) == Value::VALUES {
+                return Err(Fault::WrongType.into());
+            }
+            frame.set(base, cell.head(mc));
+            return self.switch_task(base, 1, Request::Yield, tail);
+        }
+        frame.set(base, values);
+        Err(Exit::Request { base, args: 1, request: Request::Yield, spread: true, tail })
     }
 
     /// Handles the requests that the inner loop can complete by itself. Every other request exits to

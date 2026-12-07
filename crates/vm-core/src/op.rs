@@ -505,13 +505,15 @@ pub enum Fault {
     ContinuationUsed,
     /// `p.x` named a field that the struct `p` does not have, or that is private to another module.
     NoField,
+    /// A host function replied with a yield outside any coroutine. Only the resumer of a coroutine takes the values of such a yield.
+    NoCoroutine,
     Num(NumError),
     Str(StrError),
 }
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 23] = [
+    pub const KINDS: [&str; 24] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -535,10 +537,11 @@ impl Fault {
         "value-count",
         "continuation-used",
         "no-field",
+        "no-coroutine",
     ];
 
     /// A short description of each fault kind, indexed as [`Fault::KINDS`] is. An error report shows it after the name of the failed operation, as in `car: wrong type of argument: 5`.
-    pub const MESSAGES: [&str; 23] = [
+    pub const MESSAGES: [&str; 24] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -562,6 +565,7 @@ impl Fault {
         "wrong number of values",
         "continuation already used",
         "no such field",
+        "yield outside a coroutine",
     ];
 
     /// Returns the short description of this fault from [`Fault::MESSAGES`].
@@ -595,6 +599,7 @@ impl Fault {
             Fault::ValueCount => 20,
             Fault::ContinuationUsed => 21,
             Fault::NoField => 22,
+            Fault::NoCoroutine => 23,
         }
     }
 

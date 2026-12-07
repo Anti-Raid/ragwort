@@ -47,6 +47,14 @@ impl<'gc> Taken<'gc> {
             Taken::List(list) => Then::ReturnValues(list),
         }
     }
+
+    /// Returns the values as a list.
+    pub(crate) fn list(self, mc: &Mutation<'gc>) -> Result<Value<'gc>, Fault> {
+        match self {
+            Taken::One(value) => Ok(Pairs::new(mc).cons(value, Value::NULL)?.value(mc)),
+            Taken::List(list) => Ok(list),
+        }
+    }
 }
 
 impl<'gc> Passed<'gc> {

@@ -20,6 +20,18 @@ pub enum Reply<'gc> {
     Raise(Value<'gc>),
     /// Suspends VM execution with `ragwort_vm::Outcome::Deferred` holding the given payload, until resumed via `ragwort_vm::Machine::reply` or `ragwort_vm::Machine::raise`.
     Defer(Box<dyn Any>),
+    /// Suspends the coroutine that made the call, as `co/yield` does. Its resumer gets the values in the proper list. The values that
+    /// resume the coroutine are the values of the call, and a value raised into it with `co/resume-error` is raised at the call.
+    /// Outside any coroutine, the call fails with [`Fault::NoCoroutine`]: the machine's first task does not yield this way.
+    Yield(Value<'gc>),
+    /// Calls `procedure` with the values in the proper list `args`, and goes on in another reply operation of the same group when
+    /// it returns. `then` is the number of that operation in its group. Its arguments are `state` and then the values that the
+    /// procedure returned. Its reply is the reply of the first operation's call, and it can be another reply of this kind.
+    ///
+    /// The procedure runs as an ordinary call: it can wait, raise, and be captured in a continuation. A continuation that is entered
+    /// again runs the second operation again with the same `state`. So what the operations keep between calls goes in `state`, which
+    /// they should not change in place.
+    CallThen { procedure: Value<'gc>, args: Value<'gc>, then: u16, state: Value<'gc> },
 }
 
 /// Provides host functions with execution context: access to the garbage collector mutation context and VM fuel management.

@@ -14,10 +14,11 @@
 use ragwort_types::gc::{Gc, Value};
 use ragwort_types::pair::{Pair, Pairs};
 
-use crate::{Fault, coroutine};
+use crate::{Fault, Outcome, coroutine};
 use crate::passed::Passed;
-use crate::machine::{Outer, Then};
-use crate::objects::{Bytecode, Continuation, ContinuationFields, FramesFields, Guard, GuardFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
+use crate::machine::{Outer, Step, Then};
+use crate::report::Failure;
+use crate::objects::{Condition, Bytecode, Continuation, ContinuationFields, FramesFields, Guard, GuardFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
 use crate::prompts::{self, Wind, default_tag};
 use crate::segments::{Catcher, Cut, catcher_in};
 
@@ -69,6 +70,8 @@ impl<'gc> Outer<'_, 'gc> {
                 Then::Call(first, received)
             }
             Kind::Collect => Then::Return(self.regs.list(mc)?),
+            Kind::Reply => self.go_on(first, second)?,
+            Kind::Abandoned => Then::Abandoned,
             Kind::Closed => {
                 let (to, renew) = (coroutine::of(mc, task.resumer(mc)).ok_or(Fault::Malformed)?, task.body(mc));
                 self.end(task, coroutine::DEAD, to)?;
@@ -180,6 +183,38 @@ impl<'gc> Outer<'_, 'gc> {
         let mc = self.mc();
         let todo = winds_todo(mc, &prompts::winds(mc, self.task(), None)?, &[])?;
         self.unwind(todo, Kind::Closed, Value::VOID, Value::VOID)
+    }
+
+    /// Ends the running task for [`Machine::unwind`](crate::Machine::unwind). Its frames, its chain, its marks and its prompts are
+    /// dropped, so no more of its code runs and none of its guards catches anything. Then its `after` winders run, innermost first,
+    /// and [`Kind::Abandoned`] goes on to the task that resumed it.
+    ///
+    /// An `after` thunk that raises with no handler of its own stops, and the remaining winders run.
+    pub(crate) fn abandon(&mut self) -> Step<'gc> {
+        let (mc, task) = (self.mc(), self.task());
+        let todo = winds_todo(mc, &prompts::winds(mc, task, None)?, &[])?;
+        task.set_park_base(mc, 0);
+        prompts::empty(mc, task);
+        task.set_prompts(mc, Value::NULL);
+        self.segments.stack.set_top(self.segments.stack.base());
+        coroutine::abandon(mc, task);
+        self.tailed = false;
+        let then = self.unwind(todo, Kind::Abandoned, Value::VOID, Value::VOID)?;
+        self.then(then)
+    }
+
+    /// Goes on after the `after` winders of an abandoned task have run. The task ends as failed, and the task that resumed it is
+    /// abandoned in turn: it was waiting for this one. After the machine's first task, the run ends with a condition of the fault
+    /// that stopped the machine.
+    pub(crate) fn abandoned(&mut self) -> Step<'gc> {
+        let (mc, task) = (self.mc(), self.task());
+        let Some(to) = coroutine::of(mc, task.resumer(mc)) else {
+            let failure = Failure { fault: self.abandoning.unwrap_or(Fault::OutOfFuel), operation: None };
+            let raised = Condition::new(mc, mc.frozen(failure)?, Value::VOID, Value::NULL, Value::FALSE)?;
+            return Ok(Some(Outcome::Raised(Value::object(mc, raised))));
+        };
+        self.end(task, coroutine::FAILED, to)?;
+        self.abandon()
     }
 
     /// Pushes the [`Guard`] record of a `co/try-resume` onto the chain, for the coroutine switch that follows. It catches every value
