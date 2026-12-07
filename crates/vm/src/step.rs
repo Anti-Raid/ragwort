@@ -12,6 +12,7 @@ use ragwort_types::vector::AnyVector;
 
 use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, StructFields, TaskFields};
 use ragwort_intrinsics::{Apply, Run};
+use crate::kind::Kind;
 use crate::{Capture, Context, Control, Fault, Fuel, CoreIntrinsic, Op, intrinsics, structs};
 
 /// The parts of the loop that read and write a [`Context`].
@@ -27,7 +28,7 @@ pub(crate) trait Helpers<'gc> {
 }
 
 impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
-    /// Returns the hint slots of the running code and the index of the first slot of hint `hint`. Returns `None` if the code has no such hint.
+    /// Returns `(hints, slot_offset)` for `hint`, or `None` if out of bounds.
     #[inline(always)]
     fn hint(&self, hint: u16) -> Option<(Slots<'gc>, usize)> {
         let hints = self.code.hints(self.mc)?.items(self.mc);
@@ -39,9 +40,8 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         }
     }
 
-    /// Reads the key of hint `hint` in the table in register `table`, at the first place that the hint remembers. That place has the key whenever the instruction reads tables of one shape, or one table, again and again.
-    ///
-    /// Returns `None` if the place does not have the key. It also returns `None` if the register holds no table, or if the code has no such hint. The instruction then leaves the loop, and `Run::table_ref` searches the table or reports the fault.
+    /// Way-0 inline-cache fast path for table reads; returns `None` on miss or type mismatch so
+    /// `Run::table_ref` handles the slow path.
     #[inline(always)]
     fn read_hinted(&self, table: u8, hint: u16) -> Option<Value<'gc>> {
         let (hints, slot) = self.hint(hint)?;
@@ -49,9 +49,8 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot))
     }
 
-    /// Tells whether the table in register `table` has the key of hint `hint`, from the first place that the hint remembers. Returns `#t` if
-    /// the table has the key at that place. Returns `#f` if the place says that tables of its shape lack the key, and the table has that
-    /// shape. See [`absent`]. Returns `None` if the place does not tell. The instruction then leaves the loop.
+    /// Way-0 inline-cache fast path for `table-has?`, returning `#t` on hit, `#f` on a cached
+    /// negative [`absent`] shape, or `None` to fall back to the slow path.
     #[inline(always)]
     fn has_hinted(&self, table: u8, hint: u16) -> Option<Value<'gc>> {
         let (hints, slot) = self.hint(hint)?;
@@ -67,8 +66,8 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(position), shape).map(|_| Value::TRUE)
     }
 
-    /// Reads the field of hint `hint` of the table or struct in register `object`, at the first place that the hint remembers. A struct's
-    /// place is its type and the index of the field. Returns `None` if the place does not have the field, as [`Context::read_hinted`] does.
+    /// Way-0 inline-cache fast path for dot reads on tables or structs (caching `(struct_type, field_index)`).
+    /// Returns `None` on miss (see [`Context::read_hinted`]).
     #[inline(always)]
     fn read_dot(&self, object: u8, hint: u16) -> Option<Value<'gc>> {
         let (hints, slot) = self.hint(hint)?;
@@ -85,8 +84,8 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         Some(fields.get(position))
     }
 
-    /// Sets the field of hint `hint` of the table or struct in register `object` to the value in register `value`, at the first place that the
-    /// hint remembers. Returns whether the field was set, as [`Context::write_hinted`] does.
+    /// Way-0 inline-cache fast path for dot writes on tables or structs; returns `false` on miss
+    /// (see [`Context::write_hinted`]).
     #[inline(always)]
     fn write_dot(&self, object: u8, value: u8, hint: u16) -> bool {
         let Some((hints, slot)) = self.hint(hint) else { return false };
@@ -105,7 +104,8 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         true
     }
 
-    /// Sets the value of the key of hint `hint` in the table in register `table`, at the first place that the hint remembers. Returns whether the value was set. If it was not, the instruction leaves the loop, as for [`Context::read_hinted`].
+    /// Way-0 inline-cache fast path for table writes; returns `false` on miss to fall back to the
+    /// slow path (see [`Context::read_hinted`]).
     #[inline(always)]
     fn write_hinted(&self, table: u8, value: u8, hint: u16) -> bool {
         let Some((hints, slot)) = self.hint(hint) else { return false };
@@ -193,6 +193,12 @@ impl Step for Op {
                 let picked = structs::variant_index(mc, frame.get(value), kind)?.as_fixnum().and_then(|picked| usize::try_from(picked).ok());
                 let count = usize::from(count);
                 if switch(cx, pc, picked.filter(|&picked| picked < count).unwrap_or(count))? {
+                    return Ok(Control::Pause);
+                }
+            }
+            Op::SwitchKind { value, count } => {
+                let picked = usize::from(Kind::of(frame.get(value)).number());
+                if switch(cx, pc, picked.min(usize::from(count)))? {
                     return Ok(Control::Pause);
                 }
             }
@@ -627,8 +633,7 @@ fn counted<'gc>(cx: &mut Context<'_, 'gc>, counter: u8, step: i8) -> Result<Valu
     Ok(sum)
 }
 
-/// Goes where entry `picked` of the table after a switch jumps to. `pc` is the position of the first entry. Returns `true` if the run
-/// must pause, as [`jump`] does.
+/// Jumps through entry `picked` of the jump table starting at `pc`; returns `true` if out of run fuel (see [`jump`]).
 #[inline(always)]
 fn switch(cx: &mut Context<'_, '_>, pc: &mut usize, picked: usize) -> Result<bool, Fault> {
     let entry = pc.checked_add(picked).ok_or(Fault::Malformed)?;
@@ -637,14 +642,14 @@ fn switch(cx: &mut Context<'_, '_>, pc: &mut usize, picked: usize) -> Result<boo
     jump(pc, offset, &mut cx.fuel)
 }
 
-/// Returns whether `value` is a string that is not interned. See [`Op::SwitchTable`].
+/// Returns `true` if `value` is a non-interned string (see [`Op::SwitchTable`]).
 fn is_loose_string<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
     let strings = Strings::new(mc);
     strings.string(value).is_some_and(|string| !strings.is_interned(string))
 }
 
-/// Returns the interned string with the characters of `value`, if `value` is a string that is not interned. Returns `value` otherwise,
-/// and also when no string with those characters is interned. See [`Op::SwitchKeys`].
+/// Looks up the interned counterpart of a non-interned string `value`, returning `value` unchanged
+/// if it is not a loose string or no interned equivalent exists (see [`Op::SwitchKeys`]).
 fn interned<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
     let strings = Strings::new(mc);
     let Some(string) = strings.string(value) else { return Ok(value) };
@@ -686,14 +691,15 @@ fn list<'gc>(mc: &Mutation<'gc>, mut list: Value<'gc>) -> Result<Vec<Value<'gc>>
     Ok(items)
 }
 
-/// Returns what the position slot of a place holds when the place remembers that its shape does not have the key. Only a `table-has?`
-/// remembers that. Read as a position, it is one that no table has. See [`remembered`].
+/// Sentinel position stored by `table-has?` when a shape is known to lack the key; decodes as an
+/// out-of-bounds index via [`remembered`].
 #[inline(always)]
 pub(crate) fn absent<'gc>() -> Value<'gc> {
     Value::TRUE
 }
 
-/// Returns the position that a hint slot holds. A slot that is not used yet holds no fixnum. It reads as a position that no table has, so an unused place never has the key.
+/// Decodes a cached hint position, returning `usize::MAX` for uninitialized or sentinel slots so
+/// lookups miss safely.
 #[inline(always)]
 pub(crate) fn remembered(slot: Value<'_>) -> usize {
     slot.as_fixnum().map_or(usize::MAX, |position| position as usize)

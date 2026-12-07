@@ -252,16 +252,15 @@ const fn region() -> usize {
     mebibytes << 20
 }
 
-/// The size of the region in words. It is twice `REGION`, so evacuation has fresh pages to copy into.
+/// Region size in `u64` words (`2 * REGION` bytes so evacuation always has spare pages).
 const WORDS: usize = 2 * REGION / 8;
-/// The type of the words that hold objects. The array has `SLACK` extra words at its end.
+/// Object storage array plus `SLACK` trailing words so constant field offsets skip bounds checks.
 type RegionWords = [Cell<u64>; WORDS + SLACK];
-/// The type of the whole region: the words that hold objects, and then the records of the pages. Code reaches the two parts through
-/// [`Heap::words`] and [`Heap::records`], which are arrays of their own. So an index that is wrong for one part cannot reach the other.
+/// Backing array for both object words and page metadata; accessed separately via [`Heap::words`]
+/// and [`Heap::records`] so out-of-bounds object indices cannot reach page metadata.
 type WholeRegion = [Cell<u64>; WORDS + SLACK + RECORDS];
-/// Page, line and card sizes in words. A page is 4 KB, the page size of most Linux systems. On Linux, an arena that holds little then
-/// has little memory resident: a 16 KB page kept about a fifth more for each arena of a small bot. See `tenant_bench` in `ragwort-prebuilt-scheme`.
-/// The `pages-16k` feature makes a page 16 KB.
+/// Page size in words: 4 KiB by default (matching typical OS pages to minimize RSS for small arenas),
+/// or 16 KiB with the `pages-16k` feature.
 #[cfg(not(feature = "pages-16k"))]
 const PAGE: usize = 512;
 #[cfg(feature = "pages-16k")]
@@ -269,31 +268,27 @@ const PAGE: usize = 2048;
 const LINE: usize = 16;
 const CARD: usize = 64;
 const PAGES: usize = WORDS / PAGE;
-/// The number of unused words past the end of the region. With them, `mask(index) + 1 + field` needs no
-/// bounds check when `field` is a constant.
+/// Guard words past `WORDS` so `mask(index) + 1 + field` needs no bounds check for constant `field`.
 const SLACK: usize = 128;
 const LINES: usize = PAGE / LINE;
-/// The line mask of a page whose lines are all used. A page has at most 128 lines, one bit each in a `u128`.
+/// Bitmask with all `LINES` line bits set (`LINES <= 128`).
 const FULL: u128 = u128::MAX >> (128 - LINES);
 const _: () = assert!(LINES <= 128 && PAGE.is_multiple_of(64) && PAGE.is_multiple_of(CARD));
-/// The number of words in the record of a page. See [`Page`].
+/// Words per [`Page`] metadata record.
 const PAGE_WORDS: usize = 2 * (PAGE / 64) + 6;
-/// The number of words that the records of all the pages take. They are part of the region, so the system commits the record of a page when
-/// it is first written, and an arena pays nothing for the records of the pages that it never uses.
+/// Total words for all page records, stored in the mmap region so unused pages stay uncommitted.
 const RECORDS: usize = PAGES * PAGE_WORDS;
 
-/// One of the two bitmaps of a page. The value is where the bitmap starts in the page's record.
+/// Page bitmap selector; discriminant is the word offset within a [`Page`] record.
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum Bits {
-    /// A bit for each word of the page where an object starts.
+    /// Marks words where an object header begins.
     Starts = 0,
-    /// A bit for each object of the page that is marked.
+    /// Marks live objects.
     Marks = PAGE / 64,
 }
-/// The number of registers in a frame. A [`Frame`] or [`Window`] sees this many slots from its start. Every
-/// register limit in the VM and the compiler is derived from it. A register number is a byte and is taken modulo
-/// `WINDOW`, so no access needs a bounds check.
+/// Registers visible in a [`Frame`] or [`Window`]; byte indices wrap modulo `WINDOW` to elide bounds checks.
 pub const WINDOW: usize = 64;
 const _: () = assert!(WINDOW.is_power_of_two() && WINDOW >= 32 && WINDOW <= 256);
 
@@ -370,15 +365,13 @@ type Brand<'gc> = PhantomData<Cell<&'gc ()>>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OutOfMemory;
 
-/// Why [`Arena::step`] failed.
+/// Failure reason returned by [`Arena::step`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StepError {
-    /// An allocation of the step failed. A full collection ran after it, so the step can be tried again. An interpreter runs the
-    /// failed instruction again.
+    /// An allocation failed; a full GC ran afterward, so the caller can retry the failed step/instruction.
     OutOfMemory,
-    /// A full collection did not make enough room. Either live data fills the heap, or an allocation failed again in the step after
-    /// a failed one. The step may not have run. Trying it again fails the same way after another full collection, unless the host
-    /// dropped some of its values first. A host should treat it as fatal for the arena.
+    /// A full GC failed to reclaim enough space (or two consecutive steps hit OOM). Treat as fatal
+    /// unless the host drops external roots/values first.
     OutOfMemoryCollectionFailed,
 }
 
@@ -624,18 +617,15 @@ impl<'gc> Value<'gc> {
     /// a conditional. See [`Value::is_false`].
     pub const NONE: Self = Self::constant(16);
 
-    /// Returns whether a conditional treats the value as false. Three values are false: `#f`, `#nil` and
-    /// `#none`. Every other value is true, including the empty list and void.
+    /// Returns whether a conditional treats `self` as false (`#f`, `#nil`, or `#none`).
     ///
-    /// The ids of the three constants differ only in two bits, so clearing
-    /// those bits and comparing with `#f` tests for all three at once. No constant is made with
-    /// both bits set.
+    /// Their constant IDs (0, 8, 16) differ only in `FALSE_IDS`, so one mask tests all three.
     #[inline(always)]
     pub const fn is_false(self) -> bool {
         self.word & !FALSE_IDS == Self::FALSE.word
     }
 
-    /// Returns whether a conditional treats the value as true. That is every value that is not [false](Value::is_false).
+    /// Returns whether a conditional treats `self` as true (anything other than [`Value::is_false`]).
     #[inline(always)]
     pub const fn is_true(self) -> bool {
         !self.is_false()
@@ -645,7 +635,7 @@ impl<'gc> Value<'gc> {
         Self::from_bits(id << 32 | CONSTANT)
     }
 
-    /// Returns `character` as a value. A character is a constant whose id has its top bit set and holds the code point in the bits below.
+    /// Encodes `character` as an immediate constant with `CHAR` set in its ID.
     #[inline]
     pub const fn char(character: char) -> Self {
         Self::constant(CHAR | character as u64)
@@ -660,14 +650,13 @@ impl<'gc> Value<'gc> {
         char::from_u32((id & !CHAR) as u32)
     }
 
-    /// The largest byte offset that a string cursor can hold.
+    /// Maximum byte offset representable by a string cursor.
     pub const MAX_CURSOR: usize = (1 << 28) - 1;
 
-    /// Returns a string cursor at byte offset `offset` of a string whose text has the hash `text`. Returns `None` if `offset` is more than [`Value::MAX_CURSOR`].
+    /// Encodes an immediate string cursor `(offset, text_hash)`, or `None` if `offset > MAX_CURSOR`.
     ///
-    /// A cursor names a position in a string without a count of the characters before it. It is an immediate value, so making one allocates nothing.
-    /// It holds no reference to the string. It holds the hash of the string's text, and a procedure that takes a cursor compares that with the hash of the string that it is given.
-    /// So a cursor is good for every string with the same text, and for no other.
+    /// Cursors avoid holding a GC reference by storing the target string's text hash; string
+    /// operations verify the hash matches before indexing.
     #[inline]
     pub const fn cursor(offset: usize, text: u32) -> Option<Self> {
         if offset > Self::MAX_CURSOR {
@@ -676,7 +665,7 @@ impl<'gc> Value<'gc> {
         Some(Self::from_bits((text as u64) << 32 | (offset as u64) << 4 | CURSOR))
     }
 
-    /// Returns the byte offset of a string cursor and the hash of the text that it was made for, or `None` if the value is not a cursor.
+    /// Decodes `(byte_offset, text_hash)` from a string cursor, or `None` if not a cursor.
     #[inline]
     pub const fn as_cursor(self) -> Option<(usize, u32)> {
         if self.word & TAG == CURSOR {
@@ -804,7 +793,7 @@ impl<'gc> Value<'gc> {
         }
     }
 
-    /// Returns the type number and index of the object that the value refers to, or `None` if it refers to no object. For `objects!` kinds.
+    /// Extracts `(type_id, object_index)` if `self` is an object reference (used by `objects!` enums).
     #[doc(hidden)]
     #[inline]
     pub fn object_parts(self) -> Option<(u16, u32)> {
@@ -815,7 +804,12 @@ impl<'gc> Value<'gc> {
         }
     }
 
-    /// Returns what the value's word says the value is. It reads no object.
+    /// Extracts the numeric ID of a constant value (such as [`Value::TRUE`]).
+    pub const fn constant_id(self) -> u32 {
+        (self.word >> 32) as u32
+    }
+
+    /// Decodes the value's tag from its word without dereferencing memory.
     #[inline]
     pub fn tagged(self) -> Tagged {
         if self.word & 1 == 0 {
@@ -828,18 +822,18 @@ impl<'gc> Value<'gc> {
             OBJECT => Tagged::Object((self.word >> 16 & TYPE_BITS) as u16),
             INLINE_STRING => Tagged::InlineString,
             CURSOR => Tagged::Cursor,
-            // The tag of a constant is the only one left. A character is a constant with a mark in its id.
+            // Remaining tag is `CONSTANT`; characters set the `CHAR` bit in the ID.
             _ => {
                 if self.word >> 32 & CHAR != 0 {
                     Tagged::Char
                 } else {
-                    Tagged::Constant
+                    Tagged::Constant((self.word >> 32) as u32)
                 }
             }
         }
     }
 
-    /// Returns the value as an [`Immediate`], or `None` if it refers to an object.
+    /// Converts `self` to an unbranded [`Immediate`], or `None` if it is an object reference.
     #[inline]
     pub fn immediate(self) -> Option<Immediate> {
         if self.word & TAG != OBJECT {
@@ -850,25 +844,22 @@ impl<'gc> Value<'gc> {
     }
 }
 
-/// What a value's word says the value is. See [`Value::tagged`].
+/// Decoded tag of a [`Value`] word (see [`Value::tagged`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tagged {
     Fixnum,
-    /// A flonum that is held in the word. A boxed flonum is an object of type 0.
+    /// Inline flonum (boxed flonums are `Object(0)`).
     Flonum,
     Char,
-    /// One of the constants, such as `#t` or the empty list.
-    Constant,
-    /// A short string that is held in the word.
+    /// Constant with its [`Value::constant_id`].
+    Constant(u32),
     InlineString,
-    /// A string cursor.
     Cursor,
-    /// An object, with its type number.
+    /// Heap object with its type number.
     Object(u16),
 }
 
-/// A value that refers to no object, such as a fixnum, an inline flonum or `#t`. It has no
-/// brand, because no collection changes it. So it can be kept outside the arena.
+/// Unbranded non-object value (fixnum, inline flonum, constant, etc.) safe to store outside the arena.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Immediate(u64);
 
@@ -1288,11 +1279,8 @@ impl<'gc> AnyHostRef<'gc> {
         Ref::filter_map(self.value(mc)?, |value| value.downcast_ref::<T>()).ok()
     }
 
-    /// Sets the number of bytes that the value owns outside the arena, such as a `String`'s characters, to `bytes`. The new count replaces
-    /// the previous count and stays charged until the value is freed. Call it again whenever that memory
-    /// grows or shrinks. Growing can fail as an allocation can: the step fails and the count does not
-    /// change. Shrinking refunds the difference at once. A call on a freed value's reference does
-    /// nothing. Fails with `HostError::InUse` while a `Ref` from a read is held.
+    /// Updates the out-of-arena byte count charged for this host value (refunding on shrink, failing
+    /// on OOM when growing). No-op if already freed; returns `HostError::InUse` while borrowed.
     pub fn set_owned_bytes(self, mc: &Mutation<'gc>, bytes: usize) -> Result<(), HostError> {
         let meta = mc.heap.m;
         let mut hosts = meta.hosts.try_borrow_mut().map_err(|_| HostError::InUse)?;
@@ -1771,18 +1759,14 @@ const MIN_THRESHOLD: usize = 64 << 10;
 const MIN_NURSERY: usize = 256 << 10;
 
 impl Meta {
-    /// Returns the heap size that pacing uses: the bytes of the occupied pages, plus the bytes charged for live host values and for old
-    /// frozen values. Host values and old frozen values count because only a major collection frees them.
+    /// Returns the heap size tracked for GC pacing: occupied pages plus live host and old frozen bytes
+    /// (since only major collections reclaim host and old frozen values).
     fn paced_bytes(&self) -> usize {
         self.occupied.get() * PAGE * 8 + self.host_bytes.get() + self.frozen.live()
     }
 
-    /// Sets the size of the nursery after a collection, unless [`Arena::set_nursery`] has fixed it. The nursery is as large as the heap that
-    /// the collection left, between `MIN_NURSERY` and an eighth of the limit, and at most 4 MiB.
-    ///
-    /// So the memory that an arena holds follows what the program keeps alive, and not the arena's limit. A program that keeps little
-    /// has a small nursery. A minor collection scans the dirty cards of the old objects, so a program that keeps much and changes it
-    /// often needs minor collections to be rare, and its larger heap gives it a larger nursery.
+    /// Resizes the nursery to match post-GC live size (clamped to `[MIN_NURSERY, nursery_cap]`,
+    /// at most 4 MiB) unless fixed via [`Arena::set_nursery`]. Scales minor-GC frequency with heap size.
     fn size_nursery(&self) {
         if !self.nursery_fixed.get() {
             let floor = MIN_NURSERY.min(self.nursery_cap);
@@ -1790,8 +1774,7 @@ impl Meta {
         }
     }
 
-    /// Returns an estimate of the work, in bytes, for a major cycle that starts now. The estimate is a quarter more than the work of the last cycle.
-    /// Before the first cycle, it is the cost of tracing every occupied page and sweeping every page handed out.
+    /// Estimates work (in bytes) for a new major cycle: `1.25x` the previous cycle, or full trace + sweep initially.
     fn cycle_work(&self) -> usize {
         match self.last_work.get() {
             0 => self.occupied.get() * PAGE * 8 + self.used.get() * SWEEP_COST,
@@ -1799,60 +1782,49 @@ impl Meta {
         }
     }
 
-    /// Returns the bytes that steps can allocate before they draw on the reserve. Committed pages that hold no object
-    /// do not count as used, because they are kept for new objects to fill. The objects allocated since the
-    /// last sweep do count, because they fill those pages.
+    /// Returns bytes allocatable before touching the reserve (excluding free committed pages, including `young`).
     fn room(&self) -> usize {
         self.budget.room_past(self.charged())
     }
 
-    /// Returns the bytes charged against the limit, without the committed pages that hold no object, and with the objects
-    /// allocated since the last sweep. See [`Meta::room`].
+    /// Returns effective memory usage against the limit (committed occupied pages + `young` + non-page charges).
     fn charged(&self) -> usize {
         let pages = (self.committed.get() - self.occupied.get().min(self.committed.get())) * PAGE_COST;
         self.budget.used().saturating_sub(pages) + self.young.get()
     }
 
-    /// Lowers the count of pages handed out, so that it ends at the last page still committed. The pages after it are handed out again as fresh pages.
+    /// Trims `used` back to the last committed page so trailing released pages can be handed out fresh.
     fn drop_released_end(&self) {
         let used = self.used.get();
         self.used.set((1..used).rev().find(|&page| !self.released.contains(page)).map_or(1, |page| page + 1));
     }
 
-    /// Adds `work` bytes of collector work to the work that is not paid for.
+    /// Records `work` bytes of collector work to be charged to future fuel accounting.
     fn pay_later(&self, work: usize) {
         self.unpaid.set(self.unpaid.get().saturating_add(work));
     }
 
-    /// Returns whether less than the limit divided by [`STARVED_FREE`] is free. After a full collection, this means that live data
-    /// nearly fills the heap.
+    /// Returns whether free space is below `limit / STARVED_FREE` (indicating live data nearly fills the heap).
     fn short_of_free(&self) -> bool {
         self.budget.limit().saturating_sub(self.charged()) < self.budget.limit() / STARVED_FREE
     }
 
-    /// Returns whether a major cycle must start now to finish before the room runs out, when it is paced at up to `MAX_PACE`.
-    /// If the room runs out first, the reserve forces a full collection, which is one pause as long as the
-    /// whole cycle. A cycle that starts this late still frees as much as a full collection would. One slice's
-    /// worth of room is kept for the allocations of the steps between slices.
+    /// Returns whether a major cycle must start now (at up to `MAX_PACE`) to finish before hitting the reserve.
     fn short_of_room(&self) -> bool {
         self.room() <= self.cycle_work() / MAX_PACE + MIN_SLICE
     }
 
-    /// Returns the bytes that steps have allocated: the objects and frozen values allocated since the last collection, and
-    /// the live host values.
+    /// Returns total bytes allocated in young objects/frozen values plus live host values.
     fn made(&self) -> usize {
         self.young_bytes() + self.host_bytes.get()
     }
 
-    /// Returns the bytes of the objects and frozen values allocated since the last collection. A minor collection can
-    /// free these.
+    /// Returns young bytes (objects + young frozen values) reclaimable by a minor collection.
     fn young_bytes(&self) -> usize {
         self.young.get() + self.frozen.young_bytes()
     }
 
-    /// Returns the bytes that a step can allocate before it owes the collector work. [`Arena::step`] does that work
-    /// when the step ends: a minor collection once the nursery is full, the start of a major cycle once
-    /// a cycle is due, or a slice of the running cycle.
+    /// Returns bytes the current step can allocate before [`Arena::step`] owes a minor GC or major slice.
     fn step_allowance(&self) -> usize {
         if self.phase.get() != Phase::Idle {
             return (MIN_SLICE - self.debt.get().min(MIN_SLICE)).div_ceil(self.pace.get().max(1));
@@ -1877,10 +1849,9 @@ const SWEEP_COST: usize = PAGE;
 const MIN_SLICE: usize = 64 << 10;
 const STEP_MUL: usize = 2;
 const MAX_PACE: usize = 16;
-/// A full collection that the reserve forces must leave at least the limit divided by this free. Otherwise the live data nearly
-/// fills the heap, and each collection would trace the whole heap to free room for a few allocations. The arena is then starved,
-/// and steps fail with [`StepError::OutOfMemoryCollectionFailed`]. See [`Arena::step`]. At 8, a 64 MiB heap must have 8 MiB free: the default reserve and 4 MiB
-/// past it. Near the limit, failing early is better than running slowly.
+/// Minimum free fraction (`1 / STARVED_FREE`, i.e. 12.5%) required after a reserve-triggered full
+/// GC; falling below this marks the arena starved so [`Arena::step`] fails fast with
+/// [`StepError::OutOfMemoryCollectionFailed`] instead of thrashing.
 const STARVED_FREE: usize = 8;
 /// The most dead host values, and the most dead frozen values, that are freed after one step.
 const FREE_BATCH: usize = 1024;
@@ -2046,13 +2017,8 @@ impl Arena {
         meta.drop_released_end();
     }
 
-    /// Returns the memory that the arena holds and does not need to the system. Call it when the program has nothing to do for a while, for
-    /// example between two events.
-    ///
-    /// A collection keeps some free pages, because a running program fills them again at once. This releases them too. It first collects the young
-    /// objects, so that their pages are free. The next allocations take fresh pages from the system, which costs a little time.
-    ///
-    /// While a major cycle is running, this does nothing. Call [`Arena::collect`] first to release everything that can be released.
+    /// Releases all reclaimable pages to the OS after a minor GC (for idle periods).
+    /// No-op during an active major cycle; call [`Arena::collect`] first to release everything.
     pub fn trim(&mut self) {
         if self.meta.phase.get() != Phase::Idle {
             return;
@@ -2070,24 +2036,17 @@ impl Arena {
         body(&Mutation { heap: self.heap(), _brand: PhantomData })
     }
 
-    /// Runs `body` like `mutate`, then paces collection. A minor collection runs once the nursery is full. A
-    /// major cycle starts once the occupied pages, plus the bytes charged for live host and frozen values, reach
-    /// the threshold. The threshold is twice the size that the last cycle left. A cycle starts sooner if the room under the reserve
-    /// would otherwise run out before the cycle finishes. Each step owes the cycle twice the bytes it allocated,
-    /// or more when room is short. The debt is paid in slices of at least `MIN_SLICE`. One batch of dead host and frozen
-    /// values is freed after each step.
+    /// Runs `body` like `mutate`, then performs paced GC work (minor GC when the nursery fills,
+    /// major cycle start/slices when thresholds or reserve proximity require it, plus one batch of
+    /// dead host/frozen drops).
     ///
-    /// If `body` drew on the reserve, a full collection runs instead. If that collection leaves too little memory free, the arena is
-    /// starved. The next step then runs a full collection first, and fails with [`StepError::OutOfMemoryCollectionFailed`] without
-    /// running its body unless that collection leaves enough free. A program whose live data fills the heap would otherwise run a full collection every few allocations and never
-    /// end. A host that drops some of its values can step again. Too little is less than an eighth of the limit.
-    ///
-    /// If an allocation failed,
-    /// even one that `body` then did without, the result is dropped, a full collection runs, and the
-    /// step fails with [`StepError::OutOfMemory`]. Everything `body` did before the failure stays done, so the caller continues from
-    /// there. An interpreter, for example, runs the failed instruction again. The step fails with
-    /// [`StepError::OutOfMemoryCollectionFailed`] instead if the collection leaves the arena starved, or if the step before it failed
-    /// an allocation too. A retry after a full collection that fails again would fail the same way each time.
+    /// - If `body` draws on the reserve, runs a full GC; if < 1/8 of the limit remains free, marks
+    ///   the arena starved so subsequent steps fail with [`StepError::OutOfMemoryCollectionFailed`]
+    ///   until memory is freed.
+    /// - If any allocation fails, drops `body`'s return value, runs a full GC, and returns
+    ///   [`StepError::OutOfMemory`] (or [`StepError::OutOfMemoryCollectionFailed`] if starved or
+    ///   if the previous step also failed). Mutations made before the failure persist so the caller
+    ///   can resume/retry.
     pub fn step<R>(&mut self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, StepError> {
         if self.meta.starved.get() {
             self.collect();
@@ -2274,13 +2233,8 @@ impl Arena {
         self.meta.nursery.get()
     }
 
-    /// Fixes the size of the nursery at `bytes`, rounded up to whole pages. `None` lets the arena choose the size again, which is the default.
-    ///
-    /// A minor collection runs once the objects allocated since the last collection take as much as the nursery. A collection keeps as many
-    /// bytes of free pages for the next objects. So a smaller nursery keeps less memory and collects more often.
-    ///
-    /// By itself, an arena makes the nursery as large as the heap that the last collection left, between 256 KiB and an eighth of the
-    /// limit, and at most 4 MiB.
+    /// Fixes the nursery size to `bytes` (rounded up to pages), or `None` to restore automatic
+    /// sizing (matching live heap size, clamped to 256 KiB .. min(limit / 8, 4 MiB)).
     pub fn set_nursery(&mut self, bytes: Option<usize>) {
         let meta = &self.meta;
         meta.nursery_fixed.set(bytes.is_some());
@@ -2369,8 +2323,7 @@ impl<'gc> Mutation<'gc> {
         roots[..roots.len() - RESERVED_ROOTS][index].set(value.word);
     }
 
-    /// Returns the arena's printer: the value that [`Mutation::set_printer`] stored, or `()` if none was stored. The VM gives the value
-    /// its meaning. Code compiled without a printer of its own writes values with it.
+    /// Returns the arena's default printer value set by [`Mutation::set_printer`], or `()` if unset.
     pub fn printer(&self) -> Value<'gc> {
         let roots = &self.heap.m.roots;
         Value::from_bits(roots[roots.len() - RESERVED_ROOTS].get())
@@ -2448,34 +2401,29 @@ impl<'gc> Mutation<'gc> {
         meta.frozen.alloc(&meta.budget, false, value, bytes).map(FrozenRef::new)
     }
 
-    /// Runs `allocate`, whose allocations the caller can do without, such as growing a buffer by more than it
-    /// needs. A failed allocation in `allocate` does not fail the step, and the allocations do not draw on the reserve.
+    /// Runs `allocate` without touching the reserve or failing the enclosing step on OOM.
     pub fn optional<R>(&self, allocate: impl FnOnce() -> Result<R, OutOfMemory>) -> Result<R, OutOfMemory> {
         self.heap.m.budget.optional(allocate)
     }
 
-    /// Fails the step as a failed allocation does, and returns the error. Use it for a request so large that its size cannot be computed.
+    /// Marks the current step as failed due to OOM and returns `OutOfMemory` (e.g. on size overflow).
     pub fn out_of_memory(&self) -> OutOfMemory {
         self.heap.m.budget.fail()
     }
 
-    /// Returns whether an allocation has drawn on the reserve, which makes a full collection due. An
-    /// interpreter checks it between instructions and ends the step, so that the collection runs.
+    /// Returns whether an allocation touched the reserve, signaling that a full GC is due at the next safepoint.
     pub fn collection_due(&self) -> bool {
         self.heap.m.budget.due()
     }
 
-    /// Returns whether the step has allocated enough that [`Arena::step`] owes the collector work when the step
-    /// ends, or whether a full collection is due. An interpreter checks it after it allocates, and ends
-    /// the step at the next point where it can resume. That keeps collection up with allocation.
+    /// Returns whether this step has exceeded its allocation allowance or touched the reserve,
+    /// signaling the interpreter to yield to [`Arena::step`] at the next safepoint.
     pub fn step_due(&self) -> bool {
         let meta = self.heap.m;
         meta.made() >= meta.step_end.get() || meta.budget.due()
     }
 
-    /// Returns how many `unit`s of collector work were done since the last call, and keeps the rest of the work for the next. The
-    /// work is counted in bytes: those of the objects traced, and a page's worth for each page swept. A machine pays fuel for it. Collections
-    /// run between steps, so the work is paid by the next one to take it.
+    /// Consumes and returns whole `unit`-byte increments of unpaid collector work for VM fuel accounting.
     pub fn take_collector_work(&self, unit: usize) -> usize {
         let meta = self.heap.m;
         let units = meta.unpaid.get() / unit.max(1);
@@ -3325,7 +3273,8 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Clears the reference in the weak slot `slot` if its target was not marked. The reference is the lower half of the word. The upper half is left as it is: a [`slot::Tagged`] item keeps a tag there, which marks the slot as used after its object has died.
+    /// Clears the lower-32-bit object index in weak `slot` if its target is unmarked, preserving
+    /// the upper 32 bits (used as a tombstone tag by [`slot::Tagged`]).
     #[inline]
     fn clear_dead(self, slot: &Cell<u64>) {
         let word = slot.get();
@@ -3525,8 +3474,7 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Returns the number of items of the object at `index` that are ordinary arena memory. That is every item, except in a [`Segment`]. In a segment, it is the items
-    /// below the attached stack's `base` (or below its `top` once the stack is retired).
+    /// Returns the number of items to trace (all items, except [`Segment`] only traces below its active base/top).
     #[inline]
     fn traced_items(self, index: usize, header: u64, desc: &'static Desc) -> usize {
         let len = (header >> 32) as usize;

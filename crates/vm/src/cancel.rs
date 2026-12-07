@@ -1,37 +1,38 @@
-//! Cancelling a machine from outside its run. See [`CancelToken`].
+//! Cooperative cancellation for a running [`Machine`](crate::Machine).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A flag that stops a machine. Any thread can set it, for example when a timeout passes or the process shuts down.
+/// Thread-safe cancellation flag for a [`Machine`](crate::Machine).
 ///
-/// A machine reads the flag of its token where a run starts, never inside the instruction loop. A run ends after one slice of fuel
-/// at the latest, so a set flag stops the machine within one slice. See [`Machine::set_slice`](crate::Machine::set_slice) and
+/// Checked at the start of each [`Machine::run`](crate::Machine::run) slice, never inside the inner
+/// dispatch loop, so cancellation takes effect within one fuel slice with zero hot-loop overhead.
+/// See [`Machine::set_slice`](crate::Machine::set_slice) and
 /// [`Machine::set_cancel_token`](crate::Machine::set_cancel_token).
 ///
-/// Clones share the flag.
+/// Clones share the same underlying flag.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
 }
 
 impl CancelToken {
-    /// Returns a token whose flag is not set.
+    /// Creates an uncancelled token.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets the flag. Every machine with this token stops at its next run.
+    /// Marks the token as cancelled; attached machines will stop with `Fault::Cancelled` on their next slice.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    /// Returns whether the flag is set.
+    /// Returns whether the token is currently cancelled.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    /// Clears the flag, so that the machines with this token run again.
+    /// Clears the cancellation flag so attached machines can run again.
     pub fn reset(&self) {
         self.cancelled.store(false, Ordering::Relaxed);
     }

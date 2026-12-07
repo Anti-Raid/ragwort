@@ -1,49 +1,40 @@
-//! Libraries: modules that are built once and shared by many arenas.
+//! Pre-built library modules shared across arenas and loaded on demand.
 //!
-//! A [`Library`] describes a module in the program's own code: its name, its source files and the intrinsic groups that it calls. A
-//! [`Libraries`] is a set of libraries that has been built. An arena that starts from the set gets a library when it first needs it,
-//! and pays nothing for a library that it never needs.
+//! A [`Library`] declares a static module (name, source files, dependencies, and intrinsics).
+//! [`Libraries::build`] compiles and initializes a set of libraries once into heap images; each arena
+//! then lazily loads only the libraries it actually requires.
 //!
-//! This crate knows no language. A [`Load`] compiles the files of a library, and it chooses the type that describes a file.
-//! `ragwort-modules-core` has one for the files of every language.
+//! Language-specific compilation is provided by a [`Load`] implementation (e.g. in `ragwort-modules-core`).
 //!
 //! ```text
 //! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
-//! // Once, when the program starts:
+//! // Once at startup:
 //! let libraries = Libraries::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::Runs::boxed)?;
-//! // In each new arena:
+//! // Per arena:
 //! let shelf = arena.mutate(|mc| libraries.start(mc))?;
-//! // To compile code in the arena: a resolver that loads what the code requires.
 //! let mut resolver = libraries.resolver(shelf, None);
 //! ```
 //!
-//! A library's own code can use libraries without requiring them: it names them in [`Library::implicit`]. The `QUEUE` above is written
-//! against all of Scheme in this way.
+//! Libraries listed in [`Library::implicit`] are imported automatically without explicit `require`.
 //!
-//! # What the arenas share
+//! # Sharing and linking
 //!
-//! The set holds one image of each library. The arenas share the frozen values of the images, such as the instructions of the code.
-//! Each arena has its own copy of the objects of the images that it loaded, and its own hash seed. See [`image::Template`].
+//! Frozen data (such as bytecode) is shared across arenas; mutable heap objects and hash seeds are
+//! instantiated per arena (see [`image::Template`]). Images reference their dependencies by link
+//! rather than duplicating them, so loading a library loads its transitive dependencies first.
 //!
-//! A library's image refers to the objects of the libraries that it uses. It does not hold copies of them. So an arena
-//! that loads a library loads those first.
+//! # Constraints
 //!
-//! # What a library can do
+//! Each library executes once during [`Libraries::build`] and its resulting state is snapshotted:
+//! - Top-level initialization must be deterministic and independent of external state (e.g. wall-clock time).
+//! - Top-level variables cannot retain host-owned values (images cannot serialize them), though procedures may create them at runtime.
+//! - Top-level initialization must not mutate objects owned by other libraries; such mutations are not captured in any image.
 //!
-//! A library runs once, when the set is built. Its image holds the state that it has then: its definitions and the values of its
-//! variables. So:
+//! # Visibility
 //!
-//! - Its top level must not depend on anything outside the arena, such as the time. Every arena gets the same result.
-//! - Its variables must not hold values that the host owns after it has run, because an image cannot hold them. Its procedures can
-//!   make such values when they are called.
-//! - It must not change objects of another library while it runs, for example by adding to a table of theirs. The change is not
-//!   part of any image, so an arena that loads the library does not see it.
-//!
-//! # Which libraries a program sees
-//!
-//! The embedder chooses. A set holds only the libraries that it was built with, and [`Libraries::resolver`] takes the names that one
-//! arena's code is allowed to require.
+//! Only libraries included in the [`Libraries`] set can be loaded, and [`Libraries::resolver`] can
+//! further restrict which library names an arena may require.
 
 use ragwort_types::gc::image::{Exports, Known, SaveError};
 use ragwort_types::gc::{Arena, Gc, Mutation, OutOfMemory, Value};
@@ -56,16 +47,14 @@ use crate::image::{self, ImageError, Template};
 use crate::module::{Loaded, Resolver};
 use crate::Callable;
 
-/// A module of the program's own that arenas share. See the [module docs](self). `F` describes one source file. The [`Load`] that
-/// builds the library reads it.
+/// Static descriptor for a shared library module (see [module docs](self)). `F` is the source-file descriptor consumed by [`Load`].
 ///
-/// - `name`: the name that code requires it by, such as `std/queue`.
-/// - `implicit`: the libraries that its code uses without requiring them, in order. An export of a later one shadows the same name from an earlier
-///   one. They are built before it, and are part of every set that it is part of.
-/// - `files`: its files, in order. They make up one body.
-/// - `intrinsics`: the intrinsic groups whose operations its code names with `rg/intr`. The machine that builds the set must have them.
-/// - `printer`: the printer that writes the values in its interpolated strings.
-/// - `requires`: the libraries that its code requires. They are built before it, and are part of every set that it is part of.
+/// - `name`: Module name used in `require` (e.g. `std/queue`).
+/// - `implicit`: Libraries imported implicitly in order (later exports shadow earlier ones); built as transitive dependencies.
+/// - `files`: Source files in compilation order, sharing one top-level body.
+/// - `intrinsics`: Extra intrinsic groups accessible via `rg/intr` (must be present in the build VM).
+/// - `printer`: Value printer for interpolated strings.
+/// - `requires`: Libraries explicitly required by this library; built as transitive dependencies.
 #[derive(Debug)]
 pub struct Library<F: 'static> {
     pub name: &'static str,
@@ -84,18 +73,17 @@ impl<F: 'static> Clone for Library<F> {
 
 impl<F: 'static> Copy for Library<F> {}
 
-/// Compiles the files of a library. It is the part of a build that knows the languages of the files.
+/// Language-specific loader that compiles a [`Library`]'s source files into a module.
 pub trait Load {
-    /// One source file of a library.
+    /// Source-file descriptor type.
     type File: PartialEq + 'static;
-    /// The reason that the code of a library does not compile.
+    /// Compilation error type.
     type Error;
-    /// The build that the images of the libraries belong to. See [`image::stamp`].
+    /// Build identifier stamped into library images (see [`image::stamp`]).
     const BUILD: &'static str;
 
-    /// Builds the module of `library` and compiles its forms. Names are interned in `symbols`. `callable` holds the intrinsic groups of
-    /// [`Library::intrinsics`] and of the machine that runs the code. `implicit` holds the modules of [`Library::implicit`], in order.
-    /// `resolver` finds the libraries that the code requires.
+    /// Compiles `library`, interning names in `symbols`, using VM/visible intrinsics `callable`,
+    /// pre-initialized `implicit` modules, and `resolver` for explicit requires.
     fn load<'gc>(
         &self,
         mc: &Mutation<'gc>,
@@ -107,20 +95,19 @@ pub trait Load {
     ) -> Result<Loaded<'gc>, Self::Error>;
 }
 
-/// The reason why [`Libraries::build`] failed. `library` is the name of the library that the error is in. `E` is the error of the
-/// [`Load`].
+/// Failure from [`Libraries::build`]; `E` is the [`Load::Error`] type.
 #[derive(Debug)]
 pub enum BuildError<E> {
     OutOfMemory,
-    /// Two libraries of the set have this name.
+    /// Two distinct libraries share this name.
     SameName(&'static str),
-    /// The library requires itself, directly or through other libraries.
+    /// Circular dependency involving this library.
     Cycle(&'static str),
-    /// The library's code has an error.
+    /// Compilation failed for `library`.
     Load { library: &'static str, error: E },
-    /// The library raised an error while it ran. `fault` is the fault, if the error was one.
+    /// Top-level initialization of `library` raised an exception (with `fault` if it was a VM fault).
     Raised { library: &'static str, fault: Option<Fault> },
-    /// The library cannot be saved. See [`SaveError`].
+    /// Failed to serialize `library` into a heap image (see [`SaveError`]).
     Save { library: &'static str, error: SaveError },
     Image(ImageError),
 }
@@ -131,49 +118,47 @@ impl<E> From<OutOfMemory> for BuildError<E> {
     }
 }
 
-/// One image of a set: a template, and the positions of its objects that later images refer to.
+/// A serialized library image and the object indices exported to downstream images.
 struct Linked {
     template: Template,
     exports: Vec<u32>,
 }
 
-/// A library of a set. `needs` are the positions of the libraries that an arena must hold before it loads this one, in ascending
-/// order. The number of a library's image is its position in the set.
+/// A built library entry; `needs` lists transitive dependency indices in ascending order.
 struct Built {
     name: &'static str,
     image: Linked,
     needs: Vec<usize>,
 }
 
-/// A set of libraries that has been built. See the [module docs](self).
+/// Pre-built set of shared libraries (see [module docs](self)).
 pub struct Libraries {
     libraries: Vec<Built>,
     warnings: Vec<(&'static str, String)>,
 }
 
-/// The objects of earlier images that an image refers to, each as the number of its image and its position in that image.
+/// Cross-image object references as `(image_index, object_index)` pairs.
 type Imports = Vec<(u32, u32)>;
 
-/// The roots of the arena that builds a set.
+/// Build-arena GC roots.
 const SYMBOLS: usize = 0;
-/// A list of the objects of each image saved so far, the newest first. Each entry is a vector.
+/// Cons-list of saved-object vectors per image, newest first.
 const SAVED: usize = 1;
-/// A list of the modules built so far, the newest first.
+/// Cons-list of built modules, newest first.
 const MODULES: usize = 2;
-/// The thunks of the module that is running, as a vector.
+/// Vector of initialization thunks for the currently executing library.
 const THUNKS: usize = 3;
 const ROOTS: usize = 4;
 
 impl Libraries {
-    /// Builds the libraries in `libraries`, their bases and the libraries that they require, in an arena with a limit of `limit`
-    /// bytes that is dropped afterwards. Each library is built and run once, after the libraries that it uses. `loader` compiles the
-    /// files of each one. The code runs in machines with the standard groups, which `runner` makes.
+    /// Builds `libraries` and their transitive dependencies in a temporary arena of `limit` bytes
+    /// using the standard intrinsic groups and `runner`.
     pub fn build<L: Load>(loader: &L, libraries: &[&'static Library<L::File>], limit: usize, runner: MakeRunner) -> Result<Self, BuildError<L::Error>> {
         Self::build_with(loader, libraries, limit, ragwort_intrinsics::STANDARD, runner)
     }
 
-    /// Works like [`Libraries::build`] for code that runs in machines with the intrinsic groups `groups`. The images of the libraries
-    /// load only for machines whose first groups are `groups`. See [`crate::image::stamp_for`].
+    /// Like [`Libraries::build`], targeting VMs with intrinsic `groups` (images only load into VMs
+    /// whose leading groups match `groups`; see [`crate::image::stamp_for`]).
     pub fn build_with<L: Load>(loader: &L, libraries: &[&'static Library<L::File>], limit: usize, groups: Groups, runner: MakeRunner) -> Result<Self, BuildError<L::Error>> {
         let order = ordered(libraries)?;
         let printers: Vec<&'static PrinterDef> = order.iter().filter_map(|library| library.printer).collect();
@@ -183,7 +168,7 @@ impl Libraries {
             Ok::<(), BuildError<L::Error>>(())
         })?;
         let mut saved = Vec::with_capacity(order.len());
-        // The imports of each image: the images and positions that it refers to.
+        // Cross-image object references per built image.
         let mut imports: Vec<Imports> = Vec::with_capacity(order.len());
         let mut warnings = Vec::new();
         for (position, library) in order.iter().enumerate() {
@@ -200,7 +185,7 @@ impl Libraries {
             exports.sort_unstable();
             exports.dedup();
             let image = Linked { template: Template::new(L::BUILD, groups, &saved[position], printers.iter().copied()).map_err(BuildError::Image)?, exports };
-            // The libraries that this one refers to, and those that they need. An earlier library's needs are complete already.
+            // Collect direct and transitive dependencies (earlier libraries already have complete `needs`).
             let mut needs: Vec<usize> = imports[position].iter().map(|&(image, _)| image as usize).collect();
             for required in library.requires.iter().chain(library.implicit.iter()) {
                 needs.extend(order.iter().position(|other| other.name == required.name));
@@ -218,18 +203,17 @@ impl Libraries {
         Ok(Self { libraries: built, warnings })
     }
 
-    /// Returns the warnings of the libraries' code, each with the name of its library. A warning never stops a build. Each warning is in
-    /// the form that [`Warning::describe`](crate::module::Warning::describe) gives.
+    /// Returns formatted compilation warnings `(library_name, message)` (via [`Warning::describe`](crate::module::Warning::describe)).
     pub fn warnings(&self) -> &[(&'static str, String)] {
         &self.warnings
     }
 
-    /// Returns the names of the libraries of the set, in the order in which they were built.
+    /// Returns the built library names in topological build order.
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.libraries.iter().map(|library| library.name)
     }
 
-    /// Makes the [`Shelf`] of a new arena, which holds no library yet. Keep the shelf alive, for example in a root.
+    /// Allocates an empty [`Shelf`] for a new arena. Callers must root the shelf to keep it alive.
     pub fn start<'gc>(&self, mc: &Mutation<'gc>) -> Result<Shelf<'gc>, OutOfMemory> {
         let symbols = Symbols::of_arena(mc)?;
         let slots = Vectors::new(mc).make(Shelf::IMAGES + 2 * self.libraries.len(), Value::FALSE)?;
@@ -237,11 +221,8 @@ impl Libraries {
         Ok(Shelf(slots))
     }
 
-    /// Returns the module of the library `name`. Loads the library into the arena first, and the libraries that it needs, if the arena
-    /// does not hold them yet. Returns `None` if the set has no library of that name.
-    ///
-    /// The library has run already, when the set was built. So its module is ready at once, and this can be called while code that
-    /// requires the library is being compiled.
+    /// Returns the module for `name`, lazily loading it and its dependencies into the arena if needed,
+    /// or `None` if not in this set. Safe to call during compilation because libraries are already initialized.
     pub fn require<'gc>(&self, mc: &Mutation<'gc>, shelf: Shelf<'gc>, name: &str) -> Result<Option<Gc<'gc, Module>>, ImageError> {
         let Some(position) = self.libraries.iter().position(|library| library.name == name) else { return Ok(None) };
         for &needed in &self.libraries[position].needs {
@@ -250,8 +231,7 @@ impl Libraries {
         self.load(mc, shelf, position).map(Some)
     }
 
-    /// Returns the module of the library at `position`. Loads its image if the arena does not hold it. The arena holds the
-    /// libraries that this one needs.
+    /// Loads library `position` into `shelf` if not already loaded. Assumes all `needs` are loaded.
     fn load<'gc>(&self, mc: &Mutation<'gc>, shelf: Shelf<'gc>, position: usize) -> Result<Gc<'gc, Module>, ImageError> {
         let malformed = ImageError::Load(ragwort_types::gc::image::LoadError::Malformed);
         let items = shelf.0.items(mc);
@@ -271,8 +251,8 @@ impl Libraries {
         Ok(module)
     }
 
-    /// Returns a resolver for the code of the arena that `shelf` belongs to. It finds the libraries of the set, and loads one when
-    /// code first requires it. `allowed` are the names that this code can require. `None` allows every library of the set.
+    /// Returns a [`Resolver`] backed by `shelf` that lazily loads libraries on require.
+    /// `allowed` restricts visible library names (`None` permits all libraries in the set).
     pub fn resolver<'a, 'gc>(&'a self, shelf: Shelf<'gc>, allowed: Option<&'a [&'a str]>) -> Requires<'a, 'gc> {
         Requires { libraries: self, shelf, allowed, failed: None }
     }
@@ -282,10 +262,8 @@ fn out_of_memory(_: OutOfMemory) -> ImageError {
     ImageError::Load(ragwort_types::gc::image::LoadError::OutOfMemory)
 }
 
-/// What one arena holds of a set of libraries: its symbol table, and the libraries that it has loaded so far.
-///
-/// It is a vector in the arena. Slot 0 holds the symbol table. Then come two slots for each library of the set: the objects that
-/// later images refer to, and the library's module. Both are `#f` until the arena loads the library.
+/// Per-arena state for a [`Libraries`] set: a vector holding the symbol table in slot 0 followed by
+/// two slots per library `(exported_objects, module)`, both `#f` until loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Shelf<'gc>(Vector<'gc>);
 
@@ -293,7 +271,7 @@ impl<'gc> Shelf<'gc> {
     const SYMBOLS: usize = 0;
     const IMAGES: usize = 1;
 
-    /// Returns `value` as a shelf, if it is the value of one.
+    /// Downcasts `value` to a [`Shelf`] if it has the expected vector layout.
     pub fn of(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Self> {
         let slots = Vector::of(value)?;
         let items = slots.items(mc);
@@ -312,14 +290,14 @@ impl<'gc> Shelf<'gc> {
         Symbols::of(self.0.items(mc).get(Self::SYMBOLS)).expect("a shelf holds the symbol table")
     }
 
-    /// Returns the number of libraries that the arena has loaded.
+    /// Returns the number of libraries loaded in this arena.
     pub fn loaded(self, mc: &Mutation<'gc>) -> usize {
         let items = self.0.items(mc);
         (Self::IMAGES..items.len()).step_by(2).filter(|&slot| items.get(slot + 1).downcast::<Module>(mc).is_some()).count()
     }
 }
 
-/// A [`Resolver`] that finds the libraries of a set and loads each one when code first requires it. See [`Libraries::resolver`].
+/// [`Resolver`] that lazily loads libraries from a [`Libraries`] set (see [`Libraries::resolver`]).
 pub struct Requires<'a, 'gc> {
     libraries: &'a Libraries,
     shelf: Shelf<'gc>,
@@ -328,8 +306,7 @@ pub struct Requires<'a, 'gc> {
 }
 
 impl Requires<'_, '_> {
-    /// Returns the error of a library that could not be loaded, if there was one. The code that required the library then failed to
-    /// compile, with an error about a module that was not found.
+    /// Returns the last [`ImageError`] if loading a required library failed (which caused resolution to return `None`).
     pub fn failed(&self) -> Option<&ImageError> {
         self.failed.as_ref()
     }
@@ -350,9 +327,8 @@ impl<'gc> Resolver<'gc> for Requires<'_, 'gc> {
     }
 }
 
-/// Returns `libraries` and the libraries that they use, each after the libraries that it uses.
+/// Topologically sorts `libraries` and their transitive dependencies (dependencies first).
 fn ordered<F: PartialEq + 'static, E>(libraries: &[&'static Library<F>]) -> Result<Vec<&'static Library<F>>, BuildError<E>> {
-    /// A library that is being placed, and the number of its requirements that have been dealt with.
     struct Visit<F: 'static> {
         library: &'static Library<F>,
         next: usize,
@@ -363,7 +339,6 @@ fn ordered<F: PartialEq + 'static, E>(libraries: &[&'static Library<F>]) -> Resu
         while let Some(visit) = path.last_mut() {
             let library = visit.library;
             if let Some(placed) = order.iter().find(|placed| placed.name == library.name) {
-                // Two different libraries with one name cannot both be required by that name.
                 if placed.files != library.files {
                     return Err(BuildError::SameName(library.name));
                 }
@@ -389,9 +364,8 @@ fn ordered<F: PartialEq + 'static, E>(libraries: &[&'static Library<F>]) -> Resu
     Ok(order)
 }
 
-/// Compiles `library` in the building arena with `loader`. `built` are the libraries built so far, in order, whose modules are in the
-/// `MODULES` root with the newest first. Stores the thunks of the library's forms in the `THUNKS` root and returns their number. The
-/// module joins the `MODULES` root. The library's warnings are added to `warnings`.
+/// Compiles `library` in the build arena, prepending its module to `MODULES`, storing its thunks in
+/// `THUNKS`, and appending any warnings. Returns the thunk count.
 fn compile<'gc, L: Load>(
     mc: &Mutation<'gc>,
     loader: &L,
@@ -416,14 +390,14 @@ fn compile<'gc, L: Load>(
     Ok(loaded.thunks.len())
 }
 
-/// Returns the module of the library `name` among the libraries built so far. Their modules are in the `MODULES` root, the newest first.
+/// Looks up the already-built module for `name` in the newest-first `MODULES` root.
 fn module_of<'gc, F: 'static>(mc: &Mutation<'gc>, built: &[&'static Library<F>], name: &str) -> Option<Gc<'gc, Module>> {
     let position = built.iter().position(|library| library.name == name)?;
     let pairs = ragwort_types::pair::Pairs::new(mc);
     pairs.elements(mc.root(MODULES)).nth(built.len() - 1 - position)?.downcast::<Module>(mc)
 }
 
-/// The resolver for a library that is being built. It finds the libraries that the library says it requires, among those built so far.
+/// Build-time resolver restricted to libraries listed in `required` that have already been built.
 struct Earlier<'a, F: 'static> {
     built: &'a [&'static Library<F>],
     required: &'static [&'static Library<F>],
@@ -438,10 +412,8 @@ impl<'gc, F: 'static> Resolver<'gc> for Earlier<'_, F> {
     }
 }
 
-/// Runs the thunks in the `THUNKS` root in order, one step of the arena at a time, and then collects. `library` names what is running.
-/// The machine has the intrinsic groups `groups`. `make` makes it.
-///
-/// One machine runs them all. A machine has a stack of its own, and a collection may not come between two thunks, so a machine for each thunk would add up.
+/// Runs all thunks in `THUNKS` sequentially using a single runner (reusing its stack across thunks
+/// so GC pressure does not accumulate), then clears `THUNKS` and collects.
 fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str, groups: Groups, make: MakeRunner) -> Result<(), BuildError<E>> {
     let mut runner = make(groups, SEGMENT, u64::MAX);
     for index in 0..thunks {
@@ -474,12 +446,12 @@ fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str, groups: Group
     Ok(())
 }
 
-/// Saves an image of the module that was built last. The image refers to the objects of the images saved before it. Returns the
-/// image's bytes and its imports. `build` identifies the build. `name` is the library's name.
+/// Saves the most recently built module as a linked image against all previously saved images,
+/// returning `(image_bytes, imports)`.
 fn save<E>(arena: &mut Arena, build: &str, groups: Groups, name: &'static str) -> Result<(Vec<u8>, Imports), BuildError<E>> {
     arena.mutate(|mc| {
         let (pairs, vectors) = (ragwort_types::pair::Pairs::new(mc), Vectors::new(mc));
-        // The newest image is first in the list, and the first library's image is number 0.
+        // `SAVED` is newest-first; image indices are oldest-first (0-based).
         let earlier: Vec<Value> = pairs.elements(mc.root(SAVED)).collect();
         let mut known = Known::default();
         for (back, objects) in earlier.iter().enumerate() {

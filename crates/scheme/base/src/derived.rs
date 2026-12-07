@@ -481,6 +481,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// The key is compared with `equal?`, as in Racket, so a string matches a datum with its characters.
     fn case(&mut self, stx: Stx, key: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
         let temp = self.introduce("t", stx)?;
+        let kinds = self.is_type_of(key)?;
         let mut tests = Vec::with_capacity(clauses.len());
         for &clause in clauses {
             let parts = self.proper(clause)?;
@@ -493,7 +494,15 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             let test = if self.is_aux(data, Aux::Else)? {
                 data
             } else {
-                self.proper(data)?;
+                let listed = self.proper(data)?;
+                // The key is the name of a kind. A datum that is no such name never matches, which is most likely a mistake.
+                if kinds {
+                    for datum in listed {
+                        if !self.engine.text(datum).is_some_and(|name| self.engine.tree.symbol(datum).is_some() && ragwort_vm::kind::Kind::named(&name).is_some()) {
+                            self.engine.warn(ragwort_front::module::WarningKind::UnknownKind, datum);
+                        }
+                    }
+                }
                 let quoted = self.quoted(data, clause)?;
                 self.build(clause, "member", &[&[temp, quoted]])?
             };
@@ -501,6 +510,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
         let cond = self.build(stx, "cond", &[&tests])?;
         self.with_temp(stx, temp, key, cond)
+    }
+
+    /// Returns whether `key` is a call of the library procedure `type-of`: a list of two items whose first is the identifier
+    /// `type-of`, bound by an import.
+    fn is_type_of(&mut self, key: Stx) -> Result<bool, ExpandError> {
+        let View::List(items, None) = self.engine.tree.view(key)? else { return Ok(false) };
+        let &[head, _] = items.as_slice() else { return Ok(false) };
+        if self.engine.text(head).as_deref() != Some("type-of") || !self.is_id(head) {
+            return Ok(false);
+        }
+        Ok(matches!(self.resolve(head)?, Binding::Import(_)))
     }
 
     /// Expands `do` to `(let loop ((var init) ...) (if test (begin void result ...) (begin command ... (loop

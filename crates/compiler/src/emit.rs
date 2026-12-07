@@ -901,6 +901,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                         let count = u16::try_from(targets.len()).expect("a switch on a variant has fewer than 2^16 targets");
                         Op::SwitchVariant { value: index, count, kind: self.module.constant(kind)? }
                     }
+                    On::Kind => Op::SwitchKind { value: index, count: u16::try_from(targets.len()).expect("a switch on a kind has fewer than 2^16 targets") },
                     On::Of(keys, equal) => {
                         let count = u8::try_from(targets.len()).expect("a switch compares fewer than 256 keys");
                         Op::SwitchKeys { value: index, count, equal, keys: self.module.keys(keys, equal)? }

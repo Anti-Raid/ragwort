@@ -59,6 +59,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     let returned: AVec<'_, bool> = function.blocks.iter().map(|block| fused_return(block, &uses, &imms, &hinted)).collect_in(arena);
     let fusable: AVec<'_, bool> = function.blocks.iter().map(|block| near && fused_test(block, &uses, &imms, &hinted)).collect_in(arena);
     let switched: AVec<'_, Option<Value<'gc>>> = function.blocks.iter().map(|block| fused_switch(block, &uses, &constants)).collect_in(arena);
+    let kinded: AVec<'_, bool> = function.blocks.iter().map(|block| fused_kind_switch(block, &uses)).collect_in(arena);
     let mut compared: AVec<'_, Option<(Compare, i16)>> = arena.vec_of(None, count);
     for (index, block) in function.blocks.iter().enumerate() {
         if fusable[index] {
@@ -67,7 +68,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     }
     // The value that held the result of a fused instruction no longer exists, so the branch or return no longer reads it.
     for (index, block) in function.blocks.iter().enumerate() {
-        if (returned[index] || fusable[index] || switched[index].is_some())
+        if (returned[index] || fusable[index] || switched[index].is_some() || kinded[index])
             && let Some(fused) = block.insts.last()
         {
             fused.defs().iter().for_each(|def| uses[def.0 as usize] = 0);
@@ -109,7 +110,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     }
     let mut blocks = AVec::with_capacity_in(count, arena);
     for (index, block) in function.blocks.iter().enumerate() {
-        let fused = returned[index] || fusable[index] || switched[index].is_some();
+        let fused = returned[index] || fusable[index] || switched[index].is_some() || kinded[index];
         let kept = block.insts.len() - usize::from(fused);
         let mut insts = AVec::with_capacity_in(kept, arena);
         for (inst, &site) in block.insts[..kept].iter().zip(&block.sites) {
@@ -129,6 +130,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
             (_, l5::End::Jump(target, args)) => End::Jump(*target, args),
             (_, l5::End::Branch { test, then, other }) => End::Branch { test: *test, then: *then, other: *other },
             (Some(l5::Inst::Prim { args, .. }), l5::End::Switch { targets, default, .. }) if let Some(kind) = switched[index] => End::Switch { index: args[0], on: On::Variant(kind), targets, default: *default },
+            (Some(l5::Inst::Prim { args, .. }), l5::End::Switch { targets, default, .. }) if kinded[index] => End::Switch { index: args[0], on: On::Kind, targets, default: *default },
             (_, l5::End::Switch { index, keys, targets, default }) => {
                 let on = match keys {
                     l5::Keys::From(low) => On::From(*low),
@@ -392,6 +394,15 @@ fn fused_switch<'gc>(block: &l5::BlockData<'_, 'gc>, uses: &[u32], constants: &[
         return None;
     }
     constants[kind.0 as usize]
+}
+
+/// Returns whether `block` ends by switching on `(kind-index value)`, and nothing else reads the result. The switch must start
+/// its table at 0, and have fewer than 2^16 targets.
+fn fused_kind_switch(block: &l5::BlockData<'_, '_>, uses: &[u32]) -> bool {
+    let (Some(l5::Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::KindIndex), spread: false, .. }), l5::End::Switch { index, keys: l5::Keys::From(0), targets, .. }) = (block.insts.last(), &block.end) else {
+        return false;
+    };
+    dst == index && uses[dst.0 as usize] == 1 && u16::try_from(targets.len()).is_ok()
 }
 
 /// Computes basic block layout order via depth-first traversal, arranging fall-through jumps along hot edges

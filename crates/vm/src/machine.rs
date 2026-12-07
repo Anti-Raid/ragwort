@@ -35,20 +35,20 @@ enum Waiting {
     Host,
     /// The host requested that an exception be raised at the point where the task suspended.
     Raise,
-    /// The host asked for a coroutine to be entered. The root task's accumulator holds the coroutine. See [`Entry`].
+    /// Host requested entering a coroutine (stored in the root task's accumulator). See [`Entry`].
     Enter(Entry),
-    /// The host asked for the tasks of a machine that ran out of fuel to be ended. See [`Machine::unwind`].
+    /// Host requested unwinding abandoned tasks after fuel exhaustion or cancellation. See [`Machine::unwind`].
     Unwind,
 }
 
-/// How the host enters a coroutine. The root task's list of values holds what the entry needs.
+/// Host coroutine entry mode; arguments are passed via the root task's `values` field.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Entry {
-    /// Resumes the coroutine with the values in the list.
+    /// Resume the coroutine with the value list.
     Resume,
-    /// Raises the value that is stored in place of the list, at the coroutine's yield.
+    /// Raise the value (stored directly in `values`) at the coroutine's yield point.
     Raise,
-    /// Closes the coroutine.
+    /// Close the coroutine.
     Close,
 }
 
@@ -68,27 +68,25 @@ pub struct Machine {
     fuel: u64,
     finished: bool,
     waiting: Waiting,
-    /// The number of suspended coroutines that keep the stack segment they ran on. See [`Machine::set_idle_coroutines`].
+    /// Max suspended coroutines retaining their stack segments. See [`Machine::set_idle_coroutines`].
     idle: usize,
-    /// Whether the last run returned [`Outcome::Paused`] without resuming the task. That happens when
-    /// the machine is waiting for its host and a collection step is due. The next run resumes the
-    /// task even if a step is still due.
+    /// `true` if the previous run returned [`Outcome::Paused`] before resuming a waiting task due
+    /// to a pending GC step; ensures the next run resumes even if a step is still due.
     held: bool,
-    /// Whether the machine runs a coroutine that the host entered. Its root task has no frames then. See [`Machine::resume_coroutine`].
+    /// `true` when running a host-entered coroutine (the root task has no frames). See [`Machine::resume_coroutine`].
     hosted: bool,
-    /// Whether the next coroutine that the host enters can use the root task again. It can after a coroutine yielded to the host or
-    /// ended. After anything else, tasks that never ended may still refer to the root task.
+    /// `true` if the root task can be reused for the next host coroutine entry (after yield or normal return).
     reusable: bool,
-    /// The fuel of one run. See [`Machine::set_slice`].
+    /// Max fuel spent per `run` call. See [`Machine::set_slice`].
     slice: u64,
-    /// The token that cancels the machine, if it has one. See [`Machine::set_cancel_token`].
+    /// Optional cancellation token. See [`Machine::set_cancel_token`].
     cancel: Option<CancelToken>,
-    /// The fault that the last run ended with, if [`Machine::unwind`] can still end the tasks that it left running.
+    /// Fault that stopped the last run if tasks remain eligible for [`Machine::unwind`].
     stuck: Option<Fault>,
-    /// The fault that stopped the machine, while [`Machine::unwind`] ends its tasks.
+    /// Fault being reported once [`Machine::unwind`] finishes closing tasks.
     abandoning: Option<Fault>,
     groups: Groups,
-    /// The functions of the operations of `groups`, by index. See [`crate::IntrinsicRef::index`].
+    /// Intrinsic dispatch table indexed by [`crate::IntrinsicRef::index`].
     intrinsics: Box<[OpFns]>,
 }
 
@@ -113,8 +111,8 @@ impl Machine {
         Ok(machine)
     }
 
-    /// Creates a machine that runs nothing. It is finished, as a machine is after its procedure has returned. The host gives it work
-    /// with [`Machine::resume_coroutine`] or [`Machine::restart`]. See [`Machine::start`] for `groups` and `segment`.
+    /// Creates an idle, finished machine ready for [`Machine::resume_coroutine`] or [`Machine::restart`].
+    /// See [`Machine::start`] for `groups` and `segment`.
     pub fn empty<'gc>(mc: &Mutation<'gc>, groups: Groups, segment: usize) -> Result<Self, Fault> {
         let segment = segment.max(MIN_SEGMENT);
         let stack = mc.stack(Segment::new(mc, segment)?)?;
@@ -145,21 +143,19 @@ impl Machine {
         Ok(())
     }
 
-    /// Resumes the suspended coroutine `co` with the values `args`, as `co/resume` does, from the host. The machine must be finished:
-    /// it is new and empty ([`Machine::empty`]), its procedure has ended, or the last coroutine that the host entered has handed
-    /// control back. Otherwise the call fails with [`Fault::NotPending`], as it does for a coroutine that is not suspended.
+    /// Resumes suspended coroutine `co` with `args` from the host (like `co/resume`).
     ///
-    /// The coroutine runs until it hands control back to the host:
-    /// - [`Outcome::Yielded`] holds the list of the values that it yielded, with `co/yield` or with a host function's
-    ///   [`Reply::Yield`](crate::Reply::Yield). It is suspended, and the machine is finished.
-    /// - [`Outcome::Done`] holds the first value that it returned. [`Machine::returned`] gives all of them.
-    /// - [`Outcome::Raised`] holds a value that it raised and did not catch.
+    /// Requires a finished machine (e.g. from [`Machine::empty`] or a completed run) and a suspended
+    /// coroutine; otherwise returns [`Fault::NotPending`]. Runs using the machine's fuel until `co`
+    /// hands control back to the host:
+    /// - [`Outcome::Yielded`]: list of values yielded to the host (via `co/yield` or
+    ///   [`Reply::Yield`](crate::Reply::Yield)); coroutine suspends and machine finishes.
+    /// - [`Outcome::Done`]: first returned value (all values via [`Machine::returned`]).
+    /// - [`Outcome::Raised`]: uncaught raised value.
+    /// - [`Outcome::Paused`] / [`Outcome::Deferred`]: continue via [`Machine::run`] / [`Machine::reply`].
     ///
-    /// A coroutine that the coroutine itself resumes runs inside the same call. Its yields go to its resumer, not to the host.
-    ///
-    /// [`Outcome::Paused`] and [`Outcome::Deferred`] are as for any run: [`Machine::run`] and [`Machine::reply`] go on. A call that is
-    /// made while a collection step is due returns [`Outcome::Paused`] without entering the coroutine, and the next
-    /// [`Machine::run`] enters it. Fuel is the machine's: set it before the call to limit the coroutine.
+    /// Nested coroutines resumed by `co` yield to their resumer, not the host. If a GC step is due,
+    /// returns [`Outcome::Paused`] immediately and enters `co` on the next [`Machine::run`].
     pub fn resume_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, args: &[Value<'gc>]) -> Result<Outcome<'gc>, Fault> {
         if args.contains(&Value::VALUES) {
             return Err(Fault::WrongType);
@@ -169,17 +165,16 @@ impl Machine {
         self.enter(mc, co, list, Entry::Resume)
     }
 
-    /// Raises `raised` in the suspended coroutine `co` at the point where it yielded, as `co/resume-error` does, from the host. A
-    /// guard in the coroutine can catch the value, and the coroutine then goes on. See [`Machine::resume_coroutine`] for the
-    /// machine's state and the outcomes.
+    /// Raises `raised` at `co`'s yield point from the host (like `co/resume-error`).
+    /// See [`Machine::resume_coroutine`] for preconditions and outcomes.
     pub fn raise_in_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, raised: Value<'gc>) -> Result<Outcome<'gc>, Fault> {
         self.pending(mc, co, Entry::Raise)?;
         self.enter(mc, co, raised, Entry::Raise)
     }
 
-    /// Closes the coroutine `co`, as `co/close` does, from the host. A suspended coroutine runs its `dynamic-wind` exits and is dead
-    /// afterwards. A coroutine that has ended stays as it is. The outcome is [`Outcome::Done`] with void, or [`Outcome::Raised`] with
-    /// a value that an exit raised. See [`Machine::resume_coroutine`] for the machine's state.
+    /// Closes coroutine `co` from the host (like `co/close`), running its `dynamic-wind` exit thunks
+    /// and marking it dead. Returns [`Outcome::Done`] with void, or [`Outcome::Raised`] if an exit
+    /// raises. See [`Machine::resume_coroutine`] for preconditions.
     pub fn close_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<Outcome<'gc>, Fault> {
         self.pending(mc, co, Entry::Close)?;
         self.enter(mc, co, Value::NULL, Entry::Close)
@@ -223,23 +218,15 @@ impl Machine {
         self.run(mc)
     }
 
-    /// Ends the tasks that a run left running when it failed with [`Fault::OutOfFuel`] or [`Fault::Cancelled`], with `fuel` units
-    /// of fuel for their cleanup. Call it before the machine gets other work: [`Machine::restart`] and [`Machine::resume_coroutine`] leave those
-    /// tasks as they are for good, and nothing can end them afterwards. Fails with [`Fault::NotPending`] if the last run did not
-    /// end that way.
+    /// Unwinds tasks left active after [`Fault::OutOfFuel`] or [`Fault::Cancelled`], granting `fuel`
+    /// for cleanup. Must be called before [`Machine::restart`] or [`Machine::resume_coroutine`];
+    /// returns [`Fault::NotPending`] if the last run did not end in a resumable unwind state.
     ///
-    /// The tasks are the one that ran when the fuel ended and the ones that wait for it: each resumed the next. Each is ended in
-    /// turn, the innermost first:
-    /// - No more of its code runs, and none of its guards catches anything.
-    /// - Its `dynamic-wind` exits run, innermost first. An exit that raises stops, and the others still run.
-    /// - A coroutine is failed afterwards.
-    ///
-    /// The run ends with [`Outcome::Raised`] and a condition of the fault, when every task has ended. [`Outcome::Paused`] is as for
-    /// any run: [`Machine::run`] goes on. A run that fails with [`Fault::OutOfFuel`] again has spent `fuel` before the exits were
-    /// done. Another call goes on with the exits that have not started, or the host gives the arena up.
-    ///
-    /// An exit is code of the program. It can leave the unwinding, for example through a continuation, and then the run ends in
-    /// another way. The fuel still limits it.
+    /// Unwinds the active task chain innermost-first: skips guards and normal code, runs each task's
+    /// `dynamic-wind` `after` thunks (continuing past raises in individual thunks), and marks each
+    /// coroutine failed. Completes with [`Outcome::Raised`] carrying the original fault condition
+    /// (unless an exit thunk escapes via continuation). Continue [`Outcome::Paused`] with
+    /// [`Machine::run`], or call `unwind` again if `fuel` runs out mid-cleanup.
     pub fn unwind<'gc>(&mut self, mc: &Mutation<'gc>, fuel: u64) -> Result<Outcome<'gc>, Fault> {
         let Some(fault) = self.stuck.take() else { return Err(Fault::NotPending) };
         self.fuel = fuel;
@@ -260,13 +247,10 @@ impl Machine {
         Setup { size: self.segment, idle: self.idle, groups: self.groups, hosted: self.hosted, abandoning: self.abandoning }
     }
 
-    /// Sets the number of suspended coroutines that keep the stack segment they ran on. The default is 4.
+    /// Sets the maximum number of suspended coroutines that retain their stack segment (default 4).
     ///
-    /// Resuming such a coroutine copies nothing. Any other suspended coroutine has its frames copied into a segment of their exact size,
-    /// and back when it is resumed. So a program whose coroutines take turns runs fastest when they all fit. Each one costs about 1 KB
-    /// more memory than a copied one. Coroutines that no longer fit are copied out now, oldest first.
-    ///
-    /// Any number is allowed. The list of idle coroutines grows as coroutines go idle, so a large number costs nothing until it is used.
+    /// Retained coroutines resume without copying (at ~1 KB extra memory each); overflow coroutines
+    /// are compacted immediately, oldest first. The idle list grows lazily up to `count`.
     pub fn set_idle_coroutines<'gc>(&mut self, mc: &Mutation<'gc>, count: usize) -> Result<(), Fault> {
         self.idle = count;
         coroutine::resize_idle(mc, self.task.get(mc).expect("a machine runs in its own arena"), count)
@@ -282,26 +266,20 @@ impl Machine {
         self.fuel
     }
 
-    /// Sets the length of a slice: the fuel that one run spends at most. A run that has spent a slice returns
-    /// [`Outcome::Paused`], and the next run goes on. The default is [`SLICE`].
-    ///
-    /// A slice bounds the time that a run takes, so a host can stop a machine or give others a turn between two runs. A long
-    /// operation that spends much fuel at once, such as a search in a long text, ends the slice that it runs in.
+    /// Sets the maximum fuel spent per [`Machine::run`] call before yielding [`Outcome::Paused`] (default [`SLICE`]).
+    /// Bounds per-call latency so the host can interleave other machines or cancel execution.
     pub fn set_slice(&mut self, units: u64) {
         self.slice = units.max(1);
     }
 
-    /// Gives the machine the token that cancels it. A run that starts while the token's flag is set fails with
-    /// [`Fault::Cancelled`], and the machine is finished. Nothing more of the program runs, also none of its `dynamic-wind`
-    /// exits. [`Machine::unwind`] runs them, as after [`Fault::OutOfFuel`].
-    ///
-    /// The flag stays set until [`CancelToken::reset`]. Until then, every run of the machine fails the same way, except the runs of
-    /// [`Machine::unwind`].
+    /// Attaches a cancellation token. Any run started while cancelled fails immediately with
+    /// [`Fault::Cancelled`] (skipping `dynamic-wind` exits until [`Machine::unwind`] is called)
+    /// until [`CancelToken::reset`].
     pub fn set_cancel_token(&mut self, token: CancelToken) {
         self.cancel = Some(token);
     }
 
-    /// Ends the machine for a cancel. It keeps its tasks as the last run left them, for [`Machine::unwind`].
+    /// Marks the machine cancelled while preserving active tasks for [`Machine::unwind`].
     fn cancelled<'gc>(&mut self, mc: &Mutation<'gc>) -> Fault {
         (self.finished, self.waiting, self.held) = (true, Waiting::No, false);
         (self.reusable, self.stuck) = (false, Some(Fault::Cancelled));
@@ -309,19 +287,13 @@ impl Machine {
         Fault::Cancelled
     }
 
-    /// Executes the task until it finishes, yields, exhausts its fuel, or pauses because a GC collection
-    /// step is due ([`Mutation::step_due`]). The run first pays fuel for the collector work done since the last run of any machine
-    /// in the arena ([`Mutation::take_collector_work`]): one unit for each 1,024 bytes of it. If previously paused on a yield or a deferred host call, it
-    /// automatically resumes (with an empty value list or void, respectively). Returns
-    /// `Err(Fault::Finished)` if called on an already completed machine.
+    /// Executes until completion, yield, fuel exhaustion, or a due GC step ([`Mutation::step_due`]).
+    /// Charges 1 fuel per 1,024 bytes of recent collector work ([`Mutation::take_collector_work`]).
+    /// Returns [`Fault::Finished`] if already completed.
     ///
-    /// A machine that is waiting on a yield or a deferred host call does not resume while a
-    /// collection step is due. The run returns [`Outcome::Paused`] immediately, and so do
-    /// [`Machine::resume`], [`Machine::reply`] and [`Machine::raise`]. The value the host passed is
-    /// kept, and the next run delivers it. So a host that answers a machine repeatedly within one
-    /// step still lets the collector run, provided it ends the step when it sees [`Outcome::Paused`].
-    /// The run after such a pause always resumes the task, so a machine is never paused this way
-    /// twice in a row.
+    /// If paused on a yield or deferred host call while a GC step is due, `run`, [`Machine::resume`],
+    /// [`Machine::reply`], and [`Machine::raise`] return [`Outcome::Paused`] once (retaining any
+    /// supplied value) so the host can step the collector; the following call always resumes.
     pub fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
         if self.finished {
             return Err(Fault::Finished);
@@ -553,23 +525,22 @@ pub(crate) enum Then<'gc> {
     Uncaught(Value<'gc>, bool),
 }
 
-/// The [`Runner`] of a machine with the groups `groups`. It keeps one machine and reuses it for each call.
+/// [`Runner`] implementation that reuses a single [`Machine`] across calls.
 pub struct Runs {
     machine: Option<Machine>,
     groups: Groups,
     segment: usize,
-    /// The fuel that a new machine starts with.
+    /// Initial fuel granted when lazily creating the machine.
     fuel: u64,
 }
 
 impl Runs {
-    /// Returns a runner whose machine runs code that calls `groups`. It has stack segments of at least `segment` slots and starts
-    /// with `fuel` units of fuel.
+    /// Creates a runner for `groups` with minimum segment size `segment` and initial `fuel`.
     pub fn new(groups: Groups, segment: usize, fuel: u64) -> Self {
         Runs { machine: None, groups, segment, fuel }
     }
 
-    /// Works like [`Runs::new`], and hides the runner behind [`Runner`].
+    /// Like [`Runs::new`], boxed as a `dyn Runner`.
     pub fn boxed(groups: Groups, segment: usize, fuel: u64) -> Box<dyn Runner> {
         Box::new(Runs::new(groups, segment, fuel))
     }
@@ -601,24 +572,23 @@ impl Runner for Runs {
     }
 }
 
-/// What the outer loop needs to know about its machine.
+/// Machine configuration copied into [`Outer`].
 #[derive(Clone, Copy)]
 struct Setup {
-    /// The size of a new stack segment.
+    /// Size of newly allocated stack segments.
     size: usize,
-    /// The number of suspended coroutines that keep their stack segment. See [`Machine::set_idle_coroutines`].
+    /// Max idle coroutines retaining segments. See [`Machine::set_idle_coroutines`].
     idle: usize,
     groups: Groups,
-    /// Whether the root task has no frames, because the host entered a coroutine. See [`Machine::resume_coroutine`].
+    /// `true` when running a host-entered coroutine. See [`Machine::resume_coroutine`].
     hosted: bool,
-    /// The fault that stopped the machine, while [`Machine::unwind`] ends its tasks.
+    /// Fault being reported by [`Machine::unwind`].
     abandoning: Option<Fault>,
 }
 
-/// What the outer loop needs to run a reply operation. See [`Outer::go_on`].
+/// Fuel and intrinsic dispatch table needed by reply operations (see [`Outer::go_on`]).
 struct Calls<'a> {
     fuel: &'a mut Fuel,
-    /// The functions of the operations of the machine's intrinsic groups, by index.
     intrinsics: &'a [OpFns],
 }
 
@@ -1039,21 +1009,13 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         self.segments.reify(end, link)
     }
 
-    /// Prepares the running task to switch away at the request in register `base`, without saving its
-    /// frames to its chain as [`Outer::keep`] does.
+    /// Parks the running task at the request in register `base` instead of reifying frames via [`Outer::keep`].
     ///
-    /// The task records the frame and the instruction where it resumes. When values are returned to
-    /// it, [`Outer::resume`] continues there directly. Anything else that happens to the task first
-    /// calls [`Outer::settle`] or [`coroutine::unpark`], which save the frames to the chain.
-    ///
-    /// - A request in tail position (`tail`) parks the frame's caller. Some frames cannot be parked
-    ///   that way, and [`Outer::keep`] saves them instead. See [`coroutine::place`].
-    /// - `tried` is set for `co/try-resume`, which pushes a guard record after this call. See
-    ///   [`coroutine::TRIED`].
-    ///
-    /// The frames on the stack stay live while the task is suspended, and each switch hands them over
-    /// to the collector. So if more than [`coroutine::PARKED`] slots lie below the parked frame, those
-    /// slots are saved to the chain here, once, and the parked frame becomes the bottom frame.
+    /// Records the resume frame and `pc` so [`Outer::resume`] continues in place; non-resume paths
+    /// call [`Outer::settle`] or [`coroutine::unpark`] to reify lazily. Tail requests park the caller
+    /// frame (falling back to [`Outer::keep`] when [`coroutine::place`] returns `None`). If more than
+    /// [`coroutine::PARKED`] slots lie below the parked frame, they are reified once so GC scans stay
+    /// bounded. `tried` marks `co/try-resume` (see [`coroutine::TRIED`]).
     fn park(&mut self, base: u8, tail: bool, tried: bool) -> Result<(), Fault> {
         let (mc, task) = (self.mc(), self.task());
         let caller = if tail {
@@ -1079,16 +1041,11 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         task.chain(mc).downcast::<Native>(mc).is_some_and(|native| native.kind(mc) == Kind::Guarded as u32 && native.b(mc) == Value::TRUE)
     }
 
-    /// Saves the parked frames of the running task to its chain, as [`Outer::keep`] would have done
-    /// when the task switched away. Does nothing for a task that is not parked.
+    /// Reifies the running task's parked frames onto its continuation chain (like [`Outer::keep`]).
     ///
-    /// Call this while the task may still be parked, before any operation that starts a frame at the
-    /// base of the stack or reads the task's chain. Such operations are a raise into the task, its
-    /// unwinding, and a fault.
-    ///
-    /// A task parked by `co/try-resume` stays parked. Its guard record is already on the chain, above
-    /// the position where the frames would go. That guard catches every value raised into the task,
-    /// so no frame starts on top of the parked frames.
+    /// Must be called before pushing a new bottom frame or inspecting the chain (e.g., on raise,
+    /// unwind, or fault). No-op for unparked tasks and `co/try-resume` tasks (whose guard record
+    /// sits above the parked frames and catches all raises).
     pub(crate) fn settle(&mut self) -> Result<(), Fault> {
         let (mc, task) = (self.mc(), self.task());
         let base = task.park_base(mc);

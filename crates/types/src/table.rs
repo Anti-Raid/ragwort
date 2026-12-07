@@ -1,86 +1,60 @@
-//! Tables: maps from keys to values that keep their entries in the order they were added.
+//! Insertion-ordered hash tables mapping arbitrary values to values.
 //!
 //! # Keys
 //!
-//! Any value can be a key. These rules, modeled on Lua's, decide whether two keys are the same key:
+//! Any value can be a key, compared using Lua-like equality rules:
 //!
-//! - Strings are compared by their characters.
-//! - Numbers are compared as `eqv?` compares them: by value and by exactness. So `1` and `1.0`
-//!   are two keys.
-//! - Symbols, characters, booleans and the other constants are compared by their value words.
-//!   Symbols are interned, so two symbols with the same name have the same word.
-//! - External references are compared as their kind specifies: by the host's `equal`, or by
-//!   identity if the kind has none. See [`crate::external`].
-//! - Every other object is compared by identity, which is also a comparison of value words. Two
-//!   pairs with the same contents are two keys.
+//! - Strings compare by UTF-8 contents.
+//! - Numbers compare as `eqv?` (value and exactness, so `1` and `1.0` are distinct).
+//! - Symbols, characters, booleans, and other constants compare by value word (symbols are interned).
+//! - External references compare via their kind's `equal`, or by identity if none is defined (see [`crate::external`]).
+//! - All other objects (e.g. pairs) compare by identity.
 //!
 //! # Layout
 //!
-//! A table has two arrays. Both are allocated when the first entry is added:
+//! A map-mode table lazily allocates two arrays on first insertion:
 //!
-//! - The entries array holds a key and a value for each entry, in the order they were added. A
-//!   new entry is appended after the last one. A removed entry stays in place as a tombstone.
-//! - The index is a hash table of entry numbers with linear probing. Each slot also stores the
-//!   high half of its key's hash, so a probe rarely reads an entry other than the matching one.
+//! - **Entries**: alternating `(key, value)` pairs in insertion order; deletions leave tombstones.
+//! - **Index**: linear-probing hash table storing `(hash_hi32 << 32) | (entry_index + 1)` so probes
+//!   filter collisions before reading the entries array.
 //!
-//! When the entries array is full, both arrays are rebuilt. The live entries are copied in
-//! order, the tombstones are dropped, and the new index is at most half full. So a table grows
-//! by doubling, and shrinks if most of its entries were removed.
+//! When the entries array fills, both arrays rebuild, compacting tombstones and sizing the index
+//! to <= 50% load (growing by doubling, or shrinking after heavy deletions).
 //!
 //! # Shapes
 //!
-//! Many tables have the same keys in the same order: the records of one kind that a program
-//! makes, or the events of one kind that a host passes in. A [`Shape`] is such a list of keys with
-//! its index. A table with a shape holds only its values and takes its keys from the shape:
+//! Tables sharing the same keys in the same order can share a [`Shape`] (the key list plus hash
+//! index) and store only their values:
 //!
-//! - **One shape for each sequence of keys.** The shapes of an arena form a tree. The root has no
-//!   keys, and [`Shape::child`] leads from a shape to the shape with one key more. So two tables
-//!   that got the same keys in the same order have the same shape, however they were made. A
-//!   table with a shape lists the keys of the shape. For a long string, that is a string with the
-//!   same characters, and not always the object that the table was given.
-//! - **Tables made with all their values.** [`Tables::shaped`] makes a table from a shape and a
-//!   value for each key. The table is one object: a reference to the shape and the values. With
-//!   six keys it takes about 90 bytes, where a table with keys of its own takes 250 to 400.
-//! - **Tables filled field by field.** A table from [`Tables::make`] starts with the root shape.
-//!   A new key that is a field name moves the table to the child shape for that key. A symbol is
-//!   always a field name, and [`Table::set_field`] adds a key of any other kind as one. The
-//!   values are in an array that grows, so such a table is a little larger than one made with all
-//!   its values.
-//! - **Leaving the shape.** A table is used as a map when [`Table::set`] adds a key that is not a
-//!   symbol, such as a string or a number: it then gets keys and an index of its own. The same
-//!   happens for a key that a shape cannot hold. That is a key compared by identity, a key that
-//!   was removed and is set again, which has to become the last entry, and key number
-//!   [`SHAPE_KEYS`] or later. Programs see no difference.
-//! - **Reads by position.** A key has the same position in every table of a shape. An instruction
-//!   that reads a constant key remembers the shape and the position where it found the key. In
-//!   the next table of that shape it reads the value at that position without comparing a key.
-//!   See [`Table::get_hinted`].
+//! - **Shape tree**: Shapes form a per-arena tree rooted at the empty shape, extended via
+//!   [`Shape::child`]. Tables with identical key sequences share the same shape.
+//! - **Compact records**: [`Tables::shaped`] allocates a single inline-value object (~90 bytes for
+//!   6 keys vs. 250–400 bytes for an unshaped table).
+//! - **Incremental records**: [`Tables::make`] starts at the root shape and transitions along
+//!   [`Shape::child`] for symbol keys or [`Table::set_field`] writes, storing values in a growable array.
+//! - **Transition to map mode**: Adding a non-symbol key via [`Table::set`], an identity-compared
+//!   key, a previously deleted key (which must move to the end), or exceeding [`SHAPE_KEYS`] keys
+//!   converts the table to private key/index arrays transparently.
+//! - **Inline caching**: Because a shape fixes each key's slot index, callers can cache
+//!   `(shape, position)` for O(1) unchecked lookups via [`Table::get_hinted`].
 //!
-//! A host can give an external table a shape as well, with [`Tables::external_shaped`]. The
-//! values read from the host are then cached by position, and the first read of a key of a new
-//! table costs little more than a later read. See [`ExternalTable::get_at`].
+//! External tables can also be shaped via [`Tables::external_shaped`] to cache host-fetched values
+//! by slot index (see [`ExternalTable::get_at`]).
 //!
-//! The keys of a shape are compared by value: strings, symbols, numbers, characters, booleans and
-//! external references whose kind compares by value. A key that is compared by identity cannot
-//! be in a shape, because its hash changes when a collection moves it.
+//! Shape keys must compare by value (strings, symbols, numbers, characters, booleans, or
+//! value-compared external refs); identity-hashed keys cannot be shaped because GC evacuation
+//! changes their hashes.
 //!
 //! # Hashes
 //!
-//! Hashes are seeded with the seed of the arena's symbol table. The seed is random unless the
-//! program that runs the arena chose it. So an outside party cannot predict which keys collide.
-//!
-//! An object that is compared by identity, such as a pair, is hashed by its object word. A symbol
-//! is the exception: it is hashed by its name. The object word holds the object's index in the
-//! arena, so a collection that moves the object changes its hash. A table that holds such a key
-//! rebuilds its index on first use after a collection that moved objects. A table with no such
-//! key never needs to.
-
+//! Hashes use the arena's random symbol-table seed to resist hash-flooding. Identity-compared
+//! objects hash by their arena index (except symbols, which hash by name); tables holding such
+//! keys reindex lazily on first use after a GC evacuation.
 //!
 //! # External tables
 //!
-//! A table's entries can also be owned by the host, as an [`ExternalTable`]. Examples are a
-//! payload that the host has decoded, or settings that the host keeps. A program uses such a
-//! table like any other. Nothing is copied into the arena until it is read.
+//! A table can wrap host-owned data via [`ExternalTable`], copying values into the arena lazily on
+//! read.
 //!
 //! ```
 //! use ragwort_types::Error;
@@ -127,38 +101,26 @@
 //! });
 //! ```
 //!
-//! What the arena does with an external table:
+//! Arena behavior for external tables:
 //!
-//! - It caches each value it reads. A second read of a key returns the cached value without
-//!   calling the host. So a nested table that the host created for a key stays the same object.
-//! - It requests all the keys from the host at once when the table is iterated, as
-//!   `table-for-each` or the printer does. It caches the result until the next write to the
-//!   table. A host that implements [`ExternalTable::entries`] supplies the values in the same
-//!   pass.
-//! - It rejects a write to a table whose type does not set [`ExternalTable::WRITABLE`].
+//! - Read values are cached so repeated reads skip the host and preserve nested-table identity.
+//! - Iteration requests all keys at once and caches the walk until the next mutation; implementing
+//!   [`ExternalTable::entries`] supplies values in the same pass.
+//! - Writes are rejected unless [`ExternalTable::WRITABLE`] is `true`.
 //!
-//! What the host promises. The arena relies on these promises and cannot check them:
+//! Host invariants (relied on by the arena; violations cause stale/wrong values, never memory unsafety):
 //!
-//! - `has` returns `true` for a key exactly when `get` returns a value for it, and `len` is the
-//!   number of keys that `keys` yields.
-//! - `keys` yields each key once, in the same order on every call while the table is unchanged.
-//! - Two different keys never refer to the same entry.
-//! - A table that programs cannot modify never changes: it keeps the same keys and values while the
-//!   arena holds it. That holds for a type that is not writable, and for a writable table after
-//!   `table-freeze!`. Such a table is frozen. The arena caches its values for good, and the
-//!   compiler can read a frozen table that is a constant when it compiles the code.
-//! - The value that `get` returns for a key never changes, except through the table's own
-//!   `set`, `delete` and `clear`. For a type that is not writable it never changes at all.
-//! - No method calls back into the table it is called on.
-//! - A table made with [`Tables::external_shaped`] has no key outside its shape when it is made,
-//!   and `get_at` returns for a position what `get` returns for the key at that position.
+//! - `has` agrees with `get`, and `len` matches the number of items yielded by `keys`.
+//! - `keys` yields unique keys in a stable order while unmodified, with no aliasing between keys.
+//! - Non-writable tables and frozen tables (`table-freeze!`) are permanently immutable (enabling
+//!   indefinite caching and compile-time folding).
+//! - A key's value only changes via `set`, `delete`, or `clear`.
+//! - Methods must not re-enter the same table.
+//! - Tables created with [`Tables::external_shaped`] start with only keys in their shape, and
+//!   `get_at` agrees with `get`.
 //!
-//! A broken promise makes the table return wrong or stale values. It cannot cause memory
-//! unsafety.
-//!
-//! Only strings, symbols, integers that fit in an `i64`, flonums, characters and booleans can be
-//! keys of an external table, because the host cannot hold any other arena value. A lookup of
-//! any other key finds nothing, and setting one fails with [`TableError::Refused`].
+//! External tables only accept strings, symbols, `i64` integers, flonums, characters, and booleans
+//! as keys; other keys miss on lookup and fail writes with [`TableError::Refused`].
 
 use std::any::Any;
 use std::cell::{Ref, RefCell};
@@ -177,33 +139,31 @@ use crate::symbol::{Symbol, Symbols};
 #[path = "tests/table.rs"]
 mod tests;
 
-/// The minimum number of index slots in a table that has allocated its arrays.
+/// Minimum index slot count once a table allocates its arrays.
 const MIN_SLOTS: usize = 8;
-/// The most keys that a [`Shape`] can have. A table that would need a shape with more keys keeps its keys itself, as a table without a shape does.
+/// Maximum keys in a [`Shape`]; tables exceeding this fall back to unshaped map mode.
 pub const SHAPE_KEYS: usize = 64;
-/// The number of slots in the first list of a shape's children.
+/// Initial capacity of a shape's child list.
 const CHILDREN: usize = 2;
-/// The longest list of a shape's children that is searched from start to end. A longer list has a hash index.
+/// Maximum child-list length scanned linearly before adding a hash index.
 const CHILD_SCAN: usize = 8;
-/// The least number of value slots that a table in shape mode allocates.
+/// Minimum value-array capacity for a shaped table.
 const SHAPED_ROOM: usize = 4;
-/// The `epoch` of a table in which no key is hashed by its object word. Such a table never rebuilds its index after a collection.
+/// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
 const STILL: u64 = u64::MAX;
-/// Mask for the low half of an index slot, which holds an entry number plus one.
+/// Mask for the low 32 bits of an index slot (`entry_index + 1`).
 const ENTRY: u64 = u32::MAX as u64;
-/// Mixed into a symbol's hash, so that a symbol and the string of its name hash differently.
+/// Domain-separation constants mixed into symbol, string, and external-value hashes.
 const SYMBOL: u64 = 0x5851_F42D_4C95_7F2D;
-/// Mixed into a string's hash before it is spread over a whole word. A string keeps 32 bits of hash.
 const STRING: u64 = 0xD6E8_FEB8_6659_FD93;
-/// Mixed into the hash that a host returns for an external value, so that the value and a number hash differently.
 const EXTERNAL: u64 = 0x1405_7B7E_F767_814F;
 
-/// The error of a failed table operation.
+/// Error returned by a failed table operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TableError {
-    /// The table is an external table that programs cannot modify.
+    /// The table is frozen or a read-only external table.
     Immutable,
-    /// The host rejected the key or the value, or the key is of a kind that no external table accepts. See [`Refused`].
+    /// Host rejected the key/value, or the key kind is unsupported by external tables. See [`Refused`].
     Refused,
     Arena(Error),
 }
@@ -244,16 +204,17 @@ impl From<OutOfMemory> for ShapeError {
     }
 }
 
-/// The keys that a group of tables has in common, in entry order, with the hash index that those tables share. See the [module docs](self).
+/// Shared ordered key list and hash index for shaped tables. See the [module docs](self).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Shape<'gc>(Gc<'gc, objects::TableShape>);
 
-/// Where a lookup found a key. An instruction remembers a place to read the same key again without a search. See [`Table::get_hinted`].
+/// Inline-cache hint returned by lookups for use with [`Table::get_hinted`] / [`Table::set_hinted`].
 ///
-/// - **With a shape:** every table of that shape has the key at `position`, and no key has to be compared.
-/// - **Without a shape:** `position` is the number of an entry of the table that was searched. The entry at that position has the key only if its key is compared and found to be the same, in that table or in another one.
+/// - **Shaped (`shape: Some`)**: every table of `shape` stores this key at `position` without key comparison.
+/// - **Unshaped (`shape: None`)**: `position` is an entry index that still requires comparing the key word.
 ///
-/// A lookup returns the place together with the value. So the shape of a place is always the layout that its position belongs to. Code that remembers a place must not ask the table for a shape afterwards and pair the two: for an external table, the cached values can have a layout of their own.
+/// Always store the `Place` returned by the lookup directly rather than querying [`Table::shape`]
+/// separately, because an external table's cache layout may diverge from its initial shape.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Place<'gc> {
     pub shape: Option<Shape<'gc>>,
@@ -318,27 +279,26 @@ impl<'gc> Shape<'gc> {
         self.0.parent(mc).map(Self)
     }
 
-    /// Returns whether this is the frozen twin of another shape: the shape that a frozen table has inside. See [`Table::freeze`].
+    /// Returns whether this shape is an internal frozen twin (see [`Table::freeze`]).
     ///
-    /// A twin never leaves this module. Every method that gives a shape to a caller gives the shape that the twin stands for. So no
-    /// caller can pass a twin to a write that compares shapes, and such a write cannot match a frozen table.
+    /// Twins are never exposed outside this module (public accessors unwrap via `thawed`),
+    /// so inline-cached writes comparing against an exposed shape always miss on frozen tables.
     fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
         self.0.thawed(mc).is_some()
     }
 
-    /// Returns the shape that tables with these keys have before they are frozen. That is this shape, unless it is a frozen twin.
+    /// Returns the non-frozen shape corresponding to `self`.
     fn thawed(self, mc: &Mutation<'gc>) -> Self {
         self.0.thawed(mc).map_or(self, Self)
     }
 
-    /// Returns whether this shape is the frozen twin of the shape whose value is `shape`. It is kept out of line: only a frozen table asks.
+    /// Returns whether `self` is the frozen twin of `shape` (out-of-line slow path for frozen reads).
     #[inline(never)]
     fn stands_for(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
         self.0.thawed(mc).is_some_and(|thawed| Value::object(mc, thawed) == shape)
     }
 
-    /// Returns the frozen twin of this shape, and makes it if this is its first use. The twin has the keys of this shape at the same
-    /// positions, and shares its arrays. So a read works on it as on this shape.
+    /// Returns (or lazily creates) the frozen twin of `self`, sharing its key and index arrays.
     fn frozen(self, mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
         if self.is_frozen(mc) {
             return Ok(self);
@@ -352,15 +312,12 @@ impl<'gc> Shape<'gc> {
         Ok(Self(twin))
     }
 
-    /// Returns the shape with the keys of this shape and then `key`. There is one such shape in the arena, so two tables that get the same keys in the same order have the same shape.
+    /// Returns the unique arena shape extending `self` with `key`, or [`ShapeError`] if ineligible.
     ///
-    /// A string or a number is the same key as an equal one here, as it is in a table. The shape keeps the key that it was given first, and every table of the shape lists that key. So a table can list a string that is equal to the string it was given, and is another object. Strings and numbers cannot be changed, so the two differ in nothing else.
-    ///
-    /// An external reference is the same key only if it is the same object. A host can tell two equal references apart, so a table must list the reference that it was given.
-    ///
-    /// Fails with the position that `key` would have if the shape cannot take it. See [`ShapeError`].
+    /// Equal strings/numbers share the first-inserted key object; external references match only by
+    /// identity so hosts can distinguish equal external refs.
     pub fn child(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Self, ShapeError> {
-        // A frozen twin has no children. The shape with one more key is a child of the shape that the twin stands for.
+        // Frozen twins have no children; extend the underlying thawed shape.
         if let Some(thawed) = self.0.thawed(mc) {
             return Self(thawed).child(mc, key);
         }
@@ -425,9 +382,7 @@ impl<'gc> Shape<'gc> {
         Ok(None)
     }
 
-    /// Adds `child` to the list of the shapes made from this one. `hash_of_key` is the hash of the child's key.
-    ///
-    /// The child takes the next unused slot. A full list is replaced by one with the living children and room for as many again. So the time to add a child does not grow with the number of children, and the slots of collected children are reclaimed.
+    /// Appends `child` to this shape's child list, compacting collected weak entries on resize.
     fn adopt(self, mc: &Mutation<'gc>, child: Self, hash_of_key: u64) -> Result<(), Error> {
         let listed = self.0.listed(mc) as usize;
         let children = self.0.children(mc).map(|children| children.items(mc));
@@ -481,17 +436,14 @@ impl<'gc> Shape<'gc> {
         Ok(())
     }
 
-    /// Makes the shape with the keys of this shape and then `key`, which this shape does not have. `hash` is the hash of `key`.
-    ///
-    /// The new shape shares the arrays of this shape if their next entry is unused, or holds `key` already: a shape made here earlier and collected since put it there. Otherwise another shape made from this one took that entry for another key, and the new shape gets a copy of the arrays.
+    /// Creates a child shape extending `self` with absent `key`, sharing parent arrays when the next slot is free or already holds `key`.
     fn extended(self, mc: &Mutation<'gc>, key: Value<'gc>, hash_of_key: u64) -> Result<Self, Error> {
         let count = self.len(mc);
         let (index, pairs) = self.arrays_with(mc, key, hash_of_key)?;
         Ok(Self(objects::TableShape::new(mc, index, pairs, self.0.seed(mc), count as u64 + 1, Some(self.0), key, None, None, 0, None, None)?))
     }
 
-    /// Returns the index and the key array for the shape with the keys of this shape and then `key`. They are the arrays of this shape
-    /// with `key` added, if this shape can share them, and new arrays otherwise. See [`Shape::extended`].
+    /// Returns shared or freshly copied `(index, pairs)` arrays containing `self`'s keys plus `key`.
     fn arrays_with(self, mc: &Mutation<'gc>, key: Value<'gc>, hash_of_key: u64) -> Result<Arrays<'gc>, Error> {
         let count = self.len(mc);
         let seed = self.0.seed(mc);
@@ -587,12 +539,11 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns the shape whose positions the table's entries are at, or `None` if the table has no shape. A table made from a shape loses it when a key outside the shape is added. For an external table, the entries are the cached values. See [`Table::find`].
-    ///
-    /// The shape tells an instruction where to find a key in the next table of the same shape. See [`Table::get_hinted`].
+    /// Returns the table's current [`Shape`] (or the cache shape for an external table), if any.
+    /// Used by inline caches with [`Table::get_hinted`] and [`Table::find`].
     #[inline]
     pub fn shape(self, mc: &Mutation<'gc>) -> Option<Shape<'gc>> {
-        // A frozen table reports the shape of its keys, as a table that is not frozen does. See `Shape::is_frozen`.
+        // Expose the thawed shape so frozen twins never leak outside this module (see `Shape::is_frozen`).
         match self.0 {
             Kept::Inside(table) => table.0.shape(mc).map(|shape| Shape(shape).thawed(mc)),
             Kept::Record(table) => table.shape(mc).map(|shape| shape.thawed(mc)),
@@ -600,10 +551,8 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns whether the table takes its keys from the shape `shape`, which is a shape's value. Such a table has no key that the shape
-    /// lacks. So an instruction that remembers "this shape does not have my key" knows that the table does not have it, without a search.
-    ///
-    /// Returns `false` for a table with keys of its own, and for an external table.
+    /// Returns whether this arena table uses `shape` (always `false` for unshaped or external tables),
+    /// enabling negative inline-cache checks without hashing.
     #[inline(always)]
     pub fn is_shaped(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
         match self.0 {
@@ -613,7 +562,7 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns `found` as a caller gets it: with the shape of the table's keys in its place, also when the table is frozen. See [`Table::shape`].
+    /// Unwraps any frozen twin in `found`'s [`Place`] before returning it to callers.
     fn shown(mc: &Mutation<'gc>, found: Option<(Place<'gc>, Value<'gc>)>) -> Option<(Place<'gc>, Value<'gc>)> {
         let (place, value) = found?;
         let shape = place.shape.map(|shape| shape.thawed(mc));
@@ -634,18 +583,11 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns the value of `key` if the entry at `position` is the entry of `key`. Returns `None`
-    /// for any other position, whether or not the table has the key.
+    /// Fast-path lookup checking only `position` by raw value-word equality (no hashing or probing).
     ///
-    /// This is the fast path back to an entry that [`Table::find`] found earlier. It serves code
-    /// that reads the same key repeatedly. It computes no hash and probes nothing. It only
-    /// compares the key at `position` with `key` as two value words. So it finds only keys that
-    /// always have the same word when they are the same key: symbols, fixnums, characters,
-    /// booleans and strings short enough to be stored inline in the value word. A position
-    /// becomes stale when entries are removed and the table is next rebuilt. This method then
-    /// returns `None`.
-    ///
-    /// For an external table, `position` is a position in the table of cached values.
+    /// Matches immediate/interned keys (symbols, fixnums, chars, booleans, inline strings) cached
+    /// from an earlier [`Table::find`]. Returns `None` on mismatch or if the table rebuilt.
+    /// For external tables, `position` indexes the value cache.
     #[inline]
     pub fn get_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Option<Value<'gc>> {
         match self.0 {
@@ -655,9 +597,7 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Works like [`Table::get_at`] for an instruction that also remembers the shape of the table in which it found `key` at `position`. `shape` is that shape's value, or any other value if the table had none.
-    ///
-    /// If the table has the same shape, `key` is at `position` and no key is compared. This is the usual case for code that reads one field of many records of one kind.
+    /// Like [`Table::get_at`], skipping key comparison when the table's shape matches `shape`.
     #[inline(always)]
     pub fn get_hinted(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>) -> Option<Value<'gc>> {
         match self.0 {
@@ -667,11 +607,8 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Works like [`Table::find`], and tries `position` first. `position` is where `key` was found before, in this table or in another one.
-    ///
-    /// The key at `position` is compared with `key` by value, as a search compares keys. If it is the same key, nothing is hashed. That matters for a long string key, whose hash reads every character. It is how a read with a constant string key finds its entry again in a table without a shape, where [`Table::get_at`] does not: the table can hold an equal string that is another object.
-    ///
-    /// For an external table with a shape, this is the cheap way to read a key for the first time. If `key` is the key at `position` of the shape, the value is read from the host and cached at that position.
+    /// Like [`Table::find`], probing `position` first by value equality to avoid hashing (e.g. for long strings).
+    /// For shaped external tables, fetches and caches via [`ExternalTable::get_at`] on a position hit.
     pub fn find_from(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
         match self.0 {
             Kept::Inside(table) => Ok(Self::shown(mc, table.find_from(mc, key, position)?)),
@@ -684,11 +621,8 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns the place of the entry of `key` and the entry's value, or `None` if the table
-    /// has no such key. The place is for [`Table::get_hinted`] and [`Table::set_hinted`], and its
-    /// position for [`Table::get_at`] and [`Table::set_at`].
-    ///
-    /// For an external table, the place is one of the cached values.
+    /// Looks up `key` and returns `(Place, value)` for inline caching with [`Table::get_hinted`],
+    /// [`Table::set_hinted`], [`Table::get_at`], and [`Table::set_at`] (cache place for external tables).
     pub fn find(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
         match self.0 {
             Kept::Inside(table) => Ok(Self::shown(mc, table.find(mc, key)?)),
@@ -697,11 +631,8 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Sets the value of `key` if the entry at `position` is the entry of `key`. Returns whether
-    /// the value was set. Like [`Table::get_at`], this finds an entry only at the position where
-    /// it was found earlier.
-    ///
-    /// Always returns `false` for an external table, because the host must be told of every change.
+    /// Fast-path update at `position` if its key word equals `key` (analogous to [`Table::get_at`]).
+    /// Always returns `false` for external tables so writes notify the host.
     #[inline]
     pub fn set_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, value: Value<'gc>) -> bool {
         match self.0 {
@@ -711,11 +642,10 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Works like [`Table::set_at`] for an instruction that also remembers the shape of the table in which it found `key`. See [`Table::get_hinted`].
+    /// Like [`Table::set_at`], using a cached `shape` hint (see [`Table::get_hinted`]).
     ///
-    /// A frozen table never matches `shape`, and so this path does not look for the frozen mark. Inside, a frozen table has a shape of
-    /// its own, which no method gives to a caller: [`Table::shape`] and every place report the shape of the table's keys. A write with
-    /// that shape goes the slower way, which refuses a frozen table.
+    /// Frozen tables use an internal twin shape that never matches `shape`, so this fast path
+    /// needs no explicit frozen check; writes fall through to the slow path and return `Immutable`.
     #[inline(always)]
     pub fn set_hinted(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>, value: Value<'gc>) -> bool {
         match self.0 {
@@ -725,10 +655,8 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns whether the table is frozen. A frozen table rejects every change with [`TableError::Immutable`]: a set, a delete and a clear. Reads
-    /// work as before.
-    ///
-    /// An external table that is not writable is frozen from the start.
+    /// Returns whether the table is frozen (rejects all mutations with [`TableError::Immutable`]).
+    /// Read-only external tables are frozen from creation.
     pub fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
         match self.0 {
             Kept::Inside(table) => table.is_frozen(mc),
@@ -737,16 +665,10 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Freezes the table. See [`Table::is_frozen`]. A table stays frozen: nothing thaws it. [`Table::copy`] gives a table that is not frozen.
+    /// Permanently freezes the table (shallowly; nested tables remain mutable). [`Table::copy`] returns a mutable copy.
     ///
-    /// Only the table itself is frozen. A table that is one of its values can still change.
-    ///
-    /// # How a table is marked
-    ///
-    /// - A table with a shape moves to the frozen twin of its shape: a shape with the same keys that is another object. A write that remembers a shape then
-    ///   does not match the table, and only the slower paths look for the mark. So freezing costs a write to a table of fields nothing.
-    /// - A table with keys of its own has a bit in its count of entries.
-    /// - An external table stops being writable.
+    /// Shaped tables switch to their shape's frozen twin (keeping hinted writes branch-free),
+    /// unshaped tables set the high bit of `live`, and external tables clear `writable`.
     pub fn freeze(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
         match self.0 {
             Kept::Inside(table) => table.freeze(mc),
@@ -782,31 +704,16 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Sets the value of `key`. A key that the table does not have yet is appended as the last
-    /// entry.
+    /// Sets `key` to `value` (appending new keys at the end). Stores [`Value::NIL`] verbatim;
+    /// callers wanting nil-deletes semantics should call [`Table::delete`].
     ///
-    /// Any value is stored as it is, including [`Value::NIL`]. In a language such as Lua, setting a
-    /// key to nil removes the key. Such a language must check for nil itself and call
-    /// [`Table::delete`].
-    ///
-    /// An external table can reject the write. A table that is not writable always does. A
-    /// writable table does for a key or a value that the host cannot accept.
-    ///
-    /// # Tables with a shape
-    ///
-    /// A table with a shape that does not have `key` takes it in one of two ways:
-    ///
-    /// - **A symbol is a field name.** The table moves to the shape with `key` added, which every
-    ///   table with the same keys in the same order shares. A host that fills a table from
-    ///   [`Tables::make`] with symbol keys so gets the same shape for every such table.
-    /// - **Any other key is the key of a map.** The table gets keys and an index of its own, and
-    ///   has no shape from then on. [`Table::set_field`] adds such a key as a field name instead.
+    /// On shaped tables, new symbol keys transition to a child shape (see [`Tables::make`]);
+    /// non-symbol keys convert the table to unshaped map mode (use [`Table::set_field`] to keep a shape).
     pub fn set(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<(), TableError> {
         self.set_finding(mc, key, value).map(drop)
     }
 
-    /// Sets the value of `key` as [`Table::set`] does. Returns the place of the entry, as
-    /// [`Table::find`] does. Returns `None` for an external table.
+    /// Like [`Table::set`], returning the entry's [`Place`] (or `None` for external tables).
     pub fn set_finding(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Option<Place<'gc>>, TableError> {
         self.thawed(mc)?;
         let key = stored(mc, key)?;
@@ -817,13 +724,9 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Sets the value of `key` as [`Table::set`] does, and treats `key` as a field name whatever kind of value it is. Returns the place of the entry, as [`Table::set_finding`] does.
-    ///
-    /// Use it for a key that is not a symbol and is still one of a fixed set of names, such as the string keys of a JSON object whose fields are known. A table with a shape then keeps a shape when it gets such a key. A program's write with a constant key goes through this method.
-    ///
-    /// A table with a shape lists the keys of the shape. For a string key, that is a string with the same characters, and not always the object that was passed here. See [`Shape::child`].
-    ///
-    /// The table gets keys of its own, as it does in [`Table::set`], if a shape cannot take the key. See [`ShapeError`].
+    /// Like [`Table::set_finding`], treating any shape-eligible key (not just symbols) as a field
+    /// name so shaped tables keep their shape. Falls back to unshaped mode on [`ShapeError`].
+    /// See [`Shape::child`].
     pub fn set_field(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Option<Place<'gc>>, TableError> {
         self.thawed(mc)?;
         let key = stored(mc, key)?;
@@ -937,12 +840,8 @@ impl<'gc> Table<'gc> {
     }
 }
 
-/// A table whose entries are stored in the arena.
-/// The bit of a table's count of entries that marks a table with keys of its own as frozen. A table with a shape is marked by its shape
-/// instead. See [`Table::freeze`].
-///
-/// The count has room for the bit, and so a frozen table takes no more memory than another. No write reaches a frozen table, so only a read of
-/// the count has to take the bit out: [`Inside::len`].
+/// High bit of `Table::live` marking an unshaped table as frozen (shaped tables use a frozen twin
+/// shape instead; see [`Table::freeze`]). Cleared on read in [`Inside::len`].
 const FROZEN: u64 = 1 << 63;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1053,9 +952,7 @@ impl<'gc> Inside<'gc> {
         }
     }
 
-    /// Finishes [`Inside::get_hinted`] for a table in shape mode whose shape `own` is not the object `shape`. A frozen table comes here: its
-    /// shape is the frozen twin of the shape of its keys, and a caller remembers the shape of the keys. If `shape` is that shape, the
-    /// key is at `position`, and no key is read.
+    /// Out-of-line slow path for [`Inside::get_hinted`] on shape mismatch (handles frozen twin matches).
     #[inline(never)]
     fn get_hinted_other(self, mc: &Mutation<'gc>, own: Shape<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>) -> Option<Value<'gc>> {
         if own.0.thawed(mc).is_some_and(|thawed| Value::object(mc, thawed) == shape) {
@@ -1090,14 +987,14 @@ impl<'gc> Inside<'gc> {
         }
     }
 
-    /// Finishes [`Inside::set_hinted`] for a table in shape mode whose shape `own` is not the remembered shape.
+    /// Slow path for [`Inside::set_hinted`] on shape mismatch; handles shape-extending writes and rejects frozen tables.
     #[inline(never)]
     fn set_extending(self, mc: &Mutation<'gc>, own: Shape<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>, value: Value<'gc>) -> bool {
-        // A frozen table comes here, because the shape of a frozen table is not one that a write remembers.
+        // Frozen twins never match a caller's remembered shape, so frozen tables always land here.
         if own.is_frozen(mc) {
             return false;
         }
-        // The remembered shape has `key` as its last key, at `position`. If the rest of it is this table's shape, the table lacks only that key, and gets it by moving to the remembered shape. If the values array cannot be made longer, the caller's search reports the failure.
+        // If `shape` is `own`'s child for `key`, transition directly; OOM falls back to the caller's slow path.
         if let Some(hinted) = Shape::of(shape)
             && hinted.parent(mc) == Some(own)
             && position + 1 == hinted.len(mc)
@@ -1199,9 +1096,8 @@ impl<'gc> Inside<'gc> {
         Ok(Place { shape: None, position: entry })
     }
 
-    /// Sets the value of `key` in a table in shape mode, whose shape is `shape`. Returns the place of the key, or `None` if the table has to leave shape mode to take the key. The place has the shape of the table after the write.
-    ///
-    /// A key that the shape lacks is added if it is a field name: the table moves to the shape with `key` added. The table has to leave shape mode for a key that is not a field name, and for a key that the shape cannot take. See [`ShapeError`]. It also has to for a key that was removed from it earlier, because that key becomes the last entry.
+    /// Updates or appends `key` while in shape mode; returns `None` if the table must leave shape
+    /// mode (non-field key, [`ShapeError`], or re-inserting a deleted key that must move to the end).
     fn put_shaped(self, mc: &Mutation<'gc>, shape: Shape<'gc>, key: Value<'gc>, value: Value<'gc>, field: bool) -> Result<Option<Place<'gc>>, Error> {
         // The key is hashed once, for the search of the shape and for the search of the shapes made from it.
         let hashed = hash(mc, shape.0.seed(mc), key)?;
@@ -1249,7 +1145,7 @@ impl<'gc> Inside<'gc> {
         Ok(values)
     }
 
-    /// Takes a table out of shape mode: gives it an index and an entries array of its own, with the entries it has, in order.
+    /// Converts a shaped table to unshaped map mode with private key and index arrays.
     #[cold]
     #[inline(never)]
     fn leave_shape(self, mc: &Mutation<'gc>) -> Result<(), Error> {
@@ -1589,9 +1485,8 @@ impl<'gc> Record<'gc> {
         self.put(mc, key, value, true)
     }
 
-    /// Sets the value of `key`, and returns the place of its entry. `field` says that the caller knows `key` to be a field name. A symbol is a field name in any case.
-    ///
-    /// A record has no room for a key that its shape lacks. For a field name, its values move to a table in shape mode with the same shape, which then adds the key and keeps a shape. For any other key, and for a key that was removed earlier, its entries move to a table with keys of its own.
+    /// Sets `key` to `value`. If `key` is outside the record's fixed shape, migrates to a growable
+    /// [`Inside`] table (preserving shape mode for field names, or switching to map mode otherwise).
     fn put(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>, field: bool) -> Result<Place<'gc>, Error> {
         if let Some(own) = self.own(mc) {
             return own.put(mc, key, value, field);
@@ -1738,7 +1633,8 @@ impl<'gc> Record<'gc> {
         }
     }
 
-    /// Stores `value` at `position`, whether or not the record has the key at that position yet. The record must not have grown. Unlike [`Record::set`], this does not treat a key that the record lacks as a new last entry. It is for a cache, where the order of the entries does not matter.
+    /// Writes `value` directly to `position` on an un-grown record (used by external-table caches,
+    /// where insertion order is irrelevant).
     fn fill(self, mc: &Mutation<'gc>, position: usize, value: Value<'gc>) {
         let values = self.0.items(mc);
         if values.get(position) == Value::BROKEN {
@@ -1824,16 +1720,14 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         Table::of(value)
     }
 
-    /// Returns an empty table. It allocates its arrays when the first entry is added.
-    ///
-    /// The table starts with the shape that has no keys. It keeps a shape for as long as the keys it gets are field names: symbols, and keys added with [`Table::set_field`]. The first other key gives it keys and an index of its own. See [`Table::set`].
+    /// Returns an empty table starting at the root shape; switches to map mode on the first non-field key (see [`Table::set`], [`Table::set_field`]).
     pub fn make(&self) -> Result<Table<'gc>, Error> {
         let table = self.inside(0)?;
         table.0.set_shape(self.mc, Some(self.root()?.0));
         Ok(Table(Kept::Inside(table)))
     }
 
-    /// Returns an empty table that can hold `entries` entries before it has to grow. With room for no entries, this is [`Tables::make`]. Otherwise the table has keys and an index of its own from the start, as suits a table that is used as a map.
+    /// Returns an empty table pre-sized for `entries` in map mode (equivalent to [`Tables::make`] when `entries == 0`).
     pub fn with_room(&self, entries: usize) -> Result<Table<'gc>, Error> {
         if entries == 0 {
             return self.make();
@@ -1841,7 +1735,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         Ok(Table(Kept::Inside(self.inside(entries)?)))
     }
 
-    /// Returns the shape with `keys`, in order. It is the shape that [`Shape::child`] reaches from the shape with no keys, one key at a time. So a second call with equal keys returns the same shape. See [`ShapeError`] for the keys that a shape cannot have.
+    /// Returns the canonical [`Shape`] for `keys` (extending from the root via [`Shape::child`]), or [`ShapeError`].
     pub fn shape(&self, keys: &[Value<'gc>]) -> Result<Shape<'gc>, ShapeError> {
         let mut shape = self.root()?;
         for &key in keys {
@@ -1909,12 +1803,8 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         Ok(Table(Kept::Outside(Outside(table))))
     }
 
-    /// Returns a table whose entries are owned by `host` and whose keys are the keys of `shape`. It works like [`Tables::external`], and reads are cheaper:
-    ///
-    /// - The values read from the host are cached by position, in a table that shares the index of `shape`.
-    /// - An instruction that reads a constant key finds the key at the same position in every table of the shape. Its first read of a new table needs no hash, and asks the host by position if the host implements [`ExternalTable::get_at`].
-    ///
-    /// The host promises that the table has no key outside `shape` when it is made. The table can have fewer keys, and a writable table can gain other keys later.
+    /// Like [`Tables::external`], with a known `shape` so cached values are stored by slot index
+    /// and first reads can use [`ExternalTable::get_at`]. The host promises no initial key lies outside `shape`.
     pub fn external_shaped<T: ExternalTable>(&self, shape: Shape<'gc>, host: T, bytes: usize) -> Result<Table<'gc>, Error> {
         let mc = self.mc;
         let host: RefCell<Box<dyn Hosted>> = RefCell::new(Box::new(host));
@@ -1964,27 +1854,15 @@ pub trait ExternalTable: 'static {
     /// Returns an iterator over every key. Each key is yielded once.
     fn keys(&self) -> impl Iterator<Item = Key<'_>>;
 
-    /// Returns an iterator over every entry, as a key and its value. Each entry is yielded once,
-    /// in the order of [`ExternalTable::keys`]. Each value is the value that
-    /// [`ExternalTable::get`] returns for its key.
-    ///
-    /// Returns `None` if the host cannot iterate its entries more efficiently than by calling
-    /// `keys` and then `get` for each key. That is the default, and the arena then does exactly
-    /// that. A host that has each value available while it iterates its entries should implement
-    /// this method. An iteration then calls the host once, instead of once more for every entry.
+    /// Optional single-pass iterator over `(key, value)` pairs in [`ExternalTable::keys`] order,
+    /// agreeing with [`ExternalTable::get`]. Returning `None` (default) falls back to `keys` + `get`.
     fn entries<'gc>(&self, mc: &Mutation<'gc>) -> Option<impl Iterator<Item = Result<(Key<'_>, Value<'gc>), Error>>> {
         let _ = mc;
         None::<std::iter::Empty<Result<(Key<'_>, Value<'gc>), Error>>>
     }
 
-    /// Returns the value of the key at `position` of the table's shape, or `Some(Ok(None))` if the
-    /// table has no entry for that key. It is only called for a table made with
-    /// [`Tables::external_shaped`], and it must agree with [`ExternalTable::get`] for the same key.
-    ///
-    /// Returns `None` if the host cannot look a value up by position. That is the default, and
-    /// the arena then calls `get` with the key. A host that stores its fields in the order of
-    /// the shape should implement this method. A read then needs no key, so nothing is hashed
-    /// and no key text is copied for the host.
+    /// Optional positional lookup for [`Tables::external_shaped`] tables (must agree with [`ExternalTable::get`]).
+    /// Returning `None` (default) falls back to `get` by key.
     fn get_at<'gc>(&self, mc: &Mutation<'gc>, position: usize) -> Option<Result<Option<Value<'gc>>, Error>> {
         let _ = (mc, position);
         None
@@ -2192,9 +2070,7 @@ enum AtPosition<'gc> {
 struct Outside<'gc>(Gc<'gc, objects::ExternTable>);
 
 impl<'gc> Outside<'gc> {
-    /// Returns the shape that gives the positions of the cached values, if they have one.
-    ///
-    /// This is the shape that the host gave the table, until the program gives the table a key outside that shape. The cache then has a layout of its own. Its positions must not be remembered together with the host's shape: a position of the cache would be read in another table of that shape, where it belongs to another key.
+    /// Returns the cache's current shape, or `None` once a write outside the initial shape causes the cache to grow.
     #[inline]
     fn shape(self, mc: &Mutation<'gc>) -> Option<Shape<'gc>> {
         match self.0.fields(mc) {
@@ -2465,28 +2341,23 @@ impl<'gc> Parts<'gc> {
     }
 }
 
-/// Gives a table that was loaded from an image the hash seed `seed`, which is the seed of the arena, and rebuilds its index with it.
-/// The index was built with the seed of the arena that saved the image, and the hashes of the loaded keys are those of this arena.
+/// Reseeds an image-loaded table with the arena's `seed` and rebuilds its index if unshaped.
 pub(crate) fn reseed_table<'gc>(mc: &Mutation<'gc>, table: Gc<'gc, objects::Table>, seed: u64) -> Result<(), Error> {
     table.set_seed(mc, seed);
     let still = table.epoch(mc) == STILL;
-    // A table in shape mode has no index of its own.
+    // Shaped tables share their shape's index.
     if table.shape(mc).is_none() {
         Inside(table).reindex(mc)?;
     }
-    // Rebuilding the index marks the table as one that hashes keys by their place. A table that has no such key stays unmarked.
+    // Preserve `STILL` so tables without identity-hashed keys do not start reindexing on GC.
     if still {
         table.set_epoch(mc, STILL);
     }
     Ok(())
 }
 
-/// Gives a table shape that was loaded from an image the hash seed `seed`, as [`reseed_table`] does for a table. A shape shares its index
-/// with other shapes. `rebuilt` maps each index that has been rebuilt to its replacement, so every shape that shared an index shares the
-/// new one.
-///
-/// `borrowed` is whether the shape's arrays belong to an image that was loaded earlier. Those arrays have the arena's seed already, and
-/// [`reshare_shape`] deals with them.
+/// Reseeds an image-loaded shape and rebuilds its shared index (deduplicated via `rebuilt`) and
+/// child hash index. Shapes whose arrays are `borrowed` from an earlier image are handled by [`reshare_shape`].
 pub(crate) fn reseed_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>, seed: u64, borrowed: bool, rebuilt: &mut HashMap<u64, Gc<'gc, objects::TableIndex>>) -> Result<(), Error> {
     shape.set_seed(mc, seed);
     if let (Some(index), Some(pairs), false) = (shape.index(mc), shape.pairs(mc), borrowed) {
@@ -2522,10 +2393,8 @@ pub(crate) fn reseed_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::Tabl
     Ok(())
 }
 
-/// Gives a loaded table shape its arrays again, if they belong to an image that was loaded earlier. Such a shape shared the arrays of its
-/// parent when it was made, and its key was added to them. That image was saved before, so its arrays do not hold the key in this arena.
-/// The key is added here as it was when the shape was made: to the parent's arrays if they have room for it, and to new arrays otherwise.
-/// Call this for the shapes with fewer keys first, so that the parent of a shape has its arrays.
+/// Reattaches an image-loaded shape whose arrays came from an earlier image by re-adding its key
+/// to its parent's arrays (or copying on conflict). Must be called in ascending key-count order.
 pub(crate) fn reshare_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> Result<(), Error> {
     let Some(parent) = shape.parent(mc).map(Shape) else { return Ok(()) };
     let key = shape.key(mc);
@@ -2535,13 +2404,12 @@ pub(crate) fn reshare_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::Tab
     Ok(())
 }
 
-/// Returns whether a loaded table shape is the frozen twin of another. See [`Shape::is_frozen`].
+/// Returns whether a loaded shape is a frozen twin (see [`Shape::is_frozen`]).
 pub(crate) fn shape_is_twin<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> bool {
     shape.thawed(mc).is_some()
 }
 
-/// Gives a loaded frozen twin the arrays of the shape that it stands for, once that shape has its own. A twin shares them and has none of
-/// its own to rebuild. The shape learns of the twin if it does not know one: it can belong to an image that was saved before the twin was made.
+/// Syncs a loaded frozen twin's arrays and seed from its thawed shape, and back-links it if absent.
 pub(crate) fn retwin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) {
     let Some(thawed) = shape.thawed(mc) else { return };
     shape.set_index(mc, thawed.index(mc));
@@ -2552,22 +2420,21 @@ pub(crate) fn retwin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::Tabl
     }
 }
 
-/// Returns the number of keys of a loaded table shape, for the order in which [`reshare_shape`] is called.
+/// Returns the key count of a loaded shape (used to order [`reshare_shape`] calls).
 pub(crate) fn shape_keys<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> u64 {
     shape.count(mc)
 }
 
-/// Returns the key array of a table shape as a value, or `None` if the shape has none.
+/// Returns a shape's key array as a [`Value`], if allocated.
 pub(crate) fn shape_array<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> Option<Value<'gc>> {
     shape.pairs(mc).map(|pairs| Value::object(mc, pairs))
 }
 
-/// Makes a table shape that was loaded from an image known to its parent, if the parent does not list it. The parent of a loaded shape
-/// can be a shape of an image that was loaded earlier. That shape was not saved again with its new child. Call this once the loaded
-/// shapes have their seed.
+/// Registers an image-loaded shape with its parent if not already listed (e.g. when the parent
+/// came from an earlier image). Call after reseeding.
 pub(crate) fn rejoin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> Result<(), Error> {
     let shape = Shape(shape);
-    // A frozen twin is no child of its parent. If the parent listed it, every table that got the twin's key would be made frozen.
+    // Never register frozen twins as children, or transitioning to that key would freeze the table.
     if shape.is_frozen(mc) {
         return Ok(());
     }
@@ -2635,7 +2502,7 @@ fn hash_other<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Hashed {
     Hashed { hash: mix(key.to_bits() ^ seed), by_place: key.object_parts().is_some() }
 }
 
-/// Returns the key that a table or a shape stores for `key`. A rope is stored as its interned string, so the string keys that are held in the arena are interned strings, and two of them are the same key exactly when they are the same value. Any other key is stored as it is.
+/// Normalizes `key` for storage (interns string keys so stored strings compare equal by value word).
 fn stored<'gc>(mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Value<'gc>, Error> {
     let strings = Strings::new(mc);
     match strings.string(key) {
@@ -2644,7 +2511,7 @@ fn stored<'gc>(mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Value<'gc>, Error>
     }
 }
 
-/// Returns whether `held`, a key of a shape, is the key that the tables of the shape list for `key`. See [`Shape::child`].
+/// Returns whether shape key `held` can represent `key` (see [`Shape::child`]).
 fn stands_for<'gc>(mc: &Mutation<'gc>, held: Value<'gc>, key: Value<'gc>) -> Result<bool, Error> {
     if held == key {
         return Ok(true);

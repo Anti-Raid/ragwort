@@ -1,29 +1,26 @@
-//! Writes the bytecode of a form in one walk of its `L0` table.
+//! Single-pass bytecode emitter over `L0`.
 //!
-//! The walk is driven by a stack of tasks, so no expression nesting deepens the machine stack. Each expression is compiled for a
-//! *destination*: its value is dropped, put in a home, or returned.
+//! Uses an explicit task stack to avoid host stack overflow on deeply nested forms. Each expression
+//! compiles toward a [`Dest`] (discarded for effect, stored into a home, or returned).
 //!
 //! # Homes
 //!
-//! Variables and temporary values live in *homes*, numbered from 0. A counter hands them out in stack order and takes them back at
-//! the end of the form that took them. Home `h` is the register `first + h` while that is below [`LIMIT`], and a slot of the
-//! frame's spill array after that. A function is first compiled without a spill array. If it needs one, it is compiled again.
-//!
-//! Every form takes its homes at the top, so the home that a form's value goes to is always below the homes the form takes.
+//! Locals and temporaries are stack-allocated *homes* numbered from 0. Home `h` maps to register
+//! `first + h` while below [`LIMIT`], and to a spill-array slot above it. Functions compile without
+//! a spill array first and retry with one if homes overflow. Because forms allocate homes at the
+//! top, a form's destination home always lies below its temporaries.
 //!
 //! # Calls
 //!
-//! The procedure and the arguments of a call are computed straight into the homes from the top, which are the row of registers that
-//! the callee's frame starts at. A row that does not fit in the registers is copied into the scratch registers, and a longer one is
-//! passed as a list with `apply`.
+//! Callee and arguments evaluate directly into contiguous homes at the top, forming the callee's
+//! register window. Overflowing argument rows copy through scratch registers, or pack into a list
+//! via `apply` if they exceed [`STAGE`].
 //!
 //! # Joins and guards
 //!
-//! A join's parameters get homes where the join is bound. A call of it moves the arguments there and jumps to its body, which is
-//! written after the body of the binding form.
-//!
-//! Each instruction belongs to the innermost guard around it. An `Outside` makes its jump, or its call and the load of the call's
-//! result, outside the guards it leaves.
+//! Join parameters receive fixed homes at their binding site; jumps copy arguments there and branch
+//! to the join body emitted after the binding form. Each instruction records its innermost active
+//! guard; `Outside` temporarily pops enclosing guards for its jump or call.
 
 use ragwort_front::hash::HashMap;
 use ragwort_front::ir::l0::{Clause, Fun, Id, L0, Node, Span};
@@ -114,8 +111,8 @@ enum Source<'id> {
     Fun(Fun<'id>),
 }
 
-/// A function whose bytecode is written after the function that makes its closure. Its value goes into constant `slot`. That is a
-/// closure if `closure` is set, and the bytecode otherwise.
+/// Deferred nested function whose compiled bytecode (or zero-capture closure when `closure` is
+/// `true`) will be written into constant pool `slot`.
 struct Pending<'id> {
     slot: u32,
     fun: Fun<'id>,
@@ -123,7 +120,7 @@ struct Pending<'id> {
     closure: bool,
 }
 
-/// What the functions of one form share: the constant pool and the position table.
+/// Shared constant pool and source-position table for all functions in one top-level form.
 struct Unit<'u, 'id, 'gc> {
     mc: &'u Mutation<'gc>,
     owner: Option<Gc<'gc, objects::Module>>,
@@ -195,8 +192,8 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
         Ok(Value::object(mc, sites))
     }
 
-    /// Writes the bytecode of `source`, whose closures capture `captures`. The code of each clause follows the code of the clause before
-    /// it. A function with several clauses gets a table of where each starts.
+    /// Emits bytecode for `source` with `captures`, concatenating clauses and attaching a clause
+    /// table for multi-clause functions.
     fn function(&mut self, source: Source<'id>, captures: &[Capture]) -> Result<Gc<'gc, Bytecode>, CompileError> {
         let (tree, analysis) = (self.tree, self.analysis);
         let (id, clauses, free): (Option<u32>, &[Clause<'id>], &[Var]) = match source {
@@ -262,7 +259,7 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
         Ok(bytecode)
     }
 
-    /// Writes the code of clause `part` after the code of the clauses before it in `code`. The clause gets a spill array if it needs one.
+    /// Emits clause `part` into `code`, retrying with a spill array if register homes overflow.
     fn clause(&mut self, shared: &Shared<'_>, part: &Part<'_, 'id>, code: &mut Emitting) -> Result<(), CompileError> {
         let (constants, codes, pending, stored) = (self.constants.len(), self.codes.len(), self.pending.len(), self.stored.len());
         if self.attempt(shared, part, false, code)? {
@@ -283,8 +280,8 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
         Err(CompileError::TooManyRegisters)
     }
 
-    /// Writes the code of clause `part`, as [`Unit::clause`] says, with a spill array if `spill` is set. Returns `false`, and changes
-    /// nothing in `code`, if the clause needs a spill array and has none.
+    /// Single emission attempt for clause `part` (with or without a spill array). Returns `false`
+    /// without modifying `code` if homes overflow without a spill array.
     fn attempt(&mut self, shared: &Shared<'_>, part: &Part<'_, 'id>, spill: bool, code: &mut Emitting) -> Result<bool, CompileError> {
         let (id, free, link) = (shared.id, shared.free, shared.link);
         let (params, rest, shape, body) = (part.params, part.rest, part.shape, part.body);
@@ -327,7 +324,7 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
     }
 }
 
-/// A clause of the function that [`Unit::function`] writes: its parameters, their shape, and its body. The top-level form is one clause.
+/// Single clause (or top-level form) compiled by [`Unit::function`].
 struct Part<'t, 'id> {
     params: &'t [Var],
     rest: Option<Var>,
@@ -335,15 +332,14 @@ struct Part<'t, 'id> {
     body: Id<'id>,
 }
 
-/// What the clauses of the function that [`Unit::function`] writes share: the function's lambda ID, its free variables, and the
-/// register of the frame's link.
+/// Function-wide metadata shared across all clauses in [`Unit::function`].
 struct Shared<'t> {
     id: Option<u32>,
     free: &'t [Var],
     link: u8,
 }
 
-/// The code of the clauses of a function that [`Unit::function`] wrote so far.
+/// Accumulated ops, guard ranges, and clause entry points for the function being emitted.
 #[derive(Default)]
 struct Emitting {
     ops: Vec<Op>,
@@ -412,12 +408,11 @@ enum Task<'id> {
     Call { base: u32, count: u32, dest: Dest, leave: u32 },
     /// Runs a core intrinsic, a request or an intrinsic on the `count` arguments from home `base`.
     Prim { prim: Prim, base: u32, count: u32, spread: bool, dest: Dest, leave: u32 },
-    /// Runs an intrinsic of one to three arguments, from home `first`, with an instruction of its own.
+    /// Runs a 1–3 argument core intrinsic using its dedicated register op.
     Core { intrinsic: CoreIntrinsic, first: u32, count: u32, dest: Dest },
-    /// Runs a value intrinsic of one to three arguments, from home `first`, with an instruction of its own.
+    /// Runs a 1–3 argument value intrinsic using its dedicated register op.
     Intrinsic { intrinsic: IntrinsicRef, first: u32, count: u32, dest: Dest },
-    /// Moves the arguments from home `first` into the parameters of a join and jumps to its body, outside the innermost guards, as
-    /// many as `leave`.
+    /// Copies arguments from `first` into `join`'s parameter homes and jumps outside `leave` guards.
     Jumps { join: usize, first: u32, leave: u32 },
     /// Boxes the boxed parameters of a join at the start of its body.
     BoxParams(usize),
@@ -653,7 +648,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
     /// Binds the parameters of the function, unpacking the ones past the parameter registers.
     fn parameters(&mut self, params: &[Var], rest: Option<Var>, shape: Shape) -> Result<(), CompileError> {
         let wide = shape.slots() > u64::from(MAX_PARAMS);
-        // The last parameter register holds the parameters that have no register of their own, as a list.
+        // Overflow parameters arrive packed as a list in the final parameter register.
         let list = ARGS + MAX_PARAMS - 1;
         for (index, &var) in params.iter().enumerate() {
             if !wide || index < usize::from(MAX_PARAMS - 1) {
@@ -1239,7 +1234,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
             }
             return Ok(());
         }
-        // `values` makes nothing of its own, so for its effect only its arguments run. Their number is not checked.
+        // `values` has no side effects; in effect position, just evaluate its arguments.
         if !spread && dest == Dest::Effect && prim == Prim::Core(CoreIntrinsic::Values) {
             for &arg in &tree[args] {
                 then.push(Task::Expr(arg, Dest::Effect, 0));
@@ -1398,9 +1393,8 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         Ok(())
     }
 
-    /// Resolves the jumps and makes the bytecode object. Returns `None` if the function needs a spill array and has none.
-    /// Adds the clause's code to `code`, after the code of the clauses before it. Returns `false`, and adds nothing, if the clause
-    /// needs a spill array and has none.
+    /// Resolves jump fixups and appends this clause's ops, guard ranges, and line info to `code`.
+    /// Returns `false` without modifying `code` if homes overflowed without a spill array.
     fn finish(mut self, code: &mut Emitting) -> Result<bool, CompileError> {
         if self.overflow {
             return Ok(false);

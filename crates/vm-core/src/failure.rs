@@ -1,4 +1,4 @@
-//! What a condition records about the fault that raised it.
+//! Fault and operation metadata attached to a [`Condition`](crate::objects::Condition).
 
 use ragwort_types::Wire;
 
@@ -11,16 +11,14 @@ use crate::{Fault, CoreIntrinsic};
 pub enum Operation {
     Core(CoreIntrinsic),
     Intrinsic(IntrinsicRef),
-    /// An operation ran for what its first argument names, and that is what failed. The first of the values of the condition is
-    /// that argument: a procedure, a symbol, or a pair whose first element is a symbol. The other values are the arguments that it
-    /// was given. See
-    /// [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST).
+    /// Proxy operation whose fault is blamed on its first argument (a procedure, symbol, or
+    /// `(symbol . ...)` pair); remaining irritants are the forwarded arguments.
+    /// See [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST).
     First,
 }
 
 impl Operation {
-    /// Returns the name programs call the operation by, such as `car`. [`Operation::First`] has none of its own: the first value
-    /// of the condition names it.
+    /// Returns the Scheme name of this operation (e.g. `car`), or `None` for [`Operation::First`].
     #[inline]
     pub fn name(self) -> Option<&'static str> {
         match self {
@@ -30,7 +28,7 @@ impl Operation {
         }
     }
 
-    /// Returns the expected argument arity of this operation, if it has a fixed or bounded arity.
+    /// Returns the expected argument arity of this operation, if fixed or bounded.
     pub fn expected_arity(self) -> Option<ExpectedArity> {
         match self {
             Operation::Core(intrinsic) => intrinsic.expected_arity(),
@@ -40,7 +38,7 @@ impl Operation {
     }
 }
 
-/// The payload of a [`Condition`](crate::objects::Condition): the kind of fault, and the operation that raised it when the VM could identify one.
+/// Fault kind and optional blaming operation stored in a [`Condition`](crate::objects::Condition).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub struct Failure {
     pub fault: Fault,

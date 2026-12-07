@@ -1,11 +1,9 @@
-//! Builds modules from their Scheme files, and builds the libraries that hold Scheme's procedures.
+//! Builds modules from Scheme source files and constructs the standard Scheme libraries.
 //!
-//! The files of a module make up one body:
-//!
-//! - Code in one file can refer by name to the top-level definitions of the other files.
-//! - The exception is a definition that a macro introduces hygienically. Other files cannot refer to it.
-//! - A macro is known to the module's files once the form that defines it is declared.
-//! - A module can provide a definition from any of its files.
+//! All files in a module share a single top-level scope:
+//! - Any file can reference top-level definitions from other files, except hygienically macro-introduced definitions.
+//! - Macros are visible across the module once declared.
+//! - Exports may come from any file in the module.
 
 pub mod image;
 pub mod libraries;
@@ -34,8 +32,8 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns the byte range of the name, if the error is a name that nothing defines. If the name is a procedure of Scheme,
-    /// [`library_of`] gives the library that the module would have to require.
+    /// Returns the byte range of an unbound-identifier error. For standard Scheme procedures,
+    /// [`library_of`] gives the library to require.
     pub fn unbound(&self) -> Option<(u32, u32)> {
         match self {
             Error::Expand(error) if error.kind == ragwort_scheme::ExpandErrorKind::Unbound => Some((error.start, error.end)),
@@ -78,23 +76,22 @@ impl From<ragwort_scheme::Error> for Error {
     }
 }
 
-/// The modules of Scheme's libraries, built in one arena. See [`scheme`].
+/// Standard Scheme library modules built in a single arena. See [`scheme`].
 pub struct Scheme<'gc> {
-    /// The name and the module of each library of [`ragwort_scheme::LIBRARIES`], then of the `scheme` module, which passes them all on.
+    /// `(name, module)` pairs for each library in [`ragwort_scheme::LIBRARIES`], followed by the umbrella `scheme` module.
     pub modules: Vec<(&'static str, Gc<'gc, Module>)>,
-    /// The thunks of the libraries' forms. They must run, in order, before code that requires a library is loaded. There are none when the
-    /// modules came from an image, because they ran before the image was saved.
+    /// Initialization thunks to run in order before loading dependents. Empty when loaded from a saved image.
     pub thunks: Vec<Value<'gc>>,
 }
 
 impl<'gc> Scheme<'gc> {
-    /// Returns the `scheme` module. A module that requires it, or that is given it as an implicit module, has every procedure of the language.
+    /// Returns the umbrella `scheme` module, which re-exports all standard Scheme procedures.
     pub fn all(&self) -> Gc<'gc, Module> {
         self.modules.last().expect("the `scheme` module").1
     }
 }
 
-/// Finds a module of Scheme's libraries by its name, for the `scheme` module that requires them.
+/// Resolves already-built Scheme library modules by name for the umbrella `scheme` module.
 struct Built<'m, 'gc>(&'m [(&'static str, Gc<'gc, Module>)]);
 
 impl<'gc> Resolver<'gc> for Built<'_, 'gc> {
@@ -103,8 +100,8 @@ impl<'gc> Resolver<'gc> for Built<'_, 'gc> {
     }
 }
 
-/// Builds the modules of Scheme's libraries, and the `scheme` module that passes them all on. A program that does not use a set of
-/// [`libraries`] builds them this way.
+/// Builds all standard Scheme library modules and the umbrella `scheme` module.
+/// Use this when not loading via [`libraries`].
 pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'gc>, Error> {
     let mut built = Scheme { modules: Vec::with_capacity(ragwort_scheme::LIBRARIES.len() + 1), thunks: Vec::new() };
     for (name, source) in ragwort_scheme::LIBRARIES {
@@ -121,16 +118,13 @@ pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'
     Ok(built)
 }
 
-/// A module to build.
+/// Configuration for building a module.
 ///
-/// - `name`: the module's name.
-/// - `callable`: the intrinsic groups that its code names with `rg/intr`, and the groups of the machine that runs it.
-/// - `printer`: the printer that writes the values in its interpolated strings, such as `ragwort_printer_scheme::PRINTER`. With `None`,
-///   every value in one must be a string.
-/// - `files`: its files, in order.
-/// - `implicit`: the modules that it requires implicitly. They must have run. Without any, the module starts with no procedure. The exports of each
-///   module shadow the exports of the modules before it. The module's own definitions and
-///   requires shadow all of them.
+/// - `name`: Module name.
+/// - `callable`: Intrinsic groups accessible via `rg/intr` and provided by the target VM.
+/// - `printer`: Value printer for interpolated strings (e.g. `ragwort_printer_scheme::PRINTER`); `None` requires all interpolated values to be strings.
+/// - `files`: Source files in compilation order.
+/// - `implicit`: Pre-initialized modules imported implicitly. Later modules shadow earlier ones; the module's own definitions and explicit requires shadow all of them.
 pub struct Source<'a, 'gc> {
     pub name: &'a str,
     pub callable: Callable,
@@ -139,17 +133,14 @@ pub struct Source<'a, 'gc> {
     pub implicit: &'a [Gc<'gc, Module>],
 }
 
-/// The error of a failed [`load`], and the file that the error is in. `file` is an index into
-/// [`Source::files`]. It is `None` for an error that belongs to no single file, such as an error in the module's exports.
+/// A [`load`] error paired with its index in [`Source::files`], or `None` for module-wide errors (e.g. export errors).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Located {
     pub error: Error,
     pub file: Option<usize>,
 }
 
-/// Builds the module that `source` describes and compiles each of its forms. Names are interned in `symbols`.
-/// `resolver` finds the modules
-/// that the code requires explicitly.
+/// Builds and compiles the module described by `source`, interning names in `symbols` and resolving explicit requires via `resolver`.
 pub fn load<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
@@ -159,7 +150,7 @@ pub fn load<'gc>(
     load_located(mc, symbols, source, resolver).map_err(|failed| failed.error)
 }
 
-/// Works like [`load`], but the error also says which file it is in.
+/// Like [`load`], but includes the file index where the error occurred.
 pub fn load_located<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
@@ -170,7 +161,7 @@ pub fn load_located<'gc>(
     load_from(mc, symbols, source, resolver, &ragwort_compiler::Compiler, &mut file).map_err(|error| Located { error, file })
 }
 
-/// Works like [`load_located`], with `backend` in place of the compiler.
+/// Like [`load_located`], using `backend` instead of the default compiler.
 pub fn load_with<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
@@ -182,7 +173,7 @@ pub fn load_with<'gc>(
     load_from(mc, symbols, source, resolver, backend, &mut file).map_err(|error| Located { error, file })
 }
 
-/// Implements [`load`]. While it works on the code of one file, `at` holds that file's index. Otherwise `at` is `None`.
+/// Shared implementation for [`load`]; tracks the active file index in `at` while processing a file.
 fn load_from<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
@@ -207,8 +198,7 @@ fn load_from<'gc>(
     *at = None;
     expander.provide()?;
     expander.builder().start(mc)?;
-    // A form is compiled as soon as it is lowered, unless it reads a variable defined as a frozen table. Such a form waits until every form is
-    // lowered and every assignment is known, so that its reads can be folded. See `ModuleBuilder::settle`.
+    // Compile forms immediately unless they read a frozen-table variable; those wait until all assignments are known so reads can be folded (see `ModuleBuilder::settle`).
     let mut compiled = Vec::with_capacity(forms.len());
     let mut waiting = Vec::new();
     for (i, (file_index, top)) in forms.into_iter().enumerate() {

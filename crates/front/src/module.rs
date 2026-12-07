@@ -39,30 +39,26 @@ const MAX_TEXT: usize = 64;
 /// Maximum length of a rest-argument list generated during inlining, where each element introduces a nested `cons`.
 const MAX_REST: usize = 16;
 
-/// Returns whether a definition named `name` is private: whether its name starts with `%`. `all-defined-out` and `all-var-defined-out` leave
-/// out a private definition. The module can still export it by name.
+/// Returns whether `name` is private (starts with `%`), excluding it from `all-defined-out` and `all-var-defined-out`.
+/// Private definitions can still be exported explicitly by name.
 pub fn is_private_name(name: &str) -> bool {
     name.starts_with('%')
 }
 
-/// The export table of a compiled module, mapping public export names to their export descriptors.
+/// Export table of a compiled module, mapping public export names to their descriptors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Interface {
     exports: HashMap<Box<str>, Export>,
-    /// Bindings of the module, keyed by the name that the module itself uses for the binding. The output of an exported macro refers to them. It holds:
-    ///
-    /// - each binding that the module's syntax refers to and that the module does not export
-    /// - each binding that the module exports only under another name
+    /// Internal bindings referenced by exported macro syntax, keyed by the module's internal name
+    /// (covers unexported bindings and bindings exported only under a different name).
     locals: HashMap<Box<str>, Export>,
-    /// The exports that the module passes on from another module, keyed by export name.
+    /// Re-exports forwarded from other modules, keyed by export name.
     forwards: HashMap<Box<str>, Forward>,
-    /// Bindings that the module does not bind by name, keyed by slot: the variables and macros that a macro's output defined. Each entry
-    /// is the binding's name and its export. It holds only the bindings that the module's syntax refers to.
+    /// Macro-introduced unnamed top-level bindings referenced by exported syntax, keyed by slot as `(display_name, export)`.
     hidden: HashMap<u32, (Box<str>, Export)>,
 }
 
-/// An export that a module passes on from another module. `holder` is the slot of the exporting module that holds the other module, and `name` is the
-/// name that the other module exports the binding under.
+/// Re-export forwarded from another module stored in `holder` under its original export `name`.
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 pub struct Forward {
     pub holder: u32,
@@ -74,14 +70,12 @@ impl Interface {
         self.exports.get(name)
     }
 
-    /// Returns the binding that the module itself calls `name`, with the name. An identifier that one of the module's macros introduces
-    /// refers to such a binding. The binding need not be exported.
+    /// Looks up a binding by its internal module name (exported or not), used when resolving macro-introduced identifiers.
     pub fn internal(&self, name: &str) -> Option<(&str, &Export)> {
         self.locals.get_key_value(name).or_else(|| self.exports.get_key_value(name)).map(|(name, export)| (&**name, export))
     }
 
-    /// Returns the binding in `slot` that the module does not bind by name, with its name. An identifier that one of the module's macros introduces
-    /// refers to such a binding if another macro's output defined it.
+    /// Looks up an unnamed macro-introduced binding by `slot`, returning `(display_name, export)`.
     pub fn hidden(&self, slot: u32) -> Option<(&str, &Export)> {
         self.hidden.get(&slot).map(|(name, export)| (&**name, export))
     }
@@ -203,13 +197,12 @@ pub struct Export {
     pub core: Option<Box<Export>>,
     /// Type definition metadata associated with this export when it represents a struct constructor or type name.
     pub structure: Option<Box<StructDef>>,
-    /// Set if the export is a macro. The slot then holds the macro's transformer, which is not a value that code can refer to. The number is
-    /// the tag of the language that the macro's output is in. A module can use the macro if the tag is the tag of the module's own language.
+    /// Language tag if this export is a macro; `slot` then holds its transformer closure (not a runtime value).
+    /// Only modules with a matching language tag can expand the macro.
     pub transformer: Option<u8>,
 }
 
-/// A field definition within a struct type as exposed to client modules. A private field is read with `p.x` only in the module that
-/// declares it.
+/// Field descriptor of an exported struct type. Private fields are accessible via `p.x` only within the defining module.
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 pub struct Field {
     pub name: Box<str>,
@@ -259,39 +252,39 @@ pub struct Loaded<'gc> {
     pub warnings: Vec<Warning<'gc>>,
 }
 
-/// Code that compiles but is likely a mistake. A warning never stops compilation. `span` is the code it is about.
+/// Non-fatal compiler warning attached to `span`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Warning<'gc> {
     pub kind: WarningKind,
     pub span: SyntaxSpan<'gc>,
 }
 
-/// What a [`Warning`] is about.
+/// Category of a [`Warning`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WarningKind {
-    /// A `match` clause comes after a clause that matches every value, so it never runs.
+    /// A `match` clause is shadowed by an earlier catch-all clause.
     UnreachableClause,
-    /// A pattern variable's name starts with a capital letter, as a variant's does, but no variant without fields of that name is in
-    /// scope. The pattern matches every value. `(var Name)` binds such a variable without the warning.
+    /// A capitalized pattern variable is not a unit variant in scope and matches all values.
     CapitalizedVariable,
-    /// A `match` names variants of an enum, but it is not checked for missing variants, and it may miss some. Some clause is not a
-    /// pattern of the enum's variants, such as a literal or a variant of another enum.
+    /// An enum `match` mixes non-variant clauses and cannot be exhaustiveness-checked.
     UncheckedMatch,
+    /// A `case` on `(type-of x)` contains a datum that is not a valid `Kind` name.
+    UnknownKind,
 }
 
 impl std::fmt::Display for WarningKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            WarningKind::UnreachableClause => "this clause never runs: a clause before it matches every value",
-            WarningKind::CapitalizedVariable => "this pattern binds a variable that matches every value, but no variant of that name is in scope; write (var Name) to bind a variable on purpose",
-            WarningKind::UncheckedMatch => "this match over an enum may miss a variant, and it is not checked: some clause is not a pattern of the enum's variants; add a `_` clause, or use only variant patterns",
+            WarningKind::UnreachableClause => "unreachable match clause: an earlier clause already matches all values",
+            WarningKind::CapitalizedVariable => "capitalized pattern variable matches all values (no unit variant of this name is in scope); use (var Name) to silence",
+            WarningKind::UnknownKind => "unknown type-of kind: this datum will never match",
+            WarningKind::UncheckedMatch => "enum match is not exhaustiveness-checked because it mixes non-variant clauses; add a `_` clause or match only variants",
         })
     }
 }
 
 impl<'gc> Warning<'gc> {
-    /// Returns the warning as `name:line:column: warning: message`, where `name` is the name of the source. Without a source or its name, the
-    /// place is left out.
+    /// Formats the warning as `name:line:column: warning: message`, omitting the location if unavailable.
     pub fn describe(&self, mc: &Mutation<'gc>) -> String {
         let place = self.span.source().and_then(|source| {
             let name = String::from_utf8_lossy(source.name(mc)?.bytes(mc)).into_owned();
@@ -344,12 +337,12 @@ impl<'gc> Import<'gc> {
         Some(Self { module: self.module, export: self.export.core.as_deref()?, name: self.name })
     }
 
-    /// Checks that the import can be used as a value. A front end calls this before it emits [`Core::Import`], so that it can report the error at the right source position.
+    /// Verifies that this import can be evaluated as a runtime value (called by front ends before emitting [`Core::Import`]).
     pub fn usable(self, mc: &Mutation<'gc>) -> Result<(), Unusable> {
         self.reference(mc).map(|_| ())
     }
 
-    /// Checks that a call of the import with `args` arguments can be compiled. The call is valid if it can be inlined, or if the import is usable as a value.
+    /// Verifies that a call to this import with `args` arguments can be compiled (either inlined or usable as a value).
     pub fn callable(self, mc: &Mutation<'gc>, args: usize) -> Result<(), Unusable> {
         if self.inlined(mc, args).is_some() {
             Ok(())
@@ -358,26 +351,21 @@ impl<'gc> Import<'gc> {
         }
     }
 
-    /// Returns the inline template for a call of the import with `args` arguments, or `None` if the call cannot be inlined.
-    ///
-    /// A call is inlined only if all of these hold:
-    /// - The export has a template, and the template accepts `args` arguments.
-    /// - The procedure's own variable is defined.
-    /// - Every module variable that the template reads is defined.
-    ///
-    /// A variable can be undefined if its module stopped early. This happens in the REPL when an input raises an error partway through.
+    /// Returns the inline template for a call with `args` arguments if the template accepts `args`,
+    /// does not require unfolding, and both the procedure slot and all referenced module slots are defined
+    /// (slots may remain undefined if a REPL module aborted partway through).
     pub(crate) fn inlined(self, mc: &Mutation<'gc>, args: usize) -> Option<&'gc Inline> {
         let inline = self.export.inline.as_ref().filter(|inline| !inline.unfolds())?;
         self.expandable(mc, inline, args)
     }
 
-    /// Returns the template of a call of this import with `args` arguments if the call is unfolded before lowering. See [`Inline::unfolds`].
+    /// Returns the inline template for a call with `args` arguments if it requires pre-lowering unfolding (see [`Inline::unfolds`]).
     pub(crate) fn unfolded(self, mc: &Mutation<'gc>, args: usize) -> Option<&'gc Inline> {
         let inline = self.export.inline.as_ref().filter(|inline| inline.unfolds())?;
         self.expandable(mc, inline, args)
     }
 
-    /// Returns `inline` if a call with `args` arguments can be expanded from it now.
+    /// Returns `inline` if it accepts `args` and all slots it depends on are initialized.
     fn expandable(self, mc: &Mutation<'gc>, inline: &'gc Inline, args: usize) -> Option<&'gc Inline> {
         let fits = inline.inlines(args) && self.variable(mc, self.export.slot).is_some() && inline.slots().all(|slot| self.variable(mc, slot).is_some());
         if fits {
@@ -476,23 +464,21 @@ impl<'gc> Imports<'gc> {
     }
 }
 
-/// An import specification parsed by a language front end, annotated with source locations `L`.
-///
-/// A spec is a module's name, a filter around a spec, or a group of specs. It is held as the steps that compute its imports, innermost
-/// first. `(prefix-in p: [a (only-in b x)])` is the steps: module `a`, module `b`, only `x`, group of 2, prefix `p:`.
+/// Import specification annotated with source locations `L`, encoded as a postfix stack program
+/// (e.g. `(prefix-in p: [a (only-in b x)])` => `Module(a), Module(b), Filter(Only(x)), Group(2), Filter(Prefix(p:))`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequireSpec<L> {
     pub steps: Vec<RequireStep<L>>,
 }
 
-/// One step of a [`RequireSpec`]. The steps work on a stack of import sets.
+/// One postfix operation in a [`RequireSpec`], operating on a stack of import sets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequireStep<L> {
-    /// Pushes the exports of the module with this name.
+    /// Pushes all exports of the named module.
     Module(String, L),
-    /// Replaces the newest sets, as many as the number says, by one set that holds them all.
+    /// Pops and merges the top `usize` import sets into one.
     Group(usize),
-    /// Applies the filter to the newest set.
+    /// Applies a filter to the top import set.
     Filter(Filter<L>),
 }
 
@@ -570,21 +556,20 @@ impl<L: Copy> RequireSpec<L> {
     }
 }
 
-/// Inline expansion template for an exported procedure. Represents a lambda body whose constants are immediate values,
-/// and whose variable references are restricted to parameters, local `let` bindings, and immutable module slots whose
-/// values can be constant-quoted at inline sites. Inlined bodies invoke intrinsics, requests, or procedure values.
+/// Inline expansion template for an exported procedure. Holds one clause per procedure clause;
+/// calls expand using the first clause whose arity matches.
 ///
-/// A template has a clause for each clause of the procedure. A lambda has one. A call is expanded from the first clause that takes its
-/// number of arguments, as the procedure would run that clause.
+/// Template bodies only reference parameters, local `let`/`letrec` bindings, immediate/short constants,
+/// and immutable module slots (resolved to constant quotes at inline sites).
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 pub struct Inline {
-    /// The clauses, in the order that a call tries them.
+    /// Clauses in dispatch order.
     clauses: Box<[InlineClause]>,
-    /// The file that defines the procedure and the line where its definition starts, if known. Error reports show both for calls inlined from this template.
+    /// Defining `(file, start_line)` for diagnostics on inlined calls, if known.
     origin: Option<(Box<str>, u32)>,
-    /// The slots of the module variables that the body reads, without duplicates. A call is inlined only while all of them are defined.
+    /// Deduplicated module slots read by the template; all must be initialized before inlining.
     slots: Box<[u32]>,
-    /// Whether a body holds local procedures. See [`Inline::unfolds`].
+    /// Whether any clause body contains local `letrec` procedures (see [`Inline::unfolds`]).
     procedures: bool,
 }
 
@@ -592,55 +577,51 @@ pub struct Inline {
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 struct InlineClause {
     params: u32,
-    /// The number of trailing optional parameters that callers may omit, which default to unsupplied values.
+    /// Trailing optional parameter count (omitted arguments default to `Value::UNSUPPLIED`).
     optional: u32,
     rest: bool,
-    /// The number of local variables bound in the template body, allocated freshly for each inlined call site.
+    /// Number of template-local variables to allocate fresh per inlined call site.
     locals: u32,
-    /// The body, or `None` if the clause cannot be inlined. A call that runs such a clause stays a call.
+    /// Template body, or `None` if this clause is not inlineable (calls remain calls).
     body: Option<Template>,
-    /// Indicates whether every parameter is referenced exactly once and in evaluation order prior to any other side effects,
-    /// allowing argument expressions to be directly substituted without introducing temporary variables.
+    /// True if every parameter is read once in evaluation order before any side effects,
+    /// allowing direct argument substitution without temporary bindings.
     linear: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 enum Template {
     Param(u32),
-    /// References a local variable introduced in the template body, indexed by binding order.
+    /// Reference to a template-local variable by binding index.
     Local(u32),
-    /// A `let` binding form introducing consecutive local variables initialized to the given values around the body.
+    /// `let` binding consecutive locals starting at `.0`.
     Let(u32, Vec<Template>, Box<Template>),
-    /// A `letrec` of procedures around the body. Its variables are consecutive locals, from the first field on. Each value is a
-    /// [`Template::Procedure`]. The body and the procedures only call the variables.
+    /// `letrec` of local [`Template::Procedure`]s starting at `.0`, used only in call position.
     Letrec(u32, Vec<Template>, Box<Template>),
-    /// A procedure of a [`Template::Letrec`], and only there. It has plain parameters only. They are consecutive locals, from the
-    /// first field on, and the second field is their number.
+    /// Local procedure inside [`Template::Letrec`] with `.1` plain parameters starting at local `.0`.
     Procedure(u32, u32, Box<Template>),
     Immediate(Immediate),
-    /// A string constant of at most [`MAX_TEXT`] characters. Each expansion makes the string again.
+    /// Short string literal (at most [`MAX_TEXT`] chars), re-allocated on each expansion.
     Text(Box<str>),
-    /// A symbol, by its name of at most [`MAX_TEXT`] characters. Each expansion interns the name, which gives the same symbol.
+    /// Symbol name (at most [`MAX_TEXT`] chars), re-interned on each expansion.
     Symbol(Box<str>),
-    /// A keyword, by its name of at most [`MAX_TEXT`] characters, as for [`Template::Symbol`].
+    /// Keyword name (at most [`MAX_TEXT`] chars), re-interned on each expansion.
     Keyword(Box<str>),
-    /// References an immutable slot from the defining module, resolved to a constant quote upon inlining.
+    /// Immutable slot in the defining module, constant-quoted on expansion.
     Slot(u32),
     If(Box<[Template; 3]>),
-    /// A switch: the index, the arms, and the default last. See [`Core::Switch`].
+    /// Switch: `[index, arm_0, ..., default]` (see [`Core::Switch`]).
     Switch(Vec<Template>),
-    /// A guard: the body, and the handler. The handler reads the raised value from the local of the first field. The flag says
-    /// whether the guard is traced.
+    /// Guard: `(raised_local, traced, [body, handler])`.
     Guard(u32, bool, Box<[Template; 2]>),
-    /// Applies a primitive to operands. The last field is the source line of the operation, or 0 if the line is unknown. `Apply` and `Call` have the same field. The line refers to the file named by [`Inline::origin`], and error reports use it.
+    /// Primitive call with source line relative to [`Inline::origin`] (0 if unknown).
     Prim(Prim, Vec<Template>, u32),
     Apply(Prim, Vec<Template>, u32),
-    /// Invokes the procedure produced by evaluating the first expression with the remaining expressions as arguments.
+    /// Procedure call `[callee, arg_0, ...]` with source line (0 if unknown).
     Call(Vec<Template>, u32),
 }
 
-/// Returns the symbol named `name`, or the keyword if `keyword` is set, from the arena's intern table. Returns `None` if the arena is out
-/// of memory. See [`Template::Symbol`].
+/// Interns `name` as a symbol or keyword in the arena's symbol table (see [`Template::Symbol`]).
 pub(crate) fn interned<'gc>(mc: &Mutation<'gc>, name: &str, keyword: bool) -> Option<Value<'gc>> {
     let symbols = Symbols::of_arena(mc).ok()?;
     let symbol = symbols.intern_str(&Strings::new(mc), name).ok()?;
@@ -651,86 +632,78 @@ pub(crate) fn interned<'gc>(mc: &Mutation<'gc>, name: &str, keyword: bool) -> Op
     }
 }
 
-/// A procedure of no arguments that a template does without. See [`Template::thunk`].
+/// Elimination strategy for a zero-argument local thunk in a template (see [`Template::thunk`]).
 enum Thunk<'id> {
     Unused,
-    /// The procedure's body, which takes the place of its one call.
+    /// Called once: inline `body` at the sole call site.
     Once(Id<'id>),
 }
 
-/// Looks up source lines while a template is being built from a procedure, and what else the building needs to know.
+/// Auxiliary state used while extracting a [`Template`] from an `L0` function.
 struct Lines<'x, 'id, 'gc> {
     mc: &'x Mutation<'gc>,
     sites: &'x Sites<'gc>,
-    /// The source file that defines the procedure. Lines stored in the template refer to this file.
+    /// Defining source file; recorded line numbers are relative to this file.
     source: Option<Value<'gc>>,
-    /// Whether the body holds code of an inlined call that has a traceback entry. A template keeps no such entry.
+    /// Set if the body contains an inlined call with a traceback entry (which templates do not preserve).
     traced: Cell<bool>,
-    /// The builder of the module that defines the procedure. A constant that is not immediate is kept as the variable that holds it, if one
-    /// of the module's variables always does. See [`ModuleBuilder::constant_slot`].
+    /// Defining module builder, used to map non-immediate constants back to immutable slots (see [`ModuleBuilder::constant_slot`]).
     builder: Option<&'x ModuleBuilder<'gc>>,
-    /// The procedures of no arguments that are called once, each with its body. The call is replaced with the body. See
-    /// [`Template::thunk`].
+    /// Single-use zero-argument thunks `(var, body)` to substitute directly at their call sites (see [`Template::thunk`]).
     thunks: RefCell<Vec<(Var, Id<'id>)>>,
 }
 
 impl Lines<'_, '_, '_> {
-    /// Notes whether the code at `site` belongs to an inlined call that has a traceback entry.
+    /// Marks `self.traced` if `site` belongs to an inlined call with a traceback entry.
     fn note(&self, site: u32) {
         if self.sites.get(site).is_some_and(|site| site.inlined != 0) {
             self.traced.set(true);
         }
     }
 
-    /// Returns the line of the code at `site`, or 0 if the line is unknown. The line is unknown for code that has no position, and for code from another source: code written by a macro, or code expanded from another procedure's template.
+    /// Returns the source line for `site` within `self.source`, or 0 if unknown/foreign.
     fn of(&self, site: u32) -> u32 {
         self.known(site).unwrap_or(0)
     }
 
-    /// Returns the line of the code at `site`, or `None` if the line is unknown.
     fn known(&self, site: u32) -> Option<u32> {
         let site = self.sites.get(site).filter(|site| site.inlined == 0 && Some(site.at.source) == self.source)?;
         Some(SyntaxSource::of(site.at.source)?.location(self.mc, site.at.offset)?.line)
     }
 }
 
-/// Tracks evaluation events in a template body: either referencing a formal parameter or performing an operation with potential side effects.
+/// Evaluation event in a template body: parameter read or potentially effectful operation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Event {
     Param(u32),
     Other,
 }
 
-/// Builds the expansion of an inline template. The compiler's first pass implements this trait to build nodes of its tree.
+/// Builder trait implemented by IR passes to instantiate an [`Inline`] template.
 pub(crate) trait Target<'gc> {
     type Expr;
 
     fn fresh(&mut self) -> Var;
-    /// Sets the source line of the next operation. A `line` of 0 means that the line is unknown.
+    /// Sets the source line for the next emitted operation (`0` clears it).
     fn line(&mut self, line: u32);
     fn quote(&mut self, value: Value<'gc>) -> Self::Expr;
-    /// Builds a string constant of `text`.
     fn text(&mut self, text: &str) -> Self::Expr;
-    /// Builds the symbol named `name`, or the keyword if `keyword` is set. Interning the name gives the symbol or keyword that the
-    /// template was made from.
     fn symbol(&mut self, name: &str, keyword: bool) -> Self::Expr;
     fn local(&mut self, var: Var) -> Self::Expr;
-    /// Builds a read of module variable `slot`. The variable belongs to the module that defines the template.
+    /// Reads immutable slot `slot` from the template's defining module.
     fn slot(&mut self, slot: u32) -> Self::Expr;
     fn bind(&mut self, binds: Vec<(Var, Self::Expr)>, body: Self::Expr) -> Self::Expr;
     fn branch(&mut self, test: Self::Expr, then: Self::Expr, other: Self::Expr) -> Self::Expr;
-    /// Builds a switch on `index`. See [`Core::Switch`].
     fn switch(&mut self, index: Self::Expr, arms: Vec<Self::Expr>, other: Self::Expr) -> Self::Expr;
-    /// Builds a guard of `body`. The handler reads the raised value from `var`. See [`Core::Guard`].
     fn guard(&mut self, var: Var, traced: bool, body: Self::Expr, handler: Self::Expr) -> Self::Expr;
     fn prim(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
     fn apply(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
     fn call(&mut self, procedure: Self::Expr, args: Vec<Self::Expr>) -> Self::Expr;
-    /// Builds a `letrec` of procedures around `body`. Each procedure comes with its variable and its parameters.
+    /// Emits a `letrec` of local procedures `(var, params, body)` around `body`.
     fn procedures(&mut self, procedures: Vec<(Var, Vec<Var>, Self::Expr)>, body: Self::Expr) -> Self::Expr;
-    /// Returns whether `expr` is a constant. An expansion may copy a constant, but it uses any other argument only once.
+    /// Returns whether `expr` is a constant that may be duplicated safely.
     fn is_constant(&self, expr: &Self::Expr) -> bool;
-    /// Builds another copy of the constant `expr`.
+    /// Duplicates constant expression `expr`.
     fn copy(&mut self, expr: &Self::Expr) -> Self::Expr;
 }
 
@@ -749,18 +722,12 @@ pub enum Operand {
 }
 
 impl Inline {
-    /// Builds an [`Inline`] template from the lowered lambda `fun`. A clause whose body is too large, or contains a form that a template
-    /// cannot hold, gets no body. Returns `None` if no clause has one. `at` is the position of the lambda's definition.
+    /// Builds an [`Inline`] template from lowered lambda `fun`, returning `(template, preserves_tracebacks)`.
+    /// Returns `None` if no clause is inlineable.
     ///
-    /// The template is built after lowering. By then calls of imports are expanded, calls of the module's struct and keyword procedures are resolved, and each default value is a `let` around the body.
-    ///
-    /// `plain` maps each inlined call of the module's own procedures in the body to the plain call that it stands for. The template keeps
-    /// the plain call. See [`Unit::own_inline`].
-    ///
-    /// The flag returned with the template says whether the template keeps every traceback entry of the body. It does not if the body
-    /// holds a call inlined from an import's template that has an entry.
-    ///
-    /// `builder` is the builder of the module that defines the procedure, if known.
+    /// `plain` maps inlined same-module calls back to their original calls so templates do not capture
+    /// closures or inlined traceback entries (see [`Unit::own_inline`]). `preserves_tracebacks` is `false`
+    /// if the body contained an inlined imported call with a traceback entry.
     pub(crate) fn of_function<'id, 'gc>(
         mc: &Mutation<'gc>,
         tree: &L0<'id, 'gc>,
@@ -802,10 +769,8 @@ impl Inline {
         self.origin.as_ref().map(|(file, line)| (&**file, *line))
     }
 
-    /// Returns whether an inlined call of this template gets no traceback entry of its own. An error in it is reported as part of the caller. Two kinds of template are wrappers:
-    ///
-    /// - A single built-in operation on parameters and constants. The prelude's thin wrappers around intrinsics have this shape.
-    /// - A procedure whose outermost operation raises its argument, such as `error`. The error belongs to the caller.
+    /// Returns whether inlined calls omit their own traceback frame (errors are attributed to the caller):
+    /// true for single-primitive wrappers over parameters/constants, or procedures whose outermost op is `Raise`.
     pub(crate) fn is_wrapper(&self) -> bool {
         fn simple(part: &Template) -> bool {
             matches!(part, Template::Param(_) | Template::Immediate(_) | Template::Text(_) | Template::Symbol(_) | Template::Keyword(_) | Template::Slot(_))
@@ -818,7 +783,7 @@ impl Inline {
         }
     }
 
-    /// Returns whether the template of `fun` could be a wrapper. This is cheaper than building it. A wrapper's body is one operation.
+    /// Cheap pre-check for [`Inline::is_wrapper`]: true if `fun` is a single-clause intrinsic wrapper.
     pub(crate) fn may_wrap<'id>(tree: &L0<'id, '_>, fun: Fun<'id>) -> bool {
         tree.single(fun).is_some_and(|clause| matches!(tree[clause.body], Node::Intrinsic(..) | Node::ApplyIntrinsic(..)))
     }
@@ -854,8 +819,7 @@ impl Inline {
         self.slots.iter().copied()
     }
 
-    /// Returns the request that the template applies to its one parameter, if that is all the procedure does. The template of
-    /// `call/cc` is such a template.
+    /// Returns the [`Request`] if this template is a 1-argument wrapper directly invoking it (e.g. `call/cc`).
     pub(crate) fn request(&self) -> Option<Request> {
         let [InlineClause { params: 1, rest: false, body: Some(Template::Prim(Prim::Request(request), args, _)), .. }] = &self.clauses[..] else { return None };
         if matches!(args.as_slice(), [Template::Param(0)]) {
@@ -865,13 +829,13 @@ impl Inline {
         }
     }
 
-    /// Returns whether the template holds local procedures, such as a loop. A call of such a template is not inlined while it is
-    /// lowered. It is unfolded before, so that a lambda passed to the loop can become part of it. See [`Import::unfolded`].
+    /// Returns whether this template contains local `letrec` procedures (e.g. loops), which must be
+    /// unfolded before lowering so passed lambdas can be inlined into the loop (see [`Import::unfolded`]).
     pub(crate) fn unfolds(&self) -> bool {
         self.procedures
     }
 
-    /// Returns the clause that a call with `count` arguments runs: the first one that takes them.
+    /// Returns the first clause matching `count` arguments.
     fn clause(&self, count: usize) -> Option<&InlineClause> {
         self.clauses.iter().find(|clause| clause.takes(count))
     }
@@ -880,14 +844,13 @@ impl Inline {
         self.clause(count).is_some()
     }
 
-    /// Determines whether a call with `count` arguments can be inlined: the clause that the call runs has a body, and any rest-argument
-    /// list that it builds does not exceed `MAX_REST`.
+    /// Returns whether a call with `count` arguments can be inlined (matching clause has a body and
+    /// any materialized rest list fits within `MAX_REST`).
     pub fn inlines(&self, count: usize) -> bool {
         self.clause(count).is_some_and(|clause| clause.inlines(count))
     }
 
-    /// Expands the clause that a call with arguments `args` runs, and builds the result with `target`. The call is one that the template
-    /// [`inlines`](Self::inlines).
+    /// Expands the matching clause for `args` via `target`; caller must ensure [`Self::inlines`] holds.
     pub(crate) fn expand<'gc, T: Target<'gc>>(&self, target: &mut T, args: Vec<T::Expr>) -> T::Expr {
         let clause = self.clause(args.len()).expect("a template expands only a call that it inlines");
         clause.expand(target, args)
@@ -1123,13 +1086,9 @@ impl Template {
         })
     }
 
-    /// Looks at `value`, a procedure of no arguments bound to `var` around `body`. A template holds no procedure, but it can do without
-    /// this one in two cases:
-    /// - `body` never uses it. The template leaves it out.
-    /// - `body` calls it exactly once and uses it in no other way. The template holds the procedure's body in place of the call.
-    ///
-    /// A `match` makes such procedures, one for each way it goes on when a clause fails. Returns `None` for any other value, and without
-    /// looking at more than `left` nodes, since a template bigger than that is not built.
+    /// Checks if `value` is a zero-argument local thunk (such as a `match` failure continuation) that
+    /// can be eliminated: either unused (`Thunk::Unused`) or called once without mutation (`Thunk::Once`).
+    /// Bails out after scanning `left` nodes to respect the template size budget.
     fn thunk<'id>(tree: &L0<'id, '_>, var: Var, value: Id<'id>, body: Id<'id>, left: usize) -> Option<Thunk<'id>> {
         let Node::Lambda(fun) = tree[value] else { return None };
         let function = tree.single(fun)?;
@@ -1439,30 +1398,31 @@ enum Provided<'gc> {
     Forward(Import<'gc>, u32),
 }
 
-/// Allocates local variables and lambda IDs for a module. The numbers are unique across the whole module.
+/// Per-module allocator for unique local variable IDs and lambda IDs.
 ///
-/// A front end calls [`Locals::named`] for each identifier that it binds. When a `let` or `letrec` binds that variable to a lambda, the lambda takes the variable's name, and error reports show it. The front end does not name procedures itself.
+/// Registering source bindings via [`Locals::named`] lets the compiler automatically name lambdas
+/// bound in `let`/`letrec` for error reports.
 #[derive(Default)]
 pub struct Locals<'gc> {
-    /// The name of each variable, indexed by variable number. The entry is `#f` for a variable without a name.
+    /// Symbol name per `Var`, or `#f` for unnamed variables.
     names: Vec<Value<'gc>>,
     lambdas: u32,
 }
 
 impl<'gc> Locals<'gc> {
-    /// Allocates a variable that has no name in the source.
+    /// Allocates an unnamed local variable.
     pub fn fresh(&mut self) -> Var {
         self.named(Value::FALSE)
     }
 
-    /// Allocates a variable for the identifier `name`, which is a symbol.
+    /// Allocates a local variable with symbol `name`.
     pub fn named(&mut self, name: Value<'gc>) -> Var {
         let var = Var(u32::try_from(self.names.len()).expect("fewer than 2^32 variables"));
         self.names.push(name);
         var
     }
 
-    /// Allocates a lambda ID.
+    /// Allocates a unique lambda ID.
     pub fn lambda(&mut self) -> u32 {
         let id = self.lambdas;
         self.lambdas = self.lambdas.checked_add(1).expect("fewer than 2^32 lambdas");
@@ -1474,16 +1434,16 @@ impl<'gc> Locals<'gc> {
     }
 }
 
-/// A top-level form whose names are already resolved to slots. [`ModuleBuilder::compile`] compiles it.
+/// Top-level form with module bindings already resolved to slots, compiled by [`ModuleBuilder::compile`].
 pub enum Form<'gc> {
-    /// Defines the module variable in the given slot. The expression computes its value.
+    /// Defines module variable `slot` with the given initializer expression.
     Define(u32, Core<'gc>),
-    /// An expression evaluated for its effects.
+    /// Top-level expression evaluated for its effects.
     Expr(Core<'gc>),
 }
 
 impl<'gc> Form<'gc> {
-    /// Returns the expression of the form.
+    /// Returns the form's expression.
     pub fn core(&self) -> &Core<'gc> {
         match self {
             Form::Define(_, core) | Form::Expr(core) => core,
@@ -1491,39 +1451,36 @@ impl<'gc> Form<'gc> {
     }
 }
 
-/// A top-level form that refers to module-level bindings by name. The compiler resolves the names.
+/// Top-level form referencing module bindings by name via [`Core::Global`], resolved by the compiler.
 ///
-/// A front end lowers each top-level form to one item. Inside an item, every name that is not a local variable is a [`Core::Global`], so the front end needs no table of the module's bindings.
-///
-/// There are two ways to build a module from items:
-/// - Put all the items in a [`Description`] and call [`Description::build`].
-/// - Pass the items to a [`ModuleBuilder`] one at a time, as shown below. A module that mixes forms from several front ends is built this way.
+/// Build a module from items either all at once via [`Description::build`], or incrementally on a
+/// [`ModuleBuilder`] (required when mixing forms from multiple front ends):
 ///
 /// ```text
 /// for each form:  builder.declare(mc, resolver, index, &item)
 /// builder.provide_items(mc)
 /// builder.start(mc)
-/// builder.settle(the expressions of all items)   (optional; see the method)
+/// builder.settle(the expressions of all items)   // optional; enables frozen-table folding
 /// for each form:  builder.compile_item(mc, index, item)
 /// builder.finish(mc)
 /// ```
 pub enum Item<'gc> {
-    /// Defines a module variable. The fields are the variable's name (a symbol), the span of the name in the source, and the expression that computes the value.
+    /// Variable definition `(name_symbol, name_span, value)`.
     Define(Value<'gc>, SyntaxSpan<'gc>, Core<'gc>),
-    /// Declares a struct type. This defines module variables for the type, its constructors, its predicate, and its accessors and mutators.
+    /// Struct type declaration defining its type descriptor, constructors, predicate, accessors, and mutators.
     Struct(structs::Form<'gc>),
-    /// Declares an enum: its type and its variants. See [Enums](structs#enums).
+    /// Enum declaration (see [Enums](structs#enums)).
     Enum(structs::Enum<'gc>),
-    /// An expression evaluated for its effects.
+    /// Top-level expression evaluated for its effects.
     Expr(Core<'gc>),
-    /// Imports bindings from other modules.
+    /// Module imports.
     Require(Vec<Require<'gc>>),
-    /// Exports module variables. A name may be defined by any form of the module, including a later one.
+    /// Module exports (may reference names defined by later forms).
     Provide(Vec<Provide<'gc>>),
 }
 
 impl<'gc> Item<'gc> {
-    /// Returns the expression of the item, or `None` for an item without one: a struct, a require or a provide.
+    /// Returns the item's expression, or `None` for declarations without a `Core` body.
     pub fn core(&self) -> Option<&Core<'gc>> {
         match self {
             Item::Define(_, _, core) | Item::Expr(core) => Some(core),
@@ -1532,42 +1489,34 @@ impl<'gc> Item<'gc> {
     }
 }
 
-/// One entry of an [`Item::Require`]. `spec` names the module and the filters on its exports. `span` covers the whole entry in the source.
+/// One entry of [`Item::Require`].
 pub struct Require<'gc> {
     pub spec: RequireSpec<SyntaxSpan<'gc>>,
     pub span: SyntaxSpan<'gc>,
 }
 
-/// One entry of an [`Item::Provide`]. Each `span` covers the entry in the source.
+/// One entry of [`Item::Provide`], each carrying its source `span`.
 #[derive(Clone)]
 pub enum Provide<'gc> {
-    /// Exports the module variable named by the symbol `name` under the name `external`.
+    /// Exports module binding `name` under public name `external`.
     Variable { name: Value<'gc>, external: String, span: SyntaxSpan<'gc> },
-    /// Exports every variable and every macro that the module defines, under its own name.
+    /// Exports all non-private variables and macros defined by the module.
     AllDefined(SyntaxSpan<'gc>),
-    /// Exports every variable that the module defines, under its own name, and none of its macros.
+    /// Exports all non-private variables defined by the module (excluding macros).
     AllVariables(SyntaxSpan<'gc>),
-    /// Exports every binding that the module requires from the module named `module`, under the name that this module uses for it.
+    /// Re-exports all bindings imported from `module` under their local names.
     AllFrom { module: String, span: SyntaxSpan<'gc> },
-    /// Exports every binding of the struct declared as `name`. If `constructors` is false, the constructors are not exported, and the struct's name can be used only in `match` patterns.
+    /// Exports all bindings of struct `name` (omitting constructors and exporting match-only if `constructors` is false).
     Struct { name: Value<'gc>, constructors: bool, span: SyntaxSpan<'gc> },
-    /// Exports every binding of the enum declared as `name`, and of all its variants.
+    /// Exports all bindings of enum `name` and its variants.
     Enum { name: Value<'gc>, span: SyntaxSpan<'gc> },
 }
 
-/// A whole module, described by its top-level items. The compiler resolves all names.
-///
-/// To build a module, a front end creates a [`Locals`], lowers every top-level form to an [`Item`] with it, and calls [`Description::build`]:
-///
-/// ```text
-/// let mut locals = Locals::default();
-/// let items = forms.map(|form| lower(&mut locals, form));
-/// Description { name, locals, items }.build(mc, resolver, backend)
-/// ```
+/// Self-contained module description lowered from top-level [`Item`]s; see [`Description::build`].
 pub struct Description<'gc> {
-    /// The module's name, a symbol.
+    /// Module name symbol.
     pub name: Value<'gc>,
-    /// The allocator that produced the local variables and lambda IDs used in `items`.
+    /// Allocator used for local variables and lambda IDs in `items`.
     pub locals: Locals<'gc>,
     pub items: Vec<Item<'gc>>,
 }
@@ -1664,8 +1613,8 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         self.builder.place(slot, self.form, self.defining)
     }
 
-    /// Returns what is known of variable `slot` if an earlier form defined it as a frozen table of constants, and the variable is never
-    /// assigned. Returns `None` until every assignment of the module is known. See [`FrozenTable`].
+    /// Returns the [`FrozenTable`] for `slot` if defined by an earlier form and known immutable
+    /// (requires [`ModuleBuilder::settle`] to have been called).
     pub fn frozen_table(&self, slot: u32) -> Option<&FrozenTable<'gc>> {
         let builder = self.builder;
         if !builder.settled || builder.assigned.contains(&slot) {
@@ -1674,23 +1623,19 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         builder.frozen_tables.get(&slot).filter(|table| table.form < self.form)
     }
 
-    /// Records that the form stores a frozen table of constants in variable `slot`. The table has the keys of `shape`, with `values`.
-    /// Nothing is recorded unless this form defines the variable.
+    /// Records that this form defines `slot` as a frozen constant table with `shape` and `values`.
+    /// Ignored unless this form is the defining form of `slot`.
     pub fn defines_frozen_table(&self, slot: u32, shape: Value<'gc>, values: Vec<Value<'gc>>) {
         if self.builder.defined_by.get(slot as usize) == Some(&self.form) {
             self.frozen.borrow_mut().push((slot, FrozenTable { form: self.form, shape, values }));
         }
     }
 
-    /// Returns the template for a call of the module's own procedure in variable `slot` with `args` arguments, if the call can be inlined.
-    /// The template is that of the lambda that an earlier form defines the variable with.
+    /// Returns `(template, guard_closure)` for inlining a same-module call to `slot` with `args` arguments.
     ///
-    /// The procedure in the variable is that lambda's unless the variable is assigned. The closure that the definition stores is returned
-    /// with the template, so that an inlined call can check that the variable still holds it. It is `None` if no check is needed: every
-    /// assignment of the module is known, and none is of this variable. A call is not inlined if the variable is known to be assigned, or
-    /// if no check can be made because the closure is not known.
-    ///
-    /// A procedure whose template lost a traceback entry is not inlined in its own module. See [`Inline::of_function`].
+    /// Returns `None` if `slot` is mutated, not yet defined, lacks a traceback-complete template (see
+    /// [`Inline::of_function`]), or cannot be guarded. `guard_closure` is `None` once all module
+    /// assignments are settled, and `Some(closure)` otherwise so the inlined call can verify identity.
     pub(crate) fn own_inline(&self, slot: u32, args: usize) -> Option<(&Inline, Option<Value<'gc>>)> {
         let builder = self.builder;
         if builder.assigned.contains(&slot) || builder.defined_by.get(slot as usize).is_none_or(|&form| form >= self.form) {
@@ -1820,26 +1765,26 @@ pub struct ModuleBuilder<'gc> {
     own_inlines: HashMap<u32, Option<Value<'gc>>>,
 }
 
-/// What compiling a definition of a procedure tells about it. See [`Unit::own_inline`].
+/// Inline metadata collected when compiling a procedure definition (see [`Unit::own_inline`]).
 pub(crate) struct Defined<'gc> {
-    /// The procedure's inline template.
     pub(crate) inline: Inline,
-    /// Whether the template keeps every traceback entry of the procedure's body. See [`Inline::of_function`].
+    /// True if `inline` preserves all traceback entries of the procedure body (see [`Inline::of_function`]).
     pub(crate) whole: bool,
-    /// The closure that the definition stores in the variable, if the compiler made it in advance.
+    /// Pre-built closure stored in the variable, if constructed at compile time.
     pub(crate) closure: Option<Value<'gc>>,
 }
 
-/// A module variable whose definition is a frozen table of constant keys and values, such as `(define colors (table-freeze! {'red 1 'blue 2}))`.
+/// Compile-time metadata for a module variable defined as a frozen table of constant keys and values
+/// (e.g. `(define colors (table-freeze! {'red 1 'blue 2}))`).
 ///
-/// The table never changes. If the variable is never assigned either, a later form that reads the table with a constant key gets the value
-/// at compile time. Whether it is assigned is known only once every form is lowered. See [`ModuleBuilder::settle`].
+/// Once [`ModuleBuilder::settle`] confirms the variable is never reassigned, later forms fold
+/// constant-key lookups into compile-time constants.
 pub struct FrozenTable<'gc> {
-    /// The form that defines the variable. The table exists once that form has run, so only later forms can use what is known about it.
+    /// Defining form index; only subsequent forms may fold lookups.
     form: u32,
-    /// The shape that holds the table's keys.
+    /// Table shape holding the keys.
     pub shape: Value<'gc>,
-    /// The value of each key, in the order of the shape.
+    /// Values aligned with `shape`'s key order.
     pub values: Vec<Value<'gc>>,
 }
 
@@ -1886,18 +1831,12 @@ impl<'gc> ModuleBuilder<'gc> {
         }
     }
 
-    /// Records the variables that `forms` assign, and that every assignment of the module is now known. `forms` are the expressions of the
-    /// forms that are not compiled yet.
+    /// Records all [`Core::SetGlobal`] assignments in uncompiled `forms` and marks module assignments as complete.
     ///
-    /// A front end records most assignments as it lowers a form. A [`Core::SetGlobal`] is resolved when its form is compiled, so it is
-    /// found here for a form that waits. Call this once every form is lowered, before the waiting forms are compiled.
-    ///
-    /// A variable that is never assigned keeps the value of its definition. The forms compiled after this call fold reads of a variable
-    /// defined as a frozen table of constants, such as `(define colors (table-freeze! {'red 1 'blue 2}))`. Without this call, no read is
-    /// folded. See [`ModuleBuilder::reads_frozen_table`].
-    ///
-    /// A driver that has every form at hand calls this before it compiles any. A driver that lowers forms one at a time compiles a form at
-    /// once unless [`ModuleBuilder::reads_frozen_table`] says it should wait. Only the waiting forms then stay in memory.
+    /// Once settled, immutable [`FrozenTable`] variables can be constant-folded and same-module inlined calls
+    /// need no runtime identity guard. Drivers with all forms upfront call this before compiling; streaming
+    /// drivers defer only forms where [`ModuleBuilder::reads_frozen_table`] is true, then call `settle` before
+    /// compiling those deferred forms.
     pub fn settle<'c>(&mut self, forms: impl IntoIterator<Item = &'c Core<'gc>>)
     where
         'gc: 'c,
@@ -1907,7 +1846,7 @@ impl<'gc> ModuleBuilder<'gc> {
             core.assigned_names(&mut names);
         }
         for name in names {
-            // A variable that cannot be assigned stays out of the set. Compiling the assignment reports the error.
+            // Skip immutable variables; compiling the assignment itself will report the error.
             if let Some(Binding::Slot(slot)) = self.binding(name)
                 && self.assignable(slot)
             {
@@ -1917,8 +1856,8 @@ impl<'gc> ModuleBuilder<'gc> {
         self.settled = true;
     }
 
-    /// Returns whether `core` reads a variable that a compiled form defined as a frozen table of constants. A driver lets such a form wait
-    /// until every form is lowered, so that its reads can be folded. See [`ModuleBuilder::settle`].
+    /// Returns whether `core` references any variable defined as a frozen constant table, signaling
+    /// streaming drivers to defer compiling it until [`ModuleBuilder::settle`].
     pub fn reads_frozen_table(&self, core: &Core<'gc>) -> bool {
         if self.frozen_tables.is_empty() {
             return false;
@@ -1945,23 +1884,22 @@ impl<'gc> ModuleBuilder<'gc> {
         self.name
     }
 
-    /// Sets the intrinsic groups that the module's code names and the groups of the machine that runs it. By default there are none.
+    /// Sets the intrinsic groups visible via `rg/intr` and installed in the target VM.
     pub fn set_callable(&mut self, callable: Callable) {
         self.callable = callable;
     }
 
-    /// Returns the intrinsic groups that the module's code names. See [`ModuleBuilder::set_callable`].
+    /// Returns the module's [`Callable`] intrinsic configuration.
     pub fn callable(&self) -> Callable {
         self.callable
     }
 
-    /// Sets the printer that the module's interpolated strings write values with. `None` means none: then every part must be a string.
+    /// Sets the printer for interpolated strings (`None` requires all interpolated values to be strings).
     pub fn set_printer(&mut self, printer: Option<&'static PrinterDef>) {
         self.printer = printer;
     }
 
-    /// Returns the value that the module's interpolated strings pass as their printer: a
-    /// [`Printer`](ragwort_vm_core::objects::Printer) object, or `#f` if the module has no printer.
+    /// Returns the module's lazily allocated [`Printer`](ragwort_vm_core::objects::Printer) object, or `#f` if none is configured.
     pub fn printer(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, OutOfMemory> {
         let Some(printer) = self.printer else { return Ok(Value::FALSE) };
         if let Some(object) = self.printer_object {
@@ -1972,8 +1910,8 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(object)
     }
 
-    /// Returns the module's token: an object that no other module has. The module's struct types record it, and each `p.x` of the
-    /// module's code passes it to `dot-ref`. A private field of a struct type is found only with the token of the type's module.
+    /// Returns this module's unique ownership token (lazily allocated), used by struct types and `dot-ref`
+    /// to restrict private field access to the defining module.
     pub fn owner(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, OutOfMemory> {
         if let Some(owner) = self.owner {
             return Ok(owner);
@@ -2008,10 +1946,8 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(slot)
     }
 
-    /// Declares that the module defines the macro `name` in top-level form `form`. `transformer` is the macro's transformer, and `language` is the tag of
-    /// the language that the macro's output is in. Returns the slot that holds the transformer.
-    ///
-    /// The module can then provide the macro. A later definition of a macro with the same name replaces this one.
+    /// Declares a named macro `name` with `language` tag and `transformer` closure, returning its slot.
+    /// Later definitions with the same name overwrite earlier ones.
     pub fn define_macro(&mut self, name: Value<'gc>, form: u32, language: u8, transformer: Value<'gc>) -> Result<u32, ModuleError> {
         let slot = self.define_private(name, form)?;
         self.macros.insert(name.to_bits(), (slot, language));
@@ -2019,7 +1955,7 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(slot)
     }
 
-    /// Declares a macro that the module does not bind by name, such as one that a macro's output defines. `name` is its display name. Returns the slot that holds the transformer.
+    /// Declares an unnamed/hygienic macro (e.g. introduced by another macro) with display `name`, returning its slot.
     pub fn define_private_macro(&mut self, name: Value<'gc>, form: u32, language: u8, transformer: Value<'gc>) -> Result<u32, ModuleError> {
         let slot = self.define_private(name, form)?;
         self.private_macros.insert(slot, language);
@@ -2027,18 +1963,17 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(slot)
     }
 
-    /// Returns whether the module defines a macro named `name`.
+    /// Returns whether the module defines a named macro `name`.
     pub fn defines_macro(&self, name: Value<'gc>) -> bool {
         self.macros.contains_key(&name.to_bits())
     }
 
-    /// Returns the slot that holds the transformer of the macro that the module defines under `name`.
-    /// A module's files in different languages find each other's macros this way.
+    /// Returns the transformer slot for named macro `name` (used to share macros across files in a module).
     pub fn macro_named(&self, name: Value<'gc>) -> Option<u32> {
         self.macros.get(&name.to_bits()).map(|&(slot, _)| slot)
     }
 
-    /// Returns the macro whose transformer `slot` holds: the tag of its language, and the transformer. Returns `None` if the slot holds no macro of the module.
+    /// Returns `(language, transformer)` for the macro stored in `slot`, if any.
     pub fn macro_at(&self, slot: u32) -> Option<(u8, Value<'gc>)> {
         let named = self.macros.values().find(|&&(held, _)| held == slot).map(|&(_, language)| language);
         let language = named.or_else(|| self.private_macros.get(&slot).copied())?;
@@ -2046,20 +1981,18 @@ impl<'gc> ModuleBuilder<'gc> {
         Some((language, transformer))
     }
 
-    /// Records that syntax in the module's code refers to the binding in `slot`, which the module does not bind by name. Another module can get that syntax, so
-    /// the module keeps the binding.
+    /// Marks unnamed binding `slot` as referenced by quoted syntax so [`ModuleBuilder::finish`] retains it.
     pub fn refer_slot(&mut self, slot: u32) {
         self.referenced_slots.push(slot);
     }
 
-    /// Records what the output of the macro in `slot` can refer to. Each entry of `to` is the name of a binding of the module, or the slot of a binding that the module does
-    /// not bind by name, as a fixnum. If another module can reach the macro, the module keeps these bindings too.
+    /// Records the module bindings (symbol names or slot fixnums) referenced by macro `slot`'s output;
+    /// retained by [`ModuleBuilder::finish`] if `slot` is reachable from outside the module.
     pub fn macro_refers(&mut self, slot: u32, to: Vec<Value<'gc>>) {
         self.macro_refs.insert(slot, to);
     }
 
-    /// Records that syntax in the module's code refers to the module-level binding named `name`. Another module can get that syntax, so
-    /// the module keeps the binding, even if it does not export it.
+    /// Marks named binding `name` as referenced by quoted syntax so [`ModuleBuilder::finish`] retains it.
     pub fn refer(&mut self, name: Value<'gc>) {
         self.referenced.push(name);
     }
@@ -2105,18 +2038,17 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(())
     }
 
-    /// Exports every binding that the module requires from the module named `from`, under the name that this module uses for it. So a filter such as a prefix on
-    /// the require also applies to the exports. `from` is the name as a require wrote it, or the name of a module that is required implicitly.
-    ///
-    /// Call it after every require is declared, and before the module starts. A name that the module already exports as the same binding is skipped.
+    /// Re-exports every binding imported from `from` (explicit or implicit) under its local name
+    /// (preserving require filters such as prefixes). Skips bindings already re-exported identically.
+    /// Must be called after all requires are declared and before [`ModuleBuilder::start`].
     pub fn provide_all_from(&mut self, mc: &Mutation<'gc>, symbols: Symbols<'gc>, from: &str) -> Result<(), ModuleError> {
         let strings = Strings::new(mc);
         let explicit = self.required.iter().find(|(module, _)| **module == *from).map(|(_, names)| names.clone());
-        // A require can bind no name, when a filter keeps none of the module's exports. The module is still required.
+        // An explicit require may bind zero names after filtering, so check presence in `self.required`.
         let implicit = explicit.is_none();
         let mut names: Vec<Required<'gc>> = explicit.unwrap_or_default();
         if implicit {
-            // An implicit require binds a name only where the module has no binding of its own for it.
+            // Only re-export implicit bindings that are not shadowed by local definitions or explicit requires.
             let named = self.implicit_modules.iter().copied().find(|module| Symbol::of(module.name(mc)).is_some_and(|name| chars(&strings, name.name(mc)).eq(from.chars())));
             let Some(module) = named else { return Err(ModuleError::NotDefined) };
             for (name, import) in Imports::all(mc, module).unwrap_or_default().0 {
@@ -2136,8 +2068,8 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(())
     }
 
-    /// Exports the binding named `name` under public export name `external`. The binding is a variable or a macro that the module defines, or
-    /// an import, which the module then passes on. Call it before the module starts.
+    /// Exports local variable, macro, or re-exported import `name` under public name `external`.
+    /// Must be called before [`ModuleBuilder::start`].
     pub fn provide(&mut self, external: &str, name: Value<'gc>) -> Result<(), ModuleError> {
         if let Some(&(slot, language)) = self.macros.get(&name.to_bits()) {
             return self.provide_as(external, Provided::Macro(slot, language));
@@ -2152,7 +2084,7 @@ impl<'gc> ModuleBuilder<'gc> {
         }
     }
 
-    /// Returns the slot that holds `module`, whose exports this module passes on. The slot is created on first use.
+    /// Returns (or allocates) the hidden slot holding `module` for forwarded re-exports.
     fn holder(&mut self, module: Gc<'gc, Module>) -> Result<u32, ModuleError> {
         if let Some(&(_, holder)) = self.holders.iter().find(|(held, _)| *held == module) {
             return Ok(holder);
@@ -2174,26 +2106,21 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(())
     }
 
-    /// Leaves out the exports named `names` until [`ModuleBuilder::end_except`] is called. This is what `except-out` does. A name is an
-    /// external name, the name that another module would see.
+    /// Suppresses exports matching public names in `names` until [`ModuleBuilder::end_except`] (for `except-out`).
     pub fn except(&mut self, names: Vec<String>) {
         self.excepted = names.into_iter().map(|name| (name.into_boxed_str(), false)).collect();
     }
 
-    /// Stops leaving out the names of [`ModuleBuilder::except`]. Returns the index in those names of the first one that no export had.
+    /// Ends an [`ModuleBuilder::except`] scope, returning the index of the first name that matched no export.
     pub fn end_except(&mut self) -> Option<usize> {
         std::mem::take(&mut self.excepted).iter().position(|&(_, used)| !used)
     }
 
-    /// Exports all identifiers defined by the struct form associated with `constructor`.
+    /// Exports all identifiers of the struct associated with `constructor`.
     ///
-    /// If `constructors` is false, constructors are omitted from exports and the struct name is exported solely for pattern matching
-    /// (see [`StructDef::match_only`]). Client modules can then destructure instances via `match`, but can only instantiate them
-    /// through custom constructor procedures exported by this module.
-    ///
-    /// The accessor and mutator of a private field are not exported. The module can still export them by name. A struct with a
-    /// private field is exported without its constructors, as if `constructors` were false. Otherwise another module could fill the
-    /// field in, directly or through a subtype's constructor.
+    /// When `constructors` is false (or the struct has any private field), constructors are omitted
+    /// and the struct name is exported match-only ([`StructDef::match_only`]). Private field accessors
+    /// and mutators are omitted (though they may still be exported explicitly by name).
     pub fn provide_struct(&mut self, mc: &Mutation<'gc>, constructor: u32, constructors: bool) -> Result<(), ModuleError> {
         let def = self.structs.get(&constructor).ok_or(ModuleError::NotDefined)?;
         let private: Vec<bool> = def.fields.iter().map(|field| field.private).collect();
@@ -2217,9 +2144,8 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(())
     }
 
-    /// Exports every variable that the module defines by name, under its own name. Unlike [`ModuleBuilder::provide_all`], it exports no macro. So the
-    /// module keeps the transformers of its macros only if something else makes another module able to reach them. A name that starts with
-    /// `%` is private and left out. See [`is_private_name`].
+    /// Exports all non-private variables defined by this module under their own names, excluding macros
+    /// (see [`is_private_name`]).
     pub fn provide_all_variables(&mut self, mc: &Mutation<'gc>) -> Result<(), ModuleError> {
         let strings = Strings::new(mc);
         let mut public = Vec::new();
@@ -2238,8 +2164,8 @@ impl<'gc> ModuleBuilder<'gc> {
         Ok(())
     }
 
-    /// Exports every variable and every macro that the module defines by name, under its own name. A name that starts with `%` is private and
-    /// left out. See [`is_private_name`].
+    /// Exports all non-private variables and macros defined by this module under their own names
+    /// (see [`is_private_name`]).
     pub fn provide_all(&mut self, mc: &Mutation<'gc>) -> Result<(), ModuleError> {
         let strings = Strings::new(mc);
         let public = self.names.iter().enumerate().filter(|&(slot, name)| match self.macros.get(&name.to_bits()) {
@@ -2572,15 +2498,11 @@ impl<'gc> ModuleBuilder<'gc> {
         chars(&Strings::new(mc), symbol.name(mc)).collect()
     }
 
-    /// Finalizes the module after all top-level forms are compiled, publishing its [`Interface`] and returning the module instance.
+    /// Finalizes the module after all top-level forms are compiled, publishing its [`Interface`].
     ///
-    /// The module keeps the transformer of a macro only if another module can reach the macro. That is the case for:
-    ///
-    /// - a macro that the module provides
-    /// - a macro that the output of such a macro can refer to, directly or through further macros. See [`ModuleBuilder::macro_refers`].
-    /// - a macro that syntax in the module's code refers to. See [`ModuleBuilder::refer`].
-    ///
-    /// The transformer of any other macro is dropped with the builder. The bindings that the kept macros and that syntax refer to are kept in the interface in the same way.
+    /// Only macros reachable from outside the module (exported macros, macros referenced by their output
+    /// via [`ModuleBuilder::macro_refers`], or macros referenced by quoted syntax via [`ModuleBuilder::refer`])
+    /// retain their transformers and referenced internal bindings in the finalized module.
     pub fn finish(mut self, mc: &Mutation<'gc>) -> Result<Gc<'gc, Module>, OutOfMemory> {
         let module = match self.module {
             Some(module) => module,

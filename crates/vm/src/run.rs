@@ -369,9 +369,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
     }
 
-    /// Jumps to the escape continuation in register `base`, called with the value in the next register. Only a jump that
-    /// [`prompts::try_escape`] or [`prompts::try_exit`] can make is made here. The call exited the loop before it changed anything, so
-    /// `exit` is returned for any other call. [`exec`] calls it after [`Run::go`] stopped with `exit`.
+    /// Fast-path invocation of an escape or exit continuation in register `base` with one argument
+    /// (via [`prompts::try_escape`] / [`prompts::try_exit`]). Returns `Err(exit)` unchanged otherwise.
+    /// Called by [`exec`] after [`Run::go`] exits.
     #[inline(never)]
     fn escape(&mut self, base: u8, exit: Exit<'gc>) -> Result<(), Exit<'gc>> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
@@ -389,13 +389,10 @@ impl<'s, 'gc> Run<'s, 'gc> {
         self.underflow()
     }
 
-    /// Resolves a `call` whose target is a keyword procedure to the procedure's plain closure. The
-    /// plain closure replaces the keyword procedure in the frame, because a frame's closure register
-    /// must hold the closure that runs in it.
-    ///
-    /// Two calls exit to the outer loop instead, which raises the error and names the keyword
-    /// procedure in it. One is a call to a procedure with a required keyword, which has no plain
-    /// closure. The other is a call with a number of arguments the plain closure does not take.
+    /// Resolves a positional call to a keyword procedure into its plain closure (overwriting
+    /// register `base` so the frame holds the running closure). Exits to the outer loop if the
+    /// procedure has required keywords or the arity does not match so error reporting names the
+    /// keyword procedure.
     #[inline(never)]
     fn plain(&self, call: Call<'gc>, tail: bool) -> Result<Gc<'gc, Closure>, Exit<'gc>> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
@@ -499,12 +496,11 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(())
     }
 
-    /// Returns from the bottom frame into the head record of the task's chain. The record's frames are taken back in place when
-    /// they end at the stack's base or when the record owns another segment, and copied back onto the stack otherwise. An empty
-    /// chain pops the task's innermost prompt first, as the return from a `call/ec` does. Exits with `Exit::Underflow` in every other
-    /// case: the chain holds no frames, the task is parked, or the record's frames need another segment. See
-    /// [`segments::reclaim_running`], [`segments::resume_owned_running`] and [`segments::copy_back`]. [`exec`] calls it after
-    /// [`Run::go`] stopped with `Exit::Underflow`.
+    /// Fast-path bottom-frame return (called by [`exec`] on `Exit::Underflow`): pops an empty
+    /// chain's innermost prompt, then reclaims or copies back the head frame record via
+    /// [`segments::reclaim_running`], [`segments::resume_owned_running`], or [`segments::copy_back`].
+    /// Exits with `Exit::Underflow` if the task is parked, the chain has no frames, or another
+    /// segment is required.
     #[inline(never)]
     fn underflow(&mut self) -> Result<(), Exit<'gc>> {
         let (mc, task) = (self.cx.mc, self.cx.task);
@@ -682,18 +678,14 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
     }
 
-    /// Runs `(call/cc f)` with `f` in register `base`, without leaving the loop. The frames below the call go to the task's chain, as
-    /// the outer loop saves them for a request. `f` is then called with the continuation as the new bottom frame. A procedure that is
-    /// not a closure, or a call frame that does not fit in the segment, exits to the outer loop before anything changes.
+    /// Inner-loop fast path for `(call/cc f)`, `(call/ec f)`, and `(call/1cc f)` when `f` is a
+    /// closure and space permits (exiting to the outer loop otherwise). Reifies frames below the
+    /// call, captures the continuation (moving to a spare segment for `call/1cc` as in
+    /// [`segments::Segments::split`], or pushing a prompt for [`Request::CallEc`]), and invokes `f`
+    /// as the new bottom frame.
     ///
-    /// `request` can be `call/ec` or `call/1cc` too. `call/ec` pushes its prompt here, as [`Request::CallEc`] does. `call/1cc` moves the
-    /// stack to the task's spare segment, as [`segments::Segments::split`] does, and `f` is called at its base. Without a spare segment
-    /// that has room, it exits to the outer loop before anything changes, and the outer loop makes one.
-    ///
-    /// The frames below the call belong to the continuation afterwards. They are heap memory now, and the collector expects every
-    /// write to them to go through a write barrier. A frame of the loop writes without one, so the loop must never write them: it
-    /// runs only in the callee's frame from here, which is at the stack's new base. A stray write could let the collector free a
-    /// value that the continuation still holds. See [`Stack::capture_running`].
+    /// Frames below `end` become heap-visible after [`Stack::capture_running`]; the loop must only
+    /// write to the new callee frame at or above the new base.
     #[inline(never)]
     fn capture(&mut self, base: u8, request: Request, tail: bool) -> Result<(), Exit<'gc>> {
         let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
@@ -756,12 +748,10 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
     }
 
-    /// Runs `(call-with-prompt tag handler f)` with `tag` in register `base`, without leaving the loop. The frames below the call go
-    /// to the task's chain, as for [`Run::capture`]. The prompt saves that chain, as [`prompts::push`] does, and `f` is called with no
-    /// arguments as the new bottom frame. Its return pops the prompt in [`Run::underflow`].
-    ///
-    /// A procedure that is not a closure, a tag that is not a prompt tag, or a call frame that does not fit in the segment exits to the
-    /// outer loop before anything changes. The outer loop raises the error, or makes room.
+    /// Inner-loop fast path for `(call-with-prompt tag handler f)`: reifies frames (like
+    /// [`Run::capture`]), pushes the prompt ([`prompts::push`]), and calls closure `f` as the new
+    /// bottom frame (whose return pops the prompt in [`Run::underflow`]). Exits to the outer loop if
+    /// `f` is not a closure, `tag` is invalid, or the segment lacks space.
     #[inline(never)]
     fn prompt_call(&mut self, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
         let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
@@ -786,12 +776,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
         self.enter(callee, end, closure, Call { base, argc: 0, rest: Value::NULL }, bottom)
     }
 
-    /// Runs `(abort tag value ...)` with `tag` in register `base` and `args` registers in all, without leaving the loop, if
-    /// [`prompts::try_abort`] can make the abort. The handler of the prompt is then called with the values as the new bottom frame,
-    /// at the stack's base. Every frame from there up belongs to the continuation that the abort discards.
-    ///
-    /// Any other abort exits to the outer loop before anything changes: one that runs winders, one to the root default prompt, one
-    /// whose prompt has no closure as its handler, and one that fails.
+    /// Inner-loop fast path for `(abort tag value ...)` via [`prompts::try_abort`]: calls the
+    /// prompt's closure handler at the stack base when no winders run. Exits to the outer loop
+    /// otherwise.
     #[inline(never)]
     fn abort_call(&mut self, base: u8, args: u8, tail: bool) -> Result<(), Exit<'gc>> {
         let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
@@ -815,18 +802,13 @@ impl<'s, 'gc> Run<'s, 'gc> {
         self.enter(callee, at, handler, Call { base, argc, rest: Value::NULL }, bottom)
     }
 
-    /// Runs a `co/resume` or `co/yield` request at register `base` without leaving the loop. The running task parks in place, and the
-    /// loop goes on in the frame where the other task parked. This is the common case:
-    /// - The request passes zero or one value, in registers.
-    /// - The running task can park its frame, as [`Outer::park`](crate::machine::Outer) describes.
-    /// - The other task parked plainly, not by `co/try-resume`. A resumed coroutine has also started.
+    /// Inner-loop fast path for `co/resume` and `co/yield`: parks the current task in place (see
+    /// [`Outer::park`](crate::machine::Outer)) and switches directly to the target's parked frame
+    /// when passing 0–1 register values between plainly parked tasks. Exits to the outer loop
+    /// otherwise.
     ///
-    /// Any other case exits to the outer loop before anything changes.
-    ///
-    /// The stack moves to the other task's segment. The frames of the running task are heap memory afterwards, and the collector
-    /// expects every write to them to go through a write barrier. A frame of the loop writes without one, so the loop must never write
-    /// them: it runs only in the other task's frame from here. A stray write could let the collector free a value that the frames still
-    /// hold. See [`Stack::resume_frame`].
+    /// After [`Stack::resume_frame`], the previous task's segment is heap-visible and must not be
+    /// written to through unbarriered frame writes.
     #[inline(never)]
     fn switch_task(&mut self, base: u8, args: u8, request: Request, tail: bool) -> Result<(), Exit<'gc>> {
         let (mc, from, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
@@ -943,7 +925,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         hints.set(mc, slot + 1, position);
     }
 
-    /// Finishes a table read for [`Op::TableRefHinted`]. The instruction tried the first place of its hint in the loop, and that place did not have the key. A register that holds no table, and code without the hint, arrive here too and are reported.
+    /// Slow path for [`Op::TableRefHinted`]: validates the table and delegates to [`Run::table_ref_missed`].
     #[inline(never)]
     fn table_ref(&mut self, dst: u8, table: u8, default: Option<u8>, hint: u16) -> Result<(), Fault> {
         let frame = self.cx.frame;
@@ -953,8 +935,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
         self.table_ref_missed(dst, table, hints.get(slot + HINT_KEY), missing, hints, slot)
     }
 
-    /// Does the work of [`Run::table_ref`]. The other places of the hint are tried, then the table is searched, and the hint is set to where the key was found.
-    /// `missing` is the value for a key that the table does not have.
+    /// Probes remaining hint ways, falls back to searching `table` (returning `missing` if absent),
+    /// and updates the inline cache.
     fn table_ref_missed(&mut self, dst: u8, table: Table<'gc>, key: Value<'gc>, missing: Value<'gc>, hints: Slots<'gc>, slot: usize) -> Result<(), Fault> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
         // A table without a shape is `#f` here, as a place without a shape is.
@@ -998,12 +980,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(())
     }
 
-    /// Finishes a test for a key for [`Op::TableHasHinted`]. The instruction tried the first place of its hint in the loop, and that place did not have the key.
-    ///
-    /// The other places of the hint are tried, then the table is searched. The hint is set to where the key was found. For a table that
-    /// lacks the key because its shape does, the hint is set to say so, and the next table of that shape is not searched. A table with keys of
-    /// its own that lacks the key is searched each time. An external table is asked whether it has the key, so that its value is not read
-    /// from the host.
+    /// Slow path for [`Op::TableHasHinted`]: probes remaining hint ways, then searches `table` and
+    /// caches either the found slot or an [`absent`] negative entry for shapes that lack the key.
+    /// External tables use `table.has` directly to avoid fetching the value from the host.
     #[inline(never)]
     fn table_has(&mut self, dst: u8, table: u8, hint: u16) -> Result<(), Fault> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
@@ -1126,11 +1105,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(())
     }
 
-    /// Returns the struct `value` and the index of its field that the hint at `slot` names, for a dot instruction whose first place did not
-    /// remember the struct's type. The other places are tried, then the field is found by its name. See [`structs::field_named`].
-    ///
-    /// `owner` is the slot of the instruction's owner token, counted from the end of the hints. With `set`, the field must be mutable. The
-    /// struct's type and the index of the field become the first place of the hint.
+    /// Resolves the struct field named by the hint at `slot` after a way-0 miss: checks remaining
+    /// ways, then looks up by name via [`structs::field_named`] using the owner token at `owner`
+    /// (offset from the end of `hints`), checking mutability when `set` is true, and caches the hit.
     fn dot_field(&self, value: Value<'gc>, hints: Slots<'gc>, slot: usize, owner: u16, set: bool) -> Result<(Gc<'gc, Struct>, usize), Fault> {
         let mc = self.cx.mc;
         let instance = value.downcast::<Struct>(mc).ok_or(Fault::WrongType)?;
@@ -1218,14 +1195,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
     }
 
-    /// Sets the mark of a `with-mark` in tail position on the current frame. Returns the call that replaces the request.
-    ///
-    /// The frame must be able to hold marks of its own. Two kinds of frame can:
-    ///
-    /// - The bottom frame. Its caller's marks are the marks that the head record of the chain restores.
-    /// - A frame whose link has `marks` set. Its caller's marks are saved below it.
-    ///
-    /// Returns `None` for any other frame. The outer loop then saves the caller's frames, which makes this frame the bottom frame.
+    /// Fast-path `with-mark` in tail position when the current frame already owns a mark boundary
+    /// (bottom frame or `link.marks` set). Returns `None` otherwise so the outer loop can reify
+    /// caller frames first.
     #[inline(never)]
     fn tail_mark(&mut self, base: u8, args: u8) -> Result<Option<Call<'gc>>, Fault> {
         let (mc, frame, task) = (self.cx.mc, self.cx.frame, self.cx.task);
@@ -1246,19 +1218,10 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(Some(call))
     }
 
-    /// Lays out a `keyword-apply` in registers `base..base + args` as a call to the core of its keyword procedure. Returns that call.
-    ///
-    /// The core takes one argument for each keyword the procedure accepts, in the procedure's order, and then the positional arguments. An accepted keyword that the call does not supply is passed as [`Value::UNSUPPLIED`].
-    ///
-    /// Returns `None` and leaves the registers unchanged for a call that this function does not handle. The outer loop then runs the request and reports any error. The cases are:
-    ///
-    /// - The callee is not a keyword procedure, or its core is not a closure.
-    /// - The call supplies a keyword that the procedure does not accept.
-    /// - A required keyword is missing.
-    /// - The keywords are out of order.
-    /// - The procedure accepts more than [`KEYWORDS`] keywords.
-    /// - The procedure does not take the number of positional arguments.
-    /// - The laid-out call does not fit in the frame window.
+    /// Fast-path `keyword-apply` lowering to a direct call to the keyword procedure's core closure
+    /// (keyword values in canonical order with [`Value::UNSUPPLIED`] for omitted optionals, followed
+    /// by positional arguments). Returns `None` without modifying registers if validation fails,
+    /// keywords exceed [`KEYWORDS`], or the laid-out call exceeds `WINDOW`.
     #[inline(never)]
     fn keyword_call(&mut self, base: u8, args: u8) -> Option<Call<'gc>> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
@@ -1388,7 +1351,7 @@ fn load<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<(&'gc [Op], 
     Ok((ops, Constants::of(code.constants(mc)).ok_or(Fault::Malformed)?, link))
 }
 
-/// The parts of a function's code that the loop reads while it runs the function.
+/// Cached bytecode metadata used by the inner loop.
 #[derive(Clone, Copy)]
 struct Loaded<'gc> {
     code: Gc<'gc, Bytecode>,
@@ -1396,18 +1359,17 @@ struct Loaded<'gc> {
     constants: Constants<'gc>,
     variables: Option<Slots<'gc>>,
     link: u8,
-    /// The clauses of the code, read when a call is not one that the first clause takes. Code without a clause table has none.
+    /// Multi-clause dispatch table, if this bytecode is a `case-lambda`.
     clauses: Option<&'gc Clauses>,
 }
 
-/// What the loop keeps for one run of the machine: the code it loaded last, and what it needs to switch between coroutines.
+/// Per-run inner-loop cache: two-entry MRU bytecode cache (covers ping-ponging coroutines) and
+/// coroutine idle-list parameters.
 pub(crate) struct Recent<'gc> {
-    /// The two functions whose code the loop loaded last. Loading code again takes several reads and a lookup of the frozen
-    /// instructions. Coroutines that switch back and forth find the code of both sides here.
     loaded: [Option<Loaded<'gc>>; 2],
-    /// The machine's root task. It holds the list of idle coroutines. See [`coroutine::idle`].
+    /// Root task owning the idle coroutine list (see [`coroutine::idle`]).
     root: Gc<'gc, Task>,
-    /// The number of idle coroutines that the machine keeps.
+    /// Max idle coroutines retained.
     idle: usize,
 }
 

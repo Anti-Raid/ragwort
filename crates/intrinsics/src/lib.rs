@@ -297,6 +297,11 @@ impl Apply for CoreIntrinsic {
             CoreIntrinsic::IsNone => boolean(operands.get(0) == Value::NONE),
             CoreIntrinsic::IsVoid => boolean(operands.get(0) == Value::VOID),
             CoreIntrinsic::TypeOf => ragwort_vm_core::kind::Kind::of(operands.get(0)).symbol(mc)?,
+            CoreIntrinsic::KindIndex => Value::fixnum(i64::from(ragwort_vm_core::kind::Kind::of(operands.get(0)).number())).ok_or(Fault::OutOfRange)?,
+            CoreIntrinsic::IsKindIn => {
+                let kinds = operands.get(1).as_fixnum().and_then(ragwort_vm_core::kind::Kinds::from_bits).unwrap_or(ragwort_vm_core::kind::Kinds::NONE);
+                boolean(kinds.has(ragwort_vm_core::kind::Kind::of(operands.get(0))))
+            }
             CoreIntrinsic::IsBoolean => boolean(operands.get(0) == Value::TRUE || operands.get(0) == Value::FALSE),
             CoreIntrinsic::IsKeyword => boolean(Keyword::of(operands.get(0)).is_some()),
             CoreIntrinsic::IsSymbol => boolean(Symbol::of(operands.get(0)).is_some()),

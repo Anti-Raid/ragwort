@@ -1,19 +1,15 @@
-//! Intrinsic groups: the primitives that a program calls, grouped and dispatched statically.
+//! Pluggable intrinsic groups dispatched through a flat function-pointer table.
 //!
-//! A [`Group`] is a table of operations. Each operation holds the Rust function that runs it. A machine runs code that calls the
-//! groups of a set, its [`Groups`]. Each call names its group and operation by number. The machine finds the operation in its
-//! group's table and calls its function through a function pointer. So the run loop is compiled once, in this crate, whatever the
-//! groups are, and every group is called the same way.
-//!
-//! A set is written as a type, a [`Intrinsics`]. Groups compose as nested pairs, ending in `()`. The [`intrinsics!`](crate::intrinsics!)
-//! macro writes the type, and [`Groups::of`] gives its groups:
+//! Each [`Group`] provides a static [`IntrinsicTable`] of operations. Composing groups via
+//! [`intrinsics!`](crate::intrinsics!) yields a [`Groups`] set that both the compiler and VM
+//! reference by index, keeping the VM dispatch loop compiled once regardless of the active groups.
 //!
 //! ```ignore
 //! type Bot = ragwort_vm::intrinsics!(Text, Discord);   // (Text, (Discord, ()))
 //! ```
 //!
-//! An operation is one of two kinds. A value operation returns a value and runs inside the instruction that calls it. A reply
-//! operation returns a [`Reply`]: a value, a call, a raise or a deferral.
+//! Operations are either **value** ops (return a `Value` inline inside the VM step) or **reply**
+//! ops (return a [`Reply`]: value, tail/non-tail call, raise, yield, or deferral).
 
 use ragwort_types::gc::{Frame, Gc, Mutation, Value};
 
@@ -49,35 +45,30 @@ bitflags::bitflags! {
         /// The result is a new object made from the arguments. The compiler shows a variable bound to such a call to rules as
         /// [`Known::Made`](crate::simplify::Known::Made). The operation must also be [`Traits::DISCARD`].
         const CONSTRUCTS = 1 << 10;
-        /// The result is a new object of a kind of the group's own, so no type predicate of the core holds for it. For example,
-        /// `(pair? (make-weak x))` is `#f`. The operation must also be [`Traits::DISCARD`].
+        /// Result is a newly allocated object of a group-private kind (no core type predicate matches it). Must also be [`Traits::DISCARD`].
         const OWN_KIND = 1 << 11;
-        /// The operation runs for what its first argument names: a procedure, a symbol, or a pair whose first element is a symbol.
-        /// An error of the operation names that, and not the operation, and lists the other arguments. See [`Operation::First`](crate::failure::Operation::First). A
-        /// reply operation can have this flag too. It tells the compiler nothing.
+        /// Blame faults on the first argument (procedure, symbol, or `(symbol . ...)` pair) and strip it from irritants.
+        /// Allowed on reply ops too; ignored by the compiler. See [`Operation::First`](crate::failure::Operation::First).
         const FOR_FIRST = 1 << 12;
     }
 }
 
-/// Runs a value operation with the arguments in a slice. See [`ValueFns`].
+/// Value op entry point for arbitrary argument counts (passed as a slice). See [`ValueFns`].
 pub type SliceFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, Option<Gc<'gc, Task>>, &mut Fault, &[Value<'gc>]) -> Value<'gc>;
 
-/// Runs a value operation with one argument. See [`ValueFns`].
+/// Value op entry point for 1 argument. See [`ValueFns`].
 pub type OneFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, Option<Gc<'gc, Task>>, &mut Fault, Value<'gc>) -> Value<'gc>;
 
-/// Runs a value operation with two arguments. See [`ValueFns`].
+/// Value op entry point for 2 arguments. See [`ValueFns`].
 pub type TwoFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, Option<Gc<'gc, Task>>, &mut Fault, Value<'gc>, Value<'gc>) -> Value<'gc>;
 
-/// Runs a value operation with three arguments. See [`ValueFns`].
+/// Value op entry point for 3 arguments. See [`ValueFns`].
 pub type ThreeFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, Option<Gc<'gc, Task>>, &mut Fault, Value<'gc>, Value<'gc>, Value<'gc>) -> Value<'gc>;
 
-/// The functions that run a value operation. A call with one, two or three arguments goes to `one`, `two` or `three`, which take
-/// the arguments in registers. Any other call goes to `slice`.
+/// Entry points for a value operation (`one`/`two`/`three` pass arguments in registers; all other counts use `slice`).
 ///
-/// Each function takes the machine's [`Mutation`], its fuel and its running task, which is `None` when the compiler folds a call.
-/// It returns the value of the call. On a fault, it writes the fault to its `&mut Fault` and returns [`Value::VALUES`]. A value
-/// operation never returns that marker, so the caller makes one test. If the operation does not take that many arguments, the
-/// fault is [`Fault::Arity`].
+/// `task` is `None` during compile-time constant folding. On error, writes the [`Fault`] to the out-parameter
+/// and returns [`Value::VALUES`] as a sentinel (value ops never return `Value::VALUES`).
 #[derive(Clone, Copy, Debug)]
 pub struct ValueFns {
     pub slice: SliceFn,
@@ -86,7 +77,7 @@ pub struct ValueFns {
     pub three: ThreeFn,
 }
 
-/// The functions of one operation, as a machine calls them. Those of the other kind of operation fail with [`Fault::Malformed`].
+/// Dispatch table entry for one operation; the mismatched kind's entry points return [`Fault::Malformed`].
 #[derive(Clone, Copy, Debug)]
 pub struct OpFns {
     pub values: ValueFns,
@@ -94,10 +85,10 @@ pub struct OpFns {
 }
 
 impl OpFns {
-    /// The functions that fail, for no operation.
+    /// Stub value entry points that always fail with [`Fault::Malformed`].
     const REFUSED: ValueFns = ValueFns { slice: refuse_slice, one: refuse_one, two: refuse_two, three: refuse_three };
 
-    /// Returns the functions of `op`.
+    /// Builds dispatch entry points for `op`.
     pub fn of(op: &IntrinsicOp) -> OpFns {
         match op.run {
             IntrinsicFn::Value(values) => OpFns { values, reply: refuse_reply },
@@ -106,26 +97,25 @@ impl OpFns {
     }
 }
 
-/// Runs a reply operation with its arguments. It fails with [`Fault::Arity`] if the operation does not take that many arguments.
+/// Reply op entry point; fails with [`Fault::Arity`] on argument count mismatch.
 pub type ReplyFn = for<'s, 'gc> fn(&mut HostContext<'s, 'gc>, HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault>;
 
-/// The function that runs an operation. A value operation returns a value and runs inside the instruction that calls it. A reply
-/// operation returns a [`Reply`].
+/// Entry point variant for an [`IntrinsicOp`]: inline value op or [`Reply`] op.
 #[derive(Clone, Copy, Debug)]
 pub enum IntrinsicFn {
     Value(ValueFns),
     Reply(ReplyFn),
 }
 
-/// One operation of a group.
+/// Metadata and entry points for one operation in an [`IntrinsicTable`].
 #[derive(Clone, Copy, Debug)]
 pub struct IntrinsicOp {
     pub name: &'static str,
-    /// The numbers of arguments it takes, encoded as a [`crate::objects::Bytecode`] encodes them.
+    /// Encoded arity (same format as [`crate::objects::Bytecode`]).
     pub arity: i64,
     pub traits: Traits,
     pub run: IntrinsicFn,
-    /// The rule that simplifies its calls when code is compiled. See [`crate::simplify`].
+    /// Optional compile-time rewrite rule for `cp0`. See [`crate::simplify`].
     pub rule: Option<Rule>,
 }
 

@@ -89,14 +89,9 @@ impl<'gc> Segments<'_, 'gc> {
         Ok(at)
     }
 
-    /// Gives the head record of the task's chain a segment of its own, for `call/1cc`. Returns whether the record can stay one-shot.
-    ///
-    /// The record holds the frames below the stack's base. It takes the rest of the current segment, and the stack moves to another
-    /// segment. So nothing but the record uses those slots, and a one-shot continuation can hold it. Its frames are taken back in place
-    /// when the continuation is used, as Chez Scheme does. A record that owns its segment already stays as it is.
-    ///
-    /// Returns `false` if the head of the chain is not a one-shot record that ends at the stack's base. Then the continuation holds
-    /// frames that other continuations can hold too, and it is captured as `call/cc` captures.
+    /// Gives the head continuation record exclusive ownership of the current segment for `call/1cc`,
+    /// moving the active stack to another segment. Returns `true` if the record can stay one-shot and
+    /// be reclaimed in place (as in Chez Scheme), or `false` if it must be captured as multi-shot.
     pub fn split(&mut self) -> Result<bool, Fault> {
         let record = match head(self.mc, self.stack, self.task) {
             Head::Own => return Ok(true),
@@ -115,9 +110,9 @@ impl<'gc> Segments<'_, 'gc> {
     /// place; splits deep multi-shot records and copies their topmost frames onto the stack. Returns
     /// `None` if the continuation chain is empty.
     ///
-    /// A record that owns its segment is taken back in place, and then it gives up its segment. A one-shot continuation that holds
-    /// the record can then see that it was used. A record without a segment fails with [`Fault::ContinuationUsed`], because its
-    /// frames ran already. The error is raised in the rest of the chain.
+    /// An owning one-shot record is reclaimed in place and clears its segment pointer so any one-shot
+    /// continuation referencing it detects reuse. Underflowing a record with no segment fails with
+    /// [`Fault::ContinuationUsed`] in the remaining chain.
     pub fn underflow(&mut self) -> Result<Option<Resume>, Fault> {
         /// Returns the position `base` slots below `at`. Fails if `base` is zero or the position is before `start`.
         #[inline(always)]
@@ -232,10 +227,9 @@ impl<'gc> Segments<'_, 'gc> {
         Ok(())
     }
 
-    /// Clears the running task's `segment` field after its stack has moved to another segment. The
-    /// task records its segment when it switches away. It keeps the field while it runs, so that
-    /// switching away again on the same segment writes nothing. If the field were kept after a move,
-    /// it would keep alive a segment that the task no longer uses.
+    /// Clears `task`'s cached `segment` after moving to a new segment so the old segment is not
+    /// kept alive unnecessarily. (The field is otherwise retained while running to avoid redundant
+    /// writes on repeated switches on the same segment.)
     fn moved(&self) {
         if self.task.segment(self.mc).is_some() {
             self.task.set_segment(self.mc, None);
@@ -261,20 +255,20 @@ impl<'gc> Segments<'_, 'gc> {
     }
 }
 
-/// The room that [`Segments::split`] asks of the segment that the stack moves to: a frame, and a frame that it calls.
+/// Minimum slots [`Segments::split`] requests in the destination segment (one caller frame plus one callee frame).
 pub const SPLIT: usize = 2 * WINDOW;
 
-/// What the head of a task's chain is, for a one-shot continuation. See [`Segments::split`].
+/// Ownership status of the head continuation record for one-shot capture (see [`Segments::split`]).
 pub enum Head<'gc> {
-    /// A one-shot record that owns its segment. The continuation can hold it as it is.
+    /// One-shot record that already owns its segment; can be captured directly.
     Own,
-    /// A one-shot record on the current segment that ends at the stack's base. It must take the rest of the segment first.
+    /// One-shot record on the current segment ending at the stack base; must claim the segment first.
     Split(Gc<'gc, Frames>),
-    /// Anything else. The continuation holds frames that other continuations can hold too.
+    /// Shared or non-one-shot record; must be captured as multi-shot.
     Shared,
 }
 
-/// Returns what the head of `task`'s chain is, for a one-shot continuation.
+/// Classifies the head of `task`'s continuation chain for one-shot capture.
 pub fn head<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>) -> Head<'gc> {
     let Some(record) = task.chain(mc).downcast::<Frames>(mc).filter(|record| record.one_shot(mc)) else { return Head::Shared };
     let Some(segment) = record.segment(mc) else { return Head::Shared };
@@ -290,10 +284,10 @@ pub fn head<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>) -> Head
     Head::Split(record)
 }
 
-/// Does what [`Segments::split`] does, for the inner loop, when the head of the chain is [`Head::Split`]. The stack moves to `spare`, the
-/// task's spare segment, with its base at `at`. Returns the length of `spare`.
+/// Inner-loop equivalent of [`Segments::split`] for [`Head::Split`]: moves the stack to `spare`
+/// starting at `at` and returns `spare`'s length.
 ///
-/// See [`Stack::resume_frame`]: the inner loop must not write a frame that it held before the call.
+/// See [`Stack::resume_frame`]: callers must not write to any frame held before this call.
 pub fn split_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, spare: Gc<'gc, Segment>, at: usize) -> Result<usize, Fault> {
     let Head::Split(record) = head(mc, stack, task) else { return Err(Fault::Malformed) };
     // Nothing is live above the base: the frames below the call were captured, and the call goes to the spare segment.
@@ -307,12 +301,12 @@ pub fn split_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>
     Ok(len)
 }
 
-/// Takes the frames of `record`, the head of the task's chain, back in place on the segment that the record owns, for the inner loop.
-/// The stack leaves its current segment, which becomes the task's spare segment. The record gives up its segment, as in
-/// [`Segments::underflow`]. Returns where to resume and the length of the record's segment. Returns `None` and changes nothing if the
-/// record is not a one-shot record that owns another segment.
+/// Inner-loop fast path for reclaiming an owning one-shot `record` on another segment (see
+/// [`Segments::underflow`]). Moves the stack to `record`'s segment, saves the old segment as
+/// `task`'s spare, clears `record`'s segment, and returns `(Resume, segment_len)`, or `None` if
+/// inapplicable.
 ///
-/// See [`Stack::resume_frame`]: the inner loop must not write a frame that it held before the call.
+/// See [`Stack::resume_frame`]: callers must not write to any frame held before this call.
 pub fn resume_owned_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, record: Gc<'gc, Frames>) -> Result<Option<(Resume, usize)>, Fault> {
     let current = stack.segment(mc);
     let Some(segment) = record.segment(mc).filter(|&segment| segment != current) else { return Ok(None) };
@@ -340,9 +334,9 @@ pub fn resume_owned_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc
     Ok(Some((Resume { fp: top, pc: link.pc }, len)))
 }
 
-/// Does what [`Segments::reify`] does, through a shared borrow of the stack, for the inner loop. See [`Stack::capture_running`]: the
-/// inner loop must not write the frames below `end` afterwards. Those frames are heap memory then, and a frame's writes skip the
-/// write barrier that heap memory needs.
+/// Inner-loop equivalent of [`Segments::reify`] using a shared stack borrow. See
+/// [`Stack::capture_running`]: callers must not write below `end` afterward because those slots are
+/// now heap-visible and bypass write barriers.
 pub fn reify_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, end: usize, link: Link) -> Result<(), Fault> {
     let start = stack.base();
     if end <= start {
@@ -360,9 +354,8 @@ pub fn reify_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>
     Ok(())
 }
 
-/// Returns whether [`Segments::underflow`] takes the frames of `record`, the head of the chain, back in place. Only a one-shot record
-/// can be taken back: either it ends at the stack's base on the current segment, or it owns another segment. The frames of any other
-/// record are copied back with [`copy_back`].
+/// Returns `true` if [`Segments::underflow`] can reclaim `record` in place (one-shot, either ending
+/// at the current stack base or owning another segment) rather than copying via [`copy_back`].
 pub fn in_place<'gc>(mc: &Mutation<'gc>, stack: &Stack, record: Gc<'gc, Frames>) -> bool {
     if !record.one_shot(mc) {
         return false;
@@ -375,8 +368,8 @@ pub fn in_place<'gc>(mc: &Mutation<'gc>, stack: &Stack, record: Gc<'gc, Frames>)
     }
 }
 
-/// Takes the frames of `record`, the head of the task's chain, back in place, for the inner loop. Does it only when the record ends
-/// at the stack's base on the current segment, and returns `None` otherwise. See [`Stack::reclaim_running`].
+/// Inner-loop fast path to reclaim `record` in place when it ends at the current stack base.
+/// Returns `None` otherwise. See [`Stack::reclaim_running`].
 pub fn reclaim_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, record: Gc<'gc, Frames>) -> Result<Option<Resume>, Fault> {
     let (start, end) = (record.start(mc) as usize, record.end(mc) as usize);
     if record.segment(mc) != Some(stack.segment(mc)) || end != stack.base() {
@@ -392,20 +385,19 @@ pub fn reclaim_running<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Tas
     Ok(Some(Resume { fp: top, pc: link.pc }))
 }
 
-/// The result of [`copy_back`].
+/// Result of [`copy_back`].
 pub enum Copied {
-    /// The frames were copied. The stack resumes in the top one.
+    /// Frames were copied; resume at the returned position.
     Done(Resume),
-    /// The frames need this many slots, more than the current segment has above the stack's base. Nothing was changed.
+    /// Current segment lacks the required slots above its base; state unchanged.
     NoRoom(usize),
-    /// The record has no frames, because a one-shot continuation used them. Nothing was changed. See [`Segments::underflow`].
+    /// One-shot record was already consumed (no segment); state unchanged. See [`Segments::underflow`].
     Used,
 }
 
-/// Copies the frames of `record`, the head of the task's chain, back onto the stack at its base, and removes the record from the chain.
-/// A record of more than [`CHUNK`] slots is split. The frames below the split stay behind in a new record.
-///
-/// It only writes the stack above its base, as calls do. So the inner loop can call it while it holds a frame.
+/// Copies `record`'s frames onto the stack at its base and pops `record` from the chain, splitting
+/// records larger than [`CHUNK`] slots into a remainder record. Only writes above the stack base, so
+/// the inner loop can call it while holding a frame.
 pub fn copy_back<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, record: Gc<'gc, Frames>) -> Result<Copied, Fault> {
     /// Returns the position `base` slots below `at`. Fails if `base` is zero or the position is before `start`.
     #[inline(always)]
@@ -445,7 +437,7 @@ pub fn copy_back<'gc>(mc: &Mutation<'gc>, stack: &Stack, task: Gc<'gc, Task>, re
         None => record.next(mc),
         Some((link, caller_marks)) => {
             let one_shot = record.one_shot(mc);
-            // The frames below the split stay behind in a record. A few frames get a segment of their own size. Sharing the record's segment would keep all of it alive for them, and a program that captures a continuation at every level of a deep recursion would then hold a chunk of stack for each level.
+            // Copy small remainders into a right-sized segment so deep recursive captures do not retain full segments per level.
             let remainder = if split - start <= CHUNK {
                 let held = Segment::holding(mc, slots.slice(start..split).ok_or(Fault::Malformed)?)?;
                 Frames::new(mc, Some(held), 0, slot(split - start)?, link, caller_marks, one_shot, false, record.next(mc))?
@@ -485,7 +477,8 @@ fn own_spills<'gc>(mc: &Mutation<'gc>, stack: &Stack, slots: std::ops::Range<usi
     Ok(())
 }
 
-/// Returns the marks `attachments` with `key` marked `value` on the frame that owns the marks above `under`. `under` is the tail of `attachments` that belongs to the frame's caller. A mark the frame already has for `key` is replaced, so a loop that sets a mark in tail position runs in constant space.
+/// Sets mark `key` to `value` within the current frame's mark prefix (above caller tail `under`),
+/// replacing any existing entry for `key` so tail-recursive mark updates run in constant space.
 pub fn marked<'gc>(mc: &Mutation<'gc>, attachments: Value<'gc>, under: Value<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
     let (pairs, mut at, mut own) = (Pairs::new(mc), attachments, Vec::new());
     while at != under {
@@ -520,13 +513,13 @@ pub fn promote<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>) {
     }
 }
 
-/// Returns the records of `chain` that hold frames, innermost first. Native records are passed over.
+/// Iterates over frame records in `chain` from innermost to outermost, skipping native records.
 #[inline]
 pub fn records<'m, 'gc>(mc: &'m Mutation<'gc>, chain: Value<'gc>) -> Records<'m, 'gc> {
     Records { mc, at: chain }
 }
 
-/// Walks the frame records of a continuation chain, as [`records`] describes.
+/// Iterator over frame records in a continuation chain (see [`records`]).
 pub struct Records<'m, 'gc> {
     mc: &'m Mutation<'gc>,
     at: Value<'gc>,
@@ -545,23 +538,17 @@ impl<'gc> Iterator for Records<'_, 'gc> {
     }
 }
 
-/// What catches a raise in a continuation chain. See [`catcher_in`].
+/// Exception handler found in a continuation chain (see [`catcher_in`]).
 pub enum Catcher<'gc> {
-    /// A guard in the code of a frame. The cut resumes the frame at the guard's handler, which takes the raised value as a returned
-    /// value. `winders` is the `dynamic-wind` state that the frame saved at the start of the guard. It is `None` if the guard's body
-    /// makes no call.
+    /// Bytecode guard in a frame; resumes at the guard handler with the raised value. `winders` is
+    /// the saved `dynamic-wind` state at guard entry, or `None` if the guard body makes no calls.
     Frame { winders: Option<Value<'gc>>, traced: bool },
-    /// The guard record of a `co/try-resume`.
+    /// Guard record installed by `co/try-resume`.
     Record(Gc<'gc, Guard>),
 }
 
-/// Finds what catches a raise in `chain`, and cuts the chain there. The catcher is the innermost frame whose code has a guard around
-/// the instruction that the frame runs, or the guard record of a `co/try-resume`, whichever comes first. Returns `None` if nothing in
-/// `chain` catches.
-///
-/// The cut for a frame ends at the frame, and resumes it at the guard's handler with the marks the frame had. A frame's marks are the
-/// marks of the frame above it, unless the link of that frame has `marks` set. They were then saved under that frame. The records
-/// under the cut are shared, not copied.
+/// Locates the innermost guard in `chain` (a frame guard or `co/try-resume` record) and returns it
+/// along with a [`Cut`] resuming at its handler with the frame's marks. Underlying records are shared.
 pub fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>) -> Result<Option<(Catcher<'gc>, Cut<'gc>)>, Fault> {
     loop {
         if let Some(native) = chain.downcast::<Native>(mc) {
@@ -615,8 +602,8 @@ pub fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>) -> Result<Opti
     }
 }
 
-/// Returns the range of the innermost guard around the instruction before `pc` in the code of `closure`, if there is one. That
-/// instruction is the call that a waiting frame made, or the instruction that faulted.
+/// Returns the innermost guard range covering the instruction before `pc` (the active call or
+/// faulting instruction) in `closure`.
 pub fn covering<'gc>(mc: &Mutation<'gc>, closure: Value<'gc>, pc: usize) -> Result<Option<GuardRange>, Fault> {
     let code = closure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)).ok_or(Fault::Malformed)?;
     let Some(table) = code.guards(mc) else { return Ok(None) };
@@ -626,7 +613,7 @@ pub fn covering<'gc>(mc: &Mutation<'gc>, closure: Value<'gc>, pc: usize) -> Resu
     Ok(ranges.get(index).filter(|range| range.start <= at).copied())
 }
 
-/// Returns the register of a frame that holds the value a guard saved at `place`: the value itself, or the frame's spill array.
+/// Returns the frame register holding a guard's saved value (directly or via a spill array).
 pub fn register(place: Capture) -> Result<u8, Fault> {
     match place {
         Capture::Register(register) => Ok(register),
@@ -635,7 +622,7 @@ pub fn register(place: Capture) -> Result<u8, Fault> {
     }
 }
 
-/// Returns the value a guard saved at `place`, given `held`, the value of [`register`] for `place`.
+/// Reads the value saved at `place` from `held` (the register value returned by [`register`]).
 pub fn saved<'gc>(mc: &Mutation<'gc>, place: Capture, held: Value<'gc>) -> Result<Value<'gc>, Fault> {
     match place {
         Capture::Spill { slot, .. } => {
@@ -656,13 +643,12 @@ pub struct Cut<'gc> {
     pub chain: Value<'gc>,
     pub marks: Value<'gc>,
     pub free: Option<(Gc<'gc, Segment>, usize)>,
-    /// The record that the cut goes back into, if it is one-shot and owns its segment. The cut can share its frames. When the cut is
-    /// installed, the record must become multi-shot, so that its frames are copied and never taken back in place. A one-shot
-    /// continuation from `call/1cc` can hold the record, and it stays usable, as in Chez Scheme.
+    /// Owning one-shot record cut into, if any. Must be promoted to multi-shot when installed so its
+    /// frames are copied rather than reclaimed in place, keeping any `call/1cc` continuation valid.
     pub split: Option<Gc<'gc, Frames>>,
 }
 
-/// Returns the head record of `chain` if it is one-shot and owns its segment. See [`Cut::split`].
+/// Returns `chain`'s head record if it is one-shot and owns its segment (see [`Cut::split`]).
 fn owning<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>) -> Option<Gc<'gc, Frames>> {
     chain.downcast::<Frames>(mc).filter(|record| record.one_shot(mc) && record.owns(mc))
 }

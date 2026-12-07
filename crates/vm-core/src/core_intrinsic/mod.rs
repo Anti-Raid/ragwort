@@ -108,6 +108,13 @@ named! {
         /// `(type-of x)`: returns the name of the kind of `x` as a symbol, such as `pair` or `string`. Every value has one kind. See
         /// [`crate::kind::Kind`].
         TypeOf = ("type-of", takes(1, FOLD | DISCARD | TRUTHY)),
+        /// `(kind-index x)`: returns the number of the kind of `x`. Only the compiler makes this call: it switches on the number.
+        /// The numbers can change from one version to the next. A program asks with `type-of`, which gives a name that stays.
+        KindIndex = ("kind-index", takes(1, FOLD | DISCARD | TRUTHY | COMPILER_ONLY)),
+        /// `(kind-in? x kinds)`: returns whether the kind of `x` is in the set `kinds`: a fixnum with one bit for each kind, at
+        /// the kind's number. Only the compiler makes this call, from a comparison of `(type-of x)` with names or from an `or` of
+        /// type predicates. A second argument that is no set of kinds is the empty set, so the call never fails.
+        IsKindIn = ("kind-in?", takes(2, FOLD | DISCARD | COMPILER_ONLY)),
         /// `(boolean? x)`: returns `#t` if `x` is a boolean (`#t` or `#f`), and `#f` otherwise.
         IsBoolean = ("boolean?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(keyword? x)`: returns `#t` if `x` is a keyword (e.g. `#:name`), and `#f` otherwise.

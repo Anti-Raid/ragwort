@@ -35,7 +35,7 @@ pub fn procedure_expected_arity<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) 
     None
 }
 
-/// Returns the name of `procedure`: the symbol its definition or binding form bound it to. Returns `None` for an anonymous procedure and for a value that is not a procedure written in the language.
+/// Returns the name bound to `procedure`, or `None` for anonymous procedures and non-procedures.
 pub fn procedure_name<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Symbol<'gc>> {
     let procedure = match procedure.downcast::<KeywordProcedure>(mc) {
         Some(keyword) => keyword.core(mc),
@@ -44,24 +44,22 @@ pub fn procedure_name<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<
     Symbol::of(procedure.downcast::<Closure>(mc)?.code(mc)?.name(mc))
 }
 
-/// What an error calls the operation that failed.
+/// Display name of the operation blamed for an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Name<'gc> {
-    /// The name of a built-in operation.
+    /// Static name of a built-in operation.
     Operation(&'static str),
-    /// The name of a procedure, or a symbol that an operation ran for.
+    /// Procedure name or symbol targeted by a [`Traits::FOR_FIRST`](ragwort_vm_core::Traits::FOR_FIRST) operation.
     Symbol(Symbol<'gc>),
 }
 
-/// Returns whether `value` is something that an operation can run for, as [`Traits::FOR_FIRST`](ragwort_vm_core::Traits::FOR_FIRST) has
-/// it: a procedure, a symbol, or a pair whose first element is a symbol. A host keeps what it needs in the rest of such a pair,
-/// for example the number of a function in a table of its own.
+/// Returns whether `value` is a valid target for [`Traits::FOR_FIRST`](ragwort_vm_core::Traits::FOR_FIRST):
+/// a procedure, a symbol, or a `(symbol . ...)` pair (allowing hosts to attach dispatch metadata in the cdr).
 pub fn runs_for<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
     Symbol::of(value).is_some() || Pair::of(value).is_some_and(|entry| Symbol::of(entry.head(mc)).is_some()) || ragwort_vm_core::is_procedure(mc, value)
 }
 
-/// Returns the name that `value` gives to an operation that runs for it. See [`runs_for`]. A symbol is the name. A pair gives its
-/// first element. A procedure gives its own name, if it has one.
+/// Extracts the display symbol from a [`runs_for`] target: the symbol itself, the car of a pair, or the procedure's name.
 pub fn named<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Symbol<'gc>> {
     if let Some(symbol) = Symbol::of(value) {
         return Some(symbol);
@@ -72,10 +70,9 @@ pub fn named<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Symbol<'gc>> 
     procedure_name(mc, value)
 }
 
-/// Returns what an error calls the operation `operation` of a condition, and the values that the error lists. `irritants` are the
-/// values of the condition.
+/// Resolves the display name and user-visible irritants for a condition.
 ///
-/// For [`Operation::First`], the first value names the operation and is not listed. See [`named`].
+/// For [`Operation::First`], the first irritant names the operation (via [`named`]) and is stripped from the returned list.
 pub fn subject<'gc>(mc: &Mutation<'gc>, operation: Option<Operation>, irritants: Value<'gc>) -> (Option<Name<'gc>>, Value<'gc>) {
     match operation {
         Some(Operation::First) => {
@@ -87,7 +84,7 @@ pub fn subject<'gc>(mc: &Mutation<'gc>, operation: Option<Operation>, irritants:
     }
 }
 
-/// Returns the values that an error of `condition` lists. See [`subject`].
+/// Returns the user-visible irritants of `condition` (see [`subject`]).
 pub fn irritants<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Value<'gc> {
     let operation = condition.failure(mc).and_then(|failure| failure.operation);
     subject(mc, operation, condition.irritants(mc)).1
@@ -178,11 +175,11 @@ pub fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'gc, Byte
         }
         _ => return Ok(unknown),
     };
-    // An operation that runs for its first argument is reported as that argument, if the argument has a name to give.
+    // Attribute `FOR_FIRST` operations to their first argument when it has a display name.
     if let Some(Operation::Intrinsic(intrinsic)) = operation
         && intrinsic.def().runs_for_first()
     {
-        // The last operand of a spread call is the list of the arguments that follow. They are listed one by one.
+        // Unpack the trailing spread list of an apply-intrinsic call into flat irritants.
         let irritants = if matches!(op, Op::ApplyIntrinsic { .. }) {
             let mut values: Vec<Value<'gc>> = Pairs::new(mc).elements(irritants).collect();
             let spread = values.pop().unwrap_or(Value::NULL);
@@ -196,8 +193,7 @@ pub fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'gc, Byte
         }
         return Ok(Origin { operation, irritants });
     }
-    // The third operand of a call of `dot-ref` or `dot-set!` is the token of the module of the code. A program never wrote it, so it is
-    // left out.
+    // Strip the synthetic module-owner token (3rd operand) from unhinted `dot-ref`/`dot-set!` calls.
     let hinted = matches!(op, Op::DotRefHinted { .. } | Op::DotSetHinted { .. });
     if !hinted && matches!(operation, Some(Operation::Core(CoreIntrinsic::DotRef | CoreIntrinsic::DotSet))) {
         let mut written = Vec::new();
@@ -214,10 +210,10 @@ pub fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'gc, Byte
 /// The maximum number of calls a trace records. A deeper call stack is recorded from its innermost call outward and marked as truncated.
 pub const TRACE: usize = 64;
 
-/// What a traceback shows in place of frames that tail calls replaced.
+/// Placeholder string shown in tracebacks for elided tail-call frames.
 pub const GAP: &str = "(...tail calls...)";
 
-/// The entries of a trace being recorded: alternating bytecode objects and instruction indexes, held on the stack so that recording allocates nothing until the trace is complete.
+/// Stack-allocated buffer of alternating `(bytecode, pc)` trace entries, avoiding heap allocation until finalized.
 struct Entries<'gc> {
     values: [Value<'gc>; 2 * TRACE + 1],
     len: usize,
@@ -271,7 +267,7 @@ fn calls<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>, entries: &mut Entries<'gc>)
     true
 }
 
-/// Appends the calls in the parked frames of `task` to `entries`, innermost first: the frame that switched away, then its callers down to the bottom frame of the task's stack. Returns `false` once `entries` is full.
+/// Appends calls from `task`'s parked frames to `entries` (innermost first). Returns `false` if full.
 fn parked<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, entries: &mut Entries<'gc>) -> bool {
     fn code<'gc>(mc: &Mutation<'gc>, slots: Slots<'gc>, at: usize) -> Option<Gc<'gc, Bytecode>> {
         if at < slots.len() {
@@ -301,12 +297,12 @@ fn parked<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, entries: &mut Entries<'g
     true
 }
 
-/// Records the calls in progress when a condition is raised by `task`, innermost first.
+/// Captures the active call trace for `task` (innermost first) across its continuation, prompts,
+/// and resumer chain.
 ///
-/// `first` is the function that raised a fault and the index of the instruction after the failed one. The VM discards that function's frame before raising, so it is not among the continuation records. The walk covers the task's continuation, its enclosing prompts, and the tasks that resumed it.
-///
-/// Returns a vector of alternating bytecode objects and instruction indexes. Two `#t`s in place of a call stand for the frames that tail
-/// calls replaced. A trailing `#f` marks a trace that stopped at [`TRACE`] calls.
+/// `first` supplies the faulting procedure and next `pc` (whose frame was discarded before raising).
+/// Returns an immutable vector of alternating `(bytecode, pc)` entries, using `(#t, #t)` for
+/// tail-call gaps and a trailing `#f` if truncated at [`TRACE`].
 pub fn capture<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, first: Option<(Gc<'gc, Bytecode>, usize)>) -> Result<Value<'gc>, Fault> {
     let mut entries = Entries { values: [Value::FALSE; 2 * TRACE + 1], len: 0 };
     if let Some((code, pc)) = first {
@@ -335,33 +331,32 @@ pub fn capture<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, first: Option<(Gc<'
     Ok(Vectors::new(mc).immutable_from_slice(&entries.values[..len])?.value(mc))
 }
 
-/// One entry of a call trace: a procedure that was running when an error was raised.
+/// Single frame in a call trace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
-    /// The procedure's name, or `None` for an anonymous procedure and for top-level code.
+    /// Procedure name, or `None` for anonymous procedures and top-level code.
     pub procedure: Option<String>,
-    /// Whether the entry is the code of a top-level form and not a procedure.
+    /// `true` for a top-level form rather than a procedure.
     pub top_level: bool,
-    /// The name of the source the entry's position is in, which is a file path for code loaded from a file. `None` when the source is unknown.
+    /// Source name (typically a file path), or `None` if unknown.
     pub file: Option<String>,
-    /// The one-based line of the call or operation that was in progress in the procedure, or the line where the procedure is defined when its code records no positions. 0 when unknown.
+    /// One-based source line of the active call or definition, or 0 if unknown.
     pub line: u32,
-    /// Whether the compiler inlined the procedure into its caller, so that it had no frame of its own.
+    /// `true` if inlined into its caller with no stack frame.
     pub inlined: bool,
-    /// Whether the entry stands for the procedures whose frames tail calls replaced, under the entry before. Its other fields are then
-    /// empty.
+    /// `true` if this entry represents elided tail-call frames (other fields are empty).
     pub tail_calls: bool,
 }
 
-/// The call trace of a raised condition, innermost call first.
+/// Call trace of a raised condition, innermost frame first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trace {
     pub contexts: Vec<Context>,
-    /// Whether the call stack was deeper than the trace records, so that the outermost calls are missing.
+    /// `true` if the stack exceeded [`TRACE`] and outermost frames were omitted.
     pub truncated: bool,
 }
 
-/// One entry of a trace before its name and position are converted for a reader: the procedure's name value, the source and byte offset the entry reports, and whether the procedure was inlined. A gap stands for the frames that tail calls replaced.
+/// Raw trace entry before resolving source names and line numbers.
 pub struct Entry<'gc> {
     pub name: Value<'gc>,
     pub source: Value<'gc>,
@@ -370,9 +365,9 @@ pub struct Entry<'gc> {
     pub gap: bool,
 }
 
-/// Appends the entries for one recorded call to `entries`: the procedures inlined around the instruction before `pc` in `code`, innermost first, and then the procedure `code` itself.
-///
-/// Each entry reports the position of the call or operation that was in progress in it. A function compiled without positions reports where it is defined.
+/// Appends raw trace entries for the instruction before `pc` in `code`: any enclosing inlined
+/// procedures (innermost first), followed by `code` itself. Falls back to `code`'s definition
+/// location when line tables are absent.
 pub fn located<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, pc: usize, entries: &mut Vec<Entry<'gc>>) {
     fn item<'gc>(items: Slots<'gc>, index: u32) -> Value<'gc> {
         if (index as usize) < items.len() {
@@ -427,7 +422,7 @@ fn recorded<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> (Vec<Entr
     (entries, len % 2 == 1)
 }
 
-/// Returns the name of `source` and the one-based line of byte `offset` in it. The name is `None` if the source has no name. The line is 0 if `source` is neither a source object nor a string.
+/// Resolves `source` and byte `offset` to `(source_name, one_based_line)`, returning `(None, 0)` if unknown.
 pub fn place<'gc>(mc: &Mutation<'gc>, source: Value<'gc>, offset: u32) -> (Option<String>, u32) {
     let strings = Strings::new(mc);
     // If `source` is a string, it is the file name and `offset` is already a line number. Code inlined from another module records its origin this way.
@@ -454,7 +449,8 @@ pub fn trace<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Trace {
     Trace { contexts, truncated }
 }
 
-/// Builds the value of `(error-object-traceback condition)`: a list with one `(name file line)` entry per call, innermost first. `name` is the procedure's symbol or `#f`. `file` is the name of the source and `line` the line of the call or operation that was in progress in the procedure; they are `#f` when unknown. The frames that tail calls replaced are one entry `(#f "(...tail calls...)" #f)`.
+/// Builds the Scheme list for `(error-object-traceback condition)` with `(name file line)` entries
+/// (innermost first, `#f` when unknown, `(#f "(...tail calls...)" #f)` for tail-call gaps).
 pub fn traceback<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Result<Value<'gc>, Fault> {
     let (pairs, strings) = (Pairs::new(mc), Strings::new(mc));
     let (recorded, _) = recorded(mc, condition);
@@ -485,9 +481,8 @@ pub fn traceback<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Resu
     Ok(all)
 }
 
-/// A raised value, decoded so that a host can match on it.
-///
-/// Every variant holds live values of the arena, so a `Raised` is usable only within the mutation that produced it. `operation` is the built-in operation or host function that failed, when the VM could identify one, and `operands` is the list of values it was given.
+/// Structured representation of a raised value for host matching, valid within the producing mutation.
+/// `operation` is the failing built-in or host operation (if known) and `operands` are its arguments.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Raised<'gc> {
     /// An operation was given a value of the wrong type.
@@ -586,12 +581,12 @@ pub fn decode<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Raised<'gc> {
     }
 }
 
-/// Returns the name of the operation that raised `condition` as a symbol, or `#f` when the VM identified none. For a call with a
-/// wrong number of arguments, it is the name of the procedure that was called.
+/// Returns the symbol naming the operation blamed for `condition` (or the called procedure on an
+/// arity mismatch), or `#f` if unknown.
 pub fn who<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Result<Value<'gc>, Fault> {
     let Some(failure) = condition.failure(mc) else { return Ok(Value::FALSE) };
     let operation = failure.operation;
-    // A call with a wrong number of arguments names no operation. Its first value is the procedure that was called.
+    // Direct call arity faults have no operation; their first irritant is the callee.
     if operation.is_none() && failure.fault == Fault::Arity {
         let name = Pair::of(condition.irritants(mc)).and_then(|cell| procedure_name(mc, cell.head(mc)));
         return Ok(name.map_or(Value::FALSE, |name| name.value(mc)));

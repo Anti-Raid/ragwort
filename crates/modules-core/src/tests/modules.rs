@@ -244,6 +244,34 @@ fn calls(ops: &str) -> usize {
 }
 
 #[test]
+fn chains_of_tests_of_the_kind_jump_by_a_table() {
+    let mut arena = arena();
+    // Four tests of the kind of one variable are one switch on the kind. No test is left.
+    let chain = closure_ops(&mut arena, "chain", "(define (f x) (cond [(null? x) 'a] [(pair? x) 'b] [(string? x) 'c] [(number? x) 'd] [else 'e]))");
+    let tests = count(&chain, "IsNull") + count(&chain, "IsPair") + count(&chain, "IsString") + count(&chain, "IsNumber");
+    assert_eq!((count(&chain, "SwitchKind"), tests), (1, 0), "{chain}");
+    // Three tests stay branches: on average they cost less than a switch.
+    let short = closure_ops(&mut arena, "short", "(define (f x) (cond [(null? x) 'a] [(pair? x) 'b] [(string? x) 'c] [else 'd]))");
+    assert_eq!(count(&short, "SwitchKind"), 0, "{short}");
+    // An `or` of tests and a `not` of one are tests of the kind too.
+    let joined = "(define (f x) (cond [(or (null? x) (pair? x)) 'a] [(string? x) 'b] [(symbol? x) 'c] [(not (number? x)) 'd] [else 'e]))";
+    let joined = closure_ops(&mut arena, "joined", joined);
+    assert_eq!((count(&joined, "SwitchKind"), count(&joined, "IsNull") + count(&joined, "IsPair")), (1, 0), "{joined}");
+    // A test that is no test of the kind ends the run. The tests after it are a switch of their own. The number of the kind is
+    // found once, and both switches jump by it.
+    let broken = "(define (f x) (cond [(null? x) 'a] [(pair? x) 'b] [(string? x) 'c] [(number? x) 'd] [(list? x) 'never]
+                                      [(symbol? x) 'e] [(keyword? x) 'f] [(char? x) 'g] [(vector? x) 'h] [else 'i]))";
+    let broken = closure_ops(&mut arena, "broken", broken);
+    assert_eq!((count(&broken, "KindIndex"), count(&broken, "Switch"), count(&broken, "IsList")), (1, 2, 1), "{broken}");
+    // A `case` on the name of the kind is the same switch, and the name is never made.
+    let named = closure_ops(&mut arena, "named", "(define (f x) (case (type-of x) [(null pair) 'a] [(string) 'b] [(number) 'c] [(symbol) 'd] [else 'e]))");
+    assert_eq!((count(&named, "SwitchKind"), count(&named, "TypeOf") + count(&named, "SwitchKeys") + count(&named, "SwitchTable")), (1, 0), "{named}");
+    // One comparison of the name is the type predicate of the kind.
+    let one = closure_ops(&mut arena, "one", "(define (f x) (if (eq? (type-of x) 'pair) 'a 'b))");
+    assert_eq!((count(&one, "IsPair"), count(&one, "TypeOf")), (1, 0), "{one}");
+}
+
+#[test]
 fn chains_of_tests_of_small_fixnums_jump_by_a_table() {
     let mut arena = arena();
     let switch = closure_ops(&mut arena, "switch", "(define (pick n) (rg/switch n ['a] ['b] ['c] [else 'd]))");

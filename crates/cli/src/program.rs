@@ -1,36 +1,31 @@
-//! Loads and runs the files and modules that the command line names.
+//! Loads and runs files and modules specified on the command line.
 //!
-//! A [`Program`] owns an arena that holds the libraries of Scheme and the `repl` module. It loads a module
-//! from its folder the first time that code requires the module, and runs the module at once. The code that
-//! requires the module is compiled against the module's definitions, so the module must run first.
+//! [`Program`] owns an arena holding the Scheme libraries and the `repl` module. Required modules are
+//! loaded lazily from their configured directories and executed immediately so dependents can compile
+//! against their exports.
 //!
-//! # Loading what a module requires
+//! # Lazy dependency loading
 //!
-//! A module is built in one step of the arena, and every module that it requires must have run by then.
-//! So a build stops at a `require` of a module that is not loaded. That module is then built
-//! and run, and the first module is built again from the start. This repeats once for each
-//! module that the first module is the first to require.
-//!
-//! The code of every module, including the libraries of Scheme, runs one step at a time between builds. So the
-//! collector keeps up with the module's allocation, as it does for the entry point.
+//! Each module builds in a single arena step and expects its dependencies to have already run. If a
+//! build hits an unloaded `require`, it aborts, loads and runs that dependency, and retries the
+//! original build. Module thunks execute one arena step at a time between builds so GC keeps up.
 //!
 //! # Images
 //!
-//! [`Program::save_image`] saves the symbol table, the `scheme` module and every loaded module with its name. The libraries of Scheme are among the loaded modules.
-//! [`Program::from_image`] starts a program from that state. See [`ragwort_modules_core::image`]. The
-//! modules of an image have already run, so they are not loaded from their folders again.
+//! [`Program::save_image`] snapshots the symbol table, `scheme`, and all loaded modules (including
+//! Scheme libraries); [`Program::from_image`] restores that state without re-running them. See
+//! [`ragwort_modules_core::image`].
 //!
 //! # The REPL
 //!
-//! Each input is a module of its own. It provides everything that it defines, and it implicitly requires
-//! `repl` and every earlier input. So:
+//! Each REPL input compiles as its own module exporting all definitions and implicitly requiring
+//! `repl` plus all prior inputs:
 //!
-//! - A definition is visible to the inputs after it. A later definition of the same name replaces
-//!   it for the inputs after that.
-//! - A module that an input requires by its name alone, as in `(require lib/text)`, is visible to
-//!   the inputs after it too. A module required through `only-in` or another filter is visible only to that input.
-//! - An input cannot `set!` a variable that an earlier input defined, because no module can assign a variable that it imports.
-//! - A macro is visible only in the input that defines it.
+//! - Definitions are visible to later inputs (later definitions shadow earlier ones).
+//! - Unfiltered `(require ...)` modules propagate to later inputs; filtered imports (`only-in`, etc.)
+//!   stay local to that input.
+//! - Earlier bindings cannot be mutated with `set!` (imported bindings are immutable).
+//! - Macros are scoped to the input that defines them.
 
 #[cfg(test)]
 #[path = "tests/program.rs"]
@@ -72,36 +67,36 @@ struct SourceFile {
     text: String,
 }
 
-/// The modules that the command line names, and their loading state.
+/// Configured module directories and loading state.
 struct Modules {
     dirs: Vec<ModuleDir>,
-    /// The modules that are loaded and have run, each with its name.
+    /// Loaded and executed `(name, module)` pairs.
     loaded: Vec<(String, Root<Module>)>,
-    /// The name of a module that the current build required and that is not loaded yet. The build stopped at that `require`.
+    /// Unloaded module name that caused the current build to stop.
     wanted: Option<String>,
-    /// The error messages collected so far, in order.
+    /// Collected error messages, in order.
     errors: Vec<String>,
-    /// The warnings of the modules loaded so far, in order. Each is written to the standard error when its module is built.
+    /// Collected warnings (also printed to stderr as each module builds).
     warnings: Vec<String>,
-    /// The bytecode listing of each module loaded since [`Program::list`] was called, or `None` if listings are not kept.
+    /// Accumulated bytecode listing when [`Program::list`] is enabled.
     listing: Option<String>,
 }
 
-/// A module that is built but has not run yet. `thunks` holds the code of its forms, which run in order.
+/// Compiled module whose top-level `thunks` have not yet executed.
 struct Built {
     thunks: Vec<ValueRoot>,
     module: Root<Module>,
 }
 
-/// The reason a module was not built.
+/// Reason a module build did not complete.
 enum Missed {
-    /// The module requires the module named by the first field, which is not loaded. The second field is the error message that locates the `require`.
+    /// Stopped at an unloaded `require`: `(module_name, diagnostic_at_require)`.
     Needs(String, String),
-    /// The build failed. The error messages are in `Modules::errors`.
+    /// Build failed; diagnostics are in `Modules::errors`.
     Failed,
 }
 
-/// A module that is being loaded: its name and its files. `asked` is the error message that locates the `require` in the module that asked for it, if a module did.
+/// Module queued for loading; `asked` is the diagnostic at the `require` that requested it, if any.
 struct Pending {
     name: String,
     files: Vec<SourceFile>,
@@ -114,15 +109,14 @@ pub struct Program {
     symbols: ValueRoot,
     scheme_module: Root<Module>,
     modules: Modules,
-    /// The modules that a REPL input requires implicitly: `repl`, then each earlier input, and
-    /// each module that an earlier input required by name. `required` holds the names of those modules.
+    /// Modules implicitly required by REPL inputs (`repl`, prior inputs, and unfiltered required modules).
     inputs: Vec<Root<Module>>,
     required: Vec<String>,
-    /// Whether every module is compiled by the quick compiler, and not only the REPL's inputs.
+    /// If `true`, use the quick compiler for all modules (not just REPL inputs).
     quick: bool,
-    /// Whether [`Program::run_file`] writes the value of each top-level form.
+    /// If `true`, [`Program::run_file`] prints each top-level form's value.
     show: bool,
-    /// The machine that runs each thunk of the program, once the first thunk has made it. See [`run`].
+    /// Reusable VM instance shared across thunks once initialized (see [`run`]).
     machine: Option<Machine>,
 }
 
@@ -137,11 +131,10 @@ fn name_of<'gc>(mc: &Mutation<'gc>, node: Syntax<'gc>) -> Option<String> {
     Some(chars(&strings, name).collect())
 }
 
-/// The words that start a filter in a require spec. A list that starts with any other word is a group of specs.
+/// Require-spec filter keywords; lists starting with any other head are spec groups.
 const FILTERS: [&str; 4] = ["only-in", "except-in", "prefix-in", "rename-in"];
 
-/// Returns the names of the modules that the forms of `text` require by name alone, in order. `(require lib/text "other")`
-/// requires two modules in that way, and so does `(require [lib/text "other"])`. A module inside a filter is not one of them.
+/// Extracts unfiltered module names required by `text` (including inside spec groups), skipping filtered imports.
 fn required_by<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, text: &str) -> Vec<String> {
     let mut names = Vec::new();
     let Ok(session) = SyntaxSession::new(mc, text) else { return names };
@@ -202,8 +195,7 @@ fn requires<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, files: &[SourceFile]
     false
 }
 
-/// Returns a note for the error `failed` of a module with the files `files`, if the error is an unbound name that a library of Scheme
-/// provides and the module requires neither that library nor `scheme`. The note names the library.
+/// Returns a hint naming the Scheme library providing an unbound identifier, if neither that library nor `scheme` is required.
 fn missing_library<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, files: &[SourceFile], failed: &Located) -> Option<String> {
     let (start, end) = failed.error.unbound()?;
     let file = match failed.file {
@@ -297,8 +289,7 @@ fn read_file(path: &Path) -> Result<SourceFile, String> {
     Ok(SourceFile { path: path.to_path_buf(), text })
 }
 
-/// A module to build: its name, the intrinsic groups whose operations its files name with `rg/intr`, its files, and the back end that
-/// compiles it.
+/// Compilation inputs for a single module: name, visible `rg/intr` groups, source files, and compiler backend.
 struct Plan<'p> {
     name: &'p str,
     intrinsics: &'static [&'static IntrinsicTable],
@@ -306,8 +297,8 @@ struct Plan<'p> {
     backend: &'static dyn Backend,
 }
 
-/// Builds the module that `plan` describes. An error is added to `modules.errors`. The exception is a `require`
-/// of a module that is not loaded yet, which is returned as `Missed::Needs`.
+/// Compiles the module described by `plan`. Records errors in `modules.errors`, or returns
+/// `Err(Missed::Needs)` if it hits an unloaded `require`.
 fn load_module<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, modules: &mut Modules, plan: &Plan<'_>, implicit: &[Gc<'gc, Module>]) -> Result<Loaded<'gc>, Missed> {
     let Plan { name, intrinsics, files, backend } = *plan;
     let mut sessions = Vec::with_capacity(files.len());
@@ -383,11 +374,10 @@ impl<'gc> Resolver<'gc> for Finder<'_> {
     }
 }
 
-/// Makes the symbol table and the libraries of Scheme, in the first step of a new arena. Adds each library to `modules.loaded` under its
-/// name, so code can require it. Returns the `scheme` module, which passes them all on, with the thunks of the libraries.
+/// Initializes the symbol table and Scheme libraries in a fresh arena, registering each library in `modules.loaded`.
 ///
-/// The libraries come from the image of [`ragwort_prebuilt_scheme`], and have run already. The image was made on the machine that built the program. If that machine and
-/// this program differ in pointer width, the image has another stamp. Then the libraries are compiled from their source, and their thunks must run.
+/// Loads from the prebuilt [`ragwort_prebuilt_scheme`] image when its stamp matches; otherwise
+/// compiles from source and returns thunks that must be executed.
 fn start<'gc>(mc: &Mutation<'gc>, modules: &mut Modules) -> Result<(ValueRoot, Built), String> {
     let (symbols, libraries) = match ragwort_prebuilt_scheme::load(mc) {
         Ok(loaded) => loaded,
@@ -408,8 +398,8 @@ fn start<'gc>(mc: &Mutation<'gc>, modules: &mut Modules) -> Result<(ValueRoot, B
     Ok((ValueRoot::new(mc, symbols.value(mc)).map_err(|_| OUT_OF_MEMORY.to_string())?, built))
 }
 
-/// Loads the image `bytes`, in the first step of a new arena. An image holds the symbol table, the `scheme` module, and each
-/// module with its name, the libraries of Scheme among them. Returns the symbol table and the `scheme` module, and adds the modules to `modules.loaded`. Fails if the command line also gives a folder for a module in the image.
+/// Restores the symbol table, `scheme` module, and all loaded modules from image `bytes`, failing
+/// if any image module collides with a configured CLI module directory.
 fn restore<'gc>(mc: &Mutation<'gc>, bytes: &[u8], modules: &mut Modules) -> Result<(ValueRoot, Root<Module>), String> {
     fn damaged() -> String {
         "image does not contain valid module data".to_string()
@@ -436,11 +426,9 @@ fn restore<'gc>(mc: &Mutation<'gc>, bytes: &[u8], modules: &mut Modules) -> Resu
     Ok((ValueRoot::new(mc, *symbols).map_err(|_| OUT_OF_MEMORY.to_string())?, Root::new(mc, scheme_module).map_err(|_| OUT_OF_MEMORY.to_string())?))
 }
 
-/// Calls `thunk` and runs it to completion, one arena step at a time, so the collector keeps up. The written form of its
-/// value is passed to `out`, unless the value is void.
+/// Runs `thunk` to completion one arena step at a time, passing non-void formatted results to `out`.
 ///
-/// `machine` is the machine that ran the thunk before this one, if it finished. It runs this thunk too, and is left there for the next. A machine has
-/// a stack of its own, and a collection may not come between two thunks. A machine for each thunk would add up to megabytes while the libraries start.
+/// Reuses `machine` across thunks when possible to avoid allocating a fresh stack per thunk during startup.
 fn run(arena: &mut Arena, machine: &mut Option<Machine>, thunk: &ValueRoot, mut out: Option<&mut dyn FnMut(&str)>) -> Result<(), String> {
     let earlier = machine.take();
     let mut running = arena.mutate(|mc| {
@@ -482,8 +470,7 @@ fn run(arena: &mut Arena, machine: &mut Option<Machine>, thunk: &ValueRoot, mut 
     }
 }
 
-/// Sets Scheme's printer as the arena's printer, once `started` has set up the arena. Code without a printer of its own, such as the libraries
-/// of Scheme, writes values with it.
+/// Installs the Scheme printer as the arena default for code without a dedicated printer (e.g., Scheme libraries).
 fn with_printer<T>(mc: &Mutation<'_>, started: Result<T, String>) -> Result<T, String> {
     let started = started?;
     ragwort_vm::printer::set_arena(mc, &ragwort_printer_scheme::PRINTER).map_err(|_| OUT_OF_MEMORY.to_string())?;
@@ -508,12 +495,12 @@ impl Program {
         Ok(program)
     }
 
-    /// Makes every module that is loaded from now on compile with the quick compiler. See [`crate::args`].
+    /// Enables or disables the quick compiler for subsequently loaded modules (see [`crate::args`]).
     pub fn set_quick(&mut self, quick: bool) {
         self.quick = quick;
     }
 
-    /// Makes [`Program::run_file`] write the value of each top-level form, as the REPL does. See [`crate::args`].
+    /// Enables or disables printing each top-level form's value in [`Program::run_file`] (see [`crate::args`]).
     pub fn set_show(&mut self, show: bool) {
         self.show = show;
     }
@@ -522,9 +509,8 @@ impl Program {
         std::mem::take(&mut self.modules.errors)
     }
 
-    /// Makes one attempt to build the module `name` from `files`. The attempt stops at a `require` of a module
-    /// that is not loaded. If `input` is true, the module is a REPL input. It implicitly requires the `scheme` module, then the modules in `inputs`.
-    /// Any other module starts with no procedure and requires what it uses.
+    /// Attempts to compile `name` from `files`, stopping at the first unloaded `require`.
+    /// When `input` is `true` (REPL mode), implicitly requires `scheme` and prior `inputs`.
     fn attempt(&mut self, name: &str, intrinsics: &'static [&'static IntrinsicTable], files: &[SourceFile], input: bool) -> Result<Built, Missed> {
         let Self { arena, symbols, scheme_module, modules, inputs, quick, .. } = self;
         // The REPL's inputs are compiled by the quick compiler, and so is everything else with `--quick`.
@@ -580,9 +566,8 @@ impl Program {
         Ok(())
     }
 
-    /// Loads the module `name` from its folder and runs it. Every module that it requires, directly or indirectly,
-    /// and that is not loaded yet is loaded and run first. `asked` is the error message that locates the `require` in the
-    /// requiring code. If the module cannot be loaded, that message is reported as an error in the requiring code.
+    /// Loads and runs `name` and any unloaded transitive dependencies. If loading fails, appends
+    /// `asked` (the requiring site's diagnostic) to `modules.errors`.
     fn ensure(&mut self, name: String, asked: Option<String>) -> Option<()> {
         let mut pending: Vec<Pending> = Vec::new();
         let mut next = Some((name, asked));

@@ -1,16 +1,17 @@
-//! Symbols: interned strings. [`string::intern`] keeps one symbol per name, so two symbols are
-//! equal exactly when they are the same object. Each symbol stores the hash of its name. The
-//! intern table holds symbols weakly. So a symbol that nothing else references is collected, and
-//! interning its name again creates a new symbol. Keywords, `#:name`, are interned the same way,
-//! one per symbol.
+//! Interned symbols and keywords.
 //!
-//! A symbol can also be made without being interned, as `gensym` does. See [`Symbols::unique`]. It is a symbol like any other, but
-//! it is not the symbol that its name is interned as, so it is equal only to itself:
+//! [`string::intern`] keeps one symbol per name, so symbols compare equal iff they are the same
+//! object. The intern table holds symbols weakly so unreferenced symbols can be collected;
+//! re-interning the same name creates a new symbol. Keywords (`#:name`) are weakly interned the
+//! same way, one per symbol.
 //!
-//! - It is the key of a table by its identity, like any symbol.
-//! - It is written as its name. Reading that text gives the interned symbol.
-//! - An image saves it as a symbol of its own. Loading the image makes a new one.
-//! - A table that a host owns takes keys as plain data, which cannot stand for one object. It has no entry for such a symbol.
+//! Uninterned symbols (created via [`Symbols::unique`], as in `gensym`) are equal only to
+//! themselves:
+//!
+//! - They key tables by identity, like interned symbols.
+//! - They print as their name; reading that text produces the interned symbol.
+//! - Images serialize them as distinct uninterned symbols; loading creates a fresh one.
+//! - External tables only accept plain data keys and never match uninterned symbols.
 
 use std::hash::{BuildHasher, RandomState};
 
@@ -45,19 +46,18 @@ impl<'gc> Symbol<'gc> {
         Strings::new(mc).string(self.0.name(mc)).expect("a symbol's name is a string")
     }
 
-    /// Returns the hash of the name, seeded with the seed of the intern table that created the symbol. For a symbol that is not
-    /// interned, it is a word that no other symbol of the arena has. A table mixes it before use.
+    /// Returns the cached name hash (seeded by the intern table), or a unique per-arena word for uninterned symbols.
     pub fn hash(self, mc: &Mutation<'gc>) -> u64 {
         self.0.hash(mc)
     }
 
-    /// Returns whether the symbol is the interned symbol of its name. A symbol that [`Symbols::unique`] made is not.
+    /// Returns whether the symbol is interned (`false` for [`Symbols::unique`] symbols).
     #[inline]
     pub fn is_interned(self, mc: &Mutation<'gc>) -> bool {
         self.0.hash(mc) & UNIQUE == 0
     }
 
-    /// Returns the number of a symbol that is not interned. No two such symbols of an arena have the same number.
+    /// Returns the unique per-arena ID of an uninterned symbol, or `None` if interned.
     #[inline]
     pub fn unique_number(self, mc: &Mutation<'gc>) -> Option<u64> {
         let stored = self.0.hash(mc);
@@ -85,31 +85,29 @@ impl<'gc> Keyword<'gc> {
         Value::object(mc, self.0)
     }
 
-    /// Returns the symbol that has the keyword's name.
+    /// Returns the underlying symbol for this keyword.
     pub fn symbol(self, mc: &Mutation<'gc>) -> Symbol<'gc> {
         Symbol(self.0.symbol(mc).expect("a keyword has its symbol"))
     }
 }
 
-/// An arena's intern table. [`string::intern`] does the probing. Each arena has one intern table
-/// and keeps it alive. So a name has one symbol wherever it is interned, including in the
-/// program's code.
+/// Per-arena intern table for symbols, keywords, and strings ([`string::intern`] drives probing).
+/// Held alive by the arena so each name maps to a single symbol everywhere.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Symbols<'gc>(Gc<'gc, objects::Interned>);
 
 impl<'gc> Symbols<'gc> {
-    /// Returns the arena's intern table. If the arena has none yet, this creates it with a random
-    /// hash seed, so that collisions between names cannot be predicted.
+    /// Returns the arena's intern table, creating it with a random hash seed if not yet initialized.
     #[inline]
     pub fn of_arena(mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
-        // A random seed is only made for the arena's first table. Making one takes far longer than finding the table.
+        // Avoid constructing `RandomState` on the hot path when the table already exists.
         if let Some(symbols) = Self::of(Value::from_bits(mc.interned().get())) {
             return Ok(symbols);
         }
         Self::with_seed(mc, RandomState::new().hash_one(0u8))
     }
 
-    /// Returns the arena's intern table. If the arena has none yet, this creates it with `seed`.
+    /// Returns the arena's intern table, creating it with `seed` if not yet initialized.
     pub fn with_seed(mc: &Mutation<'gc>, seed: u64) -> Result<Self, OutOfMemory> {
         if let Some(symbols) = Self::of(Value::from_bits(mc.interned().get())) {
             return Ok(symbols);
@@ -132,7 +130,7 @@ impl<'gc> Symbols<'gc> {
         Value::object(mc, self.0)
     }
 
-    /// Returns the root of the arena's tree of table shapes, or `None` if no shape has been made yet. See [`crate::table::Shape`].
+    /// Returns the root of the arena's [`crate::table::Shape`] tree, if initialized.
     pub(crate) fn shapes(self, mc: &Mutation<'gc>) -> Option<Gc<'gc, objects::TableShape>> {
         self.0.shapes(mc)
     }
@@ -141,30 +139,30 @@ impl<'gc> Symbols<'gc> {
         self.0.set_shapes(mc, Some(root));
     }
 
-    /// Returns the slots of the table of interned strings, or `None` if no string object has been made.
+    /// Returns the interned-string table slots, or `None` if unallocated.
     #[inline]
     pub(crate) fn strings(self, mc: &Mutation<'gc>) -> Option<Gc<'gc, objects::InternSlots>> {
         self.0.strings(mc)
     }
 
-    /// Sets the slots of the table of interned strings to `slots`, of which `used` hold a string.
+    /// Replaces the interned-string table array with `slots` and sets the used-slot count to `used`.
     pub(crate) fn set_strings(self, mc: &Mutation<'gc>, slots: Gc<'gc, objects::InternSlots>, used: usize) {
         self.0.set_strings(mc, Some(slots));
         self.0.set_used(mc, used as u64);
     }
 
-    /// Returns the number of slots of the table of interned strings that have held a string since its array was made.
+    /// Returns the count of slots in the interned-string table used since its last rebuild (including tombstones).
     #[inline]
     pub(crate) fn strings_used(self, mc: &Mutation<'gc>) -> usize {
         self.0.used(mc) as usize
     }
 
-    /// Counts one more used slot of the table of interned strings.
+    /// Increments the used-slot count of the interned-string table.
     pub(crate) fn count_string(self, mc: &Mutation<'gc>) {
         self.0.set_used(mc, self.0.used(mc) + 1);
     }
 
-    /// Returns the seed of the hashes that the symbols store.
+    /// Returns the hash seed for this intern table.
     #[inline]
     pub fn seed(self, mc: &Mutation<'gc>) -> u64 {
         self.0.seed(mc)
@@ -174,46 +172,44 @@ impl<'gc> Symbols<'gc> {
         string::intern(strings, &self.interner(strings), name).map(Symbol)
     }
 
-    /// Returns the symbol named `name`. A string is allocated for the name only if the symbol is new.
+    /// Returns the interned symbol for `name`, allocating a string only if the symbol is new.
     #[inline]
     pub fn intern_str(self, strings: &Strings<'_, 'gc>, name: &str) -> Result<Symbol<'gc>, Error> {
         string::intern_str(strings, &self.interner(strings), name).map(Symbol)
     }
 
-    /// Returns the value that the VM keeps with the table, or void if it has set none. The table holds it strongly. The VM keeps
-    /// the symbols that it returns often there, so that it does not look each one up by its name every time.
+    /// Returns the strongly-held VM cache value stored in the intern table (default `Value::VOID`).
     #[inline]
     pub fn kept(self, mc: &Mutation<'gc>) -> Value<'gc> {
         self.0.kept(mc)
     }
 
-    /// Sets the value that [`Symbols::kept`] returns.
+    /// Sets the value returned by [`Symbols::kept`].
     pub fn set_kept(self, mc: &Mutation<'gc>, value: Value<'gc>) {
         self.0.set_kept(mc, value);
     }
 
-    /// Returns the number that the next symbol made by [`Symbols::unique`] gets. `gensym` puts it in the symbol's name.
+    /// Returns the ID that will be assigned to the next [`Symbols::unique`] symbol (used by `gensym`).
     pub fn next_unique(self, mc: &Mutation<'gc>) -> u64 {
         self.0.uniques(mc) + 1
     }
 
-    /// Returns a new symbol named `name` that is not interned. It is equal only to itself: no other symbol is the same object,
-    /// also not the interned symbol of the same name or another such symbol of that name. See the [module docs](self).
+    /// Creates an uninterned symbol named `name`, distinct from all other symbols. See the [module docs](self).
     pub fn unique(self, strings: &Strings<'_, 'gc>, name: Str<'gc>) -> Result<Symbol<'gc>, Error> {
         let mc = strings.mutation();
         let name = string::flatten(strings, name)?;
         let number = self.next_unique(mc);
         self.0.set_uniques(mc, number);
-        // The symbol is found by no name, so it needs no hash of its name. Its number stands in: a table mixes the word that it reads here.
+        // Uninterned symbols are never looked up by name, so store their unique ID in the hash slot.
         Ok(Symbol(objects::Sym::new(mc, name.value(), UNIQUE | number)?))
     }
 
-    /// Works like [`Symbols::unique`], for a name given as text.
+    /// Like [`Symbols::unique`], taking a `&str` name.
     pub fn unique_str(self, strings: &Strings<'_, 'gc>, name: &str) -> Result<Symbol<'gc>, Error> {
         self.unique(strings, string::from_str(strings, name)?)
     }
 
-    /// Returns the keyword that has the name of `symbol`. Creates the keyword if it does not exist.
+    /// Returns the interned keyword for `symbol`, creating it if absent.
     pub fn keyword(self, mc: &Mutation<'gc>, symbol: Symbol<'gc>) -> Result<Keyword<'gc>, OutOfMemory> {
         let table = GcTable::<WeakObjects<objects::Keyword>>::of(self.0.keywords(mc).expect("an intern table has its keywords"));
         table
@@ -239,11 +235,11 @@ impl<'gc> Symbols<'gc> {
     }
 }
 
-/// Returns the number of objects that the arena's intern record is made of: the record, its tables and their arrays. Returns 0 if the arena has no intern record. Tests that count the live objects of an arena use it.
+/// Returns the number of GC objects owned by the arena's intern record, for tests counting live objects.
 #[cfg(test)]
 pub(crate) fn objects_of(mc: &Mutation<'_>) -> usize {
     let Some(symbols) = Symbols::of(Value::from_bits(mc.interned().get())) else { return 0 };
-    // A table of symbols or keywords is one object, and has two arrays once it has held an entry.
+    // A table head is 1 object, plus 2 backing arrays once allocated.
     fn objects<'gc, U: crate::gc::Object>(mc: &Mutation<'gc>, head: Option<Gc<'gc, crate::gc::table::TableHead>>) -> usize {
         match head {
             Some(head) if GcTable::<WeakObjects<U>>::of(head).capacity(mc) > 0 => 3,
@@ -251,15 +247,14 @@ pub(crate) fn objects_of(mc: &Mutation<'_>) -> usize {
             None => 0,
         }
     }
-    // The table of strings is one array.
+    // The interned-string table is a single array.
     1 + objects::<objects::Sym>(mc, symbols.0.table(mc)) + objects::<objects::Keyword>(mc, symbols.0.keywords(mc)) + usize::from(symbols.0.strings(mc).is_some())
 }
 
-/// The bit of the word in a symbol's `hash` field that marks a symbol that is not interned. The other bits are then the symbol's
-/// number. The hash of an interned symbol is stored without this bit.
+/// High bit in `Sym::hash` marking an uninterned symbol; the remaining bits hold its unique ID.
 const UNIQUE: u64 = 1 << 63;
 
-/// The intern table as an implementation of [`Table`]. It is private, so that only interning can modify the table.
+/// Private [`Table`] adapter so only interning can mutate the symbol table.
 struct Interner<'a, 'gc> {
     mc: &'a Mutation<'gc>,
     seed: u64,
@@ -281,7 +276,7 @@ impl<'gc> Table<Strings<'_, 'gc>> for Interner<'_, 'gc> {
         same: impl Fn(Self::Entry) -> Result<bool, Error>,
         make: impl FnOnce() -> Result<Self::Entry, Error>,
     ) -> Result<Self::Entry, Error> {
-        // The table finds a symbol again by the hash that the symbol stores, which is without the mark.
+        // Clear the `UNIQUE` bit so probe keys match the stored hash.
         self.table.find_or_insert(self.mc, hash & !UNIQUE, same, make)
     }
 

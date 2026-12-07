@@ -136,6 +136,9 @@ pub(crate) enum On<'t, 'gc> {
     /// The index is a value, and the position of its variant among the variants of this enum's type picks the target. This is a
     /// `variant-index` fused into the switch on its result, emitted as `Op::SwitchVariant`.
     Variant(Value<'gc>),
+    /// The index is a value, and the number of its kind picks the target. This is a `kind-index` fused into the switch on
+    /// its result, emitted as `Op::SwitchKind`.
+    Kind,
 }
 
 impl<'t> Inst<'t, '_> {
@@ -296,6 +299,7 @@ impl std::fmt::Display for Function<'_, '_> {
                             write!(formatter, " to")?;
                         }
                         On::Variant(kind) => write!(formatter, " variant of {} to", Constant(&kind))?,
+                        On::Kind => write!(formatter, " kind to")?,
                     }
                     for target in targets {
                         write!(formatter, " {target}")?;

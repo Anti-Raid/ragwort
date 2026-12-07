@@ -26,38 +26,30 @@ named! {
         Jump { offset: i32 } = "jump",
         /// Branches by `offset` instructions if register `test` contains a false value (see `Value::is_false`).
         JumpIfFalse { test: u8, offset: i32 } = "jump-if-false",
-        /// Jumps by the entry of a table that follows the instruction. The table is `count + 1` [`Op::Jump`] instructions. If register `index`
-        /// holds a fixnum `low + i` with `0 <= i < count`, the instruction goes where entry `i` jumps to. Otherwise it goes where the last
-        /// entry jumps to. The entries are never run in order: each offset is relative to the instruction after its entry.
+        /// Jump-table dispatch over `count + 1` trailing [`Op::Jump`] entries.
+        /// If `index` is a fixnum `low + i` with `0 <= i < count`, takes entry `i`; otherwise takes the last entry (default).
         Switch { index: u8, low: i16, count: u32 } = "switch",
-        /// Jumps by a table as [`Op::Switch`] does. The entry is the position of the variant of the value in register `value` among the
-        /// variants of the enum whose type is constant `kind`. This is `(variant-index value kind)`. A value of no variant of the enum
-        /// takes the last entry.
+        /// Jump-table dispatch on the variant index of `value` in enum type `kind` (`variant-index`). Non-matching values take entry `count`.
         SwitchVariant { value: u8, count: u16, kind: u32 } = "switch-variant",
-        /// Jumps by a table as [`Op::Switch`] does. Entry `i` is taken if the value in register `value` is the constant at index
-        /// `keys + i`. A value that is no key takes the last entry. If `equal` is set, a string that is not interned is compared as the
-        /// interned string with its characters, so a key that is an interned string matches every string with its characters.
+        /// Jump-table dispatch on `Kind::of(value).number()` (`kind-index`). Kinds `>= count` take entry `count`. See [`crate::kind::Kind`].
+        SwitchKind { value: u8, count: u16 } = "switch-kind",
+        /// Linear-scan jump-table dispatch comparing `value` against `count` constants starting at `keys` (default at entry `count`).
+        /// When `equal` is set, non-interned strings are compared by value against interned string keys.
         SwitchKeys { value: u8, count: u8, equal: bool, keys: u32 } = "switch-keys",
-        /// Jumps by a table of [`Op::Jump`] instructions that follows the instruction, as [`Op::Switch`] does, but with the default
-        /// first. The value in register `value` is looked up in the table at constant index `table`. The value of a key there is the
-        /// number of its entry, from 1. A value that the table does not have takes entry 0. The table compares strings by their
-        /// characters. If `equal` is not set, a string that is not interned takes entry 0, so each string key is only itself.
+        /// Hash-table jump-table dispatch looking up `value` in constant table `table` (default at entry 0, matched entries at 1..).
+        /// When `equal` is false, non-interned strings miss and take entry 0.
         SwitchTable { value: u8, equal: bool, table: u32 } = "switch-table",
-        /// Executes unary `intrinsic` on operand `a`, branching by `offset` if the boolean truthiness of the result matches `branch_if`.
+        /// Executes unary `intrinsic` on `a`, branching by `offset` if truthiness matches `branch_if`.
         BranchCore1 { a: u8, intrinsic: CoreIntrinsic, branch_if: bool, offset: i16 } = "branch-core1",
-        /// Executes binary `intrinsic` on operands `(a, b)`, branching by `offset` if the boolean truthiness of the result matches `branch_if`.
+        /// Executes binary `intrinsic` on `(a, b)`, branching by `offset` if truthiness matches `branch_if`.
         BranchCore2 { a: u8, b: u8, intrinsic: CoreIntrinsic, branch_if: bool, offset: i16 } = "branch-core2",
-        /// Compares register `a` with the small integer `imm` by `compare`, and jumps by `offset` if the result is `branch_if`. A
-        /// fixnum in `a` is compared here. Any other value goes to the comparison's intrinsic, which gives the same result or fault.
+        /// Compares `a` with immediate `imm` using `compare` and branches by `offset` if the result matches `branch_if` (fixnum fast path, generic fallback).
         BranchCmpImm { a: u8, imm: i16, compare: Compare, branch_if: bool, offset: i16 } = "branch-cmp-imm",
-        /// Compares registers `a` and `b` by `compare`, and jumps by `offset` if the result is `branch_if`. Two fixnums are compared
-        /// here. Anything else goes to the comparison's intrinsic.
+        /// Compares `a` and `b` using `compare` and branches by `offset` if the result matches `branch_if` (fixnum fast path, generic fallback).
         BranchCmp { a: u8, b: u8, compare: Compare, branch_if: bool, offset: i16 } = "branch-cmp",
-        /// Adds `step` to register `a`, then compares it with register `b` by `compare`, and jumps by `offset` if the result is
-        /// `branch_if`. It ends a round of a counted loop. A fixnum counter and limit are handled here. Anything else goes to the
-        /// `+` intrinsic and the comparison's intrinsic, in that order.
+        /// Adds `step` to `a`, compares against `b` using `compare`, and branches by `offset` if the result matches `branch_if` (counted-loop fast path).
         LoopNext { a: u8, b: u8, step: i8, compare: Compare, branch_if: bool, offset: i16 } = "loop-next",
-        /// Like [`Op::LoopNext`], with the small integer `limit` in place of register `b`.
+        /// Immediate-limit variant of [`Op::LoopNext`].
         LoopNextImm { a: u8, step: i8, limit: i8, compare: Compare, branch_if: bool, offset: i16 } = "loop-next-imm",
         /// Invokes the procedure in register `base` with `args` arguments located in subsequent registers. The callee's frame begins at `base` and overlaps the caller's frame, placing arguments directly in the callee's argument registers without copying. Any caller-saved state must reside below `base`, which must be located beyond the caller's link slot.
         Call { base: u8, args: u8 } = "call",
@@ -112,28 +104,18 @@ named! {
         StructRef { dst: u8, a: u8, k: u8, kind: u32 } = "struct-ref",
         /// Executes ternary `intrinsic` on register operands `(a, b, c)` and writes the result into register `dst`.
         CallCore3 { dst: u8, a: u8, b: u8, c: u8, intrinsic: CoreIntrinsic } = "call-core3",
-        /// `(table-ref table key #f)` for a constant key of any kind. Writes the value of the key in the table in register `table` into `dst`. If the table has no such key, writes `#f`.
-        ///
-        /// A table with a remembered shape is read at the remembered position, and no key is compared. That holds for every kind of key, because the shape was remembered when this key was found in a table of that shape. A table without a shape is read at the remembered position only if the key there is the same value word as the constant. A key that is an object, such as a long string, can be an equal object with another word. The instruction then leaves the loop, and the key is compared by value there.
-        ///
-        /// Hint number `hint` of the code holds the key and the places where the key was last found. Those places are tried first. No register holds the key. See [`crate::objects::Hints`].
+        /// Inline-cached `(table-ref table key #f)` for a constant key stored in [`crate::objects::Hints`] slot `hint`.
         TableRefHinted { dst: u8, table: u8, hint: u16 } = "table-ref-hinted",
-        /// `(table-ref table key default)` for a key of the kind that `TableRefHinted` takes. Works like `TableRefHinted`. If the table has no such key, writes the value of register `default`.
+        /// Inline-cached `(table-ref table key default)` for a constant key stored in `hint`.
         TableRefOrHinted { dst: u8, table: u8, default: u8, hint: u16 } = "table-ref-or-hinted",
-        /// `(table-set! table key value)` for a key of the kind that `TableRefHinted` takes. Sets the value of the key in the table in register `table`, and writes `#<void>` into `dst`. The hint is used as in `TableRefHinted`.
+        /// Inline-cached `(table-set! table key value)` for a constant key stored in `hint`; writes `#<void>` to `dst`.
         TableSetHinted { dst: u8, table: u8, value: u8, hint: u16 } = "table-set-hinted",
-        /// `(table-has? table key)` for a key of the kind that `TableRefHinted` takes. Writes `#t` into `dst` if the table in register `table` has the key, and `#f` otherwise. The hint is used as in `TableRefHinted`: a table that has the key at a remembered place is not searched.
+        /// Inline-cached `(table-has? table key)` for a constant key stored in `hint`.
         TableHasHinted { dst: u8, table: u8, hint: u16 } = "table-has-hinted",
-        /// `(dot-ref object name owner)`, written `object.name`, for a constant name. Writes the field into `dst`.
-        ///
-        /// - For a table, it works like `TableRefOrHinted` with the default `#nil`.
-        /// - For a struct, a place of the hint holds the struct's type and the index of the field.
-        ///
-        /// The hint holds the name. The owner token is in the code's hints too, in slot `owner` counted from their end. Only a struct
-        /// whose type the hint does not remember needs it. See [`crate::structs::field_named`].
+        /// Inline-cached `(dot-ref object name owner)` (`object.name`) for a constant field name in `hint` and module owner token at `owner` from the end of `Hints`.
+        /// Tables default to `#nil`; structs cache `(StructType, field_index)` on hit and check privacy via [`crate::structs::field_named`] on miss.
         DotRefHinted { dst: u8, object: u8, hint: u16, owner: u16 } = "dot-ref-hinted",
-        /// `(dot-set! object name owner value)` for a constant name. Sets the field that `DotRefHinted` would read, and writes `#<void>`
-        /// into `dst`. A table gets the key if it has none. A struct's place is remembered only if its field is mutable.
+        /// Inline-cached `(dot-set! object name owner value)` for a constant field name in `hint`; writes `#<void>` to `dst`.
         DotSetHinted { dst: u8, object: u8, value: u8, hint: u16, owner: u16 } = "dot-set-hinted",
         /// Executes `intrinsic` on the argument registers and immediately returns the result to the caller. Built-in procedures referenced as first-class values compile to a closure wrapping this single instruction.
         TailCallCore { base: u8, args: u8, intrinsic: CoreIntrinsic } = "tail-call-core",
@@ -161,23 +143,20 @@ named! {
         StoreSlot { src: u8, slot: u32 } = "store-slot",
         /// Stores register `src` into top-level variable index `slot` of the enclosing [`crate::objects::Module`] (as in `set!`), raising [`Fault::Unbound`] if the variable is currently `UNDEFINED`.
         StoreSlotChecked { src: u8, slot: u32 } = "store-slot-checked",
-        /// Invokes host function index `host` from the enclosing module's host table on `args` argument registers starting at `base`. Arguments are laid out like a procedure call, allowing a returned [`crate::Reply::Call`] to invoke a procedure in place.
-        /// Runs the value operation at `index` on `args` argument registers starting at `base`, and writes the result into the
-        /// accumulator. `index` counts the operations of all the machine's intrinsic groups in order. See
-        /// [`crate::IntrinsicRef::index`] and [`crate::intrinsics`](mod@crate::intrinsics).
+        /// Calls value intrinsic `index` with `args` registers starting at `base`, writing the result to the accumulator.
+        /// See [`crate::IntrinsicRef::index`] and [`crate::intrinsics`](mod@crate::intrinsics).
         Intrinsic { base: u8, args: u8, index: u16 } = "intrinsic",
-        /// Runs a value operation as [`Op::Intrinsic`] does, then returns its result to the caller.
+        /// Tail-call variant of [`Op::Intrinsic`].
         TailIntrinsic { base: u8, args: u8, index: u16 } = "tail-intrinsic",
-        /// Runs the value operation at `index` on register `a`, and writes the result into `dst`.
+        /// Calls unary value intrinsic `index` on `a`, writing the result to `dst`.
         Intrinsic1 { dst: u8, a: u8, index: u16 } = "intrinsic1",
-        /// Runs the value operation at `index` on registers `a` and `b`, and writes the result into `dst`.
+        /// Calls binary value intrinsic `index` on `(a, b)`, writing the result to `dst`.
         Intrinsic2 { dst: u8, a: u8, b: u8, index: u16 } = "intrinsic2",
-        /// Runs the value operation at `index` on registers `a`, `b` and `c`, and writes the result into `dst`.
+        /// Calls ternary value intrinsic `index` on `(a, b, c)`, writing the result to `dst`.
         Intrinsic3 { dst: u8, a: u8, b: u8, c: u8, index: u16 } = "intrinsic3",
-        /// Runs the reply operation at `index` on `args` argument registers starting at `base`. The arguments are
-        /// laid out like a procedure call, so a [`crate::Reply::Call`] calls its procedure in place. A value goes to the accumulator.
+        /// Calls reply intrinsic `index` with `args` registers starting at `base` (laid out like a procedure call so [`crate::Reply::Call`] runs in place).
         CallIntrinsic { base: u8, args: u8, index: u16 } = "call-intrinsic",
-        /// Runs a reply operation as [`Op::CallIntrinsic`] does, in tail position.
+        /// Tail-call variant of [`Op::CallIntrinsic`].
         TailCallIntrinsic { base: u8, args: u8, index: u16 } = "tail-call-intrinsic",
         /// Runs the value operation at `index` with its arguments spread as in `apply`, and writes the result
         /// into the accumulator. The registers before the last of the `args` registers at `base` are passed as they are. The last

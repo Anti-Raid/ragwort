@@ -1006,6 +1006,53 @@ fn type_of_names_the_kind_of_a_value() {
 }
 
 #[test]
+fn a_case_on_type_of_warns_about_a_name_of_no_kind() {
+    use module::WarningKind::UnknownKind;
+    // `type-of` returns one of a fixed set of names. A datum that is none of them never matches.
+    let typos = "(define (f x) (case (type-of x) [(pair null) 'list] [(strng function) 'text] [(number 5) 'number] [else 'other]))";
+    assert_eq!(warnings_of(typos), [(UnknownKind, "strng".to_string()), (UnknownKind, "function".to_string()), (UnknownKind, "5".to_string())]);
+    // Every name of a kind is fine, and so is a `case` on anything else.
+    assert_eq!(warnings_of("(define (f x) (case (type-of x) [(pair null string number) 1] [(struct struct-type object) 2] [else 3]))"), []);
+    assert_eq!(warnings_of("(define (f x) (case x [(strng function) 1] [else 3]))"), []);
+    // A procedure of the program's own that is named `type-of` returns what it likes.
+    assert_eq!(warnings_of("(define (g type-of x) (case (type-of x) [(strng) 1] [else 3]))"), []);
+}
+
+#[test]
+fn chains_of_kind_tests_pick_the_first_arm_that_holds() {
+    let values = "(list '() '(1) \"s\" 5 1.5 'a '#:k #\\c #t (vector 1) car (void))";
+    // The first test that holds wins, also when a later test would hold too.
+    let chain = format!(
+        "(define (f x) (cond [(null? x) 'null] [(pair? x) 'pair] [(not (number? x)) 'no-number] [(number? x) 'number] [(string? x) 'never] [else 'else]))
+         (map f {values})"
+    );
+    assert_eq!(eval(&chain), "(null pair no-number number number no-number no-number no-number no-number no-number no-number no-number)");
+    let joined = format!(
+        "(define (f x) (cond [(or (null? x) (pair? x)) 'list] [(or (symbol? x) (keyword? x) (string? x)) 'name] [(char? x) 'char] [(boolean? x) 'boolean] [else 'else]))
+         (map f {values})"
+    );
+    assert_eq!(eval(&joined), "(list list name else else name name char boolean else else else)");
+    // A test in the middle that is no test of the kind is still asked in its place.
+    let broken = format!(
+        "(define (f x) (cond [(null? x) 'null] [(string? x) 'string] [(symbol? x) 'symbol] [(and (number? x) (> x 2)) 'big] [(number? x) 'small]
+                             [(pair? x) 'pair] [(char? x) 'char] [(vector? x) 'vector] [else 'else]))
+         (map f {values})"
+    );
+    assert_eq!(eval(&broken), "(null pair string big small symbol else char else vector else else)");
+    // Tests of two variables are two chains.
+    let two = "(define (f x y) (cond [(null? x) 'a] [(pair? x) 'b] [(string? x) 'c] [(null? y) 'd] [(pair? y) 'e] [(string? y) 'f] [else 'g]))
+               (list (f '() 1) (f \"s\" 1) (f 1 '()) (f 1 '(1)) (f 1 \"s\") (f 1 1))";
+    assert_eq!(eval(two), "(a c d e f g)");
+    // The name of the kind chooses the same way. A name of no kind is never chosen.
+    let named = format!("(define (f x) (case (type-of x) [(null pair) 'list] [(string symbol) 'text] [(number) 'number] [(nonsense) 'never] [else 'else])) (map f {values})");
+    assert_eq!(eval(&named), "(list list text number number text else else else else else else)");
+    // As a value, a comparison of the name is what it was.
+    assert_eq!(eval("(define (f x) (list (eq? (type-of x) 'pair) (memq (type-of x) '(null pair string)))) (list (f '(1)) (f 5))"), "((#t (pair string)) (#f #f))");
+    // A symbol that is not interned is not the name of a kind.
+    assert_eq!(eval("(define (f x) (if (eq? (type-of x) (string->uninterned-symbol \"pair\")) 'yes 'no)) (f '(1))"), "no");
+}
+
+#[test]
 fn core_has_small_helpers() {
     assert_eq!(eval("(list (void? (void)) (void? #f) (void? '()) (identity 5) ((const 7)) ((const 7) 1 2 3))"), "(#t #f #f 5 7 7)");
     assert_eq!(eval("(list ((negate odd?) 3) ((negate odd?) 4) ((negate <) 1 2 3) ((negate (lambda () #f))))"), "(#f #t #f #t)");

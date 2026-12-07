@@ -1,56 +1,50 @@
-//! Pass 1 (`Core -> L0`): Validates the input AST structure, resolves top-level bindings and imports,
-//! and lowers module-level variable references (`Place::Slot`) into explicit slot access primitives.
-//! Optional and keyword lambdas, keyword calls and `case-lambda` stay as written. The `params` pass expands them.
+//! Pass 1 (`Core -> L0`): Validates the input AST, resolves top-level bindings and imports,
+//! and lowers module variable references (`Place::Slot`) into explicit slot-access primitives.
+//! Optional/keyword lambdas, keyword calls, and `case-lambda` are preserved for the `params` pass.
 //!
 //! # Loops
 //!
-//! A [`Core::Loop`] is lowered to forms that `L0` already has. The loop becomes a local procedure
-//! of no parameters that is bound by a `letrec` and called once. Its body ends with a call of
-//! itself. All the calls are tail calls:
+//! A [`Core::Loop`] lowers to a zero-argument tail-recursive `letrec` procedure:
 //!
 //! ```text
 //! (loop L body)   =>   (letrec ((L (lambda () body' (L)))) (L))
 //! (continue L)    =>   (L)
-//! (break L)       =>   #<void>, as the value of the loop procedure
+//! (break L)       =>   #<void>, returning from the loop procedure
 //! ```
 //!
-//! A `Break` or a `Continue` can be a statement in the middle of a block, where code follows it.
-//! That code is the rest of a `let` whose binding holds the statement. It is put into a local
-//! procedure, a *join*, and every way out of the statement that is not a jump calls the join:
+//! When a `let` initializer may contain a `Break` or `Continue`, the rest of the `let` is lifted
+//! into a local *join* procedure called on normal completion:
 //!
 //! ```text
 //! (let ((x (if c (break L) 1))) rest)   =>   (let ((j (lambda (x) rest'))) (if c #<void> (j 1)))
 //! ```
 //!
-//! Every call that these rules add is a tail call of a local procedure, so the contification pass
-//! turns the procedures into code of the enclosing frame, and the calls into jumps. No closure is
-//! made and no frame is pushed. A front end could write the same `letrec` forms itself. The loop
-//! forms spare it from that.
+//! Because all generated calls are tail calls to local procedures, contification lowers them into
+//! direct jumps in the enclosing frame with no closure allocation or frame push.
 //!
 //! # Blocks
 //!
-//! A [`Core::Block`] needs no procedure of its own. Its body is lowered in the place of the block,
-//! and a `Break` of the block goes where the value of the block goes:
+//! A [`Core::Block`] needs no wrapper procedure; its body is lowered in place and `Break` targets
+//! the block's result continuation directly:
 //!
 //! ```text
 //! (+ 1 (block B (let ((x (if c (break B 5) 1))) rest)))
 //!     =>   (+ 1 (let ((j (lambda (x) rest'))) (if c 5 (j 1))))
 //! ```
 //!
-//! A call of `call/cc` with a lambda stays a call. The [`escapes`](crate::auxopts::escapes) pass can make a block of it later.
+//! Calls to `call/cc` remain calls here; [`escapes`](crate::auxopts::escapes) converts non-escaping
+//! ones into blocks later.
 //!
 //! # Guards
 //!
-//! A [`Core::Guard`] where a `Break` could be goes on as the place does. Its body and its handler are lowered in that place. A jump
-//! in the body leaves the guard. A call of a join or of a loop procedure from inside guards that are not around it is put in an
-//! [`Node::Outside`], which says how many guards it leaves:
+//! A [`Core::Guard`] in statement position lowers both its body and handler with the enclosing exit
+//! continuation. Calls to a join or loop procedure from inside deeper guards are wrapped in
+//! [`Node::Outside`] with the count of exited guards so code after the jump is not guarded:
 //!
 //! ```text
 //! (let ((x (guard e (if c (break L) 1) h))) rest)
 //!     =>   (let ((j (lambda (x) rest'))) (guard e (if c #<void> (outside 1 (j 1))) (j h)))
 //! ```
-//!
-//! The code of `rest` is then not guarded, so a raise there does not reach the handler.
 
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::symbol::Keyword;
@@ -190,9 +184,8 @@ pub(crate) fn lower<'id, 'gc>(
     Ok((vals.pop().expect("the root's lowered"), supply, pass.calls))
 }
 
-/// Returns the lambda that the lowered form `root` stores in module variable `slot`, or `None` if `root` does not define `slot` as a lambda.
-///
-/// A plain definition is a store of the lambda. The definition of a keyword procedure is a `let` whose first binding stores the core lambda, so that binding is checked too.
+/// Returns the lambda stored into module variable `slot` by `root`, if `root` defines `slot` as a lambda
+/// (checking the first `let` binding for keyword procedures, which store their core lambda there).
 pub(crate) fn defined<'id>(tree: &L0<'id, '_>, root: Id<'id>, slot: u32) -> Option<Fun<'id>> {
     let set = match tree[root] {
         Node::Let(binds, _) => tree[binds].first()?.1,
@@ -211,92 +204,87 @@ pub(crate) fn defined<'id>(tree: &L0<'id, '_>, root: Id<'id>, slot: u32) -> Opti
 /// instruction to assemble a node from lowered subexpressions.
 enum Task<'c, 'gc> {
     Expr(&'c Core<'gc>),
-    /// Lists the call that was just lowered as a call of a module variable or an import. See [`Call`].
+    /// Records the most recently lowered call as targeting a module variable or import (see [`Call`]).
     Called(l0::Callee<'gc>),
     /// Introduces the bindings of a `let` expression into the active lexical scope for its body.
     Scope(&'c [(Var, Core<'gc>)]),
-    /// Brings one parameter of an optional lambda into scope.
+    /// Brings one optional-lambda parameter into scope.
     Bind(Var),
-    /// Builds the [`Node::OptionalLambda`] of an optional lambda. Runs after its defaults and body are lowered.
+    /// Assembles a [`Node::OptionalLambda`] after its defaults and body are lowered.
     Optional(&'c OptionalLambda<'gc>),
-    /// Ends the scope of one clause of a `case-lambda`. Runs after the clause's body is lowered.
+    /// Pops a `case-lambda` clause's parameters from scope after lowering its body.
     Clause(&'c Lambda<'gc>),
-    /// Builds the lambda of a `case-lambda`, with a clause for each clause. Runs after every clause's body is lowered.
+    /// Assembles a multi-clause [`Node::Lambda`] after all `case-lambda` clause bodies are lowered.
     Case(&'c CaseLambda<'gc>),
-    /// Builds the [`Node::KeywordApp`] of a call with keyword arguments. Runs after the callee and the arguments are lowered.
-    ///
-    /// The list has one entry per argument, in written order: the argument's keyword, or `None` for a positional argument.
+    /// Assembles a [`Node::KeywordApp`] from the lowered callee and arguments; entries give each argument's keyword or `None` for positional.
     Keyword(Vec<Option<Keyword<'gc>>>),
     Make(&'c Core<'gc>),
-    /// Lowers a part of a loop body that is in a place where a `Break` or a `Continue` can be. A part that ends with a value goes on as the [`Exit`] says. See the [module docs](self).
+    /// Lowers a statement-position expression where `Break`/`Continue` are valid, routing normal completion via [`Exit`].
     Tail(&'c Core<'gc>, Exit),
-    /// Lowers a `let` in such a place, one binding at a time. The fields are the bindings that are left, the body, and how the `let` goes on.
+    /// Lowers a `let` in statement position one binding at a time: `(remaining_binds, body, exit)`.
     Bindings(&'c [(Var, Core<'gc>)], &'c Core<'gc>, Exit),
-    /// Builds a `let` of one binding. Runs after the initial value and the rest of the `let` are lowered. The fields are the variable and its initial value as written.
+    /// Assembles a single-binding `let` after lowering its initializer and continuation.
     Bound(Var, &'c Core<'gc>),
-    /// Builds a join for the rest of a `let`. Runs after the initial value and the rest of the `let` are lowered. The initial value calls `join` where it ends with a value, and the join binds that value to `param`.
+    /// Wraps a `let` continuation into a join procedure `join(param)` called by the initializer on normal exit.
     Joined { join: Var, param: Var },
-    /// Makes the lowered value go on as the [`Exit`] says.
+    /// Routes the lowered value on top of `vals` through [`Exit`].
     Leave(Exit),
-    /// Builds the loop with this label. Runs after its body is lowered.
+    /// Wraps the lowered loop body into its `letrec` loop procedure and initial call.
     Looped(Var),
-    /// Ends the block with this label. Runs after its body is lowered. The body is the block's value.
+    /// Removes block `label` from active jump targets after lowering its body.
     Blocked(Var),
-    /// Hides the loops being lowered while a lambda inside one of them is lowered, if the field is `true`. Brings them back if it is `false`. A lambda runs in a frame of its own, so it cannot jump to a loop outside it.
+    /// Pushes (`true`) or restores (`false`) `loops` across a lambda boundary, since jumps cannot cross frames.
     Frame(bool),
-    /// Enters the body of a guard, if the field is `true`. Leaves it if it is `false`.
+    /// Increments (`true`) or decrements (`false`) the active guard nesting depth.
     Guarded(bool),
 }
 
-/// How a part of a loop body goes on when it ends with a value. A `Break` or a `Continue` in the part goes elsewhere.
+/// Continuation for normal completion of a statement-position expression inside a loop or block.
 #[derive(Clone, Copy)]
 enum Exit {
-    /// The value is the value of the enclosing expression.
+    /// Return the value to the enclosing expression.
     Return,
-    /// The value is passed to this join, a local procedure that holds the code after the part.
+    /// Pass the value to join procedure `Var`.
     Call(Var),
-    /// The value is dropped, and the loop with this label starts its next round.
+    /// Discard the value and start the next iteration of loop `Var`.
     Again(Var),
 }
 
-/// Returns the error for a jump to `label` at `span` that is in a place where it cannot be.
 fn jump<'gc>(label: Var, span: SyntaxSpan<'gc>) -> CompileError {
     CompileError::Jump { label, start: span.start(), end: span.end() }
 }
 
-/// Builds the error `kind` for the module-level name at `span`.
 fn global_error(kind: GlobalError, span: SyntaxSpan<'_>) -> CompileError {
     CompileError::Global { kind, start: span.start(), end: span.end() }
 }
 
 struct Lower<'t, 'id, 'gc> {
     mc: &'t Mutation<'gc>,
-    /// The whole expression being lowered. It is scanned once, the first time lowering needs a fresh variable.
+    /// Root expression, scanned lazily once if lowering needs to allocate fresh IDs.
     root: &'t Core<'gc>,
     scanned: bool,
     tree: &'t mut L0<'id, 'gc>,
     names: &'t mut Origins<'gc>,
-    /// The names of the module's variables, indexed by slot. A lambda that defines a variable takes its name from here.
+    /// Module variable names by slot, used to name unnamed lambdas stored in a slot.
     slot_names: Option<AnyVector<'gc>>,
-    /// The module context, if the expression is a top-level form of a module.
+    /// Module context when lowering a module's top-level form.
     unit: Option<&'t Unit<'t, 'gc>>,
     bound: HashSet<Var>,
     scope: HashSet<Var>,
     lambdas: HashSet<u32>,
     max_var: u32,
     max_lambda: u32,
-    /// The loops whose bodies are being lowered, by label. The value is how the loop itself goes on when it ends, which is where a `Break` of it goes.
+    /// Active loop and block labels mapped to their `Break` exit continuations.
     loops: HashMap<Var, Exit>,
-    /// The values of `loops` set aside while lambdas inside loops are lowered, innermost last. See [`Task::Frame`].
+    /// Saved `loops` maps across enclosing lambda boundaries (see [`Task::Frame`]).
     hidden: Vec<HashMap<Var, Exit>>,
-    /// The calls whose callees name a module variable or an import, in the order they were lowered.
+    /// Calls targeting a module variable or import, in lowering order.
     calls: Vec<Call<'id, 'gc>>,
-    /// The labels in `loops` that are blocks. A `Continue` cannot name them.
+    /// Labels in `loops` that are blocks (rejecting `Continue`).
     blocks: HashSet<Var>,
-    /// The number of guards whose bodies are being lowered.
+    /// Current dynamic guard nesting depth.
     guards: u32,
-    /// The number of guards around each join and loop. A call of one from inside more guards leaves the extra ones. See
-    /// [`Lower::outside`].
+    /// Guard depth at each join/loop binding; calls from deeper guards emit [`Node::Outside`] (see [`Lower::outside`]).
     depths: HashMap<Var, u32>,
 }
 
@@ -321,15 +309,14 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 };
                 return Ok(Some(Node::Intrinsic(Prim::Slot(op, *slot), self.tree.list([]))));
             }
-            // A loop or a block is a statement of its own body. Its value is used, so no jump inside it can leave an outer loop or block.
+            // Value-position loop/block: hide outer jump targets so jumps inside cannot escape into them.
             Core::Loop(..) | Core::Block(..) => {
                 self.statement(core, then);
                 return Ok(None);
             }
-            // A jump that is reached here is in a part that is evaluated for its value, or in no loop at all.
+            // Any jump reached in value position is invalid.
             Core::Break(label, _, span) | Core::Continue(label, span) => return Err(jump(*label, *span)),
-            // The body and the handler are lowered for their values. So a jump in either cannot leave the guard. The expander binds the
-            // guard's variable only in the handler, so the variable is in scope for both.
+            // Value-position guard: jumps cannot exit. `guard.var` is only referenced in `handler` by the expander.
             Core::Guard(guard) => {
                 self.reserve_var(guard.var)?;
                 self.scope.insert(guard.var);
@@ -536,8 +523,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 let (index, arms, other) = (parts[0], &parts[1..parts.len() - 1], parts[parts.len() - 1]);
                 Node::Switch(index, self.tree.list(arms.iter().copied()), other)
             }
-            // The guard catches into a variable of its own, and the handler binds the guard's variable to it. So the variable that
-            // the guard itself binds is never assigned, and a later pass never has to box it.
+            // Catch into a fresh immutable `raised` variable and rebind `guard.var` in the handler so `Node::Guard`'s variable is never mutated or boxed.
             Core::Guard(guard) => {
                 let [body, handler] = last(vals, 2)[..] else { unreachable!("a guard has two parts") };
                 self.scope.remove(&guard.var);
@@ -626,7 +612,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         })
     }
 
-    /// Names the lambda `init` after the variable `var` that it is bound to, if the lambda has no name of its own.
+    /// Assigns `var`'s name to `init` if `init` is an unnamed lambda.
     fn name_bound(&mut self, var: Var, init: &Core<'gc>) {
         let unnamed = match init {
             Core::Lambda(lambda) if lambda.name.is_none() => Some(lambda.id),
@@ -641,10 +627,9 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Starts lowering `core`, a part of a loop body in a place where a `Break` or a `Continue` can be. Pushes the tasks for it onto `then`, or its lowered node onto `vals`. See [`Task::Tail`].
+    /// Lowers a statement-position expression where `Break`/`Continue` are valid, routing normal completion via `exit`.
     fn tail<'c>(&mut self, core: &'c Core<'gc>, exit: Exit, vals: &mut Vec<Id<'id>>, then: &mut Vec<Task<'c, 'gc>>) -> Result<(), CompileError> {
         match core {
-            // The value of a `Break` goes on as the loop or block itself goes on.
             Core::Break(label, value, span) => {
                 let out = *self.loops.get(label).ok_or(jump(*label, *span))?;
                 then.push(Task::Tail(value, out));
@@ -684,12 +669,11 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             }
             Core::Loop(label, body) => {
                 self.reserve_var(*label)?;
-                // A `Break` of the loop goes where the loop itself goes when it ends.
                 self.loops.insert(*label, exit);
                 self.depths.insert(*label, self.guards);
                 then.extend([Task::Tail(body, Exit::Again(*label)), Task::Looped(*label)]);
             }
-            // The body goes on as the guard does. So a jump in it leaves the guard. The handler is outside the guard.
+            // Body runs inside the guard; jumps exit the guard, while the handler runs outside it.
             Core::Guard(guard) => {
                 self.reserve_var(guard.var)?;
                 self.scope.insert(guard.var);
@@ -700,16 +684,14 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         Ok(())
     }
 
-    /// Continues a `let` in a loop body with its next binding. See [`Task::Bindings`].
-    ///
-    /// The bindings are nested, one `let` each. That keeps their order, and it is the same program: every variable of the expression is bound once, so an initial value cannot refer to a variable of an earlier binding by accident.
+    /// Lowers a statement-position `let` sequentially as nested single bindings (safe because all `Var`s are unique).
     fn bindings<'c>(&mut self, binds: &'c [(Var, Core<'gc>)], body: &'c Core<'gc>, exit: Exit, then: &mut Vec<Task<'c, 'gc>>) {
         let Some(((var, init), rest)) = binds.split_first() else {
             then.push(Task::Tail(body, exit));
             return;
         };
         if self.jumps(init) {
-            // The initial value can hold a jump. The rest of the `let` becomes a join that the initial value calls where it ends with a value.
+            // Lift the remainder into a join procedure called on normal completion of `init`.
             let join = self.fresh_var();
             self.depths.insert(join, self.guards);
             then.extend([Task::Tail(init, Exit::Call(join)), Task::Bind(*var), Task::Bindings(rest, body, exit), Task::Joined { join, param: *var }]);
@@ -718,8 +700,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Starts lowering the block with label `label` and body `body`, in a place where it goes on as `exit` says. A `Break` of the block
-    /// goes on the same way.
+    /// Lowers a labeled [`Core::Block`] with exit continuation `exit`.
     fn block<'c>(&mut self, label: Var, body: &'c Core<'gc>, exit: Exit, then: &mut Vec<Task<'c, 'gc>>) -> Result<(), CompileError> {
         self.reserve_var(label)?;
         self.loops.insert(label, exit);
@@ -728,12 +709,12 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         Ok(())
     }
 
-    /// Returns whether `core` is a form that can hold a `Break` or a `Continue` as a statement. See [`Core::Loop`].
+    /// Returns whether `core` may contain a statement-position `Break` or `Continue`.
     fn jumps(&self, core: &Core<'_>) -> bool {
         matches!(core, Core::If(..) | Core::Switch(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_))
     }
 
-    /// Lowers `core`, a loop or a block whose value is used. The loops and blocks around it are hidden while it is lowered.
+    /// Lowers a value-position loop or block while hiding enclosing loop/block targets.
     fn statement<'c>(&mut self, core: &'c Core<'gc>, then: &mut Vec<Task<'c, 'gc>>) {
         if self.loops.is_empty() {
             then.push(Task::Tail(core, Exit::Return));
@@ -742,7 +723,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Returns the node that makes the lowered `value` go on as `exit` says.
+    /// Routes lowered `value` through `exit`.
     fn leave(&mut self, exit: Exit, value: Id<'id>) -> Id<'id> {
         match exit {
             Exit::Return => value,
@@ -761,7 +742,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Returns a call of the loop procedure with label `label`, which starts the next round of the loop.
+    /// Emits a zero-argument tail call to loop procedure `label`.
     fn again(&mut self, label: Var) -> Id<'id> {
         let callee = self.tree.add(Node::Ref(label));
         let args = self.tree.list([]);
@@ -769,8 +750,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         self.outside(label, call)
     }
 
-    /// Returns `call`, a call of the join or loop `var`. If guards are around the call that are not around `var`, the
-    /// call leaves them: it is put in an [`Node::Outside`].
+    /// Wraps `call` to join/loop `var` in [`Node::Outside`] if the current guard depth exceeds `var`'s depth.
     fn outside(&mut self, var: Var, call: Id<'id>) -> Id<'id> {
         let left = self.guards - self.depths.get(&var).copied().unwrap_or(self.guards);
         if left == 0 {
@@ -780,7 +760,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Returns a lambda with the parameters `params` and the lowered `body`. It is the code of a loop or of a join.
+    /// Creates a synthetic [`Node::Lambda`] for a loop or join procedure.
     fn procedure_of(&mut self, params: crate::ir::l0::Span<'id, Var>, body: Id<'id>) -> Id<'id> {
         let id = self.fresh_lambda();
         let fun = self.tree.lambda(id, Clause { params, optional: 0, rest: None, body });
@@ -792,12 +772,12 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     }
 
 
-    /// Returns the module-level binding of `name`. Returns an unbound-name error located at `span` if the module has no such binding.
+    /// Resolves module-level binding `name`, returning an unbound error at `span` if missing.
     fn global(&self, name: Value<'gc>, span: SyntaxSpan<'gc>) -> Result<Binding<'gc>, CompileError> {
         self.unit.and_then(|unit| unit.binding(name)).ok_or_else(|| global_error(GlobalError::Unbound, span))
     }
 
-    /// Returns what `function`, the callee expression of a call, names, if it names a variable of this module or an import.
+    /// Identifies the module variable or import targeted by call callee `function`, if statically known.
     fn named(&self, function: &Core<'gc>) -> Result<Option<l0::Callee<'gc>>, CompileError> {
         Ok(match function {
             Core::Ref(Place::Slot { slot, .. }) => Some(l0::Callee::Variable(*slot)),
@@ -840,7 +820,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Builds the lambda of `case` from the lowered bodies of its clauses. It is one function with a clause for each clause.
+    /// Assembles a multi-clause [`Node::Lambda`] from `case` and its lowered clause bodies.
     fn case(&mut self, case: &CaseLambda<'gc>, vals: &mut Vec<Id<'id>>) -> Id<'id> {
         let bodies = vals.split_off(vals.len() - case.clauses.len());
         let mut clauses = Vec::with_capacity(bodies.len());
@@ -977,8 +957,8 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         id
     }
 
-    /// Returns the site of code at `at`, inside code at `site`. A position whose source is a string is a line of the file of an
-    /// inlined call. Its site is part of the inlined call that `site` is part of.
+    /// Records `at` as a source site. Positions backed by a string (inlined template lines) inherit
+    /// the enclosing `site`'s inlined-call chain.
     fn site(&mut self, at: Position<'gc>, site: u32) -> u32 {
         if SyntaxSource::of(at.source).is_some() {
             return self.names.sites.add(at);
@@ -1008,7 +988,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     }
 }
 
-/// Builds the node for a reference to `import`. The node is a constant if the exporting module never assigns the variable, and a read of the variable otherwise.
+/// Builds an `L0` node for `import`: a constant quote for immutable exports, or a `module-ref` intrinsic for mutable ones.
 pub(crate) fn import_node<'id, 'gc>(mc: &Mutation<'gc>, tree: &mut L0<'id, 'gc>, import: Import<'gc>) -> Result<Node<'id, 'gc>, CompileError> {
     let reference = import.reference(mc).map_err(CompileError::Import)?;
     Ok(match &reference {

@@ -33,6 +33,7 @@ use ragwort_types::table::{Shape, Table, Tables};
 use ragwort_vm_core::objects::{StructType, StructTypeFields};
 use ragwort_intrinsics::Run;
 use ragwort_vm_core::{Fuel, CoreIntrinsic, Request, structs};
+use ragwort_vm_core::kind::{Kind, Kinds};
 
 use crate::ir::{Origins, Supply};
 use crate::module::Unit;
@@ -105,6 +106,7 @@ pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, r
         known_made: HashMap::default(),
         known_structs: HashMap::default(),
         known_tables: HashMap::default(),
+        known_kinds: HashMap::default(),
         unit,
         derived: HashMap::default(),
         slot_derived: HashMap::default(),
@@ -281,16 +283,16 @@ struct Cp0<'m, 't, 's, 'd, 'gc> {
     /// Unassigned variables bound to `(cons a b)` where `a` and `b` are constants or unassigned variables.
     /// Because pairs are immutable, car and cdr accesses throughout the variable's scope resolve directly to `a` and `b`.
     known_pairs: HashMap<Var, [Node<'d, 'gc>; 2]>,
-    /// Unassigned variables bound to a call of an intrinsic operation that makes an object, where each argument is a constant or an
-    /// unassigned variable. Rules see these variables as the call. See [`ragwort_vm_core::Traits::CONSTRUCTS`].
+    /// Unassigned variables bound to a constructing intrinsic call (see [`ragwort_vm_core::Traits::CONSTRUCTS`]) with copyable arguments, exposed to simplification rules.
     known_made: HashMap<Var, (ragwort_vm_core::simplify::Callee, Vec<Node<'d, 'gc>>)>,
     /// Unassigned variables bound to `(make-struct 'type part ...)` where each field is a constant or unassigned variable.
     /// Immutable field reads on these variables resolve directly to the corresponding field value throughout their scope.
     known_structs: HashMap<Var, (Gc<'gc, StructType>, Vec<Node<'d, 'gc>>)>,
-    /// Unassigned variables bound to `(table-freeze! (make-shaped-table shape part ...))` where each part is a constant or unassigned variable.
-    /// The table never changes, so reads of it resolve to the parts throughout the variable's scope. See [`Cp0::frozen_rules`].
+    /// Unassigned variables bound to `(type-of x)`, mapping to unassigned variable `x` (see [`Cp0::kind_named`]).
+    known_kinds: HashMap<Var, Var>,
+    /// Unassigned variables bound to `(table-freeze! (make-shaped-table shape part ...))` with copyable parts (see [`Cp0::frozen_rules`]).
     known_tables: HashMap<Var, (Value<'gc>, Vec<Node<'d, 'gc>>)>,
-    /// The module context of the form being optimized, if it has one.
+    /// Enclosing module context, if any.
     unit: Option<&'t Unit<'t, 'gc>>,
     /// Struct type facts inferred for unassigned variables (e.g. established via type predicates or successful field reads).
     /// Because values are immutable, these facts hold indefinitely along dominated control-flow paths.
@@ -560,7 +562,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.vals.push(made);
     }
 
-    /// Records that the body of the lambda `lambda`, rooted at `body` in the source table, takes the place of the call at `site`. Errors raised in the body then report the lambda as an inlined call. A lambda without a name is not recorded.
+    /// Attaches an inlined-call scope for named `lambda` at call `site` to all nodes in `body` (in `src`).
     fn inlined_src(&mut self, lambda: u32, body: Id<'s>, site: u32) {
         let Some(name) = self.names.get(lambda).name else { return };
         let inlined = self.names.sites.inline(name, site);
@@ -571,7 +573,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Does the same as [`Cp0::inlined_src`] for a body that is already in the output table.
+    /// Like [`Cp0::inlined_src`] for a `body` already in `out`.
     fn inlined_out(&mut self, lambda: u32, body: Id<'d>, site: u32) {
         let Some(name) = self.names.get(lambda).name else { return };
         let inlined = self.names.sites.inline(name, site);
@@ -669,6 +671,110 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
+    /// Rewrites `eq?`/`eqv?`/`equal?` or `memq`/`memv`/`member` tests against `(type-of x)` into
+    /// direct kind predicates (only valid in boolean test position since `member` returns a sublist):
+    ///
+    /// ```text
+    /// (let ((t (type-of x))) (if (eq? t 'pair) ...))            =>   (if (pair? x) ...)
+    /// (let ((t (type-of x))) (if (member t '(pair null)) ...))  =>   (if (kind-in? x <pair and null>) ...)
+    /// ```
+    fn kind_named(&mut self, intrinsic: CoreIntrinsic, args: Span<'d, Id<'d>>) -> Option<Id<'d>> {
+        let mc = self.mc;
+        let &[first, second] = &self.out[args] else { return None };
+        let (name, constant, listed) = match (intrinsic, self.out[first], self.out[second]) {
+            (CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal, _, Node::Quote(constant)) => (first, constant, false),
+            (CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal, Node::Quote(constant), _) => (second, constant, false),
+            (CoreIntrinsic::Memq | CoreIntrinsic::Memv | CoreIntrinsic::Member, _, Node::Quote(list)) => (first, list, true),
+            _ => return None,
+        };
+        // The name is a variable bound to `(type-of x)`, or that call itself with a variable.
+        let subject = match self.out[name] {
+            Node::Ref(var) => *self.known_kinds.get(&var)?,
+            Node::Intrinsic(Prim::Core(CoreIntrinsic::TypeOf), named) => match self.out[named] {
+                [named] => match self.out[named] {
+                    Node::Ref(subject) if !self.assigned.contains(&subject) => subject,
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let mut kinds = Kinds::NONE;
+        if listed {
+            let pairs = ragwort_types::pair::Pairs::new(mc);
+            pairs.list_len(constant)?;
+            for element in pairs.elements(constant) {
+                kinds = kinds.or(kind_named_by(mc, element));
+            }
+        } else {
+            kinds = kind_named_by(mc, constant);
+        }
+        if kinds.is_empty() {
+            return Some(self.truth(false));
+        }
+        let reference = self.out.add(Node::Ref(subject));
+        match kinds.predicate() {
+            Some(predicate) => Some(self.opt_intrinsic(Prim::Core(predicate), vec![reference])),
+            None => {
+                let set = self.quote(Value::fixnum(kinds.bits())?);
+                Some(self.make(Prim::Core(CoreIntrinsic::IsKindIn), vec![reference, set]))
+            }
+        }
+    }
+
+    /// Collapses an `or`-chain (`(let ((t a)) (if t t b))`) of kind predicates on the same unassigned
+    /// variable into a single predicate or `kind-in?` bitmask check:
+    ///
+    /// ```text
+    /// (or (null? x) (pair? x))   =>   (kind-in? x <null and pair>)
+    /// ```
+    fn kinds_joined(&mut self, test: Id<'d>) -> Option<Id<'d>> {
+        let mut subject = None;
+        let mut kinds = Kinds::NONE;
+        let mut at = test;
+        loop {
+            let (single, rest) = match self.out[at] {
+                Node::Let(binds, body) => {
+                    let &[Bind::Val(temp, first)] = &self.out[binds] else { return None };
+                    let Node::If(tested, then, other) = self.out[body] else { return None };
+                    let same = matches!((self.out[tested], self.out[then]), (Node::Ref(tested), Node::Ref(then)) if tested == temp && then == temp);
+                    if !same {
+                        return None;
+                    }
+                    (first, Some(other))
+                }
+                _ => (at, None),
+            };
+            let Node::Intrinsic(Prim::Core(intrinsic), args) = self.out[single] else { return None };
+            let (value, tested) = match (intrinsic, &self.out[args]) {
+                (CoreIntrinsic::IsKindIn, &[value, set]) => {
+                    let Node::Quote(set) = self.out[set] else { return None };
+                    (value, Kinds::from_bits(set.as_fixnum()?)?)
+                }
+                (predicate, &[value]) => (value, Kinds::tested_by(predicate)?),
+                _ => return None,
+            };
+            let Node::Ref(var) = self.out[value] else { return None };
+            if self.assigned.contains(&var) || subject.is_some_and(|subject| subject != var) {
+                return None;
+            }
+            subject = Some(var);
+            kinds = kinds.or(tested);
+            match rest {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        let reference = self.out.add(Node::Ref(subject?));
+        match kinds.predicate() {
+            Some(predicate) => Some(self.opt_intrinsic(Prim::Core(predicate), vec![reference])),
+            None => {
+                let set = self.quote(Value::fixnum(kinds.bits())?);
+                Some(self.make(Prim::Core(CoreIntrinsic::IsKindIn), vec![reference, set]))
+            }
+        }
+    }
+
     /// Constructs an `If` node from optimized test and branches, eliminating the condition if both branches evaluate to the same constant or variable.
     fn branches(&mut self, test: Id<'d>, consequent: Id<'d>, other: Id<'d>) -> Id<'d> {
         let same = match (self.out[consequent], self.out[other]) {
@@ -689,6 +795,20 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let mut after = Vec::new();
         loop {
             let node = self.out[test];
+            // A comparison of the name of a value's kind with names is a test of the kind. Only its truth matters in a test.
+            if let Node::Intrinsic(Prim::Core(intrinsic), args) = node
+                && let Some(kind_test) = self.kind_named(intrinsic, args)
+            {
+                test = kind_test;
+                continue;
+            }
+            // An `or` of tests of the kind of one variable is one test of the kind.
+            if let Node::Let(..) = node
+                && let Some(kind_test) = self.kinds_joined(test)
+            {
+                test = kind_test;
+                continue;
+            }
             match node {
                 // Constant condition folding: `(if <false-const> then other) -> other` and `(if <truthy-const> then other) -> then`.
                 Node::Quote(value) => {
@@ -846,6 +966,22 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// Records the optimized binding `var = init` in the innermost `let` frame and registers any newly learned value facts.
     fn bound(&mut self, var: Var, mut init: Id<'d>) {
         if !self.assigned.contains(&var) {
+            if let Node::Intrinsic(Prim::Core(CoreIntrinsic::TypeOf), args) = self.out[init]
+                && let &[subject] = &self.out[args]
+            {
+                // The value whose kind is named becomes a variable, so that a test of the name can test the value itself.
+                let named = match self.out[subject] {
+                    Node::Ref(named) if !self.assigned.contains(&named) => named,
+                    _ => {
+                        let part = self.supply.fresh_var();
+                        self.frame().kept.push(Bind::Val(part, subject));
+                        let reference = self.out.add(Node::Ref(part));
+                        init = self.make(Prim::Core(CoreIntrinsic::TypeOf), vec![reference]);
+                        part
+                    }
+                };
+                self.known_kinds.insert(var, named);
+            }
             if let Some((kind, args)) = self.out.made_struct(self.mc, init) {
                 // Ensures each struct field argument is a named variable or constant so subsequent field reads resolve cleanly; complex field expressions are bound to fresh variables.
                 let mut args = self.out[args].to_vec();
@@ -1142,12 +1278,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         then.extend(wraps.into_iter().rev());
     }
 
-    /// Optimizes `(receive consumer producer)` when the producer is a lambda with no parameters and the end of its body has a known form.
-    ///
-    /// - If the body is `(values e ...)`, the consumer is called on the values directly: `(consumer e ...)`. A body that returns exactly one value is handled the same way, with that value as the only argument.
-    /// - A body that is a call `(f a ...)` becomes `(receive consumer f a ...)`, which calls `f` without creating the producer.
-    ///
-    /// Bindings and effects around the end of the body move outside the new expression. The consumer must be a lambda, a variable or a constant, so that evaluating it later is not observable.
+    /// Simplifies `(receive consumer producer)` when `consumer` is pure and `producer` is a nullary
+    /// lambda whose body ends in `(values e ...)` or a single-value expression (calling `consumer`
+    /// directly), or in `(f a ...)` (rewriting to `(receive consumer f a ...)`). Leading `Let`/`Seq`
+    /// wrappers float outside.
     fn receive(&mut self, args: Vec<Id<'d>>) -> Id<'d> {
         let prim = Prim::Request(Request::Receive);
         let direct = match *args.as_slice() {
@@ -1279,12 +1413,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.out.add(Node::Intrinsic(prim, args))
     }
 
-    /// Joins each run of neighbouring constant parts of a `string-interpolate` call into one string, as the call would at run time.
-    /// Returns the string if every part is constant, a new call if a run was joined, and `None` if nothing changed. `args` are the
-    /// printer and the parts.
-    ///
-    /// A string part always joins. Another constant joins only if its text can't change before the code runs, and the call has a
-    /// printer of its own. See [`Cp0::joins`].
+    /// Folds adjacent compile-time-printable parts of `string-interpolate` (see [`Cp0::joins`]).
+    /// Returns a single string constant if all parts fold, a shortened call if any run folded, or `None` if unchanged.
     fn interpolated(&mut self, args: &[Id<'d>]) -> Option<Id<'d>> {
         let (&first, parts) = args.split_first()?;
         let Node::Quote(printer) = self.out[first] else { return None };
@@ -1340,9 +1470,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Returns whether `part` of a `string-interpolate` call with `printer` can be written at compile time. A string can always. A number,
-    /// character, boolean, symbol or keyword can if `printer` is a printer. A `#f` printer stands for the arena's printer at run time,
-    /// which can differ from the one at compile time. Any other value, such as a list, can change before the code runs.
+    /// Returns `true` if `part` can be formatted at compile time: strings always; immutable atomic
+    /// literals only when `printer` is explicit (`#f` uses the runtime arena printer).
     fn joins(&self, printer: Value<'gc>, part: Id<'d>) -> bool {
         let Node::Quote(value) = self.out[part] else { return false };
         if Strings::new(self.mc).string(value).is_some() {
@@ -1771,9 +1900,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         })
     }
 
-    /// Returns the type that the value of `expr` was made as, if it is known exactly. It is known for a struct that a constructor call
-    /// makes, and for a variable bound to one. A value known to be an instance of a sealed type without variants has that type too.
-    /// Any other type fact allows a subtype, which can declare a field of the same name.
+    /// Returns the exact concrete struct type of `expr` (from a constructor call, bound constructor,
+    /// or sealed variantless type). Other type facts allow subtypes that could shadow field names.
     fn exact_type(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
         let mc = self.mc;
         let subject = self.subject(expr);
@@ -1945,14 +2073,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         unit.defines_frozen_table(slot, shape, constants);
     }
 
-    /// Returns what is known of the frozen table that `expr` evaluates to, if `expr` is one of these:
-    /// - a constant table that is frozen. That includes an external table that programs cannot modify: its host promises that it never
-    ///   changes. See [`ragwort_types::table`];
-    /// - an unassigned variable bound to a frozen table literal, as recorded in [`Cp0::known_tables`];
-    /// - a read of a module variable that an earlier form defined as a frozen table of constants. Only an unchecked read counts, so a read that
-    ///   would raise an unbound-variable error keeps that error.
-    ///
-    /// Evaluating such an expression has no effect, so a rule can drop it.
+    /// Resolves `expr` to a statically known frozen table (effect-free, so rules may drop `expr`):
+    /// a frozen constant/external table (see [`ragwort_types::table`]), a variable in
+    /// [`Cp0::known_tables`], or an unchecked `SlotOp::Load` of a module-level frozen table constant.
     fn frozen(&self, expr: Id<'d>) -> Option<Frozen<'d, 'gc>> {
         match self.out[expr] {
             Node::Quote(value) => {
@@ -1986,13 +2109,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Folds a read of a frozen table whose entries are known. See [`Cp0::frozen`] for when they are.
-    ///
-    /// A frozen table never changes again, so the read has the same answer each time:
-    /// - `(table-ref t 'k default)` is the value of `k`, or `default` if the table has no such key. The default is still evaluated;
-    /// - `(table-has? t 'k)` is `#t` or `#f`;
-    /// - `(table-length t)` is the number of entries;
-    /// - `(table-frozen? t)` is `#t`.
+    /// Folds `table-ref`, `table-has?`, `table-length`, and `table-frozen?` on statically known
+    /// frozen tables (see [`Cp0::frozen`]), preserving evaluation of `table-ref`'s `default` argument.
     fn frozen_rules(&mut self, intrinsic: CoreIntrinsic, args: &[Id<'d>]) -> Option<Id<'d>> {
         if !matches!(intrinsic, CoreIntrinsic::TableRef | CoreIntrinsic::TableHas | CoreIntrinsic::TableLength | CoreIntrinsic::IsTableFrozen) {
             return None;
@@ -2121,9 +2239,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 }
 
-/// Counts AST nodes in `expr` to determine if it is small enough for inlining, short-circuiting as soon as the accumulated size exceeds [`MAX_INLINE_SIZE`].
-/// Returns whether `clause` is small enough to be cloned at a call that runs it: its parameters are never assigned, and its body is
-/// [`small`].
+/// Returns `true` if `clause` is eligible for cloning (unassigned parameters and body within [`MAX_INLINE_SIZE`] via [`small`]).
 fn small_clause<'x>(tree: &L2<'x, '_>, assigned: &HashSet<Var>, clause: Clause<'x>) -> bool {
     let mut size = 0;
     let params_unassigned = !tree[clause.params].iter().chain(&clause.rest).any(|param| assigned.contains(param));
@@ -2167,4 +2283,18 @@ struct UseStats {
     total: usize,
     valid_calls: usize,
     call_arity: usize,
+}
+
+/// Returns the [`Kinds`] bitset for an interned `type-of` symbol name, or empty otherwise.
+fn kind_named_by<'gc>(mc: &Mutation<'gc>, constant: Value<'gc>) -> Kinds {
+    let Some(symbol) = Symbol::of(constant).filter(|symbol| symbol.is_interned(mc)) else { return Kinds::NONE };
+    let strings = Strings::new(mc);
+    // No kind has a long name. A long name is not copied.
+    if ragwort_types::string::byte_len(&strings, symbol.name(mc)) > 32 {
+        return Kinds::NONE;
+    }
+    match Kind::named(&ragwort_types::string::to_string(&strings, symbol.name(mc))) {
+        Some(kind) => Kinds::of(kind),
+        None => Kinds::NONE,
+    }
 }

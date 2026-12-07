@@ -12,19 +12,15 @@
 //! position. In contrast, intrinsics and memory reads cannot capture continuations; in tail position, they
 //! are lowered into an instruction followed by an explicit [`End::Return`].
 //!
-//! A chain of tests of one value against constants, as in `(if (eq? x 0) a (if (eq? x 1) b (if (memv x '(2 3)) c d)))`, becomes
-//! one [`End::Switch`]. The VM then jumps by a table to the arm. A chain of fewer than [`MIN_ARMS`] keys stays a chain of branches.
-//! See [`Builder::chain`]. A switch node always becomes an [`End::Switch`].
+//! Chains of constant or type-kind tests on a single variable (at least [`MIN_ARMS`] keys; see
+//! [`Builder::chain`]) and explicit switch nodes lower into [`End::Switch`] jump tables.
 //!
-//! A guard becomes blocks of its own. The block before it ends with [`End::Guard`], which goes on to the first block of the body.
-//! Every block that the body's code is in is marked with the guard (see [`BlockData::guard`]). The handler is a block that only the
-//! block before the guard goes to. It starts with [`Inst::Caught`], which receives the raised value. The VM goes there when a raise
-//! in the body is caught. So the handler can read only values made before the guard, and the register allocator keeps those values
-//! in place across the whole body.
-//!
-//! A variable that is bound outside the body and assigned in it has a *home* there: a value made by [`Inst::Pin`] before the guard.
-//! Each assignment in the body also writes the new value to the home with [`Inst::Store`]. The handler reads the variable from the
-//! home, so it sees the value that the variable had at the raise.
+//! Guards lower into dedicated blocks: the predecessor terminates with [`End::Guard`] targeting the
+//! body entry and the handler block. Body blocks record their enclosing guard in [`BlockData::guard`].
+//! The handler starts with [`Inst::Caught`] and is reachable only from the guard entry, so the
+//! register allocator preserves pre-guard values across the entire body. Outer variables mutated
+//! inside the body are pinned to a shared home via [`Inst::Pin`] before the guard, updated via
+//! [`Inst::Store`] on each assignment, and read from that home in the handler.
 
 use std::fmt;
 use std::iter;
@@ -41,6 +37,7 @@ use crate::ir::l4::{Bind, Fun, Id, JoinCode, L4, Node, Span};
 use crate::ir::{UpvalSource, VarRef};
 use crate::{CompileError, Prim, SlotOp, Var};
 use ragwort_vm_core::CoreIntrinsic;
+use ragwort_vm_core::kind::{Kind, Kinds};
 
 #[cfg(test)]
 #[path = "tests/l5.rs"]
@@ -178,17 +175,16 @@ pub(crate) enum End<'a, 'gc> {
     Guard { body: Block, handler: Block },
 }
 
-/// How an [`End::Switch`] picks a target for its index.
+/// Dispatch strategy for [`End::Switch`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Keys<'a, 'gc> {
-    /// The fixnum `low + i` picks target `i`.
+    /// Dense fixnum range: `low + i` selects `targets[i]`.
     From(i16),
-    /// The value `keys[i]` picks target `i`. The keys are fixnums, characters, symbols, keywords and strings. If `equal` is set, a string
-    /// picks the target of a string key with its characters, as `equal?` compares them. Otherwise only the key itself picks it. The
-    /// index is compared with each key in turn.
+    /// Linear scan over `keys` (fixnums, chars, symbols, keywords, strings); `equal` enables
+    /// value-based string comparison (`equal?`/`member`).
     Of { keys: Vec<'a, Value<'gc>>, equal: bool },
-    /// Picks the targets as [`Keys::Of`] does, by looking the index up in a table of the keys. If `equal` is not set, each string key
-    /// is an interned string.
+    /// Hash-table dispatch over `keys` (same semantics as [`Keys::Of`]; string keys must be
+    /// interned when `!equal`).
     Table { keys: Vec<'a, Value<'gc>>, equal: bool },
 }
 
@@ -329,8 +325,8 @@ pub(crate) fn lower<'a, 'id, 'gc>(arena: &'a Arena, mc: &Mutation<'gc>, tree: &L
     }
 }
 
-/// The clauses of a procedure that [`lower`] is lowering: the clause being lowered, and the functions of the later clauses lowered so far,
-/// last clause first.
+/// State for lowering a multi-clause procedure in [`lower`] (clauses lowered last-to-first so the
+/// first clause can list later clause indices in `more`).
 struct Clauses<'id> {
     fun: Fun<'id>,
     upvalues: u32,
@@ -338,14 +334,14 @@ struct Clauses<'id> {
     more: std::vec::Vec<u32>,
 }
 
-/// Returns the builder of the clause of `clauses` that is lowered next.
+/// Constructs a [`Builder`] for the next clause in `clauses`.
 fn clause_builder<'a, 't, 'id, 'gc>(arena: &'a Arena, mc: &'t Mutation<'gc>, tree: &'t L4<'id, 'gc>, clauses: &Clauses<'id>) -> Builder<'a, 't, 'id, 'gc> {
     let clause = tree[tree[clauses.fun].clauses][clauses.clause];
     let formals = Formals { params: &tree[clause.params], optional: clause.optional, rest: clause.rest };
     Builder::new(arena, mc, tree, Some(tree[clauses.fun].id), formals, clauses.upvalues, clause.body)
 }
 
-/// Returns the function of a procedure without clauses, which has lambda ID `id`. Its body returns `#<void>`, but no call runs it.
+/// Builds a stub [`Function`] for a zero-clause `case-lambda` (rejects all calls; body is unreachable).
 fn refusing<'a, 'gc>(arena: &'a Arena, id: u32) -> Function<'a, 'gc> {
     let (this, void) = (Val(0), Val(1));
     let mut insts = arena.vec();
@@ -499,29 +495,32 @@ enum Task<'a, 'id, 'gc> {
     Closures { funs: std::vec::Vec<Fun<'id>>, dsts: Vec<'a, Val>, codes: Vec<'a, Code<'a>>, captures: Option<Vec<'a, Captured>> },
 }
 
-/// The least number of keys in a chain that [`Builder::chain`] makes a switch of. With fewer, the branches cost less than the switch.
+/// Minimum distinct keys required for [`Builder::chain`] to emit a switch instead of branches.
 const MIN_ARMS: usize = 3;
 
-/// The most constants that one `memv` test of a chain may hold. A longer list ends the chain.
+/// Minimum kind-test arms required for [`Builder::kind_chain`] to emit a switch.
+/// Benchmarks show switches (~135 insns) break even with branch chains around 4 arms (172 vs 132 avg insns).
+const MIN_KIND_ARMS: usize = 4;
+
+/// Maximum constant list length in a single `memv`/`memq`/`member` test before stopping chain collection.
 const MAX_LISTED: usize = 256;
 
-/// The most keys of a switch that compares its index with each key, as [`Keys::Of`] does. A switch with more keys looks its index up
-/// in a table, as [`Keys::Table`] does.
+/// Maximum keys for linear-scan [`Keys::Of`] before switching to hash-table [`Keys::Table`].
 const MAX_SCANNED: usize = 8;
 
-/// The most keys of a switch of [`Keys::Of`]. A chain with more keys that cannot be a [`Keys::Table`] stays branches.
+/// Maximum keys supported by [`Keys::Of`] when [`Keys::Table`] cannot be used.
 const MAX_KEYS: usize = 255;
 
-/// A chain of tests of one value against constants, found by [`Builder::chain`].
+/// Switch candidate extracted by [`Builder::chain`] or [`Builder::kind_chain`].
 struct Chain<'id, 'gc> {
-    /// The arm of each test, in order.
     arms: std::vec::Vec<Id<'id>>,
-    /// Each constant that a test holds for, and the position in `arms` of the first test that holds for it.
+    /// `(constant_key, first_matching_arm_index)` pairs.
     keys: std::vec::Vec<(Value<'gc>, usize)>,
-    /// Whether the tests compare strings by their characters, as `equal?` does. `None` while no key is a string.
+    /// String comparison mode (`Some(true)` for `equal?`/`member`, `Some(false)` for `eq?`/`eqv?`, `None` if no string keys).
     equal: Option<bool>,
-    /// The arm that runs when no test holds.
     default: Id<'id>,
+    /// `true` for a type-kind switch ([`Builder::kind_chain`]), where `keys` are fixnum kind indices.
+    kinds: bool,
 }
 
 /// Returns the first fixnum and the size of a table for `keys`, if they are fixnums that fill at least half of it. The first fixnum
@@ -715,13 +714,29 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 }
                 Task::Else { x: value_a, end_a, env_a, vars } => self.meet(value_a, end_a, &env_a, &vars),
                 Task::Switch { chain, ctx } => {
-                    let Some(index) = self.ret else { continue };
+                    let Some(mut index) = self.ret else { continue };
+                    // A chain of tests of the kind switches on the number of the value's kind.
+                    if chain.kinds {
+                        let mut args = arena.vec();
+                        args.push(index);
+                        index = self.def(|dst| Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::KindIndex), args, spread: false });
+                    }
                     let mut arms = std::vec::Vec::with_capacity(chain.arms.len());
                     for &arm in &chain.arms {
                         arms.push((arm, self.block(arena.vec())));
                     }
                     let default = (chain.default, self.block(arena.vec()));
-                    let (keys, targets) = match dense(&chain.keys) {
+                    // The table of a chain of tests of the kind starts at kind 0 and ends at the last kind that a test holds for.
+                    let filled = if chain.kinds {
+                        let mut size = 0;
+                        for &(key, _) in &chain.keys {
+                            size = size.max(key.as_fixnum().and_then(|key| usize::try_from(key).ok()).map_or(0, |key| key + 1));
+                        }
+                        Some((0, size))
+                    } else {
+                        dense(&chain.keys)
+                    };
+                    let (keys, targets) = match filled {
                         Some((low, size)) => {
                             let mut targets = arena.vec_of(default.1, size);
                             for &(key, arm) in &chain.keys {
@@ -887,25 +902,14 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         codes.push(Code { function, captures: captures.take().expect("captured before its code was lowered") });
     }
 
-    /// Returns the chain of tests that starts at the `if` expression `expr`, if it is one, and the reference to the value that it tests.
-    ///
-    /// A chain is a nest of `if` expressions, each in the `else` arm of the one before. The test of each is `(eq? x k)`, `(eqv? x k)`
-    /// or `(equal? x k)`, or `(memq x '(k ...))`, `(memv x '(k ...))` or `(member x '(k ...))`. Each `k` is a fixnum, a character, a
-    /// symbol, a keyword or a string. `x` is the same reference in every test. Such a test holds exactly when `x` is one of its
-    /// constants, so a switch on `x` picks the same arm. Nothing runs between the tests, so `x` does not change. A constant that an
-    /// earlier test holds for is left out of a later test, because the earlier test picks it. A test that holds for no constant left
-    /// ends the chain.
-    ///
-    /// For each constant but a string, the three comparisons agree: `x` is that constant. A string is compared by its characters by
-    /// `equal?` and `member`, and is only itself for the others. So the tests of strings must all compare in the same way. A test that
-    /// compares them in the other way ends the chain.
-    ///
-    /// The chain must test [`MIN_ARMS`] constants. They must be fixnums that fill at least half of a table, at most [`MAX_KEYS`]
-    /// constants, or constants that a table can look up. See [`Builder::tabled`].
+    /// Extracts a switchable `if`-else chain testing a single variable against constant keys
+    /// (`eq?`/`eqv?`/`equal?` or `memq`/`memv`/`member` over fixnums, chars, symbols, keywords, or
+    /// strings). Requires at least [`MIN_ARMS`] distinct keys, consistent string comparison mode,
+    /// and a valid dispatch encoding (dense fixnum table, <= [`MAX_KEYS`], or [`Builder::tabled`]).
     fn chain(&self, expr: Id<'id>) -> Option<(Id<'id>, Chain<'id, 'gc>)> {
         let tree = self.tree;
         let mut value = None;
-        let mut chain = Chain { arms: std::vec::Vec::new(), keys: std::vec::Vec::new(), equal: None, default: expr };
+        let mut chain = Chain { arms: std::vec::Vec::new(), keys: std::vec::Vec::new(), equal: None, default: expr, kinds: false };
         let mut constants = std::vec::Vec::new();
         while let Node::If(test, then, other) = tree[chain.default] {
             constants.clear();
@@ -950,8 +954,93 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         Some((value?, chain))
     }
 
-    /// Returns whether a table of `keys` can pick the targets of a switch, as [`Keys::Table`] does. A table compares strings by their
-    /// characters. So if `equal` is not set, each string key must be an interned string: no other string is then that key.
+    /// Extracts a switchable `if`-else chain of type-kind tests on a single variable (at least
+    /// [`MIN_KIND_ARMS`] arms; see [`Kinds::tested_by`]). Stops at non-kind tests, another variable,
+    /// or redundant tests that cover no remaining kinds.
+    fn kind_chain(&self, expr: Id<'id>) -> Option<(Id<'id>, Chain<'id, 'gc>)> {
+        let tree = self.tree;
+        let mut value = None;
+        let mut chain = Chain { arms: std::vec::Vec::new(), keys: std::vec::Vec::new(), equal: None, default: expr, kinds: true };
+        let mut taken = Kinds::NONE;
+        while let Node::If(test, then, other) = tree[chain.default] {
+            let Some((reference, kinds)) = self.kind_test(test) else { break };
+            let other_value = value.is_some_and(|value| !matches!((tree[value], tree[reference]), (Node::Ref(first), Node::Ref(second)) if first == second));
+            let fresh = kinds.without(taken);
+            if other_value || fresh.is_empty() {
+                break;
+            }
+            let arm = chain.arms.len();
+            for &kind in Kind::ALL {
+                if fresh.has(kind) {
+                    chain.keys.push((Value::fixnum(i64::from(kind.number())).expect("the number of a kind is a fixnum"), arm));
+                }
+            }
+            taken = taken.or(kinds);
+            value = Some(reference);
+            chain.arms.push(then);
+            chain.default = other;
+        }
+        if chain.arms.len() < MIN_KIND_ARMS {
+            return None;
+        }
+        Some((value?, chain))
+    }
+
+    /// Extracts `(tested_var, matching_kinds)` from a kind predicate ([`Kinds::tested_by`]),
+    /// `kind-in?`, `not` of either, or an `or` (`(if a #t b)`) of such tests on one variable.
+    fn kind_test(&self, test: Id<'id>) -> Option<(Id<'id>, Kinds)> {
+        let tree = self.tree;
+        let mut found: Option<(Id<'id>, Kinds)> = None;
+        let mut at = test;
+        loop {
+            let (single, rest) = match tree[at] {
+                Node::If(first, then, other) if matches!(tree[then], Node::Quote(Value::TRUE)) => (first, Some(other)),
+                _ => (at, None),
+            };
+            let (reference, kinds) = self.one_kind_test(single)?;
+            found = match found {
+                None => Some((reference, kinds)),
+                Some((seen, all)) => {
+                    if !matches!((tree[seen], tree[reference]), (Node::Ref(first), Node::Ref(second)) if first == second) {
+                        return None;
+                    }
+                    Some((seen, all.or(kinds)))
+                }
+            };
+            match rest {
+                Some(next) => at = next,
+                None => return found,
+            }
+        }
+    }
+
+    /// Returns the reference and the kinds of one test of [`Builder::kind_test`] that is no `or`.
+    fn one_kind_test(&self, test: Id<'id>) -> Option<(Id<'id>, Kinds)> {
+        let tree = self.tree;
+        let Node::Intrinsic(Prim::Core(intrinsic), args) = tree[test] else { return None };
+        match (intrinsic, &tree[args]) {
+            (CoreIntrinsic::Not, &[inner]) => {
+                let Node::Intrinsic(Prim::Core(negated), _) = tree[inner] else { return None };
+                if negated == CoreIntrinsic::Not {
+                    return None;
+                }
+                let (reference, kinds) = self.one_kind_test(inner)?;
+                Some((reference, kinds.not()))
+            }
+            (CoreIntrinsic::IsKindIn, &[value, set]) => {
+                let (Node::Ref(_), Node::Quote(set)) = (tree[value], tree[set]) else { return None };
+                Some((value, Kinds::from_bits(set.as_fixnum()?)?))
+            }
+            (predicate, &[value]) => {
+                let Node::Ref(_) = tree[value] else { return None };
+                Some((value, Kinds::tested_by(predicate)?))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `keys` can use hash-table dispatch ([`Keys::Table`]): requires all string
+    /// keys to be interned when `!equal` (since tables hash strings by value).
     fn tabled(&self, keys: &[Value<'gc>], equal: bool) -> bool {
         if equal {
             return true;
@@ -1016,10 +1105,10 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                     let key = i64::try_from(position).ok().and_then(Value::fixnum).expect("an arm's position is a fixnum");
                     keys.push((key, position));
                 }
-                self.todo.push(Task::Switch { chain: Chain { arms, keys, equal: None, default: other }, ctx });
+                self.todo.push(Task::Switch { chain: Chain { arms, keys, equal: None, default: other, kinds: false }, ctx });
                 self.todo.push(Task::Expr(index, Ctx::Value));
             }
-            (Node::If(test, then, other), _) => match self.chain(expr) {
+            (Node::If(test, then, other), _) => match self.kind_chain(expr).or_else(|| self.chain(expr)) {
                 Some((value, chain)) => {
                     self.todo.push(Task::Switch { chain, ctx });
                     self.todo.push(Task::Expr(value, Ctx::Value));
@@ -1109,9 +1198,9 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         Ok(())
     }
 
-    /// Lowers the call of an [`Node::Outside`], which leaves the innermost `guards` guards. A jump goes to a join placed outside
-    /// them, so it leaves them by itself. Any other call is made in a new block of the guard around the outermost guard it leaves, in
-    /// that guard's context. The callee and the arguments are evaluated before that block, in the guards.
+    /// Lowers a [`Node::Outside`] call exiting `guards` enclosing guards: jumps target joins already
+    /// outside; other calls evaluate callee and arguments inside the guards, then branch to a new
+    /// block in the outer guard's context to make the call.
     fn outside(&mut self, guards: u32, call: Id<'id>) -> Result<(), CompileError> {
         match self.tree[call] {
             Node::Jump(id, args) => self.jump(id, args),

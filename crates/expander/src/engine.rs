@@ -18,126 +18,116 @@ use crate::table::{Ambiguous, Table};
 use crate::tree::{self, Stx, Tree, View};
 use crate::{ExpandError, ExpandErrorKind};
 
-/// The total fuel that all macro transformers of a load share. The limit stops a transformer
-/// that would otherwise run forever.
+/// Shared execution fuel budget for all macro transformers during a load, preventing infinite loops.
 pub const MACRO_FUEL: u64 = 1 << 26;
 
-/// Identifies a binding. It is the key of `Engine::binding_values`, the cache of the binding values that
-/// identifiers' syntax objects carry.
+/// Cache key for `Engine::binding_values`, identifying a binding carried by identifier syntax objects.
 ///
-/// `Own(kind, number)` is a binding that exists only in this load. The kinds are:
-/// - 0: a local variable. The number is its `Var` number.
-/// - 1: a macro. The number is the index of its transformer in `Engine::macros`.
-/// - 2: a `syntax-case` pattern variable. The number is the `Var` number of the local that holds its match.
-///
-/// `Named(module, name)` is a binding of a module. It holds the raw bits of two values:
-/// - For a variable or a macro that the module being expanded binds by name, the module's name and the identifier's name.
-/// - For a variable or a macro that the output of a macro defined at the top level, the module's name and the binding's slot as a fixnum. The module does not bind it by name.
-/// - For an import, the exporting module and the name that the module itself uses for the binding.
-/// - For an identifier with no binding, the name of the module being expanded and the identifier's name.
+/// - `Own(kind, id)` — binding local to this load:
+///   - `0`: local variable (`Var` index)
+///   - `1`: macro (index into `Engine::macros`)
+///   - `2`: `syntax-case` pattern variable (`Var` index of its match local)
+/// - `Named(module_bits, key_bits)` — module-level binding (raw `Value` bits):
+///   - named module variable/macro or unbound identifier: `(module_name, symbol)`
+///   - macro-introduced top-level variable/macro (unnamed): `(module_name, slot_fixnum)`
+///   - import: `(exporting_module, exporter_internal_name)`
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Stamp {
     Own(u8, u32),
     Named(u64, u64),
 }
 
-/// What an identifier refers to. `K` is the front end's type of keywords.
+/// Resolution target of an identifier; `K` is the front end's keyword type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Binding<'gc, K> {
     Keyword(K),
-    /// A core form. See [`crate::forms`].
+    /// Core form (see [`crate::forms`]).
     Core(CoreForm),
     Local(Var),
-    /// A variable of the module being expanded: its slot.
+    /// Module variable slot in the module being expanded.
     Slot(u32),
-    /// An import from a required module. Code cannot assign it.
+    /// Immutable import from a required module.
     Import(Import<'gc>),
-    /// No binding.
+    /// Unbound identifier.
     Free,
-    /// A macro defined in this load: the index of its transformer.
+    /// Macro defined in this load (index into `Engine::macros`).
     Macro(u32),
-    /// A pattern variable of `syntax-case`. Only a `syntax` template can refer to it. `var` is the local that holds
-    /// its match. `depth` is the number of ellipses that the variable is under. The match is a list nested `depth` levels deep.
+    /// `syntax-case` pattern variable (valid only in `syntax` templates), holding its match local `var`
+    /// and ellipsis nesting `depth`.
     Pattern { var: Var, depth: u32 },
 }
 
-/// What a lookup of an identifier found.
+/// Internal lookup result before resolving cross-file macros into `Engine::macros`.
 pub(crate) enum Found<'gc, K> {
     Bound(Binding<'gc, K>),
-    /// A macro that the module binds by name, and that this load has no binding for: a file of the module in another language defined it. The number is the slot that
-    /// holds its transformer.
+    /// Macro defined in another file of this module (slot holding its transformer).
     ModuleMacro(u32),
 }
 
-/// The state of one expansion. `K` is the front end's type of keywords.
+/// Per-load macro expansion state; `K` is the front end's keyword type.
 pub struct Engine<'a, 'gc, K> {
     pub mc: &'a Mutation<'gc>,
     pub strings: Strings<'a, 'gc>,
     pub symbols: Symbols<'gc>,
     pub tree: Tree<'a, 'gc>,
     keywords: Map<u64, K>,
-    /// The keywords for `...` and `_` in patterns and templates, if the language has them.
+    /// Language keywords for `...` and `_` in patterns and templates, if any.
     ellipsis: Option<K>,
     underscore: Option<K>,
-    /// The core forms, keyed by the raw bits of the name's symbol.
+    /// Core forms keyed by symbol bits.
     core_names: Map<u64, CoreForm>,
-    /// The intrinsics and the requests, keyed by the raw bits of the name's symbol. The table is filled when the first primitive is expanded.
+    /// Core intrinsics and requests keyed by symbol bits, populated lazily on first primitive lookup.
     prims: Map<u64, Prim>,
-    /// The labels of loops, each with the scope set of the name that it is bound to. Loop names are apart from the names of variables.
+    /// Loop labels paired with their binding scope sets (separate namespace from variables).
     labels: Table<(Var, Set)>,
-    /// The scopes of the lambda bodies. A `break` or `continue` cannot leave a lambda. See [`Engine::label`].
+    /// Scopes introduced by lambda bodies, preventing `break`/`continue` from crossing lambdas (see [`Engine::label`]).
     lambda_scopes: Map<Scope, ()>,
-    /// The warnings found so far.
     pub warnings: Vec<Warning<'gc>>,
-    /// The builder of the module being expanded. An identifier that has no binding in `bindings` and
-    /// lacks the `BASE` scope is looked up in it by name.
+    /// Builder for the module being expanded; fallback for identifiers absent from `bindings` and lacking `BASE`.
     pub module: ModuleBuilder<'gc>,
-    /// The exports of the base module, keyed by the raw bits of the name's symbol. They are the base bindings: an identifier with the `BASE` scope refers to one of them.
+    /// Base module exports keyed by symbol bits, resolved by identifiers carrying `BASE`.
     base_cells: Map<u64, Import<'gc>>,
-    /// The bindings made in this load.
+    /// Lexical and top-level bindings created during this load.
     bindings: Table<Binding<'gc, K>>,
     pub top: Set,
     pub base: Set,
     pub internal: Set,
     core: Set,
-    /// The tag of the module's language. See [`ragwort_front::module::Export::transformer`].
+    /// Language tag for macro compatibility (see [`ragwort_front::module::Export::transformer`]).
     language: u8,
-    /// The transformers of the load's macros, and of the macros of other modules that the load has used.
+    /// Transformer closures for local, cross-file, and imported macros used during this load.
     pub macros: Vec<Value<'gc>>,
-    /// For each entry of `macros`, where the macro is bound by name: a module or a module's name, and the macro's name in that module. `None` for a macro
-    /// that no module binds by name.
+    /// Parallel to `macros`: `(module_or_name, macro_name_or_slot)` for module-bound macros, or `None` for local macros.
     pub(crate) macro_names: Vec<Option<(Value<'gc>, Value<'gc>)>>,
-    /// For each entry of `macros` that a top-level form of this load defines: the bindings of the module that the macro's quoted syntax refers to. It is empty for every other entry.
+    /// Parallel to `macros`: module bindings referenced by quoted syntax inside each top-level macro transformer.
     pub(crate) macro_refs: Vec<Vec<Value<'gc>>>,
-    /// The index in `macros` of each macro of another module that the load has used, keyed by the raw bits of the module and the slot of the transformer.
+    /// Cache mapping `(module_bits, slot)` to `macros` index for imported macros.
     imported: Map<(u64, u32), u32>,
-    /// The index in `macros` of each macro that the load has used from a file of the module in another language, keyed by the slot of the transformer.
+    /// Cache mapping `slot` to `macros` index for macros defined in other files of this module.
     shared: Map<u32, u32>,
-    /// Whether the syntax being converted to syntax objects is quoted: it is part of the code, such as a template. See [`Engine::quote`].
+    /// True while converting quoted syntax (e.g. templates) into syntax objects (see [`Engine::quote`]).
     pub(crate) quoting: bool,
-    /// The bindings of the module that quoted syntax refers to, collected since the last transformer started: names, and the slots of bindings without a name as fixnums.
+    /// Module bindings (symbol names or slot fixnums) referenced by quoted syntax since the last transformer started.
     pub(crate) quoted: Vec<Value<'gc>>,
-    /// Whether the expression being expanded is the transformer of a macro defined at the top level.
+    /// True while expanding a top-level macro transformer expression.
     pub(crate) in_transformer: bool,
-    /// The runner of the machine that runs the transformers. It is created when the first transformer runs, and reused for the later
-    /// ones. Its machine has the intrinsic groups of the module's machine.
+    /// Lazily created VM runner reused across all macro transformers in this load.
     pub runner: Option<Box<dyn Runner>>,
-    /// Makes [`Engine::runner`].
+    /// Factory for [`Engine::runner`].
     pub make_runner: MakeRunner,
-    /// The fuel that the machine gets when it is created. All transformers of the load share it.
+    /// Shared fuel budget passed when creating [`Engine::runner`].
     pub fuel: u64,
-    /// Maps the raw bits of each syntax object created from the tree to the node it was created from.
+    /// Maps syntax object bits back to their source `Stx` node in `tree`.
     pub unwrapped: Map<u64, Stx>,
-    /// Cache of syntax metadata, keyed by scope set and a tag for the syntax kind.
+    /// Cache of `SyntaxMeta` keyed by `(scope_set, kind_tag)`.
     pub metas: Map<(Set, usize), SyntaxMeta<'gc>>,
-    /// Cache of the binding value for each binding that the syntax object of an identifier has referred to. See [`Stamp`].
+    /// Cache of runtime binding values carried by identifier syntax objects (see [`Stamp`]).
     pub binding_values: Map<Stamp, Value<'gc>>,
-    /// Cache of the syntax context for each scope set.
+    /// Cache of `SyntaxContext` per scope set.
     pub contexts: Map<Set, SyntaxContext<'gc>>,
-    /// Maps each scope of this load to the `SyntaxScope` object that represents it in syntax objects.
-    /// The base module's object represents the `BASE` scope, in every load.
+    /// Maps load scopes to `SyntaxScope` objects (`BASE` maps to the base module object).
     pub scope_objects: Map<Scope, SyntaxScope<'gc>>,
-    /// The inverse of `scope_objects`, keyed by the raw bits of the scope object.
+    /// Inverse of `scope_objects`, keyed by `SyntaxScope` bits.
     pub scope_numbers: Map<u64, Scope>,
 }
 
@@ -145,12 +135,12 @@ fn key<'gc>(symbol: Symbol<'gc>, mc: &Mutation<'gc>) -> u64 {
     symbol.value(mc).to_bits()
 }
 
-/// Returns the name that the module of `import` itself uses for the imported binding.
+/// Returns the defining module's internal name for `import`.
 pub(crate) fn internal_name<'gc>(mc: &Mutation<'gc>, import: Import<'gc>) -> Value<'gc> {
     AnyVector::of(import.module.names(mc)).and_then(|names| names.get(mc, import.export.slot as usize)).unwrap_or(Value::FALSE)
 }
 
-/// The state of an [`Engine`] before a top-level form is expanded. See [`Engine::mark`].
+/// Snapshot of [`Engine`] state before expanding a top-level form (see [`Engine::mark`]).
 pub struct Mark {
     tree: tree::Mark,
     bindings: u32,
@@ -158,22 +148,21 @@ pub struct Mark {
     macros: usize,
 }
 
-/// The binding values of the names that a module's syntax refers to, with what each name turned out to be bound to. [`Engine::seal`] creates it once the
-/// module's forms are expanded.
+/// Pending binding-value patches produced by [`Engine::seal`] once all forms are expanded.
 pub struct Sealed<'gc> {
     patches: Vec<(Vector<'gc>, Patch<'gc>)>,
 }
 
 enum Patch<'gc> {
-    /// The module itself binds the name.
+    /// Bound by the module being built.
     Own,
-    /// The name is an import: the exporting module, and the name that the module uses for the binding.
+    /// Imported: `(exporting_module, exporter_internal_name)`.
     Import(Value<'gc>, Value<'gc>),
 }
 
 impl<'gc> Sealed<'gc> {
-    /// Completes the binding values, now that `module` is finished. Each value then names the module that binds the name, so another module that uses
-    /// one of this module's macros can find the binding.
+    /// Replaces placeholder module-name entries in cached binding values with the finalized `module`
+    /// (or the exporting module for imports) so downstream modules using this module's macros can resolve them.
     pub fn patch(self, mc: &Mutation<'gc>, module: Gc<'gc, Module>) {
         for (binding, patch) in self.patches {
             let (bound_in, name) = match patch {
@@ -189,14 +178,12 @@ impl<'gc> Sealed<'gc> {
 }
 
 impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
-    /// Creates the state for expanding the module that `module` builds.
+    /// Creates an expansion engine for `module`.
     ///
-    /// - `keywords` are the names of the language's keywords. `ellipsis` and `underscore` are the keywords for `...` and `_` in
-    ///   patterns and templates, if the language has them.
-    /// - `base` is the language's base module, if it has one. Its exports are the base bindings, which an identifier with the `BASE`
-    ///   scope refers to. The module must have run. Without a base module, such an identifier refers only to a keyword.
-    /// - `language` is the tag of the module's language. A module can use only the macros of its own language.
-    /// - `make_runner` makes the machine that runs the module's transformers.
+    /// - `keywords`: Language keywords, with optional `ellipsis` (`...`) and `underscore` (`_`) markers.
+    /// - `base`: Pre-initialized base module whose exports back the `BASE` scope (`None` leaves only keywords).
+    /// - `language`: Language tag; a module can only invoke macros with the same tag.
+    /// - `make_runner`: Factory for the VM runner that executes macro transformers.
     #[allow(clippy::too_many_arguments)]
     pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, module: ModuleBuilder<'gc>, keywords: &[(&str, K)], ellipsis: Option<K>, underscore: Option<K>, base: Option<Gc<'gc, Module>>, language: u8, make_runner: MakeRunner) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
@@ -305,16 +292,15 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         ExpandError { kind: kind.into(), start: span.start(), end: span.end() }
     }
 
-    /// Returns a mark of the state before a top-level form is expanded. Pass it to [`Engine::roll_back`] once the form is lowered.
+    /// Snapshots expansion state before expanding a top-level form; pass to [`Engine::roll_back`] after lowering.
     pub fn mark(&self) -> Mark {
         Mark { tree: self.tree.mark(), bindings: self.bindings.mark(), labels: self.labels.mark(), macros: self.macros.len() }
     }
 
-    /// Removes what the expansion of a form made since `mark`: its nodes, scope sets, local bindings, labels and local macros, and the
-    /// cached values that refer to them. Each form's expansion state is then freed before the next form is expanded.
+    /// Reclaims per-form nodes, scope sets, local bindings, labels, local macros, and caches allocated since `mark`.
     ///
-    /// Nothing made since the mark may be used afterwards. So every definition of the module must be declared before the mark.
-    /// Fresh scopes are not reused, so tables keyed by scope stay valid.
+    /// All module-level definitions must be declared before `mark`. Fresh scope IDs are never reused,
+    /// so scope-keyed tables remain valid.
     pub fn roll_back(&mut self, mark: &Mark) {
         let scopes = &mark.tree.scopes;
         self.bindings.roll_back(&mut self.tree.scopes, mark.bindings);
@@ -442,7 +428,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.error(kind, stx)
     }
 
-    /// Returns `error`. If `error` has an empty span, as an out-of-memory error has, the result has the span of `stx` instead.
+    /// Returns `error`, substituting `stx`'s span if `error` has an empty span (e.g. out-of-memory).
     pub fn placed(&self, error: ExpandError, stx: Stx) -> ExpandError {
         if error.start == error.end {
             self.error(error.kind, stx)
@@ -451,7 +437,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         }
     }
 
-    /// Returns the binding that the identifier `id` refers to. An import of a macro is returned as the macro.
+    /// Resolves identifier `id` to its [`Binding`], loading imported or cross-file macros into `self.macros`.
     pub fn resolve(&mut self, id: Stx) -> Result<Binding<'gc, K>, ExpandError> {
         let symbol = self.tree.symbol(id).expect("only identifiers resolve");
         let set = self.tree.scopes_of(id)?;
@@ -463,7 +449,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         }
     }
 
-    /// Returns the index in `macros` of the macro named `symbol` that another file of the module defines. `slot` holds its transformer, and `at` is the identifier that refers to it.
+    /// Registers a macro defined in another file of this module (`slot`) in `self.macros` and returns its index.
     fn module_macro(&mut self, symbol: Symbol<'gc>, slot: u32, at: Stx) -> Result<u32, ExpandError> {
         if let Some(&macro_index) = self.shared.get(&slot) {
             return Ok(macro_index);
@@ -472,7 +458,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         if language != self.language {
             return Err(self.error(ExpandErrorKind::Language, at));
         }
-        // The module binds the macro by name, or keeps it by its slot.
+        // Key by symbol if bound by name, or by slot fixnum for anonymous/hygienic macros.
         let name = symbol.value(self.mc);
         let bound_as = if self.module.macro_named(name) == Some(slot) {
             name
@@ -488,15 +474,13 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(macro_index)
     }
 
-    /// Returns whether the identifier `id` was read from the module's own source, or made by one of the module's own macros. Any other
-    /// identifier does not refer to the module's bindings by its name.
+    /// Returns whether `id` carries `TOP` (originated from this module's source or its own macros).
     pub fn is_own(&mut self, id: Stx) -> Result<bool, ExpandError> {
         let set = self.tree.scopes_of(id)?;
         Ok(self.tree.scopes.contains(set, TOP))
     }
 
-    /// Returns the origin of the identifier `id`, whose scope set is `set`, if a macro of another module introduced `id`. Such an identifier lacks the
-    /// `TOP` scope, which everything read from the module's own source has.
+    /// Returns the foreign-macro origin of `id` if it lacks `TOP` (introduced by another module's macro).
     pub fn origin(&self, id: Stx, set: Set) -> Option<Value<'gc>> {
         if self.tree.scopes.contains(set, TOP) {
             None
@@ -505,7 +489,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         }
     }
 
-    /// Returns the index in `macros` of the transformer of `import`, an import of a macro. `at` is the identifier that refers to the macro.
+    /// Registers an imported macro transformer in `self.macros` and returns its index.
     fn imported_macro(&mut self, import: Import<'gc>, at: Stx) -> Result<u32, ExpandError> {
         let mc = self.mc;
         let imported_key = (Value::object(mc, import.module).to_bits(), import.export.slot);
@@ -533,8 +517,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(macro_index)
     }
 
-    /// Binds the identifier `id` to the macro with index `macro_index`, which the top-level form with index `form` defines. If `id` was read
-    /// from the module's source, the module binds the macro by name, and can provide it. Otherwise a macro's output defined the macro, and the module keeps it by its slot.
+    /// Binds `id` to macro `macro_index` at top-level `form`. Source-level identifiers are registered by
+    /// name (exportable); macro-introduced ones are registered privately by slot.
     pub fn bind_macro(&mut self, id: Stx, macro_index: u32, form: u32) -> Result<(), ExpandError> {
         self.bind(id, Binding::Macro(macro_index))?;
         let name = self.tree.symbol(id).expect("only identifiers are bound").value(self.mc);
@@ -548,17 +532,17 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             self.macro_names[macro_index as usize] = Some((self.module.name(), Value::fixnum(i64::from(slot)).expect("slots are fixnums")));
             slot
         };
-        // The module keeps the transformer only if another module can reach the macro. It then also keeps what the macro's output refers to.
+        // Forward quoted-syntax references so `ModuleBuilder::finish` retains them if this macro is reachable.
         let refers_to = std::mem::take(&mut self.macro_refs[macro_index as usize]);
         self.module.macro_refers(slot, refers_to);
         Ok(())
     }
 
-    /// Returns what the identifier named `symbol` refers to in the module of its origin. `origin` is the binding value that a macro of that module gave the identifier.
+    /// Resolves `symbol` using the `origin` binding value attached by a foreign or cross-file macro.
     fn resolve_origin(&self, symbol: Symbol<'gc>, origin: Value<'gc>) -> Found<'gc, K> {
         let mc = self.mc;
         let name_key = key(symbol, mc);
-        // A symbol is the binding value of a keyword, and a fixnum is the one of a core form.
+        // Symbols encode keywords; fixnums encode `CoreForm` indices.
         if Symbol::of(origin).is_some() {
             return Found::Bound(self.keywords.get(&name_key).map_or(Binding::Free, |&keyword| Binding::Keyword(keyword)));
         }
@@ -569,7 +553,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         let named = AnyVector::of(origin).filter(|vector| vector.len(mc) == 2);
         let Some((bound_in, key)) = named.and_then(|vector| Some((vector.get(mc, 0)?, vector.get(mc, 1)?))) else { return Found::Bound(Binding::Free) };
         let slot = key.as_fixnum().and_then(|slot| u32::try_from(slot).ok());
-        // The macro is of a file of this module in another language. The module is not finished, so its builder has the binding.
+        // Cross-file macro from this module (not yet finalized): resolve via `self.module`.
         if bound_in == self.module.name() {
             let found = match (slot, Symbol::of(key)) {
                 (Some(slot), _) => Some(slot),
@@ -586,7 +570,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         }
         let Some(module) = bound_in.downcast::<Module>(mc) else { return Found::Bound(Binding::Free) };
         let Some(interface) = module::interface(mc, module) else { return Found::Bound(Binding::Free) };
-        // The module binds a name, or it keeps a binding that a macro's output defined by its slot.
+        // Look up by internal name for named bindings, or by slot for macro-introduced hidden bindings.
         let found = match (Symbol::of(key), slot) {
             (Some(name), _) => interface.internal(&chars(&self.strings, name.name(mc)).collect::<String>()),
             (None, Some(slot)) => interface.hidden(slot),
@@ -598,7 +582,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         })
     }
 
-    /// Finds what an identifier named `symbol` with the scope set `set` refers to. `origin` is the identifier's origin, if it has one. See [`Engine::origin`].
+    /// Resolves `(symbol, set, origin)` against local bindings, foreign origins, core/base scopes, and module bindings.
     pub(crate) fn find(&self, symbol: Symbol<'gc>, set: Set, origin: Option<Value<'gc>>) -> Result<Found<'gc, K>, Ambiguous> {
         let name_key = key(symbol, self.mc);
         if let Some(binding) = self.bindings.resolve(&self.tree.scopes, name_key, set)? {
@@ -706,12 +690,12 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(self.tree.id(symbol, self.base, span)?)
     }
 
-    /// Collects the binding values of the module's own names, and tells the module's builder which bindings the syntax quoted in the module's code refers to. Call it after every
-    /// form of the module is expanded, and before the module's builder is finished. Then pass the finished module to [`Sealed::patch`].
+    /// Records bindings referenced by quoted syntax on `self.module` and collects pending binding-value patches.
+    /// Call after all forms are expanded and before [`ModuleBuilder::finish`], then apply [`Sealed::patch`].
     pub fn seal(&mut self) -> Sealed<'gc> {
         let mc = self.mc;
         let own = self.module.name().to_bits();
-        // What is left in `quoted` was quoted outside the transformer of a top-level macro. Code can pass such syntax to another module.
+        // Remaining entries in `quoted` came from runtime quoted syntax, which can escape to other modules.
         for key in std::mem::take(&mut self.quoted) {
             match key.as_fixnum().and_then(|slot| u32::try_from(slot).ok()) {
                 Some(slot) => self.module.refer_slot(slot),
@@ -738,7 +722,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Sealed { patches }
     }
 
-    /// Finishes the module and returns it. Call it after every form of the module is compiled.
+    /// Seals binding references, finalizes the module, and patches cached binding values.
     pub fn finish(mut self) -> Result<Gc<'gc, Module>, OutOfMemory> {
         let sealed = self.seal();
         let module = self.module.finish(self.mc)?;
@@ -746,30 +730,28 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(module)
     }
 
-    /// Creates an identifier that refers to the core form `form`, in a module of any language. It has the span of `at`.
+    /// Creates a `CORE`-scoped identifier for `form` with the span of `at`.
     pub fn core_form_id(&mut self, form: CoreForm, at: Stx) -> Result<Stx, ExpandError> {
         self.core_id(form.name(), at)
     }
 
-    /// Creates an identifier named `name` with only the `CORE` scope and the span of `at`. No binding of the module or of a language
-    /// shadows it. If `name` is the internal name of a core form, the identifier refers to that form. Use [`Engine::core_form_id`] for that.
+    /// Creates a `CORE`-scoped identifier named `name` with the span of `at` (unshadowable by module or language bindings).
+    /// Prefer [`Engine::core_form_id`] for known core forms.
     pub fn core_id(&mut self, name: &str, at: Stx) -> Result<Stx, ExpandError> {
         let symbol = self.symbol(name)?;
         let span = self.tree.span(at);
         Ok(self.tree.id(symbol, self.core, span)?)
     }
 
-    /// Binds the loop name `id` to `label`.
+    /// Binds loop label identifier `id` to `label`.
     pub fn bind_label(&mut self, id: Stx, label: Var) -> Result<(), ExpandError> {
         let symbol = self.tree.symbol(id).expect("only identifiers name loops");
         let set = self.tree.scopes_of(id)?;
         Ok(self.labels.bind(&mut self.tree.scopes, key(symbol, self.mc), set, (label, set))?)
     }
 
-    /// Returns the label of the loop that the identifier `id` names, or `None` if no loop of that name is around `id`.
-    ///
-    /// Fails with [`ExpandErrorKind::LabelInLambda`] if a lambda inside the loop is around `id`. A jump cannot leave a procedure. The body
-    /// of such a lambda has a scope that the loop's name lacks. See [`Engine::lambda_scope`].
+    /// Resolves loop label `id`, returning `None` if unbound or [`ExpandErrorKind::LabelInLambda`]
+    /// if a lambda scope lies between the loop and `id` (see [`Engine::lambda_scope`]).
     pub fn label(&mut self, id: Stx) -> Result<Option<Var>, ExpandError> {
         let symbol = self.tree.symbol(id).expect("only identifiers name loops");
         let set = self.tree.scopes_of(id)?;
@@ -782,15 +764,14 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(Some(label))
     }
 
-    /// Returns a fresh scope for the parameters and the body of a lambda. A `break` or `continue` inside the body cannot name a loop
-    /// outside it. See [`Engine::label`].
+    /// Allocates a fresh lambda scope that blocks `break`/`continue` to enclosing loops (see [`Engine::label`]).
     pub fn lambda_scope(&mut self) -> Result<Scope, OutOfMemory> {
         let scope = self.tree.scopes.fresh()?;
         self.lambda_scopes.insert(scope, ());
         Ok(scope)
     }
 
-    /// Returns the intrinsic or the request that the identifier `id` names.
+    /// Resolves `id` to a core intrinsic or request, if it names one.
     pub fn primitive(&mut self, id: Stx) -> Result<Option<Prim>, ExpandError> {
         if self.prims.is_empty() {
             for &intrinsic in CoreIntrinsic::ALL {
@@ -804,8 +785,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(self.prims.get(&key(symbol, self.mc)).copied())
     }
 
-    /// Creates an identifier for the form named `name` that only the expander generates, with the span of `at`. A
-    /// program cannot write such an identifier: `struct-ref` in a program is an unbound variable.
+    /// Creates an expander-internal identifier (`INTERNAL` scope) with `at`'s span, unreachable from user source.
     pub fn internal(&mut self, name: &str, at: Stx) -> Result<Stx, ExpandError> {
         let symbol = self.symbol(name)?;
         let span = self.tree.span(at);

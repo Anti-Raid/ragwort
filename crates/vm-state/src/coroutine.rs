@@ -3,17 +3,15 @@
 //! Coroutines maintain independent continuation marks, prompts, and metacontinuations, preserving
 //! delimited context across yields.
 //!
-//! A switch between coroutines moves the VM stack to the other task's segment. The task that switches
-//! away is parked. It records the frame and the instruction where it resumes, and its frames stay in
-//! place on its segment. When values are returned to it, it resumes there, and nothing is copied or
-//! allocated. Its frames are saved to its continuation chain only if something else happens to the
-//! task first, such as an error raised into it. See `ragwort_vm::machine::Outer::park`.
+//! Switching coroutines moves the VM stack to the target task's segment and parks the previous task
+//! in place, recording its resume frame and instruction without copying or allocating. Parked frames
+//! are only reified into the continuation chain if an error or compaction needs to inspect them
+//! (see `ragwort_vm::machine::Outer::park`).
 //!
-//! Suspended coroutines require no stack headroom beyond their live frames. When a coroutine suspends
-//! and another task runs, if its underlying segment is not referenced by any continuation, its live
-//! frames are compacted into a tightly-sized segment and the original segment is recycled as the
-//! active task's spare segment. A few suspended coroutines keep their segment, so coroutines that run
-//! in turn switch without any frame copying. See [`idle`].
+//! Suspended coroutines do not need stack headroom beyond their live frames. Unreferenced segments
+//! are compacted into tightly-sized segments and recycled as the active task's spare segment, while
+//! a bounded idle list retains recent segments so alternating coroutines switch without copying
+//! (see [`idle`]).
 //!
 //! The machine's root task is also structured as a coroutine; yielding from the root task suspends the
 //! machine and returns control to the host.
@@ -32,35 +30,31 @@ use crate::Fault;
 /// segments.
 pub const FIRST_SEGMENT: usize = WINDOW + 64;
 
-/// The number of suspended coroutines of a machine that keep the stack segment they ran on, unless the embedder sets another number
-/// with `ragwort_vm::Machine::set_idle_coroutines`. See [`idle`].
+/// Default number of suspended coroutines that retain their stack segment, overridable via
+/// `ragwort_vm::Machine::set_idle_coroutines`. See [`idle`].
 pub const IDLE: usize = 4;
 
 pub const PENDING: u32 = 0;
 pub const RUNNING: u32 = 1;
 pub const DEAD: u32 = 2;
 pub const FAILED: u32 = 3;
-/// The state of a coroutine while `co/close` or `co/reset` runs its `after` winders. It counts as running everywhere, except that it cannot yield.
+/// Coroutine running its `after` winders during `co/close` or `co/reset`; treated as running except it cannot yield.
 pub const CLOSING: u32 = 4;
 
-/// The maximum number of frame slots below the parked frame that a parked task leaves live on its
-/// stack. See `ragwort_vm::machine::Outer::park`.
+/// Maximum live frame slots below the parked frame left on a parked task's stack.
+/// See `ragwort_vm::machine::Outer::park`.
 pub const PARKED: usize = WINDOW;
 
-/// Flag bit in a task's `park_base`, above the register number. It is set for a task parked by
-/// `co/try-resume`.
+/// Flag bit in `park_base` (above the register number) set when parked by `co/try-resume`.
 ///
-/// Such a task has a guard record on its chain. The record was pushed after the task parked, so it is
-/// above the parked frames. Values returned to the task pass through the record first. The parked
-/// frames are never saved to the chain, because the guard catches every value raised into the task.
+/// A `co/try-resume` task has a guard record pushed above its parked frames, so returned values pass
+/// through the guard first and the parked frames are never reified on raise.
 pub const TRIED: u32 = 1 << 8;
 
-/// The bits of a task's `state_bits` that hold its state.
+/// Bitmask for a task's state within `state_bits`.
 const STATE: u64 = 0xff;
 
-/// The shift of the idle-list position in a task's `state_bits`. Positions count from 1. Position 0 means that the task is not in an idle list.
-///
-/// The position has 56 bits. An idle list is an arena vector, and arena indexes are 32 bits, so every position fits.
+/// Bit shift of the 1-based idle-list position in `state_bits` (0 means unlisted; 56 bits suffice for 32-bit arena indices).
 const POSITION: u32 = 8;
 
 /// Returns the state of `task`: [`PENDING`], [`RUNNING`], [`DEAD`], [`FAILED`] or [`CLOSING`].
@@ -75,7 +69,7 @@ pub fn set_state<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, state: u32) {
     task.set_state_bits(mc, task.state_bits(mc) & !STATE | u64::from(state));
 }
 
-/// Returns the position of `task` in an idle list, counting from 1, or 0 if it is in none.
+/// Returns `task`'s 1-based idle-list position, or 0 if unlisted.
 #[inline]
 fn position<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> usize {
     usize::try_from(task.state_bits(mc) >> POSITION).unwrap_or(0)
@@ -162,18 +156,13 @@ pub fn suspended<'gc>(mc: &Mutation<'gc>, from: Gc<'gc, Task>, to: Gc<'gc, Task>
     to.set_resumed(mc, Value::FALSE);
 }
 
-/// Returns the frame that parks for a request, and the link where that frame resumes. The link holds
-/// the instruction to resume at and the register of the pending request or call. The frame's
-/// registers below that register stay live. The request is at register `base` of the frame at `fp`,
-/// and `pc` is that frame's next instruction.
+/// Computes the frame and resume [`Link`] to park for a request at register `base` of frame `fp`
+/// (with next instruction `pc`).
 ///
-/// `caller` is the frame's own link if the request is in tail position, and `None` otherwise. A request
-/// in tail position returns its result to the frame's caller. So the frame is dropped, as a return
-/// would drop it, and the caller is the frame that parks.
-///
-/// Returns `None` in two cases, in which the frames have to be saved instead. The first is a bottom
-/// frame, because its caller is on the chain. The second is a frame that was entered with marks,
-/// because its marks and handlers stay in effect until the request is over.
+/// For tail requests (`caller` is `Some`), the current frame is dropped and its caller is parked
+/// instead. Returns `None` if the frame must be reified instead—either because it is a bottom frame
+/// (caller is on the chain) or was entered with continuation marks (which must remain active until
+/// the request finishes).
 #[inline]
 pub fn place(fp: usize, pc: usize, base: u8, caller: Option<Link>) -> Option<(usize, Link)> {
     let Some(link) = caller else { return Some((fp, Link::to(pc, base))) };
@@ -183,9 +172,8 @@ pub fn place(fp: usize, pc: usize, base: u8, caller: Option<Link>) -> Option<(us
     Some((fp.checked_sub(usize::from(link.base))?, Link::to(link.pc, link.base)))
 }
 
-/// Records that `task` is parked in the frame at `fp` and resumes at the link `at`. `tried` is set for
-/// `co/try-resume`. See [`TRIED`]. Returns `false` and records nothing if `fp` or the instruction
-/// index does not fit in the task's 32-bit fields.
+/// Records `task` as parked at frame `fp` and resume link `at` (setting [`TRIED`] for `co/try-resume`).
+/// Returns `false` without modifying `task` if `fp` or `at.pc` overflows 32 bits.
 #[inline]
 pub fn park<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, fp: usize, at: Link, tried: bool) -> bool {
     let (Ok(fp), Ok(pc)) = (u32::try_from(fp), u32::try_from(at.pc)) else { return false };
@@ -217,9 +205,8 @@ pub fn parked_top<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Option<usize>
     }
 }
 
-/// Saves the parked frames of the suspended task `task` to its chain. The record is the same as the
-/// record `ragwort_vm::machine::Outer::keep` would have pushed when the task switched away. This is needed before code
-/// reads the frames of a suspended task through its chain, as [`compact`] does.
+/// Reifies `task`'s parked frames onto its continuation chain (matching `ragwort_vm::machine::Outer::keep`),
+/// required before inspecting a suspended task's chain (e.g. in [`compact`]).
 pub fn unpark<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<(), Fault> {
     // This function is for suspended coroutines only. A task parked by `co/try-resume` is still running, so it stays parked.
     if !is_parked(mc, task) || task.park_base(mc) & TRIED != 0 {
@@ -236,20 +223,19 @@ pub fn unpark<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<(), Fault>
     Ok(())
 }
 
-/// Marks the running task `task` as abandoned: a machine that ran out of fuel is ending it, and only its `after` winders still
-/// run. It is in state [`CLOSING`], so it cannot yield. Its `body` field holds void, which no close stores there.
+/// Marks `task` as abandoned after fuel exhaustion so only its `after` winders run: sets state to
+/// [`CLOSING`] (preventing yields) and stores `Value::VOID` in `body` as a sentinel.
 pub fn abandon<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) {
     set_state(mc, task, CLOSING);
     task.set_body(mc, Value::VOID);
 }
 
-/// Returns whether `task` is being ended by [`abandon`].
+/// Returns `true` if `task` was marked abandoned by [`abandon`].
 pub fn is_abandoned<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> bool {
     state(mc, task) == CLOSING && task.body(mc) == Value::VOID
 }
 
-/// Makes `task`, which has ended and holds nothing, a pending coroutine again with the procedure `body`
-/// as its body.
+/// Resets a finished `task` back to [`PENDING`] with `body` as its entry procedure.
 #[inline]
 pub fn reset<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, body: Value<'gc>) {
     task.set_body(mc, body);
@@ -275,11 +261,11 @@ fn set_number<'gc>(mc: &Mutation<'gc>, items: Slots<'gc>, index: usize, number: 
     items.set(mc, index, number);
 }
 
-/// The number of entries that a new idle list has room for, unless the limit is lower.
+/// Initial ring-buffer capacity for a newly allocated idle list (capped by the configured limit).
 const FIRST_CAPACITY: usize = 4;
 
-/// Copies the newest `kept` entries of the idle list `items` into a new list with room for `capacity` entries, oldest first. Stores the new
-/// list in `root` and returns its items. With no `items`, the new list is empty.
+/// Allocates a new idle-list vector with `capacity` slots, copying the newest `kept` entries from
+/// `items` (oldest first), stores it in `root`, and returns its slots.
 fn rebuild<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, items: Option<Slots<'gc>>, capacity: usize, kept: usize) -> Result<Slots<'gc>, OutOfMemory> {
     let list = Vectors::new(mc).make(ENTRIES + capacity, Value::FALSE)?;
     let entries = list.items(mc);
@@ -304,26 +290,13 @@ fn put<'gc>(mc: &Mutation<'gc>, items: Slots<'gc>, entry: usize, task: Gc<'gc, T
     set_position(mc, task, entry + 1);
 }
 
-/// Adds `from`, which is suspending, to the idle list of the machine whose root task is `root`.
-/// Returns the coroutine that was evicted from the list to make room, if any. The caller compacts
-/// the evicted coroutine.
+/// Inserts suspending coroutine `from` into `root`'s idle list (up to `limit` entries) so it keeps
+/// its stack segment without copying. Returns any evicted oldest coroutine for the caller to compact.
 ///
-/// An idle coroutine keeps its frames on the segment it ran on, so resuming it copies nothing. The
-/// list limits the number of such coroutines to `limit`.
-///
-/// The list is a ring, as in a `VecDeque`. It is a vector in the `idle` field of `root`. The vector holds the offset of the oldest entry, then the number
-/// of entries, then the places for entries. Each listed task holds its position in its state word, so every operation on the list takes constant time.
-/// The list is allocated when the first coroutine is added, with room for 4. A full list doubles until it reaches `limit`. So a large limit costs
-/// nothing until coroutines go idle.
-///
-/// - A coroutine that is already in the list keeps its position. So a few coroutines that run in
-///   turn all stay in the list, and none of them is copied out and back on each switch.
-/// - A coroutine that is not in the list is added as the newest entry. If the list is full, the oldest entry is
-///   evicted.
-/// - A coroutine that ends is removed from the list. See [`unlist`].
-///
-/// A coroutine is in at most one idle list, because it has one position. A coroutine that several machines resume in turn stays in the list
-/// of the machine that added it. Another machine leaves it there. That is safe, because [`compact`] checks the state of the task it is given.
+/// The idle list is a ring buffer stored in `root`'s `idle` vector (`[oldest, count, entries...]`),
+/// growing lazily from 4 slots up to `limit`. Each task stores its 1-based slot index in
+/// `state_bits` for O(1) membership checks and removal ([`unlist`]). A coroutine belongs to at most
+/// one machine's idle list; already-listed coroutines keep their slot.
 pub fn idle<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, from: Gc<'gc, Task>, limit: usize) -> Result<Option<Gc<'gc, Task>>, OutOfMemory> {
     // With no room in the list, the coroutine is evicted at once.
     if limit == 0 {
@@ -358,7 +331,7 @@ pub fn idle<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, from: Gc<'gc, Task>, l
     Ok(evicted)
 }
 
-/// Makes the idle list of `root` hold at most `limit` coroutines. The oldest coroutines that no longer fit are compacted. See [`idle`].
+/// Shrinks `root`'s idle list to at most `limit` entries and compacts any evicted oldest coroutines (see [`idle`]).
 pub fn resize_idle<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, limit: usize) -> Result<(), Fault> {
     let Some(list) = Vector::of(root.idle(mc)) else { return Ok(()) };
     let items = list.items(mc);
@@ -391,9 +364,7 @@ pub fn resize_idle<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, limit: usize) -
     Ok(())
 }
 
-/// Removes `task` from the idle list of `root`. `task` no longer keeps frames on a segment. See [`idle`].
-///
-/// The newest entry moves into the gap, as in `VecDeque::swap_remove_back`.
+/// Removes `task` from `root`'s idle list by swapping in the newest entry (see [`idle`]).
 pub fn unlist<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, task: Gc<'gc, Task>) {
     let position = position(mc, task);
     if position == 0 {
@@ -440,7 +411,8 @@ pub fn compact<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<Option<Gc
     Ok(Some(segment))
 }
 
-/// Counts the one-shot records at the head of `chain` that together hold all the frames of `segment` below `end`, without owning the segment. Returns `None` if the head of the chain is not such a run of records. The count lets the caller walk the same records again, so nothing is allocated to remember them.
+/// Counts contiguous one-shot, non-owning records at the head of `chain` covering `segment[0..end]`,
+/// returning `None` if any gap or shared/owning record is encountered.
 #[inline]
 pub fn held<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>, segment: Gc<'gc, Segment>, mut end: usize) -> Option<usize> {
     let mut count = 0;

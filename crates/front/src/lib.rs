@@ -1,15 +1,15 @@
-//! The shared front half of ragwort's compilers. Front ends build [`Core`] forms, and this crate lowers each top-level form to
-//! [`L0`](ir::l0), which a [`Backend`] compiles.
+//! Shared compiler front end. Language front ends construct [`Core`] forms, which this crate lowers
+//! to [`L0`](ir::l0) for a [`Backend`] to compile.
 //!
-//! - [`Core`]: the forms that a front end, such as Scheme's, builds. Their names are not resolved yet.
-//! - [`module`]: builds a module form by form. A [`ModuleBuilder`](module::ModuleBuilder) hands each lowered form to its back end.
-//! - `lower`: turns a form into `L0`. It resolves names, imports and loops. Calls, optional and keyword parameters and `case-lambda`
-//!   stay as written.
-//! - `params`: expands optional and keyword parameters, keyword calls and `case-lambda` into plain `L0`. It always runs after `lower`.
-//! - [`auxopts`]: optional passes that expand calls from templates, for back ends that want them.
-//! - [`ir`]: the `L0` table, and the names and source sites that a compile records.
-//! - [`image`]: saves modules that have run, and loads them into other arenas.
-//! - [`libraries`]: modules that are built once and shared by many arenas. A [`Load`](libraries::Load) compiles their source files.
+//! - [`Core`]: Surface AST produced by language front ends, prior to name resolution.
+//! - [`module`]: Incremental module construction via [`ModuleBuilder`](module::ModuleBuilder).
+//! - `lower`: Lowers [`Core`] to `L0`, resolving names, imports, and loops while leaving optional/keyword
+//!   parameters, keyword calls, and `case-lambda` intact.
+//! - `params`: Desugars optional/keyword parameters, keyword calls, and `case-lambda` into plain `L0`.
+//! - [`auxopts`]: Optional template-expansion and optimization passes selected by the backend.
+//! - [`ir`]: The `L0` IR table, origin names, and source site metadata.
+//! - [`image`]: Serialization and loading of initialized modules across arenas.
+//! - [`libraries`]: Pre-built shared library modules loaded on demand via [`Load`](libraries::Load).
 
 pub mod auxopts;
 pub mod hash;
@@ -73,8 +73,8 @@ impl Prim {
         self.expected_arity().is_none_or(|expected| expected.takes(count))
     }
 
-    /// Returns whether a call can call a procedure. Such a call needs a frame of its own, and a continuation captured in the
-    /// procedure includes it. Requests and reply intrinsics can call one.
+    /// Returns whether invoking this primitive can call back into a procedure (requiring a call frame
+    /// and appearing in captured continuations). True for requests and reply intrinsics.
     pub fn calls(self) -> bool {
         match self {
             Prim::Request(_) => true,
@@ -147,16 +147,16 @@ impl Prim {
     }
 }
 
-/// The intrinsic groups whose operations a module's code names, and the groups of the machine that runs the code.
+/// Intrinsic groups available to a module via `rg/intr` and supported by the target VM.
 #[derive(Clone, Copy, Debug)]
 pub struct Callable {
-    /// The groups of the machine. An operation is compiled with the number of its group here.
+    /// Intrinsic groups installed in the target VM; operations are compiled using group indices from here.
     pub groups: Groups,
-    /// The groups whose operations `rg/intr` names, in the order they are searched. The standard groups are searched after them.
+    /// Extra intrinsic groups searchable by `rg/intr`, checked in order before the standard groups.
     pub visible: &'static [&'static IntrinsicTable],
 }
 
-/// The standard groups, and no others.
+/// Standard intrinsic groups only.
 impl Default for Callable {
     fn default() -> Self {
         Callable::new(ragwort_intrinsics::STANDARD, &[])
@@ -164,13 +164,13 @@ impl Default for Callable {
 }
 
 impl Callable {
-    /// Returns the groups `groups` of the machine, with the operations of `visible` named.
+    /// Creates a `Callable` for VM `groups` with `visible` extra groups exposed to `rg/intr`.
     pub const fn new(groups: Groups, visible: &'static [&'static IntrinsicTable]) -> Callable {
         Callable { groups, visible }
     }
 
-    /// Returns the operation named `name` of the first visible group that has one. Fails with the group's name if the machine
-    /// lacks that group.
+    /// Looks up `name` in `visible` groups followed by standard groups.
+    /// Returns `Err(group_name)` if the matched group is not installed in `self.groups`.
     pub fn find(self, name: &str) -> Result<Option<IntrinsicRef>, &'static str> {
         for table in self.visible.iter().chain(ragwort_intrinsics::TABLES) {
             let Some(op) = table.find(name) else { continue };
@@ -211,35 +211,34 @@ pub struct Formal<'gc> {
     pub default: Option<Core<'gc>>,
 }
 
-/// A lambda with optional or keyword parameters, as Racket's `lambda` takes them.
+/// A lambda with optional or keyword parameters (e.g. Racket's `lambda`).
 ///
-/// For `(lambda (a [b 2] #:k [k 3] . rest) body)`, `params` holds `a`, `b` and `k` in written order:
-///
-/// - `a` has no default, so it is required.
-/// - `b` has a default, so it is an optional positional parameter. A required positional parameter must not follow an optional one.
-/// - `k` is a keyword parameter. A call passes it as `#:k value`.
+/// For `(lambda (a [b 2] #:k [k 3] . rest) body)`, `params` holds `a`, `b`, and `k` in source order:
+/// - `a` has no default (required positional).
+/// - `b` has a default (optional positional; required positional parameters may not follow optional ones).
+/// - `k` is a keyword parameter, passed as `#:k value`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptionalLambda<'gc> {
-    /// A unique identifier, like [`Lambda::id`]. The plain lambda that the compiler builds from this one uses it.
+    /// Unique identifier (same convention as [`Lambda::id`]), reused by the lowered plain lambda.
     pub id: u32,
     pub params: Vec<Formal<'gc>>,
-    /// An optional rest parameter that receives any excess positional arguments as a list.
+    /// Optional rest parameter receiving excess positional arguments as a list.
     pub rest: Option<Var>,
     pub body: Box<Core<'gc>>,
-    /// The procedure's name, as in [`Lambda::name`].
+    /// Procedure name for diagnostics (see [`Lambda::name`]).
     pub name: Option<Value<'gc>>,
-    /// The position of the definition, as in [`Lambda::at`].
+    /// Definition source position (see [`Lambda::at`]).
     pub at: Option<Position<'gc>>,
 }
 
-/// One argument of a [`Core::KeywordApp`]. `keyword` is `None` for a positional argument.
+/// One argument of a [`Core::KeywordApp`]; `keyword` is `None` for positional arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arg<'gc> {
     pub keyword: Option<Keyword<'gc>>,
     pub value: Core<'gc>,
 }
 
-/// A position in source text: the source it belongs to, as the value of a [`SyntaxSource`](ragwort_types::syntax::SyntaxSource), and a byte offset into that source.
+/// A source position: a [`SyntaxSource`](ragwort_types::syntax::SyntaxSource) value and a byte offset into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Position<'gc> {
     pub source: Value<'gc>,
@@ -247,14 +246,14 @@ pub struct Position<'gc> {
 }
 
 impl<'gc> Position<'gc> {
-    /// Returns the position where `span` starts, or `None` for a span that belongs to no source.
+    /// Returns the start position of `span`, or `None` if `span` has no source.
     pub fn of(mc: &Mutation<'gc>, span: SyntaxSpan<'gc>) -> Option<Self> {
         Some(Self { source: span.source()?.value(mc), offset: span.start() })
     }
 }
 
 impl<'gc> Core<'gc> {
-    /// Returns the source position of this expression, if it is a call or a built-in operation that has one.
+    /// Returns the source position of this call or intrinsic expression, if present.
     pub fn position(&self) -> Option<Position<'gc>> {
         match self {
             Core::App(_, _, at) | Core::Intrinsic(_, _, at) | Core::ApplyIntrinsic(_, _, at) | Core::KeywordApp(_, _, at) => *at,
@@ -281,30 +280,30 @@ pub struct Lambda<'gc> {
     pub at: Option<Position<'gc>>,
 }
 
-/// A `case-lambda` expression in the [`Core`] AST: a procedure with several clauses. A call runs the first clause that takes the number of arguments
-/// of the call. A call with a number that no clause takes is an arity error. A `case-lambda` without clauses refuses every call.
+/// A multi-clause `case-lambda` expression in the [`Core`] AST.
 ///
-/// A clause is a lambda without optional parameters. The compiler makes one procedure with a clause for each clause. The VM picks the clause
-/// when the call enters the procedure. The compiler picks it when it knows the number of arguments of a call.
+/// Calls dispatch to the first clause matching the argument count, or raise an arity error if none match
+/// (an empty `case-lambda` rejects all calls). Clauses cannot have optional parameters. Dispatch is
+/// resolved statically when call arity is known and by the VM otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaseLambda<'gc> {
-    /// A unique identifier, as [`Lambda::id`]. Each clause has an identifier of its own too.
+    /// Unique identifier (see [`Lambda::id`]); each clause also has a distinct ID.
     pub id: u32,
     pub clauses: Vec<Lambda<'gc>>,
-    /// The symbol the procedure is bound to, as [`Lambda::name`].
+    /// Procedure name for diagnostics (see [`Lambda::name`]).
     pub name: Option<Value<'gc>>,
-    /// The position where the form starts, as [`Lambda::at`].
+    /// Definition source position (see [`Lambda::at`]).
     pub at: Option<Position<'gc>>,
 }
 
-/// The parts of a [`Core::Guard`].
+/// Components of a [`Core::Guard`] exception handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guard<'gc> {
-    /// The variable that holds the raised value in the handler.
+    /// Local variable bound to the raised value inside `handler`.
     pub var: Var,
     pub body: Core<'gc>,
     pub handler: Core<'gc>,
-    /// Whether a value that this guard catches gets a traceback when it is raised. `#:no-traceback` clears it.
+    /// Whether exceptions caught by this guard capture a traceback (`false` for `#:no-traceback`).
     pub traced: bool,
 }
 
@@ -313,9 +312,8 @@ pub enum Core<'gc> {
     Quote(Value<'gc>),
     Ref(Place),
     If(Box<Core<'gc>>, Box<Core<'gc>>, Box<Core<'gc>>),
-    /// `Switch(index, arms, default)` evaluates `index`. If it is the fixnum `k`, and `k` is a position in `arms`, the switch
-    /// evaluates arm `k`. Otherwise it evaluates `default`. The node reaches the back end, which jumps to the arm by a table. See
-    /// [`Op::Switch`](ragwort_vm_core::Op::Switch).
+    /// `Switch(index, arms, default)`: if `index` evaluates to fixnum `k` within `0..arms.len()`,
+    /// evaluates `arms[k]`; otherwise evaluates `default`. Compiled to a jump table via [`Op::Switch`](ragwort_vm_core::Op::Switch).
     Switch(Box<Core<'gc>>, Vec<Core<'gc>>, Box<Core<'gc>>),
     /// Parallel lexical bindings: none of the bound `Var`s are in scope within the initialization expressions.
     Let(Vec<(Var, Core<'gc>)>, Box<Core<'gc>>),
@@ -324,74 +322,60 @@ pub enum Core<'gc> {
     Letrec(Vec<(Var, Core<'gc>)>, Box<Core<'gc>>),
     /// Mutates a local variable or module slot; evaluates to `#<void>`.
     Set(Place, Box<Core<'gc>>),
-    /// Calls a procedure with arguments. The last field is the source position of the call, which error reports use. It is `None` for a call that a front end or the compiler generated.
+    /// Procedure call with optional source position for diagnostics (`None` for compiler-generated calls).
     App(Box<Core<'gc>>, Vec<Core<'gc>>, Option<Position<'gc>>),
     Lambda(Lambda<'gc>),
-    /// A procedure with several clauses. See [`CaseLambda`].
+    /// Multi-clause procedure; see [`CaseLambda`].
     CaseLambda(CaseLambda<'gc>),
-    /// Applies a built-in operation to arguments. The last field is the source position, as for `App`.
+    /// Intrinsic invocation with optional source position.
     Intrinsic(Prim, Vec<Core<'gc>>, Option<Position<'gc>>),
-    /// Invokes an intrinsic whose final argument is a list that is spread into remaining arguments, analogous to `apply`. The last field is the source position, as for `App`.
+    /// Spreads the final list argument into the intrinsic, analogous to `apply`, with optional source position.
     ApplyIntrinsic(Prim, Vec<Core<'gc>>, Option<Position<'gc>>),
-    /// A lambda with optional or keyword parameters. The compiler turns it into a plain lambda that evaluates the defaults. If any parameter has a keyword, the compiler also wraps that lambda in a keyword procedure.
+    /// Lambda with optional or keyword parameters, lowered to a plain lambda (and keyword wrapper if needed).
     OptionalLambda(OptionalLambda<'gc>),
-    /// A call with keyword arguments. The arguments are in written order, which is also their evaluation order. The last field is the source position, as for `App`.
-    ///
-    /// If the compiler knows that the callee is a keyword procedure that accepts the arguments, the call goes directly to its core procedure. Otherwise the keywords are matched when the call runs.
+    /// Call with keyword arguments in source (and evaluation) order, with optional source position.
+    /// Dispatches directly to the core procedure when statically matched, or matches keywords at runtime.
     KeywordApp(Box<Core<'gc>>, Vec<Arg<'gc>>, Option<Position<'gc>>),
-    /// A reference to a module-level binding by name. The symbol names a variable of the module being built, or an import. The span covers the name in the source and locates the error if the name is unbound.
-    ///
-    /// The compiler resolves the name. A front end therefore only has to tell local variables apart from all other names.
+    /// Reference to a module-level variable or import by symbol, with source span for unbound errors.
+    /// Resolved during lowering so front ends only distinguish locals from globals.
     Global(Value<'gc>, SyntaxSpan<'gc>),
-    /// An assignment to a module variable by name. The fields are the variable's name (a symbol), the new value, and the span of the name.
+    /// Assignment to a module variable by symbol, paired with the new value and the name's source span.
     SetGlobal(Value<'gc>, Box<Core<'gc>>, SyntaxSpan<'gc>),
-    /// A loop. The body is evaluated again and again, until a [`Core::Break`] of the loop is evaluated. The loop then evaluates to the value of the `Break`.
+    /// Structured loop that repeats its body until exited by a matching [`Core::Break`], evaluating to the break value.
     ///
-    /// The variable is the label of the loop. It is a variable of its own, which no other form binds and no [`Core::Ref`] reads. [`Core::Break`] and [`Core::Continue`] name the loop by it, so they can leave or restart an outer loop from inside an inner one.
+    /// The `Var` is a unique label (never bound elsewhere or read via [`Core::Ref`]) targeted by [`Core::Break`]
+    /// and [`Core::Continue`]. Runs in the enclosing procedure's frame so mutated locals stay in registers unless captured.
     ///
-    /// # Where a break or a continue can be
+    /// # Valid jump positions
     ///
-    /// A `Break` or `Continue` is a statement of the loop body: after it, nothing of the body is evaluated for its value. It can be in these places, and in no others:
+    /// `Break` and `Continue` must appear in statement position (not evaluated for a value):
+    /// - the loop body itself;
+    /// - a branch of an `If` in statement position;
+    /// - the body of a `Let` or `Letrec` in statement position;
+    /// - a `Let` initializer when the `Let` is in statement position (allowing early exits in statement sequences);
+    /// - the body of an inner `Loop` or [`Core::Block`] in statement position;
+    /// - the value of a `Break` in statement position.
     ///
-    /// - the body of the loop itself;
-    /// - a branch of an `If` that is in such a place;
-    /// - the body of a `Let` or `Letrec` that is in such a place;
-    /// - the initial value of a `Let` binding, if the `Let` is in such a place. A sequence of statements is a `Let` that binds each statement to a variable nobody reads, so this is how a statement before the end of a block can leave the loop;
-    /// - the body of an inner `Loop` or [`Core::Block`] that is in such a place;
-    /// - the value of a `Break` that is in such a place.
-    ///
-    /// It cannot be in the test of an `If`, in an argument of a call, in an assigned value, or in a lambda inside the loop. The compiler rejects those with [`CompileError::Jump`].
-    ///
-    /// The loop runs in the frame of the procedure that contains it. Variables that the body assigns stay in registers, unless a closure captures them.
+    /// Jumps in `If` conditions, call arguments, assignment RHS, or nested lambdas fail with [`CompileError::Jump`].
     Loop(Var, Box<Core<'gc>>),
-    /// Leaves the loop or block with this label. The loop or block evaluates to the value. A front end that has no value for it passes
-    /// `#<void>`. See [`Core::Loop`]. The span covers the form in the source, and locates the error if the `Break` is in a place where it
-    /// cannot be.
-    ///
-    /// The value is evaluated where the loop or block would leave its value. If that is the tail position of a procedure, the value is in
-    /// tail position too, and several values pass through.
+    /// Exits the enclosing loop or block with this label, yielding the value (use `#<void>` if none).
+    /// The value is evaluated in the loop/block's result position (preserving tail position and multiple values).
+    /// Span locates invalid jump errors; see [`Core::Loop`].
     Break(Var, Box<Core<'gc>>, SyntaxSpan<'gc>),
-    /// Starts the next round of the loop with this label. See [`Core::Loop`]. The span is as for [`Core::Break`].
+    /// Restarts the enclosing loop with this label. Span locates invalid jump errors; see [`Core::Loop`].
     Continue(Var, SyntaxSpan<'gc>),
-    /// A block. The body is evaluated once. The block evaluates to the value of the body, or to the value of a [`Core::Break`] of the
-    /// block.
+    /// Single-pass labeled block evaluating to its body or to a matching [`Core::Break`] value.
     ///
-    /// The variable is the label of the block, as for [`Core::Loop`]. A `Break` of the block can be in the same places as a `Break` of a
-    /// loop. A [`Core::Continue`] cannot name a block. The block runs in the frame of the procedure that contains it, and a `Break` of it
-    /// is a jump.
-    ///
-    /// A front end writes an early `return` as a block around the body of the procedure, and a `Break` of the block. The compiler also
-    /// turns a `call/cc` whose continuation is only called, and only where a `Break` could be, into a block.
+    /// Runs in the enclosing frame with the same jump-position rules as [`Core::Loop`] (except [`Core::Continue`]
+    /// cannot target a block). Used for early returns and non-escaping `call/cc`.
     Block(Var, Box<Core<'gc>>),
-    /// Evaluates the body. If a value is raised while the body runs, in this procedure or in a procedure that it calls, the stack goes
-    /// back to this procedure. Then the handler is evaluated, with the raised value in the guard's variable. The guard's value is the
-    /// value of the body, or the value of the handler.
+    /// Evaluates `body`; if an exception is raised dynamically within `body`, unwinds to this frame and evaluates
+    /// `handler` with the raised value bound to `guard.var`.
     ///
-    /// The body and the handler are code of the procedure that contains the guard. So entering a guard costs almost nothing. The
-    /// body is not in tail position. A [`Core::Break`] or a [`Core::Continue`] in the body leaves the guard, if the guard is in a place
-    /// where one could be. The code after the jump is not guarded.
+    /// Compiled inline in the enclosing procedure's frame. `body` is not in tail position; a [`Core::Break`] or
+    /// [`Core::Continue`] out of `body` exits the guard so code after the jump is unguarded.
     Guard(Box<Guard<'gc>>),
-    /// A reference to a binding imported from another module. The compiler reads the value from that module. A call of an imported procedure is inlined if the procedure has an inline template.
+    /// Reference to an imported binding; calls to imported procedures with an inline template are inlined.
     Import(module::Import<'gc>),
 }
 
@@ -446,7 +430,7 @@ impl Core<'_> {
 }
 
 impl<'gc> Core<'gc> {
-    /// Pushes the child expressions of `self` onto `out`. Leaves are pushed too. See [`Core::assigned_names`].
+    /// Pushes all direct child expressions of `self` (including leaves) onto `out`. See [`Core::assigned_names`].
     pub(crate) fn parts<'c>(&'c self, out: &mut std::vec::Vec<&'c Self>) {
         match self {
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
@@ -481,7 +465,7 @@ impl<'gc> Core<'gc> {
         }
     }
 
-    /// Pushes onto `out` the name of each module variable that `self` assigns by name, with [`Core::SetGlobal`].
+    /// Collects all module variable names assigned via [`Core::SetGlobal`] within `self`.
     pub(crate) fn assigned_names(&self, out: &mut std::vec::Vec<Value<'gc>>) {
         let mut todo = vec![self];
         while let Some(core) = todo.pop() {
@@ -533,27 +517,27 @@ pub enum CompileError {
     Import(module::Unusable),
     /// A module-level name is used incorrectly. The name is at bytes `start..end` of its source.
     Global { kind: GlobalError, start: u32, end: u32 },
-    /// A [`Core::Break`] or [`Core::Continue`] of the loop or block with this label is in a place where it cannot be. Either no loop or block with the label encloses it in the same procedure, it is in a part of the body that is evaluated for its value, or it is a `Continue` of a block. See [`Core::Loop`]. The form is at bytes `start..end` of its source.
+    /// Invalid [`Core::Break`] or [`Core::Continue`] at bytes `start..end`: missing enclosing label in the
+    /// same procedure, jump in value position, or `Continue` targeting a block. See [`Core::Loop`].
     Jump { label: Var, start: u32, end: u32 },
-    /// A back end got an `L0` form that still holds an optional lambda, a keyword call or a `case-lambda`. The `params` pass expands
-    /// these before any back end sees a form, so this error means a bug in the front end.
+    /// Internal error: backend received unexpanded optional lambdas, keyword calls, or `case-lambda` after `params`.
     Unexpanded,
     OutOfMemory,
 }
 
-/// The kind of error in a [`Core::Global`] or [`Core::SetGlobal`].
+/// Error kind for a [`Core::Global`] or [`Core::SetGlobal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobalError {
-    /// The module neither defines nor imports the name.
+    /// Name is neither defined nor imported by the module.
     Unbound,
-    /// The name is assigned, but it is immutable: an import, a binding of a struct declaration, or a keyword procedure.
+    /// Attempted assignment to an immutable binding (import, struct binding, or keyword procedure).
     Immutable,
-    /// The name is an import that cannot be used as a value.
+    /// Import cannot be used as a runtime value.
     Import(module::Unusable),
 }
 
 impl CompileError {
-    /// Returns the byte position in the source where the error is, if the error has one.
+    /// Returns the starting byte offset of the error in source, if available.
     pub fn start(&self) -> Option<u32> {
         match self {
             CompileError::Global { start, .. } | CompileError::Jump { start, .. } => Some(*start),
@@ -605,14 +589,13 @@ impl fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
-/// A back end: compiles the `L0` form of a top-level form to code that runs it. [`compile`] and a
-/// [`ModuleBuilder`](module::ModuleBuilder) call it after lowering.
+/// Compiler backend that turns lowered `L0` forms into executable thunks.
+/// Invoked by [`compile`] and [`ModuleBuilder`](module::ModuleBuilder).
 pub trait Backend {
-    /// Returns the auxiliary passes that run on each form before [`Backend::compile`] gets it.
+    /// Returns the auxiliary passes to run before [`Backend::compile`].
     fn auxopts(&self) -> auxopts::AuxOpts;
 
-    /// Compiles `form`. `names` holds the names and source sites that lowering recorded. `module` owns the code, and `unit` is the
-    /// module context of a form of a module.
+    /// Compiles `form` with lowering metadata `names`, owning `module`, and optional module context `unit`.
     fn compile<'id, 'gc>(
         &self,
         mc: &Mutation<'gc>,
@@ -627,21 +610,20 @@ pub trait Backend {
 pub struct Lowered<'id, 'gc> {
     pub tree: ir::l0::L0<'id, 'gc>,
     pub root: ir::l0::Id<'id>,
-    /// The next fresh variable and lambda numbers.
+    /// Next fresh variable and lambda IDs.
     pub supply: ir::Supply,
 }
 
-/// What a back end makes of a form.
+/// Compilation output of a single top-level form.
 pub struct Compiled<'gc> {
-    /// The procedure of no parameters that runs the form.
+    /// Zero-argument thunk that executes the form.
     pub thunk: Value<'gc>,
-    /// The constant closures that the form stores in module variables, as pairs of a slot and a closure. A later pair for the same
-    /// slot replaces an earlier one.
+    /// Pre-built closures stored into module slots as `(slot, closure)` pairs; later entries override earlier ones.
     pub stored: Vec<(u32, Value<'gc>)>,
 }
 
-/// Lowers `core` into the empty table `tree`, runs the auxiliary passes of `opts`, and returns the root and the variable supply.
-/// `slots` names the module variables. With a `unit`, the form is a form of that module.
+/// Lowers `core` into empty `tree`, runs `opts` auxiliary passes, and returns `(root, supply)`.
+/// `slots` provides module variable names; `unit` supplies module context when compiling a module form.
 pub fn lower_form<'id, 'gc>(
     mc: &Mutation<'gc>,
     tree: &mut ir::l0::L0<'id, 'gc>,
@@ -655,8 +637,7 @@ pub fn lower_form<'id, 'gc>(
     Ok((root, supply))
 }
 
-/// Does what [`lower_form`] does. Also returns the expanded calls of the module's own procedures, each with the plain call that it
-/// stands for. See [`auxopts::inline::run`].
+/// Like [`lower_form`], also returning the map from inlined same-module call nodes to their original plain calls (see [`auxopts::inline::run`]).
 fn lower_with<'id, 'gc>(
     mc: &Mutation<'gc>,
     tree: &mut ir::l0::L0<'id, 'gc>,
@@ -687,17 +668,15 @@ fn lower_with<'id, 'gc>(
     Ok((root, supply, plain))
 }
 
-/// Lowers `core`, an expression outside any module, and compiles it in the context of `module` with `backend`. Returns the procedure
-/// of no parameters that runs it.
+/// Lowers and compiles standalone expression `core` in `module` with `backend`, returning its zero-argument thunk.
 pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &Core<'gc>, backend: &dyn Backend) -> Result<Value<'gc>, CompileError> {
     compile_in(mc, module, core, None, backend).map(|(thunk, _)| thunk)
 }
 
-/// Lowers `core` and compiles it with `backend`, with an optional module context `unit`.
+/// Lowers and compiles `core` with `backend` and optional module context `unit`.
 ///
-/// With a `unit`, the names of the module and the calls of its struct and keyword procedures are resolved. If the form defines a
-/// procedure that has an inline template, the template is returned with the code. So is the closure that the form stores in the
-/// procedure's variable, if the back end made it in advance.
+/// With `unit`, resolves module bindings, struct calls, and keyword calls, and returns any inline
+/// template and pre-built closure for a defined procedure.
 pub(crate) fn compile_in<'gc>(
     mc: &Mutation<'gc>,
     module: Option<Gc<'gc, Module>>,
@@ -707,12 +686,12 @@ pub(crate) fn compile_in<'gc>(
 ) -> Result<(Value<'gc>, Option<module::Defined<'gc>>), CompileError> {
     let mut names = ir::Origins::default();
     let slots = module.and_then(|module| AnyVector::of(module.names(mc)));
-    // The first table has no table before it to take its sizes from. Most forms are small.
+    // Initial capacity hint for small forms.
     ir::l0::scope_sized(ir::Sizes { nodes: 128, functions: 8, items: 64 }, |mut tree| {
         let opts = backend.auxopts();
         let (root, supply, plain) = lower_with(mc, &mut tree, core, &mut names, slots, unit, opts)?;
         let mut inline = None;
-        // A back end that inlines only wrappers gets only the templates of wrappers. See `AuxOpts::wrappers`.
+        // Backends that only inline wrappers only receive wrapper templates (see `AuxOpts::wrappers`).
         if let Some(fun) = unit.and_then(|unit| unit.defining()).and_then(|slot| lower::defined(&tree, root, slot))
             && (opts.inline || module::Inline::may_wrap(&tree, fun))
         {

@@ -1,15 +1,15 @@
-//! Hash tables in the arena, with linear probing over numbered slots. A table keeps the probe key of each slot
-//! in a word array. The probe key is the hash with its low bit set. So a probe reads only words until
-//! a key matches. The entries are in a second array. The table's [`Kind`] decides how that array holds the entries:
-//! as [`Strong`] pairs, as [`Ephemerons`], or as [`WeakObjects`], which are removed when their objects die.
+//! Open-addressed hash tables in the GC arena using linear probing.
 //!
-//! A removed or dead entry is a tombstone. It keeps its probe key until the table is rebuilt, so probes continue past it.
-//! The next insertion whose probe passes the tombstone reuses its slot. A rebuild sizes the table to be at most
-//! half full. Insertion keeps the table at most three quarters full, counting tombstones.
+//! Each table splits storage into two arrays: a `u64` probe-key array (storing `hash | 1`,
+//! with `0` marking empty slots) so probes scan words before touching entries, and an entry
+//! array whose layout is determined by [`Kind`]: [`Strong`], [`Ephemerons`], or [`WeakObjects`].
 //!
-//! The caller computes the hashes. A hash must stay the same while its entry is in the table. The exception is an
-//! identity table, made by [`Table::new_eq`]. It hashes a key by the key's value word, which changes when a collection moves the object.
-//! So an identity table rehashes on first use after a collection that moved objects.
+//! Removed or dead entries become tombstones that retain their probe key until rebuild so probe
+//! chains stay intact; subsequent insertions reuse tombstones. Tables rebuild at 75% load
+//! (including tombstones) and resize to <= 50% load.
+//!
+//! Callers supply hashes, which must remain stable while entries are live. Identity tables
+//! ([`Table::new_eq`]) hash values by their raw bits and rehash lazily after GC evacuations.
 
 use std::marker::PhantomData;
 
@@ -22,29 +22,30 @@ use crate::gc::{Desc, Gc, Items, Mutation, Object, OutOfMemory, Slots, Value};
 mod tests;
 
 crate::gc::objects! {
-    /// The collector's own containers.
+    /// Built-in collector containers.
     pub kind Containers at 2;
 
-    /// The head of a table. `keys` holds the probe keys and `buf` holds the entries. A rebuild replaces both. `used` is the number of slots that have a
-    /// probe key. In an identity table, `epoch` is the evacuation count at which the table last hashed its entries.
+    /// Table header referencing the probe-key array (`keys`) and entry array (`buf`).
+    /// `used` counts non-empty slots (including tombstones); for identity tables, `epoch`
+    /// records the evacuation count at the last rehash.
     pub struct TableHead { keys: Member<Keys>, buf: Value, used: u64, epoch: u64 }
-    /// The probe keys of a table. 0 marks a slot that was never used.
+    /// Probe keys (`hash | 1`); `0` marks an unused slot.
     pub struct Keys {} items u64
-    /// The entries of a strong table: a key and a value per slot. Both are `Value::BROKEN` in an unused slot and in a removed entry.
+    /// Strong table entries as `(key, value)` pairs; unused/removed slots hold `Value::BROKEN`.
     pub struct Pairs {} items Value
     pub struct EphemeronPairs {} items Ephemeron
 }
 
-/// The minimum number of slots in a table that has allocated its arrays.
+/// Minimum slot count once a table allocates its backing arrays.
 const MIN_SLOTS: usize = 8;
-/// The `epoch` sentinel of a table that uses caller-computed hashes. It marks the table as not an identity table.
+/// Sentinel `epoch` marking a non-identity table (uses caller-supplied hashes).
 const NOT_EQ: u64 = u64::MAX;
 
 mod sealed {
     pub trait Sealed {}
 }
 
-/// The way a table holds its entries: strongly, as ephemerons, or weakly.
+/// Entry storage mode for a [`Table`] (strong, ephemeron, or weak).
 pub trait Kind: sealed::Sealed + 'static {
     type Entry<'gc>: Copy;
     #[doc(hidden)]
@@ -53,7 +54,7 @@ pub trait Kind: sealed::Sealed + 'static {
     #[doc(hidden)]
     fn alloc<'gc>(mc: &Mutation<'gc>, slots: usize) -> Result<Gc<'gc, Self::Buf>, OutOfMemory>;
 
-    /// Returns the entry in slot `index`, or `None` if the entry is dead or removed.
+    /// Returns the entry at `index`, or `None` if removed or collected.
     #[doc(hidden)]
     fn entry<'gc>(mc: &Mutation<'gc>, buf: Gc<'gc, Self::Buf>, index: usize) -> Option<Self::Entry<'gc>>;
 
@@ -63,21 +64,21 @@ pub trait Kind: sealed::Sealed + 'static {
     #[doc(hidden)]
     fn kill<'gc>(mc: &Mutation<'gc>, buf: Gc<'gc, Self::Buf>, index: usize);
 
-    /// Returns the value whose word an identity table hashes for `entry`.
+    /// Returns the value hashed by identity tables for `entry`.
     #[doc(hidden)]
     fn identity<'gc>(mc: &Mutation<'gc>, entry: Self::Entry<'gc>) -> Value<'gc>;
 }
 
-/// A table kind that holds both keys and values strongly.
+/// Strong table kind: retains both keys and values.
 pub struct Strong;
 
-/// A table kind whose entries are ephemerons. A value is held only while its key is reachable in some other way.
+/// Ephemeron table kind: values stay alive only while their keys are otherwise reachable.
 pub struct Ephemerons;
 
-/// A table kind that holds objects of type `U` weakly. An entry is removed once nothing else holds its object. A symbol table holds its symbols this way.
+/// Weak table kind holding objects of type `U`; entries clear when their object is collected (used by symbol tables).
 pub struct WeakObjects<U>(PhantomData<fn() -> U>);
 
-/// The entry array of a `WeakObjects` table.
+/// Entry array for a `WeakObjects` table.
 #[doc(hidden)]
 pub struct WeakSlots<U>(PhantomData<fn() -> U>);
 
@@ -180,18 +181,17 @@ impl<U: Object> Kind for WeakObjects<U> {
     }
 }
 
-/// Returns the identity hash of `value`, for identity tables. The hash is computed from the value's word, not from the contents of an object. Two values have
-/// the same hash if they are the same word.
+/// Computes an identity hash from `value`'s raw bits (not object contents).
 #[inline]
 pub fn eq_hash(value: Value<'_>) -> u64 {
     let product = value.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
     product ^ product >> 29
 }
 
-/// The result of a probe for a key.
+/// Result of probing for a key.
 enum Probe<E> {
     Found(usize, E),
-    /// The key is not in the table. Holds the first tombstone or unused slot on the probe path, where a new entry can go, or `None` if the probe found no such slot.
+    /// Key not found; carries the first reusable tombstone or empty slot on the probe path, if any.
     Missing(Option<usize>),
 }
 
@@ -220,7 +220,7 @@ impl<'gc, K: Kind> Table<'gc, K> {
         Ok(Self::of(TableHead::new(mc, None, Value::FALSE, 0, mc.heap.m.evacuations.get())?))
     }
 
-    /// Returns the table whose head is `head`. If `K` is not the kind that the table was created with, the table reads as empty.
+    /// Wraps `head` as a `Table<K>`. Reads as empty if `K` does not match the table's actual kind.
     pub fn of(head: Gc<'gc, TableHead>) -> Self {
         Self { head, _marker: PhantomData }
     }
@@ -259,7 +259,7 @@ impl<'gc, K: Kind> Table<'gc, K> {
         })
     }
 
-    /// Returns the live entry that has hash `hash` and that `same` accepts, or `None` if there is none.
+    /// Returns the live entry with `hash` matching `same`, if present.
     pub fn find<E>(
         self,
         mc: &Mutation<'gc>,
@@ -272,8 +272,8 @@ impl<'gc, K: Kind> Table<'gc, K> {
         })
     }
 
-    /// Returns the live entry that has hash `hash` and that `same` accepts. If there is none, inserts the entry that `make` returns, and returns that
-    /// entry. Neither callback may change the table.
+    /// Returns the live entry with `hash` matching `same`, or inserts and returns `make()`.
+    /// Neither callback may mutate the table.
     pub fn find_or_insert<E: From<OutOfMemory>>(
         self,
         mc: &Mutation<'gc>,
@@ -292,7 +292,7 @@ impl<'gc, K: Kind> Table<'gc, K> {
         }
     }
 
-    /// Removes the live entry that has hash `hash` and that `same` accepts, and returns it. Returns `None` if there is none.
+    /// Removes and returns the live entry with `hash` matching `same`, if present.
     pub fn remove<E>(
         self,
         mc: &Mutation<'gc>,
@@ -310,8 +310,7 @@ impl<'gc, K: Kind> Table<'gc, K> {
         }
     }
 
-    /// Probes from the home slot of `key`, past slots with other keys and past tombstones. A table whose
-    /// words were corrupted may have no unused slot, so the probe stops after one pass over the slots.
+    /// Linearly probes from `key`'s home slot, bounding to one full pass so corrupted tables cannot loop.
     #[inline]
     fn probe<E>(
         self,
@@ -339,8 +338,7 @@ impl<'gc, K: Kind> Table<'gc, K> {
         Ok(Probe::Missing(free))
     }
 
-    /// Stores the new entry `entry` in `free`, the slot where a probe for `key` ended. If `free` is an unused slot and using it
-    /// would leave the table more than three quarters full, or if `free` is `None`, the table is rebuilt first and the entry goes into the new arrays.
+    /// Inserts `entry` into `free`, rebuilding first if `free` is `None` or if using a fresh slot would exceed 75% load.
     fn put(self, mc: &Mutation<'gc>, key: u64, free: Option<usize>, entry: K::Entry<'gc>) -> Result<(), OutOfMemory> {
         let used = self.head.used(mc) as usize;
         let capacity = self.capacity(mc);
@@ -377,8 +375,7 @@ impl<'gc, K: Kind> Table<'gc, K> {
         None
     }
 
-    /// Copies the live entries into new arrays. The new arrays have room for one more entry while staying at most half
-    /// full. Each entry keeps its old probe key. If `rehash` is true, as for an identity table, each entry is hashed again instead.
+    /// Rebuilds into fresh arrays at <= 50% load (leaving room for one more entry), recomputing identity hashes when `rehash` is true.
     fn rebuild(self, mc: &Mutation<'gc>, rehash: bool) -> Result<(), OutOfMemory> {
         let old = self.parts(mc);
         let live = self.count(mc);
@@ -407,7 +404,7 @@ impl<'gc, K: Kind> Table<'gc, K> {
         Ok(())
     }
 
-    /// Rehashes the entries of an identity table if a collection has moved objects since the table last hashed them. Does nothing for any other table.
+    /// Rehashes an identity table if an evacuation occurred since its last rehash.
     #[inline]
     fn rehashed(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
         let now = mc.heap.m.evacuations.get();
@@ -422,9 +419,9 @@ impl<'gc, K: Kind> Table<'gc, K> {
     }
 }
 
-/// Methods for maps: tables whose entries are a key and a value.
+/// Map operations for tables with `(key, value)` entries.
 impl<'gc, K: for<'a> Kind<Entry<'a> = (Value<'a>, Value<'a>)>> Table<'gc, K> {
-    /// Returns the value of the live entry that has hash `hash` and whose key `same` accepts.
+    /// Returns the value for the live entry with `hash` matching `same`.
     pub fn get<E>(
         self,
         mc: &Mutation<'gc>,
@@ -434,8 +431,8 @@ impl<'gc, K: for<'a> Kind<Entry<'a> = (Value<'a>, Value<'a>)>> Table<'gc, K> {
         Ok(self.find(mc, hash, |(key, _)| same(key))?.map(|(_, value)| value))
     }
 
-    /// Sets the value of the live entry that has hash `hash` and whose key `same` accepts, and returns the value it replaced. If there is no such entry, adds an
-    /// entry for `key` and `value`, and returns `None`.
+    /// Updates the value for the live entry with `hash` matching `same` (returning the previous value),
+    /// or inserts `(key, value)` and returns `None`.
     pub fn insert<E: From<OutOfMemory>>(
         self,
         mc: &Mutation<'gc>,

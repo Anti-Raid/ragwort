@@ -358,7 +358,7 @@ static WARNED: Library = Library { name: "lib/warned", implicit: &[&SCHEME], fil
 #[test]
 fn a_library_with_warnings_is_built_and_keeps_them() {
     let libraries = build(&[&WARNED]).unwrap();
-    let warning = ("lib/warned", "warned.rg:1:30: warning: this clause never runs: a clause before it matches every value".to_string());
+    let warning = ("lib/warned", "warned.rg:1:30: warning: unreachable match clause: an earlier clause already matches all values".to_string());
     assert_eq!(libraries.warnings(), [warning]);
 }
 
