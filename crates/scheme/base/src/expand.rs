@@ -251,7 +251,7 @@ enum TopForm {
     /// A definition of a keyword procedure: the slot of its variable, and its `lambda` expression.
     DefineKeyword { procedure: u32, lambda: Stx },
     /// A `struct` or `enum` form, and its field predicates. See [`Expander::lower_struct`].
-    Struct(Declared, Vec<(usize, u32, Stx)>),
+    Struct(Declared, crate::structs::Predicates),
     Expr(Stx),
 }
 

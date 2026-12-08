@@ -3,7 +3,7 @@
 
 use ragwort_types::gc::{Mutation, Value, WINDOW};
 
-use crate::{Deferred, Fault, Groups};
+use crate::{Fault, Groups};
 
 /// The maximum number of stack slots copied from a multi-shot continuation record at one time. The
 /// topmost frame is always copied in full, while deep continuations are copied back incrementally in
@@ -33,11 +33,9 @@ pub enum Outcome<'gc> {
     ///
     /// A coroutine that the host entered with `ragwort_vm::Machine::resume_coroutine` also ends its run this way when it yields. The
     /// machine is finished then, and the host resumes the coroutine with the same call.
+    ///
+    /// A host function that replies with [`Reply::HostYield`](crate::Reply::HostYield) ends the run this way too, from any coroutine.
     Yielded(Value<'gc>),
-    /// A host function returned [`Reply::Defer`](crate::Reply::Defer), suspending execution. Resumed by
-    /// calling `ragwort_vm::Machine::reply` with the result or `ragwort_vm::Machine::raise` to raise an exception at the
-    /// call site.
-    Deferred(Deferred),
 }
 
 /// Runs code on a machine that it keeps for the next call. The front end, the expander and the builds of libraries run code through

@@ -15,6 +15,8 @@
 //! - `hosted`: no loop in the program. The host resumes the coroutine with `Machine::resume_coroutine`, and the coroutine yields to
 //!   the host with `(host-yield 1)`.
 //! - `restart`: the same, but the host restarts the machine on a procedure that calls `co/resume`.
+//! - `waited`: as `hosted`, but the coroutine yields with `(host-wait 1)`, a reply intrinsic that replies with a host yield.
+//! - `waited-nested`: the same, but the call is made in a coroutine that the entered one resumed. The host enters the two as a chain.
 //! - `each`: no coroutine. `(host-each f n)` calls the procedure `f` once for each round and goes on after each call, with
 //!   `Reply::CallThen`.
 //!
@@ -34,6 +36,7 @@ const ROUNDS: usize = 1_000_000;
 
 ragwort_vm::group! {
     /// The operations of the benchmark: `zero` returns 0, `host-yield` yields its argument and `host-value` returns it.
+    /// `host-wait` yields its argument to the host.
     /// `(host-each f n)` calls `f` with each number from `n` down to 1, and goes on in `host-each-next` after each call.
     enum Yields in "yields" calls call, replies reply {
         Zero = value("zero", 0),
@@ -41,6 +44,7 @@ ragwort_vm::group! {
         HostValue = reply("host-value", 1),
         HostEach = reply("host-each", 2),
         HostEachNext = reply("host-each-next", 2),
+        HostWait = reply("host-wait", 1),
     }
 }
 
@@ -52,6 +56,7 @@ fn reply<'s, 'gc>(op: Yields, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 
     let value = args.get(0).unwrap_or(Value::VOID);
     match op {
         Yields::HostYield => Ok(Reply::Yield(Pairs::new(cx.mc()).list(&[value])?)),
+        Yields::HostWait => Ok(Reply::HostYield(Pairs::new(cx.mc()).list(&[value])?)),
         Yields::HostEach => each(cx, value, args.get(1).and_then(Value::as_fixnum).ok_or(Fault::WrongType)?),
         // The state is the pair of the procedure and the number of calls that are left.
         Yields::HostEachNext => {
@@ -177,15 +182,17 @@ fn main() {
         }
         "each" => format!("(rg/intr host-each (lambda (i) i) {rounds})"),
         "hosted" => coroutine.to_string(),
+        "waited" => "(make-coroutine (lambda () (let loop () (rg/intr host-wait 1) (loop))))".to_string(),
+        "waited-nested" => "(make-coroutine (lambda () (co/resume (make-coroutine (lambda () (let loop () (rg/intr host-wait 1) (loop)))))))".to_string(),
         "restart" => format!("(define co {coroutine}) (lambda () (co/resume co))"),
         _ => {
-            eprintln!("usage: yield_bench loop|co|host|host-value|each|hosted|restart [rounds]");
+            eprintln!("usage: yield_bench loop|co|host|host-value|each|hosted|restart|waited|waited-nested [rounds]");
             std::process::exit(2);
         }
     };
     let mut arena = Arena::new(256 << 20, 1);
     let mut machine = bench(&mut arena, &text);
-    if variant == "hosted" || variant == "restart" {
+    if matches!(variant.as_str(), "hosted" | "restart" | "waited" | "waited-nested") {
         host_rounds(&mut arena, &mut machine, rounds, variant == "restart");
     }
 }

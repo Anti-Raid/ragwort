@@ -12,7 +12,6 @@ use crate::run::{self, Exit, HostThen, MAX_ARGS, Refused, Regs, bind};
 use crate::segments::{self, Resume, Segments};
 use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
 use crate::wind::Kind;
-use crate::module::Deferred;
 use crate::report::{self, Failure, Origin};
 use crate::cancel::CancelToken;
 use crate::intrinsics::{Groups, OpFns};
@@ -29,10 +28,8 @@ mod tests;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Waiting {
     No,
-    /// The task suspended via a yield operation.
+    /// The machine's first task yielded to the host, or a task that it runs waits for the host. See [`Outer::wait`].
     Yield,
-    /// The task suspended because a host function deferred completion.
-    Host,
     /// The host requested that an exception be raised at the point where the task suspended.
     Raise,
     /// Host requested entering a coroutine (stored in the root task's accumulator). See [`Entry`].
@@ -148,14 +145,19 @@ impl Machine {
     /// Requires a finished machine (e.g. from [`Machine::empty`] or a completed run) and a suspended
     /// coroutine; otherwise returns [`Fault::NotPending`]. Runs using the machine's fuel until `co`
     /// hands control back to the host:
-    /// - [`Outcome::Yielded`]: list of values yielded to the host (via `co/yield` or
-    ///   [`Reply::Yield`](crate::Reply::Yield)); coroutine suspends and machine finishes.
+    /// - [`Outcome::Yielded`]: list of values yielded to the host (via `co/yield`, [`Reply::Yield`](crate::Reply::Yield) or
+    ///   [`Reply::HostYield`](crate::Reply::HostYield)); coroutine suspends and machine finishes.
     /// - [`Outcome::Done`]: first returned value (all values via [`Machine::returned`]).
     /// - [`Outcome::Raised`]: uncaught raised value.
-    /// - [`Outcome::Paused`] / [`Outcome::Deferred`]: continue via [`Machine::run`] / [`Machine::reply`].
+    /// - [`Outcome::Paused`]: continue via [`Machine::run`].
     ///
     /// Nested coroutines resumed by `co` yield to their resumer, not the host. If a GC step is due,
     /// returns [`Outcome::Paused`] immediately and enters `co` on the next [`Machine::run`].
+    ///
+    /// A host function's [`Reply::HostYield`](crate::Reply::HostYield) goes to the host from any nested coroutine. `co` and the
+    /// coroutines down to the one that made the call then wait as a chain, in the state [`coroutine::WAITING`]. Only the host
+    /// enters the chain again, and only at `co`: the values of this call are the values of the host function's call. The machine
+    /// runs other coroutines in between.
     pub fn resume_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, args: &[Value<'gc>]) -> Result<Outcome<'gc>, Fault> {
         if args.contains(&Value::VALUES) {
             return Err(Fault::WrongType);
@@ -185,8 +187,12 @@ impl Machine {
         if !self.finished {
             return Err(Fault::NotPending);
         }
-        let state = coroutine::state(mc, coroutine::of(mc, co).ok_or(Fault::WrongType)?);
-        let allowed = if entry == Entry::Close {
+        let task = coroutine::of(mc, co).ok_or(Fault::WrongType)?;
+        let state = coroutine::state(mc, task);
+        // Of a chain that waits for the host, only the first task is entered.
+        let allowed = if state == coroutine::WAITING {
+            coroutine::waits_for_host(mc, task)
+        } else if entry == Entry::Close {
             state != coroutine::RUNNING && state != coroutine::CLOSING
         } else {
             state == coroutine::PENDING
@@ -291,8 +297,8 @@ impl Machine {
     /// Charges 1 fuel per 1,024 bytes of recent collector work ([`Mutation::take_collector_work`]).
     /// Returns [`Fault::Finished`] if already completed.
     ///
-    /// If paused on a yield or deferred host call while a GC step is due, `run`, [`Machine::resume`],
-    /// [`Machine::reply`], and [`Machine::raise`] return [`Outcome::Paused`] once (retaining any
+    /// If paused on a yield while a GC step is due, `run`, [`Machine::resume`]
+    /// and [`Machine::raise`] return [`Outcome::Paused`] once (retaining any
     /// supplied value) so the host can step the collector; the following call always resumes.
     pub fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
         if self.finished {
@@ -342,7 +348,6 @@ impl Machine {
         }
         self.waiting = match outcome {
             Ok(Outcome::Yielded(_)) if !self.hosted => Waiting::Yield,
-            Ok(Outcome::Deferred(_)) => Waiting::Host,
             _ => Waiting::No,
         };
         if ended {
@@ -364,6 +369,9 @@ impl Machine {
     /// Resumes a machine that suspended via `co/yield`, passing `args` as the return value of the yield
     /// expression. Returns `Err(Fault::NotPending)` if the machine is not waiting on a yield.
     ///
+    /// A machine also waits this way after a [`Reply::HostYield`](crate::Reply::HostYield) in a run of its first task. The values
+    /// are then the values of the host function's call, in the task that made it.
+    ///
     /// Returns [`Outcome::Paused`] without resuming if a collection step is due. The values are kept:
     /// call [`Machine::run`] in the next step. See [`Machine::run`].
     pub fn resume<'gc>(&mut self, mc: &Mutation<'gc>, args: &[Value<'gc>]) -> Result<Outcome<'gc>, Fault> {
@@ -379,21 +387,7 @@ impl Machine {
         self.run(mc)
     }
 
-    /// Resumes a machine that suspended on a deferred host function call, supplying `answer` as the host
-    /// function's return value. Returns `Err(Fault::NotPending)` if the machine is not waiting on a
-    /// deferred host call.
-    ///
-    /// Returns [`Outcome::Paused`] without resuming if a collection step is due. The answer is kept:
-    /// call [`Machine::run`] in the next step. See [`Machine::run`].
-    pub fn reply<'gc>(&mut self, mc: &Mutation<'gc>, answer: Value<'gc>) -> Result<Outcome<'gc>, Fault> {
-        if answer == Value::VALUES {
-            return Err(Fault::WrongType);
-        }
-        self.answer(mc, Waiting::Host, answer)?;
-        self.run(mc)
-    }
-
-    /// Resumes a machine waiting on a deferred host function call by raising `raised` as an exception at
+    /// Resumes a machine that waits on a yield by raising `raised` as an exception at
     /// the point of suspension.
     ///
     /// Returns [`Outcome::Paused`] without resuming if a collection step is due. The value is kept:
@@ -403,7 +397,7 @@ impl Machine {
         let on = if self.waiting == Waiting::Raise {
             Waiting::Raise
         } else {
-            Waiting::Host
+            Waiting::Yield
         };
         self.answer(mc, on, raised)?;
         self.waiting = Waiting::Raise;
@@ -453,7 +447,7 @@ impl Machine {
         if waiting != Waiting::No {
             let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });
             let step = match waiting {
-                // The value is raised on top of the task's frames, so a task that parked for a deferred call saves them first.
+                // The value is raised on top of the task's frames, so a task that parked for its yield saves them first.
                 Waiting::Raise => outer.settle().and_then(|()| outer.raise(outer.regs.acc)),
                 Waiting::Enter(entry) => outer.enter_for_host(entry),
                 Waiting::Unwind => outer.abandon(),
@@ -466,12 +460,11 @@ impl Machine {
                 return Ok(outcome);
             }
         }
-        let mut deferred = None;
         let mut recent = run::Recent::new(root, self.idle);
         loop {
-            let exit = run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &mut deferred, &mut recent);
+            let exit = run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &mut recent);
             let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });
-            let step = outer.exit(exit, &mut deferred);
+            let step = outer.exit(exit);
             *task = outer.task();
             if let Some(outcome) = step? {
                 return Ok(outcome);
@@ -516,8 +509,8 @@ pub(crate) enum Then<'gc> {
     Raise(Value<'gc>),
     /// Yields the values in the given proper list from the running coroutine to its resumer. The continuation is on the chain.
     Yield(Value<'gc>),
-    /// Leaves the machine until the host answers, as a deferred call does. The continuation is on the chain.
-    Defer(Deferred),
+    /// Hands the values in the given proper list to the host, for a host function. The continuation is on the chain. See [`Outer::wait`].
+    HostYield(Value<'gc>),
     /// The `after` winders of an abandoned task have run. See [`Outer::abandoned`].
     Abandoned,
     /// An uncaught exception value, indicating whether all `dynamic-wind` `after` thunks have already
@@ -631,14 +624,47 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     /// Enters the coroutine that the host asked for, from the root task. The accumulator holds the coroutine, and the list of values
     /// holds what `entry` needs. A fault is raised in the task that runs when it happens, as a fault of an exit is.
     fn enter_for_host(&mut self, entry: Entry) -> Step<'gc> {
+        let mc = self.mc();
         let (co, with) = (self.regs.acc, self.regs.values);
         (self.regs.acc, self.regs.values) = (Value::VOID, Value::NULL);
-        let step = match entry {
-            Entry::Resume => self.resume_coroutine(co, Passed::list(with)),
-            Entry::Raise => self.resume_error(co, with),
-            Entry::Close => self.close_coroutine(co, Value::FALSE),
+        let waiting = coroutine::of(mc, co).filter(|&task| coroutine::state(mc, task) == coroutine::WAITING);
+        let step = match (waiting, entry) {
+            (Some(head), _) => self.enter_waiting(head, with, entry),
+            (None, Entry::Resume) => self.resume_coroutine(co, Passed::list(with)),
+            (None, Entry::Raise) => self.resume_error(co, with),
+            (None, Entry::Close) => self.close_coroutine(co, Value::FALSE),
         };
         self.raised(step, Blame::Nothing)
+    }
+
+    /// Enters the chain of tasks that waits for the host at `head`. The task that made the call that waits runs next: a resume gives
+    /// the call its values, and a raise is raised at the call. A close ends the tasks innermost first, as [`Outer::abandon`] does.
+    ///
+    /// One task that waits by itself is a suspended coroutine that only the host enters. It takes the ordinary path.
+    fn enter_waiting(&mut self, head: Gc<'gc, Task>, with: Value<'gc>, entry: Entry) -> Step<'gc> {
+        let mc = self.mc();
+        if head.resumed(mc) == Value::FALSE {
+            coroutine::set_state(mc, head, coroutine::PENDING);
+            let co = Value::object(mc, head);
+            return match entry {
+                Entry::Resume => self.resume_coroutine(co, Passed::list(with)),
+                Entry::Raise => self.resume_error(co, with),
+                Entry::Close => self.close_coroutine(co, Value::FALSE),
+            };
+        }
+        self.rejoin(head)?;
+        match entry {
+            Entry::Resume => {
+                let values = Passed::list(with).take(mc)?;
+                self.returned(values)
+            }
+            Entry::Raise => {
+                // The value is raised on top of the task's frames, so they are saved first.
+                self.settle()?;
+                self.then(Then::Raise(with))
+            }
+            Entry::Close => self.abandon(),
+        }
     }
 
     pub(crate) fn mc(&self) -> &'a Mutation<'gc> {
@@ -651,7 +677,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
 
     /// Processes the exit condition that paused the inner loop. Non-fatal faults are raised as
     /// `Condition` objects, including faults that occur while invoking exception handlers.
-    fn exit(&mut self, exit: Exit<'gc>, deferred: &mut Option<Deferred>) -> Step<'gc> {
+    fn exit(&mut self, exit: Exit<'gc>) -> Step<'gc> {
         let mut blame = Blame::Nothing;
         self.refused = None;
         self.replying = None;
@@ -676,16 +702,12 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 self.call(base, argc, rest, tail)
             }
             Exit::Request { base, args, request, spread, tail } => self.request(base, args, request, spread, tail),
-            Exit::Host { base, tail, then } => {
-                // Take the deferred value beforehand so it is properly dropped if `keep` or `park` fails.
-                let deferred = deferred.take();
-                // A deferred call parks its task, so its frames stay on the stack until the host answers. A raise needs them on the chain.
-                match then {
-                    HostThen::Defer => self.park(base, tail, false).and_then(|()| self.host_then(then, deferred)),
-                    HostThen::Raise(_) => self.keep(base, tail).and_then(|()| self.host_then(then, deferred)),
-                    HostThen::Call { index, then } => self.call_then(base, tail, index, then),
-                }
-            }
+            Exit::Host { base, tail, then } => match then {
+                // A call that waits for the host parks its task, so its frames stay on the stack until the host resumes it. A raise needs them on the chain.
+                HostThen::HostYield(values) => self.park(base, tail, false).and_then(|()| self.wait(values)),
+                HostThen::Raise(raised) => self.keep(base, tail).and_then(|()| self.raise(raised)),
+                HostThen::Call { index, then } => self.call_then(base, tail, index, then),
+            },
         };
         self.raised(step, blame)
     }
@@ -953,10 +975,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 }
                 self.yield_coroutine(Passed::list(values))
             }
-            Then::Defer(deferred) => {
-                self.regs.acc = Value::VOID;
-                Ok(Some(Outcome::Deferred(deferred)))
-            }
+            Then::HostYield(values) => self.wait(values),
             Then::Abandoned => self.abandoned(),
         }
     }
@@ -974,20 +993,6 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         }
         self.start(procedure, args)?;
         Ok(None)
-    }
-
-    /// Handles a host function exit action (raising an exception or deferring completion) within the
-    /// current continuation.
-    fn host_then(&mut self, then: HostThen<'gc>, deferred: Option<Deferred>) -> Step<'gc> {
-        match then {
-            HostThen::Raise(raised) => self.raise(raised),
-            HostThen::Defer => {
-                self.regs.acc = Value::VOID;
-                Ok(Some(Outcome::Deferred(deferred.ok_or(Fault::Malformed)?)))
-            }
-            // The exit handles this reply itself. See `Outer::call_then`.
-            HostThen::Call { .. } => Err(Fault::Malformed),
-        }
     }
 
     /// Slices and saves active stack frames below the current call or request into the continuation

@@ -13,8 +13,9 @@
 ; Returns the status of `co` as a symbol. `coroutine-state` gives the state as an index into the vector:
 ; 0 is pending, 1 is running, 2 is dead, 3 is failed (reported as `error`), and 4 is closing. A closing
 ; coroutine is running its `after` thunks for `co/close` or `co/reset`. It is reported as `running`.
+; 5 is waiting: a call of a host function in the coroutine, or in a coroutine that it resumed, waits for the host.
 (define co/status
-  (lambda (co) (rg/intr vector-ref #(pending running dead error running) (rg/intr coroutine-state co))))
+  (lambda (co) (rg/intr vector-ref #(pending running dead error running waiting) (rg/intr coroutine-state co))))
 (define co/resume-error (lambda (co obj) (rg/req co/resume-error co obj)))
 (define co/close (lambda (co) (rg/req co/close co)))
 (define co/reset (lambda (co thunk) (rg/req co/reset co thunk)))

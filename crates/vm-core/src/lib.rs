@@ -29,7 +29,7 @@ pub use ragwort_types::gc;
 pub use intrinsics::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
 pub use frame::ExpectedArity;
 pub use core_intrinsic::CoreIntrinsic;
-pub use module::{Deferred, HostArgs, HostContext, Reply};
+pub use module::{HostArgs, HostContext, Reply};
 pub use objects::is_procedure;
 pub use op::{Capture, Clause, Clauses, Compare, Context, Control, Fault, Fuel, GuardRange, Op};
 pub use printer::PrinterDef;

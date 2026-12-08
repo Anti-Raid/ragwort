@@ -130,7 +130,7 @@ fn run_in<'gc, B: Intrinsics>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, args:
     let values = match to_end(mc, &mut machine)? {
         Outcome::Done(value) => spread(mc, value),
         Outcome::Raised(raised) => return Err(fault(mc, raised)),
-        Outcome::Paused | Outcome::Yielded(_) | Outcome::Deferred(_) => unreachable!(),
+        Outcome::Paused | Outcome::Yielded(_) => unreachable!(),
     };
     Ok(values.iter().map(|&v| if Pair::of(v).is_some() {
         items(mc, v).iter().fold(0, |a, &n| a * 10 + n)
@@ -147,7 +147,7 @@ fn finish(arena: &mut Arena, mut machine: Machine) -> Result<(Vec<i64>, usize), 
                 Outcome::Done(value) => Some(vec![value.as_fixnum().unwrap()]),
                 Outcome::Raised(raised) => return Err(fault(mc, raised)),
                 Outcome::Paused => None,
-                Outcome::Yielded(_) | Outcome::Deferred(_) => unreachable!(),
+                Outcome::Yielded(_) => unreachable!(),
             })
         })
         .map_err(|_| Fault::OutOfMemory)??;
@@ -169,7 +169,7 @@ fn call(constants: &[i64], funcs: &[Func<'_>], args: &[i64]) -> Result<Vec<i64>,
         match to_end(mc, &mut machine)? {
             Outcome::Done(value) => Ok(fixnums(mc, value)),
             Outcome::Raised(raised) => Err(fault(mc, raised)),
-            Outcome::Paused | Outcome::Yielded(_) | Outcome::Deferred(_) => unreachable!(),
+            Outcome::Paused | Outcome::Yielded(_) => unreachable!(),
         }
     })
 }
@@ -1148,9 +1148,9 @@ fn raise_host<'s, 'gc>(_: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) ->
     Ok(Reply::Raise(args.get(0).unwrap()))
 }
 
-/// Implements `defer` of `calc`, which defers execution, returning its fixnum argument packaged inside [`Outcome::Deferred`].
-fn defer_host<'s, 'gc>(_: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    Ok(Reply::Defer(Box::new(args.get(0).unwrap().as_fixnum())))
+/// Implements `defer` of `calc`, which yields its argument to the host and waits for it.
+fn defer_host<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    Ok(Reply::HostYield(Pairs::new(cx.mc()).list(&[args.get(0).unwrap()])?))
 }
 
 /// The data of the external references that `count` of `calc` counts with. It notes when it is dropped.
@@ -1180,10 +1180,10 @@ fn the_values_marker_is_not_a_value_a_host_can_pass() {
 }
 
 #[test]
-fn deferred_intrinsic_calls_wait_for_the_host() {
+fn a_host_yield_waits_for_the_host() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        // Tests calling a reply operation that defers execution: `(+ 1 (defer 10))`.
+        // A reply operation that yields to the host: `(+ 1 (defer 10))`.
         let code: &[Op] = &[
             Op::LoadConst { dst: 2, index: 0 },
             Op::CallIntrinsic { base: 2, args: 1, index: DEFER },
@@ -1193,17 +1193,17 @@ fn deferred_intrinsic_calls_wait_for_the_host() {
         ];
         let code = module(mc, &[fix(10)], &[(0, &[], code)])[0];
         let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
-        let Ok(Outcome::Deferred(deferred)) = to_end(mc, &mut machine) else { panic!("not deferred") };
-        assert_eq!(deferred.into_inner().downcast::<Option<i64>>().ok().map(|b| *b), Some(Some(10)));
-        // Resuming execution without supplying a return value for the deferred call defaults to replying with void, triggering a type fault upon addition.
+        let Ok(Outcome::Yielded(yielded)) = to_end(mc, &mut machine) else { panic!("not waiting") };
+        assert_eq!(Pairs::new(mc).elements(yielded).collect::<Vec<_>>(), [fix(10)]);
+        // A run without a resume gives the call no values, and the addition needs one.
         let Ok(Outcome::Raised(raised)) = machine.run(mc) else { panic!("not raised") };
-        assert_eq!(fault(mc, raised), Fault::WrongType);
+        assert_eq!(fault(mc, raised), Fault::ValueCount);
         let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
-        assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Deferred(_))));
-        assert_eq!(machine.reply(mc, fix(41)), Ok(Outcome::Done(fix(42))));
+        assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Yielded(_))));
+        assert_eq!(machine.resume(mc, &[fix(41)]), Ok(Outcome::Done(fix(42))));
         assert_eq!(machine.raise(mc, fix(1)).err(), Some(Fault::Finished));
         let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
-        assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Deferred(_))));
+        assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Yielded(_))));
         assert_eq!(machine.raise(mc, fix(7)), Ok(Outcome::Raised(fix(7))));
     });
 }
@@ -1343,7 +1343,7 @@ fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
         let code = module(mc, &[fix(10)], &[(0, &[], code)])[0];
         let mut waiting = [0; 3].map(|_| {
             let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
-            assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Deferred(_))));
+            assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Yielded(_))));
             machine
         });
         // Allocate until a collection step is due.
@@ -1352,7 +1352,7 @@ fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
             made = Pairs::new(mc).cons(Value::TRUE, made).unwrap().value(mc);
         }
         let [replied, raised, asked_twice] = &mut waiting;
-        assert_eq!(replied.reply(mc, fix(41)), Ok(Outcome::Paused));
+        assert_eq!(replied.resume(mc, &[fix(41)]), Ok(Outcome::Paused));
         assert_eq!(replied.run(mc), Ok(Outcome::Done(fix(42))));
         assert_eq!(raised.raise(mc, fix(7)), Ok(Outcome::Paused));
         assert_eq!(raised.run(mc), Ok(Outcome::Raised(fix(7))));
@@ -1377,7 +1377,7 @@ fn what_the_host_raises_goes_to_the_raise_handler() {
             let thunk = guarded(mc, closure(mc, codes[2]), closure(mc, code));
             let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
             let mut outcome = to_end(mc, &mut machine).unwrap();
-            if let Outcome::Deferred(_) = outcome {
+            if let Outcome::Yielded(_) = outcome {
                 outcome = machine.raise(mc, raised).unwrap();
             }
             assert_eq!(outcome, Outcome::Done(raised));
@@ -1742,9 +1742,9 @@ fn reply_intrinsics_call_raise_and_defer() {
         ]);
         let codes = module(mc, &constants, &[deferred]);
         let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
-        let Ok(Outcome::Deferred(waiting)) = to_end(mc, &mut machine) else { panic!("not deferred") };
-        assert_eq!(waiting.into_inner().downcast::<Option<i64>>().ok().map(|boxed| *boxed), Some(Some(10)));
-        assert_eq!(machine.reply(mc, fix(41)), Ok(Outcome::Done(fix(42))));
+        let Ok(Outcome::Yielded(waiting)) = to_end(mc, &mut machine) else { panic!("not waiting") };
+        assert_eq!(Pairs::new(mc).elements(waiting).collect::<Vec<_>>(), [fix(10)]);
+        assert_eq!(machine.resume(mc, &[fix(41)]), Ok(Outcome::Done(fix(42))));
     });
 }
 

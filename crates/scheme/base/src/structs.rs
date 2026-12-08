@@ -246,6 +246,9 @@ enum Combinator {
     Not,
 }
 
+/// The predicates of a struct's fields: the field's index, the variant's index for an enum, and the predicate's expression.
+pub(crate) type Predicates = Vec<(usize, u32, Stx)>;
+
 /// A field declaration of a `struct` form.
 pub(crate) struct FieldSpec {
     id: Stx,
@@ -410,7 +413,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     ///
     /// `parts` is the form as [`Expander::struct_form`] parsed it. The caller has made a definition of each predicate that is no
     /// identifier, and put the definition's name in its place. See `Expander::hidden_predicate`.
-    pub(crate) fn declare_struct(&mut self, parts: Form, form: Stx, index: u32) -> Result<(Declared, Vec<(usize, u32, Stx)>), ExpandError> {
+    pub(crate) fn declare_struct(&mut self, parts: Form, form: Stx, index: u32) -> Result<(Declared, Predicates), ExpandError> {
         let parent = match parts.parent {
             None => None,
             Some(id) => match self.struct_info(id)? {
@@ -587,7 +590,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     ///
     /// `checks` holds the field predicates in the order of the form, as [`Expander::enum_predicates`] lists them. The caller has put
     /// a definition's name in the place of each one that is no identifier.
-    pub(crate) fn declare_enum(&mut self, form: Stx, index: u32, checks: &[Stx]) -> Result<(Declared, Vec<(usize, u32, Stx)>), ExpandError> {
+    pub(crate) fn declare_enum(&mut self, form: Stx, index: u32, checks: &[Stx]) -> Result<(Declared, Predicates), ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let items = self.proper(form)?;
         let Some((&name, mut variants)) = items[1..].split_first().filter(|&(&name, _)| self.is_id(name)) else {
@@ -685,7 +688,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Returns the code of a declared `struct` or `enum` form. The code defines each of the form's variables. `predicates` are the
     /// form's field predicates. Each is an expression that runs once, before the constructors are defined.
-    pub(crate) fn lower_struct(&mut self, declared: Declared, predicates: Vec<(usize, u32, Stx)>) -> Result<Core<'gc>, ExpandError> {
+    pub(crate) fn lower_struct(&mut self, declared: Declared, predicates: Predicates) -> Result<Core<'gc>, ExpandError> {
         let mut code = Vec::with_capacity(predicates.len());
         for (kind, field, check) in predicates {
             let expanded = self.expand_now(check)?;

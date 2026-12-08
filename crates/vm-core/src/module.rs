@@ -18,8 +18,13 @@ pub enum Reply<'gc> {
     Call(Value<'gc>, Value<'gc>),
     /// Raises an exception condition with the specified value, equivalent to calling `raise`.
     Raise(Value<'gc>),
-    /// Suspends VM execution with `ragwort_vm::Outcome::Deferred` holding the given payload, until resumed via `ragwort_vm::Machine::reply` or `ragwort_vm::Machine::raise`.
-    Defer(Box<dyn Any>),
+    /// Hands the values in the proper list to the host and waits for it. The run ends with `ragwort_vm::Outcome::Yielded`. No coroutine
+    /// sees the yield: the task that made the call waits, and so does every task that waits for it. The host resumes them as a whole.
+    /// See `ragwort_vm::Machine::resume_coroutine`.
+    ///
+    /// The values that the host resumes with are the values of the call. A value that the host raises is raised at the call.
+    /// A task that is being closed cannot wait: the call fails with [`Fault::NotPending`].
+    HostYield(Value<'gc>),
     /// Suspends the coroutine that made the call, as `co/yield` does. Its resumer gets the values in the proper list. The values that
     /// resume the coroutine are the values of the call, and a value raised into it with `co/resume-error` is raised at the call.
     /// Outside any coroutine, the call fails with [`Fault::NoCoroutine`]: the machine's first task does not yield this way.
@@ -104,33 +109,6 @@ impl fmt::Debug for HostArgs<'_, '_> {
     }
 }
 
-/// Opaque host data payload associated with a suspended [`Reply::Defer`] operation, returned to the host via `ragwort_vm::Outcome::Deferred`.
-pub struct Deferred(Box<Box<dyn Any>>);
-
-impl Deferred {
-    pub fn new(data: Box<dyn Any>) -> Self {
-        Deferred(Box::new(data))
-    }
-
-    pub fn into_inner(self) -> Box<dyn Any> {
-        *self.0
-    }
-}
-
-impl fmt::Debug for Deferred {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Deferred")
-    }
-}
-
-/// Always returns `true`, treating all deferred payloads as equivalent from the perspective of VM state comparison.
-impl PartialEq for Deferred {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for Deferred {}
 
 /// Creates a new [`Module`] named `name` with uninitialized top-level variable slots corresponding to `names`.
 pub fn new<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, names: &[Value<'gc>]) -> Result<Gc<'gc, Module>, OutOfMemory> {

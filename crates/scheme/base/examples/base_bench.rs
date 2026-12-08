@@ -78,7 +78,7 @@ fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
     loop {
         match machine.run(mc).expect("run") {
             Outcome::Paused => {}
-            Outcome::Yielded(_) | Outcome::Deferred(_) => panic!("yielded"),
+            Outcome::Yielded(_) => panic!("yielded"),
             Outcome::Done(value) => return value,
             Outcome::Raised(_) => panic!("raised"),
         }
@@ -172,7 +172,7 @@ fn time_yields(text: &str, answers: bool) -> Duration {
                                 return false;
                             }
                             Outcome::Done(_) => return true,
-                            Outcome::Raised(_) | Outcome::Deferred(_) => panic!("raised or deferred"),
+                            Outcome::Raised(_) => panic!("raised"),
                         }
                     }
                 })

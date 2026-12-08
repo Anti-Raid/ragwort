@@ -170,7 +170,7 @@ fn run_with(backend: &'static dyn ragwort_front::Backend, build: for<'gc> fn(&Mu
         loop {
             match machine.run(mc).unwrap() {
                 Outcome::Paused => {}
-                Outcome::Yielded(_) | Outcome::Deferred(_) => panic!("yielded"),
+                Outcome::Yielded(_) => panic!("yielded"),
                 Outcome::Done(value) => break value.as_fixnum().map_or(Got::Other, Got::Number),
                 Outcome::Raised(raised) => {
                     break match raised.downcast::<Condition>(mc) {

@@ -171,6 +171,68 @@ impl<'gc> Outer<'_, 'gc> {
         self.returned(yielded)
     }
 
+    /// Hands the values in the proper list `values` to the host, for an operation that replied with a host yield. The running task
+    /// waits at the call, with its frames parked or on its chain.
+    ///
+    /// No resumer sees the yield. The host entered a coroutine, and every task from that one to the running one goes on waiting
+    /// for the next: [`waiting`] marks the chain, and [`Outer::rejoin`] enters it again. The machine's first task has frames of
+    /// its own, so in a run of that task the machine waits as a whole, as after its `co/yield`.
+    ///
+    /// Fails with [`Fault::NotPending`] in a task that is being closed, in a coroutine that the host is closing, and while
+    /// [`Machine::unwind`](crate::Machine::unwind) ends the tasks of a run. What closes a task does not wait for the host.
+    pub(crate) fn wait(&mut self, values: Value<'gc>) -> Step<'gc> {
+        let mc = self.mc();
+        let from = self.task();
+        if !Pairs::new(mc).is_list(values) {
+            return Err(Fault::WrongType);
+        }
+        if self.abandoning.is_some() || state(mc, from) == CLOSING {
+            return Err(Fault::NotPending);
+        }
+        if !self.hosted {
+            // If the next `Machine::run` resumes the machine without values, the call returns no values.
+            self.regs.set_values(mc, Value::NULL);
+            return Ok(Some(Outcome::Yielded(values)));
+        }
+        let root = self.root;
+        let head = of(mc, root.resumed(mc)).ok_or(Fault::Malformed)?;
+        if state(mc, head) == CLOSING {
+            return Err(Fault::NotPending);
+        }
+        leave(mc, self.segments.stack, from)?;
+        waiting(mc, root, head, from);
+        let evicted = idle(mc, root, from, self.idle)?;
+        self.enter_task(root)?;
+        if let Some(task) = evicted
+            && let Some(segment) = compact(mc, task)?
+        {
+            give(mc, root, segment);
+        }
+        Ok(Some(Outcome::Yielded(values)))
+    }
+
+    /// Makes the chain of tasks that waits for the host at `head` run again, entered from the running task. The task that made
+    /// the call that waits becomes the running task, on its own stack. See [`Outer::wait`].
+    ///
+    /// The walk to that task costs one unit of fuel for each task of the chain. It is paid before anything changes.
+    pub(crate) fn rejoin(&mut self, head: Gc<'gc, Task>) -> Result<(), Fault> {
+        let mc = self.mc();
+        let from = self.task();
+        let (inner, count) = innermost(mc, head);
+        self.fuel.spend(count)?;
+        leave(mc, self.segments.stack, from)?;
+        rejoined(mc, from, head, inner);
+        self.tailed = false;
+        if inner.segment(mc).is_some() {
+            return self.enter_task(inner);
+        }
+        // The task was compacted while it waited. Its frames are on its chain, and it goes on in a free segment.
+        let segment = self.free_segment(from)?;
+        self.segments.stack.switch(mc, segment);
+        self.segments.task = inner;
+        Ok(())
+    }
+
     /// Terminates the active coroutine with final status `state` (completed or failed) and switches back
     /// to its resumer `to`, releasing unheld stack segments.
     pub(crate) fn end(&mut self, task: Gc<'gc, Task>, state: u32, to: Gc<'gc, Task>) -> Result<(), Fault> {

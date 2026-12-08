@@ -204,11 +204,21 @@ impl<'gc> Outer<'_, 'gc> {
     pub(crate) fn abandoned(&mut self) -> Step<'gc> {
         let (mc, task) = (self.mc(), self.task());
         let Some(to) = coroutine::of(mc, task.resumer(mc)) else {
-            let failure = Failure { fault: self.abandoning.unwrap_or(Fault::OutOfFuel), operation: None };
+            // No fault stopped the run: the host closed a chain of tasks that waited for it. See `Outer::enter_waiting`.
+            let Some(fault) = self.abandoning else {
+                self.regs.acc = Value::VOID;
+                return Ok(Some(Outcome::Done(Value::VOID)));
+            };
+            let failure = Failure { fault, operation: None };
             let raised = Condition::new(mc, mc.frozen(failure)?, Value::VOID, Value::NULL, Value::FALSE)?;
             return Ok(Some(Outcome::Raised(Value::object(mc, raised))));
         };
-        self.end(task, coroutine::FAILED, to)?;
+        let state = if self.abandoning.is_some() {
+            coroutine::FAILED
+        } else {
+            coroutine::DEAD
+        };
+        self.end(task, state, to)?;
         self.abandon()
     }
 

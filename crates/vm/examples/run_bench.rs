@@ -4,7 +4,7 @@
 //!   a register, from a module variable, or from a module variable with a check that it is defined.
 //! - A deep non-tail sum, which exercises frames, segment overflow and underflow.
 //! - A countdown that calls a closure on each iteration, compared with one that calls a reply
-//!   operation of an intrinsic group and one that defers to the host. The host replies to each deferred call immediately.
+//!   operation of an intrinsic group and one that yields to the host. The host resumes each call immediately.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -124,7 +124,7 @@ const CHECKED_COUNT: &[Op] = &[
 const IDENTITY: &[Op] = &[Op::Return { src: 1 }];
 
 ragwort_vm::group! {
-    /// A group of two reply operations: `identity` returns its argument and `defer` waits for the host.
+    /// A group of two reply operations: `identity` returns its argument and `defer` yields to the host and waits for it.
     enum Bench in "bench" replies reply {
         Identity = reply("identity", 1),
         Defer = reply("defer", 1),
@@ -134,7 +134,7 @@ ragwort_vm::group! {
 fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
     match op {
         Bench::Identity => Ok(Reply::Value(args.get(0).ok_or(Fault::Arity)?)),
-        Bench::Defer => Ok(Reply::Defer(Box::new(()))),
+        Bench::Defer => Ok(Reply::HostYield(Value::NULL)),
     }
 }
 
@@ -166,7 +166,7 @@ fn reply_calls(operation: u16) -> Vec<Op> {
 }
 
 /// Prints the best time per call when running `ops` with argument `n`, over `runs` runs. Replies to
-/// each deferred host call with void.
+/// each call that waits for the host with void.
 fn time(name: &str, ops: &[Op], callee: Callee, n: i64, runs: usize) {
     fn fix<'gc>(number: i64) -> Value<'gc> {
         Value::fixnum(number).expect("fixnum")
@@ -199,7 +199,7 @@ fn time(name: &str, ops: &[Op], callee: Callee, n: i64, runs: usize) {
                 let mut outcome = machine.run(mc).expect("run");
                 loop {
                     match black_box(outcome) {
-                        Outcome::Deferred(_) => outcome = machine.reply(mc, Value::VOID).expect("reply"),
+                        Outcome::Yielded(_) => outcome = machine.resume(mc, &[Value::VOID]).expect("resume"),
                         Outcome::Done(_) => return true,
                         _ => return false,
                     }
@@ -221,5 +221,5 @@ fn main() {
     time("non-tail sum, 1e3 deep", SUM, Callee::None, 1_000, 2000);
     time("countdown calling a closure", CALLS, Callee::Closure, 1_000_000, 5);
     time("countdown calling a reply operation", &reply_calls(REPLY_IDENTITY), Callee::Reply, 1_000_000, 5);
-    time("countdown deferring to the host", &reply_calls(REPLY_DEFER), Callee::Reply, 1_000_000, 5);
+    time("countdown yielding to the host", &reply_calls(REPLY_DEFER), Callee::Reply, 1_000_000, 5);
 }

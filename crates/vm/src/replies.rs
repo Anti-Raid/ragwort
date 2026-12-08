@@ -13,7 +13,6 @@ use ragwort_types::pair::Pairs;
 use crate::frame::ARGS;
 use crate::intrinsics;
 use crate::machine::{Outer, Step, Then};
-use crate::module::Deferred;
 use crate::passed::Passed;
 use crate::run::MAX_ARGS;
 use crate::wind::Kind;
@@ -90,7 +89,7 @@ impl<'gc> Outer<'_, 'gc> {
             Reply::Value(value) => Then::Return(value),
             Reply::Call(procedure, args) => Then::Call(procedure, Passed::list(args)),
             Reply::Raise(raised) => Then::Raise(raised),
-            Reply::Defer(data) => Then::Defer(Deferred::new(data)),
+            Reply::HostYield(values) => Then::HostYield(values),
             Reply::Yield(values) => Then::Yield(values),
             Reply::CallThen { procedure, args, then, state } => {
                 let next = self.sibling(index, then)?;

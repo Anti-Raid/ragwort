@@ -40,6 +40,9 @@ pub const DEAD: u32 = 2;
 pub const FAILED: u32 = 3;
 /// Coroutine running its `after` winders during `co/close` or `co/reset`; treated as running except it cannot yield.
 pub const CLOSING: u32 = 4;
+/// Coroutine that waits for the host at a call of a host function, or the first coroutine of a chain that waits this way. Only the
+/// host enters it again. See [`waiting`].
+pub const WAITING: u32 = 5;
 
 /// Maximum live frame slots below the parked frame left on a parked task's stack.
 /// See `ragwort_vm::machine::Outer::park`.
@@ -57,7 +60,7 @@ const STATE: u64 = 0xff;
 /// Bit shift of the 1-based idle-list position in `state_bits` (0 means unlisted; 56 bits suffice for 32-bit arena indices).
 const POSITION: u32 = 8;
 
-/// Returns the state of `task`: [`PENDING`], [`RUNNING`], [`DEAD`], [`FAILED`] or [`CLOSING`].
+/// Returns the state of `task`: [`PENDING`], [`RUNNING`], [`DEAD`], [`FAILED`], [`CLOSING`] or [`WAITING`].
 #[inline]
 pub fn state<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> u32 {
     (task.state_bits(mc) & STATE) as u32
@@ -154,6 +157,41 @@ pub fn suspended<'gc>(mc: &Mutation<'gc>, from: Gc<'gc, Task>, to: Gc<'gc, Task>
     set_state(mc, from, PENDING);
     from.set_resumer(mc, Value::FALSE);
     to.set_resumed(mc, Value::FALSE);
+}
+
+/// Marks the chain of tasks from `head` to `from` as waiting for the host. `root` entered `head`, and `from` made the call that
+/// waits. The tasks between them keep their state and their links, so [`rejoined`] finds the chain again.
+pub fn waiting<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, head: Gc<'gc, Task>, from: Gc<'gc, Task>) {
+    // As for a suspended coroutine: the task keeps only the segments that hold live frames.
+    if from.spare(mc).is_some() {
+        from.set_spare(mc, None);
+    }
+    set_state(mc, from, WAITING);
+    set_state(mc, head, WAITING);
+    head.set_resumer(mc, Value::FALSE);
+    root.set_resumed(mc, Value::FALSE);
+}
+
+/// Returns whether `task` is the first task of a chain that waits for the host. The host enters the chain only there.
+#[inline]
+pub fn waits_for_host<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> bool {
+    state(mc, task) == WAITING && task.resumer(mc) == Value::FALSE
+}
+
+/// Returns the last task of the chain that waits for the host at `head`, which made the call that waits, and the number of tasks
+/// in the chain.
+pub fn innermost<'gc>(mc: &Mutation<'gc>, head: Gc<'gc, Task>) -> (Gc<'gc, Task>, u64) {
+    let (mut task, mut count) = (head, 1);
+    while let Some(inner) = of(mc, task.resumed(mc)) {
+        (task, count) = (inner, count + 1);
+    }
+    (task, count)
+}
+
+/// Marks the chain from `head` to `inner` as running again, entered by `from`. See [`waiting`].
+pub fn rejoined<'gc>(mc: &Mutation<'gc>, from: Gc<'gc, Task>, head: Gc<'gc, Task>, inner: Gc<'gc, Task>) {
+    resumed(mc, from, head, RUNNING);
+    set_state(mc, inner, RUNNING);
 }
 
 /// Computes the frame and resume [`Link`] to park for a request at register `base` of frame `fp`
@@ -395,7 +433,14 @@ pub fn unlist<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, task: Gc<'gc, Task>)
 /// Only shallow stacks (within one frame window) are compacted to avoid repeated copying costs for
 /// deep call stacks.
 pub fn compact<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<Option<Gc<'gc, Segment>>, Fault> {
-    let Some(segment) = task.segment(mc).filter(|_| state(mc, task) == PENDING) else { return Ok(None) };
+    // A task that waits for the host at its own call has left its stack, as a suspended one has. The other tasks of its chain are
+    // parked at a resume, and they are entered again through that frame.
+    let left = match state(mc, task) {
+        PENDING => true,
+        WAITING => task.resumed(mc) == Value::FALSE,
+        _ => false,
+    };
+    let Some(segment) = task.segment(mc).filter(|_| left) else { return Ok(None) };
     unpark(mc, task)?;
     let (base, chain) = (task.base(mc) as usize, task.chain(mc));
     let Some(count) = held(mc, chain, segment, base).filter(|_| base <= WINDOW) else { return Ok(None) };

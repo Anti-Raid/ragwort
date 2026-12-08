@@ -260,7 +260,6 @@ fn ran<'gc>(mc: &Mutation<'gc>, outcome: Result<Outcome<'gc>, Fault>) -> Ran<'gc
         Ok(Outcome::Done(value)) => Ran::Done(value),
         Ok(Outcome::Raised(raised)) => Ran::Failed(render(mc, &Report::of(mc, raised), SHOWN)),
         Ok(Outcome::Yielded(_)) => Ran::Failed("error: a yield with nothing to resume it".to_string()),
-        Ok(Outcome::Deferred(_)) => Ran::Failed("error: a host call that's never answered".to_string()),
         Err(error) => Ran::Failed(fault(error)),
     }
 }

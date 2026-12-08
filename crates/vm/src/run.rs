@@ -12,7 +12,7 @@ use ragwort_types::pair::{Pair, Pairs};
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
 use crate::op::Fuel;
 use crate::step::{Helpers, Step, absent, remembered};
-use crate::module::{Deferred, HostArgs, HostContext, Reply};
+use crate::module::{HostArgs, HostContext, Reply};
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
 use crate::prompts;
 use crate::segments;
@@ -84,16 +84,15 @@ pub(crate) enum Exit<'gc> {
     /// argument spread as a list if `spread` is true).
     Request { base: u8, args: u8, request: Request, spread: bool, tail: bool },
     /// A host function call initiated at register `base` that requested an operation requiring outer
-    /// loop handling (such as raising or deferring).
+    /// loop handling (such as raising or waiting for the host).
     Host { base: u8, tail: bool, then: HostThen<'gc> },
 }
 
-/// The deferred action or exception requested by a host function. Deferral payload data is stored in
-/// the slot provided to [`exec`], keeping [`Exit`] lightweight and avoiding drop overhead on every
-/// call.
+/// What the outer loop does for a reply of a host function that the inner loop does not complete.
 pub(crate) enum HostThen<'gc> {
     Raise(Value<'gc>),
-    Defer,
+    /// The operation replied with [`Reply::HostYield`] and this list of values.
+    HostYield(Value<'gc>),
     /// The operation at `index` replied with [`Reply::CallThen`], and `then` is the number of the operation to go on with. The
     /// registers of the call hold the procedure, the list of its arguments and the state, in that order.
     Call { index: u16, then: u16 },
@@ -166,8 +165,8 @@ fn bind_failed<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, call: Call<'gc>, 
 ///
 /// A `co/resume` or `co/yield` can switch `task` to another coroutine without leaving. See [`Run::switch_task`].
 #[inline(always)]
-pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, deferred: &'s mut Option<Deferred>, recent: &'s mut Recent<'gc>) -> Exit<'gc> {
-    let mut run = match Run::new(mc, borrowed, *task, regs, *fuel, deferred, recent) {
+pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, recent: &'s mut Recent<'gc>) -> Exit<'gc> {
+    let mut run = match Run::new(mc, borrowed, *task, regs, *fuel, recent) {
         Ok(run) => run,
         Err(fault) => return Exit::Fault(fault),
     };
@@ -218,8 +217,6 @@ impl<'gc> Call<'gc> {
 struct Run<'s, 'gc> {
     cx: Context<'s, 'gc>,
     stack: &'s Stack,
-    /// Mutable reference where a deferred host function stores its suspension data.
-    deferred: &'s mut Option<Deferred>,
     /// The code that the loop loaded last.
     recent: &'s mut Recent<'gc>,
     pc: usize,
@@ -231,7 +228,7 @@ struct Run<'s, 'gc> {
 }
 
 impl<'s, 'gc> Run<'s, 'gc> {
-    fn new(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, deferred: &'s mut Option<Deferred>, recent: &'s mut Recent<'gc>) -> Result<Self, Fault> {
+    fn new(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, recent: &'s mut Recent<'gc>) -> Result<Self, Fault> {
         let Borrowed { stack, intrinsics } = borrowed;
         let frame = stack.frame(mc, regs.fp).ok_or(Fault::Malformed)?;
         let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
@@ -241,7 +238,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(Run {
             cx: Context { mc, task, frame, constants, code, ops, upvalues: closure.items(mc), variables, acc: regs.acc, values: regs.values, fuel, intrinsics },
             stack,
-            deferred,
             recent,
             pc: regs.pc,
             fp: regs.fp,
@@ -567,10 +563,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 }
             }
             Reply::Raise(raised) => Err(Exit::Host { base, tail, then: HostThen::Raise(raised) }),
-            Reply::Defer(data) => {
-                *self.deferred = Some(Deferred::new(data));
-                Err(Exit::Host { base, tail, then: HostThen::Defer })
-            }
+            Reply::HostYield(values) => Err(Exit::Host { base, tail, then: HostThen::HostYield(values) }),
             Reply::Yield(values) => self.yield_reply(values, base, tail),
             Reply::CallThen { procedure, args, then, state } => {
                 // The outer loop makes the call. The three values wait for it in the registers of this call, where a call's own
