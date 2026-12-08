@@ -100,8 +100,6 @@ objects! {
     pub struct Condition { failure: Frozen<crate::failure::Failure>, message: Value, irritants: Value, trace: Value }
     /// Represents a `dynamic-wind` guard holding `before` and `after` thunks executed when entering or exiting a dynamic extent. Maintained innermost-first in task and prompt winders lists.
     pub struct Winder { before: Value, after: Value }
-    /// Exception guard for `co/try-resume`, stored in a [`Native`] continuation record. On raise, execution unwinds to this record, restores `winders`, and either calls `handler` with the raised value or (if `handler` is `#f`) returns `(#f value)`. Setting `traced` to `false` suppresses stack-trace capture.
-    pub struct Guard { handler: Value, winders: Value, traced: bool }
     /// A continuation boundary record representing an internal VM control point on the stack chain. When overlying frames return, `kind` specifies the next VM action using operands `a` and `b`. `attachments` and `next` function like those in [`Frames`]. Immutable once constructed, allowing a continuation to resume from it repeatedly.
     pub struct Native { kind: u32, a: Value, b: Value, attachments: Value, next: Value }
     /// A coroutine task: the execution state of one coroutine, allocated in the arena and run by a `ragwort_vm::Machine`. `acc` preserves the result accumulator between run steps. `chain` is the chain of continuation records. `attachments` holds the continuation marks as an association list of `(key . value)` pairs. `winders` lists the active [`Winder`]s, and `prompts` lists the enclosing delimited prompts. `spare` and `spare_base` hold a cached stack segment that is reused on stack overflow.
@@ -112,7 +110,7 @@ objects! {
     ///
     /// `values` preserves the multi-value return list between run steps alongside `acc`.
     ///
-    /// A task suspended at `co/resume`, `co/try-resume`, or `co/yield` is parked: its frames from `base` upward stay on `segment` rather than in `chain`. `park_fp`, `park_pc`, and `park_base` record the resuming frame, PC, and pending call/request register (`park_base == 0` when unparked; `coroutine::TRIED` is set for `co/try-resume`).
+    /// A task suspended at `co/resume` or `co/yield` is parked: its frames from `base` upward stay on `segment` rather than in `chain`. `park_fp`, `park_pc`, and `park_base` record the resuming frame, PC, and pending call/request register (`park_base == 0` when unparked; `coroutine::TRIED` is set for `co/try-resume`).
     pub struct Task {
         acc: Value,
         chain: Value,

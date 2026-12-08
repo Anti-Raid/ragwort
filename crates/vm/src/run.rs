@@ -816,7 +816,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             return Err(exit);
         };
         let parked = to.park_base(mc);
-        if parked == 0 || parked & coroutine::TRIED != 0 {
+        if parked == 0 {
             return Err(exit);
         }
         let caller = if tail {
@@ -833,7 +833,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else {
             None
         };
-        if !coroutine::park(mc, from, fp, at, false) {
+        if !coroutine::park(mc, from, fp, at) {
             return Err(exit);
         }
         coroutine::leave(mc, self.stack, from)?;

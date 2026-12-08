@@ -235,7 +235,7 @@ pub struct Tested {
 pub enum Tester {
     /// A core type predicate. The template applies it in place.
     Core(CoreIntrinsic),
-    /// A procedure whose own template is a test of its argument. The template holds a copy of that test. See [`Inline::as_test`].
+    /// A procedure whose own template is a test of its argument. The template holds a copy of that test. See `Inline::as_test`.
     Procedure(Inline),
     /// The predicate that the struct type in slot `kind` keeps for field `index`. The template calls it.
     Field { kind: u32, index: u32 },
@@ -867,7 +867,7 @@ impl Inline {
     /// ```
     ///
     /// `make_error` is the operation that makes the error object. Without it, the message is raised. Returns `None` if a message is
-    /// too long for a template, or the template is larger than [`MAX_INLINE`].
+    /// too long for a template, or the template is larger than `MAX_INLINE`.
     pub fn of_checked_call(intrinsic: CoreIntrinsic, params: u32, operands: &[Operand], tests: &[Tested], make_error: Option<ragwort_vm_core::IntrinsicRef>) -> Option<Self> {
         let void = Template::Immediate(Value::VOID.immediate().expect("void is no object"));
         let mut checks = Vec::with_capacity(tests.len());
@@ -920,7 +920,7 @@ impl Inline {
     }
 
     /// Returns whether a copy of the procedure's template can stand for a call of it with one argument, in a template of the
-    /// module `own`: [`Inline::as_test`] holds, and the template reads no slot unless `own` says that it is this module's.
+    /// module `own`: `Inline::as_test` holds, and the template reads no slot unless `own` says that it is this module's.
     pub fn tests_in_place(&self, own: bool) -> bool {
         self.as_test().is_some() && (own || self.slots.is_empty())
     }

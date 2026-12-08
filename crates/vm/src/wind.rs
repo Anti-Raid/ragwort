@@ -17,7 +17,7 @@ use crate::{Fault, Outcome, coroutine};
 use crate::passed::Passed;
 use crate::machine::{Outer, Step, Then};
 use crate::report::Failure;
-use crate::objects::{Condition, Bytecode, Continuation, ContinuationFields, FramesFields, Guard, GuardFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
+use crate::objects::{Condition, Bytecode, Continuation, ContinuationFields, FramesFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
 use crate::prompts::{self, Wind, default_tag};
 use crate::segments::{Catcher, Cut, catcher_in};
 
@@ -42,8 +42,6 @@ impl<'gc> Outer<'_, 'gc> {
     fn step(&mut self, kind: Kind, first: Value<'gc>, second: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         Ok(match kind {
-            Kind::Guarded if second == Value::FALSE => Then::Forward,
-            Kind::Guarded => Then::ReturnValues(Pairs::new(mc).cons(Value::TRUE, self.regs.list(mc)?)?.value(mc)),
             Kind::Winds => match Pair::of(first) {
                 Some(cell) => {
                     let wind = Pair::of(cell.head(mc)).ok_or(Fault::Malformed)?;
@@ -97,7 +95,6 @@ impl<'gc> Outer<'_, 'gc> {
         // Record the call trace before unwinding unless the catching guard opts out.
         let traced = match &found {
             Some(Found { catcher: Catcher::Frame { traced, .. }, .. }) => *traced,
-            Some(Found { catcher: Catcher::Record(guard), .. }) => guard.traced(mc),
             None => true,
         };
         if traced {
@@ -125,7 +122,6 @@ impl<'gc> Outer<'_, 'gc> {
                 let winders = match catcher {
                     Catcher::Frame { winders: Some(saved), .. } => saved,
                     Catcher::Frame { winders: None, .. } => winders,
-                    Catcher::Record(guard) => guard.winders(mc),
                 };
                 return Ok(Some(Found { catcher, cut, part, under, winders }));
             }
@@ -136,7 +132,7 @@ impl<'gc> Outer<'_, 'gc> {
         }
     }
 
-    /// Cuts the continuation chain at `found` and delivers `obj`: frame guards jump to their handler with `obj` in the accumulator; `co/try-resume` guards call their handler or return `(#f obj)` when handlerless.
+    /// Cuts the continuation chain at `found` and delivers `obj`: the guard's frame goes on at its handler with `obj` in the accumulator.
     fn catch(&mut self, found: Found<'gc>, obj: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         let Found { catcher, cut: Cut { chain, marks, free, split }, part, under, winders } = found;
@@ -156,13 +152,8 @@ impl<'gc> Outer<'_, 'gc> {
         }
         task.set_prompts(mc, under);
         prompts::install(mc, task, chain, marks, winders);
-        Ok(match catcher {
-            Catcher::Frame { .. } => Then::Return(obj),
-            Catcher::Record(guard) => match guard.handler(mc) {
-                Value::FALSE => Then::ReturnValues(Pairs::new(mc).list(&[Value::FALSE, obj])?),
-                handler => Then::Call(handler, self.pass(&[obj])?),
-            },
-        })
+        let Catcher::Frame { .. } = catcher;
+        Ok(Then::Return(obj))
     }
 
     /// Executes all remaining `after` winders for an unhandled exception `obj`, then transitions to
@@ -220,13 +211,6 @@ impl<'gc> Outer<'_, 'gc> {
         };
         self.end(task, state, to)?;
         self.abandon()
-    }
-
-    /// Pushes a handlerless `co/try-resume` [`Guard`] record onto the chain to catch raises and return `(#f value)`.
-    pub(crate) fn try_guard(&mut self) -> Result<(), Fault> {
-        let (mc, task) = (self.mc(), self.task());
-        let guard = Value::object(mc, Guard::new(mc, Value::FALSE, task.winders(mc), true)?);
-        self.push(Kind::Guarded, guard, Value::TRUE)
     }
 
     /// Aborts to the nearest prompt matching `tag` with `args`, after unwinding all `after` winders up to

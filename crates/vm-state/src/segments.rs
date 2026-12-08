@@ -20,8 +20,7 @@ use ragwort_types::pair::{Pair, Pairs};
 
 use crate::{Capture, Fault, GuardRange};
 use crate::frame::{self, Caller, Kept, Link};
-use crate::objects::{BytecodeFields, Closure, ClosureFields, Frames, FramesFields, Guard, GuardTableFields, Native, NativeFields, Spill, SpillFields, Task, TaskFields};
-use crate::wind::Kind;
+use crate::objects::{BytecodeFields, Closure, ClosureFields, Frames, FramesFields, GuardTableFields, Native, NativeFields, Spill, SpillFields, Task, TaskFields};
 
 pub use ragwort_vm_core::runner::CHUNK;
 
@@ -543,21 +542,13 @@ pub enum Catcher<'gc> {
     /// Bytecode guard in a frame; resumes at the guard handler with the raised value. `winders` is
     /// the saved `dynamic-wind` state at guard entry, or `None` if the guard body makes no calls.
     Frame { winders: Option<Value<'gc>>, traced: bool },
-    /// Guard record installed by `co/try-resume`.
-    Record(Gc<'gc, Guard>),
 }
 
-/// Locates the innermost guard in `chain` (a frame guard or `co/try-resume` record) and returns it
+/// Locates the innermost guard in `chain`, a guard of a frame, and returns it
 /// along with a [`Cut`] resuming at its handler with the frame's marks. Underlying records are shared.
 pub fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>) -> Result<Option<(Catcher<'gc>, Cut<'gc>)>, Fault> {
     loop {
         if let Some(native) = chain.downcast::<Native>(mc) {
-            if native.kind(mc) == Kind::Guarded as u32 {
-                let guard = native.a(mc).downcast::<Guard>(mc).ok_or(Fault::Malformed)?;
-                let chain = native.next(mc);
-                let cut = Cut { chain, marks: native.attachments(mc), free: free(mc, chain, None), split: owning(mc, chain) };
-                return Ok(Some((Catcher::Record(guard), cut)));
-            }
             chain = native.next(mc);
             continue;
         }

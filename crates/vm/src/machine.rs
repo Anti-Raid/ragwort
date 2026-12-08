@@ -11,7 +11,6 @@ use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition
 use crate::run::{self, Exit, HostThen, MAX_ARGS, Refused, Regs, bind};
 use crate::segments::{self, Resume, Segments};
 use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
-use crate::wind::Kind;
 use crate::report::{self, Failure, Origin};
 use crate::cancel::CancelToken;
 use crate::intrinsics::{Groups, OpFns};
@@ -47,6 +46,8 @@ enum Entry {
     Raise,
     /// Close the coroutine.
     Close,
+    /// End the coroutine, and the coroutines that wait below it, without letting them wait. See [`Machine::kill_coroutine`].
+    Kill,
 }
 
 /// The default length of a slice, in units of fuel. See [`Machine::set_slice`].
@@ -155,7 +156,7 @@ impl Machine {
     /// returns [`Outcome::Paused`] immediately and enters `co` on the next [`Machine::run`].
     ///
     /// A host function's [`Reply::HostYield`](crate::Reply::HostYield) goes to the host from any nested coroutine. `co` and the
-    /// coroutines down to the one that made the call then wait as a chain, in the state [`coroutine::WAITING`]. Only the host
+    /// coroutines down to the one that made the call then wait as a chain (see [`coroutine::waits`]). Only the host
     /// enters the chain again, and only at `co`: the values of this call are the values of the host function's call. The machine
     /// runs other coroutines in between.
     pub fn resume_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, args: &[Value<'gc>]) -> Result<Outcome<'gc>, Fault> {
@@ -177,9 +178,34 @@ impl Machine {
     /// Closes coroutine `co` from the host (like `co/close`), running its `dynamic-wind` exit thunks
     /// and marking it dead. Returns [`Outcome::Done`] with void, or [`Outcome::Raised`] if an exit
     /// raises. See [`Machine::resume_coroutine`] for preconditions.
+    ///
+    /// An exit can call a host function that replies with [`Reply::HostYield`](crate::Reply::HostYield). The call then returns
+    /// [`Outcome::Yielded`], and `co` waits in the middle of its close: [`Machine::resume_coroutine`] goes on with the exit, and
+    /// another close ends `co` without the rest of that exit.
+    ///
+    /// For a chain that waits for the host, `co` is its first coroutine. All of them end, innermost first, and a value that an
+    /// exit raises is dropped.
     pub fn close_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<Outcome<'gc>, Fault> {
         self.pending(mc, co, Entry::Close)?;
         self.enter(mc, co, Value::NULL, Entry::Close)
+    }
+
+    /// Ends coroutine `co` from the host, and every coroutine that waits for the host below it, innermost first. This is the hard
+    /// stop for a coroutine whose close went on waiting. See [`Machine::close_coroutine`].
+    ///
+    /// The `dynamic-wind` exits of the coroutines still run, with `fuel` as their budget. They cannot wait for the host: a call
+    /// that replies with [`Reply::HostYield`](crate::Reply::HostYield) fails in them with [`Fault::NotPending`]. No guard sees
+    /// the stop, a value that an exit raises is dropped, and the coroutines end as failed.
+    ///
+    /// Returns [`Outcome::Raised`] with a condition for [`Fault::Cancelled`] when every coroutine has ended, and
+    /// [`Outcome::Done`] with void for a coroutine that had ended before. If `fuel` runs out, the call fails with
+    /// [`Fault::OutOfFuel`], and [`Machine::unwind`] goes on with the exits that have not started.
+    /// See [`Machine::resume_coroutine`] for preconditions.
+    pub fn kill_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, fuel: u64) -> Result<Outcome<'gc>, Fault> {
+        self.pending(mc, co, Entry::Kill)?;
+        self.fuel = fuel;
+        self.abandoning = Some(Fault::Cancelled);
+        self.enter(mc, co, Value::NULL, Entry::Kill)
     }
 
     /// Checks that the host can enter `co` now. See [`Machine::resume_coroutine`].
@@ -190,9 +216,9 @@ impl Machine {
         let task = coroutine::of(mc, co).ok_or(Fault::WrongType)?;
         let state = coroutine::state(mc, task);
         // Of a chain that waits for the host, only the first task is entered.
-        let allowed = if state == coroutine::WAITING {
+        let allowed = if coroutine::waits(mc, task) {
             coroutine::waits_for_host(mc, task)
-        } else if entry == Entry::Close {
+        } else if matches!(entry, Entry::Close | Entry::Kill) {
             state != coroutine::RUNNING && state != coroutine::CLOSING
         } else {
             state == coroutine::PENDING
@@ -499,8 +525,6 @@ pub(crate) enum Then<'gc> {
     Return(Value<'gc>),
     /// Returns the values in the given proper list to the current continuation.
     ReturnValues(Value<'gc>),
-    /// Returns the current contents of the accumulator to the current continuation.
-    Forward,
     /// Resumes the specified coroutine by raising the given value inside it.
     ResumeError(Value<'gc>, Value<'gc>),
     /// Closes the specified coroutine. Then, unless the second value is `#f`, makes it pending again with that procedure as its body.
@@ -627,30 +651,27 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         let mc = self.mc();
         let (co, with) = (self.regs.acc, self.regs.values);
         (self.regs.acc, self.regs.values) = (Value::VOID, Value::NULL);
-        let waiting = coroutine::of(mc, co).filter(|&task| coroutine::state(mc, task) == coroutine::WAITING);
+        let waiting = coroutine::of(mc, co).filter(|&task| coroutine::waits(mc, task));
         let step = match (waiting, entry) {
             (Some(head), _) => self.enter_waiting(head, with, entry),
             (None, Entry::Resume) => self.resume_coroutine(co, Passed::list(with)),
             (None, Entry::Raise) => self.resume_error(co, with),
             (None, Entry::Close) => self.close_coroutine(co, Value::FALSE),
+            (None, Entry::Kill) => self.kill(co),
         };
         self.raised(step, Blame::Nothing)
     }
 
     /// Enters the chain of tasks that waits for the host at `head`. The task that made the call that waits runs next: a resume gives
-    /// the call its values, and a raise is raised at the call. A close ends the tasks innermost first, as [`Outer::abandon`] does.
+    /// the call its values, and a raise is raised at the call.
     ///
-    /// One task that waits by itself is a suspended coroutine that only the host enters. It takes the ordinary path.
+    /// A close ends the tasks innermost first, as [`Outer::abandon`] does: the rest of their `dynamic-wind` exits run, and a value
+    /// that one raises is dropped. One task that waits by itself in its own code is closed as a suspended coroutine is.
     fn enter_waiting(&mut self, head: Gc<'gc, Task>, with: Value<'gc>, entry: Entry) -> Step<'gc> {
         let mc = self.mc();
-        if head.resumed(mc) == Value::FALSE {
-            coroutine::set_state(mc, head, coroutine::PENDING);
-            let co = Value::object(mc, head);
-            return match entry {
-                Entry::Resume => self.resume_coroutine(co, Passed::list(with)),
-                Entry::Raise => self.resume_error(co, with),
-                Entry::Close => self.close_coroutine(co, Value::FALSE),
-            };
+        if entry == Entry::Close && head.resumed(mc) == Value::FALSE && coroutine::state(mc, head) == coroutine::RUNNING {
+            coroutine::suspend_waiting(mc, head);
+            return self.close_coroutine(Value::object(mc, head), Value::FALSE);
         }
         self.rejoin(head)?;
         match entry {
@@ -663,8 +684,26 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 self.settle()?;
                 self.then(Then::Raise(with))
             }
-            Entry::Close => self.abandon(),
+            Entry::Close | Entry::Kill => self.abandon(),
         }
+    }
+
+    /// Ends the suspended coroutine `co` for [`Machine::kill_coroutine`]: it becomes the running task, and it is abandoned.
+    fn kill(&mut self, co: Value<'gc>) -> Step<'gc> {
+        let mc = self.mc();
+        let task = coroutine::of(mc, co).ok_or(Fault::WrongType)?;
+        match coroutine::state(mc, task) {
+            coroutine::PENDING => {}
+            // The coroutine had ended before. Nothing is stopped.
+            coroutine::DEAD | coroutine::FAILED => {
+                self.regs.acc = Value::VOID;
+                return Ok(Some(Outcome::Done(Value::VOID)));
+            }
+            _ => return Err(Fault::NotPending),
+        }
+        // A coroutine that has not started has no exits. Its body is dropped.
+        self.switch_to(task, coroutine::RUNNING)?;
+        self.abandon()
     }
 
     pub(crate) fn mc(&self) -> &'a Mutation<'gc> {
@@ -704,7 +743,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             Exit::Request { base, args, request, spread, tail } => self.request(base, args, request, spread, tail),
             Exit::Host { base, tail, then } => match then {
                 // A call that waits for the host parks its task, so its frames stay on the stack until the host resumes it. A raise needs them on the chain.
-                HostThen::HostYield(values) => self.park(base, tail, false).and_then(|()| self.wait(values)),
+                HostThen::HostYield(values) => self.park(base, tail).and_then(|()| self.wait(values)),
                 HostThen::Raise(raised) => self.keep(base, tail).and_then(|()| self.raise(raised)),
                 HostThen::Call { index, then } => self.call_then(base, tail, index, then),
             },
@@ -791,7 +830,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             return Ok(None);
         }
         if coroutine::is_parked(mc, task) {
-            // A `co/try-resume` that failed stays parked, and its guard catches the condition. The call trace reads the parked frames through the task's `segment` and `base` fields, as it does for a suspended task.
+            // The task stays parked. The call trace reads the parked frames through the task's `segment` and `base` fields, as it does for a suspended task.
             task.set_segment(mc, Some(self.segments.stack.segment(mc)));
             task.set_base(mc, u32::try_from(self.segments.stack.base()).map_err(|_| Fault::Malformed)?);
         } else if self.regs.fp > self.segments.stack.base()
@@ -882,13 +921,10 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         };
         let args = Passed::slots(self.registers(base, count)?, rest);
         // A switch to another coroutine, or a yield to the host, returns to this frame. So the frame is parked and not saved. The switch is made directly here, because it is the only work a coroutine does between two runs of the inner loop.
-        if matches!(request, Request::Resume | Request::TryResume | Request::Yield) {
-            self.park(base, tail, request == Request::TryResume)?;
+        if matches!(request, Request::Resume | Request::Yield) {
+            self.park(base, tail)?;
             if request == Request::Yield {
                 return self.yield_coroutine(args);
-            }
-            if request == Request::TryResume {
-                self.try_guard()?;
             }
             return self.resume_coroutine(args.get(mc, 0)?, args.skip(mc, 1)?);
         } else if request != Request::Abort {
@@ -963,7 +999,6 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 self.regs.set_values(self.mc(), list);
                 self.resume()
             }
-            Then::Forward => self.resume(),
             Then::ResumeError(co, raised) => self.resume_error(co, raised),
             Then::Close(co, renew) => self.close_coroutine(co, renew),
             Then::Raise(obj) => self.raise(obj),
@@ -1020,8 +1055,8 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     /// call [`Outer::settle`] or [`coroutine::unpark`] to reify lazily. Tail requests park the caller
     /// frame (falling back to [`Outer::keep`] when [`coroutine::place`] returns `None`). If more than
     /// [`coroutine::PARKED`] slots lie below the parked frame, they are reified once so GC scans stay
-    /// bounded. `tried` marks `co/try-resume` (see [`coroutine::TRIED`]).
-    fn park(&mut self, base: u8, tail: bool, tried: bool) -> Result<(), Fault> {
+    /// bounded.
+    fn park(&mut self, base: u8, tail: bool) -> Result<(), Fault> {
         let (mc, task) = (self.mc(), self.task());
         let caller = if tail {
             Some(frame::link_of(mc, self.segments.frame(self.regs.fp)?)?)
@@ -1034,27 +1069,20 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             self.segments.reify(fp, link)?;
             frame::set_link(mc, self.segments.frame(fp)?, Link::BOTTOM)?;
         }
-        if !coroutine::park(mc, task, fp, parked, tried) {
+        if !coroutine::park(mc, task, fp, parked) {
             return self.keep(base, tail);
         }
         Ok(())
     }
 
-    /// Returns whether the record at the head of `task`'s chain is the guard of a `co/try-resume`.
-    fn tried_guard(&self, task: Gc<'gc, Task>) -> bool {
-        let mc = self.mc();
-        task.chain(mc).downcast::<Native>(mc).is_some_and(|native| native.kind(mc) == Kind::Guarded as u32 && native.b(mc) == Value::TRUE)
-    }
-
     /// Reifies the running task's parked frames onto its continuation chain (like [`Outer::keep`]).
     ///
     /// Must be called before pushing a new bottom frame or inspecting the chain (e.g., on raise,
-    /// unwind, or fault). No-op for unparked tasks and `co/try-resume` tasks (whose guard record
-    /// sits above the parked frames and catches all raises).
+    /// unwind, or fault). No-op for unparked tasks.
     pub(crate) fn settle(&mut self) -> Result<(), Fault> {
         let (mc, task) = (self.mc(), self.task());
         let base = task.park_base(mc);
-        if base == 0 || base & coroutine::TRIED != 0 {
+        if base == 0 {
             return Ok(());
         }
         task.set_park_base(mc, 0);
@@ -1083,9 +1111,9 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         let mc = self.mc();
         loop {
             let task = self.task();
-            // A parked task resumes in the frame it switched away from. Its frames are above every record on its chain, except the guard record of a `co/try-resume`. That record is handled first.
+            // A parked task resumes in the frame it switched away from. Its frames are above every record on its chain.
             let park = task.park_base(mc);
-            if park != 0 && (park & coroutine::TRIED == 0 || !self.tried_guard(task)) {
+            if park != 0 {
                 task.set_park_base(mc, 0);
                 (self.regs.fp, self.regs.pc) = (task.park_fp(mc) as usize, task.park_pc(mc) as usize);
                 return Ok(None);
@@ -1096,7 +1124,6 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 match self.native(native)? {
                     Then::Return(value) => self.regs.acc = value,
                     Then::ReturnValues(list) => self.regs.set_values(mc, list),
-                    Then::Forward => {}
                     then => return self.then(then),
                 }
                 continue;

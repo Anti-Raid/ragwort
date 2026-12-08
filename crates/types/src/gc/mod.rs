@@ -1674,6 +1674,8 @@ struct Meta {
     cache: [Cell<Option<(TypeId, u16)>>; 64],
     roots: Box<[Cell<u64>]>,
     stacks: RefCell<Vec<Rc<StackRecord>>>,
+    /// The segments that stacks have left since the collector ran last, for [`Heap::settle_stacks`].
+    lingering: RefCell<Vec<u32>>,
     handles: RefCell<Vec<Rc<RootRecord>>>,
     /// Root table shared with all [`Handle`] / [`WeakHandle`] instances.
     rooted: Rc<RootTable>,
@@ -1891,6 +1893,7 @@ impl Arena {
             // Two more roots, after the program's roots, hold the arena's printer and its intern table.
             roots: vec![Cell::new(Value::NULL.word); roots + RESERVED_ROOTS].into_boxed_slice(),
             stacks: RefCell::new(Vec::new()),
+            lingering: RefCell::new(Vec::new()),
             handles: RefCell::new(Vec::new()),
             rooted: Rc::new(RootTable::new(id)),
             id,
@@ -1951,6 +1954,7 @@ impl Arena {
             + meta.free_hosts.borrow().capacity() * size_of::<u32>()
             + meta.dead_hosts.borrow().capacity() * size_of::<Box<dyn Any>>()
             + meta.stacks.borrow().capacity() * size_of::<Rc<StackRecord>>()
+            + meta.lingering.borrow().capacity() * size_of::<u32>()
             + meta.handles.borrow().capacity() * size_of::<Rc<RootRecord>>()
             + meta.rooted.bytes()
             + meta.frozen.table_bytes();
@@ -2910,6 +2914,7 @@ impl<'a> Heap<'a> {
 
     /// Collects young objects only. Survivors stay marked, which makes them old.
     fn minor(self) {
+        self.settle_stacks();
         if self.m.phase.get() != Phase::Idle {
             return;
         }
@@ -2933,6 +2938,7 @@ impl<'a> Heap<'a> {
 
     /// Starts a major cycle: clears the marks and marks the roots.
     fn start(self) {
+        self.settle_stacks();
         let meta = self.m;
         if meta.phase.get() != Phase::Idle {
             return;
@@ -2980,6 +2986,7 @@ impl<'a> Heap<'a> {
     /// Does about `budget` bytes of work on the cycle: marking, then the atomic phase once nothing is left
     /// to mark, then sweeping.
     fn work(self, budget: usize) {
+        self.settle_stacks();
         let mut left = budget;
         if self.m.phase.get() == Phase::Marking {
             let mut work = std::mem::take(&mut *self.m.work.borrow_mut());
@@ -3021,6 +3028,7 @@ impl<'a> Heap<'a> {
     /// Traces gray objects until `budget` bytes of work are done. Returns the budget that is left if no gray object
     /// remains, and `None` otherwise.
     fn drain(self, work: &mut Work, budget: usize) -> Option<usize> {
+        debug_assert!(self.m.lingering.borrow().is_empty(), "a lingering segment was not settled before collector work");
         let mut left = budget;
         while left > 0 {
             let Some(index) = work.gray.pop() else { return Some(left) };
@@ -3114,6 +3122,7 @@ impl<'a> Heap<'a> {
     }
 
     fn mark_roots(self, work: &mut Work) {
+        debug_assert!(self.m.lingering.borrow().is_empty(), "a lingering segment was not settled before collector work");
         for root in &self.m.roots {
             self.visit(root, work);
         }
@@ -3140,6 +3149,7 @@ impl<'a> Heap<'a> {
 
     /// Sweeps young pages and clears dirty cards for a minor GC, rewinding `scan` to the earliest young page with free lines.
     fn sweep_young(self) {
+        debug_assert!(self.m.lingering.borrow().is_empty(), "a lingering segment was not settled before collector work");
         let meta = self.m;
         for page in meta.dirty_pages.iter(true) {
             self.clear_cards(page);
@@ -3437,6 +3447,7 @@ impl<'a> Heap<'a> {
     /// Evacuates marked objects off candidate pages, then rewrites all references (roots, stacks,
     /// handles, recorded fixups, weaks, and ephemerons).
     fn evacuate(self, work: &mut Work) {
+        debug_assert!(self.m.lingering.borrow().is_empty(), "a lingering segment was not settled before collector work");
         let used = self.m.used.get();
         for index in 0..used {
             let page = self.page(index);
@@ -3593,6 +3604,7 @@ impl<'a> Heap<'a> {
 
     /// Traces the old objects that overlap dirty cards, for a minor collection.
     fn scan_cards(self, work: &mut Work) {
+        debug_assert!(self.m.lingering.borrow().is_empty(), "a lingering segment was not settled before collector work");
         let mut last = usize::MAX;
         for page in self.m.dirty_pages.iter(false) {
             let mut cards = self.cards(page).map_or(0, Cell::get);

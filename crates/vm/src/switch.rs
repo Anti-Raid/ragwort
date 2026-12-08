@@ -91,7 +91,7 @@ impl<'gc> Outer<'_, 'gc> {
     ///
     /// Returns the body of a coroutine that has not started. The caller then calls the body or drops
     /// it. Returns `#f` for a coroutine that has started.
-    fn switch_to(&mut self, co: Gc<'gc, Task>, state: u32) -> Result<Value<'gc>, Fault> {
+    pub(crate) fn switch_to(&mut self, co: Gc<'gc, Task>, state: u32) -> Result<Value<'gc>, Fault> {
         let mc = self.mc();
         let from = self.task();
         leave(mc, self.segments.stack, from)?;
@@ -178,15 +178,18 @@ impl<'gc> Outer<'_, 'gc> {
     /// for the next: [`waiting`] marks the chain, and [`Outer::rejoin`] enters it again. The machine's first task has frames of
     /// its own, so in a run of that task the machine waits as a whole, as after its `co/yield`.
     ///
-    /// Fails with [`Fault::NotPending`] in a task that is being closed, in a coroutine that the host is closing, and while
-    /// [`Machine::unwind`](crate::Machine::unwind) ends the tasks of a run. What closes a task does not wait for the host.
+    /// A task that is being closed waits too, in the middle of a `dynamic-wind` exit. What closes it is another task of the chain,
+    /// or the host, and neither sees the yield. See [`Machine::close_coroutine`](crate::Machine::close_coroutine).
+    ///
+    /// Fails with [`Fault::NotPending`] while [`Machine::unwind`](crate::Machine::unwind) ends the tasks of a run that was stopped:
+    /// that cleanup has a budget of its own, and it does not wait for the host.
     pub(crate) fn wait(&mut self, values: Value<'gc>) -> Step<'gc> {
         let mc = self.mc();
         let from = self.task();
         if !Pairs::new(mc).is_list(values) {
             return Err(Fault::WrongType);
         }
-        if self.abandoning.is_some() || state(mc, from) == CLOSING {
+        if self.abandoning.is_some() {
             return Err(Fault::NotPending);
         }
         if !self.hosted {
@@ -196,17 +199,22 @@ impl<'gc> Outer<'_, 'gc> {
         }
         let root = self.root;
         let head = of(mc, root.resumed(mc)).ok_or(Fault::Malformed)?;
-        if state(mc, head) == CLOSING {
-            return Err(Fault::NotPending);
-        }
+        // The walk over the chain costs one unit of fuel for each task. It is paid before anything changes.
+        let (_, count) = innermost(mc, head);
+        self.fuel.spend(count)?;
         leave(mc, self.segments.stack, from)?;
-        waiting(mc, root, head, from);
-        let evicted = idle(mc, root, from, self.idle)?;
+        waiting(mc, root, head);
         self.enter_task(root)?;
-        if let Some(task) = evicted
-            && let Some(segment) = compact(mc, task)?
-        {
-            give(mc, root, segment);
+        // Every task of the chain joins the idle list, outermost first. So the tasks that have waited longest are compacted, as
+        // suspended coroutines are, and a task that waits below others costs no more than one that waits alone.
+        let mut next = Some(head);
+        while let Some(task) = next {
+            if let Some(evicted) = idle(mc, root, task, self.idle)?
+                && let Some(segment) = compact(mc, evicted)?
+            {
+                give(mc, root, segment);
+            }
+            next = of(mc, task.resumed(mc));
         }
         Ok(Some(Outcome::Yielded(values)))
     }
@@ -221,16 +229,9 @@ impl<'gc> Outer<'_, 'gc> {
         let (inner, count) = innermost(mc, head);
         self.fuel.spend(count)?;
         leave(mc, self.segments.stack, from)?;
-        rejoined(mc, from, head, inner);
+        rejoined(mc, from, head);
         self.tailed = false;
-        if inner.segment(mc).is_some() {
-            return self.enter_task(inner);
-        }
-        // The task was compacted while it waited. Its frames are on its chain, and it goes on in a free segment.
-        let segment = self.free_segment(from)?;
-        self.segments.stack.switch(mc, segment);
-        self.segments.task = inner;
-        Ok(())
+        self.enter_task(inner)
     }
 
     /// Terminates the active coroutine with final status `state` (completed or failed) and switches back
@@ -287,7 +288,14 @@ impl<'gc> Outer<'_, 'gc> {
     /// running task.
     fn enter_task(&mut self, task: Gc<'gc, Task>) -> Result<(), Fault> {
         let mc = self.mc();
-        let segment = task.segment(mc).ok_or(Fault::Malformed)?;
+        let Some(segment) = task.segment(mc) else {
+            // The task was compacted while it waited for the host in a chain. Its frames are on its chain, and it goes on in a
+            // free segment, as a compacted coroutine does when it is resumed.
+            let segment = self.free_segment(self.task())?;
+            self.segments.stack.switch(mc, segment);
+            self.segments.task = task;
+            return Ok(());
+        };
         if !self.segments.stack.resume(mc, segment, task.base(mc) as usize) {
             return Err(Fault::Malformed);
         }

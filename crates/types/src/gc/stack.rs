@@ -12,6 +12,33 @@ use super::{Brand, Desc, Gc, Heap, Items, Mutation, Object, OutOfMemory, Slots, 
 /// Low 32 bits store the end of ordinary GC-traced slots (`0..base` while active, `0..top` when retired).
 const ATTACHED: u64 = 1 << 32;
 
+/// Flag in a segment's field word set while the segment is lingering: a stack has left it, and the work of
+/// [`StackRecord::retire`] is still owed.
+///
+/// Retiring a segment costs a write barrier over its live slots and the clearing of its dead ones. Two coroutines that switch to
+/// each other paid that at every switch. A stack now leaves its segment as it is, and notes in the field word what it knew of
+/// it: the low 32 bits hold the base, and the [`LIVE`] and [`DEAD`] bits count the live slots from the base and the dead slots
+/// above them that may still hold values. The collector retires the lingering segments before it does anything else
+/// ([`Heap::settle_stacks`]). Until then no object was freed or moved, so the segment is exactly as its stack left it. A stack
+/// that comes back first takes the segment over as it is, and nothing was paid.
+const LINGERING: u64 = 1 << 33;
+
+/// Flag in a segment's field word set while the segment is in the list that [`Heap::settle_stacks`] reads. The segment is
+/// listed when it first lingers, and it stays listed while a stack uses it again.
+const LISTED: u64 = 1 << 34;
+
+/// Bit position in a lingering segment's field word of the number of its live slots.
+const LIVE: u32 = 35;
+
+/// Bit position in a lingering segment's field word of the number of its dead slots that may still hold values.
+const DEAD: u32 = 49;
+
+/// The largest number of slots that the [`LIVE`] or the [`DEAD`] bits can count. A stack with more retires its segment at once.
+const COUNTED: u64 = (1 << 14) - 1;
+
+/// The most segments that are listed at a time. A stack that leaves one more retires it at once.
+const MAX_LINGERING: usize = 256;
+
 /// Contiguous value-slot segment backing a [`Stack`].
 /// Field 0 holds `ATTACHED` when active and the ordinary-slot end index in its low 32 bits.
 pub struct Segment;
@@ -71,7 +98,8 @@ impl StackRecord {
             } else {
                 0
             };
-            word.set(flag | u64::from(end.try_into().unwrap_or(u32::MAX)));
+            // A listed segment stays listed. See [`LISTED`].
+            word.set(flag | word.get() & LISTED | u64::from(end.try_into().unwrap_or(u32::MAX)));
         }
     }
 
@@ -141,9 +169,72 @@ impl StackRecord {
         self.written.set(live.end as u32);
         self.set_ordinary(heap, live.end, true);
     }
+
+    /// Leaves the segment for another one, and lets it linger in place of retiring it. See [`LINGERING`]. The segment is
+    /// retired at once if nothing is owed for it, if its slots are too many to count, or if the list is full.
+    fn linger(&self, heap: Heap<'_>) {
+        let segment = self.segment.get();
+        let Some(word) = heap.words().get(segment as usize + 1) else { return };
+        let len = heap.segment_slots(segment).len();
+        let live = self.live(len);
+        let (kept, dead) = (live.len() as u64, (self.written_end(&live, len) - live.end) as u64);
+        // A parked stack has retired its segment already.
+        if self.parked.get() || kept + dead == 0 || kept > COUNTED || dead > COUNTED {
+            return self.retire_and_detach(heap, word);
+        }
+        if word.get() & LISTED == 0 {
+            let mut list = heap.m.lingering.borrow_mut();
+            if list.len() == MAX_LINGERING {
+                drop(list);
+                return self.retire_and_detach(heap, word);
+            }
+            list.push(segment);
+        }
+        word.set(LINGERING | LISTED | kept << LIVE | dead << DEAD | live.start as u64);
+    }
+
+    /// Retires the segment and clears its attached flag. `word` is the segment's field word.
+    fn retire_and_detach(&self, heap: Heap<'_>, word: &Cell<u64>) {
+        self.retire(heap);
+        word.set(word.get() & !ATTACHED);
+    }
 }
 
 impl<'a> Heap<'a> {
+    /// Retires every lingering segment. The collector calls this before it marks, frees or moves anything, so a lingering
+    /// segment always holds what its stack left in it. See [`LINGERING`].
+    ///
+    /// Every entry point of the collector must call it first: `minor`, `start` and `work` do. The collector's marking, sweeping
+    /// and moving routines assert in debug builds that nothing lingers, so a new entry point that forgets the call fails the tests.
+    pub(crate) fn settle_stacks(self) {
+        let mut list = self.m.lingering.borrow_mut();
+        for &segment in list.iter() {
+            self.settle_segment(segment);
+            if let Some(word) = self.words().get(segment as usize + 1) {
+                word.set(word.get() & !LISTED);
+            }
+        }
+        list.clear();
+    }
+
+    /// Retires `segment` if it lingers: its live slots take the write barrier, and its dead slots are cleared.
+    fn settle_segment(self, segment: u32) {
+        let Some(word) = self.words().get(segment as usize + 1) else { return };
+        let noted = word.get();
+        if noted & LINGERING == 0 {
+            return;
+        }
+        let slots = self.segment_slots(segment);
+        let base = (noted as u32 as usize).min(slots.len());
+        let end = (base + (noted >> LIVE & COUNTED) as usize).min(slots.len());
+        let written = (end + (noted >> DEAD & COUNTED) as usize).min(slots.len());
+        self.barrier_range(segment as usize + 2 + base, &slots[base..end], segment, Refs::Values);
+        for slot in &slots[end..written] {
+            slot.set(Value::VOID.word);
+        }
+        word.set(noted & LISTED | end as u64);
+    }
+
     /// Returns the slots of `segment`.
     #[inline]
     fn segment_slots(self, segment: u32) -> &'a [Cell<u64>] {
@@ -182,8 +273,22 @@ fn retire_dropped<'gc>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, mine: bool
 /// Attaches `segment` to `record` from `base` upward (requires [`ensure_free`] first).
 /// Initializes `record.written` from the segment's previous ordinary-slot end.
 fn attach<'gc>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, record: &StackRecord, base: usize) {
-    record.written.set(segment.word(mc, 0) as u32);
-    segment.set_word(mc, 0, ATTACHED | base as u64);
+    let mut word = segment.word(mc, 0);
+    if word & LINGERING != 0 {
+        let left = word as u32 as usize;
+        if base <= left {
+            // The live slots are a stack's again, and the collector has not run since they were left. So nothing is owed.
+            let written = left as u64 + (word >> LIVE & COUNTED) + (word >> DEAD & COUNTED);
+            record.written.set(written as u32);
+            segment.set_word(mc, 0, ATTACHED | LISTED | base as u64);
+            return;
+        }
+        // Some of the slots that were live stay below the new base as ordinary memory. So the segment is retired first.
+        mc.heap.settle_segment(segment.index);
+        word = segment.word(mc, 0);
+    }
+    record.written.set(word as u32);
+    segment.set_word(mc, 0, ATTACHED | word & LISTED | base as u64);
 }
 
 /// Segmented VM stack (Chez Scheme style) backed by [`Segment`] objects.
@@ -415,9 +520,10 @@ impl Stack {
         let old = Gc::<Segment>::new(record.segment.get());
         let mine = old == segment;
         ensure_free(mc, segment, mine);
-        record.retire(mc.heap);
-        if !mine {
-            old.set_word(mc, 0, old.word(mc, 0) & !ATTACHED);
+        if mine {
+            record.retire(mc.heap);
+        } else {
+            record.linger(mc.heap);
         }
         attach(mc, segment, record, base);
         record.segment.set(segment.index);

@@ -257,6 +257,8 @@ enum Host {
     /// Raises a fixnum in the coroutine.
     Raise(usize, i64),
     Close(usize),
+    /// Kills the coroutine, with this much fuel for its exits.
+    Kill(usize, u64),
     /// Calls the procedure with no arguments, as a machine's own procedure.
     Call(usize),
     /// Resumes the coroutine with the empty list as its one value.
@@ -352,6 +354,7 @@ fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host, harness
         }
         Host::Raise(index, raised) => machine.raise_in_coroutine(mc, element(mc, index), fix(raised)),
         Host::Close(index) => machine.close_coroutine(mc, element(mc, index)),
+        Host::Kill(index, fuel) => machine.kill_coroutine(mc, element(mc, index), fuel),
         Host::Call(index) => machine.restart(mc, element(mc, index), &[]).and_then(|()| machine.run(mc)),
         Host::ResumeNull(index) => machine.resume_coroutine(mc, element(mc, index), &[Value::NULL]),
         Host::Answer(args) => {
@@ -489,11 +492,53 @@ fn a_host_yield_passes_the_coroutines_that_wait_for_it() {
         "done (20)", "done (26)", "done (23)", "done (21)", "done (25)", "done (22)", "done (24)",
     ];
     assert_eq!(hosted(text, &steps, true), seen);
-    // A coroutine that is being closed does not wait for the host: nothing would resume it.
+}
+
+#[test]
+fn an_exit_of_a_coroutine_that_is_closed_waits_for_the_host() {
+    use Host::*;
+    let void = "done (#<void>)";
+    let head = "(define seen '())
+                (define (note! what) (set! seen (cons what seen)))
+                (define (exits name thunk) (dynamic-wind (lambda () #f) thunk (lambda () (note! (list name (wait1 name))) (note! name))))";
+    // The host closes a suspended coroutine, and its exit calls a host function that waits. The close ends with the yield. The
+    // host resumes the coroutine, the exit goes on, and the close is done.
+    let text = format!("{head} (list (make-coroutine (lambda () (exits 'a (lambda () (co/yield))))) (lambda () seen))");
+    let steps = [Resume(0, &[]), Close(0), Call(1), Resume(0, &[7]), Call(1), Close(0), Resume(0, &[])];
+    let seen = ["yielded ()", "yielded (a)", "done (())", void, "done ((a (a 7)))", void, "fault NotPending"];
+    assert_eq!(hosted(&text, &steps, true), seen);
+    // A second close while the exit waits ends the coroutine without the rest of that exit. Its other exits still run.
+    let text = format!(
+        "{head}
+         (list (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (exits 'inner (lambda () (co/yield)))) (lambda () (note! 'outer)))))
+               (lambda () seen))"
+    );
+    assert_eq!(hosted(&text, &[Resume(0, &[]), Close(0), Close(0), Call(1), Close(0)], true), ["yielded ()", "yielded (inner)", void, "done ((outer))", void]);
+    // A coroutine closes another one, whose exit waits. The two wait as a chain, and the close goes on when the host resumes it.
+    let text = format!(
+        "{head}
+         (define inner (make-coroutine (lambda () (exits 'inner (lambda () (co/yield 'in))))))
+         (list (make-coroutine (lambda () (co/resume inner) (co/close inner) (list 'closed (co/status inner) seen))))"
+    );
+    assert_eq!(hosted(&text, &[Resume(0, &[]), Resume(0, &[3])], true), ["yielded (inner)", "done ((closed dead (inner (inner 3))))"]);
+    // The host closes a chain that waits, and an exit of its innermost coroutine waits again. The host resumes the chain, and the
+    // rest of the close runs.
+    let text = format!(
+        "{head}
+         (define c (make-coroutine (lambda () (exits 'c (lambda () (wait))))))
+         (define b (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (co/resume c)) (lambda () (note! 'b))))))
+         (list (make-coroutine (lambda () (co/resume b))) (lambda () (list seen (co/status b) (co/status c))))"
+    );
+    let steps = [Resume(0, &[]), Close(0), Call(1), Resume(0, &[5]), Call(1)];
+    let seen = ["yielded ()", "yielded (c)", "done ((() waiting waiting))", void, "done (((b c (c 5)) dead dead))"];
+    assert_eq!(hosted(&text, &steps, true), seen);
+    // The cleanup of a run that was stopped does not wait: the call fails in the exit.
     let text = "(define seen #f)
-                (define co (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (co/yield)) (lambda () (set! seen (guard (e (#t (error-object-kind e))) (wait))))))))
-                (list co (make-coroutine (lambda () seen)))";
-    assert_eq!(hosted(text, &[Resume(0, &[]), Close(0), Resume(1, &[])], true), ["yielded ()", "done (#<void>)", "done (not-pending)"]);
+                (define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+                (list (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (let loop () (loop))) (lambda () (set! seen (kind wait))))))
+                      (lambda () seen))";
+    let steps = [Fuel(10_000), Resume(0, &[]), Unwind(10_000), Fuel(u64::MAX), Call(1)];
+    assert_eq!(hosted(text, &steps, true), ["fuel", "fault OutOfFuel", "raised #<error out of fuel>", "fuel", "done (not-pending)"]);
 }
 
 #[test]
@@ -554,6 +599,92 @@ fn a_call_that_waits_for_the_host_is_answered() {
     let steps = [Resume(0, &[]), Resume(0, &[3]), Resume(1, &[]), Resume(1, &[4]), Resume(1, &[]), Call(2), Resume(0, &[]), Answer(&[5]), Call(3), Fail(6), Call(2), Fail(7)];
     let seen = ["yielded ()", "done (3)", "yielded ()", "done (4)", "fault NotPending", "yielded ()", "fault NotPending", "done (6)", "yielded ()", "raised 6", "yielded ()", "raised 7"];
     assert_eq!(hosted(text, &steps, true), seen);
+}
+
+#[test]
+fn the_host_kills_coroutines() {
+    use Host::*;
+    let killed = "raised #<error the program was cancelled>";
+    // Three coroutines wait as a chain. The kill ends them innermost first. Their exits run, and they cannot wait. No guard
+    // sees the stop.
+    let text = "(define seen '())
+                (define (note! what) (set! seen (cons what seen)))
+                (define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+                (define (exits name thunk) (dynamic-wind (lambda () #f) thunk (lambda () (note! (list name (kind wait))))))
+                (define c (make-coroutine (lambda () (exits 'c (lambda () (guard (e (#t (note! 'caught))) (wait)))))))
+                (define b (make-coroutine (lambda () (exits 'b (lambda () (co/resume c))))))
+                (define a (make-coroutine (lambda () (exits 'a (lambda () (co/resume b))))))
+                (list a
+                      (lambda () (list seen (co/status a) (co/status b) (co/status c)))
+                      (make-coroutine (lambda () (exits 'd (lambda () (co/yield)))))
+                      (make-coroutine (lambda () 'never))
+                      (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (wait)) (lambda () (let loop () (loop)))))))";
+    let steps = [Resume(0, &[]), Kill(0, 100_000), Fuel(u64::MAX), Call(1), Kill(0, 100_000), Resume(0, &[])];
+    let ended = "done ((((a not-pending) (b not-pending) (c not-pending)) error error error))";
+    assert_eq!(hosted(text, &steps, true), ["yielded ()", killed, "fuel", ended, "done (#<void>)", "fault NotPending"]);
+    // A coroutine that is suspended at its own yield, and one that has not started.
+    let steps = [Resume(2, &[]), Kill(2, 100_000), Kill(3, 100_000), Fuel(u64::MAX), Call(1), Resume(3, &[])];
+    let seen = ["yielded ()", killed, killed, "fuel", "done ((((d not-pending)) pending pending pending))", "fault NotPending"];
+    assert_eq!(hosted(text, &steps, true), seen);
+    // An exit that never ends uses the fuel of the kill up. `unwind` goes on with the exits that have not started.
+    let steps = [Resume(4, &[]), Kill(4, 10_000), Unwind(10_000), Fuel(u64::MAX), Resume(4, &[])];
+    assert_eq!(hosted(text, &steps, true), ["yielded ()", "fault OutOfFuel", "raised #<error out of fuel>", "fuel", "fault NotPending"]);
+}
+
+/// Returns the live bytes of an arena where `count` coroutines wait for the host. `maker` is the source of a procedure that makes
+/// one of them. The host resumes each one once, and each must then wait.
+fn waiting_bytes(maker: &str, count: usize) -> usize {
+    let libraries = calc_libraries(Groups::of::<CalcOnly>()).unwrap();
+    let text = format!("{HEAD}(define make {maker}) (let loop ((i 0) (made '())) (if (= i {count}) made (loop (+ i 1) (cons (make) made))))");
+    let mut arena = Arena::new(1 << 24, 2);
+    let mut machine = arena.mutate(|mc| {
+        mc.set_root(0, libraries.start(mc).unwrap().value(mc));
+        let shelf = Shelf::of(mc, mc.root(0)).unwrap();
+        let session = SyntaxSession::new(mc, &text).unwrap();
+        let files = [&session];
+        let mut resolver = libraries.resolver(shelf, None);
+        let callable = Callable::new(Groups::of::<CalcOnly>(), &[Calc::TABLE]);
+        let source = Source { name: "main", callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
+        let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).unwrap();
+        let mut machine = Machine::empty(mc, Groups::of::<CalcOnly>(), MIN_SEGMENT).unwrap();
+        for thunk in loaded.thunks {
+            machine.restart(mc, thunk, &[]).unwrap();
+            let mut outcome = machine.run(mc).unwrap();
+            while outcome == Outcome::Paused {
+                outcome = machine.run(mc).unwrap();
+            }
+            let Outcome::Done(value) = outcome else { panic!("a form did not finish: {outcome:?}") };
+            mc.set_root(1, value);
+        }
+        machine
+    });
+    arena.mutate(|mc| {
+        for index in 0..count {
+            let mut outcome = machine.resume_coroutine(mc, element(mc, index), &[]).unwrap();
+            while outcome == Outcome::Paused {
+                outcome = machine.run(mc).unwrap();
+            }
+            assert!(matches!(outcome, Outcome::Yielded(_)), "coroutine {index} does not wait: {outcome:?}");
+        }
+    });
+    arena.collect();
+    arena.collect();
+    arena.live_bytes()
+}
+
+/// A coroutine that waits for the host below other coroutines costs each of them little memory: every coroutine of the chain is
+/// compacted, not only the one that made the call.
+#[test]
+fn coroutines_that_wait_in_a_chain_keep_little_memory() {
+    let count = 200;
+    let alone = waiting_bytes("(lambda () (make-coroutine (lambda () (wait))))", count);
+    let nested = waiting_bytes("(lambda () (make-coroutine (lambda () (co/resume (make-coroutine (lambda () (wait)))))))", count);
+    let deeper = "(lambda () (make-coroutine (lambda () (co/resume (make-coroutine (lambda () (co/resume (make-coroutine (lambda () (wait))))))))))";
+    let deeper = waiting_bytes(deeper, count);
+    // The objects are counted, not the pages. One more coroutine in a chain is one more task and its frames, far below the
+    // 1 KB of a stack segment.
+    let (second, third) = ((nested - alone) / count, (deeper - nested) / count);
+    assert!(second < 512 && third < 512, "{second} and {third} bytes for a coroutine that waits for another");
 }
 
 fn done(written: &str) -> Ended {

@@ -6,7 +6,13 @@
 (define make-coroutine (lambda (f) (rg/intr make-coroutine f)))
 (define coroutine? (lambda (x) (rg/intr coroutine? x)))
 (define co/resume (lambda (co . args) (rg/req/apply co/resume co args)))
-(define co/try-resume (lambda (co . args) (rg/req/apply co/try-resume co args)))
+; Resumes `co` as `co/resume` does, and catches what the coroutine raises: it returns `#t` and the values of the resume, or `#f`
+; and the raised value. It is a `guard` around `co/resume`, so a program can write that guard itself.
+(define co/try-resume
+  (lambda (co . args)
+    (rg/intr/apply values
+      (guard (e (#t (rg/intr cons #f (rg/intr cons e '()))))
+        (rg/req receive (lambda results (rg/intr cons #t results)) (lambda () (rg/req/apply co/resume co args)))))))
 (define co/yield (lambda args (rg/req/apply co/yield args)))
 (define co/running (lambda () (rg/intr co/running)))
 

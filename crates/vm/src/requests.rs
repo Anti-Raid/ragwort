@@ -70,7 +70,7 @@ impl Execute for Request {
             Request::DebugInfo => crate::debug::info(mc, task, args, tail && !spread)?,
             Request::DebugTraceback => crate::debug::traceback(mc, task, args, tail && !spread)?,
             // `Outer::request` performs these coroutine switches itself, so they never reach this function.
-            Request::Resume | Request::TryResume | Request::Yield => return Err(Fault::Malformed),
+            Request::Resume | Request::Yield => return Err(Fault::Malformed),
             Request::ResumeError => Then::ResumeError(args.get(mc, 0)?, args.get(mc, 1)?),
             Request::Close => Then::Close(args.get(mc, 0)?, Value::FALSE),
             Request::Reset => {

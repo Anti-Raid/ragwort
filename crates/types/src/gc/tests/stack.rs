@@ -279,6 +279,68 @@ fn stacks_resume_a_frame_on_a_segment_they_left() {
     assert_eq!(frame_values(&mut arena, &stack, 8, 8), expected(8, 70));
 }
 
+/// A stack that leaves a segment and comes back before the collector runs finds it as it left it. Nothing was done to the segment.
+#[test]
+fn a_stack_takes_a_lingering_segment_back_as_it_left_it() {
+    let mut arena = arena();
+    let mut stack = new_stack(&mut arena, 512);
+    arena.collect();
+    fill(&mut arena, &stack, 0, 8, 10);
+    arena.mutate(|mc| assert!(stack.set(mc, 100, num(mc, 99))));
+    stack.set_top(8);
+    let dirty = dirty_cards(&mut arena);
+    arena.mutate(|mc| stack.switch(mc, Segment::new(mc, 300).unwrap()));
+    // The barrier over the live slots is owed until the collector runs, and the dead slot keeps its value.
+    assert_eq!(dirty_cards(&mut arena), dirty);
+    assert_eq!(rooted_segment(&mut arena, 100..101), [Some(99)]);
+    arena.mutate(|mc| assert!(stack.resume(mc, mc.root(0).downcast::<Segment>(mc).unwrap(), 0)));
+    assert_eq!(dirty_cards(&mut arena), dirty);
+    assert_eq!(frame_values(&mut arena, &stack, 0, 8), expected(8, 10));
+    arena.collect();
+    churn(&mut arena);
+    assert_eq!(frame_values(&mut arena, &stack, 0, 8), expected(8, 10));
+    // The stack leaves again, and comes back above some of the slots that were live. Those are ordinary memory now, so the
+    // segment is retired on the way.
+    stack.set_top(8);
+    arena.mutate(|mc| {
+        stack.switch(mc, Segment::new(mc, 300).unwrap());
+        assert!(stack.resume(mc, mc.root(0).downcast::<Segment>(mc).unwrap(), 4));
+    });
+    assert!(dirty_cards(&mut arena) > 0, "the slots below the new base didn't take the barrier");
+    arena.collect_minor();
+    churn(&mut arena);
+    assert_eq!(rooted_segment(&mut arena, 0..8), expected(8, 10));
+}
+
+/// Only so many segments linger at a time. A stack that leaves more retires them at once, and every one keeps its values.
+#[test]
+fn segments_past_the_lingering_limit_are_retired_at_once() {
+    let mut arena = arena();
+    let mut stack = new_stack(&mut arena, 64);
+    arena.collect();
+    arena.mutate(|mc| {
+        let mut list = Value::NULL;
+        for n in 0..400 {
+            stack.frame(mc, 0).unwrap().set(0, num(mc, n));
+            stack.set_top(1);
+            list = Value::object(mc, Pair::new(mc, Value::object(mc, stack.segment(mc)), list).unwrap());
+            stack.switch(mc, Segment::new(mc, 64).unwrap());
+        }
+        mc.set_root(0, list);
+    });
+    arena.collect();
+    churn(&mut arena);
+    arena.mutate(|mc| {
+        let mut list = mc.root(0);
+        for n in (0..400).rev() {
+            let pair = list.downcast::<Pair>(mc).unwrap();
+            let segment = pair.car(mc).downcast::<Segment>(mc).unwrap();
+            assert_eq!(read(mc, segment.slots(mc).get(0)), Some(n));
+            list = pair.cdr(mc);
+        }
+    });
+}
+
 #[test]
 fn switching_segments_retires_the_old_one() {
     let mut arena = arena();
@@ -289,7 +351,7 @@ fn switching_segments_retires_the_old_one() {
     stack.set_top(8);
     arena.mutate(|mc| stack.switch(mc, Segment::new(mc, 300).unwrap()));
     assert_eq!((stack.base(), stack.top()), (0, 300));
-    assert!(dirty_cards(&mut arena) > 0, "retiring didn't take the barrier");
+    // The old segment lingers: the collector retires it when it runs.
     arena.collect_minor();
     churn(&mut arena);
     assert_eq!(rooted_segment(&mut arena, 0..8), expected(8, 10));

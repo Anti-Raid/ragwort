@@ -40,27 +40,26 @@ pub const DEAD: u32 = 2;
 pub const FAILED: u32 = 3;
 /// Coroutine running its `after` winders during `co/close` or `co/reset`; treated as running except it cannot yield.
 pub const CLOSING: u32 = 4;
-/// Coroutine that waits for the host at a call of a host function, or the first coroutine of a chain that waits this way. Only the
-/// host enters it again. See [`waiting`].
+/// What [`status`] gives for a coroutine that waits for the host. It is not a state: a coroutine that waits keeps its state, and
+/// [`waits`] tells that it waits.
 pub const WAITING: u32 = 5;
 
 /// Maximum live frame slots below the parked frame left on a parked task's stack.
 /// See `ragwort_vm::machine::Outer::park`.
 pub const PARKED: usize = WINDOW;
 
-/// Flag bit in `park_base` (above the register number) set when parked by `co/try-resume`.
-///
-/// A `co/try-resume` task has a guard record pushed above its parked frames, so returned values pass
-/// through the guard first and the parked frames are never reified on raise.
-pub const TRIED: u32 = 1 << 8;
 
 /// Bitmask for a task's state within `state_bits`.
-const STATE: u64 = 0xff;
+const STATE: u64 = 0x7f;
+
+/// Bit of `state_bits` that is set while a task waits for the host at a call of a host function, and on the first task of a chain
+/// that waits this way. The task keeps its state, so a coroutine that is being closed can wait too. See [`waiting`].
+const WAITS: u64 = 0x80;
 
 /// Bit shift of the 1-based idle-list position in `state_bits` (0 means unlisted; 56 bits suffice for 32-bit arena indices).
 const POSITION: u32 = 8;
 
-/// Returns the state of `task`: [`PENDING`], [`RUNNING`], [`DEAD`], [`FAILED`], [`CLOSING`] or [`WAITING`].
+/// Returns the state of `task`: [`PENDING`], [`RUNNING`], [`DEAD`], [`FAILED`] or [`CLOSING`].
 #[inline]
 pub fn state<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> u32 {
     (task.state_bits(mc) & STATE) as u32
@@ -80,7 +79,7 @@ fn position<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> usize {
 
 fn set_position<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, position: usize) {
     let position = u64::try_from(position).expect("an idle position fits in 56 bits");
-    task.set_state_bits(mc, task.state_bits(mc) & STATE | position << POSITION);
+    task.set_state_bits(mc, task.state_bits(mc) & (STATE | WAITS) | position << POSITION);
 }
 
 /// Creates a pending coroutine initialized to invoke procedure `body` upon its first resumption.
@@ -159,15 +158,50 @@ pub fn suspended<'gc>(mc: &Mutation<'gc>, from: Gc<'gc, Task>, to: Gc<'gc, Task>
     to.set_resumed(mc, Value::FALSE);
 }
 
-/// Marks the chain of tasks from `head` to `from` as waiting for the host. `root` entered `head`, and `from` made the call that
-/// waits. The tasks between them keep their state and their links, so [`rejoined`] finds the chain again.
-pub fn waiting<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, head: Gc<'gc, Task>, from: Gc<'gc, Task>) {
-    // As for a suspended coroutine: the task keeps only the segments that hold live frames.
-    if from.spare(mc).is_some() {
-        from.set_spare(mc, None);
+/// Returns whether `task` is in a chain of tasks that waits for the host: one of them made a call of a host function that waits,
+/// and each of the others resumed the next. See [`waiting`].
+#[inline]
+pub fn waits<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> bool {
+    task.state_bits(mc) & WAITS != 0
+}
+
+/// Sets or clears the mark that [`waits`] reads.
+fn set_waits<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, waits: bool) {
+    let bits = task.state_bits(mc) & !WAITS;
+    let mark = if waits {
+        WAITS
+    } else {
+        0
+    };
+    task.set_state_bits(mc, bits | mark);
+}
+
+/// Returns the state of `task` as a program sees it: [`WAITING`] for a task that [`waits`], and its state otherwise.
+#[inline]
+pub fn status<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> u32 {
+    if waits(mc, task) {
+        WAITING
+    } else {
+        state(mc, task)
     }
-    set_state(mc, from, WAITING);
-    set_state(mc, head, WAITING);
+}
+
+/// Marks the chain of tasks from `head` to `from` as waiting for the host. `root` entered `head`, and `from` made the call that
+/// waits. Every task keeps its state and its links to the others, so [`rejoined`] finds the chain again.
+///
+/// No program enters a task of the chain: none of them is pending. Each is running or closing, and a task before the last one
+/// has resumed the next.
+pub fn waiting<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, head: Gc<'gc, Task>) {
+    let mut task = head;
+    loop {
+        // As for a suspended coroutine: the task keeps only the segments that hold live frames.
+        if task.spare(mc).is_some() {
+            task.set_spare(mc, None);
+        }
+        set_waits(mc, task, true);
+        let Some(inner) = of(mc, task.resumed(mc)) else { break };
+        task = inner;
+    }
     head.set_resumer(mc, Value::FALSE);
     root.set_resumed(mc, Value::FALSE);
 }
@@ -175,7 +209,13 @@ pub fn waiting<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, head: Gc<'gc, Task>
 /// Returns whether `task` is the first task of a chain that waits for the host. The host enters the chain only there.
 #[inline]
 pub fn waits_for_host<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> bool {
-    state(mc, task) == WAITING && task.resumer(mc) == Value::FALSE
+    waits(mc, task) && task.resumer(mc) == Value::FALSE
+}
+
+/// Makes `task`, which waits for the host by itself in its own code, an ordinary suspended coroutine.
+pub fn suspend_waiting<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) {
+    set_waits(mc, task, false);
+    set_state(mc, task, PENDING);
 }
 
 /// Returns the last task of the chain that waits for the host at `head`, which made the call that waits, and the number of tasks
@@ -188,10 +228,15 @@ pub fn innermost<'gc>(mc: &Mutation<'gc>, head: Gc<'gc, Task>) -> (Gc<'gc, Task>
     (task, count)
 }
 
-/// Marks the chain from `head` to `inner` as running again, entered by `from`. See [`waiting`].
-pub fn rejoined<'gc>(mc: &Mutation<'gc>, from: Gc<'gc, Task>, head: Gc<'gc, Task>, inner: Gc<'gc, Task>) {
-    resumed(mc, from, head, RUNNING);
-    set_state(mc, inner, RUNNING);
+/// Marks the chain that waits at `head` as running again, entered by `from`. See [`waiting`].
+pub fn rejoined<'gc>(mc: &Mutation<'gc>, from: Gc<'gc, Task>, head: Gc<'gc, Task>) {
+    resumed(mc, from, head, state(mc, head));
+    let mut task = head;
+    loop {
+        set_waits(mc, task, false);
+        let Some(inner) = of(mc, task.resumed(mc)) else { break };
+        task = inner;
+    }
 }
 
 /// Computes the frame and resume [`Link`] to park for a request at register `base` of frame `fp`
@@ -210,18 +255,14 @@ pub fn place(fp: usize, pc: usize, base: u8, caller: Option<Link>) -> Option<(us
     Some((fp.checked_sub(usize::from(link.base))?, Link::to(link.pc, link.base)))
 }
 
-/// Records `task` as parked at frame `fp` and resume link `at` (setting [`TRIED`] for `co/try-resume`).
+/// Records `task` as parked at frame `fp` and resume link `at`.
 /// Returns `false` without modifying `task` if `fp` or `at.pc` overflows 32 bits.
 #[inline]
-pub fn park<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, fp: usize, at: Link, tried: bool) -> bool {
+pub fn park<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, fp: usize, at: Link) -> bool {
     let (Ok(fp), Ok(pc)) = (u32::try_from(fp), u32::try_from(at.pc)) else { return false };
     task.set_park_fp(mc, fp);
     task.set_park_pc(mc, pc);
-    task.set_park_base(mc, u32::from(at.base) | if tried {
-        TRIED
-    } else {
-        0
-    });
+    task.set_park_base(mc, u32::from(at.base));
     true
 }
 
@@ -246,8 +287,7 @@ pub fn parked_top<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Option<usize>
 /// Reifies `task`'s parked frames onto its continuation chain (matching `ragwort_vm::machine::Outer::keep`),
 /// required before inspecting a suspended task's chain (e.g. in [`compact`]).
 pub fn unpark<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<(), Fault> {
-    // This function is for suspended coroutines only. A task parked by `co/try-resume` is still running, so it stays parked.
-    if !is_parked(mc, task) || task.park_base(mc) & TRIED != 0 {
+    if !is_parked(mc, task) {
         return Ok(());
     }
     let segment = task.segment(mc).ok_or(Fault::Malformed)?;
@@ -433,13 +473,9 @@ pub fn unlist<'gc>(mc: &Mutation<'gc>, root: Gc<'gc, Task>, task: Gc<'gc, Task>)
 /// Only shallow stacks (within one frame window) are compacted to avoid repeated copying costs for
 /// deep call stacks.
 pub fn compact<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>) -> Result<Option<Gc<'gc, Segment>>, Fault> {
-    // A task that waits for the host at its own call has left its stack, as a suspended one has. The other tasks of its chain are
-    // parked at a resume, and they are entered again through that frame.
-    let left = match state(mc, task) {
-        PENDING => true,
-        WAITING => task.resumed(mc) == Value::FALSE,
-        _ => false,
-    };
+    // A task of a chain that waits for the host has left its stack, as a suspended one has: at the call that waits, or at its
+    // resume of the next task.
+    let left = state(mc, task) == PENDING || waits(mc, task);
     let Some(segment) = task.segment(mc).filter(|_| left) else { return Ok(None) };
     unpark(mc, task)?;
     let (base, chain) = (task.base(mc) as usize, task.chain(mc));

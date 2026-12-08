@@ -74,10 +74,6 @@ named! {
         /// of its suspended `co/yield`. Returns the yielded or returned values; if the coroutine fails,
         /// reraises the unhandled condition at the call site.
         Resume = "co/resume",
-        /// `(co/try-resume co arg ...)`: protected coroutine resumption, behaving like `co/resume` but
-        /// returning values `(#t . result)` on success or `(#f . condition)` if the coroutine raises an
-        /// unhandled exception.
-        TryResume = "co/try-resume",
         /// `(co/yield v ...)`: suspends the active coroutine and returns values `v ...` from the enclosing
         /// `co/resume`. If invoked in the root task, terminates execution with
         /// `ragwort_vm::Outcome::Yielded`. When resumed, returns the arguments passed to
@@ -120,7 +116,7 @@ impl Request {
             Request::WithMark | Request::CallWithPrompt => AtLeast(3),
             Request::Capture | Request::ResumeError | Request::Reset => Exactly(2),
             Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::Close => Exactly(1),
-            Request::Abort | Request::Resume | Request::TryResume | Request::ComposeContinuation | Request::Collect => AtLeast(1),
+            Request::Abort | Request::Resume | Request::ComposeContinuation | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
             Request::KeywordApply => AtLeast(4),
             Request::DebugInfo => Range { min: 2, max: 3 },
@@ -149,7 +145,6 @@ impl Request {
             | Request::CallOneShot
             | Request::Raise
             | Request::Resume
-            | Request::TryResume
             | Request::Close => 1,
             Request::Receive | Request::Capture | Request::ResumeError | Request::Reset => 2,
             Request::WithMark | Request::CallWithPrompt | Request::KeywordApply => 3,

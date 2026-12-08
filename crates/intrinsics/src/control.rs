@@ -178,7 +178,7 @@ fn run_control<'gc>(op: ControlGroup, mc: &Mutation<'gc>, operands: impl Operand
         }
         ControlGroup::CoroutineState => {
             let co = coroutine::of(mc, operands.get(0)).ok_or(Fault::WrongType)?;
-            Value::fixnum(i64::from(coroutine::state(mc, co))).expect("states are fixnums")
+            Value::fixnum(i64::from(coroutine::status(mc, co))).expect("states are fixnums")
         }
         _ => return Err(Fault::Malformed),
     })

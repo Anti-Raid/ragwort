@@ -2691,9 +2691,10 @@ fn switches_keep_their_place_in_call_traces() {
     assert_eq!(eval(&format!("{names} (define (runner co) (co/resume co)) (define (outer co) (+ 1 (runner co))) (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body outer #f)");
     // `co/try-resume` returns the condition with the trace it had where it was raised. That holds too when the resume itself fails.
     let tried = "(define (try co) (call-with-values (lambda () (co/try-resume co)) (lambda (ok e) (list ok (names e))))) (define (outer co) (cons 'x (try co)))";
-    // The top-level forms call `outer` in tail position, so each trace ends in the gap that marks it.
-    assert_eq!(eval(&format!("{names} {tried} (outer (make-coroutine body))")), "(x #f (body try outer #f))");
-    assert_eq!(eval(&format!("{names} {tried} (outer 5)")), "(x #f (try outer #f))");
+    // The top-level forms call `outer` in tail position, so each trace ends in the gap that marks it. `co/try-resume` is a
+    // procedure of the library, so it has an entry of its own.
+    assert_eq!(eval(&format!("{names} {tried} (outer (make-coroutine body))")), "(x #f (body co/try-resume try outer #f))");
+    assert_eq!(eval(&format!("{names} {tried} (outer 5)")), "(x #f (co/try-resume try outer #f))");
     // More frames wait than a task leaves on its stack, so some are saved when it switches.
     let deep = "(define (deep n co) (if (eqv? n 0) (+ 1 (co/resume co)) (+ 1 (deep (- n 1) co))))";
     assert_eq!(eval(&format!("{names} {deep} (guard (e (#t (length (names e)))) (deep 300 (make-coroutine body)))")), "64");

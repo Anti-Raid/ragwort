@@ -6,9 +6,6 @@ use crate::Fault;
 /// stored values `a` and `b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// The guarded thunk for [`Guard`](ragwort_vm_core::objects::Guard) `a` returned normally; returns its result, or returns `(#t .
-    /// result)` if `b` indicates it was wrapped by `co/try-resume`.
-    Guarded,
     /// Executes the first `(thunk . winders)` pair in list `a` with active winders set to `winders`, then
     /// processes the remaining pairs; once exhausted, completes the action specified by record `b`.
     Winds,
@@ -41,8 +38,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 12] = [
-        Kind::Guarded,
+    const ALL: [Kind; 11] = [
         Kind::Winds,
         Kind::Abort,
         Kind::Escape,
