@@ -186,6 +186,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let head = self.core_form_id(CoreForm::GuardQuiet, stx)?;
                 self.list(&[head, var, body, handler], stx)
             }
+            (Macro::Quasisyntax, &[template]) => self.quasisyntax(stx, template),
             (Macro::Quasiquote, &[template]) => match steps::run(self, (template, 0), Self::quasi)? {
                 Some(built) => Ok(built),
                 None => self.quoted(template, stx),
@@ -513,6 +514,143 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let body = self.build(stx, "if", &[&[test, done, more]])?;
         let binds = self.list(&binds, stx)?;
         self.build(stx, "let", &[&[name, binds, body]])
+    }
+
+    /// Expands `(quasisyntax template)`: a `syntax` template with expressions in it. `(unsyntax e)` stands for the value of `e`, and
+    /// `(unsyntax-splicing e)` for the elements of the list that `e` gives. The reader writes the three forms for `` #` ``, `#,` and
+    /// `#,@`. Each expression gets a pattern variable of its own:
+    ///
+    /// ```text
+    /// #`(define #,name (list #,@items))
+    ///   =>   (with-syntax ((t0 name) ((t1 ...) items)) (syntax (define t0 (list t1 ...))))
+    /// ```
+    ///
+    /// A `quasisyntax` inside the template starts a level of its own. An `unsyntax` in it belongs to that level and stays as it is.
+    fn quasisyntax(&mut self, stx: Stx, template: Stx) -> Result<Stx, ExpandError> {
+        enum Task {
+            Visit(Stx, u32),
+            Done(Stx),
+            List { at: Stx, count: usize, dotted: bool },
+            Vector { at: Stx, count: usize },
+        }
+        let ellipsis = self.introduce("...", stx)?;
+        let mut binds = Vec::new();
+        let mut done: Vec<Stx> = Vec::new();
+        let mut todo = vec![Task::Visit(template, 0)];
+        while let Some(task) = todo.pop() {
+            let (part, depth) = match task {
+                Task::Visit(part, depth) => (part, depth),
+                Task::Done(part) => {
+                    done.push(part);
+                    continue;
+                }
+                Task::List { at, count, dotted } => {
+                    let mut items = done.split_off(done.len() - count);
+                    let tail = if dotted {
+                        items.pop()
+                    } else {
+                        None
+                    };
+                    let span = self.engine.tree.span(at);
+                    done.push(self.engine.tree.list(&items, tail, span)?);
+                    continue;
+                }
+                Task::Vector { at, count } => {
+                    let items = done.split_off(done.len() - count);
+                    let span = self.engine.tree.span(at);
+                    done.push(self.engine.tree.vector(&items, span)?);
+                    continue;
+                }
+            };
+            let (items, tail, vector) = match self.engine.tree.view(part)? {
+                View::Id | View::Datum(_) => {
+                    done.push(part);
+                    continue;
+                }
+                View::List(items, tail) => (items, tail, false),
+                View::Vector(items) => (items, None, true),
+            };
+            // The whole of `part` is one of the three forms.
+            let marked = if vector || tail.is_some() {
+                None
+            } else {
+                self.syntax_tag(&items)?
+            };
+            match marked {
+                Some((Tag::Unquote, operand)) if depth == 0 => {
+                    let variable = self.introduce(&format!("unsyntax{}", binds.len()), stx)?;
+                    binds.push(self.list(&[variable, operand], part)?);
+                    done.push(variable);
+                    continue;
+                }
+                // The elements of a list go into a list, so this form is an element. `Task::Visit` of a list looks at its elements.
+                Some((Tag::UnquoteSplicing, _)) if depth == 0 => return Err(self.error(ExpandErrorKind::BadSyntax, part)),
+                Some((tag, operand)) => {
+                    let inner = if tag == Tag::Quasiquote {
+                        depth + 1
+                    } else {
+                        depth - 1
+                    };
+                    todo.push(Task::List { at: part, count: 2, dotted: false });
+                    todo.push(Task::Visit(operand, inner));
+                    todo.push(Task::Done(items[0]));
+                    continue;
+                }
+                None => {}
+            }
+            let mut count = items.len();
+            let mut parts = Vec::with_capacity(items.len() + 1);
+            for &item in &items {
+                let spliced = match self.engine.tree.view(item)? {
+                    View::List(inner, None) if depth == 0 => self.syntax_tag(&inner)?.filter(|&(tag, _)| tag == Tag::UnquoteSplicing),
+                    _ => None,
+                };
+                match spliced {
+                    Some((_, operand)) => {
+                        let variable = self.introduce(&format!("unsyntax{}", binds.len()), stx)?;
+                        let pattern = self.list(&[variable, ellipsis], item)?;
+                        binds.push(self.list(&[pattern, operand], item)?);
+                        parts.push(Task::Done(variable));
+                        parts.push(Task::Done(ellipsis));
+                        count += 1;
+                    }
+                    None => parts.push(Task::Visit(item, depth)),
+                }
+            }
+            if let Some(tail) = tail {
+                parts.push(Task::Visit(tail, depth));
+                count += 1;
+            }
+            let finish = if vector {
+                Task::Vector { at: part, count }
+            } else {
+                Task::List { at: part, count, dotted: tail.is_some() }
+            };
+            todo.push(finish);
+            todo.extend(parts.into_iter().rev());
+        }
+        let template = done.pop().expect("the template is built last");
+        let quoted = self.build(stx, "syntax", &[&[template]])?;
+        if binds.is_empty() {
+            return Ok(quoted);
+        }
+        let binds = self.list(&binds, stx)?;
+        self.build(stx, "with-syntax", &[&[binds, quoted]])
+    }
+
+    /// Recognizes `(unsyntax x)`, `(unsyntax-splicing x)` and `(quasisyntax x)`, as [`Expander::tag`] does the forms of
+    /// `quasiquote`. The tags are the ones of those forms.
+    fn syntax_tag(&mut self, items: &[Stx]) -> Result<Option<(Tag, Stx)>, ExpandError> {
+        let &[head, operand] = items else { return Ok(None) };
+        if !self.is_id(head) {
+            return Ok(None);
+        }
+        Ok(match self.resolve(head)? {
+            Binding::Keyword(Keyword::Aux(Aux::Unsyntax)) => Some((Tag::Unquote, operand)),
+            Binding::Keyword(Keyword::Aux(Aux::UnsyntaxSplicing)) => Some((Tag::UnquoteSplicing, operand)),
+            Binding::Keyword(Keyword::Macro(Macro::Quasisyntax)) => Some((Tag::Quasiquote, operand)),
+            _ => None,
+        })
     }
 
     /// Recognizes `(unquote x)`, `(unquote-splicing x)`, or `(quasiquote x)`.

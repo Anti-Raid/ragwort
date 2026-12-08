@@ -60,8 +60,6 @@ pub enum Form {
     Syntax,
     /// `(quote-syntax datum)`: returns `datum` as a syntax object, unchanged. A pattern variable in `datum` is not replaced by its match.
     QuoteSyntax,
-    /// `quasisyntax`, `unsyntax` and `unsyntax-splicing`, which are not supported yet.
-    Unsupported,
     Struct,
     Enum,
     /// `(struct-ref s type k)`: reads field `k` of `s`, an instance of `type`. Only the expander
@@ -102,6 +100,8 @@ pub enum Macro {
     RgSwitch,
     SyntaxRules,
     WithSyntax,
+    /// `(quasisyntax template)`, which the reader writes for `` #`template ``. See `Expander::quasisyntax`.
+    Quasisyntax,
     Match,
     StructCopy,
     /// A named `let`. No keyword is bound to this macro. The `let` form expands to it when its first argument is an identifier.
@@ -115,6 +115,9 @@ pub enum Aux {
     Arrow,
     Unquote,
     UnquoteSplicing,
+    /// `unsyntax` and `unsyntax-splicing`, which mark the expressions inside a `quasisyntax` template.
+    Unsyntax,
+    UnsyntaxSplicing,
     Underscore,
     Ellipsis,
 }
@@ -157,9 +160,9 @@ const KEYWORDS: [(&str, Keyword); 65] = [
     ("syntax-case", Keyword::Form(Form::SyntaxCase)),
     ("syntax", Keyword::Form(Form::Syntax)),
     ("quote-syntax", Keyword::Form(Form::QuoteSyntax)),
-    ("quasisyntax", Keyword::Form(Form::Unsupported)),
-    ("unsyntax", Keyword::Form(Form::Unsupported)),
-    ("unsyntax-splicing", Keyword::Form(Form::Unsupported)),
+    ("quasisyntax", Keyword::Macro(Macro::Quasisyntax)),
+    ("unsyntax", Keyword::Aux(Aux::Unsyntax)),
+    ("unsyntax-splicing", Keyword::Aux(Aux::UnsyntaxSplicing)),
     ("syntax-rules", Keyword::Macro(Macro::SyntaxRules)),
     ("match", Keyword::Macro(Macro::Match)),
     ("with-syntax", Keyword::Macro(Macro::WithSyntax)),
@@ -887,7 +890,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
             (Form::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
             (Form::QuoteSyntax, &[datum]) => Ok(Step::Done(Core::Quote(self.quote(datum)?))),
-            (Form::Unsupported, _) => Err(self.error(ExpandErrorKind::Unsupported, stx)),
             (Form::StructRef, &[instance, kind, index]) => Self::exprs(vec![instance, kind, index], move |this, parts| Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::StructRef), parts, this.position(stx))))),
             _ => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
         }

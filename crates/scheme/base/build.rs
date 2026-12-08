@@ -84,8 +84,10 @@ fn main() {
             }
         }
         for line in text.lines() {
-            // The name ends at the first space. The rest of the line is the start of the definition's value.
-            if let Some(defined) = line.strip_prefix("(define ").and_then(|rest| rest.split_whitespace().next())
+            // The name ends at the first space. The rest of the line is the start of the definition's value. A macro that a library
+            // defines is a name of the library too.
+            let rest = line.strip_prefix("(define ").or_else(|| line.strip_prefix("(define-syntax "));
+            if let Some(defined) = rest.and_then(|rest| rest.split_whitespace().next())
                 && !defined.starts_with('%')
                 && !helpers.contains(&defined)
             {

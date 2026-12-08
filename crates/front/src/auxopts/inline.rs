@@ -202,8 +202,6 @@ fn expand_from<'id, 'gc>(
 pub(super) enum Slots<'gc> {
     /// The current value of the variable in the module that exports the import.
     Of(Import<'gc>),
-    /// The struct's type object. It is the only module variable that the template of a struct procedure reads.
-    Kind(Value<'gc>),
     /// A read of the variable of the module being compiled, through the place given for each slot that the template reads. A variable
     /// whose value is a known constant, such as a struct type, comes with that value.
     Own(Vec<(u32, Place, Option<Value<'gc>>)>),
@@ -286,7 +284,6 @@ impl<'id, 'gc> Target<'gc> for Build<'_, 'id, 'gc> {
     fn slot(&mut self, slot: u32) -> Id<'id> {
         let value = match self.slots {
             Slots::Of(import) => import.variable(self.mc, slot).expect("a template expands only when its module's variables are defined"),
-            Slots::Kind(kind) => kind,
             Slots::Own(ref reads) => {
                 // A struct type or a variant without fields is a constant.
                 if let Some(&(_, _, Some(value))) = reads.iter().find(|&&(read, _, _)| read == slot) {

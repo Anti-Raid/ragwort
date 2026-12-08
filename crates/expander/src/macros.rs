@@ -157,8 +157,11 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.error_at(ExpandErrorKind::BadSyntax, self.span_of(form, at))
     }
 
-    /// Returns the source span of the syntax object `value`. Returns the span of `at` if `value` is not a syntax object or has no source.
+    /// Returns the source span of the syntax object `value`. Returns the span of `at`, the macro use, if `value` is not a syntax object
+    /// or is syntax of another source, such as a list that a template of a library's macro made.
     pub fn span_of(&self, value: Value<'gc>, at: Stx) -> SyntaxSpan<'gc> {
-        Syntax::of(value).map(|syntax| syntax.span(self.mc)).filter(|span| span.source().is_some()).unwrap_or_else(|| self.tree.span(at))
+        let here = self.tree.span(at);
+        let found = Syntax::of(value).map(|syntax| syntax.span(self.mc));
+        found.filter(|span| span.source().is_some() && span.source() == here.source()).unwrap_or(here)
     }
 }

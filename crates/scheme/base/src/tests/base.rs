@@ -734,9 +734,9 @@ fn bad_syntax_points_at_itself() {
     assert_eq!(error("(set! car 1)"), (Immutable, "car"));
     assert_eq!(error("(set! if 1)"), (BadSyntax, "if"));
     assert_eq!(error("(define-syntax m 1)"), (Transformer, "(define-syntax m 1)"));
-    assert_eq!(error("(car #`x)"), (Unsupported, "#`x"));
+    assert_eq!(error("(car #,x)"), (BadSyntax, "#,"));
     assert_eq!(error("(define-syntax my (syntax-rules ::: () ((_ a :::) (list a :::))))"), (Unsupported, ":::"));
-    assert_eq!(error("(car '(a #`(b #,c)) #`d)"), (Unsupported, "#`d"));
+    assert_eq!(error("(car '(a #`(b #,c)) #,@d)"), (BadSyntax, "#,@"));
     assert_eq!(error("(cond (else 1) (#t 2))"), (BadSyntax, "(else 1)"));
     assert_eq!(error("(let ((x)) x)"), (BadSyntax, "(x)"));
     assert_eq!(error("()"), (BadSyntax, "()"));

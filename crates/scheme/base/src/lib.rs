@@ -41,7 +41,8 @@
 //!
 //! A program defines macros with `define-syntax`, `let-syntax` and `letrec-syntax`, as in R6RS.
 //! A transformer is a procedure that takes the syntax object of a macro use and returns syntax.
-//! `syntax-case` destructures a syntax object and `syntax` builds one. `quote-syntax` returns its
+//! `syntax-case` destructures a syntax object and `syntax` builds one. `quasisyntax` is a `syntax` template with expressions in
+//! it: `` #`(list #,x #,@xs) ``. `quote-syntax` returns its
 //! argument as a syntax object, unchanged. The expander runs each transformer in a VM machine
 //! during expansion. Its
 //! transformer can refer to the names that the module requires. It cannot refer to the module's
@@ -81,6 +82,8 @@
 //! - `scheme/weak`: weak references (`make-weak`, `weak?`, `weak/upgrade`) and ephemeron tables (`make-ephemeron-table` and the
 //!   `ephemeron-table-` procedures), which do not keep what they refer to alive
 //! - `scheme/debug`: `debug/info` and `debug/traceback`, which read the running code level by level as Luau's `debug` library does
+//! - `scheme/datatype`: `define-datatype` and `cases`, as in "Essentials of Programming Languages". They are `syntax-case` macros
+//!   over `enum` and `match`, and the library's source shows how such a macro is written
 //! - `scheme`: all of the above. See [`SCHEME`].
 //!
 //! The forms need no library. `guard` and `with-continuation-mark`, for example, work in a module that requires nothing. An embedder can make a module

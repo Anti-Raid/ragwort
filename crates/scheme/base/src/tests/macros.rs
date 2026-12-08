@@ -242,3 +242,69 @@ fn compile_time_bindings_do_not_exist_at_run_time() {
     assert_eq!(error("(define (f) (begin-for-syntax (define x 1)) 2)"), (Definition, "(begin-for-syntax (define x 1))"));
     assert_eq!(error("(begin-for-syntax (define-syntax m (lambda (stx) stx)))"), (Definition, "(define-syntax m (lambda (stx) stx))"));
 }
+
+#[test]
+fn quasisyntax_templates_take_expressions() {
+    // `#,e` stands for the value of `e`, and `#,@e` for the elements of the list that `e` gives.
+    let text = "(define-syntax swap-pair (lambda (stx) (syntax-case stx () ((_ a b) #`(list #,#'b #,#'a)))))
+                (define-syntax sum-all (lambda (stx) (syntax-case stx () ((_ n ...) #`(+ #,@(syntax->list #'(n ...)) 100)))))
+                (list (swap-pair 1 2) (sum-all 1 2 3) (sum-all))";
+    assert_eq!(eval(text), "((2 1) 106 100)");
+    // The expressions run when the macro is used. They go into a list's tail, into a vector, and next to pattern variables.
+    let text = "(define-syntax tagged
+                  (lambda (stx)
+                    (syntax-case stx ()
+                      ((_ name v ...)
+                       (let ((count (length (syntax->list #'(v ...)))))
+                         #`(list 'name #,count (vector v ... #,@(list #'1 #'2)) '#(a #,count) '(b . #,count)))))))
+                (tagged t 'x 'y)";
+    assert_eq!(eval(text), "(t 2 #(x y 1 2) #(a 2) (b . 2))");
+    // A template without expressions is a `syntax` template.
+    assert_eq!(eval("(define-syntax plain (lambda (stx) #`'(nothing here))) (plain)"), "(nothing here)");
+    // A `quasisyntax` in the template starts a level of its own. An `unsyntax` in it stays as written.
+    let nested = "(define-syntax nested (lambda (stx) (syntax-case stx () ((_ x) #`'(outer #,#'x (quasisyntax (inner (unsyntax y))))))))
+                  (nested 5)";
+    assert_eq!(eval(nested), "(outer 5 (quasisyntax (inner (unsyntax y))))");
+    // Two macros that use a helper of the same shape keep their variables apart.
+    let twice = "(define-syntax both (lambda (stx) (syntax-case stx () ((_ a) #`(list #,#'a #,#`(car (list #,#'a)))))))
+                 (both 7)";
+    assert_eq!(eval(twice), "(7 7)");
+    // `#,@` is an element of a list or a vector, and the two forms mean nothing outside a template.
+    assert_eq!(error("(define-syntax m (lambda (stx) #`#,@(list 1)))"), (BadSyntax, "#,@(list 1)"));
+    assert_eq!(error("(unsyntax x)"), (BadSyntax, "unsyntax"));
+}
+
+#[test]
+fn define_datatype_is_an_enum_with_checked_fields() {
+    let expression = "(define-datatype expression expression?
+                        (var-exp (id symbol?))
+                        (lambda-exp (id symbol?) (body expression?))
+                        (app-exp (rator expression?) (rand expression?))
+                        (empty-exp))
+                      (define (show e)
+                        (cases expression e
+                          (var-exp (id) id)
+                          (lambda-exp (id body) (list 'lambda id (show body)))
+                          (app-exp (rator rand) (list (show rator) (show rand)))
+                          (empty-exp () 'empty)))
+                      (define (count-vars e)
+                        (cases expression e
+                          (var-exp (id) 1)
+                          (lambda-exp (id body) (count-vars body))
+                          (else 0)))
+                      (define e (app-exp (lambda-exp 'x (var-exp 'x)) (empty-exp)))
+                      (define (try thunk) (guard (err (#t (error-object-message err))) (thunk)))";
+    // The constructors have the variants' own names, and a variant without fields is made by a call. A field of the type itself
+    // names the type's predicate.
+    assert_eq!(eval(&format!("{expression} (list (show e) (count-vars e) (count-vars (lambda-exp 'y (var-exp 'y))))")), "(((lambda x x) empty) 0 1)");
+    assert_eq!(eval(&format!("{expression} (list (expression? e) (expression? 5) (map expression? (list (var-exp 'a) 'a)))")), "(#t #f (#t #f))");
+    // Each field is checked, and the type is the enum: its variants have the enum's names too.
+    let checked = format!("{expression} (list (try (lambda () (var-exp 5))) (try (lambda () (lambda-exp 'x 'no))) (expression:var-exp? (var-exp 'a)) (expression:var-exp-id (var-exp 'a)))");
+    assert_eq!(eval(&checked), "(\"expression:var-exp.id: value rejected by field predicate\" \"expression:lambda-exp.body: value rejected by field predicate\" #t a)");
+    // The predicate can have a name of its own.
+    assert_eq!(eval("(define-datatype tree is-tree (leaf (v number?)) (node (l is-tree) (r is-tree))) (list (is-tree (node (leaf 1) (leaf 2))) (is-tree 5) (tree? (leaf 1)))"), "(#t #f #t)");
+    // A `cases` without a clause for a variant is reported where it is written, as a `match` is.
+    let missing = "(define-datatype shape shape? (circle (r number?)) (dot)) (define (f s) (cases shape s (circle (r) r)))";
+    assert_eq!(error(missing), (missing_variants("`shape:dot`"), "(cases shape s (circle (r) r))"));
+    assert_eq!(error("(define-datatype shape shape? (circle (r number?))) (cases shape 1 (circle r 1))").0, BadSyntax);
+}

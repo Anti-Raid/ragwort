@@ -263,7 +263,17 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             self.tree.scopes.charge(size_of::<Task<'gc>>())?;
             let origin = Syntax::of(value).and_then(|syntax| syntax.binding(mc));
             let (datum, span, kind, context) = match Syntax::of(value) {
-                Some(syntax) => (syntax.datum(mc), syntax.span(mc), syntax.kind(mc).ok_or_else(|| self.error(ExpandErrorKind::BadSyntax, at))?, syntax.context(mc)),
+                Some(syntax) => {
+                    // Syntax from another source is what a macro of another file put into its output. An error in it is reported
+                    // at the macro use, where the position names a place in the file being expanded.
+                    let here = self.tree.span(at);
+                    let span = if syntax.span(mc).source() == here.source() {
+                        syntax.span(mc)
+                    } else {
+                        here
+                    };
+                    (syntax.datum(mc), span, syntax.kind(mc).ok_or_else(|| self.error(ExpandErrorKind::BadSyntax, at))?, syntax.context(mc))
+                }
                 None if value == Value::NULL || Pair::of(value).is_some() => (value, self.tree.span(at), SyntaxKind::List, None),
                 None if AnyVector::of(value).is_some() => (value, self.tree.span(at), SyntaxKind::Vector, None),
                 None if Symbol::of(value).is_some() => return Err(self.error(ExpandErrorKind::BadSyntax, at)),
