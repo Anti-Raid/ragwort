@@ -98,11 +98,20 @@ fn builder_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Gc<'gc, Stri
     value.downcast::<StringBuilder>(mc).ok_or(Fault::WrongType)
 }
 
-/// Returns the length `value`, which must be at most the number of bytes that `builder` holds.
+/// Returns the length `value`, which must be at most the number of bytes that `builder` holds, and at the start of a character.
 fn length_in<'gc>(mc: &Mutation<'gc>, builder: Gc<'gc, StringBuilder>, value: Value<'gc>) -> Result<usize, Fault> {
     let length = index(value)?;
-    if length > builder.written(mc) as usize {
+    let written = builder.written(mc) as usize;
+    if length > written {
         return Err(Fault::OutOfRange);
+    }
+    // A length inside a character would cut the character in two, and the text would not be UTF-8.
+    if length < written {
+        let word = builder.items(mc).words().get(length >> 3).ok_or(Fault::Malformed)?.get();
+        let byte = (word >> ((length & 7) * 8)) as u8;
+        if byte & 0xC0 == 0x80 {
+            return Err(Fault::OutOfRange);
+        }
     }
     Ok(length)
 }

@@ -75,6 +75,11 @@ pub struct Machine {
     hosted: bool,
     /// `true` if the root task can be reused for the next host coroutine entry (after yield or normal return).
     reusable: bool,
+    /// `true` after a host function's yield in a coroutine that the host entered, while the stack is still on the segment of the
+    /// task that made the call. See [`Machine::settle_waiting`].
+    in_place: bool,
+    /// `true` if the last run ended with a host function's yield. See [`Machine::host_yielded`].
+    host_yielded: bool,
     /// Max fuel spent per `run` call. See [`Machine::set_slice`].
     slice: u64,
     /// Optional cancellation token. See [`Machine::set_cancel_token`].
@@ -104,7 +109,7 @@ impl Machine {
         let intrinsics = groups.calls();
         let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &intrinsics };
         Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups, hosted: false, abandoning: None }, calls).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, groups, intrinsics };
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, groups, intrinsics };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
@@ -117,7 +122,7 @@ impl Machine {
         let task = coroutine::root(mc)?;
         coroutine::set_state(mc, task, coroutine::DEAD);
         let intrinsics = groups.calls();
-        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, groups, intrinsics })
+        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, groups, intrinsics })
     }
 
     /// Restarts a completed machine with a new procedure call and arguments, reusing the existing stack
@@ -128,6 +133,7 @@ impl Machine {
         if !self.finished {
             return Err(Fault::NotPending);
         }
+        self.settle_waiting(mc)?;
         let task = coroutine::root(mc)?;
         let last = self.task.get(mc).expect("a machine runs in its own arena");
         task.set_idle(mc, last.idle(mc));
@@ -163,6 +169,16 @@ impl Machine {
         if args.contains(&Value::VALUES) {
             return Err(Fault::WrongType);
         }
+        if let Some(inner) = self.waiting_in_place(mc, co) {
+            let (acc, values) = match *args {
+                [value] => (value, Value::NULL),
+                _ => (Value::VALUES, Pairs::new(mc).list(args)?),
+            };
+            inner.set_acc(mc, acc);
+            inner.set_values(mc, values);
+            return self.go_on_in_place(mc, Waiting::Yield);
+        }
+        self.settle_waiting(mc)?;
         self.pending(mc, co, Entry::Resume)?;
         let list = Pairs::new(mc).list(args)?;
         self.enter(mc, co, list, Entry::Resume)
@@ -171,6 +187,11 @@ impl Machine {
     /// Raises `raised` at `co`'s yield point from the host (like `co/resume-error`).
     /// See [`Machine::resume_coroutine`] for preconditions and outcomes.
     pub fn raise_in_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, raised: Value<'gc>) -> Result<Outcome<'gc>, Fault> {
+        if let Some(inner) = self.waiting_in_place(mc, co) {
+            inner.set_acc(mc, raised);
+            return self.go_on_in_place(mc, Waiting::Raise);
+        }
+        self.settle_waiting(mc)?;
         self.pending(mc, co, Entry::Raise)?;
         self.enter(mc, co, raised, Entry::Raise)
     }
@@ -186,6 +207,7 @@ impl Machine {
     /// For a chain that waits for the host, `co` is its first coroutine. All of them end, innermost first, and a value that an
     /// exit raises is dropped.
     pub fn close_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<Outcome<'gc>, Fault> {
+        self.settle_waiting(mc)?;
         self.pending(mc, co, Entry::Close)?;
         self.enter(mc, co, Value::NULL, Entry::Close)
     }
@@ -202,10 +224,77 @@ impl Machine {
     /// [`Fault::OutOfFuel`], and [`Machine::unwind`] goes on with the exits that have not started.
     /// See [`Machine::resume_coroutine`] for preconditions.
     pub fn kill_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, fuel: u64) -> Result<Outcome<'gc>, Fault> {
+        self.settle_waiting(mc)?;
         self.pending(mc, co, Entry::Kill)?;
         self.fuel = fuel;
         self.abandoning = Some(Fault::Cancelled);
         self.enter(mc, co, Value::NULL, Entry::Kill)
+    }
+
+    /// Returns whether the last run ended because a host function replied with [`Reply::HostYield`](crate::Reply::HostYield).
+    ///
+    /// Such a run ends with [`Outcome::Yielded`], as a run does whose coroutine yielded by itself with `co/yield`. This tells the
+    /// two apart: only a host function's yield waits for the host's answer.
+    pub fn host_yielded(&self) -> bool {
+        self.host_yielded
+    }
+
+    /// Returns the task that made the call that waits, if the chain of `co` waits for the host in place: `co` is the coroutine
+    /// that the host entered last, and the stack has not left since. See [`Machine::settle_waiting`].
+    fn waiting_in_place<'gc>(&self, mc: &Mutation<'gc>, co: Value<'gc>) -> Option<Gc<'gc, Task>> {
+        if !self.in_place {
+            return None;
+        }
+        let root = self.task.get(mc).expect("a machine runs in its own arena");
+        if root.resumed(mc) != co {
+            return None;
+        }
+        Some(coroutine::current(mc, root))
+    }
+
+    /// Goes on with the task that waits in place. Its accumulator holds what the host answered with: the values of the call for
+    /// [`Waiting::Yield`], and the value to raise at the call for [`Waiting::Raise`].
+    fn go_on_in_place<'gc>(&mut self, mc: &Mutation<'gc>, answered: Waiting) -> Result<Outcome<'gc>, Fault> {
+        (self.finished, self.waiting, self.held, self.in_place) = (false, answered, false, false);
+        (self.reusable, self.stuck) = (false, None);
+        self.run(mc)
+    }
+
+    /// Finishes the switch that a host function's yield put off.
+    ///
+    /// After such a yield in a coroutine that the host entered, the stack stays on the segment of the task that made the call,
+    /// and the tasks stay linked to the root task. A resume or a raise for the same coroutine then goes on in place, as the
+    /// machine's first task does after its yield. Every other use of the machine comes here first: the chain is marked as
+    /// waiting, it leaves the stack as a coroutine that yields does, and its tasks join the idle list.
+    ///
+    /// While a coroutine waits in place, its frames are roots of the collector, and no other machine can enter it.
+    fn settle_waiting<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<(), Fault> {
+        if !std::mem::take(&mut self.in_place) {
+            return Ok(());
+        }
+        let root = self.task.get(mc).expect("a machine runs in its own arena");
+        let Some(head) = coroutine::of(mc, root.resumed(mc)) else { return Ok(()) };
+        let (from, _) = coroutine::innermost(mc, head);
+        coroutine::leave(mc, &self.stack, from)?;
+        coroutine::waiting(mc, root, head);
+        let segment = root.segment(mc).ok_or(Fault::Malformed)?;
+        if !self.stack.resume(mc, segment, root.base(mc) as usize) {
+            return Err(Fault::Malformed);
+        }
+        // Every task of the chain joins the idle list, outermost first. So the tasks that have waited longest are compacted, as
+        // suspended coroutines are, and a task that waits below others costs no more than one that waits alone.
+        let mut next = Some(head);
+        while let Some(task) = next {
+            if let Some(evicted) = coroutine::idle(mc, root, task, self.idle)?
+                && let Some(segment) = coroutine::compact(mc, evicted)?
+            {
+                coroutine::give(mc, root, segment);
+            }
+            next = coroutine::of(mc, task.resumed(mc));
+        }
+        // The root task has no frames.
+        self.stack.set_top(self.stack.base());
+        Ok(())
     }
 
     /// Checks that the host can enter `co` now. See [`Machine::resume_coroutine`].
@@ -341,6 +430,7 @@ impl Machine {
                 return Ok(Outcome::Paused);
             }
         }
+        self.host_yielded = false;
         let mut task = coroutine::current(mc, self.task.get(mc).expect("a machine runs in its own arena"));
         let mut regs = Regs { fp: self.fp, pc: self.pc, acc: task.acc(mc), values: task.values(mc), code: None };
         // The run ends when it has spent a slice. The inner loop pauses when `run` is spent.
@@ -384,9 +474,11 @@ impl Machine {
             };
             coroutine::set_state(mc, self.task.get(mc).expect("a machine runs in its own arena"), state);
         }
+        // After a host function's yield the stack is still on the segment of the task that made the call. See `Machine::settle_waiting`.
+        self.in_place = handed_back && task != self.task.get(mc).expect("a machine runs in its own arena");
         self.save(mc, task, &regs);
         // The root task of a coroutine that the host entered has no frames. Nothing on its stack is live once the coroutine handed control back.
-        if self.reusable {
+        if self.reusable && !self.in_place {
             self.stack.set_top(self.stack.base());
         }
         outcome
@@ -491,6 +583,7 @@ impl Machine {
             let exit = run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &mut recent);
             let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });
             let step = outer.exit(exit);
+            self.host_yielded = outer.waited;
             *task = outer.task();
             if let Some(outcome) = step? {
                 return Ok(outcome);
@@ -630,6 +723,8 @@ pub(crate) struct Outer<'a, 'gc> {
     pub(crate) groups: Groups,
     /// Whether the root task has no frames, because the host entered a coroutine. A yield to the root task then goes to the host.
     pub(crate) hosted: bool,
+    /// Whether a host function's yield ended the run. See [`Machine::host_yielded`].
+    pub(crate) waited: bool,
     /// The fault that stopped the machine, while [`Machine::unwind`] ends its tasks.
     pub(crate) abandoning: Option<Fault>,
     /// The fuel of the run.
@@ -642,7 +737,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, setup: Setup, calls: Calls<'a>) -> Self {
         let Setup { size, idle, groups, hosted, abandoning } = setup;
         let Calls { fuel, intrinsics } = calls;
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, replying: None, tailed: false, groups, hosted, abandoning, fuel, intrinsics }
+        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, replying: None, tailed: false, groups, hosted, waited: false, abandoning, fuel, intrinsics }
     }
 
     /// Enters the coroutine that the host asked for, from the root task. The accumulator holds the coroutine, and the list of values

@@ -189,6 +189,7 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
             (None, None, _) => (Kind::Prim { prim: *prim, spread: *spread }, None, args.as_slice()),
         },
         l5::Inst::Call { f: callee, args, .. } => (Kind::Call, Some(*callee), args.as_slice()),
+        l5::Inst::Take { f: callee, args, .. } => (Kind::Take, Some(*callee), args.as_slice()),
         l5::Inst::Closures { codes, .. } => (Kind::Closures(codes), None, &[][..]),
         l5::Inst::Caught { winders, .. } => (Kind::Caught, None, winders.as_slice()),
         l5::Inst::Pin { src, .. } => (Kind::Pin, None, std::slice::from_ref(src)),

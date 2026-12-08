@@ -486,7 +486,7 @@ impl Aiming<'_, '_, '_> {
     /// Registers target preferences for argument values staged by `inst` at instruction `at` in block `block`.
     fn aim_args(&mut self, block: usize, at: usize, inst: &Inst<'_, '_>) {
         let staged = match inst.kind {
-            Kind::Call => true,
+            Kind::Call | Kind::Take => true,
             // An intrinsic with up to three arguments reads them from any registers. Every other call takes its arguments from a row of registers.
             Kind::Prim { prim: Prim::Core(_), spread: false } => inst.args.len() > 3,
             // A value intrinsic with up to two arguments reads them from any registers too.

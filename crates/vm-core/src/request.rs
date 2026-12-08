@@ -30,6 +30,10 @@ named! {
         /// returned as one list. The compiler emits a call followed by
         /// [`Op::LoadValues`](crate::Op::LoadValues) for it, as it does for `receive`.
         Collect = "collect",
+        /// `(take-values count producer arg ...)`: calls `producer` with `arg ...` and takes exactly `count` values from it. Only
+        /// the compiler makes it, as the value of a hidden variable, and `CoreIntrinsic::Taken` reads each value. It never runs
+        /// as a request: the compiler emits a call followed by [`Op::TakeValues`](crate::Op::TakeValues).
+        Take = "take-values",
         /// `(with-mark key value f arg ...)`: invokes `f` with arguments `arg ...`, attaching a continuation
         /// mark pairing `key` with `value` to the call's continuation. In tail position, replaces any existing
         /// mark for `key` in the current frame to preserve constant stack space.
@@ -112,7 +116,7 @@ impl Request {
     pub fn expected_arity(self) -> crate::ExpectedArity {
         use crate::ExpectedArity::*;
         match self {
-            Request::Apply | Request::Receive => AtLeast(2),
+            Request::Apply | Request::Receive | Request::Take => AtLeast(2),
             Request::WithMark | Request::CallWithPrompt => AtLeast(3),
             Request::Capture | Request::ResumeError | Request::Reset => Exactly(2),
             Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::Close => Exactly(1),
@@ -146,7 +150,7 @@ impl Request {
             | Request::Raise
             | Request::Resume
             | Request::Close => 1,
-            Request::Receive | Request::Capture | Request::ResumeError | Request::Reset => 2,
+            Request::Receive | Request::Take | Request::Capture | Request::ResumeError | Request::Reset => 2,
             Request::WithMark | Request::CallWithPrompt | Request::KeywordApply => 3,
         }
     }

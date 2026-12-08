@@ -189,6 +189,8 @@ impl<'id, 'gc> L2<'id, 'gc> {
                     todo.push(body);
                     continue;
                 }
+                // `values` gives one value only with one argument. With any other number it fails where one value is read.
+                Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), args) if self[args].len() != 1 => return false,
                 Node::Intrinsic(prim @ (Prim::Core(_) | Prim::Intrinsic(_)), args) if prim.is_discardable() => args,
                 Node::Intrinsic(_, args) if self.made_struct(mc, id).is_some() => args,
                 // A new table from a shape, frozen or not. Its values are the arguments that remain to check.

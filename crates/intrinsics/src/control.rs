@@ -28,6 +28,8 @@ impl ControlOps for CoreIntrinsic {
         Ok(match self {
             CoreIntrinsic::Values if operands.count() == 1 => operands.get(0),
             CoreIntrinsic::Values => return Err(Fault::ValueCount),
+            // The compiler never emits a call of it.
+            CoreIntrinsic::Taken => return Err(Fault::Malformed),
             CoreIntrinsic::MakeKeywordProcedure => {
                 let (plain, core) = (operands.get(0), operands.get(1));
                 if plain != Value::FALSE && !is_procedure(mc, plain) || !is_procedure(mc, core) {

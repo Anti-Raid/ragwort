@@ -280,6 +280,8 @@ enum Host {
     Reset,
     /// Reports the number of pauses since the last report.
     Pauses,
+    /// Reports whether the last run ended with a host function's yield.
+    Asked,
 }
 
 /// What [`hosted`] keeps between its steps.
@@ -388,6 +390,7 @@ fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host, harness
             return "reset".to_string();
         }
         Host::Pauses => return format!("pauses {}", std::mem::take(&mut harness.pauses)),
+        Host::Asked => return format!("host yielded: {}", machine.host_yielded()),
     };
     while outcome == Ok(Outcome::Paused) {
         harness.pauses += 1;
@@ -685,6 +688,19 @@ fn coroutines_that_wait_in_a_chain_keep_little_memory() {
     // 1 KB of a stack segment.
     let (second, third) = ((nested - alone) / count, (deeper - nested) / count);
     assert!(second < 512 && third < 512, "{second} and {third} bytes for a coroutine that waits for another");
+}
+
+/// A run that a host function's yield ended says so. A coroutine's own yield ends a run with the same outcome.
+#[test]
+fn the_machine_tells_a_yield_of_a_host_function_from_a_coroutines_own() {
+    use Host::*;
+    let text = "(list (make-coroutine (lambda () (wait) (co/yield) (yield0) (co/resume (make-coroutine (lambda () (wait1 'inner)))) 'end))
+                      (lambda () (wait))
+                      (lambda () (co/yield)))";
+    let steps = [Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked, Call(1), Asked, Answer(&[]), Call(2), Asked];
+    let (asked, not) = ("host yielded: true", "host yielded: false");
+    let seen = ["yielded ()", asked, "yielded ()", not, "yielded ()", not, "yielded (inner)", asked, "done (end)", not, "yielded ()", asked, "done ()", "yielded ()", not];
+    assert_eq!(hosted(text, &steps, true), seen);
 }
 
 fn done(written: &str) -> Ended {

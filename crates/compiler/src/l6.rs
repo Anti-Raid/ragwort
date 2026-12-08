@@ -95,6 +95,9 @@ pub(crate) enum Kind<'t, 'gc> {
     Prim { prim: Prim, spread: bool },
     /// A call of `head` with `args`.
     Call,
+    /// A call of `head` with `args` that takes as many values as `defs` has, emitted as `Op::Call` and `Op::TakeValues`. See
+    /// [`l5::Inst::Take`].
+    Take,
     /// Makes one closure for each entry, and defines the values in `defs` in the same order.
     Closures(&'t [Code<'t>]),
     /// Receives the value that a guard caught, emitted as `Op::LoadAcc`. `args` holds the value of the guard's `dynamic-wind` state,
@@ -255,6 +258,7 @@ impl std::fmt::Display for Function<'_, '_> {
                     Kind::Slot(op, slot) => write!(formatter, "{}{}", PrimName(Prim::Slot(op, slot)), args(inst.args))?,
                     Kind::Prim { prim, spread: applied } => write!(formatter, "{}{}{}", spread(applied), PrimName(prim), args(inst.args))?,
                     Kind::Call => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
+                    Kind::Take => write!(formatter, "take {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
                     Kind::Caught => write!(formatter, "caught{}", args(inst.args))?,
                     Kind::Pin => write!(formatter, "pin{}", args(inst.args))?,
                     Kind::Store => write!(formatter, "store{}", args(inst.args))?,

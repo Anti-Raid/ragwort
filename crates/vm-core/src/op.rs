@@ -59,6 +59,8 @@ named! {
         CallReceived { base: u8 } = "call-received",
         /// Tail-call variant of `CallReceived`: the procedure returns directly to the current caller.
         TailCallReceived { base: u8 } = "tail-call-received",
+        /// Takes the values that the call at register `base` returned, which must be exactly `count`, into the registers from `base`. Any other number is an arity fault, as when a procedure of `count` parameters is called with the values. Emitted after the call to the producer of a `call-with-values` whose consumer is a lambda: its body then runs in place, with its parameters in those registers.
+        TakeValues { base: u8, count: u8 } = "take-values",
         /// Copies register `src` into the accumulator and returns control to the caller.
         Return { src: u8 } = "return",
         /// Loads the return value currently in the accumulator into register `dst`. Fails with [`Fault::ValueCount`] unless the accumulator holds exactly one value.

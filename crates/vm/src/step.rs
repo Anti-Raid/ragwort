@@ -24,6 +24,7 @@ pub(crate) trait Helpers<'gc> {
     fn write_dot(&self, object: u8, value: u8, hint: u16) -> bool;
     fn write_hinted(&self, table: u8, value: u8, hint: u16) -> bool;
     fn load_values(&mut self, dst: u8) -> Result<(), Fault>;
+    fn take_values(&mut self, base: u8, count: u8) -> Result<(), Fault>;
     fn set_values(&mut self, first: u8, count: u8, rest: Value<'gc>) -> Result<(), Fault>;
 }
 
@@ -113,12 +114,68 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         table.set_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot), self.frame.get(value))
     }
 
+    /// Takes the values in the accumulator, which must be exactly `count`, into the registers from `base`. See [`Op::TakeValues`].
+    /// This is the rare case: one value, a list of values, a wrong number of them, or values in other registers.
+    #[inline(never)]
+    fn take_values(&mut self, base: u8, count: u8) -> Result<(), Fault> {
+        let (mc, frame) = (self.mc, self.frame);
+        if self.acc != Value::VALUES {
+            if count != 1 {
+                return Err(Fault::Arity);
+            }
+            frame.set(base, self.acc);
+            return Ok(());
+        }
+        match crate::run::placed(self.values) {
+            Some((first, found)) => {
+                if found != count {
+                    return Err(Fault::Arity);
+                }
+                // The registers can overlap, so the values are moved in the order that reads each before it is written.
+                if first > base {
+                    for index in 0..count {
+                        frame.set(base + index, frame.get(first + index));
+                    }
+                } else if first < base {
+                    for index in (0..count).rev() {
+                        frame.set(base + index, frame.get(first + index));
+                    }
+                }
+            }
+            None => {
+                let mut rest = self.values;
+                for index in 0..count {
+                    let cell = Pair::of(rest).ok_or(Fault::Arity)?;
+                    frame.set(base + index, cell.head(mc));
+                    rest = cell.tail(mc);
+                }
+                if rest != Value::NULL {
+                    return Err(Fault::Arity);
+                }
+            }
+        }
+        (self.acc, self.values) = (Value::VOID, Value::NULL);
+        Ok(())
+    }
+
     /// Loads the values in the accumulator into register `dst` as a list. Kept out of line, like [`Context::set_values`], so that the instruction loop stays small.
     #[inline(never)]
     fn load_values(&mut self, dst: u8) -> Result<(), Fault> {
         let mc = self.mc;
         let list = if self.acc == Value::VALUES {
-            std::mem::replace(&mut self.values, Value::NULL)
+            match crate::run::placed(self.values) {
+                // The last call left its values in registers.
+                Some((first, count)) => {
+                    self.values = Value::NULL;
+                    let pairs = Pairs::new(mc);
+                    let mut list = Value::NULL;
+                    for register in (first..first + count).rev() {
+                        list = pairs.cons(self.frame.get(register), list)?.value(mc);
+                    }
+                    list
+                }
+                None => std::mem::replace(&mut self.values, Value::NULL),
+            }
         } else {
             Pairs::new(mc).cons(self.acc, Value::NULL)?.value(mc)
         };
@@ -320,14 +377,31 @@ impl Step for Op {
                 frame.set(dst, cx.acc);
             }
             Op::LoadValues { dst } => cx.load_values(dst)?,
+            Op::TakeValues { base, count } => {
+                if usize::from(base) + usize::from(count) > WINDOW {
+                    return Err(Fault::Malformed);
+                }
+                // Mostly the call left exactly these values in exactly these registers.
+                if cx.acc == Value::VALUES && cx.values == crate::run::place(base, count) {
+                    cx.acc = Value::VOID;
+                } else {
+                    cx.take_values(base, count)?;
+                }
+            }
             Op::LoadWinders { dst } => frame.set(dst, cx.task.winders(mc)),
+            // Values that the last call left in registers are moved to where this frame's caller finds them. See `Run::return_values`.
+            Op::ReturnReceived if cx.acc == Value::VALUES && cx.values.as_fixnum().is_some() => return Ok(Control::Out(self)),
             Op::ReturnReceived => return Ok(Control::Return),
             Op::ReturnValues { src, count } => {
                 if usize::from(src) + usize::from(count) > WINDOW {
                     return Err(Fault::Malformed);
                 }
-                cx.set_values(src, count, Value::NULL)?;
-                return Ok(Control::Return);
+                if count == 1 {
+                    cx.acc = frame.get(src);
+                    return Ok(Control::Return);
+                }
+                // Several values are returned in registers, if the caller's frame has room. See `Run::return_values`.
+                return Ok(Control::Out(self));
             }
             Op::ReturnSpread { base, args } => {
                 if args == 0 || usize::from(base) + usize::from(args) > WINDOW {

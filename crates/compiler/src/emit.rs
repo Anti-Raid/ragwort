@@ -550,11 +550,64 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             self.mov(self.loc(home), self.loc(value));
             return Ok(());
         }
+        if let Kind::Take = inst.kind {
+            return self.take_values(inst, base);
+        }
         let Kind::Closures(codes) = inst.kind else {
             let &[dst] = inst.defs else { unreachable!("only a closure group defines several values") };
             return self.single(inst, dst, base);
         };
         self.closures(inst.defs, codes)
+    }
+
+    /// Emits a call that takes as many values as `inst` defines. The VM leaves them in the registers from the call's base, and they
+    /// are moved to their places from there.
+    fn take_values(&mut self, inst: &Inst<'t, 'gc>, base: u8) -> Result<(), CompileError> {
+        let callee = inst.head.expect("a call has a procedure");
+        let count = u8::try_from(inst.defs.len()).map_err(|_| CompileError::TooManyArguments)?;
+        // The values come back in registers, so the call is laid out in registers too.
+        let base = self.stage(base, Some(callee), inst.args, false).ok_or(CompileError::TooManyArguments)?;
+        if usize::from(base) + usize::from(count) > usize::from(SCRATCH) + STAGE {
+            return Err(CompileError::TooManyArguments);
+        }
+        self.ops.push(Op::Call { base, args: inst.args.len() as u8 });
+        self.ops.push(Op::TakeValues { base, count });
+        // The place of one value can be a register that another value came back in.
+        let mut clash = false;
+        for (index, &value) in inst.defs.iter().enumerate() {
+            if self.used(value)
+                && let Loc::Reg(register) = self.loc(value)
+                && (base..base + count).contains(&register)
+                && register != base + index as u8
+            {
+                clash = true;
+            }
+        }
+        if !clash {
+            for (index, &value) in inst.defs.iter().enumerate() {
+                if self.used(value) {
+                    self.mov(self.loc(value), Loc::Reg(base + index as u8));
+                }
+            }
+            return Ok(());
+        }
+        // Then every value goes through a scratch register. The two rows of registers can overlap, so the values are copied in
+        // the order that reads each before it is written.
+        if base >= SCRATCH {
+            for index in 0..count {
+                self.mov(Loc::Reg(SCRATCH + index), Loc::Reg(base + index));
+            }
+        } else {
+            for index in (0..count).rev() {
+                self.mov(Loc::Reg(SCRATCH + index), Loc::Reg(base + index));
+            }
+        }
+        for (index, &value) in inst.defs.iter().enumerate() {
+            if self.used(value) {
+                self.mov(self.loc(value), Loc::Reg(SCRATCH + index as u8));
+            }
+        }
+        Ok(())
     }
 
     /// Emits bytecode for instruction `inst`, which defines the one value `dst`.
@@ -634,8 +687,8 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             }
             Kind::Slot(op, slot) => self.slot(dst, op, slot, args)?,
             // A `values` whose result nothing reads has only run its arguments: it is a statement, or the value of a variable that
-            // is never read. Emitted, it would fail unless it had one argument.
-            Kind::Prim { prim: Prim::Core(CoreIntrinsic::Values), .. } if !self.used(dst) => {}
+            // is never read. Emitted, it would fail unless it had one argument. A spread one is emitted: it checks its list.
+            Kind::Prim { prim: Prim::Core(CoreIntrinsic::Values), spread: false } if !self.used(dst) => {}
             Kind::Prim { prim, spread } => self.prim(dst, prim, args, spread, base)?,
             Kind::Call => {
                 let callee = inst.head.expect("a call has a procedure");
@@ -649,6 +702,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.take(dst);
             }
             Kind::Closures(_) => unreachable!("a closure group is emitted by `closures`"),
+            Kind::Take => unreachable!("a take is emitted by `take_values`"),
             Kind::Store => unreachable!("a store is emitted by `inst`"),
             Kind::Pin => {
                 if self.used(dst) {
@@ -866,12 +920,14 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             }
             End::ReturnAll(value) => {
                 // If the last instruction of this block loaded the returned value from the accumulator, drop the load and return the accumulator with `Op::ReturnReceived`. The result of the call is then returned unchanged, even if it is several values.
-                let taken = match self.ops.last() {
-                    Some(&Op::LoadAcc { dst }) => self.ops.len() > self.fence && self.loc(value) == Loc::Reg(dst),
-                    _ => false,
+                // A value that lives in a spill slot was loaded into the scratch register and stored from there.
+                let taken = match *self.ops.as_slice() {
+                    [.., Op::LoadAcc { dst }] if self.ops.len() > self.fence && self.loc(value) == Loc::Reg(dst) => 1,
+                    [.., Op::LoadAcc { dst: SCRATCH }, Op::StoreSpill { src: SCRATCH, slot, .. }] if self.ops.len() > self.fence + 1 && self.loc(value) == Loc::Slot(slot) => 2,
+                    _ => 0,
                 };
-                if taken {
-                    self.ops.pop();
+                if taken > 0 {
+                    self.ops.truncate(self.ops.len() - taken);
                     // The return replaces the load, so it keeps the site of the load. The `sited` entry recorded for the end of the block now points past the last instruction, so remove it.
                     if self.sited.last().is_some_and(|&(at, _)| at > self.ops.len()) {
                         self.sited.pop();

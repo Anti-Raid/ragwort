@@ -265,6 +265,18 @@ fn both_compilers_count_values_alike() {
         ("(guard (e (#f 0)) (values 1 (opaque 2)))", "(1 2)"),
         ("(guard (e (#f 0)) (if (opaque #t) (values 1 2) (values 3 4)))", "(1 2)"),
         ("(guard (e (#f 0)) (if (opaque #f) (values 1 2) (values 3 4)))", "(3 4)"),
+        // A consumer that is a lambda takes the values of an unknown producer straight into its parameters. A wrong number of
+        // them is the same error as a call of the lambda with them.
+        ("(call-with-values two (lambda (a b) (list a b)))", "((1 2))"),
+        ("(let-values (((a b) (two)) ((c) (id 7))) (list a b c))", "((1 2 7))"),
+        ("(call-with-values none (lambda () 'nothing))", "(nothing)"),
+        ("(call-with-values two (lambda (a . more) (list a more)))", "((1 (2)))"),
+        ("(call-with-values two (lambda (a b) (set! a (+ a 10)) (let ((f (lambda () (+ a b)))) (set! b 100) (f))))", "(111)"),
+        ("(call-with-values (lambda () (call-with-values two (lambda (a b) (values b a 9)))) list)", "((2 1 9))"),
+        ("(call-with-values two (lambda (a b c) a))", "arity"),
+        ("(call-with-values none (lambda (a) a))", "arity"),
+        ("(call-with-values (lambda () (id 7)) (lambda (a b) a))", "arity"),
+        ("(let-values (((a) (two))) a)", "arity"),
     ];
     let root = scratch("values");
     let mut text = String::from(

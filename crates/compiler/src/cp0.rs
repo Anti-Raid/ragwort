@@ -51,6 +51,9 @@ const MAX_REST_INLINE: usize = 16;
 /// Maximum nesting depth for inlining small functions within other inlined functions.
 const MAX_INLINE_DEPTH: usize = 4;
 
+/// The most values that a `take-values` takes. They come back in a row of registers of the caller.
+const MAX_TAKEN: usize = 8;
+
 /// Optimizes the L2 expression rooted at `root` in `src`, writing the optimized AST into `out`
 /// and returning the new root expression ID. Cloned functions during inlining are temporarily added to `src`.
 ///
@@ -844,6 +847,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         && matches!((self.out[inner_test], self.out[inner_else]), (Node::Ref(tested), Node::Ref(given)) if tested == temp && given == temp)
                         && self.uses.get(&temp).is_some_and(|uses| uses.total == 2)
                         && !self.assigned.contains(&temp)
+                        // The count is of the source. A variable that was bound to `temp` there is `temp` itself by now.
+                        && !self.out.deep(inner_then).any(|id| matches!(self.out[id], Node::Ref(named) if named == temp))
                         && matches!(self.arms[other], Arm::Raw(expr) if matches!(self.src[expr], Node::Quote(_) | Node::Ref(_))) =>
                 {
                     let Arm::Raw(expr) = self.arms[other] else { unreachable!() };
@@ -1236,7 +1241,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             && let Some(&fun) = self.small_funcs.get(&var)
             && let Some(to) = self.picked(fun)
         {
-            function = to;
+            // The reference stays in the dispatcher's body, so the call gets a copy of it.
+            function = self.out.add(self.out[to]);
         }
         let made = match self.out[function] {
             // Direct beta-reduction of an already-optimized lambda: binds parameters to arguments around the existing body without re-optimizing it.
@@ -1283,7 +1289,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     fn receive(&mut self, args: Vec<Id<'d>>) -> Id<'d> {
         let prim = Prim::Request(Request::Receive);
         let direct = match *args.as_slice() {
-            [consumer, producer] if matches!(self.out[consumer], Node::Lambda(_) | Node::Ref(_) | Node::Quote(_)) => self.lambda(producer).and_then(|fun| {
+            [consumer, producer] if self.reads_alike(consumer) => self.lambda(producer).and_then(|fun| {
                 let function = self.out[self.out[fun].clauses][chosen(self.out, fun, 0)?];
                 if self.out[function.params].is_empty() && function.rest.is_none() {
                     Some((consumer, producer, function.body))
@@ -1321,16 +1327,64 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::Set(..) => self.pass(consumer, vec![body]),
             Node::Intrinsic(prim, _) if !prim.calls() => self.pass(consumer, vec![body]),
-            Node::App(function, passed) => {
-                let mut all = vec![consumer, function];
-                all.extend_from_slice(&self.out[passed]);
-                let all = self.out.list(all);
-                self.ran(prim);
-                self.out.add(Node::Intrinsic(prim, all))
-            }
+            Node::App(function, passed) => match self.take(consumer, function, passed) {
+                Some(taken) => taken,
+                None => {
+                    let mut all = vec![consumer, function];
+                    all.extend_from_slice(&self.out[passed]);
+                    let all = self.out.list(all);
+                    self.ran(prim);
+                    self.out.add(Node::Intrinsic(prim, all))
+                }
+            },
             _ => unreachable!("the end of the body was checked"),
         };
         self.rewrap(wraps, made)
+    }
+
+    /// Builds `(call-with-values (lambda () (function passed ...)) consumer)` for a consumer that is a lambda with a fixed number
+    /// of parameters. The call's values go straight into the parameters, and the lambda's body runs in place:
+    ///
+    /// ```text
+    /// (let ((t (take-values 2 function passed ...)))
+    ///   (let ((a (taken t 0)) (b (taken t 1)))
+    ///     body))
+    /// ```
+    ///
+    /// No closure is made for the consumer, and it is not called. A wrong number of values is an arity fault, as its call was.
+    /// Returns `None` for any other consumer.
+    fn take(&mut self, consumer: Id<'d>, function: Id<'d>, passed: Span<'d, Id<'d>>) -> Option<Id<'d>> {
+        let fun = self.lambda(consumer)?;
+        let &[clause] = &self.out[self.out[fun].clauses] else { return None };
+        let params = self.out[clause.params].to_vec();
+        if clause.optional != 0 || clause.rest.is_some() || params.len() > MAX_TAKEN {
+            return None;
+        }
+        self.taken(consumer);
+        let count = Value::fixnum(params.len() as i64).expect("a small count is a fixnum");
+        let mut call = vec![self.quote(count), function];
+        call.extend_from_slice(&self.out[passed]);
+        let request = Prim::Request(Request::Take);
+        self.ran(request);
+        let temp = self.supply.fresh_var();
+        let mut binds = vec![Bind::Val(temp, self.make(request, call))];
+        for (index, param) in params.into_iter().enumerate() {
+            let take = self.out.add(Node::Ref(temp));
+            let index = self.quote(Value::fixnum(index as i64).expect("a small index is a fixnum"));
+            binds.push(Bind::Val(param, self.make(Prim::Core(CoreIntrinsic::Taken), vec![take, index])));
+        }
+        let binds = self.out.list(binds);
+        Some(self.out.add(Node::Let(binds, clause.body)))
+    }
+
+    /// Returns whether `expr` gives the same value wherever it is read: a constant, a lambda, or a variable that nothing assigns.
+    /// A `call-with-values` moves such a consumer past the code of its producer.
+    fn reads_alike(&self, expr: Id<'d>) -> bool {
+        match self.out[expr] {
+            Node::Lambda(_) | Node::Quote(_) => true,
+            Node::Ref(var) => !self.assigned.contains(&var),
+            _ => false,
+        }
     }
 
     /// Returns the `Fun` if `expr` is a lambda or a single-reference variable in `lone_funcs`.
@@ -1548,7 +1602,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
 
         // Rule 1: Compile-time constant folding for pure intrinsics with constant operands via `CoreIntrinsic::is_pure_foldable`.
-        if intrinsic.is_pure_foldable() && args.iter().all(|&arg| matches!(self.out[arg], Node::Quote(_))) {
+        // An intrinsic that reads what a program can change is not folded: a constant can be a vector that another module made.
+        if intrinsic.is_stable() && args.iter().all(|&arg| matches!(self.out[arg], Node::Quote(_))) {
             let values: Vec<Value<'gc>> = args
                 .iter()
                 .map(|&arg| match self.out[arg] {
@@ -1670,13 +1725,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     let res = self.truth(intrinsic == CoreIntrinsic::IsBox);
                     return self.seq_all(self.out[boxed].to_vec(), res);
                 }
+                // These two can fail on their argument, so the call stays.
                 Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeStringBuilder), room) if self.out[room].len() == 1 => {
                     let res = self.truth(intrinsic == CoreIntrinsic::IsStringBuilder);
-                    return self.seq_all(self.out[room].to_vec(), res);
+                    return self.seq(args[0], res);
                 }
                 Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeStringBuffer), room) if self.out[room].len() == 1 => {
                     let res = self.truth(intrinsic == CoreIntrinsic::IsStringBuffer);
-                    return self.seq_all(self.out[room].to_vec(), res);
+                    return self.seq(args[0], res);
                 }
                 Node::Lambda(_) => return self.truth(intrinsic == CoreIntrinsic::IsProcedure),
                 Node::Intrinsic(Prim::Intrinsic(intrinsic), made) if intrinsic.def().makes_own_kind() => {

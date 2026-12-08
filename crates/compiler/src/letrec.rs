@@ -348,6 +348,8 @@ impl<'id> Cx<'_, '_, 'id, '_> {
         let (body_used, body_assigned) = body_usage.among(&letrec_vars);
         used.extend(body_used);
         assigned.extend(body_assigned);
+        // A variable that is only assigned still needs its binding: the assignment names it.
+        used.extend(assigned.iter().copied());
 
         // Discard completely unreferenced pure bindings; remaining bindings represent all active dependencies of the block.
         let mut usage = body_usage;

@@ -175,8 +175,8 @@ impl<'gc> Outer<'_, 'gc> {
     /// waits at the call, with its frames parked or on its chain.
     ///
     /// No resumer sees the yield. The host entered a coroutine, and every task from that one to the running one goes on waiting
-    /// for the next: [`waiting`] marks the chain, and [`Outer::rejoin`] enters it again. The machine's first task has frames of
-    /// its own, so in a run of that task the machine waits as a whole, as after its `co/yield`.
+    /// for the next. The machine's first task has frames of its own, so in a run of that task the machine waits as a whole, as
+    /// after its `co/yield`.
     ///
     /// A task that is being closed waits too, in the middle of a `dynamic-wind` exit. What closes it is another task of the chain,
     /// or the host, and neither sees the yield. See [`Machine::close_coroutine`](crate::Machine::close_coroutine).
@@ -185,37 +185,19 @@ impl<'gc> Outer<'_, 'gc> {
     /// that cleanup has a budget of its own, and it does not wait for the host.
     pub(crate) fn wait(&mut self, values: Value<'gc>) -> Step<'gc> {
         let mc = self.mc();
-        let from = self.task();
         if !Pairs::new(mc).is_list(values) {
             return Err(Fault::WrongType);
         }
         if self.abandoning.is_some() {
             return Err(Fault::NotPending);
         }
-        if !self.hosted {
-            // If the next `Machine::run` resumes the machine without values, the call returns no values.
-            self.regs.set_values(mc, Value::NULL);
-            return Ok(Some(Outcome::Yielded(values)));
-        }
-        let root = self.root;
-        let head = of(mc, root.resumed(mc)).ok_or(Fault::Malformed)?;
-        // The walk over the chain costs one unit of fuel for each task. It is paid before anything changes.
-        let (_, count) = innermost(mc, head);
-        self.fuel.spend(count)?;
-        leave(mc, self.segments.stack, from)?;
-        waiting(mc, root, head);
-        self.enter_task(root)?;
-        // Every task of the chain joins the idle list, outermost first. So the tasks that have waited longest are compacted, as
-        // suspended coroutines are, and a task that waits below others costs no more than one that waits alone.
-        let mut next = Some(head);
-        while let Some(task) = next {
-            if let Some(evicted) = idle(mc, root, task, self.idle)?
-                && let Some(segment) = compact(mc, evicted)?
-            {
-                give(mc, root, segment);
-            }
-            next = of(mc, task.resumed(mc));
-        }
+        // Nothing is switched here. The task stays on its stack, and the machine notes that it waits in place: the host often
+        // resumes the same coroutine next, and the call then goes on where it is. Before the machine runs anything else, it
+        // takes the chain off the stack. See `Machine::settle_waiting`.
+        //
+        // If the next run resumes the task without values, the call returns no values.
+        self.regs.set_values(mc, Value::NULL);
+        self.waited = true;
         Ok(Some(Outcome::Yielded(values)))
     }
 

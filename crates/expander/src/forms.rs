@@ -651,10 +651,12 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     let hidden = match prim {
         Prim::Core(found) => found.is_compiler_only(),
         Prim::Intrinsic(found) => found.def().is_compiler_only(),
+        // Only the compiler makes this request. See `Request::Take`.
+        Prim::Request(found) => found == ragwort_vm_core::Request::Take,
         _ => false,
     };
     if hidden {
-        return Err(this.error(ExpandErrorKind::UnknownIntrinsic, name));
+        return Err(this.error(kinds.unknown(), name));
     }
     // A reply intrinsic's arguments are laid out like a call's, so they cannot be spread.
     if spread && let Prim::Intrinsic(intrinsic) = prim

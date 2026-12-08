@@ -183,10 +183,30 @@ pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task:
             break exit;
         }
     };
+    // Outside the loop, several values are always a list.
+    let exit = match run.listed() {
+        Ok(()) => exit,
+        Err(fault) => Exit::Fault(fault),
+    };
     (regs.fp, regs.pc, regs.acc, regs.values, *fuel) = (run.fp, run.pc, run.cx.acc, run.cx.values, run.cx.fuel);
     regs.code = Some(run.cx.code);
     *task = run.cx.task;
     exit
+}
+
+/// Returns what [`Context::values`] holds for `count` values that a procedure left in registers from `first`: both numbers, as a
+/// fixnum. A list of values is never a fixnum, so the two forms tell themselves apart.
+#[inline]
+pub(crate) fn place<'gc>(first: u8, count: u8) -> Value<'gc> {
+    Value::fixnum(i64::from(first) << 8 | i64::from(count)).expect("two bytes are a fixnum")
+}
+
+/// Returns the first register and the number of the values that `values` places in registers, or `None` if it is a list. See
+/// [`place`].
+#[inline]
+pub(crate) fn placed(values: Value<'_>) -> Option<(u8, u8)> {
+    let both = values.as_fixnum()?;
+    Some(((both >> 8) as u8, both as u8))
 }
 
 /// What the loop borrows from its machine.
@@ -228,6 +248,25 @@ struct Run<'s, 'gc> {
 }
 
 impl<'s, 'gc> Run<'s, 'gc> {
+    /// Puts values that the last call left in registers into a list, for the code outside the loop.
+    fn listed(&mut self) -> Result<(), Fault> {
+        if self.cx.acc != Value::VALUES {
+            return Ok(());
+        }
+        let Some((first, count)) = placed(self.cx.values) else { return Ok(()) };
+        if usize::from(first) + usize::from(count) > WINDOW {
+            return Err(Fault::Malformed);
+        }
+        let (mc, frame) = (self.cx.mc, self.cx.frame);
+        let pairs = Pairs::new(mc);
+        let mut list = Value::NULL;
+        for register in (first..first + count).rev() {
+            list = pairs.cons(frame.get(register), list)?.value(mc);
+        }
+        self.cx.values = list;
+        Ok(())
+    }
+
     fn new(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, recent: &'s mut Recent<'gc>) -> Result<Self, Fault> {
         let Borrowed { stack, intrinsics } = borrowed;
         let frame = stack.frame(mc, regs.fp).ok_or(Fault::Malformed)?;
@@ -263,6 +302,11 @@ impl<'s, 'gc> Run<'s, 'gc> {
                     Op::TailCall { base, args } => {
                         self.charge()?;
                         self.tail_call(Call::new(base, args))?;
+                    }
+                    Op::ReturnValues { src, count } => self.return_values(src, count)?,
+                    Op::ReturnReceived => {
+                        let (first, count) = placed(self.cx.values).ok_or(Fault::Malformed)?;
+                        self.return_values(first, count)?;
                     }
                     Op::CallReceived { base } => {
                         self.charge()?;
@@ -472,8 +516,39 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// `Exit::Underflow` if returning from the bottom frame.
     #[inline(always)]
     fn ret(&mut self) -> Result<(), Exit<'gc>> {
+        let link = Link::of(self.cx.frame.get(self.link)).ok_or(Fault::Malformed)?;
+        self.ret_to(link)
+    }
+
+    /// Returns the values in the `count` registers from `src`, which are none or several.
+    ///
+    /// The frame starts at the register of its caller where the caller put the procedure. So the values are moved to the frame's
+    /// first registers, and the caller finds them from that register on: where a `CallReceived` needs the arguments of the next
+    /// call. The accumulator holds the marker, and [`Context::values`] says where the values are. See [`placed`].
+    ///
+    /// The values go into a list as before if the caller's frame has no room for them, or if the frame is the bottom one: what
+    /// the caller is, and where its frame goes, is then decided outside the loop.
+    #[inline(never)]
+    fn return_values(&mut self, src: u8, count: u8) -> Result<(), Exit<'gc>> {
+        let frame = self.cx.frame;
+        let link = Link::of(frame.get(self.link)).ok_or(Fault::Malformed)?;
+        if link.base == 0 || usize::from(link.base) + usize::from(count) > WINDOW {
+            self.cx.set_values(src, count, Value::NULL)?;
+            return self.ret_to(link);
+        }
+        // The values move down, so each is read before its register is written.
+        for index in 0..count {
+            frame.set(index, frame.get(src + index));
+        }
+        (self.cx.acc, self.cx.values) = (Value::VALUES, place(link.base, count));
+        self.ret_to(link)
+    }
+
+    /// Returns to the frame that `link` names. The link was read from the frame's link register.
+    #[inline(always)]
+    fn ret_to(&mut self, link: Link) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
-        let Link { pc, base, marks, .. } = Link::of(self.cx.frame.get(self.link)).ok_or(Fault::Malformed)?;
+        let Link { pc, base, marks, .. } = link;
         if base == 0 {
             return Err(Exit::Underflow);
         }
@@ -1170,7 +1245,28 @@ impl<'s, 'gc> Run<'s, 'gc> {
     fn received(&mut self, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
         let acc = self.cx.acc;
         let call = if acc == Value::VALUES {
-            Call { base, argc: 0, rest: self.cx.values }
+            let values = std::mem::replace(&mut self.cx.values, Value::NULL);
+            match placed(values) {
+                // The last call left its values in registers. They are the arguments, and mostly they are in place already.
+                Some((first, count)) => {
+                    let call = Call { base, argc: count, rest: Value::NULL };
+                    fits(call)?;
+                    let frame = self.cx.frame;
+                    let args = base + ARGS;
+                    if first > args {
+                        for index in 0..count {
+                            frame.set(args + index, frame.get(first + index));
+                        }
+                    } else if first < args {
+                        for index in (0..count).rev() {
+                            frame.set(args + index, frame.get(first + index));
+                        }
+                    }
+                    self.cx.acc = Value::VOID;
+                    call
+                }
+                None => Call { base, argc: 0, rest: values },
+            }
         } else {
             let call = Call { base, argc: 1, rest: Value::NULL };
             fits(call)?;

@@ -128,7 +128,7 @@ named! {
         /// `(string-cursor=? a b)`: returns `#t` if cursors `a` and `b` denote the same position in the same text (equivalent to `eqv?`).
         StringCursorEq = ("string-cursor=?", takes(2, DIRECT)),
         /// `(string-cursor-after cursor c)`: returns the cursor immediately following character `c` (which must be the character at `cursor`), avoiding a string read.
-        StringCursorAfter = ("string-cursor-after", takes(2, FOLD | DISCARD | TRUTHY | DIRECT)),
+        StringCursorAfter = ("string-cursor-after", takes(2, FOLD | TRUTHY | DIRECT)),
         /// `(char=? c1 c2 ...)`: returns `#t` if all character arguments have identical Unicode code
         /// points; validates character types across all arguments even if an inequality is found.
         CharEq = ("char=?", any(FOLD | DIRECT)),
@@ -231,6 +231,10 @@ named! {
         SetBox = ("set-box!", takes(2, TRUTHY)),
         /// `(values x)`: returns `x`; fails with [`Fault::ValueCount`](crate::Fault::ValueCount) for any other argument count because intrinsics return a single value. Tail-position `values` compiles to [`Op::ReturnValues`](crate::Op::ReturnValues) instead.
         Values = ("values", any(DISCARD)),
+        /// `(taken take index)`: the value at `index` of the values that the request `take` took. See `Request::Take`. It is
+        /// [compiler-only](CoreIntrinsic::is_compiler_only), and it never runs: the compiler reads the value from where the
+        /// call left it.
+        Taken = ("taken", takes(2, DISCARD | COMPILER_ONLY)),
         /// `(module-ref m k)`: retrieves exported variable `k` from [`objects::Module`](crate::objects::Module) `m`, or raises
         /// [`Fault::Unbound`](crate::Fault::Unbound) if undefined (used when referencing exported mutable bindings across module
         /// boundaries).
@@ -239,13 +243,13 @@ named! {
         /// with explanatory `message`, identifying malformed `form` and relevant `subform` context.
         MakeSyntaxError = ("make-syntax-error", any(TRUTHY)),
         /// `(make-string-builder bytes)`: allocates a string builder with initial capacity `bytes` and committed length 0.
-        MakeStringBuilder = ("make-string-builder", takes(1, DISCARD | TRUTHY)),
+        MakeStringBuilder = ("make-string-builder", takes(1, TRUTHY)),
         /// `(string-builder? x)`: returns `#t` if `x` is a string builder, and `#f` otherwise.
         IsStringBuilder = ("string-builder?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(string-builder-length-after length x)`: returns `length` plus the UTF-8 byte length of character or string `x`.
-        StringBuilderLengthAfter = ("string-builder-length-after", takes(2, FOLD | DISCARD | TRUTHY | DIRECT)),
+        StringBuilderLengthAfter = ("string-builder-length-after", takes(2, FOLD | TRUTHY | DIRECT)),
         /// `(make-string-buffer bytes)`: allocates an empty mutable string buffer with initial capacity `bytes`.
-        MakeStringBuffer = ("make-string-buffer", takes(1, DISCARD | TRUTHY)),
+        MakeStringBuffer = ("make-string-buffer", takes(1, TRUTHY)),
         /// `(string-buffer? x)`: returns `#t` if `x` is a string buffer, and `#f` otherwise.
         IsStringBuffer = ("string-buffer?", takes(1, FOLD | DISCARD | PREDICATE)),
         /// `(procedure? x)`: returns `#t` if `x` is callable (a closure, continuation, or keyword

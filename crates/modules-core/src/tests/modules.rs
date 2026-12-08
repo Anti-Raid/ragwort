@@ -274,6 +274,21 @@ fn chains_of_tests_of_the_kind_jump_by_a_table() {
 }
 
 #[test]
+fn a_lambda_that_receives_values_takes_them_in_place() {
+    let mut arena = arena();
+    // The producer is called, and its values are taken into registers. No closure is made for the consumer, and it is not called.
+    let text = "(define produce #f) (define (f n) (let-values (((a b) (produce n))) (+ a b n)))";
+    let ops = closure_ops(&mut arena, "taken", text);
+    let call = ops.lines().last().unwrap();
+    assert_eq!((count(call, "TakeValues"), count(call, "NewClosure"), count(call, "CallReceived")), (1, 0, 0), "{call}");
+    // A consumer that takes the rest of the values as a list is called with them.
+    let text = "(define produce #f) (define (f n) (call-with-values (lambda () (produce n)) (lambda (a . more) (cons a more))))";
+    let ops = closure_ops(&mut arena, "rest", text);
+    let call = ops.lines().last().unwrap();
+    assert_eq!((count(call, "TakeValues"), count(call, "TailCallReceived")), (0, 1), "{call}");
+}
+
+#[test]
 fn a_checked_constructor_call_tests_its_fields_in_place() {
     let mut arena = arena();
     // Predicates are tested where the constructor is called, with no call of a procedure: a combinator, a `lambda` with a

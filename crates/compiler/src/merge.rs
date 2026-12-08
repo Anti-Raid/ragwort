@@ -63,7 +63,7 @@ enum Arg {
 /// Returns whether `inst` can change what an intrinsic that is not [stable](CoreIntrinsic::is_stable) reads.
 pub(crate) fn writes(inst: &Inst<'_, '_>) -> bool {
     match inst {
-        Inst::Call { .. } => true,
+        Inst::Call { .. } | Inst::Take { .. } => true,
         Inst::Prim { prim: Prim::Slot(..), .. } => false,
         Inst::Prim { prim, .. } => prim.calls() || (!prim.is_reorderable() && !prim.is_pure_foldable()),
         _ => false,
@@ -85,7 +85,7 @@ enum Step {
 /// equivalent value.
 fn slot_step(slots: &mut Slots, inst: &Inst<'_, '_>) -> Option<(Val, Val)> {
     match inst {
-        Inst::Call { .. } => slots.clear(),
+        Inst::Call { .. } | Inst::Take { .. } => slots.clear(),
         Inst::Prim { prim, .. } if prim.calls() => slots.clear(),
         Inst::Prim { prim: Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, slot), .. } => _ = slots.remove(slot),
         Inst::Prim { dst, prim: Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), .. } => {

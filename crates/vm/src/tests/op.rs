@@ -414,11 +414,16 @@ fn a_load_takes_exactly_one_value() {
         assert_eq!(frame.get(30), fix(10));
         assert_eq!(call(cx, 20, 3, CoreIntrinsic::Values), Err(Fault::ValueCount));
         assert_eq!(call(cx, 20, 0, CoreIntrinsic::Values), Err(Fault::ValueCount));
-        // A return of several values, or of no values, leaves the marker in the accumulator and the list of values beside it. A load fails in both cases.
-        assert_eq!(step(cx, Op::ReturnValues { src: 20, count: 3 }), Ok(Control::Return));
+        // A return of several values, or of no values, is left to the loop: it puts the values where the caller finds them.
+        assert_eq!(step(cx, Op::ReturnValues { src: 20, count: 3 }), Ok(Control::Out(Op::ReturnValues { src: 20, count: 3 })));
+        assert_eq!(step(cx, Op::ReturnValues { src: 20, count: 0 }), Ok(Control::Out(Op::ReturnValues { src: 20, count: 0 })));
+        // A return of a spread list leaves the marker in the accumulator and the list of values beside it. A load fails then.
+        frame.set(25, Pairs::new(mc).list(&[fix(10), fix(11), fix(12)]).unwrap());
+        assert_eq!(step(cx, Op::ReturnSpread { base: 25, args: 1 }), Ok(Control::Return));
         assert_eq!((cx.acc, Pairs::new(mc).elements(cx.values).collect::<Vec<_>>()), (Value::VALUES, vec![fix(10), fix(11), fix(12)]));
         assert_eq!(step(cx, Op::LoadAcc { dst: 30 }), Err(Fault::ValueCount));
-        assert_eq!(step(cx, Op::ReturnValues { src: 20, count: 0 }), Ok(Control::Return));
+        frame.set(25, Value::NULL);
+        assert_eq!(step(cx, Op::ReturnSpread { base: 25, args: 1 }), Ok(Control::Return));
         assert_eq!((cx.acc, cx.values), (Value::VALUES, Value::NULL));
         assert_eq!(step(cx, Op::LoadAcc { dst: 30 }), Err(Fault::ValueCount));
         assert_eq!(frame.get(30), fix(10));

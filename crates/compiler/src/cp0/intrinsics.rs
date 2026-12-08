@@ -91,7 +91,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return self.rewritten(&rewrite, args, sources);
             }
         }
-        if def.is_pure_foldable()
+        if def.is_stable()
             && let Some(values) = self.all_constants(&args)
         {
             // Leave faulting or out-of-fuel calls to run at runtime.

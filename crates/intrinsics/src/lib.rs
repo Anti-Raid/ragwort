@@ -350,7 +350,7 @@ impl Apply for CoreIntrinsic {
                 operands.get(0).downcast::<objects::Box>(mc).ok_or(Fault::WrongType)?.set_value(mc, operands.get(1));
                 Value::VOID
             }
-            CoreIntrinsic::Values | CoreIntrinsic::MakeKeywordProcedure | CoreIntrinsic::IsContinuation | CoreIntrinsic::IsCoroutine => self.control(mc, operands, fuel)?,
+            CoreIntrinsic::Values | CoreIntrinsic::Taken | CoreIntrinsic::MakeKeywordProcedure | CoreIntrinsic::IsContinuation | CoreIntrinsic::IsCoroutine => self.control(mc, operands, fuel)?,
             CoreIntrinsic::ModuleRef => {
                 let items = operands.get(0).downcast::<objects::Module>(mc).ok_or(Fault::WrongType)?.items(mc);
                 let slot = operands.get(1).as_fixnum().ok_or(Fault::WrongType)?;

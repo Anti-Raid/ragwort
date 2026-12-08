@@ -132,6 +132,10 @@ pub(crate) enum Inst<'a, 'gc> {
     /// elements are unpacked. Storing into a module variable yields a void value.
     Prim { dst: Val, prim: Prim, args: Vec<'a, Val>, spread: bool },
     Call { dst: Val, f: Val, args: Vec<'a, Val> },
+    /// Calls `f` with `args` and takes the values that it returns, which must be as many as `dsts`. Each value defines one of
+    /// `dsts`, in order. It is the producer's call of a `call-with-values` whose consumer is a lambda: the lambda's body follows
+    /// in place, with its parameters bound to `dsts`.
+    Take { dsts: Vec<'a, Val>, f: Val, args: Vec<'a, Val> },
     /// Instantiates closures for each entry in `codes` and binds them to `dsts`. All closure objects
     /// are allocated before environment captures are resolved, enabling mutual recursion.
     Closures { dsts: Vec<'a, Val>, codes: Vec<'a, Code<'a>> },
@@ -195,7 +199,7 @@ impl Inst<'_, '_> {
     pub(crate) fn defs(&self) -> &[Val] {
         match self {
             Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } => std::slice::from_ref(dst),
-            Inst::Closures { dsts, .. } => dsts,
+            Inst::Closures { dsts, .. } | Inst::Take { dsts, .. } => dsts,
             Inst::Store { .. } => &[],
         }
     }
@@ -214,7 +218,7 @@ impl Inst<'_, '_> {
             Inst::Pin { src, .. } => visit(*src),
             Inst::Store { operands } => operands.iter().for_each(|&value| visit(value)),
             Inst::Prim { args, .. } => args.iter().for_each(|&value| visit(value)),
-            Inst::Call { f: callee, args, .. } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
+            Inst::Call { f: callee, args, .. } | Inst::Take { f: callee, args, .. } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
             Inst::Closures { codes, .. } => {
                 for captured in codes.iter().flat_map(|code| &code.captures) {
                     if let Captured::Val(value) = captured {
@@ -233,7 +237,7 @@ impl Inst<'_, '_> {
             Inst::Pin { src, .. } => visit(src),
             Inst::Store { operands } => operands.iter_mut().for_each(visit),
             Inst::Prim { args, .. } => args.iter_mut().for_each(visit),
-            Inst::Call { f: callee, args, .. } => iter::once(callee).chain(args).for_each(visit),
+            Inst::Call { f: callee, args, .. } | Inst::Take { f: callee, args, .. } => iter::once(callee).chain(args).for_each(visit),
             Inst::Closures { codes, .. } => {
                 for captured in codes.iter_mut().flat_map(|code| &mut code.captures) {
                     if let Captured::Val(value) = captured {
@@ -431,6 +435,8 @@ struct Builder<'a, 't, 'id, 'gc> {
     /// Local variables bound to the result of an assignment statement; they evaluate to void and
     /// are materialized as SSA values only if subsequently read.
     voids: HashSet<Var>,
+    /// The values that each [`Inst::Take`] defined, by the value that its hidden variable holds. `taken` reads them.
+    takes: HashMap<Val, std::vec::Vec<Val>>,
     /// The mutated local variables (`sets`) currently in scope, ordered from outermost to innermost.
     assigned: std::vec::Vec<Var>,
     /// The set of local variables that are mutated via `set!` anywhere within this function.
@@ -569,6 +575,8 @@ enum Use {
     TailCall(Val),
     Prim(Prim, bool),
     TailPrim(Prim, bool),
+    /// Calls the second argument with the arguments after it, and takes this many values. See [`Inst::Take`].
+    Take(u8),
     Jump(Var),
     /// Calls in a new block of the guard `outer`.
     Outside { callee: Val, outer: Option<u32>, tail: bool },
@@ -666,6 +674,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             next: 0,
             env: HashMap::default(),
             voids: HashSet::default(),
+            takes: HashMap::default(),
             assigned: std::vec::Vec::new(),
             sets,
             joins: HashMap::default(),
@@ -1172,6 +1181,31 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 self.todo.push(Task::Return);
                 self.todo.push(Task::Expr(expr, Ctx::Value));
             }
+            // The compiler made these two for a `call-with-values` whose consumer is a lambda. See `Inst::Take`.
+            (Node::Intrinsic(prim @ Prim::Request(ragwort_vm_core::Request::Take), args), Ctx::Value) => {
+                let count = match self.tree[args].first().map(|&count| self.tree[count]) {
+                    Some(Node::Quote(count)) => count.as_fixnum().and_then(|count| u8::try_from(count).ok()),
+                    _ => None,
+                };
+                let Some(count) = count.filter(|_| self.tree[args].len() >= 2) else {
+                    return Err(CompileError::Arity { prim, expected: ragwort_vm_core::ExpectedArity::AtLeast(2), got: self.tree[args].len() });
+                };
+                self.args(args, None, Use::Take(count));
+            }
+            (Node::Intrinsic(prim @ Prim::Core(CoreIntrinsic::Taken), args), Ctx::Value) => {
+                let found = match *self.tree[args].iter().map(|&arg| self.tree[arg]).collect::<std::vec::Vec<_>>().as_slice() {
+                    [Node::Ref(VarRef::Local(take)), Node::Quote(index)] => {
+                        let take = self.lookup(take)?;
+                        let index = index.as_fixnum().and_then(|index| usize::try_from(index).ok());
+                        index.and_then(|index| self.takes.get(&take).and_then(|taken| taken.get(index).copied()))
+                    }
+                    _ => None,
+                };
+                let Some(value) = found else {
+                    return Err(CompileError::Arity { prim, expected: ragwort_vm_core::ExpectedArity::AtLeast(2), got: self.tree[args].len() });
+                };
+                self.ret = Some(value);
+            }
             // Where one value is expected, `(values x)` is `x`.
             (Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), args), Ctx::Value) if self.tree[args].len() == 1 => {
                 let only = self.tree[args][0];
@@ -1329,6 +1363,24 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             Use::TailPrim(prim, spread) => {
                 self.end(End::TailPrim { prim, args, spread });
                 None
+            }
+            Use::Take(count) => {
+                // The first argument is the count, which is known here. The second is the procedure.
+                let callee = args[1];
+                let passed: Vec<'a, Val> = args[2..].iter().copied().collect_in(self.arena);
+                let mut taken = std::vec::Vec::with_capacity(usize::from(count));
+                for _ in 0..count {
+                    taken.push(self.fresh());
+                }
+                let dsts: Vec<'a, Val> = taken.iter().copied().collect_in(self.arena);
+                self.push(Inst::Take { dsts, f: callee, args: passed });
+                // The hidden variable holds the first value. A take of no values gives it void.
+                let held = match taken.first() {
+                    Some(&first) => first,
+                    None => self.def(|dst| Inst::Const(dst, Value::VOID)),
+                };
+                self.takes.insert(held, taken);
+                Some(held)
             }
             Use::Jump(id) => {
                 self.jump_with(id, args)?;
@@ -1537,11 +1589,14 @@ fn order<'a, 'id>(arena: &'a Arena, tree: &L4<'id, '_>, args: &[Id<'id>], params
     Some(order)
 }
 
-/// Returns whether `expr` calls a procedure, or a primitive that can call one, in its own frame. See [`Prim::calls`].
+/// Returns whether `expr` can change the `dynamic-wind` state in its own frame: it calls a procedure, or a primitive that can call
+/// one, or a primitive that changes the state of the task itself, as `set-winders!` does. See [`Prim::calls`] and
+/// [`Prim::is_dynamic`].
 fn makes_calls<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
     tree.frame(expr).any(|id| match tree[id] {
         Node::App(..) => true,
-        Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => prim.calls(),
+        Node::Intrinsic(Prim::Core(CoreIntrinsic::Winders), _) => false,
+        Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => prim.calls() || prim.is_dynamic(),
         _ => false,
     })
 }
@@ -2029,6 +2084,7 @@ impl<'a, 'gc> Function<'a, 'gc> {
                     Inst::Upvalue(dst, index) => writeln!(formatter, "  {dst} = upvalue {index}")?,
                     Inst::Prim { dst, prim, args: operands, spread: applied } => writeln!(formatter, "  {dst} = {}{}{}", spread(*applied), PrimName(*prim), args(operands))?,
                     Inst::Call { dst, f: callee, args: operands } => writeln!(formatter, "  {dst} = call {callee}{}", args(operands))?,
+                    Inst::Take { dsts, f: callee, args: operands } => writeln!(formatter, "  {} = take {callee}{}", args(dsts).trim_start(), args(operands))?,
                     Inst::Caught { dst, winders: Some(winders) } => writeln!(formatter, "  {dst} = caught {winders}")?,
                     Inst::Caught { dst, winders: None } => writeln!(formatter, "  {dst} = caught")?,
                     Inst::Pin { dst, src } => writeln!(formatter, "  {dst} = pin {src}")?,
