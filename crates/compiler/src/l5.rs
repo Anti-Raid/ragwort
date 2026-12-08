@@ -166,7 +166,10 @@ pub(crate) enum End<'a, 'gc> {
     /// Jumps to `targets[i]` if `keys` picks position `i` for `index`, and to `default` if they pick no position. No target takes
     /// parameters.
     Switch { index: Val, keys: Keys<'a, 'gc>, targets: Vec<'a, Block>, default: Block },
+    /// Returns one value.
     Return(Val),
+    /// Returns every value of the call that produced the value: the call is the block's last instruction. See [`Ctx::Returned`].
+    ReturnAll(Val),
     TailCall { f: Val, args: Vec<'a, Val> },
     /// A VM request or reply intrinsic occurring in tail position.
     TailPrim { prim: Prim, args: Vec<'a, Val>, spread: bool },
@@ -249,7 +252,7 @@ impl End<'_, '_> {
             End::Branch { then, other, .. } => ([Some(*then), Some(*other)], &[][..]),
             End::Guard { body, handler } => ([Some(*body), Some(*handler)], &[][..]),
             End::Switch { targets, default, .. } => ([None, Some(*default)], targets.as_slice()),
-            End::Return(_) | End::TailCall { .. } | End::TailPrim { .. } => ([None, None], &[][..]),
+            End::Return(_) | End::ReturnAll(_) | End::TailCall { .. } | End::TailPrim { .. } => ([None, None], &[][..]),
         };
         table.iter().copied().chain(to.into_iter().flatten())
     }
@@ -264,7 +267,7 @@ impl End<'_, '_> {
     pub(crate) fn each_use(&self, mut visit: impl FnMut(Val)) {
         match self {
             End::Jump(_, args) | End::TailPrim { args, .. } => args.iter().for_each(|&value| visit(value)),
-            End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) => visit(*test),
+            End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) | End::ReturnAll(test) => visit(*test),
             End::TailCall { f: callee, args } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
             End::Guard { .. } => {}
         }
@@ -274,7 +277,7 @@ impl End<'_, '_> {
     pub(crate) fn each_use_mut(&mut self, mut visit: impl FnMut(&mut Val)) {
         match self {
             End::Jump(_, args) | End::TailPrim { args, .. } => args.iter_mut().for_each(visit),
-            End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) => visit(test),
+            End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) | End::ReturnAll(test) => visit(test),
             End::TailCall { f: callee, args } => iter::once(callee).chain(args).for_each(visit),
             End::Guard { .. } => {}
         }
@@ -387,10 +390,17 @@ struct Building<'a, 'gc> {
 
 /// The continuation context for an expression's result: either continuing sequentially within the
 /// current basic block (`Ctx::Value`), or returning from the function (`Ctx::Tail`).
+///
+/// `Ctx::Returned` is the body of a guard that is in tail position. The values of the expression are the function's values, as
+/// in tail position. But the frame holds the guard, so a call there is not a tail call: it is made, and all that it returns is
+/// returned ([`End::ReturnAll`]).
+///
+/// One value is expected in `Ctx::Value`. `values` gives its one argument there, and fails with any other number.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ctx {
     Value,
     Tail,
+    Returned,
 }
 
 /// A join point of an active join group. `block` is its target basic block, allocated on the first
@@ -479,6 +489,8 @@ enum Task<'a, 'id, 'gc> {
     /// Produces a void value to represent the result of an assignment expression.
     Void,
     Return,
+    /// Ends the block by returning every value of the call that produced the current value. See [`Ctx::Returned`].
+    ReturnAll,
     /// Continues a join group after its scope or one of its join bodies has been lowered. `code` is `None` after the scope. After a join body, `code` holds the index of that body in `codes` and the length that `Builder::assigned` had before the body's parameters were bound.
     /// `carried` lists the mutated variables passed across the group's jumps, `rest` is the exit block once it exists, and `lowered` marks the join bodies already lowered.
     Join { codes: Span<'id, JoinCode<'id>>, carried: std::vec::Vec<Var>, rest: Option<Block>, lowered: std::vec::Vec<bool>, ctx: Ctx, code: Option<(usize, usize)> },
@@ -836,6 +848,11 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                         self.end(End::Return(value));
                     }
                 }
+                Task::ReturnAll => {
+                    if let Some(value) = self.ret.take() {
+                        self.end(End::ReturnAll(value));
+                    }
+                }
                 Task::Join { codes, carried, rest, lowered, ctx, code } => self.join_next(codes, carried, rest, lowered, ctx, code),
                 Task::Callee { args, tail, site } => {
                     let Some(callee) = self.ret else { continue };
@@ -1132,14 +1149,33 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             (Node::Guard(var, traced, body, handler), _) => self.guard(var, traced, body, handler, ctx)?,
             (Node::Outside(guards, call), _) => self.outside(guards, call)?,
             (Node::App(callee, args), _) => {
+                if ctx == Ctx::Returned {
+                    self.todo.push(Task::ReturnAll);
+                }
                 self.todo.push(Task::Callee { args, tail: ctx == Ctx::Tail, site: self.site });
                 self.todo.push(Task::Expr(callee, Ctx::Value));
             }
+            // Where the function's values are expected, `values` returns its arguments as those values.
+            (Node::Intrinsic(prim @ Prim::Core(CoreIntrinsic::Values), args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::TailPrim(prim, false)),
+            (Node::ApplyIntrinsic(prim @ Prim::Core(CoreIntrinsic::Values), args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::TailPrim(prim, true)),
             (Node::Intrinsic(prim, args), Ctx::Tail) if prim.calls() => self.args(args, None, Use::TailPrim(prim, false)),
             (Node::ApplyIntrinsic(prim @ Prim::Request(_), args), Ctx::Tail) => self.args(args, None, Use::TailPrim(prim, true)),
-            (_, Ctx::Tail) => {
+            (Node::Intrinsic(prim, args), Ctx::Returned) if prim.calls() => {
+                self.todo.push(Task::ReturnAll);
+                self.args(args, None, Use::Prim(prim, false));
+            }
+            (Node::ApplyIntrinsic(prim @ Prim::Request(_), args), Ctx::Returned) => {
+                self.todo.push(Task::ReturnAll);
+                self.args(args, None, Use::Prim(prim, true));
+            }
+            (_, Ctx::Tail | Ctx::Returned) => {
                 self.todo.push(Task::Return);
                 self.todo.push(Task::Expr(expr, Ctx::Value));
+            }
+            // Where one value is expected, `(values x)` is `x`.
+            (Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), args), Ctx::Value) if self.tree[args].len() == 1 => {
+                let only = self.tree[args][0];
+                self.todo.push(Task::Expr(only, Ctx::Value));
             }
             (Node::Quote(value), Ctx::Value) => self.ret = Some(self.def(|dst| Inst::Const(dst, value))),
             (Node::Ref(VarRef::Local(var)), Ctx::Value) => self.ret = Some(self.lookup(var)?),
@@ -1192,10 +1228,13 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         self.cur = first;
         self.entered.push((outer, ctx));
         self.todo.push(Task::Caught { var, winders, handler, block, outer, ctx, vars, before, pinned });
-        if ctx == Ctx::Tail {
-            self.todo.push(Task::Return);
-        }
-        self.todo.push(Task::Expr(body, Ctx::Value));
+        // The values of a body in tail position are the function's values. The body itself is not in tail position: its frame holds the guard.
+        let returned = if ctx == Ctx::Value {
+            Ctx::Value
+        } else {
+            Ctx::Returned
+        };
+        self.todo.push(Task::Expr(body, returned));
         Ok(())
     }
 
@@ -1208,6 +1247,9 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             Node::App(callee, args) => {
                 let index = self.entered.len().checked_sub(guards as usize).expect("an outside call is in the bodies of the guards it leaves");
                 let (outer, ctx) = self.entered[index];
+                if ctx == Ctx::Returned {
+                    self.todo.push(Task::ReturnAll);
+                }
                 self.todo.push(Task::OutsideCallee { args, outer, tail: ctx == Ctx::Tail, site: self.site });
                 self.todo.push(Task::Expr(callee, Ctx::Value));
                 Ok(())
@@ -2039,6 +2081,7 @@ impl<'a, 'gc> Function<'a, 'gc> {
                     writeln!(formatter, " else {default}")?
                 }
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
+                End::ReturnAll(value) => writeln!(formatter, "  return-all {value}")?,
                 End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", args(operands))?,
                 End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", spread(*applied), PrimName(*prim), args(operands))?,
                 End::Guard { body, handler } => {

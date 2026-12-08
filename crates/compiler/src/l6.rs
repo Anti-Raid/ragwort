@@ -117,6 +117,8 @@ pub(crate) enum End<'t, 'gc> {
     /// A comparison with a small integer constant has `imm`: the comparison and the constant. Its `args` then hold only the other operand.
     BranchPrim { intrinsic: CoreIntrinsic, args: &'t [Val], imm: Option<(Compare, i16)>, then: Block, other: Block, branch_if: bool },
     Return(Val),
+    /// Returns every value of the call that produced the value. See `l5::End::ReturnAll`.
+    ReturnAll(Val),
     /// An intrinsic fused with the return of its result.
     ReturnPrim { prim: Prim, args: &'t [Val], spread: bool },
     TailCall { f: Val, args: &'t [Val] },
@@ -157,7 +159,7 @@ impl<'t> End<'t, '_> {
     pub(crate) fn reads(&self) -> Reads<'t> {
         let (head, args) = match *self {
             End::Jump(_, args) | End::BranchPrim { args, .. } | End::ReturnPrim { args, .. } | End::TailPrim { args, .. } => (None, args),
-            End::Branch { test: value, .. } | End::Switch { index: value, .. } | End::Return(value) => (Some(value), &[][..]),
+            End::Branch { test: value, .. } | End::Switch { index: value, .. } | End::Return(value) | End::ReturnAll(value) => (Some(value), &[][..]),
             End::TailCall { f: callee, args } => (Some(callee), args),
         };
         Reads { head, args: args.iter(), defs: &[], codes: [].iter(), captures: [].iter() }
@@ -319,6 +321,7 @@ impl std::fmt::Display for Function<'_, '_> {
                     writeln!(formatter, "  branch-on {}{}{constant} {then} {other}{jumps}", intrinsic.name(), args(operands))?;
                 }
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
+                End::ReturnAll(value) => writeln!(formatter, "  return-all {value}")?,
                 End::ReturnPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  return-of {}{}{}", spread(applied), PrimName(prim), args(operands))?,
                 End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", args(operands))?,
                 End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", spread(applied), PrimName(prim), args(operands))?,

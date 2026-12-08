@@ -140,7 +140,10 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
                 End::Switch { index: *index, on, targets, default: *default }
             }
             (_, l5::End::Return(value)) => End::Return(*value),
+            (_, l5::End::ReturnAll(value)) => End::ReturnAll(*value),
             (_, l5::End::TailCall { f: callee, args }) => End::TailCall { f: *callee, args },
+            // `values` in tail position returns its arguments.
+            (_, l5::End::TailPrim { prim: prim @ Prim::Core(CoreIntrinsic::Values), args, spread }) => End::ReturnPrim { prim: *prim, args, spread: *spread },
             (_, l5::End::TailPrim { prim, args, spread }) => End::TailPrim { prim: *prim, args, spread: *spread },
             // The VM finds the handler in the guard table. The block only goes on to the body.
             (_, l5::End::Guard { body, .. }) => End::Jump(*body, &[]),
@@ -351,9 +354,9 @@ fn fused_return(block: &l5::BlockData<'_, '_>, uses: &[u32], imms: &[Option<Imm<
     if block.guard.is_some() {
         return false;
     }
-    // `values` has a tail-return form even with a spread argument list: `Op::ReturnSpread` returns the elements of the list as values. No other intrinsic has a tail-return form for a spread argument list.
     let tail = match prim {
-        Prim::Core(CoreIntrinsic::Values) => true,
+        // Bound to a value, `values` gives one value, and fails with any other number of arguments. In tail position it is a tail end of its own.
+        Prim::Core(CoreIntrinsic::Values) => false,
         // An instruction with an immediate operand or a table hint has no tail-return form. It is emitted as it is and followed by a return.
         Prim::Core(_) => !spread && imms[dst.0 as usize].is_none() && hinted[dst.0 as usize].is_none(),
         // A value intrinsic returns its result with `Op::TailIntrinsic`, if its arguments fit in a row of registers.
@@ -454,7 +457,7 @@ fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], f
                 stack.push(default.0 as usize);
                 stack.extend(targets.iter().rev().map(|target| target.0 as usize));
             }
-            l5::End::Return(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => {}
+            l5::End::Return(_) | l5::End::ReturnAll(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => {}
         }
     }
     (order, inverted, bodies)
@@ -479,7 +482,7 @@ fn recurs(arena: &Arena, function: &l5::Function<'_, '_>, to: &[usize], placed: 
             l5::End::Branch { then, other, .. } => ways.extend([then.0 as usize, other.0 as usize]),
             l5::End::Guard { body, handler } => ways.extend([body.0 as usize, handler.0 as usize]),
             l5::End::Switch { targets, default, .. } => ways.extend(targets.iter().chain([default]).map(|target| target.0 as usize)),
-            l5::End::Return(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => return false,
+            l5::End::Return(_) | l5::End::ReturnAll(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => return false,
         }
     }
     true

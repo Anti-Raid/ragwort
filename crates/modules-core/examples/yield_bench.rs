@@ -17,6 +17,9 @@
 //! - `restart`: the same, but the host restarts the machine on a procedure that calls `co/resume`.
 //! - `waited`: as `hosted`, but the coroutine yields with `(host-wait 1)`, a reply intrinsic that replies with a host yield.
 //! - `waited-nested`: the same, but the call is made in a coroutine that the entered one resumed. The host enters the two as a chain.
+//! - `ring` and `ring-nested`: as `waited` and `waited-nested`, with several coroutines that the host resumes in turn. So all but one
+//!   wait at any time. A third argument sets their number, and a fourth the number of idle coroutines that keep their stack segment
+//!   (`Machine::set_idle_coroutines`).
 //! - `each`: no coroutine. `(host-each f n)` calls the procedure `f` once for each round and goes on after each call, with
 //!   `Reply::CallThen`.
 //!
@@ -29,6 +32,7 @@ use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
+use ragwort_types::vector::Vector;
 use ragwort_vm::{Fault, Group, Groups, HostArgs, HostContext, MIN_SEGMENT, Machine, Operands, Outcome, Reply};
 
 /// The rounds of the loop, unless the second argument gives another number.
@@ -127,7 +131,8 @@ fn bench(arena: &mut Arena, text: &str) -> Machine {
     machine
 }
 
-/// Enters the coroutine or the procedure in root 0 from the host, `rounds` times. With `restart`, root 0 holds a procedure, and the
+/// Enters the coroutine or the procedure in root 0 from the host, `rounds` times. A vector in root 0 holds coroutines, which are
+/// resumed in turn. With `restart`, root 0 holds a procedure, and the
 /// machine restarts on it for each round. Otherwise it holds a coroutine, which the machine resumes.
 fn host_rounds(arena: &mut Arena, machine: &mut Machine, rounds: usize, restart: bool) {
     let mut left = rounds;
@@ -141,7 +146,14 @@ fn host_rounds(arena: &mut Arena, machine: &mut Machine, rounds: usize, restart:
                     } else if restart {
                         machine.restart(mc, mc.root(0), &[]).and_then(|()| machine.run(mc))
                     } else {
-                        machine.resume_coroutine(mc, mc.root(0), &[])
+                        let entered = match Vector::of(mc.root(0)) {
+                            Some(ring) => {
+                                let items = ring.items(mc);
+                                items.get((rounds - left) % items.len())
+                            }
+                            None => mc.root(0),
+                        };
+                        machine.resume_coroutine(mc, entered, &[])
                     };
                     match outcome.expect("run") {
                         Outcome::Paused => {
@@ -185,14 +197,28 @@ fn main() {
         "waited" => "(make-coroutine (lambda () (let loop () (rg/intr host-wait 1) (loop))))".to_string(),
         "waited-nested" => "(make-coroutine (lambda () (co/resume (make-coroutine (lambda () (let loop () (rg/intr host-wait 1) (loop)))))))".to_string(),
         "restart" => format!("(define co {coroutine}) (lambda () (co/resume co))"),
+        "ring" | "ring-nested" => {
+            let tasks: usize = std::env::args().nth(3).map_or(8, |tasks| tasks.parse().expect("a number of coroutines"));
+            let waits = "(make-coroutine (lambda () (let loop () (rg/intr host-wait 1) (loop))))";
+            let made = if variant == "ring" {
+                waits.to_string()
+            } else {
+                format!("(make-coroutine (lambda () (co/resume {waits})))")
+            };
+            format!("(let loop ((i 0) (made '())) (if (< i {tasks}) (loop (+ i 1) (cons {made} made)) (list->vector made)))")
+        }
         _ => {
-            eprintln!("usage: yield_bench loop|co|host|host-value|each|hosted|restart|waited|waited-nested [rounds]");
+            eprintln!("usage: yield_bench loop|co|host|host-value|each|hosted|restart|waited|waited-nested|ring|ring-nested [rounds] [coroutines] [idle]");
             std::process::exit(2);
         }
     };
     let mut arena = Arena::new(256 << 20, 1);
     let mut machine = bench(&mut arena, &text);
-    if matches!(variant.as_str(), "hosted" | "restart" | "waited" | "waited-nested") {
+    if let Some(idle) = std::env::args().nth(4) {
+        let idle: usize = idle.parse().expect("a number of idle coroutines");
+        arena.mutate(|mc| machine.set_idle_coroutines(mc, idle).expect("the idle list"));
+    }
+    if matches!(variant.as_str(), "hosted" | "restart" | "waited" | "waited-nested" | "ring" | "ring-nested") {
         host_rounds(&mut arena, &mut machine, rounds, variant == "restart");
     }
 }

@@ -519,7 +519,7 @@ impl Aiming<'_, '_, '_> {
                     self.wants(value, index, at, Aim::First(u8::try_from(position).unwrap_or(u8::MAX)));
                 }
             }
-            End::Return(_) | End::Branch { .. } | End::BranchPrim { .. } | End::Switch { .. } => {}
+            End::Return(_) | End::ReturnAll(_) | End::Branch { .. } | End::BranchPrim { .. } | End::Switch { .. } => {}
         }
     }
 

@@ -1384,6 +1384,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 *first = self.peel(*first, &mut wraps);
             }
             let made = self.intrinsic_call(intrinsic, args);
+            let made = self.single(made);
             return self.rewrap(wraps, made);
         }
         let Prim::Core(intrinsic) = prim else {
@@ -1403,7 +1404,42 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             *first = self.peel(*first, &mut wraps);
         }
         let made = self.rules(prim, intrinsic, args);
+        // `values` gives as many values as it has arguments. Every other intrinsic here gives one.
+        let made = if intrinsic == CoreIntrinsic::Values {
+            made
+        } else {
+            self.single(made)
+        };
         self.rewrap(wraps, made)
+    }
+
+    /// Returns `expr` for the place of an intrinsic call that gives one value. A rule can put one of the call's arguments there,
+    /// such as `x` for `(car (cons x y))`. An argument is checked to be one value where it is written, and the place of the
+    /// call may take any number, such as tail position. So an expression that can give another number keeps its check, as
+    /// `(values expr)`.
+    fn single(&mut self, expr: Id<'d>) -> Id<'d> {
+        // Nearly every result is an intrinsic call or a constant.
+        if let Node::Quote(_) | Node::Ref(_) = self.out[expr] {
+            return expr;
+        }
+        if let Node::Intrinsic(prim, _) = self.out[expr]
+            && prim != Prim::Core(CoreIntrinsic::Values)
+            && !prim.calls()
+        {
+            return expr;
+        }
+        let mut ends = vec![expr];
+        while let Some(end) = ends.pop() {
+            match self.out[end] {
+                Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::Set(..) => {}
+                Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), values) if self.out[values].len() == 1 => {}
+                Node::Intrinsic(prim, _) if prim != Prim::Core(CoreIntrinsic::Values) && !prim.calls() => {}
+                Node::Seq(_, inner) | Node::Let(_, inner) => ends.push(inner),
+                Node::If(_, consequent, other) => ends.extend([consequent, other]),
+                _ => return self.make(Prim::Core(CoreIntrinsic::Values), vec![expr]),
+            }
+        }
+        expr
     }
 
     fn make(&mut self, prim: Prim, args: Vec<Id<'d>>) -> Id<'d> {

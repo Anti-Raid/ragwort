@@ -3867,7 +3867,7 @@ fn traces_mark_the_frames_that_tail_calls_replaced() {
     // `call` is assigned, so it is not inlined. `middle` calls `inner` in tail position, so its frame is gone.
     let text = "(define (inner x) (car x))
                 (define call #f)
-                (set! call (lambda (f . a) (let ((r (apply f a))) r)))
+                (set! call (lambda (f . a) (guard (e ((eq? e call) #f)) (apply f a))))
                 (define (middle f x) (f x))
                 (define (top) (let ((r (call middle inner 5))) r))";
     let caught = format!("{text} (rg/guard e (top) (error-object-traceback e))");
@@ -4354,7 +4354,7 @@ fn printing_a_value_into_a_string_is_limited_by_fuel_and_room() {
 fn debug_info_reads_levels_as_luau_does() {
     // `call` is assigned, so it is not inlined. The procedure it calls runs in a frame of its own.
     let text = "(define call #f)
-                (set! call (lambda (f . a) (let ((r (apply f a))) r)))
+                (set! call (lambda (f . a) (guard (e ((eq? e call) #f)) (apply f a))))
                 (define (here) (let ((r (debug/info 1 \"l\"))) r))
                 (define (named) (call-with-values (lambda () (debug/info 2 \"na\")) list))
                 (define (user) (let ((r (named))) r))
@@ -4378,7 +4378,7 @@ fn debug_info_reads_levels_as_luau_does() {
 #[test]
 fn debug_info_marks_tail_calls() {
     let text = "(define call #f)
-                (set! call (lambda (f . a) (let ((r (apply f a))) r)))
+                (set! call (lambda (f . a) (guard (e ((eq? e call) #f)) (apply f a))))
                 (define (down n) (if (eqv? n 0) (call-with-values (lambda () (debug/info 3 \"sl\")) list) (down (- n 1))))
                 (define (spread . a) (apply debug/info a))
                 (define (top2) (call-with-values (lambda () (call spread 1 \"sl\")) list))
@@ -4414,7 +4414,7 @@ fn debug_info_reads_suspended_coroutines() {
 #[test]
 fn debug_traceback_lists_levels() {
     let text = "(define call #f)
-                (set! call (lambda (f . a) (let ((r (apply f a))) r)))
+                (set! call (lambda (f . a) (guard (e ((eq? e call) #f)) (apply f a))))
                 (define (deep n) (if (eqv? n 0) (debug/traceback \"msg\") (deep (- n 1))))
                 (define (nontail n) (if (eqv? n 0) (debug/traceback) (string-append \"\" (nontail (- n 1)))))
                 (define (from n) (let ((r (debug/traceback #nil n))) r))

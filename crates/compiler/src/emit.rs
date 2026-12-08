@@ -633,6 +633,9 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.store(dst);
             }
             Kind::Slot(op, slot) => self.slot(dst, op, slot, args)?,
+            // A `values` whose result nothing reads has only run its arguments: it is a statement, or the value of a variable that
+            // is never read. Emitted, it would fail unless it had one argument.
+            Kind::Prim { prim: Prim::Core(CoreIntrinsic::Values), .. } if !self.used(dst) => {}
             Kind::Prim { prim, spread } => self.prim(dst, prim, args, spread, base)?,
             Kind::Call => {
                 let callee = inst.head.expect("a call has a procedure");
@@ -856,7 +859,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
     /// Emits bytecode for block terminator `end`. If the target block matches `next`, redundant jumps can fall through.
     fn end(&mut self, end: &End<'t, 'gc>, next: Option<usize>) -> Result<(), CompileError> {
         match *end {
+            // One value in a register. A call that produced it checked that when it loaded the value from the accumulator.
             End::Return(value) => {
+                let src = self.read(value, 0);
+                self.ops.push(Op::Return { src });
+            }
+            End::ReturnAll(value) => {
                 // If the last instruction of this block loaded the returned value from the accumulator, drop the load and return the accumulator with `Op::ReturnReceived`. The result of the call is then returned unchanged, even if it is several values.
                 let taken = match self.ops.last() {
                     Some(&Op::LoadAcc { dst }) => self.ops.len() > self.fence && self.loc(value) == Loc::Reg(dst),

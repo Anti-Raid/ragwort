@@ -228,6 +228,74 @@ fn a_program_stops_at_its_memory_limit() {
     assert_eq!(eval(&mut roomy, big), values(&["1000000"]));
 }
 
+/// The two compilers agree on the number of values that each place takes. A value that is read must be one value: an argument,
+/// a test, a variable that is used. Tail position and the body of a guard pass every value on. A statement and a variable that
+/// nothing reads drop theirs. `two` cannot be inlined, and `inline-two` is.
+#[test]
+fn both_compilers_count_values_alike() {
+    let cases: &[(&str, &str)] = &[
+        ("(let ((r (two))) r)", "value-count"),
+        ("(let ((r (values 1 2))) r)", "value-count"),
+        ("(let ((r (apply values (list 1 2)))) r)", "value-count"),
+        ("(let ((r (none))) r)", "value-count"),
+        ("(let ((r (inline-two))) r)", "value-count"),
+        ("((lambda (x) x) (two))", "value-count"),
+        ("(let loop ((i (two))) i)", "value-count"),
+        ("(id (two))", "value-count"),
+        ("(opaque (two))", "value-count"),
+        ("(vector (two))", "value-count"),
+        ("(car (list (two)))", "value-count"),
+        ("(if (two) 1 2)", "value-count"),
+        ("(begin (set! cell (two)) 5)", "value-count"),
+        ("(let ((r (guard (e (#f 0)) (two)))) r)", "value-count"),
+        ("(let ((r (two))) 5)", "(5)"),
+        ("(let ((r (values 1 2))) 5)", "(5)"),
+        ("(let ((r (none))) 5)", "(5)"),
+        ("(let ((r (inline-two))) 5)", "(5)"),
+        ("(begin (two) 5)", "(5)"),
+        ("(begin (values 1 2) 5)", "(5)"),
+        ("(begin (inline-two) 5)", "(5)"),
+        ("(two)", "(1 2)"),
+        ("(inline-two)", "(1 2)"),
+        ("(apply values (list 1 2))", "(1 2)"),
+        ("(when (opaque #t) (two))", "(1 2)"),
+        ("(dynamic-wind (lambda () #f) (lambda () (two)) (lambda () #f))", "(1 2)"),
+        ("(guard (e (#f 0)) (two))", "(1 2)"),
+        ("(guard (e (#f 0)) (inline-two))", "(1 2)"),
+        ("(guard (e (#f 0)) (values 1 (opaque 2)))", "(1 2)"),
+        ("(guard (e (#f 0)) (if (opaque #t) (values 1 2) (values 3 4)))", "(1 2)"),
+        ("(guard (e (#f 0)) (if (opaque #f) (values 1 2) (values 3 4)))", "(3 4)"),
+    ];
+    let root = scratch("values");
+    let mut text = String::from(
+        "(provide results)
+(define cell 0)
+(define two #f)
+(define none #f)
+(define opaque #f)
+(define (inline-two) (values 1 2))
+(define (id x) x)
+(define (kind thunk) (guard (e (#t (error-object-kind e))) (call-with-values thunk list)))
+(define (results)
+  (set! two (lambda () (values 1 2)))
+  (set! none (lambda () (values)))
+  (set! opaque (lambda (x) x))
+  (list",
+    );
+    for (case, _) in cases {
+        text.push_str(&format!("\n    (kind (lambda () {case}))"));
+    }
+    text.push_str("))");
+    file(&root, "cases/cases.rg", &text);
+    let expected: Vec<&str> = cases.iter().map(|&(_, result)| result).collect();
+    let expected = format!("({})", expected.join(" "));
+    for quick in [false, true] {
+        let mut program = Program::new(HEAP, vec![dir("cases", &root.join("cases"))]).unwrap();
+        program.set_quick(quick);
+        assert_eq!(eval(&mut program, "(require cases) (results)"), values(&[expected.as_str()]), "with the quick compiler: {quick}");
+    }
+}
+
 #[test]
 fn an_uncaught_error_lists_the_calls_in_progress() {
     let root = scratch("trace");
