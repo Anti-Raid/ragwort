@@ -15,7 +15,7 @@
 //! callee's frame, ensuring stack cuts preserve mark state across delimited extents.
 
 use ragwort_types::gc::raw::Raw;
-use ragwort_types::gc::{Frame, Gc, Mutation, Segment, Stack, Value, WINDOW};
+use ragwort_types::gc::{Frame, Gc, Mutation, Segment, Slots, Stack, Value, WINDOW};
 use ragwort_types::pair::{Pair, Pairs};
 
 use crate::{Capture, Fault, GuardRange};
@@ -546,8 +546,14 @@ pub enum Catcher<'gc> {
 
 /// Locates the innermost guard in `chain`, a guard of a frame, and returns it
 /// along with a [`Cut`] resuming at its handler with the frame's marks. Underlying records are shared.
-pub fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>) -> Result<Option<(Catcher<'gc>, Cut<'gc>)>, Fault> {
+///
+/// `current` is the winder list of the chain. A guard inside a `dynamic-wind` that the task is leaving is passed over: its
+/// saved winders are no tail of `current`.
+///
+/// `work` grows by one for each record, frame, guard and winder that the search looks at. The caller charges fuel for it.
+pub fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>, current: Value<'gc>, work: &mut u64) -> Result<Option<(Catcher<'gc>, Cut<'gc>)>, Fault> {
     loop {
+        *work += 1;
         if let Some(native) = chain.downcast::<Native>(mc) {
             chain = native.next(mc);
             continue;
@@ -568,17 +574,17 @@ pub fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>) -> Result<Opti
         let (mut above, mut above_link, mut marks) = (end, link, record.attachments(mc));
         for caller in frame::callers(mc, slots, start, end, link) {
             let Caller { at, pc, link: own } = caller?;
-            if let Some(range) = covering(mc, slots.get(at), pc)? {
-                let winders = match range.winders {
-                    Some(place) => {
-                        let index = at + usize::from(register(place)?);
-                        if index >= slots.len() {
-                            return Err(Fault::Malformed);
-                        }
-                        Some(saved(mc, place, slots.get(index))?)
-                    }
-                    None => None,
-                };
+            *work += 1;
+            let mut covers = covering(mc, slots.get(at), pc)?;
+            let mut winders = None;
+            if let Some(range) = covers {
+                winders = saved_by(mc, slots, at, range)?;
+                // A guard inside a `dynamic-wind` that the task is leaving catches nothing more. See `entered`.
+                if winders.is_some_and(|saved| saved != current && !is_tail(mc, saved, current, work)) {
+                    (covers, winders) = entered(mc, slots, at, range, current, work)?;
+                }
+            }
+            if let Some(range) = covers {
                 let resume = Link { pc: range.handler as usize, base: above_link.base, marks: false, tail: false };
                 let cut = Frames::new(mc, Some(segment), slot(start)?, slot(above)?, resume.value().ok_or(Fault::Malformed)?, marks, record.one_shot(mc), false, record.next(mc))?;
                 let cut = Cut { chain: Value::object(mc, cut), marks, free: free(mc, chain, Some(above)), split: owning(mc, chain) };
@@ -591,6 +597,76 @@ pub fn catcher_in<'gc>(mc: &Mutation<'gc>, mut chain: Value<'gc>) -> Result<Opti
         }
         chain = record.next(mc);
     }
+}
+
+/// Returns the winders that the guard `range` of the frame at `at` saved, if it saved them.
+#[inline]
+fn saved_by<'gc>(mc: &Mutation<'gc>, slots: Slots<'gc>, at: usize, range: GuardRange) -> Result<Option<Value<'gc>>, Fault> {
+    let Some(place) = range.winders else { return Ok(None) };
+    let index = at + usize::from(register(place)?);
+    if index >= slots.len() {
+        return Err(Fault::Malformed);
+    }
+    Ok(Some(saved(mc, place, slots.get(index))?))
+}
+
+/// Returns the innermost guard around the guard `inner` in the frame at `at` that the task is still inside, with the winders
+/// that the guard saved.
+///
+/// An `after` thunk runs on top of the frames of the `dynamic-wind` body that is left. A guard in that body saved a winder
+/// list that holds the winder of the thunk, so the list is no tail of `current`. `inner` is such a guard. The guard around a
+/// guard in the same frame is the one that covers its handler.
+#[cold]
+#[inline(never)]
+fn entered<'gc>(mc: &Mutation<'gc>, slots: Slots<'gc>, at: usize, inner: GuardRange, current: Value<'gc>, work: &mut u64) -> Result<(Option<GuardRange>, Option<Value<'gc>>), Fault> {
+    let closure = slots.get(at);
+    // Each step goes to a guard further out, so the number of ranges bounds the steps.
+    let mut left = guard_count(mc, closure)?;
+    let mut pc = inner.handler as usize + 1;
+    while let Some(range) = covering(mc, closure, pc)? {
+        *work += 1;
+        let winders = saved_by(mc, slots, at, range)?;
+        let inside = match winders {
+            Some(saved) => is_tail(mc, saved, current, work),
+            None => true,
+        };
+        if inside {
+            return Ok((Some(range), winders));
+        }
+        if left == 0 {
+            break;
+        }
+        left -= 1;
+        pc = range.handler as usize + 1;
+    }
+    Ok((None, None))
+}
+
+/// Returns whether the winder list `saved` is a tail of the winder list `current`.
+///
+/// The walk also goes from `saved` towards `current`, so it ends after as many steps as the shorter way takes.
+fn is_tail<'gc>(mc: &Mutation<'gc>, saved: Value<'gc>, current: Value<'gc>, work: &mut u64) -> bool {
+    let (mut ahead, mut behind) = (current, Some(saved));
+    loop {
+        if ahead == saved {
+            return true;
+        }
+        *work += 1;
+        let Some(cell) = Pair::of(ahead) else { return false };
+        ahead = cell.tail(mc);
+        if let Some(at) = behind {
+            if at == current {
+                return false;
+            }
+            behind = Pair::of(at).map(|cell| cell.tail(mc));
+        }
+    }
+}
+
+fn guard_count<'gc>(mc: &Mutation<'gc>, closure: Value<'gc>) -> Result<usize, Fault> {
+    let code = closure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)).ok_or(Fault::Malformed)?;
+    let Some(table) = code.guards(mc) else { return Ok(0) };
+    Ok(table.ranges(mc).ok_or(Fault::Malformed)?.len())
 }
 
 /// Returns the innermost guard range covering the instruction before `pc` (the active call or

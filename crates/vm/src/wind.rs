@@ -114,8 +114,20 @@ impl<'gc> Outer<'_, 'gc> {
     /// Delivers `obj` to the guard `found`, after the `after` thunks of the winders between the task and the guard.
     fn deliver(&mut self, found: Found<'gc>, obj: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
-        let parts = prompts::winds_above(mc, task, found.part, found.winders)?;
-        let todo = winds_todo(mc, &parts, &[])?;
+        // Most raises leave no prompt and no winder.
+        if found.part == 0 && task.winders(mc) == found.winders {
+            return self.catch(found, obj);
+        }
+        let todo = if found.part == 0 {
+            // No prompt is left, so the winders are one part.
+            let all = [Part { winds: prompts::winds_to(mc, task, found.winders)?, prompt: Value::NULL }];
+            self.fuel.spend(walked(&all))?;
+            winds_todo(mc, &all, &[])?
+        } else {
+            let parts = prompts::winds_above(mc, task, found.part, found.winders)?;
+            self.fuel.spend(walked(&parts))?;
+            winds_todo(mc, &parts, &[])?
+        };
         if todo == Value::NULL {
             return self.catch(found, obj);
         }
@@ -123,14 +135,23 @@ impl<'gc> Outer<'_, 'gc> {
         self.unwind(todo, Kind::Catch, Value::VOID, obj)
     }
 
-    /// Finds the innermost exception catcher in the task's chain or its enclosing prompts.
-    fn catcher(&self) -> Result<Option<Found<'gc>>, Fault> {
+    /// Finds the innermost exception catcher in the task's chain or its enclosing prompts, and charges fuel for the search.
+    ///
+    /// A raise in an `after` thunk searches the same frames again, so the search is not paid for by the calls that made them.
+    fn catcher(&mut self) -> Result<Option<Found<'gc>>, Fault> {
+        let mut work = 0;
+        let found = self.search(&mut work)?;
+        self.fuel.spend(work)?;
+        Ok(found)
+    }
+
+    fn search(&self, work: &mut u64) -> Result<Option<Found<'gc>>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         let (mut chain, mut under, mut winders) = (task.chain(mc), task.prompts(mc), task.winders(mc));
         let mut prompts = prompts::each(mc, task.prompts(mc));
         let mut part = 0;
         loop {
-            if let Some((catcher, cut)) = catcher_in(mc, chain)? {
+            if let Some((catcher, cut)) = catcher_in(mc, chain, winders, work)? {
                 // A guard whose body makes no calls cannot alter winders, so use the current part's winders.
                 let winders = match catcher {
                     Catcher::Frame { winders: Some(saved), .. } => saved,
@@ -173,7 +194,9 @@ impl<'gc> Outer<'_, 'gc> {
     /// [`Then::Uncaught`].
     pub(crate) fn unwind_all(&mut self, obj: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let todo = winds_todo(mc, &prompts::winds_by_part(mc, self.task(), None)?, &[])?;
+        let parts = prompts::winds_by_part(mc, self.task(), None)?;
+        self.fuel.spend(walked(&parts))?;
+        let todo = winds_todo(mc, &parts, &[])?;
         self.unwind(todo, Kind::Uncaught, obj, Value::VOID)
     }
 
@@ -182,7 +205,9 @@ impl<'gc> Outer<'_, 'gc> {
     /// Uncaught raises from `after` thunks unwind remaining winders, fail the coroutine, and propagate to the closer.
     pub(crate) fn unwind_closing(&mut self) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let todo = winds_todo(mc, &prompts::winds_by_part(mc, self.task(), None)?, &[])?;
+        let parts = prompts::winds_by_part(mc, self.task(), None)?;
+        self.fuel.spend(walked(&parts))?;
+        let todo = winds_todo(mc, &parts, &[])?;
         self.unwind(todo, Kind::Closed, Value::VOID, Value::VOID)
     }
 
@@ -192,8 +217,12 @@ impl<'gc> Outer<'_, 'gc> {
     /// Uncaught raises from `after` thunks abort that thunk and continue with remaining winders.
     pub(crate) fn abandon(&mut self) -> Step<'gc> {
         let (mc, task) = (self.mc(), self.task());
-        // The prompts are dropped below, so the winders are one part.
+        // The prompts are dropped below, so the winders are one part. The walk is charged only if the host asked for it: a
+        // cleanup should not fail for fuel by default, and a task is abandoned once.
         let all = Part { winds: prompts::winds(mc, task, None)?, prompt: Value::NULL };
+        if self.charge_cleanup {
+            self.fuel.spend(walked(std::slice::from_ref(&all)))?;
+        }
         let todo = winds_todo(mc, &[all], &[])?;
         task.set_park_base(mc, 0);
         prompts::empty(mc, task);
@@ -235,8 +264,11 @@ impl<'gc> Outer<'_, 'gc> {
     /// saved only if winders must run on top of them, or if the abort fails and needs a traceback.
     pub(crate) fn abort(&mut self, tag: Value<'gc>, args: Passed<'gc>, base: u8, tail: bool) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let winds = prompts::tag_of(mc, tag).and_then(|tag| prompts::winds_by_part(mc, self.task(), Some(tag)));
-        match winds.and_then(|winds| winds_todo(mc, &winds, &[])) {
+        let todo = match prompts::tag_of(mc, tag).and_then(|tag| prompts::winds_by_part(mc, self.task(), Some(tag))) {
+            Ok(parts) => self.fuel.spend(walked(&parts)).and_then(|()| winds_todo(mc, &parts, &[])),
+            Err(fault) => Err(fault),
+        };
+        match todo {
             Ok(Value::NULL) => self.abort_now(tag, args),
             Ok(todo) => {
                 self.keep(base, tail)?;
@@ -269,7 +301,9 @@ impl<'gc> Outer<'_, 'gc> {
         let mc = self.mc();
         if continuation.kind(mc) == prompts::EXIT {
             let tag = prompts::exit_tag(mc, self.task(), continuation)?;
-            let todo = winds_todo(mc, &prompts::winds_by_part(mc, self.task(), Some(tag))?, &[])?;
+            let parts = prompts::winds_by_part(mc, self.task(), Some(tag))?;
+            self.fuel.spend(walked(&parts))?;
+            let todo = winds_todo(mc, &parts, &[])?;
             if todo == Value::NULL {
                 return self.abort_now(tag, args);
             }
@@ -277,8 +311,10 @@ impl<'gc> Outer<'_, 'gc> {
         }
         prompts::use_once(mc, continuation)?;
         let to = prompts::winds_of(mc, continuation)?;
+        self.fuel.spend(to.len() as u64)?;
         let (todo, kind) = if prompts::is_escape(continuation.kind(mc)) {
             let mut from = prompts::winds_by_part(mc, self.task(), Some(default_tag()))?;
+            self.fuel.spend(walked(&from))?;
             let left = from.iter().rev().flat_map(|part| part.winds.iter().rev());
             let same = left.zip(to.iter().rev()).take_while(|(left, right)| left.0 == right.0).count();
             // The outermost `same` winders are in both continuations, so they are not left.
@@ -318,6 +354,18 @@ struct Found<'gc> {
     part: usize,
     under: Value<'gc>,
     winders: Value<'gc>,
+}
+
+/// Returns the fuel for the walk that gathered `parts`: one unit for each part and each winder.
+///
+/// An `after` thunk that raises makes the next unwind walk the winders that are left again. So the walk is charged, and not
+/// only the thunks that run.
+fn walked(parts: &[Part<'_>]) -> u64 {
+    let mut steps = parts.len() as u64;
+    for part in parts {
+        steps += part.winds.len() as u64;
+    }
+    steps
 }
 
 /// Builds a list of `(thunk . winders)` pairs containing the `after` thunks of `leaving` winders

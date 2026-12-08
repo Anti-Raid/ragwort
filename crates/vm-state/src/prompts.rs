@@ -312,6 +312,13 @@ pub fn winds_above<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, parts: usize, w
     Ok(all)
 }
 
+/// Collects the winders of `task` down to `winders`, which is a tail of the task's winder list.
+pub fn winds_to<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, winders: Value<'gc>) -> Result<Vec<Wind<'gc>>, Fault> {
+    let mut winds = Vec::new();
+    gather(mc, task.winders(mc), winders, &mut winds)?;
+    Ok(winds)
+}
+
 /// Represents a [`Winder`] paired with the list of outer winders enclosing it within its prompt
 /// segment.
 pub type Wind<'gc> = (Gc<'gc, Winder>, Value<'gc>);
@@ -333,7 +340,12 @@ fn flat<'gc>(parts: Vec<Part<'gc>>) -> Vec<Wind<'gc>> {
 
 /// Gathers winders starting from `winders` and descending through enclosing `prompts` up to the
 /// nearest prompt matching `tag` (or through all prompts if `tag` is `None`).
+///
+/// Most unwinds leave no winder. They get no parts, so nothing is allocated for them.
 fn winds_in<'gc>(mc: &Mutation<'gc>, winders: Value<'gc>, prompts: Value<'gc>, tag: Option<Value<'gc>>) -> Result<Vec<Part<'gc>>, Fault> {
+    if !any_winders(mc, winders, prompts, tag)? {
+        return Ok(Vec::new());
+    }
     let mut parts = Vec::new();
     let mut winds = Vec::new();
     gather(mc, winders, Value::NULL, &mut winds)?;
@@ -352,6 +364,22 @@ fn winds_in<'gc>(mc: &Mutation<'gc>, winders: Value<'gc>, prompts: Value<'gc>, t
     match tag {
         Some(tag) if tag != default_tag() => Err(Fault::NoPrompt),
         _ => Ok(parts),
+    }
+}
+
+/// Returns whether [`winds_in`] has a winder to gather. It fails as `winds_in` does when no prompt has the tag.
+fn any_winders<'gc>(mc: &Mutation<'gc>, winders: Value<'gc>, prompts: Value<'gc>, tag: Option<Value<'gc>>) -> Result<bool, Fault> {
+    let mut any = winders != Value::NULL;
+    for entry in each(mc, prompts) {
+        let (prompt, _) = entry?;
+        if tag.is_some_and(|tag| prompt.tag(mc) == tag) {
+            return Ok(any);
+        }
+        any = any || prompt.winders(mc) != Value::NULL;
+    }
+    match tag {
+        Some(tag) if tag != default_tag() => Err(Fault::NoPrompt),
+        _ => Ok(any),
     }
 }
 

@@ -282,6 +282,10 @@ enum Host {
     Pauses,
     /// Reports whether the last run ended with a host function's yield.
     Asked,
+    /// Makes ending tasks from the host charge fuel for walking their winders.
+    ChargeCleanup,
+    /// Reports the fuel that is left.
+    Left,
 }
 
 /// What [`hosted`] keeps between its steps.
@@ -391,6 +395,11 @@ fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host, harness
         }
         Host::Pauses => return format!("pauses {}", std::mem::take(&mut harness.pauses)),
         Host::Asked => return format!("host yielded: {}", machine.host_yielded()),
+        Host::ChargeCleanup => {
+            machine.set_charge_cleanup(true);
+            return "charge".to_string();
+        }
+        Host::Left => return machine.fuel().to_string(),
     };
     while outcome == Ok(Outcome::Paused) {
         harness.pauses += 1;
@@ -821,6 +830,43 @@ fn a_machine_out_of_fuel_runs_the_exits_of_its_tasks() {
     // The machine's own procedure is ended the same way.
     let steps = [Fuel(10_000), Call(2), Unwind(5000), Unwind(100_000), Fuel(u64::MAX), Resume(1, &[])];
     assert_eq!(hosted(&text, &steps, true), ["fuel", "fault OutOfFuel", "fault OutOfFuel", out, "fuel", "done ((stuck raises (handled inside) last))"]);
+}
+
+/// With the setting on, ending a task from the host costs one unit for the task and one for each of its winders.
+#[test]
+fn the_host_can_charge_for_ending_a_task() {
+    use Host::*;
+    let out = "raised #<error out of fuel>";
+    let text = "(define (winds k) (if (= k 0) (let loop () (loop)) (dynamic-wind (lambda () #f) (lambda () (winds (- k 1))) (lambda () #f))))
+                (list (lambda () (winds 1000)))";
+    let steps = [Fuel(100_000), Call(0), Unwind(1_000_000), Left];
+    let free = hosted(text, &steps, false);
+    assert_eq!(free[..3], ["fuel", "fault OutOfFuel", out]);
+    // A walk that runs out of fuel changes nothing, and the next call starts it again.
+    let steps = [ChargeCleanup, Fuel(100_000), Call(0), Unwind(500), Unwind(1_000_000), Left];
+    let charged = hosted(text, &steps, false);
+    assert_eq!(charged[..5], ["charge", "fuel", "fault OutOfFuel", "fault OutOfFuel", out]);
+    let free_left: u64 = free[3].parse().unwrap();
+    let charged_left: u64 = charged[5].parse().unwrap();
+    assert_eq!(free_left - charged_left, 1001);
+}
+
+/// A raise costs fuel for the frames that its search for a guard looks at. An `after` thunk that raises makes the next search
+/// look at the same frames again, so the calls that made the frames do not pay for the searches.
+#[test]
+fn a_raise_pays_for_the_frames_it_searches() {
+    use Host::*;
+    // A guard, 2000 frames, then 100 winders. With `loud`, each `after` thunk raises, which is 100 searches of 2000 frames.
+    // The outermost thunk raises last, so its value is the one caught.
+    let text = "(define (dig n thunk) (if (= n 0) (thunk) (car (list (dig (- n 1) thunk)))))
+                (define (winds k loud)
+                  (if (= k 0)
+                      (raise 'first)
+                      (dynamic-wind (lambda () #f) (lambda () (winds (- k 1) loud)) (lambda () (if loud (raise k) #f)))))
+                (define (run loud) (guard (e (#t e)) (dig 2000 (lambda () (winds 100 loud)))))
+                (list (lambda () (run #f)) (lambda () (run #t)))";
+    let steps = [Fuel(100_000), Call(0), Fuel(u64::MAX), Call(1), Fuel(100_000), Call(1)];
+    assert_eq!(hosted(text, &steps, false), ["fuel", "done (first)", "fuel", "done (100)", "fuel", "fault OutOfFuel"]);
 }
 
 /// Runs `text` after [`HEAD`] and returns the value that it raised, as an error message shows it.

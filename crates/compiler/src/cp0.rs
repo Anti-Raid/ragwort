@@ -1602,8 +1602,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
 
         // Rule 1: Compile-time constant folding for pure intrinsics with constant operands via `CoreIntrinsic::is_pure_foldable`.
-        // An intrinsic that reads what a program can change is not folded: a constant can be a vector that another module made.
-        if intrinsic.is_stable() && args.iter().all(|&arg| matches!(self.out[arg], Node::Quote(_))) {
+        if intrinsic.is_pure_foldable() && args.iter().all(|&arg| matches!(self.out[arg], Node::Quote(_))) {
             let values: Vec<Value<'gc>> = args
                 .iter()
                 .map(|&arg| match self.out[arg] {
@@ -1613,7 +1612,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 .collect();
             // Aborts compile-time folding and leaves the call for runtime execution if the fuel limit is exceeded (e.g. large exact `expt`).
             let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
-            if let Ok(val) = intrinsic.run(self.mc, &values, &mut fuel) {
+            // An intrinsic that reads what a program can change is folded only on values that nothing can change. A constant
+            // can be a mutable vector that another module made.
+            if (intrinsic.is_stable() || intrinsics::fixed(self.mc, &values))
+                && let Ok(val) = intrinsic.run(self.mc, &values, &mut fuel)
+            {
                 return self.quote(val);
             }
         }

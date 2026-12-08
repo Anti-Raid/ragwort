@@ -88,6 +88,8 @@ pub struct Machine {
     stuck: Option<Fault>,
     /// Fault being reported once [`Machine::unwind`] finishes closing tasks.
     abandoning: Option<Fault>,
+    /// Whether ending tasks from the host charges fuel for walking their winders. See [`Machine::set_charge_cleanup`].
+    charge_cleanup: bool,
     groups: Groups,
     /// Intrinsic dispatch table indexed by [`crate::IntrinsicRef::index`].
     intrinsics: Box<[OpFns]>,
@@ -108,8 +110,8 @@ impl Machine {
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
         let intrinsics = groups.calls();
         let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &intrinsics };
-        Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups, hosted: false, abandoning: None }, calls).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, groups, intrinsics };
+        Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups, hosted: false, abandoning: None, charge_cleanup: false }, calls).begin(procedure, args)?;
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, charge_cleanup: false, groups, intrinsics };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
@@ -122,7 +124,7 @@ impl Machine {
         let task = coroutine::root(mc)?;
         coroutine::set_state(mc, task, coroutine::DEAD);
         let intrinsics = groups.calls();
-        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, groups, intrinsics })
+        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, charge_cleanup: false, groups, intrinsics })
     }
 
     /// Restarts a completed machine with a new procedure call and arguments, reusing the existing stack
@@ -365,7 +367,7 @@ impl Machine {
     }
 
     fn setup(&self) -> Setup {
-        Setup { size: self.segment, idle: self.idle, groups: self.groups, hosted: self.hosted, abandoning: self.abandoning }
+        Setup { size: self.segment, idle: self.idle, groups: self.groups, hosted: self.hosted, abandoning: self.abandoning, charge_cleanup: self.charge_cleanup }
     }
 
     /// Sets the maximum number of suspended coroutines that retain their stack segment (default 4).
@@ -398,6 +400,14 @@ impl Machine {
     /// until [`CancelToken::reset`].
     pub fn set_cancel_token(&mut self, token: CancelToken) {
         self.cancel = Some(token);
+    }
+
+    /// Sets whether ending tasks from the host charges fuel for walking their winders (default `false`).
+    ///
+    /// This covers [`Machine::unwind`], [`Machine::close_coroutine`] and [`Machine::kill_coroutine`]. The walk costs one unit for
+    /// each task and each of its winders. The `after` thunks are charged either way.
+    pub fn set_charge_cleanup(&mut self, charge: bool) {
+        self.charge_cleanup = charge;
     }
 
     /// Marks the machine cancelled while preserving active tasks for [`Machine::unwind`].
@@ -694,6 +704,8 @@ struct Setup {
     hosted: bool,
     /// Fault being reported by [`Machine::unwind`].
     abandoning: Option<Fault>,
+    /// See [`Machine::set_charge_cleanup`].
+    charge_cleanup: bool,
 }
 
 /// Fuel and intrinsic dispatch table needed by reply operations (see [`Outer::go_on`]).
@@ -727,6 +739,8 @@ pub(crate) struct Outer<'a, 'gc> {
     pub(crate) waited: bool,
     /// The fault that stopped the machine, while [`Machine::unwind`] ends its tasks.
     pub(crate) abandoning: Option<Fault>,
+    /// Whether [`Outer::abandon`] charges fuel for its walk. See [`Machine::set_charge_cleanup`].
+    pub(crate) charge_cleanup: bool,
     /// The fuel of the run.
     pub(crate) fuel: &'a mut Fuel,
     /// The functions of the operations of the machine's intrinsic groups, by index.
@@ -735,9 +749,9 @@ pub(crate) struct Outer<'a, 'gc> {
 
 impl<'a, 'gc> Outer<'a, 'gc> {
     fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, setup: Setup, calls: Calls<'a>) -> Self {
-        let Setup { size, idle, groups, hosted, abandoning } = setup;
+        let Setup { size, idle, groups, hosted, abandoning, charge_cleanup } = setup;
         let Calls { fuel, intrinsics } = calls;
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, replying: None, tailed: false, groups, hosted, waited: false, abandoning, fuel, intrinsics }
+        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, replying: None, tailed: false, groups, hosted, waited: false, abandoning, charge_cleanup, fuel, intrinsics }
     }
 
     /// Enters the coroutine that the host asked for, from the root task. The accumulator holds the coroutine, and the list of values

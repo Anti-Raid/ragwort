@@ -11,6 +11,10 @@
 use ragwort_vm_core::IntrinsicRef;
 use ragwort_vm_core::simplify::{self, Callee, Part, Rewrite, Simplify};
 
+use ragwort_types::bytevector::AnyBytevector;
+use ragwort_types::pair::Pair;
+use ragwort_types::vector::AnyVector;
+
 use super::*;
 
 /// Maximum recursive depth for re-simplifying calls produced by an intrinsic rewrite.
@@ -91,8 +95,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return self.rewritten(&rewrite, args, sources);
             }
         }
-        if def.is_stable()
+        if def.is_pure_foldable()
             && let Some(values) = self.all_constants(&args)
+            && (def.is_stable() || fixed(self.mc, &values))
         {
             // Leave faulting or out-of-fuel calls to run at runtime.
             let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
@@ -411,4 +416,43 @@ fn quoted<'gc>(node: Node<'_, 'gc>) -> Option<Value<'gc>> {
         Node::Quote(value) => Some(value),
         _ => None,
     }
+}
+
+/// The most values that [`fixed`] looks at.
+const MAX_FIXED_PARTS: usize = 256;
+
+/// Returns whether nothing can change `values`, however deep. Such a value is a list or an immutable vector of such values,
+/// an immutable bytevector, or a value without parts.
+///
+/// The answer is `false` for a value with more than [`MAX_FIXED_PARTS`] parts.
+pub(super) fn fixed<'gc>(mc: &Mutation<'gc>, values: &[Value<'gc>]) -> bool {
+    let mut todo = values.to_vec();
+    let mut seen = 0;
+    while let Some(value) = todo.pop() {
+        seen += 1;
+        if seen > MAX_FIXED_PARTS {
+            return false;
+        }
+        match Kind::of(value) {
+            Kind::Number | Kind::String | Kind::Null | Kind::Symbol | Kind::Boolean | Kind::Keyword | Kind::Char | Kind::Void | Kind::Nil | Kind::None => {}
+            Kind::Pair => {
+                let Some(pair) = Pair::of(value) else { return false };
+                todo.extend([pair.head(mc), pair.tail(mc)]);
+            }
+            Kind::Vector => {
+                let Some(AnyVector::Immutable(vector)) = AnyVector::of(value) else { return false };
+                let vector = AnyVector::Immutable(vector);
+                for index in 0..vector.len(mc) {
+                    todo.extend(vector.get(mc, index));
+                }
+            }
+            Kind::Bytevector => {
+                if AnyBytevector::of(value).is_none_or(|bytes| bytes.is_mutable() || bytes.is_external()) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }

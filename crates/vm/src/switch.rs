@@ -68,7 +68,9 @@ impl<'gc> Outer<'_, 'gc> {
         let co = of(mc, co).ok_or(Fault::WrongType)?;
         match state(mc, co) {
             PENDING => {
-                if !prompts::winds(mc, co, None)?.is_empty() {
+                let winds = prompts::winds(mc, co, None)?;
+                self.fuel.spend(winds.len() as u64)?;
+                if !winds.is_empty() {
                     self.switch_to(co, CLOSING)?;
                     // The `after` thunks run on top of the coroutine's frames, so they are saved first.
                     self.settle()?;

@@ -3,8 +3,8 @@
 //! [`select`](crate::select) builds an L6 function from an [`L5`](crate::l5) function. L6 keeps the
 //! blocks and the SSA values of L5. It differs in three ways:
 //!
-//! - Each instruction names the form the VM runs it in. `(+ x 1)` is an [`Kind::AddImm`], a table
-//!   access with a constant key is a [`Kind::TableRef`] with its hint, and so on.
+//! - Each instruction names the form the VM runs it in. `(+ x 1)` is an [`Single::AddImm`], a table
+//!   access with a constant key is a [`Single::TableRef`] with its hint, and so on.
 //! - An instruction is fused into the end of its block where the VM has an instruction for the pair:
 //!   a test into the branch on its result ([`End::BranchPrim`]), and an intrinsic into the return of
 //!   its result ([`End::ReturnPrim`]).
@@ -43,7 +43,7 @@ pub(crate) struct Function<'t, 'gc> {
     pub(crate) bodies: AVec<'t, Option<Block>>,
     /// The key of each table hint that the instructions of the function use, indexed by hint number. The keys are constants.
     pub(crate) hints: AVec<'t, Value<'gc>>,
-    /// The owner token of each dot instruction, indexed by its owner number. See [`Kind::DotRef`].
+    /// The owner token of each dot instruction, indexed by its owner number. See [`Single::DotRef`].
     pub(crate) owners: AVec<'t, Value<'gc>>,
 }
 
@@ -58,7 +58,7 @@ pub(crate) struct Inst<'t, 'gc> {
     pub(crate) kind: Kind<'t, 'gc>,
     /// The values the instruction defines. Only [`Kind::Closures`] defines more than one.
     pub(crate) defs: &'t [Val],
-    /// The procedure that a [`Kind::Call`] calls, or the table of a [`Kind::TableRef`] or [`Kind::TableSet`]. It is read before `args`.
+    /// The procedure that a [`Single::Call`] calls, or the table of a [`Single::TableRef`] or [`Single::TableSet`]. It is read before `args`.
     pub(crate) head: Option<Val>,
     /// The values the instruction reads, in operand order. A [`Kind::Closures`] reads its captures instead: see [`Inst::reads`].
     pub(crate) args: &'t [Val],
@@ -68,6 +68,20 @@ pub(crate) struct Inst<'t, 'gc> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind<'t, 'gc> {
+    /// An instruction that defines one value.
+    Single(Single<'gc>),
+    /// A call of `head` with `args` that takes as many values as `defs` has, emitted as `Op::Call` and `Op::TakeValues`. See
+    /// [`l5::Inst::Take`].
+    Take,
+    /// Makes one closure for each entry, and defines the values in `defs` in the same order.
+    Closures(&'t [Code<'t>]),
+    /// Writes `args[1]` to the place of the home `args[0]`. It defines no value.
+    Store,
+}
+
+/// The form of an instruction that defines one value.
+#[derive(Clone, Copy)]
+pub(crate) enum Single<'gc> {
     Const(Value<'gc>),
     Upvalue(u32),
     /// `(+ a imm)`, emitted as `Op::AddImm`.
@@ -87,7 +101,7 @@ pub(crate) enum Kind<'t, 'gc> {
     /// `(dot-ref object name owner)` with a constant name and owner, emitted as `Op::DotRefHinted` with this hint number and owner number.
     /// The object is `head`, the hint holds the name, and `args` is empty. The owner is entry number `owner` of [`Function::owners`].
     DotRef(u16, u16),
-    /// `(dot-set! object name owner value)`, emitted as `Op::DotSetHinted`, as [`Kind::DotRef`] is. `args` holds the value.
+    /// `(dot-set! object name owner value)`, emitted as `Op::DotSetHinted`, as [`Single::DotRef`] is. `args` holds the value.
     DotSet(u16, u16),
     /// A read or write of a module variable.
     Slot(SlotOp, u32),
@@ -95,18 +109,11 @@ pub(crate) enum Kind<'t, 'gc> {
     Prim { prim: Prim, spread: bool },
     /// A call of `head` with `args`.
     Call,
-    /// A call of `head` with `args` that takes as many values as `defs` has, emitted as `Op::Call` and `Op::TakeValues`. See
-    /// [`l5::Inst::Take`].
-    Take,
-    /// Makes one closure for each entry, and defines the values in `defs` in the same order.
-    Closures(&'t [Code<'t>]),
     /// Receives the value that a guard caught, emitted as `Op::LoadAcc`. `args` holds the value of the guard's `dynamic-wind` state,
     /// if it has one. The VM reads that value from its place, so the instruction only keeps it alive.
     Caught,
     /// Copies its argument to the value it defines, the home of a variable in a guard's body. See [`l5::Inst::Pin`].
     Pin,
-    /// Writes `args[1]` to the place of the home `args[0]`. It defines no value.
-    Store,
 }
 
 #[derive(Clone, Copy)]
@@ -245,22 +252,22 @@ impl std::fmt::Display for Function<'_, '_> {
                     write!(formatter, "  {} = ", Vals(inst.defs))?;
                 }
                 match inst.kind {
-                    Kind::Const(value) => write!(formatter, "{}", Constant(&value))?,
-                    Kind::Upvalue(upvalue) => write!(formatter, "upvalue {upvalue}")?,
-                    Kind::AddImm(addend) => write!(formatter, "add-imm{} {addend}", args(inst.args))?,
-                    Kind::Field(field) => write!(formatter, "field-imm{} {field}", args(inst.args))?,
-                    Kind::FieldOf(kind, field) => write!(formatter, "field-of-imm{} {} {field}", args(inst.args), Constant(&kind))?,
-                    Kind::TableRef(hint) => write!(formatter, "table-ref-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
-                    Kind::TableSet(hint) => write!(formatter, "table-set-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
-                    Kind::TableHas(hint) => write!(formatter, "table-has-hinted {} key {} hint {hint}", inst.head.expect("a table instruction has a table"), Constant(&self.hints[usize::from(hint)]))?,
-                    Kind::DotRef(hint, owner) => write!(formatter, "dot-ref-hinted {} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), Constant(&self.hints[usize::from(hint)]))?,
-                    Kind::DotSet(hint, owner) => write!(formatter, "dot-set-hinted {}{} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
-                    Kind::Slot(op, slot) => write!(formatter, "{}{}", PrimName(Prim::Slot(op, slot)), args(inst.args))?,
-                    Kind::Prim { prim, spread: applied } => write!(formatter, "{}{}{}", spread(applied), PrimName(prim), args(inst.args))?,
-                    Kind::Call => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
+                    Kind::Single(Single::Const(value)) => write!(formatter, "{}", Constant(&value))?,
+                    Kind::Single(Single::Upvalue(upvalue)) => write!(formatter, "upvalue {upvalue}")?,
+                    Kind::Single(Single::AddImm(addend)) => write!(formatter, "add-imm{} {addend}", args(inst.args))?,
+                    Kind::Single(Single::Field(field)) => write!(formatter, "field-imm{} {field}", args(inst.args))?,
+                    Kind::Single(Single::FieldOf(kind, field)) => write!(formatter, "field-of-imm{} {} {field}", args(inst.args), Constant(&kind))?,
+                    Kind::Single(Single::TableRef(hint)) => write!(formatter, "table-ref-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::TableSet(hint)) => write!(formatter, "table-set-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::TableHas(hint)) => write!(formatter, "table-has-hinted {} key {} hint {hint}", inst.head.expect("a table instruction has a table"), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::DotRef(hint, owner)) => write!(formatter, "dot-ref-hinted {} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::DotSet(hint, owner)) => write!(formatter, "dot-set-hinted {}{} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::Slot(op, slot)) => write!(formatter, "{}{}", PrimName(Prim::Slot(op, slot)), args(inst.args))?,
+                    Kind::Single(Single::Prim { prim, spread: applied }) => write!(formatter, "{}{}{}", spread(applied), PrimName(prim), args(inst.args))?,
+                    Kind::Single(Single::Call) => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
                     Kind::Take => write!(formatter, "take {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
-                    Kind::Caught => write!(formatter, "caught{}", args(inst.args))?,
-                    Kind::Pin => write!(formatter, "pin{}", args(inst.args))?,
+                    Kind::Single(Single::Caught) => write!(formatter, "caught{}", args(inst.args))?,
+                    Kind::Single(Single::Pin) => write!(formatter, "pin{}", args(inst.args))?,
                     Kind::Store => write!(formatter, "store{}", args(inst.args))?,
                     Kind::Closures(codes) => {
                         write!(formatter, "closures")?;

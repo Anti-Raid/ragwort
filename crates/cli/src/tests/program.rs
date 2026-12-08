@@ -308,6 +308,123 @@ fn both_compilers_count_values_alike() {
     }
 }
 
+/// Cases that one of the compilers or the VM got wrong. Each gives the same result with both compilers.
+#[test]
+fn both_compilers_unwind_and_fold_alike() {
+    let cases: &[(&str, &str)] = &[
+        // A string builder is cut only between characters.
+        ("(string-builder->string (string-builder-add! (make-string-builder) 0 \"é\") 1)", "out-of-range"),
+        ("(string-builder-add! (string-builder-add! (make-string-builder) 0 \"é\") 1 \"x\")", "out-of-range"),
+        ("(string-length (string-builder->string (string-builder-add! (make-string-builder) 0 \"éa\") 2))", "(1)"),
+        // An `after` thunk that raises runs once: the unwind has left the prompt inside it. A raise, an abort and two kinds of
+        // continuation unwind here.
+        ("(let ((count 0)) (guard (e (#t count)) (dynamic-wind (lambda () #f) (lambda () (call-with-continuation-prompt (lambda () (raise 'first)) inner (lambda () 'aborted))) (lambda () (set! count (+ count 1)) (if (= count 1) (raise 'second) #f)))))", "(1)"),
+        ("(let ((count 0)) (guard (e (#t count)) (call-with-continuation-prompt (lambda () (dynamic-wind (lambda () #f) (lambda () (call-with-continuation-prompt (lambda () (abort-current-continuation outer)) inner (lambda () 'x))) (lambda () (set! count (+ count 1)) (if (= count 1) (raise 'second) #f)))) outer (lambda () 'aborted))))", "(1)"),
+        ("(let ((count 0)) (guard (e (#t count)) (call/cc (lambda (k) (dynamic-wind (lambda () #f) (lambda () (call-with-continuation-prompt (lambda () (k 1)) inner (lambda () 'x))) (lambda () (set! count (+ count 1)) (if (= count 1) (raise 'second) #f)))))))", "(1)"),
+        ("(let ((count 0)) (guard (e (#t count)) (call/ec (lambda (k) (dynamic-wind (lambda () #f) (lambda () (call-with-continuation-prompt (lambda () (k 1)) inner (lambda () 'x))) (lambda () (set! count (+ count 1)) (if (= count 1) (raise 'second) #f)))))))", "(1)"),
+        // An unwind that raised nothing still gives its result.
+        ("(let ((count 0)) (list (call-with-continuation-prompt (lambda () (dynamic-wind (lambda () #f) (lambda () (call-with-continuation-prompt (lambda () (abort-current-continuation outer 7)) inner (lambda () 'x))) (lambda () (set! count (+ count 1))))) outer (lambda (x) x)) count))", "((7 1))"),
+        // A continuation that an `after` thunk captured during a raise goes on with the raise where it is entered. The winders
+        // there are left first. With no guard there, nothing catches the value.
+        ("(let ((seen '())) (let ((r (guard (e (#t (list 'second e))) (dynamic-wind (lambda () (set! seen (cons 'in seen))) (lambda () ((unwinding) #f)) (lambda () (set! seen (cons 'out seen))))))) (list r seen)))", "(((second boom) (out in)))"),
+        ("((unwinding) #f)", "(raised boom)"),
+        // A raise in an `after` thunk passes over a guard in the body that is left. The guard around the `dynamic-wind` catches
+        // it: in another frame, in the same frame, or outside the prompt.
+        ("(call-with-continuation-prompt left-inside outer (lambda () 'aborted))", "((around x))"),
+        ("(call-with-continuation-prompt left-in-frame outer (lambda () 'aborted))", "((around x))"),
+        ("(guard (e (#t (list 'far e))) (call-with-continuation-prompt (lambda () (dynamic-wind (lambda () #f) (lambda () (guard (e (#t (list 'inside e))) (abort-current-continuation outer))) (lambda () (raise 'x)))) outer (lambda () 'aborted)))", "((far x))"),
+        // A fault in a guard's own frame runs the `after` thunks that the frame added, and then reaches the guard.
+        ("(wound 5 (vector 'in))", "((caught wrong-type out))"),
+        // A guard restores the winders that its body changed without a call.
+        ("(rewound 5 (vector 'in))", "((caught #t out))"),
+        // A call that can fail stays, also when nothing reads its result.
+        ("(begin (make-string-builder -1) 'ok)", "out-of-range"),
+        ("(guard (e (#t 'inner)) (make-string-builder 'bad))", "(inner)"),
+        ("(guard (e (#t 'inner)) (let ((x (values 1 2))) x))", "(inner)"),
+        ("(string-builder? (make-string-builder 'bad))", "wrong-type"),
+        ("((lambda (x) (begin (rg/intr/apply values x) 'ok)) 42)", "wrong-type"),
+        // A read of a vector from another module is not done at compile time.
+        ("(begin (vector-set! shared 0 99) (vector-ref shared 0))", "(99)"),
+        ("(letrec ((x 1)) (set! x 2) 3)", "(3)"),
+        ("(list (tested (lambda () 5) (lambda (u) u)) (tested (lambda () #f) (lambda (u) u)))", "((1 2))"),
+        ("(list (picked (list 1) (lambda () 1) (lambda () 2)) (picked 5 (lambda () 1) (lambda () 2)))", "((2 0))"),
+        ("(let ((c (lambda (x) 'first))) (call-with-values (lambda () (set! c (lambda (x) 'second)) 1) c))", "(first)"),
+        // The result of the call in the guard is in a spill slot here.
+        ("(spilled)", "(1 2)"),
+    ];
+    let root = scratch("fixed");
+    file(&root, "other/other.rg", "(provide shared)\n(define shared (vector 1 2 3))");
+    let mut text = String::from(
+        "(require other)
+(provide results)
+(define inner (make-continuation-prompt-tag))
+(define outer (make-continuation-prompt-tag))
+(define two #f)
+(define id #f)
+(define (unwinding)
+  (let ((saved #f))
+    (guard (e (#t 'caught))
+      (call-with-continuation-prompt
+        (lambda ()
+          (dynamic-wind (lambda () #f)
+            (lambda () (raise 'boom))
+            (lambda () (call-with-composable-continuation (lambda (k) (set! saved k)) inner))))
+        inner (lambda () 'aborted)))
+    saved))
+(define (wound x seen)
+  (guard (e (#t (list 'caught (error-object-kind e) (vector-ref seen 0))))
+    (let ((outside (rg/intr winders)))
+      (rg/intr set-winders! (rg/intr cons (rg/intr make-winder (lambda () #f) (lambda () (vector-set! seen 0 'out))) outside))
+      (let ((r (car x)))
+        (rg/intr set-winders! outside)
+        r))))
+(define (rewound x seen)
+  (let ((outside (rg/intr winders)))
+    (let ((r (guard (e (#t 'caught))
+               (rg/intr set-winders! (rg/intr cons (rg/intr make-winder (lambda () #f) (lambda () (vector-set! seen 0 'out))) outside))
+               (car x))))
+      (list r (rg/intr eq? (rg/intr winders) outside) (vector-ref seen 0)))))
+(define (left-inside)
+  (guard (e (#t (list 'around e)))
+    (dynamic-wind (lambda () #f)
+      (lambda () (guard (e (#t (list 'inside e))) (abort-current-continuation outer)))
+      (lambda () (raise 'x)))))
+(define (left-in-frame)
+  (guard (e (#t (list 'around e)))
+    (let ((outside (rg/intr winders)))
+      (rg/intr set-winders! (rg/intr cons (rg/intr make-winder (lambda () #f) (lambda () (raise 'x))) outside))
+      (let ((r (guard (e (#t (list 'inside e))) (abort-current-continuation outer))))
+        (rg/intr set-winders! outside)
+        r))))
+(define tested (lambda (f g) (if (let ((temp (f))) (let ((u temp)) (if temp (g u) u))) 1 2)))
+(define picked (lambda (x a b) (let ((d (lambda () (if (pair? x) (a) (b))))) (if (pair? x) (+ (d) (d)) 0))))
+(define (kind thunk)
+  (guard (e ((error-object? e) (error-object-kind e)) (#t (list 'raised e)))
+    (call-with-values thunk list)))
+",
+    );
+    let mut bindings = String::new();
+    let mut sum = String::new();
+    for index in 1..=50 {
+        bindings.push_str(&format!("(a{index} (id {index})) "));
+        sum.push_str(&format!(" a{index}"));
+    }
+    text.push_str(&format!("(define (spilled) (let ({bindings}) (guard (e (#t (+{sum}))) (two))))\n"));
+    text.push_str("(define (results)\n  (set! two (lambda () (values 1 2)))\n  (set! id (lambda (x) x))\n  (list");
+    for (case, _) in cases {
+        text.push_str(&format!("\n    (kind (lambda () {case}))"));
+    }
+    text.push_str("))");
+    file(&root, "cases/cases.rg", &text);
+    let expected: Vec<&str> = cases.iter().map(|&(_, result)| result).collect();
+    let expected = format!("({})", expected.join(" "));
+    for quick in [false, true] {
+        let mut program = Program::new(HEAP, vec![dir("cases", &root.join("cases")), dir("other", &root.join("other"))]).unwrap();
+        program.set_quick(quick);
+        assert_eq!(eval(&mut program, "(require cases) (results)"), values(&[expected.as_str()]), "with the quick compiler: {quick}");
+    }
+}
+
 #[test]
 fn an_uncaught_error_lists_the_calls_in_progress() {
     let root = scratch("trace");

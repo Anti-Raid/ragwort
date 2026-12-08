@@ -28,7 +28,7 @@ use crate::allocate::{self, LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
 use crate::ir::{Inlined, Origins, Site};
 use crate::l5::{self, Block, Captured, Code, Function, Program, Val};
-use crate::l6::{self, End, Inst, Kind, On};
+use crate::l6::{self, End, Inst, Kind, On, Single};
 use crate::select;
 use crate::{CompileError, Prim, SlotOp};
 
@@ -546,18 +546,18 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
 
     /// Emits bytecode for instruction `inst`. Outgoing calls are staged at or above register index `base`.
     fn inst(&mut self, inst: &Inst<'t, 'gc>, base: u8) -> Result<(), CompileError> {
-        if let (Kind::Store, &[home, value]) = (inst.kind, inst.args) {
-            self.mov(self.loc(home), self.loc(value));
-            return Ok(());
+        match inst.kind {
+            Kind::Single(single) => {
+                let &[dst] = inst.defs else { unreachable!("a single-value instruction defines one value") };
+                self.single(inst, single, dst, base)
+            }
+            Kind::Take => self.take_values(inst, base),
+            Kind::Closures(codes) => self.closures(inst.defs, codes),
+            Kind::Store => {
+                self.mov(self.loc(inst.args[0]), self.loc(inst.args[1]));
+                Ok(())
+            }
         }
-        if let Kind::Take = inst.kind {
-            return self.take_values(inst, base);
-        }
-        let Kind::Closures(codes) = inst.kind else {
-            let &[dst] = inst.defs else { unreachable!("only a closure group defines several values") };
-            return self.single(inst, dst, base);
-        };
-        self.closures(inst.defs, codes)
     }
 
     /// Emits a call that takes as many values as `inst` defines. The VM leaves them in the registers from the call's base, and they
@@ -610,11 +610,11 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         Ok(())
     }
 
-    /// Emits bytecode for instruction `inst`, which defines the one value `dst`.
-    fn single(&mut self, inst: &Inst<'t, 'gc>, dst: Val, base: u8) -> Result<(), CompileError> {
+    /// Emits bytecode for instruction `inst` of form `single`, which defines the one value `dst`.
+    fn single(&mut self, inst: &Inst<'t, 'gc>, single: Single<'gc>, dst: Val, base: u8) -> Result<(), CompileError> {
         let args = inst.args;
-        match inst.kind {
-            Kind::Const(value) => {
+        match single {
+            Single::Const(value) => {
                 if self.used(dst) {
                     let index = self.module.constant(value)?;
                     let target = self.target(dst);
@@ -622,33 +622,33 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                     self.store(dst);
                 }
             }
-            Kind::Upvalue(index) => {
+            Single::Upvalue(index) => {
                 if self.used(dst) {
                     let target = self.target(dst);
                     self.ops.push(Op::LoadUpvalue { dst: target, index });
                     self.store(dst);
                 }
             }
-            Kind::AddImm(imm) => {
+            Single::AddImm(imm) => {
                 let operand = self.read(args[0], 0);
                 let target = self.target(dst);
                 self.ops.push(Op::AddImm { dst: target, a: operand, imm });
                 self.store(dst);
             }
-            Kind::Field(field) => {
+            Single::Field(field) => {
                 let operand = self.read(args[0], 0);
                 let target = self.target(dst);
                 self.ops.push(Op::StructField { dst: target, a: operand, k: field });
                 self.store(dst);
             }
-            Kind::FieldOf(kind, field) => {
+            Single::FieldOf(kind, field) => {
                 let kind = self.module.constant(kind)?;
                 let operand = self.read(args[0], 0);
                 let target = self.target(dst);
                 self.ops.push(Op::StructRef { dst: target, a: operand, k: field, kind });
                 self.store(dst);
             }
-            Kind::TableRef(hint) => {
+            Single::TableRef(hint) => {
                 let table = self.read(inst.head.expect("a table instruction has a table"), 0);
                 // A read whose default is `#f` has no default argument.
                 if let Some(&default) = args.first() {
@@ -661,36 +661,36 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 }
                 self.store(dst);
             }
-            Kind::TableHas(hint) => {
+            Single::TableHas(hint) => {
                 let table = self.read(inst.head.expect("a table instruction has a table"), 0);
                 let target = self.target(dst);
                 self.ops.push(Op::TableHasHinted { dst: target, table, hint });
                 self.store(dst);
             }
-            Kind::DotRef(hint, owner) => {
+            Single::DotRef(hint, owner) => {
                 let object = self.read(inst.head.expect("a dot instruction has an object"), 0);
                 let target = self.target(dst);
                 self.ops.push(Op::DotRefHinted { dst: target, object, hint, owner });
                 self.store(dst);
             }
-            Kind::DotSet(hint, owner) => {
+            Single::DotSet(hint, owner) => {
                 let (object, value) = (self.read(inst.head.expect("a dot instruction has an object"), 0), self.read(args[0], 1));
                 let target = self.target(dst);
                 self.ops.push(Op::DotSetHinted { dst: target, object, value, hint, owner });
                 self.store(dst);
             }
-            Kind::TableSet(hint) => {
+            Single::TableSet(hint) => {
                 let (table, value) = (self.read(inst.head.expect("a table instruction has a table"), 0), self.read(args[0], 1));
                 let target = self.target(dst);
                 self.ops.push(Op::TableSetHinted { dst: target, table, value, hint });
                 self.store(dst);
             }
-            Kind::Slot(op, slot) => self.slot(dst, op, slot, args)?,
+            Single::Slot(op, slot) => self.slot(dst, op, slot, args)?,
             // A `values` whose result nothing reads has only run its arguments: it is a statement, or the value of a variable that
             // is never read. Emitted, it would fail unless it had one argument. A spread one is emitted: it checks its list.
-            Kind::Prim { prim: Prim::Core(CoreIntrinsic::Values), spread: false } if !self.used(dst) => {}
-            Kind::Prim { prim, spread } => self.prim(dst, prim, args, spread, base)?,
-            Kind::Call => {
+            Single::Prim { prim: Prim::Core(CoreIntrinsic::Values), spread: false } if !self.used(dst) => {}
+            Single::Prim { prim, spread } => self.prim(dst, prim, args, spread, base)?,
+            Single::Call => {
                 let callee = inst.head.expect("a call has a procedure");
                 if let Some(base) = self.stage(base, Some(callee), args, false) {
                     self.ops.push(Op::Call { base, args: args.len() as u8 });
@@ -701,15 +701,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 }
                 self.take(dst);
             }
-            Kind::Closures(_) => unreachable!("a closure group is emitted by `closures`"),
-            Kind::Take => unreachable!("a take is emitted by `take_values`"),
-            Kind::Store => unreachable!("a store is emitted by `inst`"),
-            Kind::Pin => {
+            Single::Pin => {
                 if self.used(dst) {
                     self.mov(self.loc(dst), self.loc(args[0]));
                 }
             }
-            Kind::Caught => {
+            Single::Caught => {
                 if self.used(dst) {
                     let target = self.target(dst);
                     self.ops.push(Op::LoadAcc { dst: target });

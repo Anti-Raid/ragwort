@@ -32,7 +32,7 @@ use ragwort_vm_core::{Compare, CoreIntrinsic};
 use ragwort_vm_core::frame::MAX_PARAMS;
 
 use crate::l5::{self, Block, Val};
-use crate::l6::{self, End, Inst, Kind, On};
+use crate::l6::{self, End, Inst, Kind, On, Single};
 use crate::Prim;
 
 /// Selects the instructions of `function`. Tests are fused into branches only if `near` is true. The hints of the function are numbered
@@ -163,14 +163,14 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
 fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<'gc>>], hinted: &[Option<Hinted<'gc>>], hint_of: &[Option<u16>], owner_of: &[Option<u16>]) -> Inst<'t, 'gc> {
     let defs = inst.defs();
     let (kind, head, args) = match inst {
-        l5::Inst::Const(_, value) => (Kind::Const(*value), None, &[][..]),
-        l5::Inst::Upvalue(_, index) => (Kind::Upvalue(*index), None, &[][..]),
-        l5::Inst::Prim { prim: Prim::Slot(op, slot), args, .. } => (Kind::Slot(*op, *slot), None, args.as_slice()),
+        l5::Inst::Const(_, value) => (Kind::Single(Single::Const(*value)), None, &[][..]),
+        l5::Inst::Upvalue(_, index) => (Kind::Single(Single::Upvalue(*index)), None, &[][..]),
+        l5::Inst::Prim { prim: Prim::Slot(op, slot), args, .. } => (Kind::Single(Single::Slot(*op, *slot)), None, args.as_slice()),
         l5::Inst::Prim { dst, prim, args, spread } => match (imms[dst.0 as usize], hint_of[dst.0 as usize], prim) {
             // An instruction with an immediate operand reads only its first argument.
-            (Some(Imm::Add(addend)), _, _) => (Kind::AddImm(addend), None, &args[..1]),
-            (Some(Imm::Field(field)), _, _) => (Kind::Field(field), None, &args[..1]),
-            (Some(Imm::FieldOf(kind, field)), _, _) => (Kind::FieldOf(kind, field), None, &args[..1]),
+            (Some(Imm::Add(addend)), _, _) => (Kind::Single(Single::AddImm(addend)), None, &args[..1]),
+            (Some(Imm::Field(field)), _, _) => (Kind::Single(Single::Field(field)), None, &args[..1]),
+            (Some(Imm::FieldOf(kind, field)), _, _) => (Kind::Single(Single::FieldOf(kind, field)), None, &args[..1]),
             // A hinted instruction reads its table or object, and the argument that its hint names, if any. Its hint holds the key.
             (None, Some(hint), _) => {
                 let extra = match hinted[dst.0 as usize].and_then(|hinted| hinted.extra) {
@@ -178,21 +178,21 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
                     None => &[][..],
                 };
                 let kind = match prim {
-                    Prim::Core(CoreIntrinsic::TableRef) => Kind::TableRef(hint),
-                    Prim::Core(CoreIntrinsic::TableHas) => Kind::TableHas(hint),
-                    Prim::Core(CoreIntrinsic::DotRef) => Kind::DotRef(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner")),
-                    Prim::Core(CoreIntrinsic::DotSet) => Kind::DotSet(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner")),
-                    _ => Kind::TableSet(hint),
+                    Prim::Core(CoreIntrinsic::TableRef) => Kind::Single(Single::TableRef(hint)),
+                    Prim::Core(CoreIntrinsic::TableHas) => Kind::Single(Single::TableHas(hint)),
+                    Prim::Core(CoreIntrinsic::DotRef) => Kind::Single(Single::DotRef(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner"))),
+                    Prim::Core(CoreIntrinsic::DotSet) => Kind::Single(Single::DotSet(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner"))),
+                    _ => Kind::Single(Single::TableSet(hint)),
                 };
                 (kind, Some(args[0]), extra)
             }
-            (None, None, _) => (Kind::Prim { prim: *prim, spread: *spread }, None, args.as_slice()),
+            (None, None, _) => (Kind::Single(Single::Prim { prim: *prim, spread: *spread }), None, args.as_slice()),
         },
-        l5::Inst::Call { f: callee, args, .. } => (Kind::Call, Some(*callee), args.as_slice()),
+        l5::Inst::Call { f: callee, args, .. } => (Kind::Single(Single::Call), Some(*callee), args.as_slice()),
         l5::Inst::Take { f: callee, args, .. } => (Kind::Take, Some(*callee), args.as_slice()),
         l5::Inst::Closures { codes, .. } => (Kind::Closures(codes), None, &[][..]),
-        l5::Inst::Caught { winders, .. } => (Kind::Caught, None, winders.as_slice()),
-        l5::Inst::Pin { src, .. } => (Kind::Pin, None, std::slice::from_ref(src)),
+        l5::Inst::Caught { winders, .. } => (Kind::Single(Single::Caught), None, winders.as_slice()),
+        l5::Inst::Pin { src, .. } => (Kind::Single(Single::Pin), None, std::slice::from_ref(src)),
         l5::Inst::Store { operands } => (Kind::Store, None, operands.as_slice()),
     };
     Inst { kind, defs, head, args, site }
