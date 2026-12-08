@@ -928,6 +928,10 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             // The task stays parked. The call trace reads the parked frames through the task's `segment` and `base` fields, as it does for a suspended task.
             task.set_segment(mc, Some(self.segments.stack.segment(mc)));
             task.set_base(mc, u32::try_from(self.segments.stack.base()).map_err(|_| Fault::Malformed)?);
+        } else if instruction && self.covered_here()? {
+            // A guard of the frame's own code covers the instruction, but the fault does not go on at its handler here: exits of
+            // `dynamic-wind` run first. So the whole frame is saved, and the raise finds the guard in it.
+            self.segments.reify(self.regs.fp + WINDOW, Link::to(self.regs.pc, WINDOW as u8))?;
         } else if self.regs.fp > self.segments.stack.base()
             && let Ok(frame) = self.segments.frame(self.regs.fp)
             && let Ok(link) = frame::link_of(mc, frame)
@@ -940,6 +944,20 @@ impl<'a, 'gc> Outer<'a, 'gc> {
 
     /// Returns the guard of the running frame's code that covers the instruction before `pc`, if the frame is still on the stack. The
     /// `dynamic-wind` state must be the one the guard saved. It is, unless the frame itself changed it.
+    /// Returns whether a guard of the running frame's own code covers the instruction at the saved program counter, whatever
+    /// the `dynamic-wind` state is. See [`Outer::guarded_here`].
+    fn covered_here(&self) -> Result<bool, Fault> {
+        let mc = self.mc();
+        if self.regs.fp < self.segments.stack.base() {
+            return Ok(false);
+        }
+        let Ok(frame) = self.segments.frame(self.regs.fp) else { return Ok(false) };
+        if frame.get(CLOSURE).downcast::<Closure>(mc).is_none() {
+            return Ok(false);
+        }
+        Ok(segments::covering(mc, frame.get(CLOSURE), self.regs.pc)?.is_some())
+    }
+
     fn guarded_here(&self) -> Result<Option<GuardRange>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         if self.regs.fp < self.segments.stack.base() {

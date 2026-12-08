@@ -18,7 +18,7 @@ use crate::passed::Passed;
 use crate::machine::{Outer, Step, Then};
 use crate::report::Failure;
 use crate::objects::{Condition, Bytecode, Continuation, ContinuationFields, FramesFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
-use crate::prompts::{self, Wind, default_tag};
+use crate::prompts::{self, Part, Wind, default_tag};
 use crate::segments::{Catcher, Cut, catcher_in};
 
 pub(crate) use ragwort_vm_state::wind::Kind;
@@ -42,22 +42,30 @@ impl<'gc> Outer<'_, 'gc> {
     fn step(&mut self, kind: Kind, first: Value<'gc>, second: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         Ok(match kind {
-            Kind::Winds => match Pair::of(first) {
-                Some(cell) => {
-                    let wind = Pair::of(cell.head(mc)).ok_or(Fault::Malformed)?;
-                    self.push(Kind::Winds, cell.tail(mc), second)?;
+            Kind::Winds => {
+                let mut todo = first;
+                loop {
+                    let Some(cell) = Pair::of(todo) else { break self.native(second.downcast::<Native>(mc).ok_or(Fault::Malformed)?)? };
+                    todo = cell.tail(mc);
+                    // An entry that is not a pair is a prompt list: the thunks inside its first prompt have run. See `winds_todo`.
+                    let Some(wind) = Pair::of(cell.head(mc)) else {
+                        prompts::leave(mc, task, cell.head(mc))?;
+                        continue;
+                    };
+                    self.push(Kind::Winds, todo, second)?;
                     task.set_winders(mc, wind.tail(mc));
-                    Then::Call(wind.head(mc), Passed::none())
+                    break Then::Call(wind.head(mc), Passed::none());
                 }
-                None => self.native(second.downcast::<Native>(mc).ok_or(Fault::Malformed)?)?,
-            },
+            }
             Kind::Abort => self.abort_now(first, Passed::list(second))?,
             Kind::Escape | Kind::ComposeContinuation => self.go_now(first, kind == Kind::Escape, Passed::list(second))?,
             Kind::Uncaught => Then::Uncaught(first, true),
-            Kind::Catch => {
-                let found = self.catcher()?.ok_or(Fault::Malformed)?;
-                self.catch(found, second)?
-            }
+            // The guard is found again, because the `after` thunks ran on the chain. A continuation that was captured in a thunk
+            // can be entered later, under another guard or none. The value is then raised where the continuation runs.
+            Kind::Catch => match self.catcher()? {
+                Some(found) => self.deliver(found, second)?,
+                None => Then::Uncaught(second, false),
+            },
             Kind::Receive => {
                 let received = if self.regs.acc == Value::VALUES {
                     Passed::list(self.regs.values)
@@ -90,7 +98,6 @@ impl<'gc> Outer<'_, 'gc> {
 
     /// Dispatches exception `obj`: unwinds to the innermost guard, or returns [`Then::Uncaught`] if no guard exists.
     pub(crate) fn raising(&mut self, obj: Value<'gc>, first: Option<(Gc<'gc, Bytecode>, usize)>) -> Result<Then<'gc>, Fault> {
-        let (mc, task) = (self.mc(), self.task());
         let found = self.catcher()?;
         // Record the call trace before unwinding unless the catching guard opts out.
         let traced = match &found {
@@ -101,12 +108,18 @@ impl<'gc> Outer<'_, 'gc> {
             self.record(obj, first)?;
         }
         let Some(found) = found else { return Ok(Then::Uncaught(obj, false)) };
-        let winds = prompts::winds_above(mc, task, found.part, found.winders)?;
-        let todo = winds_todo(mc, &winds, &[])?;
+        self.deliver(found, obj)
+    }
+
+    /// Delivers `obj` to the guard `found`, after the `after` thunks of the winders between the task and the guard.
+    fn deliver(&mut self, found: Found<'gc>, obj: Value<'gc>) -> Result<Then<'gc>, Fault> {
+        let (mc, task) = (self.mc(), self.task());
+        let parts = prompts::winds_above(mc, task, found.part, found.winders)?;
+        let todo = winds_todo(mc, &parts, &[])?;
         if todo == Value::NULL {
             return self.catch(found, obj);
         }
-        // Run `after` thunks atop the chain; once they return, the chain is unchanged and `Kind::Catch` re-locates the catcher.
+        // The `after` thunks run on top of the chain, and `Kind::Catch` finds the guard again when they have returned.
         self.unwind(todo, Kind::Catch, Value::VOID, obj)
     }
 
@@ -160,7 +173,7 @@ impl<'gc> Outer<'_, 'gc> {
     /// [`Then::Uncaught`].
     pub(crate) fn unwind_all(&mut self, obj: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let todo = winds_todo(mc, &prompts::winds(mc, self.task(), None)?, &[])?;
+        let todo = winds_todo(mc, &prompts::winds_by_part(mc, self.task(), None)?, &[])?;
         self.unwind(todo, Kind::Uncaught, obj, Value::VOID)
     }
 
@@ -169,7 +182,7 @@ impl<'gc> Outer<'_, 'gc> {
     /// Uncaught raises from `after` thunks unwind remaining winders, fail the coroutine, and propagate to the closer.
     pub(crate) fn unwind_closing(&mut self) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let todo = winds_todo(mc, &prompts::winds(mc, self.task(), None)?, &[])?;
+        let todo = winds_todo(mc, &prompts::winds_by_part(mc, self.task(), None)?, &[])?;
         self.unwind(todo, Kind::Closed, Value::VOID, Value::VOID)
     }
 
@@ -179,7 +192,9 @@ impl<'gc> Outer<'_, 'gc> {
     /// Uncaught raises from `after` thunks abort that thunk and continue with remaining winders.
     pub(crate) fn abandon(&mut self) -> Step<'gc> {
         let (mc, task) = (self.mc(), self.task());
-        let todo = winds_todo(mc, &prompts::winds(mc, task, None)?, &[])?;
+        // The prompts are dropped below, so the winders are one part.
+        let all = Part { winds: prompts::winds(mc, task, None)?, prompt: Value::NULL };
+        let todo = winds_todo(mc, &[all], &[])?;
         task.set_park_base(mc, 0);
         prompts::empty(mc, task);
         task.set_prompts(mc, Value::NULL);
@@ -220,7 +235,7 @@ impl<'gc> Outer<'_, 'gc> {
     /// saved only if winders must run on top of them, or if the abort fails and needs a traceback.
     pub(crate) fn abort(&mut self, tag: Value<'gc>, args: Passed<'gc>, base: u8, tail: bool) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let winds = prompts::tag_of(mc, tag).and_then(|tag| prompts::winds(mc, self.task(), Some(tag)));
+        let winds = prompts::tag_of(mc, tag).and_then(|tag| prompts::winds_by_part(mc, self.task(), Some(tag)));
         match winds.and_then(|winds| winds_todo(mc, &winds, &[])) {
             Ok(Value::NULL) => self.abort_now(tag, args),
             Ok(todo) => {
@@ -254,7 +269,7 @@ impl<'gc> Outer<'_, 'gc> {
         let mc = self.mc();
         if continuation.kind(mc) == prompts::EXIT {
             let tag = prompts::exit_tag(mc, self.task(), continuation)?;
-            let todo = winds_todo(mc, &prompts::winds(mc, self.task(), Some(tag))?, &[])?;
+            let todo = winds_todo(mc, &prompts::winds_by_part(mc, self.task(), Some(tag))?, &[])?;
             if todo == Value::NULL {
                 return self.abort_now(tag, args);
             }
@@ -263,9 +278,17 @@ impl<'gc> Outer<'_, 'gc> {
         prompts::use_once(mc, continuation)?;
         let to = prompts::winds_of(mc, continuation)?;
         let (todo, kind) = if prompts::is_escape(continuation.kind(mc)) {
-            let from = prompts::winds(mc, self.task(), Some(default_tag()))?;
-            let same = from.iter().rev().zip(to.iter().rev()).take_while(|(left, right)| left.0 == right.0).count();
-            (winds_todo(mc, &from[..from.len() - same], &to[..to.len() - same])?, Kind::Escape)
+            let mut from = prompts::winds_by_part(mc, self.task(), Some(default_tag()))?;
+            let left = from.iter().rev().flat_map(|part| part.winds.iter().rev());
+            let same = left.zip(to.iter().rev()).take_while(|(left, right)| left.0 == right.0).count();
+            // The outermost `same` winders are in both continuations, so they are not left.
+            let mut shared = same;
+            for part in from.iter_mut().rev() {
+                let cut = shared.min(part.winds.len());
+                part.winds.truncate(part.winds.len() - cut);
+                shared -= cut;
+            }
+            (winds_todo(mc, &from, &to[..to.len() - same])?, Kind::Escape)
         } else {
             (winds_todo(mc, &[], &to)?, Kind::ComposeContinuation)
         };
@@ -299,14 +322,25 @@ struct Found<'gc> {
 
 /// Builds a list of `(thunk . winders)` pairs containing the `after` thunks of `leaving` winders
 /// (innermost first), followed by the `before` thunks of `entering` winders (outermost first).
-fn winds_todo<'gc>(mc: &ragwort_types::gc::Mutation<'gc>, leaving: &[Wind<'gc>], entering: &[Wind<'gc>]) -> Result<Value<'gc>, Fault> {
+///
+/// `leaving` is in parts, one for each prompt segment. The prompt list of a part follows its pairs when a later part has
+/// winders: the unwind leaves that prompt there. So the thunks of a part run outside the prompts that are left already,
+/// and a raise in one of them does not run the thunks inside those prompts again.
+fn winds_todo<'gc>(mc: &ragwort_types::gc::Mutation<'gc>, leaving: &[Part<'gc>], entering: &[Wind<'gc>]) -> Result<Value<'gc>, Fault> {
     let pairs = Pairs::new(mc);
     let mut todo = Value::NULL;
     for &(winder, outside) in entering {
         todo = pairs.cons(pairs.cons(winder.before(mc), outside)?.value(mc), todo)?.value(mc);
     }
-    for &(winder, outside) in leaving.iter().rev() {
-        todo = pairs.cons(pairs.cons(winder.after(mc), outside)?.value(mc), todo)?.value(mc);
+    let mut more = false;
+    for part in leaving.iter().rev() {
+        if more {
+            todo = pairs.cons(part.prompt, todo)?.value(mc);
+        }
+        for &(winder, outside) in part.winds.iter().rev() {
+            todo = pairs.cons(pairs.cons(winder.after(mc), outside)?.value(mc), todo)?.value(mc);
+            more = true;
+        }
     }
     Ok(todo)
 }

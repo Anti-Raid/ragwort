@@ -49,6 +49,15 @@ pub fn push<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Value<'gc>, handl
     Ok(())
 }
 
+/// Leaves the innermost prompt of `task` if `prompts` is still the task's prompt list, and drops what runs inside it. An unwind
+/// calls this when the `after` thunks inside the prompt have run. So a raise in a later thunk does not run them again.
+pub fn leave<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, prompts: Value<'gc>) -> Result<(), Fault> {
+    if task.prompts(mc) == prompts {
+        pop(mc, task)?;
+    }
+    Ok(())
+}
+
 /// Pops the topmost prompt and reinstates its continuation when the active continuation chain
 /// exhausts. Returns `Ok(false)` if no prompts remain, indicating the task has completed.
 #[inline]
@@ -268,48 +277,81 @@ pub fn part_marks<'gc>(
 /// prompt segment.
 #[inline]
 pub fn winds<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Option<Value<'gc>>) -> Result<Vec<Wind<'gc>>, Fault> {
+    Ok(flat(winds_in(mc, task.winders(mc), task.prompts(mc), tag)?))
+}
+
+/// Works like [`winds`], and keeps the winders of each prompt segment apart.
+#[inline]
+pub fn winds_by_part<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, tag: Option<Value<'gc>>) -> Result<Vec<Part<'gc>>, Fault> {
     winds_in(mc, task.winders(mc), task.prompts(mc), tag)
 }
 
 /// Retrieves the complete list of [`Winder`] pairs throughout continuation `continuation`.
 #[inline]
 pub fn winds_of<'gc>(mc: &Mutation<'gc>, continuation: Gc<'gc, Continuation>) -> Result<Vec<Wind<'gc>>, Fault> {
-    winds_in(mc, continuation.winders(mc), continuation.prompts(mc), None)
+    Ok(flat(winds_in(mc, continuation.winders(mc), continuation.prompts(mc), None)?))
 }
 
 /// Collects winders across the innermost `parts` prompt segments of `task`, plus the winders of the
 /// subsequent segment down to `winders` (retaining the entries in `winders` themselves).
-pub fn winds_above<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, parts: usize, winders: Value<'gc>) -> Result<Vec<Wind<'gc>>, Fault> {
-    let mut winds = Vec::new();
+pub fn winds_above<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, parts: usize, winders: Value<'gc>) -> Result<Vec<Part<'gc>>, Fault> {
+    let mut all = Vec::new();
     let mut under = each(mc, task.prompts(mc));
+    let mut prompt = task.prompts(mc);
     let mut from = task.winders(mc);
     for _ in 0..parts {
+        let mut winds = Vec::new();
         gather(mc, from, Value::NULL, &mut winds)?;
-        from = under.next().ok_or(Fault::Malformed)??.0.winders(mc);
+        all.push(Part { winds, prompt });
+        let (left, below) = under.next().ok_or(Fault::Malformed)??;
+        (from, prompt) = (left.winders(mc), below);
     }
+    let mut winds = Vec::new();
     gather(mc, from, winders, &mut winds)?;
-    Ok(winds)
+    all.push(Part { winds, prompt });
+    Ok(all)
 }
 
 /// Represents a [`Winder`] paired with the list of outer winders enclosing it within its prompt
 /// segment.
 pub type Wind<'gc> = (Gc<'gc, Winder>, Value<'gc>);
 
+/// The winders of one prompt segment, innermost first.
+pub struct Part<'gc> {
+    pub winds: Vec<Wind<'gc>>,
+    /// The prompt list of the task while the segment runs. Its first prompt ends the segment.
+    pub prompt: Value<'gc>,
+}
+
+fn flat<'gc>(parts: Vec<Part<'gc>>) -> Vec<Wind<'gc>> {
+    let mut winds = Vec::new();
+    for part in parts {
+        winds.extend(part.winds);
+    }
+    winds
+}
+
 /// Gathers winders starting from `winders` and descending through enclosing `prompts` up to the
 /// nearest prompt matching `tag` (or through all prompts if `tag` is `None`).
-fn winds_in<'gc>(mc: &Mutation<'gc>, winders: Value<'gc>, prompts: Value<'gc>, tag: Option<Value<'gc>>) -> Result<Vec<Wind<'gc>>, Fault> {
+fn winds_in<'gc>(mc: &Mutation<'gc>, winders: Value<'gc>, prompts: Value<'gc>, tag: Option<Value<'gc>>) -> Result<Vec<Part<'gc>>, Fault> {
+    let mut parts = Vec::new();
     let mut winds = Vec::new();
     gather(mc, winders, Value::NULL, &mut winds)?;
+    let mut at = prompts;
     for entry in each(mc, prompts) {
-        let (prompt, _) = entry?;
+        let (prompt, below) = entry?;
+        parts.push(Part { winds, prompt: at });
         if tag.is_some_and(|tag| prompt.tag(mc) == tag) {
-            return Ok(winds);
+            return Ok(parts);
         }
+        winds = Vec::new();
         gather(mc, prompt.winders(mc), Value::NULL, &mut winds)?;
+        at = below;
     }
+    parts.push(Part { winds, prompt: at });
     match tag {
         Some(tag) if tag != default_tag() => Err(Fault::NoPrompt),
-        _ => Ok(winds),
+        _ => Ok(parts),
     }
 }
 
