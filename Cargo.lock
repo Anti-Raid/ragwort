@@ -65,6 +65,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ragwort-bytecode-verify"
+version = "0.1.0"
+dependencies = [
+ "ragwort-types",
+ "ragwort-vm-core",
+]
+
+[[package]]
 name = "ragwort-cli"
 version = "0.1.0"
 dependencies = [
@@ -84,6 +92,7 @@ name = "ragwort-compiler"
 version = "0.1.0"
 dependencies = [
  "ragwort-alloc",
+ "ragwort-bytecode-verify",
  "ragwort-front",
  "ragwort-intrinsics",
  "ragwort-types",
@@ -187,6 +196,7 @@ dependencies = [
 name = "ragwort-quick"
 version = "0.1.0"
 dependencies = [
+ "ragwort-bytecode-verify",
  "ragwort-compiler",
  "ragwort-front",
  "ragwort-types",

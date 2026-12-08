@@ -15,7 +15,8 @@ ragwort-vm = { path = "../../vm", default-features = false }
 ragwort-modules-core = { path = "../../modules-core", default-features = false }
 
 [dev-dependencies]
-ragwort-compiler = { path = "../../compiler", default-features = false }
+# The tests check the bytecode of every compile.
+ragwort-compiler = { path = "../../compiler", default-features = false, features = ["verify"] }
 ragwort-front = { path = "../../front", default-features = false }
 ragwort-printer-scheme = { path = "../printer", default-features = false }
 

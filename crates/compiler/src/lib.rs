@@ -93,8 +93,21 @@ impl Backend for Compiler {
         #[cfg(debug_assertions)]
         l5::check(&l5);
         let emitted = emit::emit(mc, module, &l5, names)?;
+        #[cfg(any(test, feature = "verify"))]
+        verified(mc, &emitted.codes, unit)?;
         Ok(Compiled { thunk: emitted.thunk, stored: emitted.stored })
     }
+}
+
+/// Checks the code of every function that a compile made. A problem is a bug of the compiler. See `ragwort_bytecode_verify`.
+#[cfg(any(test, feature = "verify"))]
+fn verified<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, ragwort_vm_core::objects::Bytecode>], unit: Option<&module::Unit<'_, 'gc>>) -> Result<(), CompileError> {
+    let groups = unit.map(module::Unit::groups);
+    ragwort_bytecode_verify::verify_all(mc, codes, groups).map_err(|rejected| CompileError::Unverified {
+        pc: u32::try_from(rejected.pc).unwrap_or(u32::MAX),
+        problem: rejected.problem.message(),
+        operand: rejected.problem.operand(),
+    })
 }
 
 /// Compiles AST expression `core` in the context of `module` through the micropass pipeline into a

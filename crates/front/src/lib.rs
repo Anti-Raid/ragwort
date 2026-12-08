@@ -522,6 +522,9 @@ pub enum CompileError {
     Jump { label: Var, start: u32, end: u32 },
     /// Internal error: backend received unexpanded optional lambdas, keyword calls, or `case-lambda` after `params`.
     Unexpanded,
+    /// Internal error: the bytecode check found `problem` at instruction `pc` of code that a back end made. `operand` is the number
+    /// the problem is about, such as a register.
+    Unverified { pc: u32, problem: &'static str, operand: Option<u32> },
     OutOfMemory,
 }
 
@@ -582,6 +585,8 @@ impl fmt::Display for CompileError {
             Self::TooManyRegisters => write!(formatter, "too many local variables (exceeds 2^32)"),
             Self::TooManyArguments => write!(formatter, "too many arguments for host call frame"),
             Self::Unexpanded => write!(formatter, "internal error: a back end got optional parameters, a keyword call or a case-lambda that were not expanded"),
+            Self::Unverified { pc, problem, operand: Some(operand) } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem} ({operand})"),
+            Self::Unverified { pc, problem, operand: None } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem}"),
             Self::OutOfMemory => write!(formatter, "out of memory"),
         }
     }

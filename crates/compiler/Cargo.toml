@@ -9,15 +9,19 @@ ragwort-front = { path = "../front", default-features = false }
 ragwort-types = { path = "../types", default-features = false }
 ragwort-vm-core = { path = "../vm-core" }
 ragwort-intrinsics = { path = "../intrinsics" }
+ragwort-bytecode-verify = { path = "../bytecode-verify", optional = true }
 
 [dev-dependencies]
 ragwort-vm = { path = "../vm" }
+ragwort-bytecode-verify = { path = "../bytecode-verify" }
 
 [features]
 default = ["mmap", "arena"]
 mmap = ["ragwort-types/mmap", "ragwort-front/mmap"]
 # Keeps each compile's trees in one arena, freed at once, rather than one allocation each.
 arena = ["ragwort-alloc/bumpalo", "ragwort-front/arena"]
+# Checks the bytecode of every compile. See ragwort-bytecode-verify.
+verify = ["dep:ragwort-bytecode-verify"]
 
 [lints]
 workspace = true

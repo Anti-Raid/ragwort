@@ -10,6 +10,10 @@ ragwort-vm-core = { path = "../vm-core" }
 ragwort-compiler = { path = "../compiler", default-features = false }
 ragwort-front = { path = "../front", default-features = false }
 
+[dev-dependencies]
+# The tests check the bytecode of every compile.
+ragwort-compiler = { path = "../compiler", default-features = false, features = ["verify"] }
+
 [features]
 default = ["mmap", "arena"]
 mmap = ["ragwort-types/mmap", "ragwort-reader-scheme/mmap", "ragwort-compiler/mmap", "ragwort-front/mmap"]

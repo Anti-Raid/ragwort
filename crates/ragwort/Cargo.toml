@@ -10,6 +10,8 @@ ragwort-compiler = { path = "../compiler", default-features = false }
 ragwort-front = { path = "../front", default-features = false }
 
 [dev-dependencies]
+# The tests check the bytecode of every compile.
+ragwort-compiler = { path = "../compiler", default-features = false, features = ["verify"] }
 
 [features]
 default = ["mmap", "arena"]

@@ -51,6 +51,9 @@ const NOWHERE: u32 = u32::MAX;
 pub(crate) struct Emitted<'gc> {
     pub(crate) thunk: Value<'gc>,
     pub(crate) stored: Vec<(u32, Value<'gc>)>,
+    /// The code of every function, for the bytecode check.
+    #[cfg(any(test, feature = "verify"))]
+    pub(crate) codes: Vec<Gc<'gc, Bytecode>>,
 }
 
 /// Writes the bytecode of the form at `root`, owned by `owner`.
@@ -100,7 +103,12 @@ pub(crate) fn emit<'id, 'gc>(
     }
     let thunk = Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID)?);
     let stored = unit.stored.iter().map(|&(slot, index)| (slot, unit.constants[index as usize])).collect();
-    Ok(Emitted { thunk, stored })
+    Ok(Emitted {
+        thunk,
+        stored,
+        #[cfg(any(test, feature = "verify"))]
+        codes: unit.codes,
+    })
 }
 
 /// The function that a bytecode object is made from.

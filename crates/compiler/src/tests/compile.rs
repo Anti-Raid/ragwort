@@ -1426,7 +1426,7 @@ fn exporting<'gc>(mc: &Mutation<'gc>, defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<
 
 /// Builds a module as [`exporting`] does, with named dependencies `imports`.
 fn exporting_with<'gc>(mc: &Mutation<'gc>, imports: &[(&str, Import<'gc>)], defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<'gc, ragwort_vm::objects::Module> {
-    let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler);
+    let mut builder = calc_module(&Compiler);
     let symbols = Symbols::with_seed(mc, 1).unwrap();
     for &(name, import) in imports {
         builder.import(symbols.intern_str(&Strings::new(mc), name).unwrap().value(mc), import).unwrap();
@@ -1770,7 +1770,7 @@ fn intrinsic_calls_inline_into_the_modules_that_require_them() {
         let mid = exporting_with(mc, &[("plus", plus)], vec![("add10", lambda(&[0], None, body), false)]);
         let add10 = imported(mc, mid, "add10");
         assert!(ragwort_compiler_interface(mc, mid).get("add10").unwrap().inline.is_some());
-        let mut user = ModuleBuilder::new(Value::FALSE, &Compiler);
+        let mut user = calc_module(&Compiler);
         user.import(symbol(mc, "add10"), add10).unwrap();
         user.start(mc).unwrap();
         let call = call(add10, vec![q(5)]);
@@ -1837,9 +1837,9 @@ fn without_the_auxiliary_passes_calls_stay_calls() {
         let add10 = imported(mc, mid, "add10");
         for expanded in [true, false] {
             let mut user = if expanded {
-                ModuleBuilder::new(Value::FALSE, &Compiler)
+                calc_module(&Compiler)
             } else {
-                ModuleBuilder::new(Value::FALSE, &AsWritten)
+                calc_module(&AsWritten)
             };
             user.import(symbol(mc, "add10"), add10).unwrap();
             user.start(mc).unwrap();
@@ -2060,6 +2060,13 @@ const CALL_WITH: u16 = Calc::CallWith.op();
 
 /// The groups of the machines that the tests run.
 type Calc0 = ragwort_vm::Standard<ragwort_vm::intrinsics!(Calc, rules::Rules)>;
+
+/// Returns a builder of a module whose code runs on a machine with the groups of [`Calc0`].
+fn calc_module<'gc>(backend: &'static dyn Backend) -> ModuleBuilder<'gc> {
+    let mut builder = ModuleBuilder::new(Value::FALSE, backend);
+    builder.set_callable(ragwort_front::Callable::new(ragwort_vm::Groups::of::<Calc0>(), &[]));
+    builder
+}
 
 /// Returns the reference to operation `op` of `calc`.
 fn calc(op: u16) -> ragwort_vm::IntrinsicRef {

@@ -43,12 +43,27 @@ impl Backend for Quick {
         module: Option<Gc<'gc, Module>>,
         form: Lowered<'id, 'gc>,
         names: &mut Origins<'gc>,
-        _: Option<&Unit<'_, 'gc>>,
+        unit: Option<&Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
         let analysis = analyze::analyze(&form.tree, form.root)?;
         let emitted = emit::emit(mc, module, &form.tree, form.root, &analysis, names)?;
+        #[cfg(any(test, feature = "verify"))]
+        verified(mc, &emitted.codes, unit)?;
+        #[cfg(not(any(test, feature = "verify")))]
+        let _ = unit;
         Ok(Compiled { thunk: emitted.thunk, stored: emitted.stored })
     }
+}
+
+/// Checks the code of every function that a compile made. A problem is a bug of the compiler. See `ragwort_bytecode_verify`.
+#[cfg(any(test, feature = "verify"))]
+fn verified<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, ragwort_vm_core::objects::Bytecode>], unit: Option<&Unit<'_, 'gc>>) -> Result<(), CompileError> {
+    let groups = unit.map(Unit::groups);
+    ragwort_bytecode_verify::verify_all(mc, codes, groups).map_err(|rejected| CompileError::Unverified {
+        pc: u32::try_from(rejected.pc).unwrap_or(u32::MAX),
+        problem: rejected.problem.message(),
+        operand: rejected.problem.operand(),
+    })
 }
 
 /// Compiles `core` in the context of `module` into a procedure of no parameters.

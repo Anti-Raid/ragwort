@@ -39,6 +39,9 @@ pub(crate) struct Emitted<'gc> {
     /// The constant closures that the program's top level stores in module variables, as pairs of a slot and a closure. A later pair for
     /// the same slot replaces an earlier one.
     pub(crate) stored: Vec<(u32, Value<'gc>)>,
+    /// The code of every function, for the bytecode check.
+    #[cfg(any(test, feature = "verify"))]
+    pub(crate) codes: Vec<Gc<'gc, Bytecode>>,
 }
 
 pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, program: &Program<'_, 'gc>, names: &Origins<'gc>) -> Result<Emitted<'gc>, CompileError> {
@@ -69,7 +72,12 @@ pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Modul
     }
     let thunk = Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID)?);
     let stored = stored_at.into_iter().map(|(slot, index)| (slot, module.constants[index as usize])).collect();
-    Ok(Emitted { thunk, stored })
+    Ok(Emitted {
+        thunk,
+        stored,
+        #[cfg(any(test, feature = "verify"))]
+        codes: module.codes,
+    })
 }
 
 /// A deferred closure compilation job: function `function` in the program to be emitted into constant pool

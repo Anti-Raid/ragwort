@@ -12,6 +12,8 @@ ragwort-front = { path = "../../front", default-features = false }
 ragwort-expander = { path = "../../expander", default-features = false }
 
 [dev-dependencies]
+# The tests check the bytecode of every compile.
+ragwort-compiler = { path = "../../compiler", default-features = false, features = ["verify"] }
 ragwort-printer-scheme = { path = "../printer", default-features = false }
 
 [features]

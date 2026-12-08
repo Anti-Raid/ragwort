@@ -24,7 +24,7 @@ use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Keyword, Symbol, Symbols};
 use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_vm_core::objects::{Module, ModuleFields};
-use ragwort_vm_core::{CoreIntrinsic, PrinterDef, Request};
+use ragwort_vm_core::{CoreIntrinsic, Groups, PrinterDef, Request};
 
 use crate::ir::Sites;
 use crate::ir::l0::{Fun, Id, L0, Node, Span};
@@ -1730,6 +1730,11 @@ impl<'b, 'gc> Unit<'b, 'gc> {
     /// Returns the enclosing [`ModuleBuilder`].
     pub(crate) fn builder(&self) -> &'b ModuleBuilder<'gc> {
         self.builder
+    }
+
+    /// Returns the intrinsic groups of the machine that runs the module.
+    pub fn groups(&self) -> Groups {
+        self.builder.callable().groups
     }
 
 

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/alloc",
+    "crates/bytecode-verify",
     "crates/cli",
     "crates/compiler",
     "crates/derive",
