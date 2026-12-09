@@ -430,15 +430,27 @@ fn an_uncaught_error_lists_the_calls_in_progress() {
     let root = scratch("trace");
     let main = file(&root, "main.rg", "(define (inner x) (vector-ref x 9))\n(define (middle x) (+ 1 (inner x)))\n(define (main) (+ 1 (middle (vector 1))))\n(main)");
     let at = main.display();
-    // A procedure of the module is inlined into the forms after it. Its template keeps its own calls plain, so `middle` has a frame.
-    let report = format!("error: vector-ref: value out of range: #(1) 9\n  in inner [inlined] ({at}:1)\n  in middle ({at}:2)\n  in main [inlined] ({at}:3)\n  at {at}:4");
+    // A procedure of the module is inlined into the forms after it. Its template keeps its own calls plain, and the expansion
+    // inlines them in turn, so every entry is inlined.
+    let report = format!("error: vector-ref: value out of range: #(1) 9\n  in inner [inlined] ({at}:1)\n  in middle [inlined] ({at}:2)\n  in main [inlined] ({at}:3)\n  at {at}:4");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&main, true), Err(vec![report]));
-    // `go` calls `apply-it` before it is defined, so the call is not inlined, and the lambda stays a procedure of its own.
+    // `go` calls `apply-it` before it is defined, so that call is not inlined in `go`. Where `go` is inlined, `apply-it` is defined, so
+    // the call in the expansion is inlined too, and so is the lambda. The failing `car` is then code of `go`.
     let anonymous = file(&root, "anonymous.rg", "(define (go) (apply-it (lambda (x) (+ 1 (car x)))))\n(define (apply-it f) (+ 1 (f 5)))\n(go)");
     let at = anonymous.display();
-    // `go` calls `apply-it` in tail position, so its frame is gone.
-    let report = format!("error: car: wrong type of argument: 5\n  in (anonymous) ({at}:1)\n  in apply-it ({at}:2)\n  (...tail calls...)");
+    let report = format!("error: car: wrong type of argument: 5\n  in go [inlined] ({at}:1)\n  at {at}:3");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&anonymous, true), Err(vec![report]));
+}
+
+#[test]
+fn a_lambda_of_an_inlined_procedure_reports_its_own_line() {
+    let root = scratch("lambda-lines");
+    let text = "(define (work x)\n  (+ 1 (car x)))\n(define (make)\n  (vector\n    (lambda () (+ 1 (work 5)))))\n(define (run v)\n  (+ 1 ((vector-ref v 0))))\n(run (make))";
+    let main = file(&root, "main.rg", text);
+    let at = main.display();
+    // `make` is inlined, and the lambda of its expansion is a procedure of its own, written on line 5. `work` is inlined in it.
+    let report = format!("error: car: wrong type of argument: 5\n  in work [inlined] ({at}:2)\n  in (anonymous) ({at}:5)\n  in run [inlined] ({at}:7)\n  at {at}:8");
+    assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&main, true), Err(vec![report]));
 }
 
 #[test]
@@ -449,8 +461,9 @@ fn a_procedure_inlined_from_another_module_keeps_its_entry() {
     let root = scratch("inlined");
     let util = file(&root, "util/u.rg", "(provide second)\n(define (second xs)\n  (car\n    (cdr xs)))");
     let main = file(&root, "main.rg", "(require util)\n(define (use x)\n  (+ 1 (second x)))\n(+ 1 (use 5))");
-    // The entry has the line of the operation that failed, not the line where the procedure's definition starts.
-    let report = format!("error: cdr: wrong type of argument: 5\n  in second [inlined] ({}:4)\n  in use ({at}:3)\n  at {at}:4", util.display(), at = main.display());
+    // The entry has the line of the operation that failed, not the line where the procedure's definition starts. `use` is
+    // inlined too, and its template keeps the entry of `second`.
+    let report = format!("error: cdr: wrong type of argument: 5\n  in second [inlined] ({}:4)\n  in use [inlined] ({at}:3)\n  at {at}:4", util.display(), at = main.display());
     assert_eq!(Program::new(HEAP, dirs(&root)).unwrap().run_file(&main, true), Err(vec![report.clone()]));
     // The entry survives an image, which saves the inline template with the lines of its operations.
     let mut library = Program::new(HEAP, dirs(&root)).unwrap();
@@ -464,11 +477,12 @@ fn intrinsic_and_keyword_calls_report_their_lines() {
     let root = scratch("positions");
     let intrinsic = file(&root, "main.rg", "(define inner (lambda (x)\n  (rg/intr car x)))\n(define outer (lambda (x)\n  (rg/intr + 1 (inner x))))\n(rg/intr + 1 (outer 5))");
     let at = intrinsic.display();
-    let report = format!("error: car: wrong type of argument: 5\n  in inner ({at}:2)\n  in outer [inlined] ({at}:4)\n  at {at}:5");
+    let report = format!("error: car: wrong type of argument: 5\n  in inner [inlined] ({at}:2)\n  in outer [inlined] ({at}:4)\n  at {at}:5");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&intrinsic, true), Err(vec![report]));
     let keyword = file(&root, "keyword.rg", "(define (pick xs #:from [from 0])\n  (vector-ref xs from))\n(define (use xs)\n  (+ 1\n     (pick xs #:from 9)))\n(+ 1 (use (vector 1)))");
     let at = keyword.display();
-    let report = format!("error: vector-ref: value out of range: #(1) 9\n  in pick ({at}:2)\n  in use [inlined] ({at}:5)\n  at {at}:6");
+    // `use` is inlined, and the call of `pick` in its expansion is too.
+    let report = format!("error: vector-ref: value out of range: #(1) 9\n  in pick [inlined] ({at}:2)\n  in use [inlined] ({at}:5)\n  at {at}:6");
     assert_eq!(Program::new(HEAP, Vec::new()).unwrap().run_file(&keyword, true), Err(vec![report]));
 }
 

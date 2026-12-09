@@ -70,6 +70,9 @@ use crate::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda,
 /// Lowers the input `core` AST into the IR `tree`, returning the lowered root node ID and a
 /// fresh `Supply` configured for subsequent variable and lambda identifier allocations.
 ///
+/// Also returns the calls of module variables and imports, and the reads of imports that are constants. A read is listed as a
+/// [`Call`] whose node is the [`Node::Quote`] of the import's value.
+///
 /// Implemented iteratively using explicit work and value stacks, preventing machine stack
 /// overflow regardless of expression nesting depth.
 pub(crate) fn lower<'id, 'gc>(
@@ -79,7 +82,7 @@ pub(crate) fn lower<'id, 'gc>(
     names: &mut Origins<'gc>,
     slot_names: Option<AnyVector<'gc>>,
     unit: Option<&Unit<'_, 'gc>>,
-) -> Result<(Id<'id>, Supply, Vec<Call<'id, 'gc>>), CompileError> {
+) -> Result<(Id<'id>, Supply, Vec<Call<'id, 'gc>>, Vec<Call<'id, 'gc>>), CompileError> {
     let mut pass = Lower {
         mc,
         root: core,
@@ -96,6 +99,7 @@ pub(crate) fn lower<'id, 'gc>(
         loops: HashMap::default(),
         hidden: Vec::new(),
         calls: Vec::new(),
+        imported: Vec::new(),
         blocks: HashSet::default(),
         guards: 0,
         depths: HashMap::default(),
@@ -114,7 +118,13 @@ pub(crate) fn lower<'id, 'gc>(
                     pass.tree.at(site);
                 }
                 if let Some(leaf) = pass.enter(core, &mut then)? {
-                    vals.push(pass.tree.add(leaf));
+                    let id = pass.tree.add(leaf);
+                    if let Some(import) = pass.imported(core)
+                        && matches!(pass.tree[id], Node::Quote(_))
+                    {
+                        pass.imported.push(Call { at: id, callee: l0::Callee::Import(import) });
+                    }
+                    vals.push(id);
                 }
                 todo.extend(then.drain(..).rev().map(|task| (task, site)));
             }
@@ -211,23 +221,27 @@ pub(crate) fn lower<'id, 'gc>(
         }
     }
     let supply = Supply { next_var: pass.max_var, next_lambda: pass.max_lambda };
-    Ok((vals.pop().expect("the root's lowered"), supply, pass.calls))
+    Ok((vals.pop().expect("the root's lowered"), supply, pass.calls, pass.imported))
 }
 
-/// Returns the lambda stored into module variable `slot` by `root`, if `root` defines `slot` as a lambda
-/// (checking the first `let` binding for keyword procedures, which store their core lambda there).
+/// Returns the lambda that `root` stores into module variable `slot`, if it stores one. The store is `root` or in the `let`s that
+/// `root` starts with, as a keyword procedure stores its core lambda and a struct form stores its procedures.
 pub(crate) fn defined<'id>(tree: &L0<'id, '_>, root: Id<'id>, slot: u32) -> Option<Fun<'id>> {
-    let set = match tree[root] {
-        Node::Let(binds, _) => tree[binds].first()?.1,
-        _ => root,
-    };
-    let Node::Intrinsic(Prim::Slot(SlotOp::Store, stored), value) = tree[set] else { return None };
-    let Node::Lambda(fun) = tree[*tree[value].first()?] else { return None };
-    if stored == slot {
-        Some(fun)
-    } else {
-        None
+    let mut todo = vec![root];
+    while let Some(id) = todo.pop() {
+        match tree[id] {
+            Node::Let(binds, body) => {
+                todo.push(body);
+                todo.extend(tree[binds].iter().map(|&(_, value)| value));
+            }
+            Node::Intrinsic(Prim::Slot(SlotOp::Store, stored), value) if stored == slot => {
+                let Node::Lambda(fun) = tree[*tree[value].first()?] else { return None };
+                return Some(fun);
+            }
+            _ => {}
+        }
     }
+    None
 }
 
 /// A deferred lowering task: an unlowered AST expression, a lexical scope boundary, or an
@@ -314,6 +328,8 @@ struct Lower<'t, 'id, 'gc> {
     hidden: Vec<HashMap<Var, Exit>>,
     /// Calls targeting a module variable or import, in lowering order.
     calls: Vec<Call<'id, 'gc>>,
+    /// The reads of imports that are constants. See [`lower`].
+    imported: Vec<Call<'id, 'gc>>,
     /// Labels in `loops` that are blocks (rejecting `Continue`).
     blocks: HashSet<Var>,
     /// Current dynamic guard nesting depth.
@@ -898,6 +914,18 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
     /// Resolves module-level binding `name`, returning an unbound error at `span` if missing.
     fn global(&self, name: Value<'gc>, span: SyntaxSpan<'gc>) -> Result<Binding<'gc>, CompileError> {
         self.unit.and_then(|unit| unit.binding(name)).ok_or_else(|| global_error(GlobalError::Unbound, span))
+    }
+
+    /// Returns the import that `core` reads, if it reads one.
+    fn imported(&self, core: &Core<'gc>) -> Option<Import<'gc>> {
+        match core {
+            Core::Import(import) => Some(*import),
+            Core::Global(name, span) => match self.global(*name, *span).ok()? {
+                Binding::Import(import) => Some(import),
+                Binding::Slot(_) => None,
+            },
+            _ => None,
+        }
     }
 
     /// Identifies the module variable or import targeted by call callee `function`, if statically known.

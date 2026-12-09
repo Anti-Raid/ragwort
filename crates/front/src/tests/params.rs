@@ -31,7 +31,7 @@ fn kinds(build: for<'gc> fn(&Mutation<'gc>) -> Core<'gc>) -> Kinds {
         let core = build(mc);
         scope(|mut tree| {
             let mut names = Origins::default();
-            let (root, mut supply, mut calls) = crate::lower::lower(mc, &mut tree, &core, &mut names, None, None).unwrap();
+            let (root, mut supply, mut calls, _) = crate::lower::lower(mc, &mut tree, &core, &mut names, None, None).unwrap();
             let before = tree.deep(root).map(|id| kind(tree[id])).collect();
             run(mc, &mut tree, root, &mut calls, &mut supply, None).unwrap();
             let after = tree.deep(root).map(|id| kind(tree[id])).collect();

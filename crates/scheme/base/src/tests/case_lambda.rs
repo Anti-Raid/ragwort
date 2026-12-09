@@ -64,8 +64,9 @@ fn a_call_that_no_clause_takes_is_an_arity_error() {
 #[test]
 fn a_later_clause_runs_in_a_frame_of_its_own() {
     // A traceback names the procedure and the line in the clause that ran.
-    let text = "(define f (case-lambda\n  [(a) (+ 1 (car a))]\n  [(a b)\n   (+ 1 (car b))]))\n(define (outer x) (+ 1 (f 1 x)))\n(guard (e (#t (error-object-traceback e)))\n  (outer 5))";
-    // `outer` is inlined into the guard's body, so its entry has the line of the call.
+    let text = "(define f (case-lambda\n  [(a) (+ 1 (car a))]\n  [(a b)\n   (+ 1 (car b))]))\n(define fs (vector f)) (define (outer x) (+ 1 ((vector-ref fs 0) 1 x)))\n(guard (e (#t (error-object-traceback e)))\n  (outer 5))";
+    // `outer` is inlined into the guard's body, so its entry has the line of the call. `f` is called from a vector, so it is not
+    // inlined.
     assert_eq!(eval(text), "((f #f 4) (outer #f 7) (#f #f 7))");
     // `debug/info` reads the frame of a later clause.
     let info = "(define g (case-lambda [(a) 0] [(a b) (call-with-values (lambda () (debug/info 2 \"nl\")) list)]))

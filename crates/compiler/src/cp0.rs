@@ -578,8 +578,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Attaches an inlined-call scope for named `lambda` at call `site` to all nodes in `body` (in `src`).
     fn inlined_src(&mut self, lambda: u32, body: Id<'s>, site: u32) {
-        let Some(name) = self.names.get(lambda).name else { return };
-        let inlined = self.names.sites.inline(name, site);
+        let inlined = self.names.inlined_body(lambda, site);
+        if inlined == 0 {
+            return;
+        }
         let ids: Vec<Id<'s>> = self.src.frame(body).collect();
         for id in ids {
             let moved = self.names.sites.within(self.src.site(id), inlined);
@@ -589,8 +591,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Like [`Cp0::inlined_src`] for a `body` already in `out`.
     fn inlined_out(&mut self, lambda: u32, body: Id<'d>, site: u32) {
-        let Some(name) = self.names.get(lambda).name else { return };
-        let inlined = self.names.sites.inline(name, site);
+        let inlined = self.names.inlined_body(lambda, site);
+        if inlined == 0 {
+            return;
+        }
         let ids: Vec<Id<'d>> = self.out.frame(body).collect();
         for id in ids {
             let moved = self.names.sites.within(self.out.site(id), inlined);

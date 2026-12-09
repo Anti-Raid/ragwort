@@ -680,9 +680,15 @@ fn lower_with<'id, 'gc>(
     unit: Option<&module::Unit<'_, 'gc>>,
     opts: auxopts::AuxOpts,
 ) -> Result<(ir::l0::Id<'id>, ir::Supply, hash::HashMap<ir::l0::Id<'id>, ir::l0::Id<'id>>), CompileError> {
-    let (root, mut supply, mut calls) = lower::lower(mc, tree, core, names, slots, unit)?;
+    let (root, mut supply, mut calls, imported) = lower::lower(mc, tree, core, names, slots, unit)?;
     params::run(mc, tree, root, &mut calls, &mut supply, unit)?;
-    let mut form = auxopts::Form { mc, tree, root, calls: &calls, names, supply: &mut supply, slots, unit };
+    let mut known = hash::HashMap::default();
+    for read in &imported {
+        if let ir::l0::Callee::Import(import) = read.callee {
+            known.insert(read.at, import);
+        }
+    }
+    let mut form = auxopts::Form { mc, tree, root, calls: &calls, known, names, supply: &mut supply, slots, unit };
     if opts.unfold {
         auxopts::unfold::run(&mut form)?;
     }
@@ -716,24 +722,31 @@ pub(crate) fn compile_in<'gc>(
     core: &Core<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
     backend: &dyn Backend,
-) -> Result<(Value<'gc>, Option<module::Defined<'gc>>), CompileError> {
+) -> Result<(Value<'gc>, Vec<module::Defined<'gc>>), CompileError> {
     let mut names = ir::Origins::default();
     let slots = module.and_then(|module| AnyVector::of(module.names(mc)));
     // Initial capacity hint for small forms.
     ir::l0::scope_sized(ir::Sizes { nodes: 128, functions: 8, items: 64 }, |mut tree| {
         let opts = backend.auxopts();
         let (root, supply, plain) = lower_with(mc, &mut tree, core, &mut names, slots, unit, opts)?;
-        let mut inline = None;
-        // Backends that only inline wrappers only receive wrapper templates (see `AuxOpts::wrappers`).
-        if let Some(fun) = unit.and_then(|unit| unit.defining()).and_then(|slot| lower::defined(&tree, root, slot))
-            && (opts.inline || module::Inline::may_wrap(&tree, fun))
-        {
-            inline = module::Inline::of_function(mc, &tree, &names.sites, fun, names.get(tree[fun].id).at, &plain, unit.map(module::Unit::builder))
-                .filter(|(inline, _)| opts.inline || inline.is_wrapper());
+        let mut templates = Vec::new();
+        for &slot in unit.map_or(&[][..], module::Unit::templates) {
+            let Some(fun) = lower::defined(&tree, root, slot) else { continue };
+            // Backends that only inline wrappers only receive wrapper templates (see `AuxOpts::wrappers`).
+            if !opts.inline && !module::Inline::may_wrap(&tree, fun) {
+                continue;
+            }
+            let made = module::Inline::of_function(mc, &tree, &names.sites, fun, names.get(tree[fun].id).at, &plain, unit.map(module::Unit::builder));
+            if let Some((inline, whole)) = made.filter(|(inline, _)| opts.inline || inline.is_wrapper()) {
+                templates.push((slot, inline, whole));
+            }
         }
         let compiled = backend.compile(mc, module, Lowered { tree, root, supply }, &mut names, unit)?;
-        let defining = unit.and_then(|unit| unit.defining());
-        let closure = compiled.stored.iter().rev().find(|&&(slot, _)| Some(slot) == defining).map(|&(_, closure)| closure);
-        Ok((compiled.thunk, inline.map(|(inline, whole)| module::Defined { inline, whole, closure })))
+        let mut defined = Vec::with_capacity(templates.len());
+        for (slot, inline, whole) in templates {
+            let closure = compiled.stored.iter().rev().find(|&&(stored, _)| stored == slot).map(|&(_, closure)| closure);
+            defined.push(module::Defined { slot, inline, whole, closure });
+        }
+        Ok((compiled.thunk, defined))
     })
 }

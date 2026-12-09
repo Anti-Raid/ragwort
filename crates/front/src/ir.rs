@@ -27,6 +27,9 @@ pub struct Sizes {
 pub struct Described<'gc> {
     pub name: Option<Value<'gc>>,
     pub at: Option<Position<'gc>>,
+    /// The inlined call whose expansion made the lambda, or 0. The sites of the lambda's body are code of the lambda. A pass that
+    /// puts an unnamed lambda's body in place of a call moves them into this inlined call (see [`Sites::within`]).
+    pub made: u32,
 }
 
 /// Information about the code being compiled that error reports need. `lambdas` maps each lambda ID to the description of the lambda. `sites` holds the source sites that IR nodes refer to. Passes identify a function by its lambda ID and a position by its site number. This information is therefore kept beside the IR tables instead of inside every record.
@@ -52,6 +55,21 @@ impl<'gc> Origins<'gc> {
 
     pub fn name(&mut self, lambda: u32, name: Value<'gc>) {
         self.lambdas.entry(lambda).or_default().name = Some(name);
+    }
+
+    /// Records that the expansion of the inlined call `inlined` made `lambda`.
+    pub fn made_in(&mut self, lambda: u32, inlined: u32) {
+        self.lambdas.entry(lambda).or_default().made = inlined;
+    }
+
+    /// Returns the inlined call that holds the body of `lambda` once the body is put in place of a call: a new one for a named
+    /// lambda, called at `site`, or the one whose expansion made the lambda. Returns 0 if the body stays as it is.
+    pub fn inlined_body(&mut self, lambda: u32, site: u32) -> u32 {
+        let described = self.get(lambda);
+        match described.name {
+            Some(name) => self.sites.inline(name, site),
+            None => described.made,
+        }
     }
 
     pub fn get(&self, lambda: u32) -> Described<'gc> {

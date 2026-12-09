@@ -33,7 +33,7 @@ use crate::structs::{self, Call, Declared, Member};
 use crate::{Backend, Callable, CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var, compile_in};
 
 /// Maximum number of AST nodes permitted in the body of an inlined export.
-const MAX_INLINE: usize = 48;
+pub(crate) const MAX_INLINE: usize = 48;
 /// Maximum number of characters of a string constant that a template holds. See [`Template::Text`].
 const MAX_TEXT: usize = 64;
 /// Maximum length of a rest-argument list generated during inlining, where each element introduces a nested `cons`.
@@ -54,8 +54,11 @@ pub struct Interface {
     locals: HashMap<Box<str>, Export>,
     /// Re-exports forwarded from other modules, keyed by export name.
     forwards: HashMap<Box<str>, Forward>,
-    /// Macro-introduced unnamed top-level bindings referenced by exported syntax, keyed by slot as `(display_name, export)`.
+    /// Macro-introduced unnamed top-level bindings referenced by exported syntax, keyed by slot as `(display_name, export)`. Also
+    /// the variables that are not exported and that kept templates call. See [`Interface::at_slot`].
     hidden: HashMap<u32, (Box<str>, Export)>,
+    /// The export names of the exported variables that kept templates call, by slot.
+    named: HashMap<u32, Box<str>>,
 }
 
 /// Re-export forwarded from another module stored in `holder` under its original export `name`.
@@ -78,6 +81,15 @@ impl Interface {
     /// Looks up an unnamed macro-introduced binding by `slot`, returning `(display_name, export)`.
     pub fn hidden(&self, slot: u32) -> Option<(&str, &Export)> {
         self.hidden.get(&slot).map(|(name, export)| (&**name, export))
+    }
+
+    /// Returns the name and the export of variable `slot`, if an exported template calls it, directly or through other such
+    /// variables. So an expansion of an imported procedure can expand its calls of the module's other procedures.
+    pub fn at_slot(&self, slot: u32) -> Option<(&str, &Export)> {
+        if let Some(name) = self.named.get(&slot) {
+            return self.exports.get_key_value(name).map(|(name, export)| (&**name, export));
+        }
+        self.hidden(slot)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Export)> {
@@ -107,7 +119,7 @@ fn read_exports(input: &mut Reader<'_>) -> Result<HashMap<Box<str>, Export>, Mal
 
 /// Serializes module exports sorted lexicographically by export name.
 impl Wire for Interface {
-    const SHAPE: u64 = shape_of("Interface with locals, forwards and hidden");
+    const SHAPE: u64 = shape_of("Interface with locals, forwards, hidden and named");
 
     fn write(&self, out: &mut Writer) {
         write_exports(&self.exports, out);
@@ -127,6 +139,13 @@ impl Wire for Interface {
             name.write(out);
             export.write(out);
         }
+        let mut named: Vec<(&u32, &Box<str>)> = self.named.iter().collect();
+        named.sort_by_key(|&(slot, _)| slot);
+        out.length(named.len());
+        for (&slot, name) in named {
+            out.u32(slot);
+            name.write(out);
+        }
     }
 
     fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -142,7 +161,12 @@ impl Wire for Interface {
             let name = Box::<str>::read(input)?;
             hidden.insert(slot, (name, Export::read(input)?));
         }
-        Ok(Self { exports, locals, forwards, hidden })
+        let mut named = HashMap::default();
+        for _ in 0..input.length()? {
+            let slot = input.u32()?;
+            named.insert(slot, Box::<str>::read(input)?);
+        }
+        Ok(Self { exports, locals, forwards, hidden, named })
     }
 }
 
@@ -213,32 +237,9 @@ pub struct Field {
     pub private: bool,
     /// Whether the field is declared with a predicate. A constructor of the type or of a subtype calls it before the field is written.
     pub checked: bool,
-    /// The predicate, if it is a core type predicate such as `integer?`. Code then tests the value in place.
-    pub predicate: Option<CoreIntrinsic>,
-    /// The template of the predicate, if the predicate is a procedure with one. The constructor of a subtype copies it to test
-    /// the field in place. It is known once the struct's form is compiled. See [`ModuleBuilder::set_field_test`].
-    pub test: Option<Box<Inline>>,
-}
-
-/// A check that the template of a struct procedure runs before its operation. See [`Inline::of_checked_call`].
-#[derive(Clone, Debug)]
-pub struct Tested {
-    /// The parameter that holds the field's value.
-    pub param: u32,
-    pub by: Tester,
-    /// The message of the error for a value that the predicate refuses.
-    pub message: Box<str>,
-}
-
-/// How a template gets the predicate of a field.
-#[derive(Clone, Debug)]
-pub enum Tester {
-    /// A core type predicate. The template applies it in place.
-    Core(CoreIntrinsic),
-    /// A procedure whose own template is a test of its argument. The template holds a copy of that test. See `Inline::as_test`.
-    Procedure(Inline),
-    /// The predicate that the struct type in slot `kind` keeps for field `index`. The template calls it.
-    Field { kind: u32, index: u32 },
+    /// The variable of this module that holds the field's predicate, if this module knows one. A constructor of a subtype calls the
+    /// predicate through it, so the compiler can inline the predicate. It is known once the struct's form is compiled.
+    pub holder: Option<u32>,
 }
 
 /// The structural definition and capabilities of an exported struct type.
@@ -601,6 +602,8 @@ pub struct Inline {
     clauses: Box<[InlineClause]>,
     /// Defining `(file, start_line)` for diagnostics on inlined calls, if known.
     origin: Option<(Box<str>, u32)>,
+    /// The calls that were inlined into the procedure before the template was made. A [`Line`] names one by its index plus one.
+    frames: Box<[Frame]>,
     /// Deduplicated module slots read by the template; all must be initialized before inlining.
     slots: Box<[u32]>,
     /// Whether any clause body contains local `letrec` procedures (see [`Inline::unfolds`]).
@@ -634,6 +637,8 @@ enum Template {
     Letrec(u32, Vec<Template>, Box<Template>),
     /// Local procedure inside [`Template::Letrec`] with `.1` plain parameters starting at local `.0`.
     Procedure(u32, u32, Box<Template>),
+    /// A `lambda` expression with `.1` plain parameters starting at local `.0`. Each expansion makes a closure.
+    Lambda(u32, u32, Box<Template>),
     Immediate(Immediate),
     /// Short string literal (at most [`MAX_TEXT`] chars), re-allocated on each expansion.
     Text(Box<str>),
@@ -648,36 +653,38 @@ enum Template {
     Switch(Vec<Template>),
     /// Guard: `(raised_local, traced, [body, handler])`.
     Guard(u32, bool, Box<[Template; 2]>),
-    /// Primitive call with source line relative to [`Inline::origin`] (0 if unknown).
-    Prim(Prim, Vec<Template>, u32),
-    Apply(Prim, Vec<Template>, u32),
-    /// Procedure call `[callee, arg_0, ...]` with source line (0 if unknown).
-    Call(Vec<Template>, u32),
+    /// Primitive call and its source line.
+    Prim(Prim, Vec<Template>, Line),
+    Apply(Prim, Vec<Template>, Line),
+    /// Procedure call `[callee, arg_0, ...]` and its source line.
+    Call(Vec<Template>, Line),
 }
 
-impl Template {
-    /// Returns a copy of the template of a procedure with one parameter, for use inside another template. The parameter is
-    /// renamed to `param`, and the template's own variables are numbered from `first` on.
-    fn embedded(&self, param: u32, first: u32) -> Template {
-        fn all(parts: &[Template], param: u32, first: u32) -> Vec<Template> {
-            parts.iter().map(|part| part.embedded(param, first)).collect()
-        }
-        match self {
-            Self::Param(_) => Self::Param(param),
-            Self::Local(local) => Self::Local(local + first),
-            Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Slot(_) => self.clone(),
-            Self::Let(start, values, body) => Self::Let(start + first, all(values, param, first), Box::new(body.embedded(param, first))),
-            Self::Letrec(start, values, body) => Self::Letrec(start + first, all(values, param, first), Box::new(body.embedded(param, first))),
-            Self::Procedure(start, count, body) => Self::Procedure(start + first, *count, Box::new(body.embedded(param, first))),
-            Self::If(parts) => Self::If(Box::new([parts[0].embedded(param, first), parts[1].embedded(param, first), parts[2].embedded(param, first)])),
-            Self::Switch(parts) => Self::Switch(all(parts, param, first)),
-            Self::Guard(raised, traced, parts) => Self::Guard(raised + first, *traced, Box::new([parts[0].embedded(param, first), parts[1].embedded(param, first)])),
-            Self::Prim(prim, args, line) => Self::Prim(*prim, all(args, param, first), *line),
-            Self::Apply(prim, args, line) => Self::Apply(*prim, all(args, param, first), *line),
-            Self::Call(args, line) => Self::Call(all(args, param, first), *line),
-        }
-    }
+/// The source line of an operation in a template.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Wire)]
+pub(crate) struct Line {
+    /// 0 for the procedure's own code, or the index of an [`Inline::frames`] entry plus one.
+    pub(crate) frame: u32,
+    /// The line in the frame's file, or 0 if unknown.
+    pub(crate) number: u32,
+}
 
+/// A call that was inlined into a procedure before its template was made. Each expansion records the call again, so tracebacks
+/// keep its entry.
+#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+pub(crate) struct Frame {
+    /// The name of the inlined procedure.
+    pub(crate) name: Box<str>,
+    /// The file that defines the inlined procedure.
+    pub(crate) file: Box<str>,
+    /// The line of the call. Its frame comes before this one.
+    pub(crate) call: Line,
+}
+
+/// The most frames that one template records. A template with more loses the entries of its inlined calls.
+const MAX_FRAMES: usize = 16;
+
+impl Template {
     fn of_operand(operand: &Operand) -> Template {
         match *operand {
             Operand::Param(param) => Template::Param(param),
@@ -711,20 +718,85 @@ struct Lines<'x, 'id, 'gc> {
     sites: &'x Sites<'gc>,
     /// Defining source file; recorded line numbers are relative to this file.
     source: Option<Value<'gc>>,
-    /// Set if the body contains an inlined call with a traceback entry (which templates do not preserve).
+    /// Set if the body contains an inlined call with a traceback entry that the frames can't record.
     traced: Cell<bool>,
+    /// The frames of the template. See [`Inline::frames`].
+    frames: RefCell<Vec<Frame>>,
+    /// Maps the number of an inlined call in `sites` to its frame number.
+    framed: RefCell<HashMap<u32, u32>>,
     /// Defining module builder, used to map non-immediate constants back to immutable slots (see [`ModuleBuilder::constant_slot`]).
     builder: Option<&'x ModuleBuilder<'gc>>,
     /// Single-use zero-argument thunks `(var, body)` to substitute directly at their call sites (see [`Template::thunk`]).
     thunks: RefCell<Vec<(Var, Id<'id>)>>,
 }
 
-impl Lines<'_, '_, '_> {
-    /// Marks `self.traced` if `site` belongs to an inlined call with a traceback entry.
-    fn note(&self, site: u32) {
-        if self.sites.get(site).is_some_and(|site| site.inlined != 0) {
-            self.traced.set(true);
+impl<'gc> Lines<'_, '_, 'gc> {
+    /// Returns the line of an operation that can raise at `site`. Marks `self.traced` if the site's inlined call has no frame.
+    fn raising(&self, site: u32) -> Line {
+        let found = self.sites.get(site).filter(|found| found.inlined != 0);
+        let Some(found) = found else {
+            return Line { frame: 0, number: self.of(site) };
+        };
+        match self.frame(found.inlined, found.at) {
+            Some(frame) => Line { frame, number: Self::line_at(self.mc, found.at).unwrap_or(0) },
+            None => {
+                self.traced.set(true);
+                Line::default()
+            }
         }
+    }
+
+    /// Returns the frame number of the inlined call `inlined`, which holds code at `inside`. Adds frames for the call and for the
+    /// inlined calls around it. Returns `None` if a call has no known line or the template would have too many frames.
+    fn frame(&self, inlined: u32, inside: Position<'gc>) -> Option<u32> {
+        // The calls from `inlined` outward, each with a position inside it, up to a call with a frame or the procedure's own code.
+        let mut chain = Vec::new();
+        let (mut outer, mut at, mut parent) = (inlined, inside, 0);
+        while outer != 0 {
+            if let Some(&frame) = self.framed.borrow().get(&outer) {
+                parent = frame;
+                break;
+            }
+            if self.frames.borrow().len() + chain.len() >= MAX_FRAMES {
+                return None;
+            }
+            let record = *self.sites.inlined.get((outer as usize).checked_sub(1)?)?;
+            let call = self.sites.get(record.call)?;
+            chain.push((outer, record, at, call));
+            (outer, at) = (call.inlined, call.at);
+        }
+        for (number, record, at, call) in chain.into_iter().rev() {
+            let line = if parent == 0 {
+                self.known(record.call)?
+            } else {
+                Self::line_at(self.mc, call.at)?
+            };
+            let name = Template::name(self.mc, Symbol::of(record.name)?)?;
+            let file = Self::file_at(self.mc, at)?;
+            let mut frames = self.frames.borrow_mut();
+            frames.push(Frame { name, file, call: Line { frame: parent, number: line } });
+            parent = frames.len() as u32;
+            self.framed.borrow_mut().insert(number, parent);
+        }
+        Some(parent)
+    }
+
+    /// Returns the line of `at`. A position whose source is a string holds a line number in `offset`.
+    fn line_at(mc: &Mutation<'gc>, at: Position<'gc>) -> Option<u32> {
+        if Strings::new(mc).string(at.source).is_some() {
+            return Some(at.offset).filter(|&line| line != 0);
+        }
+        Some(SyntaxSource::of(at.source)?.location(mc, at.offset)?.line)
+    }
+
+    /// Returns the name of the file of `at`.
+    fn file_at(mc: &Mutation<'gc>, at: Position<'gc>) -> Option<Box<str>> {
+        let strings = Strings::new(mc);
+        let name: String = match strings.string(at.source) {
+            Some(name) => chars(&strings, name).collect(),
+            None => String::from_utf8_lossy(SyntaxSource::of(at.source)?.name(mc)?.bytes(mc)).into_owned(),
+        };
+        Some(name.into_boxed_str())
     }
 
     /// Returns the source line for `site` within `self.source`, or 0 if unknown/foreign.
@@ -750,8 +822,8 @@ pub(crate) trait Target<'gc> {
     type Expr;
 
     fn fresh(&mut self) -> Var;
-    /// Sets the source line for the next emitted operation (`0` clears it).
-    fn line(&mut self, line: u32);
+    /// Sets the source line for the next emitted operation.
+    fn line(&mut self, line: Line);
     fn quote(&mut self, value: Value<'gc>) -> Self::Expr;
     fn text(&mut self, text: &str) -> Self::Expr;
     fn symbol(&mut self, name: &str, keyword: bool) -> Self::Expr;
@@ -767,6 +839,10 @@ pub(crate) trait Target<'gc> {
     fn call(&mut self, procedure: Self::Expr, args: Vec<Self::Expr>) -> Self::Expr;
     /// Emits a `letrec` of local procedures `(var, params, body)` around `body`.
     fn procedures(&mut self, procedures: Vec<(Var, Vec<Var>, Self::Expr)>, body: Self::Expr) -> Self::Expr;
+    /// Starts the body of a `lambda`, which [`Target::lambda`] ends.
+    fn enter_lambda(&mut self);
+    /// Emits a `lambda` with plain parameters `params`.
+    fn lambda(&mut self, params: Vec<Var>, body: Self::Expr) -> Self::Expr;
     /// Returns whether `expr` is a constant that may be duplicated safely.
     fn is_constant(&self, expr: &Self::Expr) -> bool;
     /// Duplicates constant expression `expr`.
@@ -803,7 +879,16 @@ impl Inline {
         plain: &HashMap<Id<'id>, Id<'id>>,
         builder: Option<&ModuleBuilder<'gc>>,
     ) -> Option<(Self, bool)> {
-        let lines = Lines { mc, sites, source: at.map(|at| at.source), traced: Cell::new(false), builder, thunks: RefCell::new(Vec::new()) };
+        let lines = Lines {
+            mc,
+            sites,
+            source: at.map(|at| at.source),
+            traced: Cell::new(false),
+            frames: RefCell::new(Vec::new()),
+            framed: RefCell::new(HashMap::default()),
+            builder,
+            thunks: RefCell::new(Vec::new()),
+        };
         let mut clauses = Vec::with_capacity(tree[tree[fun].clauses].len());
         for clause in &tree[tree[fun].clauses] {
             let params: Vec<Var> = tree[clause.params].iter().copied().chain(clause.rest).collect();
@@ -816,7 +901,8 @@ impl Inline {
         if clauses.iter().all(|clause| clause.body.is_none()) {
             return None;
         }
-        let template = Self::of_clauses(clauses).defined_at(mc, at);
+        let mut template = Self::of_clauses(clauses).defined_at(mc, at);
+        template.frames = lines.frames.into_inner().into();
         Some((template, !lines.traced.get()))
     }
 
@@ -835,6 +921,11 @@ impl Inline {
         self.origin.as_ref().map(|(file, line)| (&**file, *line))
     }
 
+    /// Returns the calls that were inlined into the procedure before the template was made.
+    pub(crate) fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
     /// Returns whether inlined calls omit their own traceback frame (errors are attributed to the caller):
     /// true for single-primitive wrappers over parameters/constants, or procedures whose outermost op is `Raise`.
     pub(crate) fn is_wrapper(&self) -> bool {
@@ -842,6 +933,10 @@ impl Inline {
             matches!(part, Template::Param(_) | Template::Immediate(_) | Template::Text(_) | Template::Symbol(_) | Template::Keyword(_) | Template::Slot(_))
         }
         let [InlineClause { body: Some(body), .. }] = &self.clauses[..] else { return false };
+        // An expansion of a wrapper records no inlined calls, so it would lose the frames.
+        if !self.frames.is_empty() {
+            return false;
+        }
         match body {
             Template::Prim(Prim::Request(Request::Raise), ..) => true,
             Template::Prim(_, args, _) | Template::Apply(_, args, _) => args.iter().all(simple),
@@ -856,85 +951,8 @@ impl Inline {
 
     /// Constructs an [`Inline`] template for a procedure with `params` parameters that delegates directly to `intrinsic` with `operands` (e.g. struct getters/setters/constructors).
     pub fn of_call(intrinsic: CoreIntrinsic, params: u32, operands: &[Operand]) -> Self {
-        let body = Template::Prim(Prim::Core(intrinsic), operands.iter().map(Template::of_operand).collect(), 0);
+        let body = Template::Prim(Prim::Core(intrinsic), operands.iter().map(Template::of_operand).collect(), Line::default());
         Self::of_clauses(vec![InlineClause::new(params, 0, false, 0, Some(body))])
-    }
-
-    /// As [`Inline::of_call`], for a procedure that runs `tests` first. Each test raises an error if its predicate refuses the value:
-    ///
-    /// ```text
-    /// (let ((_ (if (integer? x) (void) (raise (make-error "point.x: ..." x)))) ...) (make-struct point x y))
-    /// ```
-    ///
-    /// `make_error` is the operation that makes the error object. Without it, the message is raised. Returns `None` if a message is
-    /// too long for a template, or the template is larger than `MAX_INLINE`.
-    pub fn of_checked_call(intrinsic: CoreIntrinsic, params: u32, operands: &[Operand], tests: &[Tested], make_error: Option<ragwort_vm_core::IntrinsicRef>) -> Option<Self> {
-        let void = Template::Immediate(Value::VOID.immediate().expect("void is no object"));
-        let mut checks = Vec::with_capacity(tests.len());
-        // The first variables hold the results of the tests. The variables of a copied predicate follow.
-        let mut locals = u32::try_from(tests.len()).ok()?;
-        for test in tests {
-            if test.message.chars().count() > MAX_TEXT {
-                return None;
-            }
-            let value = Template::Param(test.param);
-            let passes = match &test.by {
-                Tester::Core(predicate) => Template::Prim(Prim::Core(*predicate), vec![value.clone()], 0),
-                Tester::Procedure(inline) => {
-                    let (body, own) = inline.as_test()?;
-                    let first = locals;
-                    locals = locals.checked_add(own)?;
-                    body.embedded(test.param, first)
-                }
-                &Tester::Field { kind, index } => {
-                    let predicate = Template::Prim(Prim::Core(CoreIntrinsic::StructFieldCheck), vec![Template::Slot(kind), Template::of_operand(&Operand::Index(index))], 0);
-                    Template::Call(vec![predicate, value.clone()], 0)
-                }
-            };
-            let message = Template::Text(test.message.clone());
-            let error = match make_error {
-                Some(make_error) => Template::Prim(Prim::Intrinsic(make_error), vec![message, value], 0),
-                None => message,
-            };
-            let raise = Template::Prim(Prim::Request(Request::Raise), vec![error], 0);
-            checks.push(Template::If(Box::new([passes, void.clone(), raise])));
-        }
-        let call = Template::Prim(Prim::Core(intrinsic), operands.iter().map(Template::of_operand).collect(), 0);
-        let body = Template::Let(0, checks, Box::new(call));
-        // A copy of the tests goes to every call. Past the size that any procedure is copied at, a call stays a call of the one
-        // procedure that tests.
-        if body.nodes() > MAX_INLINE {
-            return None;
-        }
-        Some(Self::of_clauses(vec![InlineClause::new(params, 0, false, locals, Some(body))]))
-    }
-
-    /// Returns the body of the procedure's template and the number of its variables, if the procedure takes one argument. A copy
-    /// of such a body tests a value where the procedure would be called. See [`Template::embedded`].
-    fn as_test(&self) -> Option<(&Template, u32)> {
-        let [clause] = &*self.clauses else { return None };
-        if clause.params != 1 || clause.optional != 0 || clause.rest {
-            return None;
-        }
-        Some((clause.body.as_ref()?, clause.locals))
-    }
-
-    /// Returns whether a copy of the procedure's template can stand for a call of it with one argument, in a template of the
-    /// module `own`: `Inline::as_test` holds, and the template reads no slot unless `own` says that it is this module's.
-    pub fn tests_in_place(&self, own: bool) -> bool {
-        self.as_test().is_some() && (own || self.slots.is_empty())
-    }
-
-    /// Returns the core type predicate that the procedure is, if it only applies one to its argument, as `integer?` of the prelude does.
-    pub fn as_type_predicate(&self) -> Option<CoreIntrinsic> {
-        let [clause] = &*self.clauses else { return None };
-        if clause.params != 1 || clause.optional != 0 || clause.rest {
-            return None;
-        }
-        match clause.body.as_ref()? {
-            Template::Prim(Prim::Core(predicate), operands, _) if predicate.is_type_predicate() && matches!(operands.as_slice(), [Template::Param(0)]) => Some(*predicate),
-            _ => None,
-        }
     }
 
     /// Returns the template with `clauses`.
@@ -947,7 +965,7 @@ impl Inline {
         }
         slots.sort_unstable();
         slots.dedup();
-        Self { clauses: clauses.into(), origin: None, slots: slots.into(), procedures }
+        Self { clauses: clauses.into(), origin: None, frames: Box::new([]), slots: slots.into(), procedures }
     }
 
     /// Returns an iterator over all module slot indices referenced by the inline template.
@@ -978,6 +996,11 @@ impl Inline {
 
     pub fn takes(&self, count: usize) -> bool {
         self.clause(count).is_some()
+    }
+
+    /// Returns the number of nodes that the expansion of a call with `count` arguments copies.
+    pub(crate) fn size(&self, count: usize) -> usize {
+        self.clause(count).and_then(|clause| clause.body.as_ref()).map_or(0, Template::nodes)
     }
 
     /// Returns whether a call with `count` arguments can be inlined (matching clause has a body and
@@ -1108,12 +1131,21 @@ impl Template {
         if let Some(&call) = plain.get(&id) {
             return Self::of(tree, call, params, locals, left, lines, plain);
         }
-        lines.note(tree.site(id));
+        // Only an operation that can raise needs its traceback entry.
+        let raises = match tree[id] {
+            Node::App(..) | Node::ApplyIntrinsic(..) | Node::Guard(..) => true,
+            Node::Intrinsic(prim, _) => !prim.is_discardable(),
+            _ => false,
+        };
+        let line = if raises {
+            lines.raising(tree.site(id))
+        } else {
+            Line { frame: 0, number: lines.of(tree.site(id)) }
+        };
         // Non-slot primitives are module-independent and safe to inline.
         fn closed(prim: Prim) -> bool {
             !matches!(prim, Prim::Slot(..))
         }
-        let line = lines.of(tree.site(id));
         Some(match tree[id] {
             Node::Ref(var) => match params.iter().position(|&param| param == var) {
                 Some(index) => Self::Param(index as u32),
@@ -1216,6 +1248,16 @@ impl Template {
                 }
                 Self::Letrec(first, procedures, Box::new(body))
             }
+            Node::Lambda(fun) => {
+                let function = tree.single(fun)?;
+                if function.optional != 0 || function.rest.is_some() {
+                    return None;
+                }
+                let first = u32::try_from(locals.len()).ok()?;
+                locals.extend(tree[function.params].iter().copied());
+                let count = u32::try_from(tree[function.params].len()).ok()?;
+                Self::Lambda(first, count, Box::new(Self::of(tree, function.body, params, locals, left, lines, plain)?))
+            }
             _ => return None,
         })
     }
@@ -1292,6 +1334,11 @@ impl Template {
                 body.events(out);
             }
             Self::Procedure(_, _, body) => body.events(out),
+            // The body runs when the closure is called, if ever. So an argument that it uses is bound to a variable first.
+            Self::Lambda(_, _, body) => {
+                out.push(Event::Other);
+                body.events(out);
+            }
             // Prevent substituting an argument into a guard body where the guard could catch a raise from it.
             Self::Guard(_, _, parts) => {
                 out.push(Event::Other);
@@ -1329,7 +1376,7 @@ impl Template {
             Self::Letrec(..) => true,
             Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) | Self::Slot(_) => false,
             Self::Let(_, values, body) => values.iter().chain([&**body]).any(Self::has_procedures),
-            Self::Procedure(_, _, body) => body.has_procedures(),
+            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.has_procedures(),
             Self::If(parts) => parts.iter().any(Self::has_procedures),
             Self::Switch(parts) => parts.iter().any(Self::has_procedures),
             Self::Guard(_, _, parts) => parts.iter().any(Self::has_procedures),
@@ -1344,7 +1391,7 @@ impl Template {
             Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Slot(_) => true,
             Self::Let(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
             Self::Letrec(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
-            Self::Procedure(_, _, body) => body.only_calls(bound),
+            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.only_calls(bound),
             Self::If(parts) => parts.iter().all(|part| part.only_calls(bound)),
             Self::Switch(parts) => parts.iter().all(|part| part.only_calls(bound)),
             Self::Guard(_, _, parts) => parts.iter().all(|part| part.only_calls(bound)),
@@ -1364,7 +1411,7 @@ impl Template {
         1 + match self {
             Self::Param(_) | Self::Local(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Slot(_) => 0,
             Self::Let(_, values, body) | Self::Letrec(_, values, body) => of(values) + body.nodes(),
-            Self::Procedure(_, _, body) => body.nodes(),
+            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.nodes(),
             Self::If(parts) => of(&parts[..]),
             Self::Guard(_, _, parts) => of(&parts[..]),
             Self::Switch(parts) | Self::Prim(_, parts, _) | Self::Apply(_, parts, _) | Self::Call(parts, _) => of(parts),
@@ -1378,7 +1425,7 @@ impl Template {
             Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) => {}
             Self::Let(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
             Self::Letrec(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
-            Self::Procedure(_, _, body) => body.slots(out),
+            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.slots(out),
             Self::If(parts) => parts.iter().for_each(|part| part.slots(out)),
             Self::Switch(parts) => parts.iter().for_each(|part| part.slots(out)),
             Self::Guard(_, _, parts) => parts.iter().for_each(|part| part.slots(out)),
@@ -1401,7 +1448,7 @@ impl Template {
             Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) | Self::Slot(_) => 0,
             Self::Let(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
             Self::Letrec(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
-            Self::Procedure(_, _, body) => body.list_uses(rest, count),
+            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.list_uses(rest, count),
             Self::If(parts) => of(&parts[..], rest, count),
             Self::Switch(parts) => of(parts, rest, count),
             Self::Guard(_, _, parts) => of(&parts[..], rest, count),
@@ -1443,6 +1490,12 @@ impl Template {
                 target.procedures(built, body)
             }
             Self::Procedure(..) => unreachable!("a procedure of a template is built by its letrec"),
+            Self::Lambda(first, count, body) => {
+                let params = (*first..first + count).map(|param| cx.locals[param as usize]).collect();
+                target.enter_lambda();
+                let body = body.build(target, cx, rest);
+                target.lambda(params, body)
+            }
             Self::Guard(local, traced, parts) => {
                 let [body, handler] = &**parts;
                 let (body, handler) = (body.build(target, cx, rest), handler.build(target, cx, rest));
@@ -1720,6 +1773,8 @@ pub struct Unit<'b, 'gc> {
     builder: &'b ModuleBuilder<'gc>,
     form: u32,
     defining: Option<u32>,
+    /// The variables whose procedures get templates, if the form stores a lambda in them.
+    templates: Vec<u32>,
     /// Slots assigned via [`Core::SetGlobal`] in this form, merged into the builder after compilation.
     assigned: RefCell<Vec<u32>>,
     /// Frozen constant tables defined by this form, merged into the builder after compilation.
@@ -1800,7 +1855,8 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         }
         let closure = builder.own_inlines.get(&slot)?;
         let inline = builder.inlines.get(&slot).filter(|inline| inline.inlines(args) && !inline.unfolds())?;
-        if builder.settled {
+        // A variable that no program can assign holds the procedure that the template was made from.
+        if builder.settled || builder.struct_slots.contains(&slot) {
             return Some((inline, None));
         }
         Some((inline, Some((*closure)?)))
@@ -1815,9 +1871,9 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         assignable
     }
 
-    /// Returns the procedure slot defined by this form (for keyword procedures, the core slot) whose lambda becomes its inline template.
-    pub(crate) fn defining(&self) -> Option<u32> {
-        self.defining
+    /// Returns the variables whose procedures get templates, if the form stores a lambda in them.
+    pub(crate) fn templates(&self) -> &[u32] {
+        &self.templates
     }
 
     /// Returns the inline expansion for struct procedure `slot` if it accepts `args` arguments.
@@ -1883,8 +1939,8 @@ pub struct ModuleBuilder<'gc> {
     structs: HashMap<u32, StructDef>,
     /// The slots of the bindings that struct and enum forms define. A program cannot assign them.
     struct_slots: HashSet<u32>,
-    /// The code that names the predicate of a field, by the slot of the field's type and the field's index, where that code can run
-    /// at every test: a read of a variable that nothing assigns. See [`ModuleBuilder::set_field_code`].
+    /// The code that names the predicate of an inherited field of another module's type, by the slot of the subtype's constructor
+    /// and the field's index. See [`ModuleBuilder::set_inherited_check`].
     field_codes: HashMap<(u32, usize), Core<'gc>>,
     /// Maps struct procedure slots to their inline templates and associated struct type objects.
     procedures: HashMap<u32, (Inline, Value<'gc>)>,
@@ -1925,10 +1981,15 @@ pub struct ModuleBuilder<'gc> {
     frozen_tables: HashMap<u32, FrozenTable<'gc>>,
     /// Same-module inlineable procedure slots mapped to their known closure value, if any (see [`Unit::own_inline`]).
     own_inlines: HashMap<u32, Option<Value<'gc>>>,
+    /// The variables whose procedures the next form compiled with [`ModuleBuilder::compile`] gives templates, besides the one that
+    /// a definition defines. See [`ModuleBuilder::template_for`].
+    pending_templates: Vec<u32>,
 }
 
 /// Inline metadata collected when compiling a procedure definition (see [`Unit::own_inline`]).
 pub(crate) struct Defined<'gc> {
+    /// The variable that the procedure is stored in.
+    pub(crate) slot: u32,
     pub(crate) inline: Inline,
     /// True if `inline` preserves all traceback entries of the procedure body (see [`Inline::of_function`]).
     pub(crate) whole: bool,
@@ -1994,6 +2055,7 @@ impl<'gc> ModuleBuilder<'gc> {
             settled: false,
             frozen_tables: HashMap::default(),
             own_inlines: HashMap::default(),
+            pending_templates: Vec::new(),
         }
     }
 
@@ -2396,6 +2458,12 @@ impl<'gc> ModuleBuilder<'gc> {
 
     /// Returns the [`Place`] for accessing variable `slot` within top-level form `form`, optionally within the initializing lambda `defining`.
     /// Emits an unchecked access if the slot is guaranteed to have already been defined.
+    /// Makes the next form compiled with [`ModuleBuilder::compile`] give the procedure that it stores in `slot` a template, as a
+    /// definition gives its procedure one. A struct form calls it for its procedures.
+    pub fn template_for(&mut self, slot: u32) {
+        self.pending_templates.push(slot);
+    }
+
     pub fn place(&self, slot: u32, form: u32, defining: Option<u32>) -> Place {
         let defined = self.defined_by.get(slot as usize).is_some_and(|&by| by < form) || defining == Some(slot);
         Place::Slot { slot, checked: !defined }
@@ -2418,35 +2486,38 @@ impl<'gc> ModuleBuilder<'gc> {
         self.structs.insert(constructor, def);
     }
 
-    /// Records the template of the predicate of field `index` of the struct with the constructor in `constructor`. A subtype
-    /// declared later, in this module or another, then tests the field in place. See [`Field::test`].
-    pub fn set_field_test(&mut self, constructor: u32, index: usize, test: Inline) {
+    /// Records that variable `holder` holds the predicate of field `index` of the struct with the constructor in `constructor`. See
+    /// [`Field::holder`].
+    pub fn set_field_holder(&mut self, constructor: u32, index: usize, holder: u32) {
         if let Some(field) = self.structs.get_mut(&constructor).and_then(|def| def.fields.get_mut(index)) {
-            field.test = Some(Box::new(test));
+            field.holder = Some(holder);
         }
     }
 
-    /// Records `code`, which names the predicate of field `index` of the struct type in slot `holder`. The constructor of a subtype
-    /// in this module calls the predicate by it, so the compiler sees which procedure is called.
-    pub fn set_field_code(&mut self, holder: u32, index: usize, code: Core<'gc>) {
-        self.field_codes.insert((holder, index), code);
-    }
-
-    /// Returns the code that names the predicate of field `index` of the struct type `kind`, if a type of this module declares the
-    /// field and [`ModuleBuilder::set_field_code`] recorded it.
-    pub fn field_code(&self, mc: &Mutation<'gc>, kind: Value<'gc>, index: usize) -> Option<Core<'gc>> {
-        let declaring = Value::object(mc, ragwort_vm_core::structs::declaring(mc, ragwort_vm_core::structs::type_of(mc, kind).ok()?, index));
-        self.field_codes.get(&(self.constant_slot(declaring)?, index)).cloned()
-    }
-
-    /// Returns the template of the predicate of field `index` of the struct type `kind`, if a type of this module declares the
-    /// field and its form is compiled. The copy of a field that a type keeps of its supertype's is made earlier, and does not
-    /// have the template yet.
-    pub fn declared_field_test(&self, mc: &Mutation<'gc>, kind: Value<'gc>, index: usize) -> Option<Inline> {
+    /// Returns the variable that holds the predicate of field `index` of the struct type `kind`, if a type of this module declares
+    /// the field and its form is compiled.
+    pub fn field_holder(&self, mc: &Mutation<'gc>, kind: Value<'gc>, index: usize) -> Option<u32> {
         let declaring = Value::object(mc, ragwort_vm_core::structs::declaring(mc, ragwort_vm_core::structs::type_of(mc, kind).ok()?, index));
         let slot = self.constant_slot(declaring)?;
         let def = self.structs.values().find(|def| def.kind == slot)?;
-        def.fields.get(index)?.test.as_deref().cloned()
+        def.fields.get(index)?.holder
+    }
+
+    /// Records `code`, which names the predicate of field `index` of the struct with the constructor in `constructor`, a field that
+    /// the struct inherits from another module's type.
+    pub fn set_inherited_check(&mut self, constructor: u32, index: usize, code: Core<'gc>) {
+        self.field_codes.insert((constructor, index), code);
+    }
+
+    /// Returns the code recorded by [`ModuleBuilder::set_inherited_check`].
+    pub fn inherited_check(&self, constructor: u32, index: usize) -> Option<Core<'gc>> {
+        self.field_codes.get(&(constructor, index)).cloned()
+    }
+
+    /// Makes variable `slot` one that no program can assign, as the variables of a struct form are. A call of a procedure in it is
+    /// then inlined without checking that the variable still holds it.
+    pub fn fix(&mut self, slot: u32) {
+        self.struct_slots.insert(slot);
     }
 
     /// Returns the template of the procedure that an earlier form defined in `slot`, if it has one and nothing assigns the slot.
@@ -2457,11 +2528,6 @@ impl<'gc> ModuleBuilder<'gc> {
     /// Registers `slot` as an accessor or constructor for struct type `kind` with inlining template `inline`.
     pub fn struct_procedure(&mut self, slot: u32, inline: Inline, kind: Value<'gc>) {
         self.procedures.insert(slot, (inline, kind));
-    }
-
-    /// Removes the template of the struct procedure in `slot`. A call of the procedure is then an ordinary call.
-    pub fn drop_struct_procedure(&mut self, slot: u32) {
-        self.procedures.remove(&slot);
     }
 
     /// Registers `unit` as the singleton instance of a unit variant in `slot`.
@@ -2625,12 +2691,20 @@ impl<'gc> ModuleBuilder<'gc> {
     /// Compiles top-level form `top` at index `form`, returning its initialization thunk and recording inline templates for lambda definitions.
     /// Keyword procedures declared via [`ModuleBuilder::keyword_core`] also initialize their core slot.
     pub fn compile(&mut self, mc: &Mutation<'gc>, form: u32, top: Form<'gc>) -> Result<Value<'gc>, CompileError> {
+        // The procedures that the form stores, such as a struct's constructors, get templates.
+        let mut templates = std::mem::take(&mut self.pending_templates);
+        let alias = match &top {
+            Form::Define(slot, value) => self.alias(mc, value).map(|alias| (*slot, alias)),
+            Form::Expr(_) => None,
+        };
         let (core, defining) = match top {
             Form::Expr(core) => (core, None),
             Form::Define(slot, value) => {
                 // For a keyword procedure, the lambda is lowered to the core procedure, and the core has its own slot.
                 let procedure = matches!(value, Core::Lambda(_) | Core::OptionalLambda(_) | Core::CaseLambda(_));
                 let defined = self.cores.get(&slot).map_or(slot, |&(core, _)| core);
+                // A value that is a lambda only once calls in it are inlined, such as `(or/c string? number?)`, gets a template too.
+                templates.push(defined);
                 let defining = if procedure {
                     Some(defined)
                 } else {
@@ -2639,18 +2713,44 @@ impl<'gc> ModuleBuilder<'gc> {
                 (Core::Set(Place::Slot { slot, checked: false }, Box::new(value)), defining)
             }
         };
-        let unit = Unit { builder: self, form, defining, assigned: RefCell::default(), frozen: RefCell::default() };
-        let (thunk, inline) = compile_in(mc, self.module, &core, Some(&unit), self.backend)?;
+        let unit = Unit { builder: self, form, defining, templates, assigned: RefCell::default(), frozen: RefCell::default() };
+        let (thunk, defined) = compile_in(mc, self.module, &core, Some(&unit), self.backend)?;
         let (assigned, frozen) = (unit.assigned.into_inner(), unit.frozen.into_inner());
         self.assigned.extend(assigned);
         self.frozen_tables.extend(frozen);
-        if let (Some(slot), Some(defined)) = (defining, inline) {
-            self.inlines.insert(slot, defined.inline);
+        for defined in defined {
+            self.inlines.insert(defined.slot, defined.inline);
             if defined.whole {
-                self.own_inlines.insert(slot, defined.closure);
+                self.own_inlines.insert(defined.slot, defined.closure);
             }
         }
+        if let Some((slot, (inline, closure))) = alias {
+            self.inlines.insert(slot, inline);
+            self.own_inlines.insert(slot, closure);
+        }
         Ok(thunk)
+    }
+
+    /// Returns the template and the closure for a definition whose value is `value`, if `value` reads a variable or an import that
+    /// holds a procedure with a template: `(define p f)` gets `f`'s template. A template of an import must read no variables of its
+    /// module, since a template of this module's reads this module's.
+    fn alias(&self, mc: &Mutation<'gc>, value: &Core<'gc>) -> Option<(Inline, Option<Value<'gc>>)> {
+        let binding = match value {
+            Core::Ref(Place::Slot { slot, .. }) => Binding::Slot(*slot),
+            Core::Import(import) => Binding::Import(*import),
+            Core::Global(name, _) => self.binding(*name)?,
+            _ => return None,
+        };
+        match binding {
+            Binding::Slot(slot) => {
+                let inline = self.inline_of(slot)?.clone();
+                Some((inline, *self.own_inlines.get(&slot)?))
+            }
+            Binding::Import(import) => {
+                let inline = import.export.inline.as_ref().filter(|inline| !import.export.mutable && inline.slots().next().is_none())?.clone();
+                Some((inline, Some(import.variable(mc, import.export.slot)?)))
+            }
+        }
     }
 
     /// Computes the transitive closure of macros and referenced bindings reachable from outside this module.
@@ -2700,6 +2800,40 @@ impl<'gc> ModuleBuilder<'gc> {
             }
         }
         reached
+    }
+
+    /// Keeps the templates of the variables that exported templates call, directly or through other kept templates. One that is not
+    /// exported goes in `hidden`. Returns the export names of the exported ones, by slot. See [`Interface::at_slot`].
+    fn keep_templates(&self, mc: &Mutation<'gc>, exports: &HashMap<Box<str>, Export>, hidden: &mut HashMap<u32, (Box<str>, Export)>) -> HashMap<u32, Box<str>> {
+        let mut exported: HashMap<u32, &Box<str>> = HashMap::default();
+        for (name, export) in exports {
+            if export.inline.is_some() && export.transformer.is_none() && !export.for_syntax {
+                exported.entry(export.slot).or_insert(name);
+            }
+        }
+        let mut todo: Vec<u32> = Vec::new();
+        for export in exports.values().chain(hidden.values().map(|(_, export)| export)) {
+            todo.extend(export.inline.iter().flat_map(Inline::slots));
+        }
+        let mut named = HashMap::default();
+        let mut seen = HashSet::default();
+        while let Some(slot) = todo.pop() {
+            if !seen.insert(slot) {
+                continue;
+            }
+            if let Some(&name) = exported.get(&slot) {
+                named.insert(slot, name.clone());
+                continue;
+            }
+            if hidden.contains_key(&slot) {
+                continue;
+            }
+            let export = self.variable(slot);
+            let Some(inline) = &export.inline else { continue };
+            todo.extend(inline.slots());
+            hidden.insert(slot, (self.text(mc, slot).into(), export));
+        }
+        named
     }
 
     /// Builds an [`Export`] for `slot` (leaving `core` as `None`).
@@ -2813,7 +2947,8 @@ impl<'gc> ModuleBuilder<'gc> {
             };
             hidden.insert(slot, (self.text(mc, slot).into(), export));
         }
-        ragwort_vm_core::module::set_interface(mc, module, Interface { exports, locals, forwards, hidden })?;
+        let named = self.keep_templates(mc, &exports, &mut hidden);
+        ragwort_vm_core::module::set_interface(mc, module, Interface { exports, locals, forwards, hidden, named })?;
         Ok(module)
     }
 }

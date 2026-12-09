@@ -292,15 +292,15 @@ fn a_lambda_that_receives_values_takes_them_in_place() {
 fn a_checked_constructor_call_tests_its_fields_in_place() {
     let mut arena = arena();
     // Predicates are tested where the constructor is called, with no call of a procedure: a combinator, a `lambda` with a
-    // variable of its own, and the predicate of a field that a subtype inherits.
+    // variable of its own, and the predicate of a field that a subtype inherits. The constructor calls each predicate, and the
+    // call of the constructor and the calls of the predicates in its expansion are inlined.
     let text = "(struct item ([id (or/c string? integer?)] [size (lambda (v) (let ((limit 100)) (if (integer? v) (< v limit) #f)))]))
                 (struct special item ([extra symbol?]))
                 (define (f a b c) (special a b c))";
     let ops = closure_ops(&mut arena, "checked", text);
     let call = ops.lines().last().unwrap();
     assert_eq!((count(call, "Call"), count(call, "StructFieldCheck"), count(call, "MakeStruct")), (0, 0, 1), "{call}");
-    // The tests are copied to every call only up to the size that any procedure is copied at. A call of a constructor with more
-    // to test is a call of the one procedure that tests.
+    // The calls in one expansion copy at most as much as one template holds. Past that, a predicate is called.
     let text = "(struct item ([id (or/c string? (and/c integer? positive?))]
                               [size (lambda (v) (let ((limit 100)) (and (integer? v) (< v limit))))]
                               [tag (not/c (or/c string? null?))]
@@ -308,7 +308,7 @@ fn a_checked_constructor_call_tests_its_fields_in_place() {
                 (define (f a b c d) (item a b c d))";
     let ops = closure_ops(&mut arena, "large", text);
     let call = ops.lines().last().unwrap();
-    assert_eq!((count(call, "TailCall"), count(call, "MakeStruct"), count(call, "BranchCore1")), (1, 0, 0), "{call}");
+    assert_eq!((count(call, "Call"), count(call, "MakeStruct")), (1, 1), "{call}");
     // An assignment `(set! q.y v)` is one instruction. On a struct whose type the compiler knows, it is a plain write.
     let text = "(struct point (x (y #:mutable))) (define (f q v) (set! q.y v)) (define (g v) (let ((p (point 1 2))) (set! p.y v) p))";
     let ops = closure_ops(&mut arena, "assigned", text);
@@ -316,6 +316,26 @@ fn a_checked_constructor_call_tests_its_fields_in_place() {
     let (known, unknown) = (closures.next().unwrap(), closures.next().unwrap());
     assert_eq!((count(unknown, "DotSetHinted"), count(unknown, "Jump")), (1, 0), "{unknown}");
     assert_eq!((count(known, "DotSetHinted"), count(known, "StructSet")), (0, 1), "{known}");
+}
+
+/// A constructor of another module calls its field predicates through that module's variables, whose templates the module keeps.
+/// So a call of the constructor tests the fields in place, and so does a call of a subtype's constructor.
+#[test]
+fn a_constructor_of_another_module_tests_its_fields_in_place() {
+    let mut arena = arena();
+    let library = "(provide (struct-out item)) (struct item ([id (lambda (v) (integer? v))] [name (or/c string? symbol?)]))";
+    module_in(&mut arena, "items", &[library]).unwrap().unwrap();
+    let user = "(require items) (struct tagged item ([tag symbol?])) (define (f a b) (item a b)) (define (g a b c) (tagged a b c))";
+    let ops = closure_ops(&mut arena, "item-user", user);
+    // The constructor of `tagged`, `f` and `g`.
+    let made: Vec<&str> = ops.lines().filter(|line| count(line, "MakeStruct") > 0).collect();
+    assert_eq!(made.len(), 3, "{ops}");
+    for call in made {
+        assert_eq!(count(call, "Call"), 0, "{call}");
+    }
+    let run = "(require items) (struct tagged item ([tag symbol?]))
+               (list (item-id (item 1 \"a\")) (guard (e (#t (error-object-message e))) (tagged 1 2 'x)) (guard (e (#t (error-object-message e))) (item 'no 'x)))";
+    assert_eq!(module_in(&mut arena, "item-run", &[run]), Ok(Ok("(1 \"tagged.name: value rejected by field predicate\" \"item.id: value rejected by field predicate\")".into())));
 }
 
 #[test]
@@ -758,10 +778,11 @@ fn calls_of_the_module_s_own_procedures_are_inlined() {
     // Such a form calls a procedure that is assigned.
     let ops = closure_ops(&mut arena, "assigned", &format!("{waiting} (set! sq (lambda (x) x))"));
     assert_eq!((count(&ops, "Eq"), calls(&ops)), (0, 1), "{ops}");
-    // The template of `f` keeps the plain call of `sq`, so a module that requires it inlines `f` and calls `sq`.
+    // The template of `f` keeps the plain call of `sq`, and the module keeps the template of `sq`. A module that requires `f`
+    // inlines both, so `g` returns a constant.
     assert_eq!(module_in(&mut arena, "own", &["(provide f) (define (sq x) (* x x)) (define (f y) (sq y))"]), Ok(Ok("#<void>".into())));
     let user = closure_ops(&mut arena, "own-user", "(require own) (provide g) (define (g) (+ 1 (f 4)))");
-    assert_eq!((count(&user, "Eq"), calls(&user)), (0, 1), "{user}");
+    assert_eq!((count(&user, "Eq"), calls(&user), count(&user, "Mul")), (0, 0, 0), "{user}");
     assert_eq!(module_in(&mut arena, "own-result", &["(require own) (f 4)"]), Ok(Ok("16".into())));
     // A template holds symbols and keywords by name. Each expansion interns the name, which gives the same symbol or keyword.
     let named = "(provide name) (define (name n) (rg/switch n ['zero] ['#:one] [else 'other])) (define (g x) (list (name x) 'k))";
@@ -1684,4 +1705,5 @@ fn programs_read_the_events_of_a_shape_by_position() {
     let (by_key, by_position) = (shaped::BY_KEY.load(Ordering::Relaxed) - key_before, shaped::BY_POSITION.load(Ordering::Relaxed) - position_before);
     assert!(by_key <= 2 && by_position >= 8, "{by_position} reads by position, {by_key} by key");
 }
+
 

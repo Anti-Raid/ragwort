@@ -22,6 +22,7 @@ use super::inline::{expand, plain_call};
 use crate::CompileError;
 use crate::Var;
 use crate::ir::l0::{Callee, Id, L0, Node, Span};
+use crate::ir::Origins;
 
 /// Unfolds each listed call of an import whose template holds local procedures.
 pub fn run(form: &mut Form<'_, '_, '_>) -> Result<(), CompileError> {
@@ -31,7 +32,7 @@ pub fn run(form: &mut Form<'_, '_, '_>) -> Result<(), CompileError> {
         let args = form.tree[args].to_vec();
         let Some(inline) = import.unfolded(form.mc, args.len()) else { continue };
         let expansion = expand(form, call.at, import, inline, args, true)?;
-        inline_lambdas(form.tree, expansion);
+        inline_lambdas(form.tree, Some(form.names), expansion, false);
         form.replace(call.at, expansion);
     }
     Ok(())
@@ -39,8 +40,16 @@ pub fn run(form: &mut Form<'_, '_, '_>) -> Result<(), CompileError> {
 
 /// If `root` is a `let`, puts each lambda that it binds in the place of the lambda's one call in the body, if the body uses the
 /// lambda only there. The lambda's binding is removed. Making a lambda has no effect, so the other bindings are evaluated as before.
-fn inline_lambdas<'id>(tree: &mut L0<'id, '_>, root: Id<'id>) {
+///
+/// With `closures`, it does this only if the body is a lambda: an expansion that makes a closure, as `or/c` does.
+///
+/// With `names`, the body of a lambda that an expansion made moves into that expansion's inlined call (see [`Described::made`](crate::ir::Described::made)).
+/// Without, the lambda's body is put in another lambda, so it stays code of a lambda.
+pub(super) fn inline_lambdas<'id, 'gc>(tree: &mut L0<'id, 'gc>, mut names: Option<&mut Origins<'gc>>, root: Id<'id>, closures: bool) {
     let Node::Let(binds, body) = tree[root] else { return };
+    if closures && !matches!(tree[body], Node::Lambda(_)) {
+        return;
+    }
     let binds = tree[binds].to_vec();
     let mut kept = Vec::with_capacity(binds.len());
     for &(var, init) in &binds {
@@ -53,10 +62,26 @@ fn inline_lambdas<'id>(tree: &mut L0<'id, '_>, root: Id<'id>) {
             kept.push((var, init));
             continue;
         };
+        if let Some(names) = names.as_deref_mut()
+            && let Node::Lambda(fun) = tree[init]
+        {
+            let made = names.get(tree[fun].id).made;
+            if made != 0 {
+                let ids: Vec<Id<'id>> = tree.frame(inner).collect();
+                for id in ids {
+                    let moved = names.sites.within(tree.site(id), made);
+                    tree.set_site(id, moved);
+                }
+            }
+        }
         let params = tree.list(params);
         tree.set(call, Node::Let(params, inner));
     }
-    if kept.len() != binds.len() {
+    if kept.is_empty() {
+        let (node, site) = (tree[body], tree.site(body));
+        tree.set(root, node);
+        tree.set_site(root, site);
+    } else if kept.len() != binds.len() {
         let kept = tree.list(kept);
         tree.set(root, Node::Let(kept, body));
     }

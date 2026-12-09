@@ -24,7 +24,8 @@ use ragwort_types::vector::AnyVector;
 use crate::Var;
 use crate::ir::l0::{Call, Id, L0};
 use crate::ir::{Origins, Supply};
-use crate::module::Unit;
+use crate::hash::HashMap;
+use crate::module::{Import, Unit};
 
 /// The auxiliary passes that a back end asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,9 @@ pub struct Form<'f, 'id, 'gc> {
     pub root: Id<'id>,
     /// The calls that `lower` listed.
     pub calls: &'f [Call<'id, 'gc>],
+    /// The nodes known to hold an import's procedure: the reads of constant imports that `lower` listed, and the copies and reads
+    /// that expansions make. An expansion's call of one is expanded too. See [`inline`].
+    pub known: HashMap<Id<'id>, Import<'gc>>,
     pub names: &'f mut Origins<'gc>,
     /// Hands out the variables that expansions bind.
     pub supply: &'f mut Supply,

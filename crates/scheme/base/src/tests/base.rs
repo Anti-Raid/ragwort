@@ -2798,8 +2798,10 @@ fn switches_keep_their_place_in_call_traces() {
     let waiting = "(define (runner co) (+ 1 (co/resume co))) (define (outer co) (+ 1 (runner co)))";
     assert_eq!(eval(&format!("{names} {waiting} (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body runner outer #f)");
     assert_eq!(eval(&format!("{names} {waiting} (define (late) (co/yield 1) (+ 1 (error \"late\"))) (define co (make-coroutine late)) (co/resume co) (guard (e (#t (names e))) (outer co))")), "(late runner outer #f)");
-    // A resume in tail position leaves no entry, as a call in tail position leaves none.
-    assert_eq!(eval(&format!("{names} (define (runner co) (co/resume co)) (define (outer co) (+ 1 (runner co))) (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body outer #f)");
+    // A resume in tail position leaves no entry, as a call in tail position leaves none. `runner` is called from a vector, so it is
+    // not inlined.
+    let tail = "(define (runner co) (co/resume co)) (define runners (vector runner)) (define (outer co) (+ 1 ((vector-ref runners 0) co)))";
+    assert_eq!(eval(&format!("{names} {tail} (guard (e (#t (names e))) (outer (make-coroutine body)))")), "(body outer #f)");
     // `co/try-resume` returns the condition with the trace it had where it was raised. That holds too when the resume itself fails.
     let tried = "(define (try co) (call-with-values (lambda () (co/try-resume co)) (lambda (ok e) (list ok (names e))))) (define (outer co) (cons 'x (try co)))";
     // The top-level forms call `outer` in tail position, so each trace ends in the gap that marks it. `co/try-resume` is a
@@ -3905,8 +3907,9 @@ fn errors_record_the_calls_in_progress() {
     // Each entry is `(name file line)`: the line is that of the call or operation in progress in the procedure, and the file is `#f` for source without a name. A call in tail position leaves no entry.
     assert_eq!(traced("(error-object-traceback (guard (e (#t e)) (car 1)))".into()), Ok(Ok("((#f #f 1))".into())));
     let lines = "(define (inner x)\n  (car x))\n\n(define (outer x)\n  (+ 1 (inner x)))\n(guard (e (#t (error-object-traceback e)))\n  (outer 5))";
-    // `outer` is inlined into the guard's body. A template keeps lines by file name, and this source has none, so its entry has the line of the call.
-    assert_eq!(traced(lines.into()), Ok(Ok("((inner #f 2) (outer #f 7) (#f #f 7))".into())));
+    // `outer` is inlined into the guard's body, and `inner` into its expansion. A template keeps lines by file name, and this source
+    // has none, so their entries have the line of the call.
+    assert_eq!(traced(lines.into()), Ok(Ok("((inner #f 7) (outer #f 7) (#f #f 7))".into())));
     assert_eq!(traced(format!("(define (inner x) (car x)) (define (outer x) (inner x)) {names} (outer 5))")), Ok(Ok("(inner outer #f)".into())));
     // A guard that matches no clause raises the condition again, which keeps the trace of where it was first raised.
     let again = "(define (inner x) (car x)) (define (outer x) (+ 1 (inner x)))";
@@ -4056,8 +4059,8 @@ fn a_host_matches_on_what_was_raised() {
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "uncaught: plain");
     });
     reported("(define (f x) (+ 1 (car x))) (define (g x) (+ 1 (f x))) (+ 1 (g 5))", |mc, report| {
-        // `g` is inlined into the top level. Its template keeps the call of `f`.
-        assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: car: wrong type of argument: 5\n  in f\n  in g [inlined]");
+        // `g` is inlined into the top level. Its template keeps the call of `f`, which the expansion inlines too.
+        assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: car: wrong type of argument: 5\n  in f [inlined]\n  in g [inlined]");
     });
 }
 

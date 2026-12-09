@@ -273,8 +273,6 @@ pub struct Expander<'a, 'gc> {
     pub(crate) defining: Option<u32>,
     /// The local variables bound to the name of a value's kind, as by `(let ((kind (type-of x))) ...)`. See [`Expander::names_kind`].
     kinds: HashSet<Var>,
-    /// The slots of the definitions that [`Expander::hidden_predicate`] made. No code names them, so nothing assigns them.
-    pub(crate) hidden_predicates: HashSet<u32>,
     /// The names that the module requires only `for-syntax`, as the bits of their symbols. Run-time code can't use them.
     for_syntax: HashSet<u64>,
     /// The names that [`Expander::check_kind_names`] looks for.
@@ -366,7 +364,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             compares: [Named::new(mc, symbols, "eq?"), Named::new(mc, symbols, "eqv?"), Named::new(mc, symbols, "equal?")],
             members: [Named::new(mc, symbols, "memq"), Named::new(mc, symbols, "memv"), Named::new(mc, symbols, "member")],
         };
-        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), hidden_predicates: HashSet::new(), for_syntax: HashSet::new(), kind_names })
+        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), for_syntax: HashSet::new(), kind_names })
     }
 
     /// Returns the module's builder, which other front ends use to add to the same module.
@@ -448,20 +446,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(())
     }
 
-    /// Returns the name to use for the field predicate `check`. A predicate that is an expression, such as a `lambda`, becomes a
-    /// definition of its own before the struct's form, and its name is returned. So the predicate is compiled as any procedure of the
-    /// module is, and the compiler can test a value in place where the constructor is called. An identifier is returned as it is.
+    /// Returns the name to use for the field predicate `check`. The predicate becomes a definition of its own before the struct's
+    /// form, and its name is returned. So the expression runs once, and the predicate gets a template as any procedure that a
+    /// definition defines. The constructor calls it through the name, which no program can assign.
     fn hidden_predicate(&mut self, check: Stx, first: u32, out: &mut Vec<Top>) -> Result<Stx, ExpandError> {
-        if self.is_id(check) {
-            return Ok(check);
-        }
         let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, check))?;
         // A scope of its own keeps the name apart from every other one.
         let scope = self.engine.tree.scopes.fresh()?;
         let name = self.introduce("%field-predicate", check)?;
         let name = self.engine.tree.with(name, scope, Op::Add)?;
         let slot = self.define_top(name, index)?;
-        self.hidden_predicates.insert(slot);
+        self.engine.module.fix(slot);
         out.push(Top(TopForm::Define(slot, check)));
         Ok(name)
     }
