@@ -188,15 +188,15 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if !self.out[parts].iter().all(|&part| self.copyable(part)) {
             return;
         }
-        let mut nodes = Vec::with_capacity(self.out[parts].len());
-        for &part in &self.out[parts] {
-            nodes.push(self.out[part]);
-        }
-        match (prim, nodes.as_slice()) {
+        match (prim, &self.out[parts]) {
             (Prim::Core(CoreIntrinsic::Cons), &[head, tail]) => {
-                self.known_pairs.insert(var, [head, tail]);
+                self.known_pairs.insert(var, [self.out[head], self.out[tail]]);
             }
-            (Prim::Intrinsic(intrinsic), _) if intrinsic.def().constructs() => {
+            (Prim::Intrinsic(intrinsic), parts) if intrinsic.def().constructs() => {
+                let mut nodes = Vec::with_capacity(parts.len());
+                for &part in parts {
+                    nodes.push(self.out[part]);
+                }
                 self.known_made.insert(var, (Callee::Intrinsic(intrinsic), nodes));
             }
             _ => {}

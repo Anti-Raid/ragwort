@@ -70,6 +70,7 @@ pub(crate) fn snapshot<'id, 'gc>(mc: &Mutation<'gc>, tree: &L2<'id, 'gc>, fun: F
         inline: Inline { origin: origin_of(mc, at), ..Inline::default() },
         nodes: Vec::new(),
         lines: Vec::new(),
+        lists: Lists::default(),
         numbered: HashSet::default(),
         loads: HashMap::default(),
         aliases: HashMap::default(),
@@ -95,12 +96,18 @@ pub(crate) fn snapshot<'id, 'gc>(mc: &Mutation<'gc>, tree: &L2<'id, 'gc>, fun: F
     if made.locals.keys().any(|var| !made.bound.contains(var)) {
         return None;
     }
-    let Made { recorder, mut inline, nodes, lines, locals, constants, mut slots, .. } = made;
+    let Made { recorder, mut inline, nodes, lines, lists, locals, constants, mut slots, .. } = made;
     let (frames, whole) = recorder.finish();
     slots.sort_unstable();
     slots.dedup();
     inline.nodes = nodes.into();
     inline.lines = lines.into();
+    inline.ids = lists.ids.into();
+    inline.binds = lists.binds.into();
+    inline.groups = lists.groups.into();
+    inline.vars = lists.vars.into();
+    inline.functions = lists.functions.into();
+    inline.clauses = lists.clauses.into();
     inline.locals = locals.len() as u32;
     inline.pool = vec![0; constants.len()].into();
     inline.frames = frames;
@@ -118,10 +125,11 @@ struct Made<'t, 'id, 'gc> {
     tree: &'t L2<'id, 'gc>,
     unit: &'t Unit<'t, 'gc>,
     recorder: Recorder<'t, 'gc>,
-    /// The template's lists and functions as they are filled in.
+    /// The template's origin. Its other fields are filled in at the end.
     inline: Inline,
     nodes: Vec<Stored>,
     lines: Vec<Line>,
+    lists: Lists,
     numbered: HashSet<u32>,
     /// The nodes to fill in, by number.
     todo: Vec<(u32, Id<'id>)>,
@@ -136,6 +144,17 @@ struct Made<'t, 'id, 'gc> {
     loads: HashMap<Var, (u32, Id<'id>, usize)>,
     /// The callees of the fallback calls of guarded integrations, which the template reads as the module variable itself.
     aliases: HashMap<Var, u32>,
+}
+
+/// The lists of a template as [`snapshot`] fills them in.
+#[derive(Default)]
+struct Lists {
+    ids: Vec<u32>,
+    binds: Vec<StoredBind>,
+    groups: Vec<(u32, u32)>,
+    vars: Vec<u32>,
+    functions: Vec<StoredFunction>,
+    clauses: Vec<StoredClause>,
 }
 
 impl<'id, 'gc> Made<'_, 'id, 'gc> {
@@ -153,19 +172,18 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
 
     /// Numbers the nodes `ids` and returns their range in the template's ID list.
     fn numbers(&mut self, ids: &[Id<'id>]) -> Option<Range> {
-        let mut numbers = Vec::with_capacity(ids.len());
+        let start = self.lists.ids.len();
         for &id in ids {
-            numbers.push(self.number(id)?);
+            let number = self.number(id)?;
+            self.lists.ids.push(number);
         }
-        Some(push(&mut self.inline.ids, numbers))
+        Some(range(start, self.lists.ids.len()))
     }
 
     /// Numbers function `fun` and schedules its clauses.
     fn function(&mut self, fun: Fun<'id>) -> Option<u32> {
-        let number = self.inline.functions.len() as u32;
-        let mut functions = std::mem::take(&mut self.inline.functions).into_vec();
-        functions.push(StoredFunction { clauses: Range::default() });
-        self.inline.functions = functions.into();
+        let number = self.lists.functions.len() as u32;
+        self.lists.functions.push(StoredFunction { clauses: Range::default() });
         self.functions.push((number, fun));
         Some(number)
     }
@@ -198,14 +216,15 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
     /// Fills in the clauses of function `number`, which is `fun`. A clause of the procedure itself that does not fit gets no body.
     fn clauses(&mut self, number: u32, fun: Fun<'id>) -> Option<()> {
         let tree = self.tree;
-        let mut clauses = Vec::with_capacity(tree[tree[fun].clauses].len());
+        let start = self.lists.clauses.len();
         let mut room = MAX_STORED;
         for clause in &tree[tree[fun].clauses] {
-            let mut params = Vec::with_capacity(tree[clause.params].len());
+            let first = self.lists.vars.len();
             for &param in &tree[clause.params] {
-                params.push(self.binder(param)?);
+                let local = self.binder(param)?;
+                self.lists.vars.push(local);
             }
-            let params = push(&mut self.inline.vars, params);
+            let params = range(first, self.lists.vars.len());
             let rest = match clause.rest {
                 Some(rest) => Some(self.binder(rest)?),
                 None => None,
@@ -222,12 +241,10 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
                 room = room.saturating_sub(size);
                 self.number(clause.body)?
             };
-            clauses.push(StoredClause { optional: clause.optional, params, rest, body });
+            self.lists.clauses.push(StoredClause { optional: clause.optional, params, rest, body });
         }
-        let range = push(&mut self.inline.clauses, clauses);
-        let mut functions = std::mem::take(&mut self.inline.functions).into_vec();
-        functions[number as usize].clauses = range;
-        self.inline.functions = functions.into();
+        let clauses = range(start, self.lists.clauses.len());
+        self.lists.functions[number as usize].clauses = clauses;
         Some(())
     }
 
@@ -279,7 +296,7 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
             }
             Node::Outside(guards, call) => Stored::Outside(guards, self.number(call)?),
             Node::Let(binds, body) => {
-                let mut stored = Vec::with_capacity(tree[binds].len());
+                let start = self.lists.binds.len();
                 for (index, &bind) in tree[binds].iter().enumerate() {
                     // A `let` is filled in before the code in its scope.
                     if let Bind::Val(var, init) = bind
@@ -287,18 +304,20 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
                     {
                         self.loads.insert(var, (slot, id, index));
                     }
-                    stored.push(match bind {
+                    let stored = match bind {
                         Bind::Val(var, init) => StoredBind::Val(self.binder(var)?, self.number(init)?),
                         Bind::Fix(group) => {
-                            let mut members = Vec::with_capacity(tree[group].len());
+                            let first = self.lists.groups.len();
                             for &(var, fun) in &tree[group] {
-                                members.push((self.binder(var)?, self.function(fun)?));
+                                let member = (self.binder(var)?, self.function(fun)?);
+                                self.lists.groups.push(member);
                             }
-                            StoredBind::Fix(push(&mut self.inline.groups, members))
+                            StoredBind::Fix(range(first, self.lists.groups.len()))
                         }
-                    });
+                    };
+                    self.lists.binds.push(stored);
                 }
-                let binds = push(&mut self.inline.binds, stored);
+                let binds = range(start, self.lists.binds.len());
                 Stored::Let(binds, self.number(body)?)
             }
             Node::Set(var, value) => Stored::Set(self.local(var), self.number(value)?),
@@ -344,13 +363,9 @@ impl<'id> Made<'_, 'id, '_> {
     }
 }
 
-/// Appends `items` to the list `list` and returns their range.
-fn push<T: Clone>(list: &mut Box<[T]>, items: Vec<T>) -> Range {
-    let mut all = std::mem::take(list).into_vec();
-    let range = Range { start: all.len() as u32, len: items.len() as u32 };
-    all.extend(items);
-    *list = all.into();
-    range
+/// Returns the range of a list's items from `start` to `end`.
+fn range(start: usize, end: usize) -> Range {
+    Range { start: start as u32, len: (end - start) as u32 }
 }
 
 /// Where a template comes from, which says how its reads of module variables are built.
@@ -419,8 +434,7 @@ pub(crate) fn expand<'s, 'gc>(copy: &mut Copy<'_, 's, 'gc>, inline: &Inline, cou
             },
             Stored::If(test, then, other) => Node::If(get(&built, test), get(&built, then), get(&built, other)),
             Stored::Switch(index, arms, other) => {
-                let arms: Vec<Id<'s>> = inline.ids[arms.indices()].iter().map(|&arm| get(&built, arm)).collect();
-                let arms = copy.src.list(arms);
+                let arms = copy.src.list(inline.ids[arms.indices()].iter().map(|&arm| get(&built, arm)));
                 Node::Switch(get(&built, index), arms, get(&built, other))
             }
             Stored::Seq(first, second) => Node::Seq(get(&built, first), get(&built, second)),
@@ -446,19 +460,12 @@ pub(crate) fn expand<'s, 'gc>(copy: &mut Copy<'_, 's, 'gc>, inline: &Inline, cou
             }
             Stored::Set(local, value) => Node::Set(locals[local as usize], get(&built, value)),
             Stored::App(callee, args) => {
-                let args: Vec<Id<'s>> = inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)).collect();
-                let args = copy.src.list(args);
+                let args = copy.src.list(inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)));
                 Node::App(get(&built, callee), args)
             }
             Stored::Lambda(function) => Node::Lambda(function_of(copy, inline, function, &locals, &built, &mut made)),
-            Stored::Intrinsic(prim, args) => {
-                let args: Vec<Id<'s>> = inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)).collect();
-                Node::Intrinsic(prim, copy.src.list(args))
-            }
-            Stored::ApplyIntrinsic(prim, args) => {
-                let args: Vec<Id<'s>> = inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)).collect();
-                Node::ApplyIntrinsic(prim, copy.src.list(args))
-            }
+            Stored::Intrinsic(prim, args) => Node::Intrinsic(prim, copy.src.list(inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)))),
+            Stored::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, copy.src.list(inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)))),
         };
         built[number as usize] = Some(copy.src.add(node));
     }
@@ -468,10 +475,10 @@ pub(crate) fn expand<'s, 'gc>(copy: &mut Copy<'_, 's, 'gc>, inline: &Inline, cou
         }
     }
     copy.src.at(call);
-    let params: Vec<Var> = inline.vars[clause.params.indices()].iter().map(|&local| locals[local as usize]).collect();
+    let params = copy.src.list(inline.vars[clause.params.indices()].iter().map(|&local| locals[local as usize]));
     let rest = clause.rest.map(|local| locals[local as usize]);
     let body = built[clause.body as usize].expect("the body is copied");
-    Ok(Some(Clause { optional: clause.optional, params: copy.src.list(params), rest, body }))
+    Ok(Some(Clause { optional: clause.optional, params, rest, body }))
 }
 
 /// Returns the copy of template node `node`.
@@ -584,8 +591,7 @@ fn function_of<'s, 'gc>(copy: &mut Copy<'_, 's, 'gc>, inline: &Inline, function:
     let range = inline.functions[function as usize].clauses;
     let mut clauses = Vec::with_capacity(range.len as usize);
     for clause in &inline.clauses[range.indices()] {
-        let params: Vec<Var> = inline.vars[clause.params.indices()].iter().map(|&local| locals[local as usize]).collect();
-        let params = copy.src.list(params);
+        let params = copy.src.list(inline.vars[clause.params.indices()].iter().map(|&local| locals[local as usize]));
         let rest = clause.rest.map(|local| locals[local as usize]);
         let body = built[clause.body as usize].expect("a function's bodies are copied first");
         clauses.push(Clause { optional: clause.optional, params, rest, body });

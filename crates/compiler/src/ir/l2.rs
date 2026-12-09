@@ -168,6 +168,12 @@ impl<'id, 'gc> L2<'id, 'gc> {
 
     /// Returns whether evaluating `id` cannot fault or cause side effects.
     pub(crate) fn is_pure(&self, mc: &Mutation<'gc>, id: Id<'id>) -> bool {
+        // Most nodes asked about are leaves; they need no work list.
+        match self[id] {
+            Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::Intrinsic(Prim::Slot(SlotOp::Load, _), _) => return true,
+            Node::Set(..) | Node::App(..) | Node::Outside(..) | Node::ApplyIntrinsic(..) => return false,
+            _ => {}
+        }
         let mut todo = vec![id];
         while let Some(id) = todo.pop() {
             let args = match self[id] {

@@ -221,10 +221,25 @@ fn letrec_and_tail_calls() {
     );
 }
 
-/// Builds `(lambda (a) (+ (+ a x) (+ (+ a a) (+ x x))))` with `x` as variable 0. The body exceeds
-/// the multi-use inlining budget.
+/// Builds `(lambda (a) (+ (+ a x) (+ (+ a a) (+ x x))))` with `x` as variable 0.
 fn big<'gc>(a: u32) -> Core<'gc> {
-    lambda(&[a], None, add(add(var(a), var(0)), add(add(var(a), var(a)), add(var(0), var(0)))))
+    lambda(&[a], None, big_sum(a))
+}
+
+/// Returns `(+ (+ a x) (+ (+ a a) (+ x x)))`, which is `3a + 3x`, with `x` as variable 0.
+fn big_sum<'gc>(a: u32) -> Core<'gc> {
+    add(add(var(a), var(0)), add(add(var(a), var(a)), add(var(0), var(0))))
+}
+
+/// Builds a lambda of `a` whose body is [`huge_sum`]. Its calls are too big to integrate.
+fn huge<'gc>(a: u32) -> Core<'gc> {
+    lambda(&[a], None, huge_sum(a))
+}
+
+/// Adds eight copies of [`big_sum`], which is `24a + 24x`.
+fn huge_sum<'gc>(a: u32) -> Core<'gc> {
+    let quarter = add(add(big_sum(a), big_sum(a)), add(big_sum(a), big_sum(a)));
+    add(quarter, add(add(big_sum(a), big_sum(a)), add(big_sum(a), big_sum(a))))
 }
 
 #[test]
@@ -238,7 +253,8 @@ fn lambdas_only_called_in_tail_position_are_jumps() {
                 app(var(9), vec![q(argument)])
             }
             let all = add(prim(CoreIntrinsic::Mul, vec![call(0), q(1_000_000)]), add(prim(CoreIntrinsic::Mul, vec![call(1), q(1000)]), call(2)));
-            let thunk = compile(mc, None, &letrec(vec![(9, lambda(&[0], None, body(mc)))], all)).unwrap();
+            // `f` assigns itself, so its calls are not integrated and its joins stay in its own code.
+            let thunk = compile(mc, None, &letrec(vec![(9, lambda(&[0], None, body(mc)))], seq(11, set(9, var(9)), all))).unwrap();
             let ops = all_ops(mc, thunk);
             let made = ops.iter().filter(|op| matches!(op, Op::NewClosure { .. })).count();
             assert_eq!(made, closures, "{name}: {ops:?}");
@@ -281,7 +297,7 @@ fn lambdas_only_called_in_tail_position_are_jumps() {
         0,
     );
     // Calls in separate arguments have different return destinations.
-    check("in two arguments", |_| let_(vec![(1, big(2))], add(app(var(1), vec![q(1)]), app(var(1), vec![q(2)]))), 9_015_021, 1);
+    check("in two arguments", |_| let_(vec![(1, huge(2))], add(app(var(1), vec![q(1)]), app(var(1), vec![q(2)]))), 72_120_168, 1);
     // `(let ((k big)) (let ((g (lambda (z) (if (eq? z c) (k 1) (k 2)))) (h 0)) (set! h g) (+ (h 0)
     // (* 10 (h 1)))))`: `k` can be placed as a join inside `g`. `g` then captures the variables that `k` uses, instead of `k` itself.
     fn inside<'gc>(k: Core<'gc>, c: Core<'gc>) -> Core<'gc> {
@@ -297,16 +313,18 @@ fn lambdas_only_called_in_tail_position_are_jumps() {
     check(
         "not in a lambda that'd capture more",
         |_| {
-            let k = lambda(&[2], None, add(add(add(var(2), var(0)), add(var(2), var(2))), add(add(var(0), var(0)), var(5))));
+            // `k` is too big to integrate: `24a + 24x + w`.
+            let k = lambda(&[2], None, add(huge_sum(2), var(5)));
             let_(vec![(5, add(var(0), q(1)))], inside(k, q(0)))
         },
-        74_118_162,
+        515_791_065,
         2,
     );
     // Keep a closure when the lambda escapes or lacks a common tail context.
     // `(let ((y 0)) (set! y k) (y 2))`.
     check("escaping", |_| branches(big(2), let_(vec![(3, q(0))], seq(10, set(3, var(1)), app(var(3), vec![q(2)])))), 3_009_012, 1);
-    check("not in tail position", |_| branches(big(2), add(q(1), app(var(1), vec![q(2)]))), 3_009_013, 1);
+    // `k` is too big to integrate: `24a + 24x`.
+    check("not in tail position", |_| branches(huge(2), add(q(1), app(var(1), vec![q(2)]))), 24_072_097, 1);
 }
 
 #[test]
@@ -348,7 +366,9 @@ fn letrec_groups_only_called_in_tail_position_are_jumps() {
             let lp = lambda(&[2, 3], None, when(eq(var(2), q(0)), add(var(3), var(0)), app(var(1), vec![add(var(2), q(-1)), add(var(3), var(2))])));
             let started = letrec(vec![(1, lp)], when(eq(var(0), q(1)), app(var(1), vec![q(10), q(0)]), app(var(1), vec![q(3), q(0)])));
             let f = lambda(&[0], None, add(q(100), started));
-            letrec(vec![(9, f)], add(prim(CoreIntrinsic::Mul, vec![app(var(9), vec![q(1)]), q(1000)]), app(var(9), vec![q(0)])))
+            // `f` assigns itself, so its calls are not integrated.
+            let calls = add(prim(CoreIntrinsic::Mul, vec![app(var(9), vec![q(1)]), q(1000)]), app(var(9), vec![q(0)]));
+            letrec(vec![(9, f)], seq(11, set(9, var(9)), calls))
         },
         156_106,
         0,

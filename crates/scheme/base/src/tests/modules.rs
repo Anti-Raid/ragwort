@@ -68,6 +68,23 @@ fn modules_require_what_other_modules_provide() {
 }
 
 #[test]
+fn calls_of_wrappers_of_another_module_run_operands_in_order() {
+    // A call of a procedure that is one operation becomes that operation. The operands still run once each and in order, even
+    // where the operation reads them in another order, twice, or not at all.
+    let mut arena = arena();
+    let lib = "(provide swap twice-of second)
+               (define (swap a b) (rg/intr cons b a))
+               (define (twice-of a) (rg/intr cons a a))
+               (define (second a b) (rg/intr car b))";
+    module_in(&mut arena, "wrappers", lib).unwrap().unwrap();
+    let main = "(require wrappers)
+                (define trail '())
+                (define (note x) (set! trail (cons x trail)) x)
+                (list (swap (note 1) (note 2)) (swap 3 4) (twice-of (note 5)) (second (note '(6)) (note '(7))) (reverse trail))";
+    assert_eq!(module_in(&mut arena, "main", main).unwrap().unwrap(), "((2 . 1) (4 . 3) (5 . 5) 7 (1 2 5 (6) (7)))");
+}
+
+#[test]
 fn modules_mistakes_point_at_themselves() {
     let mut arena = with_lib();
     fn error(arena: &mut Arena, text: &str) -> (ExpandErrorKind, String) {

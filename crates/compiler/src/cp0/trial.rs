@@ -1,6 +1,6 @@
 //! Trials: integrating a procedure's template at a call, and throwing the result away if it grows too big.
 //!
-//! A trial starts when cp0 integrates a template. It ends when the expansion is built. While a trial is open, every change to cp0's
+//! A trial starts when cp0 integrates a template or a local procedure. It ends when the expansion is built. While a trial is open, every change to cp0's
 //! maps is logged. If the trial goes over a limit, cp0 aborts it at once, as Chez does:
 //! - the task stack and cp0's stacks go back to their lengths at the start;
 //! - the logs are undone, newest first;
@@ -15,13 +15,13 @@
 use std::hash::Hash;
 use std::ops::Deref;
 
-use ragwort_front::template::{Inline, Placer};
+use ragwort_front::template::{Constant, Inline, Placer, Stored};
 use ragwort_types::gc::Value;
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
-use ragwort_vm_core::CoreIntrinsic;
+use ragwort_vm_core::{CoreIntrinsic, Request};
 
-use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, Source, Task, Trial, Who, count_uses};
+use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, Source, Task, Trial, Who, chosen, count_uses};
 use crate::hash::{HashMap, HashSet};
 use crate::ir::l2::{Bind, Clause, Id, L2, Node, Span};
 use crate::template::{self as templates, Origin};
@@ -80,28 +80,30 @@ fn decided<'s, 'gc>(tree: &L2<'s, 'gc>, test: Id<'s>, known: &HashMap<Var, Shape
 
 /// Returns whether the code at `body` reads each of `heavy` once, in their order, before it does anything that another operand's
 /// evaluation could observe, and not in a branch, a lambda or a guard. An operand of such a parameter can then move to its read: it
-/// is evaluated at the same point relative to the others, and exactly once.
+/// is evaluated at the same point relative to the others, and exactly once. Each read must take one value, as the binding does: an
+/// operand, a test or an assigned value, not a tail position, a statement or the value of another binding.
 fn linear<'s>(tree: &L2<'s, '_>, body: Id<'s>, heavy: &[Var]) -> bool {
     enum Step<'s> {
-        Node(Id<'s>, bool),
+        /// A node, whether it is in a branch, and whether its place takes one value.
+        Node(Id<'s>, bool, bool),
         /// Code with an effect has run.
         Effect,
     }
     let mut next = 0;
     let mut quiet = true;
-    let mut todo = vec![Step::Node(body, false)];
+    let mut todo = vec![Step::Node(body, false, false)];
     while let Some(step) = todo.pop() {
-        let (id, branch) = match step {
+        let (id, branch, one) = match step {
             Step::Effect => {
                 quiet = false;
                 continue;
             }
-            Step::Node(id, branch) => (id, branch),
+            Step::Node(id, branch, one) => (id, branch, one),
         };
         match tree[id] {
             Node::Ref(var) => {
                 if let Some(index) = heavy.iter().position(|&param| param == var) {
-                    if branch || !quiet || index != next {
+                    if branch || !quiet || !one || index != next {
                         return false;
                     }
                     next += 1;
@@ -113,18 +115,18 @@ fn linear<'s>(tree: &L2<'s, '_>, body: Id<'s>, heavy: &[Var]) -> bool {
                     return false;
                 }
             }
-            Node::If(test, then, other) => todo.extend([Step::Node(other, true), Step::Node(then, true), Step::Effect, Step::Node(test, branch)]),
+            Node::If(test, then, other) => todo.extend([Step::Node(other, true, one), Step::Node(then, true, one), Step::Effect, Step::Node(test, branch, true)]),
             Node::Switch(index, arms, other) => {
-                todo.push(Step::Node(other, true));
-                todo.extend(tree[arms].iter().rev().map(|&arm| Step::Node(arm, true)));
-                todo.extend([Step::Effect, Step::Node(index, branch)]);
+                todo.push(Step::Node(other, true, one));
+                todo.extend(tree[arms].iter().rev().map(|&arm| Step::Node(arm, true, one)));
+                todo.extend([Step::Effect, Step::Node(index, branch, true)]);
             }
-            Node::Seq(first, second) => todo.extend([Step::Node(second, branch), Step::Node(first, branch)]),
+            Node::Seq(first, second) => todo.extend([Step::Node(second, branch, one), Step::Node(first, branch, false)]),
             Node::Let(binds, inner) => {
-                todo.push(Step::Node(inner, branch));
+                todo.push(Step::Node(inner, branch, one));
                 for &bind in tree[binds].iter().rev() {
                     match bind {
-                        Bind::Val(_, init) => todo.push(Step::Node(init, branch)),
+                        Bind::Val(_, init) => todo.push(Step::Node(init, branch, false)),
                         Bind::Fix(group) => {
                             for &(_, fun) in &tree[group] {
                                 for clause in &tree[tree[fun].clauses] {
@@ -141,26 +143,26 @@ fn linear<'s>(tree: &L2<'s, '_>, body: Id<'s>, heavy: &[Var]) -> bool {
                 if heavy.contains(&var) {
                     return false;
                 }
-                todo.extend([Step::Effect, Step::Node(value, branch)]);
+                todo.extend([Step::Effect, Step::Node(value, branch, true)]);
             }
             Node::App(callee, args) => {
                 todo.push(Step::Effect);
-                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch)));
-                todo.push(Step::Node(callee, branch));
+                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
+                todo.push(Step::Node(callee, branch, true));
             }
             Node::Intrinsic(prim, args) => {
                 if !prim.is_discardable() {
                     todo.push(Step::Effect);
                 }
-                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch)));
+                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
             }
             Node::ApplyIntrinsic(_, args) => {
                 todo.push(Step::Effect);
-                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch)));
+                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
             }
             // A guard could catch a fault of an operand that moved into its body.
-            Node::Guard(_, _, body, handler) => todo.extend([Step::Node(handler, true), Step::Effect, Step::Node(body, true)]),
-            Node::Outside(_, call) => todo.extend([Step::Effect, Step::Node(call, branch)]),
+            Node::Guard(_, _, body, handler) => todo.extend([Step::Node(handler, true, one), Step::Effect, Step::Node(body, true, one)]),
+            Node::Outside(_, call) => todo.extend([Step::Effect, Step::Node(call, branch, one)]),
         }
     }
     next == heavy.len()
@@ -364,16 +366,19 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     pub(super) fn integrate(&mut self, source: Source<'gc>, args: Span<'s, Id<'s>>, site: u32, lazy: u64, then: &mut Vec<Task<'s, 'd, 'gc>>) {
         let count = self.src[args].len();
         let lazies = lazy.count_ones() as usize;
-        let mut done = self.last(count - lazies).into_iter();
-        let function = self.pop();
+        let first = self.vals.len() - (count - lazies);
+        let mut done = first;
         let mut operands = Vec::with_capacity(count);
         for (index, &arg) in self.src[args].iter().enumerate() {
             if index < 64 && lazy >> index & 1 == 1 {
                 operands.push(Arg::Lazy(arg));
             } else {
-                operands.push(Arg::Done(done.next().expect("an operand built")));
+                operands.push(Arg::Done(self.vals[done]));
+                done += 1;
             }
         }
+        self.vals.truncate(first);
+        let function = self.pop();
         self.at(site);
         let unit = self.unit;
         let (inline, procedure, origin, guarded, who, name) = match source {
@@ -399,6 +404,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return self.residual(function, operands, site, then);
         }
         self.budget -= 1;
+        if !guarded
+            && inline.is_wrapper()
+            && let Some(made) = self.direct(inline, &operands)
+        {
+            return self.vals.push(made);
+        }
         self.start_trial(who, function, operands.clone(), site);
         let own = matches!(source, Source::Own(_));
         let Some(clause) = self.expand(inline, &operands, origin, procedure, name, own, site) else { return self.abort(then) };
@@ -409,6 +420,138 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             self.open_let(binds, clause.body, then);
         }
         then.push(Task::TrialEnd);
+    }
+
+    /// Integrates a call of a thin wrapper (see [`Inline::wraps`]) without a trial: its one operation takes the operands in place of
+    /// the parameters. Returns `None` where a trial binds an operand to a variable: for a lazy operand, a lambda, an item of the rest
+    /// list that is not a constant or a variable, or one that would run out of order, twice, or not at all. The bound variable matters:
+    /// a lambda bound to one is a known local procedure, and a jump out of a `call/cc` can't leave an operand list.
+    fn direct(&mut self, inline: &Inline, operands: &[Arg<'s, 'd>]) -> Option<Id<'d>> {
+        let clause = *inline.clause(operands.len())?;
+        let params = &inline.vars[clause.params.indices()];
+        if operands.len() < params.len() || operands.len() > params.len() + MAX_REST_INLINE {
+            return None;
+        }
+        let (prim, args) = match inline.nodes[clause.body as usize] {
+            Stored::Intrinsic(Prim::Request(Request::Raise), _) => return None,
+            Stored::Intrinsic(prim, args) => (prim, &inline.ids[args.indices()]),
+            Stored::ApplyIntrinsic(prim, args) => (prim, &inline.ids[args.indices()]),
+            _ => return None,
+        };
+        let spread = matches!(inline.nodes[clause.body as usize], Stored::ApplyIntrinsic(..));
+        let mut done = Vec::with_capacity(operands.len());
+        let mut copyable = true;
+        for (index, &operand) in operands.iter().enumerate() {
+            let Arg::Done(id) = operand else { return None };
+            if matches!(self.out[id], Node::Lambda(_)) {
+                return None;
+            }
+            let quiet = self.copyable(id);
+            if index >= params.len() && !quiet && !self.flat(id) {
+                return None;
+            }
+            copyable &= quiet;
+            done.push(id);
+        }
+        // The operands of an `apply` are the fixed ones, then the rest list's items.
+        let fixed = if spread {
+            let (&last, fixed) = args.split_last()?;
+            if !matches!(inline.nodes[last as usize], Stored::Ref(local) if Some(local) == clause.rest) {
+                return None;
+            }
+            fixed
+        } else {
+            if operands.len() > params.len() {
+                return None;
+            }
+            args
+        };
+        let count = fixed.len() + operands.len() - params.len();
+        if spread && !prim.takes(count) {
+            return None;
+        }
+        // Checks that the operation reads the operands as the call runs them: each once and in order, unless all are copyable.
+        let mut next = 0;
+        for &arg in fixed {
+            match inline.nodes[arg as usize] {
+                Stored::Quote(Constant::Immediate(_)) => {}
+                Stored::Ref(local) => {
+                    let index = params.iter().position(|&param| param == local)?;
+                    if !copyable && index != next {
+                        return None;
+                    }
+                    next = index + 1;
+                }
+                _ => return None,
+            }
+        }
+        if !copyable && next != params.len() {
+            return None;
+        }
+        let mut used = vec![false; params.len()];
+        let mut built = Vec::with_capacity(count);
+        for &arg in fixed {
+            let id = match inline.nodes[arg as usize] {
+                Stored::Quote(Constant::Immediate(immediate)) => self.quote(immediate.value()),
+                Stored::Ref(local) => {
+                    let index = params.iter().position(|&param| param == local)?;
+                    // A tree node has one parent, so a second read gets a copy.
+                    if used[index] {
+                        self.out.add(self.out[done[index]])
+                    } else {
+                        used[index] = true;
+                        done[index]
+                    }
+                }
+                _ => return None,
+            };
+            built.push(id);
+        }
+        built.extend_from_slice(&done[params.len()..]);
+        Some(self.opt_intrinsic(prim, built))
+    }
+
+    /// Returns whether the code at `id` is only intrinsic operations of constants and variables: no call, branch or binding. Such an
+    /// operand can move into an operand list.
+    fn flat(&self, id: Id<'d>) -> bool {
+        self.out.frame(id).all(|node| matches!(self.out[node], Node::Quote(_) | Node::Ref(_) | Node::Intrinsic(Prim::Core(_) | Prim::Intrinsic(_), _)))
+    }
+
+    /// Integrates the call of local procedure `var` with the `count` operands on the value stack. The procedure's optimized clause is
+    /// copied into `src` and optimized again with the operands. A procedure is never integrated inside its own integration.
+    pub(super) fn integrate_local(&mut self, var: Var, count: usize, site: u32, then: &mut Vec<Task<'s, 'd, 'gc>>) {
+        let args = self.last(count);
+        let function = self.pop();
+        let operands: Vec<Arg<'s, 'd>> = args.into_iter().map(Arg::Done).collect();
+        self.at(site);
+        let found = self.local_funs.get(&var).copied().and_then(|fun| Some((fun, chosen(self.out, fun, count)?)));
+        let Some((fun, index)) = found else { return self.plain(function, operands, site, then) };
+        let who = Who::Lambda(self.out[fun].id);
+        if self.budget == 0 || self.trials.iter().any(|trial| trial.who == who) {
+            return self.plain(function, operands, site, then);
+        }
+        self.budget -= 1;
+        self.start_trial(who, function, operands.clone(), site);
+        let clause = self.copy_clause(fun, index);
+        self.inlined_src(self.out[fun].id, clause.body, site);
+        self.prune(clause, &operands);
+        self.count_more(clause.body);
+        let binds = self.bind_operands(clause, operands);
+        self.open_let(binds, clause.body, then);
+        then.push(Task::TrialEnd);
+    }
+
+    /// Builds the call of `function` with the built `operands` as a call that is not integrated.
+    fn plain(&mut self, function: Id<'d>, operands: Vec<Arg<'s, 'd>>, site: u32, then: &mut Vec<Task<'s, 'd, 'gc>>) {
+        self.vals.push(function);
+        let count = operands.len();
+        for operand in operands {
+            then.push(match operand {
+                Arg::Done(id) => Task::Push(id),
+                Arg::Lazy(id) => Task::Expr(id),
+            });
+        }
+        then.extend([Task::At(site), Task::App(count)]);
     }
 
     /// Integrates the template of struct procedure `slot`. It is one operation, so no trial is needed.
@@ -495,21 +638,22 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// rest list is built from the operands left. Each pair of the rest list gets a variable, so `known_pairs` knows the whole list and
     /// an `apply` of it can spread it (see [`Cp0::spread`]).
     fn bind_operands(&mut self, clause: Clause<'s>, operands: Vec<Arg<'s, 'd>>) -> Vec<BindIn<'s, 'd>> {
-        let params = self.src[clause.params].to_vec();
-        let mut binds = Vec::with_capacity(params.len() + 1);
+        let count = self.src[clause.params].len();
+        let mut binds = Vec::with_capacity(count + 1);
         // The parameters whose operands are not constants or variables, if each can move to its read.
         let mut heavy = Vec::new();
-        for (&param, &operand) in params.iter().zip(&operands) {
+        for (&param, &operand) in self.src[clause.params].iter().zip(&operands) {
             if let Arg::Done(id) = operand
                 && !self.copyable(id)
             {
                 heavy.push(param);
             }
         }
-        let rest_quiet = operands.iter().skip(params.len()).all(|&operand| matches!(operand, Arg::Done(id) if self.copyable(id)));
+        let rest_quiet = operands.iter().skip(count).all(|&operand| matches!(operand, Arg::Done(id) if self.copyable(id)));
         let moved = !heavy.is_empty() && rest_quiet && linear(self.src, clause.body, &heavy);
         let mut operands = operands.into_iter();
-        for param in params {
+        for index in 0..count {
+            let param = self.src[clause.params][index];
             let init = match operands.next() {
                 Some(Arg::Done(id)) if moved && heavy.contains(&param) => Init::Moved(id),
                 Some(Arg::Done(id)) => Init::Done(id),
@@ -623,30 +767,24 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Adds the uses of the variables in the code at `root` in `src` to the counts.
     fn count_more(&mut self, root: Id<'s>) {
-        let (mut uses, mut used, mut assigned) = (HashMap::default(), HashSet::default(), HashSet::default());
-        count_uses(self.src, root, &mut uses, &mut used, &mut assigned);
-        for (var, stats) in uses {
+        let mut counts = std::mem::take(&mut self.counts);
+        count_uses(self.src, root, &mut counts, &mut self.kept_calls);
+        for (var, stats) in counts.uses.drain() {
             let entry = self.uses.or_default(var);
             entry.total += stats.total;
             entry.valid_calls += stats.valid_calls;
+            entry.kept |= stats.kept;
             if stats.valid_calls > 0 {
                 entry.call_arity = stats.call_arity;
             }
         }
-        for var in used {
+        for var in counts.used.drain() {
             self.used.insert(var);
         }
-        for var in assigned {
+        for var in counts.assigned.drain() {
             self.assigned.insert(var);
         }
-    }
-
-    /// Adds `bind` to the bindings of `let` frame `frame`, logging it if the frame is outside the innermost trial.
-    pub(super) fn keep(&mut self, frame: usize, bind: Bind<'d>) {
-        if self.trials.last().is_some_and(|trial| frame < trial.lets) {
-            self.kept_log.push(KeptUndo::Truncate(frame, self.lets[frame].kept.len()));
-        }
-        self.lets[frame].kept.push(bind);
+        self.counts = counts;
     }
 
     fn start_trial(&mut self, who: Who, function: Id<'d>, args: Vec<Arg<'s, 'd>>, site: u32) {
@@ -663,7 +801,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             vals: self.vals.len(),
             arms: self.arms.len(),
             lets: self.lets.len(),
-            small_bodies: self.small_bodies.len(),
             learned: self.learned.len(),
             hidden: self.hidden.len(),
             operands: self.operands.len(),
@@ -674,7 +811,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             sites: self.names.sites.mark(),
             next_var: self.supply.next_var,
             slot_derived: self.slot_derived.clone(),
-            inline_depth: self.inline_depth,
             rule_depth: self.rule_depth,
             rule_budget: self.rule_budget,
             out: self.out.nodes().len(),
@@ -726,10 +862,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.rewind_logs(&trial.logs);
         while self.kept_log.len() > trial.kept {
             let Some(undo) = self.kept_log.pop() else { break };
-            match undo {
-                KeptUndo::Truncate(frame, len) => self.lets[frame].kept.truncate(len),
-                KeptUndo::Restore(frame, kept) => self.lets[frame].kept = kept,
-            }
+            let KeptUndo::Restore(frame, kept) = undo;
+            self.lets[frame].kept = kept;
         }
         while self.src_sites.len() > trial.src_sites {
             let Some((id, site)) = self.src_sites.pop() else { break };
@@ -742,7 +876,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.vals.truncate(trial.vals);
         self.arms.truncate(trial.arms);
         self.lets.truncate(trial.lets);
-        self.small_bodies.truncate(trial.small_bodies);
         self.learned.truncate(trial.learned);
         self.hidden.truncate(trial.hidden);
         self.operands.truncate(trial.operands);
@@ -750,7 +883,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         // Lambda IDs are not reused: the descriptions of the lambdas that the trial made stay, unused.
         self.supply.next_var = trial.next_var;
         self.slot_derived = trial.slot_derived;
-        self.inline_depth = trial.inline_depth;
         self.rule_depth = trial.rule_depth;
         self.rule_budget = trial.rule_budget;
         let built = self.out.nodes().len();
@@ -764,7 +896,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             None => self.log(false),
         }
         self.at(trial.site);
-        self.residual(trial.function, trial.args, trial.site, then);
+        // A local procedure's call is built as is: building it with `Call` would integrate it again.
+        if matches!(trial.who, Who::Lambda(_)) {
+            self.plain(trial.function, trial.args, trial.site, then);
+        } else {
+            self.residual(trial.function, trial.args, trial.site, then);
+        }
     }
 
     /// Starts or stops logging the changes to cp0's maps. Stopping drops the logs.
@@ -777,7 +914,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.falsy_vars.log(on);
         self.pred_facts.log(on);
         self.single_use.log(on);
-        self.small_funcs.log(on);
+        self.local_funs.log(on);
         self.lone_funcs.log(on);
         self.known_pairs.log(on);
         self.known_made.log(on);
@@ -793,8 +930,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     /// Returns the lengths of the logs, in the order [`Cp0::rewind_logs`] reads them.
-    fn log_marks(&self) -> Vec<usize> {
-        vec![
+    fn log_marks(&self) -> [usize; 16] {
+        [
             self.uses.mark(),
             self.used.mark(),
             self.assigned.mark(),
@@ -803,7 +940,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             self.falsy_vars.mark(),
             self.pred_facts.mark(),
             self.single_use.mark(),
-            self.small_funcs.mark(),
+            self.local_funs.mark(),
             self.lone_funcs.mark(),
             self.known_pairs.mark(),
             self.known_made.mark(),
@@ -814,10 +951,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         ]
     }
 
-    fn rewind_logs(&mut self, marks: &[usize]) {
-        let &[uses, used, assigned, subst, truthy, falsy, pred, single, small, lone, pairs, made, structs, kinds, tables, derived] = marks else {
-            unreachable!("a mark per log")
-        };
+    fn rewind_logs(&mut self, marks: &[usize; 16]) {
+        let &[uses, used, assigned, subst, truthy, falsy, pred, single, local, lone, pairs, made, structs, kinds, tables, derived] = marks;
         self.uses.rewind(uses);
         self.used.rewind(used);
         self.assigned.rewind(assigned);
@@ -826,7 +961,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.falsy_vars.rewind(falsy);
         self.pred_facts.rewind(pred);
         self.single_use.rewind(single);
-        self.small_funcs.rewind(small);
+        self.local_funs.rewind(local);
         self.lone_funcs.rewind(lone);
         self.known_pairs.rewind(pairs);
         self.known_made.rewind(made);
