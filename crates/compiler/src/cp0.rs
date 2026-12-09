@@ -1780,12 +1780,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     fn rules(&mut self, prim: Prim, intrinsic: CoreIntrinsic, mut args: Vec<Id<'d>>) -> Id<'d> {
-        // Simplifies `(void e ...)`: evaluates argument expressions for side effects and returns the `#<void>` constant.
-        if intrinsic == CoreIntrinsic::Void {
-            let void = self.quote(Value::VOID);
-            return self.seq_all(args, void);
-        }
-
         // Joins the constant parts of an interpolated string at compile time.
         if intrinsic == CoreIntrinsic::StringInterpolate
             && let Some(joined) = self.interpolated(&args)
@@ -1793,97 +1787,20 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return joined;
         }
 
-        // Rule 1: Compile-time constant folding for pure intrinsics with constant operands via `CoreIntrinsic::is_pure_foldable`.
-        if intrinsic.is_pure_foldable() && args.iter().all(|&arg| matches!(self.out[arg], Node::Quote(_))) {
-            let values: Vec<Value<'gc>> = args
-                .iter()
-                .map(|&arg| match self.out[arg] {
-                    Node::Quote(value) => value,
-                    _ => unreachable!(),
-                })
-                .collect();
-            // Aborts compile-time folding and leaves the call for runtime execution if the fuel limit is exceeded (e.g. large exact `expt`).
-            let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
-            // An intrinsic that reads what a program can change is folded only on values that nothing can change. A constant
-            // can be a mutable vector that another module made.
-            if (intrinsic.is_stable() || intrinsics::fixed(self.mc, &values))
-                && let Ok(val) = intrinsic.run(self.mc, &values, &mut fuel)
-            {
-                return self.quote(val);
-            }
-        }
+        // Rule 1: the intrinsic's own rule (see `ragwort_vm_core::simplify`), or folding a call with constant arguments.
+        args = match self.simplified(ragwort_vm_core::simplify::Callee::Core(intrinsic), args) {
+            Ok(made) => return made,
+            Err(args) => args,
+        };
 
-        // Rule 1b: Canonicalize integer constant offsets into `(+ x k)`: commutates `(+ k x)` to `(+ x k)`
-        // and converts `(- x k)` to `(+ x -k)`, allowing code emission to match a single `Op::AddImm` pattern.
-        // The constant operand has no side effects, so reordering preserves evaluation semantics.
-        // `(- x 0)` is preserved to distinguish `-0.0` from `0.0`.
-        if matches!(intrinsic, CoreIntrinsic::Add | CoreIntrinsic::Sub) && args.len() == 2 {
-            fn constant(node: Node<'_, '_>) -> Option<i64> {
-                match node {
-                    Node::Quote(value) => value.as_fixnum(),
-                    _ => None,
-                }
-            }
-            if intrinsic == CoreIntrinsic::Add && constant(self.out[args[0]]).is_some() && constant(self.out[args[1]]).is_none() {
-                args.swap(0, 1);
-                return self.make(prim, args);
-            }
-            if intrinsic == CoreIntrinsic::Sub
-                && let Some(neg) = constant(self.out[args[1]]).filter(|&offset| offset != 0).and_then(i64::checked_neg).and_then(Value::fixnum)
-            {
-                args[1] = self.quote(neg);
-                return self.make(Prim::Core(CoreIntrinsic::Add), args);
-            }
-        }
-
-        // Replaces variables known to hold immutable pairs with their original `cons` constructor for subsequent peephole folding (except for `list?` predicates, which could trigger infinite unfolding).
+        // A type predicate that a pair's kind decides sees a variable known to hold a pair as its `cons`, which rule 5 folds.
         if args.len() == 1
-            && (intrinsic.cxr_step().is_some() || (intrinsic.is_type_predicate() && intrinsic != CoreIntrinsic::IsList))
+            && intrinsic.test().is_some_and(|test| test.decides(Kind::Pair).is_some())
             && let Node::Ref(var) = self.out[args[0]]
             && let Some(&[head, tail]) = self.known_pairs.get(&var)
         {
             let parts = [self.out.add(head), self.out.add(tail)];
             args[0] = self.make(Prim::Core(CoreIntrinsic::Cons), parts.to_vec());
-        }
-
-        // Rule 2: Store-to-load forwarding for `car`..`cddddr` accessors on `(cons head tail)`, preserving left-to-right argument evaluation order.
-        if let Some((is_car, rest)) = intrinsic.cxr_step()
-            && args.len() == 1
-            && let Node::Intrinsic(Prim::Core(CoreIntrinsic::Cons), pair) = self.out[args[0]]
-            && self.out[pair].len() == 2
-        {
-            let (head, tail) = (self.out[pair][0], self.out[pair][1]);
-            if !is_car {
-                let next = match rest {
-                    Some(step) => self.opt_intrinsic(Prim::Core(step), vec![tail]),
-                    None => tail,
-                };
-                return self.seq(head, next);
-            }
-            if self.out.is_pure(self.mc, tail) {
-                return match rest {
-                    Some(step) => self.opt_intrinsic(Prim::Core(step), vec![head]),
-                    None => head,
-                };
-            }
-            let tmp = self.supply.fresh_var();
-            let reference = self.out.add(Node::Ref(tmp));
-            let projected = match rest {
-                Some(rest) => self.opt_intrinsic(Prim::Core(rest), vec![reference]),
-                None => reference,
-            };
-            let body = self.seq(tail, projected);
-            let binds = self.out.list([Bind::Val(tmp, head)]);
-            return self.out.add(Node::Let(binds, body));
-        }
-
-        // Rule 3: Store-to-load forwarding for boxes: `(unbox (box x)) -> x`.
-        if intrinsic == CoreIntrinsic::Unbox
-            && args.len() == 1
-            && let Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeBox), boxed) = self.out[args[0]]
-            && self.out[boxed].len() == 1
-        {
-            return self.out[boxed][0];
         }
 
         // Rule 4: Simplifies `not` on statically truthy expressions or known truthy variables: `(not <truthy>) -> (seq <truthy> #f)`.
@@ -1904,69 +1821,44 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
         }
 
-        // Rule 5: Folds type predicates applied to known dominating variables or freshly allocated literals/constructors.
-        if intrinsic.is_type_predicate() && args.len() == 1 {
+        // Rule 5: Folds type predicates applied to known dominating variables, or to a new object whose kind the maker declares.
+        if let Some(test) = intrinsic.test()
+            && args.len() == 1
+        {
             if let Some(known) = self.of_kind(intrinsic, args[0]) {
                 return self.truth(known);
             }
             match self.out[args[0]] {
-                Node::Intrinsic(Prim::Core(CoreIntrinsic::Cons), pair) if self.out[pair].len() == 2 => {
-                    if intrinsic != CoreIntrinsic::IsList {
-                        let res = self.truth(intrinsic == CoreIntrinsic::IsPair);
-                        return self.seq_all(self.out[pair].to_vec(), res);
+                Node::Intrinsic(maker, made) if let Some(passes) = maker.makes().and_then(|kind| test.decides(kind)) => {
+                    let res = self.truth(passes);
+                    // A maker that can fail on its arguments still runs.
+                    if maker.is_discardable() {
+                        return self.seq_all(self.out[made].to_vec(), res);
                     }
-                }
-                Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeBox), boxed) if self.out[boxed].len() == 1 => {
-                    let res = self.truth(intrinsic == CoreIntrinsic::IsBox);
-                    return self.seq_all(self.out[boxed].to_vec(), res);
-                }
-                // These two can fail on their argument, so the call stays.
-                Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeStringBuilder), room) if self.out[room].len() == 1 => {
-                    let res = self.truth(intrinsic == CoreIntrinsic::IsStringBuilder);
                     return self.seq(args[0], res);
                 }
-                Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeStringBuffer), room) if self.out[room].len() == 1 => {
-                    let res = self.truth(intrinsic == CoreIntrinsic::IsStringBuffer);
-                    return self.seq(args[0], res);
-                }
-                Node::Lambda(_) => return self.truth(intrinsic == CoreIntrinsic::IsProcedure),
-                Node::Intrinsic(Prim::Intrinsic(intrinsic), made) if intrinsic.def().makes_own_kind() => {
-                    let res = self.truth(false);
-                    return self.seq_all(self.out[made].to_vec(), res);
-                }
+                // A lambda makes a closure: a procedure, and nothing narrower such as a continuation.
+                Node::Lambda(_) => return self.truth(CoreIntrinsic::IsProcedure.implies(intrinsic)),
                 _ => {
-                    if let Some((_, made)) = self.out.made_struct(self.mc, args[0]) {
-                        let res = self.truth(intrinsic == CoreIntrinsic::IsStruct);
+                    if let Some((_, made)) = self.out.made_struct(self.mc, args[0])
+                        && let Some(passes) = test.decides(Kind::Struct)
+                    {
+                        let res = self.truth(passes);
                         return self.seq_all(self.out[made][1..].to_vec(), res);
                     }
                 }
             }
         }
 
-        // Rule 6: Equality simplifications (`eq?`, `eqv?`, `equal?`):
-        //    - Reflexive identity: `(eq? x x) -> #t`
-        //    - Canonicalize empty list check: `(eq? x '()) -> (null? x)` (avoids loading `'()` literal)
-        //    - Canonicalize the checks for `#nil` and `#none` the same way: `(eq? x #nil) -> (nil? x)`, `(eq? x #none) -> (none? x)`
-        //    A check for `#f` is not rewritten to `(not x)`, because `(not x)` is also true for `#nil` and `#none`.
-        if matches!(intrinsic, CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal) && args.len() == 2 {
-            if let (Node::Ref(left), Node::Ref(right)) = (self.out[args[0]], self.out[args[1]])
-                && left == right
-                && !self.assigned.contains(&left)
-            {
-                return self.truth(true);
-            }
-            if let Node::Quote(constant) = self.out[args[1]]
-                && let Some(predicate) = CoreIntrinsic::predicate_of(constant)
-            {
-                let operand = args.swap_remove(0);
-                return self.opt_intrinsic(Prim::Core(predicate), vec![operand]);
-            }
-            if let Node::Quote(constant) = self.out[args[0]]
-                && let Some(predicate) = CoreIntrinsic::predicate_of(constant)
-            {
-                let operand = args.pop().expect("checked 2 eq args");
-                return self.opt_intrinsic(Prim::Core(predicate), vec![operand]);
-            }
+        // Rule 6: `(eq? x x)` is true for a variable that nothing assigns. The rule of `eq?` turns a comparison with `'()`, `#nil`
+        // or `#none` into a type test.
+        if matches!(intrinsic, CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal)
+            && args.len() == 2
+            && let (Node::Ref(left), Node::Ref(right)) = (self.out[args[0]], self.out[args[1]])
+            && left == right
+            && !self.assigned.contains(&left)
+        {
+            return self.truth(true);
         }
 
         // Rule 6b: Fold reads on statically known frozen tables (see `Cp0::frozen_rules`).

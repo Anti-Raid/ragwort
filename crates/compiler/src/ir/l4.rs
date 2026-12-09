@@ -23,6 +23,8 @@ language! {
         If(test: Id<'id>, then: Id<'id>, other: Id<'id>),
         /// See [`Core::Switch`](crate::Core::Switch).
         Switch(index: Id<'id>, arms: Span<'id, Id<'id>>, other: Id<'id>),
+        /// Runs the arm that the value of the first node selects, or `other` if no key matches. Made by [`crate::cases`].
+        Cases(value: Id<'id>, cases: Span<'id, Case<'gc>>, test: Match, arms: Span<'id, Id<'id>>, other: Id<'id>),
         Seq(first: Id<'id>, second: Id<'id>),
         /// See [`Core::Guard`](crate::Core::Guard). The flag says whether the guard is traced. The variable is a local of the frame.
         Guard(var: Var, traced: bool, body: Id<'id>, handler: Id<'id>),
@@ -43,8 +45,34 @@ language! {
         ApplyIntrinsic(prim: Prim, args: Span<'id, Id<'id>>),
     }
     functions closures: Closure<'id>, Fun, closure, clauses clauses: Clause<'id>;
-    lists { ids: Id<'id>, binds: Bind<'id>, joins: JoinCode<'id>, groups: (Var, Fun<'id>), vars: Var, captures: UpvalSource }
-    leaves { Value<'gc>, VarRef, Var, Prim, bool, u32 }
+    lists { ids: Id<'id>, binds: Bind<'id>, joins: JoinCode<'id>, groups: (Var, Fun<'id>), vars: Var, captures: UpvalSource, cases: Case<'gc> }
+    leaves { Value<'gc>, VarRef, Var, Prim, bool, u32, Match }
+}
+
+/// A key of a [`Node::Cases`] and the arm that it selects.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Case<'gc> {
+    pub(crate) key: Value<'gc>,
+    pub(crate) arm: u32,
+}
+
+impl<'id, 'gc> Children<'id, 'gc> for Case<'gc> {
+    fn each(self, _: &L4<'id, 'gc>, _: &mut impl FnMut(Id<'id>)) {}
+}
+
+impl<'id, 'gc> Bodies<'id, 'gc> for Case<'gc> {
+    fn bodies(self, _: &L4<'id, 'gc>, _: &mut impl FnMut(Id<'id>)) {}
+}
+
+/// How a [`Node::Cases`] compares its value with its keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Match {
+    /// By `eqv?`. A string key matches only itself.
+    Eqv,
+    /// By `equal?`. A string key matches every string with its characters.
+    Equal,
+    /// By kind: the keys are the numbers of kinds. See [`ragwort_vm_core::kind::Kind`].
+    Kind,
 }
 
 /// A [`Node::Let`] binding, visible to subsequent bindings and the body.

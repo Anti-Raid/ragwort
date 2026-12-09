@@ -14,6 +14,7 @@
 use ragwort_types::gc::{Frame, Gc, Mutation, Value};
 
 use crate::objects::Task;
+use crate::kind::Kind;
 use crate::simplify::Rule;
 use crate::{Context, Fault, Fuel};
 use crate::frame::{ExpectedArity, Shape};
@@ -40,19 +41,33 @@ bitflags::bitflags! {
         const DYNAMIC = 1 << 6;
         /// A call with two arguments gives the same result with them swapped.
         const COMMUTE = 1 << 7;
+        /// A 1- or 2-operand instruction runs the operation on a fast path for simple operands. Only a
+        /// [`CoreIntrinsic`](crate::CoreIntrinsic) has one; see `Apply::small1` and `Apply::small` in `ragwort-intrinsics`.
+        const DIRECT = 1 << 8;
         /// The result of a [`Traits::FOLD`] operation can depend on state that a program changes, such as an element of a vector.
         const CHANGES = 1 << 9;
         /// The result is a new object made from the arguments. The compiler shows a variable bound to such a call to rules as
         /// [`Known::Made`](crate::simplify::Known::Made). The operation must also be [`Traits::DISCARD`].
         const CONSTRUCTS = 1 << 10;
-        /// Result is a newly allocated object of a group-private kind (no core type predicate matches it). Must also be [`Traits::DISCARD`].
-        const OWN_KIND = 1 << 11;
         /// Blame faults on the first argument (procedure, symbol, or `(symbol . ...)` pair) and strip it from irritants.
         /// Allowed on reply ops too; ignored by the compiler. See [`Operation::First`](crate::failure::Operation::First).
         const FOR_FIRST = 1 << 12;
         /// Only code that the compiler or a front end generates calls the operation. No source can name it, so it can trust its
         /// arguments. Allowed on reply ops too.
         const COMPILER_ONLY = 1 << 13;
+    }
+}
+
+impl Traits {
+    /// Returns whether calls can run in another order: they have no effect, or one that no other such call sees. A call may
+    /// still fault, and then only which fault comes first changes.
+    pub const fn is_reorderable(self) -> bool {
+        (self.contains(Traits::DISCARD) && !self.contains(Traits::DYNAMIC)) || self.contains(Traits::REORDER)
+    }
+
+    /// Returns whether a second call with the same arguments gives the same result: it folds, and reads nothing a program changes.
+    pub const fn is_stable(self) -> bool {
+        self.contains(Traits::FOLD) && !self.contains(Traits::CHANGES)
     }
 }
 
@@ -120,24 +135,31 @@ pub struct IntrinsicOp {
     pub run: IntrinsicFn,
     /// Optional compile-time rewrite rule for `cp0`. See [`crate::simplify`].
     pub rule: Option<Rule>,
+    /// The kind of every value it returns, for an operation that makes a new object.
+    pub makes: Option<Kind>,
 }
 
 impl IntrinsicOp {
     /// Returns an operation that returns a value. `run` runs it, and checks the number of arguments against `arity`.
     #[inline]
     pub const fn value(name: &'static str, arity: i64, traits: Traits, run: ValueFns) -> Self {
-        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Value(run), rule: None }
+        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Value(run), rule: None, makes: None }
     }
 
     /// Returns an operation that returns a [`Reply`]. `run` runs it, and checks the number of arguments against `arity`.
     #[inline]
     pub const fn reply(name: &'static str, arity: i64, traits: Traits, run: ReplyFn) -> Self {
-        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Reply(run), rule: None }
+        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Reply(run), rule: None, makes: None }
     }
 
     /// Returns the operation with the rule `rule`.
     pub const fn with_rule(self, rule: Rule) -> Self {
         IntrinsicOp { rule: Some(rule), ..self }
+    }
+
+    /// Returns the operation with result kind `kind`.
+    pub const fn with_kind(self, kind: Kind) -> Self {
+        IntrinsicOp { makes: Some(kind), ..self }
     }
 
     /// Returns whether the operation takes `count` arguments.
@@ -169,9 +191,18 @@ impl IntrinsicOp {
         self.traits.contains(Traits::COMPILER_ONLY)
     }
 
+    /// Returns the flags that the compiler may use. A reply operation has none.
+    pub const fn flags(&self) -> Traits {
+        if self.calls() {
+            Traits::empty()
+        } else {
+            self.traits
+        }
+    }
+
     /// Returns whether the flag `flag` holds. A reply operation has none.
     const fn has(&self, flag: Traits) -> bool {
-        !self.calls() && self.traits.contains(flag)
+        self.flags().contains(flag)
     }
 
     /// Returns whether a call with constant arguments can run at compile time. See [`crate::CoreIntrinsic::is_pure_foldable`].
@@ -186,7 +217,7 @@ impl IntrinsicOp {
 
     /// See [`crate::CoreIntrinsic::is_reorderable`].
     pub const fn is_reorderable(&self) -> bool {
-        (self.has(Traits::DISCARD) && !self.has(Traits::DYNAMIC)) || self.has(Traits::REORDER)
+        self.flags().is_reorderable()
     }
 
     /// See [`crate::CoreIntrinsic::is_always_truthy`].
@@ -201,7 +232,7 @@ impl IntrinsicOp {
 
     /// See [`crate::CoreIntrinsic::is_stable`].
     pub const fn is_stable(&self) -> bool {
-        self.has(Traits::FOLD) && !self.has(Traits::CHANGES)
+        self.flags().is_stable()
     }
 
     /// See [`crate::CoreIntrinsic::is_commutative_binary`].
@@ -214,10 +245,6 @@ impl IntrinsicOp {
         self.has(Traits::CONSTRUCTS) && self.has(Traits::DISCARD)
     }
 
-    /// Returns whether a call constructs a new object of a type defined by this group. See [`Traits::OWN_KIND`].
-    pub const fn makes_own_kind(&self) -> bool {
-        self.has(Traits::OWN_KIND) && self.has(Traits::DISCARD)
-    }
 }
 
 /// Static descriptor table for an intrinsic group. `name` identifies the group in images and diagnostics.
@@ -637,7 +664,7 @@ macro_rules! group {
     };
     (
         @define [$($meta:tt)*] $vis:vis $name:ident $group:literal [$($call:path)?] [$($reply:path)?] {
-            $($(#[$doc:meta])* $variant:ident = $kind:ident($text:literal, $arity:expr $(, $($flag:ident)|+)?) $(rule $rule:path)?),* $(,)?
+            $($(#[$doc:meta])* $variant:ident = $kind:ident($text:literal, $arity:expr $(, $($flag:ident)|+)?) $(makes $made:ident)? $(rule $rule:path)?),* $(,)?
         }
     ) => {
         $($meta)*
@@ -774,7 +801,7 @@ macro_rules! group {
             const TABLE: &'static $crate::IntrinsicTable = {
                 static TABLE: $crate::IntrinsicTable = $crate::IntrinsicTable {
                     name: $group,
-                    ops: &[$($crate::group!(@op $name, $variant, $kind, $text, $arity, [$($($flag)|+)?] $(, $rule)?)),*],
+                    ops: &[$($crate::group!(@op $name, $variant, $kind, $text, $arity, [$($($flag)|+)?] $(, $rule)?)$(.with_kind($crate::kind::Kind::$made))?),*],
                 };
                 &TABLE
             };

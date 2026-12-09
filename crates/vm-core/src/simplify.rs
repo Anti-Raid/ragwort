@@ -42,6 +42,14 @@ pub enum Callee {
 }
 
 impl Callee {
+    /// Returns the name of the operation.
+    pub fn name(self) -> &'static str {
+        match self {
+            Callee::Core(intrinsic) => intrinsic.name(),
+            Callee::Intrinsic(intrinsic) => intrinsic.name(),
+        }
+    }
+
     /// Returns whether the operation takes `count` arguments.
     pub fn takes(self, count: usize) -> bool {
         match self {
@@ -66,14 +74,14 @@ pub enum Known<'v, 'gc> {
 /// A call as a rule sees it.
 pub struct Simplify<'v, 'gc> {
     mc: &'v Mutation<'gc>,
-    callee: IntrinsicRef,
+    callee: Callee,
     args: &'v [Known<'v, 'gc>],
     fuel: &'v mut Fuel,
 }
 
 impl<'v, 'gc> Simplify<'v, 'gc> {
     /// Returns the view of a call of `callee` with the arguments `args`. A rule may spend `fuel` on work such as joining strings.
-    pub fn new(mc: &'v Mutation<'gc>, callee: IntrinsicRef, args: &'v [Known<'v, 'gc>], fuel: &'v mut Fuel) -> Self {
+    pub fn new(mc: &'v Mutation<'gc>, callee: Callee, args: &'v [Known<'v, 'gc>], fuel: &'v mut Fuel) -> Self {
         Simplify { mc, callee, args, fuel }
     }
 
@@ -82,7 +90,7 @@ impl<'v, 'gc> Simplify<'v, 'gc> {
     }
 
     /// Returns the operation that is called.
-    pub fn callee(&self) -> IntrinsicRef {
+    pub fn callee(&self) -> Callee {
         self.callee
     }
 
@@ -111,7 +119,10 @@ impl<'v, 'gc> Simplify<'v, 'gc> {
 
     /// Returns operation `op` of the group of the called operation.
     pub fn sibling(&self, op: u16) -> Option<Callee> {
-        self.callee.sibling(op).map(Callee::Intrinsic)
+        match self.callee {
+            Callee::Intrinsic(intrinsic) => intrinsic.sibling(op).map(Callee::Intrinsic),
+            Callee::Core(_) => None,
+        }
     }
 
     /// Returns the fuel that the rule may spend.

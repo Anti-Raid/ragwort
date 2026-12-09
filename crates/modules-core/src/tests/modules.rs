@@ -260,11 +260,11 @@ fn chains_of_tests_of_the_kind_jump_by_a_table() {
     let joined = closure_ops(&mut arena, "joined", joined);
     assert_eq!((count(&joined, "SwitchKind"), count(&joined, "IsNull") + count(&joined, "IsPair")), (1, 0), "{joined}");
     // A test that is no test of the kind ends the run. The tests after it are a switch of their own. The number of the kind is
-    // found once, and both switches jump by it.
+    // found once, and both switches jump by it. The `list?` test is gone: `x` is no empty list and no pair there, so it is `#f`.
     let broken = "(define (f x) (cond [(null? x) 'a] [(pair? x) 'b] [(string? x) 'c] [(number? x) 'd] [(list? x) 'never]
                                       [(symbol? x) 'e] [(keyword? x) 'f] [(char? x) 'g] [(vector? x) 'h] [else 'i]))";
     let broken = closure_ops(&mut arena, "broken", broken);
-    assert_eq!((count(&broken, "KindIndex"), count(&broken, "Switch"), count(&broken, "IsList")), (1, 2, 1), "{broken}");
+    assert_eq!((count(&broken, "KindIndex"), count(&broken, "Switch"), count(&broken, "IsList")), (1, 2, 0), "{broken}");
     // A `case` on the name of the kind is the same switch, and the name is never made.
     let named = closure_ops(&mut arena, "named", "(define (f x) (case (type-of x) [(null pair) 'a] [(string) 'b] [(number) 'c] [(symbol) 'd] [else 'e]))");
     assert_eq!((count(&named, "SwitchKind"), count(&named, "TypeOf") + count(&named, "SwitchKeys") + count(&named, "SwitchTable")), (1, 0), "{named}");
@@ -620,6 +620,32 @@ fn a_test_of_a_variable_known_to_be_false_is_compiled_away() {
     let unknown = "(provide a) (define (a x) (if (pair? x) (if x 'yes 'no) (if x 'true 'false)))";
     let ops = closure_ops(&mut arena, "unknown", unknown);
     assert_eq!((count(&ops, "JumpIfFalse"), count(&ops, "BranchCore1")), (1, 1), "{ops}");
+}
+
+/// A type test that the kinds of its argument decide is compiled away. See `types.rs` in `ragwort-compiler`.
+#[test]
+fn a_type_test_that_the_kinds_decide_is_compiled_away() {
+    let mut arena = arena();
+    // After `(car x)` returns, `x` is a pair. `+` returns a number. A rest parameter holds a list, which is no vector.
+    let known = "(provide a b c)
+                 (define (a x) (car x) (if (pair? x) 'pair 'other))
+                 (define (b y) (let ([n (+ y 1)]) (if (number? n) n 0)))
+                 (define (c . r) (vector? r))";
+    let ops = closure_ops(&mut arena, "known", known);
+    assert_eq!((count(&ops, "IsPair"), count(&ops, "IsNumber"), count(&ops, "IsVector")), (0, 0, 0), "{ops}");
+    // The other arguments of a call may run before `(car x)`, so they learn nothing from it. A guard's handler may run after
+    // part of the body, so it learns nothing from the body either.
+    let unknown = "(provide a b)
+                   (define (a x) (list (car x) (pair? x)))
+                   (define (b x) (guard (e (#t (pair? x))) (car x) (pair? x)))";
+    let ops = closure_ops(&mut arena, "unknown", unknown);
+    assert_eq!(count(&ops, "IsPair"), 2, "{ops}");
+    let run = "(define (a x) (car x) (if (pair? x) 'pair 'other))
+               (define (b y) (let ([n (+ y 1)]) (if (number? n) n 0)))
+               (define (c . r) (vector? r))
+               (define (d x) (guard (e (#t (pair? x))) (car x) 'body))
+               (list (a '(1)) (b 2) (c 1 2) (d 5))";
+    assert_eq!(module_in(&mut arena, "run", &[run]), Ok(Ok("(pair 3 #f #f)".into())));
 }
 
 /// A table read or write whose key is a constant is compiled to an instruction with a hint, whatever kind of value the key is. A key that is computed uses the plain operation.

@@ -374,7 +374,7 @@ fn letrec_groups_only_called_in_tail_position_are_jumps() {
     // If any function in a recursive group escapes, retain the group's closures.
     check(
         "escaping",
-        |_| letrec(vec![(0, state(2, 1, 1)), (1, state(3, 0, 0))], when(prim(CoreIntrinsic::IsProcedure, vec![var(1)]), app(var(0), vec![q(10)]), q(5))),
+        |_| letrec(vec![(0, state(2, 1, 1)), (1, state(3, 0, 0))], when(eq(var(1), var(0)), q(5), app(var(0), vec![q(10)]))),
         1,
         1,
         true,
@@ -1109,7 +1109,7 @@ fn micropass_optimizations() {
         }
         for (expr, want) in [
             (add(var(0), q(i64::from(i16::MAX) + 1)), Add),
-            (prim(CoreIntrinsic::Sub, vec![var(0), q(i64::from(i16::MIN))]), Add),
+            (prim(CoreIntrinsic::Sub, vec![var(0), q(i64::from(i16::MIN))]), CoreIntrinsic::Sub),
             (prim(CoreIntrinsic::Sub, vec![q(1), var(0)]), CoreIntrinsic::Sub),
             (prim(CoreIntrinsic::Sub, vec![var(0), q(0)]), CoreIntrinsic::Sub),
             (add(var(0), var(0)), Add),
@@ -1359,7 +1359,7 @@ fn micropass_optimizations() {
         Ok(260 * 3)
     );
 
-    // 11. A fused branch whose target is past an `i16` offset recompiles with `JumpIfFalse`.
+    // 11. A fused branch whose target is past an `i16` offset branches the other way over a `Jump`.
     //     ((lambda (x f) (if (null? x) (+ (f) (f) ... 12000 times) 0)) '() (lambda () 1)) -> 12000
     assert_eq!(
         number(|_| {

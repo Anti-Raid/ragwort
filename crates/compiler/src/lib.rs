@@ -38,6 +38,7 @@
 
 mod allocate;
 mod assign;
+mod cases;
 mod closure;
 mod contify;
 mod cp0;
@@ -51,6 +52,7 @@ mod locals;
 mod merge;
 mod select;
 mod split;
+mod types;
 
 #[cfg(test)]
 #[path = "tests/compile.rs"]
@@ -150,6 +152,7 @@ fn to_l5<'a, 'gc>(
                 drop(src);
                 locals::replace(mc, &mut l2, root, &mut supply);
                 letrec::prune(mc, &mut l2, root);
+                types::refine(&mut l2, root);
                 #[cfg(debug_assertions)]
                 l2.check(root);
                 ir::l3::scope_sized(l2.sizes(), move |mut l3| {
@@ -166,6 +169,7 @@ fn to_l5<'a, 'gc>(
                     ir::l4::scope_sized(l3.sizes(), move |mut l4| {
                         let root = closure::closure_convert(&mut l4, &l3, root);
                         drop(l3);
+                        cases::find(mc, &mut l4, root);
                         #[cfg(debug_assertions)]
                         l4.check(root);
                         l5::lower(arena, mc, &l4, root)

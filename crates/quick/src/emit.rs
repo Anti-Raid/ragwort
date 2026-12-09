@@ -22,16 +22,15 @@
 //! to the join body emitted after the binding form. Each instruction records its innermost active
 //! guard; `Outside` temporarily pops enclosing guards for its jump or call.
 
+use ragwort_front::emit::{Emitted, Emitting, Pending, Pool};
 use ragwort_front::hash::HashMap;
 use ragwort_front::ir::l0::{Clause, Fun, Id, L0, Node, Span};
-use ragwort_front::ir::{Inlined, Origins, Site};
+use ragwort_front::ir::Origins;
 use ragwort_front::{CompileError, Prim, SlotOp, Var};
 use ragwort_types::gc::{Gc, Mutation, Value, WINDOW};
-use ragwort_types::vector::Vectors;
 use ragwort_vm_core::frame::{self, ARGS, MAX_PARAMS, Shape};
-use ragwort_vm_core::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, ModuleFields, Sites, SitesFields};
-use ragwort_vm_core::positions::{Line, Scope, Table};
-use ragwort_vm_core::{Capture, Clause as Entry, Clauses, ExpectedArity, GuardRange, CoreIntrinsic, IntrinsicRef, Op, Request};
+use ragwort_vm_core::objects::{self, Bytecode, ModuleFields};
+use ragwort_vm_core::{Capture, Clause as Entry, ExpectedArity, GuardRange, CoreIntrinsic, IntrinsicRef, Op, Request};
 
 use crate::analyze::{Analysis, is_group};
 
@@ -47,15 +46,6 @@ const TARGET: u8 = SCRATCH + 15;
 /// The home of a result that nothing reads. It is written to [`TARGET`] and never stored.
 const NOWHERE: u32 = u32::MAX;
 
-/// The code that [`emit`] makes for a form.
-pub(crate) struct Emitted<'gc> {
-    pub(crate) thunk: Value<'gc>,
-    pub(crate) stored: Vec<(u32, Value<'gc>)>,
-    /// The code of every function, for the bytecode check.
-    #[cfg(any(test, feature = "verify"))]
-    pub(crate) codes: Vec<Gc<'gc, Bytecode>>,
-}
-
 /// Writes the bytecode of the form at `root`, owned by `owner`.
 pub(crate) fn emit<'id, 'gc>(
     mc: &Mutation<'gc>,
@@ -65,50 +55,14 @@ pub(crate) fn emit<'id, 'gc>(
     analysis: &Analysis<'id>,
     names: &Origins<'gc>,
 ) -> Result<Emitted<'gc>, CompileError> {
-    let mut unit = Unit {
-        mc,
-        owner,
-        tree,
-        analysis,
-        names,
-        constants: Vec::new(),
-        index: HashMap::default(),
-        codes: Vec::new(),
-        pending: Vec::new(),
-        stored: Vec::new(),
-        lines: Vec::new(),
-        items: Vec::new(),
-        item_index: HashMap::default(),
-    };
+    let mut unit = Unit { pool: Pool::new(mc, owner, names), tree, analysis };
     let code = unit.function(Source::Top(root), &[])?;
-    while let Some(Pending { slot, fun, captures, closure }) = unit.pending.pop() {
-        let bytecode = unit.function(Source::Fun(fun), &captures)?;
-        let value = if closure {
-            Value::object(mc, Closure::new(mc, Some(bytecode), 0, Value::VOID)?)
-        } else {
-            Value::object(mc, bytecode)
-        };
-        unit.constants[slot as usize] = value;
-        unit.index.insert(value.to_bits(), slot);
+    let stored = std::mem::take(&mut unit.pool.stored);
+    while let Some(Pending { slot, function, captures, closure }) = unit.pool.pending.pop() {
+        let bytecode = unit.function(Source::Fun(function), &captures)?;
+        unit.pool.fill(slot, bytecode, closure)?;
     }
-    let table = Vectors::new(mc).immutable_from_slice(&unit.constants)?.value(mc);
-    for &bytecode in &unit.codes {
-        bytecode.set_constants(mc, table);
-    }
-    if !unit.lines.is_empty() {
-        let sites = unit.sites()?;
-        for &bytecode in &unit.codes {
-            bytecode.set_sites(mc, sites);
-        }
-    }
-    let thunk = Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID)?);
-    let stored = unit.stored.iter().map(|&(slot, index)| (slot, unit.constants[index as usize])).collect();
-    Ok(Emitted {
-        thunk,
-        stored,
-        #[cfg(any(test, feature = "verify"))]
-        codes: unit.codes,
-    })
+    unit.pool.finish(code, &stored)
 }
 
 /// The function that a bytecode object is made from.
@@ -119,87 +73,14 @@ enum Source<'id> {
     Fun(Fun<'id>),
 }
 
-/// Deferred nested function whose compiled bytecode (or zero-capture closure when `closure` is
-/// `true`) will be written into constant pool `slot`.
-struct Pending<'id> {
-    slot: u32,
-    fun: Fun<'id>,
-    captures: Vec<Capture>,
-    closure: bool,
-}
-
-/// Shared constant pool and source-position table for all functions in one top-level form.
+/// The functions of one top-level form as they are written. A function waiting to be written is named by its `Fun`.
 struct Unit<'u, 'id, 'gc> {
-    mc: &'u Mutation<'gc>,
-    owner: Option<Gc<'gc, objects::Module>>,
+    pool: Pool<'u, 'gc, Fun<'id>>,
     tree: &'u L0<'id, 'gc>,
     analysis: &'u Analysis<'id>,
-    names: &'u Origins<'gc>,
-    constants: Vec<Value<'gc>>,
-    index: HashMap<u64, u32>,
-    codes: Vec<Gc<'gc, Bytecode>>,
-    pending: Vec<Pending<'id>>,
-    /// The constant closures that the top level stores in module variables, as pairs of a slot and a constant.
-    stored: Vec<(u32, u32)>,
-    lines: Vec<Line>,
-    items: Vec<Value<'gc>>,
-    item_index: HashMap<u64, u32>,
 }
 
 impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
-    fn constant(&mut self, value: Value<'gc>) -> Result<u32, CompileError> {
-        if let Some(&index) = self.index.get(&value.to_bits()) {
-            return Ok(index);
-        }
-        let index = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
-        self.constants.push(value);
-        self.index.insert(value.to_bits(), index);
-        Ok(index)
-    }
-
-    /// Reserves a constant for the code of `fun`, which is written later.
-    fn defer(&mut self, fun: Fun<'id>, captures: Vec<Capture>, closure: bool) -> Result<u32, CompileError> {
-        let slot = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
-        self.constants.push(Value::VOID);
-        self.pending.push(Pending { slot, fun, captures, closure });
-        Ok(slot)
-    }
-
-    /// Returns the index of `value` among the items of the position table, adding it if it is new.
-    fn item(&mut self, value: Value<'gc>) -> u32 {
-        let next = self.items.len() as u32;
-        let index = *self.item_index.entry(value.to_bits()).or_insert(next);
-        if index == next {
-            self.items.push(value);
-        }
-        index
-    }
-
-    /// Returns the source index, byte offset and inlined-call number of `site`, or `None` for a site without a position.
-    fn located(&mut self, site: u32) -> Option<(u32, u32, u32)> {
-        let Site { at, inlined } = self.names.sites.get(site)?;
-        Some((self.item(at.source), at.offset, inlined))
-    }
-
-    /// Builds the object that holds the position table of the functions written.
-    fn sites(&mut self) -> Result<Value<'gc>, CompileError> {
-        let mc = self.mc;
-        let mut scopes = Vec::with_capacity(self.names.sites.inlined.len());
-        for index in 0..self.names.sites.inlined.len() {
-            let Inlined { name, call } = self.names.sites.inlined[index];
-            let name = self.item(name);
-            let (source, offset, inlined) = self.located(call).unwrap_or((u32::MAX, 0, 0));
-            scopes.push(Scope { name, source, offset, inlined });
-        }
-        let table = Table { lines: std::mem::take(&mut self.lines).into(), scopes: scopes.into() };
-        let sites = Sites::new(mc, mc.frozen(table)?, self.items.len(), Value::FALSE)?;
-        let items = sites.items(mc);
-        for (index, &item) in self.items.iter().enumerate() {
-            items.set(mc, index, item);
-        }
-        Ok(Value::object(mc, sites))
-    }
-
     /// Emits bytecode for `source` with `captures`, concatenating clauses and attaching a clause
     /// table for multi-clause functions.
     fn function(&mut self, source: Source<'id>, captures: &[Capture]) -> Result<Gc<'gc, Bytecode>, CompileError> {
@@ -228,7 +109,7 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
         }
         // Every clause finds the link where the widest clause has it.
         let shared = Shared { id, free, link: frame::link_slot_of_clauses(arities.iter().copied()) };
-        let lines_start = self.lines.len();
+        let lines_start = self.pool.line_count();
         let mut code = Emitting::default();
         for (part, &arity) in parts.iter().zip(&arities) {
             let pc = u32::try_from(code.ops.len()).map_err(|_| CompileError::TooManyConstants)?;
@@ -243,45 +124,16 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
                 Shape::NONE
             }
         };
-        let mc = self.mc;
-        // The code of a top-level form has no lambda ID. Its name is void, so that a traceback can tell it apart from a procedure.
-        let described = id.map(|id| self.names.get(id)).unwrap_or_default();
-        let name = match id {
-            Some(_) => described.name.unwrap_or(Value::FALSE),
-            None => Value::VOID,
-        };
-        let (source, start) = described.at.map_or((Value::FALSE, 0), |at| (at.source, at.offset));
-        let (lines_start, lines_len) = (lines_start as u32, (self.lines.len() - lines_start) as u32);
-        let guards = if code.ranges.is_empty() {
-            None
-        } else {
-            Some(GuardTable::new(mc, mc.frozen(code.ranges.into_boxed_slice())?)?)
-        };
-        let table = if code.table.len() > 1 {
-            Some(ClauseTable::new(mc, mc.frozen(Clauses::new(code.table.into_boxed_slice()))?)?)
-        } else {
-            None
-        };
-        let bytecode = Bytecode::new(mc, mc.frozen(Box::from(code.ops))?, Value::VOID, mc.frozen(Box::from(captures))?, arity, self.owner, name, source, start, Value::FALSE, lines_start, lines_len, None, guards, table)?;
-        self.codes.push(bytecode);
-        Ok(bytecode)
+        self.pool.bytecode(code, id, arity, captures, lines_start)
     }
 
     /// Emits clause `part` into `code`, retrying with a spill array if register homes overflow.
-    fn clause(&mut self, shared: &Shared<'_>, part: &Part<'_, 'id>, code: &mut Emitting) -> Result<(), CompileError> {
-        let (constants, codes, pending, stored) = (self.constants.len(), self.codes.len(), self.pending.len(), self.stored.len());
+    fn clause(&mut self, shared: &Shared<'_>, part: &Part<'_, 'id>, code: &mut Emitting<'gc>) -> Result<(), CompileError> {
+        let mark = self.pool.mark();
         if self.attempt(shared, part, false, code)? {
             return Ok(());
         }
-        for constant in self.constants.drain(constants..) {
-            let bits = constant.to_bits();
-            if self.index.get(&bits).is_some_and(|&index| index as usize >= constants) {
-                self.index.remove(&bits);
-            }
-        }
-        self.codes.truncate(codes);
-        self.pending.truncate(pending);
-        self.stored.truncate(stored);
+        self.pool.rewind(mark);
         if self.attempt(shared, part, true, code)? {
             return Ok(());
         }
@@ -290,7 +142,7 @@ impl<'u, 'id, 'gc> Unit<'u, 'id, 'gc> {
 
     /// Single emission attempt for clause `part` (with or without a spill array). Returns `false`
     /// without modifying `code` if homes overflow without a spill array.
-    fn attempt(&mut self, shared: &Shared<'_>, part: &Part<'_, 'id>, spill: bool, code: &mut Emitting) -> Result<bool, CompileError> {
+    fn attempt(&mut self, shared: &Shared<'_>, part: &Part<'_, 'id>, spill: bool, code: &mut Emitting<'gc>) -> Result<bool, CompileError> {
         let (id, free, link) = (shared.id, shared.free, shared.link);
         let (params, rest, shape, body) = (part.params, part.rest, part.shape, part.body);
         let spill = if spill {
@@ -345,15 +197,6 @@ struct Shared<'t> {
     id: Option<u32>,
     free: &'t [Var],
     link: u8,
-}
-
-/// Accumulated ops, guard ranges, and clause entry points for the function being emitted.
-#[derive(Default)]
-struct Emitting {
-    ops: Vec<Op>,
-    ranges: Vec<GuardRange>,
-    /// The arity of each clause, and where its code starts.
-    table: Vec<Entry>,
 }
 
 /// Where a value goes.
@@ -632,7 +475,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
     /// Writes the constant `value` for `dest`.
     fn constant(&mut self, dest: Dest, value: Value<'gc>) -> Result<(), CompileError> {
         if dest != Dest::Effect {
-            let index = self.unit.constant(value)?;
+            let index = self.unit.pool.constant(value)?;
             let home = self.result_home(dest);
             let dst = self.target(home);
             self.op(Op::LoadConst { dst, index });
@@ -725,11 +568,11 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         let home = self.result_home(dest);
         let dst = self.target(home);
         if captures.is_empty() {
-            let index = self.unit.defer(fun, Vec::new(), true)?;
+            let index = self.unit.pool.defer(fun, Vec::new(), true)?;
             self.constant_closures.insert(id, index);
             self.op(Op::LoadConst { dst, index });
         } else {
-            let code = self.unit.defer(fun, captures, false)?;
+            let code = self.unit.pool.defer(fun, captures, false)?;
             self.op(Op::NewClosure { dst, count: 1, code });
         }
         self.store(home);
@@ -755,7 +598,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         }
         if all.iter().all(Vec::is_empty) {
             for (position, &(_, fun)) in group.iter().enumerate() {
-                let index = self.unit.defer(fun, Vec::new(), true)?;
+                let index = self.unit.pool.defer(fun, Vec::new(), true)?;
                 let home = first + position as u32;
                 let dst = self.target(home);
                 self.op(Op::LoadConst { dst, index });
@@ -765,7 +608,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         }
         let mut code = None;
         for (&(_, fun), captures) in group.iter().zip(all) {
-            let slot = self.unit.defer(fun, captures, false)?;
+            let slot = self.unit.pool.defer(fun, captures, false)?;
             code.get_or_insert(slot);
         }
         let code = code.ok_or(CompileError::TooManyRegisters)?;
@@ -785,7 +628,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         match tail {
             Some(home) => self.load_into(list, home),
             None => {
-                let index = self.unit.constant(Value::NULL)?;
+                let index = self.unit.pool.constant(Value::NULL)?;
                 self.op(Op::LoadConst { dst: list, index });
             }
         }
@@ -1012,7 +855,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 if self.top_level
                     && let Some(&index) = self.constant_closures.get(&value_of)
                 {
-                    self.unit.stored.push((slot, index));
+                    self.unit.pool.store(slot, index);
                 }
                 self.constant(dest, Value::VOID)?;
             }
@@ -1156,7 +999,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                     self.join_bodies(&joins, dest, then);
                 } else {
                     // Each variable starts as a box of `#<void>`, and the values are assigned in order.
-                    let void = self.unit.constant(Value::VOID)?;
+                    let void = self.unit.pool.constant(Value::VOID)?;
                     for &(var, _) in &tree[binds] {
                         let home = self.alloc();
                         let dst = self.target(home);
@@ -1250,7 +1093,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
             if spread || count != op.arity() {
                 return Err(CompileError::Arity { prim, expected: ExpectedArity::Exactly(op.arity() as u32), got: count });
             }
-            let len = self.unit.owner.map_or(0, |module| module.items(self.unit.mc).len());
+            let len = self.unit.pool.owner.map_or(0, |module| module.items(self.unit.pool.mc).len());
             if slot as usize >= len {
                 return Err(CompileError::UnknownSlot(slot));
             }
@@ -1438,7 +1281,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
 
     /// Resolves jump fixups and appends this clause's ops, guard ranges, and line info to `code`.
     /// Returns `false` without modifying `code` if homes overflowed without a spill array.
-    fn finish(mut self, code: &mut Emitting) -> Result<bool, CompileError> {
+    fn finish(mut self, code: &mut Emitting<'gc>) -> Result<bool, CompileError> {
         if self.overflow {
             return Ok(false);
         }
@@ -1480,16 +1323,7 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
         // The clause's code starts where the code of the clauses before it ends, so its positions move by that much.
         let offset = code.ops.len();
         let unit = self.unit;
-        // A later clause may start with ops that have no position, such as its prologue. A row without a position at its start keeps them
-        // out of the last range of the clause before it.
-        if offset > 0 && self.sited.first().is_none_or(|&(pc, _)| pc != 0) {
-            unit.lines.push(Line { pc: offset as u32, source: u32::MAX, offset: 0, inlined: 0 });
-        }
-        for &(pc, site) in &self.sited {
-            // A row without a position ends the range of the row before it.
-            let (source, at, inlined) = unit.located(site).unwrap_or((u32::MAX, 0, 0));
-            unit.lines.push(Line { pc: (offset + pc) as u32, source, offset: at, inlined });
-        }
+        unit.pool.lines(offset, &self.sited);
         let moved = offset as u32;
         for range in ranges {
             code.ranges.push(GuardRange { start: range.start + moved, end: range.end + moved, handler: range.handler + moved, ..range });

@@ -11,80 +11,87 @@ mod operands;
 pub use self::operands::{Operands, Rest};
 pub use self::operands::Registers;
 
+mod rules;
+
 use ragwort_types::Wire;
 use ragwort_types::gc::Value;
 use ragwort_types::named;
 
+use crate::frame::ExpectedArity;
+use crate::kind::{Kind, Kinds};
+use crate::simplify::Rule;
+use crate::Traits;
+
 named! {
     #[repr(u16)]
-    #[data(Traits)]
+    #[data(Declared)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Wire)]
     pub enum CoreIntrinsic {
         /// `+`: adds numbers, computing fixnum addition in place and delegating other numeric
         /// representations to generic addition.
-        Add = ("+", any(FOLD | REORDER | TRUTHY | COMMUTE | DIRECT)),
+        Add = ("+", any(FOLD | REORDER | TRUTHY | COMMUTE | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
         /// `-`: unary `(- z)` computes arithmetic negation; variadic `(- z1 z2 ...)` subtracts each
         /// subsequent number from the first.
-        Sub = ("-", any(FOLD | REORDER | TRUTHY | DIRECT)),
+        Sub = ("-", at_least(1, FOLD | REORDER | TRUTHY | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
         /// `*`: multiplies numbers, computing fixnum multiplication in place and delegating other
         /// numeric representations to generic multiplication.
-        Mul = ("*", any(FOLD | REORDER | TRUTHY | COMMUTE | DIRECT)),
+        Mul = ("*", any(FOLD | REORDER | TRUTHY | COMMUTE | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
         /// `(= z1 z2 ...)`: returns `#t` if all numeric arguments are numerically equal, regardless of
         /// exactness, and `#f` otherwise. Any comparison involving NaN evaluates to `#f`.
-        NumEq = ("=", any(FOLD | DIRECT)),
+        NumEq = ("=", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(< x1 x2 ...)`: returns `#t` if the real arguments form a strictly monotonically increasing
         /// sequence. All arguments are type-checked even if an early comparison fails; comparing against
         /// NaN yields `#f`.
-        Lt = ("<", any(FOLD | DIRECT)),
+        Lt = ("<", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(> x1 x2 ...)`: returns `#t` if the real arguments form a strictly monotonically decreasing
         /// sequence, and `#f` otherwise.
-        Gt = (">", any(FOLD | DIRECT)),
+        Gt = (">", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(<= x1 x2 ...)`: returns `#t` if the real arguments form a monotonically non-decreasing
         /// sequence, and `#f` otherwise.
-        Le = ("<=", any(FOLD | DIRECT)),
+        Le = ("<=", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(>= x1 x2 ...)`: returns `#t` if the real arguments form a monotonically non-increasing
         /// sequence, and `#f` otherwise.
-        Ge = (">=", any(FOLD | DIRECT)),
+        Ge = (">=", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `number?`: returns `#t` if `x` is any number (equivalent to `complex?`), and `#f` otherwise.
-        IsNumber = ("number?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsNumber = ("number?", kind(Kind::Number, 0)),
         /// `real?`: returns `#t` if `x` is a real number (a number whose imaginary part is zero), and `#f`
         /// otherwise.
-        IsReal = ("real?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsReal = ("real?", inside(Kind::Number, CoreIntrinsic::IsNumber, 0)),
         /// `rational?`: returns `#t` if `x` is a rational number (an exact rational number or a finite
         /// flonum), and `#f` otherwise.
-        IsRational = ("rational?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsRational = ("rational?", inside(Kind::Number, CoreIntrinsic::IsReal, 0)),
         /// `integer?`: returns `#t` if `x` is an integer (either an exact integer or an inexact flonum
         /// with no fractional part), and `#f` otherwise.
-        IsInteger = ("integer?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsInteger = ("integer?", inside(Kind::Number, CoreIntrinsic::IsRational, 0)),
         /// `exact-integer?`: returns `#t` if `x` is an exact integer, and `#f` otherwise.
-        IsExactInteger = ("exact-integer?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsExactInteger = ("exact-integer?", inside(Kind::Number, CoreIntrinsic::IsInteger, 0)),
         /// `(cons a d)`: allocates and returns a new immutable pair with head `a` (`car`) and tail `d`
         /// (`cdr`).
-        Cons = ("cons", takes(2, DISCARD | TRUTHY)),
+        Cons = ("cons", takes(2, DISCARD | TRUTHY).makes(Kind::Pair)),
         /// `(car lst)`: returns the head (first element) of pair `lst`.
-        Car = ("car", takes(1, FOLD | REORDER | DIRECT)),
+        Car = ("car", takes(1, FOLD | REORDER | DIRECT).rule(rules::car).needs_first(Kinds::of(Kind::Pair))),
         /// `(cdr lst)`: returns the tail (second element) of pair `lst`.
-        Cdr = ("cdr", takes(1, FOLD | REORDER | DIRECT)),
+        Cdr = ("cdr", takes(1, FOLD | REORDER | DIRECT).rule(rules::cdr).needs_first(Kinds::of(Kind::Pair))),
         // The composite accessors `caar` through `cddddr` apply `car` and `cdr` operations in
         // right-to-left order according to the characters in their names.
         /// `(eq? a b)`: returns `#t` if `a` and `b` share identical pointer or immediate value identity,
         /// and `#f` otherwise.
-        Eq = ("eq?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT)),
+        Eq = ("eq?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT).rule(rules::same).returns(BOOLEAN)),
         /// `(eqv? a b)`: returns `#t` if `a` and `b` satisfy `eq?` or are numbers with identical numeric
         /// value and exactness, and `#f` otherwise.
-        Eqv = ("eqv?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT)),
+        Eqv = ("eqv?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT).rule(rules::same).returns(BOOLEAN)),
         /// `(equal? a b)`: returns `#t` if `a` and `b` satisfy `eqv?` or are recursively structurally
         /// equivalent (comparing strings, pairs, vectors, boxes, or tables by content). Terminates on cyclic
         /// structures and deducts one VM fuel unit per 1,024 comparisons, raising [`Fault::OutOfFuel`](crate::Fault::OutOfFuel)
         /// if fuel is exhausted.
-        Equal = ("equal?", takes(2, FOLD | COMMUTE | CHANGES)),
+        Equal = ("equal?", takes(2, FOLD | COMMUTE | CHANGES).rule(rules::same).returns(BOOLEAN)),
         /// `(null? x)`: returns `#t` if `x` is the empty list `'()`, and `#f` otherwise.
-        IsNull = ("null?", takes(1, FOLD | DISCARD | PREDICATE | DIRECT)),
+        IsNull = ("null?", kind(Kind::Null, DIRECT)),
         /// `(pair? x)`: returns `#t` if `x` is a pair, and `#f` otherwise.
-        IsPair = ("pair?", takes(1, FOLD | DISCARD | PREDICATE | DIRECT)),
+        IsPair = ("pair?", kind(Kind::Pair, DIRECT)),
         /// `(list? x)`: returns `#t` if `x` is a proper list (either the empty list `'()` or a chain of
         /// pairs terminating in `'()`), evaluated in $O(1)$ constant time.
-        IsList = ("list?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsList = ("list?", list(0)),
         /// `(memq x xs)`: returns the first sublist of `xs` whose `car` is `eq?` to `x`, or `#f` if not
         /// found.
         Memq = ("memq", takes(2, FOLD)),
@@ -95,55 +102,55 @@ named! {
         /// not found.
         Member = ("member", takes(2, FOLD | CHANGES)),
         /// `(box? x)`: returns `#t` if `x` is a box, and `#f` otherwise.
-        IsBox = ("box?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsBox = ("box?", kind(Kind::Box, 0)),
         /// `(not x)`: boolean negation, returning `#t` if `x` is false (`#f`, `#nil` or `#none`), and `#f`
         /// for any other value.
-        Not = ("not", takes(1, FOLD | DISCARD | DIRECT)),
+        Not = ("not", takes(1, FOLD | DISCARD | DIRECT).returns(BOOLEAN)),
         /// `(nil? x)`: returns `#t` if `x` is `#nil`, and `#f` otherwise.
-        IsNil = ("nil?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsNil = ("nil?", kind(Kind::Nil, 0)),
         /// `(none? x)`: returns `#t` if `x` is `#none`, and `#f` otherwise.
-        IsNone = ("none?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsNone = ("none?", kind(Kind::None, 0)),
         /// `(void? x)`: returns `#t` if `x` is the void value, and `#f` otherwise.
-        IsVoid = ("void?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsVoid = ("void?", kind(Kind::Void, 0)),
         /// `(type-of x)`: returns the type-kind symbol of `x` (e.g. `pair`, `string`). See [`crate::kind::Kind`].
-        TypeOf = ("type-of", takes(1, FOLD | DISCARD | TRUTHY)),
+        TypeOf = ("type-of", takes(1, FOLD | DISCARD | TRUTHY).returns(Kinds::of(Kind::Symbol))),
         /// `(kind-index x)`: returns the numeric kind discriminant of `x` for compiler `switch` dispatch. Discriminants are unstable across versions; user code should use `type-of`.
-        KindIndex = ("kind-index", takes(1, FOLD | DISCARD | TRUTHY | COMPILER_ONLY)),
+        KindIndex = ("kind-index", takes(1, FOLD | DISCARD | TRUTHY | COMPILER_ONLY).returns(Kinds::of(Kind::Number))),
         /// `(kind-in? x kinds)`: returns `#t` if `x`'s kind discriminant bit is set in fixnum bitmask `kinds` (compiler-emitted for `type-of` comparisons and type-predicate disjunctions). Non-fixnum `kinds` acts as an empty bitmask and never faults.
-        IsKindIn = ("kind-in?", takes(2, FOLD | DISCARD | COMPILER_ONLY)),
+        IsKindIn = ("kind-in?", takes(2, FOLD | DISCARD | COMPILER_ONLY).returns(BOOLEAN)),
         /// `(boolean? x)`: returns `#t` if `x` is a boolean (`#t` or `#f`), and `#f` otherwise.
-        IsBoolean = ("boolean?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsBoolean = ("boolean?", kind(Kind::Boolean, 0)),
         /// `(keyword? x)`: returns `#t` if `x` is a keyword (e.g. `#:name`), and `#f` otherwise.
-        IsKeyword = ("keyword?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsKeyword = ("keyword?", kind(Kind::Keyword, 0)),
         /// `(symbol? x)`: returns `#t` if `x` is an interned symbol, and `#f` otherwise.
-        IsSymbol = ("symbol?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsSymbol = ("symbol?", kind(Kind::Symbol, 0)),
         /// `(string? x)`: returns `#t` if `x` is a string, and `#f` otherwise.
-        IsString = ("string?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsString = ("string?", kind(Kind::String, 0)),
         /// `(string-interpolate printer part ...)`: concatenates `part ...` into a string, passing non-string parts through `printer` (like `display`). If `printer` is `#f`, falls back to the arena's printer (or requires all parts to be strings if none is configured). Emitted by the expander for interpolated strings; see [`crate::printer`].
-        StringInterpolate = ("string-interpolate", any(TRUTHY)),
+        StringInterpolate = ("string-interpolate", any(TRUTHY).returns(Kinds::of(Kind::String))),
         /// `char?`: returns `#t` if `x` is a character (Unicode scalar value), and `#f` otherwise.
-        IsChar = ("char?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsChar = ("char?", kind(Kind::Char, 0)),
         /// `(string-cursor? x)`: returns `#t` if `x` is a string cursor (an O(1) position tied to a specific string's text; passing it to a different string raises an error), and `#f` otherwise.
-        IsStringCursor = ("string-cursor?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsStringCursor = ("string-cursor?", kind(Kind::StringCursor, 0)),
         /// `(string-cursor=? a b)`: returns `#t` if cursors `a` and `b` denote the same position in the same text (equivalent to `eqv?`).
         StringCursorEq = ("string-cursor=?", takes(2, DIRECT)),
         /// `(string-cursor-after cursor c)`: returns the cursor immediately following character `c` (which must be the character at `cursor`), avoiding a string read.
         StringCursorAfter = ("string-cursor-after", takes(2, FOLD | TRUTHY | DIRECT)),
         /// `(char=? c1 c2 ...)`: returns `#t` if all character arguments have identical Unicode code
         /// points; validates character types across all arguments even if an inequality is found.
-        CharEq = ("char=?", any(FOLD | DIRECT)),
+        CharEq = ("char=?", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(char<? c1 c2 ...)`: returns `#t` if the characters form a strictly increasing sequence
         /// by Unicode code point value.
-        CharLt = ("char<?", any(FOLD | DIRECT)),
+        CharLt = ("char<?", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(char>? c1 c2 ...)`: returns `#t` if the characters form a strictly decreasing sequence
         /// by Unicode code point value.
-        CharGt = ("char>?", any(FOLD | DIRECT)),
+        CharGt = ("char>?", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(char<=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-decreasing
         /// sequence by Unicode code point value.
-        CharLe = ("char<=?", any(FOLD | DIRECT)),
+        CharLe = ("char<=?", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(char>=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-increasing
         /// sequence by Unicode code point value.
-        CharGe = ("char>=?", any(FOLD | DIRECT)),
+        CharGe = ("char>=?", at_least(1, FOLD | DIRECT).returns(BOOLEAN)),
         /// `(keyword-procedure plain core keywords required)`: constructs a keyword-accepting procedure
         /// wrapper from a plain procedure, core implementation, list of accepted keywords, and list of
         /// required keywords; see `ragwort_vm::keyword`. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only):
@@ -156,12 +163,12 @@ named! {
         /// `(make-struct type v ...)`: internal compiler intrinsic allocating an instance of struct
         /// `type`, supplying field values corresponding to all declared fields. Flagged as
         /// [compiler-only](CoreIntrinsic::is_compiler_only).
-        MakeStruct = ("make-struct", any(TRUTHY | COMPILER_ONLY)),
+        MakeStruct = ("make-struct", at_least(1, TRUTHY | COMPILER_ONLY)),
         /// `(struct? v)`: returns `#t` if `v` is an instance of any struct type, and `#f` otherwise.
-        IsStruct = ("struct?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsStruct = ("struct?", kind(Kind::Struct, 0)),
         /// `(struct-type? v)`: returns `#t` if `v` is a struct type descriptor (e.g. `struct:name`),
         /// and `#f` otherwise.
-        IsStructType = ("struct-type?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsStructType = ("struct-type?", kind(Kind::StructType, 0)),
         /// `(struct-derived-from? v type)`: returns `#t` if `v` is an instance of `type` or any
         /// descendant subtype in its inheritance hierarchy, and `#f` otherwise.
         IsStructDerivedFrom = ("struct-derived-from?", takes(2, FOLD | REORDER)),
@@ -203,22 +210,22 @@ named! {
         /// `(dot-set! v name owner value)`: sets `v.name` to `value` using the same lookup rules as `dot-ref`, inserting missing keys into tables and requiring mutable fields on structs. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
         DotSet = ("dot-set!", takes(4, TRUTHY | COMPILER_ONLY)),
         /// `(external? x)`: returns `#t` if `x` is an external reference, a value of a host type, and `#f` otherwise.
-        IsExternal = ("external?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsExternal = ("external?", kind(Kind::External, 0)),
         /// `(void x ...)`: ignores all arguments and returns the Scheme void value `#<void>`.
-        Void = ("void", any(FOLD | DISCARD | TRUTHY)),
+        Void = ("void", any(FOLD | DISCARD | TRUTHY).rule(rules::void)),
         /// `(bytevector? x)`: returns `#t` if `x` is a bytevector, and `#f` otherwise.
-        IsBytevector = ("bytevector?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsBytevector = ("bytevector?", kind(Kind::Bytevector, 0)),
         /// `(vector? x)`: returns `#t` if `x` is a vector, and `#f` otherwise.
-        IsVector = ("vector?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsVector = ("vector?", kind(Kind::Vector, 0)),
         /// `(vector-ref v k)`: returns the element at zero-based index `k` in vector `v`.
-        VectorRef = ("vector-ref", takes(2, FOLD | CHANGES)),
+        VectorRef = ("vector-ref", takes(2, FOLD | CHANGES).needs_first(Kinds::of(Kind::Vector).or(Kinds::of(Kind::External)))),
         /// `(table? x)`: returns `#t` if `x` is a table, and `#f` otherwise.
-        IsTable = ("table?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsTable = ("table?", kind(Kind::Table, 0)),
         /// `(table key value ...)`: allocates a table with an entry for each `key` and `value`, in that
         /// order. A key given twice keeps its first position and takes its last value.
-        MakeTableOf = ("table", any(TRUTHY)),
+        MakeTableOf = ("table", even(TRUTHY)),
         /// `(make-shaped-table shape value ...)`: allocates a table with the keys of `shape` and corresponding `value ...` in key order. Compiler-emitted for `table` calls with constant keys; see `ragwort_types::table::Shape`.
-        MakeShapedTable = ("make-shaped-table", any(TRUTHY | COMPILER_ONLY)),
+        MakeShapedTable = ("make-shaped-table", at_least(1, TRUTHY | COMPILER_ONLY)),
         /// `(table-ref t key default)`: returns the value of `key` in table `t`, or `default` if `t` has
         /// no such key.
         TableRef = ("table-ref", takes(3, REORDER)),
@@ -233,11 +240,11 @@ named! {
         /// `(table-frozen? t)`: returns `#t` if table `t` is frozen, and `#f` otherwise.
         IsTableFrozen = ("table-frozen?", takes(1, REORDER)),
         /// `(box x)`: allocates and returns a newly created mutable box initialized with value `x`.
-        MakeBox = ("box", takes(1, DISCARD | TRUTHY)),
+        MakeBox = ("box", takes(1, DISCARD | TRUTHY).makes(Kind::Box)),
         /// `(unbox b)`: dereferences box `b`, returning its current stored value.
-        Unbox = ("unbox", takes(1, REORDER)),
+        Unbox = ("unbox", takes(1, REORDER).rule(rules::unbox).needs_first(Kinds::of(Kind::Box))),
         /// `(set-box! b x)`: mutates box `b` to store value `x`, returning `#<void>`.
-        SetBox = ("set-box!", takes(2, TRUTHY)),
+        SetBox = ("set-box!", takes(2, TRUTHY).needs_first(Kinds::of(Kind::Box))),
         /// `(values x)`: returns `x`; fails with [`Fault::ValueCount`](crate::Fault::ValueCount) for any other argument count because intrinsics return a single value. Tail-position `values` compiles to [`Op::ReturnValues`](crate::Op::ReturnValues) instead.
         Values = ("values", any(DISCARD)),
         /// `(taken take index)`: the value at `index` of the values that the request `take` took. See `Request::Take`. It is
@@ -250,32 +257,32 @@ named! {
         ModuleRef = ("module-ref", takes(2, 0)),
         /// `(make-syntax-error message form subform ...)`: constructs a macro syntax error condition
         /// with explanatory `message`, identifying malformed `form` and relevant `subform` context.
-        MakeSyntaxError = ("make-syntax-error", any(TRUTHY)),
+        MakeSyntaxError = ("make-syntax-error", at_least(2, TRUTHY)),
         /// `(make-string-builder bytes)`: allocates a string builder with initial capacity `bytes` and committed length 0.
-        MakeStringBuilder = ("make-string-builder", takes(1, TRUTHY)),
+        MakeStringBuilder = ("make-string-builder", takes(1, TRUTHY).makes(Kind::StringBuilder)),
         /// `(string-builder? x)`: returns `#t` if `x` is a string builder, and `#f` otherwise.
-        IsStringBuilder = ("string-builder?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsStringBuilder = ("string-builder?", kind(Kind::StringBuilder, 0)),
         /// `(string-builder-length-after length x)`: returns `length` plus the UTF-8 byte length of character or string `x`.
         StringBuilderLengthAfter = ("string-builder-length-after", takes(2, FOLD | TRUTHY | DIRECT)),
         /// `(make-string-buffer bytes)`: allocates an empty mutable string buffer with initial capacity `bytes`.
-        MakeStringBuffer = ("make-string-buffer", takes(1, TRUTHY)),
+        MakeStringBuffer = ("make-string-buffer", takes(1, TRUTHY).makes(Kind::StringBuffer)),
         /// `(string-buffer? x)`: returns `#t` if `x` is a string buffer, and `#f` otherwise.
-        IsStringBuffer = ("string-buffer?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsStringBuffer = ("string-buffer?", kind(Kind::StringBuffer, 0)),
         /// `(procedure? x)`: returns `#t` if `x` is callable (a closure, continuation, or keyword
         /// procedure), and `#f` otherwise.
-        IsProcedure = ("procedure?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsProcedure = ("procedure?", kind(Kind::Procedure, 0)),
         /// `(continuation? x)`: returns `#t` if `x` is a continuation object ([`objects::Continuation`](crate::objects::Continuation)),
         /// whether delimited/composable or undelimited, and `#f` otherwise.
-        IsContinuation = ("continuation?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsContinuation = ("continuation?", inside(Kind::Procedure, CoreIntrinsic::IsProcedure, 0)),
         /// `(coroutine? x)`: returns `#t` if `x` is a coroutine object, and `#f` otherwise.
-        IsCoroutine = ("coroutine?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsCoroutine = ("coroutine?", kind(Kind::Coroutine, 0)),
         /// `(error-object? x)`: returns `#t` if `x` is an error condition object ([`Condition`](crate::objects::Condition)),
         /// whether created by `make-error` or VM faults, and `#f` otherwise.
-        IsErrorObject = ("error-object?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsErrorObject = ("error-object?", kind(Kind::Error, 0)),
         /// `(syntax? x)`: returns `#t` if `x` is a syntax object, and `#f` otherwise.
-        IsSyntax = ("syntax?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsSyntax = ("syntax?", kind(Kind::Syntax, 0)),
         /// `(identifier? x)`: returns `#t` if syntax object `x` wraps a symbol, and `#f` otherwise.
-        IsIdentifier = ("identifier?", takes(1, FOLD | DISCARD | PREDICATE)),
+        IsIdentifier = ("identifier?", inside(Kind::Syntax, CoreIntrinsic::IsSyntax, 0)),
         /// `(syntax-match pattern input)`: matches syntax `input` against compiled
         /// [`SyntaxPattern`](crate::objects::SyntaxPattern), returning a vector of matched pattern
         /// variable bindings on success, or `#f` if the pattern does not match.
@@ -283,141 +290,239 @@ named! {
         /// `(syntax-build template value ...)`: instantiates
         /// [`SyntaxTemplate`](crate::objects::SyntaxTemplate) using the vector/list of pattern variable
         /// bindings `value ...` to construct a new syntax object.
-        SyntaxBuild = ("syntax-build", any(0)),
+        SyntaxBuild = ("syntax-build", at_least(1, 0)),
         /// `(winders)`: returns the list of active dynamic winders for the current task delimited by
         /// the nearest continuation prompt, ordered innermost first.
         Winders = ("winders", takes(0, DISCARD | DYNAMIC)),
         /// `(fixnum? x)`: returns `#t` if `x` is a fixnum. The `fx` intrinsics take only fixnums.
-        IsFixnum = ("fixnum?", takes(1, FOLD | DISCARD | PREDICATE | DIRECT)),
+        IsFixnum = ("fixnum?", inside(Kind::Number, CoreIntrinsic::IsExactInteger, DIRECT)),
         /// `(fx+ a b)`: adds two fixnums. The sum must be a fixnum.
-        FxAdd = ("fx+", takes(2, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT)),
+        FxAdd = ("fx+", takes(2, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
         /// `(fx- a b)`: subtracts fixnum `b` from fixnum `a`. The difference must be a fixnum.
-        FxSub = ("fx-", takes(2, FOLD | REORDER | TRUTHY | DIRECT)),
+        FxSub = ("fx-", takes(2, FOLD | REORDER | TRUTHY | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
         /// `(fx* a b)`: multiplies two fixnums. The product must be a fixnum.
-        FxMul = ("fx*", takes(2, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT)),
+        FxMul = ("fx*", takes(2, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
         /// `(fx= a b)`: returns `#t` if two fixnums are equal.
-        FxEq = ("fx=", takes(2, FOLD | COMMUTE | DIRECT)),
+        FxEq = ("fx=", takes(2, FOLD | COMMUTE | DIRECT).returns(BOOLEAN).needs_all(Kinds::of(Kind::Number))),
         /// `(fx< a b)`: returns `#t` if fixnum `a` is less than fixnum `b`.
-        FxLt = ("fx<", takes(2, FOLD | DIRECT)),
+        FxLt = ("fx<", takes(2, FOLD | DIRECT).returns(BOOLEAN).needs_all(Kinds::of(Kind::Number))),
         /// `(fx> a b)`: returns `#t` if fixnum `a` is greater than fixnum `b`.
-        FxGt = ("fx>", takes(2, FOLD | DIRECT)),
+        FxGt = ("fx>", takes(2, FOLD | DIRECT).returns(BOOLEAN).needs_all(Kinds::of(Kind::Number))),
         /// `(fx<= a b)`: returns `#t` if fixnum `a` is at most fixnum `b`.
-        FxLe = ("fx<=", takes(2, FOLD | DIRECT)),
+        FxLe = ("fx<=", takes(2, FOLD | DIRECT).returns(BOOLEAN).needs_all(Kinds::of(Kind::Number))),
         /// `(fx>= a b)`: returns `#t` if fixnum `a` is at least fixnum `b`.
-        FxGe = ("fx>=", takes(2, FOLD | DIRECT)),
+        FxGe = ("fx>=", takes(2, FOLD | DIRECT).returns(BOOLEAN).needs_all(Kinds::of(Kind::Number))),
         /// `(fxand a b)`: the bitwise and of two fixnums.
-        FxAnd = ("fxand", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT)),
+        FxAnd = ("fxand", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
         /// `(fxior a b)`: the bitwise inclusive or of two fixnums.
-        FxIor = ("fxior", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT)),
+        FxIor = ("fxior", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
         /// `(fxxor a b)`: the bitwise exclusive or of two fixnums.
-        FxXor = ("fxxor", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT)),
+        FxXor = ("fxxor", takes(2, FOLD | TRUTHY | COMMUTE | DIRECT).returns(Kinds::of(Kind::Number)).needs_all(Kinds::of(Kind::Number))),
     }
 }
 
-/// Static metadata and behavioral properties declared for an intrinsic.
+/// What the declaration of an intrinsic says about it.
 #[derive(Clone, Copy)]
-struct Traits {
-    /// The required argument count for the intrinsic, or `None` if it accepts a variable number
-    /// of arguments.
-    arity: Option<u8>,
-    /// Bitflags defining intrinsic attributes, such as [`FOLD`], [`DISCARD`], and [`PREDICATE`].
-    is: u16,
+struct Declared {
+    /// The numbers of arguments it takes, or `None` for any number.
+    arity: Option<ExpectedArity>,
+    is: Traits,
+    /// What it accepts, for a type predicate.
+    test: Option<Test>,
+    /// The kind of every value it returns, for an operation that makes a new object.
+    makes: Option<Kind>,
+    /// The kinds of the values it returns, if known. A type predicate returns booleans, and a maker returns its kind.
+    returns: Kinds,
+    /// The kinds that its arguments have once a call returns. A call with other arguments faults.
+    needs: Needs,
+    rule: Option<Rule>,
 }
 
-/// Constructs a [`Traits`] descriptor for an intrinsic requiring a fixed `arity` and the specified
-/// attribute `is` bitflags (e.g. `FOLD | TRUTHY`, or `0` for no flags).
-const fn takes(arity: u8, is: u16) -> Traits {
-    Traits { arity: Some(arity), is }
+/// The kinds that the arguments of an intrinsic need for a call to return. See [`CoreIntrinsic::needs`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Needs {
+    /// Any arguments may return.
+    Any,
+    /// The first argument has one of these kinds.
+    First(Kinds),
+    /// Every argument has one of these kinds.
+    All(Kinds),
 }
 
-/// Constructs a [`Traits`] descriptor for a variadic intrinsic accepting any number of arguments
-/// with the given attribute `is` bitflags.
-const fn any(is: u16) -> Traits {
-    Traits { arity: None, is }
+impl Declared {
+    /// Returns the declaration with result kind `kind`.
+    const fn makes(self, kind: Kind) -> Self {
+        Declared { makes: Some(kind), ..self }
+    }
+
+    /// Returns the declaration whose calls return values of `kinds`.
+    const fn returns(self, kinds: Kinds) -> Self {
+        Declared { returns: kinds, ..self }
+    }
+
+    /// Returns the declaration whose first argument has one of `kinds` once a call returns.
+    const fn needs_first(self, kinds: Kinds) -> Self {
+        Declared { needs: Needs::First(kinds), ..self }
+    }
+
+    /// Returns the declaration whose arguments all have one of `kinds` once a call returns.
+    const fn needs_all(self, kinds: Kinds) -> Self {
+        Declared { needs: Needs::All(kinds), ..self }
+    }
+
+    /// Returns the declaration with the rule `rule`. See [`crate::simplify`].
+    const fn rule(self, rule: Rule) -> Self {
+        Declared { rule: Some(rule), ..self }
+    }
 }
 
-/// Flag indicating that invocations with constant arguments can be evaluated at compile time;
-/// see [`CoreIntrinsic::is_pure_foldable`].
-const FOLD: u16 = 1 << 0;
-/// Flag indicating that an unused call can be eliminated as dead code; see
-/// [`CoreIntrinsic::is_discardable`]. Unless flagged as [`DYNAMIC`], calls can also be safely
-/// reordered.
-const DISCARD: u16 = 1 << 1;
-/// Flag indicating that calls have no observable side effects and can be evaluated in any
-/// order, even if a call may fault on invalid operands; see [`CoreIntrinsic::is_reorderable`].
-///
-/// Includes reads of mutable state (e.g. table lookups): two reads can swap safely because neither modifies what the other reads, and the compiler only reorders within runs of `REORDER` ops (writes never carry this flag).
-const REORDER: u16 = 1 << 2;
-/// Flag indicating that the intrinsic is a unary type predicate that inspects a value's type and
-/// never faults; see [`CoreIntrinsic::is_type_predicate`].
-const PREDICATE: u16 = 1 << 3;
-/// Flag indicating that normal execution of the intrinsic never returns a false value (`#f`,
-/// `#nil` or `#none`); see [`CoreIntrinsic::is_always_truthy`].
-const TRUTHY: u16 = 1 << 4;
-/// Flag marking an intrinsic emitted only by the compiler or expander and inaccessible from user source; see [`CoreIntrinsic::is_compiler_only`].
-const COMPILER_ONLY: u16 = 1 << 5;
-/// Flag indicating that the intrinsic inspects or mutates dynamic execution state of the
-/// current task (such as continuation marks or winders); see [`CoreIntrinsic::is_dynamic`].
-const DYNAMIC: u16 = 1 << 6;
-/// Flag indicating that binary applications of the intrinsic are commutative
-/// (`f(a, b) == f(b, a)`); see [`CoreIntrinsic::is_commutative_binary`].
-const COMMUTE: u16 = 1 << 7;
-/// Flag indicating that 1- or 2-operand instructions execute the intrinsic on a fast path for simple operands; see `Apply::small1` and `Apply::small` in `ragwort-intrinsics`.
-const DIRECT: u16 = 1 << 8;
-/// Flag indicating that a [`FOLD`] intrinsic reads mutable state (e.g. vector elements) and is only foldable on immutable constant arguments; see [`CoreIntrinsic::is_stable`].
-const CHANGES: u16 = 1 << 9;
+/// What a type predicate accepts, by the kinds of values. See [`Kind`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Test {
+    /// The kinds whose values all pass.
+    pub sure: Kinds,
+    /// The kinds whose values may pass or fail, as numbers for `integer?`.
+    pub maybe: Kinds,
+    /// The predicate that every value passing this one also passes, as `integer?` for `exact-integer?`. The kinds can't say that.
+    pub within: Option<CoreIntrinsic>,
+}
 
-/// Lookup table mapping each intrinsic to its [`Traits`] descriptor indexed by its discriminant
-/// in [`CoreIntrinsic::ALL`], allowing $O(1)$ property queries via a simple memory load.
-const TRAITS: [Traits; CoreIntrinsic::ALL.len()] = {
-    let mut traits = [any(0); CoreIntrinsic::ALL.len()];
+impl Test {
+    /// Returns the kinds whose values may pass.
+    pub const fn kinds(self) -> Kinds {
+        self.sure.or(self.maybe)
+    }
+
+    /// Returns whether a value of kind `kind` passes, if its kind decides.
+    pub const fn decides(self, kind: Kind) -> Option<bool> {
+        if self.sure.has(kind) {
+            Some(true)
+        } else if self.maybe.has(kind) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+}
+
+/// Declares an intrinsic that takes `arity` arguments, with the flags `is` (e.g. `FOLD | TRUTHY`, or `0` for none).
+const fn takes(arity: u8, is: u16) -> Declared {
+    with_arity(Some(ExpectedArity::Exactly(arity as u32)), is)
+}
+
+/// Declares an intrinsic that takes any number of arguments.
+const fn any(is: u16) -> Declared {
+    with_arity(None, is)
+}
+
+/// Declares an intrinsic that takes `least` or more arguments.
+const fn at_least(least: u32, is: u16) -> Declared {
+    with_arity(Some(ExpectedArity::AtLeast(least)), is)
+}
+
+/// Declares an intrinsic that takes an even number of arguments.
+const fn even(is: u16) -> Declared {
+    with_arity(Some(ExpectedArity::Even), is)
+}
+
+const fn with_arity(arity: Option<ExpectedArity>, is: u16) -> Declared {
+    Declared { arity, is: Traits::from_bits_retain(is), test: None, makes: None, returns: Kinds::ALL, needs: Needs::Any, rule: None }
+}
+
+/// Declares the type predicate of the values of `kind`.
+const fn kind(kind: Kind, is: u16) -> Declared {
+    predicate(Test { sure: Kinds::of(kind), maybe: Kinds::NONE, within: None }, is)
+}
+
+/// Declares a type predicate that some values of `kind` pass. Every value that passes it passes `within`.
+const fn inside(kind: Kind, within: CoreIntrinsic, is: u16) -> Declared {
+    predicate(Test { sure: Kinds::NONE, maybe: Kinds::of(kind), within: Some(within) }, is)
+}
+
+/// Declares `list?`: the empty list passes, and a pair may.
+const fn list(is: u16) -> Declared {
+    predicate(Test { sure: Kinds::of(Kind::Null), maybe: Kinds::of(Kind::Pair), within: None }, is)
+}
+
+const fn predicate(test: Test, is: u16) -> Declared {
+    Declared { test: Some(test), returns: BOOLEAN, ..takes(1, FOLD | DISCARD | PREDICATE | is) }
+}
+
+const BOOLEAN: Kinds = Kinds::of(Kind::Boolean);
+
+const FOLD: u16 = Traits::FOLD.bits();
+const DISCARD: u16 = Traits::DISCARD.bits();
+const REORDER: u16 = Traits::REORDER.bits();
+const PREDICATE: u16 = Traits::PREDICATE.bits();
+const TRUTHY: u16 = Traits::TRUTHY.bits();
+const COMPILER_ONLY: u16 = Traits::COMPILER_ONLY.bits();
+const DYNAMIC: u16 = Traits::DYNAMIC.bits();
+const COMMUTE: u16 = Traits::COMMUTE.bits();
+const DIRECT: u16 = Traits::DIRECT.bits();
+const CHANGES: u16 = Traits::CHANGES.bits();
+
+/// The declaration of each intrinsic, indexed by its discriminant.
+const DECLARED: [Declared; CoreIntrinsic::ALL.len()] = {
+    let mut declared = [any(0); CoreIntrinsic::ALL.len()];
     let mut i = 0;
-    while i < traits.len() {
-        traits[i] = CoreIntrinsic::ALL[i].data();
+    while i < declared.len() {
+        declared[i] = CoreIntrinsic::ALL[i].data();
         i += 1;
     }
-    traits
+    declared
 };
 
 impl CoreIntrinsic {
-    /// Returns the required parameter count for the intrinsic, or `None` if it accepts variable
-    /// arguments.
+    /// Returns the required parameter count for the intrinsic, or `None` if it accepts other numbers of arguments.
     #[inline]
     pub fn arity(self) -> Option<u8> {
-        TRAITS[self as usize].arity
-    }
-
-    /// Returns the expected argument arity for this intrinsic, including range and minimum bounds
-    /// for variadic intrinsics.
-    pub fn expected_arity(self) -> Option<crate::ExpectedArity> {
-        use crate::ExpectedArity::*;
-        if let Some(arity) = self.arity() {
-            return Some(Exactly(u32::from(arity)));
-        }
-        match self {
-            CoreIntrinsic::Sub
-            | CoreIntrinsic::NumEq
-            | CoreIntrinsic::Lt
-            | CoreIntrinsic::Gt
-            | CoreIntrinsic::Le
-            | CoreIntrinsic::Ge
-            | CoreIntrinsic::CharEq
-            | CoreIntrinsic::CharLt
-            | CoreIntrinsic::CharGt
-            | CoreIntrinsic::CharLe
-            | CoreIntrinsic::CharGe
-            | CoreIntrinsic::MakeStruct
-            | CoreIntrinsic::MakeShapedTable
-            | CoreIntrinsic::SyntaxBuild => Some(AtLeast(1)),
-            CoreIntrinsic::MakeSyntaxError => Some(AtLeast(2)),
-            CoreIntrinsic::MakeTableOf => Some(Even),
+        match DECLARED[self as usize].arity {
+            Some(ExpectedArity::Exactly(count)) => u8::try_from(count).ok(),
             _ => None,
         }
     }
 
+    /// Returns the numbers of arguments the intrinsic takes, or `None` if it takes any number.
+    pub const fn expected_arity(self) -> Option<ExpectedArity> {
+        DECLARED[self as usize].arity
+    }
+
+    /// Returns the flags of the intrinsic.
+    pub const fn traits(self) -> Traits {
+        DECLARED[self as usize].is
+    }
+
+    /// Returns what the intrinsic accepts, if it is a type predicate.
+    pub const fn test(self) -> Option<Test> {
+        DECLARED[self as usize].test
+    }
+
+    /// Returns the kind of the values that the intrinsic makes, if it makes a new object.
+    pub const fn makes(self) -> Option<Kind> {
+        DECLARED[self as usize].makes
+    }
+
+    /// Returns the kinds of the values that a call returns, or [`Kinds::ALL`] if unknown.
+    pub const fn returns(self) -> Kinds {
+        match DECLARED[self as usize].makes {
+            Some(kind) => Kinds::of(kind),
+            None => DECLARED[self as usize].returns,
+        }
+    }
+
+    /// Returns the kinds that the arguments of a call have once it returns.
+    pub const fn needs(self) -> Needs {
+        DECLARED[self as usize].needs
+    }
+
+    /// Returns the rule of the intrinsic. See [`crate::simplify`].
+    pub const fn rule(self) -> Option<Rule> {
+        DECLARED[self as usize].rule
+    }
+
     /// Returns whether the intrinsic's trait mask includes all bits specified in `flags`.
     const fn has(self, flags: u16) -> bool {
-        TRAITS[self as usize].is & flags == flags
+        DECLARED[self as usize].is.bits() & flags == flags
     }
 
     /// Returns whether invoking this intrinsic on constant arguments is referentially
@@ -440,7 +545,7 @@ impl CoreIntrinsic {
     /// taking `car` of a non-pair), reordering only affects which fault is triggered first.
     /// Intrinsics that access task state ([`CoreIntrinsic::is_dynamic`]) are not reorderable.
     pub const fn is_reorderable(self) -> bool {
-        (self.has(DISCARD) && !self.has(DYNAMIC)) || self.has(REORDER)
+        self.traits().is_reorderable()
     }
 
     /// Returns whether `self` is a unary type predicate that tests any input value for a
@@ -450,45 +555,52 @@ impl CoreIntrinsic {
         self.has(PREDICATE)
     }
 
-    /// The type predicates that hold for exactly one value, each paired with that value.
-    const fn singletons<'gc>() -> [(Self, Value<'gc>); 4] {
-        [(CoreIntrinsic::IsNull, Value::NULL), (CoreIntrinsic::IsNil, Value::NIL), (CoreIntrinsic::IsNone, Value::NONE), (CoreIntrinsic::IsVoid, Value::VOID)]
-    }
-
-    /// Returns the unique value satisfying type predicate `self` (e.g. `'()` for `null?`), or `None` if `self` matches multiple values or is not a predicate.
+    /// Returns the one value that type predicate `self` accepts (e.g. `'()` for `null?`), if it accepts one value.
     pub fn sole_value<'gc>(self) -> Option<Value<'gc>> {
-        Self::singletons().into_iter().find(|&(predicate, _)| predicate == self).map(|(_, value)| value)
+        let test = self.test()?;
+        if !test.maybe.is_empty() {
+            return None;
+        }
+        test.sure.single()?.sole_value()
     }
 
-    /// Inverse of [`CoreIntrinsic::sole_value`]: returns the singleton type predicate for `value`, or `None` if none exists (`#f` has none because `not` also matches `#nil` and `#none`).
+    /// Returns the type predicate that accepts only `value`, if there is one (`#f` has none: `not` also accepts `#nil` and `#none`).
     pub fn predicate_of(value: Value<'_>) -> Option<Self> {
-        Self::singletons().into_iter().find(|&(_, sole)| sole == value).map(|(predicate, _)| predicate)
+        let kind = Kind::of(value);
+        if kind.sole_value() != Some(value) {
+            return None;
+        }
+        Kinds::of(kind).predicate()
     }
 
-    /// Returns whether the type predicate `self` subsumes `other`, meaning that any value
-    /// satisfying `self` necessarily satisfies `other` (for example, `null?` implies `list?`, and
-    /// `integer?` implies `number?`).
+    /// Returns whether every value that type predicate `self` accepts is accepted by `other` (for example, `null?` implies
+    /// `list?`, and `integer?` implies `number?`). The kinds of the [`Test`]s say so, or a chain of [`Test::within`].
     pub const fn implies(self, other: Self) -> bool {
-        use CoreIntrinsic::*;
-        matches!(
-            (self, other),
-            (IsNull, IsList)
-                | (IsFixnum, IsNumber | IsReal | IsRational | IsInteger | IsExactInteger)
-                | (IsContinuation, IsProcedure)
-                | (IsIdentifier, IsSyntax)
-                | (IsReal | IsRational | IsInteger | IsExactInteger, IsNumber)
-                | (IsRational | IsInteger | IsExactInteger, IsReal)
-                | (IsInteger | IsExactInteger, IsRational)
-                | (IsExactInteger, IsInteger)
-        )
+        let (Some(test), Some(wide)) = (self.test(), other.test()) else { return false };
+        if !test.kinds().is_empty() && test.kinds().without(wide.sure).is_empty() {
+            return true;
+        }
+        let mut at = test.within;
+        let mut steps = 0;
+        while let Some(next) = at
+            && steps < CoreIntrinsic::ALL.len()
+        {
+            if next as u16 == other as u16 {
+                return true;
+            }
+            at = match next.test() {
+                Some(next) => next.within,
+                None => None,
+            };
+            steps += 1;
+        }
+        false
     }
 
-    /// Returns whether the type predicates `self` and `other` are mutually exclusive, such that
-    /// no value can satisfy both, unless one implies the other or they represent overlapping types
-    /// like `list?` and `pair?` (where a proper non-empty list is also a pair).
+    /// Returns whether no value passes both type predicates `self` and `other`.
     pub fn is_disjoint_predicate(self, other: Self) -> bool {
-        use CoreIntrinsic::*;
-        self != other && !self.implies(other) && !other.implies(self) && !matches!((self, other), (IsList, IsPair) | (IsPair, IsList))
+        let (Some(test), Some(wide)) = (self.test(), other.test()) else { return false };
+        self != other && test.kinds().and(wide.kinds()).is_empty()
     }
 
     /// Returns whether successful (non-faulting) execution of this intrinsic is guaranteed to
@@ -531,23 +643,13 @@ impl CoreIntrinsic {
 
     /// Returns whether the result depends solely on arguments (i.e. [foldable](CoreIntrinsic::is_pure_foldable) and reading no mutable state), so repeated calls with identical arguments either return the same value or fault identically.
     pub const fn is_stable(self) -> bool {
-        self.has(FOLD) && !self.has(CHANGES)
+        self.traits().is_stable()
     }
 
     /// Returns whether binary invocations of `self` satisfy commutativity
     /// (`f(a, b) == f(b, a)`).
     pub const fn is_commutative_binary(self) -> bool {
         self.has(COMMUTE)
-    }
-
-    /// Returns `(true, None)` for `car` and `(false, None)` for `cdr`. Composite accessors (e.g. `cadr`) live in the `lists` group and rewrite into these.
-    pub const fn cxr_step(self) -> Option<(bool, Option<CoreIntrinsic>)> {
-        use CoreIntrinsic::*;
-        Some(match self {
-            Car => (true, None),
-            Cdr => (false, None),
-            _ => return None,
-        })
     }
 
     /// Returns whether 1- or 2-operand instructions dispatch this intrinsic via the fast path.

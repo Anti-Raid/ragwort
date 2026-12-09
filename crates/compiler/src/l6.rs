@@ -129,6 +129,12 @@ pub(crate) enum End<'t, 'gc> {
     /// A test of one or two arguments fused with the branch on its result. The VM instruction jumps when the result is true if `branch_if` is set, and when it is false otherwise. The other target is fallen through to.
     /// A comparison with a small integer constant has `imm`: the comparison and the constant. Its `args` then hold only the other operand.
     BranchPrim { intrinsic: CoreIntrinsic, args: &'t [Val], imm: Option<(Compare, i16)>, then: Block, other: Block, branch_if: bool },
+    /// The jump back to the loop header `to`, fused with the header's test. The header's parameter `at` is a counter, and the jump
+    /// passes it plus `step`. The header compares the counter with `limit`, and does nothing else. So the VM instruction adds to the
+    /// counter in place, compares, and goes to `body` if the comparison is `branch_if`, and to `exit` otherwise. `args` pass the
+    /// header's parameters. The one at `at` is the sum, which no instruction defines: the end computes it from `counter`. See
+    /// `Op::LoopNext`.
+    LoopNext { to: Block, args: &'t [Val], at: usize, counter: Val, step: i8, compare: Compare, limit: Limit, body: Block, exit: Block, branch_if: bool },
     Return(Val),
     /// Returns every value of the call that produced the value. See `l5::End::ReturnAll`.
     ReturnAll(Val),
@@ -137,6 +143,16 @@ pub(crate) enum End<'t, 'gc> {
     TailCall { f: Val, args: &'t [Val] },
     /// A request or a reply intrinsic in tail position.
     TailPrim { prim: Prim, args: &'t [Val], spread: bool },
+}
+
+/// What the counter of an [`End::LoopNext`] is compared with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Limit {
+    /// A value that the loop does not pass.
+    Val(Val),
+    /// The header's parameter at this position. The jump passes its next value, among its arguments.
+    Param(usize),
+    Imm(i8),
 }
 
 /// How the index of an [`End::Switch`] picks a target.
@@ -163,7 +179,7 @@ impl<'t> Inst<'t, '_> {
             Kind::Closures(codes) => codes,
             _ => &[],
         };
-        Reads { head: self.head, args: self.args.iter(), defs: self.defs, codes: codes.iter(), captures: [].iter() }
+        Reads { head: self.head, args: self.args.iter(), swap: None, defs: self.defs, codes: codes.iter(), captures: [].iter() }
     }
 }
 
@@ -172,10 +188,18 @@ impl<'t> End<'t, '_> {
     pub(crate) fn reads(&self) -> Reads<'t> {
         let (head, args) = match *self {
             End::Jump(_, args) | End::BranchPrim { args, .. } | End::ReturnPrim { args, .. } | End::TailPrim { args, .. } => (None, args),
+            End::LoopNext { args, at, counter, limit, .. } => {
+                let head = match limit {
+                    Limit::Val(limit) => Some(limit),
+                    Limit::Param(_) | Limit::Imm(_) => None,
+                };
+                // The end reads the counter, not the sum that it passes.
+                return Reads { head, args: args.iter(), swap: Some((args[at], counter)), defs: &[], codes: [].iter(), captures: [].iter() };
+            }
             End::Branch { test: value, .. } | End::Switch { index: value, .. } | End::Return(value) | End::ReturnAll(value) => (Some(value), &[][..]),
             End::TailCall { f: callee, args } => (Some(callee), args),
         };
-        Reads { head, args: args.iter(), defs: &[], codes: [].iter(), captures: [].iter() }
+        Reads { head, args: args.iter(), swap: None, defs: &[], codes: [].iter(), captures: [].iter() }
     }
 }
 
@@ -183,6 +207,8 @@ impl<'t> End<'t, '_> {
 pub(crate) struct Reads<'t> {
     head: Option<Val>,
     args: slice::Iter<'t, Val>,
+    /// An argument that is read as another value: `(passed, read)`.
+    swap: Option<(Val, Val)>,
     /// The values a closure group defines. They are skipped among its captures.
     defs: &'t [Val],
     codes: slice::Iter<'t, Code<'t>>,
@@ -197,7 +223,10 @@ impl Iterator for Reads<'_> {
             return Some(head);
         }
         if let Some(&value) = self.args.next() {
-            return Some(value);
+            return match self.swap {
+                Some((passed, read)) if passed == value => Some(read),
+                _ => Some(value),
+            };
         }
         loop {
             for captured in self.captures.by_ref() {
@@ -334,6 +363,15 @@ impl std::fmt::Display for Function<'_, '_> {
                         None => String::new(),
                     };
                     writeln!(formatter, "  branch-on {}{}{constant} {then} {other}{jumps}", intrinsic.name(), args(operands))?;
+                }
+                End::LoopNext { to, args: operands, at, counter, step, compare, limit, body, exit, branch_if } => {
+                    let limit = match limit {
+                        Limit::Val(value) => value.to_string(),
+                        Limit::Param(position) => operands[position].to_string(),
+                        Limit::Imm(constant) => constant.to_string(),
+                    };
+                    let sum = operands[at];
+                    writeln!(formatter, "  loop-next {to}({}) {sum} = {counter} + {step}, {compare:?} {limit} {body} {exit}, jumps if {branch_if}", Vals(operands))?;
                 }
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
                 End::ReturnAll(value) => writeln!(formatter, "  return-all {value}")?,

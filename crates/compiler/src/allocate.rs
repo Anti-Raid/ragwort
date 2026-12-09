@@ -376,7 +376,7 @@ impl Colouring<'_, '_> {
     /// A block parameter with that colour needs no move at the jump.
     fn passed(&self, function: &Function<'_, '_>, preds: &[usize], index: usize, position: usize) -> Option<u32> {
         for &pred in preds {
-            if let End::Jump(to, args) = function.blocks[pred].end
+            if let End::Jump(to, args) | End::LoopNext { to, args, .. } = function.blocks[pred].end
                 && to.0 as usize == index
                 && let Some(colour) = self.colours.of[args[position].0 as usize]
                 && self.taken.get(colour as usize) == Some(&false)
@@ -507,7 +507,7 @@ impl Aiming<'_, '_, '_> {
         let block = &function.blocks[index];
         let at = block.insts.len();
         match block.end {
-            End::Jump(to, args) => {
+            End::Jump(to, args) | End::LoopNext { to, args, .. } => {
                 for (param, &arg) in function.source.blocks[to.0 as usize].params.iter().zip(args) {
                     if let Some(Loc::Reg(register)) = self.locs[param.0 as usize] {
                         self.wants(arg, index, at, Aim::Reg(register));

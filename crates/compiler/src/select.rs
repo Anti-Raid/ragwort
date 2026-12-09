@@ -10,8 +10,7 @@
 //!   inside the instruction. The constant is then no longer read.
 //! - **Table hints.** A `table-ref`, `table-has?` or `table-set!` with a constant key gets a hint number.
 //! - **Fused tests.** A test of one or two arguments whose only use is the branch at the end of its
-//!   block becomes [`l6::End::BranchPrim`]. A fused branch reaches only a nearby target, so the caller
-//!   turns fusing off with `near` when a function is too long for it. A fused comparison with a fixnum
+//!   block becomes [`l6::End::BranchPrim`]. A fused comparison with a fixnum
 //!   constant second operand that fits in 16 bits, such as `(< i 100)`, takes the constant inside the branch.
 //! - **Fused returns.** An intrinsic whose only use is the return at the end of its block becomes
 //!   [`l6::End::ReturnPrim`].
@@ -35,9 +34,9 @@ use crate::l5::{self, Block, Val};
 use crate::l6::{self, End, Inst, Kind, On, Single};
 use crate::Prim;
 
-/// Selects the instructions of `function`. Tests are fused into branches only if `near` is true. The hints of the function are numbered
+/// Selects the instructions of `function`. The hints of the function are numbered
 /// from `first.0` and its owner tokens from `first.1`: the earlier clauses of the same bytecode have the numbers below.
-pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, 'gc>, near: bool, first: (usize, usize)) -> l6::Function<'t, 'gc> {
+pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, 'gc>, first: (usize, usize)) -> l6::Function<'t, 'gc> {
     let count = function.blocks.len();
     let values = function.values as usize;
     // When the parameters outnumber the argument registers, the last register holds the surplus arguments as a list.
@@ -57,7 +56,7 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     }
     unread_arguments(arena, function, &mut uses);
     let returned: AVec<'_, bool> = function.blocks.iter().map(|block| fused_return(block, &uses, &imms, &hinted)).collect_in(arena);
-    let fusable: AVec<'_, bool> = function.blocks.iter().map(|block| near && fused_test(block, &uses, &imms, &hinted)).collect_in(arena);
+    let fusable: AVec<'_, bool> = function.blocks.iter().map(|block| fused_test(block, &uses, &imms, &hinted)).collect_in(arena);
     let switched: AVec<'_, Option<Value<'gc>>> = function.blocks.iter().map(|block| fused_switch(block, &uses, &constants)).collect_in(arena);
     let kinded: AVec<'_, bool> = function.blocks.iter().map(|block| fused_kind_switch(block, &uses)).collect_in(arena);
     let mut compared: AVec<'_, Option<(Compare, i16)>> = arena.vec_of(None, count);
@@ -110,13 +109,22 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     }
     let mut blocks = AVec::with_capacity_in(count, arena);
     for (index, block) in function.blocks.iter().enumerate() {
-        let fused = returned[index] || fusable[index] || switched[index].is_some() || kinded[index];
+        let next = counted(function, index, &fusable, &compared, &imms, &uses, &bodies);
+        let fused = returned[index] || fusable[index] || switched[index].is_some() || kinded[index] || next.is_some();
         let kept = block.insts.len() - usize::from(fused);
         let mut insts = AVec::with_capacity_in(kept, arena);
         for (inst, &site) in block.insts[..kept].iter().zip(&block.sites) {
             insts.push(selected(inst, site, &imms, &hinted, &hint_of, &owner_of));
         }
         let end = match (block.insts.last(), &block.end) {
+            // The end computes the sum in the counter's register, so no instruction defines it, and the end reads the limit.
+            (Some(added), l5::End::Jump(to, args)) if let Some(next) = next => {
+                added.defs().iter().for_each(|def| uses[def.0 as usize] = 0);
+                if let l6::Limit::Val(limit) = next.limit {
+                    uses[limit.0 as usize] += 1;
+                }
+                End::LoopNext { to: *to, args, at: next.at, counter: next.counter, step: next.step, compare: next.compare, limit: next.limit, body: next.body, exit: next.exit, branch_if: next.branch_if }
+            }
             (Some(l5::Inst::Prim { prim, args, spread, .. }), l5::End::Return(_)) if returned[index] => End::ReturnPrim { prim: *prim, args, spread: *spread },
             (Some(l5::Inst::Prim { prim: Prim::Core(intrinsic), args, .. }), l5::End::Branch { then, other, .. }) if fusable[index] => {
                 let imm = compared[index];
@@ -159,6 +167,63 @@ pub(crate) fn select<'t, 'gc>(arena: &'t Arena, function: &'t l5::Function<'t, '
     l6::Function { source: function, blocks, unpacked, uses, to, order, bodies, hints, owners }
 }
 
+/// The fused end of a block that jumps back to a loop header. See [`End::LoopNext`].
+struct Counted {
+    counter: Val,
+    at: usize,
+    step: i8,
+    compare: Compare,
+    limit: l6::Limit,
+    body: Block,
+    exit: Block,
+    branch_if: bool,
+}
+
+/// Returns the fused end of block `index`, if it ends by adding a small step to a counter and jumping back to the loop header that
+/// compares the counter. The header must do nothing else: the fused jump goes past it.
+fn counted(function: &l5::Function<'_, '_>, index: usize, fusable: &[bool], compared: &[Option<(Compare, i16)>], imms: &[Option<Imm<'_>>], uses: &[u32], bodies: &[Option<Block>]) -> Option<Counted> {
+    let block = &function.blocks[index];
+    let l5::End::Jump(to, args) = &block.end else { return None };
+    let header = &function.blocks[to.0 as usize];
+    if !fusable[to.0 as usize] || header.guard != block.guard {
+        return None;
+    }
+    let body = bodies[to.0 as usize]?;
+    let (Some((l5::Inst::Prim { prim: Prim::Core(intrinsic), args: tested, .. }, before)), l5::End::Branch { then, other, .. }) = (header.insts.split_last(), &header.end) else { return None };
+    for inst in before {
+        let l5::Inst::Const(dst, _) = inst else { return None };
+        if uses[dst.0 as usize] != 0 {
+            return None;
+        }
+    }
+    let counter = *tested.first()?;
+    let (compare, limit) = match compared[to.0 as usize] {
+        Some((compare, imm)) => (compare, l6::Limit::Imm(i8::try_from(imm).ok()?)),
+        None => {
+            let limit = *tested.get(1)?;
+            match header.params.iter().position(|&param| param == limit) {
+                Some(position) => (Compare::of(*intrinsic)?, l6::Limit::Param(position)),
+                None => (Compare::of(*intrinsic)?, l6::Limit::Val(limit)),
+            }
+        }
+    };
+    let at = header.params.iter().position(|&param| param == counter)?;
+    if limit == l6::Limit::Param(at) {
+        return None;
+    }
+    let Some(l5::Inst::Prim { dst, args: added, spread: false, .. }) = block.insts.last() else { return None };
+    let Some(Imm::Add(step, operand)) = imms[dst.0 as usize] else { return None };
+    if added[operand] != counter || args.get(at) != Some(dst) || uses[dst.0 as usize] != 1 {
+        return None;
+    }
+    let (exit, branch_if) = if body == *then {
+        (*other, true)
+    } else {
+        (*then, false)
+    };
+    Some(Counted { counter, at, step: i8::try_from(step).ok()?, compare, limit, body, exit, branch_if })
+}
+
 /// Returns the L6 form of `inst`.
 fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<'gc>>], hinted: &[Option<Hinted<'gc>>], hint_of: &[Option<u16>], owner_of: &[Option<u16>]) -> Inst<'t, 'gc> {
     let defs = inst.defs();
@@ -168,7 +233,7 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
         l5::Inst::Prim { prim: Prim::Slot(op, slot), args, .. } => (Kind::Single(Single::Slot(*op, *slot)), None, args.as_slice()),
         l5::Inst::Prim { dst, prim, args, spread } => match (imms[dst.0 as usize], hint_of[dst.0 as usize], prim) {
             // An instruction with an immediate operand reads only its first argument.
-            (Some(Imm::Add(addend)), _, _) => (Kind::Single(Single::AddImm(addend)), None, &args[..1]),
+            (Some(Imm::Add(addend, operand)), _, _) => (Kind::Single(Single::AddImm(addend)), None, &args[operand..=operand]),
             (Some(Imm::Field(field)), _, _) => (Kind::Single(Single::Field(field)), None, &args[..1]),
             (Some(Imm::FieldOf(kind, field)), _, _) => (Kind::Single(Single::FieldOf(kind, field)), None, &args[..1]),
             // A hinted instruction reads its table or object, and the argument that its hint names, if any. Its hint holds the key.
@@ -202,12 +267,35 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
 /// An immediate constant that an instruction takes in place of an argument register.
 #[derive(Clone, Copy)]
 enum Imm<'gc> {
-    /// The addend of `(+ a k)`.
-    Add(i16),
+    /// The addend of `(+ a k)`, and the position of `a`. `(+ k a)` and `(- a k)` are additions of `a` too.
+    Add(i16, usize),
     /// The field index of `(struct-field s k)` or `(struct-fixed-field s k)`.
     Field(u16),
     /// The struct type and the field index of `(struct-ref s type k)`.
     FieldOf(Value<'gc>, u8),
+}
+
+impl Imm<'_> {
+    /// Returns the position of the argument that the instruction reads.
+    fn operand(self) -> usize {
+        match self {
+            Imm::Add(_, operand) => operand,
+            Imm::Field(_) | Imm::FieldOf(..) => 0,
+        }
+    }
+}
+
+/// Returns the immediate form of `(+ left right)` or `(- left right)`, given the fixnums among the arguments.
+///
+/// `(- a 0)` keeps its own instruction: it is `0.0` for `-0.0`, and `(+ a 0)` is not.
+fn added<'gc>(intrinsic: CoreIntrinsic, left: Option<i64>, right: Option<i64>) -> Option<Imm<'gc>> {
+    let (addend, operand) = match (intrinsic, left, right) {
+        (CoreIntrinsic::Add, _, Some(addend)) => (addend, 0),
+        (CoreIntrinsic::Add, Some(addend), None) => (addend, 1),
+        (CoreIntrinsic::Sub, _, Some(subtrahend)) if subtrahend != 0 => (subtrahend.checked_neg()?, 0),
+        _ => return None,
+    };
+    Some(Imm::Add(i16::try_from(addend).ok()?, operand))
 }
 
 /// What `select` derives from the constant arguments of each instruction, indexed by the value that the instruction defines.
@@ -246,7 +334,7 @@ fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>, fir
             l5::Inst::Const(dst, value) => constants[dst.0 as usize] = Some(*value),
             l5::Inst::Prim { dst, prim: Prim::Core(intrinsic), args, spread: false } => {
                 imms[dst.0 as usize] = match (intrinsic, args.as_slice()) {
-                    (CoreIntrinsic::Add, [_, addend]) => fixnum(&constants, addend).and_then(|number| i16::try_from(number).ok()).map(Imm::Add),
+                    (CoreIntrinsic::Add | CoreIntrinsic::Sub, [left, right]) => added(*intrinsic, fixnum(&constants, left), fixnum(&constants, right)),
                     (CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField, [_, field]) => fixnum(&constants, field).and_then(|number| u16::try_from(number).ok()).map(Imm::Field),
                     (CoreIntrinsic::StructRef, [_, kind, field]) => constants[kind.0 as usize].zip(fixnum(&constants, field).and_then(|number| u8::try_from(number).ok())).map(|(kind, field)| Imm::FieldOf(kind, field)),
                     _ => None,
@@ -296,7 +384,7 @@ fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>, fir
 /// Counts in `uses` the values that `inst` reads before it defines its own. An instruction with an immediate operand reads only its first argument. A hinted table instruction does not read its key, and reads its last argument unless that is the default `#f`. The closures of a group do not read each other.
 fn count_reads(uses: &mut [u32], inst: &l5::Inst<'_, '_>, imms: &[Option<Imm<'_>>], hinted: &[Option<Hinted<'_>>]) {
     match inst {
-        l5::Inst::Prim { dst, args, .. } if imms[dst.0 as usize].is_some() => uses[args[0].0 as usize] += 1,
+        l5::Inst::Prim { dst, args, .. } if let Some(imm) = imms[dst.0 as usize] => uses[args[imm.operand()].0 as usize] += 1,
         l5::Inst::Prim { dst, args, .. } if let Some(hint) = hinted[dst.0 as usize] => {
             uses[args[0].0 as usize] += 1;
             if let Some(at) = hint.extra {

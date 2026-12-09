@@ -1,5 +1,5 @@
 use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_vm::CoreIntrinsic::{Add, Cons, Eq, TableRef, TableSet};
+use ragwort_vm::CoreIntrinsic::{Add, Cons, Eq, Lt, TableRef, TableSet};
 use ragwort_vm::frame::MAX_PARAMS;
 
 use std::vec::Vec;
@@ -38,7 +38,7 @@ fn app<'gc>(f: Core<'gc>, args: Vec<Core<'gc>>) -> Core<'gc> {
 }
 
 /// Lowers the expression from `build` to L5, selects the instructions of each function, and returns their text. The top-level function comes last, as in the program.
-fn l6_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>, near: bool) -> String {
+fn l6_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let trees = ragwort_alloc::Arena::new();
@@ -46,7 +46,7 @@ fn l6_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>, near: bool) -
         let mut text = String::new();
         for function in &program.functions {
             let scratch = ragwort_alloc::Arena::new();
-            text.push_str(&select(&scratch, function, near, (0, 0)).to_string());
+            text.push_str(&select(&scratch, function, (0, 0)).to_string());
         }
         text
     })
@@ -58,11 +58,37 @@ fn counting<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
     Core::Letrec(vec![(Var(0), loop_)], Box::new(app(var(0), vec![slot(0)])))
 }
 
+/// (let loop ((i s0) (n s1)) (if (< i n) (loop (+ i 1) n) i))
+fn counted<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    let loop_ = lambda(1, &[1, 2], when(prim(Lt, vec![var(1), var(2)]), app(var(0), vec![prim(Add, vec![var(1), q(1)]), var(2)]), var(1)));
+    Core::Letrec(vec![(Var(0), loop_)], Box::new(app(var(0), vec![slot(0), slot(1)])))
+}
+
+#[test]
+fn a_counted_loop_ends_with_its_test() {
+    // The jump back adds 1 to the counter and compares it with the limit, as the header would. So no instruction defines the sum,
+    // and the round goes to the body without the header.
+    assert_eq!(l6_of(counted), "\
+function () order b0 b1 b2 b3:
+b0:
+  v1 = load-slot 0
+  v2 = load-slot 1
+  jump b1(v1 v2)
+b1(v3 v4):
+  branch-on < v3 v4 b2 b3
+b2:
+  v6 = 1 (unread)
+  loop-next b1(v7 v4) v7 = v3 + 1, Lt v4 b2 b3, jumps if true
+b3:
+  return v3
+");
+}
+
 #[test]
 fn a_constant_addend_and_a_test_before_a_branch_join_their_instructions() {
     // The addend -1 becomes an immediate operand, so nothing reads its constant. The test `eq?` is fused into the branch, so its result has no instruction of its own.
     // The loop is laid out with its body after the test, and the branch jumps out of the loop when the test is true.
-    assert_eq!(l6_of(counting, true), "\
+    assert_eq!(l6_of(counting), "\
 function () order b0 b1 b3 b2:
 b0:
   v1 = load-slot 0
@@ -78,30 +104,12 @@ b3:
   v7 = add-imm v2 -1
   jump b1(v7)
 ");
-    // A function too long for fused branches keeps the test as an instruction, and branches on its result.
-    assert_eq!(l6_of(counting, false), "\
-function () order b0 b1 b2 b3:
-b0:
-  v1 = load-slot 0
-  jump b1(v1)
-b1(v2):
-  v3 = 0
-  v4 = eq? v2 v3
-  branch v4 b2 b3
-b2:
-  v5 = 10
-  return v5
-b3:
-  v6 = -1 (unread)
-  v7 = add-imm v2 -1
-  jump b1(v7)
-");
 }
 
 #[test]
 fn an_intrinsic_whose_result_is_returned_joins_the_return() {
     // (lambda (a b) (cons a b)), and the top-level code that makes the closure.
-    assert_eq!(l6_of(|_| lambda(0, &[0, 1], prim(Cons, vec![var(0), var(1)])), true), "\
+    assert_eq!(l6_of(|_| lambda(0, &[0, 1], prim(Cons, vec![var(0), var(1)]))), "\
 function 0 (v1 v2) order b0:
 b0:
   return-of cons v1 v2
@@ -121,7 +129,7 @@ fn table_accesses_with_constant_keys_are_numbered_for_hints() {
         let read = prim(Cons, vec![prim(TableRef, vec![slot(0), q(7), q(0)]), rest]);
         Core::Let(vec![(Var(0), prim(TableSet, vec![slot(0), q(7), slot(1)]))], Box::new(read))
     }
-    assert_eq!(l6_of(tables, true), "\
+    assert_eq!(l6_of(tables), "\
 function () order b0, 3 hints:
 b0:
   v1 = load-slot 0
@@ -150,9 +158,9 @@ fn parameters_past_the_argument_registers_are_unpacked() {
     // A function with three more parameters than there are argument registers: the last register carries the last four as a list.
     let count = u32::from(MAX_PARAMS) + 3;
     let params: Vec<u32> = (0..count).collect();
-    let text = l6_of(|_| lambda(0, &params, var(count - 1)), true);
+    let text = l6_of(|_| lambda(0, &params, var(count - 1)));
     let unpacked: Vec<String> = (u32::from(MAX_PARAMS)..=count).map(|value| format!("v{value}")).collect();
     assert!(text.contains(&format!(", unpacks {}:\n", unpacked.join(" "))), "{text}");
     let fits: Vec<u32> = (0..u32::from(MAX_PARAMS)).collect();
-    assert!(!l6_of(|_| lambda(0, &fits, var(0)), true).contains("unpacks"));
+    assert!(!l6_of(|_| lambda(0, &fits, var(0))).contains("unpacks"));
 }

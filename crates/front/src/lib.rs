@@ -12,6 +12,7 @@
 //! - [`libraries`]: Pre-built shared library modules loaded on demand via [`Load`](libraries::Load).
 
 pub mod auxopts;
+pub mod emit;
 pub mod hash;
 pub mod image;
 pub mod ir;
@@ -32,7 +33,7 @@ use ragwort_types::symbol::Keyword;
 use ragwort_types::syntax::SyntaxSpan;
 use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::objects::{Module, ModuleFields};
-use ragwort_vm_core::{IntrinsicRef, IntrinsicTable, ExpectedArity, Groups, CoreIntrinsic, Request};
+use ragwort_vm_core::{IntrinsicRef, IntrinsicTable, ExpectedArity, Groups, CoreIntrinsic, Request, Traits};
 
 /// A local variable identifier, numbered uniquely by the expander so no two bindings share the same ID.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -61,7 +62,7 @@ impl Prim {
     /// Returns the numbers of arguments the primitive takes. `None` means any number.
     pub fn expected_arity(self) -> Option<ExpectedArity> {
         match self {
-            Prim::Core(intrinsic) => intrinsic.arity().map(|arity| ExpectedArity::Exactly(u32::from(arity))),
+            Prim::Core(intrinsic) => intrinsic.expected_arity(),
             Prim::Request(request) => Some(request.expected_arity()),
             Prim::Intrinsic(intrinsic) => Some(intrinsic.def().expected_arity()),
             Prim::Slot(op, _) => Some(ExpectedArity::Exactly(op.arity() as u32)),
@@ -83,66 +84,80 @@ impl Prim {
         }
     }
 
+    /// Returns the flags that the compiler may use. A request reads or changes the running task. A reply intrinsic has no flags.
+    pub fn traits(self) -> Traits {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.traits(),
+            Prim::Intrinsic(intrinsic) => intrinsic.def().flags(),
+            Prim::Request(_) => Traits::DYNAMIC,
+            Prim::Slot(..) => Traits::empty(),
+        }
+    }
+
+    /// Returns the kind of the values that a call makes, if the primitive makes a new object.
+    pub fn makes(self) -> Option<ragwort_vm_core::kind::Kind> {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.makes(),
+            Prim::Intrinsic(intrinsic) => intrinsic.def().makes,
+            Prim::Request(_) | Prim::Slot(..) => None,
+        }
+    }
+
+    /// Returns the kinds of the values that a call returns. See [`CoreIntrinsic::returns`].
+    pub fn returns(self) -> ragwort_vm_core::kind::Kinds {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.returns(),
+            _ => match self.makes() {
+                Some(kind) => ragwort_vm_core::kind::Kinds::of(kind),
+                None => ragwort_vm_core::kind::Kinds::ALL,
+            },
+        }
+    }
+
+    /// Returns the kinds that the arguments of a call have once it returns. See [`CoreIntrinsic::needs`].
+    pub fn needs(self) -> ragwort_vm_core::core_intrinsic::Needs {
+        match self {
+            Prim::Core(intrinsic) => intrinsic.needs(),
+            _ => ragwort_vm_core::core_intrinsic::Needs::Any,
+        }
+    }
+
     /// Returns whether the result of a call can be dropped with the call. See [`CoreIntrinsic::is_discardable`].
     pub fn is_discardable(self) -> bool {
-        match self {
-            Prim::Core(intrinsic) => intrinsic.is_discardable(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().is_discardable(),
-            Prim::Request(_) | Prim::Slot(..) => false,
-        }
+        self.traits().contains(Traits::DISCARD)
     }
 
     /// Returns whether calls can run in another order. See [`CoreIntrinsic::is_reorderable`].
     pub fn is_reorderable(self) -> bool {
-        match self {
-            Prim::Core(intrinsic) => intrinsic.is_reorderable(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().is_reorderable(),
-            Prim::Request(_) | Prim::Slot(..) => false,
-        }
+        self.traits().is_reorderable()
     }
 
     /// Returns whether a call with constant arguments can run at compile time. See [`CoreIntrinsic::is_pure_foldable`].
     pub fn is_pure_foldable(self) -> bool {
-        match self {
-            Prim::Core(intrinsic) => intrinsic.is_pure_foldable(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().is_pure_foldable(),
-            Prim::Request(_) | Prim::Slot(..) => false,
-        }
+        self.traits().contains(Traits::FOLD)
     }
 
     /// Returns whether a second call with the same arguments gives the same result. See [`CoreIntrinsic::is_stable`].
     pub fn is_stable(self) -> bool {
-        match self {
-            Prim::Core(intrinsic) => intrinsic.is_stable(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().is_stable(),
-            Prim::Request(_) | Prim::Slot(..) => false,
-        }
+        self.traits().is_stable()
     }
 
     /// Returns whether a call reads or changes the state of the running task. See [`CoreIntrinsic::is_dynamic`].
     pub fn is_dynamic(self) -> bool {
-        match self {
-            Prim::Core(intrinsic) => intrinsic.is_dynamic(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().is_dynamic(),
-            Prim::Request(_) => true,
-            Prim::Slot(..) => false,
-        }
+        self.traits().contains(Traits::DYNAMIC)
     }
 
     /// Returns whether the result is never false. See [`CoreIntrinsic::is_always_truthy`].
     pub fn is_always_truthy(self) -> bool {
-        match self {
-            Prim::Core(intrinsic) => intrinsic.is_always_truthy(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().is_always_truthy(),
-            Prim::Request(_) | Prim::Slot(..) => false,
-        }
+        self.traits().contains(Traits::TRUTHY)
     }
 
-    /// Returns whether source code may name the primitive. See [`CoreIntrinsic::is_compiler_only`].
+    /// Returns whether source code may not name the primitive. See [`CoreIntrinsic::is_compiler_only`].
     pub fn is_compiler_only(self) -> bool {
         match self {
             Prim::Core(intrinsic) => intrinsic.is_compiler_only(),
-            Prim::Request(_) | Prim::Intrinsic(_) | Prim::Slot(..) => false,
+            Prim::Intrinsic(intrinsic) => intrinsic.def().is_compiler_only(),
+            Prim::Request(_) | Prim::Slot(..) => false,
         }
     }
 }

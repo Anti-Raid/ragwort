@@ -29,13 +29,13 @@ ragwort_vm_core::group! {
         IsEphemeronTable = value("ephemeron-table?", 1, FOLD | DISCARD | PREDICATE) rule is_ephemeron_table,
         /// `(make-weak x)`: allocates a weak reference to `x`. It does not keep `x` alive. A value that is not an object, such as a
         /// fixnum, is held as it is.
-        MakeWeak = value("make-weak", 1, DISCARD | TRUTHY | CONSTRUCTS | OWN_KIND),
+        MakeWeak = value("make-weak", 1, DISCARD | TRUTHY | CONSTRUCTS) makes Weak,
         /// `(weak/upgrade w)`: returns the value of weak reference `w`, or `#nil` once a collection has freed it. The result depends on
         /// when collections run, so calls are not folded or reordered.
         WeakUpgrade = value("weak/upgrade", 1, DISCARD),
         /// `(make-ephemeron-table)`: allocates an empty ephemeron table. It compares keys by identity, and an entry stays only while
         /// its key is alive.
-        MakeEphemeronTable = value("make-ephemeron-table", 0, DISCARD | TRUTHY | CONSTRUCTS | OWN_KIND),
+        MakeEphemeronTable = value("make-ephemeron-table", 0, DISCARD | TRUTHY | CONSTRUCTS) makes EphemeronTable,
         /// `(ephemeron-table-ref t key default)`: returns the value for `key` in ephemeron table `t`, or `default` if it has none.
         EphemeronTableRef = value("ephemeron-table-ref", 3, REORDER),
         /// `(ephemeron-table-set! t key value)`: sets the value for `key` in ephemeron table `t`, returning `#<void>`.

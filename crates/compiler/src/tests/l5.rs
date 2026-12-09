@@ -156,22 +156,22 @@ b3(v6 v7):
     assert_eq!(l5_of(inner_loop), "\
 function () closure v0:
 b0:
-  v1 = load-slot 0
-  jump b1(v1)
-b1(v2):
-  v3 = 0
-  v4 = eq? v2 v3
-  branch v4 b2 b3
+  v1 = 1
+  v2 = load-slot 0
+  jump b1(v2)
+b1(v3):
+  v4 = 0
+  v5 = eq? v3 v4
+  branch v5 b2 b3
 b2:
-  v5 = 10
-  jump b4(v5)
+  v6 = 10
+  jump b4(v6)
 b3:
-  v6 = -1
-  v7 = + v2 v6
-  jump b1(v7)
-b4(v8):
-  v9 = 1
-  v10 = + v8 v9
+  v7 = -1
+  v8 = + v3 v7
+  jump b1(v8)
+b4(v9):
+  v10 = + v1 v9
   return v10
 ");
     // Closures made together capture each other.
@@ -406,19 +406,19 @@ fn guards_become_blocks_with_a_handler() {
     assert_eq!(l5_of(guarded_call), "\
 function () closure v0:
 b0:
-  v1 = winders
+  v1 = 1
+  v2 = winders
   guard b2 catch b1
 b1:
-  v5 = caught v1
-  jump b3(v5)
+  v6 = caught v2
+  jump b3(v6)
 b2: guard 0
-  v2 = load-slot 0
-  v3 = 5
-  v4 = call v2 v3
-  jump b3(v4)
-b3(v6):
-  v7 = 1
-  v8 = + v6 v7
+  v3 = load-slot 0
+  v4 = 5
+  v5 = call v3 v4
+  jump b3(v5)
+b3(v7):
+  v8 = + v1 v7
   return v8
 ");
     // A body without calls saves no state. In tail position, the body returns its value, and the handler returns its own.

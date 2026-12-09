@@ -23,7 +23,7 @@ pub(crate) mod l2;
 pub(crate) mod l3;
 pub(crate) mod l4;
 
-pub(crate) use ragwort_front::ir::{Inlined, Origins, Site, Supply};
+pub(crate) use ragwort_front::ir::{Origins, Supply};
 
 use crate::Var;
 

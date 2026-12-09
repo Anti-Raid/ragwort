@@ -137,38 +137,26 @@ impl Kinds {
         Kinds(self.0 & !other.0)
     }
 
+    /// Returns the intersection of `self` and `other`.
+    pub const fn and(self, other: Kinds) -> Kinds {
+        Kinds(self.0 & other.0)
+    }
+
+    /// Returns the kind if `self` holds exactly one.
+    pub fn single(self) -> Option<Kind> {
+        if self.0.count_ones() != 1 {
+            return None;
+        }
+        Kind::ALL.get(self.0.trailing_zeros() as usize).copied()
+    }
+
     /// Returns the exact [`Kinds`] accepted by `predicate`, or `None` if it inspects more than the
     /// value's kind (e.g. `list?` or `integer?`).
     pub const fn tested_by(predicate: CoreIntrinsic) -> Option<Kinds> {
-        let kind = match predicate {
-            CoreIntrinsic::IsBoolean => Kind::Boolean,
-            CoreIntrinsic::IsNull => Kind::Null,
-            CoreIntrinsic::IsNil => Kind::Nil,
-            CoreIntrinsic::IsNone => Kind::None,
-            CoreIntrinsic::IsVoid => Kind::Void,
-            CoreIntrinsic::IsNumber => Kind::Number,
-            CoreIntrinsic::IsChar => Kind::Char,
-            CoreIntrinsic::IsString => Kind::String,
-            CoreIntrinsic::IsSymbol => Kind::Symbol,
-            CoreIntrinsic::IsKeyword => Kind::Keyword,
-            CoreIntrinsic::IsPair => Kind::Pair,
-            CoreIntrinsic::IsVector => Kind::Vector,
-            CoreIntrinsic::IsBytevector => Kind::Bytevector,
-            CoreIntrinsic::IsTable => Kind::Table,
-            CoreIntrinsic::IsBox => Kind::Box,
-            CoreIntrinsic::IsStringCursor => Kind::StringCursor,
-            CoreIntrinsic::IsStringBuilder => Kind::StringBuilder,
-            CoreIntrinsic::IsStringBuffer => Kind::StringBuffer,
-            CoreIntrinsic::IsProcedure => Kind::Procedure,
-            CoreIntrinsic::IsCoroutine => Kind::Coroutine,
-            CoreIntrinsic::IsErrorObject => Kind::Error,
-            CoreIntrinsic::IsSyntax => Kind::Syntax,
-            CoreIntrinsic::IsStruct => Kind::Struct,
-            CoreIntrinsic::IsStructType => Kind::StructType,
-            CoreIntrinsic::IsExternal => Kind::External,
-            _ => return None,
-        };
-        Some(Kinds::of(kind))
+        match predicate.test() {
+            Some(test) if test.maybe.is_empty() => Some(test.sure),
+            _ => None,
+        }
     }
 
     /// Returns the single type predicate matching exactly `self`, if one exists.
@@ -178,6 +166,17 @@ impl Kinds {
 }
 
 impl Kind {
+    /// Returns the one value of the kind, if it has one.
+    pub fn sole_value<'gc>(self) -> Option<Value<'gc>> {
+        match self {
+            Kind::Null => Some(Value::NULL),
+            Kind::Nil => Some(Value::NIL),
+            Kind::None => Some(Value::NONE),
+            Kind::Void => Some(Value::VOID),
+            _ => None,
+        }
+    }
+
     /// Returns the discriminant of this kind (unstable across versions; do not persist).
     pub const fn number(self) -> u8 {
         self as u8

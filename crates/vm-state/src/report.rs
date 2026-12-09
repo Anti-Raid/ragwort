@@ -176,19 +176,19 @@ pub fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'gc, Byte
         }
         _ => return Ok(unknown),
     };
+    // An apply passes the elements of its last operand, so they are the irritants, and their number is the number of arguments.
+    let irritants = if matches!(op, Op::ApplyIntrinsic { .. } | Op::ApplyCore { .. }) {
+        let mut values: Vec<Value<'gc>> = Pairs::new(mc).elements(irritants).collect();
+        let spread = values.pop().unwrap_or(Value::NULL);
+        values.extend(Pairs::new(mc).elements(spread));
+        list(mc, values.into_iter())?
+    } else {
+        irritants
+    };
     // Attribute `FOR_FIRST` operations to their first argument when it has a display name.
     if let Some(Operation::Intrinsic(intrinsic)) = operation
         && intrinsic.def().runs_for_first()
     {
-        // Unpack the trailing spread list of an apply-intrinsic call into flat irritants.
-        let irritants = if matches!(op, Op::ApplyIntrinsic { .. }) {
-            let mut values: Vec<Value<'gc>> = Pairs::new(mc).elements(irritants).collect();
-            let spread = values.pop().unwrap_or(Value::NULL);
-            values.extend(Pairs::new(mc).elements(spread));
-            list(mc, values.into_iter())?
-        } else {
-            irritants
-        };
         if Pair::of(irritants).is_some_and(|cell| runs_for(mc, cell.head(mc))) {
             return Ok(Origin { operation: Some(Operation::First), irritants });
         }

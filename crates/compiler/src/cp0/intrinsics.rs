@@ -8,7 +8,7 @@
 //! - Single-use slots are inlined at their use site if evaluation order is preserved.
 //! - All other slots (including unused effectful slots) are bound to fresh `let` temporaries upfront.
 
-use ragwort_vm_core::IntrinsicRef;
+use ragwort_vm_core::{IntrinsicRef, Traits};
 use ragwort_vm_core::simplify::{self, Callee, Part, Rewrite, Simplify};
 
 use ragwort_types::bytevector::AnyBytevector;
@@ -67,8 +67,23 @@ enum Event {
 impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// Simplifies a call to `intrinsic` with optimized `args` via its rule or [`Traits::FOLD`](ragwort_vm_core::Traits::FOLD) constant folding.
     pub(super) fn intrinsic_call(&mut self, intrinsic: IntrinsicRef, args: Vec<Id<'d>>) -> Id<'d> {
-        let def = intrinsic.def();
-        if let Some(rule) = def.rule
+        match self.simplified(Callee::Intrinsic(intrinsic), args) {
+            Ok(made) => made,
+            Err(args) => {
+                self.ran(Prim::Intrinsic(intrinsic));
+                self.make(Prim::Intrinsic(intrinsic), args)
+            }
+        }
+    }
+
+    /// Simplifies a call of `callee` with optimized `args` by its rule, or folds it if its arguments are constants. Returns the
+    /// arguments if neither applies.
+    pub(super) fn simplified(&mut self, callee: Callee, args: Vec<Id<'d>>) -> Result<Id<'d>, Vec<Id<'d>>> {
+        let (rule, traits) = match callee {
+            Callee::Core(intrinsic) => (intrinsic.rule(), intrinsic.traits()),
+            Callee::Intrinsic(intrinsic) => (intrinsic.def().rule, intrinsic.def().flags()),
+        };
+        if let Some(rule) = rule
             && self.rule_depth < MAX_RULE_DEPTH
             && self.rule_budget > 0
         {
@@ -86,27 +101,30 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 });
             }
             let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
-            let rewrite = rule(&mut Simplify::new(self.mc, intrinsic, &known, &mut fuel));
+            let rewrite = rule(&mut Simplify::new(self.mc, callee, &known, &mut fuel));
             if let Some(rewrite) = rewrite
                 && rewrite.fits(&known)
                 && !remakes(&rewrite, &sources)
             {
                 self.rule_budget -= 1;
-                return self.rewritten(&rewrite, args, sources);
+                return Ok(self.rewritten(&rewrite, args, sources));
             }
         }
-        if def.is_pure_foldable()
+        if traits.contains(Traits::FOLD)
             && let Some(values) = self.all_constants(&args)
-            && (def.is_stable() || fixed(self.mc, &values))
+            && (traits.is_stable() || fixed(self.mc, &values))
         {
             // Leave faulting or out-of-fuel calls to run at runtime.
             let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
-            if let Ok(value) = intrinsic.run(self.mc, &values, &mut fuel) {
-                return self.quote(value);
+            let ran = match callee {
+                Callee::Core(intrinsic) => intrinsic.run(self.mc, &values, &mut fuel),
+                Callee::Intrinsic(intrinsic) => intrinsic.run(self.mc, &values, &mut fuel),
+            };
+            if let Ok(value) = ran {
+                return Ok(self.quote(value));
             }
         }
-        self.ran(Prim::Intrinsic(intrinsic));
-        self.make(Prim::Intrinsic(intrinsic), args)
+        Err(args)
     }
 
     /// Classifies each argument expression into a [`Source`].

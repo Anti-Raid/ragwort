@@ -8,196 +8,46 @@
 //! - It emits parallel moves for the arguments of jumps and for staged arguments, so that no move
 //!   overwrites a value that a later move still reads.
 //! - It loads spilled operands into scratch registers and stores spilled results.
-//! - It ends a loop that tests at its start with a copy of the test, so each round takes one jump. An
-//!   increment of the counter just before is fused into the copy ([`Op::LoopNext`]).
+//! - It ends a loop that tests at its start with a copy of the test, so each round takes one jump. A
+//!   counted loop ends with [`Op::LoopNext`] instead, which select chose ([`l6::End::LoopNext`]).
 //! - It resolves jump offsets, removes jumps to the next instruction, and builds the constant pool, the
 //!   hint words and the position table of each function. A jump to a jump goes straight to the target of
 //!   the second, and a jump that nothing reaches is removed.
 
 use ragwort_alloc::{Arena, CollectIn, Vec as AVec};
 use ragwort_types::gc::{Gc, Mutation, Value};
-use ragwort_types::string::Strings;
-use ragwort_types::table::Tables;
-use ragwort_types::vector::Vectors;
+use ragwort_front::emit::{Emitted, Emitting, Pending, Pool};
 use ragwort_vm_core::frame::{self, ARGS, MAX_PARAMS, Shape};
-use ragwort_vm_core::objects::{self, Bytecode, BytecodeFields, ClauseTable, Closure, GuardTable, HINT_KEY, HINT_SLOTS, Hints, HintsFields, ModuleFields, Sites, SitesFields};
-use ragwort_vm_core::positions::{Line, Scope, Table};
-use ragwort_vm_core::{Capture, Clause, Clauses, Compare, GuardRange, CoreIntrinsic, Op, Request};
+use ragwort_vm_core::objects::{self, Bytecode, ModuleFields};
+use ragwort_vm_core::{Capture, Clause, Compare, GuardRange, CoreIntrinsic, Op, Request};
 
 use crate::allocate::{self, LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
-use crate::ir::{Inlined, Origins, Site};
+use crate::ir::Origins;
 use crate::l5::{self, Block, Captured, Code, Function, Program, Val};
-use crate::l6::{self, End, Inst, Kind, On, Single};
+use crate::l6::{self, End, Inst, Kind, Limit, On, Single};
 use crate::select;
 use crate::{CompileError, Prim, SlotOp};
 
-/// The code that [`emit`] makes for a program.
-pub(crate) struct Emitted<'gc> {
-    /// The procedure of no parameters that runs the program.
-    pub(crate) thunk: Value<'gc>,
-    /// The constant closures that the program's top level stores in module variables, as pairs of a slot and a closure. A later pair for
-    /// the same slot replaces an earlier one.
-    pub(crate) stored: Vec<(u32, Value<'gc>)>,
-    /// The code of every function, for the bytecode check.
-    #[cfg(any(test, feature = "verify"))]
-    pub(crate) codes: Vec<Gc<'gc, Bytecode>>,
-}
-
 pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, program: &Program<'_, 'gc>, names: &Origins<'gc>) -> Result<Emitted<'gc>, CompileError> {
-    let mut module = Module { mc, owner, names, lines: Vec::new(), items: Vec::new(), item_index: HashMap::default(), constants: Vec::new(), index: HashMap::default(), codes: Vec::new(), pending: Vec::new(), stored: Vec::new() };
+    let mut module = Module { pool: Pool::new(mc, owner, names) };
     let root = u32::try_from(program.functions.len() - 1).map_err(|_| CompileError::TooManyConstants)?;
     let code = module.function(program, root, &[])?;
     // Only the top level's stores are kept. The stores of the functions inside it are recorded as they are emitted below.
-    let stored_at = std::mem::take(&mut module.stored);
-    while let Some(Pending { slot, function, captures, closure }) = module.pending.pop() {
+    let stored = std::mem::take(&mut module.pool.stored);
+    while let Some(Pending { slot, function, captures, closure }) = module.pool.pending.pop() {
         let bytecode = module.function(program, function, &captures)?;
-        let value = if closure {
-            Value::object(mc, Closure::new(mc, Some(bytecode), 0, Value::VOID)?)
-        } else {
-            Value::object(mc, bytecode)
-        };
-        module.constants[slot as usize] = value;
-        module.index.insert(value.to_bits(), slot);
+        module.pool.fill(slot, bytecode, closure)?;
     }
-    let table = Vectors::new(mc).immutable_from_slice(&module.constants)?.value(mc);
-    for &bytecode in &module.codes {
-        bytecode.set_constants(mc, table);
-    }
-    if !module.lines.is_empty() {
-        let sites = module.sites()?;
-        for &bytecode in &module.codes {
-            bytecode.set_sites(mc, sites);
-        }
-    }
-    let thunk = Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID)?);
-    let stored = stored_at.into_iter().map(|(slot, index)| (slot, module.constants[index as usize])).collect();
-    Ok(Emitted {
-        thunk,
-        stored,
-        #[cfg(any(test, feature = "verify"))]
-        codes: module.codes,
-    })
+    module.pool.finish(code, &stored)
 }
 
-/// A deferred closure compilation job: function `function` in the program to be emitted into constant pool
-/// index `slot`. It is emitted as compiled bytecode, or as a pre-instantiated closure if it captures no upvalues.
-struct Pending {
-    slot: u32,
-    function: u32,
-    captures: Vec<Capture>,
-    closure: bool,
-}
-
-/// Compilation context holding the constant pool and bytecode generated during module code emission.
+/// The functions of a program as they are written. A function waiting to be written is named by its index in the program.
 struct Module<'a, 'gc> {
-    mc: &'a Mutation<'gc>,
-    /// The owning runtime module whose imported variables are accessed.
-    owner: Option<Gc<'gc, objects::Module>>,
-    names: &'a Origins<'gc>,
-    /// The position table rows of every function emitted so far. The rows refer to sources and procedure names by index into `items`.
-    lines: Vec<Line>,
-    items: Vec<Value<'gc>>,
-    item_index: HashMap<u64, u32>,
-    constants: Vec<Value<'gc>>,
-    index: HashMap<u64, u32>,
-    codes: Vec<Gc<'gc, Bytecode>>,
-    /// Deferred closure functions awaiting bytecode emission, organized as a work stack.
-    pending: Vec<Pending>,
-    /// The stores of constant closures in module variables, as pairs of a slot and the closure's index in `constants`. See [`Emitted::stored`].
-    stored: Vec<(u32, u32)>,
+    pool: Pool<'a, 'gc, u32>,
 }
 
 impl<'a, 'gc> Module<'a, 'gc> {
-    fn constant(&mut self, value: Value<'gc>) -> Result<u32, CompileError> {
-        if let Some(&i) = self.index.get(&value.to_bits()) {
-            return Ok(i);
-        }
-        let i = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
-        self.constants.push(value);
-        self.index.insert(value.to_bits(), i);
-        Ok(i)
-    }
-
-    /// Adds `keys` to the constant pool one after another, and returns the index of the first. If `equal` is set, a string is added as
-    /// the interned string with its characters. See `Op::SwitchKeys`.
-    fn keys(&mut self, keys: &[Value<'gc>], equal: bool) -> Result<u32, CompileError> {
-        let first = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
-        let strings = Strings::new(self.mc);
-        for &key in keys {
-            let mut key = key;
-            if equal && let Some(string) = strings.string(key) {
-                key = strings.intern(string).map_err(|_| CompileError::OutOfMemory)?.value();
-            }
-            self.constants.push(key);
-        }
-        u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
-        Ok(first)
-    }
-
-    /// Adds a frozen table that maps each of `keys` to one more than its position, and returns its index in the constant pool. A key
-    /// that the table already has keeps the position it has. See `Op::SwitchTable`.
-    fn table(&mut self, keys: &[Value<'gc>]) -> Result<u32, CompileError> {
-        let mc = self.mc;
-        let table = Tables::new(mc).make().map_err(|_| CompileError::OutOfMemory)?;
-        for (position, &key) in keys.iter().enumerate() {
-            if table.get(mc, key).map_err(|_| CompileError::OutOfMemory)?.is_some() {
-                continue;
-            }
-            let entry = i64::try_from(position + 1).ok().and_then(Value::fixnum).ok_or(CompileError::TooManyConstants)?;
-            table.set(mc, key, entry).map_err(|_| CompileError::OutOfMemory)?;
-        }
-        table.freeze(mc)?;
-        let index = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
-        self.constants.push(table.value(mc));
-        Ok(index)
-    }
-
-    /// Allocates a constant pool slot for deferred compilation of `function` (or a constant closure if `closure` is true).
-    /// Consecutive closures within a group are allocated sequential constant slots matching `Op::NewClosure` expectations.
-    fn defer(&mut self, function: u32, captures: Vec<Capture>, closure: bool) -> Result<u32, CompileError> {
-        let slot = u32::try_from(self.constants.len()).map_err(|_| CompileError::TooManyConstants)?;
-        self.constants.push(Value::VOID);
-        self.pending.push(Pending { slot, function, captures, closure });
-        Ok(slot)
-    }
-
-    /// Returns the index of `value` among the items of the position table, adding it if it is new.
-    fn item(&mut self, value: Value<'gc>) -> u32 {
-        let next = self.items.len() as u32;
-        let index = *self.item_index.entry(value.to_bits()).or_insert(next);
-        if index == next {
-            self.items.push(value);
-        }
-        index
-    }
-
-    /// Returns the source index, byte offset and inlined-call number of `site`, or `None` for a site without a position.
-    fn located(&mut self, site: u32) -> Option<(u32, u32, u32)> {
-        let Site { at, inlined } = self.names.sites.get(site)?;
-        Some((self.item(at.source), at.offset, inlined))
-    }
-
-    /// Builds the object that holds the position table of the functions emitted.
-    fn sites(&mut self) -> Result<Value<'gc>, CompileError> {
-        let mc = self.mc;
-        // Each inlined call keeps its number, because rows refer to inlined calls by number. The compiler numbers an inlined call after the call that encloses it, so the enclosing call always has the smaller number.
-        let mut scopes = Vec::with_capacity(self.names.sites.inlined.len());
-        for i in 0..self.names.sites.inlined.len() {
-            let Inlined { name, call } = self.names.sites.inlined[i];
-            let name = self.item(name);
-            let (source, offset, inlined) = self.located(call).unwrap_or((u32::MAX, 0, 0));
-            scopes.push(Scope { name, source, offset, inlined });
-        }
-        let table = Table { lines: std::mem::take(&mut self.lines).into(), scopes: scopes.into() };
-        let sites = Sites::new(mc, mc.frozen(table)?, self.items.len(), Value::FALSE)?;
-        let items = sites.items(mc);
-        for (i, &item) in self.items.iter().enumerate() {
-            items.set(mc, i, item);
-        }
-        Ok(Value::object(mc, sites))
-    }
-
     /// Emits bytecode for function `function`, fusing 1- and 2-argument intrinsic tests into conditional branches
     /// unless jump targets exceed the 16-bit signed branch offset limit.
     /// Emits the bytecode of the procedure whose first clause is function `index` of `program`. The code of each clause follows the code
@@ -212,78 +62,23 @@ impl<'a, 'gc> Module<'a, 'gc> {
         }
         // Every clause finds the link where the widest clause has it.
         let link = frame::link_slot_of_clauses(arities.iter().copied());
-        let lines_start = self.lines.len();
+        let lines_start = self.pool.line_count();
         let mut code = Emitting::default();
         for (&clause, &arity) in clauses.iter().zip(&arities) {
             let pc = u32::try_from(code.ops.len()).map_err(|_| CompileError::TooManyConstants)?;
             self.clause(clause, link, &mut code)?;
             code.table.push(Clause { arity, pc });
         }
-        let mc = self.mc;
-        // A function without a lambda ID is the code of a top-level form. Its name is `Value::VOID`, so that an error traceback can tell it apart from a procedure.
-        let described = function.id.map(|id| self.names.get(id)).unwrap_or_default();
-        let name = match function.id {
-            Some(_) => described.name.unwrap_or(Value::FALSE),
-            None => Value::VOID,
-        };
-        let (source, start) = described.at.map_or((Value::FALSE, 0), |at| (at.source, at.offset));
-        let (lines_start, lines_len) = (lines_start as u32, (self.lines.len() - lines_start) as u32);
-        // Each hint remembers a few places where its instruction found its key, all unused at first. It also holds the key. The owner tokens
-        // of the dot instructions follow the hints. Owner number `n` is in slot `n` counted from the end, as `Op::DotRefHinted` reads it.
-        let hints = if code.hint_keys.is_empty() {
-            None
-        } else {
-            let len = HINT_SLOTS * code.hint_keys.len() + code.owners.len();
-            let hints = Hints::new(mc, len, Value::FALSE)?;
-            for (number, &key) in code.hint_keys.iter().enumerate() {
-                hints.items(mc).set(mc, HINT_SLOTS * number + HINT_KEY, key);
-            }
-            for (number, &owner) in code.owners.iter().enumerate() {
-                hints.items(mc).set(mc, len - 1 - number, owner);
-            }
-            Some(hints)
-        };
-        let guards = if code.ranges.is_empty() {
-            None
-        } else {
-            Some(GuardTable::new(mc, mc.frozen(code.ranges.into_boxed_slice())?)?)
-        };
-        let table = if code.table.len() > 1 {
-            Some(ClauseTable::new(mc, mc.frozen(Clauses::new(code.table.into_boxed_slice()))?)?)
-        } else {
-            None
-        };
-        let bytecode = Bytecode::new(mc, mc.frozen(Box::from(code.ops))?, Value::VOID, mc.frozen(Box::from(captures))?, arities[0], self.owner, name, source, start, Value::FALSE, lines_start, lines_len, hints, guards, table)?;
-        self.codes.push(bytecode);
-        Ok(bytecode)
+        self.pool.bytecode(code, function.id, arities[0], captures, lines_start)
     }
 
     /// Emits the code of `function`, a clause of a procedure, after the code of the clauses before it in `code`. The frame's link is at
     /// register `link`.
     fn clause(&mut self, function: &Function<'_, 'gc>, link: u8, code: &mut Emitting<'gc>) -> Result<(), CompileError> {
-        let (constants, pending) = (self.constants.len(), self.pending.len());
-        if self.attempt(function, link, true, code)? {
-            return Ok(());
-        }
-        for constant in self.constants.drain(constants..) {
-            let bits = constant.to_bits();
-            if self.index.get(&bits).is_some_and(|&i| i as usize >= constants) {
-                self.index.remove(&bits);
-            }
-        }
-        self.pending.truncate(pending);
-        let emitted = self.attempt(function, link, false, code)?;
-        assert!(emitted, "without fused branches every jump has an i32 offset");
-        Ok(())
-    }
-
-    /// Emits the code of `function` into `code`, as [`Module::clause`] says. Returns `false`, and changes nothing in `code`, if a fused
-    /// branch of `near` code cannot reach its target.
-    fn attempt(&mut self, function: &Function<'_, 'gc>, link: u8, near: bool, code: &mut Emitting<'gc>) -> Result<bool, CompileError> {
         // Scratch arena for intra-function compiler data structures, deallocated immediately after function emission.
         let scratch = Arena::new();
         let arena = &scratch;
-        let selected = select::select(arena, function, near, (code.hint_keys.len(), code.owners.len()));
+        let selected = select::select(arena, function, (code.hint_keys.len(), code.owners.len()));
         let places = allocate::allocate(arena, &selected, link);
         let mut emitter = Emitter {
             module: self,
@@ -385,29 +180,61 @@ impl<'a, 'gc> Module<'a, 'gc> {
             entries.iter_mut().for_each(|at| *at = moved[*at]);
             jumps = jumps.into_iter().filter(|(at, _)| !gone[*at]).map(|(at, to)| (moved[at], to)).collect_in(arena);
         }
+        // A fused branch holds an `i16` offset. One that can't reach its target branches the other way over a `Jump`, which holds an
+        // `i32` offset. An inserted jump moves the code after it, so this repeats until every fused branch reaches.
+        loop {
+            let mut far = arena.vec_of(false, ops.len());
+            let mut count = 0;
+            for &(at, to) in jumps.iter() {
+                if near_branch(&mut ops[at]).is_some() && i16::try_from(offset(&starts, at, to)).is_err() {
+                    far[at] = true;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            let mut moved = AVec::with_capacity_in(ops.len() + 1, arena);
+            let mut relaxed = Vec::with_capacity(ops.len() + count);
+            for (at, mut op) in ops.into_iter().enumerate() {
+                moved.push(relaxed.len());
+                if far[at]
+                    && let Some((branch_if, jump)) = near_branch(&mut op)
+                {
+                    *branch_if = !*branch_if;
+                    *jump = 1;
+                    relaxed.extend([op, Op::Jump { offset: 0 }]);
+                } else {
+                    relaxed.push(op);
+                }
+            }
+            moved.push(relaxed.len());
+            ops = relaxed;
+            starts.iter_mut().for_each(|start| *start = moved[*start]);
+            sited.iter_mut().for_each(|(pc, _)| *pc = moved[*pc]);
+            entries.iter_mut().for_each(|at| *at = moved[*at]);
+            // The inverted branch skips one op, so the jump after it goes to the target.
+            for (at, _) in jumps.iter_mut() {
+                *at = if far[*at] {
+                    moved[*at] + 1
+                } else {
+                    moved[*at]
+                };
+            }
+        }
         for (at, to) in jumps {
-            let offset = i32::try_from(starts[to.0 as usize] as isize - (at as isize + 1)).expect("functions are shorter than 2^31 ops");
+            let offset = offset(&starts, at, to);
             match &mut ops[at] {
                 Op::Jump { offset: jump } | Op::JumpIfFalse { offset: jump, .. } => *jump = offset,
-                Op::BranchCore1 { offset: jump, .. } | Op::BranchCore2 { offset: jump, .. } | Op::BranchCmp { offset: jump, .. } | Op::BranchCmpImm { offset: jump, .. } | Op::LoopNext { offset: jump, .. } | Op::LoopNextImm { offset: jump, .. } => match i16::try_from(offset) {
-                    Ok(offset) => *jump = offset,
-                    Err(_) => return Ok(false),
+                op => match near_branch(op) {
+                    Some((_, jump)) => *jump = i16::try_from(offset).expect("every fused branch was relaxed to reach"),
+                    None => unreachable!("only jumps go to blocks"),
                 },
-                _ => unreachable!("only jumps go to blocks"),
             }
         }
         // The clause's code starts where the code of the clauses before it ends, so its positions move by that much.
         let offset = code.ops.len();
-        // A later clause may start with ops that have no position, such as its prologue. A row without a position at its start keeps them
-        // out of the last range of the clause before it.
-        if offset > 0 && sited.first().is_none_or(|&(pc, _)| pc != 0) {
-            self.lines.push(Line { pc: offset as u32, source: u32::MAX, offset: 0, inlined: 0 });
-        }
-        for (pc, site) in sited {
-            // A row without a position ends the range of the row before it.
-            let (source, at, inlined) = self.located(site).unwrap_or((u32::MAX, 0, 0));
-            self.lines.push(Line { pc: (offset + pc) as u32, source, offset: at, inlined });
-        }
+        self.pool.lines(offset, &sited);
         code.hint_keys.extend_from_slice(hint_keys);
         code.owners.extend_from_slice(owners);
         for range in guard_ranges(function, &selected.order, &starts, ops.len(), &places) {
@@ -415,19 +242,26 @@ impl<'a, 'gc> Module<'a, 'gc> {
             code.ranges.push(GuardRange { start: range.start + moved, end: range.end + moved, handler: range.handler + moved, ..range });
         }
         code.ops.extend(ops);
-        Ok(true)
+        Ok(())
     }
 }
 
-/// The code of the clauses of a procedure that [`Module::function`] emitted so far.
-#[derive(Default)]
-struct Emitting<'gc> {
-    ops: Vec<Op>,
-    hint_keys: Vec<Value<'gc>>,
-    owners: Vec<Value<'gc>>,
-    ranges: Vec<GuardRange>,
-    /// The arity of each clause, and where its code starts.
-    table: Vec<Clause>,
+/// Returns the offset of a jump at `at` to the start of block `to`.
+fn offset(starts: &[usize], at: usize, to: Block) -> i32 {
+    i32::try_from(starts[to.0 as usize] as isize - (at as isize + 1)).expect("functions are shorter than 2^31 ops")
+}
+
+/// Returns the condition and the `i16` offset of a fused branch.
+fn near_branch(op: &mut Op) -> Option<(&mut bool, &mut i16)> {
+    match op {
+        Op::BranchCore1 { branch_if, offset, .. }
+        | Op::BranchCore2 { branch_if, offset, .. }
+        | Op::BranchCmp { branch_if, offset, .. }
+        | Op::BranchCmpImm { branch_if, offset, .. }
+        | Op::LoopNext { branch_if, offset, .. }
+        | Op::LoopNextImm { branch_if, offset, .. } => Some((branch_if, offset)),
+        _ => None,
+    }
 }
 
 /// Returns the encoded arity of `function`, a clause of a procedure.
@@ -478,17 +312,6 @@ fn guard_ranges(function: &Function<'_, '_>, order: &[usize], starts: &[usize], 
         last = Some(index);
     }
     ranges
-}
-
-/// Returns the instruction that adds `step` to register `counter` and then branches as `branch` does, if `branch` compares `counter`
-/// with a register or a small integer. See [`Op::LoopNext`].
-fn counted(branch: Op, counter: u8, step: i16) -> Option<Op> {
-    let step = i8::try_from(step).ok()?;
-    match branch {
-        Op::BranchCmp { a, b, compare, branch_if, .. } if a == counter && b != counter => Some(Op::LoopNext { a, b, step, compare, branch_if, offset: 0 }),
-        Op::BranchCmpImm { a, imm, compare, branch_if, .. } if a == counter => Some(Op::LoopNextImm { a, step, limit: i8::try_from(imm).ok()?, compare, branch_if, offset: 0 }),
-        _ => None,
-    }
 }
 
 struct Emitter<'m, 'a, 't, 'gc> {
@@ -624,7 +447,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         match single {
             Single::Const(value) => {
                 if self.used(dst) {
-                    let index = self.module.constant(value)?;
+                    let index = self.module.pool.constant(value)?;
                     let target = self.target(dst);
                     self.ops.push(Op::LoadConst { dst: target, index });
                     self.store(dst);
@@ -650,7 +473,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.store(dst);
             }
             Single::FieldOf(kind, field) => {
-                let kind = self.module.constant(kind)?;
+                let kind = self.module.pool.constant(kind)?;
                 let operand = self.read(args[0], 0);
                 let target = self.target(dst);
                 self.ops.push(Op::StructRef { dst: target, a: operand, k: field, kind });
@@ -821,7 +644,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
 
     /// Emits a load or store operation for module variable `slot`. For stores, the value to write is provided in `args`.
     fn slot(&mut self, dst: Val, op: SlotOp, slot: u32, args: &[Val]) -> Result<(), CompileError> {
-        let len = self.module.owner.map_or(0, |module| module.items(self.module.mc).len());
+        let len = self.module.pool.owner.map_or(0, |module| module.items(self.module.pool.mc).len());
         if slot as usize >= len {
             return Err(CompileError::UnknownSlot(slot));
         }
@@ -840,7 +663,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             }
             (SlotOp::Store | SlotOp::StoreChecked, &[value]) => {
                 if let Some(&index) = self.closure_constants.get(&value) {
-                    self.module.stored.push((slot, index));
+                    self.module.pool.store(slot, index);
                 }
                 let src = self.read(value, 0);
                 let store = if op == SlotOp::Store {
@@ -850,7 +673,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 };
                 self.ops.push(store);
                 if self.used(dst) {
-                    let index = self.module.constant(Value::VOID)?;
+                    let index = self.module.pool.constant(Value::VOID)?;
                     let target = self.target(dst);
                     self.ops.push(Op::LoadConst { dst: target, index });
                     self.store(dst);
@@ -867,7 +690,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         if codes.iter().all(|code| code.captures.is_empty()) {
             for (&dst, code) in dsts.iter().zip(codes) {
                 if self.used(dst) {
-                    let index = self.module.defer(code.function, Vec::new(), true)?;
+                    let index = self.module.pool.defer(code.function, Vec::new(), true)?;
                     self.closure_constants.insert(dst, index);
                     let target = self.target(dst);
                     self.ops.push(Op::LoadConst { dst: target, index });
@@ -878,7 +701,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         }
         if let (&[dst], [code]) = (dsts, codes) {
             let captures = self.captures(&code.captures, &[]);
-            let index = self.module.defer(code.function, captures, false)?;
+            let index = self.module.pool.defer(code.function, captures, false)?;
             let target = self.target(dst);
             self.ops.push(Op::NewClosure { dst: target, count: 1, code: index });
             self.store(dst);
@@ -892,7 +715,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         let all: Vec<Vec<Capture>> = codes.iter().map(|code| self.captures(&code.captures, &peers)).collect();
         let mut first = None;
         for (code, captures) in codes.iter().zip(all) {
-            let slot = self.module.defer(code.function, captures, false)?;
+            let slot = self.module.pool.defer(code.function, captures, false)?;
             first.get_or_insert(slot);
         }
         let code = first.expect("a group has closures");
@@ -963,6 +786,50 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                     _ => self.go(to, next),
                 }
             }
+            End::LoopNext { to, args, at, counter, step, compare, limit, body, exit, branch_if } => {
+                let params = &self.function.source.blocks[to.0 as usize].params;
+                let mut moves = std::mem::replace(&mut self.moves, self.arena.vec());
+                moves.clear();
+                // The sum goes to the counter's own register, the parameter at `at`. The other arguments move first, so they read
+                // the counter before the sum replaces it.
+                for (position, (param, &arg)) in params.iter().zip(args).enumerate() {
+                    if position != at
+                        && let Some(dst) = self.places.loc(*param)
+                    {
+                        moves.push((dst, self.loc(arg)));
+                    }
+                }
+                self.parallel(moves);
+                match self.loc(counter) {
+                    Loc::Reg(a) => {
+                        let op = match limit {
+                            Limit::Imm(limit) => Op::LoopNextImm { a, step, limit, compare, branch_if, offset: 0 },
+                            Limit::Val(limit) => Op::LoopNext { a, b: self.read(limit, 1), step, compare, branch_if, offset: 0 },
+                            // The moves put the limit's next value in the parameter's place.
+                            Limit::Param(position) => {
+                                let b = match self.places.loc(params[position]) {
+                                    Some(Loc::Reg(register)) => register,
+                                    Some(Loc::Slot(slot)) => {
+                                        self.ops.push(Op::LoadSpill { dst: SCRATCH + 1, spill: self.spill_reg(), slot });
+                                        SCRATCH + 1
+                                    }
+                                    None => unreachable!("the header reads its limit"),
+                                };
+                                Op::LoopNext { a, b, step, compare, branch_if, offset: 0 }
+                            }
+                        };
+                        self.jump(op, body);
+                        self.go(exit, next);
+                    }
+                    // A spilled counter is added to in a scratch register, and the header compares it.
+                    spilled @ Loc::Slot(_) => {
+                        self.mov(Loc::Reg(SCRATCH), spilled);
+                        self.ops.push(Op::AddImm { dst: SCRATCH, a: SCRATCH, imm: i16::from(step) });
+                        self.mov(spilled, Loc::Reg(SCRATCH));
+                        self.go(to, next);
+                    }
+                }
+            }
             End::Branch { test, then, other } => {
                 let test = self.read(test, 0);
                 self.jump(Op::JumpIfFalse { test, offset: 0 }, other);
@@ -974,14 +841,14 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                     On::From(low) => Op::Switch { index, low, count: u32::try_from(targets.len()).expect("a switch has fewer than 2^32 targets") },
                     On::Variant(kind) => {
                         let count = u16::try_from(targets.len()).expect("a switch on a variant has fewer than 2^16 targets");
-                        Op::SwitchVariant { value: index, count, kind: self.module.constant(kind)? }
+                        Op::SwitchVariant { value: index, count, kind: self.module.pool.constant(kind)? }
                     }
                     On::Kind => Op::SwitchKind { value: index, count: u16::try_from(targets.len()).expect("a switch on a kind has fewer than 2^16 targets") },
                     On::Of(keys, equal) => {
                         let count = u8::try_from(targets.len()).expect("a switch compares fewer than 256 keys");
-                        Op::SwitchKeys { value: index, count, equal, keys: self.module.keys(keys, equal)? }
+                        Op::SwitchKeys { value: index, count, equal, keys: self.module.pool.keys(keys, equal)? }
                     }
-                    On::Table(keys, equal) => Op::SwitchTable { value: index, equal, table: self.module.table(keys)? },
+                    On::Table(keys, equal) => Op::SwitchTable { value: index, equal, table: self.module.pool.table(keys)? },
                 };
                 self.ops.push(op);
                 // The table of `Op::SwitchTable` starts with the default. The others end with it.
@@ -1082,33 +949,20 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
 
     /// Ends a block that goes to a block that was emitted as one branch at the start of a loop, `tested`. A copy of the branch jumps
     /// to the target that goes on with the loop, and the block goes on to the other target otherwise. So a loop whose test is at its
-    /// start takes one jump a round instead of two. An increment of the tested register just before is fused into the copy.
+    /// start takes one jump a round instead of two.
     fn rotate(&mut self, tested: Tested, next: Option<usize>) {
         let mut back = tested.op;
         let (body, exit) = if self.function.to[tested.body.0 as usize] == self.function.to[tested.target.0 as usize] {
             (tested.target, tested.fall)
         } else {
             // The copy jumps where the branch falls through, so it tests the opposite way.
-            if let Op::BranchCore1 { branch_if, .. } | Op::BranchCore2 { branch_if, .. } | Op::BranchCmp { branch_if, .. } | Op::BranchCmpImm { branch_if, .. } = &mut back {
+            if let Some((branch_if, _)) = near_branch(&mut back) {
                 *branch_if = !*branch_if;
             }
             (tested.fall, tested.target)
         };
-        let fused = match self.ops.last() {
-            Some(&Op::AddImm { dst, a, imm }) if dst == a && self.ops.len() > self.fence => counted(back, dst, imm),
-            _ => None,
-        };
-        match fused {
-            Some(op) => {
-                let at = self.ops.len() - 1;
-                self.ops[at] = op;
-                self.jumps.push((at, Block(self.function.to[body.0 as usize] as u32)));
-            }
-            None => {
-                self.site(tested.site);
-                self.jump(back, body);
-            }
-        }
+        self.site(tested.site);
+        self.jump(back, body);
         self.go(exit, next);
     }
 
@@ -1179,7 +1033,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         match tail {
             Some(tail) => self.mov(Loc::Reg(list), self.loc(tail)),
             None => {
-                let index = self.module.constant(Value::NULL).expect("the constants have room for '()");
+                let index = self.module.pool.constant(Value::NULL).expect("the constants have room for '()");
                 self.ops.push(Op::LoadConst { dst: list, index });
             }
         }
