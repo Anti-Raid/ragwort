@@ -301,11 +301,8 @@ fn both_compilers_count_values_alike() {
     file(&root, "cases/cases.rg", &text);
     let expected: Vec<&str> = cases.iter().map(|&(_, result)| result).collect();
     let expected = format!("({})", expected.join(" "));
-    for quick in [false, true] {
-        let mut program = Program::new(HEAP, vec![dir("cases", &root.join("cases"))]).unwrap();
-        program.set_quick(quick);
-        assert_eq!(eval(&mut program, "(require cases) (results)"), values(&[expected.as_str()]), "with the quick compiler: {quick}");
-    }
+    let mut program = Program::new(HEAP, vec![dir("cases", &root.join("cases"))]).unwrap();
+    assert_eq!(eval(&mut program, "(require cases) (results)"), values(&[expected.as_str()]));
 }
 
 /// Cases that one of the compilers or the VM got wrong. Each gives the same result with both compilers.
@@ -418,11 +415,8 @@ fn both_compilers_unwind_and_fold_alike() {
     file(&root, "cases/cases.rg", &text);
     let expected: Vec<&str> = cases.iter().map(|&(_, result)| result).collect();
     let expected = format!("({})", expected.join(" "));
-    for quick in [false, true] {
-        let mut program = Program::new(HEAP, vec![dir("cases", &root.join("cases")), dir("other", &root.join("other"))]).unwrap();
-        program.set_quick(quick);
-        assert_eq!(eval(&mut program, "(require cases) (results)"), values(&[expected.as_str()]), "with the quick compiler: {quick}");
-    }
+    let mut program = Program::new(HEAP, vec![dir("cases", &root.join("cases")), dir("other", &root.join("other"))]).unwrap();
+    assert_eq!(eval(&mut program, "(require cases) (results)"), values(&[expected.as_str()]));
 }
 
 #[test]

@@ -10,7 +10,6 @@ members = [
     "crates/front",
     "crates/gc-region",
     "crates/num",
-    "crates/quick",
     "crates/modules-core",
     "crates/ragwort",
     "crates/string",

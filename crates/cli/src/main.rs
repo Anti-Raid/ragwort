@@ -79,12 +79,11 @@ fn main() -> ExitCode {
         Command::Save { from, to } => (from, Task::Save(to)),
         Command::Run { from, entry } => (from, Task::Run(entry)),
     };
-    let (quick, show) = (from.quick, from.show);
+    let show = from.show;
     let mut program = match program(from) {
         Ok(program) => program,
         Err(errors) => return fail(&errors),
     };
-    program.set_quick(quick);
     program.set_show(show);
     match task {
         Task::Compile(entry) => compile(program, entry),

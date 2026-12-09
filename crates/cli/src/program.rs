@@ -112,8 +112,6 @@ pub struct Program {
     /// Modules implicitly required by REPL inputs (`repl`, prior inputs, and unfiltered required modules).
     inputs: Vec<Root<Module>>,
     required: Vec<String>,
-    /// If `true`, use the quick compiler for all modules (not just REPL inputs).
-    quick: bool,
     /// If `true`, [`Program::run_file`] prints each top-level form's value.
     show: bool,
     /// Reusable VM instance shared across thunks once initialized (see [`run`]).
@@ -486,7 +484,7 @@ impl Program {
         for thunk in &built.thunks {
             run(&mut arena, &mut machine, thunk, None).map_err(|message| vec![format!("the libraries of Scheme: {message}")])?;
         }
-        let mut program = Self { arena, symbols, scheme_module: built.module, modules, inputs: Vec::new(), required: Vec::new(), quick: false, show: false, machine };
+        let mut program = Self { arena, symbols, scheme_module: built.module, modules, inputs: Vec::new(), required: Vec::new(), show: false, machine };
         let files = [SourceFile { path: "repl.rg".into(), text: output::SOURCE.to_string() }];
         let Some(built) = program.build(output::NAME, output::VISIBLE, &files, false) else { return Err(program.take_errors()) };
         program.inputs.push(built.module.clone());
@@ -494,10 +492,6 @@ impl Program {
         Ok(program)
     }
 
-    /// Enables or disables the quick compiler for subsequently loaded modules (see [`crate::args`]).
-    pub fn set_quick(&mut self, quick: bool) {
-        self.quick = quick;
-    }
 
     /// Enables or disables printing each top-level form's value in [`Program::run_file`] (see [`crate::args`]).
     pub fn set_show(&mut self, show: bool) {
@@ -511,13 +505,8 @@ impl Program {
     /// Attempts to compile `name` from `files`, stopping at the first unloaded `require`.
     /// When `input` is `true` (REPL mode), implicitly requires `scheme` and prior `inputs`.
     fn attempt(&mut self, name: &str, intrinsics: &'static [&'static IntrinsicTable], files: &[SourceFile], input: bool) -> Result<Built, Missed> {
-        let Self { arena, symbols, scheme_module, modules, inputs, quick, .. } = self;
-        // The REPL's inputs are compiled by the quick compiler, and so is everything else with `--quick`.
-        let backend: &'static dyn Backend = if input || *quick {
-            &ragwort_quick::Quick
-        } else {
-            &ragwort_compiler::Compiler
-        };
+        let Self { arena, symbols, scheme_module, modules, inputs, .. } = self;
+        let backend: &'static dyn Backend = &ragwort_compiler::Compiler;
         let implicit: &[Root<Module>] = if input {
             inputs
         } else {
@@ -617,7 +606,7 @@ impl Program {
         let (symbols, scheme_module) = arena.mutate(|mc| with_printer(mc, restore(mc, bytes, &mut modules))).map_err(|message| vec![message])?;
         let repl = modules.loaded.iter().find(|(name, _)| name == output::NAME).map(|(_, module)| module.clone());
         let Some(repl) = repl else { return Err(vec![format!("an image without the `{}` module", output::NAME)]) };
-        Ok(Self { arena, symbols, scheme_module, modules, inputs: vec![repl], required: Vec::new(), quick: false, show: false, machine: None })
+        Ok(Self { arena, symbols, scheme_module, modules, inputs: vec![repl], required: Vec::new(), show: false, machine: None })
     }
 
     /// Saves the symbol table, the `scheme` module and every loaded module as an image that
