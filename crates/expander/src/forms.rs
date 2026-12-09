@@ -50,6 +50,9 @@ ragwort_types::named! {
         Block = "block",
         Break = "break",
         Continue = "continue",
+        /// `(receive (var ...) producer body ...)`: binds each `var` to one of the values of `producer`. Unlike a lambda, its body
+        /// can `break` and `continue`.
+        Receive = "receive",
         Guard = "guard",
         Switch = "switch",
         /// A guard that records no traceback.
@@ -135,9 +138,12 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
             }
             (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Intrinsics),
             (CoreForm::ApplyRequest, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Requests),
-            // `(loop name body ...)` runs its body again and again. `(break name)` leaves the loop of that name, and `(continue name)` starts its next round.
+            // `(loop name ((var init) ...) body ...)` runs its body again and again. Each `var` starts bound to its `init`. `(break name)` leaves
+            // the loop of that name. `(continue name value ...)` starts its next round with one value for each variable, and `(continue name)`
+            // or the end of the body starts it with their current values.
+            (CoreForm::Loop, &[name, binds, ref body @ ..]) if !body.is_empty() => looping(self, name, binds, body.to_vec()),
             // `(block name body ...)` evaluates its body once. `(break name value)` leaves the block of that name with the value.
-            (CoreForm::Loop | CoreForm::Block, &[name, ref body @ ..]) if !body.is_empty() => {
+            (CoreForm::Block, &[name, ref body @ ..]) if !body.is_empty() => {
                 if !self.is_id(name) {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
                 }
@@ -146,24 +152,21 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 let name = self.tree.with(name, scope, Op::Add)?;
                 self.bind_label(name, label)?;
                 let body = self.scoped(body, scope)?;
-                let wrap = if form == CoreForm::Loop {
-                    Wrap::Loop(label)
-                } else {
-                    Wrap::Block(label)
-                };
-                sequence(self, body, wrap)
+                sequence(self, body, Wrap::Block(label))
             }
-            (CoreForm::Break | CoreForm::Continue, &[name, ref value @ ..]) if value.len() <= usize::from(form == CoreForm::Break) => {
-                if !self.is_id(name) {
-                    return Err(self.error(ExpandErrorKind::BadSyntax, name));
-                }
-                let Some(label) = self.label(name)? else { return Err(self.error(ExpandErrorKind::Label, name)) };
+            (CoreForm::Receive, &[formals, producer, ref body @ ..]) if !body.is_empty() => receive(self, formals, producer, body.to_vec()),
+            (CoreForm::Break, &[name, ref value @ ..]) if value.len() <= 1 => {
+                let label = self.jump_label(name)?;
                 let span = self.tree.span(stx);
                 match *value {
                     [value] => Self::expr(value, move |_, value| Ok(Step::Done(Core::Break(label, Box::new(value), span)))),
-                    _ if form == CoreForm::Break => Ok(Step::Done(Core::Break(label, Box::new(Core::Quote(Value::VOID)), span))),
-                    _ => Ok(Step::Done(Core::Continue(label, span))),
+                    _ => Ok(Step::Done(Core::Break(label, Box::new(Core::Quote(Value::VOID)), span))),
                 }
+            }
+            (CoreForm::Continue, &[name, ref values @ ..]) => {
+                let label = self.jump_label(name)?;
+                let span = self.tree.span(stx);
+                Self::exprs(values.to_vec(), move |_, values| Ok(Step::Done(Core::Continue(label, values, span))))
             }
             // `(guard name body handler)` evaluates `body`. If `body` raises a value, the guard evaluates `handler` instead, with `name` bound to the value.
             // `(guard/no-traceback name body handler)` does not record a traceback for a value it catches.
@@ -257,7 +260,10 @@ impl<'a, 'gc: 'a, H: Host<'a, 'gc>> Forms<'a, 'gc> for H {}
 /// What goes around the expression of a body.
 enum Wrap<'gc> {
     None,
-    Loop(Var),
+    /// A loop with its label and variables.
+    Loop(Var, Vec<(Var, Core<'gc>)>),
+    /// A `receive` of its variables and producer.
+    Receive(Vec<Var>, Core<'gc>),
     Block(Var),
     /// A `let` of the bindings, or a `letrec` if the flag is set.
     Let(Vec<(Var, Core<'gc>)>, bool),
@@ -284,7 +290,8 @@ fn sequence<'a, 'gc: 'a, H: Host<'a, 'gc>>(_: &mut H, stxs: Vec<Stx>, wrap: Wrap
         };
         Ok(Step::Done(match wrap {
             Wrap::None => body,
-            Wrap::Loop(label) => Core::Loop(label, Box::new(body)),
+            Wrap::Loop(label, binds) => Core::Loop(label, binds, Box::new(body)),
+            Wrap::Receive(vars, producer) => Core::Receive(vars, Box::new(producer), Box::new(body)),
             Wrap::Block(label) => Core::Block(label, Box::new(body)),
             Wrap::Let(binds, true) => Core::Letrec(binds, Box::new(body)),
             Wrap::Let(binds, false) => Core::Let(binds, Box::new(body)),
@@ -357,6 +364,58 @@ fn binding<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, recursive: bool, stx: St
         sequence(this, body, Wrap::Let(vars.into_iter().zip(inits).collect(), false))
     })
 }
+
+/// Expands `(loop name ((var init) ...) body ...)`. The label and the variables share one scope, which the inits are outside.
+fn looping<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, name: Stx, binds: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+    if !this.is_id(name) {
+        return Err(this.error(ExpandErrorKind::BadSyntax, name));
+    }
+    let label = this.fresh();
+    let scope = this.tree.scopes.fresh()?;
+    let name = this.tree.with(name, scope, Op::Add)?;
+    this.bind_label(name, label)?;
+    let (mut ids, mut inits) = (Vec::new(), Vec::new());
+    for bind in this.proper(binds)? {
+        let bind = this.proper(bind)?;
+        let &[var, init] = bind.as_slice() else { return Err(this.error(ExpandErrorKind::BadSyntax, binds)) };
+        if !this.is_id(var) {
+            return Err(this.error(ExpandErrorKind::BadSyntax, var));
+        }
+        ids.push(this.tree.with(var, scope, Op::Add)?);
+        inits.push(init);
+    }
+    this.distinct(&ids)?;
+    let body = this.scoped(&body, scope)?;
+    H::exprs(inits, move |this, inits| {
+        let vars = locals(this, &ids)?;
+        sequence(this, body, Wrap::Loop(label, vars.into_iter().zip(inits).collect()))
+    })
+}
+
+/// Expands `(receive (var ...) producer body ...)`. The variables get a plain scope, not a lambda scope, so jumps in the body reach
+/// the loops around it. The producer is outside that scope.
+fn receive<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, formals: Stx, producer: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+    let scope = this.tree.scopes.fresh()?;
+    let mut ids = Vec::new();
+    for var in this.proper(formals)? {
+        if !this.is_id(var) {
+            return Err(this.error(ExpandErrorKind::BadSyntax, var));
+        }
+        ids.push(this.tree.with(var, scope, Op::Add)?);
+    }
+    if ids.len() > MAX_RECEIVED {
+        return Err(this.error(ExpandErrorKind::BadSyntax, formals));
+    }
+    this.distinct(&ids)?;
+    let body = this.scoped(&body, scope)?;
+    H::expr(producer, move |this, producer| {
+        let vars = locals(this, &ids)?;
+        sequence(this, body, Wrap::Receive(vars, producer))
+    })
+}
+
+/// The most variables a `receive` binds. The VM takes up to this many values in registers.
+pub const MAX_RECEIVED: usize = 8;
 
 /// The state of expanding a `let*`. `left` holds the bindings that are not expanded yet. `scopes` holds the scope of each name bound so far, and `lets` holds the variable and the expanded init of each.
 struct Sequential<'gc> {

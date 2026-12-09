@@ -680,6 +680,22 @@ fn loops_start_without_moves() {
     assert!(!ops.contains("#<void>"), "{ops}");
 }
 
+/// `struct-meta-ref` with a constant key is a cached instruction. On a value of known type whose meta table exists at compile time,
+/// as an imported type's does once its module has run, it is a constant.
+#[test]
+fn a_meta_lookup_is_cached_or_folded() {
+    let mut arena = arena();
+    let library = "(provide (struct-out point)) (define (point-iter p) 'iter) (struct point (x y) #:meta {'iter point-iter 'n 1})";
+    module_in(&mut arena, "metas", &[library]).unwrap().unwrap();
+    let user = "(require metas) (define (f p) (struct-meta-ref p 'iter)) (define (g) (struct-meta-ref (point 1 2) 'n)) (define (h p) (if (point? p) (struct-meta-ref p 'n) 0))";
+    let ops = closure_ops(&mut arena, "meta-user", user);
+    let lines: Vec<&str> = ops.lines().collect();
+    // `point` is not sealed, so `point?` leaves the type of `p` open: a subtype could have its own meta table.
+    assert_eq!((count(lines[0], "StructMetaRefHinted"), count(lines[1], "StructMetaRefHinted"), count(lines[1], "MakeStruct"), count(lines[2], "StructMetaRefHinted")), (1, 0, 0, 1), "{ops}");
+    let run = "(require metas) (define (f p) (struct-meta-ref p 'iter)) (list ((f (point 1 2)) 0) (struct-meta-ref (point 1 2) 'n))";
+    assert_eq!(module_in(&mut arena, "meta-run", &[run]), Ok(Ok("(iter 1)".into())));
+}
+
 /// A module variable defined as a frozen table of constants is read at compile time by later forms, and by a module that imports it.
 /// Nothing is folded where the table could change or the variable could be assigned.
 /// A call of a `case-lambda` whose number of arguments is known is inlined from the template of the clause that it runs.

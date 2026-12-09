@@ -4,12 +4,13 @@
 //!
 //! # Loops
 //!
-//! A [`Core::Loop`] lowers to a zero-argument tail-recursive `letrec` procedure:
+//! A [`Core::Loop`] lowers to a tail-recursive `letrec` procedure of its loop variables:
 //!
 //! ```text
-//! (loop L body)   =>   (letrec ((L (lambda () body' (L)))) (L))
-//! (continue L)    =>   (L)
-//! (break L)       =>   #<void>, returning from the loop procedure
+//! (loop L ((x init)) body)   =>   (letrec ((L (lambda (x) body' (L x)))) (L init))
+//! (continue L)               =>   (L x)
+//! (continue L v)             =>   (let ((t v)) (L t))
+//! (break L)                  =>   #<void>, returning from the loop procedure
 //! ```
 //!
 //! When a `let` initializer may contain a `Break` or `Continue`, the rest of the `let` is lifted
@@ -21,6 +22,15 @@
 //!
 //! Because all generated calls are tail calls to local procedures, contification lowers them into
 //! direct jumps in the enclosing frame with no closure allocation or frame push.
+//!
+//! # Receives
+//!
+//! A [`Core::Receive`] binds its variables without a lambda, so jumps in its body stay in the frame. The producer goes in a thunk
+//! that the compiler can open later, as it opens the producer of `call-with-values`:
+//!
+//! ```text
+//! (receive (a b) producer body)   =>   (let ((t (take-values 2 (lambda () producer)))) (let ((a (taken t 0)) (b (taken t 1))) body))
+//! ```
 //!
 //! # Blocks
 //!
@@ -89,6 +99,7 @@ pub(crate) fn lower<'id, 'gc>(
         blocks: HashSet::default(),
         guards: 0,
         depths: HashMap::default(),
+        variables: HashMap::default(),
     };
     let mut vals = Vec::new();
     // Each task carries the source site of the expression it belongs to. The nodes that the task adds are recorded with that site.
@@ -164,11 +175,30 @@ pub(crate) fn lower<'id, 'gc>(
             Task::Looped(label) => {
                 let body = vals.pop().expect("a loop body is lowered");
                 pass.loops.remove(&label);
-                let params = pass.tree.list([]);
+                let variables = pass.variables.remove(&label).unwrap_or_default();
+                let inits = vals.split_off(vals.len() - variables.len());
+                for var in &variables {
+                    pass.scope.remove(var);
+                }
+                let params = pass.tree.list(variables);
                 let code = pass.procedure_of(params, body);
-                let start = pass.again(label);
+                let start = pass.again_with(label, &inits);
                 let binds = pass.tree.list([(label, code)]);
                 vals.push(pass.tree.add(Node::Letrec(binds, start)));
+            }
+            Task::Received(vars) => {
+                let body = vals.pop().expect("a receive body is lowered");
+                let producer = vals.pop().expect("a receive producer is lowered");
+                for var in vars {
+                    pass.scope.remove(var);
+                }
+                let received = pass.received(vars, producer, body);
+                vals.push(received);
+            }
+            Task::Continued(label, count) => {
+                let values = vals.split_off(vals.len() - count);
+                let continued = pass.continued(label, values);
+                vals.push(continued);
             }
             Task::Blocked(label) => {
                 pass.loops.remove(&label);
@@ -229,8 +259,12 @@ enum Task<'c, 'gc> {
     Joined { join: Var, param: Var },
     /// Routes the lowered value on top of `vals` through [`Exit`].
     Leave(Exit),
-    /// Wraps the lowered loop body into its `letrec` loop procedure and initial call.
+    /// Wraps the lowered loop inits and body into its `letrec` loop procedure and initial call.
     Looped(Var),
+    /// Assembles a [`Core::Receive`] of these variables from its lowered producer and body.
+    Received(&'c [Var]),
+    /// Starts the next round of loop `Var` with the lowered values on top of `vals`, as many as the number says.
+    Continued(Var, usize),
     /// Removes block `label` from active jump targets after lowering its body.
     Blocked(Var),
     /// Pushes (`true`) or restores (`false`) `loops` across a lambda boundary, since jumps cannot cross frames.
@@ -286,6 +320,8 @@ struct Lower<'t, 'id, 'gc> {
     guards: u32,
     /// Guard depth at each join/loop binding; calls from deeper guards emit [`Node::Outside`] (see [`Lower::outside`]).
     depths: HashMap<Var, u32>,
+    /// The variables of each active loop.
+    variables: HashMap<Var, Vec<Var>>,
 }
 
 impl<'id, 'gc> Lower<'_, 'id, 'gc> {
@@ -315,12 +351,21 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 return Ok(None);
             }
             // Any jump reached in value position is invalid.
-            Core::Break(label, _, span) | Core::Continue(label, span) => return Err(jump(*label, *span)),
+            Core::Break(label, _, span) | Core::Continue(label, _, span) => return Err(jump(*label, *span)),
             // Value-position guard: jumps cannot exit. `guard.var` is only referenced in `handler` by the expander.
             Core::Guard(guard) => {
                 self.reserve_var(guard.var)?;
                 self.scope.insert(guard.var);
                 then.extend([Task::Expr(&guard.body), Task::Expr(&guard.handler)]);
+            }
+            Core::Receive(vars, producer, body) => {
+                for &var in vars {
+                    self.reserve_var(var)?;
+                }
+                then.push(Task::Expr(producer));
+                then.extend(vars.iter().map(|&var| Task::Bind(var)));
+                then.extend([Task::Expr(body), Task::Received(vars)]);
+                return Ok(None);
             }
             Core::If(test, consequent, other) => then.extend([Task::Expr(test), Task::Expr(consequent), Task::Expr(other)]),
             Core::Switch(index, arms, other) => {
@@ -608,7 +653,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             }
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => unreachable!("leaves are lowered as they're reached"),
             Core::OptionalLambda(_) | Core::KeywordApp(..) | Core::CaseLambda(_) => unreachable!("optional lambdas, case lambdas and keyword calls have tasks of their own"),
-            Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) => unreachable!("loops, blocks and jumps have tasks of their own"),
+            Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Receive(..) => unreachable!("loops, blocks, jumps and receives have tasks of their own"),
         })
     }
 
@@ -635,14 +680,30 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 then.push(Task::Tail(value, out));
             }
             Core::Block(label, body) => self.block(*label, body, exit, then)?,
-            Core::Continue(label, span) => {
+            Core::Continue(label, values, span) => {
                 if !self.loops.contains_key(label) || self.blocks.contains(label) {
                     return Err(jump(*label, *span));
                 }
-                let again = self.again(*label);
-                vals.push(again);
+                let expected = self.variables.get(label).map_or(0, Vec::len);
+                if values.is_empty() {
+                    let again = self.again(*label);
+                    vals.push(again);
+                } else if values.len() == expected {
+                    then.extend(values.iter().map(Task::Expr));
+                    then.push(Task::Continued(*label, values.len()));
+                } else {
+                    return Err(CompileError::ContinueCount { expected, got: values.len(), start: span.start(), end: span.end() });
+                }
             }
             Core::If(test, consequent, other) => then.extend([Task::Expr(test), Task::Tail(consequent, exit), Task::Tail(other, exit), Task::Make(core)]),
+            Core::Receive(vars, producer, body) => {
+                for &var in vars {
+                    self.reserve_var(var)?;
+                }
+                then.push(Task::Expr(producer));
+                then.extend(vars.iter().map(|&var| Task::Bind(var)));
+                then.extend([Task::Tail(body, exit), Task::Received(vars)]);
+            }
             Core::Switch(index, arms, other) => {
                 then.push(Task::Expr(index));
                 then.extend(arms.iter().map(|arm| Task::Tail(arm, exit)));
@@ -667,11 +728,17 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 then.extend(binds.iter().map(|(_, init)| Task::Expr(init)));
                 then.extend([Task::Tail(body, exit), Task::Make(core)]);
             }
-            Core::Loop(label, body) => {
+            // The inits are lowered before the loop's label and variables are in scope.
+            Core::Loop(label, binds, body) => {
                 self.reserve_var(*label)?;
+                for &(var, _) in binds {
+                    self.reserve_var(var)?;
+                }
                 self.loops.insert(*label, exit);
                 self.depths.insert(*label, self.guards);
-                then.extend([Task::Tail(body, Exit::Again(*label)), Task::Looped(*label)]);
+                self.variables.insert(*label, binds.iter().map(|&(var, _)| var).collect());
+                then.extend(binds.iter().map(|(_, init)| Task::Expr(init)));
+                then.extend([Task::Scope(binds), Task::Tail(body, Exit::Again(*label)), Task::Looped(*label)]);
             }
             // Body runs inside the guard; jumps exit the guard, while the handler runs outside it.
             Core::Guard(guard) => {
@@ -711,7 +778,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
 
     /// Returns whether `core` may contain a statement-position `Break` or `Continue`.
     fn jumps(&self, core: &Core<'_>) -> bool {
-        matches!(core, Core::If(..) | Core::Switch(..) | Core::Let(..) | Core::Letrec(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_))
+        matches!(core, Core::If(..) | Core::Switch(..) | Core::Let(..) | Core::Letrec(..) | Core::Receive(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_))
     }
 
     /// Lowers a value-position loop or block while hiding enclosing loop/block targets.
@@ -742,12 +809,68 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Emits a zero-argument tail call to loop procedure `label`.
+    /// Emits a tail call to loop procedure `label` with the current values of its variables.
     fn again(&mut self, label: Var) -> Id<'id> {
+        let variables = self.variables.get(&label).cloned().unwrap_or_default();
+        let mut args = Vec::with_capacity(variables.len());
+        for var in variables {
+            args.push(self.tree.add(Node::Ref(var)));
+        }
+        self.again_with(label, &args)
+    }
+
+    /// Emits a tail call to loop procedure `label` with `args`.
+    fn again_with(&mut self, label: Var, args: &[Id<'id>]) -> Id<'id> {
         let callee = self.tree.add(Node::Ref(label));
-        let args = self.tree.list([]);
+        let args = self.tree.list(args.iter().copied());
         let call = self.tree.add(Node::App(callee, args));
         self.outside(label, call)
+    }
+
+    /// Builds the node of a `receive` of `vars` from its lowered `producer` and `body`.
+    fn received(&mut self, vars: &[Var], producer: Id<'id>, body: Id<'id>) -> Id<'id> {
+        if let Node::Intrinsic(Prim::Core(ragwort_vm_core::CoreIntrinsic::Values), values) = self.tree[producer]
+            && self.tree[values].len() == vars.len()
+        {
+            let values = self.tree[values].to_vec();
+            let binds = self.tree.list(vars.iter().copied().zip(values));
+            return self.tree.add(Node::Let(binds, body));
+        }
+        let none = self.tree.list([]);
+        let thunk = self.procedure_of(none, producer);
+        let count = self.tree.add(Node::Quote(Value::fixnum(vars.len() as i64).expect("a small count is a fixnum")));
+        let take = self.tree.list([count, thunk]);
+        let take = self.tree.add(Node::Intrinsic(Prim::Request(ragwort_vm_core::Request::Take), take));
+        let held = self.fresh_var();
+        let mut binds = Vec::with_capacity(vars.len());
+        for (index, &var) in vars.iter().enumerate() {
+            let read = self.tree.add(Node::Ref(held));
+            let index = self.tree.add(Node::Quote(Value::fixnum(index as i64).expect("a small index is a fixnum")));
+            let args = self.tree.list([read, index]);
+            binds.push((var, self.tree.add(Node::Intrinsic(Prim::Core(ragwort_vm_core::CoreIntrinsic::Taken), args))));
+        }
+        let binds = self.tree.list(binds);
+        let inner = self.tree.add(Node::Let(binds, body));
+        let outer = self.tree.list([(held, take)]);
+        self.tree.add(Node::Let(outer, inner))
+    }
+
+    /// Emits the jump of a `continue` to loop `label` with lowered `values`. Each value is bound first, in order, so that it is
+    /// evaluated inside the guards that the jump leaves.
+    fn continued(&mut self, label: Var, values: Vec<Id<'id>>) -> Id<'id> {
+        let mut temporaries = Vec::with_capacity(values.len());
+        let mut args = Vec::with_capacity(values.len());
+        for _ in &values {
+            let temporary = self.fresh_var();
+            temporaries.push(temporary);
+            args.push(self.tree.add(Node::Ref(temporary)));
+        }
+        let mut node = self.again_with(label, &args);
+        for (temporary, value) in temporaries.into_iter().zip(values).rev() {
+            let binds = self.tree.list([(temporary, value)]);
+            node = self.tree.add(Node::Let(binds, node));
+        }
+        node
     }
 
     /// Wraps `call` to join/loop `var` in [`Node::Outside`] if the current guard depth exceeds `var`'s depth.
@@ -871,10 +994,25 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         let mut todo = vec![self.root];
         while let Some(core) = todo.pop() {
             match core {
-                Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
-                Core::Loop(label, body) | Core::Block(label, body) => {
+                Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => {}
+                Core::Continue(_, values, _) => todo.extend(values),
+                Core::Loop(label, binds, body) => {
+                    vars = vars.max(label.0.saturating_add(1));
+                    for (var, init) in binds {
+                        vars = vars.max(var.0.saturating_add(1));
+                        todo.push(init);
+                    }
+                    todo.push(body);
+                }
+                Core::Block(label, body) => {
                     vars = vars.max(label.0.saturating_add(1));
                     todo.push(body);
+                }
+                Core::Receive(bound, producer, body) => {
+                    for var in bound {
+                        vars = vars.max(var.0.saturating_add(1));
+                    }
+                    todo.extend([&**producer, &**body]);
                 }
                 Core::Break(_, value, _) => todo.push(value),
                 Core::Guard(guard) => {

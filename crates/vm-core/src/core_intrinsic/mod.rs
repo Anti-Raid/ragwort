@@ -186,6 +186,15 @@ named! {
         /// `(set-struct-field-check! type k predicate)`: sets the predicate of field `k`, which `type` declares with one. The code
         /// of a `struct` form calls it once for each such field.
         SetStructFieldCheck = ("set-struct-field-check!", takes(3, COMPILER_ONLY)),
+        /// `(set-struct-meta! type meta)`: sets the meta table of `type` to the table `meta`, and freezes `meta`. With `#f`, `type`
+        /// has none. The code of a `struct` or `enum` form with `#:meta` calls it once.
+        SetStructMeta = ("set-struct-meta!", takes(2, COMPILER_ONLY)),
+        /// `(struct-meta v)`: returns the meta table of `v`, a struct type or an instance of one, or `#f` if it has none. A type
+        /// without `#:meta` has the meta table of its nearest supertype with `#:meta`. The compiler folds it on a value of known type.
+        StructMeta = ("struct-meta", takes(1, 0)),
+        /// `(struct-meta-ref v key)`: returns the entry for `key` in the meta table of `v`, a struct type or an instance of one, or `#f`
+        /// if it has no meta table or the table has no such key. With a constant key it is emitted as `Op::StructMetaRefHinted`.
+        StructMetaRef = ("struct-meta-ref", takes(2, 0)),
         /// `(struct-field-check type k)`: returns the predicate of field `k` of `type`, or `#f`. A constructor of a subtype gets the
         /// predicates of the fields that it inherits this way.
         StructFieldCheck = ("struct-field-check", takes(2, REORDER | COMPILER_ONLY)),

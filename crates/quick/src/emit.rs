@@ -435,6 +435,8 @@ enum Task<'id> {
     /// Leaves the innermost guards, as many as given, until `Restore`.
     Leave(u32),
     Restore,
+    /// Calls the procedure in home `base` with the `args` arguments after it, and takes `count` values into the homes from `homes`.
+    Take { base: u32, args: u32, count: u32, homes: u32 },
 }
 
 /// Writes the bytecode of one function.
@@ -858,6 +860,18 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
             Task::Label(label) => self.labels[label] = Some(self.ops.len()),
             Task::Jump(label) => self.jump(Op::Jump { offset: 0 }, label),
             Task::Release(home) => self.top = home,
+            Task::Take { base, args, count, homes } => {
+                let Row::At(at) = self.row(base, args + 1) else { return Err(CompileError::TooManyArguments) };
+                if usize::from(at) + count as usize > usize::from(SCRATCH) + STAGE {
+                    return Err(CompileError::TooManyArguments);
+                }
+                self.op(Op::Call { base: at, args: args as u8 });
+                self.op(Op::TakeValues { base: at, count: count as u8 });
+                // The homes are above the call, so copying the last value first never overwrites one not yet copied.
+                for position in (0..count).rev() {
+                    self.copy_into(homes + position, at + position as u8);
+                }
+            }
             Task::Bind(var, home) => {
                 self.env.insert(var, Loc::Home(home));
                 if self.boxed(var) {
@@ -1080,6 +1094,27 @@ impl<'e, 'u, 'id, 'gc> Emitter<'e, 'u, 'id, 'gc> {
                 then.extend([Task::Label(catch), Task::Caught(var), Task::Expr(handler, dest, 0), Task::Label(end), Task::Release(mark)]);
             }
             Node::Outside(guards, call) => then.push(Task::Expr(call, dest, guards)),
+            Node::Let(binds, body) if let Some(Received { take, inner, rest }) = receive_of(tree, binds, body) => {
+                // A `receive`: the values of the call go straight into the homes of its variables.
+                let Node::Intrinsic(_, args) = tree[take] else { unreachable!("a receive takes the values of a call") };
+                let args = &tree[args][1..];
+                let mark = self.top;
+                let base = self.top;
+                for &arg in args {
+                    let home = self.alloc();
+                    then.push(Task::Expr(arg, Dest::Into(home), 0));
+                }
+                let homes = self.top;
+                for _ in &tree[inner] {
+                    self.alloc();
+                }
+                let count = tree[inner].len() as u32;
+                then.push(Task::Take { base, args: args.len() as u32 - 1, count, homes });
+                for (position, &(var, _)) in tree[inner].iter().enumerate() {
+                    then.push(Task::Bind(var, homes + position as u32));
+                }
+                then.extend([Task::Expr(rest, dest, 0), Task::Release(mark)]);
+            }
             Node::Let(binds, body) => {
                 let mark = self.top;
                 let mut joins = Vec::new();
@@ -1471,4 +1506,33 @@ enum Row {
     At(u8),
     /// A list, built by [`Emitter::list`].
     List,
+}
+
+/// The parts of a `receive` that the front end builds: the take, the bindings of the variables, and the body.
+struct Received<'id> {
+    take: Id<'id>,
+    inner: Span<'id, (Var, Id<'id>)>,
+    rest: Id<'id>,
+}
+
+/// Matches the `receive` that the front end builds: `(let ((t (take-values n f arg ...))) (let ((a (taken t 0)) ...) body))`.
+fn receive_of<'id>(tree: &L0<'id, '_>, binds: Span<'id, (Var, Id<'id>)>, body: Id<'id>) -> Option<Received<'id>> {
+    let &[(held, take)] = &tree[binds] else { return None };
+    let Node::Intrinsic(Prim::Request(Request::Take), args) = tree[take] else { return None };
+    let &[count, _, ..] = &tree[args] else { return None };
+    let Node::Quote(count) = tree[count] else { return None };
+    let Node::Let(inner, rest) = tree[body] else { return None };
+    if count.as_fixnum() != i64::try_from(tree[inner].len()).ok() {
+        return None;
+    }
+    for (index, &(_, read)) in tree[inner].iter().enumerate() {
+        let Node::Intrinsic(Prim::Core(CoreIntrinsic::Taken), parts) = tree[read] else { return None };
+        let &[from, at] = &tree[parts] else { return None };
+        let from_held = matches!(tree[from], Node::Ref(var) if var == held);
+        let at_index = matches!(tree[at], Node::Quote(value) if value.as_fixnum() == i64::try_from(index).ok());
+        if !from_held || !at_index {
+            return None;
+        }
+    }
+    Some(Received { take, inner, rest })
 }

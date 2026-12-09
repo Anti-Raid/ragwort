@@ -346,6 +346,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                     Op::TableSetHinted { dst, table, value, hint } => self.table_set(dst, table, value, hint)?,
                     Op::DotRefHinted { dst, object, hint, owner } => self.dot_ref(dst, object, hint, owner)?,
                     Op::DotSetHinted { dst, object, value, hint, owner } => self.dot_set(dst, object, value, hint, owner)?,
+                    Op::StructMetaRefHinted { dst, object, hint } => self.meta_ref(dst, object, hint)?,
                     _ => return Err(Fault::Malformed.into()),
                 },
             }
@@ -1150,6 +1151,43 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
         let (instance, field) = self.dot_field(value, hints, slot, owner, false)?;
         self.cx.frame.set(dst, instance.items(self.cx.mc).get(field));
+        Ok(())
+    }
+
+    /// Finishes [`Op::StructMetaRefHinted`] after a miss in the first way. A later way that has the type moves to the front. Otherwise
+    /// the entry is looked up and, if final, takes the front way, and the last way is dropped.
+    ///
+    /// The entry for an instance is always final: a struct form sets the meta table before it defines the constructors.
+    #[inline(never)]
+    fn meta_ref(&mut self, dst: u8, object: u8, hint: u16) -> Result<(), Fault> {
+        let mc = self.cx.mc;
+        let (hints, slot) = self.hints(hint)?;
+        let value = self.cx.frame.get(object);
+        let instance = value.downcast::<Struct>(mc).is_some();
+        let kind = structs::meta_type(mc, value)?;
+        let tag = Value::object(mc, kind);
+        let mut from = HINT_WAYS - 1;
+        let mut found = None;
+        for way in 0..HINT_WAYS {
+            if hints.get(slot + 2 * way) == tag {
+                (from, found) = (way, Some(hints.get(slot + 2 * way + 1)));
+                break;
+            }
+        }
+        let (entry, last) = match found {
+            Some(entry) => (entry, true),
+            None => structs::meta_entry(mc, kind, hints.get(slot + HINT_KEY))?,
+        };
+        if last || instance {
+            for way in (0..from).rev() {
+                let place = slot + 2 * way;
+                hints.set(mc, place + 2, hints.get(place));
+                hints.set(mc, place + 3, hints.get(place + 1));
+            }
+            hints.set(mc, slot, tag);
+            hints.set(mc, slot + 1, entry);
+        }
+        self.cx.frame.set(dst, entry);
         Ok(())
     }
 

@@ -180,7 +180,7 @@ pub(crate) fn effect(op: Op) -> Result<Effect, Problem> {
         Op::TableRefHinted { dst, table, .. } | Op::TableHasHinted { dst, table, .. } => Effect::new(one(table)?, one(dst)?),
         Op::TableRefOrHinted { dst, table, default, .. } => Effect::new(one(table)? | one(default)?, one(dst)?),
         Op::TableSetHinted { dst, table, value, .. } => Effect::new(one(table)? | one(value)?, one(dst)?),
-        Op::DotRefHinted { dst, object, .. } => Effect::new(one(object)?, one(dst)?),
+        Op::DotRefHinted { dst, object, .. } | Op::StructMetaRefHinted { dst, object, .. } => Effect::new(one(object)?, one(dst)?),
         Op::DotSetHinted { dst, object, value, .. } => Effect::new(one(object)? | one(value)?, one(dst)?),
         Op::CallRequest { base, args, request } | Op::ApplyRequest { base, args, request } => {
             if args == 0 && matches!(op, Op::ApplyRequest { .. }) {

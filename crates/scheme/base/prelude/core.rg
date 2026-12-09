@@ -84,6 +84,8 @@
 (define struct-derived-from? (lambda (v type) (rg/intr struct-derived-from? v type)))
 (define struct-type (lambda (s) (rg/intr struct-type s)))
 (define struct->list (lambda (s) (rg/intr struct->list s)))
+(define struct-meta (lambda (v) (rg/intr struct-meta v)))
+(define struct-meta-ref (lambda (v key) (rg/intr struct-meta-ref v key)))
 (define struct-fields (lambda (type) (rg/intr struct-fields type)))
 (define struct-field-mutable? (lambda (type k) (rg/intr struct-field-mutable? type k)))
 

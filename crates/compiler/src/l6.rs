@@ -98,6 +98,9 @@ pub(crate) enum Single<'gc> {
     TableSet(u16),
     /// `(table-has? table key)` with a constant key, emitted as `Op::TableHasHinted` with this hint number. The table is `head`, the hint holds the key, and `args` is empty.
     TableHas(u16),
+    /// `(struct-meta-ref object key)` with a constant key, emitted as `Op::StructMetaRefHinted` with this hint number. The object is
+    /// `head`, the hint holds the key, and `args` is empty.
+    MetaRef(u16),
     /// `(dot-ref object name owner)` with a constant name and owner, emitted as `Op::DotRefHinted` with this hint number and owner number.
     /// The object is `head`, the hint holds the name, and `args` is empty. The owner is entry number `owner` of [`Function::owners`].
     DotRef(u16, u16),
@@ -259,6 +262,7 @@ impl std::fmt::Display for Function<'_, '_> {
                     Kind::Single(Single::FieldOf(kind, field)) => write!(formatter, "field-of-imm{} {} {field}", args(inst.args), Constant(&kind))?,
                     Kind::Single(Single::TableRef(hint)) => write!(formatter, "table-ref-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Single(Single::TableSet(hint)) => write!(formatter, "table-set-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::MetaRef(hint)) => write!(formatter, "struct-meta-ref-hinted {} key {} hint {hint}", inst.head.expect("a meta instruction has an object"), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Single(Single::TableHas(hint)) => write!(formatter, "table-has-hinted {} key {} hint {hint}", inst.head.expect("a table instruction has a table"), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Single(Single::DotRef(hint, owner)) => write!(formatter, "dot-ref-hinted {} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Single(Single::DotSet(hint, owner)) => write!(formatter, "dot-set-hinted {}{} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,

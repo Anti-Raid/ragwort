@@ -93,7 +93,7 @@ fn app<'gc>(callee: Core<'gc>, args: Vec<Core<'gc>>) -> Core<'gc> {
 }
 
 fn loop_<'gc>(label: u32, body: Core<'gc>) -> Core<'gc> {
-    Core::Loop(Var(label), Box::new(body))
+    Core::Loop(Var(label), Vec::new(), Box::new(body))
 }
 
 fn block_<'gc>(label: u32, body: Core<'gc>) -> Core<'gc> {
@@ -105,7 +105,7 @@ fn break_with<'gc>(label: u32, value: Core<'gc>) -> Core<'gc> {
 }
 
 fn continue_<'gc>(label: u32) -> Core<'gc> {
-    Core::Continue(Var(label), SyntaxSpan::default())
+    Core::Continue(Var(label), Vec::new(), SyntaxSpan::default())
 }
 
 fn guard<'gc>(number: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {

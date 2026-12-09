@@ -119,6 +119,9 @@ named! {
         DotRefHinted { dst: u8, object: u8, hint: u16, owner: u16 } = "dot-ref-hinted",
         /// Inline-cached `(dot-set! object name owner value)` for a constant field name in `hint`; writes `#<void>` to `dst`.
         DotSetHinted { dst: u8, object: u8, value: u8, hint: u16, owner: u16 } = "dot-set-hinted",
+        /// Inline-cached `(struct-meta-ref object key)` for a constant key in `hint`. Each way of the hint holds a struct type and its entry
+        /// for the key. A meta table is frozen and set once, so an entry never goes out of date.
+        StructMetaRefHinted { dst: u8, object: u8, hint: u16 } = "struct-meta-ref-hinted",
         /// Executes `intrinsic` on the argument registers and immediately returns the result to the caller. Built-in procedures referenced as first-class values compile to a closure wrapping this single instruction.
         TailCallCore { base: u8, args: u8, intrinsic: CoreIntrinsic } = "tail-call-core",
         /// Dispatches runtime control operation `request` to the execution loop with `args` argument registers starting at `base`. For requests that invoke procedures (such as `call/cc`), execution resumes after this instruction when the procedure returns. So `base` must be past the current frame's link slot.

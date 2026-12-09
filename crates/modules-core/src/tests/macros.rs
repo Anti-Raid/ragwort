@@ -6,7 +6,7 @@ use super::*;
 /// The module `loops`, which exports macros and keeps a helper procedure and a helper macro to itself. Its `unless` shadows the form.
 const LOOPS: &str = "(define-syntax while
                        (syntax-rules ()
-                         ((_ test body ...) (rg/loop again (if test (begin body ...) (rg/break again))))))
+                         ((_ test body ...) (rg/loop again () (if test (begin body ...) (rg/break again))))))
                      (define-syntax unless
                        (syntax-rules ()
                          ((_ test body ...) (if test #f (begin body ...)))))

@@ -51,7 +51,7 @@ impl<'gc> Tables<'gc> {
                     return Err(Problem::NoUpvalue(index));
                 }
             }
-            Op::TableRefHinted { hint, .. } | Op::TableRefOrHinted { hint, .. } | Op::TableSetHinted { hint, .. } | Op::TableHasHinted { hint, .. } => {
+            Op::TableRefHinted { hint, .. } | Op::TableRefOrHinted { hint, .. } | Op::TableSetHinted { hint, .. } | Op::TableHasHinted { hint, .. } | Op::StructMetaRefHinted { hint, .. } => {
                 self.hint(hint)?;
             }
             Op::DotRefHinted { hint, owner, .. } | Op::DotSetHinted { hint, owner, .. } => {

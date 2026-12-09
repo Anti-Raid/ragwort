@@ -2346,7 +2346,7 @@ fn argument_hazards_are_found_among_many_assigned_variables() {
 }
 
 fn loop_<'gc>(label: u32, body: Core<'gc>) -> Core<'gc> {
-    Core::Loop(Var(label), Box::new(body))
+    Core::Loop(Var(label), Vec::new(), Box::new(body))
 }
 
 fn break_<'gc>(label: u32) -> Core<'gc> {
@@ -2354,7 +2354,7 @@ fn break_<'gc>(label: u32) -> Core<'gc> {
 }
 
 fn continue_<'gc>(label: u32) -> Core<'gc> {
-    Core::Continue(Var(label), SyntaxSpan::default())
+    Core::Continue(Var(label), Vec::new(), SyntaxSpan::default())
 }
 
 fn less<'gc>(a: Core<'gc>, b: Core<'gc>) -> Core<'gc> {

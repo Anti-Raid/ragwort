@@ -842,7 +842,8 @@ fn build<'gc>(mc: &Mutation<'gc>, moved: u64, frozen: &[u64], rest: &[u8], descs
                 && desc.number == TableShape::DESC.number
             {
                 let shape: Gc<'gc, TableShape> = Gc::new(loader.indices[place]);
-                if shape.parent(mc).is_none() {
+                // A twin of the root has no parent either.
+                if shape.parent(mc).is_none() && !crate::table::shape_is_twin(mc, shape) {
                     symbols.set_shapes(mc, shape);
                     break;
                 }

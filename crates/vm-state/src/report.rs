@@ -124,6 +124,7 @@ pub fn origin<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, code: Gc<'gc, Byte
         Op::TableSetHinted { table, value, hint, .. } => (Some(Operation::Core(CoreIntrinsic::TableSet)), list(mc, [frame.get(table), hint_key(mc, code, hint), frame.get(value)].into_iter())?),
         // A hinted dot instruction keeps the owner token in its hints, so it is not among the irritants.
         Op::DotRefHinted { object, hint, .. } => (Some(Operation::Core(CoreIntrinsic::DotRef)), list(mc, [frame.get(object), hint_key(mc, code, hint)].into_iter())?),
+        Op::StructMetaRefHinted { object, hint, .. } => (Some(Operation::Core(CoreIntrinsic::StructMetaRef)), list(mc, [frame.get(object), hint_key(mc, code, hint)].into_iter())?),
         Op::DotSetHinted { object, value, hint, .. } => {
             (Some(Operation::Core(CoreIntrinsic::DotSet)), list(mc, [frame.get(object), hint_key(mc, code, hint), frame.get(value)].into_iter())?)
         }

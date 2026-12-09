@@ -64,6 +64,9 @@
 //!   `#:identity-eq?`. A subtype does not inherit the option.
 //! - `#:transparent`: accepted and ignored, since every struct is already printed with its
 //!   fields.
+//! - `#:meta expr`: `expr` is the type's meta table, such as `{'iter point-iter}`. It runs once, when the form runs, and the table
+//!   is frozen then. So it can only use procedures defined above the form. `(struct-meta v)` returns it for the type or an
+//!   instance. A subtype without `#:meta` has its supertype's, and one with `#:meta #f` has none.
 //!
 //! # Where a struct's name is used
 //!
@@ -149,6 +152,9 @@
 //!   `(struct-fields (struct-type s))` names them.
 //! - `(struct-field-mutable? type k)`: whether the field at position `k` of
 //!   `(struct-fields type)` is mutable.
+//! - `(struct-meta v)`: the meta table of `v`, a struct type or an instance, or `#f`.
+//! - `(struct-meta-ref v key)`: the entry for `key` in the meta table of `v`, or `#f` if there is none. With a constant key, each
+//!   place that calls it remembers the entries of the last few types it saw, so a repeated lookup costs about a field read.
 //!
 //! Together they describe any struct without knowing its type:
 //!
@@ -170,10 +176,11 @@
 //! # Enums
 //!
 //! ```text
-//! (enum name variant ... [#:fold-const])
+//! (enum name variant ... option ...)
 //! ```
 //!
-//! An enum is a type whose values are its variants. `#:fold-const` is as for a struct, for every variant with fields. A variant is written as its name, or as
+//! An enum is a type whose values are its variants. The options are `#:fold-const`, as for a struct, for every variant with fields,
+//! and `#:meta expr`, as for a struct: the variants inherit the meta table. A variant is written as its name, or as
 //! `(name field ...)`. `(name)` with no fields is the same as `name`: a variant with one value.
 //! A variant's fields are immutable. Like `struct`, the form only goes at a module's top level.
 //!
@@ -268,6 +275,8 @@ pub(crate) struct Form {
     pub(crate) fields: Vec<FieldSpec>,
     constructors: Vec<Stx>,
     flags: TypeFlags,
+    /// The expression of `#:meta`, if the form has one.
+    pub(crate) meta: Option<Stx>,
 }
 
 /// A struct type, as known through the name of its constructor. `fields` holds all fields, with the
@@ -342,6 +351,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.distinct(&fields.iter().map(|field| field.id).collect::<Vec<_>>())?;
         let (mut constructors, mut flags) = (Vec::new(), TypeFlags::empty());
         let mut fold = None;
+        let mut meta = None;
         while let Some(option) = rest.next() {
             match self.keyword_name(option).as_deref() {
                 Some("mutable") => fields.iter_mut().for_each(|field| field.mutable = true),
@@ -352,6 +362,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     fold = Some(option);
                 }
                 Some("transparent") => {}
+                Some("meta") if meta.is_none() => {
+                    let Some(expr) = rest.next() else { return Err(self.error(BAD, option)) };
+                    meta = Some(expr);
+                }
                 Some("constructor-name" | "extra-constructor-name") => {
                     let Some(id) = rest.next().filter(|&id| self.is_id(id)) else { return Err(self.error(BAD, option)) };
                     constructors.push(id);
@@ -366,7 +380,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         {
             return Err(self.error(BAD, option));
         }
-        Ok(Form { name, parent, fields, constructors, flags })
+        Ok(Form { name, parent, fields, constructors, flags, meta })
     }
 
     /// Returns the struct type that `id` names, if `id` is an identifier bound to the constructor of a struct.
@@ -545,8 +559,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// with `or/c`, `and/c` or `not/c` is returned as [`Expander::combined_predicate`] rewrites it.
     pub(crate) fn enum_predicates(&mut self, form: Stx) -> Result<Vec<Stx>, ExpandError> {
         let mut found = Vec::new();
-        for &variant in self.proper(form)?.iter().skip(2) {
-            if self.is_id(variant) || self.keyword_name(variant).is_some() {
+        let (_, variants, _) = self.enum_parts(form)?;
+        for variant in variants {
+            if self.is_id(variant) {
                 continue;
             }
             for &spec in self.proper(variant)?.iter().skip(1) {
@@ -590,18 +605,20 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     ///
     /// `checks` holds the field predicates in the order of the form, as [`Expander::enum_predicates`] lists them. The caller has put
     /// a definition's name in the place of each one that is no identifier.
-    pub(crate) fn declare_enum(&mut self, form: Stx, index: u32, checks: &[Stx]) -> Result<(Declared, Predicates), ExpandError> {
+    pub(crate) fn declare_enum(&mut self, form: Stx, index: u32, checks: &[Stx]) -> Result<(Declared, Predicates, Option<Stx>), ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
-        let items = self.proper(form)?;
-        let Some((&name, mut variants)) = items[1..].split_first().filter(|&(&name, _)| self.is_id(name)) else {
-            return Err(self.error(BAD, form));
-        };
-        // The option comes last.
-        let mut fold = false;
-        if let Some((&last, before)) = variants.split_last()
-            && self.keyword_name(last).as_deref() == Some("fold-const")
-        {
-            (fold, variants) = (true, before);
+        let (name, variants, options) = self.enum_parts(form)?;
+        let (mut fold, mut meta) = (false, None);
+        let mut options = options.into_iter();
+        while let Some(option) = options.next() {
+            match self.keyword_name(option).as_deref() {
+                Some("fold-const") if !fold => fold = true,
+                Some("meta") if meta.is_none() => {
+                    let Some(expr) = options.next() else { return Err(self.error(BAD, option)) };
+                    meta = Some(expr);
+                }
+                _ => return Err(self.error(BAD, option)),
+            }
         }
         if variants.is_empty() {
             return Err(self.error(BAD, form));
@@ -609,7 +626,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let mut names = Vec::with_capacity(variants.len());
         let mut declared = Vec::with_capacity(variants.len());
         let mut predicates = Vec::new();
-        for &variant in variants {
+        for variant in variants {
             let mut fields = Vec::new();
             let id = if self.is_id(variant) {
                 variant
@@ -661,7 +678,18 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             slots.push(part_slots);
         }
-        Ok((planned.declare(&mut self.engine.module, slots), predicates))
+        Ok((planned.declare(&mut self.engine.module, slots), predicates, meta))
+    }
+
+    /// Splits `form`, an `enum` form, into its name, its variants, and its options: the keywords from the first one on, with
+    /// the values of those that take one.
+    fn enum_parts(&mut self, form: Stx) -> Result<(Stx, Vec<Stx>, Vec<Stx>), ExpandError> {
+        let items = self.proper(form)?;
+        let Some((&name, rest)) = items[1..].split_first().filter(|&(&name, _)| self.is_id(name)) else {
+            return Err(self.error(ExpandErrorKind::BadSyntax, form));
+        };
+        let options = rest.iter().position(|&item| self.keyword_name(item).is_some()).unwrap_or(rest.len());
+        Ok((name, rest[..options].to_vec(), rest[options..].to_vec()))
     }
 
     /// Returns the instance of a variant without fields that the identifier `id` refers to, if it refers to one. Such a name is
@@ -688,7 +716,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Returns the code of a declared `struct` or `enum` form. The code defines each of the form's variables. `predicates` are the
     /// form's field predicates. Each is an expression that runs once, before the constructors are defined.
-    pub(crate) fn lower_struct(&mut self, declared: Declared, predicates: Predicates) -> Result<Core<'gc>, ExpandError> {
+    pub(crate) fn lower_struct(&mut self, declared: Declared, predicates: Predicates, meta: Option<Stx>) -> Result<Core<'gc>, ExpandError> {
+        // The meta table is set before the constructors are defined.
+        let meta = match meta {
+            Some(meta) => {
+                let expanded = self.expand_now(meta)?;
+                let (_, kind) = self.engine.module.struct_def(declared.constructor()).expect("a declared type has its definition");
+                let set = Core::Intrinsic(ragwort_front::Prim::Core(ragwort_vm::CoreIntrinsic::SetStructMeta), vec![Core::Quote(kind), expanded], None);
+                Some((self.engine.module.locals().fresh(), set))
+            }
+            None => None,
+        };
         let mut code = Vec::with_capacity(predicates.len());
         for (kind, field, check) in predicates {
             let expanded = self.expand_now(check)?;
@@ -701,7 +739,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             };
             code.push((kind, field, expanded, constant));
         }
-        Ok(declared.define(self.engine.mc, &mut self.engine.module, code)?)
+        let defined = declared.define(self.engine.mc, &mut self.engine.module, code)?;
+        match meta {
+            Some(set) => Ok(Core::Let(vec![set], Box::new(defined))),
+            None => Ok(defined),
+        }
     }
 
     /// Returns the indices of the fields of `info` that the module's code sees: all but the private fields of types that other modules

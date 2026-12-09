@@ -21,6 +21,7 @@ pub(crate) trait Helpers<'gc> {
     fn read_hinted(&self, table: u8, hint: u16) -> Option<Value<'gc>>;
     fn has_hinted(&self, table: u8, hint: u16) -> Option<Value<'gc>>;
     fn read_dot(&self, object: u8, hint: u16) -> Option<Value<'gc>>;
+    fn read_meta(&self, object: u8, hint: u16) -> Option<Value<'gc>>;
     fn write_dot(&self, object: u8, value: u8, hint: u16) -> bool;
     fn write_hinted(&self, table: u8, value: u8, hint: u16) -> bool;
     fn load_values(&mut self, dst: u8) -> Result<(), Fault>;
@@ -83,6 +84,17 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
             return None;
         }
         Some(fields.get(position))
+    }
+
+    /// Way-0 inline-cache fast path for [`Op::StructMetaRefHinted`] on an instance whose type is the first way's. Returns `None` on miss.
+    #[inline(always)]
+    fn read_meta(&self, object: u8, hint: u16) -> Option<Value<'gc>> {
+        let (hints, slot) = self.hint(hint)?;
+        let instance = self.frame.get(object).downcast::<objects::Struct>(self.mc)?;
+        if Value::object(self.mc, instance.kind(self.mc)?) != hints.get(slot) {
+            return None;
+        }
+        Some(hints.get(slot + 1))
     }
 
     /// Way-0 inline-cache fast path for dot writes on tables or structs; returns `false` on miss
@@ -588,6 +600,10 @@ impl Step for Op {
                 frame.set(dst, Value::VOID);
             }
             Op::DotRefHinted { dst, object, hint, .. } => match cx.read_dot(object, hint) {
+                Some(value) => frame.set(dst, value),
+                None => return Ok(Control::Out(self)),
+            },
+            Op::StructMetaRefHinted { dst, object, hint } => match cx.read_meta(object, hint) {
                 Some(value) => frame.set(dst, value),
                 None => return Ok(Control::Out(self)),
             },

@@ -125,8 +125,13 @@ ragwort_vm_core::group! {
         /// followed by its value, in the order the entries were added.
         TableToVector = value("table->vector", 1, TRUTHY),
         /// `(table-copy t)`: allocates a table with the entries of table `t`, in the same order. The new
-        /// table can be changed, whatever `t` is. If `t` has a shape, the new table has it too.
+        /// table can be changed, whatever `t` is. If `t` has a shape or a meta table, the new table has it too.
         TableCopy = value("table-copy", 1, TRUTHY),
+        /// `(table-meta t)`: returns the meta table of table `t`, or `#f` if it has none.
+        TableMeta = value("table-meta", 1),
+        /// `(table-set-meta! t meta)`: sets the meta table of table `t` to the table `meta`, or clears it with `#f`. A
+        /// frozen table keeps its meta table.
+        SetTableMeta = value("table-set-meta!", 2, TRUTHY),
     }
 }
 
@@ -190,6 +195,18 @@ fn run_table<'gc>(op: TablesGroup, mc: &Mutation<'gc>, operands: impl Operands<'
                 }
             }
             made(mc, fuel, table.copy(mc)?.value(mc))
+        }
+        TablesGroup::TableMeta => table_of(operands.get(0))?.meta(mc),
+        TablesGroup::SetTableMeta => {
+            let table = table_of(operands.get(0))?;
+            let meta = operands.get(1);
+            let meta = if meta == Value::FALSE {
+                None
+            } else {
+                Some(table_of(meta)?)
+            };
+            table.set_meta(mc, meta)?;
+            Value::VOID
         }
     })
 }

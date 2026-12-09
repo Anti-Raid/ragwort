@@ -1180,6 +1180,54 @@ fn a_copy_keeps_the_entries_and_the_shape() {
     });
 }
 
+/// A table of a shape with a meta table has a meta twin of the shape, which every table of the shape with that meta table shares.
+/// Only [`META_TWINS`] twins are shared; past them, a table keeps its shape and the meta table in a word of its own.
+#[test]
+fn tables_of_a_shape_with_one_meta_table_share_a_shape() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        let (x, y, w) = (symbol(mc, "x"), symbol(mc, "y"), symbol(mc, "w"));
+        let shape = shape_of(mc, &["x", "y"]);
+        let (first, second, other) = (shaped(mc, shape, &[Some(1), Some(2)]), shaped(mc, shape, &[Some(3), None]), shaped(mc, shape, &[Some(5), Some(6)]));
+        let (meta, another) = (tables.make().unwrap(), tables.make().unwrap());
+        for (table, meta) in [(first, meta), (second, meta), (other, another)] {
+            table.set_meta(mc, Some(meta)).unwrap();
+        }
+        let twin = first.shape(mc).unwrap();
+        assert_eq!((twin != shape, second.shape(mc), other.shape(mc) != Some(twin), first.meta(mc), other.meta(mc)), (true, Some(twin), true, meta.value(mc), another.value(mc)));
+        // A read finds the key by position in the twin, which has the shape's keys.
+        let (place, value) = first.find(mc, y).unwrap().unwrap();
+        assert_eq!((place.shape, place.position, value, first.get_hinted(mc, y, 1, twin.value(mc)), first.set_hinted(mc, x, 0, twin.value(mc), fix(10))), (Some(twin), 1, fix(2), Some(fix(2)), true));
+        // A copy, a frozen table and a table that grew past its shape keep the meta table.
+        let copy = first.copy(mc).unwrap();
+        assert_eq!((copy.shape(mc), copy.meta(mc), named(mc, copy)), (Some(twin), meta.value(mc), pairs_of(&[("x", 10), ("y", 2)])));
+        copy.freeze(mc).unwrap();
+        assert_eq!((copy.meta(mc), copy.get(mc, x), copy.set_meta(mc, None)), (meta.value(mc), Ok(Some(fix(10))), Err(TableError::Immutable)));
+        second.set_field(mc, w, fix(4)).unwrap();
+        assert_eq!((second.meta(mc), named(mc, second), second.shape(mc)), (meta.value(mc), pairs_of(&[("x", 3), ("w", 4)]), tables.shape(&[x, y, w]).ok()));
+        second.clear(mc).unwrap();
+        assert_eq!(second.meta(mc), meta.value(mc));
+        // Clearing the meta table gives the shape back.
+        first.set_meta(mc, None).unwrap();
+        assert_eq!((first.shape(mc), first.meta(mc), first.get_hinted(mc, x, 0, shape.value(mc))), (Some(shape), Value::FALSE, Some(fix(10))));
+        // A table with a meta table never moves to a twin by a write that a shape-extending hint remembers.
+        let grown = tables.make().unwrap();
+        grown.set_field(mc, x, fix(1)).unwrap();
+        assert!(!grown.set_hinted(mc, y, 1, twin.value(mc), fix(2)));
+        assert_ne!(grown.shape(mc), Some(twin));
+        // Past the shared twins, each table keeps the plain shape.
+        let mut made = Vec::new();
+        for number in 0..META_TWINS + 2 {
+            let table = shaped(mc, shape, &[Some(number as i64), None]);
+            let meta = tables.make().unwrap();
+            table.set_meta(mc, Some(meta)).unwrap();
+            made.push((table, meta));
+        }
+        let (last, last_meta) = made[META_TWINS + 1];
+        assert_eq!((last.shape(mc), last.meta(mc), last.get_hinted(mc, x, 0, shape.value(mc))), (Some(shape), last_meta.value(mc), Some(fix((META_TWINS + 1) as i64))));
+    });
+}
+
 /// Equal strings are one string, so tables that are given the same text as a field name share a shape. A rope is stored as its interned string. External references are shared as keys only if they are the same object.
 #[test]
 fn equal_strings_are_one_key_of_a_shape() {

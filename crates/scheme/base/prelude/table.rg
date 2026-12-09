@@ -19,6 +19,8 @@
 (define table-frozen? (lambda (t) (rg/intr table-frozen? t)))
 (define table->vector (lambda (t) (rg/intr table->vector t)))
 (define table-copy (lambda (t) (rg/intr table-copy t)))
+(define table-meta (lambda (t) (rg/intr table-meta t)))
+(define table-set-meta! (lambda (t meta) (rg/intr table-set-meta! t meta)))
 (define table-update!
   (lambda (t key f [default #f])
     (rg/intr table-set! t key (f (rg/intr table-ref t key default)))))

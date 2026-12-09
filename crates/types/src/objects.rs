@@ -57,13 +57,15 @@ crate::gc::objects! {
     /// `live` counts live entries, `used` counts occupied + tombstone slots, `seed` seeds hashes, and `epoch` tracks GC moves (`u64::MAX` if no identity-hashed keys).
     ///
     /// In shape mode (`shape != None`): `index` is unused and `pairs` stores one value per shape slot (`Value::BROKEN` if absent).
-    pub(crate) struct Table { index: Member<TableIndex>, pairs: Member<TableEntries>, live: u64, used: u64, seed: u64, epoch: u64, shape: Member<TableShape> }
+    ///
+    /// `meta` is the table's meta table, or `#f`.
+    pub(crate) struct Table { index: Member<TableIndex>, pairs: Member<TableEntries>, live: u64, used: u64, seed: u64, epoch: u64, shape: Member<TableShape>, meta: Value }
     /// Host-backed vector of `count` elements. `memo` lazily caches read elements (flat vector if short, chunked if long; see `ExternVector::remembered`).
     pub(crate) struct ExternVector { count: u64, writable: bool, memo: Member<Vector>, host: Frozen<RefCell<Box<dyn HostedVector>>> }
     /// Host-backed table. Lazily caches reads in `memo` (unshaped) or `fields` (shaped via `shape`), and caches iteration order in `walk` until the next write.
-    pub(crate) struct ExternTable { memo: Member<Table>, fields: Member<TableRecord>, walk: Member<TableEntries>, shape: Member<TableShape>, writable: bool, host: Frozen<RefCell<Box<dyn Hosted>>> }
+    pub(crate) struct ExternTable { memo: Member<Table>, fields: Member<TableRecord>, walk: Member<TableEntries>, shape: Member<TableShape>, writable: bool, meta: Value, host: Frozen<RefCell<Box<dyn Hosted>>> }
     /// Compact shaped table storing values inline in `shape` key order (`Value::BROKEN` for absent keys; `live` counts present keys).
-    /// Adding a key outside `shape` migrates entries to `own` and clears `shape`.
+    /// Adding a key outside `shape` migrates entries to `own` and clears `shape`. The meta table is in `shape` (a meta twin), or in `own`.
     pub(crate) struct TableRecord { shape: Member<TableShape>, own: Member<Table>, live: u64 } items Value
     /// Shared key layout for shaped tables: first `count` keys in `pairs` (with unused value slots) and hash `index` with `seed`.
     ///
@@ -71,7 +73,9 @@ crate::gc::objects! {
     /// Shapes share `pairs`/`index` with their first child, so reads stop at `count`.
     ///
     /// `frozen` points to an internal frozen twin sharing the same arrays; the twin points back via `thawed` and has no children.
-    pub(crate) struct TableShape { index: Member<TableIndex>, pairs: Member<TableEntries>, seed: u64, count: u64, parent: Member<TableShape>, key: Value, children: Member<ShapeChildren>, links: Member<TableIndex>, listed: u64, frozen: Member<TableShape>, thawed: Member<TableShape> }
+    ///
+    /// A meta twin is a shape of records with the meta table `meta`. It shares the arrays of `plain`, which lists it weakly in `metas`.
+    pub(crate) struct TableShape { index: Member<TableIndex>, pairs: Member<TableEntries>, seed: u64, count: u64, parent: Member<TableShape>, key: Value, children: Member<ShapeChildren>, links: Member<TableIndex>, listed: u64, frozen: Member<TableShape>, thawed: Member<TableShape>, meta: Value, plain: Member<TableShape>, metas: Member<ShapeChildren> }
     /// Weak child-shape list; dead slots remain empty until compacted on resize.
     pub(crate) struct ShapeChildren {} items Weak<TableShape>
     /// Linear-probing hash index: `0` is empty, otherwise `(hash_hi32 << 32) | (entry_index + 1)`.

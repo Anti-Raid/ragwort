@@ -2324,19 +2324,19 @@ fn rg_loops_and_blocks_jump_by_name() {
     assert_eq!(eval("(rg/block b 2)"), "2");
     let odds = "(define (odds-to n)
                   (let ([i 0] [odds '()])
-                    (rg/loop next
+                    (rg/loop next ()
                       (set! i (+ i 1))
                       (when (> i n) (rg/break next (reverse odds)))
                       (when (even? i) (rg/continue next))
                       (set! odds (cons i odds)))))
                 (odds-to 9)";
     assert_eq!(eval(odds), "(1 3 5 7 9)");
-    assert_eq!(eval("(let ([i 0]) (rg/loop outer (set! i (+ i 1)) (rg/block inner (when (= i 5) (rg/break outer i)) 0)))"), "5");
-    assert_eq!(eval("(rg/loop l (rg/break l))"), "#<void>");
+    assert_eq!(eval("(let ([i 0]) (rg/loop outer () (set! i (+ i 1)) (rg/block inner (when (= i 5) (rg/break outer i)) 0)))"), "5");
+    assert_eq!(eval("(rg/loop l () (rg/break l))"), "#<void>");
     // A loop or block inside a lambda inside a loop is fine.
-    assert_eq!(eval("(rg/loop l ((lambda () (rg/block b (rg/break b 1)))) (rg/break l 2))"), "2");
+    assert_eq!(eval("(rg/loop l () ((lambda () (rg/block b (rg/break b 1)))) (rg/break l 2))"), "2");
     assert_eq!(error("(rg/block b (for-each (lambda (x) (rg/break b x)) (list 1)))"), (LabelInLambda, "b"));
-    assert_eq!(error("(rg/loop l (let lp ([i 0]) (rg/break l i)))"), (LabelInLambda, "l"));
+    assert_eq!(error("(rg/loop l () (let lp ([i 0]) (rg/break l i)))"), (LabelInLambda, "l"));
     assert_eq!(error("(rg/break nowhere 1)"), (Label, "nowhere"));
     assert_eq!(error("(rg/loop l)"), (BadSyntax, "(rg/loop l)"));
     assert_eq!(error("(rg/break l 1 2)"), (BadSyntax, "(rg/break l 1 2)"));
@@ -2350,6 +2350,117 @@ fn rg_loops_and_blocks_jump_by_name() {
             Err(Error::Compile(CompileError::Jump { start, end, .. })) => assert_eq!(&text[start as usize..end as usize], jump),
             other => panic!("{text}: {other:?}"),
         }
+    }
+}
+
+/// `rg/receive` binds the values of its producer without a lambda, so its body can jump out of the loops around it. `let-values`
+/// uses it for a fixed list of names.
+#[test]
+fn receives_can_jump() {
+    assert_eq!(eval("(define (two x) (values x (* x 2))) (rg/receive (a b) (two 3) (list a b))"), "(3 6)");
+    assert_eq!(eval("(rg/receive (a b) (values 1 2) (list b a))"), "(2 1)");
+    assert_eq!(eval("(rg/receive (a b c) (if (pair? '()) (values 1 2 3) (values 4 5 6)) (list a b c))"), "(4 5 6)");
+    assert_eq!(eval("(rg/receive () (values) 'none)"), "none");
+    assert_eq!(eval("(rg/receive (a) 7 a)"), "7");
+    let pairs = "(define (step i) (values (+ i 1) (* i i)))
+                 (rg/loop l ([i 0] [acc '()])
+                   (rg/receive (next square) (step i)
+                     (when (= i 4) (rg/break l (reverse acc)))
+                     (rg/continue l next (cons square acc))))";
+    assert_eq!(eval(pairs), "(0 1 4 9)");
+    let lets = "(define (split x) (values (quotient x 10) (remainder x 10)))
+                (rg/loop l ([n 1234] [digits '()])
+                  (let-values ([(rest digit) (split n)])
+                    (if (= n 0) (rg/break l digits) (rg/continue l rest (cons digit digits)))))";
+    assert_eq!(eval(lets), "(1 2 3 4)");
+    // A wrong number of values is an arity error, as it is for `let-values`.
+    assert_eq!(eval("(guard (e (#t (error-object-kind e))) (rg/receive (a b) (values 1 2 3) a))"), "arity");
+    assert_eq!(eval("(guard (e (#t (error-object-kind e))) (let-values ([(a b) (values 1)]) a))"), "arity");
+    assert_eq!(error("(rg/receive (a a) (values 1 2) a)").0, Duplicate);
+    assert_eq!(error("(rg/receive (a b c d e f g h i) (values) a)").0, BadSyntax);
+    // A rest list keeps the lambda, so its body cannot jump.
+    assert_eq!(eval("(let-values ([(a . rest) (values 1 2 3)]) (list a rest))"), "(1 (2 3))");
+}
+
+/// A loop's variables start at their inits, and `rg/continue` gives them new values. Without values, and at the end of the body,
+/// they keep the ones they have.
+#[test]
+fn rg_loops_carry_variables() {
+    assert_eq!(eval("(rg/loop l ([i 0] [acc '()]) (when (= i 5) (rg/break l (reverse acc))) (rg/continue l (+ i 1) (cons i acc)))"), "(0 1 2 3 4)");
+    assert_eq!(eval("(rg/loop l ([i 0]) (when (= i 3) (rg/break l i)) (set! i (+ i 1)))"), "3");
+    let evens = "(rg/loop l ([i 0] [n 0]) (set! i (+ i 1)) (when (> i 10) (rg/break l n)) (when (odd? i) (rg/continue l)) (set! n (+ n 1)))";
+    assert_eq!(eval(evens), "5");
+    // The inits are outside the loop, so they see the names around it.
+    assert_eq!(eval("(let ([i 'outer]) (rg/loop l ([i 1] [j i]) (rg/break l (list i j))))"), "(1 outer)");
+    // The values of a `rg/continue` are evaluated inside the guards that its jump leaves.
+    assert_eq!(eval("(rg/loop l ([i 0]) (when (= i 1) (rg/break l 'done)) (rg/guard e (rg/continue l (car 5)) (rg/continue l 1)))"), "done");
+    // Each round gets its own variables, so closures made in different rounds see different values.
+    assert_eq!(eval("(rg/loop l ([i 0] [fs '()]) (if (= i 3) (rg/break l (map (lambda (f) (f)) fs)) (rg/continue l (+ i 1) (cons (lambda () i) fs))))"), "(2 1 0)");
+    assert_eq!(error("(rg/loop l ([i 0] [i 1]) (rg/break l))").0, Duplicate);
+    let text = "(rg/loop l ([i 0]) (rg/continue l 1 2))";
+    match eval_in(&mut arena(), text) {
+        Err(Error::Compile(CompileError::ContinueCount { expected: 1, got: 2, start, end })) => assert_eq!(&text[start as usize..end as usize], "(rg/continue l 1 2)"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A table's meta table can be set and cleared until the table is frozen, and a copy has it too.
+#[test]
+fn tables_have_meta_tables() {
+    let set = "(define t {'a 1}) (define m {'k 2})
+               (list (table-meta t) (begin (table-set-meta! t m) (eq? (table-meta t) m)) (eq? (table-meta (table-copy t)) m) (begin (table-set-meta! t #f) (table-meta t)))";
+    assert_eq!(eval(set), "(#f #t #t #f)");
+    assert_eq!(eval("(define t {}) (table-set-meta! t {'k 1}) (table-freeze! t) (table-ref (table-meta t) 'k)"), "1");
+    assert_eq!(eval_in(&mut arena(), "(table-set-meta! (table-freeze! {'a 1}) {})"), Ok(Err(Fault::Immutable)));
+    for wrong in ["(table-set-meta! {} 5)", "(table-meta 5)", "(table-set-meta! 5 {})"] {
+        assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
+    }
+}
+
+/// `#:meta` gives a struct type a frozen meta table, which a subtype without one shares.
+#[test]
+fn structs_have_meta_tables() {
+    let shapes = "(define (point-iter p) (list 'iter (point-x p)))
+                  (struct point (x y) #:meta {'iter point-iter 'n 1}) (struct point3 point (z)) (struct point2 point (w) #:meta {'n 2}) (struct plain (a))";
+    let read = format!("{shapes} (list (table-ref (struct-meta (point 1 2)) 'n) (table-ref (struct-meta struct:point3) 'n) (table-ref (struct-meta (point2 1 2 3)) 'n)
+                                      (struct-meta (plain 1)) (table-frozen? (struct-meta struct:point)) ((table-ref (struct-meta (point3 7 8 9)) 'iter) (point 5 6)))");
+    assert_eq!(eval(&read), "(1 1 2 #f #t (iter 5))");
+    // The expression runs once, when the form runs.
+    assert_eq!(eval("(define n 0) (struct p (x) #:meta (begin (set! n (+ n 1)) {})) (p 1) (p 2) n"), "1");
+    assert_eq!(eval_in(&mut arena(), "(struct p (x) #:meta 5)"), Ok(Err(Fault::WrongType)));
+    assert_eq!(eval_in(&mut arena(), "(struct-meta 5)"), Ok(Err(Fault::WrongType)));
+    // `#:meta #f` gives a subtype no meta table, and its own subtypes inherit that.
+    let none = "(struct point (x) #:meta {'n 1}) (struct bare point (y) #:meta #f) (struct under bare (z))
+                (list (struct-meta (bare 1 2)) (struct-meta struct:under) (table-ref (struct-meta struct:point) 'n))";
+    assert_eq!(eval(none), "(#f #f 1)");
+    // An enum's variants have the enum's meta table, a variant without fields too. The options go in any order.
+    for options in ["#:meta {'show 'shape} #:fold-const", "#:fold-const #:meta {'show 'shape}"] {
+        let shapes = format!("(enum Shape (Circle r) Empty {options})
+                              (list (table-ref (struct-meta (Shape:Circle 1)) 'show) (table-ref (struct-meta Shape:Empty) 'show) (eq? (struct-meta Shape) (struct-meta struct:Shape:Circle)))");
+        assert_eq!(eval(&shapes), "(shape shape #t)", "{options}");
+    }
+    assert_eq!(eval("(enum Shape (Circle r)) (struct-meta (Shape:Circle 1))"), "#f");
+    for wrong in ["(struct p (x) #:meta)", "(struct p (x) #:meta {} #:meta {})", "(enum E A #:meta)", "(enum E A #:meta {} #:meta {})", "(enum E A #:fold-const #:fold-const)", "(enum E #:meta {})", "(enum E A #:other)"] {
+        assert_eq!(error(wrong).0, ExpandErrorKind::BadSyntax, "{wrong}");
+    }
+}
+
+/// `struct-meta-ref` gives an entry of a meta table, or `#f`. A place with a constant key remembers the last few types it saw, so
+/// more types than it remembers still get their own entries.
+#[test]
+fn struct_meta_entries_are_looked_up() {
+    let types = "(define (point-iter p) 'iter)
+                 (struct point (x y) #:meta {'iter point-iter 'n 1}) (struct point3 point (z)) (struct bare point (w) #:meta #f)
+                 (struct other (a) #:meta {'n 2}) (struct plain (a)) (enum Shape (Circle r) Empty #:meta {'n 3})
+                 (define (n v) (struct-meta-ref v 'n))
+                 (define (by v key) (struct-meta-ref v key))
+                 (define all (list (point 1 2) (point3 1 2 3) (bare 1 2 3) (other 1) (plain 1) (Shape:Circle 1) Shape:Empty struct:point))";
+    let looped = format!("{types} (let loop ([i 0] [seen '()]) (if (= i 3) seen (loop (+ i 1) (map n all))))");
+    assert_eq!(eval(&looped), "(1 1 #f 2 #f 3 3 1)");
+    let other = format!("{types} (list ((struct-meta-ref (point3 1 2 3) 'iter) 0) (n (point 1 2)) (by (point 1 2) 'n) (by (point 1 2) \"missing\") (by struct:other 'n) (by (plain 1) 'n))");
+    assert_eq!(eval(&other), "(iter 1 1 #f 2 #f)");
+    for wrong in ["(n 5)", "(by 5 'n)", "(n {'n 1})"] {
+        assert_eq!(eval_in(&mut arena(), &format!("{types} {wrong}")), Ok(Err(Fault::WrongType)), "{wrong}");
     }
 }
 
@@ -3502,7 +3613,7 @@ fn homes_hold_what_a_guard_body_assigned() {
     assert_eq!(eval("(let ((x 1)) (list (rg/guard e (begin (set! x 2) (set! x 3) 'done) x) x))"), "(done 3)");
     // A loop in the body. The raise comes in the fourth round.
     let rounds = "(define v (vector 1 2 3))
-                  (define (f) (let ((i 0) (s 0)) (rg/guard e (rg/loop l (set! s (+ s (vector-ref v i))) (set! i (+ i 1))) (list i s))))
+                  (define (f) (let ((i 0) (s 0)) (rg/guard e (rg/loop l () (set! s (+ s (vector-ref v i))) (set! i (+ i 1))) (list i s))))
                   (f)";
     assert_eq!(eval(rounds), "(3 6)");
     // Nested guards: the inner handler assigns, and the outer guard catches its raise.
@@ -3535,24 +3646,24 @@ fn procedures_with_guards_are_inlined_as_written() {
 
 #[test]
 fn jumps_leave_guards() {
-    assert_eq!(eval("(rg/loop l (rg/guard e (rg/break l 2) 1))"), "2");
-    assert_eq!(eval("(rg/loop l (guard (e (#t 1)) (rg/break l 2)))"), "2");
-    assert_eq!(eval("(let ((n 0)) (rg/loop l (set! n (+ n 1)) (rg/guard e (if (< n 5) (rg/continue l) (rg/break l n)) 'no)))"), "5");
+    assert_eq!(eval("(rg/loop l () (rg/guard e (rg/break l 2) 1))"), "2");
+    assert_eq!(eval("(rg/loop l () (guard (e (#t 1)) (rg/break l 2)))"), "2");
+    assert_eq!(eval("(let ((n 0)) (rg/loop l () (set! n (+ n 1)) (rg/guard e (if (< n 5) (rg/continue l) (rg/break l n)) 'no)))"), "5");
     // The code after the guard is not guarded by it. A raise there goes to the guard outside.
     let after = "(define (f c)
                    (rg/guard o
-                     (rg/loop l (let ((x (rg/guard e (if c (rg/break l 1) 2) (list 'inner e)))) (raise x)))
+                     (rg/loop l () (let ((x (rg/guard e (if c (rg/break l 1) 2) (list 'inner e)))) (raise x)))
                      (list 'outer o)))
                  (list (f #t) (f #f))";
     assert_eq!(eval(after), "(1 (outer 2))");
     let nested = "(define (g c)
                     (rg/guard o
-                      (rg/loop l (let ((x (rg/guard a (rg/guard b (if c (rg/break l 1) 2) (list 'b b)) (list 'a a)))) (car x)))
+                      (rg/loop l () (let ((x (rg/guard a (rg/guard b (if c (rg/break l 1) 2) (list 'b b)) (list 'a a)))) (car x)))
                       (list 'o (error-object-kind o))))
                   (list (g #t) (g #f))";
     assert_eq!(eval(nested), "(1 (o wrong-type))");
     // A break in a handler, and a raise in the body that it caught.
-    assert_eq!(eval("(rg/loop l (rg/guard e (car 5) (rg/break l (error-object-kind e))))"), "wrong-type");
+    assert_eq!(eval("(rg/loop l () (rg/guard e (car 5) (rg/break l (error-object-kind e))))"), "wrong-type");
     // An escape continuation and the round of a `for-each` leave the guard.
     let escape = "(define (h lst)
                     (let/ec k
@@ -3571,7 +3682,7 @@ fn jumps_leave_guards() {
                   (list (guard (e (#t e)) (m 3)) caught)";
     assert_eq!(eval(rounds), "(end 3)");
     // A loop inside a guard body jumps inside the guard.
-    assert_eq!(eval("(rg/guard e (rg/loop l (rg/break l (car 5))) (list 'caught (error-object-kind e)))"), "(caught wrong-type)");
+    assert_eq!(eval("(rg/guard e (rg/loop l () (rg/break l (car 5))) (list 'caught (error-object-kind e)))"), "(caught wrong-type)");
 }
 
 #[test]
@@ -4720,8 +4831,8 @@ fn switches_pick_a_clause_by_position() {
     // A switch in a loop, with values joined after it.
     assert_eq!(eval("(let loop ([i 0] [acc '()]) (if (= i 5) acc (loop (+ i 1) (cons (+ 100 (rg/switch i [10] [20] [30] [else 0])) acc))))"), "(100 100 130 120 110)");
     // A switch is a statement of a loop: an arm can break out of it. An arm can assign a variable, which the code after it sees.
-    let loop_ = "(let ([i 0] [seen '()]) (rg/loop again (rg/switch i [(set! seen (cons 'zero seen))] [(rg/continue again)] [(rg/break again)]) (set! i (+ i 1)) (set! i (+ i 1))) (list i seen))";
-    assert_eq!(eval("(let ([n 0]) (rg/loop again (set! n (+ n 1)) (rg/switch n [0] [1] [2] [(rg/break again)])) n)"), "3");
+    let loop_ = "(let ([i 0] [seen '()]) (rg/loop again () (rg/switch i [(set! seen (cons 'zero seen))] [(rg/continue again)] [(rg/break again)]) (set! i (+ i 1)) (set! i (+ i 1))) (list i seen))";
+    assert_eq!(eval("(let ([n 0]) (rg/loop again () (set! n (+ n 1)) (rg/switch n [0] [1] [2] [(rg/break again)])) n)"), "3");
     assert_eq!(eval(loop_), "(2 (zero))");
     let counted = "(let ([hits 0]) (for-each (lambda (n) (rg/switch n [(set! hits (+ hits 1))] [(set! hits (+ hits 10))] [else (set! hits (+ hits 100))])) '(0 1 1 5)) hits)";
     assert_eq!(eval(counted), "121");

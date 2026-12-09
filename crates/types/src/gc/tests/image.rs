@@ -346,7 +346,8 @@ fn arenas_that_load_a_template_share_its_frozen_values() {
 }
 
 /// Returns a list of tables for [`an_arena_that_loads_an_image_hashes_with_its_own_seed`]: a table with strings, numbers and a symbol as
-/// keys, a table with a pair as a key, that pair, and 40 tables in shape mode whose shapes add one key each to a common shape.
+/// keys, a table with a pair as a key, that pair, 40 tables in shape mode whose shapes add one key each to a common shape, and two
+/// tables with a meta table: one of the common shape, and an empty one.
 fn keyed<'gc>(mc: &Mutation<'gc>) -> Value<'gc> {
     let (symbols, strings, tables, pairs) = (Symbols::of_arena(mc).unwrap(), Strings::new(mc), crate::table::Tables::new(mc), Pairs::new(mc));
     let plain = tables.make().unwrap();
@@ -369,6 +370,15 @@ fn keyed<'gc>(mc: &Mutation<'gc>) -> Value<'gc> {
         let field = symbols.intern_str(&strings, &format!("field-{number}")).unwrap().value(mc);
         let shape = common.child(mc, field).unwrap();
         items.push(tables.shaped(shape, [Some(fix(1)), Some(fix(2)), Some(fix(number))].into_iter()).unwrap().value(mc));
+    }
+    // The empty table's shape is a twin of the root shape, which has no parent either.
+    let meta = tables.make().unwrap();
+    meta.set(mc, fix(1), fix(5000)).unwrap();
+    let empty = tables.shaped(tables.root().unwrap(), std::iter::empty()).unwrap();
+    let common_meta = tables.shaped(common, [Some(fix(1)), Some(fix(2))].into_iter()).unwrap();
+    for table in [empty, common_meta] {
+        table.set_meta(mc, Some(meta)).unwrap();
+        items.push(table.value(mc));
     }
     pairs.list(&items).unwrap()
 }
@@ -445,6 +455,15 @@ fn read_keyed<'gc>(mc: &Mutation<'gc>, again: bool) {
         // The shape that this arena makes for the same keys is the loaded one: the loaded shapes find their children.
         assert_eq!(tables.shape(&[first, second, field]).unwrap(), shaped.shape(mc).unwrap(), "shape {number}");
     }
+    let (empty, common_meta) = (tables.table(items[43]).unwrap(), tables.table(items[44]).unwrap());
+    let meta = tables.table(common_meta.meta(mc)).unwrap();
+    assert_eq!((empty.meta(mc), meta.get(mc, fix(1)).unwrap(), common_meta.get(mc, second).unwrap()), (meta.value(mc), Some(fix(5000)), Some(fix(2))));
+    // The root is the plain shape, so a new empty table has no meta table, and the common shape is found from it.
+    let fresh = tables.shaped(tables.root().unwrap(), std::iter::empty()).unwrap();
+    assert_eq!((fresh.meta(mc), tables.root().unwrap().len(mc)), (Value::FALSE, 0));
+    let copy = common_meta.copy(mc).unwrap();
+    copy.set_meta(mc, None).unwrap();
+    assert_eq!(copy.shape(mc), tables.shape(&[first, second]).ok());
 }
 
 /// A symbol that is not interned is saved as a symbol of its own, and loaded as a new one. Every reference to it in the image is to

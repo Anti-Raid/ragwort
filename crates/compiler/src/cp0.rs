@@ -253,6 +253,10 @@ enum Task<'s, 'd, 'gc> {
     ApplyIntrinsic(Prim, usize),
     /// Decrements the active inlining depth counter after inlining a cloned function body.
     Inlined,
+    /// Finishes a `receive` once its thunk is built. See [`Cp0::received`].
+    Received { held: Var, count: usize, body: Id<'s> },
+    /// Binds the built join `join` of a `receive` around `end`, the end of its thunk, whose branches pass their values to the join.
+    Joined { join: Var, count: usize, end: Id<'d> },
 }
 
 struct Cp0<'m, 't, 's, 'd, 'gc> {
@@ -499,6 +503,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 self.branches(test, consequent, other)
             }
             Task::Bind(i) => return self.bind(i, then),
+            Task::Received { held, count, body } => return self.received(held, count, body, then),
+            Task::Joined { join, count, end } => {
+                let code = self.pop();
+                let passed = self.passed_to(join, count, end);
+                let binds = self.out.list([Bind::Val(join, code)]);
+                self.out.add(Node::Let(binds, passed))
+            }
             Task::Val(var) => {
                 let init = self.pop();
                 return self.bound(var, init);
@@ -616,6 +627,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return then.extend([Task::Expr(body), Task::Forget(mark), Task::Expr(handler), Task::Forget(mark), Task::Guard(var, traced)]);
             }
             Node::Let(binds, body) => {
+                if let Some((held, count, thunk)) = self.receive_of(binds, body) {
+                    return then.extend([Task::Expr(thunk), Task::Received { held, count, body }]);
+                }
                 let binds = self.src[binds]
                     .iter()
                     .map(|&bind| match bind {
@@ -1342,6 +1356,180 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.rewrap(wraps, made)
     }
 
+    /// Matches the `receive` that the front end builds: `(let ((t (take-values n thunk))) (let ((a (taken t 0)) ...) body))`, where
+    /// `thunk` is a lambda. Returns `t`, `n` and `thunk`.
+    fn receive_of(&self, binds: Span<'s, Bind<'s>>, body: Id<'s>) -> Option<(Var, usize, Id<'s>)> {
+        let &[Bind::Val(held, init)] = &self.src[binds] else { return None };
+        let Node::Intrinsic(Prim::Request(Request::Take), args) = self.src[init] else { return None };
+        let &[count, thunk] = &self.src[args] else { return None };
+        let Node::Quote(count) = self.src[count] else { return None };
+        let count = usize::try_from(count.as_fixnum()?).ok()?;
+        let Node::Lambda(_) = self.src[thunk] else { return None };
+        let Node::Let(inner, _) = self.src[body] else { return None };
+        if self.src[inner].len() != count {
+            return None;
+        }
+        for (index, &bind) in self.src[inner].iter().enumerate() {
+            let Bind::Val(_, read) = bind else { return None };
+            let Node::Intrinsic(Prim::Core(CoreIntrinsic::Taken), parts) = self.src[read] else { return None };
+            let &[from, at] = &self.src[parts] else { return None };
+            let from_held = matches!(self.src[from], Node::Ref(var) if var == held);
+            let at_index = matches!(self.src[at], Node::Quote(value) if value.as_fixnum() == i64::try_from(index).ok());
+            if !from_held || !at_index {
+                return None;
+            }
+        }
+        Some((held, count, thunk))
+    }
+
+    /// Finishes a `receive` of `count` values whose thunk is built, opening the thunk as [`Cp0::receive`] opens a producer. A thunk
+    /// that ends in `(values e ...)` binds the variables to the values. One that ends in a call takes the values of that call. Leading
+    /// `Let`/`Seq` wrappers float outside. Any other thunk is called.
+    fn received(&mut self, held: Var, count: usize, body: Id<'s>, then: &mut Vec<Task<'s, 'd, 'gc>>) {
+        let thunk = self.pop();
+        let request = Prim::Request(Request::Take);
+        let quoted = Value::fixnum(count as i64).expect("a small count is a fixnum");
+        let opened = self.lambda(thunk).and_then(|fun| {
+            let function = self.out[self.out[fun].clauses][chosen(self.out, fun, 0)?];
+            if self.out[function.params].is_empty() && function.rest.is_none() {
+                Some(function.body)
+            } else {
+                None
+            }
+        });
+        let mut wraps = Vec::new();
+        let end = opened.map(|end| self.peel(end, &mut wraps));
+        // A thunk that ends in branches, as an inlined procedure often does: the body becomes a join, which each branch passes its
+        // values to. The join is called only in tail position, so it runs in the frame.
+        if let Some(end) = end
+            && matches!(self.out[end], Node::If(..))
+            && self.passes(count, end)
+        {
+            let Node::Let(inner, rest) = self.src[body] else { unreachable!("a receive binds its variables") };
+            let mut params = Vec::with_capacity(count);
+            for &bind in &self.src[inner] {
+                if let Bind::Val(var, _) = bind {
+                    params.push(var);
+                }
+            }
+            let id = self.supply.fresh_lambda();
+            if let Some(fun) = self.lambda(thunk) {
+                self.names.copy(self.out[fun].id, id);
+            }
+            let params = self.src.list(params);
+            let clauses = self.src.list([Clause { optional: 0, params, rest: None, body: rest }]);
+            let fun = self.src.function(Function { id, clauses });
+            let join = self.supply.fresh_var();
+            then.extend(self.body_tasks(fun, false));
+            then.extend([Task::Function(fun), Task::Joined { join, count, end }]);
+            return then.extend(wraps.into_iter().rev());
+        }
+        match end.map(|end| self.out[end]) {
+            Some(Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), values)) if self.out[values].len() == count => {
+                let values = self.out[values].to_vec();
+                let Node::Let(inner, rest) = self.src[body] else { unreachable!("a receive binds its variables") };
+                let mut binds = Vec::with_capacity(count);
+                for (&bind, value) in self.src[inner].iter().zip(values) {
+                    if let Bind::Val(var, _) = bind {
+                        binds.push(BindIn::Val(var, Init::Done(value)));
+                    }
+                }
+                self.open_let(binds, rest, then);
+            }
+            Some(Node::App(function, passed)) => {
+                let mut call = vec![self.quote(quoted), function];
+                call.extend_from_slice(&self.out[passed]);
+                self.ran(request);
+                let take = self.make(request, call);
+                self.open_let(vec![BindIn::Val(held, Init::Done(take))], body, then);
+            }
+            _ => {
+                wraps.clear();
+                let count = self.quote(quoted);
+                self.ran(request);
+                let take = self.make(request, vec![count, thunk]);
+                self.open_let(vec![BindIn::Val(held, Init::Done(take))], body, then);
+            }
+        }
+        then.extend(wraps.into_iter().rev());
+    }
+
+    /// Returns whether every branch of `end` ends in `(values e ...)` of `count` values or in a call, past `Let` and `Seq` wrappers.
+    fn passes(&self, count: usize, end: Id<'d>) -> bool {
+        let mut todo = vec![end];
+        while let Some(expr) = todo.pop() {
+            match self.out[expr] {
+                Node::If(_, consequent, other) => todo.extend([consequent, other]),
+                Node::Let(_, inner) | Node::Seq(_, inner) => todo.push(inner),
+                Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), values) if self.out[values].len() == count => {}
+                Node::App(..) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Rebuilds `end`, which [`Cp0::passes`] accepted, so that each branch calls `join` with its values. A branch that ends in a call
+    /// takes the call's values first.
+    fn passed_to(&mut self, join: Var, count: usize, end: Id<'d>) -> Id<'d> {
+        enum Step<'d> {
+            Visit(Id<'d>),
+            If(Id<'d>),
+            Let(Span<'d, Bind<'d>>),
+            Seq(Id<'d>),
+        }
+        let mut todo = vec![Step::Visit(end)];
+        let mut built: Vec<Id<'d>> = Vec::new();
+        while let Some(step) = todo.pop() {
+            match step {
+                Step::Visit(expr) => match self.out[expr] {
+                    Node::If(test, consequent, other) => todo.extend([Step::If(test), Step::Visit(other), Step::Visit(consequent)]),
+                    Node::Let(binds, inner) => todo.extend([Step::Let(binds), Step::Visit(inner)]),
+                    Node::Seq(prefix, inner) => todo.extend([Step::Seq(prefix), Step::Visit(inner)]),
+                    Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), values) => {
+                        let callee = self.out.add(Node::Ref(join));
+                        built.push(self.out.add(Node::App(callee, values)));
+                    }
+                    Node::App(function, passed) => {
+                        let request = Prim::Request(Request::Take);
+                        let quoted = self.quote(Value::fixnum(count as i64).expect("a small count is a fixnum"));
+                        let mut call = vec![quoted, function];
+                        call.extend_from_slice(&self.out[passed]);
+                        self.ran(request);
+                        let take = self.make(request, call);
+                        let held = self.supply.fresh_var();
+                        let mut values = Vec::with_capacity(count);
+                        for index in 0..count {
+                            let read = self.out.add(Node::Ref(held));
+                            let index = self.quote(Value::fixnum(index as i64).expect("a small index is a fixnum"));
+                            values.push(self.make(Prim::Core(CoreIntrinsic::Taken), vec![read, index]));
+                        }
+                        let callee = self.out.add(Node::Ref(join));
+                        let values = self.out.list(values);
+                        let call = self.out.add(Node::App(callee, values));
+                        let binds = self.out.list([Bind::Val(held, take)]);
+                        built.push(self.out.add(Node::Let(binds, call)));
+                    }
+                    _ => unreachable!("the branches were checked"),
+                },
+                Step::If(test) => {
+                    let other = built.pop().expect("a branch is built");
+                    let consequent = built.pop().expect("a branch is built");
+                    built.push(self.out.add(Node::If(test, consequent, other)));
+                }
+                Step::Let(binds) => {
+                    let inner = built.pop().expect("a body is built");
+                    built.push(self.out.add(Node::Let(binds, inner)));
+                }
+                Step::Seq(prefix) => {
+                    let inner = built.pop().expect("a body is built");
+                    built.push(self.out.add(Node::Seq(prefix, inner)));
+                }
+            }
+        }
+        built.pop().expect("the end is built")
+    }
+
     /// Builds `(call-with-values (lambda () (function passed ...)) consumer)` for a consumer that is a lambda with a fixed number
     /// of parameters. The call's values go straight into the parameters, and the lambda's body runs in place:
     ///
@@ -2006,6 +2194,20 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         known.is.iter().copied().find(|&kind| structs::type_flags(mc, kind).contains(structs::TypeFlags::SEALED) && structs::variants(mc, kind).is_empty())
     }
 
+    /// Returns the type whose meta table `expr` has, if known: a constant type or instance, an exact type, or an enum, whose
+    /// variants have the enum's meta table.
+    fn meta_type(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
+        let mc = self.mc;
+        if let Node::Quote(value) = self.out[expr] {
+            return structs::meta_type(mc, value).ok();
+        }
+        if let Some(exact) = self.exact_type(expr) {
+            return Some(exact);
+        }
+        let known = self.known(self.subject(expr)?)?;
+        known.is.iter().copied().find(|&kind| !structs::variants(mc, kind).is_empty())
+    }
+
     /// Extracts a constant non-negative field index from `expr`.
     fn index(&self, expr: Id<'d>) -> Option<usize> {
         match self.out[expr] {
@@ -2026,6 +2228,28 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let (made_as, made) = self.out.made_struct(mc, tested)?;
                 let res = self.truth(structs::derives(mc, made_as, kind));
                 Some(self.seq_all(self.out[made][1..].to_vec(), res))
+            }
+            // A meta table that exists at compile time is final: frozen and set once. So `struct-meta` and `struct-meta-ref` with a
+            // constant key fold on a value of known type.
+            (CoreIntrinsic::StructMeta | CoreIntrinsic::StructMetaRef, &[tested, ..]) => {
+                let meta = structs::known_meta(mc, self.meta_type(tested)?)?;
+                let folded = match args {
+                    [_] => meta,
+                    &[_, key] => {
+                        let Node::Quote(key) = self.out[key] else { return None };
+                        match Table::of(meta) {
+                            Some(table) => table.get(mc, key).ok()?.unwrap_or(Value::FALSE),
+                            None => Value::FALSE,
+                        }
+                    }
+                    _ => return None,
+                };
+                let folded = self.quote(folded);
+                if matches!(self.out[tested], Node::Quote(_)) || self.subject(tested).is_some() {
+                    return Some(folded);
+                }
+                let (_, made) = self.out.made_struct(mc, tested)?;
+                Some(self.seq_all(self.out[made][1..].to_vec(), folded))
             }
             // Fold `variant-index` when the subject is statically known to be one variant or none of them.
             (CoreIntrinsic::VariantIndex, &[tested, kind]) => {

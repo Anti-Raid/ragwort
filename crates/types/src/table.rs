@@ -38,6 +38,15 @@
 //! - **Inline caching**: Because a shape fixes each key's slot index, callers can cache
 //!   `(shape, position)` for O(1) unchecked lookups via [`Table::get_hinted`].
 //!
+//! # Meta tables
+//!
+//! A table can have a meta table ([`Table::set_meta`]). A frozen table keeps the one it has, and a copy gets it too.
+//!
+//! - A compact record keeps it in a meta twin of its shape, so records stay small. The twin shares the shape's arrays, and every
+//!   record of the shape with that meta table shares the twin.
+//! - A shape shares a few twins. A record with a meta table that has no twin moves to a table of its shape with a word for it.
+//! - Any other table has a word for it.
+//!
 //! External tables can also be shaped via [`Tables::external_shaped`] to cache host-fetched values
 //! by slot index (see [`ExternalTable::get_at`]).
 //!
@@ -147,6 +156,8 @@ pub const SHAPE_KEYS: usize = 64;
 const CHILDREN: usize = 2;
 /// Maximum child-list length scanned linearly before adding a hash index.
 const CHILD_SCAN: usize = 8;
+/// The number of meta twins a plain shape lists, and so shares.
+const META_TWINS: usize = 4;
 /// Minimum value-array capacity for a shaped table.
 const SHAPED_ROOM: usize = 4;
 /// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
@@ -292,6 +303,53 @@ impl<'gc> Shape<'gc> {
         self.0.thawed(mc).map_or(self, Self)
     }
 
+    /// Returns the shape without a frozen twin or a meta twin: the one that has children.
+    fn plain(self, mc: &Mutation<'gc>) -> Self {
+        let thawed = self.thawed(mc);
+        thawed.0.plain(mc).map_or(thawed, Self)
+    }
+
+    /// Returns the meta table of records of this shape, or `#f`.
+    fn meta(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        self.thawed(mc).0.meta(mc)
+    }
+
+    /// Returns the meta twin of the plain shape of `self` for `meta`, or the plain shape if `meta` is `#f`. The plain shape lists
+    /// its twins weakly in [`META_TWINS`] slots. Returns `None` if they all hold twins for other meta tables, so a meta table made
+    /// for each record never makes a shape for each record.
+    fn with_meta(self, mc: &Mutation<'gc>, meta: Value<'gc>) -> Result<Option<Self>, OutOfMemory> {
+        let plain = self.plain(mc);
+        if meta == Value::FALSE {
+            return Ok(Some(plain));
+        }
+        let shape = plain.0;
+        let metas = match shape.metas(mc) {
+            Some(metas) => metas,
+            None => {
+                let metas = objects::ShapeChildren::new(mc, META_TWINS, None)?;
+                shape.set_metas(mc, Some(metas));
+                metas
+            }
+        };
+        let slots = metas.items(mc);
+        let mut free = None;
+        for slot in 0..slots.len() {
+            match slots.get(slot) {
+                Some(twin) if twin.meta(mc) == meta => return Ok(Some(Self(twin))),
+                Some(_) => {}
+                None => {
+                    if free.is_none() {
+                        free = Some(slot);
+                    }
+                }
+            }
+        }
+        let Some(slot) = free else { return Ok(None) };
+        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.seed(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, None, meta, Some(shape), None)?;
+        slots.set(mc, slot, Some(twin));
+        Ok(Some(Self(twin)))
+    }
+
     /// Returns whether `self` is the frozen twin of `shape` (out-of-line slow path for frozen reads).
     #[inline(never)]
     fn stands_for(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
@@ -307,7 +365,7 @@ impl<'gc> Shape<'gc> {
             return Ok(Self(twin));
         }
         let shape = self.0;
-        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.seed(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape))?;
+        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.seed(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape), Value::FALSE, None, None)?;
         shape.set_frozen(mc, Some(twin));
         Ok(Self(twin))
     }
@@ -317,9 +375,10 @@ impl<'gc> Shape<'gc> {
     /// Equal strings/numbers share the first-inserted key object; external references match only by
     /// identity so hosts can distinguish equal external refs.
     pub fn child(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Self, ShapeError> {
-        // Frozen twins have no children; extend the underlying thawed shape.
-        if let Some(thawed) = self.0.thawed(mc) {
-            return Self(thawed).child(mc, key);
+        // Twins have no children; extend the plain shape.
+        let plain = self.plain(mc);
+        if plain != self {
+            return plain.child(mc, key);
         }
         let key = stored(mc, key)?;
         let hashed = hash(mc, self.0.seed(mc), key)?;
@@ -440,7 +499,7 @@ impl<'gc> Shape<'gc> {
     fn extended(self, mc: &Mutation<'gc>, key: Value<'gc>, hash_of_key: u64) -> Result<Self, Error> {
         let count = self.len(mc);
         let (index, pairs) = self.arrays_with(mc, key, hash_of_key)?;
-        Ok(Self(objects::TableShape::new(mc, index, pairs, self.0.seed(mc), count as u64 + 1, Some(self.0), key, None, None, 0, None, None)?))
+        Ok(Self(objects::TableShape::new(mc, index, pairs, self.0.seed(mc), count as u64 + 1, Some(self.0), key, None, None, 0, None, None, Value::FALSE, None, None)?))
     }
 
     /// Returns shared or freshly copied `(index, pairs)` arrays containing `self`'s keys plus `key`.
@@ -680,6 +739,36 @@ impl<'gc> Table<'gc> {
         }
     }
 
+    /// Returns the table's meta table, or `#f` if it has none.
+    pub fn meta(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        match self.0 {
+            Kept::Inside(table) => table.0.meta(mc),
+            Kept::Record(table) => table.meta(mc),
+            Kept::Outside(table) => table.0.meta(mc),
+        }
+    }
+
+    /// Sets the table's meta table, or clears it with `None`. A frozen table keeps the one it has.
+    pub fn set_meta(self, mc: &Mutation<'gc>, meta: Option<Self>) -> Result<(), TableError> {
+        let meta = match meta {
+            Some(meta) => meta.value(mc),
+            None => Value::FALSE,
+        };
+        if self.is_frozen(mc) {
+            return Err(TableError::Immutable);
+        }
+        Ok(self.put_meta(mc, meta)?)
+    }
+
+    fn put_meta(self, mc: &Mutation<'gc>, meta: Value<'gc>) -> Result<(), Error> {
+        match self.0 {
+            Kept::Inside(table) => table.0.set_meta(mc, meta),
+            Kept::Record(table) => table.set_meta(mc, meta)?,
+            Kept::Outside(table) => table.0.set_meta(mc, meta),
+        }
+        Ok(())
+    }
+
     /// Returns [`TableError::Immutable`] if this arena table is frozen (external tables check on write).
     fn thawed(self, mc: &Mutation<'gc>) -> Result<(), TableError> {
         let frozen = match self.0 {
@@ -759,11 +848,17 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns a shallow mutable arena copy of this table preserving entry order and shape.
+    /// Returns a shallow mutable arena copy of this table preserving entry order, shape and meta table.
     ///
     /// Shaped arena copies use a compact record (like [`Tables::shaped`]); shaped external copies
     /// insert keys via [`Table::set_field`] in host order.
     pub fn copy(self, mc: &Mutation<'gc>) -> Result<Self, Error> {
+        let copy = self.copied(mc)?;
+        copy.put_meta(mc, self.meta(mc))?;
+        Ok(copy)
+    }
+
+    fn copied(self, mc: &Mutation<'gc>) -> Result<Self, Error> {
         let tables = Tables::new(mc);
         // Copies are mutable; `shape()` unwraps any frozen twin.
         let shape = self.shape(mc);
@@ -988,7 +1083,9 @@ impl<'gc> Inside<'gc> {
             return false;
         }
         // If `shape` is `own`'s child for `key`, transition directly; OOM falls back to the caller's slow path.
+        // A meta twin is a shape of records only, so a table never moves to one.
         if let Some(hinted) = Shape::of(shape)
+            && hinted.0.plain(mc).is_none()
             && hinted.parent(mc) == Some(own)
             && position + 1 == hinted.len(mc)
             && let Ok(values) = self.room_for(mc, position + 1)
@@ -1392,6 +1489,33 @@ impl<'gc> Record<'gc> {
         self.own(mc).is_some_and(|own| own.is_frozen(mc))
     }
 
+    /// Returns the meta table: the one of the shape, or of the table the record grew into.
+    fn meta(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        match (self.0.shape(mc), self.own(mc)) {
+            (Some(shape), _) => Shape(shape).meta(mc),
+            (None, Some(own)) => own.0.meta(mc),
+            (None, None) => Value::FALSE,
+        }
+    }
+
+    /// Sets the meta table by moving the record to a meta twin of its shape. Without a free twin, the record moves to a table
+    /// of the plain shape, which keeps the meta table in a word of its own.
+    fn set_meta(self, mc: &Mutation<'gc>, meta: Value<'gc>) -> Result<(), Error> {
+        match (self.0.shape(mc), self.own(mc)) {
+            (Some(shape), _) => match Shape(shape).with_meta(mc, meta)? {
+                Some(twin) => self.0.set_shape(mc, Some(twin.0)),
+                None => self.keep_shape(mc, Shape(shape))?.0.set_meta(mc, meta),
+            },
+            (None, Some(own)) => own.0.set_meta(mc, meta),
+            (None, None) => {
+                let own = Tables::new(mc).inside(0)?;
+                self.move_to(mc, own);
+                own.0.set_meta(mc, meta);
+            }
+        }
+        Ok(())
+    }
+
     fn freeze(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
         match (self.0.shape(mc), self.own(mc)) {
             (Some(shape), _) => self.0.set_shape(mc, Some(Shape(shape).frozen(mc)?.0)),
@@ -1488,19 +1612,25 @@ impl<'gc> Record<'gc> {
             && (field || Symbol::of(key).is_some())
             && let Some(shape) = self.0.shape(mc).map(Shape)
         {
-            let table = Tables::new(mc).inside(0)?;
-            let count = shape.len(mc);
-            let values = table.room_for(mc, count + 1)?;
-            let held = self.0.items(mc);
-            for position in 0..count.min(held.len()) {
-                values.set(mc, position, held.get(position));
-            }
-            table.0.set_shape(mc, Some(shape.0));
-            table.0.set_live(mc, self.0.live(mc));
-            self.move_to(mc, table);
-            return table.put(mc, key, value, true);
+            return self.keep_shape(mc, shape)?.put(mc, key, value, true);
         }
         self.grow(mc)?.set(mc, key, value)
+    }
+
+    /// Moves the record to an [`Inside`] table of the plain shape of `shape`, the record's shape, with room for one more key.
+    fn keep_shape(self, mc: &Mutation<'gc>, shape: Shape<'gc>) -> Result<Inside<'gc>, Error> {
+        let table = Tables::new(mc).inside(0)?;
+        let count = shape.len(mc);
+        let values = table.room_for(mc, count + 1)?;
+        let held = self.0.items(mc);
+        for position in 0..count.min(held.len()) {
+            values.set(mc, position, held.get(position));
+        }
+        // The meta table moves to the table's own word in `move_to`.
+        table.0.set_shape(mc, Some(shape.plain(mc).0));
+        table.0.set_live(mc, self.0.live(mc));
+        self.move_to(mc, table);
+        Ok(table)
     }
 
     #[inline(never)]
@@ -1598,6 +1728,7 @@ impl<'gc> Record<'gc> {
 
     /// Switches this record to delegate all future operations to `table`.
     fn move_to(self, mc: &Mutation<'gc>, table: Inside<'gc>) {
+        table.0.set_meta(mc, self.meta(mc));
         self.0.set_own(mc, Some(table.0));
         self.0.set_shape(mc, None);
         self.0.set_live(mc, 0);
@@ -1737,7 +1868,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         if let Some(root) = symbols.shapes(mc) {
             return Ok(Shape(root));
         }
-        let root = objects::TableShape::new(mc, None, None, symbols.seed(mc), 0, None, Value::BROKEN, None, None, 0, None, None)?;
+        let root = objects::TableShape::new(mc, None, None, symbols.seed(mc), 0, None, Value::BROKEN, None, None, 0, None, None, Value::FALSE, None, None)?;
         symbols.set_shapes(mc, root);
         Ok(Shape(root))
     }
@@ -1768,7 +1899,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     fn inside(&self, entries: usize) -> Result<Inside<'gc>, Error> {
         let mc = self.mc;
         let seed = Symbols::of_arena(mc)?.seed(mc);
-        let table = objects::Table::new(mc, None, None, 0, 0, seed, STILL, None)?;
+        let table = objects::Table::new(mc, None, None, 0, 0, seed, STILL, None, Value::FALSE)?;
         if entries > 0 {
             let fresh = arrays(mc, entries)?;
             table.set_index(mc, Some(fresh.index));
@@ -1781,7 +1912,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     pub fn external<T: ExternalTable>(&self, host: T, bytes: usize) -> Result<Table<'gc>, Error> {
         let mc = self.mc;
         let host: RefCell<Box<dyn Hosted>> = RefCell::new(Box::new(host));
-        let table = objects::ExternTable::new(mc, None, None, None, None, T::WRITABLE, mc.frozen_owning(host, bytes)?)?;
+        let table = objects::ExternTable::new(mc, None, None, None, None, T::WRITABLE, Value::FALSE, mc.frozen_owning(host, bytes)?)?;
         Ok(Table(Kept::Outside(Outside(table))))
     }
 
@@ -1790,7 +1921,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     pub fn external_shaped<T: ExternalTable>(&self, shape: Shape<'gc>, host: T, bytes: usize) -> Result<Table<'gc>, Error> {
         let mc = self.mc;
         let host: RefCell<Box<dyn Hosted>> = RefCell::new(Box::new(host));
-        let table = objects::ExternTable::new(mc, None, None, None, Some(shape.0), T::WRITABLE, mc.frozen_owning(host, bytes)?)?;
+        let table = objects::ExternTable::new(mc, None, None, None, Some(shape.0), T::WRITABLE, Value::FALSE, mc.frozen_owning(host, bytes)?)?;
         Ok(Table(Kept::Outside(Outside(table))))
     }
 }
@@ -2372,18 +2503,23 @@ pub(crate) fn reshare_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::Tab
     Ok(())
 }
 
-/// Returns whether a loaded shape is a frozen twin (see [`Shape::is_frozen`]).
+/// Returns whether a loaded shape is a frozen twin or a meta twin (see [`Shape::plain`]).
 pub(crate) fn shape_is_twin<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> bool {
-    shape.thawed(mc).is_some()
+    shape.thawed(mc).is_some() || shape.plain(mc).is_some()
 }
 
-/// Syncs a loaded frozen twin's arrays and seed from its thawed shape, and back-links it if absent.
+/// Syncs a loaded twin's arrays and seed from its plain shape, and back-links a frozen twin if absent.
 pub(crate) fn retwin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) {
-    let Some(thawed) = shape.thawed(mc) else { return };
-    shape.set_index(mc, thawed.index(mc));
-    shape.set_pairs(mc, thawed.pairs(mc));
-    shape.set_seed(mc, thawed.seed(mc));
-    if thawed.frozen(mc).is_none() {
+    let plain = Shape(shape).plain(mc).0;
+    if plain == shape {
+        return;
+    }
+    shape.set_index(mc, plain.index(mc));
+    shape.set_pairs(mc, plain.pairs(mc));
+    shape.set_seed(mc, plain.seed(mc));
+    if let Some(thawed) = shape.thawed(mc)
+        && thawed.frozen(mc).is_none()
+    {
         thawed.set_frozen(mc, Some(shape));
     }
 }
@@ -2402,8 +2538,8 @@ pub(crate) fn shape_array<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::Table
 /// came from an earlier image). Call after reseeding.
 pub(crate) fn rejoin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> Result<(), Error> {
     let shape = Shape(shape);
-    // Never register frozen twins as children, or transitioning to that key would freeze the table.
-    if shape.is_frozen(mc) {
+    // Never register twins as children, or transitioning to that key would freeze the table or give it a meta table.
+    if shape.plain(mc) != shape {
         return Ok(());
     }
     let Some(parent) = shape.parent(mc) else { return Ok(()) };

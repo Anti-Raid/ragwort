@@ -56,6 +56,7 @@ use ragwort_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_types::gc::{Gc, Mutation, ScratchVec, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::symbol::Symbol;
+use ragwort_types::table::Table;
 use ragwort_types::vector::{AnyVector, Vector, Vectors};
 
 use crate::Fault;
@@ -239,10 +240,10 @@ fn type_with<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fiel
     flags |= above & TypeFlags::IDENTITY;
     let (names, field_flags, count) = fields_of(mc, parent, fields, field_flags)?;
     let kind = match parent {
-        None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, 0, Value::VOID)?,
+        None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, 0, Value::VOID)?,
         Some(parent) => {
             let above = parent.items(mc);
-            let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, above.len() + 1, Value::object(mc, parent))?;
+            let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, above.len() + 1, Value::object(mc, parent))?;
             let supertypes = kind.items(mc);
             (0..above.len()).for_each(|i| supertypes.set(mc, i, above.get(i)));
             kind
@@ -361,6 +362,69 @@ pub fn is_visible<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, index: usi
         return true;
     }
     owner != Value::FALSE && declaring(mc, kind, index).owner(mc) == owner
+}
+
+/// Sets the meta table of `kind` to the table `meta`, and freezes `meta`. With `#f`, `kind` has no meta table, whatever its
+/// supertypes have. The code of a `struct` or `enum` form with `#:meta` calls it once.
+pub fn set_meta<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, meta: Value<'gc>) -> Result<(), Fault> {
+    // `#<void>` marks a type declared with `#:meta #f`. A type without `#:meta` has `#f` there, and inherits.
+    if meta == Value::FALSE {
+        kind.set_meta(mc, Value::VOID);
+        return Ok(());
+    }
+    let table = Table::of(meta).ok_or(Fault::WrongType)?;
+    table.freeze(mc)?;
+    kind.set_meta(mc, meta);
+    Ok(())
+}
+
+/// Returns the type whose meta table `value` has: its own if it is a struct type, or its type if it is an instance of one.
+pub fn meta_type<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Gc<'gc, StructType>, Fault> {
+    match value.downcast::<Struct>(mc) {
+        Some(instance) => instance.kind(mc).ok_or(Fault::Malformed),
+        None => type_of(mc, value),
+    }
+}
+
+/// Returns the entry for `key` in the meta table of `kind`, or `#f`, and whether the answer is final. It is final unless no type
+/// of `kind`'s line has run its `#:meta` yet. A final answer never changes, since a meta table is frozen and set once.
+pub fn meta_entry<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>, key: Value<'gc>) -> Result<(Value<'gc>, bool), Fault> {
+    let meta = declared_meta(mc, kind);
+    if meta == Value::FALSE || meta == Value::VOID {
+        return Ok((Value::FALSE, meta == Value::VOID));
+    }
+    let table = Table::of(meta).ok_or(Fault::Malformed)?;
+    Ok((table.get(mc, key)?.unwrap_or(Value::FALSE), true))
+}
+
+/// Returns the meta table of `kind`, or `#f`. A type without `#:meta` has the one of its nearest supertype with `#:meta`.
+pub fn meta<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Value<'gc> {
+    let meta = declared_meta(mc, kind);
+    if meta == Value::VOID {
+        return Value::FALSE;
+    }
+    meta
+}
+
+/// Returns the meta table of `kind` or `#f`, if it is final: some type of `kind`'s line has run its `#:meta`. See [`meta_entry`].
+pub fn known_meta<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Option<Value<'gc>> {
+    match declared_meta(mc, kind) {
+        Value::FALSE => None,
+        Value::VOID => Some(Value::FALSE),
+        meta => Some(meta),
+    }
+}
+
+/// Returns what the nearest type of `kind`'s line with `#:meta` set: a table, or `#<void>` for `#:meta #f`. Returns `#f` if none has.
+fn declared_meta<'gc>(mc: &Mutation<'gc>, kind: Gc<'gc, StructType>) -> Value<'gc> {
+    let supertypes = kind.items(mc);
+    let mut meta = kind.meta(mc);
+    let mut depth = supertypes.len();
+    while meta == Value::FALSE && depth > 0 {
+        depth -= 1;
+        meta = supertypes.get(depth).downcast::<StructType>(mc).map_or(Value::FALSE, |above| above.meta(mc));
+    }
+    meta
 }
 
 /// Returns the type (`kind` or an ancestor) that declared field `index`.

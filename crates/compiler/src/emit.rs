@@ -675,6 +675,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.ops.push(Op::TableHasHinted { dst: target, table, hint });
                 self.store(dst);
             }
+            Single::MetaRef(hint) => {
+                let object = self.read(inst.head.expect("a meta instruction has an object"), 0);
+                let target = self.target(dst);
+                self.ops.push(Op::StructMetaRefHinted { dst: target, object, hint });
+                self.store(dst);
+            }
             Single::DotRef(hint, owner) => {
                 let object = self.read(inst.head.expect("a dot instruction has an object"), 0);
                 let target = self.target(dst);

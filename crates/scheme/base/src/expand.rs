@@ -94,6 +94,8 @@ pub enum Macro {
     Loop,
     Break,
     Continue,
+    /// `rg/receive`, which is the core form `receive`. See [`crate::derived`].
+    Receive,
     /// `rg/guard`, which is the core form `guard`, or `guard/no-traceback` with `#:no-traceback`. See [`crate::derived`].
     RgGuard,
     /// `rg/switch`, which is the core form `switch`. See [`crate::derived`].
@@ -129,7 +131,7 @@ pub enum Keyword {
     Aux(Aux),
 }
 
-const KEYWORDS: [(&str, Keyword); 65] = [
+const KEYWORDS: [(&str, Keyword); 66] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -187,6 +189,7 @@ const KEYWORDS: [(&str, Keyword); 65] = [
     ("rg/loop", Keyword::Macro(Macro::Loop)),
     ("rg/break", Keyword::Macro(Macro::Break)),
     ("rg/continue", Keyword::Macro(Macro::Continue)),
+    ("rg/receive", Keyword::Macro(Macro::Receive)),
     ("rg/guard", Keyword::Macro(Macro::RgGuard)),
     ("rg/switch", Keyword::Macro(Macro::RgSwitch)),
     ("else", Keyword::Aux(Aux::Else)),
@@ -250,8 +253,8 @@ enum TopForm {
     Define(u32, Stx),
     /// A definition of a keyword procedure: the slot of its variable, and its `lambda` expression.
     DefineKeyword { procedure: u32, lambda: Stx },
-    /// A `struct` or `enum` form, and its field predicates. See [`Expander::lower_struct`].
-    Struct(Declared, crate::structs::Predicates),
+    /// A `struct` or `enum` form, its field predicates, and its `#:meta` expression. See [`Expander::lower_struct`].
+    Struct(Declared, crate::structs::Predicates, Option<Stx>),
     Expr(Stx),
 }
 
@@ -420,6 +423,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Head::Begin(forms) => queue.extend(forms.into_iter().rev()),
                 Head::Struct(form) => {
                     let mut parts = self.struct_form(form)?;
+                    let meta = parts.meta.take();
                     for field in &mut parts.fields {
                         if let Some(check) = field.check {
                             field.check = Some(self.hidden_predicate(check, first, out)?);
@@ -427,7 +431,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     }
                     let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
                     let (declared, predicates) = self.declare_struct(parts, form, index)?;
-                    out.push(Top(TopForm::Struct(declared, predicates)));
+                    out.push(Top(TopForm::Struct(declared, predicates, meta)));
                 }
                 Head::Enum(form) => {
                     let mut checks = self.enum_predicates(form)?;
@@ -435,8 +439,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         *check = self.hidden_predicate(*check, first, out)?;
                     }
                     let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
-                    let (declared, predicates) = self.declare_enum(form, index, &checks)?;
-                    out.push(Top(TopForm::Struct(declared, predicates)));
+                    let (declared, predicates, meta) = self.declare_enum(form, index, &checks)?;
+                    out.push(Top(TopForm::Struct(declared, predicates, meta)));
                 }
                 Head::Expr(expr) => out.push(Top(TopForm::Expr(expr))),
             }
@@ -700,7 +704,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 self.defining = None;
                 Ok(module::Form::Define(procedure, value?))
             }
-            TopForm::Struct(declared, predicates) => Ok(module::Form::Expr(self.lower_struct(declared, predicates)?)),
+            TopForm::Struct(declared, predicates, meta) => Ok(module::Form::Expr(self.lower_struct(declared, predicates, meta)?)),
             TopForm::Expr(expr) => self.expand_now(expr).map(module::Form::Expr),
         }
     }

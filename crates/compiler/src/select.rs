@@ -180,6 +180,7 @@ fn selected<'t, 'gc>(inst: &'t l5::Inst<'t, 'gc>, site: u32, imms: &[Option<Imm<
                 let kind = match prim {
                     Prim::Core(CoreIntrinsic::TableRef) => Kind::Single(Single::TableRef(hint)),
                     Prim::Core(CoreIntrinsic::TableHas) => Kind::Single(Single::TableHas(hint)),
+                    Prim::Core(CoreIntrinsic::StructMetaRef) => Kind::Single(Single::MetaRef(hint)),
                     Prim::Core(CoreIntrinsic::DotRef) => Kind::Single(Single::DotRef(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner"))),
                     Prim::Core(CoreIntrinsic::DotSet) => Kind::Single(Single::DotSet(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner"))),
                     _ => Kind::Single(Single::TableSet(hint)),
@@ -264,7 +265,7 @@ fn operands<'t, 'gc: 't>(arena: &'t Arena, function: &l5::Function<'_, 'gc>, fir
                     hinted[dst.0 as usize] = Some(Hinted { key, extra, owner: None });
                     hints += 1;
                 }
-                if let (CoreIntrinsic::TableHas, [_, key]) = (intrinsic, args.as_slice())
+                if let (CoreIntrinsic::TableHas | CoreIntrinsic::StructMetaRef, [_, key]) = (intrinsic, args.as_slice())
                     && let Some(key) = constants[key.0 as usize]
                     && hints < u16::MAX
                 {

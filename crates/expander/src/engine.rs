@@ -840,6 +840,15 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(Some(label))
     }
 
+    /// Resolves the label that identifier `name` of a `break` or `continue` names.
+    pub fn jump_label(&mut self, name: Stx) -> Result<Var, ExpandError> {
+        if !self.is_id(name) {
+            return Err(self.error(ExpandErrorKind::BadSyntax, name));
+        }
+        let Some(label) = self.label(name)? else { return Err(self.error(ExpandErrorKind::Label, name)) };
+        Ok(label)
+    }
+
     /// Allocates a fresh lambda scope that blocks `break`/`continue` to enclosing loops (see [`Engine::label`]).
     pub fn lambda_scope(&mut self) -> Result<Scope, OutOfMemory> {
         let scope = self.tree.scopes.fresh()?;

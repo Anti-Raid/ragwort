@@ -51,6 +51,22 @@ impl StructsOps for CoreIntrinsic {
                 ragwort_vm_core::structs::set_field_check(mc, kind, index(operands.get(1))?, operands.get(2))?;
                 made(mc, fuel, Value::VOID)
             }
+            CoreIntrinsic::SetStructMeta => {
+                let kind = ragwort_vm_core::structs::type_of(mc, operands.get(0))?;
+                ragwort_vm_core::structs::set_meta(mc, kind, operands.get(1))?;
+                Value::VOID
+            }
+            CoreIntrinsic::StructMeta => ragwort_vm_core::structs::meta(mc, ragwort_vm_core::structs::meta_type(mc, operands.get(0))?),
+            CoreIntrinsic::StructMetaRef => {
+                let kind = ragwort_vm_core::structs::meta_type(mc, operands.get(0))?;
+                let key = operands.get(1);
+                // Hashing a string key reads all its characters.
+                let strings = ragwort_types::string::Strings::new(mc);
+                if let Some(text) = strings.string(key) {
+                    fuel.spend(ragwort_types::string::len(&strings, text) as u64 / equal::PER_FUEL)?;
+                }
+                ragwort_vm_core::structs::meta_entry(mc, kind, key)?.0
+            }
             CoreIntrinsic::StructFieldCheck => {
                 let kind = ragwort_vm_core::structs::type_of(mc, operands.get(0))?;
                 ragwort_vm_core::structs::field_check(mc, kind, index(operands.get(1))?)

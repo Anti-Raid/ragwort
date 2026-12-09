@@ -345,6 +345,8 @@ pub enum Core<'gc> {
     ///
     /// The `Var` is a unique label (never bound elsewhere or read via [`Core::Ref`]) targeted by [`Core::Break`]
     /// and [`Core::Continue`]. Runs in the enclosing procedure's frame so mutated locals stay in registers unless captured.
+    /// The loop variables are bound to their inits for the first round. The inits are outside the loop. Each later round gets the
+    /// values of a [`Core::Continue`]. The end of the body starts the next round with the current values.
     ///
     /// # Valid jump positions
     ///
@@ -357,13 +359,17 @@ pub enum Core<'gc> {
     /// - the value of a `Break` in statement position.
     ///
     /// Jumps in `If` conditions, call arguments, assignment RHS, or nested lambdas fail with [`CompileError::Jump`].
-    Loop(Var, Box<Core<'gc>>),
+    Loop(Var, Vec<(Var, Core<'gc>)>, Box<Core<'gc>>),
     /// Exits the enclosing loop or block with this label, yielding the value (use `#<void>` if none).
     /// The value is evaluated in the loop/block's result position (preserving tail position and multiple values).
     /// Span locates invalid jump errors; see [`Core::Loop`].
     Break(Var, Box<Core<'gc>>, SyntaxSpan<'gc>),
-    /// Restarts the enclosing loop with this label. Span locates invalid jump errors; see [`Core::Loop`].
-    Continue(Var, SyntaxSpan<'gc>),
+    /// Restarts the enclosing loop with this label, with one value for each loop variable. With no values, the variables keep their
+    /// current values. Span locates invalid jump errors; see [`Core::Loop`].
+    Continue(Var, Vec<Core<'gc>>, SyntaxSpan<'gc>),
+    /// Binds each variable to one of the values of the producer, and evaluates the body. The producer must give exactly as many values,
+    /// at most 8. Unlike a lambda, the body can [`Core::Break`] and [`Core::Continue`] where the `Receive` is in statement position.
+    Receive(Vec<Var>, Box<Core<'gc>>, Box<Core<'gc>>),
     /// Single-pass labeled block evaluating to its body or to a matching [`Core::Break`] value.
     ///
     /// Runs in the enclosing frame with the same jump-position rules as [`Core::Loop`] (except [`Core::Continue`]
@@ -381,7 +387,11 @@ pub enum Core<'gc> {
 
 impl Core<'_> {
     fn is_leaf(&self) -> bool {
-        matches!(self, Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..))
+        match self {
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => true,
+            Core::Continue(_, values, _) => values.is_empty(),
+            _ => false,
+        }
     }
 
     /// Extracts non-leaf child expressions from `self` and pushes them onto `out`, replacing them with leaf placeholder nodes.
@@ -392,8 +402,17 @@ impl Core<'_> {
             }
         }
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
-            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body, _) => take(body, out),
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => {}
+            Core::Continue(_, values, _) => values.iter_mut().for_each(|value| take(value, out)),
+            Core::Loop(_, binds, body) => {
+                binds.iter_mut().for_each(|(_, init)| take(init, out));
+                take(body, out);
+            }
+            Core::Block(_, body) | Core::Break(_, body, _) => take(body, out),
+            Core::Receive(_, producer, body) => {
+                take(producer, out);
+                take(body, out);
+            }
             Core::Guard(guard) => {
                 take(&mut guard.body, out);
                 take(&mut guard.handler, out);
@@ -433,8 +452,14 @@ impl<'gc> Core<'gc> {
     /// Pushes all direct child expressions of `self` (including leaves) onto `out`. See [`Core::assigned_names`].
     pub(crate) fn parts<'c>(&'c self, out: &mut std::vec::Vec<&'c Self>) {
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) | Core::Continue(..) => {}
-            Core::Loop(_, body) | Core::Block(_, body) | Core::Break(_, body, _) => out.push(body),
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => {}
+            Core::Continue(_, values, _) => out.extend(values.iter()),
+            Core::Loop(_, binds, body) => {
+                out.extend(binds.iter().map(|(_, init)| init));
+                out.push(body);
+            }
+            Core::Block(_, body) | Core::Break(_, body, _) => out.push(body),
+            Core::Receive(_, producer, body) => out.extend([&**producer, &**body]),
             Core::Guard(guard) => out.extend([&guard.body, &guard.handler]),
             Core::If(test, consequent, other) => out.extend([&**test, &**consequent, &**other]),
             Core::Switch(index, arms, other) => {
@@ -520,6 +545,8 @@ pub enum CompileError {
     /// Invalid [`Core::Break`] or [`Core::Continue`] at bytes `start..end`: missing enclosing label in the
     /// same procedure, jump in value position, or `Continue` targeting a block. See [`Core::Loop`].
     Jump { label: Var, start: u32, end: u32 },
+    /// A [`Core::Continue`] at bytes `start..end` gives `got` values to a loop of `expected` variables.
+    ContinueCount { expected: usize, got: usize, start: u32, end: u32 },
     /// Internal error: backend received unexpanded optional lambdas, keyword calls, or `case-lambda` after `params`.
     Unexpanded,
     /// Internal error: the bytecode check found `problem` at instruction `pc` of code that a back end made. `operand` is the number
@@ -543,7 +570,7 @@ impl CompileError {
     /// Returns the starting byte offset of the error in source, if available.
     pub fn start(&self) -> Option<u32> {
         match self {
-            CompileError::Global { start, .. } | CompileError::Jump { start, .. } => Some(*start),
+            CompileError::Global { start, .. } | CompileError::Jump { start, .. } | CompileError::ContinueCount { start, .. } => Some(*start),
             _ => None,
         }
     }
@@ -576,6 +603,7 @@ impl fmt::Display for CompileError {
             Self::Formals(id) => write!(formatter, "lambda {id} repeats a keyword, or has a required parameter after an optional one"),
             Self::SameKeyword => write!(formatter, "duplicate keyword argument in call"),
             Self::Jump { .. } => write!(formatter, "break or continue where a value is needed, or continue of a block"),
+            Self::ContinueCount { expected, got, .. } => write!(formatter, "wrong number of values to continue (expected {expected} or none, got {got})"),
             Self::Arity { prim: Prim::Core(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),
             Self::Arity { prim: Prim::Request(request), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", request.name()),
             Self::Arity { prim: Prim::Intrinsic(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),

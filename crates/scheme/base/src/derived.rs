@@ -167,7 +167,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let head = self.core_form_id(form, stx)?;
                 self.list(&[&[head, name], body].concat(), stx)
             }
-            (Macro::Break, &[_]) | (Macro::Break, &[_, _]) | (Macro::Continue, &[_]) => {
+            (Macro::Break, &[_]) | (Macro::Break, &[_, _]) | (Macro::Continue, &[_, ..]) => {
                 let form = if kind == Macro::Break {
                     CoreForm::Break
                 } else {
@@ -176,6 +176,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let head = self.core_form_id(form, stx)?;
                 self.list(&[&[head], args].concat(), stx)
             }
+            (Macro::Receive, &[formals, producer, ref body @ ..]) if !body.is_empty() => self.receive(stx, formals, producer, body),
             // `rg/switch` lowers to a jump-table `switch`; `rg/guard` lowers to the core `guard` / `guard/no-traceback` form without re-raising.
             (Macro::RgSwitch, &[index, ref clauses @ ..]) => self.switch_form(stx, index, clauses),
             (Macro::RgGuard, &[var, body, handler]) => {
@@ -271,10 +272,24 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Builds `(call-with-values (lambda () init) (lambda formals body ...))`.
     fn receiving(&mut self, at: Stx, formals: Stx, init: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
+        // A fixed list of a few names uses the core `receive`, whose body can break and continue.
+        if let View::List(vars, None) = self.engine.tree.view(formals)?
+            && vars.len() <= ragwort_expander::forms::MAX_RECEIVED
+        {
+            return self.receive(at, formals, init, body);
+        }
         let none = self.list(&[], at)?;
         let producer = self.build(at, "lambda", &[&[none, init]])?;
         let consumer = self.build(at, "lambda", &[&[formals], body])?;
         self.build(at, "call-with-values", &[&[producer, consumer]])
+    }
+
+    /// Builds the core `receive`. Its body goes in a `let` of no bindings, which allows definitions in it.
+    fn receive(&mut self, at: Stx, formals: Stx, producer: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
+        let none = self.list(&[], at)?;
+        let body = self.build(at, "let", &[&[none], body])?;
+        let head = self.core_form_id(CoreForm::Receive, at)?;
+        self.list(&[head, formals, producer, body], at)
     }
 
     /// Replaces each formal in `formals` with a fresh temporary prefixed by `prefix` (preventing collisions across clauses), returning the rewritten formals and `(var, temp)` pairs.

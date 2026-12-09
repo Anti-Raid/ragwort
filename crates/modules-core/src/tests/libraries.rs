@@ -304,7 +304,7 @@ static LOOPS: Library = Library {
         "loops.rg",
         "(define-syntax while
            (syntax-rules ()
-             ((_ test body ...) (rg/loop again (if test (begin body ...) (rg/break again))))))
+             ((_ test body ...) (rg/loop again () (if test (begin body ...) (rg/break again))))))
          (define-syntax tally
            (syntax-rules ()
              ((_ body) (begin (note) body (notes)))))
