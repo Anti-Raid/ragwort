@@ -519,7 +519,7 @@ fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], f
             l5::End::Branch { then, other, .. } => {
                 let (then, other) = (to[then.0 as usize], to[other.0 as usize]);
                 let (loops_then, loops_other) = if fusable[block] {
-                    (recurs(arena, function, to, &placed, then), recurs(arena, function, to, &placed, other))
+                    (recurs(arena, function, to, &placed, then, block), recurs(arena, function, to, &placed, other, block))
                 } else {
                     (false, false)
                 };
@@ -554,13 +554,16 @@ fn layout<'t>(arena: &'t Arena, function: &l5::Function<'_, '_>, to: &[usize], f
 }
 
 /// Heuristically checks (up to a small bounded depth) whether all outgoing paths from block `start` lead to
-/// an already placed block, indicating a backward loop edge.
-fn recurs(arena: &Arena, function: &l5::Function<'_, '_>, to: &[usize], placed: &[bool], start: usize) -> bool {
+/// an already placed block, indicating a backward loop edge, and one of them leads back to `header`. The exit of an inner loop
+/// leads to the header of the outer loop, so it is not the inner loop's body.
+fn recurs(arena: &Arena, function: &l5::Function<'_, '_>, to: &[usize], placed: &[bool], start: usize, header: usize) -> bool {
     let mut ways = ragwort_alloc::vec_in![arena; start];
     let mut seen = 0;
+    let mut back = false;
     while let Some(block) = ways.pop() {
         let block = to[block];
         if placed[block] {
+            back |= block == header;
             continue;
         }
         seen += 1;
@@ -575,7 +578,7 @@ fn recurs(arena: &Arena, function: &l5::Function<'_, '_>, to: &[usize], placed: 
             l5::End::Return(_) | l5::End::ReturnAll(_) | l5::End::TailCall { .. } | l5::End::TailPrim { .. } => return false,
         }
     }
-    true
+    back
 }
 
 /// Computes the effective jump target for each basic block, bypassing intermediate blocks that contain only an unconditional jump.

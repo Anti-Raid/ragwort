@@ -35,12 +35,17 @@ use ragwort_intrinsics::Run;
 use ragwort_vm_core::{Fuel, CoreIntrinsic, Request, structs};
 use ragwort_vm_core::kind::{Kind, Kinds};
 
+use ragwort_front::ir::SitesMark;
+
 use crate::ir::{Origins, Supply};
-use crate::module::Unit;
+use crate::module::{Import, Unit};
 use crate::ir::l2::{Bind, Clause, Fun, Function, Id, L2, Node, Span};
 use crate::{Prim, SlotOp, Var};
 
 mod intrinsics;
+mod trial;
+
+use trial::{Logged, LoggedSet};
 
 /// Maximum fuel (execution step limit) permitted during compile-time constant folding.
 const FOLD_FUEL: u64 = 1 << 16;
@@ -57,18 +62,93 @@ const MAX_TAKEN: usize = 8;
 /// Optimizes the L2 expression rooted at `root` in `src`, writing the optimized AST into `out`
 /// and returning the new root expression ID. Cloned functions during inlining are temporarily added to `src`.
 ///
-/// `unit` provides module context (when present) for folding immutable frozen-table slots.
-pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, root: Id<'s>, out: &mut L2<'d, 'gc>, supply: Supply, names: &mut Origins<'gc>, unit: Option<&Unit<'_, 'gc>>) -> (Id<'d>, Supply) {
+/// `unit` provides module context (when present) for folding immutable frozen-table slots and for the templates of the module's
+/// procedures. `imports` names the imports that the form reads as constants (see [`Lowered::imports`](ragwort_front::Lowered::imports)).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize<'s, 'd, 'gc>(
+    mc: &Mutation<'gc>,
+    src: &mut L2<'s, 'gc>,
+    root: Id<'s>,
+    out: &mut L2<'d, 'gc>,
+    supply: Supply,
+    names: &mut Origins<'gc>,
+    unit: Option<&Unit<'_, 'gc>>,
+    imports: &mut HashMap<u64, Import<'gc>>,
+) -> (Id<'d>, Supply) {
     let (mut uses, mut used, mut assigned) = (HashMap::<Var, UseStats>::default(), HashSet::default(), HashSet::default());
-    // `Outside` calls run after leaving guards; their callees are never inlined, so exclude them from call counts.
-    let mut outside = HashSet::default();
-    for id in src.deep(root) {
-        if let Node::Outside(_, call) = src[id] {
-            outside.insert(call);
+    count_uses(src, root, &mut uses, &mut used, &mut assigned);
+    let budget = match trials_mode() {
+        TrialsMode::None => 0,
+        _ => trial::budget(src.nodes().len()),
+    };
+    let mut pass = Cp0 {
+        mc,
+        src,
+        out,
+        supply,
+        names,
+        uses: Logged::new(uses),
+        used: LoggedSet::new(used),
+        assigned: LoggedSet::new(assigned),
+        subst: Logged::default(),
+        truthy_vars: LoggedSet::new(HashSet::default()),
+        falsy_vars: LoggedSet::new(HashSet::default()),
+        pred_facts: Logged::default(),
+        single_use: Logged::default(),
+        small_bodies: Vec::new(),
+        small_funcs: Logged::default(),
+        shapes: HashMap::default(),
+        lone_funcs: Logged::default(),
+        known_pairs: Logged::default(),
+        known_made: Logged::default(),
+        known_structs: Logged::default(),
+        known_tables: Logged::default(),
+        known_kinds: Logged::default(),
+        unit,
+        derived: Logged::default(),
+        slot_derived: HashMap::default(),
+        hidden: Vec::new(),
+        learned: Vec::new(),
+        inline_depth: 0,
+        rule_depth: 0,
+        rule_budget: intrinsics::RULE_BUDGET,
+        arms: Vec::new(),
+        lets: Vec::new(),
+        vals: Vec::new(),
+        imports,
+        trials: Vec::new(),
+        budget,
+        always_abort: matches!(trials_mode(), TrialsMode::Abort),
+        kept_log: Vec::new(),
+        src_sites: Vec::new(),
+        out_sites: Vec::new(),
+        operands: Vec::new(),
+        todo_len: 0,
+    };
+    let mut todo = vec![Task::Expr(root)];
+    let mut then = Vec::new();
+    while let Some(task) = todo.pop() {
+        pass.todo_len = todo.len();
+        pass.run(task, &mut then);
+        todo.extend(then.drain(..).rev());
+        if let Some(mark) = pass.over() {
+            todo.truncate(mark);
+            pass.abort(&mut then);
+            todo.extend(then.drain(..).rev());
         }
     }
+    let root = pass.pop();
+    (root, pass.supply)
+}
+
+/// Counts the references, assignments and calls of each variable in the code at `root`, nested functions included.
+fn count_uses<'s>(src: &L2<'s, '_>, root: Id<'s>, uses: &mut HashMap<Var, UseStats>, used: &mut HashSet<Var>, assigned: &mut HashSet<Var>) {
+    // `Outside` calls run after leaving guards; their callees are never inlined, so exclude them from call counts. The walk visits
+    // a parent before its children, so an `Outside` comes before its call.
+    let mut outside = HashSet::default();
     for id in src.deep(root) {
         match src[id] {
+            Node::Outside(_, call) => _ = outside.insert(call),
             Node::Ref(var) => {
                 used.insert(var);
                 uses.entry(var).or_default().total += 1;
@@ -87,49 +167,29 @@ pub(crate) fn optimize<'s, 'd, 'gc>(mc: &Mutation<'gc>, src: &mut L2<'s, 'gc>, r
             _ => {}
         }
     }
-    let mut pass = Cp0 {
-        mc,
-        src,
-        out,
-        supply,
-        names,
-        uses,
-        used,
-        assigned,
-        subst: HashMap::default(),
-        truthy_vars: HashSet::default(),
-        falsy_vars: HashSet::default(),
-        pred_facts: HashMap::default(),
-        single_use: HashMap::default(),
-        small_bodies: Vec::new(),
-        small_funcs: HashMap::default(),
-        shapes: HashMap::default(),
-        lone_funcs: HashMap::default(),
-        known_pairs: HashMap::default(),
-        known_made: HashMap::default(),
-        known_structs: HashMap::default(),
-        known_tables: HashMap::default(),
-        known_kinds: HashMap::default(),
-        unit,
-        derived: HashMap::default(),
-        slot_derived: HashMap::default(),
-        hidden: Vec::new(),
-        learned: Vec::new(),
-        inline_depth: 0,
-        rule_depth: 0,
-        rule_budget: intrinsics::RULE_BUDGET,
-        arms: Vec::new(),
-        lets: Vec::new(),
-        vals: Vec::new(),
-    };
-    let mut todo = vec![Task::Expr(root)];
-    let mut then = Vec::new();
-    while let Some(task) = todo.pop() {
-        pass.run(task, &mut then);
-        todo.extend(then.drain(..).rev());
+}
+
+/// How cp0 runs trials. A debug build reads `RAGWORT_CP0_TRIALS`: `none` starts no trial, and `abort` aborts every trial. Both must
+/// give the same code; a difference means that an abort left a change behind.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+enum TrialsMode {
+    Normal,
+    None,
+    Abort,
+}
+
+fn trials_mode() -> TrialsMode {
+    #[cfg(debug_assertions)]
+    if let Some(mode) = std::env::var_os("RAGWORT_CP0_TRIALS") {
+        if mode == "none" {
+            return TrialsMode::None;
+        }
+        if mode == "abort" {
+            return TrialsMode::Abort;
+        }
     }
-    let root = pass.pop();
-    (root, pass.supply)
+    TrialsMode::Normal
 }
 
 /// The target of a struct type or value fact: either an unassigned local variable (immutable),
@@ -141,7 +201,7 @@ enum Subject {
 }
 
 /// Struct type facts known for a value: types it is guaranteed to instantiate, and types it is known not to instantiate.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Known<'gc> {
     is: Vec<Gc<'gc, StructType>>,
     isnt: Vec<Gc<'gc, StructType>>,
@@ -164,9 +224,11 @@ enum Arm<'s, 'd> {
 }
 
 #[derive(Clone, Copy)]
-enum Subst<'gc> {
+enum Subst<'d, 'gc> {
     Quote(Value<'gc>),
     Var(Var),
+    /// An operand moved to the one read of its parameter. See [`Cp0::linear`].
+    Node(Id<'d>),
 }
 
 /// A `let` binding undergoing optimization: its initializer may be pending source code, an already-optimized expression, or a source function.
@@ -180,6 +242,76 @@ enum BindIn<'s, 'd> {
 enum Init<'s, 'd> {
     Src(Id<'s>),
     Done(Id<'d>),
+    /// A lambda operand of an integrated call, still in source form. Its nodes do not count toward the trial (see [`trial`]).
+    Operand(Id<'s>),
+    /// An operand of an integrated call that moves to the one read of its parameter. See [`Cp0::linear`].
+    Moved(Id<'d>),
+}
+
+/// The procedure whose template a call integrates.
+#[derive(Clone, Copy)]
+enum Source<'gc> {
+    Import(Import<'gc>),
+    /// A procedure of the module, in this variable.
+    Own(u32),
+    /// A struct procedure of the module, in this variable. Its expansion is one operation, so it needs no trial.
+    Struct(u32),
+}
+
+/// The identity of a procedure being integrated. A procedure is never integrated inside its own expansion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Who {
+    Value(u64),
+    Slot(u32),
+}
+
+/// An operand of an integrated call: built, or a lambda still in source form.
+#[derive(Clone, Copy)]
+enum Arg<'s, 'd> {
+    Done(Id<'d>),
+    Lazy(Id<'s>),
+}
+
+/// An undo entry for the bindings of a `let` frame outside the innermost trial.
+enum KeptUndo<'d> {
+    Truncate(usize, usize),
+    Restore(usize, Vec<Bind<'d>>),
+}
+
+/// An open trial (see [`trial`]): what to restore if it aborts, and the call to build then.
+struct Trial<'s, 'd, 'gc> {
+    who: Who,
+    function: Id<'d>,
+    args: Vec<Arg<'s, 'd>>,
+    site: u32,
+    /// The lengths of the task stack and of cp0's stacks and logs when the trial started.
+    todo: usize,
+    vals: usize,
+    arms: usize,
+    lets: usize,
+    small_bodies: usize,
+    learned: usize,
+    hidden: usize,
+    operands: usize,
+    logs: Vec<usize>,
+    kept: usize,
+    src_sites: usize,
+    out_sites: usize,
+    sites: SitesMark,
+    next_var: u32,
+    slot_derived: HashMap<u32, Known<'gc>>,
+    inline_depth: usize,
+    rule_depth: usize,
+    rule_budget: usize,
+    /// The number of nodes in `out` when the trial started.
+    out: usize,
+    /// The tasks run so far, and the nodes built that do not count toward the score.
+    effort: u64,
+    uncounted: usize,
+    /// The lazy operands of this trial being optimized now. Their tasks and nodes do not count.
+    open_operands: usize,
+    /// Whether the trial started inside a lazy operand of the trial around it. Its effort then does not count toward that trial.
+    in_operand: bool,
 }
 
 /// Stack frame tracking the bindings of an enclosing `let` expression and the optimized bindings retained so far.
@@ -214,7 +346,7 @@ enum Task<'s, 'd, 'gc> {
     VarElse { v: Var, newly: bool, other: usize, test: Id<'d> },
     VarDone { v: Var, newly: bool, test: Id<'d> },
     /// Handles the `else` branch of `(if (pred v) ...)`, assuming the predicate is false, after finishing the `then` branch where it held true.
-    PredElse { pred: CoreIntrinsic, v: Var, newly: bool, prev_subst: Option<Subst<'gc>>, prev_fact: Option<bool>, other: usize, test: Id<'d> },
+    PredElse { pred: CoreIntrinsic, v: Var, newly: bool, prev_subst: Option<Subst<'d, 'gc>>, prev_fact: Option<bool>, other: usize, test: Id<'d> },
     PredDone { pred: CoreIntrinsic, v: Var, prev_fact: Option<bool>, test: Id<'d> },
     /// Handles the `else` branch of `(if (struct-derived-from? x type) ...)`, recording that `x` is not an instance of `type` and clearing any truthy fact for `truthy`.
     DerivedElse { truthy: Option<Var>, subject: Subject, kind: Gc<'gc, StructType>, other: usize, test: Id<'d> },
@@ -253,6 +385,16 @@ enum Task<'s, 'd, 'gc> {
     ApplyIntrinsic(Prim, usize),
     /// Decrements the active inlining depth counter after inlining a cloned function body.
     Inlined,
+    /// Integrates the template of `source` at the call at `site` once the operands that are not lazy are built. Bit `i` of `lazy` is
+    /// set if operand `i` is a lambda left in source form.
+    Integrate { source: Source<'gc>, args: Span<'s, Id<'s>>, site: u32, lazy: u64 },
+    /// Ends the innermost trial once its expansion is built.
+    TrialEnd,
+    /// Pushes a node already built.
+    Push(Id<'d>),
+    /// Starts and ends the optimization of a lazy operand.
+    OperandStart,
+    OperandEnd,
     /// Finishes a `receive` once its thunk is built. See [`Cp0::received`].
     Received { held: Var, count: usize, body: Id<'s> },
     /// Binds the built join `join` of a `receive` around `end`, the end of its thunk, whose branches pass their values to the join.
@@ -266,44 +408,45 @@ struct Cp0<'m, 't, 's, 'd, 'gc> {
     supply: Supply,
     names: &'t mut Origins<'gc>,
     /// Usage statistics for each variable across the input AST. Because variable IDs are globally unique, this also reflects occurrences in its binding scope.
-    uses: HashMap<Var, UseStats>,
-    used: HashSet<Var>,
-    assigned: HashSet<Var>,
-    subst: HashMap<Var, Subst<'gc>>,
+    uses: Logged<Var, UseStats>,
+    used: LoggedSet<Var>,
+    assigned: LoggedSet<Var>,
+    subst: Logged<Var, Subst<'d, 'gc>>,
     /// Unassigned variables known to hold a truthy value along the current dominating control-flow branch.
-    truthy_vars: HashSet<Var>,
+    truthy_vars: LoggedSet<Var>,
     /// Unassigned variables known to hold a false value (`#f`, `#nil` or `#none`) along the current dominating control-flow branch.
-    falsy_vars: HashSet<Var>,
+    falsy_vars: LoggedSet<Var>,
     /// Dominating type-predicate outcomes `(pred, var) -> bool` known for unassigned variables along the current branch.
-    pred_facts: HashMap<(CoreIntrinsic, Var), bool>,
-    /// Unassigned `Let`-bound lambdas referenced exactly once in call position, stored in unoptimized source form along with their enclosing `let` frame index.
-    single_use: HashMap<Var, (Fun<'s>, usize)>,
+    pred_facts: Logged<(CoreIntrinsic, Var), bool>,
+    /// Unassigned `Let`-bound lambdas referenced exactly once in call position, stored in unoptimized source form along with their
+    /// enclosing `let` frame index, and whether the lambda is a lazy operand.
+    single_use: Logged<Var, (Fun<'s>, usize, bool)>,
     /// Stack tracking whether currently enclosing function bodies are candidates for multi-call inlining.
     /// To keep these functions small enough for cloning at their call sites, neither single-use lambdas nor other small functions are inlined into them.
     small_bodies: Vec<bool>,
     /// Small, unassigned, leaf lambdas (containing no nested lambdas) eligible for inlining via cloning at call sites.
-    small_funcs: HashMap<Var, Fun<'d>>,
+    small_funcs: Logged<Var, Fun<'d>>,
     /// Interned table shapes for constant-key table literals, keyed by key value bits.
     shapes: HashMap<Vec<u64>, Value<'gc>>,
     /// Single-reference unassigned lambda bindings `(fun, let_frame)` whose body can be moved directly (see [`Cp0::taken`]).
-    lone_funcs: HashMap<Var, (Fun<'d>, usize)>,
+    lone_funcs: Logged<Var, (Fun<'d>, usize)>,
     /// Unassigned variables bound to `(cons a b)` where `a` and `b` are constants or unassigned variables.
     /// Because pairs are immutable, car and cdr accesses throughout the variable's scope resolve directly to `a` and `b`.
-    known_pairs: HashMap<Var, [Node<'d, 'gc>; 2]>,
+    known_pairs: Logged<Var, [Node<'d, 'gc>; 2]>,
     /// Unassigned variables bound to a constructing intrinsic call (see [`ragwort_vm_core::Traits::CONSTRUCTS`]) with copyable arguments, exposed to simplification rules.
-    known_made: HashMap<Var, (ragwort_vm_core::simplify::Callee, Vec<Node<'d, 'gc>>)>,
+    known_made: Logged<Var, (ragwort_vm_core::simplify::Callee, Vec<Node<'d, 'gc>>)>,
     /// Unassigned variables bound to `(make-struct 'type part ...)` where each field is a constant or unassigned variable.
     /// Immutable field reads on these variables resolve directly to the corresponding field value throughout their scope.
-    known_structs: HashMap<Var, (Gc<'gc, StructType>, Vec<Node<'d, 'gc>>)>,
+    known_structs: Logged<Var, (Gc<'gc, StructType>, Vec<Node<'d, 'gc>>)>,
     /// Unassigned variables bound to `(type-of x)`, mapping to unassigned variable `x` (see [`Cp0::kind_named`]).
-    known_kinds: HashMap<Var, Var>,
+    known_kinds: Logged<Var, Var>,
     /// Unassigned variables bound to `(table-freeze! (make-shaped-table shape part ...))` with copyable parts (see [`Cp0::frozen_rules`]).
-    known_tables: HashMap<Var, (Value<'gc>, Vec<Node<'d, 'gc>>)>,
+    known_tables: Logged<Var, (Value<'gc>, Vec<Node<'d, 'gc>>)>,
     /// Enclosing module context, if any.
     unit: Option<&'t Unit<'t, 'gc>>,
     /// Struct type facts inferred for unassigned variables (e.g. established via type predicates or successful field reads).
     /// Because values are immutable, these facts hold indefinitely along dominated control-flow paths.
-    derived: HashMap<Var, Known<'gc>>,
+    derived: Logged<Var, Known<'gc>>,
     /// Struct type facts for module-level variables (slots). These facts are provisional and invalidated whenever code with side effects or function calls might execute.
     slot_derived: HashMap<u32, Known<'gc>>,
     hidden: Vec<HashMap<u32, Known<'gc>>>,
@@ -319,6 +462,21 @@ struct Cp0<'m, 't, 's, 'd, 'gc> {
     lets: Vec<LetFrame<'s, 'd>>,
     /// Stack of newly constructed target AST node IDs.
     vals: Vec<Id<'d>>,
+    imports: &'t mut HashMap<u64, Import<'gc>>,
+    /// The open trials, innermost last.
+    trials: Vec<Trial<'s, 'd, 'gc>>,
+    /// The trials that the form may still start.
+    budget: usize,
+    /// Whether every trial aborts (see [`TrialsMode`]).
+    always_abort: bool,
+    /// Undo entries for changes to `let` frames and node sites made while a trial is open.
+    kept_log: Vec<KeptUndo<'d>>,
+    src_sites: Vec<(Id<'s>, u32)>,
+    out_sites: Vec<(Id<'d>, u32)>,
+    /// The number of nodes in `out` when each open lazy operand started.
+    operands: Vec<usize>,
+    /// The length of the task stack below the task being run.
+    todo_len: usize,
 }
 
 impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
@@ -385,7 +543,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 {
                     self.small_funcs.insert(var, fun);
                 }
-                return self.lets[frame].kept.push(Bind::Val(var, lambda));
+                return self.keep(frame, Bind::Val(var, lambda));
             }
             Task::Hide => return self.hidden.push(std::mem::take(&mut self.slot_derived)),
             Task::Show => return self.slot_derived = self.hidden.pop().expect("hidden"),
@@ -566,12 +724,40 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 self.opt_intrinsic(prim, args)
             }
             Task::ApplyIntrinsic(prim, count) => {
-                let args = self.last(count);
+                let mut args = self.last(count);
+                if let Some(&list) = args.last()
+                    && let Some(items) = self.spread(list)
+                    && prim.takes(args.len() - 1 + items.len())
+                {
+                    args.pop();
+                    args.extend(items);
+                    let made = self.opt_intrinsic(prim, args);
+                    return self.vals.push(made);
+                }
                 let args = self.out.list(args);
                 self.ran(prim);
                 self.out.add(Node::ApplyIntrinsic(prim, args))
             }
             Task::Inlined => return self.inline_depth -= 1,
+            Task::Integrate { source, args, site, lazy } => return self.integrate(source, args, site, lazy, then),
+            Task::TrialEnd => return self.end_trial(then),
+            Task::Push(id) => id,
+            Task::OperandStart => {
+                self.operands.push(self.out.nodes().len());
+                if let Some(trial) = self.trials.last_mut() {
+                    trial.open_operands += 1;
+                }
+                return;
+            }
+            Task::OperandEnd => {
+                let start = self.operands.pop().expect("an operand started");
+                let built = self.out.nodes().len() - start;
+                if let Some(trial) = self.trials.last_mut() {
+                    trial.open_operands -= 1;
+                    trial.uncounted += built;
+                }
+                return;
+            }
         };
         self.vals.push(made);
     }
@@ -584,7 +770,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         let ids: Vec<Id<'s>> = self.src.frame(body).collect();
         for id in ids {
-            let moved = self.names.sites.within(self.src.site(id), inlined);
+            let site = self.src.site(id);
+            let moved = self.names.sites.within(site, inlined);
+            if !self.trials.is_empty() {
+                self.src_sites.push((id, site));
+            }
             self.src.set_site(id, moved);
         }
     }
@@ -597,7 +787,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         let ids: Vec<Id<'d>> = self.out.frame(body).collect();
         for id in ids {
-            let moved = self.names.sites.within(self.out.site(id), inlined);
+            let site = self.out.site(id);
+            let moved = self.names.sites.within(site, inlined);
+            if !self.trials.is_empty() {
+                self.out_sites.push((id, site));
+            }
             self.out.set_site(id, moved);
         }
     }
@@ -617,6 +811,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Node::Ref(var) => match self.subst.get(&var).copied() {
                 Some(Subst::Quote(val)) => Node::Quote(val),
                 Some(Subst::Var(aliased)) => Node::Ref(aliased),
+                Some(Subst::Node(moved)) => return self.vals.push(moved),
                 None => Node::Ref(var),
             },
             Node::If(test, consequent, other) => {
@@ -678,7 +873,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.out.function(Function { id: self.src[fun].id, clauses })
     }
 
-    fn restore(&mut self, var: Var, prev: Option<Subst<'gc>>) {
+    fn restore(&mut self, var: Var, prev: Option<Subst<'d, 'gc>>) {
         match prev {
             Some(prev) => _ = self.subst.insert(var, prev),
             None => _ = self.subst.remove(&var),
@@ -945,7 +1140,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Optimizes binding `i` of the innermost `let` frame after all preceding bindings have been processed.
     fn bind(&mut self, i: usize, then: &mut Vec<Task<'s, 'd, 'gc>>) {
-        let (var, init) = match self.frame().binds[i] {
+        let (var, mut init) = match self.frame().binds[i] {
             BindIn::Val(var, init) => (var, init),
             BindIn::Fix(group) => {
                 for &(_, fun) in &self.src[group] {
@@ -954,6 +1149,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return then.push(Task::Fix(group));
             }
         };
+        let operand = matches!(init, Init::Operand(_));
+        if let Init::Operand(expr) = init {
+            init = Init::Src(expr);
+        }
         let mut small = false;
         // Eliminates unused source lambdas. Single-call lambdas remain unoptimized in source form until inlined at their call site, avoiding redundant optimization passes. Compiler-generated variables are uncounted and bypassed.
         if !self.assigned.contains(&var)
@@ -965,7 +1164,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return;
             }
             if stats.total == 1 && stats.valid_calls == 1 && chosen(self.src, fun, stats.call_arity).is_some() {
-                self.single_use.insert(var, (fun, self.lets.len() - 1));
+                self.single_use.insert(var, (fun, self.lets.len() - 1, operand));
                 return;
             }
             // A function is designated small if every reference to it is a call and its source form is small enough. This preserves its eligibility for call-site cloning.
@@ -978,9 +1177,15 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 } else {
                     Task::Expr(expr)
                 };
-                then.extend([task, Task::Val(var)])
+                if operand {
+                    then.extend([Task::OperandStart, task, Task::OperandEnd, Task::Val(var)]);
+                } else {
+                    then.extend([task, Task::Val(var)]);
+                }
             }
             Init::Done(init) => self.bound(var, init),
+            Init::Moved(moved) => _ = self.subst.insert(var, Subst::Node(moved)),
+            Init::Operand(_) => unreachable!("an operand is a source lambda"),
         }
     }
 
@@ -1142,8 +1347,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let function = self.pop();
         let count = self.src[args].len();
         if let Node::Ref(var) = self.out[function]
-            && let Some((fun, frame)) = self.single_use.remove(&var)
+            && let Some((fun, frame, operand)) = self.single_use.remove(&var)
         {
+            if operand {
+                then.push(Task::OperandStart);
+            }
             // Within a function marked to remain small, do not inline single-use lambdas; instead, bind the optimized lambda at its original binding site and emit a call, preventing code bloat.
             if self.small_bodies.last() == Some(&true) {
                 self.vals.push(function);
@@ -1156,11 +1364,25 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let clause = self.src[self.src[fun].clauses][index];
                 let binds = self.bind_src(clause, args);
                 self.inlined_src(self.src[fun].id, clause.body, site);
-                return self.open_let(binds, clause.body, then);
+                self.open_let(binds, clause.body, then);
+            } else {
+                then.extend(self.body_tasks(fun, false).into_iter().chain([Task::Function(fun)]));
+                then.extend(self.src[args].iter().map(|&arg| Task::Expr(arg)));
+                then.extend([Task::At(site), Task::App(count)]);
             }
-            then.extend(self.body_tasks(fun, false).into_iter().chain([Task::Function(fun)]));
-            then.extend(self.src[args].iter().map(|&arg| Task::Expr(arg)));
-            return then.extend([Task::At(site), Task::App(count)]);
+            if operand {
+                then.push(Task::OperandEnd);
+            }
+            return;
+        }
+        if let Some((source, lazy)) = self.integrable(function, args) {
+            self.vals.push(function);
+            for (index, &arg) in self.src[args].iter().enumerate() {
+                if index >= 64 || lazy >> index & 1 == 0 {
+                    then.push(Task::Expr(arg));
+                }
+            }
+            return then.push(Task::Integrate { source, args, site, lazy });
         }
         self.vals.push(function);
         then.extend(self.src[args].iter().map(|&arg| Task::Expr(arg)));
@@ -1328,6 +1550,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let known = match end {
             Some(Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::Set(..) | Node::App(..)) => true,
             Some(Node::Intrinsic(prim, _)) => !prim.calls(),
+            Some(Node::ApplyIntrinsic(prim, _)) => prim == Prim::Core(CoreIntrinsic::Values),
             _ => false,
         };
         let Some((consumer, producer, mut body)) = direct.filter(|_| known) else {
@@ -1345,6 +1568,15 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::Set(..) => self.pass(consumer, vec![body]),
             Node::Intrinsic(prim, _) if !prim.calls() => self.pass(consumer, vec![body]),
+            // `(apply values a ... list)` passes its values to the consumer as `(apply consumer a ... list)`.
+            Node::ApplyIntrinsic(_, values) => {
+                let mut all = vec![consumer];
+                all.extend_from_slice(&self.out[values]);
+                let all = self.out.list(all);
+                let apply = Prim::Request(Request::Apply);
+                self.ran(apply);
+                self.out.add(Node::Intrinsic(apply, all))
+            }
             Node::App(function, passed) => match self.take(consumer, function, passed) {
                 Some(taken) => taken,
                 None => {
@@ -1593,6 +1825,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let Node::Ref(var) = self.out[expr] else { return };
         let Some((_, frame)) = self.lone_funcs.remove(&var) else { return };
         self.small_funcs.remove(&var);
+        if self.trials.last().is_some_and(|trial| frame < trial.lets) {
+            self.kept_log.push(KeptUndo::Restore(frame, self.lets[frame].kept.clone()));
+        }
         self.lets[frame].kept.retain(|bind| !matches!(bind, Bind::Val(bound, _) if *bound == var));
     }
 
@@ -1615,6 +1850,32 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let values = self.out.list(values);
         self.slot_derived.clear();
         self.out.add(Node::App(consumer, values))
+    }
+
+    /// Returns the elements of `list` if it is a list whose pairs cp0 knows, such as the rest list of an integrated call. The
+    /// elements are constants or variables, or the operands of `cons` calls that build the list in order.
+    fn spread(&mut self, list: Id<'d>) -> Option<Vec<Id<'d>>> {
+        let mut items = Vec::new();
+        let mut at = list;
+        loop {
+            if items.len() > MAX_REST_INLINE {
+                return None;
+            }
+            match self.out[at] {
+                Node::Quote(value) if value == Value::NULL => return Some(items),
+                Node::Ref(var) => {
+                    let [head, tail] = *self.known_pairs.get(&var)?;
+                    items.push(self.out.add(head));
+                    at = self.out.add(tail);
+                }
+                Node::Intrinsic(Prim::Core(CoreIntrinsic::Cons), pair) => {
+                    let &[head, tail] = &self.out[pair] else { return None };
+                    items.push(head);
+                    at = tail;
+                }
+                _ => return None,
+            }
+        }
     }
 
     fn opt_intrinsic(&mut self, prim: Prim, mut args: Vec<Id<'d>>) -> Id<'d> {
@@ -2037,7 +2298,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return;
         }
         let known = match subject {
-            Subject::Local(var) => self.derived.entry(var).or_default(),
+            Subject::Local(var) => self.derived.or_default(var),
             Subject::Slot(slot) => self.slot_derived.entry(slot).or_default(),
         };
         if is {

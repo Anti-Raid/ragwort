@@ -2,7 +2,7 @@
 //! the `lower` pass makes of a top-level form, and what every back end reads. It still contains `letrec` forms.
 //!
 //! A call is kept as written. If its callee is a module variable or an import, the call is also listed as a [`Call`]. The
-//! [auxiliary passes](crate::auxopts) expand such calls from templates.
+//! `params` pass reads the list.
 //!
 //! `lower` keeps two forms as they are written: [`Node::OptionalLambda`] and [`Node::KeywordApp`]. A checker reads them so. The `params` pass then expands them into plain nodes, before any other pass runs. A back end never sees them.
 

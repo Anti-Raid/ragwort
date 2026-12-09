@@ -353,7 +353,7 @@ fn deep_code_needs_no_stack() {
                 let program = lower(&trees, mc, &t, root).unwrap();
                 verify(&program).unwrap();
                 assert_eq!(program.functions.len(), LAMBDAS as usize + 1);
-                let thunk = crate::emit::emit(mc, None, &program, &crate::ir::Origins::default()).unwrap().thunk;
+                let thunk = crate::emit::emit(mc, None, &program, &crate::ir::Origins::default(), &mut []).unwrap().thunk;
                 if !run {
                     return;
                 }

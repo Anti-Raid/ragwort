@@ -12,32 +12,25 @@
 //! for small lambdas capturing only parameters and other immutable module slots, inline their call sites directly.
 //! Mutable exports are accessed dynamically at runtime via `module-ref`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use crate::hash::{HashMap, HashSet};
 
 use ragwort_types::Wire;
 use ragwort_types::gc::image::{Kind, LoadError};
-use ragwort_types::gc::{Gc, Immediate, Mutation, OutOfMemory, Value};
+use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::wire::{Malformed, Reader, Writer, mix, shape_of};
 use ragwort_types::string::{Strings, chars};
-use ragwort_types::symbol::{Keyword, Symbol, Symbols};
-use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
+use ragwort_types::symbol::{Symbol, Symbols};
+use ragwort_types::syntax::SyntaxSpan;
+use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::objects::{Module, ModuleFields};
-use ragwort_vm_core::{CoreIntrinsic, Groups, PrinterDef, Request};
+use ragwort_vm_core::{CoreIntrinsic, Groups, PrinterDef};
 
-use crate::ir::Sites;
-use crate::ir::l0::{Fun, Id, L0, Node, Span};
 use crate::keyword::{self, CallShape};
 use crate::structs::{self, Call, Declared, Member};
-use crate::{Backend, Callable, CompileError, Core, GlobalError, Place, Position, Prim, SlotOp, Var, compile_in};
-
-/// Maximum number of AST nodes permitted in the body of an inlined export.
-pub(crate) const MAX_INLINE: usize = 48;
-/// Maximum number of characters of a string constant that a template holds. See [`Template::Text`].
-const MAX_TEXT: usize = 64;
-/// Maximum length of a rest-argument list generated during inlining, where each element introduces a nested `cons`.
-const MAX_REST: usize = 16;
+use crate::template::{self, Inline};
+use crate::{Backend, Callable, CompileError, Core, GlobalError, Place, Prim, Var, compile_in};
 
 /// Returns whether `name` is private (starts with `%`), excluding it from `all-defined-out` and `all-var-defined-out`.
 /// Private definitions can still be exported explicitly by name.
@@ -112,9 +105,18 @@ fn read_exports(input: &mut Reader<'_>) -> Result<HashMap<Box<str>, Export>, Mal
     let mut exports = HashMap::default();
     for _ in 0..input.length()? {
         let name = Box::<str>::read(input)?;
-        exports.insert(name, Export::read(input)?);
+        exports.insert(name, read_export(input)?);
     }
     Ok(exports)
+}
+
+/// Reads an export. A template that is not well formed is dropped, so an expansion never checks it.
+fn read_export(input: &mut Reader<'_>) -> Result<Export, Malformed> {
+    let mut export = Export::read(input)?;
+    if export.inline.as_ref().is_some_and(|inline| !inline.is_valid()) {
+        export.inline = None;
+    }
+    Ok(export)
 }
 
 /// Serializes module exports sorted lexicographically by export name.
@@ -159,7 +161,7 @@ impl Wire for Interface {
         for _ in 0..input.length()? {
             let slot = input.u32()?;
             let name = Box::<str>::read(input)?;
-            hidden.insert(slot, (name, Export::read(input)?));
+            hidden.insert(slot, (name, read_export(input)?));
         }
         let mut named = HashMap::default();
         for _ in 0..input.length()? {
@@ -200,7 +202,7 @@ pub const INTERFACE: Kind = Kind { save: save_interface, read: read_interface, s
 
 /// Type shape hash for [`Interface`], updated whenever the binary wire format of any interface type changes.
 const SHAPE: u64 = {
-    let shapes = [Interface::SHAPE, Forward::SHAPE, Export::SHAPE, StructDef::SHAPE, Field::SHAPE, Inline::SHAPE, InlineClause::SHAPE, Template::SHAPE, Prim::SHAPE, crate::SlotOp::SHAPE];
+    let shapes = [Interface::SHAPE, Forward::SHAPE, Export::SHAPE, StructDef::SHAPE, Field::SHAPE, Inline::SHAPE, template::Stored::SHAPE, template::StoredBind::SHAPE, template::StoredFunction::SHAPE, template::StoredClause::SHAPE, template::Line::SHAPE, template::Frame::SHAPE, template::Constant::SHAPE, template::Range::SHAPE, Prim::SHAPE, crate::SlotOp::SHAPE];
     let (mut shape, mut i) = (0, 0);
     while i < shapes.len() {
         shape = mix(shape, shapes[i]);
@@ -380,32 +382,21 @@ impl<'gc> Import<'gc> {
 
     /// Verifies that a call to this import with `args` arguments can be compiled (either inlined or usable as a value).
     pub fn callable(self, mc: &Mutation<'gc>, args: usize) -> Result<(), Unusable> {
-        if self.inlined(mc, args).is_some() {
+        if self.template(mc, args).is_some() {
             Ok(())
         } else {
             self.usable(mc)
         }
     }
 
-    /// Returns the inline template for a call with `args` arguments if the template accepts `args`,
-    /// does not require unfolding, and both the procedure slot and all referenced module slots are defined
-    /// (slots may remain undefined if a REPL module aborted partway through).
-    pub(crate) fn inlined(self, mc: &Mutation<'gc>, args: usize) -> Option<&'gc Inline> {
-        let inline = self.export.inline.as_ref().filter(|inline| !inline.unfolds())?;
-        self.expandable(mc, inline, args)
-    }
-
-    /// Returns the inline template for a call with `args` arguments if it requires pre-lowering unfolding (see [`Inline::unfolds`]).
-    pub(crate) fn unfolded(self, mc: &Mutation<'gc>, args: usize) -> Option<&'gc Inline> {
-        let inline = self.export.inline.as_ref().filter(|inline| inline.unfolds())?;
-        self.expandable(mc, inline, args)
-    }
-
-    /// Returns `inline` if it accepts `args` and all slots it depends on are initialized.
-    fn expandable(self, mc: &Mutation<'gc>, inline: &'gc Inline, args: usize) -> Option<&'gc Inline> {
-        let fits = inline.inlines(args) && self.variable(mc, self.export.slot).is_some() && inline.slots().all(|slot| self.variable(mc, slot).is_some());
-        if fits {
-            Some(inline)
+    /// Returns the template for a call with `args` arguments, and the procedure that it was made from, whose code holds the template's
+    /// constants. Returns `None` if the template does not take `args`, or if the procedure's variable or a variable that the template
+    /// reads is undefined (a REPL module may have stopped partway through).
+    pub fn template(self, mc: &Mutation<'gc>, args: usize) -> Option<(&'gc Inline, Value<'gc>)> {
+        let inline = self.export.inline.as_ref().filter(|inline| inline.takes(args))?;
+        let procedure = self.variable(mc, self.export.slot)?;
+        if inline.slots().all(|slot| self.variable(mc, slot).is_some()) {
+            Some((inline, procedure))
         } else {
             None
         }
@@ -418,7 +409,7 @@ impl<'gc> Import<'gc> {
     }
 
     /// Retrieves the value stored in the module's variable `slot`, returning `None` if the slot is out of bounds or still undefined.
-    pub(crate) fn variable(self, mc: &Mutation<'gc>, slot: u32) -> Option<Value<'gc>> {
+    pub fn variable(self, mc: &Mutation<'gc>, slot: u32) -> Option<Value<'gc>> {
         let items = self.module.items(mc);
         if slot as usize >= items.len() {
             return None;
@@ -591,110 +582,7 @@ impl<L: Copy> RequireSpec<L> {
     }
 }
 
-/// Inline expansion template for an exported procedure. Holds one clause per procedure clause;
-/// calls expand using the first clause whose arity matches.
-///
-/// Template bodies only reference parameters, local `let`/`letrec` bindings, immediate/short constants,
-/// and immutable module slots (resolved to constant quotes at inline sites).
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
-pub struct Inline {
-    /// Clauses in dispatch order.
-    clauses: Box<[InlineClause]>,
-    /// Defining `(file, start_line)` for diagnostics on inlined calls, if known.
-    origin: Option<(Box<str>, u32)>,
-    /// The calls that were inlined into the procedure before the template was made. A [`Line`] names one by its index plus one.
-    frames: Box<[Frame]>,
-    /// Deduplicated module slots read by the template; all must be initialized before inlining.
-    slots: Box<[u32]>,
-    /// Whether any clause body contains local `letrec` procedures (see [`Inline::unfolds`]).
-    procedures: bool,
-}
-
-/// One clause of an [`Inline`] template.
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
-struct InlineClause {
-    params: u32,
-    /// Trailing optional parameter count (omitted arguments default to `Value::UNSUPPLIED`).
-    optional: u32,
-    rest: bool,
-    /// Number of template-local variables to allocate fresh per inlined call site.
-    locals: u32,
-    /// Template body, or `None` if this clause is not inlineable (calls remain calls).
-    body: Option<Template>,
-    /// True if every parameter is read once in evaluation order before any side effects,
-    /// allowing direct argument substitution without temporary bindings.
-    linear: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
-enum Template {
-    Param(u32),
-    /// Reference to a template-local variable by binding index.
-    Local(u32),
-    /// `let` binding consecutive locals starting at `.0`.
-    Let(u32, Vec<Template>, Box<Template>),
-    /// `letrec` of local [`Template::Procedure`]s starting at `.0`, used only in call position.
-    Letrec(u32, Vec<Template>, Box<Template>),
-    /// Local procedure inside [`Template::Letrec`] with `.1` plain parameters starting at local `.0`.
-    Procedure(u32, u32, Box<Template>),
-    /// A `lambda` expression with `.1` plain parameters starting at local `.0`. Each expansion makes a closure.
-    Lambda(u32, u32, Box<Template>),
-    Immediate(Immediate),
-    /// Short string literal (at most [`MAX_TEXT`] chars), re-allocated on each expansion.
-    Text(Box<str>),
-    /// Symbol name (at most [`MAX_TEXT`] chars), re-interned on each expansion.
-    Symbol(Box<str>),
-    /// Keyword name (at most [`MAX_TEXT`] chars), re-interned on each expansion.
-    Keyword(Box<str>),
-    /// Immutable slot in the defining module, constant-quoted on expansion.
-    Slot(u32),
-    If(Box<[Template; 3]>),
-    /// Switch: `[index, arm_0, ..., default]` (see [`Core::Switch`]).
-    Switch(Vec<Template>),
-    /// Guard: `(raised_local, traced, [body, handler])`.
-    Guard(u32, bool, Box<[Template; 2]>),
-    /// Primitive call and its source line.
-    Prim(Prim, Vec<Template>, Line),
-    Apply(Prim, Vec<Template>, Line),
-    /// Procedure call `[callee, arg_0, ...]` and its source line.
-    Call(Vec<Template>, Line),
-}
-
-/// The source line of an operation in a template.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Wire)]
-pub(crate) struct Line {
-    /// 0 for the procedure's own code, or the index of an [`Inline::frames`] entry plus one.
-    pub(crate) frame: u32,
-    /// The line in the frame's file, or 0 if unknown.
-    pub(crate) number: u32,
-}
-
-/// A call that was inlined into a procedure before its template was made. Each expansion records the call again, so tracebacks
-/// keep its entry.
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
-pub(crate) struct Frame {
-    /// The name of the inlined procedure.
-    pub(crate) name: Box<str>,
-    /// The file that defines the inlined procedure.
-    pub(crate) file: Box<str>,
-    /// The line of the call. Its frame comes before this one.
-    pub(crate) call: Line,
-}
-
-/// The most frames that one template records. A template with more loses the entries of its inlined calls.
-const MAX_FRAMES: usize = 16;
-
-impl Template {
-    fn of_operand(operand: &Operand) -> Template {
-        match *operand {
-            Operand::Param(param) => Template::Param(param),
-            Operand::Slot(slot) => Template::Slot(slot),
-            Operand::Index(index) => Template::Immediate(Value::fixnum(i64::from(index)).and_then(Value::immediate).expect("an index is a fixnum")),
-        }
-    }
-}
-
-/// Interns `name` as a symbol or keyword in the arena's symbol table (see [`Template::Symbol`]).
+/// Interns `name` as a symbol or keyword in the arena's symbol table.
 pub(crate) fn interned<'gc>(mc: &Mutation<'gc>, name: &str, keyword: bool) -> Option<Value<'gc>> {
     let symbols = Symbols::of_arena(mc).ok()?;
     let symbol = symbols.intern_str(&Strings::new(mc), name).ok()?;
@@ -702,852 +590,6 @@ pub(crate) fn interned<'gc>(mc: &Mutation<'gc>, name: &str, keyword: bool) -> Op
         Some(symbols.keyword(mc, symbol).ok()?.value(mc))
     } else {
         Some(symbol.value(mc))
-    }
-}
-
-/// Elimination strategy for a zero-argument local thunk in a template (see [`Template::thunk`]).
-enum Thunk<'id> {
-    Unused,
-    /// Called once: inline `body` at the sole call site.
-    Once(Id<'id>),
-}
-
-/// Auxiliary state used while extracting a [`Template`] from an `L0` function.
-struct Lines<'x, 'id, 'gc> {
-    mc: &'x Mutation<'gc>,
-    sites: &'x Sites<'gc>,
-    /// Defining source file; recorded line numbers are relative to this file.
-    source: Option<Value<'gc>>,
-    /// Set if the body contains an inlined call with a traceback entry that the frames can't record.
-    traced: Cell<bool>,
-    /// The frames of the template. See [`Inline::frames`].
-    frames: RefCell<Vec<Frame>>,
-    /// Maps the number of an inlined call in `sites` to its frame number.
-    framed: RefCell<HashMap<u32, u32>>,
-    /// Defining module builder, used to map non-immediate constants back to immutable slots (see [`ModuleBuilder::constant_slot`]).
-    builder: Option<&'x ModuleBuilder<'gc>>,
-    /// Single-use zero-argument thunks `(var, body)` to substitute directly at their call sites (see [`Template::thunk`]).
-    thunks: RefCell<Vec<(Var, Id<'id>)>>,
-}
-
-impl<'gc> Lines<'_, '_, 'gc> {
-    /// Returns the line of an operation that can raise at `site`. Marks `self.traced` if the site's inlined call has no frame.
-    fn raising(&self, site: u32) -> Line {
-        let found = self.sites.get(site).filter(|found| found.inlined != 0);
-        let Some(found) = found else {
-            return Line { frame: 0, number: self.of(site) };
-        };
-        match self.frame(found.inlined, found.at) {
-            Some(frame) => Line { frame, number: Self::line_at(self.mc, found.at).unwrap_or(0) },
-            None => {
-                self.traced.set(true);
-                Line::default()
-            }
-        }
-    }
-
-    /// Returns the frame number of the inlined call `inlined`, which holds code at `inside`. Adds frames for the call and for the
-    /// inlined calls around it. Returns `None` if a call has no known line or the template would have too many frames.
-    fn frame(&self, inlined: u32, inside: Position<'gc>) -> Option<u32> {
-        // The calls from `inlined` outward, each with a position inside it, up to a call with a frame or the procedure's own code.
-        let mut chain = Vec::new();
-        let (mut outer, mut at, mut parent) = (inlined, inside, 0);
-        while outer != 0 {
-            if let Some(&frame) = self.framed.borrow().get(&outer) {
-                parent = frame;
-                break;
-            }
-            if self.frames.borrow().len() + chain.len() >= MAX_FRAMES {
-                return None;
-            }
-            let record = *self.sites.inlined.get((outer as usize).checked_sub(1)?)?;
-            let call = self.sites.get(record.call)?;
-            chain.push((outer, record, at, call));
-            (outer, at) = (call.inlined, call.at);
-        }
-        for (number, record, at, call) in chain.into_iter().rev() {
-            let line = if parent == 0 {
-                self.known(record.call)?
-            } else {
-                Self::line_at(self.mc, call.at)?
-            };
-            let name = Template::name(self.mc, Symbol::of(record.name)?)?;
-            let file = Self::file_at(self.mc, at)?;
-            let mut frames = self.frames.borrow_mut();
-            frames.push(Frame { name, file, call: Line { frame: parent, number: line } });
-            parent = frames.len() as u32;
-            self.framed.borrow_mut().insert(number, parent);
-        }
-        Some(parent)
-    }
-
-    /// Returns the line of `at`. A position whose source is a string holds a line number in `offset`.
-    fn line_at(mc: &Mutation<'gc>, at: Position<'gc>) -> Option<u32> {
-        if Strings::new(mc).string(at.source).is_some() {
-            return Some(at.offset).filter(|&line| line != 0);
-        }
-        Some(SyntaxSource::of(at.source)?.location(mc, at.offset)?.line)
-    }
-
-    /// Returns the name of the file of `at`.
-    fn file_at(mc: &Mutation<'gc>, at: Position<'gc>) -> Option<Box<str>> {
-        let strings = Strings::new(mc);
-        let name: String = match strings.string(at.source) {
-            Some(name) => chars(&strings, name).collect(),
-            None => String::from_utf8_lossy(SyntaxSource::of(at.source)?.name(mc)?.bytes(mc)).into_owned(),
-        };
-        Some(name.into_boxed_str())
-    }
-
-    /// Returns the source line for `site` within `self.source`, or 0 if unknown/foreign.
-    fn of(&self, site: u32) -> u32 {
-        self.known(site).unwrap_or(0)
-    }
-
-    fn known(&self, site: u32) -> Option<u32> {
-        let site = self.sites.get(site).filter(|site| site.inlined == 0 && Some(site.at.source) == self.source)?;
-        Some(SyntaxSource::of(site.at.source)?.location(self.mc, site.at.offset)?.line)
-    }
-}
-
-/// Evaluation event in a template body: parameter read or potentially effectful operation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Event {
-    Param(u32),
-    Other,
-}
-
-/// Builder trait implemented by IR passes to instantiate an [`Inline`] template.
-pub(crate) trait Target<'gc> {
-    type Expr;
-
-    fn fresh(&mut self) -> Var;
-    /// Sets the source line for the next emitted operation.
-    fn line(&mut self, line: Line);
-    fn quote(&mut self, value: Value<'gc>) -> Self::Expr;
-    fn text(&mut self, text: &str) -> Self::Expr;
-    fn symbol(&mut self, name: &str, keyword: bool) -> Self::Expr;
-    fn local(&mut self, var: Var) -> Self::Expr;
-    /// Reads immutable slot `slot` from the template's defining module.
-    fn slot(&mut self, slot: u32) -> Self::Expr;
-    fn bind(&mut self, binds: Vec<(Var, Self::Expr)>, body: Self::Expr) -> Self::Expr;
-    fn branch(&mut self, test: Self::Expr, then: Self::Expr, other: Self::Expr) -> Self::Expr;
-    fn switch(&mut self, index: Self::Expr, arms: Vec<Self::Expr>, other: Self::Expr) -> Self::Expr;
-    fn guard(&mut self, var: Var, traced: bool, body: Self::Expr, handler: Self::Expr) -> Self::Expr;
-    fn prim(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
-    fn apply(&mut self, prim: Prim, args: Vec<Self::Expr>) -> Self::Expr;
-    fn call(&mut self, procedure: Self::Expr, args: Vec<Self::Expr>) -> Self::Expr;
-    /// Emits a `letrec` of local procedures `(var, params, body)` around `body`.
-    fn procedures(&mut self, procedures: Vec<(Var, Vec<Var>, Self::Expr)>, body: Self::Expr) -> Self::Expr;
-    /// Starts the body of a `lambda`, which [`Target::lambda`] ends.
-    fn enter_lambda(&mut self);
-    /// Emits a `lambda` with plain parameters `params`.
-    fn lambda(&mut self, params: Vec<Var>, body: Self::Expr) -> Self::Expr;
-    /// Returns whether `expr` is a constant that may be duplicated safely.
-    fn is_constant(&self, expr: &Self::Expr) -> bool;
-    /// Duplicates constant expression `expr`.
-    fn copy(&mut self, expr: &Self::Expr) -> Self::Expr;
-}
-
-/// Represents the substitution target for a parameter in an inlined call: either an expression directly inlined or a local variable holding the argument.
-enum Arg<E> {
-    Expr(Option<E>),
-    Var(Var),
-}
-
-/// An operand supplied to a struct accessor or constructor intrinsic: a parameter index, a module slot holding the struct type, or a constant field index.
-#[derive(Clone, Copy, Debug)]
-pub enum Operand {
-    Param(u32),
-    Slot(u32),
-    Index(u32),
-}
-
-impl Inline {
-    /// Builds an [`Inline`] template from lowered lambda `fun`, returning `(template, preserves_tracebacks)`.
-    /// Returns `None` if no clause is inlineable.
-    ///
-    /// `plain` maps inlined same-module calls back to their original calls so templates do not capture
-    /// closures or inlined traceback entries (see [`Unit::own_inline`]). `preserves_tracebacks` is `false`
-    /// if the body contained an inlined imported call with a traceback entry.
-    pub(crate) fn of_function<'id, 'gc>(
-        mc: &Mutation<'gc>,
-        tree: &L0<'id, 'gc>,
-        sites: &Sites<'gc>,
-        fun: Fun<'id>,
-        at: Option<Position<'gc>>,
-        plain: &HashMap<Id<'id>, Id<'id>>,
-        builder: Option<&ModuleBuilder<'gc>>,
-    ) -> Option<(Self, bool)> {
-        let lines = Lines {
-            mc,
-            sites,
-            source: at.map(|at| at.source),
-            traced: Cell::new(false),
-            frames: RefCell::new(Vec::new()),
-            framed: RefCell::new(HashMap::default()),
-            builder,
-            thunks: RefCell::new(Vec::new()),
-        };
-        let mut clauses = Vec::with_capacity(tree[tree[fun].clauses].len());
-        for clause in &tree[tree[fun].clauses] {
-            let params: Vec<Var> = tree[clause.params].iter().copied().chain(clause.rest).collect();
-            let (mut left, mut locals) = (MAX_INLINE, Vec::new());
-            let body = Template::of(tree, clause.body, &params, &mut locals, &mut left, &lines, plain);
-            let count = u32::try_from(tree[clause.params].len()).ok()?;
-            let locals = u32::try_from(locals.len()).ok()?;
-            clauses.push(InlineClause::new(count, clause.optional, clause.rest.is_some(), locals, body));
-        }
-        if clauses.iter().all(|clause| clause.body.is_none()) {
-            return None;
-        }
-        let mut template = Self::of_clauses(clauses).defined_at(mc, at);
-        template.frames = lines.frames.into_inner().into();
-        Some((template, !lines.traced.get()))
-    }
-
-    /// Records the file and line of `at`, which is the position of the procedure's definition.
-    fn defined_at<'gc>(mut self, mc: &Mutation<'gc>, at: Option<Position<'gc>>) -> Self {
-        self.origin = at.and_then(|at| {
-            let source = SyntaxSource::of(at.source)?;
-            let name = String::from_utf8_lossy(source.name(mc)?.bytes(mc)).into_owned();
-            Some((name.into_boxed_str(), source.location(mc, at.offset)?.line))
-        });
-        self
-    }
-
-    /// Returns the file that defines the procedure and the line where its definition starts, if known.
-    pub(crate) fn origin(&self) -> Option<(&str, u32)> {
-        self.origin.as_ref().map(|(file, line)| (&**file, *line))
-    }
-
-    /// Returns the calls that were inlined into the procedure before the template was made.
-    pub(crate) fn frames(&self) -> &[Frame] {
-        &self.frames
-    }
-
-    /// Returns whether inlined calls omit their own traceback frame (errors are attributed to the caller):
-    /// true for single-primitive wrappers over parameters/constants, or procedures whose outermost op is `Raise`.
-    pub(crate) fn is_wrapper(&self) -> bool {
-        fn simple(part: &Template) -> bool {
-            matches!(part, Template::Param(_) | Template::Immediate(_) | Template::Text(_) | Template::Symbol(_) | Template::Keyword(_) | Template::Slot(_))
-        }
-        let [InlineClause { body: Some(body), .. }] = &self.clauses[..] else { return false };
-        // An expansion of a wrapper records no inlined calls, so it would lose the frames.
-        if !self.frames.is_empty() {
-            return false;
-        }
-        match body {
-            Template::Prim(Prim::Request(Request::Raise), ..) => true,
-            Template::Prim(_, args, _) | Template::Apply(_, args, _) => args.iter().all(simple),
-            _ => false,
-        }
-    }
-
-    /// Cheap pre-check for [`Inline::is_wrapper`]: true if `fun` is a single-clause intrinsic wrapper.
-    pub(crate) fn may_wrap<'id>(tree: &L0<'id, '_>, fun: Fun<'id>) -> bool {
-        tree.single(fun).is_some_and(|clause| matches!(tree[clause.body], Node::Intrinsic(..) | Node::ApplyIntrinsic(..)))
-    }
-
-    /// Constructs an [`Inline`] template for a procedure with `params` parameters that delegates directly to `intrinsic` with `operands` (e.g. struct getters/setters/constructors).
-    pub fn of_call(intrinsic: CoreIntrinsic, params: u32, operands: &[Operand]) -> Self {
-        let body = Template::Prim(Prim::Core(intrinsic), operands.iter().map(Template::of_operand).collect(), Line::default());
-        Self::of_clauses(vec![InlineClause::new(params, 0, false, 0, Some(body))])
-    }
-
-    /// Returns the template with `clauses`.
-    fn of_clauses(clauses: Vec<InlineClause>) -> Self {
-        let mut slots = Vec::new();
-        let mut procedures = false;
-        for body in clauses.iter().filter_map(|clause| clause.body.as_ref()) {
-            body.slots(&mut slots);
-            procedures |= body.has_procedures();
-        }
-        slots.sort_unstable();
-        slots.dedup();
-        Self { clauses: clauses.into(), origin: None, frames: Box::new([]), slots: slots.into(), procedures }
-    }
-
-    /// Returns an iterator over all module slot indices referenced by the inline template.
-    pub fn slots(&self) -> impl Iterator<Item = u32> {
-        self.slots.iter().copied()
-    }
-
-    /// Returns the [`Request`] if this template is a 1-argument wrapper directly invoking it (e.g. `call/cc`).
-    pub(crate) fn request(&self) -> Option<Request> {
-        let [InlineClause { params: 1, rest: false, body: Some(Template::Prim(Prim::Request(request), args, _)), .. }] = &self.clauses[..] else { return None };
-        if matches!(args.as_slice(), [Template::Param(0)]) {
-            Some(*request)
-        } else {
-            None
-        }
-    }
-
-    /// Returns whether this template contains local `letrec` procedures (e.g. loops), which must be
-    /// unfolded before lowering so passed lambdas can be inlined into the loop (see [`Import::unfolded`]).
-    pub(crate) fn unfolds(&self) -> bool {
-        self.procedures
-    }
-
-    /// Returns the first clause matching `count` arguments.
-    fn clause(&self, count: usize) -> Option<&InlineClause> {
-        self.clauses.iter().find(|clause| clause.takes(count))
-    }
-
-    pub fn takes(&self, count: usize) -> bool {
-        self.clause(count).is_some()
-    }
-
-    /// Returns the number of nodes that the expansion of a call with `count` arguments copies.
-    pub(crate) fn size(&self, count: usize) -> usize {
-        self.clause(count).and_then(|clause| clause.body.as_ref()).map_or(0, Template::nodes)
-    }
-
-    /// Returns whether a call with `count` arguments can be inlined (matching clause has a body and
-    /// any materialized rest list fits within `MAX_REST`).
-    pub fn inlines(&self, count: usize) -> bool {
-        self.clause(count).is_some_and(|clause| clause.inlines(count))
-    }
-
-    /// Expands the matching clause for `args` via `target`; caller must ensure [`Self::inlines`] holds.
-    pub(crate) fn expand<'gc, T: Target<'gc>>(&self, target: &mut T, args: Vec<T::Expr>) -> T::Expr {
-        let clause = self.clause(args.len()).expect("a template expands only a call that it inlines");
-        clause.expand(target, args)
-    }
-}
-
-impl InlineClause {
-    fn new(params: u32, optional: u32, rest: bool, locals: u32, body: Option<Template>) -> Self {
-        let mut events = Vec::new();
-        if let Some(body) = &body {
-            body.events(&mut events);
-        }
-        let uses: Vec<u32> = events.iter().filter_map(|event| if let Event::Param(param) = *event {
-            Some(param)
-        } else {
-            None
-        }).collect();
-        let last_use = events.iter().rposition(|event| matches!(event, Event::Param(_)));
-        let first_other = events.iter().position(|event| *event == Event::Other);
-        let in_order = uses.iter().copied().eq(0..params + u32::from(rest));
-        let linear = in_order && last_use.zip(first_other).is_none_or(|(used, other)| used < other);
-        Self { params, optional, rest, locals, body, linear }
-    }
-
-    fn takes(&self, count: usize) -> bool {
-        count >= (self.params - self.optional) as usize && (self.rest || count <= self.params as usize)
-    }
-
-    /// Returns `true` if `count` matches this clause, it has a body, and any materialized rest list fits within `MAX_REST`.
-    fn inlines(&self, count: usize) -> bool {
-        let rest = count.saturating_sub(self.params as usize);
-        self.body.as_ref().is_some_and(|body| self.takes(count) && (!self.rest || rest <= MAX_REST || !body.uses_list(self.params, rest)))
-    }
-
-    /// Expands this clause for `args` via `target`, spreading or materializing excess rest arguments.
-    fn expand<'gc, T: Target<'gc>>(&self, target: &mut T, mut args: Vec<T::Expr>) -> T::Expr {
-        let body = self.body.as_ref().expect("a template expands only a clause with a body");
-        while args.len() < self.params as usize {
-            args.push(target.quote(Value::UNSUPPLIED));
-        }
-        let locals: Vec<Var> = (0..self.locals).map(|_| target.fresh()).collect();
-        let mut binds = Vec::new();
-        let mut held = Vec::with_capacity(args.len());
-        for arg in args {
-            if self.linear || target.is_constant(&arg) {
-                held.push(Arg::Expr(Some(arg)));
-            } else {
-                let var = target.fresh();
-                binds.push((var, arg));
-                held.push(Arg::Var(var));
-            }
-        }
-        let rest = held.split_off(self.params as usize);
-        let mut cx = Instance { params: held, rest: None, list: None, locals };
-        let mut inner = None;
-        if self.rest {
-            let list_uses = body.list_uses(self.params, rest.len());
-            cx.rest = Some(rest);
-            if list_uses > 0 {
-                // Construct the rest list once from individual arguments. If referenced at only a single site, instantiate it at the use site to avoid constructing unused lists on alternate code branches.
-                let mut items = Vec::new();
-                for arg in cx.rest.iter_mut().flatten() {
-                    items.push(arg.take(target));
-                }
-                let mut list = target.quote(Value::NULL);
-                for item in items.into_iter().rev() {
-                    list = target.prim(Prim::Core(CoreIntrinsic::Cons), vec![item, list]);
-                }
-                // An empty list is a constant, which is copied to each use.
-                if self.linear || list_uses == 1 || target.is_constant(&list) {
-                    cx.list = Some(Arg::Expr(Some(list)));
-                } else {
-                    let var = target.fresh();
-                    inner = Some((var, list));
-                    cx.list = Some(Arg::Var(var));
-                }
-            }
-        }
-        let mut body = body.build(target, &mut cx, self.params);
-        // Wrap the body in a `Let` binding for the rest list, located inside the scope of the rest argument temporaries.
-        if let Some(list) = inner {
-            body = target.bind(vec![list], body);
-        }
-        if binds.is_empty() {
-            body
-        } else {
-            target.bind(binds, body)
-        }
-    }
-}
-
-/// Context maintained while instantiating an inlined template.
-struct Instance<E> {
-    params: Vec<Arg<E>>,
-    rest: Option<Vec<Arg<E>>>,
-    list: Option<Arg<E>>,
-    locals: Vec<Var>,
-}
-
-impl<E> Arg<E> {
-    /// Extracts the expression for this argument: duplicates constant arguments, but yields other expressions only once.
-    fn take<'gc, T: Target<'gc, Expr = E>>(&mut self, target: &mut T) -> E {
-        match self {
-            Arg::Var(var) => target.local(*var),
-            Arg::Expr(expr) => match expr {
-                Some(constant) if target.is_constant(constant) => target.copy(constant),
-                _ => expr.take().expect("a linear template uses each argument once"),
-            },
-        }
-    }
-}
-
-
-impl Template {
-    /// Lowers `L0` node `id` into a [`Template`] within node budget `left`, returning `None` if unsupported or over budget.
-    fn of<'id, 'gc>(tree: &L0<'id, 'gc>, id: Id<'id>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Self> {
-        *left = left.checked_sub(1)?;
-        // Revert inlined same-module calls to plain calls; templates cannot capture closures or nested traceback entries.
-        if let Some(&call) = plain.get(&id) {
-            return Self::of(tree, call, params, locals, left, lines, plain);
-        }
-        // Only an operation that can raise needs its traceback entry.
-        let raises = match tree[id] {
-            Node::App(..) | Node::ApplyIntrinsic(..) | Node::Guard(..) => true,
-            Node::Intrinsic(prim, _) => !prim.is_discardable(),
-            _ => false,
-        };
-        let line = if raises {
-            lines.raising(tree.site(id))
-        } else {
-            Line { frame: 0, number: lines.of(tree.site(id)) }
-        };
-        // Non-slot primitives are module-independent and safe to inline.
-        fn closed(prim: Prim) -> bool {
-            !matches!(prim, Prim::Slot(..))
-        }
-        Some(match tree[id] {
-            Node::Ref(var) => match params.iter().position(|&param| param == var) {
-                Some(index) => Self::Param(index as u32),
-                None => Self::Local(locals.iter().position(|&local| local == var)? as u32),
-            },
-            // Module variable reference: retained for inlining only if verified to be immutable.
-            Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), _) => Self::Slot(slot),
-            Node::App(function, args) if tree[args].is_empty() && let Some(body) = Self::thunk_body(tree, function, lines) => {
-                return Self::of(tree, body, params, locals, left, lines, plain);
-            }
-            Node::App(function, args) => {
-                let mut parts = Vec::with_capacity(tree[args].len() + 1);
-                parts.push(Self::of(tree, function, params, locals, left, lines, plain)?);
-                for &arg in &tree[args] {
-                    parts.push(Self::of(tree, arg, params, locals, left, lines, plain)?);
-                }
-                Self::Call(parts, line)
-            }
-            Node::Quote(value) => match value.immediate() {
-                Some(immediate) => Self::Immediate(immediate),
-                None => match Strings::new(lines.mc).string(value) {
-                    Some(text) => {
-                        let text: String = chars(&Strings::new(lines.mc), text).take(MAX_TEXT + 1).collect();
-                        if text.chars().count() > MAX_TEXT {
-                            return None;
-                        }
-                        Self::Text(text.into())
-                    }
-                    None if let Some(symbol) = Symbol::of(value) => Self::Symbol(Self::name(lines.mc, symbol)?),
-                    None if let Some(keyword) = Keyword::of(value) => Self::Keyword(Self::name(lines.mc, keyword.symbol(lines.mc))?),
-                    None => Self::Slot(lines.builder?.constant_slot(value)?),
-                },
-            },
-            Node::If(test, consequent, other) => {
-                let (test, consequent) = (Self::of(tree, test, params, locals, left, lines, plain)?, Self::of(tree, consequent, params, locals, left, lines, plain)?);
-                Self::If(Box::new([test, consequent, Self::of(tree, other, params, locals, left, lines, plain)?]))
-            }
-            Node::Switch(index, arms, other) => {
-                let mut parts = Vec::with_capacity(tree[arms].len() + 2);
-                parts.push(Self::of(tree, index, params, locals, left, lines, plain)?);
-                for &arm in &tree[arms] {
-                    parts.push(Self::of(tree, arm, params, locals, left, lines, plain)?);
-                }
-                parts.push(Self::of(tree, other, params, locals, left, lines, plain)?);
-                Self::Switch(parts)
-            }
-            Node::Guard(raised, traced, body, handler) => {
-                let body = Self::of(tree, body, params, locals, left, lines, plain)?;
-                let local = u32::try_from(locals.len()).ok()?;
-                locals.push(raised);
-                Self::Guard(local, traced, Box::new([body, Self::of(tree, handler, params, locals, left, lines, plain)?]))
-            }
-            Node::Intrinsic(prim, args) if closed(prim) => Self::Prim(prim, Self::of_all(tree, args, params, locals, left, lines, plain)?, line),
-            Node::ApplyIntrinsic(prim, args) if closed(prim) => Self::Apply(prim, Self::of_all(tree, args, params, locals, left, lines, plain)?, line),
-            Node::Let(binds, body) => {
-                let mut values = Vec::with_capacity(tree[binds].len());
-                let mut bound = Vec::with_capacity(tree[binds].len());
-                for &(var, value) in &tree[binds] {
-                    match Self::thunk(tree, var, value, body, *left) {
-                        Some(Thunk::Unused) => continue,
-                        Some(Thunk::Once(thunk)) => {
-                            lines.thunks.borrow_mut().push((var, thunk));
-                            continue;
-                        }
-                        None => {}
-                    }
-                    values.push(Self::of(tree, value, params, locals, left, lines, plain)?);
-                    bound.push(var);
-                }
-                let body = if values.is_empty() {
-                    return Self::of(tree, body, params, locals, left, lines, plain);
-                } else {
-                    body
-                };
-                let first = u32::try_from(locals.len()).ok()?;
-                locals.extend(bound);
-                Self::Let(first, values, Box::new(Self::of(tree, body, params, locals, left, lines, plain)?))
-            }
-            Node::Letrec(binds, body) => {
-                let first = u32::try_from(locals.len()).ok()?;
-                locals.extend(tree[binds].iter().map(|&(var, _)| var));
-                let mut procedures = Vec::with_capacity(tree[binds].len());
-                for &(_, init) in &tree[binds] {
-                    *left = left.checked_sub(1)?;
-                    let Node::Lambda(fun) = tree[init] else { return None };
-                    let function = tree.single(fun)?;
-                    if function.optional != 0 || function.rest.is_some() {
-                        return None;
-                    }
-                    let first = u32::try_from(locals.len()).ok()?;
-                    locals.extend(tree[function.params].iter().copied());
-                    let count = u32::try_from(tree[function.params].len()).ok()?;
-                    let body = Self::of(tree, function.body, params, locals, left, lines, plain)?;
-                    procedures.push(Self::Procedure(first, count, Box::new(body)));
-                }
-                let body = Self::of(tree, body, params, locals, left, lines, plain)?;
-                let bound = first..first + procedures.len() as u32;
-                if !procedures.iter().chain([&body]).all(|part| part.only_calls(&bound)) {
-                    return None;
-                }
-                Self::Letrec(first, procedures, Box::new(body))
-            }
-            Node::Lambda(fun) => {
-                let function = tree.single(fun)?;
-                if function.optional != 0 || function.rest.is_some() {
-                    return None;
-                }
-                let first = u32::try_from(locals.len()).ok()?;
-                locals.extend(tree[function.params].iter().copied());
-                let count = u32::try_from(tree[function.params].len()).ok()?;
-                Self::Lambda(first, count, Box::new(Self::of(tree, function.body, params, locals, left, lines, plain)?))
-            }
-            _ => return None,
-        })
-    }
-
-    /// Checks if `value` is a zero-argument local thunk (such as a `match` failure continuation) that
-    /// can be eliminated: either unused (`Thunk::Unused`) or called once without mutation (`Thunk::Once`).
-    /// Bails out after scanning `left` nodes to respect the template size budget.
-    fn thunk<'id>(tree: &L0<'id, '_>, var: Var, value: Id<'id>, body: Id<'id>, left: usize) -> Option<Thunk<'id>> {
-        let Node::Lambda(fun) = tree[value] else { return None };
-        let function = tree.single(fun)?;
-        if !tree[function.params].is_empty() || function.rest.is_some() {
-            return None;
-        }
-        let (mut uses, mut calls) = (0, 0);
-        for (seen, id) in tree.deep(body).enumerate() {
-            if seen > left {
-                return None;
-            }
-            match tree[id] {
-                Node::Ref(used) if used == var => uses += 1,
-                Node::Set(assigned, _) if assigned == var => return None,
-                Node::App(callee, args) if tree[args].is_empty() && matches!(tree[callee], Node::Ref(called) if called == var) => calls += 1,
-                _ => {}
-            }
-        }
-        match (uses, calls) {
-            (0, _) => Some(Thunk::Unused),
-            (1, 1) => Some(Thunk::Once(function.body)),
-            _ => None,
-        }
-    }
-
-    /// Returns the body of a single-use thunk recorded by [`Template::thunk`] if `function` references it.
-    fn thunk_body<'id>(tree: &L0<'id, '_>, function: Id<'id>, lines: &Lines<'_, 'id, '_>) -> Option<Id<'id>> {
-        let Node::Ref(var) = tree[function] else { return None };
-        lines.thunks.borrow().iter().find(|&&(thunk, _)| thunk == var).map(|&(_, body)| body)
-    }
-
-    /// Returns the name of `symbol`, or `None` if it exceeds [`MAX_TEXT`] characters.
-    fn name<'gc>(mc: &Mutation<'gc>, symbol: Symbol<'gc>) -> Option<Box<str>> {
-        let name: String = chars(&Strings::new(mc), symbol.name(mc)).take(MAX_TEXT + 1).collect();
-        if name.chars().count() > MAX_TEXT {
-            return None;
-        }
-        Some(name.into())
-    }
-
-    /// Lowers each node in `ids` via [`Template::of`], returning `None` if any fails.
-    fn of_all<'id, 'gc>(tree: &L0<'id, 'gc>, ids: Span<'id, Id<'id>>, params: &[Var], locals: &mut Vec<Var>, left: &mut usize, lines: &Lines<'_, 'id, 'gc>, plain: &HashMap<Id<'id>, Id<'id>>) -> Option<Vec<Self>> {
-        let mut parts = Vec::with_capacity(tree[ids].len());
-        for &id in &tree[ids] {
-            parts.push(Self::of(tree, id, params, locals, left, lines, plain)?);
-        }
-        Some(parts)
-    }
-
-    /// Records the sequence of parameter references and effectful operations performed by the template. Conditional branches are marked as non-linear operations following the test expression.
-    fn events(&self, out: &mut Vec<Event>) {
-        match self {
-            Self::Param(param) => out.push(Event::Param(*param)),
-            Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) | Self::Slot(_) => {}
-            Self::Let(_, values, body) => {
-                for value in values {
-                    value.events(out);
-                }
-                body.events(out);
-            }
-            // A procedure runs when it is called, any number of times.
-            Self::Letrec(_, procedures, body) => {
-                out.push(Event::Other);
-                for procedure in procedures {
-                    procedure.events(out);
-                }
-                body.events(out);
-            }
-            Self::Procedure(_, _, body) => body.events(out),
-            // The body runs when the closure is called, if ever. So an argument that it uses is bound to a variable first.
-            Self::Lambda(_, _, body) => {
-                out.push(Event::Other);
-                body.events(out);
-            }
-            // Prevent substituting an argument into a guard body where the guard could catch a raise from it.
-            Self::Guard(_, _, parts) => {
-                out.push(Event::Other);
-                for part in &**parts {
-                    part.events(out);
-                }
-            }
-            Self::If(parts) => {
-                parts[0].events(out);
-                // Mark subsequent uses as non-linear because branch evaluation is conditional.
-                out.push(Event::Other);
-                for branch in &parts[1..] {
-                    branch.events(out);
-                }
-            }
-            Self::Switch(parts) => {
-                parts[0].events(out);
-                out.push(Event::Other);
-                for arm in &parts[1..] {
-                    arm.events(out);
-                }
-            }
-            Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => {
-                for arg in args {
-                    arg.events(out);
-                }
-                out.push(Event::Other);
-            }
-        }
-    }
-
-    /// Returns whether the template holds a [`Template::Letrec`].
-    fn has_procedures(&self) -> bool {
-        match self {
-            Self::Letrec(..) => true,
-            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) | Self::Slot(_) => false,
-            Self::Let(_, values, body) => values.iter().chain([&**body]).any(Self::has_procedures),
-            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.has_procedures(),
-            Self::If(parts) => parts.iter().any(Self::has_procedures),
-            Self::Switch(parts) => parts.iter().any(Self::has_procedures),
-            Self::Guard(_, _, parts) => parts.iter().any(Self::has_procedures),
-            Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => args.iter().any(Self::has_procedures),
-        }
-    }
-
-    /// Returns `true` if every reference to locals in `bound` appears in callee position.
-    fn only_calls(&self, bound: &std::ops::Range<u32>) -> bool {
-        match self {
-            Self::Local(local) => !bound.contains(local),
-            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Slot(_) => true,
-            Self::Let(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
-            Self::Letrec(_, values, body) => values.iter().chain([&**body]).all(|part| part.only_calls(bound)),
-            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.only_calls(bound),
-            Self::If(parts) => parts.iter().all(|part| part.only_calls(bound)),
-            Self::Switch(parts) => parts.iter().all(|part| part.only_calls(bound)),
-            Self::Guard(_, _, parts) => parts.iter().all(|part| part.only_calls(bound)),
-            Self::Call(parts, _) => {
-                let (procedure, args) = parts.split_first().expect("a call has a procedure");
-                (matches!(procedure, Self::Local(local) if bound.contains(local)) || procedure.only_calls(bound)) && args.iter().all(|arg| arg.only_calls(bound))
-            }
-            Self::Prim(_, args, _) | Self::Apply(_, args, _) => args.iter().all(|arg| arg.only_calls(bound)),
-        }
-    }
-
-    /// Returns the number of nodes of the template.
-    fn nodes(&self) -> usize {
-        fn of(parts: &[Template]) -> usize {
-            parts.iter().map(Template::nodes).sum::<usize>()
-        }
-        1 + match self {
-            Self::Param(_) | Self::Local(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Slot(_) => 0,
-            Self::Let(_, values, body) | Self::Letrec(_, values, body) => of(values) + body.nodes(),
-            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.nodes(),
-            Self::If(parts) => of(&parts[..]),
-            Self::Guard(_, _, parts) => of(&parts[..]),
-            Self::Switch(parts) | Self::Prim(_, parts, _) | Self::Apply(_, parts, _) | Self::Call(parts, _) => of(parts),
-        }
-    }
-
-    /// Appends all module slot indices referenced by this template to `out`.
-    fn slots(&self, out: &mut Vec<u32>) {
-        match self {
-            Self::Slot(slot) => out.push(*slot),
-            Self::Param(_) | Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) => {}
-            Self::Let(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
-            Self::Letrec(_, values, body) => values.iter().chain([&**body]).for_each(|part| part.slots(out)),
-            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.slots(out),
-            Self::If(parts) => parts.iter().for_each(|part| part.slots(out)),
-            Self::Switch(parts) => parts.iter().for_each(|part| part.slots(out)),
-            Self::Guard(_, _, parts) => parts.iter().for_each(|part| part.slots(out)),
-            Self::Prim(_, args, _) | Self::Apply(_, args, _) | Self::Call(args, _) => args.iter().for_each(|arg| arg.slots(out)),
-        }
-    }
-
-    /// Determines whether a call with `count` excess arguments uses the rest parameter as a materialized list rather than spreading it into an `apply` primitive.
-    fn uses_list(&self, rest: u32, count: usize) -> bool {
-        self.list_uses(rest, count) > 0
-    }
-
-    /// Counts the number of occurrences where the rest parameter `rest` is used as a materialized list when called with `count` excess arguments.
-    fn list_uses(&self, rest: u32, count: usize) -> usize {
-        fn of(parts: &[Template], rest: u32, count: usize) -> usize {
-            parts.iter().map(|part| part.list_uses(rest, count)).sum::<usize>()
-        }
-        match self {
-            Self::Param(param) => usize::from(*param == rest),
-            Self::Immediate(_) | Self::Text(_) | Self::Symbol(_) | Self::Keyword(_) | Self::Local(_) | Self::Slot(_) => 0,
-            Self::Let(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
-            Self::Letrec(_, values, body) => of(values, rest, count) + body.list_uses(rest, count),
-            Self::Procedure(_, _, body) | Self::Lambda(_, _, body) => body.list_uses(rest, count),
-            Self::If(parts) => of(&parts[..], rest, count),
-            Self::Switch(parts) => of(parts, rest, count),
-            Self::Guard(_, _, parts) => of(&parts[..], rest, count),
-            Self::Prim(_, args, _) | Self::Call(args, _) => of(args, rest, count),
-            Self::Apply(prim, args, _) => match args.split_last() {
-                Some((Self::Param(param), fixed)) if *param == rest => usize::from(!prim.takes(fixed.len() + count)) + of(fixed, rest, count),
-                _ => of(args, rest, count),
-            },
-        }
-    }
-
-    /// Instantiates this template via `target` with argument context `cx` (`rest` is the rest-parameter index).
-    fn build<'gc, T: Target<'gc>>(&self, target: &mut T, cx: &mut Instance<T::Expr>, rest: u32) -> T::Expr {
-        match self {
-            Self::Param(param) if *param == rest && cx.rest.is_some() => cx.list.as_mut().expect("the rest's list is made when it's used").take(target),
-            Self::Param(param) => cx.params[*param as usize].take(target),
-            Self::Immediate(value) => target.quote(value.value()),
-            Self::Text(text) => target.text(text),
-            Self::Symbol(name) => target.symbol(name, false),
-            Self::Keyword(name) => target.symbol(name, true),
-            Self::Slot(slot) => target.slot(*slot),
-            Self::Local(local) => target.local(cx.locals[*local as usize]),
-            Self::Let(first, values, body) => {
-                let mut binds = Vec::with_capacity(values.len());
-                for (value, local) in values.iter().zip(*first..) {
-                    binds.push((cx.locals[local as usize], value.build(target, cx, rest)));
-                }
-                let body = body.build(target, cx, rest);
-                target.bind(binds, body)
-            }
-            Self::Letrec(first, procedures, body) => {
-                let mut built = Vec::with_capacity(procedures.len());
-                for (procedure, local) in procedures.iter().zip(*first..) {
-                    let Self::Procedure(first_param, count, procedure) = procedure else { unreachable!("a letrec of a template binds procedures") };
-                    let params = (*first_param..first_param + count).map(|param| cx.locals[param as usize]).collect();
-                    built.push((cx.locals[local as usize], params, procedure.build(target, cx, rest)));
-                }
-                let body = body.build(target, cx, rest);
-                target.procedures(built, body)
-            }
-            Self::Procedure(..) => unreachable!("a procedure of a template is built by its letrec"),
-            Self::Lambda(first, count, body) => {
-                let params = (*first..first + count).map(|param| cx.locals[param as usize]).collect();
-                target.enter_lambda();
-                let body = body.build(target, cx, rest);
-                target.lambda(params, body)
-            }
-            Self::Guard(local, traced, parts) => {
-                let [body, handler] = &**parts;
-                let (body, handler) = (body.build(target, cx, rest), handler.build(target, cx, rest));
-                target.guard(cx.locals[*local as usize], *traced, body, handler)
-            }
-            Self::If(parts) => {
-                let [test, consequent, other] = &**parts;
-                let (test, consequent, other) = (test.build(target, cx, rest), consequent.build(target, cx, rest), other.build(target, cx, rest));
-                target.branch(test, consequent, other)
-            }
-            Self::Switch(parts) => {
-                let mut built: Vec<T::Expr> = parts.iter().map(|part| part.build(target, cx, rest)).collect();
-                let other = built.pop().expect("a switch has a default");
-                let arms = built.split_off(1);
-                let index = built.pop().expect("a switch has an index");
-                target.switch(index, arms, other)
-            }
-            Self::Prim(prim, args, line) => {
-                let args = args.iter().map(|arg| arg.build(target, cx, rest)).collect();
-                target.line(*line);
-                target.prim(*prim, args)
-            }
-            Self::Call(parts, line) => {
-                let mut built: Vec<T::Expr> = parts.iter().map(|part| part.build(target, cx, rest)).collect();
-                let args = built.split_off(1);
-                let procedure = built.pop().expect("a call has a procedure");
-                target.line(*line);
-                target.call(procedure, args)
-            }
-            Self::Apply(prim, args, line) => match args.split_last() {
-                Some((Self::Param(param), fixed)) if *param == rest && cx.rest.is_some() => {
-                    let count = cx.rest.as_ref().map_or(0, |extras| extras.len());
-                    let mut all: Vec<T::Expr> = fixed.iter().map(|arg| arg.build(target, cx, rest)).collect();
-                    if prim.takes(all.len() + count) {
-                        for arg in cx.rest.iter_mut().flatten() {
-                            all.push(arg.take(target));
-                        }
-                        target.line(*line);
-                        target.prim(*prim, all)
-                    } else {
-                        all.push(cx.list.as_mut().expect("the rest's list is made when it's used").take(target));
-                        target.line(*line);
-                        target.apply(*prim, all)
-                    }
-                }
-                _ => {
-                    let args = args.iter().map(|arg| arg.build(target, cx, rest)).collect();
-                    target.line(*line);
-                    target.apply(*prim, args)
-                }
-            },
-        }
     }
 }
 
@@ -1782,11 +824,6 @@ pub struct Unit<'b, 'gc> {
 }
 
 impl<'b, 'gc> Unit<'b, 'gc> {
-    /// Returns the enclosing [`ModuleBuilder`].
-    pub(crate) fn builder(&self) -> &'b ModuleBuilder<'gc> {
-        self.builder
-    }
-
     /// Returns the intrinsic groups of the machine that runs the module.
     pub fn groups(&self) -> Groups {
         self.builder.callable().groups
@@ -1805,6 +842,12 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         Some((core, self.builder.place(core, self.form, self.defining), shape))
     }
 
+    /// Returns the name of module variable `slot`, if the module records one.
+    pub fn slot_name(&self, mc: &Mutation<'gc>, slot: u32) -> Option<Value<'gc>> {
+        let names = AnyVector::of(self.builder.module?.names(mc))?;
+        names.get(mc, slot as usize)
+    }
+
     /// Returns the symbol name of local variable `var`, if named.
     pub(crate) fn local_name(&self, var: Var) -> Option<Value<'gc>> {
         self.builder.locals.name(var)
@@ -1816,12 +859,12 @@ impl<'b, 'gc> Unit<'b, 'gc> {
     }
 
     /// Returns the compile-time constant for `slot` if initialized before this form (e.g. a struct type or unit variant).
-    pub(crate) fn constant(&self, slot: u32) -> Option<Value<'gc>> {
+    pub fn constant(&self, slot: u32) -> Option<Value<'gc>> {
         self.builder.constant(slot, self.form)
     }
 
     /// Returns the [`Place`] for accessing `slot` in this form (unchecked if already defined).
-    pub(crate) fn place(&self, slot: u32) -> Place {
+    pub fn place(&self, slot: u32) -> Place {
         self.builder.place(slot, self.form, self.defining)
     }
 
@@ -1843,23 +886,33 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         }
     }
 
-    /// Returns `(template, guard_closure)` for inlining a same-module call to `slot` with `args` arguments.
+    /// Returns the template of the module's procedure in variable `slot` for a call with `args` arguments.
     ///
-    /// Returns `None` if `slot` is mutated, not yet defined, lacks a traceback-complete template (see
-    /// [`Inline::of_function`]), or cannot be guarded. `guard_closure` is `None` once all module
-    /// assignments are settled, and `Some(closure)` otherwise so the inlined call can verify identity.
-    pub(crate) fn own_inline(&self, slot: u32, args: usize) -> Option<(&Inline, Option<Value<'gc>>)> {
+    /// Returns `None` if the variable is assigned or not yet defined, or if its template loses traceback entries. See [`Own`].
+    pub fn own_template(&self, slot: u32, args: usize) -> Option<Own<'_, 'gc>> {
         let builder = self.builder;
         if builder.assigned.contains(&slot) || builder.defined_by.get(slot as usize).is_none_or(|&form| form >= self.form) {
             return None;
         }
-        let closure = builder.own_inlines.get(&slot)?;
-        let inline = builder.inlines.get(&slot).filter(|inline| inline.inlines(args) && !inline.unfolds())?;
+        let &procedure = builder.own_inlines.get(&slot)?;
+        let inline = builder.inlines.get(&slot).filter(|inline| inline.takes(args))?;
         // A variable that no program can assign holds the procedure that the template was made from.
-        if builder.settled || builder.struct_slots.contains(&slot) {
-            return Some((inline, None));
+        let guarded = !builder.settled && !builder.struct_slots.contains(&slot);
+        if guarded && procedure.is_none() {
+            return None;
         }
-        Some((inline, Some((*closure)?)))
+        Some(Own { inline, procedure, guarded })
+    }
+
+    /// Returns the procedure that the template of variable `slot` was made from, if it was made at compile time.
+    pub fn own_procedure(&self, slot: u32) -> Option<Value<'gc>> {
+        self.builder.own_inlines.get(&slot).copied().flatten()
+    }
+
+    /// Returns whether `value` is a procedure that a template of the module was made from. Only a guarded integration compares a
+    /// procedure with one (see [`Own::guarded`]).
+    pub fn is_own_procedure(&self, value: Value<'gc>) -> bool {
+        self.builder.own_inlines.values().any(|&procedure| procedure == Some(value))
     }
 
     /// Records that the form assigns variable `slot`. Returns `false` if the variable is immutable.
@@ -1872,12 +925,12 @@ impl<'b, 'gc> Unit<'b, 'gc> {
     }
 
     /// Returns the variables whose procedures get templates, if the form stores a lambda in them.
-    pub(crate) fn templates(&self) -> &[u32] {
+    pub fn templates(&self) -> &[u32] {
         &self.templates
     }
 
     /// Returns the inline expansion for struct procedure `slot` if it accepts `args` arguments.
-    pub(crate) fn struct_call(&self, slot: u32, args: usize) -> Option<Call<'gc>> {
+    pub fn struct_call(&self, slot: u32, args: usize) -> Option<Call<'gc>> {
         self.builder.struct_call(slot, self.form).filter(|call| call.takes(args))
     }
 }
@@ -1979,19 +1032,28 @@ pub struct ModuleBuilder<'gc> {
     settled: bool,
     /// Slots defined as frozen constant tables (see [`FrozenTable`]).
     frozen_tables: HashMap<u32, FrozenTable<'gc>>,
-    /// Same-module inlineable procedure slots mapped to their known closure value, if any (see [`Unit::own_inline`]).
+    /// Same-module inlineable procedure slots mapped to their known closure value, if any (see [`Unit::own_template`]).
     own_inlines: HashMap<u32, Option<Value<'gc>>>,
     /// The variables whose procedures the next form compiled with [`ModuleBuilder::compile`] gives templates, besides the one that
     /// a definition defines. See [`ModuleBuilder::template_for`].
     pending_templates: Vec<u32>,
 }
 
-/// Inline metadata collected when compiling a procedure definition (see [`Unit::own_inline`]).
+/// The template of a procedure of the module, for a call (see [`Unit::own_template`]).
+pub struct Own<'u, 'gc> {
+    pub inline: &'u Inline,
+    /// The procedure that the template was made from, if it was made at compile time. Its code holds the template's constants.
+    pub procedure: Option<Value<'gc>>,
+    /// Whether a program can still assign the variable. An integrated call then runs only if the variable holds `procedure`.
+    pub guarded: bool,
+}
+
+/// Inline metadata collected when compiling a procedure definition (see [`Unit::own_template`]).
 pub(crate) struct Defined<'gc> {
     /// The variable that the procedure is stored in.
     pub(crate) slot: u32,
     pub(crate) inline: Inline,
-    /// True if `inline` preserves all traceback entries of the procedure body (see [`Inline::of_function`]).
+    /// True if `inline` preserves all traceback entries of the procedure body.
     pub(crate) whole: bool,
     /// Pre-built closure stored in the variable, if constructed at compile time.
     pub(crate) closure: Option<Value<'gc>>,
@@ -2814,6 +1876,11 @@ impl<'gc> ModuleBuilder<'gc> {
         let mut todo: Vec<u32> = Vec::new();
         for export in exports.values().chain(hidden.values().map(|(_, export)| export)) {
             todo.extend(export.inline.iter().flat_map(Inline::slots));
+        }
+        // A subtype in another module calls the field predicates of its supertype. The constructor's template may not read them,
+        // since the calls in it are inlined.
+        for def in self.structs.values() {
+            todo.extend(def.fields.iter().filter_map(|field| field.holder));
         }
         let mut named = HashMap::default();
         let mut seen = HashSet::default();

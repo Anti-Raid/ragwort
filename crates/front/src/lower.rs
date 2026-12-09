@@ -42,7 +42,7 @@
 //!     =>   (+ 1 (let ((j (lambda (x) rest'))) (if c 5 (j 1))))
 //! ```
 //!
-//! Calls to `call/cc` remain calls here; [`escapes`](crate::auxopts::escapes) converts non-escaping
+//! Calls to `call/cc` remain calls here; the compiler's `escapes` pass converts non-escaping
 //! ones into blocks later.
 //!
 //! # Guards
@@ -62,7 +62,7 @@ use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_types::vector::AnyVector;
 
 use crate::hash::{HashMap, HashSet};
-use crate::ir::l0::{self, Call, Clause, Fun, Id, L0, Node};
+use crate::ir::l0::{self, Call, Clause, Id, L0, Node};
 use crate::ir::{Origins, Supply};
 use crate::module::{Binding, Import, Unit};
 use crate::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Var};
@@ -222,26 +222,6 @@ pub(crate) fn lower<'id, 'gc>(
     }
     let supply = Supply { next_var: pass.max_var, next_lambda: pass.max_lambda };
     Ok((vals.pop().expect("the root's lowered"), supply, pass.calls, pass.imported))
-}
-
-/// Returns the lambda that `root` stores into module variable `slot`, if it stores one. The store is `root` or in the `let`s that
-/// `root` starts with, as a keyword procedure stores its core lambda and a struct form stores its procedures.
-pub(crate) fn defined<'id>(tree: &L0<'id, '_>, root: Id<'id>, slot: u32) -> Option<Fun<'id>> {
-    let mut todo = vec![root];
-    while let Some(id) = todo.pop() {
-        match tree[id] {
-            Node::Let(binds, body) => {
-                todo.push(body);
-                todo.extend(tree[binds].iter().map(|&(_, value)| value));
-            }
-            Node::Intrinsic(Prim::Slot(SlotOp::Store, stored), value) if stored == slot => {
-                let Node::Lambda(fun) = tree[*tree[value].first()?] else { return None };
-                return Some(fun);
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// A deferred lowering task: an unlowered AST expression, a lexical scope boundary, or an

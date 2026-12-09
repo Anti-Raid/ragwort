@@ -300,7 +300,8 @@ fn a_checked_constructor_call_tests_its_fields_in_place() {
     let ops = closure_ops(&mut arena, "checked", text);
     let call = ops.lines().last().unwrap();
     assert_eq!((count(call, "Call"), count(call, "StructFieldCheck"), count(call, "MakeStruct")), (0, 0, 1), "{call}");
-    // The calls in one expansion copy at most as much as one template holds. Past that, a predicate is called.
+    // A template holds a limited number of nodes. A constructor whose inlined predicates do not fit has no template, so a call of it
+    // stays a call.
     let text = "(struct item ([id (or/c string? (and/c integer? positive?))]
                               [size (lambda (v) (let ((limit 100)) (and (integer? v) (< v limit))))]
                               [tag (not/c (or/c string? null?))]
@@ -308,7 +309,7 @@ fn a_checked_constructor_call_tests_its_fields_in_place() {
                 (define (f a b c d) (item a b c d))";
     let ops = closure_ops(&mut arena, "large", text);
     let call = ops.lines().last().unwrap();
-    assert_eq!((count(call, "Call"), count(call, "MakeStruct")), (1, 1), "{call}");
+    assert_eq!((count(call, "TailCall"), count(call, "MakeStruct")), (1, 0), "{call}");
     // An assignment `(set! q.y v)` is one instruction. On a struct whose type the compiler knows, it is a plain write.
     let text = "(struct point (x (y #:mutable))) (define (f q v) (set! q.y v)) (define (g v) (let ((p (point 1 2))) (set! p.y v) p))";
     let ops = closure_ops(&mut arena, "assigned", text);
@@ -636,7 +637,7 @@ fn a_type_test_that_the_kinds_decide_is_compiled_away() {
     // The other arguments of a call may run before `(car x)`, so they learn nothing from it. A guard's handler may run after
     // part of the body, so it learns nothing from the body either.
     let unknown = "(provide a b)
-                   (define (a x) (list (car x) (pair? x)))
+                   (define (a x) (cons (car x) (pair? x)))
                    (define (b x) (guard (e (#t (pair? x))) (car x) (pair? x)))";
     let ops = closure_ops(&mut arena, "unknown", unknown);
     assert_eq!(count(&ops, "IsPair"), 2, "{ops}");
@@ -1456,15 +1457,16 @@ fn struct_code_is_optimized() {
     assert!(loads(&ops) == 2, "{ops}");
 
     // Two loads of a captured variable yield the same struct. So an immutable field of the struct
-    // is read once, and a load that is left without a use is removed.
+    // is read once, and a load that is left without a use is removed. `make` is inlined, so the struct comes from a vector, which
+    // hides its fields.
     fn captured(ops: &str) -> usize {
         count(ops, "LoadUpvalue")
     }
-    let ops = ops_of(&mut arena, &mut users, "(define (make p) (lambda () (* (point-x p) (point-x p)))) (define g (make (point 1 2)))");
+    let ops = ops_of(&mut arena, &mut users, "(define (make p) (lambda () (* (point-x p) (point-x p)))) (define g (make (vector-ref (vector (point 1 2)) 0)))");
     assert!(captured(&ops) == 1 && checked(&ops) + unchecked(&ops) == 1, "{ops}");
-    let ops = ops_of(&mut arena, &mut users, "(define (make p h) (lambda () (let ((a (point-x p))) (h) (+ a (point-x p))))) (define g (make (point 1 2) list))");
+    let ops = ops_of(&mut arena, &mut users, "(define (make p h) (lambda () (let ((a (point-x p))) (h) (+ a (point-x p))))) (define g (make (vector-ref (vector (point 1 2)) 0) (vector-ref (vector list) 0)))");
     assert!(captured(&ops) == 2 && checked(&ops) + unchecked(&ops) == 1, "{ops}");
-    let ops = ops_of(&mut arena, &mut users, "(define (make c) (lambda () (+ (cell-v c) (cell-v c)))) (define g (make (cell 1)))");
+    let ops = ops_of(&mut arena, &mut users, "(define (make c) (lambda () (+ (cell-v c) (cell-v c)))) (define g (make (vector-ref (vector (cell 1)) 0)))");
     assert!(captured(&ops) == 2 && checked(&ops) == 1 && unchecked(&ops) == 1, "{ops}");
     let ops = ops_of(&mut arena, &mut users, "(define origin (point 1 2)) (define (f h) (let ((a (point-x origin))) (h) (+ a (point-y origin))))");
     assert!(checked(&ops) == 2 && unchecked(&ops) == 0, "{ops}");

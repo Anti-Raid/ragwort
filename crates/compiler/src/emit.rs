@@ -27,10 +27,20 @@ use crate::ir::Origins;
 use crate::l5::{self, Block, Captured, Code, Function, Program, Val};
 use crate::l6::{self, End, Inst, Kind, Limit, On, Single};
 use crate::select;
+use crate::template::Snapshot;
 use crate::{CompileError, Prim, SlotOp};
 
-pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, program: &Program<'_, 'gc>, names: &Origins<'gc>) -> Result<Emitted<'gc>, CompileError> {
+/// Writes the code of `program`. The constants of the templates in `snapshots` join the constant pool, and their indices fill in the
+/// templates' pools.
+pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, program: &Program<'_, 'gc>, names: &Origins<'gc>, snapshots: &mut [Snapshot<'gc>]) -> Result<Emitted<'gc>, CompileError> {
     let mut module = Module { pool: Pool::new(mc, owner, names) };
+    for snapshot in snapshots {
+        let mut pool = Vec::with_capacity(snapshot.constants.len());
+        for &constant in &snapshot.constants {
+            pool.push(module.pool.constant(constant)?);
+        }
+        snapshot.inline.pool = pool.into();
+    }
     let root = u32::try_from(program.functions.len() - 1).map_err(|_| CompileError::TooManyConstants)?;
     let code = module.function(program, root, &[])?;
     // Only the top level's stores are kept. The stores of the functions inside it are recorded as they are emitted below.
@@ -524,8 +534,9 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             }
             Single::Slot(op, slot) => self.slot(dst, op, slot, args)?,
             // A `values` whose result nothing reads has only run its arguments: it is a statement, or the value of a variable that
-            // is never read. Emitted, it would fail unless it had one argument. A spread one is emitted: it checks its list.
+            // is never read. Emitted, it would fail unless it had one argument. A spread one still checks its list, as `void` does.
             Single::Prim { prim: Prim::Core(CoreIntrinsic::Values), spread: false } if !self.used(dst) => {}
+            Single::Prim { prim: Prim::Core(CoreIntrinsic::Values), spread: true } if !self.used(dst) => self.prim(dst, Prim::Core(CoreIntrinsic::Void), args, true, base)?,
             Single::Prim { prim, spread } => self.prim(dst, prim, args, spread, base)?,
             Single::Call => {
                 let callee = inst.head.expect("a call has a procedure");

@@ -2266,12 +2266,13 @@ fn one_shot_continuations_work_once() {
                     (let ([v (guard (e (#t 'caught)) (call/1cc (lambda (k) (set! saved k) (raise 'boom))))])
                       (if (eq? v 'caught) (saved 'again) v)))";
     assert_eq!(eval(caught), "again");
-    // A continuation captured by `call/cc` holds the frames too. Then the one-shot continuation can be used again.
+    // A continuation captured by `call/cc` holds the frames too. Then the one-shot continuation can be used again. The program reads
+    // `full`, since a `call/cc` whose continuation is never used becomes a jump.
     let promoted = "(let ([n 0] [one #f] [full #f])
                       (let ([v (call/1cc (lambda (k) (call/cc (lambda (c) (set! one k) (set! full c) 0))))])
                         (set! n (+ n 1))
-                        (if (< n 3) (one n) (list v n))))";
-    assert_eq!(eval(promoted), "(2 3)");
+                        (if (< n 3) (one n) (list v n (procedure? full)))))";
+    assert_eq!(eval(promoted), "(2 3 #t)");
     // A generator: each continuation is used once, to go back into frames that an escape left.
     let generator = "(define (make-gen items)
                        (define return #f)
@@ -4219,25 +4220,27 @@ fn inlined_procedures_keep_their_place_in_a_trace() {
     assert_eq!(traced(format!("{small}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((first #f 2) (outer #f 3) (#f #f 6))".into())));
     let nested = "(define (outer x)\n  (define (a y)\n    (define (b z)\n      (car z))\n    (+ 1 (b y)))\n  (+ 1 (a x)))";
     assert_eq!(traced(format!("{nested}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((b #f 4) (a #f 5) (outer #f 6) (#f #f 8))".into())));
-    // A loop runs in its procedure's frame and reports that procedure, at the line that failed.
+    // A loop runs in its procedure's frame and reports that procedure. `outer` is inlined, and this text has no file name, so the
+    // entry has the line of the call.
     let looped = "(define (outer x)\n  (let loop ([i 0])\n    (if (< i 2)\n        (loop (+ i 1))\n        (car x))))";
-    assert_eq!(traced(format!("{looped}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((outer #f 5) (#f #f 7))".into())));
+    assert_eq!(traced(format!("{looped}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((outer #f 7) (#f #f 7))".into())));
     // A host sees which entries were inlined, and the rendered report marks them.
     reported(&format!("{once}\n(+ 1 (outer 5))"), |mc, report| {
         let seen: Vec<_> = report.trace.contexts.iter().map(|context| (context.procedure.as_deref(), context.inlined, context.top_level, context.line)).collect();
         assert_eq!(seen, [(Some("helper"), true, false, 3), (Some("outer"), false, false, 4), (None, false, true, 5)]);
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: car: wrong type of argument: 5\n  in helper [inlined]\n  in outer");
     });
-    // An unfolded `for-each` has an entry of its own. The lambda passed to it is part of the caller.
-    reported("(define (walk xs)\n  (for-each (lambda (x) x) xs))\n(walk 5)", |mc, report| {
+    // An unfolded `for-each` has an entry of its own. The lambda passed to it is part of the caller. `walk` is called from a vector,
+    // so it is not inlined.
+    reported("(define (walk xs)\n  (for-each (lambda (x) x) xs))\n((vector-ref (vector walk) 0) 5)", |mc, report| {
         let rendered = ragwort_printer_scheme::render(mc, &report, usize::MAX);
         assert!(rendered.starts_with("error: car: wrong type of argument: 5\n  in for-each [inlined] (scheme/list:") && rendered.ends_with(")\n  in walk"), "{rendered}");
     });
-    reported("(define (walk xs)\n  (for-each (lambda (x)\n              (car x))\n            xs))\n(walk (list 1))", |_, report| {
+    reported("(define (walk xs)\n  (for-each (lambda (x)\n              (car x))\n            xs))\n((vector-ref (vector walk) 0) (list 1))", |_, report| {
         let seen: Vec<_> = report.trace.contexts.iter().map(|context| (context.procedure.as_deref(), context.inlined, context.line)).collect();
         assert_eq!(seen, [(Some("walk"), false, 3)]);
     });
-    reported("(define (walk xs)\n  (map (lambda (x) x) xs))\n(walk 5)", |mc, report| {
+    reported("(define (walk xs)\n  (map (lambda (x) x) xs))\n((vector-ref (vector walk) 0) 5)", |mc, report| {
         let rendered = ragwort_printer_scheme::render(mc, &report, usize::MAX);
         assert!(rendered.starts_with("error: car: wrong type of argument: 5\n  in map [inlined] (scheme/list:") && rendered.ends_with(")\n  in walk"), "{rendered}");
     });
@@ -4466,12 +4469,13 @@ fn printing_a_value_into_a_string_is_limited_by_fuel_and_room() {
 
 #[test]
 fn debug_info_reads_levels_as_luau_does() {
-    // `call` is assigned, so it is not inlined. The procedure it calls runs in a frame of its own.
+    // `call` is assigned, so it is not inlined. The procedure it calls runs in a frame of its own. `user` calls `named` from a
+    // vector, so `named` has a frame too.
     let text = "(define call #f)
                 (set! call (lambda (f . a) (guard (e ((eq? e call) #f)) (apply f a))))
                 (define (here) (let ((r (debug/info 1 \"l\"))) r))
                 (define (named) (call-with-values (lambda () (debug/info 2 \"na\")) list))
-                (define (user) (let ((r (named))) r))
+                (define (user) (let ((r ((vector-ref (vector named) 0)))) r))
                 (define (small-n) (debug/info 1 \"n\"))
                 (define (inlining) (list (let ((r (small-n))) r)))
                 (define (caller) (let ((r (debug/info 2 \"n\"))) r))

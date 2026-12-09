@@ -1806,49 +1806,22 @@ fn procedures_with_strings_and_thunks_inline() {
     });
 }
 
-/// A back end that compiles each form as `lower` makes it: no auxiliary pass runs.
-struct AsWritten;
-
-impl Backend for AsWritten {
-    fn auxopts(&self) -> AuxOpts {
-        AuxOpts::NONE
-    }
-
-    fn compile<'id, 'gc>(
-        &self,
-        mc: &Mutation<'gc>,
-        module: Option<Gc<'gc, ragwort_vm::objects::Module>>,
-        form: Lowered<'id, 'gc>,
-        names: &mut crate::ir::Origins<'gc>,
-        unit: Option<&crate::module::Unit<'_, 'gc>>,
-    ) -> Result<ragwort_front::Compiled<'gc>, CompileError> {
-        Compiler.compile(mc, module, form, names, unit)
-    }
-}
-
-/// The auxiliary passes are optional: without them, a call of a procedure that has a template is a call, and it gives the same result.
+/// A call of an import whose template calls another import integrates both.
 #[test]
-fn without_the_auxiliary_passes_calls_stay_calls() {
+fn nested_imports_are_integrated() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let lib = exporting_with(mc, &[], vec![("plus", lambda(&[0, 1], None, intrinsic(ADD, vec![var(0), var(1)])), false)]);
         let plus = imported(mc, lib, "plus");
         let mid = exporting_with(mc, &[("plus", plus)], vec![("add10", lambda(&[0], None, call(plus, vec![var(0), q(10)])), false)]);
         let add10 = imported(mc, mid, "add10");
-        for expanded in [true, false] {
-            let mut user = if expanded {
-                calc_module(&Compiler)
-            } else {
-                calc_module(&AsWritten)
-            };
-            user.import(symbol(mc, "add10"), add10).unwrap();
-            user.start(mc).unwrap();
-            let thunk = user.compile(mc, 0, Form::Expr(call(add10, vec![q(5)]))).unwrap();
-            let ops = all_ops(mc, thunk);
-            let calls = ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. }));
-            assert_eq!(calls, !expanded, "{ops:?}");
-            assert_eq!(run_to_end(mc, thunk), Ok(fix(15)));
-        }
+        let mut user = calc_module(&Compiler);
+        user.import(symbol(mc, "add10"), add10).unwrap();
+        user.start(mc).unwrap();
+        let thunk = user.compile(mc, 0, Form::Expr(call(add10, vec![q(5)]))).unwrap();
+        let ops = all_ops(mc, thunk);
+        assert!(!ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. })), "{ops:?}");
+        assert_eq!(run_to_end(mc, thunk), Ok(fix(15)));
     });
 }
 
@@ -2575,10 +2548,13 @@ fn escape_only_call_cc_becomes_a_block() {
     check("nested, outer", |_| nested(0), 7, true);
     check("nested, inner", |_| nested(-1), 0, true);
     check("nested, through", |_| nested(5), 6, true);
-    // The continuation in an argument, in a lambda, or in a loop whose procedure is also used as a value keeps the `call/cc`.
+    // The continuation in an argument, in a lambda, or in a loop whose procedure is also used as a value keeps the `call/cc`. The lambda
+    // is in an assigned variable, so cp0 cannot integrate it.
     check("argument", |_| call_cc(lambda(&[5], None, add(q(1), app(var(5), vec![q(2)])))), 2, false);
-    check("lambda", |_| call_cc(lambda(&[5], None, app(lambda(&[6], None, app(var(5), vec![q(4)])), vec![q(0)]))), 4, false);
-    check("used loop", |_| call_cc(lambda(&[5], None, letrec(vec![(9, lambda(&[0], None, app(var(5), vec![var(0)])))], seq(2, var(9), app(var(9), vec![q(6)]))))), 6, false);
+    check("lambda", |_| call_cc(lambda(&[5], None, let_(vec![(6, lambda(&[7], None, app(var(5), vec![q(4)])))], seq(1, set(6, var(6)), app(var(6), vec![q(0)]))))), 4, false);
+    // A lambda that cp0 integrates leaves the call of the continuation in an exit position.
+    check("integrated lambda", |_| call_cc(lambda(&[5], None, app(lambda(&[6], None, app(var(5), vec![q(4)])), vec![q(0)]))), 4, true);
+    check("used loop", |_| call_cc(lambda(&[5], None, letrec(vec![(9, lambda(&[0], None, app(var(5), vec![var(0)])))], let_(vec![(6, var(9))], seq(2, set(6, var(6)), app(var(6), vec![q(6)])))))), 6, false);
 }
 
 /// A loop body of thousands of statements, each of which can leave the loop, compiles without deep recursion.

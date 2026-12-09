@@ -106,6 +106,16 @@ pub struct Sites<'gc> {
     pub inlined: Vec<Inlined<'gc>>,
     /// Cache for [`Sites::within`]. Maps an original site and an inlined call to the site already created for that pair.
     moved: HashMap<(u32, u32), u32>,
+    /// The keys of `moved` in the order they were added, so [`Sites::rewind`] drops only the newer ones.
+    moved_keys: Vec<(u32, u32)>,
+}
+
+/// The lengths of a [`Sites`]'s lists at one point. See [`Sites::rewind`].
+#[derive(Clone, Copy, Debug)]
+pub struct SitesMark {
+    sites: usize,
+    inlined: usize,
+    moved: usize,
 }
 
 impl<'gc> Sites<'gc> {
@@ -147,7 +157,22 @@ impl<'gc> Sites<'gc> {
         self.sites.push(Site { at: original.at, inlined });
         let moved = self.sites.len() as u32;
         self.moved.insert((site, within), moved);
+        self.moved_keys.push((site, within));
         moved
+    }
+
+    /// Returns the current lengths, for [`Sites::rewind`].
+    pub fn mark(&self) -> SitesMark {
+        SitesMark { sites: self.sites.len(), inlined: self.inlined.len(), moved: self.moved_keys.len() }
+    }
+
+    /// Drops the sites and inlined calls added since `mark`. A compiler pass calls this when it throws away the code that it made.
+    pub fn rewind(&mut self, mark: SitesMark) {
+        self.sites.truncate(mark.sites);
+        self.inlined.truncate(mark.inlined);
+        for key in self.moved_keys.drain(mark.moved..) {
+            self.moved.remove(&key);
+        }
     }
 }
 

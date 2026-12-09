@@ -6,12 +6,11 @@
 //! - `lower`: Lowers [`Core`] to `L0`, resolving names, imports, and loops while leaving optional/keyword
 //!   parameters, keyword calls, and `case-lambda` intact.
 //! - `params`: Desugars optional/keyword parameters, keyword calls, and `case-lambda` into plain `L0`.
-//! - [`auxopts`]: Optional template-expansion and optimization passes selected by the backend.
+//! - [`template`]: Inline templates that the compiler makes and integrates, and that interfaces store.
 //! - [`ir`]: The `L0` IR table, origin names, and source site metadata.
 //! - [`image`]: Serialization and loading of initialized modules across arenas.
 //! - [`libraries`]: Pre-built shared library modules loaded on demand via [`Load`](libraries::Load).
 
-pub mod auxopts;
 pub mod emit;
 pub mod hash;
 pub mod image;
@@ -23,6 +22,7 @@ pub mod module;
 mod params;
 pub mod steps;
 pub mod structs;
+pub mod template;
 
 use std::fmt;
 
@@ -640,9 +640,6 @@ impl std::error::Error for CompileError {}
 /// Compiler backend that turns lowered `L0` forms into executable thunks.
 /// Invoked by [`compile`] and [`ModuleBuilder`](module::ModuleBuilder).
 pub trait Backend {
-    /// Returns the auxiliary passes to run before [`Backend::compile`].
-    fn auxopts(&self) -> auxopts::AuxOpts;
-
     /// Compiles `form` with lowering metadata `names`, owning `module`, and optional module context `unit`.
     fn compile<'id, 'gc>(
         &self,
@@ -660,6 +657,9 @@ pub struct Lowered<'id, 'gc> {
     pub root: ir::l0::Id<'id>,
     /// Next fresh variable and lambda IDs.
     pub supply: ir::Supply,
+    /// The imports that the form reads as constants, by the bits of their values. A back end finds an import's template through it.
+    /// The bits name an object only while no collection runs, so a `Lowered` lives within one mutation.
+    pub imports: hash::HashMap<u64, module::Import<'gc>>,
 }
 
 /// Compilation output of a single top-level form.
@@ -668,10 +668,20 @@ pub struct Compiled<'gc> {
     pub thunk: Value<'gc>,
     /// Pre-built closures stored into module slots as `(slot, closure)` pairs; later entries override earlier ones.
     pub stored: Vec<(u32, Value<'gc>)>,
+    /// The templates of the procedures that the form stores in the variables of [`Unit::templates`](module::Unit::templates).
+    pub templates: Vec<Made>,
 }
 
-/// Lowers `core` into empty `tree`, runs `opts` auxiliary passes, and returns `(root, supply)`.
-/// `slots` provides module variable names; `unit` supplies module context when compiling a module form.
+/// The template of a procedure that a form stores in a module variable.
+pub struct Made {
+    pub slot: u32,
+    pub inline: template::Inline,
+    /// Whether the template keeps every traceback entry of the procedure's code.
+    pub whole: bool,
+}
+
+/// Lowers `core` into empty `tree`, and returns its root, the supply of fresh names, and the imports it reads as constants (see
+/// [`Lowered::imports`]). `slots` provides module variable names; `unit` supplies module context when compiling a module form.
 pub fn lower_form<'id, 'gc>(
     mc: &Mutation<'gc>,
     tree: &mut ir::l0::L0<'id, 'gc>,
@@ -679,47 +689,18 @@ pub fn lower_form<'id, 'gc>(
     names: &mut ir::Origins<'gc>,
     slots: Option<AnyVector<'gc>>,
     unit: Option<&module::Unit<'_, 'gc>>,
-    opts: auxopts::AuxOpts,
-) -> Result<(ir::l0::Id<'id>, ir::Supply), CompileError> {
-    let (root, supply, _) = lower_with(mc, tree, core, names, slots, unit, opts)?;
-    Ok((root, supply))
-}
-
-/// Like [`lower_form`], also returning the map from inlined same-module call nodes to their original plain calls (see [`auxopts::inline::run`]).
-fn lower_with<'id, 'gc>(
-    mc: &Mutation<'gc>,
-    tree: &mut ir::l0::L0<'id, 'gc>,
-    core: &Core<'gc>,
-    names: &mut ir::Origins<'gc>,
-    slots: Option<AnyVector<'gc>>,
-    unit: Option<&module::Unit<'_, 'gc>>,
-    opts: auxopts::AuxOpts,
-) -> Result<(ir::l0::Id<'id>, ir::Supply, hash::HashMap<ir::l0::Id<'id>, ir::l0::Id<'id>>), CompileError> {
+) -> Result<(ir::l0::Id<'id>, ir::Supply, hash::HashMap<u64, module::Import<'gc>>), CompileError> {
     let (root, mut supply, mut calls, imported) = lower::lower(mc, tree, core, names, slots, unit)?;
     params::run(mc, tree, root, &mut calls, &mut supply, unit)?;
-    let mut known = hash::HashMap::default();
+    let mut imports = hash::HashMap::default();
     for read in &imported {
-        if let ir::l0::Callee::Import(import) = read.callee {
-            known.insert(read.at, import);
+        if let ir::l0::Callee::Import(import) = read.callee
+            && let ir::l0::Node::Quote(value) = tree[read.at]
+        {
+            imports.insert(value.to_bits(), import);
         }
     }
-    let mut form = auxopts::Form { mc, tree, root, calls: &calls, known, names, supply: &mut supply, slots, unit };
-    if opts.unfold {
-        auxopts::unfold::run(&mut form)?;
-    }
-    if opts.structs {
-        auxopts::structs::run(&mut form);
-    }
-    let mut plain = hash::HashMap::default();
-    if opts.inline {
-        plain = auxopts::inline::run(&mut form, false)?;
-    } else if opts.wrappers {
-        plain = auxopts::inline::run(&mut form, true)?;
-    }
-    if opts.escapes {
-        auxopts::escapes::run(&mut form);
-    }
-    Ok((root, supply, plain))
+    Ok((root, supply, imports))
 }
 
 /// Lowers and compiles standalone expression `core` in `module` with `backend`, returning its zero-argument thunk.
@@ -742,23 +723,10 @@ pub(crate) fn compile_in<'gc>(
     let slots = module.and_then(|module| AnyVector::of(module.names(mc)));
     // Initial capacity hint for small forms.
     ir::l0::scope_sized(ir::Sizes { nodes: 128, functions: 8, items: 64 }, |mut tree| {
-        let opts = backend.auxopts();
-        let (root, supply, plain) = lower_with(mc, &mut tree, core, &mut names, slots, unit, opts)?;
-        let mut templates = Vec::new();
-        for &slot in unit.map_or(&[][..], module::Unit::templates) {
-            let Some(fun) = lower::defined(&tree, root, slot) else { continue };
-            // Backends that only inline wrappers only receive wrapper templates (see `AuxOpts::wrappers`).
-            if !opts.inline && !module::Inline::may_wrap(&tree, fun) {
-                continue;
-            }
-            let made = module::Inline::of_function(mc, &tree, &names.sites, fun, names.get(tree[fun].id).at, &plain, unit.map(module::Unit::builder));
-            if let Some((inline, whole)) = made.filter(|(inline, _)| opts.inline || inline.is_wrapper()) {
-                templates.push((slot, inline, whole));
-            }
-        }
-        let compiled = backend.compile(mc, module, Lowered { tree, root, supply }, &mut names, unit)?;
-        let mut defined = Vec::with_capacity(templates.len());
-        for (slot, inline, whole) in templates {
+        let (root, supply, imports) = lower_form(mc, &mut tree, core, &mut names, slots, unit)?;
+        let compiled = backend.compile(mc, module, Lowered { tree, root, supply, imports }, &mut names, unit)?;
+        let mut defined = Vec::with_capacity(compiled.templates.len());
+        for Made { slot, inline, whole } in compiled.templates {
             let closure = compiled.stored.iter().rev().find(|&&(stored, _)| stored == slot).map(|&(_, closure)| closure);
             defined.push(module::Defined { slot, inline, whole, closure });
         }

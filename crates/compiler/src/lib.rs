@@ -43,6 +43,7 @@ mod closure;
 mod contify;
 mod cp0;
 mod emit;
+mod escapes;
 pub mod ir;
 mod l5;
 mod l6;
@@ -52,6 +53,7 @@ mod locals;
 mod merge;
 mod select;
 mod split;
+mod template;
 mod types;
 
 #[cfg(test)]
@@ -64,17 +66,12 @@ use ragwort_vm_core::objects::Module;
 
 // The front crate's forms and module system, under the names the passes use.
 pub(crate) use ragwort_front::{CompileError, Prim, SlotOp, Var, hash, module};
-use ragwort_front::auxopts::AuxOpts;
-use ragwort_front::{Backend, Compiled, Core, Lowered};
+use ragwort_front::{Backend, Compiled, Core, Lowered, Made};
 
 /// The compiler: a [`Backend`] that compiles `L0` to bytecode through the passes above.
 pub struct Compiler;
 
 impl Backend for Compiler {
-    fn auxopts(&self) -> AuxOpts {
-        AuxOpts::ALL
-    }
-
     fn compile<'id, 'gc>(
         &self,
         mc: &Mutation<'gc>,
@@ -84,7 +81,7 @@ impl Backend for Compiler {
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
         let arena = Arena::new();
-        let mut l5 = to_l5(mc, &arena, form, names, unit)?;
+        let (mut l5, mut snapshots) = to_l5(mc, &arena, form, names, unit)?;
         // Neither pass changes the jumps of a function, so they share its flow.
         for function in &mut l5.functions {
             if let Some(flow) = l5::Flow::of(function) {
@@ -94,10 +91,14 @@ impl Backend for Compiler {
         }
         #[cfg(debug_assertions)]
         l5::check(&l5);
-        let emitted = emit::emit(mc, module, &l5, names)?;
+        let emitted = emit::emit(mc, module, &l5, names, &mut snapshots)?;
         #[cfg(any(test, feature = "verify"))]
         verified(mc, &emitted.codes, unit)?;
-        Ok(Compiled { thunk: emitted.thunk, stored: emitted.stored })
+        let mut templates = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            templates.push(Made { slot: snapshot.slot, inline: snapshot.inline, whole: snapshot.whole });
+        }
+        Ok(Compiled { thunk: emitted.thunk, stored: emitted.stored, templates })
     }
 }
 
@@ -122,21 +123,22 @@ pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &
 #[cfg(test)]
 fn core_to_l5<'a, 'gc>(mc: &Mutation<'gc>, arena: &'a Arena, core: &Core<'gc>, names: &mut ir::Origins<'gc>) -> Result<l5::Program<'a, 'gc>, CompileError> {
     ragwort_front::ir::l0::scope(|mut tree| {
-        let (root, supply) = ragwort_front::lower_form(mc, &mut tree, core, names, None, None, AuxOpts::ALL)?;
-        to_l5(mc, arena, Lowered { tree, root, supply }, names, None)
+        let (root, supply, imports) = ragwort_front::lower_form(mc, &mut tree, core, names, None, None)?;
+        to_l5(mc, arena, Lowered { tree, root, supply, imports }, names, None).map(|(program, _)| program)
     })
 }
 
 /// Transforms the lowered form `form` through the copying, fixing, optimization, assignment conversion, and closure conversion
-/// passes to produce an L5 SSA program.
+/// passes to produce an L5 SSA program. Also returns the templates of the procedures that the form stores in the variables of
+/// [`Unit::templates`](module::Unit::templates), made from their finished `L2` code.
 fn to_l5<'a, 'gc>(
     mc: &Mutation<'gc>,
     arena: &'a Arena,
     form: Lowered<'_, 'gc>,
     names: &mut ir::Origins<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
-) -> Result<l5::Program<'a, 'gc>, CompileError> {
-    let Lowered { tree, root, supply } = form;
+) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
+    let Lowered { tree, root, supply, mut imports } = form;
     // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
     ir::l1::scope_sized(tree.sizes(), |mut l1| {
         let root = ir::l1::copy(&tree, root, &mut l1)?;
@@ -148,13 +150,24 @@ fn to_l5<'a, 'gc>(
             #[cfg(debug_assertions)]
             src.check(root);
             ir::l2::scope_sized(src.sizes(), move |mut l2| {
-                let (root, mut supply) = cp0::optimize(mc, &mut src, root, &mut l2, supply, names, unit);
+                let (root, mut supply) = cp0::optimize(mc, &mut src, root, &mut l2, supply, names, unit, &mut imports);
                 drop(src);
+                escapes::run(&mut l2, root, &mut supply);
                 locals::replace(mc, &mut l2, root, &mut supply);
                 letrec::prune(mc, &mut l2, root);
                 types::refine(&mut l2, root);
                 #[cfg(debug_assertions)]
                 l2.check(root);
+                let mut snapshots = Vec::new();
+                if let Some(unit) = unit {
+                    for &slot in unit.templates() {
+                        if let Some(fun) = template::stored(&l2, root, slot)
+                            && let Some(snapshot) = template::snapshot(mc, &l2, fun, slot, names, unit)
+                        {
+                            snapshots.push(snapshot);
+                        }
+                    }
+                }
                 ir::l3::scope_sized(l2.sizes(), move |mut l3| {
                     let (root, assigned) = assign::lower(&mut l3, &l2, root);
                     drop(l2);
@@ -172,7 +185,7 @@ fn to_l5<'a, 'gc>(
                         cases::find(mc, &mut l4, root);
                         #[cfg(debug_assertions)]
                         l4.check(root);
-                        l5::lower(arena, mc, &l4, root)
+                        Ok((l5::lower(arena, mc, &l4, root)?, snapshots))
                     })
                 })
             })
