@@ -5,7 +5,7 @@
 use std::convert::Infallible;
 
 use ragwort_types::constant::Constants;
-use ragwort_types::gc::{Frame, Gc, Mutation, Slots, Stack, Value, WINDOW};
+use ragwort_types::gc::{Frame, Gc, Mutation, Running, Slots, Stack, Value, WINDOW};
 use ragwort_types::table::{Place, Table};
 use ragwort_types::pair::{Pair, Pairs};
 
@@ -237,6 +237,8 @@ impl<'gc> Call<'gc> {
 struct Run<'s, 'gc> {
     cx: Context<'s, 'gc>,
     stack: &'s Stack,
+    /// The frames of `stack`, without its per-access checks.
+    frames: Running<'s, 'gc>,
     /// The code that the loop loaded last.
     recent: &'s mut Recent<'gc>,
     pc: usize,
@@ -269,14 +271,15 @@ impl<'s, 'gc> Run<'s, 'gc> {
 
     fn new(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, recent: &'s mut Recent<'gc>) -> Result<Self, Fault> {
         let Borrowed { stack, intrinsics } = borrowed;
-        let frame = stack.frame(mc, regs.fp).ok_or(Fault::Malformed)?;
+        let frames = stack.running(mc);
+        let frame = frames.frame(regs.fp).ok_or(Fault::Malformed)?;
         let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-        let code = closure.code(mc).ok_or(Fault::Malformed)?;
-        let (ops, constants, link) = load(mc, code)?;
-        let variables = variables(mc, code);
+        let at = recent.find(mc, closure)?;
+        let Loaded { code, ops, constants, variables, upvalues, link, .. } = *recent.at(at)?;
         Ok(Run {
-            cx: Context { mc, task, frame, constants, code, ops, upvalues: closure.items(mc), variables, acc: regs.acc, values: regs.values, fuel, intrinsics },
+            cx: Context { mc, task, frame, constants, code, ops, upvalues, variables, acc: regs.acc, values: regs.values, fuel, intrinsics },
             stack,
+            frames,
             recent,
             pc: regs.pc,
             fp: regs.fp,
@@ -285,7 +288,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
         })
     }
 
-    #[inline(always)]
+    // Kept out of `Machine::drive`: inlined there, the loop's state was spilled to its stack frame, and calls cost 7% more.
+    #[inline(never)]
     fn go(&mut self) -> Result<Infallible, Exit<'gc>> {
         loop {
             let op = *self.cx.ops.get(self.pc).ok_or(Fault::Malformed)?;
@@ -379,7 +383,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if callee > self.limit {
             return Err(Exit::Overflow { callee, argc: call.argc, rest: call.rest });
         }
-        let frame = self.stack.frame(self.cx.mc, callee).ok_or(Fault::Malformed)?;
+        let frame = self.frames.frame(callee).ok_or(Fault::Malformed)?;
         let link = Link { pc: self.pc, base: call.base, marks, tail: false }.value().ok_or(Fault::Malformed)?;
         self.enter(frame, callee, closure, call, link)
     }
@@ -450,10 +454,10 @@ impl<'s, 'gc> Run<'s, 'gc> {
     #[inline(always)]
     fn enter(&mut self, frame: Frame<'s, 'gc>, fp: usize, closure: Gc<'gc, Closure>, call: Call<'gc>, link: Value<'gc>) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
-        let code = closure.code(mc).ok_or(Fault::Malformed)?;
-        let arity = code.arity(mc);
+        let at = self.recent.find(mc, closure)?;
+        let Loaded { code, arity, clauses, .. } = *self.recent.at(at)?;
         let mut pc = 0;
-        if code.clauses(mc).is_none() {
+        if clauses.is_none() {
             if let Err(fault) = bind(mc, frame, arity, call.argc, call.rest, &mut self.cx.fuel) {
                 // Because a tail call overwrites the current frame with the callee, write the return link
                 // immediately so fault unwinding finds a valid linkage.
@@ -463,7 +467,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else if arity != i64::from(call.argc) || call.argc > MAX_PARAMS || call.rest != Value::NULL {
             // With every argument in a register, the jump table gives the clause. A clause that takes exactly those arguments needs no
             // binding.
-            let clauses = self.recent.load(mc, code)?.clauses.ok_or(Fault::Malformed)?;
+            let clauses = clauses.ok_or(Fault::Malformed)?;
             pc = match clauses.of_count(u64::from(call.argc)) {
                 Some(clause) if call.argc <= MAX_PARAMS && call.rest == Value::NULL => {
                     if clause.arity != i64::from(call.argc)
@@ -477,7 +481,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 _ => self.bind_clause(frame, code, clauses, call, link)?,
             };
         }
-        self.switch(closure, code)?;
+        self.switch_at(at)?;
         frame.set(self.link, link);
         (self.cx.frame, self.fp, self.pc) = (frame, fp, pc);
         Ok(())
@@ -500,16 +504,23 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
     }
 
-    /// Switches execution context to `closure` with bytecode `code`. Avoids reloading bytecode metadata
-    /// when entering the same code (such as during self-recursive calls).
+    /// Switches execution context to `closure`.
     #[inline(always)]
-    fn switch(&mut self, closure: Gc<'gc, Closure>, code: Gc<'gc, Bytecode>) -> Result<(), Fault> {
-        if code != self.cx.code {
-            let Loaded { ops, constants, variables, link, .. } = self.recent.load(self.cx.mc, code)?;
-            (self.cx.ops, self.cx.constants, self.link, self.cx.variables) = (ops, constants, link, variables);
-            self.cx.code = code;
+    fn switch(&mut self, closure: Gc<'gc, Closure>) -> Result<(), Fault> {
+        let at = self.recent.find(self.cx.mc, closure)?;
+        self.switch_at(at)
+    }
+
+    /// Switches execution context to the closure in entry `at` of [`Recent`]. Skips the code's parts when the code stays the same,
+    /// as in a self-recursive call.
+    #[inline(always)]
+    fn switch_at(&mut self, at: usize) -> Result<(), Fault> {
+        let loaded = self.recent.at(at)?;
+        if loaded.code != self.cx.code {
+            (self.cx.ops, self.cx.constants, self.link, self.cx.variables) = (loaded.ops, loaded.constants, loaded.link, loaded.variables);
+            self.cx.code = loaded.code;
         }
-        self.cx.upvalues = closure.items(self.cx.mc);
+        self.cx.upvalues = loaded.upvalues;
         Ok(())
     }
 
@@ -554,13 +565,21 @@ impl<'s, 'gc> Run<'s, 'gc> {
             return Err(Exit::Underflow);
         }
         self.fp = self.fp.checked_sub(usize::from(base)).ok_or(Fault::Malformed)?;
-        let frame = self.stack.frame(mc, self.fp).ok_or(Fault::Malformed)?;
+        let frame = self.frames.frame(self.fp).ok_or(Fault::Malformed)?;
         if marks {
             self.cx.task.set_attachments(mc, frame.get(Kept::under(usize::from(base), 0)?.marks as u8));
         }
         let caller = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-        self.switch(caller, caller.code(mc).ok_or(Fault::Malformed)?)?;
+        self.switch(caller)?;
         (self.cx.frame, self.pc) = (frame, pc);
+        // A call is usually followed by a `LoadAcc` of its value. Doing it here saves a dispatch. Several values are left to the
+        // instruction, which refuses them.
+        if let Some(&Op::LoadAcc { dst }) = self.cx.ops.get(pc)
+            && self.cx.acc != Value::VALUES
+        {
+            frame.set(dst, self.cx.acc);
+            self.pc = pc + 1;
+        }
         Ok(())
     }
 
@@ -597,9 +616,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// Continues in the frame at `fp`, at instruction `pc` of its code.
     fn resume_at(&mut self, fp: usize, pc: usize) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
-        let frame = self.stack.frame(mc, fp).ok_or(Fault::Malformed)?;
+        let frame = self.frames.frame(fp).ok_or(Fault::Malformed)?;
         let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-        self.switch(closure, closure.code(mc).ok_or(Fault::Malformed)?)?;
+        self.switch(closure)?;
         (self.cx.frame, self.fp, self.pc) = (frame, fp, pc);
         Ok(())
     }
@@ -791,7 +810,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             },
             _ => (prompts::capture(mc, task, prompts::default_tag(), prompts::ESCAPE, false)?, end),
         };
-        let callee = self.stack.frame(mc, at).ok_or(Fault::Malformed)?;
+        let callee = self.frames.frame(at).ok_or(Fault::Malformed)?;
         callee.set(CLOSURE, procedure);
         callee.set(ARGS, continuation);
         if mc.step_due() {
@@ -832,7 +851,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
         segments::reify_running(mc, self.stack, task, end, link)?;
         prompts::push(mc, task, tag, handler)?;
-        let callee = self.stack.frame(mc, end).ok_or(Fault::Malformed)?;
+        let callee = self.frames.frame(end).ok_or(Fault::Malformed)?;
         callee.set(CLOSURE, procedure);
         if mc.step_due() {
             self.cx.fuel.pause();
@@ -853,7 +872,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
         let Some(handler) = prompts::try_abort(mc, task, frame.get(base))? else { return Err(exit) };
         let at = self.stack.base();
-        let callee = self.stack.frame(mc, at).ok_or(Fault::Malformed)?;
+        let callee = self.frames.frame(at).ok_or(Fault::Malformed)?;
         // The callee's registers are at or below the values. So each value is read before a write can reach it.
         let argc = args - 1;
         for index in 0..argc {
@@ -929,7 +948,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         (self.cx.frame, self.cx.task, self.fp, self.pc) = (frame, to, fp, pc);
         self.limit = len.saturating_sub(WINDOW);
         let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-        self.switch(closure, closure.code(mc).ok_or(Fault::Malformed)?)?;
+        self.switch(closure)?;
         match value {
             Some(value) => self.cx.acc = value,
             None => (self.cx.acc, self.cx.values) = (Value::VALUES, Value::NULL),
@@ -1328,7 +1347,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let under = if link.is_bottom() {
             segments::restored(mc, task.chain(mc))
         } else if link.marks {
-            let caller = self.fp.checked_sub(usize::from(link.base)).and_then(|caller| self.stack.frame(mc, caller)).ok_or(Fault::Malformed)?;
+            let caller = self.fp.checked_sub(usize::from(link.base)).and_then(|caller| self.frames.frame(caller)).ok_or(Fault::Malformed)?;
             caller.get(Kept::under(usize::from(link.base), 0)?.marks as u8)
         } else {
             return Ok(None);
@@ -1465,31 +1484,49 @@ fn fits(call: Call<'_>) -> Result<(), Fault> {
     Ok(())
 }
 
-/// Loads a closure's instruction slice, constant table, and return link slot offset from its
-/// bytecode.
-#[inline(always)]
-fn load<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<(&'gc [Op], Constants<'gc>, u8), Fault> {
-    let ops = code.ops(mc).ok_or(Fault::Malformed)?;
-    let link = frame::link_slot_of_code(mc, code)?;
-    Ok((ops, Constants::of(code.constants(mc)).ok_or(Fault::Malformed)?, link))
-}
-
-/// Cached bytecode metadata used by the inner loop.
+/// What the inner loop needs to run a closure: the parts of its code, and its upvalues.
+/// Neither a closure's code nor its upvalue slots change, so an entry stays right for the whole step.
 #[derive(Clone, Copy)]
 struct Loaded<'gc> {
+    closure: Gc<'gc, Closure>,
     code: Gc<'gc, Bytecode>,
     ops: &'gc [Op],
     constants: Constants<'gc>,
     variables: Option<Slots<'gc>>,
+    upvalues: Slots<'gc>,
+    arity: i64,
     link: u8,
     /// Multi-clause dispatch table, if this bytecode is a `case-lambda`.
     clauses: Option<&'gc Clauses>,
 }
 
-/// Per-run inner-loop cache: two-entry MRU bytecode cache (covers ping-ponging coroutines) and
-/// coroutine idle-list parameters.
+/// The parts of a closure's code in a [`Loaded`].
+#[derive(Clone, Copy)]
+struct Parts<'gc> {
+    code: Gc<'gc, Bytecode>,
+    ops: &'gc [Op],
+    constants: Constants<'gc>,
+    variables: Option<Slots<'gc>>,
+    arity: i64,
+    link: u8,
+    clauses: Option<&'gc Clauses>,
+}
+
+/// The number of closures that [`Recent`] keeps loaded, in sets of [`WAYS`] entries.
+/// The cache is built at the start of each run, so a larger one costs more than it saves.
+const LOADED: usize = 16;
+const WAYS: usize = 4;
+/// The number of codes whose parts [`Recent`] keeps.
+const CODES: usize = 4;
+
+/// Per-run inner-loop cache: the closures loaded last and coroutine idle-list parameters.
+/// The closures are in sets of [`WAYS`] entries, chosen by a hash of the closure.
 pub(crate) struct Recent<'gc> {
-    loaded: [Option<Loaded<'gc>>; 2],
+    loaded: [Option<Loaded<'gc>>; LOADED],
+    /// Counts the closures loaded, to pick the entry that the next one replaces in its set.
+    turn: usize,
+    /// The parts of the codes that were loaded last.
+    codes: [Option<Parts<'gc>>; CODES],
     /// Root task owning the idle coroutine list (see [`coroutine::idle`]).
     root: Gc<'gc, Task>,
     /// Max idle coroutines retained.
@@ -1498,27 +1535,60 @@ pub(crate) struct Recent<'gc> {
 
 impl<'gc> Recent<'gc> {
     pub(crate) fn new(root: Gc<'gc, Task>, idle: usize) -> Self {
-        Recent { loaded: [None; 2], root, idle }
+        Recent { loaded: [None; LOADED], turn: 0, codes: [None; CODES], root, idle }
     }
 
-    /// Returns the loaded parts of `code`. Code that is not among the last two is loaded, and it becomes the newest.
+    /// Returns the entry that holds `closure`, loading it first if needed.
     #[inline(always)]
-    fn load(&mut self, mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<Loaded<'gc>, Fault> {
-        for loaded in self.loaded.iter().flatten() {
-            if loaded.code == code {
-                return Ok(*loaded);
+    fn find(&mut self, mc: &Mutation<'gc>, closure: Gc<'gc, Closure>) -> Result<usize, Fault> {
+        // Fibonacci hashing spreads closures that were allocated one after another.
+        let set = (closure.region_index().wrapping_mul(0x9E37_79B9) >> 30) as usize * WAYS;
+        for at in set..set + WAYS {
+            if let Some(loaded) = &self.loaded[at]
+                && loaded.closure == closure
+            {
+                return Ok(at);
+            }
+        }
+        self.fill(mc, closure, set)
+    }
+
+    /// Returns entry `at`, which [`Recent::find`] gave.
+    #[inline(always)]
+    fn at(&self, at: usize) -> Result<&Loaded<'gc>, Fault> {
+        self.loaded[at % LOADED].as_ref().ok_or(Fault::Malformed)
+    }
+
+    /// Loads `closure` into an entry of the set that starts at `set`, and returns the entry.
+    #[inline(never)]
+    fn fill(&mut self, mc: &Mutation<'gc>, closure: Gc<'gc, Closure>, set: usize) -> Result<usize, Fault> {
+        let code = closure.code(mc).ok_or(Fault::Malformed)?;
+        let Parts { ops, constants, variables, arity, link, clauses, .. } = self.parts(mc, code)?;
+        let at = (set + self.turn % WAYS) % LOADED;
+        self.turn = self.turn.wrapping_add(1);
+        self.loaded[at] = Some(Loaded { closure, code, ops, constants, variables, upvalues: closure.items(mc), arity, link, clauses });
+        Ok(at)
+    }
+
+    /// Returns the parts of `code`. Code that is not among the last [`CODES`] is loaded, and it replaces one of them.
+    /// Closures made by one lambda share their code, such as the bodies of many coroutines, so this hits where [`Recent::find`] misses.
+    fn parts(&mut self, mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<Parts<'gc>, Fault> {
+        for parts in self.codes.iter().flatten() {
+            if parts.code == code {
+                return Ok(*parts);
             }
         }
         let ops = code.ops(mc).ok_or(Fault::Malformed)?;
         let constants = Constants::of(code.constants(mc)).ok_or(Fault::Malformed)?;
         let clauses = frame::clauses_of(mc, code)?;
+        let arity = code.arity(mc);
         let link = match clauses {
             Some(clauses) => clauses.link(),
-            None => frame::link_slot(code.arity(mc)),
+            None => frame::link_slot(arity),
         };
-        let loaded = Loaded { code, ops, constants, variables: variables(mc, code), link, clauses };
-        self.loaded = [Some(loaded), self.loaded[0]];
-        Ok(loaded)
+        let parts = Parts { code, ops, constants, variables: variables(mc, code), arity, link, clauses };
+        self.codes[self.turn % CODES] = Some(parts);
+        Ok(parts)
     }
 }
 

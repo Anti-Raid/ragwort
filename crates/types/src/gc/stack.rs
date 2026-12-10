@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::raw::Raw;
 use super::slot::Refs;
-use super::{Brand, Desc, Gc, Heap, Items, Mutation, Object, OutOfMemory, Slots, Value, WINDOW, Work};
+use super::{Brand, Desc, Gc, Heap, Items, Mutation, Object, OutOfMemory, RegionWords, Slots, Value, WINDOW, Work};
 
 /// Flag in a segment's field word set while attached to a stack.
 /// Low 32 bits store the end of ordinary GC-traced slots (`0..base` while active, `0..top` when retired).
@@ -77,6 +77,9 @@ pub(crate) struct StackRecord {
     parked: Cell<bool>,
     /// High-water mark of slots written without a write barrier.
     written: Cell<u32>,
+    /// The region word of the segment's first slot, and its slot count. [`StackRecord::set_segment`] keeps them current.
+    start: Cell<u32>,
+    len: Cell<u32>,
 }
 
 impl StackRecord {
@@ -141,10 +144,17 @@ impl StackRecord {
         }
     }
 
+    /// Sets the current segment, which has `len` slots, and caches where its slots are.
+    fn set_segment(&self, segment: u32, len: usize) {
+        self.segment.set(segment);
+        self.start.set(segment.saturating_add(2));
+        self.len.set(len.try_into().unwrap_or(0));
+    }
+
     /// Updates the segment index and live-slot references after evacuation.
     pub(crate) fn fix(&self, heap: Heap<'_>) {
         let segment = heap.resolve(self.segment.get());
-        self.segment.set(segment);
+        self.set_segment(segment, slots_in(heap.words(), segment).len());
         if self.parked.get() {
             return;
         }
@@ -238,10 +248,16 @@ impl<'a> Heap<'a> {
     /// Returns the slots of `segment`.
     #[inline]
     fn segment_slots(self, segment: u32) -> &'a [Cell<u64>] {
-        let at = segment as usize;
-        let len = self.words().get(at).map_or(0, |header| (header.get() >> 32) as usize);
-        self.words().get(at + 2..at + 2 + len).unwrap_or(&[])
+        slots_in(self.words(), segment)
     }
+}
+
+/// Returns the slots of `segment` in `words`.
+#[inline(always)]
+fn slots_in(words: &RegionWords, segment: u32) -> &[Cell<u64>] {
+    let at = segment as usize;
+    let len = words.get(at).map_or(0, |header| (header.get() >> 32) as usize);
+    words.get(at + 2..at + 2 + len).unwrap_or(&[])
 }
 
 /// Retires any dropped stack still attached to `segment`. Panics if another live stack uses it
@@ -319,7 +335,10 @@ impl<'gc> Mutation<'gc> {
             top: Cell::new(segment.len(self).try_into().unwrap_or(u32::MAX)),
             parked: Cell::new(false),
             written: Cell::new(0),
+            start: Cell::new(0),
+            len: Cell::new(0),
         });
+        record.set_segment(segment.index, segment.len(self));
         ensure_free(self, segment, false);
         attach(self, segment, &record, 0);
         meta.stacks.borrow_mut().push(record.clone());
@@ -368,6 +387,19 @@ impl Stack {
             place,
             _brand: PhantomData,
         })
+    }
+
+    /// Returns a [`Running`] view for the interpreter loop.
+    /// It checks the arena and unparks the stack once, so [`Running::frame`] skips both.
+    /// Panics if the stack belongs to another arena.
+    #[inline]
+    pub fn running<'s, 'gc: 's>(&'s self, mc: &Mutation<'gc>) -> Running<'s, 'gc> {
+        self.check(mc);
+        let record = &*self.record;
+        if record.parked.replace(false) {
+            record.set_ordinary(mc.heap, record.base.get() as usize, true);
+        }
+        Running { record, words: mc.heap.words(), _brand: PhantomData }
     }
 
     /// Unparks the stack and returns `at..at + count` for barrierless writes, or `None` if below `base` or out of bounds.
@@ -516,6 +548,7 @@ impl Stack {
     /// Panics if another stack uses `segment`.
     #[inline(always)]
     fn move_to<'gc>(&self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, base: usize, len: usize) {
+        debug_assert_eq!(len, segment.len(mc), "`len` is the segment's length");
         let record = &*self.record;
         let old = Gc::<Segment>::new(record.segment.get());
         let mine = old == segment;
@@ -526,7 +559,7 @@ impl Stack {
             record.linger(mc.heap);
         }
         attach(mc, segment, record, base);
-        record.segment.set(segment.index);
+        record.set_segment(segment.index, len);
         record.base.set(base as u32);
         record.top.set(len.try_into().unwrap_or(u32::MAX));
         record.parked.set(false);
@@ -538,6 +571,42 @@ impl Stack {
         self.check(mc);
         self.record.retire(mc.heap);
         self.record.parked.set(true);
+    }
+}
+
+/// A [`Stack`] that the interpreter loop runs on.
+///
+/// It borrows the stack, so the stack can't be parked while the view lives.
+/// It reads the stack's record on each use, so it follows segment changes and base moves.
+#[derive(Clone, Copy)]
+pub struct Running<'s, 'gc> {
+    record: &'s StackRecord,
+    words: &'gc RegionWords,
+    _brand: Brand<'gc>,
+}
+
+impl<'s, 'gc: 's> Running<'s, 'gc> {
+    /// Returns the [`Frame`] at `fp`, like [`Stack::frame`].
+    #[inline(always)]
+    pub fn frame(self, fp: usize) -> Option<Frame<'s, 'gc>> {
+        let record = self.record;
+        let end = fp.checked_add(WINDOW)?;
+        if fp < record.base.get() as usize || end > record.len.get() as usize {
+            return None;
+        }
+        let at = record.start.get() as usize + fp;
+        let slots = self.words.get(at..at + WINDOW)?.first_chunk()?;
+        if record.written.get() < end as u32 {
+            record.written.set(end as u32);
+        }
+        #[cfg(debug_assertions)]
+        let place = Place { record, segment: record.segment.get(), fp };
+        Some(Frame {
+            slots,
+            #[cfg(debug_assertions)]
+            place,
+            _brand: PhantomData,
+        })
     }
 }
 

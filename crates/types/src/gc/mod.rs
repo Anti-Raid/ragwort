@@ -192,7 +192,7 @@ pub use root::{ForeignRoot, Handle, Root, ValueRoot, WeakHandle};
 use slot::{Item, Refs, Role, Slot};
 use stack::{STACK_COST, StackRecord};
 pub use scratch::ScratchVec;
-pub use stack::{Frame, Segment, Stack};
+pub use stack::{Frame, Running, Segment, Stack};
 pub use table::{Table, eq_hash};
 pub use vec::{GcVec, VecHead};
 
@@ -921,6 +921,12 @@ impl<'gc, T: Object> Gc<'gc, T> {
     #[doc(hidden)]
     pub const fn forge(index: u32) -> Self {
         Self::new(index)
+    }
+
+    /// Returns the object's region index. Two handles are equal exactly when their indices are.
+    #[inline]
+    pub const fn region_index(self) -> u32 {
+        self.index
     }
 
     /// Extracts the [`FrozenRef`] stored in `field`, if set, allowing another object to share the same frozen value.
