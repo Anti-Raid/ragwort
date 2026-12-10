@@ -4000,11 +4000,11 @@ fn a_host_matches_on_what_was_raised() {
     use ragwort_vm::report::{Raised, procedure_name};
 
     reported("(car 5)", |mc, report| {
-        let Raised::WrongType { operation: Some(operation), operands } = report.error else { panic!("{:?}", report.error) };
+        let Raised::WrongType { operation: Some(operation), operands, .. } = report.error else { panic!("{:?}", report.error) };
         assert_eq!((operation.name(), show(mc, operands)), (Some("car"), "(5)".to_string()));
     });
     reported("(vector-ref (vector 1) 9)", |mc, report| {
-        let Raised::OutOfRange { operation: Some(operation), operands } = report.error else { panic!("{:?}", report.error) };
+        let Raised::OutOfRange { operation: Some(operation), operands, .. } = report.error else { panic!("{:?}", report.error) };
         assert_eq!((operation.name(), show(mc, operands)), (Some("vector-ref"), "(#(1) 9)".to_string()));
     });
     reported("(/ 1 0)", |_, report| assert!(matches!(report.error, Raised::Number { error: NumError::DivideByZero, operation: Some(_), .. })));

@@ -175,6 +175,8 @@ The wanted message is `double: wrong type of argument: "hi"`.
   - It is not a variant of the static `Value`. `Value` keeps `Integer(i64)` for a number that fits, and a larger one is still a `Value::Number`, as today.
 - A table converts in two ways. As a `Table` it is the program's own table, with nothing copied. As a `HashMap` its entries are converted one by one into a new map.
 - An error type that names the argument's position and the kind that was expected. It becomes `Fault::WrongType` or `Fault::OutOfRange` with those details.
+- The implementations for Rust's own types are written inside the crate, with `macro_rules!` where they repeat.
+- There is no derive for an embedder's own types in this step. `#[derive(FromValue, IntoValue)]` comes once a library can declare struct types: a Rust struct then becomes a Ragwort `struct`, not a table. (User, 2026-12-10.)
 
 **Open.** Nothing so far.
 
@@ -376,13 +378,14 @@ hosts! {
 - Arguments are unpacked with the conversions of step 3. A parameter of type `&T` reads an external reference.
 - A last parameter of type `MultiValue` takes the arguments that are left, and the function's arity says "this many or more". There is no other form for an argument that a call may leave out, and no keyword argument in the first version.
 - A `waiting` function records a request and replies with a yield (step 4a), as step 6 describes.
-- The Scheme procedures around the operations are not written by hand. The macro writes one line for each function, and so does the builder of step 5a.
+- The Scheme procedures around the operations are not written by hand. The macro writes their source as a constant of the group, `SCHEME_WRAPPERS`: one definition for each function, such as `(define (send-message channel text) (rg/intr send-message channel text))`. A function whose last parameter is a `MultiValue` gets `rg/intr/apply` and a rest parameter. (User, 2026-12-10.)
+  - The embedder decides what to do with it: list it as a file of the library, copy and change it, or write the procedures by hand. A file of the library that is written by hand provides what the library exports, so an operation can stay private.
+  - It is a constant, so it can be a file in a `static` `Library`. The macro builds it with `concat!` from the same declaration as the group, so the two cannot drift apart. The expander gets no new form.
+  - The builder of step 5a writes the same text for the functions that it registers.
 - The macro also writes a small table that describes the library: for each function its name, the names of its parameters, and its doc comment. An embedder makes a reference for the writers of programs from it.
 - A plain `macro_rules` macro first. A procedural macro only if the declarations need more than it can do.
 
-**Open.**
-
-- Whether the Scheme procedures are lines in a generated file, or one form that defines a procedure for each operation of a group.
+**Open.** Nothing so far.
 
 **Done when.** The `repl` module and the `task` library are declared with the macro, and a test library shows each kind of parameter, a waiting function, and a function that calls a procedure and goes on (step 5a).
 

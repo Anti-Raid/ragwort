@@ -1,6 +1,7 @@
 //! Defines the virtual machine instruction set. Register operands are `u8` indices within the active frame window; jump offsets are relative to the instruction immediately following the jump.
 
 use std::cell::Cell;
+use std::fmt;
 
 use ragwort_types::{Error, Wire, named};
 use ragwort_types::gc::{Frame, Gc, Mutation, OutOfMemory, Slots, Value};
@@ -602,6 +603,143 @@ pub enum Fault {
     CheckedField,
     Num(NumError),
     Str(StrError),
+    /// An argument was of the wrong type. Its kind is `wrong-type`, as for [`Fault::WrongType`], and the message names the argument.
+    WrongArgument(Argument),
+    /// An argument was outside the range that the operation takes. Its kind is `out-of-range`, as for [`Fault::OutOfRange`], and the
+    /// message names the argument.
+    ArgumentOutOfRange(Argument),
+}
+
+/// Names the argument of a [`Fault::WrongArgument`] or a [`Fault::ArgumentOutOfRange`], and says what it should have been.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+pub struct Argument {
+    /// The position of the argument, from `0`. A position above 255 is given as 255.
+    pub position: u8,
+    pub expected: Expected,
+    /// Whether the fault is in an element of the argument, such as an item of a list, and not in the argument itself.
+    pub element: bool,
+}
+
+impl Argument {
+    /// Returns the argument at `position`, which should have been `expected`.
+    pub fn new(position: usize, expected: Expected) -> Self {
+        Argument { position: u8::try_from(position).unwrap_or(u8::MAX), expected, element: false }
+    }
+
+    /// Returns the same argument, with the fault in one of its elements.
+    pub fn in_element(self) -> Self {
+        Argument { element: true, ..self }
+    }
+
+    /// Returns the fault of this argument being of the wrong type.
+    pub fn wrong_type(self) -> Fault {
+        Fault::WrongArgument(self)
+    }
+
+    /// Returns the fault of this argument being out of range.
+    pub fn out_of_range(self) -> Fault {
+        Fault::ArgumentOutOfRange(self)
+    }
+}
+
+/// What an argument should have been. See [`Argument`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+pub enum Expected {
+    Boolean,
+    Char,
+    /// An exact integer of any size.
+    Integer,
+    /// An exact integer that fits Rust's `i8`, and so on for the integer types below.
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    /// A real number, exact or not.
+    Real,
+    Number,
+    String,
+    Symbol,
+    Keyword,
+    List,
+    Pair,
+    Vector,
+    Table,
+    Struct,
+    Procedure,
+    Bytevector,
+    Coroutine,
+    /// An external reference to Rust data of the type that the operation takes.
+    External,
+    /// A kind that has no name here.
+    Other,
+}
+
+impl Expected {
+    /// Returns a description for a message, such as `a string`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Expected::Boolean => "a boolean",
+            Expected::Char => "a character",
+            Expected::Integer => "an exact integer",
+            Expected::I8 => "an exact integer from -128 to 127",
+            Expected::I16 => "an exact integer from -32768 to 32767",
+            Expected::I32 => "an exact integer from -2147483648 to 2147483647",
+            Expected::I64 => "an exact integer from -9223372036854775808 to 9223372036854775807",
+            Expected::I128 => "an exact integer that fits 128 bits",
+            Expected::U8 => "an exact integer from 0 to 255",
+            Expected::U16 => "an exact integer from 0 to 65535",
+            Expected::U32 => "an exact integer from 0 to 4294967295",
+            Expected::U64 => "an exact integer from 0 to 18446744073709551615",
+            Expected::U128 => "an exact integer from 0 that fits 128 bits",
+            Expected::Real => "a real number",
+            Expected::Number => "a number",
+            Expected::String => "a string",
+            Expected::Symbol => "a symbol",
+            Expected::Keyword => "a keyword",
+            Expected::List => "a list",
+            Expected::Pair => "a pair",
+            Expected::Vector => "a vector",
+            Expected::Table => "a table",
+            Expected::Struct => "a struct",
+            Expected::Procedure => "a procedure",
+            Expected::Bytevector => "a bytevector",
+            Expected::Coroutine => "a coroutine",
+            Expected::External => "a host object of another kind",
+            Expected::Other => "a value of another kind",
+        }
+    }
+}
+
+/// The description of a fault in a message. See [`Fault::describe`].
+pub struct Described(Fault);
+
+impl fmt::Display for Described {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Fault::WrongArgument(argument) | Fault::ArgumentOutOfRange(argument) => {
+                let Argument { position, expected, element } = argument;
+                let number = u16::from(position) + 1;
+                let at = if element {
+                    "an element of argument"
+                } else {
+                    "argument"
+                };
+                let problem = if matches!(self.0, Fault::WrongArgument(_)) {
+                    "wrong type of"
+                } else {
+                    "out of range:"
+                };
+                write!(formatter, "{problem} {at} {number} (expected {})", expected.describe())
+            }
+            fault => formatter.write_str(fault.message()),
+        }
+    }
 }
 
 impl Fault {
@@ -670,13 +808,19 @@ impl Fault {
         Self::MESSAGES[self.kind()]
     }
 
+    /// Returns the description of this fault for a message. It is [`Fault::message`], or names the argument of a
+    /// [`Fault::WrongArgument`] or a [`Fault::ArgumentOutOfRange`], such as `wrong type of argument 2 (expected a string)`.
+    pub fn describe(self) -> Described {
+        Described(self)
+    }
+
     /// Returns the integer index corresponding to this fault in [`Fault::KINDS`].
     pub fn kind(self) -> usize {
         match self {
             Fault::Malformed => 0,
             Fault::OutOfMemory => 1,
-            Fault::WrongType => 2,
-            Fault::OutOfRange | Fault::Str(StrError::OutOfRange) => 3,
+            Fault::WrongType | Fault::WrongArgument(_) => 2,
+            Fault::OutOfRange | Fault::Str(StrError::OutOfRange) | Fault::ArgumentOutOfRange(_) => 3,
             Fault::Immutable => 4,
             Fault::Arity => 5,
             Fault::NotProcedure => 6,

@@ -16,6 +16,7 @@ use crate::objects::{Bytecode, BytecodeFields, HINT_KEY, HINT_SLOTS, HintsFields
 use crate::segments::records;
 use crate::intrinsics::Groups;
 use crate::{Fault, CoreIntrinsic, Op, coroutine};
+use ragwort_vm_core::Argument;
 
 /// Returns the expected positional arity of `procedure`, when it is a closure, keyword procedure, or struct type constructor.
 pub fn procedure_expected_arity<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity> {
@@ -486,10 +487,11 @@ pub fn traceback<'gc>(mc: &Mutation<'gc>, condition: Gc<'gc, Condition>) -> Resu
 /// `operation` is the failing built-in or host operation (if known) and `operands` are its arguments.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Raised<'gc> {
-    /// An operation was given a value of the wrong type.
-    WrongType { operation: Option<Operation>, operands: Value<'gc> },
-    /// An operation was given an index or another value outside the range it accepts.
-    OutOfRange { operation: Option<Operation>, operands: Value<'gc> },
+    /// An operation was given a value of the wrong type. `argument` names it, when the operation said which one.
+    WrongType { operation: Option<Operation>, operands: Value<'gc>, argument: Option<Argument> },
+    /// An operation was given an index or another value outside the range it accepts. `argument` names it, when the operation said
+    /// which one.
+    OutOfRange { operation: Option<Operation>, operands: Value<'gc>, argument: Option<Argument> },
     /// An operation tried to change an immutable object.
     Immutable { operation: Option<Operation>, operands: Value<'gc> },
     /// A numeric operation failed. `error` gives the reason.
@@ -539,8 +541,10 @@ pub fn decode<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Raised<'gc> {
     let (message, operands) = (condition.message(mc), condition.irritants(mc));
     let first = Pair::of(operands).map(|cell| cell.head(mc));
     match fault {
-        Fault::WrongType => Raised::WrongType { operation, operands },
-        Fault::OutOfRange => Raised::OutOfRange { operation, operands },
+        Fault::WrongType => Raised::WrongType { operation, operands, argument: None },
+        Fault::WrongArgument(argument) => Raised::WrongType { operation, operands, argument: Some(argument) },
+        Fault::OutOfRange => Raised::OutOfRange { operation, operands, argument: None },
+        Fault::ArgumentOutOfRange(argument) => Raised::OutOfRange { operation, operands, argument: Some(argument) },
         Fault::Immutable => Raised::Immutable { operation, operands },
         Fault::Num(error) => Raised::Number { error, operation, operands },
         Fault::Str(error) => Raised::String { error, operation, operands },

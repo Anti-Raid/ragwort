@@ -281,6 +281,8 @@ fn cycles<'gc>(mc: &Mutation<'gc>, root: Value<'gc>, limit: usize) -> Result<Map
 enum Work<'gc> {
     Value(Value<'gc>),
     Text(&'static str),
+    /// The description of a fault, which can name an argument. See [`Fault::describe`].
+    Fault(Fault),
     /// The rest of a list, after an item.
     Tail(Value<'gc>),
     /// The items of a vector or the fields of a struct, from index `at` on.
@@ -315,6 +317,9 @@ impl<'gc> Printer<'_, 'gc> {
             match next {
                 Work::Value(value) => self.value(value, &mut work)?,
                 Work::Text(text) => self.out.push_str(text),
+                Work::Fault(fault) => {
+                    let _ = write!(self.out, "{}", fault.describe());
+                }
                 Work::Tail(rest) => {
                     if let Some(pair) = Pair::of(rest).filter(|_| !self.labels.contains_key(&rest.to_bits())) {
                         self.out.push(' ');
@@ -478,7 +483,7 @@ impl<'gc> Printer<'_, 'gc> {
         }
         // A fault raised by the VM has no message of its own and is described by its kind.
         if message == Value::VOID {
-            work.push(Work::Text(fault.message()));
+            work.push(Work::Fault(fault));
         } else {
             work.push(Work::Value(message));
         }
