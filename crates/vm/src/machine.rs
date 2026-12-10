@@ -588,9 +588,9 @@ impl Machine {
                 return Ok(outcome);
             }
         }
-        let mut recent = run::Recent::new(root, self.idle);
+        let recent = run::Recent::new(root, self.idle);
         loop {
-            let exit = run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &mut recent);
+            let exit = run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &recent);
             let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });
             let step = outer.exit(exit);
             self.host_yielded = outer.waited;

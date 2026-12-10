@@ -33,7 +33,7 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
     /// Returns `(hints, slot_offset)` for `hint`, or `None` if out of bounds.
     #[inline(always)]
     fn hint(&self, hint: u16) -> Option<(Slots<'gc>, usize)> {
-        let hints = self.code.hints(self.mc)?.items(self.mc);
+        let hints = self.loaded.code().hints(self.mc)?.items(self.mc);
         let slot = HINT_SLOTS * usize::from(hint);
         if slot + HINT_SLOTS <= hints.len() {
             Some((hints, slot))
@@ -239,7 +239,7 @@ impl Step for Op {
                 frame.set(dst1, v1);
                 frame.set(dst2, v2);
             }
-            Op::LoadConst { dst, index } => frame.set(dst, cx.constants.get(mc, index).ok_or(Fault::Malformed)?),
+            Op::LoadConst { dst, index } => frame.set(dst, cx.loaded.constants().get(mc, index).ok_or(Fault::Malformed)?),
             Op::Jump { offset } => {
                 if jump(pc, offset, &mut cx.fuel)? {
                     return Ok(Control::Pause);
@@ -258,7 +258,7 @@ impl Step for Op {
                 }
             }
             Op::SwitchVariant { value, count, kind } => {
-                let kind = cx.constants.get(mc, kind).ok_or(Fault::Malformed)?;
+                let kind = cx.loaded.constants().get(mc, kind).ok_or(Fault::Malformed)?;
                 let picked = structs::variant_index(mc, frame.get(value), kind)?.as_fixnum().and_then(|picked| usize::try_from(picked).ok());
                 let count = usize::from(count);
                 if switch(cx, pc, picked.filter(|&picked| picked < count).unwrap_or(count))? {
@@ -278,7 +278,7 @@ impl Step for Op {
                 }
                 let mut picked = usize::from(count);
                 for position in 0..count {
-                    let key = cx.constants.get(mc, keys.saturating_add(u32::from(position))).ok_or(Fault::Malformed)?;
+                    let key = cx.loaded.constants().get(mc, keys.saturating_add(u32::from(position))).ok_or(Fault::Malformed)?;
                     if key == value {
                         picked = usize::from(position);
                         break;
@@ -289,7 +289,7 @@ impl Step for Op {
                 }
             }
             Op::SwitchTable { value, equal, table } => {
-                let table = Table::of(cx.constants.get(mc, table).ok_or(Fault::Malformed)?).ok_or(Fault::Malformed)?;
+                let table = Table::of(cx.loaded.constants().get(mc, table).ok_or(Fault::Malformed)?).ok_or(Fault::Malformed)?;
                 let value = frame.get(value);
                 let mut entry = 0;
                 if (equal || !is_loose_string(mc, value))
@@ -428,10 +428,11 @@ impl Step for Op {
             }
             Op::LoadUpvalue { dst, index } => {
                 let index = index as usize;
-                if index >= cx.upvalues.len() {
+                let upvalues = cx.loaded.upvalues();
+                if index >= upvalues.len() {
                     return Err(Fault::Malformed);
                 }
-                frame.set(dst, cx.upvalues.get(index));
+                frame.set(dst, upvalues.get(index));
             }
             Op::NewClosure { dst, count, code } => {
                 if usize::from(dst) + usize::from(count) > WINDOW {
@@ -439,7 +440,7 @@ impl Step for Op {
                 }
                 for i in 0..count {
                     let index = code.checked_add(u32::from(i)).ok_or(Fault::Malformed)?;
-                    let code = cx.constants.get(mc, index).and_then(|constant| constant.downcast::<objects::Bytecode>(mc)).ok_or(Fault::Malformed)?;
+                    let code = cx.loaded.constants().get(mc, index).and_then(|constant| constant.downcast::<objects::Bytecode>(mc)).ok_or(Fault::Malformed)?;
                     let captures = code.captures(mc).map_or(0, |slice| slice.len());
                     frame.set(dst + i, Value::object(mc, objects::Closure::new(mc, Some(code), captures, Value::VOID)?));
                 }
@@ -454,10 +455,11 @@ impl Step for Op {
                             Capture::Register(register) => frame.get(register),
                             Capture::Upvalue(upvalue) => {
                                 let upvalue = upvalue as usize;
-                                if upvalue >= cx.upvalues.len() {
+                                let upvalues = cx.loaded.upvalues();
+                                if upvalue >= upvalues.len() {
                                     return Err(Fault::Malformed);
                                 }
-                                cx.upvalues.get(upvalue)
+                                upvalues.get(upvalue)
                             }
                             Capture::Spill { spill, slot } => spilled(mc, frame, spill, slot)?.get(slot as usize),
                         };
@@ -570,7 +572,7 @@ impl Step for Op {
             }
             Op::StructField { dst, a: instance, k: index } => frame.set(dst, structs::field(mc, frame.get(instance), usize::from(index))?),
             Op::StructRef { dst, a: instance, k: index, kind } => {
-                let kind = cx.constants.get(mc, kind).ok_or(Fault::Malformed)?;
+                let kind = cx.loaded.constants().get(mc, kind).ok_or(Fault::Malformed)?;
                 frame.set(dst, structs::field_of(mc, frame.get(instance), kind, usize::from(index))?);
             }
             Op::CallCore3 { dst, a: first, b: second, c: third, intrinsic } => {
@@ -676,17 +678,17 @@ impl Step for Op {
             }
             Op::LoadSpill { dst, spill, slot } => frame.set(dst, spilled(mc, frame, spill, slot)?.get(slot as usize)),
             Op::StoreSpill { src, spill, slot } => spilled(mc, frame, spill, slot)?.set(mc, slot as usize, frame.get(src)),
-            Op::LoadSlot { dst, slot } => frame.set(dst, variables(cx.variables, slot)?.get(slot as usize)),
+            Op::LoadSlot { dst, slot } => frame.set(dst, variables(cx.loaded.variables(), slot)?.get(slot as usize)),
             Op::LoadSlotChecked { dst, slot } => {
-                let value = variables(cx.variables, slot)?.get(slot as usize);
+                let value = variables(cx.loaded.variables(), slot)?.get(slot as usize);
                 if value == Value::UNDEFINED {
                     return Err(Fault::Unbound);
                 }
                 frame.set(dst, value);
             }
-            Op::StoreSlot { src, slot } => variables(cx.variables, slot)?.set(mc, slot as usize, frame.get(src)),
+            Op::StoreSlot { src, slot } => variables(cx.loaded.variables(), slot)?.set(mc, slot as usize, frame.get(src)),
             Op::StoreSlotChecked { src, slot } => {
-                let variables = variables(cx.variables, slot)?;
+                let variables = variables(cx.loaded.variables(), slot)?;
                 if variables.get(slot as usize) == Value::UNDEFINED {
                     return Err(Fault::Unbound);
                 }

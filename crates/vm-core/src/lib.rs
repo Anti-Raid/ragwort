@@ -31,7 +31,7 @@ pub use frame::ExpectedArity;
 pub use core_intrinsic::CoreIntrinsic;
 pub use module::{HostArgs, HostContext, Reply};
 pub use objects::is_procedure;
-pub use op::{Capture, Clause, Clauses, Compare, Context, Control, Fault, Fuel, GuardRange, Op};
+pub use op::{Capture, Clause, Clauses, Compare, Context, Control, Fault, Fuel, GuardRange, Loaded, Op, Procedure};
 pub use printer::PrinterDef;
 pub use request::Request;
 pub use runner::{MIN_SEGMENT, MakeRunner, Outcome, Runner, SEGMENT};

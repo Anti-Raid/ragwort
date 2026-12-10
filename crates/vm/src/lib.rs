@@ -18,7 +18,7 @@ pub use ragwort_vm_core::{group, intrinsics, frame, image, kind, module, objects
 use ragwort_vm_core::{equal, op};
 
 pub use ragwort_vm_core::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
-pub use ragwort_vm_core::{Capture, Clause, Clauses, Compare, Context, Control, Fault, Fuel, GuardRange, Op};
+pub use ragwort_vm_core::{Capture, Clause, Clauses, Compare, Context, Control, Fault, Fuel, GuardRange, Loaded, Op, Procedure};
 pub use ragwort_vm_core::{ExpectedArity, HostArgs, HostContext, CoreIntrinsic, PrinterDef, Reply, Request};
 pub use ragwort_vm_state::report;
 use ragwort_vm_state::{coroutine, prompts, segments};

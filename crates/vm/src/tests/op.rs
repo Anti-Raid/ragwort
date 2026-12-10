@@ -1,4 +1,4 @@
-use ragwort_types::gc::{Arena, Mutation, Segment, Value};
+use ragwort_types::gc::{Arena, Mutation, Segment, Slots, Value};
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::string::{self, Strings};
 use ragwort_types::constant::Constants;
@@ -7,7 +7,7 @@ use ragwort_types::vector::Vectors;
 use ragwort_intrinsics::{ControlGroup, ListsGroup, NumericGroup, StructsGroup, TextGroup, VectorsGroup};
 use super::*;
 use crate::objects::BoxFields;
-use crate::{Clause, Clauses, Request};
+use crate::{Clause, Clauses, Loaded, Procedure, Request};
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).unwrap()
@@ -15,6 +15,12 @@ fn fix<'gc>(n: i64) -> Value<'gc> {
 
 fn text<'gc>(mc: &Mutation<'gc>, content: &str) -> Value<'gc> {
     string::from_str(&Strings::new(mc), content).unwrap().value()
+}
+
+/// Returns the running closure of a test context: empty code with `constants` and `upvalues`.
+fn loaded<'gc>(mc: &Mutation<'gc>, constants: Constants<'gc>, upvalues: Slots<'gc>) -> Loaded<'gc> {
+    let code = code(mc, &[]).downcast(mc).unwrap();
+    Loaded::new(Procedure { closure: 0, code, ops: &[], constants, variables: None, upvalues, arity: 0, link: 0, clauses: None })
 }
 
 /// Executes `op.step(cx)` out of line (`#[inline(never)]`). In debug builds, inlining `step` causes every intrinsic implementation's stack frame to accumulate on the caller's stack, causing stack overflow in tests executing long operation sequences.
@@ -40,7 +46,8 @@ fn steps_run_against_the_frame() {
         let vectors = Vectors::new(mc);
         let constants = Constants::of(vectors.immutable_from_slice(&[fix(7)]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[Value::TRUE]).unwrap().items(mc);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), ops: &[], upvalues, variables: None, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
+        let loaded = loaded(mc, constants, upvalues);
+        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
 
         assert_eq!(step(Op::LoadConst { dst: 0, index: 0 }, &mut cx), Ok(Control::Next));
         assert_eq!(step(Op::Move { dst: 1, src: 0 }, &mut cx), Ok(Control::Next));
@@ -107,7 +114,8 @@ fn malformed_bytecode_faults() {
         let vectors = Vectors::new(mc);
         let constants = Constants::of(vectors.immutable_from_slice(&[]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[]).unwrap().items(mc);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), ops: &[], upvalues, variables: None, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
+        let loaded = loaded(mc, constants, upvalues);
+        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
         frame.set(0, fix(1));
         let requests = [
             Op::CallRequest { base: 1, args: 1, request: Request::WithMark },
@@ -147,7 +155,8 @@ fn closures_capture_registers_upvalues_and_each_other() {
         let stray = code(mc, &[Capture::Upvalue(9)]);
         let constants = Constants::of(vectors.immutable_from_slice(&[fix(7), even, odd, stray]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[fix(11)]).unwrap().items(mc);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), ops: &[], upvalues, variables: None, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
+        let loaded = loaded(mc, constants, upvalues);
+        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
 
         frame.set(0, fix(5));
         assert_eq!(step(Op::NewClosure { dst: 1, count: 2, code: 1 }, &mut cx), Ok(Control::Next));
@@ -178,7 +187,8 @@ fn with_frame(f: impl for<'s, 'gc> FnOnce(&mut Context<'s, 'gc>)) {
         let vectors = Vectors::new(mc);
         let constants = Constants::of(vectors.immutable_from_slice(&[]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[]).unwrap().items(mc);
-        f(&mut Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, constants, code: code(mc, &[]).downcast(mc).unwrap(), ops: &[], upvalues, variables: None, acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] });
+        let loaded = loaded(mc, constants, upvalues);
+        f(&mut Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] });
     });
 }
 

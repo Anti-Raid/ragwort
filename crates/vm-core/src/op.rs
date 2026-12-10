@@ -1,5 +1,7 @@
 //! Defines the virtual machine instruction set. Register operands are `u8` indices within the active frame window; jump offsets are relative to the instruction immediately following the jump.
 
+use std::cell::Cell;
+
 use ragwort_types::{Error, Wire, named};
 use ragwort_types::gc::{Frame, Gc, Mutation, OutOfMemory, Slots, Value};
 use ragwort_types::constant::Constants;
@@ -366,22 +368,128 @@ pub struct GuardRange {
     pub traced: bool,
 }
 
+/// What the loop needs to run a closure: the parts of its code, and its upvalues.
+#[derive(Clone, Copy)]
+pub struct Procedure<'gc> {
+    /// The region index of the closure.
+    pub closure: u32,
+    /// Running bytecode, used by hinted table instructions to access [`objects::Hints`].
+    pub code: Gc<'gc, objects::Bytecode>,
+    pub ops: &'gc [Op],
+    /// The active module's constant pool table, indexed by `LoadConst` and struct instructions.
+    pub constants: Constants<'gc>,
+    /// Enclosing module's top-level variable slots, or `None` if not in a module.
+    pub variables: Option<Slots<'gc>>,
+    /// Captured upvalues belonging to the closure.
+    pub upvalues: Slots<'gc>,
+    pub arity: i64,
+    /// The register of the frame's return link.
+    pub link: u8,
+    /// Multi-clause dispatch table, if the code is a `case-lambda`.
+    pub clauses: Option<&'gc Clauses>,
+}
+
+/// A [`Procedure`] in a cache entry of the loop. The context refers to the entry of the running closure.
+///
+/// The fields are cells, so the loop can load another closure into an entry while the context refers to a different one.
+pub struct Loaded<'gc> {
+    closure: Cell<u32>,
+    code: Cell<Gc<'gc, objects::Bytecode>>,
+    ops: Cell<&'gc [Op]>,
+    constants: Cell<Constants<'gc>>,
+    variables: Cell<Option<Slots<'gc>>>,
+    upvalues: Cell<Slots<'gc>>,
+    arity: Cell<i64>,
+    link: Cell<u8>,
+    clauses: Cell<Option<&'gc Clauses>>,
+}
+
+impl<'gc> Loaded<'gc> {
+    pub fn new(procedure: Procedure<'gc>) -> Self {
+        let Procedure { closure, code, ops, constants, variables, upvalues, arity, link, clauses } = procedure;
+        Loaded {
+            closure: Cell::new(closure),
+            code: Cell::new(code),
+            ops: Cell::new(ops),
+            constants: Cell::new(constants),
+            variables: Cell::new(variables),
+            upvalues: Cell::new(upvalues),
+            arity: Cell::new(arity),
+            link: Cell::new(link),
+            clauses: Cell::new(clauses),
+        }
+    }
+
+    /// Replaces the entry's procedure.
+    pub fn set(&self, procedure: Procedure<'gc>) {
+        let Procedure { closure, code, ops, constants, variables, upvalues, arity, link, clauses } = procedure;
+        self.closure.set(closure);
+        self.code.set(code);
+        self.ops.set(ops);
+        self.constants.set(constants);
+        self.variables.set(variables);
+        self.upvalues.set(upvalues);
+        self.arity.set(arity);
+        self.link.set(link);
+        self.clauses.set(clauses);
+    }
+
+    #[inline(always)]
+    pub fn closure(&self) -> u32 {
+        self.closure.get()
+    }
+
+    #[inline(always)]
+    pub fn code(&self) -> Gc<'gc, objects::Bytecode> {
+        self.code.get()
+    }
+
+    #[inline(always)]
+    pub fn ops(&self) -> &'gc [Op] {
+        self.ops.get()
+    }
+
+    #[inline(always)]
+    pub fn constants(&self) -> Constants<'gc> {
+        self.constants.get()
+    }
+
+    #[inline(always)]
+    pub fn variables(&self) -> Option<Slots<'gc>> {
+        self.variables.get()
+    }
+
+    #[inline(always)]
+    pub fn upvalues(&self) -> Slots<'gc> {
+        self.upvalues.get()
+    }
+
+    #[inline(always)]
+    pub fn arity(&self) -> i64 {
+        self.arity.get()
+    }
+
+    #[inline(always)]
+    pub fn link(&self) -> u8 {
+        self.link.get()
+    }
+
+    #[inline(always)]
+    pub fn clauses(&self) -> Option<&'gc Clauses> {
+        self.clauses.get()
+    }
+}
+
 /// Execution context provided to instruction execution, encapsulating VM registers, stack frame, constant pool, upvalues, and fuel.
 pub struct Context<'s, 'gc> {
     pub mc: &'s Mutation<'gc>,
     /// The currently executing coroutine [`Task`], accessed by dynamic-wind and continuation intrinsics.
     pub task: Gc<'gc, Task>,
     pub frame: Frame<'s, 'gc>,
-    /// The active module's constant pool table, indexed by `LoadConst` and struct instructions.
-    pub constants: Constants<'gc>,
-    /// Running bytecode, used by hinted table instructions to access [`objects::Hints`].
-    pub code: Gc<'gc, objects::Bytecode>,
-    /// Instruction slice of `code`, used by `Switch` to read jump-table entries.
+    /// The running closure: its code, constants, module variables, and upvalues. One pointer, so a call or a return only moves it.
+    pub loaded: &'s Loaded<'gc>,
+    /// Instruction slice of the running code, copied from `loaded` for the dispatch, and used by `Switch` to read jump-table entries.
     pub ops: &'gc [Op],
-    /// Captured upvalues belonging to the currently executing closure.
-    pub upvalues: Slots<'gc>,
-    /// Enclosing module's top-level variable slots, or `None` if not in a module.
-    pub variables: Option<Slots<'gc>>,
     pub acc: Value<'gc>,
     /// The list of values the last call returned, when `acc` is [`Value::VALUES`].
     pub values: Value<'gc>,
