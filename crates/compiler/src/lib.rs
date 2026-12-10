@@ -69,7 +69,89 @@ pub(crate) use ragwort_front::{CompileError, Prim, SlotOp, Var, hash, module};
 use ragwort_front::{Backend, Compiled, Core, Lowered, Made};
 
 /// The compiler: a [`Backend`] that compiles `L0` to bytecode through the passes above.
-pub struct Compiler;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Compiler {
+    pub options: CompilerOptions,
+}
+
+impl Compiler {
+    /// The compiler with the default options.
+    pub const DEFAULT: Compiler = Compiler { options: CompilerOptions::DEFAULT };
+}
+
+/// The settings of a [`Compiler`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompilerOptions {
+    /// The optional passes that run.
+    pub passes: Passes,
+    /// The optional parts of cp0 that run. With none, cp0 still copies the code and drops what is plainly dead.
+    pub cp0: Cp0Passes,
+    /// Aborts every inlining trial and turns off [`Cp0Passes::WRAPPERS`]. The code must be the same as without `INLINE` and
+    /// `WRAPPERS`; a difference means that an abort left a change behind.
+    pub abort_trials: bool,
+}
+
+impl CompilerOptions {
+    pub const DEFAULT: CompilerOptions = CompilerOptions { passes: Passes::all(), cp0: Cp0Passes::all(), abort_trials: false };
+}
+
+impl Default for CompilerOptions {
+    fn default() -> Self {
+        CompilerOptions::DEFAULT
+    }
+}
+
+bitflags::bitflags! {
+    /// A set of the optional passes. A pass that is not in the set is not run. Every set gives code that runs the same.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Passes: u16 {
+        /// `cp0`, the optimizer that runs first. Without it, [`Cp0Passes`] does nothing.
+        const CP0 = 1;
+        /// `escapes`: turns escape-only continuations into local jumps.
+        const ESCAPES = 1 << 1;
+        /// `locals`: replaces local structs with their fields.
+        const LOCALS = 1 << 2;
+        /// `prune`: removes bindings that nothing uses.
+        const PRUNE = 1 << 3;
+        /// `types`: recovers the kinds of values and removes the tests they decide.
+        const TYPES = 1 << 4;
+        /// `contify`: turns local procedures whose calls all return to one place into jumps.
+        const CONTIFY = 1 << 5;
+        /// `cases`: turns a chain of tests of one variable into one jump.
+        const CASES = 1 << 6;
+        /// `merge`: reuses earlier reads and calls.
+        const MERGE = 1 << 7;
+        /// `licm`: moves code that gives the same value in every round of a loop to before the loop.
+        const LICM = 1 << 8;
+    }
+}
+
+bitflags::bitflags! {
+    /// A set of the parts of cp0, the optimizer that runs first. Every set gives code that runs the same.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Cp0Passes: u8 {
+        /// Inlines calls of known procedures, imported, own or local, by trials.
+        const INLINE = 1;
+        /// Turns a call of a procedure that only wraps one operation, such as `car`, into that operation, without a trial.
+        const WRAPPERS = 1 << 1;
+        /// Runs an intrinsic call whose arguments are all constants at compile time, and joins the constant parts of an
+        /// interpolated string.
+        const FOLD = 1 << 2;
+        /// Picks the branch of an `if` or a `switch` whose test is known, and learns facts from tests.
+        const BRANCHES = 1 << 3;
+        /// Replaces a variable bound to a constant or to another variable with that value.
+        const PROPAGATE = 1 << 4;
+        /// Inlines a `lambda` in call position, and a procedure that is called once and used nowhere else. Neither needs a trial.
+        /// It costs no compile time: without it, the later passes compile more closures.
+        const BETA = 1 << 5;
+        /// Rewrites an intrinsic call by the shapes of its arguments, such as `(car (cons a b))` to `a` and `(pair? (cons a b))`
+        /// to `#t`, by the rules of the intrinsics.
+        const REWRITE = 1 << 6;
+        /// Learns what variables hold, such as the parts of a pair or struct built in place, and uses it and the facts of tests
+        /// in intrinsic calls, such as a field read of a known struct.
+        const FACTS = 1 << 7;
+    }
+}
 
 impl Backend for Compiler {
     fn compile<'id, 'gc>(
@@ -81,12 +163,19 @@ impl Backend for Compiler {
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
         let arena = Arena::new();
-        let (mut l5, mut snapshots) = to_l5(mc, &arena, form, names, unit)?;
+        let (mut l5, mut snapshots) = to_l5(mc, &arena, form, names, unit, self.options)?;
         // Neither pass changes the jumps of a function, so they share its flow.
-        for function in &mut l5.functions {
-            if let Some(flow) = l5::Flow::of(function) {
-                merge::merge(mc, function, &flow);
-                licm::hoist(function, &flow);
+        let passes = self.options.passes;
+        if passes.intersects(Passes::MERGE | Passes::LICM) {
+            for function in &mut l5.functions {
+                if let Some(flow) = l5::Flow::of(function) {
+                    if passes.contains(Passes::MERGE) {
+                        merge::merge(mc, function, &flow);
+                    }
+                    if passes.contains(Passes::LICM) {
+                        licm::hoist(function, &flow);
+                    }
+                }
             }
         }
         #[cfg(debug_assertions)]
@@ -116,7 +205,7 @@ fn verified<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, ragwort_vm_core::objects::
 /// Compiles AST expression `core` in the context of `module` through the micropass pipeline into a
 /// zero-argument [`Closure`](ragwort_vm_core::objects::Closure) ready for execution by `ragwort_vm::Machine::new`.
 pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &Core<'gc>) -> Result<Value<'gc>, CompileError> {
-    ragwort_front::compile(mc, module, core, &Compiler)
+    ragwort_front::compile(mc, module, core, &Compiler::DEFAULT)
 }
 
 /// Lowers `core` with the front crate and runs the passes up to `L5`, for the tests of the passes.
@@ -124,7 +213,7 @@ pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &
 fn core_to_l5<'a, 'gc>(mc: &Mutation<'gc>, arena: &'a Arena, core: &Core<'gc>, names: &mut ir::Origins<'gc>) -> Result<l5::Program<'a, 'gc>, CompileError> {
     ragwort_front::ir::l0::scope(|mut tree| {
         let (root, supply, imports) = ragwort_front::lower_form(mc, &mut tree, core, names, None, None)?;
-        to_l5(mc, arena, Lowered { tree, root, supply, imports }, names, None).map(|(program, _)| program)
+        to_l5(mc, arena, Lowered { tree, root, supply, imports }, names, None, CompilerOptions::DEFAULT).map(|(program, _)| program)
     })
 }
 
@@ -137,6 +226,7 @@ fn to_l5<'a, 'gc>(
     form: Lowered<'_, 'gc>,
     names: &mut ir::Origins<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
+    options: CompilerOptions,
 ) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
     let Lowered { tree, root, supply, mut imports } = form;
     // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
@@ -149,46 +239,77 @@ fn to_l5<'a, 'gc>(
             drop(l1);
             #[cfg(debug_assertions)]
             src.check(root);
+            if !options.passes.contains(Passes::CP0) {
+                return after_cp0(mc, arena, src, root, supply, names, unit, options);
+            }
             ir::l2::scope_sized(src.sizes(), move |mut l2| {
-                let (root, mut supply) = cp0::optimize(mc, &mut src, root, &mut l2, supply, names, unit, &mut imports);
+                let (root, supply) = cp0::optimize(mc, &mut src, root, &mut l2, supply, names, unit, &mut imports, options);
                 drop(src);
-                escapes::run(&mut l2, root, &mut supply);
-                locals::replace(mc, &mut l2, root, &mut supply);
-                letrec::prune(mc, &mut l2, root);
-                types::refine(&mut l2, root);
-                #[cfg(debug_assertions)]
-                l2.check(root);
-                let mut snapshots = Vec::new();
-                if let Some(unit) = unit {
-                    for &slot in unit.templates() {
-                        if let Some(fun) = template::stored(&l2, root, slot)
-                            && let Some(snapshot) = template::snapshot(mc, &l2, fun, slot, names, unit)
-                        {
-                            snapshots.push(snapshot);
-                        }
-                    }
-                }
-                ir::l3::scope_sized(l2.sizes(), move |mut l3| {
-                    let (root, assigned) = assign::lower(&mut l3, &l2, root);
-                    drop(l2);
-                    #[cfg(debug_assertions)]
-                    l3.check(root);
-                    contify::contify(&mut l3, root);
-                    #[cfg(debug_assertions)]
-                    l3.check(root);
-                    assign::convert(&mut l3, root, &assigned, &mut supply);
-                    #[cfg(debug_assertions)]
-                    l3.check(root);
-                    ir::l4::scope_sized(l3.sizes(), move |mut l4| {
-                        let root = closure::closure_convert(&mut l4, &l3, root);
-                        drop(l3);
-                        cases::find(mc, &mut l4, root);
-                        #[cfg(debug_assertions)]
-                        l4.check(root);
-                        Ok((l5::lower(arena, mc, &l4, root)?, snapshots))
-                    })
-                })
+                after_cp0(mc, arena, l2, root, supply, names, unit, options)
             })
+        })
+    })
+}
+
+/// Runs the passes of [`to_l5`] that come after cp0 on `l2`.
+#[allow(clippy::too_many_arguments)]
+fn after_cp0<'a, 'id, 'gc>(
+    mc: &Mutation<'gc>,
+    arena: &'a Arena,
+    mut l2: ir::l2::L2<'id, 'gc>,
+    root: ir::l2::Id<'id>,
+    mut supply: ir::Supply,
+    names: &mut ir::Origins<'gc>,
+    unit: Option<&module::Unit<'_, 'gc>>,
+    options: CompilerOptions,
+) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
+    let passes = options.passes;
+    if passes.contains(Passes::ESCAPES) {
+        escapes::run(&mut l2, root, &mut supply);
+    }
+    if passes.contains(Passes::LOCALS) {
+        locals::replace(mc, &mut l2, root, &mut supply);
+    }
+    if passes.contains(Passes::PRUNE) {
+        letrec::prune(mc, &mut l2, root);
+    }
+    if passes.contains(Passes::TYPES) {
+        types::refine(&mut l2, root);
+    }
+    #[cfg(debug_assertions)]
+    l2.check(root);
+    let mut snapshots = Vec::new();
+    if let Some(unit) = unit {
+        for &slot in unit.templates() {
+            if let Some(fun) = template::stored(&l2, root, slot)
+                && let Some(snapshot) = template::snapshot(mc, &l2, fun, slot, names, unit)
+            {
+                snapshots.push(snapshot);
+            }
+        }
+    }
+    ir::l3::scope_sized(l2.sizes(), move |mut l3| {
+        let (root, assigned) = assign::lower(&mut l3, &l2, root);
+        drop(l2);
+        #[cfg(debug_assertions)]
+        l3.check(root);
+        if passes.contains(Passes::CONTIFY) {
+            contify::contify(&mut l3, root);
+            #[cfg(debug_assertions)]
+            l3.check(root);
+        }
+        assign::convert(&mut l3, root, &assigned, &mut supply);
+        #[cfg(debug_assertions)]
+        l3.check(root);
+        ir::l4::scope_sized(l3.sizes(), move |mut l4| {
+            let root = closure::closure_convert(&mut l4, &l3, root);
+            drop(l3);
+            if passes.contains(Passes::CASES) {
+                cases::find(mc, &mut l4, root);
+            }
+            #[cfg(debug_assertions)]
+            l4.check(root);
+            Ok((l5::lower(arena, mc, &l4, root)?, snapshots))
         })
     })
 }

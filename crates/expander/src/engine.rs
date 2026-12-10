@@ -88,7 +88,7 @@ pub struct Engine<'a, 'gc, K> {
     lambda_scopes: Map<Scope, ()>,
     pub warnings: Vec<Warning<'gc>>,
     /// Builder for the module being expanded; fallback for identifiers absent from `bindings` and lacking `BASE`.
-    pub module: ModuleBuilder<'gc>,
+    pub module: ModuleBuilder<'a, 'gc>,
     /// Base module exports keyed by symbol bits, resolved by identifiers carrying `BASE`.
     base_cells: Map<u64, Import<'gc>>,
     /// Lexical and top-level bindings created during this load.
@@ -199,7 +199,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// - `language`: Language tag; a module can only invoke macros with the same tag.
     /// - `make_runner`: Factory for the VM runner that executes macro transformers.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, module: ModuleBuilder<'gc>, keywords: &[(&str, K)], ellipsis: Option<K>, underscore: Option<K>, base: Option<Gc<'gc, Module>>, language: u8, make_runner: MakeRunner) -> Result<Self, ExpandError> {
+    pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, module: ModuleBuilder<'a, 'gc>, keywords: &[(&str, K)], ellipsis: Option<K>, underscore: Option<K>, base: Option<Gc<'gc, Module>>, language: u8, make_runner: MakeRunner) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
         let mut core_names = Map::default();
         for &form in CoreForm::ALL {

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bitflags = "2"
 ragwort-alloc = { path = "../alloc" }
 ragwort-front = { path = "../front", default-features = false }
 ragwort-types = { path = "../types", default-features = false }

@@ -789,7 +789,7 @@ impl<'gc> From<(ModuleError, SyntaxSpan<'gc>)> for BuildError<'gc> {
 
 impl<'gc> Description<'gc> {
     /// Compiles all items into a [`Loaded`] module and ordered initialization thunks.
-    pub fn build(self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, backend: &'static dyn Backend) -> Result<Loaded<'gc>, BuildError<'gc>> {
+    pub fn build(self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, backend: &dyn Backend) -> Result<Loaded<'gc>, BuildError<'gc>> {
         let mut builder = ModuleBuilder::new(self.name, backend);
         builder.locals = self.locals;
         fn index(position: usize) -> Result<u32, CompileError> {
@@ -812,7 +812,7 @@ impl<'gc> Description<'gc> {
 
 /// Per-form compilation context used during lowering to resolve module bindings, struct procedures, and keyword procedures.
 pub struct Unit<'b, 'gc> {
-    builder: &'b ModuleBuilder<'gc>,
+    builder: &'b ModuleBuilder<'b, 'gc>,
     form: u32,
     defining: Option<u32>,
     /// The variables whose procedures get templates, if the form stores a lambda in them.
@@ -961,11 +961,11 @@ struct Reached<'gc> {
 /// Front ends first declare imports, definitions, and exports; call [`ModuleBuilder::start`] to allocate the module;
 /// sequentially lower and compile top-level forms via [`ModuleBuilder::compile`]; and finally call [`ModuleBuilder::finish`]
 /// to publish the module's [`Interface`].
-pub struct ModuleBuilder<'gc> {
+pub struct ModuleBuilder<'b, 'gc> {
     name: Value<'gc>,
     /// Enabled intrinsic groups (see [`ModuleBuilder::set_callable`]).
     callable: Callable,
-    backend: &'static dyn Backend,
+    backend: &'b dyn Backend,
     /// Printer definition for interpolated strings, if configured.
     printer: Option<&'static PrinterDef>,
     /// Lazily allocated [`Printer`](ragwort_vm_core::objects::Printer) shared by this module's interpolated strings.
@@ -1076,9 +1076,9 @@ pub struct FrozenTable<'gc> {
     pub values: Vec<Value<'gc>>,
 }
 
-impl<'gc> ModuleBuilder<'gc> {
+impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     /// Creates a new `ModuleBuilder` for a module named `name`.
-    pub fn new(name: Value<'gc>, backend: &'static dyn Backend) -> Self {
+    pub fn new(name: Value<'gc>, backend: &'b dyn Backend) -> Self {
         Self {
             name,
             callable: Callable::default(),

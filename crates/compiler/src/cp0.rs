@@ -40,7 +40,7 @@ use ragwort_front::ir::SitesMark;
 use crate::ir::{Origins, Supply};
 use crate::module::{Import, Unit};
 use crate::ir::l2::{Bind, Clause, Fun, Function, Id, L2, Node, Span};
-use crate::{Prim, SlotOp, Var};
+use crate::{CompilerOptions, Cp0Passes, Prim, SlotOp, Var};
 
 mod copy;
 mod intrinsics;
@@ -71,14 +71,16 @@ pub(crate) fn optimize<'s, 'd, 'gc>(
     names: &mut Origins<'gc>,
     unit: Option<&Unit<'_, 'gc>>,
     imports: &mut HashMap<u64, Import<'gc>>,
+    options: CompilerOptions,
 ) -> (Id<'d>, Supply) {
     let mut counts = Counts::default();
     let mut kept_calls = HashSet::default();
     count_uses(src, root, &mut counts, &mut kept_calls);
     let Counts { uses, used, assigned, .. } = counts;
-    let budget = match trials_mode() {
-        TrialsMode::None => 0,
-        _ => trial::budget(src.nodes().len()),
+    let budget = if options.cp0.contains(Cp0Passes::INLINE) {
+        trial::budget(src.nodes().len())
+    } else {
+        0
     };
     let mut pass = Cp0 {
         mc,
@@ -117,7 +119,8 @@ pub(crate) fn optimize<'s, 'd, 'gc>(
         imports,
         trials: Vec::new(),
         budget,
-        always_abort: matches!(trials_mode(), TrialsMode::Abort),
+        always_abort: options.abort_trials,
+        passes: options.cp0,
         kept_log: Vec::new(),
         src_sites: Vec::new(),
         out_sites: Vec::new(),
@@ -211,29 +214,6 @@ fn mark_targets<'s>(src: &L2<'s, '_>, var: Var, fun: Fun<'s>, uses: &mut HashMap
         kept_calls.insert(call);
         uses.entry(target).or_default().kept = true;
     }
-}
-
-/// How cp0 runs trials. A debug build reads `RAGWORT_CP0_TRIALS`: `none` starts no trial, and `abort` aborts every trial. Both must
-/// give the same code; a difference means that an abort left a change behind.
-#[derive(Clone, Copy)]
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-enum TrialsMode {
-    Normal,
-    None,
-    Abort,
-}
-
-fn trials_mode() -> TrialsMode {
-    #[cfg(debug_assertions)]
-    if let Some(mode) = std::env::var_os("RAGWORT_CP0_TRIALS") {
-        if mode == "none" {
-            return TrialsMode::None;
-        }
-        if mode == "abort" {
-            return TrialsMode::Abort;
-        }
-    }
-    TrialsMode::Normal
 }
 
 /// The target of a struct type or value fact: either an unassigned local variable (immutable),
@@ -506,8 +486,10 @@ struct Cp0<'m, 't, 's, 'd, 'gc> {
     trials: Vec<Trial<'s, 'd, 'gc>>,
     /// The trials that the form may still start.
     budget: usize,
-    /// Whether every trial aborts (see [`TrialsMode`]).
+    /// Whether every trial aborts (see [`CompilerOptions::abort_trials`]).
     always_abort: bool,
+    /// The parts of cp0 that run.
+    passes: Cp0Passes,
     /// Undo entries for changes to `let` frames and node sites made while a trial is open.
     kept_log: Vec<KeptUndo<'d>>,
     src_sites: Vec<(Id<'s>, u32)>,
@@ -583,7 +565,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Task::Switch(id) => {
                 let index = self.pop();
                 let Node::Switch(_, arms, other) = self.src[id] else { return };
-                if let Node::Quote(value) = self.out[index] {
+                if self.passes.contains(Cp0Passes::BRANCHES)
+                    && let Node::Quote(value) = self.out[index]
+                {
                     let picked = value.as_fixnum().and_then(|picked| usize::try_from(picked).ok()).and_then(|picked| self.src[arms].get(picked).copied());
                     return then.push(Task::Expr(picked.unwrap_or(other)));
                 }
@@ -1038,6 +1022,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Simplifies `(if test then other)` given an already-optimized `test` expression, folding branches or recording dominating branch facts.
     fn simplify_if(&mut self, mut test: Id<'d>, mut consequent: usize, mut other: usize, then: &mut Vec<Task<'s, 'd, 'gc>>) {
+        if !self.passes.contains(Cp0Passes::BRANCHES) {
+            return then.extend([Task::Arm(consequent), Task::Arm(other), Task::If(test)]);
+        }
         // Post-processing tasks to apply to the constructed `if` expression, scheduled in reverse order.
         let mut after = Vec::new();
         loop {
@@ -1193,7 +1180,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             if stats.total == 0 {
                 return;
             }
-            if stats.total == 1 && stats.valid_calls == 1 && !stats.kept && chosen(self.src, fun, stats.call_arity).is_some() {
+            if stats.total == 1
+                && stats.valid_calls == 1
+                && !stats.kept
+                && self.passes.contains(Cp0Passes::BETA)
+                && chosen(self.src, fun, stats.call_arity).is_some()
+            {
                 self.single_use.insert(var, (fun, operand));
                 return;
             }
@@ -1216,66 +1208,15 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// Records the optimized binding `var = init` in the innermost `let` frame and registers any newly learned value facts.
     fn bound(&mut self, var: Var, mut init: Id<'d>) {
         if !self.assigned.contains(&var) {
-            if let Node::Intrinsic(Prim::Core(CoreIntrinsic::TypeOf), args) = self.out[init]
-                && let &[subject] = &self.out[args]
-            {
-                // Bind the argument of `(type-of expr)` to a variable so later tests on the kind name can test the value directly.
-                let named = match self.out[subject] {
-                    Node::Ref(named) if !self.assigned.contains(&named) => named,
-                    _ => {
-                        let part = self.supply.fresh_var();
-                        self.frame().kept.push(Bind::Val(part, subject));
-                        let reference = self.out.add(Node::Ref(part));
-                        init = self.make(Prim::Core(CoreIntrinsic::TypeOf), vec![reference]);
-                        part
-                    }
-                };
-                self.known_kinds.insert(var, named);
-            }
-            if let Some((kind, args)) = self.out.made_struct(self.mc, init) {
-                // Ensures each struct field argument is a named variable or constant so subsequent field reads resolve cleanly; complex field expressions are bound to fresh variables.
-                let mut args = self.out[args].to_vec();
-                for arg in &mut args[1..] {
-                    if !self.copyable(*arg) {
-                        let part = self.supply.fresh_var();
-                        self.frame().kept.push(Bind::Val(part, *arg));
-                        *arg = self.out.add(Node::Ref(part));
-                    }
-                }
-                let parts = args[1..].iter().map(|&arg| self.out[arg]).collect();
-                self.known_structs.insert(var, (kind, parts));
-                init = self.make(Prim::Core(CoreIntrinsic::MakeStruct), args);
-            }
-            if let Some((shape, values)) = self.frozen_literal(init) {
-                // Bind non-copyable table values to fresh variables (as for structs) so reads can copy them.
-                let mut parts = Vec::with_capacity(values.len() + 1);
-                parts.push(self.quote(shape));
-                for value in values {
-                    if self.copyable(value) {
-                        parts.push(value);
-                    } else {
-                        let part = self.supply.fresh_var();
-                        self.frame().kept.push(Bind::Val(part, value));
-                        parts.push(self.out.add(Node::Ref(part)));
-                    }
-                }
-                let known = parts[1..].iter().map(|&part| self.out[part]).collect();
-                self.known_tables.insert(var, (shape, known));
-                let made = self.make(Prim::Core(CoreIntrinsic::MakeShapedTable), parts);
-                init = self.make(Prim::Core(CoreIntrinsic::TableFreeze), vec![made]);
-            }
-            // Propagate frozen-table facts through module-slot loads (e.g. inlined procedure parameters).
-            if let Node::Intrinsic(Prim::Slot(..), _) = self.out[init]
-                && let Some(Frozen::Made(shape, parts)) = self.frozen(init)
-            {
-                self.known_tables.insert(var, (shape, parts));
+            if self.passes.contains(Cp0Passes::FACTS) {
+                init = self.learn_made(var, init);
             }
             match self.out[init] {
-                Node::Quote(val) => {
+                Node::Quote(val) if self.passes.contains(Cp0Passes::PROPAGATE) => {
                     self.subst.insert(var, Subst::Quote(val));
                     return;
                 }
-                Node::Ref(aliased) if !self.assigned.contains(&aliased) => {
+                Node::Ref(aliased) if self.passes.contains(Cp0Passes::PROPAGATE) && !self.assigned.contains(&aliased) => {
                     self.subst.insert(var, Subst::Var(aliased));
                     return;
                 }
@@ -1285,11 +1226,70 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     }
                     self.local_funs.insert(var, fun);
                 }
-                Node::Intrinsic(..) => self.remember_made(var, init),
+                Node::Intrinsic(..) if self.passes.contains(Cp0Passes::FACTS) => self.remember_made(var, init),
                 _ => {}
             }
         }
         self.frame().kept.push(Bind::Val(var, init));
+    }
+
+    /// Learns what the unassigned `var = init` builds, and returns `init`, rebuilt where the facts need its parts as variables.
+    fn learn_made(&mut self, var: Var, mut init: Id<'d>) -> Id<'d> {
+        if let Node::Intrinsic(Prim::Core(CoreIntrinsic::TypeOf), args) = self.out[init]
+            && let &[subject] = &self.out[args]
+        {
+            // Bind the argument of `(type-of expr)` to a variable so later tests on the kind name can test the value directly.
+            let named = match self.out[subject] {
+                Node::Ref(named) if !self.assigned.contains(&named) => named,
+                _ => {
+                    let part = self.supply.fresh_var();
+                    self.frame().kept.push(Bind::Val(part, subject));
+                    let reference = self.out.add(Node::Ref(part));
+                    init = self.make(Prim::Core(CoreIntrinsic::TypeOf), vec![reference]);
+                    part
+                }
+            };
+            self.known_kinds.insert(var, named);
+        }
+        if let Some((kind, args)) = self.out.made_struct(self.mc, init) {
+            // Ensures each struct field argument is a named variable or constant so subsequent field reads resolve cleanly; complex field expressions are bound to fresh variables.
+            let mut args = self.out[args].to_vec();
+            for arg in &mut args[1..] {
+                if !self.copyable(*arg) {
+                    let part = self.supply.fresh_var();
+                    self.frame().kept.push(Bind::Val(part, *arg));
+                    *arg = self.out.add(Node::Ref(part));
+                }
+            }
+            let parts = args[1..].iter().map(|&arg| self.out[arg]).collect();
+            self.known_structs.insert(var, (kind, parts));
+            init = self.make(Prim::Core(CoreIntrinsic::MakeStruct), args);
+        }
+        if let Some((shape, values)) = self.frozen_literal(init) {
+            // Bind non-copyable table values to fresh variables (as for structs) so reads can copy them.
+            let mut parts = Vec::with_capacity(values.len() + 1);
+            parts.push(self.quote(shape));
+            for value in values {
+                if self.copyable(value) {
+                    parts.push(value);
+                } else {
+                    let part = self.supply.fresh_var();
+                    self.frame().kept.push(Bind::Val(part, value));
+                    parts.push(self.out.add(Node::Ref(part)));
+                }
+            }
+            let known = parts[1..].iter().map(|&part| self.out[part]).collect();
+            self.known_tables.insert(var, (shape, known));
+            let made = self.make(Prim::Core(CoreIntrinsic::MakeShapedTable), parts);
+            init = self.make(Prim::Core(CoreIntrinsic::TableFreeze), vec![made]);
+        }
+        // Propagate frozen-table facts through module-slot loads (e.g. inlined procedure parameters).
+        if let Node::Intrinsic(Prim::Slot(..), _) = self.out[init]
+            && let Some(Frozen::Made(shape, parts)) = self.frozen(init)
+        {
+            self.known_tables.insert(var, (shape, parts));
+        }
+        init
     }
 
     /// Sequences `first` for side effects, followed by `second`, dropping `first` if it is pure.
@@ -1353,7 +1353,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let call = self.src.add(Node::App(body, args));
                 return then.push(Task::Expr(self.src.add(Node::Let(binds, call))));
             }
-            Node::Lambda(fun) if let Some(index) = chosen(self.src, fun, self.src[args].len()) => {
+            Node::Lambda(fun) if self.passes.contains(Cp0Passes::BETA) && let Some(index) = chosen(self.src, fun, self.src[args].len()) => {
                 let clause = self.src[self.src[fun].clauses][index];
                 let binds = self.bind_src(clause, args);
                 self.inlined_src(self.src[fun].id, clause.body, site);
@@ -1492,7 +1492,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         let made = match self.out[function] {
             // Direct beta-reduction of an already-optimized lambda: binds parameters to arguments around the existing body without re-optimizing it.
-            Node::Lambda(fun) if let Some(index) = chosen(self.out, fun, args.len()) => {
+            Node::Lambda(fun) if self.passes.contains(Cp0Passes::BETA) && let Some(index) = chosen(self.out, fun, args.len()) => {
                 let func = self.out[self.out[fun].clauses][index];
                 let params = self.out[func.params].to_vec();
                 self.inlined_out(self.out[fun].id, func.body, self.out.current());
@@ -1502,7 +1502,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 self.finish_let(binds, func.body)
             }
             // A call of a local procedure is integrated under a trial. The wrappers apply to what the trial builds.
-            Node::Ref(var) if let Some(&fun) = self.local_funs.get(&var) && chosen(self.out, fun, args.len()).is_some() => {
+            Node::Ref(var)
+                if self.passes.contains(Cp0Passes::INLINE)
+                    && let Some(&fun) = self.local_funs.get(&var)
+                    && chosen(self.out, fun, args.len()).is_some() =>
+            {
                 let count = args.len();
                 let site = self.out.current();
                 self.vals.push(function);
@@ -1877,7 +1881,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     fn opt_intrinsic(&mut self, prim: Prim, mut args: Vec<Id<'d>>) -> Id<'d> {
-        if prim == Prim::Request(Request::Receive) {
+        if !self.passes.intersects(Cp0Passes::FOLD | Cp0Passes::REWRITE | Cp0Passes::FACTS) {
+            return self.plain_intrinsic(prim, args);
+        }
+        if prim == Prim::Request(Request::Receive) && self.passes.contains(Cp0Passes::REWRITE) {
             return self.receive(args);
         }
         if let Prim::Intrinsic(intrinsic) = prim
@@ -1893,12 +1900,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return self.rewrap(wraps, made);
         }
         let Prim::Core(intrinsic) = prim else {
-            if let (Prim::Slot(SlotOp::Store, slot), &[stored]) = (prim, args.as_slice()) {
-                self.stored(slot, stored);
-            }
-            let args = self.out.list(args);
-            self.ran(prim);
-            return self.out.add(Node::Intrinsic(prim, args));
+            return self.plain_intrinsic(prim, args);
         };
         // Hoists leading `Seq` effects and `Let` bindings out of the first argument (which evaluates first):
         // `(f (seq e x) y ...) -> (seq e (f x y ...))`, exposing `x` directly to peephole rules.
@@ -1916,6 +1918,16 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             self.single(made)
         };
         self.rewrap(wraps, made)
+    }
+
+    /// Builds the call of `prim` with `args` without rewriting it.
+    fn plain_intrinsic(&mut self, prim: Prim, args: Vec<Id<'d>>) -> Id<'d> {
+        if let (Prim::Slot(SlotOp::Store, slot), &[stored]) = (prim, args.as_slice()) {
+            self.stored(slot, stored);
+        }
+        let args = self.out.list(args);
+        self.ran(prim);
+        self.out.add(Node::Intrinsic(prim, args))
     }
 
     /// Returns `expr` for the place of an intrinsic call that gives one value. A rule can put one of the call's arguments there,
@@ -2040,7 +2052,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     fn rules(&mut self, prim: Prim, intrinsic: CoreIntrinsic, mut args: Vec<Id<'d>>) -> Id<'d> {
         // Joins the constant parts of an interpolated string at compile time.
+        let (rewrites, facts) = (self.passes.contains(Cp0Passes::REWRITE), self.passes.contains(Cp0Passes::FACTS));
         if intrinsic == CoreIntrinsic::StringInterpolate
+            && self.passes.contains(Cp0Passes::FOLD)
             && let Some(joined) = self.interpolated(&args)
         {
             return joined;
@@ -2053,7 +2067,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         };
 
         // A type predicate that a pair's kind decides sees a variable known to hold a pair as its `cons`, which rule 5 folds.
-        if args.len() == 1
+        if facts
+            && args.len() == 1
             && intrinsic.test().is_some_and(|test| test.decides(Kind::Pair).is_some())
             && let Node::Ref(var) = self.out[args[0]]
             && let Some(&[head, tail]) = self.known_pairs.get(&var)
@@ -2064,17 +2079,19 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
         // Rule 4: Simplifies `not` on statically truthy expressions or known truthy variables: `(not <truthy>) -> (seq <truthy> #f)`.
         if intrinsic == CoreIntrinsic::Not && args.len() == 1 {
-            if let Node::Ref(var) = self.out[args[0]]
+            if facts
+                && let Node::Ref(var) = self.out[args[0]]
                 && self.truthy_vars.contains(&var)
             {
                 return self.truth(false);
             }
-            if let Node::Ref(var) = self.out[args[0]]
+            if facts
+                && let Node::Ref(var) = self.out[args[0]]
                 && self.falsy_vars.contains(&var)
             {
                 return self.truth(true);
             }
-            if self.out.is_always_truthy(args[0]) {
+            if rewrites && self.out.is_always_truthy(args[0]) {
                 let falsy = self.truth(false);
                 return self.seq(args[0], falsy);
             }
@@ -2084,10 +2101,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if let Some(test) = intrinsic.test()
             && args.len() == 1
         {
-            if let Some(known) = self.of_kind(intrinsic, args[0]) {
+            if facts && let Some(known) = self.of_kind(intrinsic, args[0]) {
                 return self.truth(known);
             }
             match self.out[args[0]] {
+                _ if !rewrites => {}
                 Node::Intrinsic(maker, made) if let Some(passes) = maker.makes().and_then(|kind| test.decides(kind)) => {
                     let res = self.truth(passes);
                     // A maker that can fail on its arguments still runs.
@@ -2111,7 +2129,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
         // Rule 6: `(eq? x x)` is true for a variable that nothing assigns. The rule of `eq?` turns a comparison with `'()`, `#nil`
         // or `#none` into a type test.
-        if matches!(intrinsic, CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal)
+        if rewrites
+            && matches!(intrinsic, CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal)
             && args.len() == 2
             && let (Node::Ref(left), Node::Ref(right)) = (self.out[args[0]], self.out[args[1]])
             && left == right
@@ -2121,22 +2140,24 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
 
         // Rule 6b: Fold reads on statically known frozen tables (see `Cp0::frozen_rules`).
-        if let Some(made) = self.frozen_rules(intrinsic, &args) {
+        if facts && let Some(made) = self.frozen_rules(intrinsic, &args) {
             return made;
         }
 
         // Rule 7: Struct optimizations: folds type tests or field accessors using known struct type information and constructor values.
-        if let Some(made) = self.struct_rules(intrinsic, &args) {
+        if facts && let Some(made) = self.struct_rules(intrinsic, &args) {
             return made;
         }
-        if matches!(intrinsic, CoreIntrinsic::StructRef | CoreIntrinsic::StructSet)
+        if facts
+            && matches!(intrinsic, CoreIntrinsic::StructRef | CoreIntrinsic::StructSet)
             && let Some(subject) = self.subject(args[0])
             && let Some(kind) = self.struct_type(args[1])
         {
             self.learn(subject, kind, true);
         }
         // Rule 8: Lower constant-key table literals to `(make-shaped-table shape val ...)` (see `ragwort_types::table::Shape`).
-        if intrinsic == CoreIntrinsic::MakeTableOf
+        if rewrites
+            && intrinsic == CoreIntrinsic::MakeTableOf
             && let Some(shape) = self.shape_of(&args)
         {
             let shape = self.quote(shape);

@@ -305,11 +305,11 @@ pub struct Planned<'gc> {
 
 impl<'gc> Planned<'gc> {
     /// Registers the declaration with `builder`. `slots` holds the slot of each entry of [`Planned::members`], in the same order.
-    pub fn declare(self, builder: &mut ModuleBuilder<'gc>, slots: Vec<u32>) -> Declared {
+    pub fn declare(self, builder: &mut ModuleBuilder<'_, 'gc>, slots: Vec<u32>) -> Declared {
         Declared { parts: vec![self.declare_part(builder, slots)] }
     }
 
-    fn declare_part(self, builder: &mut ModuleBuilder<'gc>, slots: Vec<u32>) -> Part {
+    fn declare_part(self, builder: &mut ModuleBuilder<'_, 'gc>, slots: Vec<u32>) -> Part {
         // The declaration is known by its main constructor or its instance. An enum's type has neither.
         let own = self.members.iter().position(|&(_, member)| matches!(member, Member::Make | Member::Unit));
         let own = own.or_else(|| self.members.iter().position(|&(_, member)| member == Member::Type)).expect("a declaration binds its type");
@@ -337,7 +337,7 @@ pub struct PlannedEnum<'gc> {
 
 impl<'gc> PlannedEnum<'gc> {
     /// Registers the declaration with `builder`. `slots` holds, for each entry of [`PlannedEnum::parts`], the slot of each of its members.
-    pub fn declare(self, builder: &mut ModuleBuilder<'gc>, slots: Vec<Vec<u32>>) -> Declared {
+    pub fn declare(self, builder: &mut ModuleBuilder<'_, 'gc>, slots: Vec<Vec<u32>>) -> Declared {
         let mut parts = Vec::with_capacity(self.parts.len());
         for (planned, slots) in self.parts.into_iter().zip(slots) {
             parts.push(planned.declare_part(builder, slots));
@@ -500,7 +500,7 @@ impl Part {
     /// - `sealed` records whether subtyping is forbidden.
     /// - `own` is the slot of the binding named after the type.
     /// - `members` contains generated slots, starting with the type.
-    fn new<'gc>(builder: &mut ModuleBuilder<'gc>, kind: Value<'gc>, fields: Vec<Field>, sealed: bool, own: u32, members: Vec<(u32, Member)>) -> Self {
+    fn new<'gc>(builder: &mut ModuleBuilder<'_, 'gc>, kind: Value<'gc>, fields: Vec<Field>, sealed: bool, own: u32, members: Vec<(u32, Member)>) -> Self {
         let holder = members[0].0;
         let count = u32::try_from(fields.len()).expect("a type's fields are counted");
         for &(slot, member) in &members {
@@ -517,7 +517,7 @@ impl Declared {
     /// Declares `form`, which is top-level form number `top`. This looks up the supertype by name, creates the struct's type, and defines a module variable for the type and for each generated procedure.
     ///
     /// An error is returned with the span of the name at fault.
-    pub(crate) fn of_form<'gc>(mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'gc>, top: u32, form: &Form<'gc>) -> Result<Self, (ModuleError, SyntaxSpan<'gc>)> {
+    pub(crate) fn of_form<'gc>(mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'_, 'gc>, top: u32, form: &Form<'gc>) -> Result<Self, (ModuleError, SyntaxSpan<'gc>)> {
         // The supertype must be a struct type that the module defines or requires. It is named by its constructor.
         let parent = match form.parent {
             None => None,
@@ -543,7 +543,7 @@ impl Declared {
     /// Declares `form`, an enum that is top-level form number `top`. This creates the enum's types and defines a module variable for each of their bindings.
     ///
     /// An error is returned with the span of the name at fault.
-    pub(crate) fn of_enum<'gc>(mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'gc>, top: u32, form: &Enum<'gc>) -> Result<Self, (ModuleError, SyntaxSpan<'gc>)> {
+    pub(crate) fn of_enum<'gc>(mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'_, 'gc>, top: u32, form: &Enum<'gc>) -> Result<Self, (ModuleError, SyntaxSpan<'gc>)> {
         let planned = form.plan(mc).map_err(|error| (error, form.span))?;
         let mut slots = Vec::with_capacity(planned.parts.len());
         for (i, part) in planned.parts.iter().enumerate() {
@@ -570,7 +570,7 @@ impl Declared {
     /// A constructor that tests a field, and the mutator of such a field, call the predicate through its variable. They are
     /// procedures with templates of their own, as any procedure that a definition defines. So a call of one is inlined, and the
     /// call of the predicate in it is inlined in turn.
-    pub fn define<'gc>(self, mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'gc>, mut predicates: Vec<(usize, u32, u32)>) -> Result<Core<'gc>, OutOfMemory> {
+    pub fn define<'gc>(self, mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'_, 'gc>, mut predicates: Vec<(usize, u32, u32)>) -> Result<Core<'gc>, OutOfMemory> {
         let strings = Strings::new(mc);
         let make_error = builder.callable().find("make-error").ok().flatten();
         let mut binds = Vec::new();
@@ -632,7 +632,7 @@ impl Declared {
 /// `constructors` the extra constructor names. Returns the slots, in the order of the members.
 fn define_all<'gc>(
     mc: &Mutation<'gc>,
-    builder: &mut ModuleBuilder<'gc>,
+    builder: &mut ModuleBuilder<'_, 'gc>,
     top: u32,
     planned: &Planned<'gc>,
     name: (Value<'gc>, SyntaxSpan<'gc>),

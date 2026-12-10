@@ -83,7 +83,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Callee::Core(intrinsic) => (intrinsic.rule(), intrinsic.traits()),
             Callee::Intrinsic(intrinsic) => (intrinsic.def().rule, intrinsic.def().flags()),
         };
-        if let Some(rule) = rule
+        if self.passes.contains(Cp0Passes::REWRITE)
+            && let Some(rule) = rule
             && self.rule_depth < MAX_RULE_DEPTH
             && self.rule_budget > 0
         {
@@ -110,7 +111,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return Ok(self.rewritten(&rewrite, args, sources));
             }
         }
-        if traits.contains(Traits::FOLD)
+        if self.passes.contains(Cp0Passes::FOLD)
+            && traits.contains(Traits::FOLD)
             && let Some(values) = self.all_constants(&args)
             && (traits.is_stable() || fixed(self.mc, &values))
         {
@@ -145,6 +147,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Returns [`Source::Bound`] if `var` is bound to a known constructing call, else [`Source::Plain`].
     fn bound_source(&self, var: Var) -> Source<'d, 'gc> {
+        if !self.passes.contains(Cp0Passes::FACTS) {
+            return Source::Plain;
+        }
         if let Some(&[head, tail]) = self.known_pairs.get(&var) {
             return Source::Bound(Callee::Core(CoreIntrinsic::Cons), vec![head, tail]);
         }

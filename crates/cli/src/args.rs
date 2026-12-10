@@ -44,6 +44,8 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
+use ragwort_compiler::{CompilerOptions, Cp0Passes, Passes};
+
 pub const USAGE: &str = "\
 usage:
   ragwort [name=folder]... entry.rg            run entry.rg
@@ -55,6 +57,11 @@ usage:
   --image file  start from the modules an image holds
   --heap size   limit the program's memory, such as `--heap 16m` (k, m and g are binary units)
   --show        write the value of each top-level form of the entry point
+  --no-cp0 parts  turn off parts of the first optimizer, such as `inline,fold`, or `all`
+                 (parts: inline, wrappers, beta, fold, rewrite, facts, branches, propagate; the program runs the same)
+  --no-pass names skip optional compiler passes, such as `licm,merge`, or `all`
+                 (passes: cp0, escapes, locals, prune, types, contify, cases, merge, licm; the program runs the same)
+  --abort-trials  abort every inlining trial (checks the compiler; same code as `--no-cp0 inline,wrappers`)
 ";
 
 /// A module that the command line names. Its files are the source files in `folder`.
@@ -84,6 +91,8 @@ pub struct Source {
     pub image: Option<PathBuf>,
     /// Whether `--show` asks for the value of each top-level form.
     pub show: bool,
+    /// The compiler's settings, as `--no-pass`, `--no-cp0` and `--abort-trials` give them.
+    pub options: CompilerOptions,
     pub modules: Vec<ModuleDir>,
 }
 
@@ -107,6 +116,38 @@ fn size(text: &str) -> Option<usize> {
     count.checked_mul(1 << shift).filter(|&bytes| bytes > 0)
 }
 
+/// Parses the passes that `--no-pass` names: `all`, or names joined by commas.
+fn pass_names(text: &str) -> Result<Passes, String> {
+    if text == "all" {
+        return Ok(Passes::all());
+    }
+    let mut passes = Passes::empty();
+    for name in text.split(',') {
+        // The flags are named in capitals, and the command line spells them in lower case.
+        let Some(pass) = Passes::from_name(&name.to_ascii_uppercase()).filter(|_| name == name.to_ascii_lowercase()) else {
+            return Err(format!("`{name}` is not an optional pass: use `cp0`, `escapes`, `locals`, `prune`, `types`, `contify`, `cases`, `merge`, `licm` or `all`"));
+        };
+        passes |= pass;
+    }
+    Ok(passes)
+}
+
+/// Parses the parts of cp0 that `--no-cp0` names: `all`, or names joined by commas.
+fn cp0_parts(text: &str) -> Result<Cp0Passes, String> {
+    if text == "all" {
+        return Ok(Cp0Passes::all());
+    }
+    let mut parts = Cp0Passes::empty();
+    for name in text.split(',') {
+        // The flags are named in capitals, and the command line spells them in lower case.
+        let Some(part) = Cp0Passes::from_name(&name.to_ascii_uppercase()).filter(|_| name == name.to_ascii_lowercase()) else {
+            return Err(format!("`{name}` is not a part of cp0: use `inline`, `wrappers`, `beta`, `fold`, `rewrite`, `facts`, `branches`, `propagate` or `all`"));
+        };
+        parts |= part;
+    }
+    Ok(parts)
+}
+
 /// Parses `args`, the arguments after the program's name, into a command. Returns an error message if the arguments are invalid.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut args = args.into_iter().peekable();
@@ -114,6 +155,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let mut modules: Vec<ModuleDir> = Vec::new();
     let (mut entry, mut image, mut output, mut heap) = (None, None, None, None);
     let mut show = false;
+    let mut cp0 = Cp0Passes::all();
+    let mut passes = Passes::all();
+    let mut abort_trials = false;
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
             return Ok(Command::Help);
@@ -142,6 +186,20 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             show = true;
             continue;
         }
+        if arg == "--abort-trials" {
+            abort_trials = true;
+            continue;
+        }
+        if arg == "--no-pass" {
+            let names = args.next().ok_or("`--no-pass` needs passes such as `licm,merge`, or `all`")?;
+            passes = passes.difference(pass_names(&names)?);
+            continue;
+        }
+        if arg == "--no-cp0" {
+            let parts = args.next().ok_or("`--no-cp0` needs parts such as `inline,fold`, or `all`")?;
+            cp0 = cp0.difference(cp0_parts(&parts)?);
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(format!("unknown option `{arg}`"));
         }
@@ -168,7 +226,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         }
         modules.push(ModuleDir { name: name.to_string(), folder: PathBuf::from(folder) });
     }
-    let from = Source { heap, image, show, modules };
+    let from = Source { heap, image, show, options: CompilerOptions { passes, cp0, abort_trials }, modules };
     match (compile, output) {
         (false, Some(_)) => Err("`-o` goes with `compile`".to_string()),
         (false, None) => Ok(Command::Run { from, entry }),

@@ -90,6 +90,7 @@ dependencies = [
 name = "ragwort-compiler"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "ragwort-alloc",
  "ragwort-bytecode-verify",
  "ragwort-front",

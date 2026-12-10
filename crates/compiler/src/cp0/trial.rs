@@ -25,7 +25,7 @@ use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, Source, Task, Tri
 use crate::hash::{HashMap, HashSet};
 use crate::ir::l2::{Bind, Clause, Id, L2, Node, Span};
 use crate::template::{self as templates, Origin};
-use crate::{Prim, SlotOp, Var};
+use crate::{Cp0Passes, Prim, SlotOp, Var};
 
 /// The most nodes that a trial may build.
 pub(super) const MAX_SCORE: usize = 48;
@@ -400,14 +400,20 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 (own.inline, own.procedure, Origin::Own(unit), own.guarded, Who::Slot(slot), unit.slot_name(self.mc, slot))
             }
         };
+        // With every trial aborted, a wrapper is not integrated either, so the code is the same as with no trials and no wrappers.
+        let wrapper = !guarded && self.passes.contains(Cp0Passes::WRAPPERS) && !self.always_abort && inline.is_wrapper();
+        // Without trials, only a wrapper's shortcut applies, and it takes no budget.
+        if !self.passes.contains(Cp0Passes::INLINE) {
+            if wrapper && let Some(made) = self.direct(inline, &operands) {
+                return self.vals.push(made);
+            }
+            return self.residual(function, operands, site, then);
+        }
         if self.budget == 0 || self.trials.iter().any(|trial| trial.who == who) {
             return self.residual(function, operands, site, then);
         }
         self.budget -= 1;
-        if !guarded
-            && inline.is_wrapper()
-            && let Some(made) = self.direct(inline, &operands)
-        {
+        if wrapper && let Some(made) = self.direct(inline, &operands) {
             return self.vals.push(made);
         }
         self.start_trial(who, function, operands.clone(), site);

@@ -31,6 +31,7 @@
 #[path = "tests/program.rs"]
 mod tests;
 
+use ragwort_compiler::{Compiler, CompilerOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 
@@ -114,6 +115,8 @@ pub struct Program {
     required: Vec<String>,
     /// If `true`, [`Program::run_file`] prints each top-level form's value.
     show: bool,
+    /// The compiler's settings for the modules compiled from now on.
+    options: CompilerOptions,
     /// Reusable VM instance shared across thunks once initialized (see [`run`]).
     machine: Option<Machine>,
 }
@@ -291,7 +294,7 @@ struct Plan<'p> {
     name: &'p str,
     intrinsics: &'static [&'static IntrinsicTable],
     files: &'p [SourceFile],
-    backend: &'static dyn Backend,
+    backend: &'p dyn Backend,
 }
 
 /// Compiles the module described by `plan`. Records errors in `modules.errors`, or returns
@@ -484,7 +487,7 @@ impl Program {
         for thunk in &built.thunks {
             run(&mut arena, &mut machine, thunk, None).map_err(|message| vec![format!("the libraries of Scheme: {message}")])?;
         }
-        let mut program = Self { arena, symbols, scheme_module: built.module, modules, inputs: Vec::new(), required: Vec::new(), show: false, machine };
+        let mut program = Self { arena, symbols, scheme_module: built.module, modules, inputs: Vec::new(), required: Vec::new(), show: false, options: CompilerOptions::DEFAULT, machine };
         let files = [SourceFile { path: "repl.rg".into(), text: output::SOURCE.to_string() }];
         let Some(built) = program.build(output::NAME, output::VISIBLE, &files, false) else { return Err(program.take_errors()) };
         program.inputs.push(built.module.clone());
@@ -498,6 +501,11 @@ impl Program {
         self.show = show;
     }
 
+    /// Sets the compiler's settings for the modules compiled from now on (see [`crate::args`]).
+    pub fn set_options(&mut self, options: CompilerOptions) {
+        self.options = options;
+    }
+
     fn take_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.modules.errors)
     }
@@ -505,8 +513,9 @@ impl Program {
     /// Attempts to compile `name` from `files`, stopping at the first unloaded `require`.
     /// When `input` is `true` (REPL mode), implicitly requires `scheme` and prior `inputs`.
     fn attempt(&mut self, name: &str, intrinsics: &'static [&'static IntrinsicTable], files: &[SourceFile], input: bool) -> Result<Built, Missed> {
-        let Self { arena, symbols, scheme_module, modules, inputs, .. } = self;
-        let backend: &'static dyn Backend = &ragwort_compiler::Compiler;
+        let Self { arena, symbols, scheme_module, modules, inputs, options, .. } = self;
+        let compiler = Compiler { options: *options };
+        let backend: &dyn Backend = &compiler;
         let implicit: &[Root<Module>] = if input {
             inputs
         } else {
@@ -606,7 +615,7 @@ impl Program {
         let (symbols, scheme_module) = arena.mutate(|mc| with_printer(mc, restore(mc, bytes, &mut modules))).map_err(|message| vec![message])?;
         let repl = modules.loaded.iter().find(|(name, _)| name == output::NAME).map(|(_, module)| module.clone());
         let Some(repl) = repl else { return Err(vec![format!("an image without the `{}` module", output::NAME)]) };
-        Ok(Self { arena, symbols, scheme_module, modules, inputs: vec![repl], required: Vec::new(), show: false, machine: None })
+        Ok(Self { arena, symbols, scheme_module, modules, inputs: vec![repl], required: Vec::new(), show: false, options: CompilerOptions::DEFAULT, machine: None })
     }
 
     /// Saves the symbol table, the `scheme` module and every loaded module as an image that

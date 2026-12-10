@@ -346,7 +346,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         name: &str,
         printer: Option<&'static PrinterDef>,
         implicit: &[Gc<'gc, Module>],
-        backend: &'static dyn Backend,
+        backend: &'a dyn Backend,
         make_runner: MakeRunner,
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
@@ -375,7 +375,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     /// Returns the module's builder, which other front ends use to add to the same module.
-    pub fn builder(&mut self) -> &mut ModuleBuilder<'gc> {
+    pub fn builder(&mut self) -> &mut ModuleBuilder<'a, 'gc> {
         &mut self.engine.module
     }
 

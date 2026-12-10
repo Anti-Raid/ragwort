@@ -158,7 +158,7 @@ pub fn load_located<'gc>(
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Located> {
     let mut file = None;
-    load_from(mc, symbols, source, resolver, &ragwort_compiler::Compiler, &mut file).map_err(|error| Located { error, file })
+    load_from(mc, symbols, source, resolver, &ragwort_compiler::Compiler::DEFAULT, &mut file).map_err(|error| Located { error, file })
 }
 
 /// Like [`load_located`], using `backend` instead of the default compiler.
@@ -167,7 +167,7 @@ pub fn load_with<'gc>(
     symbols: Symbols<'gc>,
     source: &Source<'_, 'gc>,
     resolver: &mut dyn Resolver<'gc>,
-    backend: &'static dyn Backend,
+    backend: &dyn Backend,
 ) -> Result<Loaded<'gc>, Located> {
     let mut file = None;
     load_from(mc, symbols, source, resolver, backend, &mut file).map_err(|error| Located { error, file })
@@ -179,7 +179,7 @@ fn load_from<'gc>(
     symbols: Symbols<'gc>,
     source: &Source<'_, 'gc>,
     resolver: &mut dyn Resolver<'gc>,
-    backend: &'static dyn Backend,
+    backend: &dyn Backend,
     at: &mut Option<usize>,
 ) -> Result<Loaded<'gc>, Error> {
     let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, backend, ragwort_vm::Runs::boxed)?;

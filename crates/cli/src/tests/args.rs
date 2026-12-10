@@ -11,7 +11,7 @@ fn dir(name: &str, folder: &str) -> ModuleDir {
 }
 
 fn from(modules: Vec<ModuleDir>) -> Source {
-    Source { heap: None, show: false, image: None, modules }
+    Source { heap: None, show: false, options: CompilerOptions::DEFAULT, image: None, modules }
 }
 
 #[test]
@@ -30,14 +30,14 @@ fn the_command_line_names_modules_then_an_entry_point() {
 
 #[test]
 fn the_command_line_names_images() {
-    let core = Source { heap: None, show: false, image: Some(PathBuf::from("core.img")), modules: vec![] };
+    let core = Source { heap: None, show: false, options: CompilerOptions::DEFAULT, image: Some(PathBuf::from("core.img")), modules: vec![] };
     assert_eq!(parsed(&["--image", "core.img", "bot.rg"]), Ok(Command::Run { from: core.clone(), entry: Some(PathBuf::from("bot.rg")) }));
     assert_eq!(parsed(&["--image", "core.img"]), Ok(Command::Run { from: core.clone(), entry: None }));
     assert_eq!(parsed(&["compile", "--image", "core.img", "bot.rg"]), Ok(Command::Compile { from: core, entry: Some(PathBuf::from("bot.rg")) }));
     let saved = Command::Save { from: from(vec![dir("core", "lib/core")]), to: PathBuf::from("core.img") };
     assert_eq!(parsed(&["compile", "-o", "core.img", "core=lib/core"]), Ok(saved.clone()));
     assert_eq!(parsed(&["compile", "core=lib/core", "-o", "core.img"]), Ok(saved));
-    let more = Source { heap: None, show: false, image: Some(PathBuf::from("core.img")), modules: vec![dir("extra", "lib/extra")] };
+    let more = Source { heap: None, show: false, options: CompilerOptions::DEFAULT, image: Some(PathBuf::from("core.img")), modules: vec![dir("extra", "lib/extra")] };
     assert_eq!(parsed(&["compile", "--image", "core.img", "-o", "more.img", "extra=lib/extra"]), Ok(Command::Save { from: more, to: PathBuf::from("more.img") }));
 }
 
@@ -76,7 +76,7 @@ fn a_source_file_ends_in_rg() {
 #[test]
 fn the_command_line_sets_the_memory_limit() {
     fn limited(heap: usize) -> Source {
-        Source { heap: Some(heap), show: false, image: None, modules: vec![] }
+        Source { heap: Some(heap), show: false, options: CompilerOptions::DEFAULT, image: None, modules: vec![] }
     }
     assert_eq!(parsed(&["--heap", "16m", "bot.rg"]), Ok(Command::Run { from: limited(16 << 20), entry: Some(PathBuf::from("bot.rg")) }));
     assert_eq!(parsed(&["--heap", "512K"]), Ok(Command::Run { from: limited(512 << 10), entry: None }));
@@ -87,4 +87,33 @@ fn the_command_line_sets_the_memory_limit() {
     }
     assert_eq!(parsed(&["--heap"]), Err("`--heap` needs a size".to_string()));
     assert_eq!(parsed(&["--heap", "1m", "--heap", "2m"]), Err("`--heap` is given twice".to_string()));
+}
+
+#[test]
+fn the_command_line_turns_off_parts_of_cp0() {
+    fn with(cp0: Cp0Passes, abort_trials: bool) -> Source {
+        Source { heap: None, show: false, options: CompilerOptions { passes: Passes::all(), cp0, abort_trials }, image: None, modules: vec![] }
+    }
+    fn run(from: Source) -> Result<Command, String> {
+        Ok(Command::Run { from, entry: None })
+    }
+    assert_eq!(parsed(&["--no-cp0", "all"]), run(with(Cp0Passes::empty(), false)));
+    assert_eq!(parsed(&["--no-cp0", "inline,fold"]), run(with(Cp0Passes::all().difference(Cp0Passes::INLINE | Cp0Passes::FOLD), false)));
+    assert_eq!(parsed(&["--no-cp0", "wrappers", "--no-cp0", "propagate"]), run(with(Cp0Passes::all().difference(Cp0Passes::WRAPPERS | Cp0Passes::PROPAGATE), false)));
+    assert_eq!(parsed(&["--abort-trials"]), run(with(Cp0Passes::all(), true)));
+    assert_eq!(parsed(&["--no-cp0", "inline,more"]), Err("`more` is not a part of cp0: use `inline`, `wrappers`, `beta`, `fold`, `rewrite`, `facts`, `branches`, `propagate` or `all`".to_string()));
+    assert_eq!(parsed(&["--no-cp0", "INLINE"]), Err("`INLINE` is not a part of cp0: use `inline`, `wrappers`, `beta`, `fold`, `rewrite`, `facts`, `branches`, `propagate` or `all`".to_string()));
+    assert_eq!(parsed(&["--no-cp0"]), Err("`--no-cp0` needs parts such as `inline,fold`, or `all`".to_string()));
+}
+
+#[test]
+fn the_command_line_skips_passes() {
+    fn without(passes: Passes) -> Result<Command, String> {
+        let options = CompilerOptions { passes: Passes::all().difference(passes), ..CompilerOptions::DEFAULT };
+        Ok(Command::Run { from: Source { heap: None, show: false, options, image: None, modules: vec![] }, entry: None })
+    }
+    assert_eq!(parsed(&["--no-pass", "all"]), without(Passes::all()));
+    assert_eq!(parsed(&["--no-pass", "licm,merge", "--no-pass", "cp0"]), without(Passes::LICM | Passes::MERGE | Passes::CP0));
+    assert_eq!(parsed(&["--no-pass", "fold"]), Err("`fold` is not an optional pass: use `cp0`, `escapes`, `locals`, `prune`, `types`, `contify`, `cases`, `merge`, `licm` or `all`".to_string()));
+    assert_eq!(parsed(&["--no-pass"]), Err("`--no-pass` needs passes such as `licm,merge`, or `all`".to_string()));
 }
