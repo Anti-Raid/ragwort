@@ -56,8 +56,8 @@ Every step follows the same routine.
 
 The steps that change the VM come first. The `ragwort` crate's API is built on them afterwards.
 
-1. **The VM.** Steps 4a, 5a, 0, 2 and 7, in that order. Steps 4a, 5a, 0 and 2 are built. Step 4a comes first, because the waiting functions of every later step reply with a yield. Step 4a was built on 2026-12-06.
-2. **The API.** Steps 3, 4, 4b, 5 and 6. They build on each other.
+1. **The VM.** Steps 4a, 5a, 0, 2 and 7, in that order. All five are built. Step 4a comes first, because the waiting functions of every later step reply with a yield. Step 4a was built on 2026-12-06.
+2. **The API.** Steps 3, 4, 4b, 5 and 6. They build on each other. A first version of steps 3 and 5 was built and dropped on 2026-12-10; each step lists what was decided for the next one.
 3. **Hot reload.** Step 8, when it is needed.
 
 Step 1 can be built at any point. Until it exists, a step measures with the examples of the crates it touches, such as `intrinsic_bench` of `ragwort-vm`.
@@ -151,7 +151,7 @@ The wanted message is `double: wrong type of argument: "hi"`.
 
 **Goal.** A host function says what Rust types it takes and returns. Code that unpacks arguments by hand goes away.
 
-**Today.** A value operation reads its arguments through `Operands`, and a reply operation through `HostArgs`, one value at a time. Each checks the kinds itself. The static `Value` enum and the typed handles of `ragwort-static-types` exist, and convert in both directions inside a step.
+**Before the step.** A value operation reads its arguments through `Operands`, and a reply operation through `HostArgs`, one value at a time. Each checks the kinds itself. The static `Value` enum and the typed handles of `ragwort-static-types` exist, and convert in both directions inside a step.
 
 **Build.**
 
@@ -178,7 +178,16 @@ The wanted message is `double: wrong type of argument: "hi"`.
 - The implementations for Rust's own types are written inside the crate, with `macro_rules!` where they repeat.
 - There is no derive for an embedder's own types in this step. `#[derive(FromValue, IntoValue)]` comes once a library can declare struct types: a Rust struct then becomes a Ragwort `struct`, not a table. (User, 2026-12-10.)
 
-**Open.** Nothing so far.
+**Built (2026-12-10).** The VM change: `Fault::WrongArgument(Argument)` and `Fault::ArgumentOutOfRange(Argument)` carry `Argument { position, expected, element }`, with the kinds `wrong-type` and `out-of-range`. `Fault::describe` names the argument, so a program sees `send-message: wrong type of argument 2 (expected a string): 5`. `Fault` grew from 2 to 4 bytes; `Result<Control, Fault>`, `Result<Value, Fault>` and `Exit` kept their sizes. The per-op benchmarks took 3-4.6% fewer instructions, coroutine ping and generator 1.2% more, strings 1.3% more. A 3-byte version cost fib 4.6% and was dropped.
+
+**Built, then dropped (2026-12-10).** A first `ragwort::convert` module (`FromValue`, `IntoValue`, `Param` with holders, external vectors for returned `Vec`s, `&[T]` and then `VecRef<T>` parameters) was built and removed on the user's request; a copy is in `~/rgy/callpath-2026-12-10/before/crates__ragwort__src__convert.rs.dropped`. Reading text moved to `ragwort-static-types`: `String::text` borrows a long flat string, copies a short one into a `TextBuffer` and flattens a long rope once; `String::pieces` reads a rope without flattening it; plus `to_text`, `len`, `byte_len`, `is_rope` and `flatten`. There is no `Rope` handle yet: a rope can turn into a forward to an equal flat string when it is interned, so a handle that must hold a rope could find none.
+
+**Decided for the next version (user, 2026-12-10).**
+
+- Host functions are associated functions in `#[ragwort::group(name = "…")] impl`, with no `self`: groups have no state, and a host's state reaches a function as an external value. Options are `#[ragwort(name = "…", pure)]`. Arguments are a tuple, such as `(channel, text): (A, B)`, read through a `FromArgs` trait; the result is any `IntoValue`.
+- Host types implement a `UserData` trait (`const NAME`), with a blanket `IntoValue` for every `T: UserData`, as mlua does. `#[derive(UserData)] #[ragwort(name = "…")]` is sugar for the trait. Parameters are `UserDataRef<T>` and `UserDataRefMut<T>` over a `RefCell<T>`; a second mutable borrow is a fault.
+- `Vec<T>` is a vector and only a vector, `List<T>` a list and only a list, and `ByteVector` a bytevector; `Vec<u8>` is a vector like any other. A vector parameter that borrows is `VecRef<T>`, never `&[T]`. Proposed and not yet decided: `Vec<T>` is always a copied plain vector, and a host-only `typed-vector` kind (`TypedVec<T>`) is the zero-copy path, with type-checked stores and fuel passed to `ExternalVector::set`.
+- `FromValue` and `IntoValue` are to be refined before they are built again.
 
 **Done when.** Each conversion has a test in both directions, and a wrong argument produces a message that names its position.
 
@@ -257,7 +266,6 @@ scheduler.run().await?;
 - **Coroutines that have ended are used again.** A task whose coroutine has ended gives the coroutine back, and the next task takes it with `co/reset`, as `mlua_scheduler` does with its pool of threads. The step measures the time and the memory of starting a task with and without this first. It is kept only if the numbers show a gain.
 - **Limits.** A memory limit for the arena, fuel for each task, the cancel token of step 2, and the number of idle coroutines that keep their stack segment (see step 4a: it trades about 1 KB a place for the cost of compacting a waiting task and copying it back).
 - **The shortest wait.** Every wait and delay is raised to at least a shortest time, so a task cannot wake in a tight loop. It is 0.05 seconds unless the embedder sets another, as `mlua_scheduler` has it. The embedder sets it with the limits. The scheduler applies it, so every library that waits gets it.
-- **Coroutines that have ended are used again.** A task whose coroutine has ended gives the coroutine back, and the next task takes it with `co/reset`, as `mlua_scheduler` does with its pool of threads. The step measures the time and the memory of starting a task with and without this first. It is kept only if the numbers show a gain.
 - **Host yields.** A host function that waits replies with a host yield (`Reply::HostYield`). The yield goes to the embedder through every coroutine of the task, and none of them sees it: the task waits as a whole, and `resume` goes on at the call. Step 4a builds it in the VM. The deferred reply (`Reply::Defer`) is gone.
 - **The command line.** It keeps folders, the REPL and images, and uses the runtime and the scheduler for the rest.
 
@@ -385,7 +393,7 @@ hosts! {
 - The macro also writes a small table that describes the library: for each function its name, the names of its parameters, and its doc comment. An embedder makes a reference for the writers of programs from it.
 - A plain `macro_rules` macro first. A procedural macro only if the declarations need more than it can do.
 
-**Open.** Nothing so far.
+**Built, then dropped (2026-12-10).** A `macro_rules!` `hosts!` macro was built and removed: the user wants no function-like macros in the API. Its replacement is the `#[ragwort::group] impl` attribute of step 3's decisions, which writes `SCHEME_WRAPPERS` and `DESCRIPTIONS` the same way. `waiting fn` comes after steps 4 and 6.
 
 **Done when.** The `repl` module and the `task` library are declared with the macro, and a test library shows each kind of parameter, a waiting function, and a function that calls a procedure and goes on (step 5a).
 
@@ -498,6 +506,8 @@ A pool of groups inside the VM was built first and taken out (`~/rgy/late-groups
 - The instruction set must be read again when the step starts. The list above is from the improvement plan and may not match every instruction.
 
 **Done when.** A test for each kind of bad instruction is rejected, and a damaged image fails at load with a clear error.
+
+**Built (2026-12-08).** The `ragwort-bytecode-verify` crate checks the compiler's output. Its `verify` feature is on in all tests, and it rejected none of the 676 compiles of the corpus. Checking at load time was judged unneeded.
 
 ---
 

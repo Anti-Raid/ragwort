@@ -9,6 +9,8 @@
 //! - A handle, such as [`String`] or [`Table`], keeps one object alive. It is a [`Handle`](ragwort_types::gc::Handle) that is known to hold a value of one kind.
 //! - [`Weak`] is a handle that does not keep its object alive.
 //!
+//! [`String::text`] reads the text of a string handle, borrowing it where the arena can lend it. See [`TextBuffer`].
+//!
 //! This crate holds data only. It runs no code of a program. Its types are made and read inside a step, with the arena's `Mutation`.
 //!
 //! # Example
@@ -42,14 +44,20 @@
 //! See [`WeakHandle`](ragwort_types::gc::WeakHandle) for the reason.
 
 mod handle;
+mod text;
 mod value;
 
 #[cfg(test)]
 #[path = "tests/values.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "tests/text.rs"]
+mod text_tests;
+
 pub use handle::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, String, StringBuffer, StringBuilder, StringCursor,
     Struct, StructType, Symbol, Syntax, Table, Vector, Weak, WeakRef,
 };
+pub use text::{Pieces, SHORT_TEXT, TextBuffer};
 pub use value::{Error, Value};

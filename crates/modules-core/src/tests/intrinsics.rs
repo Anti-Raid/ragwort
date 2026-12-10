@@ -22,13 +22,21 @@ ragwort_vm::group! {
         ThenNext = reply("calc-then-next", -2),
         For = value("calc-for", -2, FOR_FIRST),
         ForReply = reply("calc-for-reply", -2, FOR_FIRST),
+        Text = value("calc-text", 2),
     }
 }
 
-fn calc<'gc>(op: Calc, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+fn calc<'gc>(op: Calc, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     if op == Calc::For {
         let rest: Vec<Value<'gc>> = args.from(1).collect();
         return sum_for(&rest);
+    }
+    if op == Calc::Text {
+        // Its second argument must be a string.
+        return match ragwort_types::string::Strings::new(cx.mc()).string(args.get(1)) {
+            Some(_) => Ok(args.get(1)),
+            None => Err(ragwort_vm::Argument::new(1, ragwort_vm::Expected::String).wrong_type()),
+        };
     }
     let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
     Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
@@ -75,7 +83,7 @@ fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'
             let rest: Vec<Value<'gc>> = args.after(1).iter().collect();
             Ok(Reply::Value(sum_for(&rest)?))
         }
-        Calc::Twice | Calc::For => Err(Fault::Malformed),
+        Calc::Twice | Calc::For | Calc::Text => Err(Fault::Malformed),
     }
 }
 
@@ -883,6 +891,14 @@ fn shown(text: &str) -> String {
     let libraries = calc_libraries(Groups::of::<CalcOnly>()).unwrap();
     let Ended::Raised(message) = run_calc_in::<CalcOnly>(&libraries, &format!("{HEAD}{DEFINED}{text}"), ragwort_printer_scheme::Mode::Display) else { panic!("nothing was raised") };
     message
+}
+
+#[test]
+fn an_error_names_the_argument_that_was_wrong() {
+    assert_eq!(shown("(rg/intr calc-text 1 2)"), "calc-text: wrong type of argument 2 (expected a string): 1 2");
+    assert_eq!(displayed("(rg/intr calc-text 1 2)"), "(\"wrong type of argument 2 (expected a string)\" calc-text (1 2))");
+    // The kind is the one of any value of the wrong type.
+    assert_eq!(run_main("(guard (e (#t (error-object-kind e))) (rg/intr calc-text 1 2))"), Ended::Done("wrong-type".into()));
 }
 
 #[test]
