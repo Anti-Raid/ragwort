@@ -367,6 +367,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), for_syntax: HashSet::new(), kind_names })
     }
 
+    /// Gives no template to the procedures that only their own definitions name. See [`ModuleBuilder::skip_unnamed_templates`]. Call
+    /// after [`Expander::provide`], with every form of the module read.
+    pub fn skip_unnamed_templates(&mut self) {
+        let engine = &mut self.engine;
+        engine.module.skip_unnamed_templates(engine.tree.names());
+    }
+
     /// Returns the module's builder, which other front ends use to add to the same module.
     pub fn builder(&mut self) -> &mut ModuleBuilder<'gc> {
         &mut self.engine.module

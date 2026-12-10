@@ -19,6 +19,8 @@ use crate::simplify::Rule;
 use crate::{Context, Fault, Fuel};
 use crate::frame::{ExpectedArity, Shape};
 use crate::module::{HostArgs, HostContext, Reply, takes};
+use std::any::TypeId;
+use std::sync::OnceLock;
 
 pub use crate::core_intrinsic::{Operands, Rest};
 
@@ -266,7 +268,8 @@ impl IntrinsicTable {
 /// Compact handle to an operation within a group set (created by [`Groups::op`]), stored in compiled primitive calls.
 #[derive(Clone, Copy)]
 pub struct IntrinsicRef {
-    list: &'static GroupList,
+    /// The group's entry in [`REGISTERED`]. An index instead of a reference keeps compiler nodes small.
+    table: u8,
     group: u8,
     op: u16,
     /// Flat index of this group's first operation across the entire group set.
@@ -282,7 +285,7 @@ impl IntrinsicRef {
     /// Returns the group's [`IntrinsicTable`].
     #[inline]
     pub fn table(self) -> &'static IntrinsicTable {
-        self.list.table
+        REGISTERED[usize::from(self.table)].get().expect("a reference names a registered group").1
     }
 
     /// Returns the operation's index within its group.
@@ -346,6 +349,27 @@ pub trait Group: 'static {
 pub struct GroupList {
     table: &'static IntrinsicTable,
     next: Option<&'static GroupList>,
+    /// The type of the group, which tells groups with the same name apart.
+    id: fn() -> TypeId,
+}
+
+/// The most groups that a program can make references to.
+const MAX_REGISTERED: usize = 255;
+
+/// The groups that references were made to, in order of first use, with their types.
+static REGISTERED: [OnceLock<(TypeId, &'static IntrinsicTable)>; MAX_REGISTERED] = [const { OnceLock::new() }; MAX_REGISTERED];
+
+/// Returns the entry of the group of `list` in [`REGISTERED`], adding one if needed. Returns `None` if all entries are taken.
+fn register(list: &'static GroupList) -> Option<u8> {
+    let id = (list.id)();
+    for (index, entry) in REGISTERED.iter().enumerate() {
+        // Another thread may take a free entry first. The loop then checks that entry's group.
+        let &(taken, _) = entry.get_or_init(|| (id, list.table));
+        if taken == id {
+            return u8::try_from(index).ok();
+        }
+    }
+    None
 }
 
 /// Fallback [`ValueFns`] slice entry for reply operations; always fails with [`Fault::Malformed`].
@@ -386,7 +410,7 @@ impl Intrinsics for () {
 
 /// Prepends group `First` (index 0) before `Others`.
 impl<First: Group, Others: Intrinsics> Intrinsics for (First, Others) {
-    const GROUPS: Option<&'static GroupList> = Some(&GroupList { table: First::TABLE, next: Others::GROUPS });
+    const GROUPS: Option<&'static GroupList> = Some(&GroupList { table: First::TABLE, next: Others::GROUPS, id: TypeId::of::<First> });
 }
 
 /// Evaluates value operation `def` with `args` outside the VM loop (with no active task). Fails with [`Fault::Malformed`] for reply operations.
@@ -580,7 +604,7 @@ impl Groups {
             if number == usize::from(group) {
                 list.table.ops.get(usize::from(op))?;
                 u16::try_from(first + usize::from(op)).ok()?;
-                return Some(IntrinsicRef { list, group, op, first: first as u16 });
+                return Some(IntrinsicRef { table: register(list)?, group, op, first: first as u16 });
             }
             first += list.table.ops.len();
         }

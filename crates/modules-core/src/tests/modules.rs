@@ -243,6 +243,30 @@ fn calls(ops: &str) -> usize {
     count(ops, "Call") + count(ops, "TailCall")
 }
 
+/// A procedure that only its own definition names gets no template. A call that a macro builds from a string still runs it, but
+/// is not inlined. A procedure that another form names, or that the module exports, keeps its template.
+#[test]
+fn procedures_that_no_other_form_names_get_no_template() {
+    let mut arena = arena();
+    // `helper` adds 100. Each copy of its body in the code is one `AddImm`.
+    let helper = "(define (helper x) (+ x 100))";
+    let named = closure_ops(&mut arena, "named", &format!("{helper} (define (use y) (helper y))"));
+    assert_eq!(count(&named, "AddImm"), 2, "{named}");
+    let built = format!(
+        "{helper}
+         (define-syntax call-built
+           (lambda (stx) (syntax-case stx () ((_ e) (with-syntax ((h (datum->syntax stx (string->symbol (string-append \"hel\" \"per\"))))) #'(h e))))))
+         (define (use y) (call-built y))"
+    );
+    let ops = closure_ops(&mut arena, "built", &built);
+    assert_eq!(count(&ops, "AddImm"), 1, "{ops}");
+    assert_eq!(module_in(&mut arena, "built-run", &[&format!("{built} (use 1)")]).unwrap().unwrap(), "101");
+    // An exported procedure keeps its template, so a module that requires it can inline it.
+    module_in(&mut arena, "exports", &[&format!("(provide helper) {helper}")]).unwrap().unwrap();
+    let user = closure_ops(&mut arena, "user", "(require exports) (define (use y) (helper y))");
+    assert_eq!(count(&user, "AddImm"), 1, "{user}");
+}
+
 #[test]
 fn chains_of_tests_of_the_kind_jump_by_a_table() {
     let mut arena = arena();

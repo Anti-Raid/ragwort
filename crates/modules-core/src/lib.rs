@@ -197,6 +197,7 @@ fn load_from<'gc>(
     }
     *at = None;
     expander.provide()?;
+    expander.skip_unnamed_templates();
     expander.builder().start(mc)?;
     // Compile forms immediately unless they read a frozen-table variable; those wait until all assignments are known so reads can be folded (see `ModuleBuilder::settle`).
     let mut compiled = Vec::with_capacity(forms.len());

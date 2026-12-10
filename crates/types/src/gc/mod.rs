@@ -825,7 +825,7 @@ impl<'gc> Value<'gc> {
     #[inline]
     pub fn immediate(self) -> Option<Immediate> {
         if self.word & TAG != OBJECT {
-            Some(Immediate(self.word))
+            Some(Immediate::of(self.word))
         } else {
             None
         }
@@ -848,17 +848,26 @@ pub enum Tagged {
 }
 
 /// Unbranded non-object value (fixnum, inline flonum, constant, etc.) safe to store outside the arena.
+///
+/// The word is kept as two halves, so a structure that holds one needs no 8-byte alignment. Compiler templates hold many.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Immediate(u64);
+pub struct Immediate {
+    low: u32,
+    high: u32,
+}
 
 impl Immediate {
+    fn of(word: u64) -> Immediate {
+        Immediate { low: word as u32, high: (word >> 32) as u32 }
+    }
+
     #[inline]
     pub fn value<'gc>(self) -> Value<'gc> {
-        Value::from_bits(self.0)
+        Value::from_bits(self.to_bits())
     }
 
     pub fn to_bits(self) -> u64 {
-        self.0
+        u64::from(self.high) << 32 | u64::from(self.low)
     }
 }
 

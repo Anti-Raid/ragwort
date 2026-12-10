@@ -129,8 +129,9 @@ pub struct Frame {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Wire)]
 pub struct Inline {
     pub nodes: Box<[Stored]>,
-    /// The line of each node.
-    pub lines: Box<[Line]>,
+    /// The lines of the nodes, as runs: an entry gives the line of its node and of the nodes after it, up to the next entry's. Nodes
+    /// before the first entry have no line. Neighbouring nodes mostly share a line, so this is much shorter than a line per node.
+    pub lines: Box<[(u32, Line)]>,
     pub ids: Box<[u32]>,
     pub binds: Box<[StoredBind]>,
     pub groups: Box<[(u32, u32)]>,
@@ -181,7 +182,7 @@ impl Inline {
         slots.sort_unstable();
         slots.dedup();
         Self {
-            lines: vec![Line::default(); nodes.len()].into(),
+            lines: Box::default(),
             ids: (1..=count).collect(),
             nodes: nodes.into(),
             vars: (0..params).collect(),
@@ -213,11 +214,42 @@ impl Inline {
     /// be. Checks that every index is in range, that each node and function has one parent, and that a node's children and the bodies
     /// of its functions come after it, so the code is a tree.
     pub fn is_valid(&self) -> bool {
-        if self.lines.len() != self.nodes.len() || self.functions.is_empty() {
+        if self.functions.is_empty() {
             return false;
+        }
+        let mut next = 0;
+        for &(start, _) in &self.lines {
+            if start < next || start as usize >= self.nodes.len() {
+                return false;
+            }
+            next = start + 1;
         }
         let mut check = Check { inline: self, seen: vec![false; self.nodes.len()], made: vec![false; self.functions.len()], functions: vec![(0, None)] };
         check.run()
+    }
+
+    /// Returns the line of node `node`. See [`Inline::lines`].
+    pub fn line(&self, node: u32) -> Line {
+        let runs = self.lines.partition_point(|&(start, _)| start <= node);
+        match runs.checked_sub(1) {
+            Some(run) => self.lines[run].1,
+            None => Line::default(),
+        }
+    }
+
+    /// Returns the runs of `lines`, a line per node, as [`Inline::lines`] keeps them.
+    pub fn runs(lines: &[Line]) -> Box<[(u32, Line)]> {
+        let mut runs: Vec<(u32, Line)> = Vec::new();
+        for (node, &line) in lines.iter().enumerate() {
+            let same = match runs.last() {
+                Some(&(_, last)) => last == line,
+                None => line == Line::default(),
+            };
+            if !same {
+                runs.push((node as u32, line));
+            }
+        }
+        runs.into()
     }
 
     /// Returns whether the procedure takes `count` arguments.

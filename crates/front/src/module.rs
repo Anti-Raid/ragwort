@@ -984,7 +984,8 @@ pub struct ModuleBuilder<'gc> {
     required: Vec<(Box<str>, Vec<Required<'gc>>)>,
     exports: Vec<(Box<str>, Provided<'gc>)>,
     assigned: HashSet<u32>,
-    inlines: HashMap<u32, Inline>,
+    /// Boxed, since a module may hold thousands and an `Inline` is large.
+    inlines: HashMap<u32, Box<Inline>>,
     /// Maps keyword procedure slots to their underlying core implementation slot and keyword call shape.
     cores: HashMap<u32, (u32, CallShape<'gc>)>,
     /// Maps struct type descriptor slots to their type object and member slots, and maps constructor slots to their struct definitions.
@@ -1037,6 +1038,8 @@ pub struct ModuleBuilder<'gc> {
     /// The variables whose procedures the next form compiled with [`ModuleBuilder::compile`] gives templates, besides the one that
     /// a definition defines. See [`ModuleBuilder::template_for`].
     pending_templates: Vec<u32>,
+    /// The variables whose procedures get no template. See [`ModuleBuilder::skip_unnamed_templates`].
+    unnamed: HashSet<u32>,
 }
 
 /// The template of a procedure of the module, for a call (see [`Unit::own_template`]).
@@ -1118,6 +1121,7 @@ impl<'gc> ModuleBuilder<'gc> {
             frozen_tables: HashMap::default(),
             own_inlines: HashMap::default(),
             pending_templates: Vec::new(),
+            unnamed: HashSet::default(),
         }
     }
 
@@ -1214,6 +1218,33 @@ impl<'gc> ModuleBuilder<'gc> {
     /// Returns the allocator of local variables and lambda IDs for this module.
     pub fn locals(&mut self) -> &mut Locals<'gc> {
         &mut self.locals
+    }
+
+    /// Gives no template to a procedure whose name appears once in `names`, the identifiers of the module's source, and that the
+    /// module does not export. Only its own definition names it, so no form can call it by name. Call after the exports are known.
+    ///
+    /// A template costs memory and compile time, and a module may define thousands of procedures. A call whose identifier a macro
+    /// builds from a string is still made, but not inlined.
+    pub fn skip_unnamed_templates(&mut self, names: impl Iterator<Item = u64>) {
+        let mut counts: HashMap<u64, u32> = HashMap::default();
+        for name in names {
+            let count = counts.entry(name).or_default();
+            *count = count.saturating_add(1);
+        }
+        let mut exported = HashSet::default();
+        for (_, provided) in &self.exports {
+            if let Provided::Variable(slot) | Provided::Matching(slot) = *provided {
+                exported.insert(slot);
+            }
+        }
+        for (&name, binding) in &self.bindings {
+            if let Binding::Slot(slot) = *binding
+                && !exported.contains(&slot)
+                && counts.get(&name).copied().unwrap_or(0) < 2
+            {
+                self.unnamed.insert(slot);
+            }
+        }
     }
 
     /// Declares a module variable named `name` in top-level form `form`, returning its assigned slot index.
@@ -1584,7 +1615,7 @@ impl<'gc> ModuleBuilder<'gc> {
 
     /// Returns the template of the procedure that an earlier form defined in `slot`, if it has one and nothing assigns the slot.
     pub fn inline_of(&self, slot: u32) -> Option<&Inline> {
-        self.inlines.get(&slot).filter(|_| !self.assigned.contains(&slot))
+        self.inlines.get(&slot).map(|inline| &**inline).filter(|_| !self.assigned.contains(&slot))
     }
 
     /// Registers `slot` as an accessor or constructor for struct type `kind` with inlining template `inline`.
@@ -1766,7 +1797,9 @@ impl<'gc> ModuleBuilder<'gc> {
                 let procedure = matches!(value, Core::Lambda(_) | Core::OptionalLambda(_) | Core::CaseLambda(_));
                 let defined = self.cores.get(&slot).map_or(slot, |&(core, _)| core);
                 // A value that is a lambda only once calls in it are inlined, such as `(or/c string? number?)`, gets a template too.
-                templates.push(defined);
+                if !self.unnamed.contains(&slot) {
+                    templates.push(defined);
+                }
                 let defining = if procedure {
                     Some(defined)
                 } else {
@@ -1781,13 +1814,13 @@ impl<'gc> ModuleBuilder<'gc> {
         self.assigned.extend(assigned);
         self.frozen_tables.extend(frozen);
         for defined in defined {
-            self.inlines.insert(defined.slot, defined.inline);
+            self.inlines.insert(defined.slot, Box::new(defined.inline));
             if defined.whole {
                 self.own_inlines.insert(defined.slot, defined.closure);
             }
         }
         if let Some((slot, (inline, closure))) = alias {
-            self.inlines.insert(slot, inline);
+            self.inlines.insert(slot, Box::new(inline));
             self.own_inlines.insert(slot, closure);
         }
         Ok(thunk)
@@ -1910,7 +1943,7 @@ impl<'gc> ModuleBuilder<'gc> {
         let inline = if mutable {
             None
         } else {
-            self.procedures.get(&slot).map(|(inline, _)| inline).or(self.inlines.get(&slot)).filter(|inline| inline.slots().all(|read| !self.assigned.contains(&read))).cloned()
+            self.procedures.get(&slot).map(|(inline, _)| inline).or(self.inlines.get(&slot).map(|inline| &**inline)).filter(|inline| inline.slots().all(|read| !self.assigned.contains(&read))).cloned()
         };
         Export { slot, mutable, inline, core: None, structure: self.structs.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false }
     }

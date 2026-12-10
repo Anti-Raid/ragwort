@@ -180,6 +180,7 @@ pub fn load<'gc>(
         }
     }
     expander.provide()?;
+    expander.skip_unnamed_templates();
     expander.builder().start(mc)?;
     // A form that reads a variable defined as a frozen table waits until every form is lowered, so that its reads can be folded. See
     // `ModuleBuilder::settle`.

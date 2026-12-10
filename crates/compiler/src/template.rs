@@ -101,7 +101,7 @@ pub(crate) fn snapshot<'id, 'gc>(mc: &Mutation<'gc>, tree: &L2<'id, 'gc>, fun: F
     slots.sort_unstable();
     slots.dedup();
     inline.nodes = nodes.into();
-    inline.lines = lines.into();
+    inline.lines = Inline::runs(&lines);
     inline.ids = lists.ids.into();
     inline.binds = lists.binds.into();
     inline.groups = lists.groups.into();
@@ -420,7 +420,7 @@ pub(crate) fn expand<'s, 'gc>(copy: &mut Copy<'_, 's, 'gc>, inline: &Inline, cou
     // A node's children come after it, so the copy goes backward.
     for &(number, in_lambda) in order.iter().rev() {
         let site = match placer.as_deref_mut() {
-            Some(placer) => placer.site(mc, &mut copy.names.sites, inline.lines[number as usize], in_lambda).ok_or(CompileError::OutOfMemory)?,
+            Some(placer) => placer.site(mc, &mut copy.names.sites, inline.line(number), in_lambda).ok_or(CompileError::OutOfMemory)?,
             None => call,
         };
         copy.src.at(site);

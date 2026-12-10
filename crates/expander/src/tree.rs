@@ -160,6 +160,14 @@ impl<'a, 'gc> Tree<'a, 'gc> {
         self.scopes.apply(self.node(stx).scopes, stx.ops)
     }
 
+    /// Returns the names of every identifier node, as the bits of their symbols' values.
+    pub fn names(&self) -> impl Iterator<Item = u64> + '_ {
+        self.nodes.iter().filter_map(|node| match node.shape {
+            Shape::Id(symbol) => Some(symbol.value(self.mc).to_bits()),
+            _ => None,
+        })
+    }
+
     pub fn symbol(&self, stx: Stx) -> Option<Symbol<'gc>> {
         match self.node(stx).shape {
             Shape::Id(symbol) => Some(symbol),
