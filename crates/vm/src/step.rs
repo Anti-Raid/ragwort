@@ -225,6 +225,11 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
 /// Runs one instruction.
 pub(crate) trait Step {
     fn step<'gc>(self, cx: &mut Context<'_, 'gc>, pc: &mut usize) -> Result<Control, Fault>;
+
+    /// Runs the instruction if it is a frequent one in its common case, which needs no call. Otherwise returns `false` and
+    /// changes nothing, and [`Step::step`] must run it.
+    #[cfg(feature = "become")]
+    fn quick<'gc>(&self, cx: &mut Context<'_, 'gc>, pc: &mut usize) -> bool;
 }
 
 impl Step for Op {
@@ -697,6 +702,174 @@ impl Step for Op {
         }
         Ok(Control::Next)
     }
+
+    #[cfg(feature = "become")]
+    #[inline(always)]
+    fn quick<'gc>(&self, cx: &mut Context<'_, 'gc>, pc: &mut usize) -> bool {
+        let (mc, frame) = (cx.mc, cx.frame);
+        // Through the reference, only the fields that an instruction uses are read.
+        match *self {
+            Op::Move { dst, src } => frame.set(dst, frame.get(src)),
+            Op::Move2 { dst1, src1, dst2, src2 } => {
+                let (v1, v2) = (frame.get(src1), frame.get(src2));
+                frame.set(dst1, v1);
+                frame.set(dst2, v2);
+            }
+            Op::LoadConst { dst, index } => {
+                let Some(constant) = cx.loaded.constants().get(mc, index) else { return false };
+                frame.set(dst, constant);
+            }
+            Op::Jump { offset } => return quick_jump(pc, offset, &mut cx.fuel),
+            Op::JumpIfFalse { test, offset } => {
+                if frame.get(test).is_false() {
+                    return quick_jump(pc, offset, &mut cx.fuel);
+                }
+            }
+            Op::BranchCmp { a: left, b: right, compare, branch_if, offset } => {
+                let (Some(first), Some(second)) = (frame.get(left).as_fixnum(), frame.get(right).as_fixnum()) else { return false };
+                if compare.holds(first, second) == branch_if {
+                    return quick_jump(pc, i32::from(offset), &mut cx.fuel);
+                }
+            }
+            Op::BranchCmpImm { a: operand, imm, compare, branch_if, offset } => {
+                let Some(number) = frame.get(operand).as_fixnum() else { return false };
+                if compare.holds(number, i64::from(imm)) == branch_if {
+                    return quick_jump(pc, i32::from(offset), &mut cx.fuel);
+                }
+            }
+            Op::LoopNext { a: counter, b: limit, step, compare, branch_if, offset } => {
+                let Some(next) = Value::fixnum(i64::from(step)).and_then(|step| frame.get(counter).fixnum_add(step)) else { return false };
+                let (Some(number), Some(limit)) = (next.as_fixnum(), frame.get(limit).as_fixnum()) else { return false };
+                let Some(target) = quick_target(*pc, compare.holds(number, limit) == branch_if, i32::from(offset), &mut cx.fuel) else { return false };
+                frame.set(counter, next);
+                *pc = target;
+            }
+            Op::LoopNextImm { a: counter, step, limit, compare, branch_if, offset } => {
+                let Some(next) = Value::fixnum(i64::from(step)).and_then(|step| frame.get(counter).fixnum_add(step)) else { return false };
+                let Some(number) = next.as_fixnum() else { return false };
+                let Some(target) = quick_target(*pc, compare.holds(number, i64::from(limit)) == branch_if, i32::from(offset), &mut cx.fuel) else { return false };
+                frame.set(counter, next);
+                *pc = target;
+            }
+            Op::BranchCore1 { a: operand, intrinsic, branch_if, offset } => {
+                let Some(value) = intrinsic.small1(mc, frame.get(operand)) else { return false };
+                if value.is_true() == branch_if {
+                    return quick_jump(pc, i32::from(offset), &mut cx.fuel);
+                }
+            }
+            Op::BranchCore2 { a: left, b: right, intrinsic, branch_if, offset } => {
+                let Some(holds) = intrinsic.small_test(frame.get(left), frame.get(right)) else { return false };
+                if holds == branch_if {
+                    return quick_jump(pc, i32::from(offset), &mut cx.fuel);
+                }
+            }
+            Op::CallCore1 { dst, a: operand, intrinsic } => {
+                let Some(value) = intrinsic.small1(mc, frame.get(operand)) else { return false };
+                frame.set(dst, value);
+            }
+            Op::CallCore2 { dst, a: left, b: right, intrinsic } => {
+                let Some(value) = intrinsic.small(frame.get(left), frame.get(right)) else { return false };
+                frame.set(dst, value);
+            }
+            Op::LoadAcc { dst } => {
+                if cx.acc == Value::VALUES {
+                    return false;
+                }
+                frame.set(dst, cx.acc);
+            }
+            Op::LoadUpvalue { dst, index } => {
+                let index = index as usize;
+                let upvalues = cx.loaded.upvalues();
+                if index >= upvalues.len() {
+                    return false;
+                }
+                frame.set(dst, upvalues.get(index));
+            }
+            Op::Add { dst, a: left, b: right } => {
+                let Some(sum) = frame.get(left).fixnum_add(frame.get(right)) else { return false };
+                frame.set(dst, sum);
+            }
+            Op::Sub { dst, a: left, b: right } => {
+                let Some(difference) = frame.get(left).fixnum_sub(frame.get(right)) else { return false };
+                frame.set(dst, difference);
+            }
+            Op::AddImm { dst, a: operand, imm } => {
+                let Some(sum) = Value::fixnum(i64::from(imm)).and_then(|right| frame.get(operand).fixnum_add(right)) else { return false };
+                frame.set(dst, sum);
+            }
+            Op::Mul { dst, a: left, b: right } => {
+                let Some(product) = frame.get(left).fixnum_mul(frame.get(right)) else { return false };
+                frame.set(dst, product);
+            }
+            Op::VectorRef { dst, a: vector, b: position } => {
+                let (Some(items), Some(at)) = (AnyVector::of(frame.get(vector)), frame.get(position).as_fixnum()) else { return false };
+                let Some(element) = usize::try_from(at).ok().and_then(|at| items.get(mc, at)) else { return false };
+                frame.set(dst, element);
+            }
+            Op::StructField { dst, a: instance, k: index } => {
+                let Ok(field) = structs::field(mc, frame.get(instance), usize::from(index)) else { return false };
+                frame.set(dst, field);
+            }
+            Op::TableRefHinted { dst, table, hint } | Op::TableRefOrHinted { dst, table, hint, .. } => {
+                let Some(value) = cx.read_hinted(table, hint) else { return false };
+                frame.set(dst, value);
+            }
+            Op::TableHasHinted { dst, table, hint } => {
+                let Some(has) = cx.has_hinted(table, hint) else { return false };
+                frame.set(dst, has);
+            }
+            Op::DotRefHinted { dst, object, hint, .. } => {
+                let Some(value) = cx.read_dot(object, hint) else { return false };
+                frame.set(dst, value);
+            }
+            Op::StructMetaRefHinted { dst, object, hint } => {
+                let Some(value) = cx.read_meta(object, hint) else { return false };
+                frame.set(dst, value);
+            }
+            Op::Car { dst, a: operand } => {
+                let Some(pair) = Pair::of(frame.get(operand)) else { return false };
+                frame.set(dst, pair.head(mc));
+            }
+            Op::Cdr { dst, a: operand } => {
+                let Some(pair) = Pair::of(frame.get(operand)) else { return false };
+                frame.set(dst, pair.tail(mc));
+            }
+            Op::LoadSlot { dst, slot } => {
+                let Ok(variables) = variables(cx.loaded.variables(), slot) else { return false };
+                frame.set(dst, variables.get(slot as usize));
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Moves the program counter `pc` by `offset` and deducts a unit of fuel, as [`jump`] does. Returns `false` and changes nothing if
+/// no run fuel is left or the target is out of range, so [`Step::step`] handles the jump.
+#[cfg(feature = "become")]
+#[inline(always)]
+fn quick_jump(pc: &mut usize, offset: i32, fuel: &mut Fuel) -> bool {
+    let Some(target) = quick_target(*pc, true, offset, fuel) else { return false };
+    *pc = target;
+    true
+}
+
+/// Returns the program counter after a branch at `pc` that `jumps` or not, and deducts a unit of fuel for a jump. Returns `None`
+/// and deducts nothing if a jump has no run fuel left or its target is out of range.
+///
+/// An instruction that writes a register calls this first, so it changes nothing before it lets [`Step::step`] take over.
+#[cfg(feature = "become")]
+#[inline(always)]
+fn quick_target(pc: usize, jumps: bool, offset: i32, fuel: &mut Fuel) -> Option<usize> {
+    if !jumps {
+        return Some(pc);
+    }
+    if fuel.run == 0 {
+        return None;
+    }
+    let target = pc.checked_add_signed(offset as isize)?;
+    fuel.run -= 1;
+    Some(target)
 }
 
 /// Moves the program counter `pc` by `offset` and deducts a unit of fuel. Returns `true` if no run fuel is left, so the run must pause.

@@ -2,6 +2,9 @@
 //!
 //! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 
+#![cfg_attr(feature = "become", feature(explicit_tail_calls))]
+#![cfg_attr(feature = "become", allow(incomplete_features))]
+
 mod cancel;
 mod debug;
 pub mod keyword;

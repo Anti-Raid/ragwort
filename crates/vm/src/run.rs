@@ -2,6 +2,10 @@
 //! delegating any operation that modifies stack segments or continuations to the outer loop in
 //! `machine.rs`.
 
+#[cfg(feature = "become")]
+#[path = "dispatch.rs"]
+mod dispatch;
+
 use std::cell::{Cell, OnceCell};
 use std::convert::Infallible;
 
@@ -12,7 +16,9 @@ use ragwort_types::pair::{Pair, Pairs};
 
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
 use crate::op::Fuel;
-use crate::step::{Helpers, Step, absent, remembered};
+#[cfg(not(feature = "become"))]
+use crate::step::Step;
+use crate::step::{Helpers, absent, remembered};
 use crate::module::{HostArgs, HostContext, Reply};
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
 use crate::prompts;
@@ -251,6 +257,75 @@ struct Run<'s, 'gc> {
     limit: usize,
 }
 
+/// Carries out the [`Control`] that an instruction returned, in [`Run::go`] (and `Run::control`).
+///
+/// A macro, so the `match` loop keeps this `match` in its own body. Moved into a method that the loop calls, it made the loop up
+/// to 16% slower.
+macro_rules! control {
+    ($run:ident, $control:expr) => {
+        match $control {
+            Control::Next => {}
+            Control::Pause => return Err(Exit::Paused),
+            Control::Return => $run.ret()?,
+            Control::Out(op) => match op {
+                Op::Call { base, args } => {
+                    $run.charge()?;
+                    $run.call(Call::new(base, args), false)?;
+                }
+                Op::TailCall { base, args } => {
+                    $run.charge()?;
+                    $run.tail_call(Call::new(base, args))?;
+                }
+                Op::ReturnValues { src, count } => $run.return_values(src, count)?,
+                Op::ReturnReceived => {
+                    let (first, count) = placed($run.cx.values).ok_or(Fault::Malformed)?;
+                    $run.return_values(first, count)?;
+                }
+                Op::CallReceived { base } => {
+                    $run.charge()?;
+                    $run.received(base, false)?;
+                }
+                Op::TailCallReceived { base } => {
+                    $run.charge()?;
+                    $run.received(base, true)?;
+                }
+                Op::CallRequest { base, args, request } => {
+                    $run.charge()?;
+                    $run.request(base, args, request, false, false)?;
+                }
+                Op::TailCallRequest { base, args, request } => {
+                    $run.charge()?;
+                    $run.request(base, args, request, false, true)?;
+                }
+                Op::ApplyRequest { base, args, request } => {
+                    $run.charge()?;
+                    $run.request(base, args, request, true, false)?;
+                }
+                Op::TailApplyRequest { base, args, request } => {
+                    $run.charge()?;
+                    $run.request(base, args, request, true, true)?;
+                }
+                Op::CallIntrinsic { base, args, index } => {
+                    $run.charge()?;
+                    $run.intrinsic(base, args, index, false)?;
+                }
+                Op::TailCallIntrinsic { base, args, index } => {
+                    $run.charge()?;
+                    $run.intrinsic(base, args, index, true)?;
+                }
+                Op::TableRefHinted { dst, table, hint } => $run.table_ref(dst, table, None, hint)?,
+                Op::TableRefOrHinted { dst, table, default, hint } => $run.table_ref(dst, table, Some(default), hint)?,
+                Op::TableHasHinted { dst, table, hint } => $run.table_has(dst, table, hint)?,
+                Op::TableSetHinted { dst, table, value, hint } => $run.table_set(dst, table, value, hint)?,
+                Op::DotRefHinted { dst, object, hint, owner } => $run.dot_ref(dst, object, hint, owner)?,
+                Op::DotSetHinted { dst, object, value, hint, owner } => $run.dot_set(dst, object, value, hint, owner)?,
+                Op::StructMetaRefHinted { dst, object, hint } => $run.meta_ref(dst, object, hint)?,
+                _ => return Err(Fault::Malformed.into()),
+            },
+        }
+    };
+}
+
 impl<'s, 'gc> Run<'s, 'gc> {
     /// Puts values that the last call left in registers into a list, for the code outside the loop.
     fn listed(&mut self) -> Result<(), Fault> {
@@ -292,71 +367,28 @@ impl<'s, 'gc> Run<'s, 'gc> {
 
     // Kept out of `Machine::drive`: inlined there, the loop's state was spilled to its stack frame, and calls cost 7% more.
     #[inline(never)]
+    #[cfg(not(feature = "become"))]
     fn go(&mut self) -> Result<Infallible, Exit<'gc>> {
         loop {
             let op = *self.cx.ops.get(self.pc).ok_or(Fault::Malformed)?;
             self.pc += 1;
-            match op.step(&mut self.cx, &mut self.pc)? {
-                Control::Next => {}
-                Control::Pause => return Err(Exit::Paused),
-                Control::Return => self.ret()?,
-                Control::Out(op) => match op {
-                    Op::Call { base, args } => {
-                        self.charge()?;
-                        self.call(Call::new(base, args), false)?;
-                    }
-                    Op::TailCall { base, args } => {
-                        self.charge()?;
-                        self.tail_call(Call::new(base, args))?;
-                    }
-                    Op::ReturnValues { src, count } => self.return_values(src, count)?,
-                    Op::ReturnReceived => {
-                        let (first, count) = placed(self.cx.values).ok_or(Fault::Malformed)?;
-                        self.return_values(first, count)?;
-                    }
-                    Op::CallReceived { base } => {
-                        self.charge()?;
-                        self.received(base, false)?;
-                    }
-                    Op::TailCallReceived { base } => {
-                        self.charge()?;
-                        self.received(base, true)?;
-                    }
-                    Op::CallRequest { base, args, request } => {
-                        self.charge()?;
-                        self.request(base, args, request, false, false)?;
-                    }
-                    Op::TailCallRequest { base, args, request } => {
-                        self.charge()?;
-                        self.request(base, args, request, false, true)?;
-                    }
-                    Op::ApplyRequest { base, args, request } => {
-                        self.charge()?;
-                        self.request(base, args, request, true, false)?;
-                    }
-                    Op::TailApplyRequest { base, args, request } => {
-                        self.charge()?;
-                        self.request(base, args, request, true, true)?;
-                    }
-                    Op::CallIntrinsic { base, args, index } => {
-                        self.charge()?;
-                        self.intrinsic(base, args, index, false)?;
-                    }
-                    Op::TailCallIntrinsic { base, args, index } => {
-                        self.charge()?;
-                        self.intrinsic(base, args, index, true)?;
-                    }
-                    Op::TableRefHinted { dst, table, hint } => self.table_ref(dst, table, None, hint)?,
-                    Op::TableRefOrHinted { dst, table, default, hint } => self.table_ref(dst, table, Some(default), hint)?,
-                    Op::TableHasHinted { dst, table, hint } => self.table_has(dst, table, hint)?,
-                    Op::TableSetHinted { dst, table, value, hint } => self.table_set(dst, table, value, hint)?,
-                    Op::DotRefHinted { dst, object, hint, owner } => self.dot_ref(dst, object, hint, owner)?,
-                    Op::DotSetHinted { dst, object, value, hint, owner } => self.dot_set(dst, object, value, hint, owner)?,
-                    Op::StructMetaRefHinted { dst, object, hint } => self.meta_ref(dst, object, hint)?,
-                    _ => return Err(Fault::Malformed.into()),
-                },
-            }
+            control!(self, op.step(&mut self.cx, &mut self.pc)?);
         }
+    }
+
+    /// Runs the instructions from `pc` with one handler per instruction. See [`dispatch`].
+    #[cfg(feature = "become")]
+    #[inline(never)]
+    fn go(&mut self) -> Result<Infallible, Exit<'gc>> {
+        dispatch::start(self)
+    }
+
+    /// Carries out what an instruction asked for other than going on to the next one.
+    #[cfg(feature = "become")]
+    #[inline(always)]
+    fn control(&mut self, control: Control) -> Result<(), Exit<'gc>> {
+        control!(self, control);
+        Ok(())
     }
 
     /// Deducts a unit of fuel for the fetched call or jump instruction. If fuel is exhausted, pauses

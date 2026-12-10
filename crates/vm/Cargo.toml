@@ -13,6 +13,8 @@ ragwort-intrinsics = { path = "../intrinsics" }
 [features]
 default = ["mmap"]
 mmap = ["ragwort-types/mmap"]
+# Dispatches with one handler per instruction, tail-called with `become`. Needs nightly Rust.
+become = []
 
 [lints]
 workspace = true

@@ -27,6 +27,8 @@ mmap = ["ragwort-types/mmap", "ragwort-vm/mmap", "ragwort-compiler/mmap", "ragwo
 arena = ["ragwort-compiler/arena", "ragwort-front/arena", "ragwort-modules-core/arena", "ragwort-prebuilt-scheme/arena"]
 # Checks the bytecode of every compile of both compilers. See ragwort-bytecode-verify.
 verify = ["ragwort-compiler/verify"]
+# Nightly Rust only. See the feature in ragwort-vm.
+become = ["ragwort-vm/become"]
 
 [lints]
 workspace = true

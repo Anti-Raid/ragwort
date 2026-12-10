@@ -45,14 +45,28 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
     let name = &item.ident;
     let patterns = variants.iter().map(|(_, pattern, _)| pattern);
     let names: Vec<&LitStr> = variants.iter().map(|(_, _, name)| name).collect();
+    let ordinal_patterns = variants.iter().map(|(_, pattern, _)| pattern);
+    let ordinals = 0..variants.len();
+    let count = variants.len();
     let named = quote! {
         #item
 
         impl #name {
+            /// The number of variants.
+            pub const VARIANTS: usize = #count;
+
             /// Returns the name of the variant.
             pub fn name(&self) -> &'static str {
                 match self {
                     #(#patterns => #names,)*
+                }
+            }
+
+            /// Returns the position of the variant in the declaration, from `0`.
+            #[inline(always)]
+            pub const fn ordinal(&self) -> usize {
+                match self {
+                    #(#ordinal_patterns => #ordinals,)*
                 }
             }
         }
