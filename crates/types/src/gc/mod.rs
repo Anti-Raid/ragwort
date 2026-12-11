@@ -672,6 +672,16 @@ impl<'gc> Value<'gc> {
         self.word
     }
 
+    /// Returns `#t` or `#f`.
+    #[inline]
+    pub const fn boolean(flag: bool) -> Self {
+        if flag {
+            Self::TRUE
+        } else {
+            Self::FALSE
+        }
+    }
+
     #[inline]
     pub fn fixnum(number: i64) -> Option<Self> {
         let word = (number as u64) << 1;

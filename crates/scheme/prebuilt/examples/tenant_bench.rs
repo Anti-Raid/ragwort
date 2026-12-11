@@ -11,16 +11,16 @@
 //! Each line also shows the bytes of the pages that an arena holds, and the bytes of its live objects. The resident memory is the measure
 //! that counts. It depends on the system's page size, which the first line shows.
 //!
-//! An argument sets the number of arenas: `tenant_bench 500`. The default is 200. With `--shared`, the arenas start from a [`Libraries`]
+//! An argument sets the number of arenas: `tenant_bench 500`. The default is 200. With `--shared`, the arenas start from a [`Bundle`]
 //! built once, as a program with many arenas should. Each arena then loads a library when its code requires it, and the arenas share
 //! the frozen values of the libraries, such as their instructions. The module then requires `scheme`.
 
 use std::process::Command;
 use std::time::Instant;
 
-use ragwort_front::libraries::Libraries;
+use ragwort_front::bundle::Bundle;
 use ragwort_front::module::NoModules;
-use ragwort_modules_core::libraries::{SchemeLoader, SCHEME};
+use ragwort_modules_core::bundle::{SchemeLoader, SCHEME};
 use ragwort_modules_core::{Source, load};
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::syntax::SyntaxSession;
@@ -106,7 +106,7 @@ fn tenant() -> Arena {
 }
 
 /// Makes an arena that starts from `libraries` and holds the module. Root 0 holds the shelf, and root 1 the thunk of the module's last form.
-fn shared_tenant(libraries: &Libraries) -> Arena {
+fn shared_tenant(libraries: &Bundle) -> Arena {
     let mut arena = Arena::new(LIMIT, 2);
     arena.mutate(|mc| {
         let shelf = libraries.start(mc).expect("a shelf");
@@ -146,7 +146,7 @@ fn main() {
     let shared = args.iter().any(|arg| arg == "--shared");
     let count: usize = args.iter().find(|arg| *arg != "--shared").map_or(200, |arg| arg.parse().expect("a number of arenas"));
     let libraries = if shared {
-        Some(Libraries::build(&SchemeLoader, &[&SCHEME], 64 << 20, ragwort_vm::Runs::boxed).expect("the libraries of Scheme"))
+        Some(Bundle::build(&SchemeLoader, &[&SCHEME], 64 << 20, ragwort_vm::MachineRunner::boxed).expect("the libraries of Scheme"))
     } else {
         None
     };

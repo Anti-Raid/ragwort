@@ -21,53 +21,54 @@
 //! continuation is never called after the body returns, or twice.
 
 use ragwort_types::gc::Value;
-use ragwort_vm_core::Request;
 
 use crate::hash::{HashMap, HashSet};
 use crate::ir::Supply;
 use crate::ir::l2::{Bind, Clause, Function, Id, L2, Node, Span};
 use crate::{Prim, Var};
 
-/// Converts the escape-only calls in the code at `root`. Inner calls are converted first, so an outer call sees their rewritten
-/// bodies.
-pub(crate) fn run<'id>(tree: &mut L2<'id, '_>, root: Id<'id>, supply: &mut Supply) {
-    // The lambdas bound by a `let` and read once, as candidates for an operand that is a variable.
-    let mut reads: HashMap<Var, usize> = HashMap::default();
-    let mut bound = HashMap::default();
-    for id in tree.deep(root) {
-        match tree[id] {
-            Node::Ref(var) | Node::Set(var, _) => *reads.entry(var).or_default() += 1,
-            Node::Let(binds, _) => {
-                for &bind in &tree[binds] {
-                    if let Bind::Val(var, init) = bind
-                        && let Node::Lambda(_) = tree[init]
-                    {
-                        bound.insert(var, init);
+impl<'id> L2<'id, '_> {
+    /// Converts the escape-only calls in the code at `root`. Inner calls are converted first, so an outer call sees their rewritten
+    /// bodies.
+    pub(crate) fn convert_escapes(&mut self, root: Id<'id>, supply: &mut Supply) {
+        // The lambdas bound by a `let` and read once, as candidates for an operand that is a variable.
+        let mut reads: HashMap<Var, usize> = HashMap::default();
+        let mut bound = HashMap::default();
+        for id in self.deep(root) {
+            match self[id] {
+                Node::Ref(var) | Node::Set(var, _) => *reads.entry(var).or_default() += 1,
+                Node::Let(binds, _) => {
+                    for &bind in &self[binds] {
+                        if let Bind::Val(var, init) = bind
+                            && let Node::Lambda(_) = self[init]
+                        {
+                            bound.insert(var, init);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    let mut blocks = Vec::new();
-    let mut escapes = HashSet::default();
-    for id in tree.deep(root) {
-        if let Some((function, lambda)) = escaping(tree, id, &reads, &bound) {
-            blocks.push((id, function, lambda));
-            escapes.insert(tree[function.params][0]);
+        let mut blocks = Vec::new();
+        let mut escapes = HashSet::default();
+        for id in self.deep(root) {
+            if let Some((function, lambda)) = self.escaping(id, &reads, &bound) {
+                blocks.push((id, function, lambda));
+                escapes.insert(self[function.params][0]);
+            }
         }
-    }
-    for &(at, function, lambda) in blocks.iter().rev() {
-        let escape = tree[function.params][0];
-        let exits = Exits { own: escape, outer: &escapes };
-        let breaking = breaking(tree, function.body, exits);
-        let Some(carried) = Check::carried(tree, exits, function.body, &breaking) else { continue };
-        let mut rewrite = Rewrite { tree: &mut *tree, supply: &mut *supply, exits, breaking: &breaking, carried: &carried };
-        rewrite.run(function.body);
-        rewrite.replace(at, function.body);
-        // The binding of a lambda read only here is dead now. It must not share the body.
-        if lambda != at {
-            tree.set(lambda, Node::Quote(Value::VOID));
+        for &(at, function, lambda) in blocks.iter().rev() {
+            let escape = self[function.params][0];
+            let exits = Exits { own: escape, outer: &escapes };
+            let breaking = exits.breaking(self, function.body);
+            let Some(carried) = Check::carried(self, exits, function.body, &breaking) else { continue };
+            let mut rewrite = Rewrite { tree: &mut *self, supply: &mut *supply, exits, breaking: &breaking, carried: &carried };
+            rewrite.run(function.body);
+            rewrite.replace(at, function.body);
+            // The binding of a lambda read only here is dead now. It must not share the body.
+            if lambda != at {
+                self.set(lambda, Node::Quote(Value::VOID));
+            }
         }
     }
 }
@@ -112,66 +113,65 @@ impl Exits<'_> {
     }
 }
 
-/// Returns `true` for continuation-capturing requests (`call/cc`, `call/ec`, `call/1cc`).
-fn captures(request: Request) -> bool {
-    matches!(request, Request::CallCc | Request::CallEc | Request::CallOneShot)
-}
-
-/// Returns the clause of the lambda if `id` applies a capturing request to a lambda of one plain parameter, and the lambda's node.
-/// The lambda is the operand, or the binding of a variable that is read only as the operand (`reads` and `bound`).
-fn escaping<'id>(tree: &L2<'id, '_>, id: Id<'id>, reads: &HashMap<Var, usize>, bound: &HashMap<Var, Id<'id>>) -> Option<(Clause<'id>, Id<'id>)> {
-    let Node::Intrinsic(Prim::Request(request), args) = tree[id] else { return None };
-    if !captures(request) {
-        return None;
-    }
-    let &[arg] = &tree[args] else { return None };
-    let lambda = match tree[arg] {
-        Node::Lambda(_) => arg,
-        Node::Ref(var) if reads.get(&var) == Some(&1) => *bound.get(&var)?,
-        _ => return None,
-    };
-    let Node::Lambda(fun) = tree[lambda] else { return None };
-    let function = tree.single(fun)?;
-    if tree[function.params].len() != 1 || function.optional != 0 || function.rest.is_some() {
-        return None;
-    }
-    let lambda = if lambda == arg {
-        id
-    } else {
-        lambda
-    };
-    Some((function, lambda))
-}
-
-/// Returns all nodes in `body` (including nested lambdas) that contain an exit call.
-fn breaking<'id>(tree: &L2<'id, '_>, body: Id<'id>, exits: Exits<'_>) -> HashSet<Id<'id>> {
-    let mut parents = HashMap::default();
-    let mut calls = Vec::new();
-    let mut todo = vec![body];
-    while let Some(id) = todo.pop() {
-        if exits.calls(tree, id).is_some() {
-            calls.push(id);
+impl<'id> L2<'id, '_> {
+    /// Returns the clause of the lambda if `id` applies a capturing request to a lambda of one plain parameter, and the lambda's node.
+    /// The lambda is the operand, or the binding of a variable that is read only as the operand (`reads` and `bound`).
+    fn escaping(&self, id: Id<'id>, reads: &HashMap<Var, usize>, bound: &HashMap<Var, Id<'id>>) -> Option<(Clause<'id>, Id<'id>)> {
+        let Node::Intrinsic(Prim::Request(request), args) = self[id] else { return None };
+        if !request.captures_continuation() {
+            return None;
         }
-        tree.children(id, |child| {
-            parents.insert(child, id);
-            todo.push(child);
-        });
-        tree.bodies(id, |child| {
-            parents.insert(child, id);
-            todo.push(child);
-        });
+        let &[arg] = &self[args] else { return None };
+        let lambda = match self[arg] {
+            Node::Lambda(_) => arg,
+            Node::Ref(var) if reads.get(&var) == Some(&1) => *bound.get(&var)?,
+            _ => return None,
+        };
+        let Node::Lambda(fun) = self[lambda] else { return None };
+        let function = self.single(fun)?;
+        if self[function.params].len() != 1 || function.optional != 0 || function.rest.is_some() {
+            return None;
+        }
+        let lambda = if lambda == arg {
+            id
+        } else {
+            lambda
+        };
+        Some((function, lambda))
     }
-    let mut marked = HashSet::default();
-    for call in calls {
-        let mut id = call;
-        while marked.insert(id) {
-            match parents.get(&id) {
-                Some(&parent) => id = parent,
-                None => break,
+}
+
+impl Exits<'_> {
+    /// Returns all nodes in `body` (including nested lambdas) that contain an exit call.
+    fn breaking<'id>(self, tree: &L2<'id, '_>, body: Id<'id>) -> HashSet<Id<'id>> {
+        let mut parents = HashMap::default();
+        let mut calls = Vec::new();
+        let mut todo = vec![body];
+        while let Some(id) = todo.pop() {
+            if self.calls(tree, id).is_some() {
+                calls.push(id);
+            }
+            tree.children(id, |child| {
+                parents.insert(child, id);
+                todo.push(child);
+            });
+            tree.bodies(id, |child| {
+                parents.insert(child, id);
+                todo.push(child);
+            });
+        }
+        let mut marked = HashSet::default();
+        for call in calls {
+            let mut id = call;
+            while marked.insert(id) {
+                match parents.get(&id) {
+                    Some(&parent) => id = parent,
+                    None => break,
+                }
             }
         }
+        marked
     }
-    marked
 }
 
 /// Control-flow position within the block body.
@@ -264,7 +264,7 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
     /// Returns the group ID of `binds` if eligible for carrying at `spot`.
     fn group(&self, binds: Span<'id, Bind<'id>>, spot: Spot) -> Option<u32> {
         let Spot::Statement(_) = spot else { return None };
-        let first = first_lambda(self.tree, binds)?;
+        let first = self.tree.first_lambda(binds)?;
         if self.refused.contains(&first) {
             None
         } else {
@@ -275,7 +275,7 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
     /// Registers `binds` as carried group `group` with continuation `way` and queues its lambda bodies.
     fn carry(&mut self, group: u32, binds: Span<'id, Bind<'id>>, way: u32, todo: &mut Vec<(Id<'id>, Spot)>) {
         self.groups.insert(group);
-        for (var, body) in lambdas(self.tree, binds) {
+        for (var, body) in self.tree.lambdas(binds) {
             self.members.insert(var, (group, way));
             todo.push((body, Spot::Statement(way)));
         }
@@ -429,50 +429,52 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
     }
 }
 
-/// Returns the first lambda's ID if `binds` binds only lambdas of one clause with plain parameters.
-fn first_lambda<'id>(tree: &L2<'id, '_>, binds: Span<'id, Bind<'id>>) -> Option<u32> {
-    let mut first = None;
-    for &bind in &tree[binds] {
-        let funs = match bind {
-            Bind::Val(_, init) => {
-                let Node::Lambda(fun) = tree[init] else { return None };
-                vec![fun]
+impl<'id> L2<'id, '_> {
+    /// Returns the first lambda's ID if `binds` binds only lambdas of one clause with plain parameters.
+    fn first_lambda(&self, binds: Span<'id, Bind<'id>>) -> Option<u32> {
+        let mut first = None;
+        for &bind in &self[binds] {
+            let funs = match bind {
+                Bind::Val(_, init) => {
+                    let Node::Lambda(fun) = self[init] else { return None };
+                    vec![fun]
+                }
+                Bind::Fix(group) => self[group].iter().map(|&(_, fun)| fun).collect(),
+            };
+            for fun in funs {
+                let clause = self.single(fun)?;
+                if clause.optional != 0 || clause.rest.is_some() {
+                    return None;
+                }
+                first = first.or(Some(self[fun].id));
             }
-            Bind::Fix(group) => tree[group].iter().map(|&(_, fun)| fun).collect(),
-        };
-        for fun in funs {
-            let clause = tree.single(fun)?;
-            if clause.optional != 0 || clause.rest.is_some() {
-                return None;
-            }
-            first = first.or(Some(tree[fun].id));
         }
+        first
     }
-    first
-}
 
-/// Returns the variable and the body of each lambda that `binds` binds. See [`first_lambda`].
-fn lambdas<'id>(tree: &L2<'id, '_>, binds: Span<'id, Bind<'id>>) -> Vec<(Var, Id<'id>)> {
-    let mut found = Vec::new();
-    for &bind in &tree[binds] {
-        match bind {
-            Bind::Val(var, init) => {
-                if let Node::Lambda(fun) = tree[init] {
-                    for clause in &tree[tree[fun].clauses] {
-                        found.push((var, clause.body));
+    /// Returns the variable and the body of each lambda that `binds` binds. See [`L2::first_lambda`].
+    fn lambdas(&self, binds: Span<'id, Bind<'id>>) -> Vec<(Var, Id<'id>)> {
+        let mut found = Vec::new();
+        for &bind in &self[binds] {
+            match bind {
+                Bind::Val(var, init) => {
+                    if let Node::Lambda(fun) = self[init] {
+                        for clause in &self[self[fun].clauses] {
+                            found.push((var, clause.body));
+                        }
                     }
                 }
-            }
-            Bind::Fix(group) => {
-                for &(var, fun) in &tree[group] {
-                    for clause in &tree[tree[fun].clauses] {
-                        found.push((var, clause.body));
+                Bind::Fix(group) => {
+                    for &(var, fun) in &self[group] {
+                        for clause in &self[self[fun].clauses] {
+                            found.push((var, clause.body));
+                        }
                     }
                 }
             }
         }
+        found
     }
-    found
 }
 
 /// Destination for a statement's normal result value.
@@ -521,7 +523,7 @@ impl<'id, 'gc> Rewrite<'_, 'id, 'gc> {
                 }
                 Node::Guard(_, _, body, handler) => todo.extend([(body, exit, guards + 1), (handler, exit, guards)]),
                 Node::Let(binds, body) if self.is_carried(binds) => {
-                    for (_, lambda_body) in lambdas(self.tree, binds) {
+                    for (_, lambda_body) in self.tree.lambdas(binds) {
                         todo.push((lambda_body, exit, guards));
                     }
                     todo.push((body, exit, guards));
@@ -550,7 +552,7 @@ impl<'id, 'gc> Rewrite<'_, 'id, 'gc> {
     }
 
     fn is_carried(&self, binds: Span<'id, Bind<'id>>) -> bool {
-        first_lambda(self.tree, binds).is_some_and(|first| self.carried.groups.contains(&first))
+        self.tree.first_lambda(binds).is_some_and(|first| self.carried.groups.contains(&first))
     }
 
     /// Overwrites node `id` (and its source site) with `from`.

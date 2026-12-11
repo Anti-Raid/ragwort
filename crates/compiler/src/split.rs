@@ -32,6 +32,13 @@ struct Candidate<'id> {
     parts: Vec<(Var, Fun<'id>)>,
 }
 
+/// The split candidates of a tree, with the index of each one's variable.
+#[derive(Default)]
+struct Candidates<'id> {
+    list: Vec<Candidate<'id>>,
+    index_of: HashMap<Var, usize>,
+}
+
 /// Recorded direct call to a [`Candidate`].
 struct Call<'id> {
     callee: Id<'id>,
@@ -39,168 +46,171 @@ struct Call<'id> {
     clause: usize,
 }
 
-/// Splits eligible multi-clause local procedures in `root` in place (see module docs).
-pub(crate) fn split<'id, 'gc>(tree: &mut L2<'id, 'gc>, root: Id<'id>, supply: &mut Supply, names: &mut Origins<'gc>) {
-    // Fast path: skip the tree walk when no function has multiple clauses.
-    if tree.functions().iter().all(|function| tree[function.clauses].len() < 2) {
-        return;
-    }
-    let mut candidates = Vec::new();
-    let mut index_of = HashMap::default();
-    let mut lets = Vec::new();
-    for id in tree.deep(root) {
-        let Node::Let(binds, _) = tree[id] else { continue };
-        let before = candidates.len();
-        for &bind in &tree[binds] {
-            match bind {
-                Bind::Val(var, init) => {
-                    if let Node::Lambda(fun) = tree[init] {
-                        consider(tree, var, fun, &mut candidates, &mut index_of);
+impl<'id, 'gc> L2<'id, 'gc> {
+    /// Splits eligible multi-clause local procedures in `root` in place (see module docs).
+    pub(crate) fn split(&mut self, root: Id<'id>, supply: &mut Supply, names: &mut Origins<'gc>) {
+        // Fast path: skip the self walk when no function has multiple clauses.
+        if self.functions().iter().all(|function| self[function.clauses].len() < 2) {
+            return;
+        }
+        let mut candidates = Candidates::default();
+        let mut lets = Vec::new();
+        for id in self.deep(root) {
+            let Node::Let(binds, _) = self[id] else { continue };
+            let before = candidates.list.len();
+            for &bind in &self[binds] {
+                match bind {
+                    Bind::Val(var, init) => {
+                        if let Node::Lambda(fun) = self[init] {
+                            candidates.consider(self, var, fun);
+                        }
+                    }
+                    Bind::Fix(group) => {
+                        for &(var, fun) in &self[group] {
+                            candidates.consider(self, var, fun);
+                        }
                     }
                 }
-                Bind::Fix(group) => {
-                    for &(var, fun) in &tree[group] {
-                        consider(tree, var, fun, &mut candidates, &mut index_of);
+            }
+            if candidates.list.len() > before {
+                lets.push(id);
+            }
+        }
+        if candidates.list.is_empty() {
+            return;
+        }
+        let mut calls = Vec::new();
+        for id in self.deep(root) {
+            match self[id] {
+                Node::Ref(var) => {
+                    if let Some(&index) = candidates.index_of.get(&var) {
+                        candidates.list[index].refs += 1;
                     }
                 }
-            }
-        }
-        if candidates.len() > before {
-            lets.push(id);
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-    let mut calls = Vec::new();
-    for id in tree.deep(root) {
-        match tree[id] {
-            Node::Ref(var) => {
-                if let Some(&index) = index_of.get(&var) {
-                    candidates[index].refs += 1;
-                }
-            }
-            Node::Set(var, _) => {
-                if let Some(&index) = index_of.get(&var) {
-                    candidates[index].whole = true;
-                }
-            }
-            Node::App(callee, args) => {
-                let Node::Ref(var) = tree[callee] else { continue };
-                let Some(&index) = index_of.get(&var) else { continue };
-                let candidate = &mut candidates[index];
-                match tree.clause_taking(candidate.fun, tree[args].len()) {
-                    Some(clause) => {
-                        candidate.calls += 1;
-                        candidate.used[clause] = true;
-                        calls.push(Call { callee, candidate: index, clause });
+                Node::Set(var, _) => {
+                    if let Some(&index) = candidates.index_of.get(&var) {
+                        candidates.list[index].whole = true;
                     }
-                    None => candidate.whole = true,
                 }
+                Node::App(callee, args) => {
+                    let Node::Ref(var) = self[callee] else { continue };
+                    let Some(&index) = candidates.index_of.get(&var) else { continue };
+                    let candidate = &mut candidates.list[index];
+                    match self.clause_taking(candidate.fun, self[args].len()) {
+                        Some(clause) => {
+                            candidate.calls += 1;
+                            candidate.used[clause] = true;
+                            calls.push(Call { callee, candidate: index, clause });
+                        }
+                        None => candidate.whole = true,
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    let mut split_any = false;
-    for candidate in &mut candidates {
-        if candidate.whole || candidate.calls == 0 || candidate.calls != candidate.refs {
-            continue;
-        }
-        split_any = true;
-        let lambda = tree[candidate.fun].id;
-        let clauses = tree[candidate.fun].clauses;
-        for (index, &used) in candidate.used.iter().enumerate() {
-            if !used {
+        let mut split_any = false;
+        for candidate in &mut candidates.list {
+            if candidate.whole || candidate.calls == 0 || candidate.calls != candidate.refs {
                 continue;
             }
-            let clause = tree[clauses][index];
-            let id = supply.fresh_lambda();
-            names.copy(lambda, id);
-            let clauses = tree.list([clause]);
-            let fun = tree.function(Function { id, clauses });
-            candidate.parts.push((supply.fresh_var(), fun));
-        }
-    }
-    if !split_any {
-        return;
-    }
-    for call in calls {
-        let candidate = &candidates[call.candidate];
-        if candidate.parts.is_empty() {
-            continue;
-        }
-        let part = candidate.used[..call.clause].iter().filter(|&&used| used).count();
-        tree.set(call.callee, Node::Ref(candidate.parts[part].0));
-    }
-    for at in lets {
-        rebind(tree, at, &candidates, &index_of);
-    }
-}
-
-/// Registers `var` as a split candidate if `fun` has multiple clauses.
-fn consider<'id>(tree: &L2<'id, '_>, var: Var, fun: Fun<'id>, candidates: &mut Vec<Candidate<'id>>, index_of: &mut HashMap<Var, usize>) {
-    let count = tree[tree[fun].clauses].len();
-    if count < 2 {
-        return;
-    }
-    index_of.insert(var, candidates.len());
-    candidates.push(Candidate { fun, refs: 0, calls: 0, whole: false, used: vec![false; count], parts: Vec::new() });
-}
-
-/// Replaces each split function binding in `let` node `at` with bindings for its split clauses.
-fn rebind<'id>(tree: &mut L2<'id, '_>, at: Id<'id>, candidates: &[Candidate<'id>], index_of: &HashMap<Var, usize>) {
-    let Node::Let(binds, body) = tree[at] else { return };
-    let mut changed = false;
-    let mut rebuilt = Vec::new();
-    for index in 0..tree[binds].len() {
-        let bind = tree[binds][index];
-        match bind {
-            Bind::Val(var, init) => {
-                let Some(candidate) = split_of(var, candidates, index_of) else {
-                    rebuilt.push(bind);
+            split_any = true;
+            let lambda = self[candidate.fun].id;
+            let clauses = self[candidate.fun].clauses;
+            for (index, &used) in candidate.used.iter().enumerate() {
+                if !used {
                     continue;
-                };
-                changed = true;
-                let current = tree.current();
-                tree.at(tree.site(init));
-                for &(part, fun) in &candidate.parts {
-                    let lambda = tree.add(Node::Lambda(fun));
-                    rebuilt.push(Bind::Val(part, lambda));
                 }
-                tree.at(current);
+                let clause = self[clauses][index];
+                let id = supply.fresh_lambda();
+                names.copy(lambda, id);
+                let clauses = self.list([clause]);
+                let fun = self.function(Function { id, clauses });
+                candidate.parts.push((supply.fresh_var(), fun));
             }
-            Bind::Fix(group) => {
-                let mut members = Vec::new();
-                let mut split_here = false;
-                for &(var, fun) in &tree[group] {
-                    match split_of(var, candidates, index_of) {
-                        Some(candidate) => {
-                            split_here = true;
-                            members.extend_from_slice(&candidate.parts);
+        }
+        if !split_any {
+            return;
+        }
+        for call in calls {
+            let candidate = &candidates.list[call.candidate];
+            if candidate.parts.is_empty() {
+                continue;
+            }
+            let part = candidate.used[..call.clause].iter().filter(|&&used| used).count();
+            self.set(call.callee, Node::Ref(candidate.parts[part].0));
+        }
+        for at in lets {
+            candidates.rebind(self, at);
+        }
+    }
+}
+
+impl<'id> Candidates<'id> {
+    /// Registers `var` as a split candidate if `fun` has multiple clauses.
+    fn consider(&mut self, tree: &L2<'id, '_>, var: Var, fun: Fun<'id>) {
+        let count = tree[tree[fun].clauses].len();
+        if count < 2 {
+            return;
+        }
+        self.index_of.insert(var, self.list.len());
+        self.list.push(Candidate { fun, refs: 0, calls: 0, whole: false, used: vec![false; count], parts: Vec::new() });
+    }
+
+    /// Replaces each split function binding in `let` node `at` with bindings for its split clauses.
+    fn rebind(&self, tree: &mut L2<'id, '_>, at: Id<'id>) {
+        let Node::Let(binds, body) = tree[at] else { return };
+        let mut changed = false;
+        let mut rebuilt = Vec::new();
+        for index in 0..tree[binds].len() {
+            let bind = tree[binds][index];
+            match bind {
+                Bind::Val(var, init) => {
+                    let Some(candidate) = self.split_of(var) else {
+                        rebuilt.push(bind);
+                        continue;
+                    };
+                    changed = true;
+                    let current = tree.current();
+                    tree.at(tree.site(init));
+                    for &(part, fun) in &candidate.parts {
+                        let lambda = tree.add(Node::Lambda(fun));
+                        rebuilt.push(Bind::Val(part, lambda));
+                    }
+                    tree.at(current);
+                }
+                Bind::Fix(group) => {
+                    let mut members = Vec::new();
+                    let mut split_here = false;
+                    for &(var, fun) in &tree[group] {
+                        match self.split_of(var) {
+                            Some(candidate) => {
+                                split_here = true;
+                                members.extend_from_slice(&candidate.parts);
+                            }
+                            None => members.push((var, fun)),
                         }
-                        None => members.push((var, fun)),
+                    }
+                    if split_here {
+                        changed = true;
+                        rebuilt.push(Bind::Fix(tree.list(members)));
+                    } else {
+                        rebuilt.push(bind);
                     }
                 }
-                if split_here {
-                    changed = true;
-                    rebuilt.push(Bind::Fix(tree.list(members)));
-                } else {
-                    rebuilt.push(bind);
-                }
             }
         }
+        if changed {
+            let binds = tree.list(rebuilt);
+            tree.set(at, Node::Let(binds, body));
+        }
     }
-    if changed {
-        let binds = tree.list(rebuilt);
-        tree.set(at, Node::Let(binds, body));
-    }
-}
 
-/// Returns the candidate of `var` if it was split.
-fn split_of<'c, 'id>(var: Var, candidates: &'c [Candidate<'id>], index_of: &HashMap<Var, usize>) -> Option<&'c Candidate<'id>> {
-    let candidate = &candidates[*index_of.get(&var)?];
-    if candidate.parts.is_empty() {
-        return None;
+    /// Returns the candidate of `var` if it was split.
+    fn split_of(&self, var: Var) -> Option<&Candidate<'id>> {
+        let candidate = &self.list[*self.index_of.get(&var)?];
+        if candidate.parts.is_empty() {
+            return None;
+        }
+        Some(candidate)
     }
-    Some(candidate)
 }

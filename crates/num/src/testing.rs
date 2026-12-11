@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 use crate::bigint::{Digit, Digits, RWDigits};
 use crate::int::*;
+use crate::{Complexes, Rationals, Reals};
 
 pub const ROUNDS: usize = if cfg!(miri) {
     30
@@ -243,7 +244,7 @@ impl TestHost {
             let small = value.filter(|&number| (number < 0) == negative && number != 0).and_then(|number| self.small(number));
             assert!(small.is_none(), "{x:?} should be small");
         }
-        to_string(self, x, 16).unwrap()
+        Ints(self).to_string(x, 16).unwrap()
     }
 
     /// Returns a random integer. Many results are near the limits of the small range or near digit boundaries.
@@ -258,10 +259,10 @@ impl TestHost {
                 } else {
                     n
                 };
-                from_i64(self, narrowed).unwrap()
+                Ints(self).from_i64(narrowed).unwrap()
             }
-            1 => from_i64(self, rng.u64() as i64 >> rng.below(64)).unwrap(),
-            _ => from_digits(self, rng.bool(), Digits::new(&rng.digits(max_len))).unwrap(),
+            1 => Ints(self).from_i64(rng.u64() as i64 >> rng.below(64)).unwrap(),
+            _ => Ints(self).from_digits(rng.bool(), Digits::new(&rng.digits(max_len))).unwrap(),
         }
     }
 }
@@ -287,10 +288,10 @@ impl crate::RationalHost for TestHost {
     }
 
     fn ratio(&self, num: TestInt, den: TestInt) -> Result<TestRational, TestError> {
-        let one = from_i64(self, 1).unwrap();
-        assert_eq!(compare(self, den, one), std::cmp::Ordering::Greater, "denominator {}", self.show(den));
-        let divisor = gcd(self, num, den).unwrap();
-        assert_eq!(compare(self, divisor, one), std::cmp::Ordering::Equal, "{}/{} isn't reduced", self.show(num), self.show(den));
+        let one = Ints(self).from_i64(1).unwrap();
+        assert_eq!(Ints(self).compare(den, one), std::cmp::Ordering::Greater, "denominator {}", self.show(den));
+        let divisor = Ints(self).gcd(num, den).unwrap();
+        assert_eq!(Ints(self).compare(divisor, one), std::cmp::Ordering::Equal, "{}/{} isn't reduced", self.show(num), self.show(den));
         Ok(TestRational::Ratio(num, den))
     }
 }
@@ -311,11 +312,11 @@ impl TestHost {
         let num = self.random(rng, max_len);
         let den = loop {
             let den = self.random(rng, max_len);
-            if sign(self, den) != std::cmp::Ordering::Equal {
+            if Ints(self).sign(den) != std::cmp::Ordering::Equal {
                 break den;
             }
         };
-        crate::rational::from_parts(self, num, den).unwrap()
+        Rationals(self).from_parts(num, den).unwrap()
     }
 }
 
@@ -365,9 +366,8 @@ impl crate::ComplexHost for TestHost {
     }
 
     fn complex(&self, re: TestReal, im: TestReal) -> Result<TestNumber, TestError> {
-        use crate::real::{is_exact, is_exact_zero};
-        assert!(!is_exact_zero(self, im), "complex with an exact zero imaginary part");
-        let shape = is_exact(self, re) == is_exact(self, im) || is_exact_zero(self, re) && !is_exact(self, im);
+        assert!(!Reals(self).is_exact_zero(im), "complex with an exact zero imaginary part");
+        let shape = Reals(self).is_exact(re) == Reals(self).is_exact(im) || Reals(self).is_exact_zero(re) && !Reals(self).is_exact(im);
         assert!(shape, "complex of mixed exactness: {} {}", self.show_real(re), self.show_real(im));
         Ok(TestNumber::Complex(re, im))
     }
@@ -448,7 +448,7 @@ impl TestHost {
             // The `f64` nearest to an exact number, which makes comparisons between flonums and exact numbers close.
             1 if rng.bool() => {
                 let fraction = self.random_rational(rng, max_len);
-                TestReal::Flonum(crate::rational::to_f64(self, fraction).unwrap())
+                TestReal::Flonum(Rationals(self).to_f64(fraction).unwrap())
             }
             _ => TestReal::Exact(self.random_rational(rng, max_len)),
         }
@@ -462,7 +462,7 @@ impl TestHost {
             2 => (TestReal::Flonum(self.random_flonum(rng)), TestReal::Flonum(self.random_flonum(rng))),
             _ => (TestReal::Exact(TestRational::Int(TestInt::Small(0))), TestReal::Flonum(self.random_flonum(rng))),
         };
-        crate::complex::rectangular(self, re, im).unwrap()
+        Complexes(self).rectangular(re, im).unwrap()
     }
 }
 

@@ -379,7 +379,7 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
     let mut arena = arena();
     arena.mutate(|mc| {
         let mut total = 0;
-        for (library, _) in ragwort_scheme::LIBRARIES {
+        for (library, _) in ragwort_scheme::MODULES {
             let module = Registry.resolve(mc, library, Value::FALSE).unwrap();
             let mut exported: Vec<String> = ragwort_front::module::Imports::all(mc, module).unwrap().0.into_iter().map(|(name, _)| name).collect();
             exported.sort();

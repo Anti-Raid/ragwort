@@ -128,6 +128,12 @@ impl Request {
         }
     }
 
+    /// Returns whether the request captures a continuation: `call/cc`, `call/ec` or `call/1cc`.
+    #[inline]
+    pub fn captures_continuation(self) -> bool {
+        matches!(self, Request::CallCc | Request::CallEc | Request::CallOneShot)
+    }
+
     /// Returns whether the request accepts `args` arguments; bytecode supplying any other argument count
     /// is malformed.
     #[inline]

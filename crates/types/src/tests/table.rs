@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use crate::external::{ExternalKind, ExternalRef, ExternalRefs};
 use crate::gc::Arena;
-use crate::num::int;
+use crate::num::Ints;
 use crate::pair::Pairs;
 use crate::string::{concat, from_str};
 use crate::symbol::Symbol;
@@ -220,7 +220,7 @@ fn keys_are_the_same_by_value_or_by_identity_as_their_kind_has_it() {
             } else {
                 1 << 100
             };
-            int::from_i128(nums, large).unwrap().value()
+            Ints(nums).from_i128(large).unwrap().value()
         }
         let (one, one_inexact, huge) = (add(mc, table, fix(1)), add(mc, table, Value::flonum(mc, 1.0).unwrap()), add(mc, table, big(&nums, false)));
         assert_eq!(table.get(mc, fix(1)), Ok(Some(one)));
@@ -718,7 +718,7 @@ impl ExternalTable for Wide {
 }
 
 fn wide<'gc>(mc: &Mutation<'gc>, number: i128) -> Value<'gc> {
-    int::from_i128(&Nums::new(mc), number).unwrap().value()
+    Ints(&Nums::new(mc)).from_i128(number).unwrap().value()
 }
 
 /// An integer key is passed to the host whenever it fits in an `i64`, although the arena stores the largest ones as bignums. Text is passed to the host in full, whatever its length.

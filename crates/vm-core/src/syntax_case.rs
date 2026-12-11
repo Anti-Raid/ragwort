@@ -19,10 +19,10 @@ use ragwort_types::syntax::{Syntax, SyntaxKind};
 use ragwort_types::vector::{AnyVector, Vectors};
 
 use crate::Fault;
-use crate::equal::{self, PER_FUEL};
+use crate::equal::{Equality, PER_FUEL};
 use crate::objects::{SyntaxPattern, SyntaxPatternFields, SyntaxTemplate, SyntaxTemplateFields};
 use crate::op::Fuel;
-use crate::syntax;
+use crate::syntax::SyntaxObjects;
 
 /// A compiled pattern matching node. Literals and datums are referenced by index into the
 /// enclosing [`SyntaxPattern`] item table, while sub-pattern nodes and sequences are referenced
@@ -63,14 +63,14 @@ impl PatternShape {
     /// Appends pattern node `pattern` to `nodes` and returns its 0-based node index.
     pub fn add(&mut self, pattern: Pattern) -> u32 {
         self.nodes.push(pattern);
-        index(self.nodes.len() - 1)
+        SyntaxCase::index(self.nodes.len() - 1)
     }
 
     /// Appends an iterator of pattern node indices to `lists` and returns the corresponding index range.
     pub fn list(&mut self, nodes: impl IntoIterator<Item = u32>) -> Range<u32> {
-        let start = index(self.lists.len());
+        let start = SyntaxCase::index(self.lists.len());
         self.lists.extend(nodes);
-        start..index(self.lists.len())
+        start..SyntaxCase::index(self.lists.len())
     }
 
     fn of(&self, list: &Range<u32>) -> &[u32] {
@@ -114,18 +114,18 @@ impl TemplateShape {
     /// Appends template node `template` to `nodes` and returns its 0-based node index.
     pub fn add(&mut self, template: Template) -> u32 {
         self.nodes.push(template);
-        index(self.nodes.len() - 1)
+        SyntaxCase::index(self.nodes.len() - 1)
     }
 
     /// Appends sequence template items and their associated variable slots to `items` and `slots`, returning the allocated index range in `items`.
     pub fn items(&mut self, items: impl IntoIterator<Item = (u32, u32, Vec<u32>)>) -> Range<u32> {
-        let start = index(self.items.len());
+        let start = SyntaxCase::index(self.items.len());
         for (template, ellipses, slots) in items {
-            let at = index(self.slots.len());
+            let at = SyntaxCase::index(self.slots.len());
             self.slots.extend(slots);
-            self.items.push(Item { template, ellipses, slots: at..index(self.slots.len()) });
+            self.items.push(Item { template, ellipses, slots: at..SyntaxCase::index(self.slots.len()) });
         }
-        start..index(self.items.len())
+        start..SyntaxCase::index(self.items.len())
     }
 
     /// Truncates the `nodes`, `items`, and `slots` vectors back to the specified lengths (used during template compilation rollbacks).
@@ -136,45 +136,113 @@ impl TemplateShape {
     }
 }
 
-fn index(count: usize) -> u32 {
-    u32::try_from(count).expect("fewer than 2^32 parts")
-}
+/// Matching of compiled `syntax-case` patterns and building of templates: `SyntaxCase(mc).matched(pattern, input, fuel)`.
+#[derive(Clone, Copy)]
+pub struct SyntaxCase<'m, 'gc>(pub &'m Mutation<'gc>);
 
-/// Constructs a heap-allocated [`SyntaxPattern`] object containing frozen `shape` metadata and constant `items`.
-pub fn pattern<'gc>(mc: &Mutation<'gc>, shape: PatternShape, items: &[Value<'gc>]) -> Result<Value<'gc>, OutOfMemory> {
-    let pattern = SyntaxPattern::new(mc, mc.frozen(Box::new(shape))?, items.len(), Value::FALSE)?;
-    let slots = pattern.items(mc);
-    for (i, &item) in items.iter().enumerate() {
-        slots.set(mc, i, item);
+impl<'gc> SyntaxCase<'_, 'gc> {
+    fn index(count: usize) -> u32 {
+        u32::try_from(count).expect("fewer than 2^32 parts")
     }
-    Ok(Value::object(mc, pattern))
-}
 
-/// Constructs a heap-allocated [`SyntaxTemplate`] object containing frozen `shape` metadata and constant `items`.
-pub fn template<'gc>(mc: &Mutation<'gc>, shape: TemplateShape, items: &[Value<'gc>]) -> Result<Value<'gc>, OutOfMemory> {
-    let template = SyntaxTemplate::new(mc, mc.frozen(Box::new(shape))?, items.len(), Value::FALSE)?;
-    let slots = template.items(mc);
-    for (i, &item) in items.iter().enumerate() {
-        slots.set(mc, i, item);
+    /// Constructs a heap-allocated [`SyntaxPattern`] object containing frozen `shape` metadata and constant `items`.
+    pub fn pattern(self, shape: PatternShape, items: &[Value<'gc>]) -> Result<Value<'gc>, OutOfMemory> {
+        let mc = self.0;
+        let pattern = SyntaxPattern::new(mc, mc.frozen(Box::new(shape))?, items.len(), Value::FALSE)?;
+        let slots = pattern.items(mc);
+        for (i, &item) in items.iter().enumerate() {
+            slots.set(mc, i, item);
+        }
+        Ok(Value::object(mc, pattern))
     }
-    Ok(Value::object(mc, template))
-}
 
-/// Matches syntax `input` against compiled `pattern` (implements the `syntax-match` intrinsic).
-/// Returns an immutable vector of matched variable values on success, or `#f` if the pattern does not match.
-pub fn matched<'gc>(mc: &Mutation<'gc>, pattern: Value<'gc>, input: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    let pattern = pattern.downcast::<SyntaxPattern>(mc).ok_or(Fault::WrongType)?;
-    let shape = pattern.shape(mc).ok_or(Fault::Malformed)?;
-    let mut matcher = Matcher { mc, pattern, out: vec![Value::VOID; shape.vars as usize], count: 0, most: fuel.left().saturating_mul(PER_FUEL) };
-    let matched = match shape.nodes.len().checked_sub(1) {
-        Some(root) => matcher.matches(shape, index(root), input)?,
-        None => return Err(Fault::Malformed),
-    };
-    fuel.spend(matcher.count / PER_FUEL)?;
-    if !matched {
-        return Ok(Value::FALSE);
+    /// Constructs a heap-allocated [`SyntaxTemplate`] object containing frozen `shape` metadata and constant `items`.
+    pub fn template(self, shape: TemplateShape, items: &[Value<'gc>]) -> Result<Value<'gc>, OutOfMemory> {
+        let mc = self.0;
+        let template = SyntaxTemplate::new(mc, mc.frozen(Box::new(shape))?, items.len(), Value::FALSE)?;
+        let slots = template.items(mc);
+        for (i, &item) in items.iter().enumerate() {
+            slots.set(mc, i, item);
+        }
+        Ok(Value::object(mc, template))
     }
-    Ok(Vectors::new(mc).immutable_from_slice(&matcher.out)?.value(mc))
+
+    /// Matches syntax `input` against compiled `pattern` (implements the `syntax-match` intrinsic).
+    /// Returns an immutable vector of matched variable values on success, or `#f` if the pattern does not match.
+    pub fn matched(self, pattern: Value<'gc>, input: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        let pattern = pattern.downcast::<SyntaxPattern>(mc).ok_or(Fault::WrongType)?;
+        let shape = pattern.shape(mc).ok_or(Fault::Malformed)?;
+        let mut matcher = Matcher { mc, pattern, out: vec![Value::VOID; shape.vars as usize], count: 0, most: fuel.left().saturating_mul(PER_FUEL) };
+        let matched = match shape.nodes.len().checked_sub(1) {
+            Some(root) => matcher.matches(shape, Self::index(root), input)?,
+            None => return Err(Fault::Malformed),
+        };
+        fuel.spend(matcher.count / PER_FUEL)?;
+        if !matched {
+            return Ok(Value::FALSE);
+        }
+        Ok(Vectors::new(mc).immutable_from_slice(&matcher.out)?.value(mc))
+    }
+
+    /// Deconstructs a Scheme list or syntax-wrapped list `value` into a pair of vectors `(items, rests)`,
+    /// where `items` contains the list elements and `rests` contains the successive tail values at each step
+    /// and after the final element; returns `None` if `value` is neither a list nor list syntax.
+    fn list_items(self, value: Value<'gc>) -> Option<(Vec<Value<'gc>>, Vec<Value<'gc>>)> {
+        let mc = self.0;
+        let mut at = match Syntax::of(value) {
+            Some(syntax) if syntax.kind(mc) == Some(SyntaxKind::List) => syntax.datum(mc),
+            Some(_) => return None,
+            None => value,
+        };
+        if at != Value::NULL && Pair::of(at).is_none() {
+            return None;
+        }
+        let (mut items, mut rests) = (Vec::new(), Vec::new());
+        loop {
+            if let Some(pair) = Pair::of(at) {
+                items.push(pair.head(mc));
+                rests.push(at);
+                at = pair.tail(mc);
+            } else if let Some(datum) = Syntax::of(at).filter(|syntax| syntax.kind(mc) == Some(SyntaxKind::List)).map(|syntax| syntax.datum(mc)) {
+                at = datum;
+            } else {
+                break;
+            }
+        }
+        rests.push(at);
+        Some((items, rests))
+    }
+
+    fn vector_items(self, value: Value<'gc>) -> Option<(Vec<Value<'gc>>, Vec<Value<'gc>>)> {
+        let mc = self.0;
+        let datum = match Syntax::of(value) {
+            Some(syntax) if syntax.kind(mc) == Some(SyntaxKind::Vector) => syntax.datum(mc),
+            Some(_) => return None,
+            None => value,
+        };
+        let vector = AnyVector::of(datum)?;
+        let items: Vec<_> = (0..vector.len(mc)).filter_map(|i| vector.get(mc, i)).collect();
+        let rests = vec![Value::NULL; items.len() + 1];
+        Some((items, rests))
+    }
+
+    /// Instantiates syntax from `template` using pattern variable bindings in `values` (implements the `syntax-build` intrinsic).
+    /// Raises [`Fault::Syntax`] if synchronized pattern variables under the same ellipsis level have mismatched iteration lengths.
+    pub fn build(self, template: Value<'gc>, values: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        let template = template.downcast::<SyntaxTemplate>(mc).ok_or(Fault::WrongType)?;
+        let shape = template.shape(mc).ok_or(Fault::Malformed)?;
+        if values.len() != shape.depths.len() {
+            return Err(Fault::Arity);
+        }
+        let env = values.iter().copied().zip(shape.depths.iter().copied()).collect();
+        let mut builder = Builder { mc, template, env, count: 0, most: fuel.left().saturating_mul(PER_FUEL) };
+        let root = shape.nodes.len().checked_sub(1).ok_or(Fault::Malformed)?;
+        let built = builder.make(shape, Self::index(root))?;
+        fuel.spend(builder.count / PER_FUEL)?;
+        Ok(built)
+    }
 }
 
 /// A task on the pattern-matcher work stack: match a pattern node against a syntax value (`Node`),
@@ -249,18 +317,18 @@ impl<'gc> Matcher<'_, 'gc> {
                     *self.slot(*slot)? = value;
                     true
                 }
-                Pattern::Literal(index) => syntax::is_identifier(mc, value) && syntax::same_binding(mc, self.item(*index)?, value)?,
+                Pattern::Literal(index) => SyntaxObjects(mc).is_identifier(value) && SyntaxObjects(mc).same_binding(self.item(*index)?, value)?,
                 Pattern::Datum(index) => {
                     let datum = Syntax::of(value).map_or(value, |syntax| syntax.datum(mc));
-                    let (same, compared) = equal::equal(mc, datum, self.item(*index)?, self.most.saturating_sub(self.count))?;
+                    let (same, compared) = Equality(mc).equal(datum, self.item(*index)?, self.most.saturating_sub(self.count))?;
                     self.charge(compared)?;
                     same
                 }
                 Pattern::Seq { before, repeat, after, tail, vector } => {
                     let items = if *vector {
-                        vector_items(mc, value)
+                        SyntaxCase(mc).vector_items(value)
                     } else {
-                        list_items(mc, value)
+                        SyntaxCase(mc).list_items(value)
                     };
                     let Some((items, rests)) = items else { return Ok(false) };
                     self.charge(items.len() as u64)?;
@@ -306,62 +374,6 @@ impl<'gc> Matcher<'_, 'gc> {
         }
         Ok(true)
     }
-}
-
-/// Deconstructs a Scheme list or syntax-wrapped list `value` into a pair of vectors `(items, rests)`,
-/// where `items` contains the list elements and `rests` contains the successive tail values at each step
-/// and after the final element; returns `None` if `value` is neither a list nor list syntax.
-fn list_items<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<(Vec<Value<'gc>>, Vec<Value<'gc>>)> {
-    let mut at = match Syntax::of(value) {
-        Some(syntax) if syntax.kind(mc) == Some(SyntaxKind::List) => syntax.datum(mc),
-        Some(_) => return None,
-        None => value,
-    };
-    if at != Value::NULL && Pair::of(at).is_none() {
-        return None;
-    }
-    let (mut items, mut rests) = (Vec::new(), Vec::new());
-    loop {
-        if let Some(pair) = Pair::of(at) {
-            items.push(pair.head(mc));
-            rests.push(at);
-            at = pair.tail(mc);
-        } else if let Some(datum) = Syntax::of(at).filter(|syntax| syntax.kind(mc) == Some(SyntaxKind::List)).map(|syntax| syntax.datum(mc)) {
-            at = datum;
-        } else {
-            break;
-        }
-    }
-    rests.push(at);
-    Some((items, rests))
-}
-
-fn vector_items<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<(Vec<Value<'gc>>, Vec<Value<'gc>>)> {
-    let datum = match Syntax::of(value) {
-        Some(syntax) if syntax.kind(mc) == Some(SyntaxKind::Vector) => syntax.datum(mc),
-        Some(_) => return None,
-        None => value,
-    };
-    let vector = AnyVector::of(datum)?;
-    let items: Vec<_> = (0..vector.len(mc)).filter_map(|i| vector.get(mc, i)).collect();
-    let rests = vec![Value::NULL; items.len() + 1];
-    Some((items, rests))
-}
-
-/// Instantiates syntax from `template` using pattern variable bindings in `values` (implements the `syntax-build` intrinsic).
-/// Raises [`Fault::Syntax`] if synchronized pattern variables under the same ellipsis level have mismatched iteration lengths.
-pub fn build<'gc>(mc: &Mutation<'gc>, template: Value<'gc>, values: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    let template = template.downcast::<SyntaxTemplate>(mc).ok_or(Fault::WrongType)?;
-    let shape = template.shape(mc).ok_or(Fault::Malformed)?;
-    if values.len() != shape.depths.len() {
-        return Err(Fault::Arity);
-    }
-    let env = values.iter().copied().zip(shape.depths.iter().copied()).collect();
-    let mut builder = Builder { mc, template, env, count: 0, most: fuel.left().saturating_mul(PER_FUEL) };
-    let root = shape.nodes.len().checked_sub(1).ok_or(Fault::Malformed)?;
-    let built = builder.make(shape, index(root))?;
-    fuel.spend(builder.count / PER_FUEL)?;
-    Ok(built)
 }
 
 /// A task on the template construction work stack: instantiate a template node (`Node`),
@@ -459,7 +471,7 @@ impl<'gc> Builder<'_, 'gc> {
                 drivers.push(slot as usize);
             }
         }
-        let lists = drivers.iter().map(|&slot| list_items(self.mc, self.env[slot].0).map(|(items, _)| items)).collect::<Option<Vec<_>>>();
+        let lists = drivers.iter().map(|&slot| SyntaxCase(self.mc).list_items(self.env[slot].0).map(|(items, _)| items)).collect::<Option<Vec<_>>>();
         let lists = lists.ok_or(Fault::WrongType)?;
         let Some(len) = lists.first().map(Vec::len) else { return Err(Fault::Malformed) };
         if lists.iter().any(|list| list.len() != len) {

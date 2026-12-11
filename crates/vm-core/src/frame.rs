@@ -8,7 +8,7 @@
 //! - Register [`CLOSURE`] (0) holds the closure that runs in the frame.
 //! - Registers from [`ARGS`] (1) hold the parameters. A procedure has at most [`MAX_PARAMS`]
 //!   parameter registers. See [`MAX_PARAMS`] for a procedure with more parameters.
-//! - The register after the parameters holds the return [`Link`]. [`link_slot`] returns its index.
+//! - The register after the parameters holds the return [`Link`]. [`Link::slot`] returns its index.
 //! - The registers after the link are the procedure's locals and the staging area for its calls.
 //!
 //! A callee's frame overlaps its caller's. The caller puts the procedure in one of its registers,
@@ -100,63 +100,106 @@ pub const ARGS: u8 = 1;
 /// The maximum number of parameter registers available in a frame starting at [`ARGS`]. If a procedure takes more parameters than this limit (counting any rest list as one parameter), the first `MAX_PARAMS - 1` arguments are passed in dedicated registers, and all subsequent arguments are collected into a list in the final parameter register, verified against the procedure's arity.
 pub const MAX_PARAMS: u8 = (WINDOW / 4) as u8;
 
-/// Computes the register slot index where the return [`Link`] is placed for a procedure with the given encoded `arity`, situated immediately after its parameter registers.
-#[inline]
-pub fn link_slot(arity: i64) -> u8 {
-    if arity == Shape::NONE {
-        return ARGS;
+/// The maximum number of arguments a call can pass directly in registers; arguments and the
+/// subsequent frame link occupy the remainder of the frame window.
+pub const MAX_ARGS: usize = WINDOW - 2;
+
+/// Return links of frames and clause tables of code: `Linkage(mc).link_at(slots, fp)`.
+#[derive(Clone, Copy)]
+pub struct Linkage<'m, 'gc>(pub &'m Mutation<'gc>);
+
+impl<'m, 'gc> Linkage<'m, 'gc> {
+    /// Returns the return [`Link`] register slot for `code`. For `case-lambda`, this sits past the widest clause's parameters so all clauses share the same slot.
+    #[inline]
+    pub fn link_slot_of_code(self, code: Gc<'gc, Bytecode>) -> Result<u8, Fault> {
+        let mc = self.0;
+        let Some(clauses) = self.clauses_of(code)? else { return Ok(Link::slot(code.arity(mc))) };
+        Ok(clauses.link())
     }
-    ARGS + Shape::of(arity).slots().min(u64::from(MAX_PARAMS)) as u8
-}
 
-/// Returns the return [`Link`] register slot for `code`. For `case-lambda`, this sits past the widest clause's parameters so all clauses share the same slot.
-#[inline]
-pub fn link_slot_of_code<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<u8, Fault> {
-    let Some(clauses) = clauses_of(mc, code)? else { return Ok(link_slot(code.arity(mc))) };
-    Ok(clauses.link())
-}
-
-/// Returns the return [`Link`] register slot for a `case-lambda` with clause arities `arities` (placed past the widest clause's parameters).
-pub fn link_slot_of_clauses(arities: impl IntoIterator<Item = i64>) -> u8 {
-    arities.into_iter().map(link_slot).max().unwrap_or(ARGS)
-}
-
-/// Returns the first clause of `code` accepting `count` arguments, or `None` if none matches. Single-clause code has one implicit clause at PC 0.
-#[inline]
-pub fn clause_for<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, count: u64) -> Result<Option<Clause>, Fault> {
-    let arity = code.arity(mc);
-    let Some(clauses) = clauses_of(mc, code)? else {
-        if arity != Shape::NONE && Shape::of(arity).takes(count) {
-            return Ok(Some(Clause { arity, pc: 0 }));
-        }
-        return Ok(None);
-    };
-    Ok(clauses.of_count(count))
-}
-
-/// Returns the clause table of `code`, or `None` for single-clause code.
-#[inline]
-pub fn clauses_of<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<Option<&'gc Clauses>, Fault> {
-    let Some(table) = code.clauses(mc) else { return Ok(None) };
-    Ok(Some(table.clauses(mc).ok_or(Fault::Malformed)?))
-}
-
-/// Returns the combined [`ExpectedArity`] accepted by any clause of `code`.
-#[inline]
-pub fn expected_of_code<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<ExpectedArity, Fault> {
-    let arity = code.arity(mc);
-    let Some(clauses) = clauses_of(mc, code)? else {
-        if arity == Shape::NONE {
-            return Ok(ExpectedArity::OneOf { counts: 0, at_least: None });
-        }
-        return Ok(ExpectedArity::from(Shape::of(arity)));
-    };
-    let clauses = clauses.list();
-    if let [clause] = clauses {
-        return Ok(ExpectedArity::from(Shape::of(clause.arity)));
+    /// Returns the first clause of `code` accepting `count` arguments, or `None` if none matches. Single-clause code has one implicit clause at PC 0.
+    #[inline]
+    pub fn clause_for(self, code: Gc<'gc, Bytecode>, count: u64) -> Result<Option<Clause>, Fault> {
+        let mc = self.0;
+        let arity = code.arity(mc);
+        let Some(clauses) = self.clauses_of(code)? else {
+            if arity != Shape::NONE && Shape::of(arity).takes(count) {
+                return Ok(Some(Clause { arity, pc: 0 }));
+            }
+            return Ok(None);
+        };
+        Ok(clauses.of_count(count))
     }
-    let shapes: Vec<Shape> = clauses.iter().map(|clause| Shape::of(clause.arity)).collect();
-    Ok(ExpectedArity::union(&shapes))
+
+    /// Returns the clause table of `code`, or `None` for single-clause code.
+    #[inline]
+    pub fn clauses_of(self, code: Gc<'gc, Bytecode>) -> Result<Option<&'gc Clauses>, Fault> {
+        let mc = self.0;
+        let Some(table) = code.clauses(mc) else { return Ok(None) };
+        Ok(Some(table.clauses(mc).ok_or(Fault::Malformed)?))
+    }
+
+    /// Returns the combined [`ExpectedArity`] accepted by any clause of `code`.
+    #[inline]
+    pub fn expected_of_code(self, code: Gc<'gc, Bytecode>) -> Result<ExpectedArity, Fault> {
+        let mc = self.0;
+        let arity = code.arity(mc);
+        let Some(clauses) = self.clauses_of(code)? else {
+            if arity == Shape::NONE {
+                return Ok(ExpectedArity::OneOf { counts: 0, at_least: None });
+            }
+            return Ok(ExpectedArity::from(Shape::of(arity)));
+        };
+        let clauses = clauses.list();
+        if let [clause] = clauses {
+            return Ok(ExpectedArity::from(Shape::of(clause.arity)));
+        }
+        let shapes: Vec<Shape> = clauses.iter().map(|clause| Shape::of(clause.arity)).collect();
+        Ok(ExpectedArity::union(&shapes))
+    }
+
+    /// Computes the register slot index where the return link is located for a frame executing `closure`.
+    #[inline]
+    pub fn link_slot_of(self, closure: Gc<'gc, Closure>) -> Result<u8, Fault> {
+        let mc = self.0;
+        self.link_slot_of_code(closure.code(mc).ok_or(Fault::Malformed)?)
+    }
+
+    /// Extracts and decodes the return [`Link`] for the frame located at offset `fp` within `slots`.
+    #[inline]
+    pub fn link_at(self, slots: Slots<'gc>, fp: usize) -> Result<Link, Fault> {
+        let mc = self.0;
+        let closure = slots.get(fp).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
+        let at = fp + usize::from(self.link_slot_of(closure)?);
+        if at >= slots.len() {
+            return Err(Fault::Malformed);
+        }
+        Link::of(slots.get(at)).ok_or(Fault::Malformed)
+    }
+
+    /// Iterates caller frames below `at` (returning via `link`), nearest first, within `slots[floor..]` down to a bottom frame.
+    #[inline]
+    pub fn callers(self, slots: Slots<'gc>, floor: usize, at: usize, link: Link) -> Callers<'m, 'gc> {
+        let mc = self.0;
+        Callers { mc, slots, floor, at, link }
+    }
+
+    /// Extracts and decodes the return [`Link`] stored in `frame`.
+    #[inline]
+    pub fn link_of(self, frame: Frame<'_, 'gc>) -> Result<Link, Fault> {
+        let mc = self.0;
+        let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
+        Link::of(frame.get(self.link_slot_of(closure)?)).ok_or(Fault::Malformed)
+    }
+
+    /// Encodes and writes the return [`Link`] into the designated link slot of `frame`.
+    #[inline]
+    pub fn set_link(self, frame: Frame<'_, 'gc>, link: Link) -> Result<(), Fault> {
+        let mc = self.0;
+        let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
+        frame.set(self.link_slot_of(closure)?, link.value().ok_or(Fault::Malformed)?);
+        Ok(())
+    }
 }
 
 /// Describes the parameter arity of a procedure: the number of `required` positional parameters, up to `optional` additional parameters (defaulting to [`Value::UNSUPPLIED`] when omitted), and a boolean `rest` indicating whether further arguments are gathered into a rest list.
@@ -266,19 +309,20 @@ impl fmt::Display for ExpectedArity {
 /// Bit flag (bit 48) marking an encoded arity integer that contains optional parameters, with parameter counts stored in the lower bits.
 const OPTIONAL: i64 = 1 << 48;
 
-/// Encodes an arity accepting `min..=max` arguments. See [`Shape::encode`].
-pub const fn between(min: u16, max: u16) -> i64 {
-    OPTIONAL | min as i64 | ((max - min) as i64) << 16
-}
-
-/// Encodes an arity accepting at least `min` arguments. See [`Shape::encode`].
-pub const fn at_least(min: u16) -> i64 {
-    -(min as i64) - 1
-}
-
 impl Shape {
     /// Sentinel encoded arity for a zero-clause `case-lambda` that accepts no argument count.
     pub const NONE: i64 = i64::MIN;
+
+    /// Calculates the count of required parameters and the total number of fixed register parameters
+    /// before the rest argument list.
+    #[inline]
+    pub fn counts(self) -> Result<(u8, u8), Fault> {
+        let fixed = u8::try_from(self.required + self.optional)
+            .ok()
+            .filter(|&count| usize::from(count) + usize::from(self.rest) <= MAX_ARGS)
+            .ok_or(Fault::Malformed)?;
+        Ok((self.required as u8, fixed))
+    }
 
     /// Encodes this parameter shape as an `i64` arity representation stored in [`crate::objects::Bytecode`]. Without optional parameters, it follows Chez Scheme encoding: `n >= 0` for exactly `n` arguments, and `-(n + 1)` for at least `n` arguments with a rest list. With optional parameters, required and optional counts (16 bits each) and the rest flag are tagged with the high `OPTIONAL` bit, ensuring calls take the general arity-checking path. Returns `None` if counts exceed 16 bits.
     pub fn encode(self) -> Option<i64> {
@@ -312,6 +356,16 @@ impl Shape {
     #[inline]
     pub const fn takes(self, count: u64) -> bool {
         count >= self.required && (self.rest || count <= self.required + self.optional)
+    }
+
+    /// Encodes an arity accepting `min..=max` arguments. See [`Shape::encode`].
+    pub const fn between(min: u16, max: u16) -> i64 {
+        OPTIONAL | min as i64 | ((max - min) as i64) << 16
+    }
+
+    /// Encodes an arity accepting at least `min` arguments. See [`Shape::encode`].
+    pub const fn at_least(min: u16) -> i64 {
+        -(min as i64) - 1
     }
 }
 
@@ -377,29 +431,20 @@ impl Link {
         // Fixnums are left-shifted by 1, so set bit 9 in the shifted payload without a range check; non-fixnums remain invalid and fail in `Link::of`.
         Value::from_bits(value.to_bits() | 512 << 1)
     }
-}
 
-/// Computes the register slot index where the return link is located for a frame executing `closure`.
-#[inline]
-pub fn link_slot_of<'gc>(mc: &Mutation<'gc>, closure: Gc<'gc, Closure>) -> Result<u8, Fault> {
-    link_slot_of_code(mc, closure.code(mc).ok_or(Fault::Malformed)?)
-}
-
-/// Extracts and decodes the return [`Link`] for the frame located at offset `fp` within `slots`.
-#[inline]
-pub fn link_at<'gc>(mc: &Mutation<'gc>, slots: Slots<'gc>, fp: usize) -> Result<Link, Fault> {
-    let closure = slots.get(fp).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-    let at = fp + usize::from(link_slot_of(mc, closure)?);
-    if at >= slots.len() {
-        return Err(Fault::Malformed);
+    /// Computes the register slot index where the return [`Link`] is placed for a procedure with the given encoded `arity`, situated immediately after its parameter registers.
+    #[inline]
+    pub fn slot(arity: i64) -> u8 {
+        if arity == Shape::NONE {
+            return ARGS;
+        }
+        ARGS + Shape::of(arity).slots().min(u64::from(MAX_PARAMS)) as u8
     }
-    Link::of(slots.get(at)).ok_or(Fault::Malformed)
-}
 
-/// Iterates caller frames below `at` (returning via `link`), nearest first, within `slots[floor..]` down to a bottom frame.
-#[inline]
-pub fn callers<'m, 'gc>(mc: &'m Mutation<'gc>, slots: Slots<'gc>, floor: usize, at: usize, link: Link) -> Callers<'m, 'gc> {
-    Callers { mc, slots, floor, at, link }
+    /// Returns the return [`Link`] register slot for a `case-lambda` with clause arities `arities` (placed past the widest clause's parameters).
+    pub fn slot_of_clauses(arities: impl IntoIterator<Item = i64>) -> u8 {
+        arities.into_iter().map(Link::slot).max().unwrap_or(ARGS)
+    }
 }
 
 /// A caller frame visited by [`Callers`]: its base offset `at`, resume PC `pc`, and own return `link`.
@@ -409,7 +454,7 @@ pub struct Caller {
     pub link: Link,
 }
 
-/// Iterator walking caller frames within a stack slice (see [`callers`]). Yields [`Fault::Malformed`] on corrupt frames.
+/// Iterator walking caller frames within a stack slice (see [`Linkage::callers`]). Yields [`Fault::Malformed`] on corrupt frames.
 pub struct Callers<'m, 'gc> {
     mc: &'m Mutation<'gc>,
     slots: Slots<'gc>,
@@ -429,24 +474,10 @@ impl Iterator for Callers<'_, '_> {
         let above = std::mem::replace(&mut self.link, Link::BOTTOM);
         let pc = above.pc;
         let Some(at) = self.at.checked_sub(usize::from(above.base)).filter(|&at| at >= self.floor && at < self.slots.len()) else { return Some(Err(Fault::Malformed)) };
-        Some(link_at(self.mc, self.slots, at).map(|link| {
+        Some(Linkage(self.mc).link_at(self.slots, at).map(|link| {
             (self.at, self.link) = (at, link);
             Caller { at, pc, link }
         }))
     }
 }
 
-/// Extracts and decodes the return [`Link`] stored in `frame`.
-#[inline]
-pub fn link_of<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>) -> Result<Link, Fault> {
-    let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-    Link::of(frame.get(link_slot_of(mc, closure)?)).ok_or(Fault::Malformed)
-}
-
-/// Encodes and writes the return [`Link`] into the designated link slot of `frame`.
-#[inline]
-pub fn set_link<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, link: Link) -> Result<(), Fault> {
-    let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-    frame.set(link_slot_of(mc, closure)?, link.value().ok_or(Fault::Malformed)?);
-    Ok(())
-}

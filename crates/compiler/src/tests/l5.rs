@@ -8,7 +8,6 @@ use ragwort_alloc::{Arena as Trees, CollectIn};
 
 use super::*;
 use crate::ir::l4::{self, Clause, Closure};
-use crate::core_to_l5;
 use ragwort_front::{Core, Lambda, Place};
 
 fn q<'gc>(n: i64) -> Core<'gc> {
@@ -66,8 +65,8 @@ fn l5_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let trees = ragwort_alloc::Arena::new();
-        let f = core_to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default()).unwrap();
-        verify(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
+        let f = crate::Compiler::core_to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default()).unwrap();
+        f.verify().unwrap_or_else(|e| panic!("{e}\n{f}"));
         f.to_string()
     })
 }
@@ -269,9 +268,9 @@ fn the_verifier_finds_what_is_malformed() {
         Inst::Const(Val(1), Value::fixnum(1).unwrap())
     }
     let ok = function(a, 2, vec![block(a, &[], vec![one()], End::Return(Val(1)))]);
-    assert_eq!(verify_function(&ok, &[]), Ok(()));
+    assert_eq!(ok.verify(&[]), Ok(()));
     fn check(function: Function<'_, '_>) -> String {
-        verify_function(&function, &[]).unwrap_err()
+        function.verify(&[]).unwrap_err()
     }
     assert_eq!(check(function(a, 2, vec![block(a, &[], vec![], End::Return(Val(1)))])), "v1, used in b0, isn't defined");
     assert_eq!(check(function(a, 2, vec![block(a, &[], vec![one(), one()], End::Return(Val(1)))])), "v1 is defined twice");
@@ -288,12 +287,12 @@ fn the_verifier_finds_what_is_malformed() {
             block(arena, &[], vec![], End::Return(Val(returned))),
         ])
     }
-    assert_eq!(verify_function(&diamond(a, 1), &[]), Ok(()));
+    assert_eq!(diamond(a, 1).verify(&[]), Ok(()));
     assert_eq!(check(diamond(a, 2)), "v2, used in b3, isn't defined on every way there");
     fn jumps<'a, 'gc>(arena: &'a Trees, args: Vec<Val>) -> Function<'a, 'gc> {
         function(arena, 3, vec![block(arena, &[], vec![one()], End::Jump(Block(1), vals(arena, &args))), block(arena, &[2], vec![], End::Return(Val(2)))])
     }
-    assert_eq!(verify_function(&jumps(a, vec![Val(1)]), &[]), Ok(()));
+    assert_eq!(jumps(a, vec![Val(1)]).verify(&[]), Ok(()));
     assert_eq!(check(jumps(a, vec![])), "b0 jumps to b1 with 0 values, not 1");
     let branch = function(a, 3, vec![
         block(a, &[], vec![one()], End::Branch { test: Val(1), then: Block(1), other: Block(1) }),
@@ -350,10 +349,10 @@ fn deep_code_needs_no_stack() {
             l4::scope(|mut t| {
                 let root = deep(&mut t);
                 t.verify(root).unwrap();
-                let program = lower(&trees, mc, &t, root).unwrap();
-                verify(&program).unwrap();
+                let program = crate::l5::Program::lower(&trees, mc, &t, root).unwrap();
+                program.verify().unwrap();
                 assert_eq!(program.functions.len(), LAMBDAS as usize + 1);
-                let thunk = crate::emit::emit(mc, None, &program, &crate::ir::Origins::default(), &mut []).unwrap().thunk;
+                let thunk = program.emit(mc, None, &crate::ir::Origins::default(), &mut []).unwrap().thunk;
                 if !run {
                     return;
                 }
@@ -494,8 +493,8 @@ fn lowered_outside(guards: u32, outer: u32, add: bool) -> String {
         l4::scope(|mut t| {
             let root = outside_call(&mut t, guards, outer, add);
             t.verify(root).unwrap();
-            let program = lower(&trees, mc, &t, root).unwrap();
-            verify(&program).unwrap_or_else(|e| panic!("{e}\n{program}"));
+            let program = crate::l5::Program::lower(&trees, mc, &t, root).unwrap();
+            program.verify().unwrap_or_else(|e| panic!("{e}\n{program}"));
             program.to_string()
         })
     })

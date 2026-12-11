@@ -5,7 +5,7 @@ use ragwort_vm::frame::MAX_PARAMS;
 use std::vec::Vec;
 
 use super::*;
-use crate::{Var, core_to_l5};
+use crate::{Compiler, Var};
 use ragwort_front::{Core, Lambda, Place};
 
 fn q<'gc>(n: i64) -> Core<'gc> {
@@ -42,11 +42,11 @@ fn l6_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let trees = ragwort_alloc::Arena::new();
-        let program = core_to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default()).unwrap();
+        let program = Compiler::core_to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default()).unwrap();
         let mut text = String::new();
         for function in &program.functions {
             let scratch = ragwort_alloc::Arena::new();
-            text.push_str(&select(&scratch, function, (0, 0)).to_string());
+            text.push_str(&function.select(&scratch, (0, 0)).to_string());
         }
         text
     })

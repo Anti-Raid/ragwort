@@ -29,7 +29,6 @@ use ragwort_types::gc::{Mutation, Value};
 
 use crate::hash::{HashMap, HashSet};
 
-use crate::cases::{self, dense};
 use crate::ir::l4::{Bind, Fun, Id, JoinCode, L4, Match, Node, Span};
 use crate::ir::{UpvalSource, VarRef};
 use crate::{CompileError, Prim, SlotOp, Var};
@@ -284,46 +283,48 @@ impl End<'_, '_> {
     }
 }
 
-/// Lowers the L4 AST from `root` in `tree` into an [`L5`](self) SSA program.
-///
-/// Each function is lowered independently by its own [`Builder`]. Closures are lowered in a stack-oriented,
-/// bottom-up order, with nested closure functions emitted ahead of the functions enclosing them.
-pub(crate) fn lower<'a, 'id, 'gc>(arena: &'a Arena, mc: &Mutation<'gc>, tree: &L4<'id, 'gc>, root: Id<'id>) -> Result<Program<'a, 'gc>, CompileError> {
-    let top = Formals { params: &[], optional: 0, rest: None };
-    let mut stack = vec![(Builder::new(arena, mc, tree, None, top, 0, root), None)];
-    let mut functions = std::vec::Vec::new();
-    loop {
-        let (builder, _) = stack.last_mut().expect("lowering until the code is done");
-        if let Some((fun, upvalues)) = builder.run()? {
-            let count = tree[tree[fun].clauses].len();
-            if count == 0 {
-                let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
-                functions.push(refusing(arena, tree[fun].id));
-                builder.give(index);
+impl<'a, 'gc> Program<'a, 'gc> {
+    /// Lowers the L4 AST from `root` in `tree` into an [`L5`](self) SSA program.
+    ///
+    /// Each function is lowered independently by its own [`Builder`]. Closures are lowered in a stack-oriented,
+    /// bottom-up order, with nested closure functions emitted ahead of the functions enclosing them.
+    pub(crate) fn lower<'id>(arena: &'a Arena, mc: &Mutation<'gc>, tree: &L4<'id, 'gc>, root: Id<'id>) -> Result<Program<'a, 'gc>, CompileError> {
+        let top = Formals { params: &[], optional: 0, rest: None };
+        let mut stack = vec![(Builder::new(arena, mc, tree, None, top, 0, root), None)];
+        let mut functions = std::vec::Vec::new();
+        loop {
+            let (builder, _) = stack.last_mut().expect("lowering until the code is done");
+            if let Some((fun, upvalues)) = builder.run()? {
+                let count = tree[tree[fun].clauses].len();
+                if count == 0 {
+                    let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
+                    functions.push(Function::refusing(arena, tree[fun].id));
+                    builder.give(index);
+                    continue;
+                }
+                // The later clauses are lowered first, so the first clause can list them.
+                let clauses = Clauses { fun, upvalues, clause: count - 1, more: std::vec::Vec::with_capacity(count - 1) };
+                stack.push((clauses.builder(arena, mc, tree), Some(clauses)));
                 continue;
             }
-            // The later clauses are lowered first, so the first clause can list them.
-            let clauses = Clauses { fun, upvalues, clause: count - 1, more: std::vec::Vec::with_capacity(count - 1) };
-            stack.push((clause_builder(arena, mc, tree, &clauses), Some(clauses)));
-            continue;
-        }
-        let (builder, clauses) = stack.pop().expect("lowered");
-        let mut function = builder.finish();
-        let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
-        if let Some(mut clauses) = clauses {
-            if clauses.clause > 0 {
-                functions.push(function);
-                clauses.more.push(index);
-                clauses.clause -= 1;
-                stack.push((clause_builder(arena, mc, tree, &clauses), Some(clauses)));
-                continue;
+            let (builder, clauses) = stack.pop().expect("lowered");
+            let mut function = builder.finish();
+            let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
+            if let Some(mut clauses) = clauses {
+                if clauses.clause > 0 {
+                    functions.push(function);
+                    clauses.more.push(index);
+                    clauses.clause -= 1;
+                    stack.push((clauses.builder(arena, mc, tree), Some(clauses)));
+                    continue;
+                }
+                function.more = clauses.more.into_iter().rev().collect_in(arena);
             }
-            function.more = clauses.more.into_iter().rev().collect_in(arena);
-        }
-        functions.push(function);
-        match stack.last_mut() {
-            Some((parent, _)) => parent.give(index),
-            None => return Ok(Program { functions: functions.into_iter().collect_in(arena) }),
+            functions.push(function);
+            match stack.last_mut() {
+                Some((parent, _)) => parent.give(index),
+                None => return Ok(Program { functions: functions.into_iter().collect_in(arena) }),
+            }
         }
     }
 }
@@ -337,29 +338,35 @@ struct Clauses<'id> {
     more: std::vec::Vec<u32>,
 }
 
-/// Constructs a [`Builder`] for the next clause in `clauses`.
-fn clause_builder<'a, 't, 'id, 'gc>(arena: &'a Arena, mc: &'t Mutation<'gc>, tree: &'t L4<'id, 'gc>, clauses: &Clauses<'id>) -> Builder<'a, 't, 'id, 'gc> {
-    let clause = tree[tree[clauses.fun].clauses][clauses.clause];
-    let formals = Formals { params: &tree[clause.params], optional: clause.optional, rest: clause.rest };
-    Builder::new(arena, mc, tree, Some(tree[clauses.fun].id), formals, clauses.upvalues, clause.body)
+impl<'id> Clauses<'id> {
+    /// Constructs a [`Builder`] for the next clause in `clauses`.
+    fn builder<'a, 't, 'gc>(&self, arena: &'a Arena, mc: &'t Mutation<'gc>, tree: &'t L4<'id, 'gc>) -> Builder<'a, 't, 'id, 'gc> {
+        let clause = tree[tree[self.fun].clauses][self.clause];
+        let formals = Formals { params: &tree[clause.params], optional: clause.optional, rest: clause.rest };
+        Builder::new(arena, mc, tree, Some(tree[self.fun].id), formals, self.upvalues, clause.body)
+    }
 }
 
-/// Builds a stub [`Function`] for a zero-clause `case-lambda` (rejects all calls; body is unreachable).
-fn refusing<'a, 'gc>(arena: &'a Arena, id: u32) -> Function<'a, 'gc> {
-    let (this, void) = (Val(0), Val(1));
-    let mut insts = arena.vec();
-    insts.push(Inst::Const(void, Value::VOID));
-    let block = BlockData { params: arena.vec(), insts, sites: vec![0], end: End::Return(void), end_site: 0, guard: None };
-    let mut blocks = arena.vec();
-    blocks.push(block);
-    Function { id: Some(id), this, params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: true, upvalues: 0, blocks, values: 2, guards: arena.vec() }
+impl<'a, 'gc> Function<'a, 'gc> {
+    /// Builds a stub [`Function`] for a zero-clause `case-lambda` (rejects all calls; body is unreachable).
+    fn refusing(arena: &'a Arena, id: u32) -> Function<'a, 'gc> {
+        let (this, void) = (Val(0), Val(1));
+        let mut insts = arena.vec();
+        insts.push(Inst::Const(void, Value::VOID));
+        let block = BlockData { params: arena.vec(), insts, sites: vec![0], end: End::Return(void), end_site: 0, guard: None };
+        let mut blocks = arena.vec();
+        blocks.push(block);
+        Function { id: Some(id), this, params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: true, upvalues: 0, blocks, values: 2, guards: arena.vec() }
+    }
 }
 
-/// Validates that `program` is well-formed, panicking on verification failure in debug builds.
-#[cfg(debug_assertions)]
-pub(crate) fn check(program: &Program<'_, '_>) {
-    if let Err(error) = verify(program) {
-        panic!("malformed L5: {error}\n{program}");
+impl Program<'_, '_> {
+    /// Validates that `program` is well-formed, panicking on verification failure in debug builds.
+    #[cfg(debug_assertions)]
+    pub(crate) fn check(&self) {
+        if let Err(error) = self.verify() {
+            panic!("malformed L5: {error}\n{self}");
+        }
     }
 }
 
@@ -370,13 +377,15 @@ struct Formals<'a> {
     rest: Option<Var>,
 }
 
-/// Collects all local variables mutated (via `set!`) within the frame rooted at `root` into `sets`.
-fn sets_in<'id>(tree: &L4<'id, '_>, root: Id<'id>, sets: &mut HashSet<Var>) {
-    sets.extend(tree.frame(root).filter_map(|id| if let Node::Set(var, _) = tree[id] {
-        Some(var)
-    } else {
-        None
-    }));
+impl<'id> L4<'id, '_> {
+    /// Collects all local variables mutated (via `set!`) within the frame rooted at `root` into `sets`.
+    fn sets_in(&self, root: Id<'id>, sets: &mut HashSet<Var>) {
+        sets.extend(self.frame(root).filter_map(|id| if let Node::Set(var, _) = self[id] {
+            Some(var)
+        } else {
+            None
+        }));
+    }
 }
 
 struct Building<'a, 'gc> {
@@ -620,7 +629,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
 
     fn new(arena: &'a Arena, mc: &'t Mutation<'gc>, tree: &'t L4<'id, 'gc>, id: Option<u32>, formals: Formals<'_>, upvalues: u32, body: Id<'id>) -> Self {
         let mut sets = HashSet::default();
-        sets_in(tree, body, &mut sets);
+        tree.sets_in(body, &mut sets);
         let mut builder = Builder {
             arena,
             mc,
@@ -718,7 +727,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                         }
                         Some((0, size))
                     } else {
-                        dense(&chain.keys)
+                        Keys::dense(&chain.keys)
                     };
                     let (keys, targets) = match filled {
                         Some((low, size)) => {
@@ -737,7 +746,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                                 targets.push(arms[arm].1);
                             }
                             let equal = chain.test == Match::Equal;
-                            let keys = if keys.len() > MAX_SCANNED && cases::tabled(self.mc, &keys, equal) {
+                            let keys = if keys.len() > MAX_SCANNED && Keys::tabled(self.mc, &keys, equal) {
                                 Keys::Table { keys, equal }
                             } else {
                                 Keys::Of { keys, equal }
@@ -1008,7 +1017,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
     fn guard(&mut self, var: Var, traced: bool, body: Id<'id>, handler: Id<'id>, ctx: Ctx) -> Result<(), CompileError> {
         let arena = self.arena;
         let mut sets = HashSet::default();
-        sets_in(self.tree, body, &mut sets);
+        self.tree.sets_in(body, &mut sets);
         let mut pinned = std::vec::Vec::new();
         for index in 0..self.assigned.len() {
             let assigned = self.assigned[index];
@@ -1020,7 +1029,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             }
         }
         // Only a call can change the `dynamic-wind` state. The VM restores the state from this value when it catches a raise.
-        let winders = if makes_calls(self.tree, body) {
+        let winders = if self.tree.makes_calls(body) {
             let args = arena.vec();
             Some(self.def(|dst| Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::Winders), args, spread: false }))
         } else {
@@ -1237,8 +1246,8 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             std::vec::Vec::new()
         } else {
             let mut sets = HashSet::default();
-            sets_in(tree, scope, &mut sets);
-            group.iter().for_each(|code| sets_in(tree, code.body, &mut sets));
+            tree.sets_in(scope, &mut sets);
+            group.iter().for_each(|code| tree.sets_in(code.body, &mut sets));
             self.assigned.iter().copied().filter(|var| sets.contains(var)).collect()
         };
         let index = self.groups.len();
@@ -1309,7 +1318,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
     fn jump(&mut self, id: Var, args: Span<'id, Id<'id>>) -> Result<(), CompileError> {
         let tree = self.tree;
         let join = self.joins.get(&id).ok_or(CompileError::Unbound(id))?;
-        let order = order(self.arena, tree, &tree[args], &join.params);
+        let order = tree.jump_order(self.arena, &tree[args], &join.params);
         self.args(args, order, Use::Jump(id));
         Ok(())
     }
@@ -1347,59 +1356,63 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
     }
 }
 
-/// Returns an evaluation order for the arguments `args` of a jump to a join with parameters `params`, or `None` if the arguments keep their written order.
-/// Where possible, the order evaluates an argument only after the other arguments that read its parameter. The argument can then be computed directly into the parameter's register, without overwriting a value that a later argument still needs.
-fn order<'a, 'id>(arena: &'a Arena, tree: &L4<'id, '_>, args: &[Id<'id>], params: &[Var]) -> Option<Vec<'a, usize>> {
-    let count = args.len();
-    if !(2..=16).contains(&count) || count != params.len() || !args.iter().all(|&arg| reorderable(tree, arg)) {
-        return None;
+impl<'id> L4<'id, '_> {
+    /// Returns an evaluation order for the arguments `args` of a jump to a join with parameters `params`, or `None` if the arguments keep their written order.
+    /// Where possible, the order evaluates an argument only after the other arguments that read its parameter. The argument can then be computed directly into the parameter's register, without overwriting a value that a later argument still needs.
+    fn jump_order<'a>(&self, arena: &'a Arena, args: &[Id<'id>], params: &[Var]) -> Option<Vec<'a, usize>> {
+        let count = args.len();
+        if !(2..=16).contains(&count) || count != params.len() || !args.iter().all(|&arg| self.is_reorderable(arg)) {
+            return None;
+        }
+        let mut done = arena.vec_of(false, count);
+        let mut order = Vec::with_capacity_in(count, arena);
+        while order.len() < count {
+            // Pick the first pending argument whose parameter no other pending argument reads. If there is none, the reads form a cycle, as in a swap. Break the cycle by picking the first pending argument.
+            let i = (0..count).find(|&i| !done[i] && !(0..count).any(|j| j != i && !done[j] && self.reads_local(args[j], params[i]))).or_else(|| (0..count).find(|&i| !done[i])).expect("one is left");
+            done[i] = true;
+            order.push(i);
+        }
+        Some(order)
     }
-    let mut done = arena.vec_of(false, count);
-    let mut order = Vec::with_capacity_in(count, arena);
-    while order.len() < count {
-        // Pick the first pending argument whose parameter no other pending argument reads. If there is none, the reads form a cycle, as in a swap. Break the cycle by picking the first pending argument.
-        let i = (0..count).find(|&i| !done[i] && !(0..count).any(|j| j != i && !done[j] && reads_local(tree, args[j], params[i]))).or_else(|| (0..count).find(|&i| !done[i])).expect("one is left");
-        done[i] = true;
-        order.push(i);
+
+    /// Returns whether `expr` can change the `dynamic-wind` state in its own frame: it calls a procedure, or a primitive that can call
+    /// one, or a primitive that changes the state of the task itself, as `set-winders!` does. See [`Prim::calls`] and
+    /// [`Prim::is_dynamic`].
+    fn makes_calls(&self, expr: Id<'id>) -> bool {
+        self.frame(expr).any(|id| match self[id] {
+            Node::App(..) => true,
+            Node::Intrinsic(Prim::Core(CoreIntrinsic::Winders), _) => false,
+            Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => prim.calls() || prim.is_dynamic(),
+            _ => false,
+        })
     }
-    Some(order)
-}
 
-/// Returns whether `expr` can change the `dynamic-wind` state in its own frame: it calls a procedure, or a primitive that can call
-/// one, or a primitive that changes the state of the task itself, as `set-winders!` does. See [`Prim::calls`] and
-/// [`Prim::is_dynamic`].
-fn makes_calls<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
-    tree.frame(expr).any(|id| match tree[id] {
-        Node::App(..) => true,
-        Node::Intrinsic(Prim::Core(CoreIntrinsic::Winders), _) => false,
-        Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => prim.calls() || prim.is_dynamic(),
-        _ => false,
-    })
-}
-
-/// Determines whether `expr` is pure and side-effect free, allowing its evaluation order to be reordered
-/// relative to other pure expressions.
-pub(crate) fn reorderable<'id>(tree: &L4<'id, '_>, expr: Id<'id>) -> bool {
-    tree.frame(expr).all(|id| match tree[id] {
-        Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::If(..) | Node::Switch(..) | Node::Cases(..) | Node::Seq(..) => true,
-        Node::Let(binds, _) => tree[binds].iter().all(|bind| matches!(bind, Bind::Val(..))),
-        Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _), _) => true,
-        Node::Intrinsic(prim @ (Prim::Core(_) | Prim::Intrinsic(_)), _) => prim.is_reorderable(),
-        _ => false,
-    })
-}
-
-/// Determines whether `expr` references local variable `target` via read, mutation (`set!`), or closure capture.
-pub(crate) fn reads_local<'id>(tree: &L4<'id, '_>, expr: Id<'id>, target: Var) -> bool {
-    fn captures<'id>(tree: &L4<'id, '_>, fun: Fun<'id>, target: Var) -> bool {
-        tree[tree[fun].captures].contains(&UpvalSource::Local(target))
+    /// Determines whether `expr` is pure and side-effect free, allowing its evaluation order to be reordered
+    /// relative to other pure expressions.
+    fn is_reorderable(&self, expr: Id<'id>) -> bool {
+        self.frame(expr).all(|id| match self[id] {
+            Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::If(..) | Node::Switch(..) | Node::Cases(..) | Node::Seq(..) => true,
+            Node::Let(binds, _) => self[binds].iter().all(|bind| matches!(bind, Bind::Val(..))),
+            Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _), _) => true,
+            Node::Intrinsic(prim @ (Prim::Core(_) | Prim::Intrinsic(_)), _) => prim.is_reorderable(),
+            _ => false,
+        })
     }
-    tree.frame(expr).any(|id| match tree[id] {
-        Node::Ref(VarRef::Local(var)) | Node::Set(var, _) => var == target,
-        Node::Lambda(fun) => captures(tree, fun, target),
-        Node::Let(binds, _) => tree[binds].iter().any(|&bind| matches!(bind, Bind::Fix(group) if tree[group].iter().any(|&(_, fun)| captures(tree, fun, target)))),
-        _ => false,
-    })
+
+    /// Returns whether `fun` captures local variable `target`.
+    fn captures_local(&self, fun: Fun<'id>, target: Var) -> bool {
+        self[self[fun].captures].contains(&UpvalSource::Local(target))
+    }
+
+    /// Determines whether `expr` references local variable `target` via read, mutation (`set!`), or closure capture.
+    fn reads_local(&self, expr: Id<'id>, target: Var) -> bool {
+        self.frame(expr).any(|id| match self[id] {
+            Node::Ref(VarRef::Local(var)) | Node::Set(var, _) => var == target,
+            Node::Lambda(fun) => self.captures_local(fun, target),
+            Node::Let(binds, _) => self[binds].iter().any(|&bind| matches!(bind, Bind::Fix(group) if self[group].iter().any(|&(_, fun)| self.captures_local(fun, target)))),
+            _ => false,
+        })
+    }
 }
 
 /// The definition site of an SSA value: identifies its basic block, along with an offset (0 for block parameters,
@@ -1437,7 +1450,7 @@ impl Defs {
         let ok = if def.block == block {
             def.after < at
         } else {
-            dominates(idom, def.block, block)
+            Self::dominates(idom, def.block, block)
         };
         if ok {
             Ok(())
@@ -1445,161 +1458,177 @@ impl Defs {
             Err(format!("{value}, used in b{block}, isn't defined on every way there"))
         }
     }
-}
 
-#[cfg(any(debug_assertions, test))]
-/// Verifies that every function in `program` is well-formed and that each function (except the top-level entry
-/// at the end) is referenced by a closure in a subsequent function.
-pub(crate) fn verify(program: &Program<'_, '_>) -> Result<(), String> {
-    let functions = &program.functions;
-    if functions.is_empty() {
-        return Err("no functions".into());
-    }
-    let mut made = vec![0usize; functions.len()];
-    for (i, function) in functions.iter().enumerate() {
-        verify_function(function, &functions[..i]).map_err(|error| format!("function {i}: {error}"))?;
-        // The first clause of a procedure makes the functions of its later clauses part of its code.
-        for &clause in &function.more {
-            if clause as usize >= i {
-                return Err(format!("function {i} has a later clause {clause} that comes after it"));
+    fn dominates(idom: &[usize], dominator: usize, mut block: usize) -> bool {
+        loop {
+            if dominator == block {
+                return true;
             }
-            made[clause as usize] += 1;
-        }
-        for block in &function.blocks {
-            for inst in &block.insts {
-                if let Inst::Closures { codes, .. } = inst {
-                    codes.iter().for_each(|code| made[code.function as usize] += 1);
-                }
+            if block == 0 {
+                return false;
             }
+            block = idom[block];
         }
-    }
-    let last = functions.len() - 1;
-    match made.iter().enumerate().find(|&(i, &count)| count != usize::from(i < last)) {
-        Some((i, count)) => Err(format!("function {i} is the code of closures {count} functions make")),
-        None => Ok(()),
     }
 }
 
-/// Verifies that function `checked` is well-formed and that any closures it instantiates reference functions
-/// located within the preceding slice `before`.
-#[cfg(any(debug_assertions, test))]
-pub(crate) fn verify_function(checked: &Function<'_, '_>, before: &[Function<'_, '_>]) -> Result<(), String> {
-    let count = checked.blocks.len();
-    if count == 0 {
-        return Err("no blocks".into());
-    }
-    if !checked.blocks[0].params.is_empty() {
-        return Err("the entry takes parameters".into());
-    }
-    let mut defs = Defs { values: checked.values, at: HashMap::default() };
-    for &value in iter::once(&checked.this).chain(&checked.params).chain(&checked.rest) {
-        defs.define(value, Def { block: 0, after: 0 })?;
-    }
-    for (block_index, block) in checked.blocks.iter().enumerate() {
-        for &param in &block.params {
-            defs.define(param, Def { block: block_index, after: 0 })?;
+impl Program<'_, '_> {
+    #[cfg(any(debug_assertions, test))]
+    /// Verifies that every function in `program` is well-formed and that each function (except the top-level entry
+    /// at the end) is referenced by a closure in a subsequent function.
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        let functions = &self.functions;
+        if functions.is_empty() {
+            return Err("no functions".into());
         }
-        for (i, inst) in block.insts.iter().enumerate() {
-            for &def in inst.defs() {
-                defs.define(def, Def { block: block_index, after: i + 1 })?;
-            }
-        }
-    }
-    let mut preds = vec![std::vec::Vec::new(); count];
-    for (block_index, block) in checked.blocks.iter().enumerate() {
-        for to in block.end.successors() {
-            let target = checked.blocks.get(to.0 as usize).ok_or_else(|| format!("b{block_index} goes to {to}, which isn't a block"))?;
-            if to.0 == 0 {
-                return Err(format!("b{block_index} goes to the entry"));
-            }
-            preds[to.0 as usize].push(block_index);
-            match &block.end {
-                End::Jump(_, args) if args.len() != target.params.len() => {
-                    return Err(format!("b{block_index} jumps to {to} with {} values, not {}", args.len(), target.params.len()));
+        let mut made = vec![0usize; functions.len()];
+        for (i, function) in functions.iter().enumerate() {
+            function.verify(&functions[..i]).map_err(|error| format!("function {i}: {error}"))?;
+            // The first clause of a procedure makes the functions of its later clauses part of its code.
+            for &clause in &function.more {
+                if clause as usize >= i {
+                    return Err(format!("function {i} has a later clause {clause} that comes after it"));
                 }
-                End::Branch { .. } | End::Guard { .. } | End::Switch { .. } if !target.params.is_empty() => return Err(format!("b{block_index} branches to {to}, which takes parameters")),
-                _ => {}
+                made[clause as usize] += 1;
+            }
+            for block in &function.blocks {
+                for inst in &block.insts {
+                    if let Inst::Closures { codes, .. } = inst {
+                        codes.iter().for_each(|code| made[code.function as usize] += 1);
+                    }
+                }
             }
         }
+        let last = functions.len() - 1;
+        match made.iter().enumerate().find(|&(i, &count)| count != usize::from(i < last)) {
+            Some((i, count)) => Err(format!("function {i} is the code of closures {count} functions make")),
+            None => Ok(()),
+        }
     }
-    verify_guards(checked, &preds)?;
-    let idom = dominators(&checked.blocks, &preds)?;
-    // The register allocator processes blocks in topological/dominator order; every block must appear
-    // after its immediate dominator (`idom[b] < b`).
-    if let Some(block) = (1..count).find(|&block| idom[block] >= block) {
-        return Err(format!("b{block} comes before b{}, which it's only reached through", idom[block]));
+}
+
+impl Function<'_, '_> {
+    /// Verifies that function `checked` is well-formed and that any closures it instantiates reference functions
+    /// located within the preceding slice `before`.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn verify(&self, before: &[Function<'_, '_>]) -> Result<(), String> {
+        let count = self.blocks.len();
+        if count == 0 {
+            return Err("no blocks".into());
+        }
+        if !self.blocks[0].params.is_empty() {
+            return Err("the entry takes parameters".into());
+        }
+        let mut defs = Defs { values: self.values, at: HashMap::default() };
+        for &value in iter::once(&self.this).chain(&self.params).chain(&self.rest) {
+            defs.define(value, Def { block: 0, after: 0 })?;
+        }
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            for &param in &block.params {
+                defs.define(param, Def { block: block_index, after: 0 })?;
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                for &def in inst.defs() {
+                    defs.define(def, Def { block: block_index, after: i + 1 })?;
+                }
+            }
+        }
+        let mut preds = vec![std::vec::Vec::new(); count];
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            for to in block.end.successors() {
+                let target = self.blocks.get(to.0 as usize).ok_or_else(|| format!("b{block_index} goes to {to}, which isn't a block"))?;
+                if to.0 == 0 {
+                    return Err(format!("b{block_index} goes to the entry"));
+                }
+                preds[to.0 as usize].push(block_index);
+                match &block.end {
+                    End::Jump(_, args) if args.len() != target.params.len() => {
+                        return Err(format!("b{block_index} jumps to {to} with {} values, not {}", args.len(), target.params.len()));
+                    }
+                    End::Branch { .. } | End::Guard { .. } | End::Switch { .. } if !target.params.is_empty() => return Err(format!("b{block_index} branches to {to}, which takes parameters")),
+                    _ => {}
+                }
+            }
+        }
+        self.verify_guards(&preds)?;
+        let idom = Flow::dominators(&self.blocks, &preds)?;
+        // The register allocator processes blocks in topological/dominator order; every block must appear
+        // after its immediate dominator (`idom[b] < b`).
+        if let Some(block) = (1..count).find(|&block| idom[block] >= block) {
+            return Err(format!("b{block} comes before b{}, which it's only reached through", idom[block]));
+        }
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                // Closures within a mutually recursive group may capture each other's allocated instances.
+                let at = if let Inst::Closures { .. } = inst {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                for value in inst.uses() {
+                    defs.check(&idom, value, block_index, at)?;
+                }
+                match inst {
+                    Inst::Upvalue(_, index) if *index >= self.upvalues => return Err(format!("b{block_index} loads upvalue {index} of {}", self.upvalues)),
+                    Inst::Closures { dsts, codes } => {
+                        if dsts.len() != codes.len() {
+                            return Err(format!("b{block_index} makes {} closures into {} values", codes.len(), dsts.len()));
+                        }
+                        for code in codes {
+                            if let Some(&Captured::Upvalue(upvalue)) = code.captures.iter().find(|captured| matches!(captured, Captured::Upvalue(upvalue) if *upvalue >= self.upvalues)) {
+                                return Err(format!("b{block_index} captures upvalue {upvalue} of {}", self.upvalues));
+                            }
+                            let Some(function) = before.get(code.function as usize) else {
+                                return Err(format!("a closure in b{block_index} has the code of function {}, which isn't before it", code.function));
+                            };
+                            if function.upvalues as usize != code.captures.len() {
+                                return Err(format!("a closure in b{block_index} captures {} values for {} upvalues", code.captures.len(), function.upvalues));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for value in block.end.uses() {
+                defs.check(&idom, value, block_index, block.insts.len() + 1)?;
+            }
+        }
+        Ok(())
     }
-    for (block_index, block) in checked.blocks.iter().enumerate() {
-        for (i, inst) in block.insts.iter().enumerate() {
-            // Closures within a mutually recursive group may capture each other's allocated instances.
-            let at = if let Inst::Closures { .. } = inst {
-                i + 2
-            } else {
-                i + 1
+
+    /// Checks the guards of `checked`. A guard's handler starts with [`Inst::Caught`], and only the block that starts the guard goes
+    /// to it. The body is in the guard, and the handler in the guard around it. `Caught` is nowhere else.
+    #[cfg(any(debug_assertions, test))]
+    fn verify_guards(&self, preds: &[std::vec::Vec<usize>]) -> Result<(), String> {
+        let mut handlers = vec![false; self.blocks.len()];
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            let End::Guard { body, handler } = block.end else { continue };
+            let (body, handler) = (body.0 as usize, handler.0 as usize);
+            let Some(guard) = self.blocks[body].guard else {
+                return Err(format!("b{block_index} starts a guard at b{body}, which is in none"));
             };
-            for value in inst.uses() {
-                defs.check(&idom, value, block_index, at)?;
+            if self.guards.get(guard as usize).map(|guard| guard.handler.0 as usize) != Some(handler) {
+                return Err(format!("b{block_index} starts a guard whose handler isn't b{handler}"));
             }
-            match inst {
-                Inst::Upvalue(_, index) if *index >= checked.upvalues => return Err(format!("b{block_index} loads upvalue {index} of {}", checked.upvalues)),
-                Inst::Closures { dsts, codes } => {
-                    if dsts.len() != codes.len() {
-                        return Err(format!("b{block_index} makes {} closures into {} values", codes.len(), dsts.len()));
-                    }
-                    for code in codes {
-                        if let Some(&Captured::Upvalue(upvalue)) = code.captures.iter().find(|captured| matches!(captured, Captured::Upvalue(upvalue) if *upvalue >= checked.upvalues)) {
-                            return Err(format!("b{block_index} captures upvalue {upvalue} of {}", checked.upvalues));
-                        }
-                        let Some(function) = before.get(code.function as usize) else {
-                            return Err(format!("a closure in b{block_index} has the code of function {}, which isn't before it", code.function));
-                        };
-                        if function.upvalues as usize != code.captures.len() {
-                            return Err(format!("a closure in b{block_index} captures {} values for {} upvalues", code.captures.len(), function.upvalues));
-                        }
-                    }
-                }
-                _ => {}
+            if self.blocks[handler].guard != block.guard {
+                return Err(format!("the handler b{handler} isn't in the guard of b{block_index}"));
+            }
+            if preds[handler] != [block_index] {
+                return Err(format!("the handler b{handler} is reached from more than b{block_index}"));
+            }
+            if !matches!(self.blocks[handler].insts.first(), Some(Inst::Caught { .. })) {
+                return Err(format!("the handler b{handler} doesn't start with caught"));
+            }
+            handlers[handler] = true;
+        }
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            let start = usize::from(handlers[block_index]);
+            if block.insts.iter().skip(start).any(|inst| matches!(inst, Inst::Caught { .. })) {
+                return Err(format!("b{block_index} has caught where no handler starts"));
             }
         }
-        for value in block.end.uses() {
-            defs.check(&idom, value, block_index, block.insts.len() + 1)?;
-        }
+        Ok(())
     }
-    Ok(())
-}
-
-/// Checks the guards of `checked`. A guard's handler starts with [`Inst::Caught`], and only the block that starts the guard goes
-/// to it. The body is in the guard, and the handler in the guard around it. `Caught` is nowhere else.
-#[cfg(any(debug_assertions, test))]
-fn verify_guards(checked: &Function<'_, '_>, preds: &[std::vec::Vec<usize>]) -> Result<(), String> {
-    let mut handlers = vec![false; checked.blocks.len()];
-    for (block_index, block) in checked.blocks.iter().enumerate() {
-        let End::Guard { body, handler } = block.end else { continue };
-        let (body, handler) = (body.0 as usize, handler.0 as usize);
-        let Some(guard) = checked.blocks[body].guard else {
-            return Err(format!("b{block_index} starts a guard at b{body}, which is in none"));
-        };
-        if checked.guards.get(guard as usize).map(|guard| guard.handler.0 as usize) != Some(handler) {
-            return Err(format!("b{block_index} starts a guard whose handler isn't b{handler}"));
-        }
-        if checked.blocks[handler].guard != block.guard {
-            return Err(format!("the handler b{handler} isn't in the guard of b{block_index}"));
-        }
-        if preds[handler] != [block_index] {
-            return Err(format!("the handler b{handler} is reached from more than b{block_index}"));
-        }
-        if !matches!(checked.blocks[handler].insts.first(), Some(Inst::Caught { .. })) {
-            return Err(format!("the handler b{handler} doesn't start with caught"));
-        }
-        handlers[handler] = true;
-    }
-    for (block_index, block) in checked.blocks.iter().enumerate() {
-        let start = usize::from(handlers[block_index]);
-        if block.insts.iter().skip(start).any(|inst| matches!(inst, Inst::Caught { .. })) {
-            return Err(format!("b{block_index} has caught where no handler starts"));
-        }
-    }
-    Ok(())
 }
 
 /// The control flow of a function: the predecessors and the immediate dominator of each block, and the blocks that start loops.
@@ -1621,7 +1650,7 @@ impl Flow {
                 preds[to.0 as usize].push(index);
             }
         }
-        let idom = dominators(&function.blocks, &preds).ok()?;
+        let idom = Flow::dominators(&function.blocks, &preds).ok()?;
         let mut flow = Flow { preds, idom, headers: vec![false; count] };
         for block in 0..count {
             flow.headers[block] = flow.preds[block].iter().any(|&pred| flow.dominates(block, pred));
@@ -1641,83 +1670,70 @@ impl Flow {
             below = self.idom[below];
         }
     }
-}
 
-/// Computes the immediate dominator of each basic block using the iterative algorithm of Cooper, Harvey,
-/// and Kennedy. Returns an error if any block is unreachable from the entry block.
-pub(crate) fn dominators(blocks: &[BlockData<'_, '_>], preds: &[impl AsRef<[usize]>]) -> Result<std::vec::Vec<usize>, String> {
-    let count = blocks.len();
-    let mut order = std::vec::Vec::with_capacity(count);
-    let mut seen = vec![false; count];
-    let mut stack = vec![(0, 0)];
-    seen[0] = true;
-    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
-        if let Some(to) = blocks[block].end.successors().nth(*next) {
-            *next += 1;
-            let to = to.0 as usize;
-            if !seen[to] {
-                seen[to] = true;
-                stack.push((to, 0));
-            }
-        } else {
-            order.push(block);
-            stack.pop();
-        }
-    }
-    if let Some(block) = seen.iter().position(|&reached| !reached) {
-        return Err(format!("b{block} can't be reached"));
-    }
-    order.reverse();
-    let mut number = vec![0; count];
-    for (i, &block) in order.iter().enumerate() {
-        number[block] = i;
-    }
-    let mut idom: std::vec::Vec<Option<usize>> = vec![None; count];
-    idom[0] = Some(0);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &block in &order[1..] {
-            let mut new = None;
-            for &pred in preds[block].as_ref() {
-                if idom[pred].is_none() {
-                    continue;
+    /// Computes the immediate dominator of each basic block using the iterative algorithm of Cooper, Harvey,
+    /// and Kennedy. Returns an error if any block is unreachable from the entry block.
+    pub(crate) fn dominators(blocks: &[BlockData<'_, '_>], preds: &[impl AsRef<[usize]>]) -> Result<std::vec::Vec<usize>, String> {
+        let count = blocks.len();
+        let mut order = std::vec::Vec::with_capacity(count);
+        let mut seen = vec![false; count];
+        let mut stack = vec![(0, 0)];
+        seen[0] = true;
+        while let Some(&mut (block, ref mut next)) = stack.last_mut() {
+            if let Some(to) = blocks[block].end.successors().nth(*next) {
+                *next += 1;
+                let to = to.0 as usize;
+                if !seen[to] {
+                    seen[to] = true;
+                    stack.push((to, 0));
                 }
-                new = Some(match new {
-                    None => pred,
-                    Some(mut current) => {
-                        let mut pred = pred;
-                        while pred != current {
-                            while number[pred] > number[current] {
-                                pred = idom[pred].expect("processed");
-                            }
-                            while number[current] > number[pred] {
-                                current = idom[current].expect("processed");
-                            }
-                        }
-                        pred
+            } else {
+                order.push(block);
+                stack.pop();
+            }
+        }
+        if let Some(block) = seen.iter().position(|&reached| !reached) {
+            return Err(format!("b{block} can't be reached"));
+        }
+        order.reverse();
+        let mut number = vec![0; count];
+        for (i, &block) in order.iter().enumerate() {
+            number[block] = i;
+        }
+        let mut idom: std::vec::Vec<Option<usize>> = vec![None; count];
+        idom[0] = Some(0);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &block in &order[1..] {
+                let mut new = None;
+                for &pred in preds[block].as_ref() {
+                    if idom[pred].is_none() {
+                        continue;
                     }
-                });
+                    new = Some(match new {
+                        None => pred,
+                        Some(mut current) => {
+                            let mut pred = pred;
+                            while pred != current {
+                                while number[pred] > number[current] {
+                                    pred = idom[pred].expect("processed");
+                                }
+                                while number[current] > number[pred] {
+                                    current = idom[current].expect("processed");
+                                }
+                            }
+                            pred
+                        }
+                    });
+                }
+                if new.is_some() && idom[block] != new {
+                    idom[block] = new;
+                    changed = true;
+                }
             }
-            if new.is_some() && idom[block] != new {
-                idom[block] = new;
-                changed = true;
-            }
         }
-    }
-    Ok(idom.into_iter().map(|dominator| dominator.expect("every block reached")).collect())
-}
-
-#[cfg(any(debug_assertions, test))]
-fn dominates(idom: &[usize], dominator: usize, mut block: usize) -> bool {
-    loop {
-        if dominator == block {
-            return true;
-        }
-        if block == 0 {
-            return false;
-        }
-        block = idom[block];
+        Ok(idom.into_iter().map(|dominator| dominator.expect("every block reached")).collect())
     }
 }
 
@@ -1792,19 +1808,29 @@ impl fmt::Display for PrimName {
     }
 }
 
-pub(crate) fn spread(spread: bool) -> &'static str {
-    if spread {
-        "apply "
-    } else {
-        ""
+/// Prints `apply ` before a primitive that takes its last argument as a list.
+pub(crate) struct Spread(pub(crate) bool);
+
+impl fmt::Display for Spread {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 {
+            formatter.write_str("apply ")
+        } else {
+            Ok(())
+        }
     }
 }
 
-pub(crate) fn args(args: &[Val]) -> String {
-    if args.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", Vals(args))
+/// Prints the arguments of an instruction, each after a space.
+pub(crate) struct Args<'a>(pub(crate) &'a [Val]);
+
+impl fmt::Display for Args<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            write!(formatter, " {}", Vals(self.0))
+        }
     }
 }
 
@@ -1858,9 +1884,9 @@ impl<'a, 'gc> Function<'a, 'gc> {
                 match inst {
                     Inst::Const(dst, value) => writeln!(formatter, "  {dst} = {}", Constant(value))?,
                     Inst::Upvalue(dst, index) => writeln!(formatter, "  {dst} = upvalue {index}")?,
-                    Inst::Prim { dst, prim, args: operands, spread: applied } => writeln!(formatter, "  {dst} = {}{}{}", spread(*applied), PrimName(*prim), args(operands))?,
-                    Inst::Call { dst, f: callee, args: operands } => writeln!(formatter, "  {dst} = call {callee}{}", args(operands))?,
-                    Inst::Take { dsts, f: callee, args: operands } => writeln!(formatter, "  {} = take {callee}{}", args(dsts).trim_start(), args(operands))?,
+                    Inst::Prim { dst, prim, args: operands, spread: applied } => writeln!(formatter, "  {dst} = {}{}{}", Spread(*applied), PrimName(*prim), Args(operands))?,
+                    Inst::Call { dst, f: callee, args: operands } => writeln!(formatter, "  {dst} = call {callee}{}", Args(operands))?,
+                    Inst::Take { dsts, f: callee, args: operands } => writeln!(formatter, "  {} = take {callee}{}", Vals(dsts), Args(operands))?,
                     Inst::Caught { dst, winders: Some(winders) } => writeln!(formatter, "  {dst} = caught {winders}")?,
                     Inst::Caught { dst, winders: None } => writeln!(formatter, "  {dst} = caught")?,
                     Inst::Pin { dst, src } => writeln!(formatter, "  {dst} = pin {src}")?,
@@ -1914,8 +1940,8 @@ impl<'a, 'gc> Function<'a, 'gc> {
                 }
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
                 End::ReturnAll(value) => writeln!(formatter, "  return-all {value}")?,
-                End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", args(operands))?,
-                End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", spread(*applied), PrimName(*prim), args(operands))?,
+                End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", Args(operands))?,
+                End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", Spread(*applied), PrimName(*prim), Args(operands))?,
                 End::Guard { body, handler } => {
                     let traced = self.guards.iter().find(|guard| guard.handler == *handler).is_some_and(|guard| guard.traced);
                     let untraced = if traced {

@@ -11,10 +11,10 @@ use ragwort_types::gc::Value;
 use ragwort_types::pair::Pairs;
 
 use crate::frame::ARGS;
-use crate::intrinsics;
+use crate::intrinsics::OpFns;
 use crate::machine::{Outer, Step, Then};
 use crate::passed::Passed;
-use crate::run::MAX_ARGS;
+use crate::frame::MAX_ARGS;
 use crate::wind::Kind;
 use crate::{Fault, HostArgs, HostContext, Reply};
 
@@ -27,7 +27,7 @@ impl<'gc> Outer<'_, 'gc> {
         let (procedure, args, state) = (held.get(0), held.get(1), held.get(2));
         self.keep(base, tail)?;
         let next = self.sibling(index, then)?;
-        self.push(Kind::Reply, indexes(index, next)?, state)?;
+        self.push(Kind::Reply, Self::indexes(index, next)?, state)?;
         self.then(Then::Call(procedure, Passed::list(args)))
     }
 
@@ -70,7 +70,7 @@ impl<'gc> Outer<'_, 'gc> {
             count = 2;
         }
         let task = self.segments.task;
-        let reply = intrinsics::reply(self.intrinsics, index, &mut HostContext { mc, fuel: self.fuel, task: Some(task) }, HostArgs::registers(frame, ARGS, count as u8));
+        let reply = OpFns::reply(self.intrinsics, index, &mut HostContext { mc, fuel: self.fuel, task: Some(task) }, HostArgs::registers(frame, ARGS, count as u8));
         let reply = match reply {
             Ok(reply) => reply,
             Err(fault) => {
@@ -93,15 +93,16 @@ impl<'gc> Outer<'_, 'gc> {
             Reply::Yield(values) => Then::Yield(values),
             Reply::CallThen { procedure, args, then, state } => {
                 let next = self.sibling(index, then)?;
-                self.push(Kind::Reply, indexes(called, next)?, state)?;
+                self.push(Kind::Reply, Self::indexes(called, next)?, state)?;
                 Then::Call(procedure, Passed::list(args))
             }
         })
     }
+
+    /// Packs two indexes of operations into the fixnum that a [`Kind::Reply`] record holds: `called`, the operation that the program
+    /// called, and `next`, the operation to go on with.
+    fn indexes(called: u16, next: u16) -> Result<Value<'gc>, Fault> {
+        Value::fixnum(i64::from(called) << 16 | i64::from(next)).ok_or(Fault::Malformed)
+    }
 }
 
-/// Packs two indexes of operations into the fixnum that a [`Kind::Reply`] record holds: `called`, the operation that the program
-/// called, and `next`, the operation to go on with.
-fn indexes<'gc>(called: u16, next: u16) -> Result<Value<'gc>, Fault> {
-    Value::fixnum(i64::from(called) << 16 | i64::from(next)).ok_or(Fault::Malformed)
-}

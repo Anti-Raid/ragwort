@@ -14,21 +14,20 @@ use ragwort_types::gc::{Frame, Gc, Mutation, Running, Slots, Stack, Value, WINDO
 use ragwort_types::table::{Place, Table};
 use ragwort_types::pair::{Pair, Pairs};
 
-use crate::frame::{self, ARGS, CLOSURE, Kept, Link, MAX_PARAMS, SAVED_MARKS, Shape};
+use crate::frame::{self, ARGS, CLOSURE, Kept, Link, Linkage, MAX_PARAMS, SAVED_MARKS, Shape};
 use crate::op::Fuel;
 #[cfg(not(feature = "become"))]
 use crate::step::Step;
-use crate::step::{Helpers, absent, remembered};
+use crate::step::Helpers;
 use crate::module::{HostArgs, HostContext, Reply};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
-use crate::prompts;
-use crate::segments;
-use crate::intrinsics::{self, OpFns};
-use crate::{Clauses, Context, Control, Fault, Loaded, Op, Procedure, Request, coroutine, structs};
+use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, Hints, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
+use crate::prompts::{self, Delimited};
+use crate::segments::{self, Chains};
+use crate::intrinsics::OpFns;
+use crate::{Clauses, Context, Control, Fault, Loaded, Op, Procedure, Request, coroutine};
+use crate::coroutine::Coroutine;
+use crate::structs::Structs;
 
-/// The maximum number of arguments a call can pass directly in registers; arguments and the
-/// subsequent frame link occupy the remainder of the frame window.
-pub(crate) const MAX_ARGS: usize = WINDOW - 2;
 
 /// Virtual machine registers preserved between invocations of the inner execution loop (frame
 /// pointer, program counter, and accumulator).
@@ -139,83 +138,6 @@ impl<'gc> Refused<'gc> {
     }
 }
 
-/// Returns whether `closure` takes `argc` arguments followed by the elements of `rest`. Returns `false` if `rest` is not a list.
-///
-/// Most calls pass exactly the parameters of the closure in registers, which one comparison finds out.
-#[inline(always)]
-fn takes<'gc>(mc: &Mutation<'gc>, closure: Gc<'gc, Closure>, argc: u8, rest: Value<'gc>) -> bool {
-    let exact = rest == Value::NULL && closure.code(mc).is_some_and(|code| code.arity(mc) == i64::from(argc));
-    exact || takes_slow(mc, closure, argc, rest)
-}
-
-#[inline(never)]
-fn takes_slow<'gc>(mc: &Mutation<'gc>, closure: Gc<'gc, Closure>, argc: u8, rest: Value<'gc>) -> bool {
-    let given = Pairs::new(mc).list_len(rest).map(|listed| listed + u64::from(argc));
-    closure.code(mc).zip(given).is_some_and(|(code, given)| matches!(frame::clause_for(mc, code, given), Ok(Some(_))))
-}
-
-/// Returns the exit for a call that argument binding failed with `fault`. `frame` is the frame of the callee, and `call` is the call as it was made.
-#[inline(never)]
-fn bind_failed<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, call: Call<'gc>, fault: Fault) -> Exit<'gc> {
-    if fault == Fault::Arity {
-        Exit::Refused(Refused::new(mc, frame.get(CLOSURE), call.argc, call.rest))
-    } else {
-        Exit::Fault(fault)
-    }
-}
-
-/// Executes bytecode instructions until stack reconfiguration is required, fuel is exhausted, or a
-/// fault occurs.
-///
-/// Both this function and [`Run::go`] are marked `#[inline(always)]` into the machine's loop to
-/// avoid spilling register state across instructions and doubling call dispatch overhead.
-///
-/// A `co/resume` or `co/yield` can switch `task` to another coroutine without leaving. See [`Run::switch_task`].
-#[inline(always)]
-pub(crate) fn exec<'s, 'gc>(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, recent: &'s Recent<'gc>) -> Exit<'gc> {
-    let mut run = match Run::new(mc, borrowed, *task, regs, *fuel, recent) {
-        Ok(run) => run,
-        Err(fault) => return Exit::Fault(fault),
-    };
-    // A return from the bottom frame, and a call of an escape continuation, can often be handled without leaving. The loop then
-    // goes on with the same state. Testing for them inside the instruction loop made every call and return slower.
-    let exit = loop {
-        let Err(exit) = run.go();
-        let handled = match exit {
-            Exit::Underflow => run.underflow(),
-            Exit::Call { base, argc: 1, rest: Value::NULL, .. } => run.escape(base, exit),
-            exit => break exit,
-        };
-        if let Err(exit) = handled {
-            break exit;
-        }
-    };
-    // Outside the loop, several values are always a list.
-    let exit = match run.listed() {
-        Ok(()) => exit,
-        Err(fault) => Exit::Fault(fault),
-    };
-    (regs.fp, regs.pc, regs.acc, regs.values, *fuel) = (run.fp, run.pc, run.cx.acc, run.cx.values, run.cx.fuel);
-    regs.code = Some(run.cx.loaded.code());
-    *task = run.cx.task;
-    exit
-}
-
-/// Returns what [`Context::values`] holds for `count` values that a procedure left in registers from `first`: both numbers, as a
-/// fixnum. A list of values is never a fixnum, so the two forms tell themselves apart.
-#[inline]
-pub(crate) fn place<'gc>(first: u8, count: u8) -> Value<'gc> {
-    Value::fixnum(i64::from(first) << 8 | i64::from(count)).expect("two bytes are a fixnum")
-}
-
-/// Returns the first register and the number of the values that `values` places in registers, or `None` if it is a list. See
-/// [`place`].
-#[inline]
-pub(crate) fn placed(values: Value<'_>) -> Option<(u8, u8)> {
-    let both = values.as_fixnum()?;
-    Some(((both >> 8) as u8, both as u8))
-}
-
 /// What the loop borrows from its machine.
 #[derive(Clone, Copy)]
 pub(crate) struct Borrowed<'s> {
@@ -237,11 +159,31 @@ impl<'gc> Call<'gc> {
     fn new(base: u8, argc: u8) -> Self {
         Call { base, argc, rest: Value::NULL }
     }
+
+    /// Validates that a call's procedure slot and arguments fit within the current frame window,
+    /// returning `Fault::Malformed` otherwise.
+    #[inline(always)]
+    fn fits(self) -> Result<(), Fault> {
+        if usize::from(self.base) + usize::from(ARGS) + usize::from(self.argc) > WINDOW {
+            return Err(Fault::Malformed);
+        }
+        Ok(())
+    }
+
+    /// Returns the exit for a call that argument binding failed with `fault`. `frame` is the frame of the callee, and `self` is the call as it was made.
+    #[inline(never)]
+    fn bind_failed(self, mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, fault: Fault) -> Exit<'gc> {
+        if fault == Fault::Arity {
+            Exit::Refused(Refused::new(mc, frame.get(CLOSURE), self.argc, self.rest))
+        } else {
+            Exit::Fault(fault)
+        }
+    }
 }
 
 /// State of the inner execution loop. Step methods return `Err(Exit)` to break out of the instruction
 /// loop via `?`.
-struct Run<'s, 'gc> {
+pub(crate) struct Run<'s, 'gc> {
     cx: Context<'s, 'gc>,
     stack: &'s Stack,
     /// The frames of `stack`, without its per-access checks.
@@ -278,7 +220,7 @@ macro_rules! control {
                 }
                 Op::ReturnValues { src, count } => $run.return_values(src, count)?,
                 Op::ReturnReceived => {
-                    let (first, count) = placed($run.cx.values).ok_or(Fault::Malformed)?;
+                    let (first, count) = Context::placed($run.cx.values).ok_or(Fault::Malformed)?;
                     $run.return_values(first, count)?;
                 }
                 Op::CallReceived { base } => {
@@ -327,12 +269,65 @@ macro_rules! control {
 }
 
 impl<'s, 'gc> Run<'s, 'gc> {
+    /// Executes bytecode instructions until stack reconfiguration is required, fuel is exhausted, or a
+    /// fault occurs.
+    ///
+    /// Both this function and [`Run::go`] are marked `#[inline(always)]` into the machine's loop to
+    /// avoid spilling register state across instructions and doubling call dispatch overhead.
+    ///
+    /// A `co/resume` or `co/yield` can switch `task` to another coroutine without leaving. See [`Run::switch_task`].
+    #[inline(always)]
+    pub(crate) fn exec(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, recent: &'s Recent<'gc>) -> Exit<'gc> {
+        let mut run = match Run::new(mc, borrowed, *task, regs, *fuel, recent) {
+            Ok(run) => run,
+            Err(fault) => return Exit::Fault(fault),
+        };
+        // A return from the bottom frame, and a call of an escape continuation, can often be handled without leaving. The loop then
+        // goes on with the same state. Testing for them inside the instruction loop made every call and return slower.
+        let exit = loop {
+            let Err(exit) = run.go();
+            let handled = match exit {
+                Exit::Underflow => run.underflow(),
+                Exit::Call { base, argc: 1, rest: Value::NULL, .. } => run.escape(base, exit),
+                exit => break exit,
+            };
+            if let Err(exit) = handled {
+                break exit;
+            }
+        };
+        // Outside the loop, several values are always a list.
+        let exit = match run.listed() {
+            Ok(()) => exit,
+            Err(fault) => Exit::Fault(fault),
+        };
+        (regs.fp, regs.pc, regs.acc, regs.values, *fuel) = (run.fp, run.pc, run.cx.acc, run.cx.values, run.cx.fuel);
+        regs.code = Some(run.cx.loaded.code());
+        *task = run.cx.task;
+        exit
+    }
+
+    /// Returns whether `closure` takes `argc` arguments followed by the elements of `rest`. Returns `false` if `rest` is not a list.
+    ///
+    /// Most calls pass exactly the parameters of the closure in registers, which one comparison finds out.
+    #[inline(always)]
+    fn takes(&self, closure: Gc<'gc, Closure>, argc: u8, rest: Value<'gc>) -> bool {
+        let mc = self.cx.mc;
+        let exact = rest == Value::NULL && closure.code(mc).is_some_and(|code| code.arity(mc) == i64::from(argc));
+        exact || Self::takes_slow(mc, closure, argc, rest)
+    }
+
+    #[inline(never)]
+    fn takes_slow(mc: &Mutation<'gc>, closure: Gc<'gc, Closure>, argc: u8, rest: Value<'gc>) -> bool {
+        let given = Pairs::new(mc).list_len(rest).map(|listed| listed + u64::from(argc));
+        closure.code(mc).zip(given).is_some_and(|(code, given)| matches!(Linkage(mc).clause_for(code, given), Ok(Some(_))))
+    }
+
     /// Puts values that the last call left in registers into a list, for the code outside the loop.
     fn listed(&mut self) -> Result<(), Fault> {
         if self.cx.acc != Value::VALUES {
             return Ok(());
         }
-        let Some((first, count)) = placed(self.cx.values) else { return Ok(()) };
+        let Some((first, count)) = Context::placed(self.cx.values) else { return Ok(()) };
         if usize::from(first) + usize::from(count) > WINDOW {
             return Err(Fault::Malformed);
         }
@@ -380,7 +375,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     #[cfg(feature = "become")]
     #[inline(never)]
     fn go(&mut self) -> Result<Infallible, Exit<'gc>> {
-        dispatch::start(self)
+        dispatch::Table::start(self)
     }
 
     /// Carries out what an instruction asked for other than going on to the next one.
@@ -408,7 +403,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// overwriting preserved caller state.
     #[inline(always)]
     fn call(&mut self, call: Call<'gc>, marks: bool) -> Result<(), Exit<'gc>> {
-        fits(call)?;
+        call.fits()?;
         if call.base <= self.cx.loaded.link() {
             return Err(Fault::Malformed.into());
         }
@@ -426,7 +421,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// frame's caller.
     #[inline(always)]
     fn tail_call(&mut self, call: Call<'gc>) -> Result<(), Exit<'gc>> {
-        fits(call)?;
+        call.fits()?;
         let closure = self.closure(call, true)?;
         let frame = self.cx.frame;
         let link = Link::tailed(frame.get(self.cx.loaded.link()));
@@ -445,16 +440,16 @@ impl<'s, 'gc> Run<'s, 'gc> {
     }
 
     /// Fast-path invocation of an escape or exit continuation in register `base` with one argument
-    /// (via [`prompts::try_escape`] / [`prompts::try_exit`]). Returns `Err(exit)` unchanged otherwise.
+    /// (via [`prompts::Delimited::try_escape`] / [`prompts::Delimited::try_exit`]). Returns `Err(exit)` unchanged otherwise.
     /// Called by [`exec`] after [`Run::go`] exits.
     #[inline(never)]
     fn escape(&mut self, base: u8, exit: Exit<'gc>) -> Result<(), Exit<'gc>> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
         let Some(continuation) = frame.get(base).downcast::<Continuation>(mc) else { return Err(exit) };
         let jumped = if continuation.kind(mc) == prompts::EXIT {
-            prompts::try_exit(mc, self.cx.task, continuation)?
+            Delimited(mc).try_exit(self.cx.task, continuation)?
         } else {
-            prompts::try_escape(mc, self.cx.task, continuation)?
+            Delimited(mc).try_escape(self.cx.task, continuation)?
         };
         if !jumped {
             return Err(exit);
@@ -476,7 +471,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let Some(keyed) = frame.get(base).downcast::<KeywordProcedure>(mc) else { return Err(exit) };
         let plain = keyed.plain(mc);
         let Some(closure) = plain.downcast::<Closure>(mc) else { return Err(exit) };
-        if !takes(mc, closure, argc, rest) {
+        if !self.takes(closure, argc, rest) {
             return Err(exit);
         }
         frame.set(base, plain);
@@ -493,11 +488,11 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let (code, arity, clauses) = (loaded.code(), loaded.arity(), loaded.clauses());
         let mut pc = 0;
         if clauses.is_none() {
-            if let Err(fault) = bind(mc, frame, arity, call.argc, call.rest, &mut self.cx.fuel) {
+            if let Err(fault) = frame.bind(mc, arity, call.argc, call.rest, &mut self.cx.fuel) {
                 // Because a tail call overwrites the current frame with the callee, write the return link
                 // immediately so fault unwinding finds a valid linkage.
-                frame.set(frame::link_slot(arity), link);
-                return Err(bind_failed(mc, frame, call, fault));
+                frame.set(frame::Link::slot(arity), link);
+                return Err(call.bind_failed(mc, frame, fault));
             }
         } else if arity != i64::from(call.argc) || call.argc > MAX_PARAMS || call.rest != Value::NULL {
             // With every argument in a register, the jump table gives the clause. A clause that takes exactly those arguments needs no
@@ -506,10 +501,10 @@ impl<'s, 'gc> Run<'s, 'gc> {
             pc = match clauses.of_count(u64::from(call.argc)) {
                 Some(clause) if call.argc <= MAX_PARAMS && call.rest == Value::NULL => {
                     if clause.arity != i64::from(call.argc)
-                        && let Err(fault) = bind(mc, frame, clause.arity, call.argc, call.rest, &mut self.cx.fuel)
+                        && let Err(fault) = frame.bind(mc, clause.arity, call.argc, call.rest, &mut self.cx.fuel)
                     {
-                        frame.set(frame::link_slot_of_code(mc, code)?, link);
-                        return Err(bind_failed(mc, frame, call, fault));
+                        frame.set(Linkage(mc).link_slot_of_code(code)?, link);
+                        return Err(call.bind_failed(mc, frame, fault));
                     }
                     clause.pc as usize
                 }
@@ -528,13 +523,13 @@ impl<'s, 'gc> Run<'s, 'gc> {
     #[inline(never)]
     fn bind_clause(&mut self, frame: Frame<'s, 'gc>, code: Gc<'gc, Bytecode>, clauses: &Clauses, call: Call<'gc>, link: Value<'gc>) -> Result<usize, Exit<'gc>> {
         let mc = self.cx.mc;
-        match bind_clause(mc, frame, clauses, call.argc, call.rest, &mut self.cx.fuel) {
+        match frame.bind_clause(mc, clauses, call.argc, call.rest, &mut self.cx.fuel) {
             Ok(start) => Ok(start as usize),
             Err(fault) => {
                 // Because a tail call overwrites the current frame with the callee, write the return link
                 // immediately so fault unwinding finds a valid linkage.
-                frame.set(frame::link_slot_of_code(mc, code)?, link);
-                Err(bind_failed(mc, frame, call, fault))
+                frame.set(Linkage(mc).link_slot_of_code(code)?, link);
+                Err(call.bind_failed(mc, frame, fault))
             }
         }
     }
@@ -582,7 +577,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         for index in 0..count {
             frame.set(index, frame.get(src + index));
         }
-        (self.cx.acc, self.cx.values) = (Value::VALUES, place(link.base, count));
+        (self.cx.acc, self.cx.values) = (Value::VALUES, Context::place(link.base, count));
         self.ret_to(link)
     }
 
@@ -615,7 +610,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
 
     /// Fast-path bottom-frame return (called by [`exec`] on `Exit::Underflow`): pops an empty
     /// chain's innermost prompt, then reclaims or copies back the head frame record via
-    /// [`segments::reclaim_running`], [`segments::resume_owned_running`], or [`segments::copy_back`].
+    /// [`segments::Chains::reclaim_running`], [`segments::Chains::resume_owned_running`], or [`segments::Chains::copy_back`].
     /// Exits with `Exit::Underflow` if the task is parked, the chain has no frames, or another
     /// segment is required.
     #[inline(never)]
@@ -624,19 +619,19 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if task.park_base(mc) != 0 {
             return Err(Exit::Underflow);
         }
-        if task.chain(mc) == Value::FALSE && !prompts::pop(mc, task)? {
+        if task.chain(mc) == Value::FALSE && !Delimited(mc).pop(task)? {
             return Err(Exit::Underflow);
         }
         let Some(record) = task.chain(mc).downcast::<Frames>(mc) else { return Err(Exit::Underflow) };
-        if segments::in_place(mc, self.stack, record) {
-            if let Some(resume) = segments::reclaim_running(mc, self.stack, task, record)? {
+        if Chains(mc).in_place(self.stack, record) {
+            if let Some(resume) = Chains(mc).reclaim_running(self.stack, task, record)? {
                 return self.resume_at(resume.fp, resume.pc);
             }
-            let Some((resume, len)) = segments::resume_owned_running(mc, self.stack, task, record)? else { return Err(Exit::Underflow) };
+            let Some((resume, len)) = Chains(mc).resume_owned_running(self.stack, task, record)? else { return Err(Exit::Underflow) };
             self.limit = len.saturating_sub(WINDOW);
             return self.resume_at(resume.fp, resume.pc);
         }
-        let segments::Copied::Done(resume) = segments::copy_back(mc, self.stack, task, record)? else { return Err(Exit::Underflow) };
+        let segments::Copied::Done(resume) = Chains(mc).copy_back(self.stack, task, record)? else { return Err(Exit::Underflow) };
         if mc.step_due() {
             self.cx.fuel.pause();
         }
@@ -657,7 +652,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     #[inline(never)]
     fn intrinsic(&mut self, base: u8, args: u8, index: u16, tail: bool) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
-        let reply = intrinsics::reply(self.cx.intrinsics, index, &mut HostContext { mc, fuel: &mut self.cx.fuel, task: Some(self.cx.task) }, HostArgs::registers(self.cx.frame, base, args))?;
+        let reply = OpFns::reply(self.cx.intrinsics, index, &mut HostContext { mc, fuel: &mut self.cx.fuel, task: Some(self.cx.task) }, HostArgs::registers(self.cx.frame, base, args))?;
         if mc.step_due() {
             self.cx.fuel.pause();
         }
@@ -679,7 +674,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             }
             Reply::Call(procedure, args) => {
                 let call = Call { base, argc: 0, rest: args };
-                fits(call)?;
+                call.fits()?;
                 self.cx.frame.set(base, procedure);
                 if tail {
                     self.tail_call(call)
@@ -710,7 +705,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// list in the outer loop, as for `(apply co/yield values)`.
     fn yield_reply(&mut self, values: Value<'gc>, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
-        if coroutine::of(mc, self.cx.task.resumer(mc)).is_none() {
+        if Coroutine::task_of(mc, self.cx.task.resumer(mc)).is_none() {
             return Err(Fault::NoCoroutine.into());
         }
         if values == Value::NULL {
@@ -811,7 +806,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             return Err(exit);
         }
         // The spare segment that `call/1cc` moves to, if it needs one.
-        let spare = if request == Request::CallOneShot && (end > self.stack.base() || matches!(segments::head(mc, self.stack, task), segments::Head::Split(_))) {
+        let spare = if request == Request::CallOneShot && (end > self.stack.base() || matches!(Chains(mc).head(self.stack, task), segments::Head::Split(_))) {
             let current = self.stack.segment(mc);
             let at = task.spare_base(mc) as usize;
             match task.spare(mc) {
@@ -821,24 +816,24 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else {
             None
         };
-        segments::reify_running(mc, self.stack, task, end, link)?;
+        Chains(mc).reify_running(self.stack, task, end, link)?;
         let (continuation, at) = match request {
-            Request::CallEc => (prompts::exit(mc, task)?, end),
+            Request::CallEc => (Delimited(mc).exit(task)?, end),
             Request::CallOneShot => match spare {
                 Some((spare, at)) => {
-                    let len = segments::split_running(mc, self.stack, task, spare, at)?;
+                    let len = Chains(mc).split_running(self.stack, task, spare, at)?;
                     self.limit = len.saturating_sub(WINDOW);
-                    (prompts::capture(mc, task, prompts::default_tag(), prompts::ESCAPE, true)?, at)
+                    (Delimited(mc).capture(task, Delimited::default_tag(), prompts::ESCAPE, true)?, at)
                 }
                 None => {
-                    let (kind, one_shot) = match segments::head(mc, self.stack, task) {
+                    let (kind, one_shot) = match Chains(mc).head(self.stack, task) {
                         segments::Head::Own => (prompts::ESCAPE, true),
                         _ => (prompts::ONCE, false),
                     };
-                    (prompts::capture(mc, task, prompts::default_tag(), kind, one_shot)?, end)
+                    (Delimited(mc).capture(task, Delimited::default_tag(), kind, one_shot)?, end)
                 }
             },
-            _ => (prompts::capture(mc, task, prompts::default_tag(), prompts::ESCAPE, false)?, end),
+            _ => (Delimited(mc).capture(task, Delimited::default_tag(), prompts::ESCAPE, false)?, end),
         };
         let callee = self.frames.frame(at).ok_or(Fault::Malformed)?;
         callee.set(CLOSURE, procedure);
@@ -863,7 +858,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     }
 
     /// Inner-loop fast path for `(call-with-prompt tag handler f)`: reifies frames (like
-    /// [`Run::capture`]), pushes the prompt ([`prompts::push`]), and calls closure `f` as the new
+    /// [`Run::capture`]), pushes the prompt ([`prompts::Delimited::push`]), and calls closure `f` as the new
     /// bottom frame (whose return pops the prompt in [`Run::underflow`]). Exits to the outer loop if
     /// `f` is not a closure, `tag` is invalid, or the segment lacks space.
     #[inline(never)]
@@ -872,15 +867,15 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let exit = Exit::Request { base, args: 3, request: Request::CallWithPrompt, spread: false, tail };
         let (tag, handler, procedure) = (frame.get(base), frame.get(base + 1), frame.get(base + 2));
         let Some(closure) = procedure.downcast::<Closure>(mc) else { return Err(exit) };
-        if prompts::tag_of(mc, tag).is_err() {
+        if Delimited(mc).tag_of(tag).is_err() {
             return Err(exit);
         }
         let (end, link) = self.bottom_call(base, tail)?;
         if end > self.limit {
             return Err(exit);
         }
-        segments::reify_running(mc, self.stack, task, end, link)?;
-        prompts::push(mc, task, tag, handler)?;
+        Chains(mc).reify_running(self.stack, task, end, link)?;
+        Delimited(mc).push(task, tag, handler)?;
         let callee = self.frames.frame(end).ok_or(Fault::Malformed)?;
         callee.set(CLOSURE, procedure);
         if mc.step_due() {
@@ -890,7 +885,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         self.enter(callee, end, closure, Call { base, argc: 0, rest: Value::NULL }, bottom)
     }
 
-    /// Inner-loop fast path for `(abort tag value ...)` via [`prompts::try_abort`]: calls the
+    /// Inner-loop fast path for `(abort tag value ...)` via [`prompts::Delimited::try_abort`]: calls the
     /// prompt's closure handler at the stack base when no winders run. Exits to the outer loop
     /// otherwise.
     #[inline(never)]
@@ -900,7 +895,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if task.park_base(mc) != 0 {
             return Err(exit);
         }
-        let Some(handler) = prompts::try_abort(mc, task, frame.get(base))? else { return Err(exit) };
+        let Some(handler) = Delimited(mc).try_abort(task, frame.get(base))? else { return Err(exit) };
         let at = self.stack.base();
         let callee = self.frames.frame(at).ok_or(Fault::Malformed)?;
         // The callee's registers are at or below the values. So each value is read before a write can reach it.
@@ -929,13 +924,13 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let exit = Exit::Request { base, args, request, spread: false, tail };
         let resuming = request == Request::Resume;
         let (to, passed) = if resuming && (1..=2).contains(&args) {
-            let Some(co) = coroutine::of(mc, frame.get(base)) else { return Err(exit) };
-            if coroutine::state(mc, co) != coroutine::PENDING || co.body(mc) != Value::FALSE || co.segment(mc).is_none() {
+            let Some(co) = Coroutine::task_of(mc, frame.get(base)) else { return Err(exit) };
+            if Coroutine(co).state(mc) != coroutine::PENDING || co.body(mc) != Value::FALSE || co.segment(mc).is_none() {
                 return Err(exit);
             }
             (co, args - 1)
-        } else if request == Request::Yield && args <= 1 && coroutine::state(mc, from) == coroutine::RUNNING {
-            let Some(to) = coroutine::of(mc, from.resumer(mc)) else { return Err(exit) };
+        } else if request == Request::Yield && args <= 1 && Coroutine(from).state(mc) == coroutine::RUNNING {
+            let Some(to) = Coroutine::task_of(mc, from.resumer(mc)) else { return Err(exit) };
             (to, args)
         } else {
             return Err(exit);
@@ -949,7 +944,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else {
             None
         };
-        let Some((fp, at)) = coroutine::place(self.fp, self.pc, base, caller) else { return Err(exit) };
+        let Some((fp, at)) = Coroutine::place(self.fp, self.pc, base, caller) else { return Err(exit) };
         if fp.checked_sub(self.stack.base()).is_none_or(|below| below > coroutine::PARKED) {
             return Err(exit);
         }
@@ -958,16 +953,16 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else {
             None
         };
-        if !coroutine::park(mc, from, fp, at) {
+        if !Coroutine(from).park(mc, fp, at) {
             return Err(exit);
         }
-        coroutine::leave(mc, self.stack, from)?;
+        Coroutine(from).leave(mc, self.stack)?;
         let evicted = if resuming {
-            coroutine::resumed(mc, from, to, coroutine::RUNNING);
+            Coroutine(to).mark_resumed(mc, from, coroutine::RUNNING);
             None
         } else {
-            coroutine::suspended(mc, from, to);
-            coroutine::idle(mc, self.recent.root, from, self.recent.idle).map_err(Fault::from)?
+            Coroutine(from).mark_suspended(mc, to);
+            Coroutine(self.recent.root).keep_idle(mc, from, self.recent.idle).map_err(Fault::from)?
         };
         let segment = to.segment(mc).ok_or(Fault::Malformed)?;
         let (fp, pc) = (to.park_fp(mc) as usize, to.park_pc(mc) as usize);
@@ -985,9 +980,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
         // Compacting an evicted coroutine allocates, so it can run out of memory. It comes last, when the other task is fully running.
         if let Some(task) = evicted
-            && let Some(segment) = coroutine::compact(mc, task)?
+            && let Some(segment) = Coroutine(task).compact(mc)?
         {
-            coroutine::give(mc, to, segment);
+            Coroutine(to).give(mc, segment);
         }
         if mc.step_due() {
             self.cx.fuel.pause();
@@ -1063,7 +1058,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             if hints.get(place + 1) == Value::FALSE {
                 break;
             }
-            let position = remembered(hints.get(place + 1));
+            let position = Hints::position(hints.get(place + 1));
             if way > 0
                 && let Some(value) = table.get_hinted(mc, key, position, hints.get(place))
             {
@@ -1109,12 +1104,12 @@ impl<'s, 'gc> Run<'s, 'gc> {
             if hints.get(place + 1) == Value::FALSE {
                 break;
             }
-            if hints.get(place + 1) == absent() {
+            if hints.get(place + 1) == Hints::absent() {
                 if table.is_shaped(mc, hints.get(place)) {
                     frame.set(dst, Value::FALSE);
                     return Ok(());
                 }
-            } else if table.get_hinted(mc, key, remembered(hints.get(place + 1)), hints.get(place)).is_some() {
+            } else if table.get_hinted(mc, key, Hints::position(hints.get(place + 1)), hints.get(place)).is_some() {
                 frame.set(dst, Value::TRUE);
                 return Ok(());
             }
@@ -1134,7 +1129,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                     if let Some(shape) = table.shape(mc)
                         && shape.position(mc, key)?.is_none()
                     {
-                        self.note(hints, slot, shape.value(mc), absent());
+                        self.note(hints, slot, shape.value(mc), Hints::absent());
                     }
                     false
                 }
@@ -1173,7 +1168,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             if hints.get(place + 1) == Value::FALSE {
                 break;
             }
-            if table.set_hinted(mc, key, remembered(hints.get(place + 1)), hints.get(place), value) {
+            if table.set_hinted(mc, key, Hints::position(hints.get(place + 1)), hints.get(place), value) {
                 return Ok(());
             }
         }
@@ -1213,7 +1208,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let (hints, slot) = self.hints(hint)?;
         let value = self.cx.frame.get(object);
         let instance = value.downcast::<Struct>(mc).is_some();
-        let kind = structs::meta_type(mc, value)?;
+        let kind = Structs(mc).meta_type(value)?;
         let tag = Value::object(mc, kind);
         let mut from = HINT_WAYS - 1;
         let mut found = None;
@@ -1225,7 +1220,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
         let (entry, last) = match found {
             Some(entry) => (entry, true),
-            None => structs::meta_entry(mc, kind, hints.get(slot + HINT_KEY))?,
+            None => Structs(mc).meta_entry(kind, hints.get(slot + HINT_KEY))?,
         };
         if last || instance {
             for way in (0..from).rev() {
@@ -1257,7 +1252,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     }
 
     /// Resolves the struct field named by the hint at `slot` after a way-0 miss: checks remaining
-    /// ways, then looks up by name via [`structs::field_named`] using the owner token at `owner`
+    /// ways, then looks up by name via [`structs::Structs::field_named`] using the owner token at `owner`
     /// (offset from the end of `hints`), checking mutability when `set` is true, and caches the hit.
     fn dot_field(&self, value: Value<'gc>, hints: Slots<'gc>, slot: usize, owner: u16, set: bool) -> Result<(Gc<'gc, Struct>, usize), Fault> {
         let mc = self.cx.mc;
@@ -1268,7 +1263,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         for way in 1..HINT_WAYS {
             let place = slot + 2 * way;
             if hints.get(place) == shape {
-                found = Some(remembered(hints.get(place + 1)));
+                found = Some(Hints::position(hints.get(place + 1)));
                 break;
             }
         }
@@ -1276,9 +1271,9 @@ impl<'s, 'gc> Run<'s, 'gc> {
             Some(field) => field,
             None => {
                 let token = hints.len().checked_sub(1 + usize::from(owner)).map(|at| hints.get(at)).ok_or(Fault::Malformed)?;
-                let field = structs::field_named(mc, kind, hints.get(slot + HINT_KEY), token).ok_or(Fault::NoField)?;
+                let field = Structs(mc).field_named(kind, hints.get(slot + HINT_KEY), token).ok_or(Fault::NoField)?;
                 if set {
-                    structs::dot_assignable(mc, kind, field)?;
+                    Structs(mc).dot_assignable(kind, field)?;
                 }
                 field
             }
@@ -1306,8 +1301,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
     fn ended(&mut self, base: u8, args: u8, request: Request) -> Option<Value<'gc>> {
         let (mc, frame) = (self.cx.mc, self.cx.frame);
         let coroutine = frame.get(base);
-        let task = coroutine::of(mc, coroutine)?;
-        if !matches!(coroutine::state(mc, task), coroutine::DEAD | coroutine::FAILED) {
+        let task = Coroutine::task_of(mc, coroutine)?;
+        if !matches!(Coroutine(task).state(mc), coroutine::DEAD | coroutine::FAILED) {
             return None;
         }
         if request == Request::Close {
@@ -1318,10 +1313,10 @@ impl<'s, 'gc> Run<'s, 'gc> {
             };
         }
         let thunk = frame.get(base + 1);
-        if args != 2 || !ragwort_vm_core::is_procedure(mc, thunk) {
+        if args != 2 || !ragwort_vm_core::Procedures(mc).is_procedure(thunk) {
             return None;
         }
-        coroutine::reset(mc, task, thunk);
+        Coroutine(task).reset(mc, thunk);
         Some(coroutine)
     }
 
@@ -1333,11 +1328,11 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let acc = self.cx.acc;
         let call = if acc == Value::VALUES {
             let values = std::mem::replace(&mut self.cx.values, Value::NULL);
-            match placed(values) {
+            match Context::placed(values) {
                 // The last call left its values in registers. They are the arguments, and mostly they are in place already.
                 Some((first, count)) => {
                     let call = Call { base, argc: count, rest: Value::NULL };
-                    fits(call)?;
+                    call.fits()?;
                     let frame = self.cx.frame;
                     let args = base + ARGS;
                     if first > args {
@@ -1356,7 +1351,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             }
         } else {
             let call = Call { base, argc: 1, rest: Value::NULL };
-            fits(call)?;
+            call.fits()?;
             self.cx.frame.set(base + ARGS, acc);
             call
         };
@@ -1375,7 +1370,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let (mc, frame, task) = (self.cx.mc, self.cx.frame, self.cx.task);
         let link = Link::of(frame.get(self.cx.loaded.link())).ok_or(Fault::Malformed)?;
         let under = if link.is_bottom() {
-            segments::restored(mc, task.chain(mc))
+            Chains(mc).restored(task.chain(mc))
         } else if link.marks {
             let caller = self.fp.checked_sub(usize::from(link.base)).and_then(|caller| self.frames.frame(caller)).ok_or(Fault::Malformed)?;
             caller.get(Kept::under(usize::from(link.base), 0)?.marks as u8)
@@ -1383,7 +1378,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             return Ok(None);
         };
         let (key, value, call) = (frame.get(base), frame.get(base + 1), Call { base: base + 2, argc: args - 3, rest: Value::NULL });
-        task.set_attachments(mc, segments::marked(mc, task.attachments(mc), under, key, value)?);
+        task.set_attachments(mc, Chains(mc).marked(task.attachments(mc), under, key, value)?);
         if mc.step_due() {
             self.cx.fuel.pause();
         }
@@ -1425,7 +1420,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         // The positional arguments are in the registers after the three operands, and the last register holds the list of the rest.
         let positional = usize::from(args) - 4;
         let rest = frame.get(base + args - 1);
-        if !takes(mc, closure, (count + positional) as u8, rest) {
+        if !self.takes(closure, (count + positional) as u8, rest) {
             return None;
         }
         // The core is placed in the register just below its first argument. Up to two keyword values fit in the registers of the `keyword-apply` operands. Each further keyword value shifts the positional arguments up by one register.
@@ -1484,7 +1479,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let (mc, frame, task) = (self.cx.mc, self.cx.frame, self.cx.task);
         let (procedure, argc) = (frame.get(base + 2), args - 3);
         let call = Call { base: base + SAVED_MARKS, argc, rest: Value::NULL };
-        fits(call)?;
+        call.fits()?;
         let takes = procedure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)).is_some_and(|code| code.arity(mc) == i64::from(argc));
         if !takes || self.fp + usize::from(call.base) > self.limit {
             return Err(Exit::Request { base, args, request, spread: false, tail: false });
@@ -1502,16 +1497,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
         }
         self.call(call, true)
     }
-}
-
-/// Validates that a call's procedure slot and arguments fit within the current frame window,
-/// returning `Fault::Malformed` otherwise.
-#[inline(always)]
-fn fits(call: Call<'_>) -> Result<(), Fault> {
-    if usize::from(call.base) + usize::from(ARGS) + usize::from(call.argc) > WINDOW {
-        return Err(Fault::Malformed);
-    }
-    Ok(())
 }
 
 /// The parts of a closure's code in a [`Procedure`].
@@ -1544,7 +1529,7 @@ pub(crate) struct Recent<'gc> {
     turn: Cell<usize>,
     /// The parts of the codes that were loaded last.
     codes: [Cell<Option<Parts<'gc>>>; CODES],
-    /// Root task owning the idle coroutine list (see [`coroutine::idle`]).
+    /// Root task owning the idle coroutine list (see [`Coroutine::keep_idle`]).
     root: Gc<'gc, Task>,
     /// Max idle coroutines retained.
     idle: usize,
@@ -1610,137 +1595,133 @@ impl<'gc> Recent<'gc> {
         }
         let ops = code.ops(mc).ok_or(Fault::Malformed)?;
         let constants = Constants::of(code.constants(mc)).ok_or(Fault::Malformed)?;
-        let clauses = frame::clauses_of(mc, code)?;
+        let clauses = Linkage(mc).clauses_of(code)?;
         let arity = code.arity(mc);
         let link = match clauses {
             Some(clauses) => clauses.link(),
-            None => frame::link_slot(arity),
+            None => frame::Link::slot(arity),
         };
-        let parts = Parts { code, ops, constants, variables: variables(mc, code), arity, link, clauses };
+        let variables = code.module(mc).map(|module| module.items(mc));
+        let parts = Parts { code, ops, constants, variables, arity, link, clauses };
         self.codes[self.turn.get() % CODES].set(Some(parts));
         Ok(parts)
     }
 }
 
-/// Returns the variables of the module that `code` belongs to.
-fn variables<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Option<Slots<'gc>> {
-    code.module(mc).map(|module| module.items(mc))
+/// Binds call arguments to the parameters of the closure in a frame.
+pub(crate) trait Bind<'gc> {
+    fn bind(self, mc: &Mutation<'gc>, arity: i64, argc: u8, rest: Value<'gc>, fuel: &mut Fuel) -> Result<(), Fault>;
+    fn bind_clause(self, mc: &Mutation<'gc>, clauses: &Clauses, argc: u8, rest: Value<'gc>, fuel: &mut Fuel) -> Result<u32, Fault>;
+    fn bind_slow(self, mc: &Mutation<'gc>, arity: i64, argc: u8, rest: Value<'gc>) -> Result<(), Fault>;
+    fn bind_spread(self, mc: &Mutation<'gc>, shape: Shape, argc: u8, rest: Value<'gc>) -> Result<(), Fault>;
 }
 
-/// Binds `argc` register arguments starting at `ARGS` followed by elements of `rest` to match `arity`.
-/// If allocating the rest list triggers a GC step threshold, the run will pause at the next call or
-/// jump.
-#[inline(always)]
-pub(crate) fn bind<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, arity: i64, argc: u8, rest: Value<'gc>, fuel: &mut Fuel) -> Result<(), Fault> {
-    if arity == i64::from(argc) && argc <= MAX_PARAMS && rest == Value::NULL {
-        return Ok(());
+impl<'gc> Bind<'gc> for Frame<'_, 'gc> {
+    /// Binds `argc` register arguments starting at `ARGS` followed by elements of `rest` to match `arity`.
+    /// If allocating the rest list triggers a GC step threshold, the run will pause at the next call or
+    /// jump.
+    #[inline(always)]
+    fn bind(self, mc: &Mutation<'gc>, arity: i64, argc: u8, rest: Value<'gc>, fuel: &mut Fuel) -> Result<(), Fault> {
+        if arity == i64::from(argc) && argc <= MAX_PARAMS && rest == Value::NULL {
+            return Ok(());
+        }
+        self.bind_slow(mc, arity, argc, rest)?;
+        if mc.step_due() {
+            fuel.pause();
+        }
+        Ok(())
     }
-    bind_slow(mc, frame, arity, argc, rest)?;
-    if mc.step_due() {
-        fuel.pause();
-    }
-    Ok(())
-}
 
-/// Binds the arguments for the first of `clauses` that takes them, and returns the instruction where that clause starts.
-#[inline(always)]
-pub(crate) fn bind_clause<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, clauses: &Clauses, argc: u8, rest: Value<'gc>, fuel: &mut Fuel) -> Result<u32, Fault> {
-    let given = if rest == Value::NULL {
-        u64::from(argc)
-    } else {
-        Pairs::new(mc).list_len(rest).ok_or(Fault::WrongType)? + u64::from(argc)
-    };
-    let clause = clauses.of_count(given).ok_or(Fault::Arity)?;
-    bind(mc, frame, clause.arity, argc, rest, fuel)?;
-    Ok(clause.pc)
-}
-
-#[inline(never)]
-fn bind_slow<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, arity: i64, mut argc: u8, mut rest: Value<'gc>) -> Result<(), Fault> {
-    if arity == Shape::NONE {
-        return Err(Fault::Arity);
-    }
-    let shape = Shape::of(arity);
-    if shape.slots() > u64::from(MAX_PARAMS) {
-        return bind_spread(mc, frame, shape, argc, rest);
-    }
-    let (required, fixed) = counts(shape)?;
-    while argc < fixed {
-        let item = match Pair::of(rest) {
-            Some(pair) => {
-                rest = pair.tail(mc);
-                pair.head(mc)
-            }
-            None if rest != Value::NULL => return Err(Fault::WrongType),
-            None if argc < required => return Err(Fault::Arity),
-            None => Value::UNSUPPLIED,
-        };
-        frame.set(ARGS + argc, item);
-        argc += 1;
-    }
-    if !shape.rest {
-        return if argc > fixed || Pair::of(rest).is_some() {
-            Err(Fault::Arity)
-        } else if rest != Value::NULL {
-            Err(Fault::WrongType)
+    /// Binds the arguments for the first of `clauses` that takes them, and returns the instruction where that clause starts.
+    #[inline(always)]
+    fn bind_clause(self, mc: &Mutation<'gc>, clauses: &Clauses, argc: u8, rest: Value<'gc>, fuel: &mut Fuel) -> Result<u32, Fault> {
+        let given = if rest == Value::NULL {
+            u64::from(argc)
         } else {
-            Ok(())
+            Pairs::new(mc).list_len(rest).ok_or(Fault::WrongType)? + u64::from(argc)
         };
+        let clause = clauses.of_count(given).ok_or(Fault::Arity)?;
+        self.bind(mc, clause.arity, argc, rest, fuel)?;
+        Ok(clause.pc)
     }
-    // The remaining arguments become the tail of the rest parameter, so they must form a proper list. A pair stores whether it starts a proper list, so this check does not walk the list.
-    let pairs = Pairs::new(mc);
-    if !pairs.is_list(rest) {
-        return Err(Fault::WrongType);
-    }
-    for i in (fixed..argc).rev() {
-        rest = pairs.cons(frame.get(ARGS + i), rest)?.value(mc);
-    }
-    frame.set(ARGS + fixed, rest);
-    Ok(())
-}
 
-/// Calculates the count of required parameters and the total number of fixed register parameters
-/// before the rest argument list.
-fn counts(shape: Shape) -> Result<(u8, u8), Fault> {
-    let fixed = u8::try_from(shape.required + shape.optional)
-        .ok()
-        .filter(|&count| usize::from(count) + usize::from(shape.rest) <= MAX_ARGS)
-        .ok_or(Fault::Malformed)?;
-    Ok((shape.required as u8, fixed))
-}
+    #[inline(never)]
+    fn bind_slow(self, mc: &Mutation<'gc>, arity: i64, mut argc: u8, mut rest: Value<'gc>) -> Result<(), Fault> {
+        if arity == Shape::NONE {
+            return Err(Fault::Arity);
+        }
+        let shape = Shape::of(arity);
+        if shape.slots() > u64::from(MAX_PARAMS) {
+            return self.bind_spread(mc, shape, argc, rest);
+        }
+        let (required, fixed) = shape.counts()?;
+        while argc < fixed {
+            let item = match Pair::of(rest) {
+                Some(pair) => {
+                    rest = pair.tail(mc);
+                    pair.head(mc)
+                }
+                None if rest != Value::NULL => return Err(Fault::WrongType),
+                None if argc < required => return Err(Fault::Arity),
+                None => Value::UNSUPPLIED,
+            };
+            self.set(ARGS + argc, item);
+            argc += 1;
+        }
+        if !shape.rest {
+            return if argc > fixed || Pair::of(rest).is_some() {
+                Err(Fault::Arity)
+            } else if rest != Value::NULL {
+                Err(Fault::WrongType)
+            } else {
+                Ok(())
+            };
+        }
+        // The remaining arguments become the tail of the rest parameter, so they must form a proper list. A pair stores whether it starts a proper list, so this check does not walk the list.
+        let pairs = Pairs::new(mc);
+        if !pairs.is_list(rest) {
+            return Err(Fault::WrongType);
+        }
+        for i in (fixed..argc).rev() {
+            rest = pairs.cons(self.get(ARGS + i), rest)?.value(mc);
+        }
+        self.set(ARGS + fixed, rest);
+        Ok(())
+    }
 
-/// Binds arguments for procedures with more parameters than `MAX_PARAMS`: places the first
-/// `MAX_PARAMS - 1` arguments into registers and collects remaining arguments into a rest list in
-/// the final register.
-#[inline(never)]
-fn bind_spread<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, shape: Shape, mut argc: u8, mut rest: Value<'gc>) -> Result<(), Fault> {
-    // Procedures with optional parameters are constrained by the compiler to fit within `MAX_PARAMS`, so
-    // optional parameters here indicate malformed bytecode.
-    if shape.optional > 0 {
-        return Err(Fault::Malformed);
+    /// Binds arguments for procedures with more parameters than `MAX_PARAMS`: places the first
+    /// `MAX_PARAMS - 1` arguments into registers and collects remaining arguments into a rest list in
+    /// the final register.
+    #[inline(never)]
+    fn bind_spread(self, mc: &Mutation<'gc>, shape: Shape, mut argc: u8, mut rest: Value<'gc>) -> Result<(), Fault> {
+        // Procedures with optional parameters are constrained by the compiler to fit within `MAX_PARAMS`, so
+        // optional parameters here indicate malformed bytecode.
+        if shape.optional > 0 {
+            return Err(Fault::Malformed);
+        }
+        let (variadic, slots) = (shape.rest, shape.slots());
+        let keep = MAX_PARAMS - 1;
+        while argc < keep {
+            let fault = if rest == Value::NULL {
+                Fault::Arity
+            } else {
+                Fault::WrongType
+            };
+            let pair = Pair::of(rest).ok_or(fault)?;
+            self.set(ARGS + argc, pair.head(mc));
+            (rest, argc) = (pair.tail(mc), argc + 1);
+        }
+        // The count is checked before the list is built, so a refused call leaves the arguments as they were.
+        let pairs = Pairs::new(mc);
+        let count = pairs.list_len(rest).ok_or(Fault::WrongType)? + u64::from(argc - keep);
+        let required = slots - u64::from(variadic) - u64::from(keep);
+        if count < required || (!variadic && count > required) {
+            return Err(Fault::Arity);
+        }
+        for i in (keep..argc).rev() {
+            rest = pairs.cons(self.get(ARGS + i), rest)?.value(mc);
+        }
+        self.set(ARGS + keep, rest);
+        Ok(())
     }
-    let (variadic, slots) = (shape.rest, shape.slots());
-    let keep = MAX_PARAMS - 1;
-    while argc < keep {
-        let fault = if rest == Value::NULL {
-            Fault::Arity
-        } else {
-            Fault::WrongType
-        };
-        let pair = Pair::of(rest).ok_or(fault)?;
-        frame.set(ARGS + argc, pair.head(mc));
-        (rest, argc) = (pair.tail(mc), argc + 1);
-    }
-    // The count is checked before the list is built, so a refused call leaves the arguments as they were.
-    let pairs = Pairs::new(mc);
-    let count = pairs.list_len(rest).ok_or(Fault::WrongType)? + u64::from(argc - keep);
-    let required = slots - u64::from(variadic) - u64::from(keep);
-    if count < required || (!variadic && count > required) {
-        return Err(Fault::Arity);
-    }
-    for i in (keep..argc).rev() {
-        rest = pairs.cons(frame.get(ARGS + i), rest)?.value(mc);
-    }
-    frame.set(ARGS + keep, rest);
-    Ok(())
 }

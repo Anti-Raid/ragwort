@@ -21,7 +21,7 @@ use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
 use ragwort_vm_core::{CoreIntrinsic, Request};
 
-use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, Source, Task, Trial, Who, chosen, count_uses};
+use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, Source, Task, Trial, Who};
 use crate::hash::{HashMap, HashSet};
 use crate::ir::l2::{Bind, Clause, Id, L2, Node, Span};
 use crate::template::{self as templates, Origin};
@@ -32,9 +32,11 @@ pub(super) const MAX_SCORE: usize = 48;
 /// The most tasks that a trial may run.
 pub(super) const MAX_EFFORT: u64 = 1000;
 
-/// Returns the number of trials that a form of `nodes` nodes may start.
-pub(super) fn budget(nodes: usize) -> usize {
-    16 + nodes / 2
+impl Trial<'_, '_, '_> {
+    /// Returns the number of trials that a form of `nodes` nodes may start.
+    pub(super) fn budget(nodes: usize) -> usize {
+        16 + nodes / 2
+    }
 }
 
 /// What [`Cp0::prune`] knows about a parameter.
@@ -45,132 +47,136 @@ enum Shape<'gc> {
     Pair,
 }
 
-/// Returns the value of test `test` if it is a parameter in `known`, `null?` or `pair?` of one, or `not` of such a test.
-fn decided<'s, 'gc>(tree: &L2<'s, 'gc>, test: Id<'s>, known: &HashMap<Var, Shape<'gc>>) -> Option<bool> {
-    let mut negated = false;
-    let mut at = test;
-    // A template holds few nodes, so a chain of `not`s is short.
-    while let Node::Intrinsic(Prim::Core(CoreIntrinsic::Not), args) = tree[at]
-        && let &[arg] = &tree[args]
-    {
-        negated = !negated;
-        at = arg;
-    }
-    let holds = match tree[at] {
-        Node::Ref(var) => match *known.get(&var)? {
-            Shape::Value(value) => !value.is_false(),
-            Shape::Pair => true,
-        },
-        Node::Intrinsic(Prim::Core(intrinsic), args) => {
-            let &[arg] = &tree[args] else { return None };
-            let Node::Ref(var) = tree[arg] else { return None };
-            let shape = *known.get(&var)?;
-            match (intrinsic, shape) {
-                (CoreIntrinsic::IsNull, Shape::Value(value)) => value == Value::NULL,
-                (CoreIntrinsic::IsNull, Shape::Pair) => false,
-                (CoreIntrinsic::IsPair, Shape::Pair) => true,
-                (CoreIntrinsic::IsPair, Shape::Value(value)) if value == Value::NULL => false,
-                _ => return None,
-            }
+impl<'s, 'gc> L2<'s, 'gc> {
+    /// Returns the value of test `test` if it is a parameter in `known`, `null?` or `pair?` of one, or `not` of such a test.
+    fn decided_by(&self, test: Id<'s>, known: &HashMap<Var, Shape<'gc>>) -> Option<bool> {
+        let mut negated = false;
+        let mut at = test;
+        // A template holds few nodes, so a chain of `not`s is short.
+        while let Node::Intrinsic(Prim::Core(CoreIntrinsic::Not), args) = self[at]
+            && let &[arg] = &self[args]
+        {
+            negated = !negated;
+            at = arg;
         }
-        _ => return None,
-    };
-    Some(holds != negated)
+        let holds = match self[at] {
+            Node::Ref(var) => match *known.get(&var)? {
+                Shape::Value(value) => !value.is_false(),
+                Shape::Pair => true,
+            },
+            Node::Intrinsic(Prim::Core(intrinsic), args) => {
+                let &[arg] = &self[args] else { return None };
+                let Node::Ref(var) = self[arg] else { return None };
+                let shape = *known.get(&var)?;
+                match (intrinsic, shape) {
+                    (CoreIntrinsic::IsNull, Shape::Value(value)) => value == Value::NULL,
+                    (CoreIntrinsic::IsNull, Shape::Pair) => false,
+                    (CoreIntrinsic::IsPair, Shape::Pair) => true,
+                    (CoreIntrinsic::IsPair, Shape::Value(value)) if value == Value::NULL => false,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some(holds != negated)
+    }
 }
 
-/// Returns whether the code at `body` reads each of `heavy` once, in their order, before it does anything that another operand's
-/// evaluation could observe, and not in a branch, a lambda or a guard. An operand of such a parameter can then move to its read: it
-/// is evaluated at the same point relative to the others, and exactly once. Each read must take one value, as the binding does: an
-/// operand, a test or an assigned value, not a tail position, a statement or the value of another binding.
-fn linear<'s>(tree: &L2<'s, '_>, body: Id<'s>, heavy: &[Var]) -> bool {
-    enum Step<'s> {
-        /// A node, whether it is in a branch, and whether its place takes one value.
-        Node(Id<'s>, bool, bool),
-        /// Code with an effect has run.
-        Effect,
-    }
-    let mut next = 0;
-    let mut quiet = true;
-    let mut todo = vec![Step::Node(body, false, false)];
-    while let Some(step) = todo.pop() {
-        let (id, branch, one) = match step {
-            Step::Effect => {
-                quiet = false;
-                continue;
-            }
-            Step::Node(id, branch, one) => (id, branch, one),
-        };
-        match tree[id] {
-            Node::Ref(var) => {
-                if let Some(index) = heavy.iter().position(|&param| param == var) {
-                    if branch || !quiet || !one || index != next {
+impl<'s> L2<'s, '_> {
+    /// Returns whether the code at `body` reads each of `heavy` once, in their order, before it does anything that another operand's
+    /// evaluation could observe, and not in a branch, a lambda or a guard. An operand of such a parameter can then move to its read: it
+    /// is evaluated at the same point relative to the others, and exactly once. Each read must take one value, as the binding does: an
+    /// operand, a test or an assigned value, not a tail position, a statement or the value of another binding.
+    fn is_linear(&self, body: Id<'s>, heavy: &[Var]) -> bool {
+        enum Step<'s> {
+            /// A node, whether it is in a branch, and whether its place takes one value.
+            Node(Id<'s>, bool, bool),
+            /// Code with an effect has run.
+            Effect,
+        }
+        let mut next = 0;
+        let mut quiet = true;
+        let mut todo = vec![Step::Node(body, false, false)];
+        while let Some(step) = todo.pop() {
+            let (id, branch, one) = match step {
+                Step::Effect => {
+                    quiet = false;
+                    continue;
+                }
+                Step::Node(id, branch, one) => (id, branch, one),
+            };
+            match self[id] {
+                Node::Ref(var) => {
+                    if let Some(index) = heavy.iter().position(|&param| param == var) {
+                        if branch || !quiet || !one || index != next {
+                            return false;
+                        }
+                        next += 1;
+                    }
+                }
+                Node::Quote(_) => {}
+                Node::Lambda(_) => {
+                    if self.reads_any(id, heavy) {
                         return false;
                     }
-                    next += 1;
                 }
-            }
-            Node::Quote(_) => {}
-            Node::Lambda(_) => {
-                if reads_any(tree, id, heavy) {
-                    return false;
+                Node::If(test, then, other) => todo.extend([Step::Node(other, true, one), Step::Node(then, true, one), Step::Effect, Step::Node(test, branch, true)]),
+                Node::Switch(index, arms, other) => {
+                    todo.push(Step::Node(other, true, one));
+                    todo.extend(self[arms].iter().rev().map(|&arm| Step::Node(arm, true, one)));
+                    todo.extend([Step::Effect, Step::Node(index, branch, true)]);
                 }
-            }
-            Node::If(test, then, other) => todo.extend([Step::Node(other, true, one), Step::Node(then, true, one), Step::Effect, Step::Node(test, branch, true)]),
-            Node::Switch(index, arms, other) => {
-                todo.push(Step::Node(other, true, one));
-                todo.extend(tree[arms].iter().rev().map(|&arm| Step::Node(arm, true, one)));
-                todo.extend([Step::Effect, Step::Node(index, branch, true)]);
-            }
-            Node::Seq(first, second) => todo.extend([Step::Node(second, branch, one), Step::Node(first, branch, false)]),
-            Node::Let(binds, inner) => {
-                todo.push(Step::Node(inner, branch, one));
-                for &bind in tree[binds].iter().rev() {
-                    match bind {
-                        Bind::Val(_, init) => todo.push(Step::Node(init, branch, false)),
-                        Bind::Fix(group) => {
-                            for &(_, fun) in &tree[group] {
-                                for clause in &tree[tree[fun].clauses] {
-                                    if reads_any(tree, clause.body, heavy) {
-                                        return false;
+                Node::Seq(first, second) => todo.extend([Step::Node(second, branch, one), Step::Node(first, branch, false)]),
+                Node::Let(binds, inner) => {
+                    todo.push(Step::Node(inner, branch, one));
+                    for &bind in self[binds].iter().rev() {
+                        match bind {
+                            Bind::Val(_, init) => todo.push(Step::Node(init, branch, false)),
+                            Bind::Fix(group) => {
+                                for &(_, fun) in &self[group] {
+                                    for clause in &self[self[fun].clauses] {
+                                        if self.reads_any(clause.body, heavy) {
+                                            return false;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-            Node::Set(var, value) => {
-                if heavy.contains(&var) {
-                    return false;
+                Node::Set(var, value) => {
+                    if heavy.contains(&var) {
+                        return false;
+                    }
+                    todo.extend([Step::Effect, Step::Node(value, branch, true)]);
                 }
-                todo.extend([Step::Effect, Step::Node(value, branch, true)]);
-            }
-            Node::App(callee, args) => {
-                todo.push(Step::Effect);
-                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
-                todo.push(Step::Node(callee, branch, true));
-            }
-            Node::Intrinsic(prim, args) => {
-                if !prim.is_discardable() {
+                Node::App(callee, args) => {
                     todo.push(Step::Effect);
+                    todo.extend(self[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
+                    todo.push(Step::Node(callee, branch, true));
                 }
-                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
+                Node::Intrinsic(prim, args) => {
+                    if !prim.is_discardable() {
+                        todo.push(Step::Effect);
+                    }
+                    todo.extend(self[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
+                }
+                Node::ApplyIntrinsic(_, args) => {
+                    todo.push(Step::Effect);
+                    todo.extend(self[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
+                }
+                // A guard could catch a fault of an operand that moved into its body.
+                Node::Guard(_, _, body, handler) => todo.extend([Step::Node(handler, true, one), Step::Effect, Step::Node(body, true, one)]),
+                Node::Outside(_, call) => todo.extend([Step::Effect, Step::Node(call, branch, one)]),
             }
-            Node::ApplyIntrinsic(_, args) => {
-                todo.push(Step::Effect);
-                todo.extend(tree[args].iter().rev().map(|&arg| Step::Node(arg, branch, true)));
-            }
-            // A guard could catch a fault of an operand that moved into its body.
-            Node::Guard(_, _, body, handler) => todo.extend([Step::Node(handler, true, one), Step::Effect, Step::Node(body, true, one)]),
-            Node::Outside(_, call) => todo.extend([Step::Effect, Step::Node(call, branch, one)]),
         }
+        next == heavy.len()
     }
-    next == heavy.len()
-}
 
-/// Returns whether the code at `root`, nested functions included, reads one of `vars`.
-fn reads_any<'s>(tree: &L2<'s, '_>, root: Id<'s>, vars: &[Var]) -> bool {
-    tree.deep(root).any(|id| matches!(tree[id], Node::Ref(var) | Node::Set(var, _) if vars.contains(&var)))
+    /// Returns whether the code at `root`, nested functions included, reads one of `vars`.
+    fn reads_any(&self, root: Id<'s>, vars: &[Var]) -> bool {
+        self.deep(root).any(|id| matches!(self[id], Node::Ref(var) | Node::Set(var, _) if vars.contains(&var)))
+    }
 }
 
 /// A map whose changes can be undone while logging is on.
@@ -530,7 +536,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let function = self.pop();
         let operands: Vec<Arg<'s, 'd>> = args.into_iter().map(Arg::Done).collect();
         self.at(site);
-        let found = self.local_funs.get(&var).copied().and_then(|fun| Some((fun, chosen(self.out, fun, count)?)));
+        let found = self.local_funs.get(&var).copied().and_then(|fun| Some((fun, self.out.chosen(fun, count)?)));
         let Some((fun, index)) = found else { return self.plain(function, operands, site, then) };
         let who = Who::Lambda(self.out[fun].id);
         if self.budget == 0 || self.trials.iter().any(|trial| trial.who == who) {
@@ -581,7 +587,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     fn expand(&mut self, inline: &Inline, operands: &[Arg<'s, 'd>], origin: Origin<'_, 'gc>, procedure: Option<Value<'gc>>, name: Option<Value<'gc>>, own: bool, site: u32) -> Option<Clause<'s>> {
         let mut placer = Placer::start(self.mc, &mut self.names.sites, inline, name, site, own).ok()?;
         let mut copy = templates::Copy { mc: self.mc, src: &mut *self.src, supply: &mut self.supply, names: &mut *self.names, imports: &mut *self.imports };
-        let clause = templates::expand(&mut copy, inline, operands.len(), origin, procedure, placer.as_mut(), site).ok()??;
+        let clause = copy.expand(inline, operands.len(), origin, procedure, placer.as_mut(), site).ok()??;
         self.at(site);
         self.prune(clause, operands);
         self.count_more(clause.body);
@@ -624,7 +630,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let mut todo = vec![clause.body];
         while let Some(id) = todo.pop() {
             while let Node::If(test, then, other) = self.src[id]
-                && let Some(holds) = decided(self.src, test, &known)
+                && let Some(holds) = self.src.decided_by(test, &known)
             {
                 let chosen = if holds {
                     then
@@ -656,7 +662,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
         }
         let rest_quiet = operands.iter().skip(count).all(|&operand| matches!(operand, Arg::Done(id) if self.copyable(id)));
-        let moved = !heavy.is_empty() && rest_quiet && linear(self.src, clause.body, &heavy);
+        let moved = !heavy.is_empty() && rest_quiet && self.src.is_linear(clause.body, &heavy);
         let mut operands = operands.into_iter();
         for index in 0..count {
             let param = self.src[clause.params][index];
@@ -774,7 +780,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// Adds the uses of the variables in the code at `root` in `src` to the counts.
     fn count_more(&mut self, root: Id<'s>) {
         let mut counts = std::mem::take(&mut self.counts);
-        count_uses(self.src, root, &mut counts, &mut self.kept_calls);
+        counts.count(self.src, root, &mut self.kept_calls);
         for (var, stats) in counts.uses.drain() {
             let entry = self.uses.or_default(var);
             entry.total += stats.total;

@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use ragwort_types::bytevector::AnyBytevector;
 use ragwort_types::external::ExternalRef;
 use ragwort_types::gc::{Charge, Gc, Mutation, OutOfMemory, ScratchVec, Value};
-use ragwort_types::num::{Nums, complex};
+use ragwort_types::num::{Complexes, Nums};
 use ragwort_types::pair::Pair;
 use ragwort_types::string::{self, Strings};
 use ragwort_types::table::{Entries, Table};
@@ -12,7 +12,7 @@ use ragwort_types::vector::EveryVector;
 
 use crate::Fault;
 use crate::objects::{self, BoxFields, StructFields};
-use crate::structs::{self, TypeFlags};
+use crate::structs::{Structs, TypeFlags};
 
 /// The number of value comparisons performed by `equal?` per unit of VM fuel consumed.
 pub const PER_FUEL: u64 = 1024;
@@ -27,149 +27,157 @@ const SLOW: u64 = 20;
 /// Memory allocation cost (in bytes) debited from the GC arena budget for each tracked compound value in [`Classes`].
 const CLASS_COST: usize = size_of::<(u64, usize, usize, u32)>() + 16;
 
-/// Implements Scheme `eqv?`: returns `true` if `left` and `right` are identical values/objects, or numbers with equal value and identical exactness.
-#[inline]
-pub fn eqv<'gc>(mc: &Mutation<'gc>, left: Value<'gc>, right: Value<'gc>) -> bool {
-    if left == right {
-        return true;
-    }
-    // Two distinct fixnum bit patterns represent distinct integers and cannot be `eqv?`.
-    if left.as_fixnum().is_some() && right.as_fixnum().is_some() {
-        return false;
-    }
-    let nums = Nums::new(mc);
-    match (nums.number(left), nums.number(right)) {
-        (Some(first), Some(second)) => complex::eqv(&nums, first, second),
-        _ => false,
-    }
-}
+/// The `eqv?` and `equal?` comparisons: `Equality(mc).eqv(left, right)`.
+#[derive(Clone, Copy)]
+pub struct Equality<'m, 'gc>(pub &'m Mutation<'gc>);
 
-/// Implements Scheme `equal?` structural comparison with cycle detection and bounded fuel consumption.
-///
-/// Returns `Ok((true, compared_count))` if `left` and `right` are:
-/// - Equivalent under [`eqv?`](eqv);
-/// - Strings with identical character sequences;
-/// - Bytevectors with identical byte sequences;
-/// - Pairs, vectors, or boxes whose contents are recursively `equal?` (ignoring vector mutability, per Racket semantics);
-/// - Struct instances of the same struct type whose fields are pairwise `equal?`, provided the type is not an identity type.
-/// - Tables with the same keys, in any order, whose values are pairwise `equal?`. Keys are compared as a table lookup compares them.
-/// - External references of the same kind that the kind's equality function reports as equal. See [`ragwort_types::external`].
-///
-/// Tracks fuel consumption (counting strings/bytevectors as 1 plus 1 per 8 characters or bytes)
-/// and raises [`Fault::OutOfFuel`] if comparison steps exceed `most`.
-pub fn equal<'gc>(mc: &Mutation<'gc>, left: Value<'gc>, right: Value<'gc>, most: u64) -> Result<(bool, u64), Fault> {
-    let strings = Strings::new(mc);
-    let (mut next, mut todo, mut phases) = (Some((left, right)), ScratchVec::new(mc), Phases::new(mc));
-    let mut compared = 0;
-    loop {
-        let (left, right) = match next.take().map(|(left, right)| Work::Values(left, right)).or_else(|| todo.pop()) {
-            None => return Ok((true, compared)),
-            Some(Work::Values(left, right)) => (left, right),
-            Some(Work::Items(first, second, index)) => {
-                if index + 1 < first.len(mc) {
-                    todo.push(Work::Items(first, second, index + 1))?;
-                }
-                (first.get(mc, index)?.ok_or(Fault::Malformed)?, second.get(mc, index)?.ok_or(Fault::Malformed)?)
-            }
-            Some(Work::Fields(first, second, index)) => {
-                let (xs, ys) = (first.items(mc), second.items(mc));
-                if index + 1 < xs.len() {
-                    todo.push(Work::Fields(first, second, index + 1))?;
-                }
-                (xs.get(index), ys.get(index))
-            }
-            Some(Work::Entries(mut entries, second)) => {
-                let Some((key, value)) = entries.next() else { continue };
-                todo.push(Work::Entries(entries, second))?;
-                // Finding a string key hashes and compares all its characters. A table with a stale index rebuilds it first, in time proportional to its entries.
-                if let Some(text) = strings.string(key) {
-                    compared = compared.saturating_add(string::len(&strings, text) as u64 / 8);
-                }
-                if second.is_stale(mc) {
-                    compared = compared.saturating_add(second.len(mc) as u64);
-                }
-                if compared > most {
-                    return Err(Fault::OutOfFuel);
-                }
-                // The two tables have the same number of entries. So they have the same keys if the second table has every key of the first.
-                let Some(other) = second.get(mc, key)? else { return Ok((false, compared)) };
-                (value, other)
-            }
-        };
-        compared += 1;
-        if compared > most {
-            return Err(Fault::OutOfFuel);
+impl<'gc> Equality<'_, 'gc> {
+    /// Implements Scheme `eqv?`: returns `true` if `left` and `right` are identical values/objects, or numbers with equal value and identical exactness.
+    #[inline]
+    pub fn eqv(self, left: Value<'gc>, right: Value<'gc>) -> bool {
+        let mc = self.0;
+        if left == right {
+            return true;
         }
-        if eqv(mc, left, right) {
-            continue;
+        // Two distinct fixnum bit patterns represent distinct integers and cannot be `eqv?`.
+        if left.as_fixnum().is_some() && right.as_fixnum().is_some() {
+            return false;
         }
-        if let (Some(first), Some(second)) = (strings.string(left), strings.string(right)) {
-            let (na, nb) = (string::len(&strings, first), string::len(&strings, second));
-            if na != nb {
-                return Ok((false, compared));
-            }
-            compared = compared.saturating_add(na as u64 / 8);
-            if compared > most {
-                return Err(Fault::OutOfFuel);
-            }
-            if !string::equal(&strings, first, second)? {
-                return Ok((false, compared));
-            }
-            continue;
-        }
-        if let (Some(first), Some(second)) = (AnyBytevector::of(left), AnyBytevector::of(right)) {
-            let (na, nb) = (first.len(mc), second.len(mc));
-            if na != nb {
-                return Ok((false, compared));
-            }
-            compared = compared.saturating_add(na as u64 / 8);
-            if compared > most {
-                return Err(Fault::OutOfFuel);
-            }
-            if !first.same_bytes(mc, second) {
-                return Ok((false, compared));
-            }
-            continue;
-        }
-        if let (Some(first), Some(second)) = (ExternalRef::of(left), ExternalRef::of(right)) {
-            if !first.same(mc, second) {
-                return Ok((false, compared));
-            }
-            continue;
-        }
-        let (Some(first), Some(second)) = (Compound::of(mc, left), Compound::of(mc, right)) else { return Ok((false, compared)) };
-        let same_shape = match (first, second) {
-            (Compound::Vector(first), Compound::Vector(second)) => first.len(mc) == second.len(mc),
-            (Compound::Pair(_), Compound::Pair(_)) | (Compound::Box(_), Compound::Box(_)) => true,
-            (Compound::Struct(first), Compound::Struct(second)) => first.kind(mc) == second.kind(mc),
-            (Compound::Table(first), Compound::Table(second)) => first.len(mc) == second.len(mc),
+        let nums = Nums::new(mc);
+        match (nums.number(left), nums.number(right)) {
+            (Some(first), Some(second)) => Complexes(&nums).eqv(first, second),
             _ => false,
-        };
-        if !same_shape {
-            return Ok((false, compared));
         }
-        if phases.seen(left, right)? {
-            continue;
-        }
-        match (first, second) {
-            (Compound::Pair(first), Compound::Pair(second)) => {
-                todo.push(Work::Values(first.tail(mc), second.tail(mc)))?;
-                next = Some((first.head(mc), second.head(mc)));
-            }
-            (Compound::Vector(first), Compound::Vector(second)) if !first.is_empty(mc) => todo.push(Work::Items(first, second, 0))?,
-            (Compound::Box(first), Compound::Box(second)) => next = Some((first.value(mc), second.value(mc))),
-            (Compound::Struct(first), Compound::Struct(second)) if !first.items(mc).is_empty() => todo.push(Work::Fields(first, second, 0))?,
-            (Compound::Table(first), Compound::Table(second)) if !first.is_empty(mc) => {
-                // An external table reads every entry from its host here, even if the comparison stops before it has used them all.
-                if first.is_external() {
-                    compared = compared.saturating_add(first.len(mc) as u64);
+    }
+
+    /// Implements Scheme `equal?` structural comparison with cycle detection and bounded fuel consumption.
+    ///
+    /// Returns `Ok((true, compared_count))` if `left` and `right` are:
+    /// - Equivalent under [`eqv?`](Self::eqv);
+    /// - Strings with identical character sequences;
+    /// - Bytevectors with identical byte sequences;
+    /// - Pairs, vectors, or boxes whose contents are recursively `equal?` (ignoring vector mutability, per Racket semantics);
+    /// - Struct instances of the same struct type whose fields are pairwise `equal?`, provided the type is not an identity type.
+    /// - Tables with the same keys, in any order, whose values are pairwise `equal?`. Keys are compared as a table lookup compares them.
+    /// - External references of the same kind that the kind's equality function reports as equal. See [`ragwort_types::external`].
+    ///
+    /// Tracks fuel consumption (counting strings/bytevectors as 1 plus 1 per 8 characters or bytes)
+    /// and raises [`Fault::OutOfFuel`] if comparison steps exceed `most`.
+    pub fn equal(self, left: Value<'gc>, right: Value<'gc>, most: u64) -> Result<(bool, u64), Fault> {
+        let mc = self.0;
+        let strings = Strings::new(mc);
+        let (mut next, mut todo, mut phases) = (Some((left, right)), ScratchVec::new(mc), Phases::new(mc));
+        let mut compared = 0;
+        loop {
+            let (left, right) = match next.take().map(|(left, right)| Work::Values(left, right)).or_else(|| todo.pop()) {
+                None => return Ok((true, compared)),
+                Some(Work::Values(left, right)) => (left, right),
+                Some(Work::Items(first, second, index)) => {
+                    if index + 1 < first.len(mc) {
+                        todo.push(Work::Items(first, second, index + 1))?;
+                    }
+                    (first.get(mc, index)?.ok_or(Fault::Malformed)?, second.get(mc, index)?.ok_or(Fault::Malformed)?)
+                }
+                Some(Work::Fields(first, second, index)) => {
+                    let (xs, ys) = (first.items(mc), second.items(mc));
+                    if index + 1 < xs.len() {
+                        todo.push(Work::Fields(first, second, index + 1))?;
+                    }
+                    (xs.get(index), ys.get(index))
+                }
+                Some(Work::Entries(mut entries, second)) => {
+                    let Some((key, value)) = entries.next() else { continue };
+                    todo.push(Work::Entries(entries, second))?;
+                    // Finding a string key hashes and compares all its characters. A table with a stale index rebuilds it first, in time proportional to its entries.
+                    if let Some(text) = strings.string(key) {
+                        compared = compared.saturating_add(string::len(&strings, text) as u64 / 8);
+                    }
+                    if second.is_stale(mc) {
+                        compared = compared.saturating_add(second.len(mc) as u64);
+                    }
                     if compared > most {
                         return Err(Fault::OutOfFuel);
                     }
+                    // The two tables have the same number of entries. So they have the same keys if the second table has every key of the first.
+                    let Some(other) = second.get(mc, key)? else { return Ok((false, compared)) };
+                    (value, other)
                 }
-                todo.push(Work::Entries(first.entries(mc)?, second))?;
+            };
+            compared += 1;
+            if compared > most {
+                return Err(Fault::OutOfFuel);
             }
-            _ => {}
+            if self.eqv(left, right) {
+                continue;
+            }
+            if let (Some(first), Some(second)) = (strings.string(left), strings.string(right)) {
+                let (na, nb) = (string::len(&strings, first), string::len(&strings, second));
+                if na != nb {
+                    return Ok((false, compared));
+                }
+                compared = compared.saturating_add(na as u64 / 8);
+                if compared > most {
+                    return Err(Fault::OutOfFuel);
+                }
+                if !string::equal(&strings, first, second)? {
+                    return Ok((false, compared));
+                }
+                continue;
+            }
+            if let (Some(first), Some(second)) = (AnyBytevector::of(left), AnyBytevector::of(right)) {
+                let (na, nb) = (first.len(mc), second.len(mc));
+                if na != nb {
+                    return Ok((false, compared));
+                }
+                compared = compared.saturating_add(na as u64 / 8);
+                if compared > most {
+                    return Err(Fault::OutOfFuel);
+                }
+                if !first.same_bytes(mc, second) {
+                    return Ok((false, compared));
+                }
+                continue;
+            }
+            if let (Some(first), Some(second)) = (ExternalRef::of(left), ExternalRef::of(right)) {
+                if !first.same(mc, second) {
+                    return Ok((false, compared));
+                }
+                continue;
+            }
+            let (Some(first), Some(second)) = (Compound::of(mc, left), Compound::of(mc, right)) else { return Ok((false, compared)) };
+            let same_shape = match (first, second) {
+                (Compound::Vector(first), Compound::Vector(second)) => first.len(mc) == second.len(mc),
+                (Compound::Pair(_), Compound::Pair(_)) | (Compound::Box(_), Compound::Box(_)) => true,
+                (Compound::Struct(first), Compound::Struct(second)) => first.kind(mc) == second.kind(mc),
+                (Compound::Table(first), Compound::Table(second)) => first.len(mc) == second.len(mc),
+                _ => false,
+            };
+            if !same_shape {
+                return Ok((false, compared));
+            }
+            if phases.seen(left, right)? {
+                continue;
+            }
+            match (first, second) {
+                (Compound::Pair(first), Compound::Pair(second)) => {
+                    todo.push(Work::Values(first.tail(mc), second.tail(mc)))?;
+                    next = Some((first.head(mc), second.head(mc)));
+                }
+                (Compound::Vector(first), Compound::Vector(second)) if !first.is_empty(mc) => todo.push(Work::Items(first, second, 0))?,
+                (Compound::Box(first), Compound::Box(second)) => next = Some((first.value(mc), second.value(mc))),
+                (Compound::Struct(first), Compound::Struct(second)) if !first.items(mc).is_empty() => todo.push(Work::Fields(first, second, 0))?,
+                (Compound::Table(first), Compound::Table(second)) if !first.is_empty(mc) => {
+                    // An external table reads every entry from its host here, even if the comparison stops before it has used them all.
+                    if first.is_external() {
+                        compared = compared.saturating_add(first.len(mc) as u64);
+                        if compared > most {
+                            return Err(Fault::OutOfFuel);
+                        }
+                    }
+                    todo.push(Work::Entries(first.entries(mc)?, second))?;
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -207,7 +215,7 @@ impl<'gc> Compound<'gc> {
         }
         // Struct instances belonging to an identity type compare `equal?` strictly by pointer identity (`eq?`).
         if let Some(made) = value.downcast::<objects::Struct>(mc) {
-            return if made.kind(mc).is_some_and(|kind| !structs::type_flags(mc, kind).contains(TypeFlags::IDENTITY)) {
+            return if made.kind(mc).is_some_and(|kind| !Structs(mc).type_flags(kind).contains(TypeFlags::IDENTITY)) {
                 Some(Compound::Struct(made))
             } else {
                 None

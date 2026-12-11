@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use ragwort_front::module::WarningKind;
 use ragwort_types::gc::Gc;
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_vm::structs;
+use ragwort_vm::structs::Structs;
 use ragwort_front::steps::{self, Step as Next};
 use ragwort_types::gc::Value;
 use ragwort_types::string::{self, Strings};
@@ -396,7 +396,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             Step::Is(Shape::Unit(of), temp) if temp.n == target.n => self.m.units[of].downcast::<Struct>(mc)?.kind(mc)?,
             _ => return None,
         };
-        structs::variant_of(mc, kind)
+        Structs(mc).variant_of(kind)
     }
 
     /// Checks enum exhaustiveness for `match` form `stx`, failing with [`ExpandErrorKind::MissingVariant`]
@@ -436,7 +436,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         let mc = self.ex.engine.mc;
         let mut missing = Vec::new();
         for (base, covered) in &enums {
-            for (position, variant) in structs::variants(mc, *base).into_iter().enumerate() {
+            for (position, variant) in Structs(mc).variants(*base).into_iter().enumerate() {
                 if !covered.contains(&position) {
                     let name = Symbol::of(variant.name(mc)).map(|name| string::chars(&Strings::new(mc), name.name(mc)).collect::<String>());
                     missing.push(format!("`{}`", name.unwrap_or_default()));
@@ -505,7 +505,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                     return Ok(Covering::Done(if fresh { Cover::All } else { Cover::Other }));
                 };
                 let kind = unit.downcast::<Struct>(mc).and_then(|made| made.kind(mc));
-                let Some((base, position)) = kind.and_then(|kind| structs::variant_of(mc, kind)) else { return Ok(Covering::Done(Cover::Other)) };
+                let Some((base, position)) = kind.and_then(|kind| Structs(mc).variant_of(kind)) else { return Ok(Covering::Done(Cover::Other)) };
                 return Ok(Covering::Done(Cover::Variants(base, vec![(position, true)])));
             }
             View::List(items, None) if !items.is_empty() => items,
@@ -524,11 +524,11 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         let Some(info) = self.ex.struct_info(items[0])? else { return Ok(Covering::Done(Cover::Other)) };
         let Some(kind) = info.kind.downcast::<StructType>(mc) else { return Ok(Covering::Done(Cover::Other)) };
         // `(Shape)` names the enum itself, and matches each of its variants.
-        let count = structs::variants(mc, kind).len();
+        let count = Structs(mc).variants(kind).len();
         if count > 0 {
             return Ok(Covering::Done(Cover::Variants(kind, (0..count).map(|position| (position, true)).collect())));
         }
-        let Some((base, position)) = structs::variant_of(mc, kind) else { return Ok(Covering::Done(Cover::Other)) };
+        let Some((base, position)) = Structs(mc).variant_of(kind) else { return Ok(Covering::Done(Cover::Other)) };
         let mut whole = true;
         for &arg in args {
             whole &= self.irrefutable(arg, seen)?;

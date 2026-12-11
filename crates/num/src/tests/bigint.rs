@@ -12,9 +12,9 @@ fn addition_subtraction_and_comparison() {
         let (x, y) = (rng.digits(12), rng.digits(12));
         let (x, y) = (Digits::new(&x), Digits::new(&y));
         let mut z = vec![7; x.len().max(y.len()) + 3];
-        add(RWDigits::new(&mut z), x, y);
+        RWDigits::new(&mut z).add(x, y);
         oracle.case("add", &[hex(x), hex(y)], hex(Digits::of_mut(&mut z)));
-        let order = compare(x, y);
+        let order = x.compare(y);
         oracle.case("cmp", &[hex(x), hex(y)], (order as i8).to_string());
         let (big, small) = if order == Ordering::Less {
             (y, x)
@@ -22,7 +22,7 @@ fn addition_subtraction_and_comparison() {
             (x, y)
         };
         let mut z = vec![7; big.len() + 2];
-        subtract(RWDigits::new(&mut z), big, small);
+        RWDigits::new(&mut z).subtract(big, small);
         oracle.case("sub", &[hex(big), hex(small)], hex(Digits::of_mut(&mut z)));
     }
     oracle.check();
@@ -36,10 +36,10 @@ fn signed_addition_and_subtraction() {
         let (x, y) = (Digits::new(&x), Digits::new(&y));
         let (xn, yn) = (rng.bool(), rng.bool());
         let mut z = vec![7; x.len().max(y.len()) + 1];
-        let negative = add_signed(RWDigits::new(&mut z), x, xn, y, yn);
+        let negative = RWDigits::new(&mut z).add_signed(x, xn, y, yn);
         assert!(!(negative && Digits::of_mut(&mut z).is_zero()), "negative zero");
         oracle.case("add", &[signed(x, xn), signed(y, yn)], signed(Digits::of_mut(&mut z), negative));
-        let negative = subtract_signed(RWDigits::new(&mut z), x, xn, y, yn);
+        let negative = RWDigits::new(&mut z).subtract_signed(x, xn, y, yn);
         assert!(!(negative && Digits::of_mut(&mut z).is_zero()), "negative zero");
         oracle.case("sub", &[signed(x, xn), signed(y, yn)], signed(Digits::of_mut(&mut z), negative));
     }
@@ -53,7 +53,7 @@ fn multiplication() {
         let (x, y) = (rng.digits(10), rng.digits(10));
         let (x, y) = (Digits::new(&x), Digits::new(&y));
         let mut z = vec![7; x.len() + y.len() + 1];
-        multiply(RWDigits::new(&mut z), x, y);
+        RWDigits::new(&mut z).multiply(x, y);
         oracle.case("mul", &[hex(x), hex(y)], hex(Digits::of_mut(&mut z)));
     }
     oracle.check();
@@ -70,13 +70,13 @@ fn division() {
             _ => {
                 let m = rng.nonzero(2);
                 let mut x = vec![0; y.len() + m.len()];
-                multiply(RWDigits::new(&mut x), Digits::new(&y), Digits::new(&m));
+                RWDigits::new(&mut x).multiply(Digits::new(&y), Digits::new(&m));
                 let x = Digits::of_mut(&mut x).normalize();
                 let mut s = vec![0; x.len() + 1];
                 if rng.bool() {
-                    add_one(RWDigits::new(&mut s), x);
+                    RWDigits::new(&mut s).add_one(x);
                 } else {
-                    subtract_one(RWDigits::new(&mut s), x);
+                    RWDigits::new(&mut s).subtract_one(x);
                 }
                 cells(&s)
             }
@@ -84,12 +84,12 @@ fn division() {
         let (x, y) = (Digits::new(&x).normalize(), Digits::new(&y));
         let mut q = vec![7; x.len().saturating_sub(y.len()) + 1];
         let mut r = vec![7; y.len()];
-        let mut scratch = vec![7; divide_scratch(x, y)];
-        divide(Some(RWDigits::new(&mut q)), Some(RWDigits::new(&mut r)), x, y, RWDigits::new(&mut scratch));
+        let mut scratch = vec![7; x.divide_scratch(y)];
+        x.divide(Some(RWDigits::new(&mut q)), Some(RWDigits::new(&mut r)), y, RWDigits::new(&mut scratch));
         let ours = format!("{} {}", hex(Digits::of_mut(&mut q)), hex(Digits::of_mut(&mut r)));
         oracle.case("divrem", &[hex(x), hex(y)], ours);
         let mut only_r = vec![7; y.len()];
-        divide(None, Some(RWDigits::new(&mut only_r)), x, y, RWDigits::new(&mut scratch));
+        x.divide(None, Some(RWDigits::new(&mut only_r)), y, RWDigits::new(&mut scratch));
         assert_eq!(only_r, r);
     }
     oracle.check();
@@ -104,12 +104,12 @@ fn shifts() {
         let shift = rng.below(300) as usize;
         let args = [hex(x), format!("{shift:x}")];
         let mut z = vec![7; x.len() + shift / DIGIT_BITS + 1];
-        left_shift(RWDigits::new(&mut z), x, shift);
+        RWDigits::new(&mut z).left_shift(x, shift);
         oracle.case("shl", &args, hex(Digits::of_mut(&mut z)));
         let mut z = vec![7; x.len()];
-        right_shift(RWDigits::new(&mut z), x, shift);
+        RWDigits::new(&mut z).right_shift(x, shift);
         oracle.case("shr", &args, hex(Digits::of_mut(&mut z)));
-        oracle.case("lost", &args, (shifts_out_ones(x, shift) as u8).to_string());
+        oracle.case("lost", &args, (x.shifts_out_ones(shift) as u8).to_string());
     }
     oracle.check();
 }
@@ -120,9 +120,9 @@ fn bitwise_operations_are_twos_complement() {
     type Len = fn(Digits<'_>, Digits<'_>) -> usize;
     type Case = (&'static str, [(Op, Len); 3], fn(bool, bool) -> bool);
     let ops: [Case; 3] = [
-        ("and", [(and_pos_pos, and_pos_pos_len), (and_pos_neg, and_pos_neg_len), (and_neg_neg, and_neg_neg_len)], |a, b| a && b),
-        ("or", [(or_pos_pos, or_pos_pos_len), (or_pos_neg, or_pos_neg_len), (or_neg_neg, or_neg_neg_len)], |a, b| a || b),
-        ("xor", [(xor_pos_pos, xor_pos_pos_len), (xor_pos_neg, xor_pos_neg_len), (xor_neg_neg, xor_neg_neg_len)], |a, b| a != b),
+        ("and", [(|z, x, y| z.and_pos_pos(x, y), |x, y| x.and_pos_pos_len(y)), (|z, x, y| z.and_pos_neg(x, y), |x, y| x.and_pos_neg_len(y)), (|z, x, y| z.and_neg_neg(x, y), |x, y| x.and_neg_neg_len(y))], |a, b| a && b),
+        ("or", [(|z, x, y| z.or_pos_pos(x, y), |x, y| x.or_pos_pos_len(y)), (|z, x, y| z.or_pos_neg(x, y), |x, y| x.or_pos_neg_len(y)), (|z, x, y| z.or_neg_neg(x, y), |x, y| x.or_neg_neg_len(y))], |a, b| a || b),
+        ("xor", [(|z, x, y| z.xor_pos_pos(x, y), |x, y| x.xor_pos_pos_len(y)), (|z, x, y| z.xor_pos_neg(x, y), |x, y| x.xor_pos_neg_len(y)), (|z, x, y| z.xor_neg_neg(x, y), |x, y| x.xor_neg_neg_len(y))], |a, b| a != b),
     ];
     let (mut rng, mut oracle) = (Rng(6), Oracle::default());
     for _ in 0..ROUNDS {
@@ -146,7 +146,7 @@ fn conversion_to_doubles_rounds_to_nearest_even() {
     let (mut rng, mut oracle) = (Rng(7), Oracle::default());
     fn case(oracle: &mut Oracle, x: &[Cell<Digit>]) {
         let x = Digits::new(x);
-        oracle.case("f64", &[hex(x)], format!("{:x}", to_f64(x).to_bits()));
+        oracle.case("f64", &[hex(x)], format!("{:x}", x.to_f64().to_bits()));
     }
     // Ties on either side of an even value, the largest finite `f64`, and values past it.
     let mut edges = vec![vec![(1 << 53) + 1], vec![(1 << 53) + 3], vec![(1 << 54) + 2], vec![0, (1 << 53) + 1]];
@@ -175,19 +175,19 @@ fn strings_in_every_radix() {
         let x = rng.digits(8);
         let x = Digits::new(&x);
         let radix = rng.below(35) as u32 + 2;
-        let mut out = vec![0u8; to_string_len(x, radix)];
+        let mut out = vec![0u8; x.to_string_len(radix)];
         let mut scratch = vec![0; x.len()];
-        let start = to_string(x, radix, RWDigits::new(&mut scratch), &mut out);
+        let start = x.to_string(radix, RWDigits::new(&mut scratch), &mut out);
         let text = std::str::from_utf8(&out[start..]).unwrap();
         oracle.case("radix", &[hex(x), format!("{radix:x}")], text.to_owned());
-        let mut back = vec![7; from_string_len(text.len(), radix)];
-        from_string(RWDigits::new(&mut back), text.as_bytes(), radix).unwrap();
+        let mut back = vec![7; RWDigits::from_string_len(text.len(), radix)];
+        RWDigits::from_string(RWDigits::new(&mut back), text.as_bytes(), radix).unwrap();
         assert_eq!(hex(Digits::of_mut(&mut back)), hex(x));
-        from_string(RWDigits::new(&mut back), text.to_uppercase().as_bytes(), radix).unwrap();
+        RWDigits::from_string(RWDigits::new(&mut back), text.to_uppercase().as_bytes(), radix).unwrap();
         assert_eq!(hex(Digits::of_mut(&mut back)), hex(x));
     }
     let mut z = vec![0; 4];
-    assert!(from_string(RWDigits::new(&mut z), b"12a", 10).is_none());
-    assert!(from_string(RWDigits::new(&mut z), b"102", 2).is_none());
+    assert!(RWDigits::from_string(RWDigits::new(&mut z), b"12a", 10).is_none());
+    assert!(RWDigits::from_string(RWDigits::new(&mut z), b"102", 2).is_none());
     oracle.check();
 }

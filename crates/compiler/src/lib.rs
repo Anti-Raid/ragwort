@@ -163,26 +163,26 @@ impl Backend for Compiler {
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
         let arena = Arena::new();
-        let (mut l5, mut snapshots) = to_l5(mc, &arena, form, names, unit, self.options)?;
+        let (mut l5, mut snapshots) = self.lower_to_l5(mc, &arena, form, names, unit)?;
         // Neither pass changes the jumps of a function, so they share its flow.
         let passes = self.options.passes;
         if passes.intersects(Passes::MERGE | Passes::LICM) {
             for function in &mut l5.functions {
                 if let Some(flow) = l5::Flow::of(function) {
                     if passes.contains(Passes::MERGE) {
-                        merge::merge(mc, function, &flow);
+                        function.merge(mc, &flow);
                     }
                     if passes.contains(Passes::LICM) {
-                        licm::hoist(function, &flow);
+                        function.hoist(&flow);
                     }
                 }
             }
         }
         #[cfg(debug_assertions)]
-        l5::check(&l5);
-        let emitted = emit::emit(mc, module, &l5, names, &mut snapshots)?;
+        l5.check();
+        let emitted = l5.emit(mc, module, names, &mut snapshots)?;
         #[cfg(any(test, feature = "verify"))]
-        verified(mc, &emitted.codes, unit)?;
+        Self::verified(mc, &emitted.codes, unit)?;
         let mut templates = Vec::with_capacity(snapshots.len());
         for snapshot in snapshots {
             templates.push(Made { slot: snapshot.slot, inline: snapshot.inline, whole: snapshot.whole });
@@ -191,125 +191,127 @@ impl Backend for Compiler {
     }
 }
 
-/// Checks the code of every function that a compile made. A problem is a bug of the compiler. See `ragwort_bytecode_verify`.
-#[cfg(any(test, feature = "verify"))]
-fn verified<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, ragwort_vm_core::objects::Bytecode>], unit: Option<&module::Unit<'_, 'gc>>) -> Result<(), CompileError> {
-    let groups = unit.map(module::Unit::groups);
-    ragwort_bytecode_verify::verify_all(mc, codes, groups).map_err(|rejected| CompileError::Unverified {
-        pc: u32::try_from(rejected.pc).unwrap_or(u32::MAX),
-        problem: rejected.problem.message(),
-        operand: rejected.problem.operand(),
-    })
-}
+impl Compiler {
+    /// Checks the code of every function that a compile made. A problem is a bug of the compiler. See `ragwort_bytecode_verify`.
+    #[cfg(any(test, feature = "verify"))]
+    fn verified<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, ragwort_vm_core::objects::Bytecode>], unit: Option<&module::Unit<'_, 'gc>>) -> Result<(), CompileError> {
+        let groups = unit.map(module::Unit::groups);
+        ragwort_bytecode_verify::verify_all(mc, codes, groups).map_err(|rejected| CompileError::Unverified {
+            pc: u32::try_from(rejected.pc).unwrap_or(u32::MAX),
+            problem: rejected.problem.message(),
+            operand: rejected.problem.operand(),
+        })
+    }
 
-/// Compiles AST expression `core` in the context of `module` through the micropass pipeline into a
-/// zero-argument [`Closure`](ragwort_vm_core::objects::Closure) ready for execution by `ragwort_vm::Machine::new`.
-pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &Core<'gc>) -> Result<Value<'gc>, CompileError> {
-    ragwort_front::compile(mc, module, core, &Compiler::DEFAULT)
-}
+    /// Compiles AST expression `core` in the context of `module` through the micropass pipeline into a
+    /// zero-argument [`Closure`](ragwort_vm_core::objects::Closure) ready for execution by `ragwort_vm::Machine::new`.
+    pub fn compile_core<'gc>(&self, mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &Core<'gc>) -> Result<Value<'gc>, CompileError> {
+        ragwort_front::compile(mc, module, core, self)
+    }
 
-/// Lowers `core` with the front crate and runs the passes up to `L5`, for the tests of the passes.
-#[cfg(test)]
-fn core_to_l5<'a, 'gc>(mc: &Mutation<'gc>, arena: &'a Arena, core: &Core<'gc>, names: &mut ir::Origins<'gc>) -> Result<l5::Program<'a, 'gc>, CompileError> {
-    ragwort_front::ir::l0::scope(|mut tree| {
-        let (root, supply, imports) = ragwort_front::lower_form(mc, &mut tree, core, names, None, None)?;
-        to_l5(mc, arena, Lowered { tree, root, supply, imports }, names, None, CompilerOptions::DEFAULT).map(|(program, _)| program)
-    })
-}
+    /// Lowers `core` with the front crate and runs the passes up to `L5`, for the tests of the passes.
+    #[cfg(test)]
+    fn core_to_l5<'a, 'gc>(mc: &Mutation<'gc>, arena: &'a Arena, core: &Core<'gc>, names: &mut ir::Origins<'gc>) -> Result<l5::Program<'a, 'gc>, CompileError> {
+        ragwort_front::ir::l0::scope(|mut tree| {
+            let (root, supply, imports) = ragwort_front::lower_form(mc, &mut tree, core, names, None, None)?;
+            Compiler::DEFAULT.lower_to_l5(mc, arena, Lowered { tree, root, supply, imports }, names, None).map(|(program, _)| program)
+        })
+    }
 
-/// Transforms the lowered form `form` through the copying, fixing, optimization, assignment conversion, and closure conversion
-/// passes to produce an L5 SSA program. Also returns the templates of the procedures that the form stores in the variables of
-/// [`Unit::templates`](module::Unit::templates), made from their finished `L2` code.
-fn to_l5<'a, 'gc>(
-    mc: &Mutation<'gc>,
-    arena: &'a Arena,
-    form: Lowered<'_, 'gc>,
-    names: &mut ir::Origins<'gc>,
-    unit: Option<&module::Unit<'_, 'gc>>,
-    options: CompilerOptions,
-) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
-    let Lowered { tree, root, supply, mut imports } = form;
-    // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
-    ir::l1::scope_sized(tree.sizes(), |mut l1| {
-        let root = ir::l1::copy(&tree, root, &mut l1)?;
-        drop(tree);
-        ir::l2::scope_sized(l1.sizes(), move |mut src| {
-            let (root, mut supply) = letrec::fix_letrec(mc, &l1, root, &mut src, supply);
-            split::split(&mut src, root, &mut supply, names);
-            drop(l1);
-            #[cfg(debug_assertions)]
-            src.check(root);
-            if !options.passes.contains(Passes::CP0) {
-                return after_cp0(mc, arena, src, root, supply, names, unit, options);
-            }
-            ir::l2::scope_sized(src.sizes(), move |mut l2| {
-                let (root, supply) = cp0::optimize(mc, &mut src, root, &mut l2, supply, names, unit, &mut imports, options);
-                drop(src);
-                after_cp0(mc, arena, l2, root, supply, names, unit, options)
+    /// Transforms the lowered form `form` through the copying, fixing, optimization, assignment conversion, and closure conversion
+    /// passes to produce an L5 SSA program. Also returns the templates of the procedures that the form stores in the variables of
+    /// [`Unit::templates`](module::Unit::templates), made from their finished `L2` code.
+    fn lower_to_l5<'a, 'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        arena: &'a Arena,
+        form: Lowered<'_, 'gc>,
+        names: &mut ir::Origins<'gc>,
+        unit: Option<&module::Unit<'_, 'gc>>,
+    ) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
+        let Lowered { tree, root, supply, mut imports } = form;
+        // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
+        ir::l1::scope_sized(tree.sizes(), |mut l1| {
+            let root = l1.copy(&tree, root)?;
+            drop(tree);
+            ir::l2::scope_sized(l1.sizes(), move |mut src| {
+                let (root, mut supply) = src.fix_letrec(mc, &l1, root, supply);
+                src.split(root, &mut supply, names);
+                drop(l1);
+                #[cfg(debug_assertions)]
+                src.check(root);
+                if !self.options.passes.contains(Passes::CP0) {
+                    return self.after_cp0(mc, arena, src, root, supply, names, unit);
+                }
+                ir::l2::scope_sized(src.sizes(), move |mut l2| {
+                    let (root, supply) = cp0::Cp0::optimize(mc, &mut src, root, &mut l2, supply, names, unit, &mut imports, self.options);
+                    drop(src);
+                    self.after_cp0(mc, arena, l2, root, supply, names, unit)
+                })
             })
         })
-    })
-}
+    }
 
-/// Runs the passes of [`to_l5`] that come after cp0 on `l2`.
-#[allow(clippy::too_many_arguments)]
-fn after_cp0<'a, 'id, 'gc>(
-    mc: &Mutation<'gc>,
-    arena: &'a Arena,
-    mut l2: ir::l2::L2<'id, 'gc>,
-    root: ir::l2::Id<'id>,
-    mut supply: ir::Supply,
-    names: &mut ir::Origins<'gc>,
-    unit: Option<&module::Unit<'_, 'gc>>,
-    options: CompilerOptions,
-) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
-    let passes = options.passes;
-    if passes.contains(Passes::ESCAPES) {
-        escapes::run(&mut l2, root, &mut supply);
-    }
-    if passes.contains(Passes::LOCALS) {
-        locals::replace(mc, &mut l2, root, &mut supply);
-    }
-    if passes.contains(Passes::PRUNE) {
-        letrec::prune(mc, &mut l2, root);
-    }
-    if passes.contains(Passes::TYPES) {
-        types::refine(&mut l2, root);
-    }
-    #[cfg(debug_assertions)]
-    l2.check(root);
-    let mut snapshots = Vec::new();
-    if let Some(unit) = unit {
-        for &slot in unit.templates() {
-            if let Some(fun) = template::stored(&l2, root, slot)
-                && let Some(snapshot) = template::snapshot(mc, &l2, fun, slot, names, unit)
-            {
-                snapshots.push(snapshot);
+    /// Runs the passes of [`Compiler::lower_to_l5`] that come after cp0 on `l2`.
+    #[allow(clippy::too_many_arguments)]
+    fn after_cp0<'a, 'id, 'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        arena: &'a Arena,
+        mut l2: ir::l2::L2<'id, 'gc>,
+        root: ir::l2::Id<'id>,
+        mut supply: ir::Supply,
+        names: &mut ir::Origins<'gc>,
+        unit: Option<&module::Unit<'_, 'gc>>,
+    ) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
+        let passes = self.options.passes;
+        if passes.contains(Passes::ESCAPES) {
+            l2.convert_escapes(root, &mut supply);
+        }
+        if passes.contains(Passes::LOCALS) {
+            l2.replace_structs(mc, root, &mut supply);
+        }
+        if passes.contains(Passes::PRUNE) {
+            l2.prune(mc, root);
+        }
+        if passes.contains(Passes::TYPES) {
+            l2.refine_types(root);
+        }
+        #[cfg(debug_assertions)]
+        l2.check(root);
+        let mut snapshots = Vec::new();
+        if let Some(unit) = unit {
+            for &slot in unit.templates() {
+                if let Some(fun) = l2.stored(root, slot)
+                    && let Some(snapshot) = template::Snapshot::make(mc, &l2, fun, slot, names, unit)
+                {
+                    snapshots.push(snapshot);
+                }
             }
         }
-    }
-    ir::l3::scope_sized(l2.sizes(), move |mut l3| {
-        let (root, assigned) = assign::lower(&mut l3, &l2, root);
-        drop(l2);
-        #[cfg(debug_assertions)]
-        l3.check(root);
-        if passes.contains(Passes::CONTIFY) {
-            contify::contify(&mut l3, root);
+        ir::l3::scope_sized(l2.sizes(), move |mut l3| {
+            let (root, assigned) = l3.lower(&l2, root);
+            drop(l2);
             #[cfg(debug_assertions)]
             l3.check(root);
-        }
-        assign::convert(&mut l3, root, &assigned, &mut supply);
-        #[cfg(debug_assertions)]
-        l3.check(root);
-        ir::l4::scope_sized(l3.sizes(), move |mut l4| {
-            let root = closure::closure_convert(&mut l4, &l3, root);
-            drop(l3);
-            if passes.contains(Passes::CASES) {
-                cases::find(mc, &mut l4, root);
+            if passes.contains(Passes::CONTIFY) {
+                l3.contify(root);
+                #[cfg(debug_assertions)]
+                l3.check(root);
             }
+            l3.box_assigned(root, &assigned, &mut supply);
             #[cfg(debug_assertions)]
-            l4.check(root);
-            Ok((l5::lower(arena, mc, &l4, root)?, snapshots))
+            l3.check(root);
+            ir::l4::scope_sized(l3.sizes(), move |mut l4| {
+                let root = l4.closure_convert(&l3, root);
+                drop(l3);
+                if passes.contains(Passes::CASES) {
+                    l4.find_cases(mc, root);
+                }
+                #[cfg(debug_assertions)]
+                l4.check(root);
+                Ok((l5::Program::lower(arena, mc, &l4, root)?, snapshots))
+            })
         })
-    })
+    }
 }

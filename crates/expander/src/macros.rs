@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use ragwort_compiler::compile;
+use ragwort_compiler::Compiler;
 use ragwort_front::{CompileError, Core};
 use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::pair::Pair;
@@ -47,7 +47,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
 
     /// Compiles and runs `core`, the expansion of `expr`, which is code of the form `at` that runs during expansion. Returns its value.
     pub fn run_core(&mut self, core: &Core<'gc>, expr: Stx, at: Stx) -> Result<Value<'gc>, ExpandError> {
-        let thunk = compile(self.mc, None, core).map_err(|error| match error {
+        let thunk = Compiler::DEFAULT.compile_core(self.mc, None, core).map_err(|error| match error {
             // The transformer refers to a variable of the surrounding code, which does not exist yet.
             CompileError::Unbound(_) | CompileError::UnknownSlot(_) | CompileError::Global { .. } => self.error(ExpandErrorKind::Phase, expr),
             CompileError::OutOfMemory => self.error(OutOfMemory, at),
@@ -139,6 +139,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     pub fn failed(&self, fault: Fault, at: Stx) -> ExpandError {
         match fault {
             Fault::OutOfMemory => self.error(OutOfMemory, at),
+            Fault::OutOfFuel => self.error(ExpandErrorKind::MacroOutOfFuel, at),
             _ => self.error(ExpandErrorKind::Transformer, at),
         }
     }

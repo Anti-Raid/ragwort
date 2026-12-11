@@ -38,14 +38,14 @@ mod tests;
 pub use error::{ErrorKind, ReadError};
 
 
-use ragwort_parser_scheme::{Bracket, LexError, Lexer, PieceEnd, Prefix, Token, number};
+use ragwort_parser_scheme::{Bracket, LexError, Lexer, PieceEnd, Prefix, Token};
 
 /// The name of the form that the reader writes for a dotted name: `a.b.c` reads as `(rg/dot a b c)`.
 pub const DOT: &str = "rg/dot";
 
 use ragwort_types::bytevector::Bytevectors;
 use ragwort_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
-use ragwort_types::num::Nums;
+use ragwort_types::num::{Complexes, Nums};
 use ragwort_types::pair::Pairs;
 use ragwort_types::string::{self, Strings};
 use ragwort_types::symbol::{Symbol, Symbols};
@@ -326,7 +326,7 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
     }
 
     fn number(&self, text: &str, start: usize) -> Result<Option<Value<'gc>>, ReadError> {
-        let number = number::parse(&self.nums, text).map_err(|error| ReadError::new(error, start, self.at))?;
+        let number = Complexes(&self.nums).parse(text).map_err(|error| ReadError::new(error, start, self.at))?;
         Ok(number.map(|parsed| parsed.value()))
     }
 

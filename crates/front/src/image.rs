@@ -55,13 +55,13 @@ pub enum ImageError {
 
 fn descs() -> Vec<&'static Desc> {
     let mut descs = image::descs();
-    descs.extend(ragwort_vm_core::image::descs());
+    descs.extend(ragwort_vm_core::objects::Vm::descs());
     descs
 }
 
 fn kinds() -> Vec<Kind> {
     let mut kinds = image::KINDS.to_vec();
-    kinds.extend(ragwort_vm_core::image::kinds());
+    kinds.extend(ragwort_vm_core::objects::Vm::kinds());
     kinds.push(INTERFACE);
     kinds
 }

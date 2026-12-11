@@ -3,11 +3,11 @@
 use std::fmt;
 
 use ragwort_types::gc::{self, ForeignRoot, Mutation, OutOfMemory};
-use ragwort_types::num::{Nums, int};
+use ragwort_types::num::{Ints, Nums};
 use ragwort_vm::kind::Kind;
 
 use crate::handle::{
-    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, String, StringBuffer, StringBuilder, StringCursor,
+    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder, StringCursor,
     Struct, StructType, Symbol, Syntax, Table, Vector, WeakRef,
 };
 
@@ -66,7 +66,7 @@ pub enum Value {
     /// A flonum.
     Float(f64),
     Char(char),
-    String(String),
+    String(RagwortString),
     Symbol(Symbol),
     Keyword(Keyword),
     /// A number that is neither a [`Value::Integer`] nor a [`Value::Float`]: a larger integer, a ratio or a complex number.
@@ -123,7 +123,7 @@ impl Value {
                 Some(character) => Self::Char(character),
                 None => Self::Other(Other::known(mc, value)?),
             },
-            Kind::String => Self::String(String::known(mc, value)?),
+            Kind::String => Self::String(RagwortString::known(mc, value)?),
             Kind::Symbol => Self::Symbol(Symbol::known(mc, value)?),
             Kind::Keyword => Self::Keyword(Keyword::known(mc, value)?),
             Kind::Bytevector => Self::Bytevector(Bytevector::known(mc, value)?),
@@ -161,7 +161,7 @@ impl Value {
         }
         let nums = Nums::new(mc);
         if let Some(integer) = nums.integer(value)
-            && let Some(small) = int::to_i64(&nums, integer)
+            && let Some(small) = Ints(&nums).to_i64(integer)
         {
             return Ok(Self::Integer(small));
         }
@@ -186,7 +186,7 @@ impl Value {
             Self::Integer(integer) => match gc::Value::fixnum(*integer) {
                 Some(value) => value,
                 // The only failure of making an integer is the lack of memory.
-                None => int::from_i64(&Nums::new(mc), *integer).map_err(|_| Error::OutOfMemory)?.value(),
+                None => Ints(&Nums::new(mc)).from_i64(*integer).map_err(|_| Error::OutOfMemory)?.value(),
             },
             Self::Float(float) => gc::Value::flonum(mc, *float)?,
             Self::Char(character) => gc::Value::char(*character),
@@ -270,7 +270,7 @@ from! {
     Integer(i64),
     Float(f64),
     Char(char),
-    String(String),
+    String(RagwortString),
     Symbol(Symbol),
     Keyword(Keyword),
     Number(Number),

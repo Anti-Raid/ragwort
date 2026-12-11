@@ -10,7 +10,7 @@ use std::rc::Rc;
 use ragwort_front::steps::{self, Step};
 use ragwort_front::{Core, Lambda, Prim, Var};
 use ragwort_types::gc::Value;
-use ragwort_vm_core::syntax_case;
+use ragwort_vm_core::syntax_case::SyntaxCase;
 use ragwort_vm_core::{CoreIntrinsic, Request};
 
 use crate::case::local;
@@ -148,7 +148,7 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         let (mut vars, mut items) = (Vec::new(), Vec::new());
         let mut shape = self.pattern(pattern, &literals, &mut vars, &mut items)?;
         shape.vars = u32::try_from(vars.len()).expect("fewer than 2^32 variables");
-        let pattern = Core::Quote(syntax_case::pattern(self.mc, shape, &items)?);
+        let pattern = Core::Quote(SyntaxCase(self.mc).pattern(shape, &items)?);
         let asked = Core::Intrinsic(Prim::Core(CoreIntrinsic::SyntaxMatch), vec![pattern, local(input)], None);
         let scope = self.tree.scopes.fresh()?;
         let ids = vars.iter().map(|&(id, _)| self.tree.with(id, scope, Op::Add)).collect::<Result<Vec<_>, _>>()?;

@@ -1,6 +1,6 @@
 //! Dispatch with one handler per instruction, for the `become` feature (nightly Rust).
 //!
-//! Each instruction kind has its own handler, an instance of [`handle`]. A handler runs its instruction and then tail-calls the
+//! Each instruction kind has its own handler, an instance of [`Table::handle`]. A handler runs its instruction and then tail-calls the
 //! handler of the next one, so every handler ends with its own indirect jump. The program counter and the instruction slice
 //! stay in argument registers between instructions. [`Run::go`] with a `match` loop has one shared jump, and keeps them in
 //! memory.
@@ -22,7 +22,7 @@ use crate::{Control, Fault, Op};
 type Handler = for<'r, 's, 'gc> fn(&'r mut Run<'s, 'gc>, &'gc [Op], usize, &'gc Op, &'static Table) -> Result<Infallible, Exit<'gc>>;
 
 /// The handler of each instruction kind, by [`Op::ordinal`]. A struct, as a type alias can't refer to itself through [`Handler`].
-struct Table([Handler; HANDLERS]);
+pub(super) struct Table([Handler; HANDLERS]);
 
 /// The number of handlers. It is fixed so the table can be written out, and must not be less than the number of instruction
 /// kinds.
@@ -32,7 +32,7 @@ const _: () = assert!(Op::VARIANTS <= HANDLERS);
 /// Writes out the table of handlers, one for each ordinal.
 macro_rules! handlers {
     ($($ordinal:literal)*) => {
-        Table([$(quick::<$ordinal>),*])
+        Table([$(Table::quick::<$ordinal>),*])
     };
 }
 
@@ -50,48 +50,50 @@ macro_rules! next {
     }};
 }
 
-/// Runs the instructions from the program counter of `run`.
-pub(super) fn start<'s, 'gc>(run: &mut Run<'s, 'gc>) -> Result<Infallible, Exit<'gc>> {
-    let (ops, pc) = (run.cx.ops, run.pc);
-    begin(run, ops, pc, &Op::ReturnReceived, &TABLE)
-}
-
-/// Starts the handlers at `pc`. It has a handler's signature, so it can tail-call one.
-fn begin<'s, 'gc>(run: &mut Run<'s, 'gc>, ops: &'gc [Op], pc: usize, _op: &'gc Op, table: &'static Table) -> Result<Infallible, Exit<'gc>> {
-    next!(run, ops, pc, table)
-}
-
-/// The handler of the instruction kind whose ordinal is `ORDINAL`: runs [`Step::quick`], or else [`handle`].
-///
-/// Testing the ordinal first lets the compiler keep only the code of that kind.
-fn quick<'s, 'gc, const ORDINAL: usize>(run: &mut Run<'s, 'gc>, ops: &'gc [Op], pc: usize, op: &'gc Op, table: &'static Table) -> Result<Infallible, Exit<'gc>> {
-    let mut next = pc;
-    if op.ordinal() == ORDINAL && op.quick(&mut run.cx, &mut next) {
-        next!(run, ops, next, table)
+impl Table {
+    /// Runs the instructions from the program counter of `run`.
+    pub(super) fn start<'s, 'gc>(run: &mut Run<'s, 'gc>) -> Result<Infallible, Exit<'gc>> {
+        let (ops, pc) = (run.cx.ops, run.pc);
+        Self::begin(run, ops, pc, &Op::ReturnReceived, &TABLE)
     }
-    become handle::<ORDINAL>(run, ops, pc, op, table)
-}
 
-/// Runs the instruction whose ordinal is `ORDINAL` with the shared [`Step::step`] code.
-// Inlined into `quick`, it would make `quick` save registers.
-#[inline(never)]
-fn handle<'s, 'gc, const ORDINAL: usize>(run: &mut Run<'s, 'gc>, ops: &'gc [Op], pc: usize, op: &'gc Op, table: &'static Table) -> Result<Infallible, Exit<'gc>> {
-    let op = *op;
-    if op.ordinal() != ORDINAL {
-        run.pc = pc;
-        return Err(Fault::Malformed.into());
+    /// Starts the handlers at `pc`. It has a handler's signature, so it can tail-call one.
+    fn begin<'s, 'gc>(run: &mut Run<'s, 'gc>, ops: &'gc [Op], pc: usize, _op: &'gc Op, table: &'static Table) -> Result<Infallible, Exit<'gc>> {
+        next!(run, ops, pc, table)
     }
-    let mut pc = pc;
-    let control = match op.step(&mut run.cx, &mut pc) {
-        Ok(Control::Next) => next!(run, ops, pc, table),
-        Ok(control) => control,
-        Err(fault) => {
-            run.pc = pc;
-            return Err(fault.into());
+
+    /// The handler of the instruction kind whose ordinal is `ORDINAL`: runs [`Step::quick`], or else [`Self::handle`].
+    ///
+    /// Testing the ordinal first lets the compiler keep only the code of that kind.
+    fn quick<'s, 'gc, const ORDINAL: usize>(run: &mut Run<'s, 'gc>, ops: &'gc [Op], pc: usize, op: &'gc Op, table: &'static Table) -> Result<Infallible, Exit<'gc>> {
+        let mut next = pc;
+        if op.ordinal() == ORDINAL && op.quick(&mut run.cx, &mut next) {
+            next!(run, ops, next, table)
         }
-    };
-    run.pc = pc;
-    run.control(control)?;
-    let (ops, pc) = (run.cx.ops, run.pc);
-    next!(run, ops, pc, table)
+        become Self::handle::<ORDINAL>(run, ops, pc, op, table)
+    }
+
+    /// Runs the instruction whose ordinal is `ORDINAL` with the shared [`Step::step`] code.
+    // Inlined into `quick`, it would make `quick` save registers.
+    #[inline(never)]
+    fn handle<'s, 'gc, const ORDINAL: usize>(run: &mut Run<'s, 'gc>, ops: &'gc [Op], pc: usize, op: &'gc Op, table: &'static Table) -> Result<Infallible, Exit<'gc>> {
+        let op = *op;
+        if op.ordinal() != ORDINAL {
+            run.pc = pc;
+            return Err(Fault::Malformed.into());
+        }
+        let mut pc = pc;
+        let control = match op.step(&mut run.cx, &mut pc) {
+            Ok(Control::Next) => next!(run, ops, pc, table),
+            Ok(control) => control,
+            Err(fault) => {
+                run.pc = pc;
+                return Err(fault.into());
+            }
+        };
+        run.pc = pc;
+        run.control(control)?;
+        let (ops, pc) = (run.cx.ops, run.pc);
+        next!(run, ops, pc, table)
+    }
 }

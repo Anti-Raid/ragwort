@@ -1,0 +1,24 @@
+[package]
+name = "ragwort"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ragwort-types = { path = "../../types", default-features = false }
+ragwort-vm = { path = "../../vm", default-features = false }
+ragwort-front = { path = "../../front", default-features = false }
+ragwort-modules-core = { path = "../../modules-core", default-features = false }
+ragwort-printer-scheme = { path = "../../scheme/printer", default-features = false }
+ragwort-static-types = { path = "../static-types", default-features = false }
+
+[dev-dependencies]
+# The tests check the bytecode of every compile.
+ragwort-compiler = { path = "../../compiler", default-features = false, features = ["verify"] }
+
+[features]
+default = ["mmap", "arena"]
+mmap = ["ragwort-types/mmap", "ragwort-vm/mmap", "ragwort-front/mmap", "ragwort-modules-core/mmap", "ragwort-printer-scheme/mmap", "ragwort-static-types/mmap"]
+arena = ["ragwort-front/arena", "ragwort-modules-core/arena"]
+
+[lints]
+workspace = true

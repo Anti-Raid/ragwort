@@ -27,12 +27,12 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use ragwort_parser_scheme::{ends_name, is_dotted, might_be_number, number, starts_numeric};
+use ragwort_parser_scheme::{ends_name, is_dotted, might_be_number, starts_numeric};
 use ragwort_types::Error;
 use ragwort_types::bytevector::Bytevectors;
 use ragwort_types::external::ExternalRef;
 use ragwort_types::gc::{Gc, Mutation, Value};
-use ragwort_types::num::{Nums, complex};
+use ragwort_types::num::{Complexes, Nums};
 use ragwort_types::pair::Pair;
 use ragwort_types::string::{self, StrError, Strings};
 use ragwort_types::symbol::{Keyword, Symbol};
@@ -40,10 +40,10 @@ use ragwort_types::syntax::{Abbreviation, Syntax, SyntaxKind};
 use ragwort_types::table::Table;
 use ragwort_types::vector::{EveryVector, ExternVector, Vector};
 use ragwort_vm::{Fault, Fuel, PrinterDef};
-use ragwort_vm::report::{Failure, Name, Operation, Raised, Report, decode, named, subject};
+use ragwort_vm::report::{Failure, Name, Operation, Raised, Report, Reports};
 use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_vm::structs::{self, TypeFlags};
+use ragwort_vm::structs::{Structs, TypeFlags};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -224,7 +224,7 @@ fn child<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, i: usize) -> Option<Value<'
     if let Some(made) = value.downcast::<Struct>(mc) {
         let fields = made.items(mc);
         let index = match made.kind(mc) {
-            Some(kind) => structs::public_field(mc, kind, i)?,
+            Some(kind) => Structs(mc).public_field(kind, i)?,
             None => i,
         };
         return if index < fields.len() {
@@ -391,7 +391,7 @@ impl<'gc> Printer<'_, 'gc> {
             self.condition(condition, work)?;
         } else if let Some(made) = value.downcast::<Struct>(mc)
             && let Some(kind) = made.kind(mc)
-            && structs::type_flags(mc, kind).contains(TypeFlags::VARIANT)
+            && Structs(mc).type_flags(kind).contains(TypeFlags::VARIANT)
         {
             // A variant is written as it is made: `(Some 1)`, or `None` without fields.
             if made.items(mc).is_empty() {
@@ -446,17 +446,17 @@ impl<'gc> Printer<'_, 'gc> {
             return Ok(());
         };
         // An operation that ran for its first value is called by that value's name, and the value is not listed.
-        let (name, irritants) = subject(mc, operation, condition.irritants(mc));
+        let (name, irritants) = Reports(mc).subject(operation, condition.irritants(mc));
         let message = condition.message(mc);
         if self.mode == Mode::Display
             && fault == Fault::Arity
             && message == Value::VOID
-            && let Raised::Arity { operation, procedure, expected, given } = decode(mc, Value::object(mc, condition))
+            && let Raised::Arity { operation, procedure, expected, given } = Reports(mc).decode(Value::object(mc, condition))
         {
             if let Some(name) = operation.and_then(Operation::name) {
                 self.out.push_str(name);
                 self.out.push_str(": ");
-            } else if let Some(name) = procedure.and_then(|proc| named(mc, proc)) {
+            } else if let Some(name) = procedure.and_then(|proc| Reports(mc).named(proc)) {
                 self.symbol(name, false)?;
                 self.out.push_str(": ");
             }
@@ -551,7 +551,7 @@ impl<'gc> Printer<'_, 'gc> {
         } else if let Some(external) = ExternalRef::of(value) {
             // An external reference is written as the name of its kind, which the host chose.
             write!(self.out, "#<{}>", external.name(mc))?;
-        } else if let Some(name) = ragwort_vm::report::procedure_name(mc, value) {
+        } else if let Some(name) = Reports(mc).procedure_name(value) {
             self.out.push_str("#<procedure ");
             self.symbol(name, false)?;
             self.out.push('>');
@@ -582,7 +582,7 @@ impl<'gc> Printer<'_, 'gc> {
     }
 
     fn number(&mut self, number: ragwort_types::num::Number<'gc>) -> Result<(), PrintError> {
-        self.out.push_str(&complex::to_string(&self.nums, number, 10)?);
+        self.out.push_str(&Complexes(&self.nums).to_string(number, 10)?);
         Ok(())
     }
 
@@ -605,7 +605,7 @@ impl<'gc> Printer<'_, 'gc> {
             || name.chars().any(|character| character.is_control() || character.is_whitespace())
             || starts_numeric(name)
             || is_dotted(name) && !might_be_number(name)
-            || might_be_number(name) && number::parse(&self.nums, name).map_or(true, |parsed| parsed.is_some())
+            || might_be_number(name) && Complexes(&self.nums).parse(name).map_or(true, |parsed| parsed.is_some())
     }
 
     fn write_string(&mut self, text: ragwort_types::string::Str<'gc>, quote: char) {

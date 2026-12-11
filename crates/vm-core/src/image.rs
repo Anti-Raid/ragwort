@@ -1,7 +1,7 @@
 //! Defines the metadata and registries required to serialize and deserialize VM objects in heap images (see [`ragwort_types::gc::image`]).
 //!
-//! - [`descs`]: Garbage collector descriptors for all VM object types.
-//! - [`kinds`]: Registrations for frozen value types embedded within VM objects (such as compiled instruction buffers).
+//! - [`Vm::descs`]: Garbage collector descriptors for all VM object types.
+//! - [`Vm::kinds`]: Registrations for frozen value types embedded within VM objects (such as compiled instruction buffers).
 //! - [`Registry`]: the printers and intrinsic groups that code in a loaded image refers to. An image names each by its name, and
 //!   the loader finds it again in the registry.
 
@@ -118,22 +118,24 @@ impl Wire for &'static PrinterDef {
     }
 }
 
-/// Returns the slice of garbage collector descriptors ([`Desc`]) for all VM object types.
-pub fn descs() -> &'static [&'static Desc] {
-    Vm::DESCS
-}
+impl Vm<'_> {
+    /// Returns the slice of garbage collector descriptors ([`Desc`]) for all VM object types.
+    pub fn descs() -> &'static [&'static Desc] {
+        Vm::DESCS
+    }
 
-/// Returns the list of [`Kind`] registrations for all frozen value types stored inside VM objects, excluding the module interface (which is defined by the compiler).
-pub fn kinds() -> Vec<Kind> {
-    vec![
-        Kind::of::<Box<[Op]>>(),
-        Kind::of::<Box<[Capture]>>(),
-        Kind::of::<Box<[GuardRange]>>(),
-        Kind::of::<Clauses>(),
-        Kind::of::<&'static PrinterDef>(),
-        Kind::of::<Failure>(),
-        Kind::of::<Table>(),
-        Kind::of::<Box<PatternShape>>(),
-        Kind::of::<Box<TemplateShape>>(),
-    ]
+    /// Returns the list of [`Kind`] registrations for all frozen value types stored inside VM objects, excluding the module interface (which is defined by the compiler).
+    pub fn kinds() -> Vec<Kind> {
+        vec![
+            Kind::of::<Box<[Op]>>(),
+            Kind::of::<Box<[Capture]>>(),
+            Kind::of::<Box<[GuardRange]>>(),
+            Kind::of::<Clauses>(),
+            Kind::of::<&'static PrinterDef>(),
+            Kind::of::<Failure>(),
+            Kind::of::<Table>(),
+            Kind::of::<Box<PatternShape>>(),
+            Kind::of::<Box<TemplateShape>>(),
+        ]
+    }
 }

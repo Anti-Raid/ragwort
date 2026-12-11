@@ -7,7 +7,7 @@
 //! - `(string-interpolate printer part ...)` joins the parts into one string. A part that is a string is used as it is. The printer writes
 //!   any other part as text.
 //! - Code compiled without a printer, such as a library that belongs to no language, passes `#f`. It then uses the arena's printer, which
-//!   the embedder sets with [`set_arena`]. Without that, every part must be a string.
+//!   the embedder sets with [`Printers::set_arena`]. Without that, every part must be a string.
 //! - The printed text is limited. Its limit is the smallest of the longest string, the room left in the arena's budget, and the text that
 //!   the remaining fuel pays for. Text past the limit fails with out of fuel, out of memory or too long, after whichever limit it hit. The VM
 //!   charges fuel for the bytes printed. So a printer is safe even if it charges nothing itself.
@@ -31,24 +31,35 @@ pub struct PrinterDef {
     pub display: DisplayFn,
 }
 
-/// Returns a new [`Printer`] object for `printer`. Code holds it as a constant.
-pub fn new<'gc>(mc: &Mutation<'gc>, printer: &'static PrinterDef) -> Result<Value<'gc>, ragwort_types::gc::OutOfMemory> {
-    Ok(Value::object(mc, Printer::new(mc, mc.frozen(printer)?)?))
+/// Printer objects and the arena printer: `Printers(mc).of(value)`.
+#[derive(Clone, Copy)]
+pub struct Printers<'m, 'gc>(pub &'m Mutation<'gc>);
+
+impl<'gc> Printers<'_, 'gc> {
+    /// Returns a new [`Printer`] object for `printer`. Code holds it as a constant.
+    pub fn make(self, printer: &'static PrinterDef) -> Result<Value<'gc>, ragwort_types::gc::OutOfMemory> {
+        let mc = self.0;
+        Ok(Value::object(mc, Printer::new(mc, mc.frozen(printer)?)?))
+    }
+
+    /// Sets the arena's printer. Code compiled without a printer of its own writes values with it.
+    pub fn set_arena(self, printer: &'static PrinterDef) -> Result<(), ragwort_types::gc::OutOfMemory> {
+        let mc = self.0;
+        mc.set_printer(self.make(printer)?);
+        Ok(())
+    }
+
+    /// Returns the arena's printer, if the embedder set one with [`Printers::set_arena`].
+    pub fn of_arena(self) -> Option<&'static PrinterDef> {
+        let mc = self.0;
+        self.of(mc.printer())
+    }
+
+    /// Returns the printer that `value` holds, if `value` is a [`Printer`] object.
+    pub fn of(self, value: Value<'gc>) -> Option<&'static PrinterDef> {
+        let mc = self.0;
+        let printer: Gc<'gc, Printer> = value.downcast(mc)?;
+        printer.printer(mc).copied()
+    }
 }
 
-/// Sets the arena's printer. Code compiled without a printer of its own writes values with it.
-pub fn set_arena<'gc>(mc: &Mutation<'gc>, printer: &'static PrinterDef) -> Result<(), ragwort_types::gc::OutOfMemory> {
-    mc.set_printer(new(mc, printer)?);
-    Ok(())
-}
-
-/// Returns the arena's printer, if the embedder set one with [`set_arena`].
-pub fn of_arena<'gc>(mc: &Mutation<'gc>) -> Option<&'static PrinterDef> {
-    of(mc, mc.printer())
-}
-
-/// Returns the printer that `value` holds, if `value` is a [`Printer`] object.
-pub fn of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<&'static PrinterDef> {
-    let printer: Gc<'gc, Printer> = value.downcast(mc)?;
-    printer.printer(mc).copied()
-}

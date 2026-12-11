@@ -3,7 +3,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use ragwort_num::{Host as NumHost, int};
+use ragwort_num::{Host as NumHost, Ints};
 use ragwort_string::{Host, char_at, concat, display, equal, find, from_str, hash, len, split};
 
 /// Keeps the best time of each benchmark. The runs of the benchmarks are interleaved, and noise only adds time.
@@ -107,9 +107,9 @@ pub fn find_short<H: Host>(h: &H, n: usize) -> usize {
 #[inline(never)]
 pub fn big_muls<H: NumHost>(h: &H, n: usize) {
     let digits = b"123456789012345678901234567890123456789012345678901234567890123456789012";
-    let x = int::parse(h, digits, 10, false).ok().expect("alloc").expect("parse");
+    let x = Ints(h).parse(digits, 10, false).ok().expect("alloc").expect("parse");
     for _ in 0..n {
-        black_box(int::mul(h, black_box(x), black_box(x)).ok().expect("mul"));
+        black_box(Ints(h).mul(black_box(x), black_box(x)).ok().expect("mul"));
     }
 }
 
@@ -119,8 +119,8 @@ pub fn big_round_trips<H: NumHost>(h: &H, n: usize) -> usize {
     let mut total = 0;
     for i in 0..n {
         let text = format!("{}{:020}", 98765432109876543210u128, i);
-        let x = int::parse(h, text.as_bytes(), 10, false).ok().expect("alloc").expect("parse");
-        total += int::to_string(h, x, 10).ok().expect("print").len();
+        let x = Ints(h).parse(text.as_bytes(), 10, false).ok().expect("alloc").expect("parse");
+        total += Ints(h).to_string(x, 10).ok().expect("print").len();
     }
     total
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::gc::table::{Strong, Table, TableHead};
 use crate::gc::{Arena, HostRef, Phase, objects};
-use crate::num::{Nums, int};
+use crate::num::{Ints, Nums};
 use crate::pair::{Pair, Pairs};
 use crate::string::{self, Str};
 use crate::syntax::{Syntax, SyntaxSession, SyntaxSpan};
@@ -31,7 +31,7 @@ fn sample<'gc>(mc: &Mutation<'gc>) -> Value<'gc> {
     let name = symbols.intern_str(&strings, "a-name").unwrap();
     let keyword = symbols.keyword(mc, name).unwrap().value(mc);
     let long = string::from_str(&strings, &"a string too long to be a word. ".repeat(4)).unwrap().value();
-    let big = int::expt(&nums, nums.integer(fix(2)).unwrap(), 100).unwrap().value();
+    let big = Ints(&nums).expt(nums.integer(fix(2)).unwrap(), 100).unwrap().value();
     let float = Value::flonum(mc, 1e300).unwrap();
     let shared = pairs.cons(fix(1), fix(2)).unwrap().value(mc);
     let vector = vectors.from_slice(&[shared, shared, Value::NULL]).unwrap();
@@ -72,8 +72,8 @@ fn what_is_saved_is_there_when_loaded() {
         assert_eq!(items[0], name.value(mc));
         assert_eq!(items[1], symbols.keyword(mc, name).unwrap().value(mc));
         assert_eq!(text(mc, items[2]), "a string too long to be a word. ".repeat(4));
-        let big = int::expt(&nums, nums.integer(fix(2)).unwrap(), 100).unwrap();
-        assert_eq!(int::compare(&nums, nums.integer(items[3]).unwrap(), big), std::cmp::Ordering::Equal);
+        let big = Ints(&nums).expt(nums.integer(fix(2)).unwrap(), 100).unwrap();
+        assert_eq!(Ints(&nums).compare(nums.integer(items[3]).unwrap(), big), std::cmp::Ordering::Equal);
         assert_eq!(items[4].as_flonum(mc), Some(1e300));
         // A shared object is still shared, and an object that referred to itself still does.
         let vector = vectors.vector(items[5]).unwrap();

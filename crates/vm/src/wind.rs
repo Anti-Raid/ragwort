@@ -18,8 +18,9 @@ use crate::passed::Passed;
 use crate::machine::{Outer, Step, Then};
 use crate::report::Failure;
 use crate::objects::{Condition, Bytecode, Continuation, ContinuationFields, FramesFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
-use crate::prompts::{self, Part, Wind, default_tag};
-use crate::segments::{Catcher, Cut, catcher_in};
+use crate::prompts::{self, Delimited, Part, Wind};
+use crate::segments::{Catcher, Chains, Cut};
+use crate::coroutine::Coroutine;
 
 pub(crate) use ragwort_vm_state::wind::Kind;
 
@@ -49,7 +50,7 @@ impl<'gc> Outer<'_, 'gc> {
                     todo = cell.tail(mc);
                     // An entry that is not a pair is a prompt list: the thunks inside its first prompt have run. See `winds_todo`.
                     let Some(wind) = Pair::of(cell.head(mc)) else {
-                        prompts::leave(mc, task, cell.head(mc))?;
+                        Delimited(mc).leave(task, cell.head(mc))?;
                         continue;
                     };
                     self.push(Kind::Winds, todo, second)?;
@@ -78,9 +79,9 @@ impl<'gc> Outer<'_, 'gc> {
             Kind::Reply => self.go_on(first, second)?,
             Kind::Abandoned => Then::Abandoned,
             Kind::Closed => {
-                let (to, renew) = (coroutine::of(mc, task.resumer(mc)).ok_or(Fault::Malformed)?, task.body(mc));
+                let (to, renew) = (Coroutine::task_of(mc, task.resumer(mc)).ok_or(Fault::Malformed)?, task.body(mc));
                 self.end(task, coroutine::DEAD, to)?;
-                crate::switch::closed(mc, task, renew)
+                Self::closed(mc, task, renew)
             }
         })
     }
@@ -120,13 +121,13 @@ impl<'gc> Outer<'_, 'gc> {
         }
         let todo = if found.part == 0 {
             // No prompt is left, so the winders are one part.
-            let all = [Part { winds: prompts::winds_to(mc, task, found.winders)?, prompt: Value::NULL }];
-            self.fuel.spend(walked(&all))?;
-            winds_todo(mc, &all, &[])?
+            let all = [Part { winds: Delimited(mc).winds_to(task, found.winders)?, prompt: Value::NULL }];
+            self.fuel.spend(Self::walked(&all))?;
+            Self::winds_todo(mc, &all, &[])?
         } else {
-            let parts = prompts::winds_above(mc, task, found.part, found.winders)?;
-            self.fuel.spend(walked(&parts))?;
-            winds_todo(mc, &parts, &[])?
+            let parts = Delimited(mc).winds_above(task, found.part, found.winders)?;
+            self.fuel.spend(Self::walked(&parts))?;
+            Self::winds_todo(mc, &parts, &[])?
         };
         if todo == Value::NULL {
             return self.catch(found, obj);
@@ -148,10 +149,10 @@ impl<'gc> Outer<'_, 'gc> {
     fn search(&self, work: &mut u64) -> Result<Option<Found<'gc>>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         let (mut chain, mut under, mut winders) = (task.chain(mc), task.prompts(mc), task.winders(mc));
-        let mut prompts = prompts::each(mc, task.prompts(mc));
+        let mut prompts = Delimited(mc).each(task.prompts(mc));
         let mut part = 0;
         loop {
-            if let Some((catcher, cut)) = catcher_in(mc, chain, winders, work)? {
+            if let Some((catcher, cut)) = Chains(mc).catcher_in(chain, winders, work)? {
                 // A guard whose body makes no calls cannot alter winders, so use the current part's winders.
                 let winders = match catcher {
                     Catcher::Frame { winders: Some(saved), .. } => saved,
@@ -185,7 +186,7 @@ impl<'gc> Outer<'_, 'gc> {
             return Err(Fault::Malformed);
         }
         task.set_prompts(mc, under);
-        prompts::install(mc, task, chain, marks, winders);
+        Delimited(mc).install(task, chain, marks, winders);
         let Catcher::Frame { .. } = catcher;
         Ok(Then::Return(obj))
     }
@@ -194,9 +195,9 @@ impl<'gc> Outer<'_, 'gc> {
     /// [`Then::Uncaught`].
     pub(crate) fn unwind_all(&mut self, obj: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let parts = prompts::winds_by_part(mc, self.task(), None)?;
-        self.fuel.spend(walked(&parts))?;
-        let todo = winds_todo(mc, &parts, &[])?;
+        let parts = Delimited(mc).winds_by_part(self.task(), None)?;
+        self.fuel.spend(Self::walked(&parts))?;
+        let todo = Self::winds_todo(mc, &parts, &[])?;
         self.unwind(todo, Kind::Uncaught, obj, Value::VOID)
     }
 
@@ -205,9 +206,9 @@ impl<'gc> Outer<'_, 'gc> {
     /// Uncaught raises from `after` thunks unwind remaining winders, fail the coroutine, and propagate to the closer.
     pub(crate) fn unwind_closing(&mut self) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let parts = prompts::winds_by_part(mc, self.task(), None)?;
-        self.fuel.spend(walked(&parts))?;
-        let todo = winds_todo(mc, &parts, &[])?;
+        let parts = Delimited(mc).winds_by_part(self.task(), None)?;
+        self.fuel.spend(Self::walked(&parts))?;
+        let todo = Self::winds_todo(mc, &parts, &[])?;
         self.unwind(todo, Kind::Closed, Value::VOID, Value::VOID)
     }
 
@@ -219,16 +220,16 @@ impl<'gc> Outer<'_, 'gc> {
         let (mc, task) = (self.mc(), self.task());
         // The prompts are dropped below, so the winders are one part. The walk is charged only if the host asked for it: a
         // cleanup should not fail for fuel by default, and a task is abandoned once.
-        let all = Part { winds: prompts::winds(mc, task, None)?, prompt: Value::NULL };
+        let all = Part { winds: Delimited(mc).winds(task, None)?, prompt: Value::NULL };
         if self.charge_cleanup {
-            self.fuel.spend(walked(std::slice::from_ref(&all)))?;
+            self.fuel.spend(Self::walked(std::slice::from_ref(&all)))?;
         }
-        let todo = winds_todo(mc, &[all], &[])?;
+        let todo = Self::winds_todo(mc, &[all], &[])?;
         task.set_park_base(mc, 0);
-        prompts::empty(mc, task);
+        Delimited(mc).empty(task);
         task.set_prompts(mc, Value::NULL);
         self.segments.stack.set_top(self.segments.stack.base());
-        coroutine::abandon(mc, task);
+        Coroutine(task).abandon(mc);
         self.tailed = false;
         let then = self.unwind(todo, Kind::Abandoned, Value::VOID, Value::VOID)?;
         self.then(then)
@@ -238,7 +239,7 @@ impl<'gc> Outer<'_, 'gc> {
     /// or terminates the machine with a condition for the triggering fault at the root task.
     pub(crate) fn abandoned(&mut self) -> Step<'gc> {
         let (mc, task) = (self.mc(), self.task());
-        let Some(to) = coroutine::of(mc, task.resumer(mc)) else {
+        let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else {
             // No fault stopped the run: the host closed a chain of tasks that waited for it. See `Outer::enter_waiting`.
             let Some(fault) = self.abandoning else {
                 self.regs.acc = Value::VOID;
@@ -264,8 +265,8 @@ impl<'gc> Outer<'_, 'gc> {
     /// saved only if winders must run on top of them, or if the abort fails and needs a traceback.
     pub(crate) fn abort(&mut self, tag: Value<'gc>, args: Passed<'gc>, base: u8, tail: bool) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        let todo = match prompts::tag_of(mc, tag).and_then(|tag| prompts::winds_by_part(mc, self.task(), Some(tag))) {
-            Ok(parts) => self.fuel.spend(walked(&parts)).and_then(|()| winds_todo(mc, &parts, &[])),
+        let todo = match Delimited(mc).tag_of(tag).and_then(|tag| Delimited(mc).winds_by_part(self.task(), Some(tag))) {
+            Ok(parts) => self.fuel.spend(Self::walked(&parts)).and_then(|()| Self::winds_todo(mc, &parts, &[])),
             Err(fault) => Err(fault),
         };
         match todo {
@@ -283,7 +284,7 @@ impl<'gc> Outer<'_, 'gc> {
 
     fn abort_now(&mut self, tag: Value<'gc>, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        Ok(match prompts::abort(mc, self.task(), tag)? {
+        Ok(match Delimited(mc).abort(self.task(), tag)? {
             // `call/ec` prompts have no handler and return the aborted values directly.
             Some(Value::FALSE) => args.returned(mc)?,
             Some(handler) => Then::Call(handler, args),
@@ -300,21 +301,21 @@ impl<'gc> Outer<'_, 'gc> {
     pub(crate) fn go_to(&mut self, continuation: Gc<'gc, Continuation>, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
         if continuation.kind(mc) == prompts::EXIT {
-            let tag = prompts::exit_tag(mc, self.task(), continuation)?;
-            let parts = prompts::winds_by_part(mc, self.task(), Some(tag))?;
-            self.fuel.spend(walked(&parts))?;
-            let todo = winds_todo(mc, &parts, &[])?;
+            let tag = Delimited(mc).exit_tag(self.task(), continuation)?;
+            let parts = Delimited(mc).winds_by_part(self.task(), Some(tag))?;
+            self.fuel.spend(Self::walked(&parts))?;
+            let todo = Self::winds_todo(mc, &parts, &[])?;
             if todo == Value::NULL {
                 return self.abort_now(tag, args);
             }
             return self.unwind(todo, Kind::Abort, tag, args.to_list(mc)?);
         }
-        prompts::use_once(mc, continuation)?;
-        let to = prompts::winds_of(mc, continuation)?;
+        Delimited(mc).use_once(continuation)?;
+        let to = Delimited(mc).winds_of(continuation)?;
         self.fuel.spend(to.len() as u64)?;
-        let (todo, kind) = if prompts::is_escape(continuation.kind(mc)) {
-            let mut from = prompts::winds_by_part(mc, self.task(), Some(default_tag()))?;
-            self.fuel.spend(walked(&from))?;
+        let (todo, kind) = if Delimited::is_escape(continuation.kind(mc)) {
+            let mut from = Delimited(mc).winds_by_part(self.task(), Some(Delimited::default_tag()))?;
+            self.fuel.spend(Self::walked(&from))?;
             let left = from.iter().rev().flat_map(|part| part.winds.iter().rev());
             let same = left.zip(to.iter().rev()).take_while(|(left, right)| left.0 == right.0).count();
             // The outermost `same` winders are in both continuations, so they are not left.
@@ -324,9 +325,9 @@ impl<'gc> Outer<'_, 'gc> {
                 part.winds.truncate(part.winds.len() - cut);
                 shared -= cut;
             }
-            (winds_todo(mc, &from, &to[..to.len() - same])?, Kind::Escape)
+            (Self::winds_todo(mc, &from, &to[..to.len() - same])?, Kind::Escape)
         } else {
-            (winds_todo(mc, &[], &to)?, Kind::ComposeContinuation)
+            (Self::winds_todo(mc, &[], &to)?, Kind::ComposeContinuation)
         };
         if todo == Value::NULL {
             return self.go_now(Value::object(mc, continuation), kind == Kind::Escape, args);
@@ -339,10 +340,47 @@ impl<'gc> Outer<'_, 'gc> {
     fn go_now(&mut self, continuation: Value<'gc>, escape: bool, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         if escape {
-            prompts::clear_to_default(mc, task)?;
+            Delimited(mc).clear_to_default(task)?;
         }
-        prompts::compose_continuation(mc, task, continuation.downcast::<Continuation>(mc).ok_or(Fault::Malformed)?)?;
+        Delimited(mc).compose_continuation(task, continuation.downcast::<Continuation>(mc).ok_or(Fault::Malformed)?)?;
         args.returned(mc)
+    }
+
+    /// Returns the fuel for the walk that gathered `parts`: one unit for each part and each winder.
+    ///
+    /// An `after` thunk that raises makes the next unwind walk the winders that are left again. So the walk is charged, and not
+    /// only the thunks that run.
+    fn walked(parts: &[Part<'_>]) -> u64 {
+        let mut steps = parts.len() as u64;
+        for part in parts {
+            steps += part.winds.len() as u64;
+        }
+        steps
+    }
+
+    /// Builds a list of `(thunk . winders)` pairs containing the `after` thunks of `leaving` winders
+    /// (innermost first), followed by the `before` thunks of `entering` winders (outermost first).
+    ///
+    /// `leaving` is in parts, one for each prompt segment. The prompt list of a part follows its pairs when a later part has
+    /// winders: the unwind leaves that prompt there. So the thunks of a part run outside the prompts that are left already,
+    /// and a raise in one of them does not run the thunks inside those prompts again.
+    fn winds_todo(mc: &ragwort_types::gc::Mutation<'gc>, leaving: &[Part<'gc>], entering: &[Wind<'gc>]) -> Result<Value<'gc>, Fault> {
+        let pairs = Pairs::new(mc);
+        let mut todo = Value::NULL;
+        for &(winder, outside) in entering {
+            todo = pairs.cons(pairs.cons(winder.before(mc), outside)?.value(mc), todo)?.value(mc);
+        }
+        let mut more = false;
+        for part in leaving.iter().rev() {
+            if more {
+                todo = pairs.cons(part.prompt, todo)?.value(mc);
+            }
+            for &(winder, outside) in part.winds.iter().rev() {
+                todo = pairs.cons(pairs.cons(winder.after(mc), outside)?.value(mc), todo)?.value(mc);
+                more = true;
+            }
+        }
+        Ok(todo)
     }
 }
 
@@ -356,39 +394,3 @@ struct Found<'gc> {
     winders: Value<'gc>,
 }
 
-/// Returns the fuel for the walk that gathered `parts`: one unit for each part and each winder.
-///
-/// An `after` thunk that raises makes the next unwind walk the winders that are left again. So the walk is charged, and not
-/// only the thunks that run.
-fn walked(parts: &[Part<'_>]) -> u64 {
-    let mut steps = parts.len() as u64;
-    for part in parts {
-        steps += part.winds.len() as u64;
-    }
-    steps
-}
-
-/// Builds a list of `(thunk . winders)` pairs containing the `after` thunks of `leaving` winders
-/// (innermost first), followed by the `before` thunks of `entering` winders (outermost first).
-///
-/// `leaving` is in parts, one for each prompt segment. The prompt list of a part follows its pairs when a later part has
-/// winders: the unwind leaves that prompt there. So the thunks of a part run outside the prompts that are left already,
-/// and a raise in one of them does not run the thunks inside those prompts again.
-fn winds_todo<'gc>(mc: &ragwort_types::gc::Mutation<'gc>, leaving: &[Part<'gc>], entering: &[Wind<'gc>]) -> Result<Value<'gc>, Fault> {
-    let pairs = Pairs::new(mc);
-    let mut todo = Value::NULL;
-    for &(winder, outside) in entering {
-        todo = pairs.cons(pairs.cons(winder.before(mc), outside)?.value(mc), todo)?.value(mc);
-    }
-    let mut more = false;
-    for part in leaving.iter().rev() {
-        if more {
-            todo = pairs.cons(part.prompt, todo)?.value(mc);
-        }
-        for &(winder, outside) in part.winds.iter().rev() {
-            todo = pairs.cons(pairs.cons(winder.after(mc), outside)?.value(mc), todo)?.value(mc);
-            more = true;
-        }
-    }
-    Ok(todo)
-}

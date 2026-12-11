@@ -30,68 +30,70 @@ use crate::ir::l3::{Bind, Fun, Id, JoinCode, L3, Node};
 /// Maximum aggregate number of parameters allowed for a group of join points, bounded by register capacity.
 const MAX_PARAMS: usize = 32;
 
-pub(crate) fn contify<'id>(tree: &mut L3<'id, '_>, root: Id<'id>) {
-    let mut survey = Survey {
-        tree,
-        candidates: HashMap::default(),
-        funs: HashMap::default(),
-        bodies: HashMap::default(),
-        bindings: Vec::new(),
-        mine: Vec::new(),
-        chain: Vec::new(),
-        base: 0,
-        bases: Vec::new(),
-        frame: 0,
-        outer: Vec::new(),
-        frames: Vec::new(),
-        guards: Vec::new(),
-    };
-    let mut todo = vec![Task::Fresh(root)];
-    while let Some(task) = todo.pop() {
-        survey.run(task, &mut todo);
-    }
-    let plan = survey.decide();
-    if plan.joins.is_empty() {
-        return;
-    }
-    let Survey { candidates, bindings, .. } = survey;
-    for var in &plan.joins {
-        for call in &candidates[var].calls {
-            let Node::App(_, args) = tree[call.at] else { unreachable!("a call of a join") };
-            tree.set(call.at, Node::Jump(*var, args));
-        }
-    }
-    // Maps each node that became a `Join` to the copy of its original content, which is now the scope of the `Join`.
-    let mut moved = HashMap::default();
-    for (at, groups) in plan.at {
-        let codes: Vec<JoinCode<'id>> = groups.iter().flatten().map(|&var| JoinCode { id: var, fun: plan.funs[&var] }).collect();
-        let (scope, codes) = (tree.add(tree[at]), tree.list(codes));
-        tree.set(at, Node::Join(scope, codes));
-        moved.insert(at, scope);
-    }
-    // Processes bindings innermost-first so that a `Let` with all bindings contified can be collapsed into its body.
-    let mut done = HashSet::default();
-    for binding in bindings.iter().filter(|group| plan.joins.contains(&group.members[0])) {
-        if !done.insert(binding.at) {
-            continue;
-        }
-        let at = moved.get(&binding.at).copied().unwrap_or(binding.at);
-        let Node::Let(binds, body) = tree[at] else { unreachable!("joins are bound by a let") };
-        let kept: Vec<Bind<'id>> = tree[binds]
-            .iter()
-            .copied()
-            .filter(|&bind| match bind {
-                Bind::Val(var, _) => !plan.joins.contains(&var),
-                // All members of a mutually recursive `Fix` group are contified together, or none are.
-                Bind::Fix(group) => !plan.joins.contains(&tree[group][0].0),
-            })
-            .collect();
-        let node = if kept.is_empty() {
-            tree[body]
-        } else {
-            Node::Let(tree.list(kept), body)
+impl<'id> L3<'id, '_> {
+    pub(crate) fn contify(&mut self, root: Id<'id>) {
+        let mut survey = Survey {
+            tree: self,
+            candidates: HashMap::default(),
+            funs: HashMap::default(),
+            bodies: HashMap::default(),
+            bindings: Vec::new(),
+            mine: Vec::new(),
+            chain: Vec::new(),
+            base: 0,
+            bases: Vec::new(),
+            frame: 0,
+            outer: Vec::new(),
+            frames: Vec::new(),
+            guards: Vec::new(),
         };
-        tree.set(at, node);
+        let mut todo = vec![Task::Fresh(root)];
+        while let Some(task) = todo.pop() {
+            survey.run(task, &mut todo);
+        }
+        let plan = survey.decide();
+        if plan.joins.is_empty() {
+            return;
+        }
+        let Survey { candidates, bindings, .. } = survey;
+        for var in &plan.joins {
+            for call in &candidates[var].calls {
+                let Node::App(_, args) = self[call.at] else { unreachable!("a call of a join") };
+                self.set(call.at, Node::Jump(*var, args));
+            }
+        }
+        // Maps each node that became a `Join` to the copy of its original content, which is now the scope of the `Join`.
+        let mut moved = HashMap::default();
+        for (at, groups) in plan.at {
+            let codes: Vec<JoinCode<'id>> = groups.iter().flatten().map(|&var| JoinCode { id: var, fun: plan.funs[&var] }).collect();
+            let (scope, codes) = (self.add(self[at]), self.list(codes));
+            self.set(at, Node::Join(scope, codes));
+            moved.insert(at, scope);
+        }
+        // Processes bindings innermost-first so that a `Let` with all bindings contified can be collapsed into its body.
+        let mut done = HashSet::default();
+        for binding in bindings.iter().filter(|group| plan.joins.contains(&group.members[0])) {
+            if !done.insert(binding.at) {
+                continue;
+            }
+            let at = moved.get(&binding.at).copied().unwrap_or(binding.at);
+            let Node::Let(binds, body) = self[at] else { unreachable!("joins are bound by a let") };
+            let kept: Vec<Bind<'id>> = self[binds]
+                .iter()
+                .copied()
+                .filter(|&bind| match bind {
+                    Bind::Val(var, _) => !plan.joins.contains(&var),
+                    // All members of a mutually recursive `Fix` group are contified together, or none are.
+                    Bind::Fix(group) => !plan.joins.contains(&self[group][0].0),
+                })
+                .collect();
+            let node = if kept.is_empty() {
+                self[body]
+            } else {
+                Node::Let(self.list(kept), body)
+            };
+            self.set(at, node);
+        }
     }
 }
 
@@ -198,6 +200,8 @@ struct Survey<'t, 'id, 'gc> {
 }
 
 impl<'id> Survey<'_, 'id, '_> {
+    /// `#[inline]` keeps this in the codegen unit of the loop in [`L3::contify`], which is compiled with its tree type.
+    #[inline]
     fn run(&mut self, task: Task<'id>, todo: &mut Vec<Task<'id>>) {
         let at = todo.len();
         match task {
@@ -240,9 +244,6 @@ impl<'id> Survey<'_, 'id, '_> {
     /// Traverses child expressions of node `id`, pushing appropriate tail or non-tail worklist tasks.
     fn node(&mut self, id: Id<'id>, todo: &mut Vec<Task<'id>>) {
         let tree = self.tree;
-        fn fresh<'id>(ids: &[Id<'id>], todo: &mut Vec<Task<'id>>) {
-            todo.extend(ids.iter().map(|&child| Task::Fresh(child)));
-        }
         match tree[id] {
             Node::Quote(_) => {}
             Node::Ref(var) => self.unfit(var),
@@ -281,10 +282,10 @@ impl<'id> Survey<'_, 'id, '_> {
                     }
                     _ => todo.push(Task::Fresh(function)),
                 }
-                fresh(&tree[args], todo);
+                todo.extend(tree[args].iter().map(|&child| Task::Fresh(child)));
             }
             Node::Lambda(fun) => todo.push(Task::Body(fun, None)),
-            Node::Intrinsic(_, args) | Node::ApplyIntrinsic(_, args) | Node::Jump(_, args) => fresh(&tree[args], todo),
+            Node::Intrinsic(_, args) | Node::ApplyIntrinsic(_, args) | Node::Jump(_, args) => todo.extend(tree[args].iter().map(|&child| Task::Fresh(child))),
             Node::Join(scope, codes) => {
                 for code in &tree[codes] {
                     todo.extend(tree[tree[code.fun].clauses].iter().map(|clause| Task::Fresh(clause.body)));

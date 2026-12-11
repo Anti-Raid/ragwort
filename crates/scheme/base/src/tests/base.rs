@@ -6,6 +6,7 @@ use ragwort_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
 
 use super::*;
 use crate::ExpandErrorKind::*;
+use ragwort_vm::printer::Printers;
 
 /// Creates the arena for the tests. Root 0 holds the symbol table. Root 1 holds a list of the loaded modules, newest first. Root 2 holds the
 /// prelude's module, which has run. Root 3 holds the modules that other modules can require, as a list
@@ -23,7 +24,7 @@ fn arena_of(bytes: usize) -> Arena {
         mc.set_root(1, Value::NULL);
         mc.set_root(3, Value::NULL);
         let mut libraries = Value::NULL;
-        for (name, source) in LIBRARIES {
+        for (name, source) in MODULES {
             let session = SyntaxSession::named(mc, name, source).unwrap();
             // The libraries have no printer, as modules-core builds them.
             let loaded = load(mc, symbols, name, None, &[&session], &[], &mut NoModules).unwrap();
@@ -1747,34 +1748,77 @@ fn show_outcome<'gc>(mc: &Mutation<'gc>, outcome: Result<Outcome<'gc>, Fault>) -
     }
 }
 
-/// Starts a run with `first` and continues it through any pauses for the collector. Returns the written form of the final outcome.
-fn settled<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, first: impl FnOnce(&mut Machine) -> Result<Outcome<'gc>, Fault>) -> String {
-    let mut outcome = first(machine);
+/// A machine with no task of its own, and a coroutine that it runs. A host runs code that yields to it this way: the machine's first
+/// task never yields.
+struct Hosted {
+    machine: Machine,
+    co: Handle,
+    /// Whether the last run paused for the collector.
+    paused: bool,
+}
+
+impl Hosted {
+    /// Makes the coroutine from the one form of `text`.
+    fn new(arena: &mut Arena, text: &str) -> Self {
+        arena.mutate(|mc| {
+            let thunks = load_text(mc, text).unwrap();
+            let [thunk] = thunks.as_slice() else { panic!("one form") };
+            Hosted::of(mc, *thunk)
+        })
+    }
+
+    /// Makes the coroutine from `procedure`.
+    fn of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Self {
+        let co = Handle::new(mc, ragwort_vm::Machine::make_coroutine(mc, procedure).unwrap()).unwrap();
+        Hosted { machine: Machine::empty(mc, ragwort_vm::STANDARD, MIN_SEGMENT).unwrap(), co, paused: false }
+    }
+
+    /// Goes on with the run that paused for the collector, or else resumes the coroutine with `args`.
+    fn go_on<'gc>(&mut self, mc: &Mutation<'gc>, args: &[Value<'gc>]) -> Result<Outcome<'gc>, Fault> {
+        let outcome = if self.paused {
+            assert!(args.is_empty(), "values for a run that paused");
+            self.machine.run(mc)
+        } else {
+            self.machine.resume_coroutine(mc, self.co.get(mc).unwrap(), args)
+        };
+        self.paused = outcome == Ok(Outcome::Paused);
+        outcome
+    }
+}
+
+/// Resumes the coroutine of `hosted` with `args`, and goes on through any pauses for the collector. Returns the written form of the
+/// final outcome.
+fn settled<'gc>(mc: &Mutation<'gc>, hosted: &mut Hosted, args: &[Value<'gc>]) -> String {
+    let mut outcome = hosted.go_on(mc, args);
     while let Ok(Outcome::Paused) = outcome {
-        outcome = machine.run(mc);
+        outcome = hosted.go_on(mc, &[]);
     }
     show_outcome(mc, outcome)
 }
 
 #[test]
-fn the_host_resumes_a_machine_that_yields() {
+fn the_host_resumes_a_coroutine_that_yields() {
     let mut arena = arena();
     let text = "(let ((co (make-coroutine (lambda (x) (co/yield (list x 'a)) (co/yield (vector x 'b)) (list 'done x)))))
                   (let* ((a (co/yield (co/resume co 1))) (b (co/yield (vector->list (co/resume co)))) (c (co/resume co)))
                     (list a b c)))";
-    let mut machine = machine(&mut arena, text);
-    assert_eq!(arena.mutate(|mc| show_outcome(mc, machine.resume(mc, &[]))), "Err(NotPending)");
-    assert_eq!(arena.mutate(|mc| settled(mc, &mut machine, |m| m.run(mc))), "yielded ((1 a))");
+    let mut hosted = Hosted::new(&mut arena, text);
+    assert_eq!(arena.mutate(|mc| show_outcome(mc, hosted.machine.run(mc))), "Err(Finished)");
+    assert_eq!(arena.mutate(|mc| settled(mc, &mut hosted, &[])), "yielded ((1 a))");
     // The values that the coroutines hold stay alive while the coroutines wait.
     arena.collect();
-    assert_eq!(arena.mutate(|mc| settled(mc, &mut machine, |m| m.resume(mc, &[Value::fixnum(10).unwrap()]))), "yielded ((1 b))");
+    assert_eq!(arena.mutate(|mc| settled(mc, &mut hosted, &[Value::fixnum(10).unwrap()])), "yielded ((1 b))");
     arena.collect();
-    assert_eq!(arena.mutate(|mc| settled(mc, &mut machine, |m| m.resume(mc, &[Value::fixnum(20).unwrap()]))), "done (10 20 (done 1))");
-    assert_eq!(arena.mutate(|mc| show_outcome(mc, machine.resume(mc, &[]))), "Err(Finished)");
-    // A plain `run` resumes a machine that yielded, and passes no values to the yield.
-    let mut machine = self::machine(&mut arena, "(call-with-values (lambda () (co/yield 'x)) list)");
-    assert_eq!(arena.mutate(|mc| settled(mc, &mut machine, |m| m.run(mc))), "yielded (x)");
-    assert_eq!(arena.mutate(|mc| settled(mc, &mut machine, |m| m.run(mc))), "done ()");
+    assert_eq!(arena.mutate(|mc| settled(mc, &mut hosted, &[Value::fixnum(20).unwrap()])), "done (10 20 (done 1))");
+    assert_eq!(arena.mutate(|mc| settled(mc, &mut hosted, &[])), "Err(NotPending)");
+    // A resume without values passes no values to the yield.
+    let mut hosted = Hosted::new(&mut arena, "(call-with-values (lambda () (co/yield 'x)) list)");
+    assert_eq!(arena.mutate(|mc| settled(mc, &mut hosted, &[])), "yielded (x)");
+    assert_eq!(arena.mutate(|mc| settled(mc, &mut hosted, &[])), "done ()");
+
+    // The machine's first task does not yield. A guard catches the failure.
+    let mut machine = machine(&mut arena, "(guard (e (#t (error-object-message e))) (co/yield 1))");
+    assert_eq!(arena.mutate(|mc| show_outcome(mc, machine.run(mc))), "done \"yield outside a coroutine\"");
 }
 
 #[test]
@@ -1783,18 +1827,16 @@ fn a_coroutine_two_machines_resume_in_turn_is_copied_where_it_waits() {
     // Two machines share one generator. Each machine resumes the generator, then resumes a coroutine
     // of its own, which suspends. So the generator is always resumed by a different machine from
     // the one that resumed it last, and collections run in between.
-    let text = "(cons (make-coroutine (lambda () (let loop ((i 0)) (co/yield i) (loop (+ i 1)))))
-                      (lambda (gen) (let loop ()
-                                      (co/yield (co/resume gen))
-                                      (co/resume (make-coroutine (lambda () (co/yield 'x))))
-                                      (loop))))";
+    let text = "(let ((gen (make-coroutine (lambda () (let loop ((i 0)) (co/yield i) (loop (+ i 1)))))))
+                  (lambda () (let loop ()
+                               (co/yield (co/resume gen))
+                               (co/resume (make-coroutine (lambda () (co/yield 'x))))
+                               (loop))))";
     let mut machines = {
         let mut made = machine(&mut arena, text);
         arena.mutate(|mc| {
-            let Ok(Outcome::Done(pair)) = made.run(mc) else { panic!("the pair") };
-            let pair = ragwort_types::pair::Pair::of(pair).unwrap();
-            let (generator, driver) = (pair.head(mc), pair.tail(mc));
-            [0, 1].map(|_| Machine::new(mc, MIN_SEGMENT, driver, &[generator]).unwrap())
+            let Ok(Outcome::Done(driver)) = made.run(mc) else { panic!("the driver") };
+            [0, 1].map(|_| Hosted::of(mc, driver))
         })
     };
     let mut seen = Vec::new();
@@ -1802,15 +1844,8 @@ fn a_coroutine_two_machines_resume_in_turn_is_copied_where_it_waits() {
         if i % 3 == 0 {
             arena.collect();
         }
-        let machine = &mut machines[i % 2];
-        seen.push(arena.mutate(|mc| {
-            let outcome = if i < 2 {
-                machine.run(mc)
-            } else {
-                machine.resume(mc, &[])
-            };
-            show_outcome(mc, outcome)
-        }));
+        let hosted = &mut machines[i % 2];
+        seen.push(arena.mutate(|mc| show_outcome(mc, hosted.go_on(mc, &[]))));
     }
     assert_eq!(seen, (0..8).map(|i| format!("yielded ({i})")).collect::<Vec<_>>());
 }
@@ -2501,19 +2536,25 @@ fn calls_the_vm_builds_work_at_any_stack_depth() {
     assert_eq!(done, "3600");
 }
 
-/// Runs `machine` until it finishes or yields, letting the collector work whenever the run pauses.
-fn run_to_outcome(arena: &mut Arena, machine: &mut Machine, mut resume: bool) -> String {
+/// Runs `machine` until it finishes, letting the collector work whenever the run pauses.
+fn run_to_outcome(arena: &mut Arena, machine: &mut Machine) -> String {
     loop {
-        let outcome = arena.step(|mc| {
-            let outcome = if std::mem::take(&mut resume) {
-                machine.resume(mc, &[])
-            } else {
-                machine.run(mc)
-            };
-            match outcome.unwrap() {
-                Outcome::Paused => None,
-                outcome => Some(show_outcome(mc, Ok(outcome))),
-            }
+        let outcome = arena.step(|mc| match machine.run(mc).unwrap() {
+            Outcome::Paused => None,
+            outcome => Some(show_outcome(mc, Ok(outcome))),
+        });
+        if let Some(outcome) = outcome.unwrap() {
+            break outcome;
+        }
+    }
+}
+
+/// Resumes the coroutine of `hosted` without values until it finishes or yields, letting the collector work whenever the run pauses.
+fn resume_to_outcome(arena: &mut Arena, hosted: &mut Hosted) -> String {
+    loop {
+        let outcome = arena.step(|mc| match hosted.go_on(mc, &[]).unwrap() {
+            Outcome::Paused => None,
+            outcome => Some(show_outcome(mc, Ok(outcome))),
         });
         if let Some(outcome) = outcome.unwrap() {
             break outcome;
@@ -2536,10 +2577,10 @@ fn a_waiting_coroutines_frames_keep_what_they_hold() {
                     (churn 200000 0)
                     (let loop ((i 0) (waiting waiting) (lost 0))
                       (if (null? waiting) lost (loop (+ i 1) (cdr waiting) (if (kept? i (co/resume (car waiting))) lost (+ lost 1)))))))";
-    let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "yielded (waiting)");
+    let mut hosted = Hosted::new(&mut arena, text);
+    assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "yielded (waiting)");
     arena.collect();
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, true), "done 0");
+    assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "done 0");
 }
 
 /// Each level captures a continuation and calls it at once. A reinstated continuation is copied back to the stack a chunk at a time, and what stays behind must not keep the whole stack segment it came from alive, or a recursion of this depth does not fit in the arena.
@@ -2548,7 +2589,7 @@ fn continuations_captured_at_every_level_of_a_deep_recursion_fit() {
     let mut arena = arena();
     let text = "(let () (define (level n) (if (eqv? n 0) 0 (+ (call/cc (lambda (k) (k 1))) (level (- n 1))))) (level 5000))";
     let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done 5000");
+    assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 5000");
 }
 
 /// Definitions for the coroutine tests below: a log, and `(winding)`, which makes a coroutine that yields inside two nested `dynamic-wind` calls.
@@ -2664,7 +2705,7 @@ fn closed_coroutines_leave_nothing_behind() {
                         count
                         (let ((co (one))) (co/resume co) (co/close co) (loop (+ i 1))))))";
     let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done 20000");
+    assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 20000");
 }
 
 /// A coroutine and its resumer switch back and forth many times while the collector runs. Each keeps values in its frame that nothing else refers to. The coroutine yields in three ways: from its own loop, from a helper that then returns, and from the bottom of a recursion, shallow on odd turns and deep on even ones. Every switch must come back to the frames it left, with what they held.
@@ -2703,7 +2744,7 @@ fn switches_come_back_to_the_frames_they_left() {
                                     (+ good 1)
                                     good))))))";
     let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done 40");
+    assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 40");
 }
 
 #[test]
@@ -2764,15 +2805,14 @@ fn switches_in_every_position_come_back_to_their_frames() {
                               (list (+ good 1) (call-with-values (lambda () (tried gen 'last)) list) (co/status gen))
                               (loop (+ round 1) (+ good 1)))
                           (list 'bad round tail deep told flat)))))";
-    let mut machine = machine(&mut arena, text);
+    let mut program = Hosted::new(&mut arena, text);
     let mut told: Option<i64> = None;
     let mut hosted = Vec::new();
     let done = loop {
         let outcome = arena.step(|mc| {
-            let outcome = if let Some(value) = told.take() {
-                machine.resume(mc, &[Value::fixnum(value).unwrap()])
-            } else {
-                machine.run(mc)
+            let outcome = match told.take() {
+                Some(value) => program.go_on(mc, &[Value::fixnum(value).unwrap()]),
+                None => program.go_on(mc, &[]),
             };
             match outcome.unwrap() {
                 Outcome::Paused => None,
@@ -2847,7 +2887,7 @@ fn coroutines_run_in_turn_in_any_number() {
     for limit in [0, 1, 4, 16] {
         let mut machine = machine(&mut arena, text);
         arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
-        assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done (0 0 0 0 0 0 0 0)", "{limit} idle coroutines");
+        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done (0 0 0 0 0 0 0 0)", "{limit} idle coroutines");
     }
 }
 
@@ -2862,13 +2902,13 @@ fn the_number_of_idle_coroutines_can_change_between_runs() {
                   (define (turn) (let each ((rest cos)) (if (null? rest) '() (let ((got (co/resume (car rest)))) (cons got (each (cdr rest)))))))
                   (let* ((first (turn)) (paused (co/yield 'paused)) (second (turn)) (again (co/yield 'again)) (third (turn)))
                     (list first second third)))";
-    let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "yielded (paused)");
-    arena.mutate(|mc| machine.set_idle_coroutines(mc, 1)).unwrap();
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, true), "yielded (again)");
-    arena.mutate(|mc| machine.set_idle_coroutines(mc, 8)).unwrap();
+    let mut hosted = Hosted::new(&mut arena, text);
+    assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "yielded (paused)");
+    arena.mutate(|mc| hosted.machine.set_idle_coroutines(mc, 1)).unwrap();
+    assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "yielded (again)");
+    arena.mutate(|mc| hosted.machine.set_idle_coroutines(mc, 8)).unwrap();
     let turns = ["((0 0) (1 0) (2 0) (3 0) (4 0) (5 0))", "((0 1) (1 1) (2 1) (3 1) (4 1) (5 1))", "((0 2) (1 2) (2 2) (3 2) (4 2) (5 2))"];
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, true), format!("done ({})", turns.join(" ")));
+    assert_eq!(resume_to_outcome(&mut arena, &mut hosted), format!("done ({})", turns.join(" ")));
 }
 
 /// Coroutines that end in scattered order leave gaps in the middle of the idle list. The newest entry fills each gap, and the others keep
@@ -2893,7 +2933,7 @@ fn coroutines_that_end_in_any_order_leave_the_idle_list_whole() {
     for limit in [1, 2, 3, 5, 9, 16] {
         let mut machine = machine(&mut arena, text);
         arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
-        assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done (36 0)", "{limit} idle coroutines");
+        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done (36 0)", "{limit} idle coroutines");
     }
 }
 
@@ -2907,10 +2947,10 @@ fn a_coroutine_can_end_on_a_machine_with_a_shorter_idle_list() {
                    (define cos (let build ((i 0)) (if (eqv? i 12) '() (cons (make i) (build (+ i 1))))))
                    (for-each co/resume cos)
                    (co/yield cos))";
-    let mut machine = machine(&mut arena, first);
-    arena.mutate(|mc| machine.set_idle_coroutines(mc, 16)).unwrap();
+    let mut hosted = Hosted::new(&mut arena, first);
+    arena.mutate(|mc| hosted.machine.set_idle_coroutines(mc, 16)).unwrap();
     let yielded = loop {
-        let step = arena.step(|mc| match machine.run(mc).unwrap() {
+        let step = arena.step(|mc| match hosted.go_on(mc, &[]).unwrap() {
             Outcome::Paused => None,
             Outcome::Yielded(values) => Some(Handle::new(mc, values).unwrap()),
             other => panic!("{other:?}"),
@@ -2929,7 +2969,7 @@ fn a_coroutine_can_end_on_a_machine_with_a_shorter_idle_list() {
         Machine::new(mc, MIN_SEGMENT, procedure, &[yielded.get(mc).unwrap()]).unwrap()
     });
     arena.mutate(|mc| other.set_idle_coroutines(mc, 1)).unwrap();
-    assert_eq!(run_to_outcome(&mut arena, &mut other, false), format!("done ({})", ["end"; 12].join(" ")));
+    assert_eq!(run_to_outcome(&mut arena, &mut other), format!("done ({})", ["end"; 12].join(" ")));
 }
 
 /// Any number of idle coroutines can be set. The list grows only as coroutines go idle.
@@ -2944,7 +2984,7 @@ fn any_number_of_idle_coroutines_can_be_set() {
     for limit in [usize::MAX, 40, 39, 7] {
         let mut machine = machine(&mut arena, text);
         arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
-        assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done 2460", "{limit} idle coroutines");
+        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 2460", "{limit} idle coroutines");
     }
 }
 
@@ -2994,15 +3034,15 @@ fn a_host_that_answers_yields_at_once_still_lets_the_collector_run() {
                       bad
                       (let ((got (co/yield i i i i)))
                         (loop (+ i 1) (if (eqv? got (+ i 1)) bad (+ bad 1))))))";
-    let mut machine = machine(&mut arena, text);
+    let mut hosted = Hosted::new(&mut arena, text);
     let (mut yields, mut pauses) = (0, 0);
     let mut answer = None;
     let done = loop {
         let done = arena.step(|mc| {
             loop {
                 let outcome = match answer.take() {
-                    Some(value) => machine.resume(mc, &[Value::fixnum(value).unwrap()]),
-                    None => machine.run(mc),
+                    Some(value) => hosted.go_on(mc, &[Value::fixnum(value).unwrap()]),
+                    None => hosted.go_on(mc, &[]),
                 };
                 match outcome.unwrap() {
                     Outcome::Yielded(_) => {
@@ -3230,12 +3270,12 @@ fn a_large_table_keeps_its_entries_through_collections() {
                                    bad
                                    (+ bad 1)))
                         (list bad (table-length t) (car (table-keys t)) (table-ref t (car (table-keys t)))))))";
-    let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "yielded (14667)");
+    let mut hosted = Hosted::new(&mut arena, text);
+    assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "yielded (14667)");
     arena.set_evacuate_all(true);
     arena.collect();
     arena.set_evacuate_all(false);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, true), "done (0 14667 (0) 0)");
+    assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "done (0 14667 (0) 0)");
 }
 
 /// The default prompt tag is a value of its own. A variable that holds it is not taken for one that was never defined, and it is written as a prompt tag.
@@ -3367,7 +3407,7 @@ fn values_written_with_a_constant_key_survive_collections() {
                           (churn 2000 0)
                           (loop (+ i 1) (if (equal? (table-ref t 'held) (list i (number->string i))) bad (+ bad 1)))))))";
     let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine, false), "done 0");
+    assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 0");
 }
 
 #[test]
@@ -3931,7 +3971,7 @@ fn a_host_reads_the_trace_of_a_raised_condition() {
             for &thunk in &load_text(mc, text).unwrap() {
                 raised = run_raising(mc, thunk).err();
             }
-            ragwort_vm::report::trace(mc, raised.expect("raised"))
+            ragwort_vm::report::Reports(mc).trace(raised.expect("raised"))
         })
     }
     let trace = trace_of("(define (f x) (+ 1 (car x))) (+ 1 (f 1))");
@@ -3997,7 +4037,7 @@ fn traces_mark_the_frames_that_tail_calls_replaced() {
 #[test]
 fn a_host_matches_on_what_was_raised() {
     use ragwort_types::num::NumError;
-    use ragwort_vm::report::{Raised, procedure_name};
+    use ragwort_vm::report::{Raised, Reports};
 
     reported("(car 5)", |mc, report| {
         let Raised::WrongType { operation: Some(operation), operands, .. } = report.error else { panic!("{:?}", report.error) };
@@ -4010,7 +4050,7 @@ fn a_host_matches_on_what_was_raised() {
     reported("(/ 1 0)", |_, report| assert!(matches!(report.error, Raised::Number { error: NumError::DivideByZero, operation: Some(_), .. })));
     reported("(define (f a) a) (+ 1 (f 1 2))", |mc, report| {
         let Raised::Arity { operation: None, procedure: Some(procedure), expected: Some(ragwort_vm::ExpectedArity::Exactly(1)), given: 2 } = report.error else { panic!("{:?}", report.error) };
-        assert_eq!(procedure_name(mc, procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
+        assert_eq!(Reports(mc).procedure_name(procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: f: wrong number of arguments (expected 1, got 2)");
     });
     reported("(car)", |mc, report| {
@@ -4032,7 +4072,7 @@ fn a_host_matches_on_what_was_raised() {
     // A receiving call reports how many values it passed to its consumer.
     reported("(define three (car (list (lambda () (values 1 2 3))))) (define (f a b) a) (+ 1 (call-with-values three f))", |mc, report| {
         let Raised::Arity { operation: None, procedure: Some(procedure), expected: Some(ragwort_vm::ExpectedArity::Exactly(2)), given: 3 } = report.error else { panic!("{:?}", report.error) };
-        assert_eq!(procedure_name(mc, procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
+        assert_eq!(Reports(mc).procedure_name(procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
     });
     reported("(define one (car (list (lambda () 1)))) (define (f a b) a) (call-with-values one f)", |_, report| {
         assert!(matches!(report.error, Raised::Arity { procedure: Some(_), expected: Some(ragwort_vm::ExpectedArity::Exactly(2)), given: 1, .. }), "{:?}", report.error);
@@ -4425,7 +4465,7 @@ fn without_a_printer_only_strings_can_be_interpolated() {
         run(mc, define).unwrap();
         assert_eq!(show(mc, run(mc, strings).unwrap()), r#""a x""#);
         assert_eq!(run(mc, number), Err(Fault::WrongType));
-        ragwort_vm::printer::set_arena(mc, &ragwort_printer_scheme::PRINTER).unwrap();
+        Printers(mc).set_arena(&ragwort_printer_scheme::PRINTER).unwrap();
         assert_eq!(show(mc, run(mc, number).unwrap()), r#""b 1""#);
     });
 }
@@ -4436,7 +4476,7 @@ fn to_string_writes_with_the_arenas_printer() {
     let mut arena = arena();
     assert_eq!(eval_in(&mut arena, r#"(to-string "s")"#), Ok(Ok(r#""s""#.to_string())));
     assert_eq!(eval_in(&mut arena, "(to-string 1)"), Ok(Err(Fault::WrongType)));
-    arena.mutate(|mc| ragwort_vm::printer::set_arena(mc, &ragwort_printer_scheme::PRINTER).unwrap());
+    arena.mutate(|mc| Printers(mc).set_arena(&ragwort_printer_scheme::PRINTER).unwrap());
     let text = r#"(list (to-string (list 1 'a "s" #\c)) (map to-string (list 2 #t)) (let ([s "same"]) (eq? s (to-string s))))"#;
     assert_eq!(eval_in(&mut arena, text), Ok(Ok(r##"("(1 a s c)" ("2" "#t") #t)"##.to_string())));
 }

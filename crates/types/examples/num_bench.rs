@@ -5,8 +5,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use ragwort_types::gc::{Arena, Gc, Mutation, Value};
-use ragwort_types::num::bigint::{self, Digits, RWDigits};
-use ragwort_types::num::{Big, BigFields, Host, Integer, IntView, Numbers, Nums, int};
+use ragwort_types::num::bigint::{Digits, RWDigits};
+use ragwort_types::num::{Big, BigFields, Host, IntView, Integer, Ints, Numbers, Nums};
 
 /// Keeps the best time of each benchmark. The runs of the benchmarks are interleaved, and noise only adds time.
 #[derive(Default)]
@@ -26,9 +26,9 @@ impl Best {
 
 #[inline(never)]
 fn generic_adds<'gc>(h: &Nums<'_, 'gc>, n: i64) -> Integer<'gc> {
-    let (mut x, one) = (int::from_i64(h, 0).expect("alloc"), int::from_i64(h, 1).expect("alloc"));
+    let (mut x, one) = (Ints(h).from_i64(0).expect("alloc"), Ints(h).from_i64(1).expect("alloc"));
     for _ in 0..n {
-        x = int::add(h, black_box(x), black_box(one)).expect("add");
+        x = Ints(h).add(black_box(x), black_box(one)).expect("add");
     }
     x
 }
@@ -36,10 +36,10 @@ fn generic_adds<'gc>(h: &Nums<'_, 'gc>, n: i64) -> Integer<'gc> {
 /// The loop of the JavaScript benchmark: the operands are read from an array, and the sum is kept in a register.
 #[inline(never)]
 fn array_adds<'gc>(h: &Nums<'_, 'gc>, n: i64) -> Integer<'gc> {
-    let ops = black_box([int::from_i64(h, 0).expect("alloc"), int::from_i64(h, 1).expect("alloc")]);
+    let ops = black_box([Ints(h).from_i64(0).expect("alloc"), Ints(h).from_i64(1).expect("alloc")]);
     let mut x = ops[0];
     for i in 0..n as usize {
-        x = int::add(h, x, ops[(i & 1) | 1]).expect("add");
+        x = Ints(h).add(x, ops[(i & 1) | 1]).expect("add");
     }
     x
 }
@@ -49,7 +49,7 @@ fn array_adds<'gc>(h: &Nums<'_, 'gc>, n: i64) -> Integer<'gc> {
 fn digit_muls(x: &[Cell<u64>], n: usize) {
     let mut z = [0u64; 8];
     for _ in 0..n {
-        bigint::multiply(RWDigits::new(black_box(&mut z)), Digits::new(black_box(x)), Digits::new(black_box(x)));
+        RWDigits::new(black_box(&mut z)).multiply(Digits::new(black_box(x)), Digits::new(black_box(x)));
     }
 }
 
@@ -73,12 +73,12 @@ fn by_hand_add<'gc>(h: &Nums<'_, 'gc>, x: Value<'gc>, y: Value<'gc>) -> Value<'g
 #[inline(never)]
 fn by_hand_add_slow<'gc>(h: &Nums<'_, 'gc>, x: Value<'gc>, y: Value<'gc>) -> Value<'gc> {
     let (x, y) = (h.integer(x).expect("integer"), h.integer(y).expect("integer"));
-    int::add(h, x, y).expect("add").value()
+    Ints(h).add(x, y).expect("add").value()
 }
 
 #[inline(never)]
 fn generic_mul<'gc>(h: &Nums<'_, 'gc>, x: Integer<'gc>, y: Integer<'gc>) -> Integer<'gc> {
-    int::mul(h, x, y).expect("mul")
+    Ints(h).mul(x, y).expect("mul")
 }
 
 /// Multiplies bignums as a VM would. It tries the fixnum case, checks the types of both operands,
@@ -97,7 +97,7 @@ fn by_hand_mul<'gc>(mc: &Mutation<'gc>, x: Value<'gc>, y: Value<'gc>) -> Value<'
     let (xd, yd) = (digits(mc, x), digits(mc, y));
     let len = xd.len() + yd.len();
     let z = mc.alloc_zeroed::<Big, 2>([u64::from(negative), 0], len).expect("alloc");
-    bigint::multiply(RWDigits::of_cells(z.items(mc).words()), xd, yd);
+    RWDigits::of_cells(z.items(mc).words()).multiply(xd, yd);
     let kept = digits(mc, z).normalize().len();
     let low = z.items(mc).words()[0].get();
     let signed = if negative {
@@ -116,7 +116,7 @@ fn by_hand_mul<'gc>(mc: &Mutation<'gc>, x: Value<'gc>, y: Value<'gc>) -> Value<'
 
 /// Returns a bignum of four digits.
 fn operands<'gc>(h: &Nums<'_, 'gc>) -> Integer<'gc> {
-    let x = int::parse(h, b"123456789012345678901234567890123456789012345678901234567890123456789012", 10, false);
+    let x = Ints(h).parse(b"123456789012345678901234567890123456789012345678901234567890123456789012", 10, false);
     x.expect("alloc").expect("parse")
 }
 
@@ -130,9 +130,9 @@ fn main() {
     for _ in 0..9 {
         arena.mutate(|mc| {
             let h = Nums::new(mc);
-            best.time("fixnum add, generic", || assert_eq!(int::to_i64(&h, generic_adds(&h, ADDS)), Some(ADDS)));
+            best.time("fixnum add, generic", || assert_eq!(Ints(&h).to_i64(generic_adds(&h, ADDS)), Some(ADDS)));
             best.time("fixnum add, by hand", || assert_eq!(by_hand_adds(&h, ADDS).as_fixnum(), Some(ADDS)));
-            best.time("fixnum add, generic, array operands", || assert_eq!(int::to_i64(&h, array_adds(&h, ADDS)), Some(ADDS)));
+            best.time("fixnum add, generic, array operands", || assert_eq!(Ints(&h).to_i64(array_adds(&h, ADDS)), Some(ADDS)));
             let Some(Numbers::Big(x)) = Numbers::of(operands(&h).value()) else { panic!("a bignum") };
             best.time("4x4 digit mul, digits only", || digit_muls(&x.items(mc).words()[..x.digits(mc) as usize], MULS));
         });

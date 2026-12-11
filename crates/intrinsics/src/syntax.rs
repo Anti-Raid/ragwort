@@ -7,7 +7,9 @@ use ragwort_vm_core::HostContext;
 use crate::op::Fuel;
 use crate::Fault;
 
-use super::{CoreIntrinsic, Operands, boolean, made};
+use super::{CoreIntrinsic, Operands};
+use ragwort_vm_core::syntax::SyntaxObjects;
+use ragwort_vm_core::syntax_case::SyntaxCase;
 
 /// The intrinsics of this area.
 pub(super) trait SyntaxOps {
@@ -19,17 +21,17 @@ impl SyntaxOps for CoreIntrinsic {
     #[inline(never)]
     fn syntax<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         Ok(match self {
-            CoreIntrinsic::IsSyntax => boolean(Syntax::of(operands.get(0)).is_some()),
-            CoreIntrinsic::IsIdentifier => boolean(ragwort_vm_core::syntax::is_identifier(mc, operands.get(0))),
+            CoreIntrinsic::IsSyntax => Value::boolean(Syntax::of(operands.get(0)).is_some()),
+            CoreIntrinsic::IsIdentifier => Value::boolean(SyntaxObjects(mc).is_identifier(operands.get(0))),
             CoreIntrinsic::SyntaxMatch => {
-                let matched = crate::syntax_case::matched(mc, operands.get(0), operands.get(1), fuel)?;
-                made(mc, fuel, matched)
+                let matched = SyntaxCase(mc).matched(operands.get(0), operands.get(1), fuel)?;
+                fuel.made(mc, matched)
             }
             CoreIntrinsic::SyntaxBuild if operands.count() == 0 => return Err(Fault::Arity),
             CoreIntrinsic::SyntaxBuild => {
                 let values: Vec<_> = operands.from(1).collect();
-                let built = crate::syntax_case::build(mc, operands.get(0), &values, fuel)?;
-                made(mc, fuel, built)
+                let built = SyntaxCase(mc).build(operands.get(0), &values, fuel)?;
+                fuel.made(mc, built)
             }
             _ => unreachable!("{self:?} isn't a syntax procedure"),
         })
@@ -38,7 +40,7 @@ impl SyntaxOps for CoreIntrinsic {
 
 ragwort_vm_core::group! {
     /// The operations of the group `syntax`.
-    pub enum SyntaxGroup in "syntax" calls run {
+    pub enum SyntaxGroup in "syntax" calls SyntaxGroup::dispatch {
         /// `(syntax-e stx)`: unwraps the immediate syntax layer of `stx`, returning an interned symbol,
         /// list/vector of syntax objects, or literal datum.
         SyntaxE = value("syntax-e", 1),
@@ -63,27 +65,29 @@ ragwort_vm_core::group! {
     }
 }
 
-/// Runs operation `op` of the group.
-#[inline(always)]
-fn run<'gc>(op: SyntaxGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-    run_syntax(op, cx.mc, operands, &mut *cx.fuel)
-}
+impl SyntaxGroup {
+    /// Runs this operation.
+    #[inline(always)]
+    fn dispatch<'gc>(self, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        self.run_syntax(cx.mc, operands, &mut *cx.fuel)
+    }
 
-/// Evaluates a syntax-object intrinsic on `operands`.
-#[inline(always)]
-fn run_syntax<'gc>(op: SyntaxGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    Ok(match op {
-        SyntaxGroup::SyntaxE => ragwort_vm_core::syntax::unwrap(mc, operands.get(0))?,
-        SyntaxGroup::SyntaxToDatum => ragwort_vm_core::syntax::to_datum(mc, operands.get(0), fuel)?,
-        SyntaxGroup::DatumToSyntax => {
-            let syntax = ragwort_vm_core::syntax::to_syntax(mc, operands.get(0), operands.get(1), fuel)?;
-            made(mc, fuel, syntax)
-        }
-        SyntaxGroup::BoundIdentifierEq => boolean(ragwort_vm_core::syntax::same_identifier(mc, operands.get(0), operands.get(1), fuel)?),
-        SyntaxGroup::FreeIdentifierEq => boolean(ragwort_vm_core::syntax::same_binding(mc, operands.get(0), operands.get(1))?),
-        SyntaxGroup::GenerateTemporaries => {
-            let temporaries = ragwort_vm_core::syntax::temporaries(mc, operands.get(0), operands.get(1), fuel)?;
-            made(mc, fuel, temporaries)
-        }
-    })
+    /// Evaluates a syntax-object intrinsic on `operands`.
+    #[inline(always)]
+    fn run_syntax<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match self {
+            SyntaxGroup::SyntaxE => SyntaxObjects(mc).unwrap(operands.get(0))?,
+            SyntaxGroup::SyntaxToDatum => SyntaxObjects(mc).to_datum(operands.get(0), fuel)?,
+            SyntaxGroup::DatumToSyntax => {
+                let syntax = SyntaxObjects(mc).to_syntax(operands.get(0), operands.get(1), fuel)?;
+                fuel.made(mc, syntax)
+            }
+            SyntaxGroup::BoundIdentifierEq => Value::boolean(SyntaxObjects(mc).same_identifier(operands.get(0), operands.get(1), fuel)?),
+            SyntaxGroup::FreeIdentifierEq => Value::boolean(SyntaxObjects(mc).same_binding(operands.get(0), operands.get(1))?),
+            SyntaxGroup::GenerateTemporaries => {
+                let temporaries = SyntaxObjects(mc).temporaries(operands.get(0), operands.get(1), fuel)?;
+                fuel.made(mc, temporaries)
+            }
+        })
+    }
 }

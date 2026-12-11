@@ -11,7 +11,6 @@ members = [
     "crates/gc-region",
     "crates/num",
     "crates/modules-core",
-    "crates/ragwort",
     "crates/string",
     "crates/types",
     "crates/vm",

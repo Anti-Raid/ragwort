@@ -48,7 +48,7 @@ objects! {
     pub struct GuardTable { ranges: Frozen<std::boxed::Box<[crate::GuardRange]>> }
     /// `case-lambda` dispatch table for a [`Bytecode`], tried in declaration order.
     ///
-    /// Clause 0 starts at PC 0 and matches the bytecode's top-level `arity`, so fast-path calls enter directly and only mismatched arities consult this table. The frame return link sits past the widest clause's parameters; see [`frame::link_slot_of_code`](crate::frame::link_slot_of_code).
+    /// Clause 0 starts at PC 0 and matches the bytecode's top-level `arity`, so fast-path calls enter directly and only mismatched arities consult this table. The frame return link sits past the widest clause's parameters; see [`frame::Linkage::link_slot_of_code`](crate::frame::Linkage::link_slot_of_code).
     ///
     /// An empty `case-lambda` omits this table and sets `arity` to [`Shape::NONE`](crate::frame::Shape::NONE).
     pub struct ClauseTable { clauses: Frozen<crate::Clauses> }
@@ -104,9 +104,9 @@ objects! {
     pub struct Native { kind: u32, a: Value, b: Value, attachments: Value, next: Value }
     /// A coroutine task: the execution state of one coroutine, allocated in the arena and run by a `ragwort_vm::Machine`. `acc` preserves the result accumulator between run steps. `chain` is the chain of continuation records. `attachments` holds the continuation marks as an association list of `(key . value)` pairs. `winders` lists the active [`Winder`]s, and `prompts` lists the enclosing delimited prompts. `spare` and `spare_base` hold a cached stack segment that is reused on stack overflow.
     ///
-    /// `body` contains the initial entry procedure before execution begins. While `co/reset` is closing the coroutine, it holds the new body instead. `resumer` points to the task that resumed this one, while `resumed` points to any task currently resumed by it. While suspended, active stack frames reside on `segment` starting at `base` (or are preserved entirely within `chain`). `state_bits` holds the coroutine's state in its low 8 bits: pending, running, dead, failed, or being closed. The bits above hold its position in the idle list. Read them with `coroutine::state`.
+    /// `body` contains the initial entry procedure before execution begins. While `co/reset` is closing the coroutine, it holds the new body instead. `resumer` points to the task that resumed this one, while `resumed` points to any task currently resumed by it. While suspended, active stack frames reside on `segment` starting at `base` (or are preserved entirely within `chain`). `state_bits` holds the coroutine's state in its low 8 bits: pending, running, dead, failed, or being closed. The bits above hold its position in the idle list. Read them with `Coroutine::state` (in `ragwort-vm-state`).
     ///
-    /// On the root task, `idle` forms a ring of suspended coroutines whose frames remain on their stack segment, or `#f` if none (see `coroutine::idle`).
+    /// On the root task, `idle` forms a ring of suspended coroutines whose frames remain on their stack segment, or `#f` if none (see `Coroutine::keep_idle`).
     ///
     /// `values` preserves the multi-value return list between run steps alongside `acc`.
     ///
@@ -147,9 +147,9 @@ objects! {
     /// - `fields`: Total number of fields across this type and its ancestors.
     /// - `flags`: Encoded [`TypeFlags`](crate::structs::TypeFlags) bitfield.
     /// - `variants`: For an enum type, an immutable vector of variant types in declaration order; for a variant type, its fixnum index in that vector; `#f` otherwise.
-    /// - `owner`: Declaring module token, or `#f`. Code in that module passes the same token to `dot-ref` to access private fields (see [`crate::structs::field_named`]).
+    /// - `owner`: Declaring module token, or `#f`. Code in that module passes the same token to `dot-ref` to access private fields (see [`crate::structs::Structs::field_named`]).
     /// - Trailing items store the ancestor supertypes, ordered outermost first.
-    /// - `checks`: `#f`, or a vector with the predicate of each field that this type declares with one, at the field's index. See [`crate::structs::field_check`].
+    /// - `checks`: `#f`, or a vector with the predicate of each field that this type declares with one, at the field's index. See [`crate::structs::Structs::field_check`].
     pub struct StructType { name: Value, names: Value, field_flags: Value, fields: u32, flags: u32, variants: Value, owner: Value, checks: Value, meta: Value } items Value
     /// An instance of a record structure type: `kind` references its defining [`StructType`] descriptor, and trailing items store its field values.
     pub struct Struct { kind: Member<StructType> } items Value
@@ -165,14 +165,38 @@ objects! {
     pub struct StringBuffer { builder: Member<StringBuilder>, bytes: u64, chars: u64 }
 }
 
+impl Hints {
+    /// Sentinel position stored by `table-has?` when a shape is known to lack the key; decodes as an
+    /// out-of-bounds index via [`Hints::position`].
+    #[inline(always)]
+    pub fn absent<'gc>() -> Value<'gc> {
+        Value::TRUE
+    }
+
+    /// Decodes a cached hint position, returning `usize::MAX` for uninitialized or sentinel slots so
+    /// lookups miss safely.
+    #[inline(always)]
+    pub fn position(slot: Value<'_>) -> usize {
+        slot.as_fixnum().map_or(usize::MAX, |position| position as usize)
+    }
+}
+
 /// Tag on a [`WeakRef`]'s `target` indicating it originally referenced a heap object. Retained after the object is collected.
 pub const HELD: u32 = 1;
 
-/// Returns whether value `value` is callable as a procedure (a closure, a continuation, or a
-/// keyword procedure).
-#[inline]
-pub fn is_procedure<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-    value.downcast::<Closure>(mc).is_some()
-        || value.downcast::<Continuation>(mc).is_some()
-        || value.downcast::<KeywordProcedure>(mc).is_some()
+/// Tests for procedure objects: `Procedures(mc).is_procedure(value)`.
+#[derive(Clone, Copy)]
+pub struct Procedures<'m, 'gc>(pub &'m Mutation<'gc>);
+
+impl<'gc> Procedures<'_, 'gc> {
+    /// Returns whether value `value` is callable as a procedure (a closure, a continuation, or a
+    /// keyword procedure).
+    #[inline]
+    pub fn is_procedure(self, value: Value<'gc>) -> bool {
+        let mc = self.0;
+        value.downcast::<Closure>(mc).is_some()
+            || value.downcast::<Continuation>(mc).is_some()
+            || value.downcast::<KeywordProcedure>(mc).is_some()
+    }
 }
+

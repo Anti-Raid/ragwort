@@ -245,7 +245,7 @@ impl Iterator for Reads<'_> {
 #[cfg(test)]
 impl std::fmt::Display for Function<'_, '_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use crate::l5::{Constant, PrimName, Vals, args, spread};
+        use crate::l5::{Args, Constant, PrimName, Spread, Vals};
         let source = self.source;
         match source.id {
             Some(id) => write!(formatter, "function {id}")?,
@@ -286,22 +286,22 @@ impl std::fmt::Display for Function<'_, '_> {
                 match inst.kind {
                     Kind::Single(Single::Const(value)) => write!(formatter, "{}", Constant(&value))?,
                     Kind::Single(Single::Upvalue(upvalue)) => write!(formatter, "upvalue {upvalue}")?,
-                    Kind::Single(Single::AddImm(addend)) => write!(formatter, "add-imm{} {addend}", args(inst.args))?,
-                    Kind::Single(Single::Field(field)) => write!(formatter, "field-imm{} {field}", args(inst.args))?,
-                    Kind::Single(Single::FieldOf(kind, field)) => write!(formatter, "field-of-imm{} {} {field}", args(inst.args), Constant(&kind))?,
-                    Kind::Single(Single::TableRef(hint)) => write!(formatter, "table-ref-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
-                    Kind::Single(Single::TableSet(hint)) => write!(formatter, "table-set-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::AddImm(addend)) => write!(formatter, "add-imm{} {addend}", Args(inst.args))?,
+                    Kind::Single(Single::Field(field)) => write!(formatter, "field-imm{} {field}", Args(inst.args))?,
+                    Kind::Single(Single::FieldOf(kind, field)) => write!(formatter, "field-of-imm{} {} {field}", Args(inst.args), Constant(&kind))?,
+                    Kind::Single(Single::TableRef(hint)) => write!(formatter, "table-ref-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), Args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::TableSet(hint)) => write!(formatter, "table-set-hinted {}{} key {} hint {hint}", inst.head.expect("a table instruction has a table"), Args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Single(Single::MetaRef(hint)) => write!(formatter, "struct-meta-ref-hinted {} key {} hint {hint}", inst.head.expect("a meta instruction has an object"), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Single(Single::TableHas(hint)) => write!(formatter, "table-has-hinted {} key {} hint {hint}", inst.head.expect("a table instruction has a table"), Constant(&self.hints[usize::from(hint)]))?,
                     Kind::Single(Single::DotRef(hint, owner)) => write!(formatter, "dot-ref-hinted {} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), Constant(&self.hints[usize::from(hint)]))?,
-                    Kind::Single(Single::DotSet(hint, owner)) => write!(formatter, "dot-set-hinted {}{} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
-                    Kind::Single(Single::Slot(op, slot)) => write!(formatter, "{}{}", PrimName(Prim::Slot(op, slot)), args(inst.args))?,
-                    Kind::Single(Single::Prim { prim, spread: applied }) => write!(formatter, "{}{}{}", spread(applied), PrimName(prim), args(inst.args))?,
-                    Kind::Single(Single::Call) => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
-                    Kind::Take => write!(formatter, "take {}{}", inst.head.expect("a call has a procedure"), args(inst.args))?,
-                    Kind::Single(Single::Caught) => write!(formatter, "caught{}", args(inst.args))?,
-                    Kind::Single(Single::Pin) => write!(formatter, "pin{}", args(inst.args))?,
-                    Kind::Store => write!(formatter, "store{}", args(inst.args))?,
+                    Kind::Single(Single::DotSet(hint, owner)) => write!(formatter, "dot-set-hinted {}{} key {} hint {hint} owner {owner}", inst.head.expect("a dot instruction has an object"), Args(inst.args), Constant(&self.hints[usize::from(hint)]))?,
+                    Kind::Single(Single::Slot(op, slot)) => write!(formatter, "{}{}", PrimName(Prim::Slot(op, slot)), Args(inst.args))?,
+                    Kind::Single(Single::Prim { prim, spread: applied }) => write!(formatter, "{}{}{}", Spread(applied), PrimName(prim), Args(inst.args))?,
+                    Kind::Single(Single::Call) => write!(formatter, "call {}{}", inst.head.expect("a call has a procedure"), Args(inst.args))?,
+                    Kind::Take => write!(formatter, "take {}{}", inst.head.expect("a call has a procedure"), Args(inst.args))?,
+                    Kind::Single(Single::Caught) => write!(formatter, "caught{}", Args(inst.args))?,
+                    Kind::Single(Single::Pin) => write!(formatter, "pin{}", Args(inst.args))?,
+                    Kind::Store => write!(formatter, "store{}", Args(inst.args))?,
                     Kind::Closures(codes) => {
                         write!(formatter, "closures")?;
                         for code in codes {
@@ -362,7 +362,7 @@ impl std::fmt::Display for Function<'_, '_> {
                         Some((_, constant)) => format!(" {constant}"),
                         None => String::new(),
                     };
-                    writeln!(formatter, "  branch-on {}{}{constant} {then} {other}{jumps}", intrinsic.name(), args(operands))?;
+                    writeln!(formatter, "  branch-on {}{}{constant} {then} {other}{jumps}", intrinsic.name(), Args(operands))?;
                 }
                 End::LoopNext { to, args: operands, at, counter, step, compare, limit, body, exit, branch_if } => {
                     let limit = match limit {
@@ -375,9 +375,9 @@ impl std::fmt::Display for Function<'_, '_> {
                 }
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
                 End::ReturnAll(value) => writeln!(formatter, "  return-all {value}")?,
-                End::ReturnPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  return-of {}{}{}", spread(applied), PrimName(prim), args(operands))?,
-                End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", args(operands))?,
-                End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", spread(applied), PrimName(prim), args(operands))?,
+                End::ReturnPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  return-of {}{}{}", Spread(applied), PrimName(prim), Args(operands))?,
+                End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", Args(operands))?,
+                End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", Spread(applied), PrimName(prim), Args(operands))?,
             }
         }
         Ok(())

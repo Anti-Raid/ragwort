@@ -81,54 +81,59 @@ impl<'id, 'gc> L1<'id, 'gc> {
     }
 }
 
-/// Copies the `L0` form `from`, whose root is `root`, into the empty table `tree`, and returns the root's ID there. The nodes,
-/// functions and list elements keep their order, so each keeps its position: a node of `L0` and its copy have the same
-/// [`Id::index`].
-///
-/// Returns [`CompileError::Unexpanded`] if `from` holds a node that the front end expands before a back end sees the form.
-pub(crate) fn copy<'id, 'gc>(from: &L0<'_, 'gc>, root: l0::Id<'_>, tree: &mut L1<'id, 'gc>) -> Result<Id<'id>, CompileError> {
-    fn id<'id>(id: l0::Id<'_>) -> Id<'id> {
+/// Copies `L0` forms into an empty table. The nodes, functions and list elements keep their order, so each keeps its position: a
+/// node of `L0` and its copy have the same [`Id::index`].
+impl<'id, 'gc> L1<'id, 'gc> {
+    /// Copies the `L0` form `from`, whose root is `root`, into this empty table, and returns the root's ID here.
+    ///
+    /// Returns [`CompileError::Unexpanded`] if `from` holds a node that the front end expands before a back end sees the form.
+    pub(crate) fn copy(&mut self, from: &L0<'_, 'gc>, root: l0::Id<'_>) -> Result<Id<'id>, CompileError> {
+        for &from_node in from.nodes() {
+            self.nodes.push(Self::copied_node(from_node)?);
+        }
+        self.sites.extend_from_slice(from.sites());
+        for function in from.functions() {
+            self.functions.push(Function { id: function.id, clauses: Self::copied_span(function.clauses) });
+        }
+        for clause in from.items::<l0::Clause<'_>>() {
+            let l0::Clause { optional, params, rest, body } = *clause;
+            self.clauses.push(Clause { optional, params: Self::copied_span(params), rest, body: Self::copied_id(body) });
+        }
+        for &item in from.items::<l0::Id<'_>>() {
+            self.ids.push(Self::copied_id(item));
+        }
+        for &(var, value) in from.items::<(Var, l0::Id<'_>)>() {
+            self.binds.push((var, Self::copied_id(value)));
+        }
+        self.vars.extend_from_slice(from.items::<Var>());
+        Ok(Self::copied_id(root))
+    }
+
+    fn copied_id(id: l0::Id<'_>) -> Id<'id> {
         Id(id.index(), std::marker::PhantomData)
     }
-    fn span<'id, T, U>(span: l0::Span<'_, T>) -> Span<'id, U> {
+
+    fn copied_span<T, U>(span: l0::Span<'_, T>) -> Span<'id, U> {
         let (start, len) = span.range();
         Span { start, len, of: std::marker::PhantomData }
     }
-    fn node<'id, 'gc>(node: l0::Node<'_, 'gc>) -> Result<Node<'id, 'gc>, CompileError> {
+
+    fn copied_node(node: l0::Node<'_, 'gc>) -> Result<Node<'id, 'gc>, CompileError> {
         Ok(match node {
             l0::Node::Quote(value) => Node::Quote(value),
             l0::Node::Ref(var) => Node::Ref(var),
-            l0::Node::If(test, then, other) => Node::If(id(test), id(then), id(other)),
-            l0::Node::Switch(index, arms, other) => Node::Switch(id(index), span(arms), id(other)),
-            l0::Node::Guard(var, traced, body, handler) => Node::Guard(var, traced, id(body), id(handler)),
-            l0::Node::Outside(guards, call) => Node::Outside(guards, id(call)),
-            l0::Node::Let(binds, body) => Node::Let(span(binds), id(body)),
-            l0::Node::Letrec(binds, body) => Node::Letrec(span(binds), id(body)),
-            l0::Node::Set(var, value) => Node::Set(var, id(value)),
-            l0::Node::App(callee, args) => Node::App(id(callee), span(args)),
+            l0::Node::If(test, then, other) => Node::If(Self::copied_id(test), Self::copied_id(then), Self::copied_id(other)),
+            l0::Node::Switch(index, arms, other) => Node::Switch(Self::copied_id(index), Self::copied_span(arms), Self::copied_id(other)),
+            l0::Node::Guard(var, traced, body, handler) => Node::Guard(var, traced, Self::copied_id(body), Self::copied_id(handler)),
+            l0::Node::Outside(guards, call) => Node::Outside(guards, Self::copied_id(call)),
+            l0::Node::Let(binds, body) => Node::Let(Self::copied_span(binds), Self::copied_id(body)),
+            l0::Node::Letrec(binds, body) => Node::Letrec(Self::copied_span(binds), Self::copied_id(body)),
+            l0::Node::Set(var, value) => Node::Set(var, Self::copied_id(value)),
+            l0::Node::App(callee, args) => Node::App(Self::copied_id(callee), Self::copied_span(args)),
             l0::Node::Lambda(fun) => Node::Lambda(Fun(fun.index(), std::marker::PhantomData)),
-            l0::Node::Intrinsic(prim, args) => Node::Intrinsic(prim, span(args)),
-            l0::Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, span(args)),
+            l0::Node::Intrinsic(prim, args) => Node::Intrinsic(prim, Self::copied_span(args)),
+            l0::Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, Self::copied_span(args)),
             l0::Node::OptionalLambda(..) | l0::Node::KeywordApp(..) => return Err(CompileError::Unexpanded),
         })
     }
-    for &from_node in from.nodes() {
-        tree.nodes.push(node(from_node)?);
-    }
-    tree.sites.extend_from_slice(from.sites());
-    for function in from.functions() {
-        tree.functions.push(Function { id: function.id, clauses: span(function.clauses) });
-    }
-    for clause in from.items::<l0::Clause<'_>>() {
-        let l0::Clause { optional, params, rest, body } = *clause;
-        tree.clauses.push(Clause { optional, params: span(params), rest, body: id(body) });
-    }
-    for &item in from.items::<l0::Id<'_>>() {
-        tree.ids.push(id(item));
-    }
-    for &(var, value) in from.items::<(Var, l0::Id<'_>)>() {
-        tree.binds.push((var, id(value)));
-    }
-    tree.vars.extend_from_slice(from.items::<Var>());
-    Ok(id(root))
 }

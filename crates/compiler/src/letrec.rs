@@ -20,126 +20,124 @@ use crate::ir::Supply;
 /// Maximum number of mutually recursive closures in a single `Fix` group. The emitter stages each closure of a group in one of its `STAGE` scratch registers, so a group cannot be larger than that.
 const MAX_FIX_GROUP: usize = crate::allocate::STAGE;
 
-/// Lowers `root` from `from` into `tree` with all `letrec` bindings fixed, returning the new root node ID and updated `Supply`.
-pub(crate) fn fix_letrec<'s, 'id, 'gc>(mc: &Mutation<'gc>, from: &L1<'s, 'gc>, root: l1::Id<'s>, tree: &mut L2<'id, 'gc>, mut supply: Supply) -> (Id<'id>, Supply) {
-    /// A transformation task: an unvisited node, a usage scope boundary, or a deferred node assembly operation.
-    enum Task<'s> {
-        Expr(l1::Id<'s>),
-        /// Pushes a fresh variable usage tracking context when entering a subexpression with isolated usage (a binding initializer, let body, or lambda body).
-        Open,
-        /// Finalizes processing of a binding initializer, recording the lowered node and its associated free variable usage.
-        Keep,
-        Make(l1::Id<'s>),
-    }
-    /// Removes the last `count` lowered nodes from `vals` and returns them in order.
-    fn last<'id>(vals: &mut Vec<Id<'id>>, count: usize) -> Vec<Id<'id>> {
-        vals.split_off(vals.len() - count)
-    }
-    let mut cx = Cx { mc, tree, supply: &mut supply };
-    let mut usages = vec![Usage::default()];
-    let mut vals: Vec<Id<'id>> = Vec::new();
-    // Stack of lowered initializers and their free variable usages for active enclosing binding forms.
-    let mut inits: Vec<(Id<'id>, Usage)> = Vec::new();
-    let mut todo = vec![Task::Expr(root)];
-    let mut then = Vec::new();
-    while let Some(task) = todo.pop() {
-        let usage = usages.last_mut().expect("the root's usage is never closed");
-        match task {
-            Task::Open => usages.push(Usage::default()),
-            Task::Keep => {
-                let init_usage = usages.pop().expect("opened");
-                inits.push((vals.pop().expect("a fixed init"), init_usage));
-            }
-            Task::Expr(id) => {
-                cx.tree.at(from.site(id));
-                match from[id] {
-                l1::Node::Quote(value) => vals.push(cx.tree.add(Node::Quote(value))),
-                l1::Node::Ref(var) => {
-                    usage.used.insert(var);
-                    vals.push(cx.tree.add(Node::Ref(var)));
-                }
-                l1::Node::Set(var, value) => {
-                    usage.assigned.insert(var);
-                    then.extend([Task::Expr(value), Task::Make(id)]);
-                }
-                l1::Node::Lambda(fun) => {
-                    then.push(Task::Open);
-                    then.extend(from[from[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
-                    then.push(Task::Make(id));
-                }
-                l1::Node::Let(binds, body) | l1::Node::Letrec(binds, body) => {
-                    for &(_, init) in &from[binds] {
-                        then.extend([Task::Open, Task::Expr(init), Task::Keep]);
-                    }
-                    then.extend([Task::Open, Task::Expr(body), Task::Make(id)]);
-                }
-                _ => {
-                    from.children(id, |child| then.push(Task::Expr(child)));
-                    then.push(Task::Make(id));
-                }
-                }
-            }
-            Task::Make(id) => {
-                cx.tree.at(from.site(id));
-                let node = match from[id] {
-                    l1::Node::If(..) => {
-                        let [test, consequent, other] = last(&mut vals, 3)[..] else { unreachable!() };
-                        Node::If(test, consequent, other)
-                    }
-                    l1::Node::Switch(_, arms, _) => {
-                        let mut parts = last(&mut vals, from[arms].len() + 2);
-                        let other = parts.pop().expect("a default");
-                        let arms = parts.split_off(1);
-                        Node::Switch(parts[0], cx.tree.list(arms), other)
-                    }
-                    l1::Node::Guard(var, traced, ..) => {
-                        let [body, handler] = last(&mut vals, 2)[..] else { unreachable!() };
-                        Node::Guard(var, traced, body, handler)
-                    }
-                    l1::Node::Outside(guards, _) => Node::Outside(guards, last(&mut vals, 1)[0]),
-                    l1::Node::Set(var, _) => Node::Set(var, last(&mut vals, 1)[0]),
-                    l1::Node::App(_, args) => {
-                        let mut all = last(&mut vals, from[args].len() + 1);
-                        let args = all.split_off(1);
-                        Node::App(all[0], cx.tree.list(args))
-                    }
-                    l1::Node::Intrinsic(prim, args) => Node::Intrinsic(prim, cx.tree.list(last(&mut vals, from[args].len()))),
-                    l1::Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, cx.tree.list(last(&mut vals, from[args].len()))),
-                    l1::Node::Lambda(fun) => {
-                        let clauses = &from[from[fun].clauses];
-                        let bodies = last(&mut vals, clauses.len());
-                        let inner = usages.pop().expect("opened");
-                        usages.last_mut().expect("the root's usage is never closed").absorb(inner.bind(from.params(fun)));
-                        let mut made = Vec::with_capacity(clauses.len());
-                        for (clause, body) in clauses.iter().zip(bodies) {
-                            let params = cx.tree.list(from[clause.params].iter().copied());
-                            made.push(l2::Clause { optional: clause.optional, params, rest: clause.rest, body });
-                        }
-                        let clauses = cx.tree.list(made);
-                        Node::Lambda(cx.tree.function(l2::Function { id: from[fun].id, clauses }))
-                    }
-                    l1::Node::Let(binds, _) | l1::Node::Letrec(binds, _) => {
-                        let body = last(&mut vals, 1)[0];
-                        let body_usage = usages.pop().expect("opened");
-                        let fixed = inits.split_off(inits.len() - from[binds].len());
-                        let binds: Vec<(Var, Id<'id>, Usage)> = from[binds].iter().zip(fixed).map(|(&(var, _), (init, init_usage))| (var, init, init_usage)).collect();
-                        let (expr, combined) = if matches!(from[id], l1::Node::Letrec(..)) {
-                            cx.fix_block(binds, body, body_usage)
-                        } else {
-                            cx.simplify_let_with(binds, body, body_usage)
-                        };
-                        usages.last_mut().expect("the root's usage is never closed").absorb(combined);
-                        vals.push(expr);
-                        continue;
-                    }
-                    l1::Node::Quote(_) | l1::Node::Ref(_) => unreachable!("leaves are made as they're reached"),
-                };
-                vals.push(cx.tree.add(node));
-            }
+impl<'id, 'gc> L2<'id, 'gc> {
+    /// Lowers `root` from `from` into `tree` with all `letrec` bindings fixed, returning the new root node ID and updated `Supply`.
+    pub(crate) fn fix_letrec<'s>(&mut self, mc: &Mutation<'gc>, from: &L1<'s, 'gc>, root: l1::Id<'s>, mut supply: Supply) -> (Id<'id>, Supply) {
+        /// A transformation task: an unvisited node, a usage scope boundary, or a deferred node assembly operation.
+        enum Task<'s> {
+            Expr(l1::Id<'s>),
+            /// Pushes a fresh variable usage tracking context when entering a subexpression with isolated usage (a binding initializer, let body, or lambda body).
+            Open,
+            /// Finalizes processing of a binding initializer, recording the lowered node and its associated free variable usage.
+            Keep,
+            Make(l1::Id<'s>),
         }
-        todo.extend(then.drain(..).rev());
+        let mut cx = Cx { mc, tree: self, supply: &mut supply };
+        let mut usages = vec![Usage::default()];
+        let mut vals: Vec<Id<'id>> = Vec::new();
+        // Stack of lowered initializers and their free variable usages for active enclosing binding forms.
+        let mut inits: Vec<(Id<'id>, Usage)> = Vec::new();
+        let mut todo = vec![Task::Expr(root)];
+        let mut then = Vec::new();
+        while let Some(task) = todo.pop() {
+            let usage = usages.last_mut().expect("the root's usage is never closed");
+            match task {
+                Task::Open => usages.push(Usage::default()),
+                Task::Keep => {
+                    let init_usage = usages.pop().expect("opened");
+                    inits.push((vals.pop().expect("a fixed init"), init_usage));
+                }
+                Task::Expr(id) => {
+                    cx.tree.at(from.site(id));
+                    match from[id] {
+                    l1::Node::Quote(value) => vals.push(cx.tree.add(Node::Quote(value))),
+                    l1::Node::Ref(var) => {
+                        usage.used.insert(var);
+                        vals.push(cx.tree.add(Node::Ref(var)));
+                    }
+                    l1::Node::Set(var, value) => {
+                        usage.assigned.insert(var);
+                        then.extend([Task::Expr(value), Task::Make(id)]);
+                    }
+                    l1::Node::Lambda(fun) => {
+                        then.push(Task::Open);
+                        then.extend(from[from[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                        then.push(Task::Make(id));
+                    }
+                    l1::Node::Let(binds, body) | l1::Node::Letrec(binds, body) => {
+                        for &(_, init) in &from[binds] {
+                            then.extend([Task::Open, Task::Expr(init), Task::Keep]);
+                        }
+                        then.extend([Task::Open, Task::Expr(body), Task::Make(id)]);
+                    }
+                    _ => {
+                        from.children(id, |child| then.push(Task::Expr(child)));
+                        then.push(Task::Make(id));
+                    }
+                    }
+                }
+                Task::Make(id) => {
+                    cx.tree.at(from.site(id));
+                    let node = match from[id] {
+                        l1::Node::If(..) => {
+                            let [test, consequent, other] = vals.split_off(vals.len() - 3)[..] else { unreachable!() };
+                            Node::If(test, consequent, other)
+                        }
+                        l1::Node::Switch(_, arms, _) => {
+                            let mut parts = vals.split_off(vals.len() - (from[arms].len() + 2));
+                            let other = parts.pop().expect("a default");
+                            let arms = parts.split_off(1);
+                            Node::Switch(parts[0], cx.tree.list(arms), other)
+                        }
+                        l1::Node::Guard(var, traced, ..) => {
+                            let [body, handler] = vals.split_off(vals.len() - 2)[..] else { unreachable!() };
+                            Node::Guard(var, traced, body, handler)
+                        }
+                        l1::Node::Outside(guards, _) => Node::Outside(guards, vals.split_off(vals.len() - 1)[0]),
+                        l1::Node::Set(var, _) => Node::Set(var, vals.split_off(vals.len() - 1)[0]),
+                        l1::Node::App(_, args) => {
+                            let mut all = vals.split_off(vals.len() - (from[args].len() + 1));
+                            let args = all.split_off(1);
+                            Node::App(all[0], cx.tree.list(args))
+                        }
+                        l1::Node::Intrinsic(prim, args) => Node::Intrinsic(prim, cx.tree.list(vals.split_off(vals.len() - from[args].len()))),
+                        l1::Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, cx.tree.list(vals.split_off(vals.len() - from[args].len()))),
+                        l1::Node::Lambda(fun) => {
+                            let clauses = &from[from[fun].clauses];
+                            let bodies = vals.split_off(vals.len() - clauses.len());
+                            let inner = usages.pop().expect("opened");
+                            usages.last_mut().expect("the root's usage is never closed").absorb(inner.bind(from.params(fun)));
+                            let mut made = Vec::with_capacity(clauses.len());
+                            for (clause, body) in clauses.iter().zip(bodies) {
+                                let params = cx.tree.list(from[clause.params].iter().copied());
+                                made.push(l2::Clause { optional: clause.optional, params, rest: clause.rest, body });
+                            }
+                            let clauses = cx.tree.list(made);
+                            Node::Lambda(cx.tree.function(l2::Function { id: from[fun].id, clauses }))
+                        }
+                        l1::Node::Let(binds, _) | l1::Node::Letrec(binds, _) => {
+                            let body = vals.split_off(vals.len() - 1)[0];
+                            let body_usage = usages.pop().expect("opened");
+                            let fixed = inits.split_off(inits.len() - from[binds].len());
+                            let binds: Vec<(Var, Id<'id>, Usage)> = from[binds].iter().zip(fixed).map(|(&(var, _), (init, init_usage))| (var, init, init_usage)).collect();
+                            let (expr, combined) = if matches!(from[id], l1::Node::Letrec(..)) {
+                                cx.fix_block(binds, body, body_usage)
+                            } else {
+                                cx.simplify_let_with(binds, body, body_usage)
+                            };
+                            usages.last_mut().expect("the root's usage is never closed").absorb(combined);
+                            vals.push(expr);
+                            continue;
+                        }
+                        l1::Node::Quote(_) | l1::Node::Ref(_) => unreachable!("leaves are made as they're reached"),
+                    };
+                    vals.push(cx.tree.add(node));
+                }
+            }
+            todo.extend(then.drain(..).rev());
+        }
+        (vals.pop().expect("the root's fixed"), supply)
     }
-    (vals.pop().expect("the root's fixed"), supply)
 }
 
 struct Cx<'t, 's, 'id, 'gc> {
@@ -188,111 +186,115 @@ impl Usage {
 
     /// Computes the intersection of `self`'s used and assigned variables with `vars`, returning `(used_in_vars, assigned_in_vars)`.
     fn among(&self, vars: &HashSet<Var>) -> (HashSet<Var>, HashSet<Var>) {
-        fn among(set: &HashSet<Var>, vars: &HashSet<Var>) -> HashSet<Var> {
-            if set.len() < vars.len() {
-                set.iter().copied().filter(|var| vars.contains(var)).collect()
-            } else {
-                vars.iter().copied().filter(|var| set.contains(var)).collect()
-            }
+        (Self::intersection(&self.used, vars), Self::intersection(&self.assigned, vars))
+    }
+
+    /// Returns the variables in both `set` and `vars`, walking the smaller one.
+    fn intersection(set: &HashSet<Var>, vars: &HashSet<Var>) -> HashSet<Var> {
+        if set.len() < vars.len() {
+            set.iter().copied().filter(|var| vars.contains(var)).collect()
+        } else {
+            vars.iter().copied().filter(|var| set.contains(var)).collect()
         }
-        (among(&self.used, vars), among(&self.assigned, vars))
     }
 }
 
-/// Traverses `root` bottom-up in a single pass to eliminate unused pure bindings across the entire expression tree.
-/// Bindings referenced solely by other dead bindings are transitively removed. If all bindings in a `let` are pruned,
-/// the node is replaced by its body.
-pub(crate) fn prune<'id, 'gc>(mc: &Mutation<'gc>, tree: &mut l2::L2<'id, 'gc>, root: l2::Id<'id>) {
-    /// A pending traversal task in the pruning pass, tracking variable usage at the top of the `usages` stack.
-    enum Task<'id> {
-        Expr(l2::Id<'id>),
-        /// Pushes a new variable usage tracking context upon entering a lambda body or `let` body.
-        Open,
-        /// Finalizes traversal of a function body, removes its formal parameters from the tracked usage, and merges remaining free variables into the outer scope.
-        Function(l2::Fun<'id>),
-        /// Evaluates `let` binding `index` after all subsequent bindings and the body have been processed: retains the binding if it is impure or referenced downstream.
-        Bind(l2::Id<'id>, usize),
-        /// Removes all variables bound by a mutually recursive `Fix` group from the active usage set after analyzing its member functions.
-        Forget(l2::Span<'id, (Var, l2::Fun<'id>)>),
-        Let(l2::Id<'id>),
-    }
-    let mut usages = vec![Usage::default()];
-    // Stack of retained bindings for each active enclosing `let` expression, accumulated in reverse order.
-    let mut kept: Vec<Vec<l2::Bind<'id>>> = Vec::new();
-    let mut todo = vec![Task::Expr(root)];
-    let mut then = Vec::new();
-    while let Some(task) = todo.pop() {
-        let usage = usages.last_mut().expect("the root's usage is never closed");
-        match task {
-            Task::Open => usages.push(Usage::default()),
-            Task::Function(fun) => {
-                let inner = usages.pop().expect("opened");
-                let outer = usages.last_mut().expect("the root's usage is never closed");
-                outer.absorb(inner.bind(tree.params(fun)));
-            }
-            Task::Forget(group) => tree[group].iter().for_each(|&(var, _)| usage.forget(var)),
-            Task::Bind(at, index) => {
-                let l2::Node::Let(binds, _) = tree[at] else { unreachable!("a let's binding") };
-                match tree[binds][index] {
-                    l2::Bind::Val(var, init) => {
-                        if usage.mentions(var) || !tree.is_pure(mc, init) {
-                            usage.forget(var);
-                            kept.last_mut().expect("in a let").push(l2::Bind::Val(var, init));
-                            then.push(Task::Expr(init));
-                        }
-                    }
-                    l2::Bind::Fix(group) => {
-                        if tree[group].iter().any(|&(var, _)| usage.mentions(var)) {
-                            for &(_, fun) in &tree[group] {
-                                then.push(Task::Open);
-                                then.extend(tree[tree[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
-                                then.push(Task::Function(fun));
-                            }
-                            then.push(Task::Forget(group));
-                            kept.last_mut().expect("in a let").push(l2::Bind::Fix(group));
-                        }
-                    }
-                }
-                if index > 0 {
-                    then.push(Task::Bind(at, index - 1));
-                }
-            }
-            Task::Let(at) => {
-                let l2::Node::Let(_, body) = tree[at] else { unreachable!("a let") };
-                let inner = usages.pop().expect("opened");
-                usages.last_mut().expect("the root's usage is never closed").absorb(inner);
-                let mut binds = kept.pop().expect("in a let");
-                binds.reverse();
-                let node = if binds.is_empty() {
-                    tree[body]
-                } else {
-                    l2::Node::Let(tree.list(binds), body)
-                };
-                tree.set(at, node);
-            }
-            Task::Expr(id) => match tree[id] {
-                l2::Node::Ref(var) => _ = usage.used.insert(var),
-                l2::Node::Set(var, value) => {
-                    usage.assigned.insert(var);
-                    then.push(Task::Expr(value));
-                }
-                l2::Node::Lambda(fun) => {
-                    then.push(Task::Open);
-                    then.extend(tree[tree[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
-                    then.push(Task::Function(fun));
-                }
-                l2::Node::Let(binds, body) => {
-                    kept.push(Vec::new());
-                    then.extend([Task::Open, Task::Expr(body)]);
-                    if !tree[binds].is_empty() {
-                        then.push(Task::Bind(id, tree[binds].len() - 1));
-                    }
-                    then.push(Task::Let(id));
-                }
-                _ => tree.children(id, |child| then.push(Task::Expr(child))),
-            },
+impl<'id, 'gc> l2::L2<'id, 'gc> {
+    /// Traverses `root` bottom-up in a single pass to eliminate unused pure bindings across the entire expression tree.
+    /// Bindings referenced solely by other dead bindings are transitively removed. If all bindings in a `let` are pruned,
+    /// the node is replaced by its body.
+    pub(crate) fn prune(&mut self, mc: &Mutation<'gc>, root: l2::Id<'id>) {
+        /// A pending traversal task in the pruning pass, tracking variable usage at the top of the `usages` stack.
+        enum Task<'id> {
+            Expr(l2::Id<'id>),
+            /// Pushes a new variable usage tracking context upon entering a lambda body or `let` body.
+            Open,
+            /// Finalizes traversal of a function body, removes its formal parameters from the tracked usage, and merges remaining free variables into the outer scope.
+            Function(l2::Fun<'id>),
+            /// Evaluates `let` binding `index` after all subsequent bindings and the body have been processed: retains the binding if it is impure or referenced downstream.
+            Bind(l2::Id<'id>, usize),
+            /// Removes all variables bound by a mutually recursive `Fix` group from the active usage set after analyzing its member functions.
+            Forget(l2::Span<'id, (Var, l2::Fun<'id>)>),
+            Let(l2::Id<'id>),
         }
-        todo.extend(then.drain(..).rev());
+        let mut usages = vec![Usage::default()];
+        // Stack of retained bindings for each active enclosing `let` expression, accumulated in reverse order.
+        let mut kept: Vec<Vec<l2::Bind<'id>>> = Vec::new();
+        let mut todo = vec![Task::Expr(root)];
+        let mut then = Vec::new();
+        while let Some(task) = todo.pop() {
+            let usage = usages.last_mut().expect("the root's usage is never closed");
+            match task {
+                Task::Open => usages.push(Usage::default()),
+                Task::Function(fun) => {
+                    let inner = usages.pop().expect("opened");
+                    let outer = usages.last_mut().expect("the root's usage is never closed");
+                    outer.absorb(inner.bind(self.params(fun)));
+                }
+                Task::Forget(group) => self[group].iter().for_each(|&(var, _)| usage.forget(var)),
+                Task::Bind(at, index) => {
+                    let l2::Node::Let(binds, _) = self[at] else { unreachable!("a let's binding") };
+                    match self[binds][index] {
+                        l2::Bind::Val(var, init) => {
+                            if usage.mentions(var) || !self.is_pure(mc, init) {
+                                usage.forget(var);
+                                kept.last_mut().expect("in a let").push(l2::Bind::Val(var, init));
+                                then.push(Task::Expr(init));
+                            }
+                        }
+                        l2::Bind::Fix(group) => {
+                            if self[group].iter().any(|&(var, _)| usage.mentions(var)) {
+                                for &(_, fun) in &self[group] {
+                                    then.push(Task::Open);
+                                    then.extend(self[self[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                                    then.push(Task::Function(fun));
+                                }
+                                then.push(Task::Forget(group));
+                                kept.last_mut().expect("in a let").push(l2::Bind::Fix(group));
+                            }
+                        }
+                    }
+                    if index > 0 {
+                        then.push(Task::Bind(at, index - 1));
+                    }
+                }
+                Task::Let(at) => {
+                    let l2::Node::Let(_, body) = self[at] else { unreachable!("a let") };
+                    let inner = usages.pop().expect("opened");
+                    usages.last_mut().expect("the root's usage is never closed").absorb(inner);
+                    let mut binds = kept.pop().expect("in a let");
+                    binds.reverse();
+                    let node = if binds.is_empty() {
+                        self[body]
+                    } else {
+                        l2::Node::Let(self.list(binds), body)
+                    };
+                    self.set(at, node);
+                }
+                Task::Expr(id) => match self[id] {
+                    l2::Node::Ref(var) => _ = usage.used.insert(var),
+                    l2::Node::Set(var, value) => {
+                        usage.assigned.insert(var);
+                        then.push(Task::Expr(value));
+                    }
+                    l2::Node::Lambda(fun) => {
+                        then.push(Task::Open);
+                        then.extend(self[self[fun].clauses].iter().map(|clause| Task::Expr(clause.body)));
+                        then.push(Task::Function(fun));
+                    }
+                    l2::Node::Let(binds, body) => {
+                        kept.push(Vec::new());
+                        then.extend([Task::Open, Task::Expr(body)]);
+                        if !self[binds].is_empty() {
+                            then.push(Task::Bind(id, self[binds].len() - 1));
+                        }
+                        then.push(Task::Let(id));
+                    }
+                    _ => self.children(id, |child| then.push(Task::Expr(child))),
+                },
+            }
+            todo.extend(then.drain(..).rev());
+        }
     }
 }
 
@@ -448,7 +450,7 @@ impl<'id> Cx<'_, '_, 'id, '_> {
         *pending_fix = kept;
 
         // Decompose the dependency graph of `ready` functions into strongly connected components in topological order using Tarjan's algorithm.
-        for scc in tarjan_sccs(ready, fv) {
+        for scc in Tarjan::sccs(ready, fv) {
             for &(var, _) in &scc {
                 bound.insert(var);
             }
@@ -473,90 +475,91 @@ impl<'id> Cx<'_, '_, 'id, '_> {
     }
 }
 
-/// Computes the strongly connected components of `nodes` in topological dependency order (callees preceding callers) via Tarjan's algorithm.
-fn tarjan_sccs<T: Copy>(nodes: Vec<(Var, T)>, fv: &HashMap<Var, HashSet<Var>>) -> Vec<Vec<(Var, T)>> {
-    let count = nodes.len();
-    let index_of: HashMap<Var, usize> = nodes.iter().enumerate().map(|(i, &(var, _))| (var, i)).collect();
-    let edges: Vec<Vec<usize>> = nodes
-        .iter()
-        .map(|&(var, _)| {
-            let mut deps: Vec<usize> = fv[&var].iter().filter_map(|dep| index_of.get(dep).copied()).collect();
-            deps.sort_unstable();
-            deps
-        })
-        .collect();
+/// Tarjan's algorithm over the dependencies of a group of bindings.
+struct Tarjan<'a> {
+    edges: &'a [Vec<usize>],
+    index: u32,
+    indices: Vec<Option<u32>>,
+    lowlink: Vec<u32>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    sccs: Vec<Vec<usize>>,
+}
 
-    struct Tarjan<'a> {
-        edges: &'a [Vec<usize>],
-        index: u32,
-        indices: Vec<Option<u32>>,
-        lowlink: Vec<u32>,
-        on_stack: Vec<bool>,
-        stack: Vec<usize>,
-        sccs: Vec<Vec<usize>>,
+impl Tarjan<'_> {
+    /// Iteratively explores `root` and reachable nodes using an explicit call stack to avoid machine stack overflow on deep dependency chains.
+    fn visit(&mut self, root: usize) {
+        let mut calls = vec![(root, 0)];
+        self.enter(root);
+        while let Some(&mut (node, ref mut next)) = calls.last_mut() {
+            if let Some(&successor) = self.edges[node].get(*next) {
+                *next += 1;
+                match self.indices[successor] {
+                    Some(w_idx) if self.on_stack[successor] => self.lowlink[node] = self.lowlink[node].min(w_idx),
+                    Some(_) => {}
+                    None => {
+                        self.enter(successor);
+                        calls.push((successor, 0));
+                    }
+                }
+                continue;
+            }
+            calls.pop();
+            if let Some(&(parent, _)) = calls.last() {
+                self.lowlink[parent] = self.lowlink[parent].min(self.lowlink[node]);
+            }
+            if Some(self.lowlink[node]) == self.indices[node] {
+                let mut scc = Vec::new();
+                while let Some(member) = self.stack.pop() {
+                    self.on_stack[member] = false;
+                    scc.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                scc.sort_unstable();
+                self.sccs.push(scc);
+            }
+        }
     }
 
-    impl Tarjan<'_> {
-        /// Iteratively explores `root` and reachable nodes using an explicit call stack to avoid machine stack overflow on deep dependency chains.
-        fn visit(&mut self, root: usize) {
-            let mut calls = vec![(root, 0)];
-            self.enter(root);
-            while let Some(&mut (node, ref mut next)) = calls.last_mut() {
-                if let Some(&successor) = self.edges[node].get(*next) {
-                    *next += 1;
-                    match self.indices[successor] {
-                        Some(w_idx) if self.on_stack[successor] => self.lowlink[node] = self.lowlink[node].min(w_idx),
-                        Some(_) => {}
-                        None => {
-                            self.enter(successor);
-                            calls.push((successor, 0));
-                        }
-                    }
-                    continue;
-                }
-                calls.pop();
-                if let Some(&(parent, _)) = calls.last() {
-                    self.lowlink[parent] = self.lowlink[parent].min(self.lowlink[node]);
-                }
-                if Some(self.lowlink[node]) == self.indices[node] {
-                    let mut scc = Vec::new();
-                    while let Some(member) = self.stack.pop() {
-                        self.on_stack[member] = false;
-                        scc.push(member);
-                        if member == node {
-                            break;
-                        }
-                    }
-                    scc.sort_unstable();
-                    self.sccs.push(scc);
-                }
+    fn enter(&mut self, node: usize) {
+        let idx = self.index;
+        self.index += 1;
+        self.indices[node] = Some(idx);
+        self.lowlink[node] = idx;
+        self.stack.push(node);
+        self.on_stack[node] = true;
+    }
+
+    /// Computes the strongly connected components of `nodes` in topological dependency order (callees preceding callers).
+    fn sccs<T: Copy>(nodes: Vec<(Var, T)>, fv: &HashMap<Var, HashSet<Var>>) -> Vec<Vec<(Var, T)>> {
+        let count = nodes.len();
+        let index_of: HashMap<Var, usize> = nodes.iter().enumerate().map(|(i, &(var, _))| (var, i)).collect();
+        let edges: Vec<Vec<usize>> = nodes
+            .iter()
+            .map(|&(var, _)| {
+                let mut deps: Vec<usize> = fv[&var].iter().filter_map(|dep| index_of.get(dep).copied()).collect();
+                deps.sort_unstable();
+                deps
+            })
+            .collect();
+
+        let mut state = Tarjan {
+            edges: &edges,
+            index: 0,
+            indices: vec![None; count],
+            lowlink: vec![0; count],
+            on_stack: vec![false; count],
+            stack: Vec::with_capacity(count),
+            sccs: Vec::new(),
+        };
+        for i in 0..count {
+            if state.indices[i].is_none() {
+                state.visit(i);
             }
         }
 
-        fn enter(&mut self, node: usize) {
-            let idx = self.index;
-            self.index += 1;
-            self.indices[node] = Some(idx);
-            self.lowlink[node] = idx;
-            self.stack.push(node);
-            self.on_stack[node] = true;
-        }
+        state.sccs.into_iter().map(|scc| scc.into_iter().map(|i| nodes[i]).collect()).collect()
     }
-
-    let mut state = Tarjan {
-        edges: &edges,
-        index: 0,
-        indices: vec![None; count],
-        lowlink: vec![0; count],
-        on_stack: vec![false; count],
-        stack: Vec::with_capacity(count),
-        sccs: Vec::new(),
-    };
-    for i in 0..count {
-        if state.indices[i].is_none() {
-            state.visit(i);
-        }
-    }
-
-    state.sccs.into_iter().map(|scc| scc.into_iter().map(|i| nodes[i]).collect()).collect()
 }

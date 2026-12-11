@@ -8,7 +8,7 @@ It was revised on 2026-12-06, after host functions became intrinsic groups. `Hos
 
 ## Decisions already made
 
-- **The host API is fixed.** A program's host functions are the operations of an intrinsic group. A group is declared with `group!`: plain Rust `fn`s and a static table. A `Library` lists the tables of its groups (`Library::intrinsics`). Host functions are not closures made at run time.
+- **The host API is fixed.** A program's host functions are the operations of an intrinsic group. A group is declared with `group!`: plain Rust `fn`s and a static table. A `PrebuiltModule` lists the tables of its groups (`PrebuiltModule::intrinsics`). Host functions are not closures made at run time.
 - **Host functions and the standard intrinsics are one mechanism.** An embedder's group is called as a standard group is: through one table of function pointers, with the same cost and the same treatment by the compiler.
 - **State arrives as an argument.** A host function gets its state as an external reference, made with `ExternalRefs::make` and read with `ExternalRef::data::<T>`.
 - **A task is a coroutine.** A runtime has one machine. A task that waits yields, and the machine is free for the next task.
@@ -19,7 +19,7 @@ It was revised on 2026-12-06, after host functions became intrinsic groups. `Hos
 - **Libraries can be built at compile time.** A build script builds a set of libraries and saves it. The program includes the saved set and starts without compiling them. Building a set when the process starts stays possible.
 - **There is one mechanism for prebuilt libraries.** `ragwort-prebuilt-scheme` becomes a prebuilt set that holds only Scheme's libraries. It stops being one image that an arena loads whole.
 - **Host functions that are registered when the process starts are a crate of their own, later, and only if a program needs them.** The VM gets no support for them. The crate sits on the embedder API. See "Registration at run time" under step 5a. A pool of groups inside the VM was built and measured on 2026-12-06, and taken out again: it is kept in `~/rgy/late-groups`. (User, 2026-12-06.)
-- **Standard libraries are crates of their own.** Each is a folder under `crates/std` that holds one `Library`. The `task` library is the first. A program chooses which of them its set holds.
+- **Standard libraries are crates of their own.** Each is a folder under `crates/std` that holds one `PrebuiltModule`. The `task` library is the first. A program chooses which of them its set holds.
 - **Procedures made of Rust closures are dropped.** The prototype is kept outside the tree (`host.rs`). It returns only if a program must register host functions at run time.
 - **The scheduler is a crate of its own, `ragwort-scheduler`, above the `ragwort` crate.** The `ragwort` crate has no queue, no timers and no loop of turns. It runs one task when the embedder resumes it, as mluau resumes a thread. The scheduler crate is built on that, as `mlua_scheduler` is built on mluau. An embedder that wants another scheduler writes one on the same interface. (User, 2026-12-06.)
 - **The scheduler may depend on tokio.** It is a separate crate that an embedder can replace, so the `ragwort` crate and the libraries stay free of tokio. (User, 2026-12-06.)
@@ -200,7 +200,7 @@ The wanted message is `double: wrong type of argument: "hi"`.
 **Today.**
 
 - The command line does all of this itself, in 743 lines (`cli/src/program.rs`).
-- `Libraries` builds a set of libraries once. An arena loads a library when its code first requires it (`Shelf`, `Requires`).
+- `Bundle` builds a set of libraries once. An arena loads a library when its code first requires it (`Shelf`, `Requires`).
 - Scheme's own libraries come from the image of `ragwort-prebuilt-scheme`.
 - A coroutine can be resumed by any resumer. `co/resume-error` raises at its yield. `co/close` runs its `dynamic-wind` exits.
 - A suspended coroutine takes about 145 bytes. A machine's stack takes at least 9.2 KB.
@@ -236,15 +236,15 @@ scheduler.run().await?;
 ```
 
 - **Prebuilt sets of libraries.** This part comes first, because a runtime starts from a set.
-  - `Libraries::build` does two things today: it compiles and runs each library into an image, and it turns the images into what arenas load. The two halves are split.
+  - `Bundle::build` does two things today: it compiles and runs each library into an image, and it turns the images into what arenas load. The two halves are split.
   - The first half gives a value that is saved as bytes: each library's name and image, and which objects of earlier images it refers to. A build script runs this half and writes the bytes to a file.
-  - The second half takes the bytes and the same list of `Library` statics, and gives a `Libraries`. It compiles nothing. It needs the statics for the intrinsic groups. An image names each operation by its group's name and its own, and it loads only for machines whose first groups are the ones it was saved for.
+  - The second half takes the bytes and the same list of `PrebuiltModule` statics, and gives a `Bundle`. It compiles nothing. It needs the statics for the intrinsic groups. An image names each operation by its group's name and its own, and it loads only for machines whose first groups are the ones it was saved for.
   - An arena still loads a library only when its code first requires it, and arenas of one thread still share the code of a library.
   - A set is saved whole. A program's own libraries refer to objects of Scheme's libraries, so they are built in one set with them, by one build script.
   - A helper for build scripts writes the file, and a helper for programs includes it.
   - A set that was loaded from bytes is not closed. Step 5 adds libraries to it at run time, so the loader can give every object of an image by its place.
   - An embedder's libraries and their host functions live in a crate of their own, which the program's build script depends on. A build script cannot depend on its own crate. That crate is compiled twice, once for the build script. A way to build a set from the declarations of the host functions alone would avoid that. It is designed only if the build time becomes a problem.
-  - `ragwort-prebuilt-scheme` is rebuilt on this: its build script saves a set of Scheme's libraries, and it gives a `Libraries`. A program with libraries of its own does not use the crate, because its own set holds Scheme's libraries too.
+  - `ragwort-prebuilt-scheme` is rebuilt on this: its build script saves a set of Scheme's libraries, and it gives a `Bundle`. A program with libraries of its own does not use the crate, because its own set holds Scheme's libraries too.
 - **Runtime.** It owns the arena, the shelf and one machine. `load` compiles a module whose requires resolve through the libraries.
   - `eval` returns the value of a piece of source at once. It fails with an error if the source waits. A REPL, a test and a loader of settings use it. Source that may wait is run as a task.
   - The top level of a module may not wait. A required module runs while the module that requires it is compiled, and a compile cannot stop halfway. `eval` follows the same rule.
@@ -269,9 +269,21 @@ scheduler.run().await?;
 - **Host yields.** A host function that waits replies with a host yield (`Reply::HostYield`). The yield goes to the embedder through every coroutine of the task, and none of them sees it: the task waits as a whole, and `resume` goes on at the call. Step 4a builds it in the VM. The deferred reply (`Reply::Defer`) is gone.
 - **The command line.** It keeps folders, the REPL and images, and uses the runtime and the scheduler for the rest.
 
+**Built (2026-12-10): the base version.** The crate moved to `crates/embedding/ragwort`. The runtime is `Ragwort`, not `Runtime`: a reference-counted handle over the arena, the libraries (`impl Into<Rc<Libraries>>`), the groups, the limits and one reused machine. Every method takes `&self`; a call while code runs fails with `Error::Busy`.
+
+- `ModuleBuilder` describes a module: files, modules it may require by name, implicit modules and libraries, an allow-list of libraries, extra intrinsic groups, the printer. There is no registry of modules: a module is given to each builder that requires it.
+- `ModuleBuilder::run(&ragwort)` compiles the module and runs its top level with one budget of fuel. It returns the module and the value of the last form. A `Module` exists only once its top level has run (user): there is no `Module::run`, and a failed top level leaves no module. There is no `eval` (user): the builder covers it.
+- A `Module` holds its runtime weakly (user): it never keeps the arena alive. `Module::ragwort` returns `None` once the runtime is gone.
+- A run out of fuel runs its `dynamic-wind` exits with the cleanup fuel. A failed cleanup poisons the runtime, and so does running out of memory anywhere, in a compile or a run (user): every later call fails with `Error::Poisoned`.
+- Renamed (user, 2026-12-10): `Library` -> `PrebuiltModule`, `Libraries` -> `Bundle`, `LibraryFile` -> `ModuleFile`, `BuildError` -> `BundleError`, `scheme::LIBRARIES` -> `scheme::MODULES`, module paths `libraries` -> `bundle`. The prose of this plan still says "library" for a prebuilt module. Embedders build a bundle with `Ragwort::build_bundle(_with)`; `ModuleBuilder::allow` and `implicit_prebuilt` replace `libraries` and `implicit_library`.
+- Root yields dropped (user, 2026-12-10), as in Lua: the machine's first task never yields. A `co/yield` there, or a host function's yield in any coroutine of a run of the first task, raises `no-coroutine` ("yield outside a coroutine") at the call, where a guard can catch it. `Machine::resume` and `Machine::raise` are gone; code that yields to the host runs in a coroutine that the host enters (`resume_coroutine`, `Machine::make_coroutine`). `Error::Waited` is gone: a top-level yield is an `Error::Raised`, and the machine stays.
+- `ModuleBuilder::require` keeps a list; a `require` scans it from the end, so a later module of a name replaces an earlier one (user). A `HashMap` built per builder was measured and dropped: ~650 instructions per given module against ~115 for the scan (`examples/require_bench`; 100 given modules add 1.4% to a small compile).
+- Macros: the transformers of one load share `MACRO_FUEL` (2^26). A transformer that loops fails with "macro transformer ran out of fuel" (`ExpandErrorKind::MacroOutOfFuel`, 1.25 s in a debug build). It is not tied to `Limits` yet.
+- Not built yet: `Module::get` (the user wants it on `Module`), calls, tasks, cancel tokens, host state.
+
 **Open.**
 
-- The names of the public types, apart from `Runtime`.
+- The names of the public types, apart from `Ragwort`.
 
 **Done when.** The command line's tests pass on the runtime, and `program.rs` is a fraction of its size. A test resumes tasks that yield from host functions, from their own coroutines and from errors, in any order. A test saves a set with a library that has a host function and requires a library of Scheme, loads it from the bytes, and runs a program on it. The memory of an empty runtime and of each waiting task is measured and written down, and so is the start time from a prebuilt set.
 
@@ -313,7 +325,7 @@ scheduler.run().await?;
 - Every coroutine of the chain is marked as waiting (`co/status` gives `waiting`), and keeps its state: running or being closed, never pending. So `co/resume`, `co/resume-error`, `co/close` and `co/reset` refuse each of them, and the host enters the chain only at the first one.
 - A `dynamic-wind` exit can wait too. It runs while its coroutine is being closed, by another coroutine or by the host. The host's `close_coroutine` then ends with `Outcome::Yielded`: `resume_coroutine` goes on with the exit, and a second close ends the coroutine without the rest of that exit. A task's cleanup can so send a message when the task is cancelled.
 - The cleanup that `Machine::unwind` runs after a stop does not wait: the call fails there with `not-pending`. That cleanup has a fuel budget of its own, and its result is the fault that stopped the run.
-- In a run of the machine's first task (`Machine::start`, `restart`) there is no coroutine to leave behind. The machine waits as a whole, as after the first task's `co/yield`, and `Machine::resume` or `Machine::raise` answers the call. This is what `Reply::Defer` did, without the payload of Rust data: `Reply::Defer`, `Outcome::Deferred` and `Machine::reply` are removed.
+- In a run of the machine's first task (`Machine::start`, `restart`) there is no coroutine to leave behind. The machine waits as a whole, as after the first task's `co/yield`, and `Machine::resume` or `Machine::raise` answers the call. (Changed 2026-12-10: the call fails with `no-coroutine` instead. See step 4.) This is what `Reply::Defer` did, without the payload of Rust data: `Reply::Defer`, `Outcome::Deferred` and `Machine::reply` are removed.
 - `Reply::Yield` is unchanged: it yields to the resumer. The host yield is kept apart from it, so it can be taken out again.
 - Every coroutine of a waiting chain joins the idle list and is compacted as a suspended coroutine is. One more coroutine in a chain costs 152 bytes while it waits, not a stack segment of 1 KB.
 - `Machine::kill_coroutine(co, fuel)` is the hard stop after a close whose exits went on waiting. It ends `co` and the coroutines that wait below it, innermost first. Their exits run on `fuel` and cannot wait, no guard sees the stop, and the run ends with `Outcome::Raised` and a cancelled condition. A scheduler closes a task, gives its cleanup a grace period, and then kills it.
@@ -334,13 +346,13 @@ scheduler.run().await?;
 
 - `ragwort_prebuilt_scheme::load` loads the whole image of Scheme's libraries into an arena. The command line uses it (`cli/src/program.rs`).
 - That copies the code of the libraries into each arena, outside the collector's pages. It costs about 414 KB of malloc memory for each arena. Such an arena holds 651 KB in all, with 16 KB pages.
-- An arena that starts from a `Libraries` and a shelf shares the code. It holds 360 KB with 16 KB pages. It holds 289 KB with 4 KB pages, which are now the default.
+- An arena that starts from a `Bundle` and a shelf shares the code. It holds 360 KB with 16 KB pages. It holds 289 KB with 4 KB pages, which are now the default.
 - Two fixes for Linux are in already. The region asks for no transparent huge pages: without that, the same arena held 909 KB. The collector's pages are 4 KB, and the `pages-16k` feature of `ragwort-types` makes them 16 KB.
 - About 204 KB of the 289 KB is live. That is the objects of the libraries that the bot loaded, its module, and its data.
 
 **Build.**
 
-- Step 4 turns `ragwort-prebuilt-scheme` into a prebuilt set that gives a `Libraries`. Its `load`, which loads one whole image, is then removed.
+- Step 4 turns `ragwort-prebuilt-scheme` into a prebuilt set that gives a `Bundle`. Its `load`, which loads one whole image, is then removed.
 - The runtime starts each arena from the set. So every program on the runtime shares the code.
 - `tenant_bench` moves onto the runtime. It keeps both of its figures: memory for each arena after loading, and after events.
 - Images that a program saves with `compile -o` stay as they are. Each holds one program for one arena.
@@ -382,13 +394,13 @@ hosts! {
 - It expands to a `group!` declaration. The arity of each operation comes from its parameter list.
 - A function is impure unless it is declared `pure fn`. A pure function gets the fold flag: the compiler runs a call with constant arguments when it compiles, and makes one call of two calls with the same arguments.
 - A pure function does not get the flag that lets the compiler drop or move a call. That flag is only for an operation that cannot fail. A typed host function can fail, on an argument of the wrong type at least. A call that is moved out of a `guard` fails where the guard does not see it: `symbol-interned?` did exactly that on 2026-12-07, with the flag set by mistake. A function that cannot fail declares so on its own, and only then gets the flag.
-- For the whole block: the `Library` static.
+- For the whole block: the `PrebuiltModule` static.
 - Arguments are unpacked with the conversions of step 3. A parameter of type `&T` reads an external reference.
 - A last parameter of type `MultiValue` takes the arguments that are left, and the function's arity says "this many or more". There is no other form for an argument that a call may leave out, and no keyword argument in the first version.
 - A `waiting` function records a request and replies with a yield (step 4a), as step 6 describes.
 - The Scheme procedures around the operations are not written by hand. The macro writes their source as a constant of the group, `SCHEME_WRAPPERS`: one definition for each function, such as `(define (send-message channel text) (rg/intr send-message channel text))`. A function whose last parameter is a `MultiValue` gets `rg/intr/apply` and a rest parameter. (User, 2026-12-10.)
   - The embedder decides what to do with it: list it as a file of the library, copy and change it, or write the procedures by hand. A file of the library that is written by hand provides what the library exports, so an operation can stay private.
-  - It is a constant, so it can be a file in a `static` `Library`. The macro builds it with `concat!` from the same declaration as the group, so the two cannot drift apart. The expander gets no new form.
+  - It is a constant, so it can be a file in a `static` `PrebuiltModule`. The macro builds it with `concat!` from the same declaration as the group, so the two cannot drift apart. The expander gets no new form.
   - The builder of step 5a writes the same text for the functions that it registers.
 - The macro also writes a small table that describes the library: for each function its name, the names of its parameters, and its doc comment. An embedder makes a reference for the writers of programs from it.
 - A plain `macro_rules` macro first. A procedural macro only if the declarations need more than it can do.

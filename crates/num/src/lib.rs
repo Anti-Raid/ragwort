@@ -25,7 +25,7 @@ mod real_tests;
 #[cfg(test)]
 mod testing;
 
-pub use complex::{ComplexHost, ComplexView};
-pub use int::{Host, IntView, NumError, Rounding};
-pub use rational::{RationalHost, RationalView};
-pub use real::{RealHost, RealView};
+pub use complex::{ComplexHost, ComplexView, Complexes};
+pub use int::{Host, IntView, Ints, NumError, Rounding};
+pub use rational::{RationalHost, RationalView, Rationals};
+pub use real::{RealHost, RealView, Reals};

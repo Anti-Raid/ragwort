@@ -30,7 +30,7 @@ pub use intrinsics::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, Intrins
 pub use frame::ExpectedArity;
 pub use core_intrinsic::CoreIntrinsic;
 pub use module::{HostArgs, HostContext, Reply};
-pub use objects::is_procedure;
+pub use objects::Procedures;
 pub use op::{Argument, Capture, Clause, Clauses, Compare, Context, Control, Described, Expected, Fault, Fuel, GuardRange, Loaded, Op, Procedure};
 pub use printer::PrinterDef;
 pub use request::Request;

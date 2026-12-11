@@ -4,16 +4,17 @@
 #[path = "tests/op.rs"]
 mod tests;
 
-use ragwort_types::gc::{Frame, Mutation, Slots, Value, WINDOW};
+use ragwort_types::gc::{Slots, Value, WINDOW};
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::string::Strings;
 use ragwort_types::table::Table;
 use ragwort_types::vector::AnyVector;
 
-use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, HintsFields, SpillFields, StructFields, TaskFields};
+use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, Hints, HintsFields, SpillFields, StructFields, TaskFields};
 use ragwort_intrinsics::{Apply, Run};
 use crate::kind::Kind;
-use crate::{Capture, Context, Control, Fault, Fuel, CoreIntrinsic, Op, intrinsics, structs};
+use crate::{Capture, Context, Control, Fault, CoreIntrinsic, Op};
+use crate::structs::Structs;
 
 /// The parts of the loop that read and write a [`Context`].
 pub(crate) trait Helpers<'gc> {
@@ -27,6 +28,18 @@ pub(crate) trait Helpers<'gc> {
     fn load_values(&mut self, dst: u8) -> Result<(), Fault>;
     fn take_values(&mut self, base: u8, count: u8) -> Result<(), Fault>;
     fn set_values(&mut self, first: u8, count: u8, rest: Value<'gc>) -> Result<(), Fault>;
+    #[cfg(feature = "become")]
+    fn quick_jump(&mut self, pc: &mut usize, offset: i32) -> bool;
+    #[cfg(feature = "become")]
+    fn quick_target(&mut self, pc: usize, jumps: bool, offset: i32) -> Option<usize>;
+    fn jump(&mut self, pc: &mut usize, offset: i32) -> Result<bool, Fault>;
+    fn counted(&mut self, counter: u8, step: i8) -> Result<Value<'gc>, Fault>;
+    fn switch(&mut self, pc: &mut usize, picked: usize) -> Result<bool, Fault>;
+    fn is_loose_string(&self, value: Value<'gc>) -> bool;
+    fn interned(&self, value: Value<'gc>) -> Result<Value<'gc>, Fault>;
+    fn spilled(&self, spill: u8, slot: u32) -> Result<Slots<'gc>, Fault>;
+    fn variables(&self, slot: u32) -> Result<Slots<'gc>, Fault>;
+    fn list_items(&self, list: Value<'gc>) -> Result<Vec<Value<'gc>>, Fault>;
 }
 
 impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
@@ -48,7 +61,7 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
     fn read_hinted(&self, table: u8, hint: u16) -> Option<Value<'gc>> {
         let (hints, slot) = self.hint(hint)?;
         let table = Table::of(self.frame.get(table))?;
-        table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot))
+        table.get_hinted(self.mc, hints.get(slot + HINT_KEY), Hints::position(hints.get(slot + 1)), hints.get(slot))
     }
 
     /// Way-0 inline-cache fast path for `table-has?`, returning `#t` on hit, `#f` on a cached
@@ -58,14 +71,14 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         let (hints, slot) = self.hint(hint)?;
         let table = Table::of(self.frame.get(table))?;
         let (shape, position) = (hints.get(slot), hints.get(slot + 1));
-        if position == absent() {
+        if position == Hints::absent() {
             return if table.is_shaped(self.mc, shape) {
                 Some(Value::FALSE)
             } else {
                 None
             };
         }
-        table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(position), shape).map(|_| Value::TRUE)
+        table.get_hinted(self.mc, hints.get(slot + HINT_KEY), Hints::position(position), shape).map(|_| Value::TRUE)
     }
 
     /// Way-0 inline-cache fast path for dot reads on tables or structs (caching `(struct_type, field_index)`).
@@ -75,11 +88,11 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         let (hints, slot) = self.hint(hint)?;
         let value = self.frame.get(object);
         if let Some(table) = Table::of(value) {
-            return table.get_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot));
+            return table.get_hinted(self.mc, hints.get(slot + HINT_KEY), Hints::position(hints.get(slot + 1)), hints.get(slot));
         }
         let instance = value.downcast::<objects::Struct>(self.mc)?;
         let fields = instance.items(self.mc);
-        let position = remembered(hints.get(slot + 1));
+        let position = Hints::position(hints.get(slot + 1));
         if Value::object(self.mc, instance.kind(self.mc)?) != hints.get(slot) || position >= fields.len() {
             return None;
         }
@@ -104,12 +117,12 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         let Some((hints, slot)) = self.hint(hint) else { return false };
         let target = self.frame.get(object);
         if let Some(table) = Table::of(target) {
-            return table.set_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot), self.frame.get(value));
+            return table.set_hinted(self.mc, hints.get(slot + HINT_KEY), Hints::position(hints.get(slot + 1)), hints.get(slot), self.frame.get(value));
         }
         let Some(instance) = target.downcast::<objects::Struct>(self.mc) else { return false };
         let Some(kind) = instance.kind(self.mc) else { return false };
         let fields = instance.items(self.mc);
-        let position = remembered(hints.get(slot + 1));
+        let position = Hints::position(hints.get(slot + 1));
         if Value::object(self.mc, kind) != hints.get(slot) || position >= fields.len() {
             return false;
         }
@@ -123,7 +136,7 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
     fn write_hinted(&self, table: u8, value: u8, hint: u16) -> bool {
         let Some((hints, slot)) = self.hint(hint) else { return false };
         let Some(table) = Table::of(self.frame.get(table)) else { return false };
-        table.set_hinted(self.mc, hints.get(slot + HINT_KEY), remembered(hints.get(slot + 1)), hints.get(slot), self.frame.get(value))
+        table.set_hinted(self.mc, hints.get(slot + HINT_KEY), Hints::position(hints.get(slot + 1)), hints.get(slot), self.frame.get(value))
     }
 
     /// Takes the values in the accumulator, which must be exactly `count`, into the registers from `base`. See [`Op::TakeValues`].
@@ -138,7 +151,7 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
             frame.set(base, self.acc);
             return Ok(());
         }
-        match crate::run::placed(self.values) {
+        match Context::placed(self.values) {
             Some((first, found)) => {
                 if found != count {
                     return Err(Fault::Arity);
@@ -175,7 +188,7 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
     fn load_values(&mut self, dst: u8) -> Result<(), Fault> {
         let mc = self.mc;
         let list = if self.acc == Value::VALUES {
-            match crate::run::placed(self.values) {
+            match Context::placed(self.values) {
                 // The last call left its values in registers.
                 Some((first, count)) => {
                     self.values = Value::NULL;
@@ -220,6 +233,118 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         }
         Ok(())
     }
+
+    /// Moves the program counter `pc` by `offset` and deducts a unit of fuel, as [`Self::jump`] does. Returns `false` and changes nothing if
+    /// no run fuel is left or the target is out of range, so [`Step::step`] handles the jump.
+    #[cfg(feature = "become")]
+    #[inline(always)]
+    fn quick_jump(&mut self, pc: &mut usize, offset: i32) -> bool {
+        let Some(target) = self.quick_target(*pc, true, offset) else { return false };
+        *pc = target;
+        true
+    }
+
+    /// Returns the program counter after a branch at `pc` that `jumps` or not, and deducts a unit of fuel for a jump. Returns `None`
+    /// and deducts nothing if a jump has no run fuel left or its target is out of range.
+    ///
+    /// An instruction that writes a register calls this first, so it changes nothing before it lets [`Step::step`] take over.
+    #[cfg(feature = "become")]
+    #[inline(always)]
+    fn quick_target(&mut self, pc: usize, jumps: bool, offset: i32) -> Option<usize> {
+        if !jumps {
+            return Some(pc);
+        }
+        if self.fuel.run == 0 {
+            return None;
+        }
+        let target = pc.checked_add_signed(offset as isize)?;
+        self.fuel.run -= 1;
+        Some(target)
+    }
+
+    /// Moves the program counter `pc` by `offset` and deducts a unit of fuel. Returns `true` if no run fuel is left, so the run must pause.
+    ///
+    /// The counter moves before the pause. So a branch condition, which can step the collector, is not evaluated again when the run resumes.
+    #[inline(always)]
+    fn jump(&mut self, pc: &mut usize, offset: i32) -> Result<bool, Fault> {
+        *pc = pc.checked_add_signed(offset as isize).ok_or(Fault::Malformed)?;
+        if self.fuel.run == 0 {
+            self.fuel.rest = self.fuel.rest.saturating_sub(1);
+            return Ok(true);
+        }
+        self.fuel.run -= 1;
+        Ok(false)
+    }
+
+    /// Adds `step` to register `counter`, and returns the sum, which is also left in the register.
+    #[inline(always)]
+    fn counted(&mut self, counter: u8, step: i8) -> Result<Value<'gc>, Fault> {
+        let (value, step) = (self.frame.get(counter), Value::fixnum(i64::from(step)).ok_or(Fault::Malformed)?);
+        let sum = match value.fixnum_add(step) {
+            Some(sum) => sum,
+            None => CoreIntrinsic::Add.run(self.mc, &[value, step], &mut self.fuel)?,
+        };
+        self.frame.set(counter, sum);
+        Ok(sum)
+    }
+
+    /// Jumps through entry `picked` of the jump table starting at `pc`; returns `true` if out of run fuel (see [`Self::jump`]).
+    #[inline(always)]
+    fn switch(&mut self, pc: &mut usize, picked: usize) -> Result<bool, Fault> {
+        let entry = pc.checked_add(picked).ok_or(Fault::Malformed)?;
+        let Some(&Op::Jump { offset }) = self.ops.get(entry) else { return Err(Fault::Malformed) };
+        *pc = entry + 1;
+        self.jump(pc, offset)
+    }
+
+    /// Returns `true` if `value` is a non-interned string (see [`Op::SwitchTable`]).
+    fn is_loose_string(&self, value: Value<'gc>) -> bool {
+        let strings = Strings::new(self.mc);
+        strings.string(value).is_some_and(|string| !strings.is_interned(string))
+    }
+
+    /// Looks up the interned counterpart of a non-interned string `value`, returning `value` unchanged
+    /// if it is not a loose string or no interned equivalent exists (see [`Op::SwitchKeys`]).
+    fn interned(&self, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        let strings = Strings::new(self.mc);
+        let Some(string) = strings.string(value) else { return Ok(value) };
+        if strings.is_interned(string) {
+            return Ok(value);
+        }
+        match strings.interned(string)? {
+            Some(found) => Ok(found.value()),
+            None => Ok(value),
+        }
+    }
+
+    /// Retrieves the spill buffer slots from register `spill`, verifying that `slot` is within bounds.
+    #[inline]
+    fn spilled(&self, spill: u8, slot: u32) -> Result<Slots<'gc>, Fault> {
+        let slots = self.frame.get(spill).downcast::<objects::Spill>(self.mc).ok_or(Fault::Malformed)?.items(self.mc);
+        if slot as usize >= slots.len() {
+            return Err(Fault::Malformed);
+        }
+        Ok(slots)
+    }
+
+    /// Returns the module variables of the running code, verifying that `slot` is within bounds.
+    #[inline(always)]
+    fn variables(&self, slot: u32) -> Result<Slots<'gc>, Fault> {
+        self.loaded.variables().filter(|slots| (slot as usize) < slots.len()).ok_or(Fault::Malformed)
+    }
+
+    /// Unpacks the elements of a proper Scheme list into a `Vec<Value>`, returning [`Fault::WrongType`] if the list is improper or non-nil terminated.
+    fn list_items(&self, mut list: Value<'gc>) -> Result<Vec<Value<'gc>>, Fault> {
+        let mut items = Vec::new();
+        while let Some(pair) = Pair::of(list) {
+            items.push(pair.head(self.mc));
+            list = pair.tail(self.mc);
+        }
+        if list != Value::NULL {
+            return Err(Fault::WrongType);
+        }
+        Ok(items)
+    }
 }
 
 /// Runs one instruction.
@@ -246,40 +371,40 @@ impl Step for Op {
             }
             Op::LoadConst { dst, index } => frame.set(dst, cx.loaded.constants().get(mc, index).ok_or(Fault::Malformed)?),
             Op::Jump { offset } => {
-                if jump(pc, offset, &mut cx.fuel)? {
+                if cx.jump(pc, offset)? {
                     return Ok(Control::Pause);
                 }
             }
             Op::JumpIfFalse { test, offset } => {
-                if frame.get(test).is_false() && jump(pc, offset, &mut cx.fuel)? {
+                if frame.get(test).is_false() && cx.jump(pc, offset)? {
                     return Ok(Control::Pause);
                 }
             }
             Op::Switch { index, low, count } => {
                 let count = usize::try_from(count).map_err(|_| Fault::Malformed)?;
                 let picked = frame.get(index).as_fixnum().and_then(|picked| picked.checked_sub(i64::from(low))).and_then(|picked| usize::try_from(picked).ok());
-                if switch(cx, pc, picked.filter(|&picked| picked < count).unwrap_or(count))? {
+                if cx.switch(pc, picked.filter(|&picked| picked < count).unwrap_or(count))? {
                     return Ok(Control::Pause);
                 }
             }
             Op::SwitchVariant { value, count, kind } => {
                 let kind = cx.loaded.constants().get(mc, kind).ok_or(Fault::Malformed)?;
-                let picked = structs::variant_index(mc, frame.get(value), kind)?.as_fixnum().and_then(|picked| usize::try_from(picked).ok());
+                let picked = Structs(mc).variant_index(frame.get(value), kind)?.as_fixnum().and_then(|picked| usize::try_from(picked).ok());
                 let count = usize::from(count);
-                if switch(cx, pc, picked.filter(|&picked| picked < count).unwrap_or(count))? {
+                if cx.switch(pc, picked.filter(|&picked| picked < count).unwrap_or(count))? {
                     return Ok(Control::Pause);
                 }
             }
             Op::SwitchKind { value, count } => {
                 let picked = usize::from(Kind::of(frame.get(value)).number());
-                if switch(cx, pc, picked.min(usize::from(count)))? {
+                if cx.switch(pc, picked.min(usize::from(count)))? {
                     return Ok(Control::Pause);
                 }
             }
             Op::SwitchKeys { value, count, equal, keys } => {
                 let mut value = frame.get(value);
                 if equal {
-                    value = interned(mc, value)?;
+                    value = cx.interned(value)?;
                 }
                 let mut picked = usize::from(count);
                 for position in 0..count {
@@ -289,7 +414,7 @@ impl Step for Op {
                         break;
                     }
                 }
-                if switch(cx, pc, picked)? {
+                if cx.switch(pc, picked)? {
                     return Ok(Control::Pause);
                 }
             }
@@ -297,12 +422,12 @@ impl Step for Op {
                 let table = Table::of(cx.loaded.constants().get(mc, table).ok_or(Fault::Malformed)?).ok_or(Fault::Malformed)?;
                 let value = frame.get(value);
                 let mut entry = 0;
-                if (equal || !is_loose_string(mc, value))
+                if (equal || !cx.is_loose_string(value))
                     && let Some(found) = table.get(mc, value)?
                 {
                     entry = found.as_fixnum().and_then(|found| usize::try_from(found).ok()).ok_or(Fault::Malformed)?;
                 }
-                if switch(cx, pc, entry)? {
+                if cx.switch(pc, entry)? {
                     return Ok(Control::Pause);
                 }
             }
@@ -316,7 +441,7 @@ impl Step for Op {
                         intrinsic.exec1(cx, operand)?
                     }
                 };
-                if val.is_true() == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                if val.is_true() == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
                 }
             }
@@ -331,7 +456,7 @@ impl Step for Op {
                         intrinsic.exec2(cx, left, right)?.is_true()
                     }
                 };
-                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
                 }
             }
@@ -341,23 +466,23 @@ impl Step for Op {
                 } else {
                     compare.intrinsic().exec2(cx, left, right)?.is_true()
                 };
-                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
                 }
             }
             Op::LoopNext { a: counter, b: limit, step, compare, branch_if, offset } => {
-                let next = counted(cx, counter, step)?;
+                let next = cx.counted(counter, step)?;
                 let holds = if let (Some(first), Some(second)) = (next.as_fixnum(), frame.get(limit).as_fixnum()) {
                     compare.holds(first, second)
                 } else {
                     compare.intrinsic().exec2(cx, counter, limit)?.is_true()
                 };
-                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
                 }
             }
             Op::LoopNextImm { a: counter, step, limit, compare, branch_if, offset } => {
-                let next = counted(cx, counter, step)?;
+                let next = cx.counted(counter, step)?;
                 let holds = match next.as_fixnum() {
                     Some(number) => compare.holds(number, i64::from(limit)),
                     None => {
@@ -365,7 +490,7 @@ impl Step for Op {
                         compare.intrinsic().run(mc, &[next, limit], &mut cx.fuel)?.is_true()
                     }
                 };
-                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
                 }
             }
@@ -378,7 +503,7 @@ impl Step for Op {
                         compare.intrinsic().run(mc, &[value, constant], &mut cx.fuel)?.is_true()
                     }
                 };
-                if holds == branch_if && jump(pc, i32::from(offset), &mut cx.fuel)? {
+                if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
                 }
             }
@@ -399,7 +524,7 @@ impl Step for Op {
                     return Err(Fault::Malformed);
                 }
                 // Mostly the call left exactly these values in exactly these registers.
-                if cx.acc == Value::VALUES && cx.values == crate::run::place(base, count) {
+                if cx.acc == Value::VALUES && cx.values == Context::place(base, count) {
                     cx.acc = Value::VOID;
                 } else {
                     cx.take_values(base, count)?;
@@ -466,7 +591,7 @@ impl Step for Op {
                                 }
                                 upvalues.get(upvalue)
                             }
-                            Capture::Spill { spill, slot } => spilled(mc, frame, spill, slot)?.get(slot as usize),
+                            Capture::Spill { spill, slot } => cx.spilled(spill, slot)?.get(slot as usize),
                         };
                         upvalues.set(mc, j, value);
                     }
@@ -575,10 +700,10 @@ impl Step for Op {
                 };
                 frame.set(dst, sum);
             }
-            Op::StructField { dst, a: instance, k: index } => frame.set(dst, structs::field(mc, frame.get(instance), usize::from(index))?),
+            Op::StructField { dst, a: instance, k: index } => frame.set(dst, Structs(mc).field(frame.get(instance), usize::from(index))?),
             Op::StructRef { dst, a: instance, k: index, kind } => {
                 let kind = cx.loaded.constants().get(mc, kind).ok_or(Fault::Malformed)?;
-                frame.set(dst, structs::field_of(mc, frame.get(instance), kind, usize::from(index))?);
+                frame.set(dst, Structs(mc).field_of(frame.get(instance), kind, usize::from(index))?);
             }
             Op::CallCore3 { dst, a: first, b: second, c: third, intrinsic } => {
                 if intrinsic.arity().is_some_and(|arity| arity != 3) {
@@ -630,21 +755,21 @@ impl Step for Op {
                 if usize::from(base) + usize::from(args) > WINDOW {
                     return Err(Fault::Malformed);
                 }
-                cx.acc = intrinsics::value_in_registers(cx, index, frame, base, args)?;
+                cx.acc = cx.run_value_in_registers(index, frame, base, args)?;
                 if matches!(self, Op::TailIntrinsic { .. }) {
                     return Ok(Control::Return);
                 }
             }
             Op::Intrinsic1 { dst, a, index } => {
-                let value = intrinsics::value1(cx, index, frame.get(a))?;
+                let value = cx.run_value1(index, frame.get(a))?;
                 frame.set(dst, value);
             }
             Op::Intrinsic2 { dst, a, b, index } => {
-                let value = intrinsics::value2(cx, index, frame.get(a), frame.get(b))?;
+                let value = cx.run_value2(index, frame.get(a), frame.get(b))?;
                 frame.set(dst, value);
             }
             Op::Intrinsic3 { dst, a, b, c, index } => {
-                let value = intrinsics::value3(cx, index, frame.get(a), frame.get(b), frame.get(c))?;
+                let value = cx.run_value3(index, frame.get(a), frame.get(b), frame.get(c))?;
                 frame.set(dst, value);
             }
             Op::CallIntrinsic { base, args, .. } | Op::TailCallIntrinsic { base, args, .. } => {
@@ -658,15 +783,15 @@ impl Step for Op {
                     return Err(Fault::Malformed);
                 }
                 let mut values: Vec<_> = (0..args - 1).map(|i| frame.get(base + i)).collect();
-                values.extend(list(mc, frame.get(base + args - 1))?);
-                cx.acc = intrinsics::value(cx, index, &values)?;
+                values.extend(cx.list_items(frame.get(base + args - 1))?);
+                cx.acc = cx.run_value(index, &values)?;
             }
             Op::ApplyCore { base, args, intrinsic } => {
                 if args == 0 || usize::from(base) + usize::from(args) > WINDOW {
                     return Err(Fault::Malformed);
                 }
                 let mut values: Vec<_> = (0..args - 1).map(|i| frame.get(base + i)).collect();
-                values.extend(list(mc, frame.get(base + args - 1))?);
+                values.extend(cx.list_items(frame.get(base + args - 1))?);
                 cx.acc = intrinsic.run_in(mc, Some(cx.task), &values, &mut cx.fuel)?;
             }
             Op::ApplyRequest { base, args, .. } | Op::TailApplyRequest { base, args, .. } => {
@@ -681,19 +806,19 @@ impl Step for Op {
                     cx.fuel.pause();
                 }
             }
-            Op::LoadSpill { dst, spill, slot } => frame.set(dst, spilled(mc, frame, spill, slot)?.get(slot as usize)),
-            Op::StoreSpill { src, spill, slot } => spilled(mc, frame, spill, slot)?.set(mc, slot as usize, frame.get(src)),
-            Op::LoadSlot { dst, slot } => frame.set(dst, variables(cx.loaded.variables(), slot)?.get(slot as usize)),
+            Op::LoadSpill { dst, spill, slot } => frame.set(dst, cx.spilled(spill, slot)?.get(slot as usize)),
+            Op::StoreSpill { src, spill, slot } => cx.spilled(spill, slot)?.set(mc, slot as usize, frame.get(src)),
+            Op::LoadSlot { dst, slot } => frame.set(dst, cx.variables(slot)?.get(slot as usize)),
             Op::LoadSlotChecked { dst, slot } => {
-                let value = variables(cx.loaded.variables(), slot)?.get(slot as usize);
+                let value = cx.variables(slot)?.get(slot as usize);
                 if value == Value::UNDEFINED {
                     return Err(Fault::Unbound);
                 }
                 frame.set(dst, value);
             }
-            Op::StoreSlot { src, slot } => variables(cx.loaded.variables(), slot)?.set(mc, slot as usize, frame.get(src)),
+            Op::StoreSlot { src, slot } => cx.variables(slot)?.set(mc, slot as usize, frame.get(src)),
             Op::StoreSlotChecked { src, slot } => {
-                let variables = variables(cx.loaded.variables(), slot)?;
+                let variables = cx.variables(slot)?;
                 if variables.get(slot as usize) == Value::UNDEFINED {
                     return Err(Fault::Unbound);
                 }
@@ -719,48 +844,48 @@ impl Step for Op {
                 let Some(constant) = cx.loaded.constants().get(mc, index) else { return false };
                 frame.set(dst, constant);
             }
-            Op::Jump { offset } => return quick_jump(pc, offset, &mut cx.fuel),
+            Op::Jump { offset } => return cx.quick_jump(pc, offset),
             Op::JumpIfFalse { test, offset } => {
                 if frame.get(test).is_false() {
-                    return quick_jump(pc, offset, &mut cx.fuel);
+                    return cx.quick_jump(pc, offset);
                 }
             }
             Op::BranchCmp { a: left, b: right, compare, branch_if, offset } => {
                 let (Some(first), Some(second)) = (frame.get(left).as_fixnum(), frame.get(right).as_fixnum()) else { return false };
                 if compare.holds(first, second) == branch_if {
-                    return quick_jump(pc, i32::from(offset), &mut cx.fuel);
+                    return cx.quick_jump(pc, i32::from(offset));
                 }
             }
             Op::BranchCmpImm { a: operand, imm, compare, branch_if, offset } => {
                 let Some(number) = frame.get(operand).as_fixnum() else { return false };
                 if compare.holds(number, i64::from(imm)) == branch_if {
-                    return quick_jump(pc, i32::from(offset), &mut cx.fuel);
+                    return cx.quick_jump(pc, i32::from(offset));
                 }
             }
             Op::LoopNext { a: counter, b: limit, step, compare, branch_if, offset } => {
                 let Some(next) = Value::fixnum(i64::from(step)).and_then(|step| frame.get(counter).fixnum_add(step)) else { return false };
                 let (Some(number), Some(limit)) = (next.as_fixnum(), frame.get(limit).as_fixnum()) else { return false };
-                let Some(target) = quick_target(*pc, compare.holds(number, limit) == branch_if, i32::from(offset), &mut cx.fuel) else { return false };
+                let Some(target) = cx.quick_target(*pc, compare.holds(number, limit) == branch_if, i32::from(offset)) else { return false };
                 frame.set(counter, next);
                 *pc = target;
             }
             Op::LoopNextImm { a: counter, step, limit, compare, branch_if, offset } => {
                 let Some(next) = Value::fixnum(i64::from(step)).and_then(|step| frame.get(counter).fixnum_add(step)) else { return false };
                 let Some(number) = next.as_fixnum() else { return false };
-                let Some(target) = quick_target(*pc, compare.holds(number, i64::from(limit)) == branch_if, i32::from(offset), &mut cx.fuel) else { return false };
+                let Some(target) = cx.quick_target(*pc, compare.holds(number, i64::from(limit)) == branch_if, i32::from(offset)) else { return false };
                 frame.set(counter, next);
                 *pc = target;
             }
             Op::BranchCore1 { a: operand, intrinsic, branch_if, offset } => {
                 let Some(value) = intrinsic.small1(mc, frame.get(operand)) else { return false };
                 if value.is_true() == branch_if {
-                    return quick_jump(pc, i32::from(offset), &mut cx.fuel);
+                    return cx.quick_jump(pc, i32::from(offset));
                 }
             }
             Op::BranchCore2 { a: left, b: right, intrinsic, branch_if, offset } => {
                 let Some(holds) = intrinsic.small_test(frame.get(left), frame.get(right)) else { return false };
                 if holds == branch_if {
-                    return quick_jump(pc, i32::from(offset), &mut cx.fuel);
+                    return cx.quick_jump(pc, i32::from(offset));
                 }
             }
             Op::CallCore1 { dst, a: operand, intrinsic } => {
@@ -807,7 +932,7 @@ impl Step for Op {
                 frame.set(dst, element);
             }
             Op::StructField { dst, a: instance, k: index } => {
-                let Ok(field) = structs::field(mc, frame.get(instance), usize::from(index)) else { return false };
+                let Ok(field) = Structs(mc).field(frame.get(instance), usize::from(index)) else { return false };
                 frame.set(dst, field);
             }
             Op::TableRefHinted { dst, table, hint } | Op::TableRefOrHinted { dst, table, hint, .. } => {
@@ -835,137 +960,11 @@ impl Step for Op {
                 frame.set(dst, pair.tail(mc));
             }
             Op::LoadSlot { dst, slot } => {
-                let Ok(variables) = variables(cx.loaded.variables(), slot) else { return false };
+                let Ok(variables) = cx.variables(slot) else { return false };
                 frame.set(dst, variables.get(slot as usize));
             }
             _ => return false,
         }
         true
     }
-}
-
-/// Moves the program counter `pc` by `offset` and deducts a unit of fuel, as [`jump`] does. Returns `false` and changes nothing if
-/// no run fuel is left or the target is out of range, so [`Step::step`] handles the jump.
-#[cfg(feature = "become")]
-#[inline(always)]
-fn quick_jump(pc: &mut usize, offset: i32, fuel: &mut Fuel) -> bool {
-    let Some(target) = quick_target(*pc, true, offset, fuel) else { return false };
-    *pc = target;
-    true
-}
-
-/// Returns the program counter after a branch at `pc` that `jumps` or not, and deducts a unit of fuel for a jump. Returns `None`
-/// and deducts nothing if a jump has no run fuel left or its target is out of range.
-///
-/// An instruction that writes a register calls this first, so it changes nothing before it lets [`Step::step`] take over.
-#[cfg(feature = "become")]
-#[inline(always)]
-fn quick_target(pc: usize, jumps: bool, offset: i32, fuel: &mut Fuel) -> Option<usize> {
-    if !jumps {
-        return Some(pc);
-    }
-    if fuel.run == 0 {
-        return None;
-    }
-    let target = pc.checked_add_signed(offset as isize)?;
-    fuel.run -= 1;
-    Some(target)
-}
-
-/// Moves the program counter `pc` by `offset` and deducts a unit of fuel. Returns `true` if no run fuel is left, so the run must pause.
-///
-/// The counter moves before the pause. So a branch condition, which can step the collector, is not evaluated again when the run resumes.
-#[inline(always)]
-fn jump(pc: &mut usize, offset: i32, fuel: &mut Fuel) -> Result<bool, Fault> {
-    *pc = pc.checked_add_signed(offset as isize).ok_or(Fault::Malformed)?;
-    if fuel.run == 0 {
-        fuel.rest = fuel.rest.saturating_sub(1);
-        return Ok(true);
-    }
-    fuel.run -= 1;
-    Ok(false)
-}
-
-/// Adds `step` to register `counter`, and returns the sum, which is also left in the register.
-#[inline(always)]
-fn counted<'gc>(cx: &mut Context<'_, 'gc>, counter: u8, step: i8) -> Result<Value<'gc>, Fault> {
-    let (value, step) = (cx.frame.get(counter), Value::fixnum(i64::from(step)).ok_or(Fault::Malformed)?);
-    let sum = match value.fixnum_add(step) {
-        Some(sum) => sum,
-        None => CoreIntrinsic::Add.run(cx.mc, &[value, step], &mut cx.fuel)?,
-    };
-    cx.frame.set(counter, sum);
-    Ok(sum)
-}
-
-/// Jumps through entry `picked` of the jump table starting at `pc`; returns `true` if out of run fuel (see [`jump`]).
-#[inline(always)]
-fn switch(cx: &mut Context<'_, '_>, pc: &mut usize, picked: usize) -> Result<bool, Fault> {
-    let entry = pc.checked_add(picked).ok_or(Fault::Malformed)?;
-    let Some(&Op::Jump { offset }) = cx.ops.get(entry) else { return Err(Fault::Malformed) };
-    *pc = entry + 1;
-    jump(pc, offset, &mut cx.fuel)
-}
-
-/// Returns `true` if `value` is a non-interned string (see [`Op::SwitchTable`]).
-fn is_loose_string<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-    let strings = Strings::new(mc);
-    strings.string(value).is_some_and(|string| !strings.is_interned(string))
-}
-
-/// Looks up the interned counterpart of a non-interned string `value`, returning `value` unchanged
-/// if it is not a loose string or no interned equivalent exists (see [`Op::SwitchKeys`]).
-fn interned<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let strings = Strings::new(mc);
-    let Some(string) = strings.string(value) else { return Ok(value) };
-    if strings.is_interned(string) {
-        return Ok(value);
-    }
-    match strings.interned(string)? {
-        Some(found) => Ok(found.value()),
-        None => Ok(value),
-    }
-}
-
-/// Retrieves the spill buffer slots from register `spill`, verifying that `slot` is within bounds.
-#[inline]
-fn spilled<'gc>(mc: &Mutation<'gc>, frame: Frame<'_, 'gc>, spill: u8, slot: u32) -> Result<Slots<'gc>, Fault> {
-    let slots = frame.get(spill).downcast::<objects::Spill>(mc).ok_or(Fault::Malformed)?.items(mc);
-    if slot as usize >= slots.len() {
-        return Err(Fault::Malformed);
-    }
-    Ok(slots)
-}
-
-/// Returns the module variables `variables` of the running code, verifying that `slot` is within bounds.
-#[inline(always)]
-fn variables(variables: Option<Slots<'_>>, slot: u32) -> Result<Slots<'_>, Fault> {
-    variables.filter(|slots| (slot as usize) < slots.len()).ok_or(Fault::Malformed)
-}
-
-/// Unpacks the elements of a proper Scheme list into a `Vec<Value>`, returning [`Fault::WrongType`] if the list is improper or non-nil terminated.
-fn list<'gc>(mc: &Mutation<'gc>, mut list: Value<'gc>) -> Result<Vec<Value<'gc>>, Fault> {
-    let mut items = Vec::new();
-    while let Some(pair) = Pair::of(list) {
-        items.push(pair.head(mc));
-        list = pair.tail(mc);
-    }
-    if list != Value::NULL {
-        return Err(Fault::WrongType);
-    }
-    Ok(items)
-}
-
-/// Sentinel position stored by `table-has?` when a shape is known to lack the key; decodes as an
-/// out-of-bounds index via [`remembered`].
-#[inline(always)]
-pub(crate) fn absent<'gc>() -> Value<'gc> {
-    Value::TRUE
-}
-
-/// Decodes a cached hint position, returning `usize::MAX` for uninitialized or sentinel slots so
-/// lookups miss safely.
-#[inline(always)]
-pub(crate) fn remembered(slot: Value<'_>) -> usize {
-    slot.as_fixnum().map_or(usize::MAX, |position| position as usize)
 }

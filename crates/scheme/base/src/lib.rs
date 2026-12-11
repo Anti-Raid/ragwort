@@ -67,7 +67,7 @@
 //! # Libraries
 //!
 //! A Scheme module starts with the forms above and with no procedure. Procedures such as `car` and `+` are exports of libraries, which
-//! a module requires. [`LIBRARIES`] lists them. Each is a file of the crate's `prelude` folder, written in Scheme. The build script finds
+//! a module requires. [`MODULES`] lists them. Each is a file of the crate's `prelude` folder, written in Scheme. The build script finds
 //! the files, so a new file there is a new library:
 //!
 //! - `scheme/core`: `eq?`, `eqv?`, `equal?`, `not`, booleans, `void`, `values`, `apply`, symbols, keywords, boxes, and what a program can ask about procedures, structs and external references
@@ -114,7 +114,7 @@ pub(crate) use ragwort_expander::{scope, tree};
 
 pub use crate::expand::{Expander, Top};
 
-// `LIBRARIES`, `SCHEME` and `PROVIDED`, which the build script writes from the files of the `prelude` folder.
+// `MODULES`, `SCHEME` and `PROVIDED`, which the build script writes from the files of the `prelude` folder.
 include!(concat!(env!("OUT_DIR"), "/prelude.rs"));
 
 /// Returns the name of the library that provides the procedure `name`, such as `scheme/list` for `car`. A report of an unbound name can
@@ -168,7 +168,7 @@ pub fn load<'gc>(
     implicit: &[Gc<'gc, Module>],
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, name, printer, implicit, &ragwort_compiler::Compiler::DEFAULT, ragwort_vm::Runs::boxed)?;
+    let mut expander = Expander::new(mc, symbols, name, printer, implicit, &ragwort_compiler::Compiler::DEFAULT, ragwort_vm::MachineRunner::boxed)?;
     let mut tops = Vec::new();
     let mut declared = Vec::new();
     for session in files {

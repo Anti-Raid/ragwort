@@ -36,130 +36,138 @@ struct Loop {
     before: usize,
 }
 
-/// Moves the loop-invariant code of `function`, whose control flow is `flow`.
-pub(crate) fn hoist(function: &mut Function<'_, '_>, flow: &Flow) {
-    let mut loops = Vec::new();
-    for header in 1..function.blocks.len() {
-        if flow.headers[header]
-            && let Some(found) = loop_of(function, flow, header)
-        {
-            loops.push(found);
+impl Function<'_, '_> {
+    /// Moves the loop-invariant code of `function`, whose control flow is `flow`.
+    pub(crate) fn hoist(&mut self, flow: &Flow) {
+        let mut loops = Vec::new();
+        for header in 1..self.blocks.len() {
+            if flow.headers[header]
+                && let Some(found) = Loop::find(self, flow, header)
+            {
+                loops.push(found);
+            }
         }
-    }
-    if loops.is_empty() {
-        return;
-    }
-    loops.sort_by_key(|found| found.blocks.len());
-    let mut invariant = vec![true; function.values as usize];
-    for found in &loops {
-        invariant.fill(true);
-        hoist_from(function, found, &mut invariant);
+        if loops.is_empty() {
+            return;
+        }
+        loops.sort_by_key(|found| found.blocks.len());
+        let mut invariant = vec![true; self.values as usize];
+        for found in &loops {
+            invariant.fill(true);
+            self.hoist_from(found, &mut invariant);
+        }
     }
 }
 
-/// Returns the loop whose header is `header`, if the loop has a block before it. A block that `header` dominates jumps back to it.
-fn loop_of(function: &Function<'_, '_>, flow: &Flow, header: usize) -> Option<Loop> {
-    let preds = &flow.preds;
-    let mut blocks = vec![header];
-    let mut inside = vec![false; function.blocks.len()];
-    inside[header] = true;
-    let mut todo = Vec::new();
-    for &pred in &preds[header] {
-        if flow.dominates(header, pred) && !inside[pred] {
-            inside[pred] = true;
-            blocks.push(pred);
-            todo.push(pred);
-        }
-    }
-    if blocks.len() == 1 && !preds[header].contains(&header) {
-        return None;
-    }
-    while let Some(block) = todo.pop() {
-        for &pred in &preds[block] {
-            if !inside[pred] {
+impl Loop {
+    /// Returns the loop whose header is `header`, if the loop has a block before it. A block that `header` dominates jumps back to it.
+    fn find(function: &Function<'_, '_>, flow: &Flow, header: usize) -> Option<Loop> {
+        let preds = &flow.preds;
+        let mut blocks = vec![header];
+        let mut inside = vec![false; function.blocks.len()];
+        inside[header] = true;
+        let mut todo = Vec::new();
+        for &pred in &preds[header] {
+            if flow.dominates(header, pred) && !inside[pred] {
                 inside[pred] = true;
                 blocks.push(pred);
                 todo.push(pred);
             }
         }
-    }
-    let mut outside = preds[header].iter().filter(|&&pred| !inside[pred]);
-    let before = *outside.next()?;
-    if outside.next().is_some() {
-        return None;
-    }
-    let jumps = matches!(function.blocks[before].end, End::Jump(to, _) if to.0 as usize == header);
-    if !jumps || function.blocks[before].guard != function.blocks[header].guard {
-        return None;
-    }
-    Some(Loop { header, blocks, before })
-}
-
-/// Moves the invariant instructions of `found` to the end of the block before it. `invariant` holds `true` for every value. The values
-/// made in `found` are marked as not invariant first.
-fn hoist_from(function: &mut Function<'_, '_>, found: &Loop, invariant: &mut [bool]) {
-    for &block in &found.blocks {
-        let data = &function.blocks[block];
-        for &param in data.params.iter() {
-            invariant[param.0 as usize] = false;
+        if blocks.len() == 1 && !preds[header].contains(&header) {
+            return None;
         }
-        for inst in data.insts.iter() {
-            for &def in inst.defs() {
-                invariant[def.0 as usize] = false;
+        while let Some(block) = todo.pop() {
+            for &pred in &preds[block] {
+                if !inside[pred] {
+                    inside[pred] = true;
+                    blocks.push(pred);
+                    todo.push(pred);
+                }
             }
         }
+        let mut outside = preds[header].iter().filter(|&&pred| !inside[pred]);
+        let before = *outside.next()?;
+        if outside.next().is_some() {
+            return None;
+        }
+        let jumps = matches!(function.blocks[before].end, End::Jump(to, _) if to.0 as usize == header);
+        if !jumps || function.blocks[before].guard != function.blocks[header].guard {
+            return None;
+        }
+        Some(Loop { header, blocks, before })
     }
-    let mut moved = 0;
-    let mut changed = true;
-    while changed && moved < MOST {
-        changed = false;
+}
+
+impl Function<'_, '_> {
+    /// Moves the invariant instructions of `found` to the end of the block before it. `invariant` holds `true` for every value. The values
+    /// made in `found` are marked as not invariant first.
+    fn hoist_from(&mut self, found: &Loop, invariant: &mut [bool]) {
         for &block in &found.blocks {
-            let header = block == found.header;
-            // Whether nothing that stays before the current instruction of the header can write.
-            let mut clean = header;
-            let mut at = 0;
-            while at < function.blocks[block].insts.len() && moved < MOST {
-                let inst = &function.blocks[block].insts[at];
-                let mut reads = true;
-                inst.each_use(|value| reads &= invariant[value.0 as usize]);
-                if reads && movable(inst, clean) {
-                    let inst = function.blocks[block].insts.remove(at);
-                    let site = function.blocks[block].sites.remove(at);
-                    for &def in inst.defs() {
-                        invariant[def.0 as usize] = true;
+            let data = &self.blocks[block];
+            for &param in data.params.iter() {
+                invariant[param.0 as usize] = false;
+            }
+            for inst in data.insts.iter() {
+                for &def in inst.defs() {
+                    invariant[def.0 as usize] = false;
+                }
+            }
+        }
+        let mut moved = 0;
+        let mut changed = true;
+        while changed && moved < MOST {
+            changed = false;
+            for &block in &found.blocks {
+                let header = block == found.header;
+                // Whether nothing that stays before the current instruction of the header can write.
+                let mut clean = header;
+                let mut at = 0;
+                while at < self.blocks[block].insts.len() && moved < MOST {
+                    let inst = &self.blocks[block].insts[at];
+                    let mut reads = true;
+                    inst.each_use(|value| reads &= invariant[value.0 as usize]);
+                    if reads && inst.is_movable(clean) {
+                        let inst = self.blocks[block].insts.remove(at);
+                        let site = self.blocks[block].sites.remove(at);
+                        for &def in inst.defs() {
+                            invariant[def.0 as usize] = true;
+                        }
+                        self.blocks[found.before].insts.push(inst);
+                        self.blocks[found.before].sites.push(site);
+                        moved += 1;
+                        changed = true;
+                        continue;
                     }
-                    function.blocks[found.before].insts.push(inst);
-                    function.blocks[found.before].sites.push(site);
-                    moved += 1;
-                    changed = true;
-                    continue;
+                    if !inst.is_quiet() {
+                        clean = false;
+                    }
+                    at += 1;
                 }
-                if !quiet(inst) {
-                    clean = false;
-                }
-                at += 1;
             }
         }
     }
 }
 
-/// Returns whether `inst`, whose arguments are invariant, can leave its loop. `first` says whether it runs in every round before
-/// anything that can fault or write.
-fn movable(inst: &Inst<'_, '_>, first: bool) -> bool {
-    match inst {
-        Inst::Const(..) | Inst::Upvalue(..) => true,
-        Inst::Prim { prim: Prim::Core(CoreIntrinsic::StructFixedField), spread: false, .. } => first,
-        // An internal intrinsic can rely on a test that the compiler made before it, so it runs only where it was.
-        Inst::Prim { prim: prim @ (Prim::Core(_) | Prim::Intrinsic(_)), spread: false, .. } if prim.is_stable() => (prim.is_discardable() && !prim.is_compiler_only()) || first,
-        _ => false,
+impl Inst<'_, '_> {
+    /// Returns whether `inst`, whose arguments are invariant, can leave its loop. `first` says whether it runs in every round before
+    /// anything that can fault or write.
+    fn is_movable(&self, first: bool) -> bool {
+        match self {
+            Inst::Const(..) | Inst::Upvalue(..) => true,
+            Inst::Prim { prim: Prim::Core(CoreIntrinsic::StructFixedField), spread: false, .. } => first,
+            // An internal intrinsic can rely on a test that the compiler made before it, so it runs only where it was.
+            Inst::Prim { prim: prim @ (Prim::Core(_) | Prim::Intrinsic(_)), spread: false, .. } if prim.is_stable() => (prim.is_discardable() && !prim.is_compiler_only()) || first,
+            _ => false,
+        }
     }
-}
 
-/// Returns whether `inst` can neither fault nor write.
-fn quiet(inst: &Inst<'_, '_>) -> bool {
-    match inst {
-        Inst::Const(..) | Inst::Upvalue(..) => true,
-        Inst::Prim { prim: prim @ (Prim::Core(_) | Prim::Intrinsic(_)), spread: false, .. } => prim.is_discardable() && !prim.is_dynamic(),
-        _ => false,
+    /// Returns whether `inst` can neither fault nor write.
+    fn is_quiet(&self) -> bool {
+        match self {
+            Inst::Const(..) | Inst::Upvalue(..) => true,
+            Inst::Prim { prim: prim @ (Prim::Core(_) | Prim::Intrinsic(_)), spread: false, .. } => prim.is_discardable() && !prim.is_dynamic(),
+            _ => false,
+        }
     }
 }

@@ -6,7 +6,7 @@
 //! - Exports may come from any file in the module.
 
 pub mod image;
-pub mod libraries;
+pub mod bundle;
 
 #[cfg(test)]
 #[path = "tests/modules.rs"]
@@ -78,7 +78,7 @@ impl From<ragwort_scheme::Error> for Error {
 
 /// Standard Scheme library modules built in a single arena. See [`scheme`].
 pub struct Scheme<'gc> {
-    /// `(name, module)` pairs for each library in [`ragwort_scheme::LIBRARIES`], followed by the umbrella `scheme` module.
+    /// `(name, module)` pairs for each library in [`ragwort_scheme::MODULES`], followed by the umbrella `scheme` module.
     pub modules: Vec<(&'static str, Gc<'gc, Module>)>,
     /// Initialization thunks to run in order before loading dependents. Empty when loaded from a saved image.
     pub thunks: Vec<Value<'gc>>,
@@ -101,10 +101,10 @@ impl<'gc> Resolver<'gc> for Built<'_, 'gc> {
 }
 
 /// Builds all standard Scheme library modules and the umbrella `scheme` module.
-/// Use this when not loading via [`libraries`].
+/// Use this when not loading via a [`bundle`].
 pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'gc>, Error> {
-    let mut built = Scheme { modules: Vec::with_capacity(ragwort_scheme::LIBRARIES.len() + 1), thunks: Vec::new() };
-    for (name, source) in ragwort_scheme::LIBRARIES {
+    let mut built = Scheme { modules: Vec::with_capacity(ragwort_scheme::MODULES.len() + 1), thunks: Vec::new() };
+    for (name, source) in ragwort_scheme::MODULES {
         let session = SyntaxSession::named(mc, name, source)?;
         let loaded = ragwort_scheme::load(mc, symbols, name, None, &[&session], &[], &mut NoModules)?;
         built.modules.push((name, loaded.module));
@@ -182,7 +182,7 @@ fn load_from<'gc>(
     backend: &dyn Backend,
     at: &mut Option<usize>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, backend, ragwort_vm::Runs::boxed)?;
+    let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, backend, ragwort_vm::MachineRunner::boxed)?;
     expander.builder().set_callable(source.callable);
     let mut forms: Vec<(usize, Top)> = Vec::new();
     let mut tops = Vec::new();

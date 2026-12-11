@@ -13,7 +13,7 @@
 //! `list.rg` and `number.rg`, the file reads:
 //!
 //! ```text
-//! pub const LIBRARIES: [(&str, &str); 2] = [
+//! pub const MODULES: [(&str, &str); 2] = [
 //!     ("scheme/list", include_str!("/path/to/prelude/list.rg")),
 //!     ("scheme/number", include_str!("/path/to/prelude/number.rg")),
 //! ];
@@ -27,7 +27,7 @@
 //! ];
 //! ```
 //!
-//! - `LIBRARIES` is the name and the source of each library, ordered by name. `include_str!` reads the source when the crate is compiled.
+//! - `MODULES` is the name and the source of each library, ordered by name. `include_str!` reads the source when the crate is compiled.
 //! - `SCHEME` is the name and the source of the `scheme` module. It requires every library and passes on all that they provide. So it
 //!   always covers every file of the folder.
 //! - `PROVIDED` is each name that a library provides, with the library's name. It is ordered by name, so a name can be found with a
@@ -69,7 +69,7 @@ fn main() {
     let mut generated = String::new();
     writeln!(generated, "/// The libraries of the Scheme language: the name of each, and its source in Scheme. They hold the procedures of the language, and they are").expect("a line");
     writeln!(generated, "/// the files of the crate's `prelude` folder. No library requires another, so they can be built in any order.").expect("a line");
-    writeln!(generated, "pub const LIBRARIES: [(&str, &str); {}] = [", files.len()).expect("a line");
+    writeln!(generated, "pub const MODULES: [(&str, &str); {}] = [", files.len()).expect("a line");
     for file in &files {
         let stem = file.file_stem().expect("a file name").to_str().expect("a file name in UTF-8");
         let name = format!("scheme/{stem}");
@@ -101,12 +101,12 @@ fn main() {
     let all = names.join(" ");
     let source = format!("; scheme: every library of the Scheme language. A module that requires it gets the bindings of them all.\n\n(require {all})\n(provide (all-from-out {all}))\n");
     writeln!(generated).expect("a line");
-    writeln!(generated, "/// The module that passes on every library of [`LIBRARIES`]: its name, and its source in Scheme. A module that requires it gets every procedure of the language.").expect("a line");
+    writeln!(generated, "/// The module that passes on every library of [`MODULES`]: its name, and its source in Scheme. A module that requires it gets every procedure of the language.").expect("a line");
     writeln!(generated, "pub const SCHEME: (&str, &str) = (\"scheme\", {source:?});").expect("a line");
     // Sorted by name, then by library, for the binary search of `library_of`.
     provided.sort();
     writeln!(generated).expect("a line");
-    writeln!(generated, "/// Each name that a library of [`LIBRARIES`] provides, with the library's name, ordered by name. See [`library_of`].").expect("a line");
+    writeln!(generated, "/// Each name that a library of [`MODULES`] provides, with the library's name, ordered by name. See [`library_of`].").expect("a line");
     writeln!(generated, "pub const PROVIDED: [(&str, &str); {}] = [", provided.len()).expect("a line");
     for (defined, library) in &provided {
         writeln!(generated, "    ({defined:?}, {library:?}),").expect("a line");

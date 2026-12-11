@@ -1,15 +1,15 @@
-//! Reading the text of a [`String`] handle.
+//! Reading the text of a [`RagwortString`] handle.
 //!
 //! The arena keeps a string in one of three forms, and each is read differently:
 //!
-//! - A long flat string is text outside the arena. [`String::text`] borrows it without a copy.
+//! - A long flat string is text outside the arena. [`RagwortString::text`] borrows it without a copy.
 //! - A short flat string, of up to [`SHORT_TEXT`] bytes, is packed into words of the arena. It is not one run of bytes, so it is copied
 //!   into a [`TextBuffer`].
 //! - A rope is a concatenation of other strings. It is always longer than [`SHORT_TEXT`]: a shorter concatenation or substring is
 //!   copied into one flat string. Reading it as one `&str` flattens it: the rope then forwards to its flat copy, and reads as a flat
-//!   string from then on. [`String::pieces`] reads a rope without flattening it.
+//!   string from then on. [`RagwortString::pieces`] reads a rope without flattening it.
 //!
-//! A rope is a `String` handle like any other string. [`String::is_rope`] tells the two apart.
+//! A rope is a `RagwortString` handle like any other string. [`RagwortString::is_rope`] tells the two apart.
 //!
 //! Nothing here charges fuel. A host function that reads text for a program charges for its length, as the intrinsics do.
 
@@ -18,21 +18,21 @@ use std::borrow::Cow;
 use ragwort_types::gc::Mutation;
 use ragwort_types::string::{self as text, Host, Str, StrView, Strings};
 
-use crate::{Error, String};
+use crate::{Error, RagwortString};
 
 /// The longest string that the arena packs into its own words, in bytes. A longer flat string is text outside the arena.
 pub const SHORT_TEXT: usize = text::BUILD * 8;
 
-/// Room for the text of a short string, which the arena cannot lend as a `&str`. See [`String::text`].
+/// Room for the text of a short string, which the arena cannot lend as a `&str`. See [`RagwortString::text`].
 pub struct TextBuffer {
     short: [u8; SHORT_TEXT],
     /// A copy of text that does not fit `short`. The arena keeps such text outside its words, so this is a fallback only.
-    long: std::string::String,
+    long: String,
 }
 
 impl TextBuffer {
     pub fn new() -> Self {
-        TextBuffer { short: [0; SHORT_TEXT], long: std::string::String::new() }
+        TextBuffer { short: [0; SHORT_TEXT], long: String::new() }
     }
 }
 
@@ -42,7 +42,7 @@ impl Default for TextBuffer {
     }
 }
 
-impl String {
+impl RagwortString {
     /// Returns the text of the string.
     ///
     /// A long flat string is borrowed where it is. A short string is copied into `buffer`. A rope is flattened, which allocates; the
@@ -68,7 +68,7 @@ impl String {
     }
 
     /// Returns a copy of the text of the string.
-    pub fn to_text(&self, mc: &Mutation<'_>) -> Result<std::string::String, Error> {
+    pub fn to_text(&self, mc: &Mutation<'_>) -> Result<String, Error> {
         Ok(text::to_string(&Strings::new(mc), self.get(mc)?))
     }
 
@@ -94,10 +94,10 @@ impl String {
 
     /// Returns a handle of the string as one flat string. A rope is flattened and forwards to the flat copy from then on, so a second
     /// call costs nothing. A flat string is returned as it is.
-    pub fn flatten(&self, mc: &Mutation<'_>) -> Result<String, Error> {
+    pub fn flatten(&self, mc: &Mutation<'_>) -> Result<RagwortString, Error> {
         let strings = Strings::new(mc);
         let flat = text::flatten(&strings, self.get(mc)?).map_err(|_| Error::OutOfMemory)?;
-        Ok(String::known(mc, flat.value())?)
+        Ok(RagwortString::known(mc, flat.value())?)
     }
 
     /// Returns an iterator over the pieces of the string's text in order, without flattening a rope. A flat string is one piece.
@@ -108,7 +108,7 @@ impl String {
     }
 }
 
-/// The pieces of a string's text. See [`String::pieces`].
+/// The pieces of a string's text. See [`RagwortString::pieces`].
 pub struct Pieces<'a, 'gc> {
     strings: Strings<'a, 'gc>,
     /// The parts of the rope still to read, the next one last. A rope is balanced, so the stack stays short.

@@ -28,18 +28,15 @@ pub enum Outcome<'gc> {
     /// An unhandled exception or condition raised by the task, returned after executing all intervening
     /// `dynamic-wind` `after` thunks. For VM faults, this contains a `Condition` object.
     Raised(Value<'gc>),
-    /// The root task yielded directly via `co/yield` (rather than an inner resumed coroutine). This is
-    /// the list of the values it yielded. Can be resumed by calling `ragwort_vm::Machine::resume`.
-    ///
-    /// A coroutine that the host entered with `ragwort_vm::Machine::resume_coroutine` also ends its run this way when it yields. The
-    /// machine is finished then, and the host resumes the coroutine with the same call.
+    /// A coroutine that the host entered with `ragwort_vm::Machine::resume_coroutine` yielded. This is the list of the values it
+    /// yielded. The machine is finished then, and the host resumes the coroutine with the same call.
     ///
     /// A host function that replies with [`Reply::HostYield`](crate::Reply::HostYield) ends the run this way too, from any coroutine.
     Yielded(Value<'gc>),
 }
 
 /// Runs code on a machine that it keeps for the next call. The front end, the expander and the builds of libraries run code through
-/// one. `ragwort_vm::Runs::boxed` makes one.
+/// one. `ragwort_vm::MachineRunner::boxed` makes one.
 pub trait Runner {
     /// Returns the groups of the machine.
     fn groups(&self) -> Groups;
@@ -52,5 +49,5 @@ pub trait Runner {
 }
 
 /// Makes a [`Runner`] for code that calls the groups `groups`. Its machines have stack segments of at least `segment` slots and
-/// start with `fuel` units of fuel. `ragwort_vm::Runs::boxed` is one.
+/// start with `fuel` units of fuel. `ragwort_vm::MachineRunner::boxed` is one.
 pub type MakeRunner = fn(groups: Groups, segment: usize, fuel: u64) -> Box<dyn Runner>;

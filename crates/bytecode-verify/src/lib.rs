@@ -30,7 +30,7 @@ mod tests;
 use std::fmt;
 
 use ragwort_types::constant::Constants;
-use ragwort_vm_core::frame::{self, ARGS, CLOSURE, MAX_PARAMS, Shape};
+use ragwort_vm_core::frame::{ARGS, CLOSURE, Linkage, MAX_PARAMS, Shape};
 use ragwort_vm_core::gc::{Gc, Mutation};
 use ragwort_vm_core::objects::{Bytecode, BytecodeFields, GuardTableFields, HintsFields};
 use ragwort_vm_core::{Capture, CoreIntrinsic, GuardRange, Groups, Op};
@@ -174,7 +174,7 @@ impl std::error::Error for Rejected {}
 /// Call it after the code's constant table is set.
 pub fn verify<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, groups: Option<Groups>) -> Result<(), Rejected> {
     let ops = code.ops(mc).ok_or(Rejected { pc: 0, problem: Problem::NoCode })?;
-    let link = frame::link_slot_of_code(mc, code).map_err(|_| Rejected { pc: 0, problem: Problem::BadClauses })?;
+    let link = Linkage(mc).link_slot_of_code(code).map_err(|_| Rejected { pc: 0, problem: Problem::BadClauses })?;
     let constants = Constants::of(code.constants(mc)).ok_or(Rejected { pc: 0, problem: Problem::NoConstants })?;
     let mut spills = Vec::new();
     for &op in ops.iter() {
@@ -196,7 +196,7 @@ pub fn verify<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, groups: Option<G
         effects.push(effect);
     }
     let mut entries = Vec::new();
-    match frame::clauses_of(mc, code) {
+    match Linkage(mc).clauses_of(code) {
         Ok(Some(clauses)) => {
             for (index, clause) in clauses.list().iter().enumerate() {
                 let pc = clause.pc as usize;

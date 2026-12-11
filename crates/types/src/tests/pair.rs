@@ -1,7 +1,7 @@
 use crate::gc::Arena;
 
 use super::*;
-use crate::num::{Nums, int};
+use crate::num::{Ints, Nums};
 
 fn arena() -> Arena {
     Arena::new(4 << 20, 1)
@@ -104,7 +104,7 @@ fn other_objects_are_not_pairs() {
     arena().mutate(|mc| {
         let p = Pairs::new(mc);
         let h = Nums::new(mc);
-        let big = int::add(&h, int::from_i64(&h, Value::MAX_FIXNUM).unwrap(), int::from_i64(&h, 1).unwrap()).unwrap();
+        let big = Ints(&h).add(Ints(&h).from_i64(Value::MAX_FIXNUM).unwrap(), Ints(&h).from_i64(1).unwrap()).unwrap();
         assert!(p.pair(big.value()).is_none());
         let holder = p.cons(big.value(), Value::NULL).unwrap();
         assert!(p.pair(holder.value(mc)).is_some());

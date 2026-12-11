@@ -16,57 +16,224 @@ use crate::objects::Module;
 use crate::equal::PER_FUEL;
 use crate::op::Fuel;
 
-pub fn is_identifier<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-    Syntax::of(value).is_some_and(|syntax| syntax.kind(mc) == Some(SyntaxKind::Identifier))
-}
+/// Operations on syntax objects: `SyntaxObjects(mc).to_datum(value, fuel)`.
+#[derive(Clone, Copy)]
+pub struct SyntaxObjects<'m, 'gc>(pub &'m Mutation<'gc>);
 
-/// Returns the immediate datum wrapped by syntax object `value` (a symbol, list or vector of syntax objects, or literal datum), or `Fault::WrongType` if `value` is not syntax (implements `syntax-e`).
-pub fn unwrap<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    Ok(Syntax::of(value).ok_or(Fault::WrongType)?.datum(mc))
-}
-
-/// Recursively unwraps all syntax objects in `value` to construct a raw Scheme datum (implements `syntax->datum`).
-pub fn to_datum<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    let mut walk = Walk::new(mc, *fuel);
-    let mut todo = vec![Step::Visit(value)];
-    while let Some(step) = todo.pop() {
-        let node = match step {
-            Step::Visit(node) => node,
-            Step::List(count, tail) => {
-                walk.list(mc, count, tail, None)?;
-                continue;
-            }
-            Step::Vector(count) => {
-                walk.vector(mc, count, None)?;
-                continue;
-            }
-        };
-        walk.charge(1)?;
-        let node = Syntax::of(node).map_or(node, |syntax| syntax.datum(mc));
-        if Pair::of(node).is_some() {
-            let at = todo.len();
-            let mut rest = node;
-            let mut count = 0;
-            while let Some(pair) = Pair::of(rest) {
-                walk.charge(1)?;
-                todo.push(Step::Visit(pair.head(mc)));
-                rest = Syntax::of(pair.tail(mc)).map_or(pair.tail(mc), |syntax| syntax.datum(mc));
-                count += 1;
-            }
-            let tail = rest != Value::NULL;
-            if tail {
-                todo.push(Step::Visit(rest));
-            }
-            todo.push(Step::List(count, tail));
-            todo[at..].reverse();
-            walk.fit(todo.len())?;
-        } else if let Some(vector) = AnyVector::of(node) {
-            walk.elements(mc, &mut todo, vector)?;
-        } else {
-            walk.done.push(node);
-        }
+impl<'gc> SyntaxObjects<'_, 'gc> {
+    pub fn is_identifier(self, value: Value<'gc>) -> bool {
+        let mc = self.0;
+        Syntax::of(value).is_some_and(|syntax| syntax.kind(mc) == Some(SyntaxKind::Identifier))
     }
-    walk.finish(fuel)
+
+    /// Returns the immediate datum wrapped by syntax object `value` (a symbol, list or vector of syntax objects, or literal datum), or `Fault::WrongType` if `value` is not syntax (implements `syntax-e`).
+    pub fn unwrap(self, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        Ok(Syntax::of(value).ok_or(Fault::WrongType)?.datum(mc))
+    }
+
+    /// Recursively unwraps all syntax objects in `value` to construct a raw Scheme datum (implements `syntax->datum`).
+    pub fn to_datum(self, value: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        let mut walk = Walk::new(mc, *fuel);
+        let mut todo = vec![Step::Visit(value)];
+        while let Some(step) = todo.pop() {
+            let node = match step {
+                Step::Visit(node) => node,
+                Step::List(count, tail) => {
+                    walk.list(mc, count, tail, None)?;
+                    continue;
+                }
+                Step::Vector(count) => {
+                    walk.vector(mc, count, None)?;
+                    continue;
+                }
+            };
+            walk.charge(1)?;
+            let node = Syntax::of(node).map_or(node, |syntax| syntax.datum(mc));
+            if Pair::of(node).is_some() {
+                let at = todo.len();
+                let mut rest = node;
+                let mut count = 0;
+                while let Some(pair) = Pair::of(rest) {
+                    walk.charge(1)?;
+                    todo.push(Step::Visit(pair.head(mc)));
+                    rest = Syntax::of(pair.tail(mc)).map_or(pair.tail(mc), |syntax| syntax.datum(mc));
+                    count += 1;
+                }
+                let tail = rest != Value::NULL;
+                if tail {
+                    todo.push(Step::Visit(rest));
+                }
+                todo.push(Step::List(count, tail));
+                todo[at..].reverse();
+                walk.fit(todo.len())?;
+            } else if let Some(vector) = AnyVector::of(node) {
+                walk.elements(mc, &mut todo, vector)?;
+            } else {
+                walk.done.push(node);
+            }
+        }
+        walk.finish(fuel)
+    }
+
+    /// Recursively converts raw `datum` into a syntax object, inheriting lexical scopes and source spans
+    /// from `context` (or using empty scopes if `context` is `#f`), implementing `datum->syntax`.
+    /// Symbols become identifiers, pairs and vectors become lists and vectors of syntax objects,
+    /// and existing syntax objects are preserved without re-wrapping.
+    pub fn to_syntax(self, context: Value<'gc>, datum: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        let (scopes, span) = match Syntax::of(context) {
+            Some(syntax) => (syntax.context(mc), syntax.span(mc)),
+            None if context == Value::FALSE => (None, SyntaxSpan::default()),
+            None => return Err(Fault::WrongType),
+        };
+        let named = Syntax::of(context).filter(|_| self.is_identifier(context)).and_then(|syntax| Some((syntax.datum(mc), syntax.binding(mc)?)));
+        let (id, list, vector) = (SyntaxMeta::new(mc, SyntaxKind::Identifier, scopes, None)?, SyntaxMeta::new(mc, SyntaxKind::List, scopes, None)?, SyntaxMeta::new(mc, SyntaxKind::Vector, scopes, None)?);
+        let mut walk = Walk::new(mc, *fuel);
+        let mut todo = vec![Step::Visit(datum)];
+        while let Some(step) = todo.pop() {
+            let node = match step {
+                Step::Visit(node) => node,
+                Step::List(count, tail) => {
+                    walk.list(mc, count, tail, Some((span, list)))?;
+                    continue;
+                }
+                Step::Vector(count) => {
+                    walk.vector(mc, count, Some((span, vector)))?;
+                    continue;
+                }
+            };
+            walk.charge(1)?;
+            if Syntax::of(node).is_some() {
+                walk.done.push(node);
+            } else if Symbol::of(node).is_some() {
+                let binding = named.filter(|&(name, _)| name == node).map(|(_, binding)| binding);
+                walk.done.push(Syntax::bound(mc, node, span, Some(id), binding)?.value(mc));
+            } else if Pair::of(node).is_some() {
+                let at = todo.len();
+                let (mut rest, mut count) = (node, 0);
+                while let Some(pair) = Pair::of(rest) {
+                    walk.charge(1)?;
+                    todo.push(Step::Visit(pair.head(mc)));
+                    rest = pair.tail(mc);
+                    count += 1;
+                }
+                let tail = rest != Value::NULL;
+                if tail {
+                    todo.push(Step::Visit(rest));
+                }
+                todo.push(Step::List(count, tail));
+                todo[at..].reverse();
+                walk.fit(todo.len())?;
+            } else if let Some(vector) = AnyVector::of(node) {
+                walk.elements(mc, &mut todo, vector)?;
+            } else {
+                walk.done.push(Syntax::new(mc, node, span, None)?.value(mc));
+            }
+        }
+        walk.finish(fuel)
+    }
+
+    fn scopes(self, context: Option<SyntaxContext<'gc>>) -> Vec<SyntaxScope<'gc>> {
+        let mc = self.0;
+        context.map(|context| context.scopes(mc).collect::<Vec<_>>()).unwrap_or_default()
+    }
+
+    /// Returns `true` if identifiers `left` and `right` have identical symbolic names and equivalent lexical scope sets,
+    /// meaning a binding for one would capture or bind the other (implements `bound-identifier=?`).
+    pub fn same_identifier(self, left: Value<'gc>, right: Value<'gc>, fuel: &mut Fuel) -> Result<bool, Fault> {
+        let mc = self.0;
+        if !self.is_identifier(left) || !self.is_identifier(right) {
+            return Err(Fault::WrongType);
+        }
+        let (left, right) = (Syntax::of(left).ok_or(Fault::WrongType)?, Syntax::of(right).ok_or(Fault::WrongType)?);
+        if left.datum(mc) != right.datum(mc) {
+            return Ok(false);
+        }
+        let (left_context, right_context) = (left.context(mc), right.context(mc));
+        if left_context == right_context {
+            return Ok(true);
+        }
+        let (left_scopes, right_scopes) = (self.scopes(left_context), self.scopes(right_context));
+        // Syntax contexts created independently may contain the same set of scopes stored in different orders.
+        if left_scopes.len() != right_scopes.len() || left_scopes == right_scopes {
+            return Ok(left_scopes == right_scopes);
+        }
+        let compared = (left_scopes.len() as u64).saturating_mul(right_scopes.len() as u64);
+        fuel.spend(compared / PER_FUEL)?;
+        Ok(left_scopes.iter().all(|scope| right_scopes.contains(scope)))
+    }
+
+    /// Returns `true` if identifiers `left` and `right` refer to the same lexical or module binding (implements `free-identifier=?`).
+    ///
+    /// Compares expander-assigned binding metadata:
+    ///
+    /// - Local bindings use unique objects and keywords use symbols; these match by value identity.
+    /// - Module-level bindings use a 2-element vector `#(module name)`, matching when both elements are equal. Unresolved or still-expanding bindings have a non-`Module` first element and match by `name` alone.
+    ///
+    /// Identifiers with no binding metadata compare by symbol name.
+    pub fn same_binding(self, left: Value<'gc>, right: Value<'gc>) -> Result<bool, Fault> {
+        let mc = self.0;
+        if !self.is_identifier(left) || !self.is_identifier(right) {
+            return Err(Fault::WrongType);
+        }
+        let (left, right) = (Syntax::of(left).ok_or(Fault::WrongType)?, Syntax::of(right).ok_or(Fault::WrongType)?);
+        Ok(match (left.binding(mc), right.binding(mc)) {
+            (Some(left_binding), Some(right_binding)) => match (self.named(left_binding), self.named(right_binding)) {
+                (Some((left_module, left_name)), Some((right_module, right_name))) => {
+                    let unresolved = left_module.downcast::<Module>(mc).is_none() && right_module.downcast::<Module>(mc).is_none();
+                    left_name == right_name && (left_module == right_module || unresolved)
+                }
+                _ => left_binding == right_binding,
+            },
+            (None, None) => left.datum(mc) == right.datum(mc),
+            _ => false,
+        })
+    }
+
+    /// Extracts `(module, name)` from a 2-element module-level binding vector.
+    fn named(self, binding: Value<'gc>) -> Option<(Value<'gc>, Value<'gc>)> {
+        let mc = self.0;
+        let vector = AnyVector::of(binding).filter(|vector| vector.len(mc) == 2)?;
+        Some((vector.get(mc, 0)?, vector.get(mc, 1)?))
+    }
+
+    /// Generates a Scheme list of fresh temporary identifiers corresponding to each element of `list` (implements `generate-temporaries`).
+    ///
+    /// Each generated identifier is assigned an isolated, unique lexical scope. It inherits its symbol name
+    /// from the source element if it is already an identifier (falling back to `name`), as well as its source span if the element is a syntax object.
+    pub fn temporaries(self, list: Value<'gc>, name: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        if Symbol::of(name).is_none() {
+            return Err(Fault::WrongType);
+        }
+        let (mut temporaries, mut at) = (Vec::new(), list);
+        loop {
+            if let Some(pair) = Pair::of(at) {
+                let item = pair.head(mc);
+                let syntax = Syntax::of(item);
+                let named = if self.is_identifier(item) {
+                    syntax.map_or(name, |source| source.datum(mc))
+                } else {
+                    name
+                };
+                let context = SyntaxContext::new(mc, &[SyntaxScope::new(mc)?])?;
+                let meta = SyntaxMeta::new(mc, SyntaxKind::Identifier, Some(context), None)?;
+                let span = syntax.map(|source| source.span(mc)).unwrap_or_default();
+                temporaries.push(Syntax::new(mc, named, span, Some(meta))?.value(mc));
+                at = pair.tail(mc);
+            } else if let Some(rest) = Syntax::of(at).filter(|syntax| syntax.kind(mc) == Some(SyntaxKind::List)) {
+                at = rest.datum(mc);
+            } else if at == Value::NULL {
+                break;
+            } else {
+                return Err(Fault::WrongType);
+            }
+        }
+        fuel.spend(temporaries.len() as u64 / PER_FUEL)?;
+        Ok(Pairs::new(mc).list(&temporaries)?)
+    }
 }
 
 /// A step on the iterative AST traversal stack: either visit an unevaluated node,
@@ -157,153 +324,3 @@ impl<'gc> Walk<'gc> {
     }
 }
 
-/// Recursively converts raw `datum` into a syntax object, inheriting lexical scopes and source spans
-/// from `context` (or using empty scopes if `context` is `#f`), implementing `datum->syntax`.
-/// Symbols become identifiers, pairs and vectors become lists and vectors of syntax objects,
-/// and existing syntax objects are preserved without re-wrapping.
-pub fn to_syntax<'gc>(mc: &Mutation<'gc>, context: Value<'gc>, datum: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    let (scopes, span) = match Syntax::of(context) {
-        Some(syntax) => (syntax.context(mc), syntax.span(mc)),
-        None if context == Value::FALSE => (None, SyntaxSpan::default()),
-        None => return Err(Fault::WrongType),
-    };
-    let named = Syntax::of(context).filter(|_| is_identifier(mc, context)).and_then(|syntax| Some((syntax.datum(mc), syntax.binding(mc)?)));
-    let (id, list, vector) = (SyntaxMeta::new(mc, SyntaxKind::Identifier, scopes, None)?, SyntaxMeta::new(mc, SyntaxKind::List, scopes, None)?, SyntaxMeta::new(mc, SyntaxKind::Vector, scopes, None)?);
-    let mut walk = Walk::new(mc, *fuel);
-    let mut todo = vec![Step::Visit(datum)];
-    while let Some(step) = todo.pop() {
-        let node = match step {
-            Step::Visit(node) => node,
-            Step::List(count, tail) => {
-                walk.list(mc, count, tail, Some((span, list)))?;
-                continue;
-            }
-            Step::Vector(count) => {
-                walk.vector(mc, count, Some((span, vector)))?;
-                continue;
-            }
-        };
-        walk.charge(1)?;
-        if Syntax::of(node).is_some() {
-            walk.done.push(node);
-        } else if Symbol::of(node).is_some() {
-            let binding = named.filter(|&(name, _)| name == node).map(|(_, binding)| binding);
-            walk.done.push(Syntax::bound(mc, node, span, Some(id), binding)?.value(mc));
-        } else if Pair::of(node).is_some() {
-            let at = todo.len();
-            let (mut rest, mut count) = (node, 0);
-            while let Some(pair) = Pair::of(rest) {
-                walk.charge(1)?;
-                todo.push(Step::Visit(pair.head(mc)));
-                rest = pair.tail(mc);
-                count += 1;
-            }
-            let tail = rest != Value::NULL;
-            if tail {
-                todo.push(Step::Visit(rest));
-            }
-            todo.push(Step::List(count, tail));
-            todo[at..].reverse();
-            walk.fit(todo.len())?;
-        } else if let Some(vector) = AnyVector::of(node) {
-            walk.elements(mc, &mut todo, vector)?;
-        } else {
-            walk.done.push(Syntax::new(mc, node, span, None)?.value(mc));
-        }
-    }
-    walk.finish(fuel)
-}
-
-/// Returns `true` if identifiers `left` and `right` have identical symbolic names and equivalent lexical scope sets,
-/// meaning a binding for one would capture or bind the other (implements `bound-identifier=?`).
-pub fn same_identifier<'gc>(mc: &Mutation<'gc>, left: Value<'gc>, right: Value<'gc>, fuel: &mut Fuel) -> Result<bool, Fault> {
-    fn scopes<'gc>(mc: &Mutation<'gc>, context: Option<SyntaxContext<'gc>>) -> Vec<SyntaxScope<'gc>> {
-        context.map(|context| context.scopes(mc).collect::<Vec<_>>()).unwrap_or_default()
-    }
-    if !is_identifier(mc, left) || !is_identifier(mc, right) {
-        return Err(Fault::WrongType);
-    }
-    let (left, right) = (Syntax::of(left).ok_or(Fault::WrongType)?, Syntax::of(right).ok_or(Fault::WrongType)?);
-    if left.datum(mc) != right.datum(mc) {
-        return Ok(false);
-    }
-    let (left_context, right_context) = (left.context(mc), right.context(mc));
-    if left_context == right_context {
-        return Ok(true);
-    }
-    let (left_scopes, right_scopes) = (scopes(mc, left_context), scopes(mc, right_context));
-    // Syntax contexts created independently may contain the same set of scopes stored in different orders.
-    if left_scopes.len() != right_scopes.len() || left_scopes == right_scopes {
-        return Ok(left_scopes == right_scopes);
-    }
-    let compared = (left_scopes.len() as u64).saturating_mul(right_scopes.len() as u64);
-    fuel.spend(compared / PER_FUEL)?;
-    Ok(left_scopes.iter().all(|scope| right_scopes.contains(scope)))
-}
-
-/// Returns `true` if identifiers `left` and `right` refer to the same lexical or module binding (implements `free-identifier=?`).
-///
-/// Compares expander-assigned binding metadata:
-///
-/// - Local bindings use unique objects and keywords use symbols; these match by value identity.
-/// - Module-level bindings use a 2-element vector `#(module name)`, matching when both elements are equal. Unresolved or still-expanding bindings have a non-`Module` first element and match by `name` alone.
-///
-/// Identifiers with no binding metadata compare by symbol name.
-pub fn same_binding<'gc>(mc: &Mutation<'gc>, left: Value<'gc>, right: Value<'gc>) -> Result<bool, Fault> {
-    if !is_identifier(mc, left) || !is_identifier(mc, right) {
-        return Err(Fault::WrongType);
-    }
-    let (left, right) = (Syntax::of(left).ok_or(Fault::WrongType)?, Syntax::of(right).ok_or(Fault::WrongType)?);
-    Ok(match (left.binding(mc), right.binding(mc)) {
-        (Some(left_binding), Some(right_binding)) => match (named(mc, left_binding), named(mc, right_binding)) {
-            (Some((left_module, left_name)), Some((right_module, right_name))) => {
-                let unresolved = left_module.downcast::<Module>(mc).is_none() && right_module.downcast::<Module>(mc).is_none();
-                left_name == right_name && (left_module == right_module || unresolved)
-            }
-            _ => left_binding == right_binding,
-        },
-        (None, None) => left.datum(mc) == right.datum(mc),
-        _ => false,
-    })
-}
-
-/// Extracts `(module, name)` from a 2-element module-level binding vector.
-fn named<'gc>(mc: &Mutation<'gc>, binding: Value<'gc>) -> Option<(Value<'gc>, Value<'gc>)> {
-    let vector = AnyVector::of(binding).filter(|vector| vector.len(mc) == 2)?;
-    Some((vector.get(mc, 0)?, vector.get(mc, 1)?))
-}
-
-/// Generates a Scheme list of fresh temporary identifiers corresponding to each element of `list` (implements `generate-temporaries`).
-///
-/// Each generated identifier is assigned an isolated, unique lexical scope. It inherits its symbol name
-/// from the source element if it is already an identifier (falling back to `name`), as well as its source span if the element is a syntax object.
-pub fn temporaries<'gc>(mc: &Mutation<'gc>, list: Value<'gc>, name: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    if Symbol::of(name).is_none() {
-        return Err(Fault::WrongType);
-    }
-    let (mut temporaries, mut at) = (Vec::new(), list);
-    loop {
-        if let Some(pair) = Pair::of(at) {
-            let item = pair.head(mc);
-            let syntax = Syntax::of(item);
-            let named = if is_identifier(mc, item) {
-                syntax.map_or(name, |source| source.datum(mc))
-            } else {
-                name
-            };
-            let context = SyntaxContext::new(mc, &[SyntaxScope::new(mc)?])?;
-            let meta = SyntaxMeta::new(mc, SyntaxKind::Identifier, Some(context), None)?;
-            let span = syntax.map(|source| source.span(mc)).unwrap_or_default();
-            temporaries.push(Syntax::new(mc, named, span, Some(meta))?.value(mc));
-            at = pair.tail(mc);
-        } else if let Some(rest) = Syntax::of(at).filter(|syntax| syntax.kind(mc) == Some(SyntaxKind::List)) {
-            at = rest.datum(mc);
-        } else if at == Value::NULL {
-            break;
-        } else {
-            return Err(Fault::WrongType);
-        }
-    }
-    fuel.spend(temporaries.len() as u64 / PER_FUEL)?;
-    Ok(Pairs::new(mc).list(&temporaries)?)
-}

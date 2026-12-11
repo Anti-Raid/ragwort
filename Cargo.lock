@@ -53,6 +53,9 @@ version = "0.1.0"
 dependencies = [
  "ragwort-compiler",
  "ragwort-front",
+ "ragwort-modules-core",
+ "ragwort-printer-scheme",
+ "ragwort-static-types",
  "ragwort-types",
  "ragwort-vm",
 ]
@@ -167,9 +170,6 @@ version = "0.1.0"
 [[package]]
 name = "ragwort-parser-scheme"
 version = "0.1.0"
-dependencies = [
- "ragwort-num",
-]
 
 [[package]]
 name = "ragwort-prebuilt-scheme"

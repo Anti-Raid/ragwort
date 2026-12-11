@@ -6,10 +6,10 @@
 //! # The types
 //!
 //! - [`Value`] is any value. A value that is not an object is held as plain Rust data, such as [`Value::Integer`]. An object is held as a handle of its kind.
-//! - A handle, such as [`String`] or [`Table`], keeps one object alive. It is a [`Handle`](ragwort_types::gc::Handle) that is known to hold a value of one kind.
+//! - A handle, such as [`RagwortString`] or [`Table`], keeps one object alive. It is a [`Handle`](ragwort_types::gc::Handle) that is known to hold a value of one kind.
 //! - [`Weak`] is a handle that does not keep its object alive.
 //!
-//! [`String::text`] reads the text of a string handle, borrowing it where the arena can lend it. See [`TextBuffer`].
+//! [`RagwortString::text`] reads the text of a string handle, borrowing it where the arena can lend it. See [`TextBuffer`].
 //!
 //! This crate holds data only. It runs no code of a program. Its types are made and read inside a step, with the arena's `Mutation`.
 //!
@@ -56,7 +56,7 @@ mod tests;
 mod text_tests;
 
 pub use handle::{
-    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, String, StringBuffer, StringBuilder, StringCursor,
+    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder, StringCursor,
     Struct, StructType, Symbol, Syntax, Table, Vector, Weak, WeakRef,
 };
 pub use text::{Pieces, SHORT_TEXT, TextBuffer};

@@ -16,7 +16,8 @@ use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::vector::Vectors;
 use ragwort_vm::CoreIntrinsic::{Add, Eq};
 use ragwort_vm::objects::{Bytecode, Closure, ModuleFields};
-use ragwort_vm::{Fault, HostArgs, HostContext, Machine, Op, Operands, Outcome, Reply, SEGMENT, module};
+use ragwort_vm::{Fault, HostArgs, HostContext, Machine, Op, Operands, Outcome, Reply, SEGMENT};
+use ragwort_vm_core::module::Modules;
 
 /// The rounds of the loop.
 const ROUNDS: i64 = 10_000_000;
@@ -79,15 +80,16 @@ fn fix<'gc>(number: i64) -> Value<'gc> {
     Value::fixnum(number).expect("fixnum")
 }
 
-/// Makes the countdown of `ops` and a machine that runs it.
+/// Makes the countdown of `ops`, root 0 a coroutine that runs it, and a machine for the host to enter the coroutine.
 fn start<'gc>(mc: &Mutation<'gc>, ops: Vec<Op>) -> Machine {
-    let owner = module::new(mc, Value::FALSE, &[fix(0)]).expect("alloc");
+    let owner = Modules(mc).make(Value::FALSE, &[fix(0)]).expect("alloc");
     let constants = Vectors::new(mc).immutable_from_slice(&[fix(0), fix(-1)]).expect("alloc").value(mc);
     let captures = mc.frozen(Box::from([])).expect("alloc");
     let code = Bytecode::new(mc, mc.frozen(Box::from(ops)).expect("alloc"), constants, captures, 1, Some(owner), Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None, None).expect("alloc");
     let count = Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID).expect("alloc"));
     owner.items(mc).set(mc, 0, count);
-    Machine::start(mc, ragwort_vm::Groups::of::<Groups>(), SEGMENT, count, &[fix(ROUNDS)]).expect("start")
+    mc.set_root(0, ragwort_vm::Machine::make_coroutine(mc, count).expect("alloc"));
+    Machine::empty(mc, ragwort_vm::Groups::of::<Groups>(), SEGMENT).expect("machine")
 }
 
 fn main() {
@@ -105,16 +107,20 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut arena = Arena::new(1 << 28, 0);
+    let mut arena = Arena::new(1 << 28, 1);
     let mut machine = arena.mutate(|mc| start(mc, countdown(&body)));
     let same_step = variant == "wait";
+    let mut entered = false;
     let mut waiting = false;
     let mut pauses = 0u64;
     let started = std::time::Instant::now();
     while !arena
         .step(|mc| {
-            let mut outcome = if waiting {
-                machine.resume(mc, &[Value::TRUE]).expect("resume")
+            let mut outcome = if !entered {
+                entered = true;
+                machine.resume_coroutine(mc, mc.root(0), &[fix(ROUNDS)]).expect("enter")
+            } else if waiting {
+                machine.resume_coroutine(mc, mc.root(0), &[Value::TRUE]).expect("resume")
             } else {
                 machine.run(mc).expect("run")
             };
@@ -126,7 +132,7 @@ fn main() {
                         pauses += 1;
                         return false;
                     }
-                    Outcome::Yielded(_) if same_step => outcome = machine.resume(mc, &[Value::TRUE]).expect("resume"),
+                    Outcome::Yielded(_) if same_step => outcome = machine.resume_coroutine(mc, mc.root(0), &[Value::TRUE]).expect("resume"),
                     Outcome::Yielded(_) => {
                         waiting = true;
                         return false;

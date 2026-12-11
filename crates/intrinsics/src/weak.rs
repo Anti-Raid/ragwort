@@ -18,15 +18,15 @@ use crate::objects::{self, EphemeronTableFields, WeakRefFields};
 
 use crate::{Fault, equal};
 
-use super::{Operands, boolean};
+use super::{Operands};
 
 ragwort_vm_core::group! {
     /// The operations of the group `weak`.
-    pub enum WeakGroup in "weak" calls run {
+    pub enum WeakGroup in "weak" calls WeakGroup::dispatch {
         /// `(weak? x)`: returns `#t` if `x` is a weak reference, and `#f` otherwise.
-        IsWeak = value("weak?", 1, FOLD | DISCARD | PREDICATE) rule is_weak,
+        IsWeak = value("weak?", 1, FOLD | DISCARD | PREDICATE) rule WeakGroup::is_weak,
         /// `(ephemeron-table? x)`: returns `#t` if `x` is an ephemeron table, and `#f` otherwise.
-        IsEphemeronTable = value("ephemeron-table?", 1, FOLD | DISCARD | PREDICATE) rule is_ephemeron_table,
+        IsEphemeronTable = value("ephemeron-table?", 1, FOLD | DISCARD | PREDICATE) rule WeakGroup::is_ephemeron_table,
         /// `(make-weak x)`: allocates a weak reference to `x`. It does not keep `x` alive. A value that is not an object, such as a
         /// fixnum, is held as it is.
         MakeWeak = value("make-weak", 1, DISCARD | TRUTHY | CONSTRUCTS) makes Weak,
@@ -52,89 +52,91 @@ ragwort_vm_core::group! {
     }
 }
 
-/// Runs operation `op` with `args`.
-#[inline(always)]
-fn run<'gc>(op: WeakGroup, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-    let mc = cx.mc;
-    Ok(match op {
-        WeakGroup::IsWeak => boolean(args.get(0).downcast::<objects::WeakRef>(mc).is_some()),
-        WeakGroup::IsEphemeronTable => boolean(args.get(0).downcast::<objects::EphemeronTable>(mc).is_some()),
-        WeakGroup::MakeWeak => make_weak(mc, args.get(0))?,
-        WeakGroup::WeakUpgrade => upgrade(mc, args.get(0))?,
-        WeakGroup::MakeEphemeronTable => {
-            let table = Table::<Ephemerons>::new_eq(mc)?;
-            Value::object(mc, objects::EphemeronTable::new(mc, Some(table.head()))?)
-        }
-        WeakGroup::EphemeronTableRef => table_of(mc, args.get(0))?.get_eq(mc, args.get(1))?.unwrap_or(args.get(2)),
-        WeakGroup::EphemeronTableSet => {
-            table_of(mc, args.get(0))?.insert_eq(mc, args.get(1), args.get(2))?;
-            Value::VOID
-        }
-        WeakGroup::EphemeronTableDelete => boolean(table_of(mc, args.get(0))?.remove_eq(mc, args.get(1))?.is_some()),
-        WeakGroup::EphemeronTableHas => boolean(table_of(mc, args.get(0))?.get_eq(mc, args.get(1))?.is_some()),
-        WeakGroup::EphemeronTableLength => {
-            // Counting reads every slot.
-            let table = table_of(mc, args.get(0))?;
-            cx.fuel.spend(table.capacity(mc) as u64 / equal::PER_FUEL)?;
-            Value::fixnum(table.count(mc) as i64).expect("lengths are fixnums")
-        }
-        WeakGroup::EphemeronTableToVector => {
-            let table = table_of(mc, args.get(0))?;
-            cx.fuel.spend(table.capacity(mc) as u64 / equal::PER_FUEL)?;
-            let count = table.count(mc);
-            let vector = Vectors::new(mc).make(2 * count, Value::VOID)?;
-            let items = vector.items(mc);
-            for (position, (key, value)) in table.entries(mc).take(count).enumerate() {
-                items.set(mc, 2 * position, key);
-                items.set(mc, 2 * position + 1, value);
+impl WeakGroup {
+    /// Runs this operation with `args`.
+    #[inline(always)]
+    fn dispatch<'gc>(self, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        let mc = cx.mc;
+        Ok(match self {
+            WeakGroup::IsWeak => Value::boolean(args.get(0).downcast::<objects::WeakRef>(mc).is_some()),
+            WeakGroup::IsEphemeronTable => Value::boolean(args.get(0).downcast::<objects::EphemeronTable>(mc).is_some()),
+            WeakGroup::MakeWeak => WeakGroup::make_weak(mc, args.get(0))?,
+            WeakGroup::WeakUpgrade => WeakGroup::upgrade(mc, args.get(0))?,
+            WeakGroup::MakeEphemeronTable => {
+                let table = Table::<Ephemerons>::new_eq(mc)?;
+                Value::object(mc, objects::EphemeronTable::new(mc, Some(table.head()))?)
             }
-            vector.value(mc)
+            WeakGroup::EphemeronTableRef => WeakGroup::table_of(mc, args.get(0))?.get_eq(mc, args.get(1))?.unwrap_or(args.get(2)),
+            WeakGroup::EphemeronTableSet => {
+                WeakGroup::table_of(mc, args.get(0))?.insert_eq(mc, args.get(1), args.get(2))?;
+                Value::VOID
+            }
+            WeakGroup::EphemeronTableDelete => Value::boolean(WeakGroup::table_of(mc, args.get(0))?.remove_eq(mc, args.get(1))?.is_some()),
+            WeakGroup::EphemeronTableHas => Value::boolean(WeakGroup::table_of(mc, args.get(0))?.get_eq(mc, args.get(1))?.is_some()),
+            WeakGroup::EphemeronTableLength => {
+                // Counting reads every slot.
+                let table = WeakGroup::table_of(mc, args.get(0))?;
+                cx.fuel.spend(table.capacity(mc) as u64 / equal::PER_FUEL)?;
+                Value::fixnum(table.count(mc) as i64).expect("lengths are fixnums")
+            }
+            WeakGroup::EphemeronTableToVector => {
+                let table = WeakGroup::table_of(mc, args.get(0))?;
+                cx.fuel.spend(table.capacity(mc) as u64 / equal::PER_FUEL)?;
+                let count = table.count(mc);
+                let vector = Vectors::new(mc).make(2 * count, Value::VOID)?;
+                let items = vector.items(mc);
+                for (position, (key, value)) in table.entries(mc).take(count).enumerate() {
+                    items.set(mc, 2 * position, key);
+                    items.set(mc, 2 * position + 1, value);
+                }
+                vector.value(mc)
+            }
+        })
+    }
+
+    /// Returns a new weak reference to `value`. An object is held weakly. Any other value never dies, so it is held as it is.
+    fn make_weak<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        let weak = if value.object_parts().is_some() {
+            objects::WeakRef::new(mc, (Some(value), objects::HELD), Value::FALSE)?
+        } else {
+            objects::WeakRef::new(mc, (None, 0), value)?
+        };
+        Ok(Value::object(mc, weak))
+    }
+
+    /// Returns the value of the weak reference `weak`, or `#nil` if it held an object that has died.
+    fn upgrade<'gc>(mc: &Mutation<'gc>, weak: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        let weak = weak.downcast::<objects::WeakRef>(mc).ok_or(Fault::WrongType)?;
+        Ok(match weak.target(mc) {
+            (Some(target), _) => target,
+            (None, objects::HELD) => Value::NIL,
+            (None, _) => weak.value(mc),
+        })
+    }
+
+    /// Returns the table of the ephemeron table `value`.
+    fn table_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Table<'gc, Ephemerons>, Fault> {
+        let table = value.downcast::<objects::EphemeronTable>(mc).ok_or(Fault::WrongType)?;
+        table.table(mc).map(Table::of).ok_or(Fault::Malformed)
+    }
+
+    /// `weak?` of a new weak reference is `#t`.
+    fn is_weak<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
+        WeakGroup::MakeWeak.made_by(call)
+    }
+
+    /// `ephemeron-table?` of a new ephemeron table is `#t`.
+    fn is_ephemeron_table<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
+        WeakGroup::MakeEphemeronTable.made_by(call)
+    }
+
+    /// Rewrites a test to `#t` if its argument is a new object that this operation made.
+    fn made_by<'gc>(self, call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
+        let Known::Made { callee, .. } = call.arg(0) else { return None };
+        if Some(callee) == call.sibling(self.op()) {
+            Some(Rewrite::to_constant(Value::TRUE))
+        } else {
+            None
         }
-    })
-}
-
-/// Returns a new weak reference to `value`. An object is held weakly. Any other value never dies, so it is held as it is.
-fn make_weak<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let weak = if value.object_parts().is_some() {
-        objects::WeakRef::new(mc, (Some(value), objects::HELD), Value::FALSE)?
-    } else {
-        objects::WeakRef::new(mc, (None, 0), value)?
-    };
-    Ok(Value::object(mc, weak))
-}
-
-/// Returns the value of the weak reference `weak`, or `#nil` if it held an object that has died.
-fn upgrade<'gc>(mc: &Mutation<'gc>, weak: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let weak = weak.downcast::<objects::WeakRef>(mc).ok_or(Fault::WrongType)?;
-    Ok(match weak.target(mc) {
-        (Some(target), _) => target,
-        (None, objects::HELD) => Value::NIL,
-        (None, _) => weak.value(mc),
-    })
-}
-
-/// Returns the table of the ephemeron table `value`.
-fn table_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Table<'gc, Ephemerons>, Fault> {
-    let table = value.downcast::<objects::EphemeronTable>(mc).ok_or(Fault::WrongType)?;
-    table.table(mc).map(Table::of).ok_or(Fault::Malformed)
-}
-
-/// `weak?` of a new weak reference is `#t`.
-fn is_weak<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
-    made_by(call, WeakGroup::MakeWeak)
-}
-
-/// `ephemeron-table?` of a new ephemeron table is `#t`.
-fn is_ephemeron_table<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
-    made_by(call, WeakGroup::MakeEphemeronTable)
-}
-
-/// Rewrites a test to `#t` if its argument is a new object that `maker` of this group made.
-fn made_by<'gc>(call: &mut Simplify<'_, 'gc>, maker: WeakGroup) -> Option<Rewrite<'gc>> {
-    let Known::Made { callee, .. } = call.arg(0) else { return None };
-    if Some(callee) == call.sibling(maker.op()) {
-        Some(Rewrite::to_constant(Value::TRUE))
-    } else {
-        None
     }
 }

@@ -9,14 +9,14 @@
 //! - [`template`]: Inline templates that the compiler makes and integrates, and that interfaces store.
 //! - [`ir`]: The `L0` IR table, origin names, and source site metadata.
 //! - [`image`]: Serialization and loading of initialized modules across arenas.
-//! - [`libraries`]: Pre-built shared library modules loaded on demand via [`Load`](libraries::Load).
+//! - [`bundle`]: modules built ahead of time, shared between arenas and loaded on demand via [`Load`](bundle::Load).
 
 pub mod emit;
 pub mod hash;
 pub mod image;
 pub mod ir;
 pub mod keyword;
-pub mod libraries;
+pub mod bundle;
 mod lower;
 pub mod module;
 mod params;
@@ -34,6 +34,7 @@ use ragwort_types::syntax::SyntaxSpan;
 use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::objects::{Module, ModuleFields};
 use ragwort_vm_core::{IntrinsicRef, IntrinsicTable, ExpectedArity, Groups, CoreIntrinsic, Request, Traits};
+use ragwort_vm_core::simplify::Callee;
 
 /// A local variable identifier, numbered uniquely by the expander so no two bindings share the same ID.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -158,6 +159,26 @@ impl Prim {
             Prim::Core(intrinsic) => intrinsic.is_compiler_only(),
             Prim::Intrinsic(intrinsic) => intrinsic.def().is_compiler_only(),
             Prim::Request(_) | Prim::Slot(..) => false,
+        }
+    }
+
+    /// Returns the primitive as the callee of a simplification rule, if it is a core intrinsic or an intrinsic.
+    #[inline]
+    pub fn callee(self) -> Option<Callee> {
+        match self {
+            Prim::Core(intrinsic) => Some(Callee::Core(intrinsic)),
+            Prim::Intrinsic(intrinsic) => Some(Callee::Intrinsic(intrinsic)),
+            Prim::Request(_) | Prim::Slot(..) => None,
+        }
+    }
+}
+
+impl From<Callee> for Prim {
+    #[inline]
+    fn from(callee: Callee) -> Self {
+        match callee {
+            Callee::Core(intrinsic) => Prim::Core(intrinsic),
+            Callee::Intrinsic(intrinsic) => Prim::Intrinsic(intrinsic),
         }
     }
 }

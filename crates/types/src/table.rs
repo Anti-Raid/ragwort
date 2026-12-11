@@ -139,7 +139,7 @@ use std::hash::Hasher;
 use crate::Error;
 use crate::external::ExternalRef;
 use crate::gc::{Gc, Mutation, OutOfMemory, Slots, Value, slot};
-use crate::num::{Nums, complex, int};
+use crate::num::{Complexes, Ints, Nums};
 use crate::objects::{self, Data, ExternTableFields, ShapeChildrenFields, TableEntriesFields, TableFields, TableIndexFields, TableRecordFields, TableShapeFields};
 use crate::string::{self, Strings};
 use crate::symbol::{Symbol, Symbols};
@@ -2067,7 +2067,7 @@ impl Key<'_> {
             Key::Symbol(name) => Symbols::of_arena(mc)?.intern_str(&strings, name)?.value(mc),
             Key::Integer(number) => match Value::fixnum(number) {
                 Some(fixnum) => fixnum,
-                None => int::from_i128(&Nums::new(mc), i128::from(number))?.value(),
+                None => Ints(&Nums::new(mc)).from_i128(i128::from(number))?.value(),
             },
             Key::Float(number) => Value::flonum(mc, number)?,
             Key::Char(character) => Value::char(character),
@@ -2146,7 +2146,7 @@ impl HostKey {
         }
         // An integer outside the fixnum range that still fits in an `i64`.
         let nums = Nums::new(mc);
-        let number = int::to_i64(&nums, nums.integer(key)?)?;
+        let number = Ints(&nums).to_i64(nums.integer(key)?)?;
         Some(Self::Plain(Key::Integer(number)))
     }
 
@@ -2595,7 +2595,7 @@ fn hash_other<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Hashed {
     let nums = Nums::new(mc);
     if let Some(number) = nums.number(key) {
         let mut state = Mixer(seed);
-        complex::hash(&nums, number, &mut state);
+        Complexes(&nums).hash(number, &mut state);
         return Hashed { hash: state.finish(), by_place: false };
     }
     if let Some(hash) = ExternalRef::of(key).and_then(|external| external.hash(mc)) {
@@ -2646,7 +2646,7 @@ fn same_contents<'gc>(mc: &Mutation<'gc>, held: Value<'gc>, key: Value<'gc>) -> 
     }
     let nums = Nums::new(mc);
     if let (Some(first), Some(second)) = (nums.number(held), nums.number(key)) {
-        return Ok(complex::eqv(&nums, first, second));
+        return Ok(Complexes(&nums).eqv(first, second));
     }
     match (ExternalRef::of(held), ExternalRef::of(key)) {
         (Some(first), Some(second)) => Ok(first.same(mc, second)),

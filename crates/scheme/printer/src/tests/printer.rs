@@ -9,6 +9,7 @@ use ragwort_types::vector::Vectors;
 use ragwort_vm::{CoreIntrinsic, Run};
 
 use super::*;
+use ragwort_vm::structs::Structs;
 
 fn with<R>(f: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
     let mut arena = Arena::new(1 << 24, 0);
@@ -16,7 +17,7 @@ fn with<R>(f: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
 }
 
 fn number<'gc>(mc: &Mutation<'gc>, text: &str) -> Value<'gc> {
-    number::parse(&Nums::new(mc), text).unwrap().unwrap().value()
+    Complexes(&Nums::new(mc)).parse(text).unwrap().unwrap().value()
 }
 
 fn symbol<'gc>(mc: &Mutation<'gc>, name: &str) -> Value<'gc> {
@@ -258,10 +259,10 @@ fn external_refs_and_undefined_print_as_what_they_are() {
 fn variants_are_written_as_they_are_made() {
     with(|mc| {
         let value_field = Pairs::new(mc).list(&[symbol(mc, "value")]).unwrap();
-        let (_, made) = ragwort_vm::structs::make_enum(mc, symbol(mc, "Option"), &[(symbol(mc, "None"), Value::NULL), (symbol(mc, "Some"), value_field)], false).unwrap();
-        let none = Value::object(mc, ragwort_vm::structs::make(mc, made[0], std::iter::empty()).unwrap());
-        let some = Value::object(mc, ragwort_vm::structs::make(mc, made[1], std::iter::once(text(mc, "a"))).unwrap());
-        let nested = Value::object(mc, ragwort_vm::structs::make(mc, made[1], std::iter::once(some)).unwrap());
+        let (_, made) = Structs(mc).make_enum(symbol(mc, "Option"), &[(symbol(mc, "None"), Value::NULL), (symbol(mc, "Some"), value_field)], false).unwrap();
+        let none = Value::object(mc, Structs(mc).make(made[0], std::iter::empty()).unwrap());
+        let some = Value::object(mc, Structs(mc).make(made[1], std::iter::once(text(mc, "a"))).unwrap());
+        let nested = Value::object(mc, Structs(mc).make(made[1], std::iter::once(some)).unwrap());
         assert_eq!(write(mc, none), "None");
         assert_eq!(write(mc, some), "(Some \"a\")");
         assert_eq!(display(mc, some), "(Some a)");

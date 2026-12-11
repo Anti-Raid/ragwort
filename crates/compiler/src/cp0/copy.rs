@@ -7,7 +7,7 @@
 
 use super::Cp0;
 use crate::hash::HashMap;
-use crate::ir::l2::{Bind, Clause, Fun, Function, Id, L2, Node};
+use crate::ir::l2::{Bind, Clause, Fun, Function, Id, Node};
 use crate::Var;
 
 impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
@@ -29,13 +29,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                             Bind::Fix(group) => {
                                 for &(var, member) in &self.out[group] {
                                     bound.push(var);
-                                    params_of(self.out, member, &mut bound);
+                                    bound.extend(self.out.params(member));
                                 }
                             }
                         }
                     }
                 }
-                Node::Lambda(member) => params_of(self.out, member, &mut bound),
+                Node::Lambda(member) => bound.extend(self.out.params(member)),
                 Node::Guard(var, ..) => bound.push(var),
                 _ => {}
             }
@@ -57,9 +57,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             let made = self.src.add(node);
             built.insert(id, made);
         }
-        let params: Vec<Var> = self.out[clause.params].iter().map(|param| renamed(&fresh, *param)).collect();
+        let params: Vec<Var> = self.out[clause.params].iter().map(|param| Self::renamed(&fresh, *param)).collect();
         let params = self.src.list(params);
-        let rest = clause.rest.map(|rest| renamed(&fresh, rest));
+        let rest = clause.rest.map(|rest| Self::renamed(&fresh, rest));
         Clause { optional: clause.optional, params, rest, body: built[&clause.body] }
     }
 
@@ -67,25 +67,25 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     fn copied(&mut self, id: Id<'d>, fresh: &HashMap<Var, Var>, built: &HashMap<Id<'d>, Id<'s>>) -> Node<'s, 'gc> {
         match self.out[id] {
             Node::Quote(value) => Node::Quote(value),
-            Node::Ref(read) => Node::Ref(renamed(fresh, read)),
+            Node::Ref(read) => Node::Ref(Self::renamed(fresh, read)),
             Node::If(test, then, other) => Node::If(built[&test], built[&then], built[&other]),
             Node::Switch(index, arms, other) => {
                 let arms: Vec<Id<'s>> = self.out[arms].iter().map(|arm| built[arm]).collect();
                 Node::Switch(built[&index], self.src.list(arms), built[&other])
             }
             Node::Seq(first, second) => Node::Seq(built[&first], built[&second]),
-            Node::Guard(bound, traced, body, handler) => Node::Guard(renamed(fresh, bound), traced, built[&body], built[&handler]),
+            Node::Guard(bound, traced, body, handler) => Node::Guard(Self::renamed(fresh, bound), traced, built[&body], built[&handler]),
             Node::Outside(guards, call) => Node::Outside(guards, built[&call]),
             Node::Let(binds, body) => {
                 let mut copied = Vec::with_capacity(self.out[binds].len());
                 for index in 0..self.out[binds].len() {
                     copied.push(match self.out[binds][index] {
-                        Bind::Val(bound, init) => Bind::Val(renamed(fresh, bound), built[&init]),
+                        Bind::Val(bound, init) => Bind::Val(Self::renamed(fresh, bound), built[&init]),
                         Bind::Fix(group) => {
                             let mut members = Vec::with_capacity(self.out[group].len());
                             for member in 0..self.out[group].len() {
                                 let (bound, fun) = self.out[group][member];
-                                members.push((renamed(fresh, bound), self.copied_function(fun, fresh, built)));
+                                members.push((Self::renamed(fresh, bound), self.copied_function(fun, fresh, built)));
                             }
                             Bind::Fix(self.src.list(members))
                         }
@@ -93,7 +93,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
                 Node::Let(self.src.list(copied), built[&body])
             }
-            Node::Set(assigned, value) => Node::Set(renamed(fresh, assigned), built[&value]),
+            Node::Set(assigned, value) => Node::Set(Self::renamed(fresh, assigned), built[&value]),
             Node::App(callee, args) => {
                 let args: Vec<Id<'s>> = self.out[args].iter().map(|arg| built[arg]).collect();
                 Node::App(built[&callee], self.src.list(args))
@@ -115,9 +115,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let mut clauses = Vec::with_capacity(self.out[self.out[fun].clauses].len());
         for index in 0..self.out[self.out[fun].clauses].len() {
             let clause = self.out[self.out[fun].clauses][index];
-            let params: Vec<Var> = self.out[clause.params].iter().map(|param| renamed(fresh, *param)).collect();
+            let params: Vec<Var> = self.out[clause.params].iter().map(|param| Self::renamed(fresh, *param)).collect();
             let params = self.src.list(params);
-            let rest = clause.rest.map(|rest| renamed(fresh, rest));
+            let rest = clause.rest.map(|rest| Self::renamed(fresh, rest));
             clauses.push(Clause { optional: clause.optional, params, rest, body: built[&clause.body] });
         }
         let id = self.supply.fresh_lambda();
@@ -125,16 +125,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let clauses = self.src.list(clauses);
         self.src.function(Function { id, clauses })
     }
-}
 
-/// Returns the fresh variable of `var`, or `var` if the copied code does not bind it.
-fn renamed(fresh: &HashMap<Var, Var>, var: Var) -> Var {
-    fresh.get(&var).copied().unwrap_or(var)
-}
-
-/// Adds the parameters of every clause of `fun` to `bound`.
-fn params_of<'d>(out: &L2<'d, '_>, fun: Fun<'d>, bound: &mut Vec<Var>) {
-    for &clause in &out[out[fun].clauses] {
-        bound.extend(out[clause.params].iter().chain(&clause.rest).copied());
+    /// Returns the fresh variable of `var`, or `var` if the copied code does not bind it.
+    fn renamed(fresh: &HashMap<Var, Var>, var: Var) -> Var {
+        fresh.get(&var).copied().unwrap_or(var)
     }
 }

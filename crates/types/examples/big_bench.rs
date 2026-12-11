@@ -4,10 +4,10 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use ragwort_types::gc::Arena;
-use ragwort_types::num::{Integer, Nums, int};
+use ragwort_types::num::{Integer, Ints, Nums};
 
 fn big<'gc>(h: &Nums<'_, 'gc>, base: i64, e: u64) -> Integer<'gc> {
-    int::expt(h, int::from_i64(h, base).expect("alloc"), e).expect("alloc")
+    Ints(h).expt(Ints(h).from_i64(base).expect("alloc"), e).expect("alloc")
 }
 
 /// Runs `n` operations in steps of `batch` operations. Each call of `f` performs one step. A minor
@@ -34,37 +34,37 @@ fn main() {
         let start = Instant::now();
         run(&mut arena, 5_000_000, 50_000, |h, n| {
             let x = big(h, 2, 100);
-            (0..n).for_each(|_| _ = black_box(int::add(h, black_box(x), black_box(x)).expect("add")));
+            (0..n).for_each(|_| _ = black_box(Ints(h).add(black_box(x), black_box(x)).expect("add")));
         });
         record(&mut best, "2-digit add x 5M", start);
         let start = Instant::now();
         run(&mut arena, 5_000_000, 50_000, |h, n| {
             let x = big(h, 3, 70);
-            (0..n).for_each(|_| _ = black_box(int::mul(h, black_box(x), black_box(x)).expect("mul")));
+            (0..n).for_each(|_| _ = black_box(Ints(h).mul(black_box(x), black_box(x)).expect("mul")));
         });
         record(&mut best, "2-digit mul to 4 x 5M", start);
         let start = Instant::now();
         run(&mut arena, 50_000, 1_000, |h, n| {
             let x = big(h, 7, 1400);
-            (0..n).for_each(|_| _ = black_box(int::mul(h, black_box(x), black_box(x)).expect("mul")));
+            (0..n).for_each(|_| _ = black_box(Ints(h).mul(black_box(x), black_box(x)).expect("mul")));
         });
         record(&mut best, "64-digit mul x 50K", start);
         let start = Instant::now();
         run(&mut arena, 200_000, 2_000, |h, n| {
             let x = big(h, 3, 40_000);
-            (0..n).for_each(|_| _ = black_box(int::add(h, black_box(x), black_box(x)).expect("add")));
+            (0..n).for_each(|_| _ = black_box(Ints(h).add(black_box(x), black_box(x)).expect("add")));
         });
         record(&mut best, "1000-digit add x 200K", start);
         let start = Instant::now();
         run(&mut arena, 500, 50, |h, n| {
             let x = big(h, 3, 40_000);
-            (0..n).for_each(|_| _ = black_box(int::mul(h, black_box(x), black_box(x)).expect("mul")));
+            (0..n).for_each(|_| _ = black_box(Ints(h).mul(black_box(x), black_box(x)).expect("mul")));
         });
         record(&mut best, "1000-digit mul x 500", start);
         let start = Instant::now();
         run(&mut arena, 5_000, 250, |h, n| {
             let (x, y) = (big(h, 3, 20_000), big(h, 5, 6_900));
-            (0..n).for_each(|_| _ = black_box(int::quotient_remainder(h, black_box(x), black_box(y)).expect("divide")));
+            (0..n).for_each(|_| _ = black_box(Ints(h).quotient_remainder(black_box(x), black_box(y)).expect("divide")));
         });
         record(&mut best, "500 by 250 digit divide x 5K", start);
         let start = Instant::now();
@@ -72,8 +72,8 @@ fn main() {
             let text = "1234567890".repeat(300);
             run(&mut arena, 500, 50, |h, n| {
                 for _ in 0..n {
-                    let x = int::parse(h, black_box(text.as_bytes()), 10, false).expect("alloc").expect("parse");
-                    black_box(int::to_string(h, x, 10).expect("print"));
+                    let x = Ints(h).parse(black_box(text.as_bytes()), 10, false).expect("alloc").expect("parse");
+                    black_box(Ints(h).to_string(x, 10).expect("print"));
                 }
             });
         }

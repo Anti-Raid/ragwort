@@ -15,7 +15,7 @@ use ragwort_vm_core::HostContext;
 
 use crate::Fault;
 
-use super::{CoreIntrinsic, Operands, boolean};
+use super::{CoreIntrinsic, Operands};
 
 /// The intrinsics of this area.
 pub(super) trait FixnumOps {
@@ -27,53 +27,55 @@ impl FixnumOps for CoreIntrinsic {
     #[inline(never)]
     fn fixnums<'gc>(self, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
         if self == CoreIntrinsic::IsFixnum {
-            return Ok(boolean(operands.get(0).is_fixnum()));
+            return Ok(Value::boolean(operands.get(0).is_fixnum()));
         }
-        let left = number(operands.get(0))?;
-        let right = number(operands.get(1))?;
+        let left = FixnumGroup::number(operands.get(0))?;
+        let right = FixnumGroup::number(operands.get(1))?;
         Ok(match self {
-            CoreIntrinsic::FxAdd => result(left.checked_add(right))?,
-            CoreIntrinsic::FxSub => result(left.checked_sub(right))?,
-            CoreIntrinsic::FxMul => result(left.checked_mul(right))?,
-            CoreIntrinsic::FxEq => boolean(left == right),
-            CoreIntrinsic::FxLt => boolean(left < right),
-            CoreIntrinsic::FxGt => boolean(left > right),
-            CoreIntrinsic::FxLe => boolean(left <= right),
-            CoreIntrinsic::FxGe => boolean(left >= right),
-            CoreIntrinsic::FxAnd => result(Some(left & right))?,
-            CoreIntrinsic::FxIor => result(Some(left | right))?,
-            CoreIntrinsic::FxXor => result(Some(left ^ right))?,
+            CoreIntrinsic::FxAdd => FixnumGroup::result(left.checked_add(right))?,
+            CoreIntrinsic::FxSub => FixnumGroup::result(left.checked_sub(right))?,
+            CoreIntrinsic::FxMul => FixnumGroup::result(left.checked_mul(right))?,
+            CoreIntrinsic::FxEq => Value::boolean(left == right),
+            CoreIntrinsic::FxLt => Value::boolean(left < right),
+            CoreIntrinsic::FxGt => Value::boolean(left > right),
+            CoreIntrinsic::FxLe => Value::boolean(left <= right),
+            CoreIntrinsic::FxGe => Value::boolean(left >= right),
+            CoreIntrinsic::FxAnd => FixnumGroup::result(Some(left & right))?,
+            CoreIntrinsic::FxIor => FixnumGroup::result(Some(left | right))?,
+            CoreIntrinsic::FxXor => FixnumGroup::result(Some(left ^ right))?,
             _ => return Err(Fault::Malformed),
         })
     }
 }
 
-/// Returns the number of a fixnum operand.
-fn number(value: Value<'_>) -> Result<i64, Fault> {
-    value.as_fixnum().ok_or(Fault::WrongType)
-}
-
-/// Returns `number` as a fixnum. A number out of the fixnum range, or none at all because the operation overflowed, is out of range.
-fn result<'gc>(number: Option<i64>) -> Result<Value<'gc>, Fault> {
-    number.and_then(Value::fixnum).ok_or(Fault::OutOfRange)
-}
-
-/// Returns `number` if it can divide.
-fn divisor(number: i64) -> Result<i64, Fault> {
-    if number == 0 {
-        return Err(Fault::Num(NumError::DivideByZero));
+impl FixnumGroup {
+    /// Returns the number of a fixnum operand.
+    fn number(value: Value<'_>) -> Result<i64, Fault> {
+        value.as_fixnum().ok_or(Fault::WrongType)
     }
-    Ok(number)
-}
 
-/// Returns a shift count, which is from 0 to 63.
-fn shift(count: i64) -> Result<u32, Fault> {
-    u32::try_from(count).ok().filter(|&count| count < 64).ok_or(Fault::OutOfRange)
+    /// Returns `number` as a fixnum. A number out of the fixnum range, or none at all because the operation overflowed, is out of range.
+    fn result<'gc>(number: Option<i64>) -> Result<Value<'gc>, Fault> {
+        number.and_then(Value::fixnum).ok_or(Fault::OutOfRange)
+    }
+
+    /// Returns `number` if it can divide.
+    fn divisor(number: i64) -> Result<i64, Fault> {
+        if number == 0 {
+            return Err(Fault::Num(NumError::DivideByZero));
+        }
+        Ok(number)
+    }
+
+    /// Returns a shift count, which is from 0 to 63.
+    fn shift(count: i64) -> Result<u32, Fault> {
+        u32::try_from(count).ok().filter(|&count| count < 64).ok_or(Fault::OutOfRange)
+    }
 }
 
 ragwort_vm_core::group! {
     /// The operations of the group `fixnum`.
-    pub enum FixnumGroup in "fixnum" calls run {
+    pub enum FixnumGroup in "fixnum" calls FixnumGroup::dispatch {
         /// `(fxquotient a b)`: divides fixnum `a` by fixnum `b`, rounding toward zero.
         FxQuotient = value("fxquotient", 2, FOLD | TRUTHY),
         /// `(fxremainder a b)`: the remainder of `fxquotient`. It has the sign of `a`.
@@ -95,45 +97,47 @@ ragwort_vm_core::group! {
     }
 }
 
-/// Runs operation `op` of the group.
-#[inline(always)]
-fn run<'gc>(op: FixnumGroup, _: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-    run_fixnums(op, operands)
-}
-
-/// Evaluates a fixnum intrinsic on `operands`.
-#[inline(always)]
-fn run_fixnums<'gc>(op: FixnumGroup, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-    let left = number(operands.get(0))?;
-    match op {
-        FixnumGroup::FxAbs => return result(left.checked_abs()),
-        FixnumGroup::FxNot => return result(Some(!left)),
-        _ => {}
+impl FixnumGroup {
+    /// Runs this operation.
+    #[inline(always)]
+    fn dispatch<'gc>(self, _: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        self.run_fixnums(operands)
     }
-    let right = number(operands.get(1))?;
-    Ok(match op {
-        FixnumGroup::FxQuotient => result(left.checked_div(divisor(right)?))?,
-        FixnumGroup::FxRemainder => result(left.checked_rem(divisor(right)?))?,
-        FixnumGroup::FxModulo => {
-            // The result has the sign of the divisor, as for `modulo`.
-            let remainder = left % divisor(right)?;
-            if remainder != 0 && (remainder < 0) != (right < 0) {
-                result(Some(remainder + right))?
-            } else {
-                result(Some(remainder))?
-            }
+
+    /// Evaluates a fixnum intrinsic on `operands`.
+    #[inline(always)]
+    fn run_fixnums<'gc>(self, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        let left = FixnumGroup::number(operands.get(0))?;
+        match self {
+            FixnumGroup::FxAbs => return FixnumGroup::result(left.checked_abs()),
+            FixnumGroup::FxNot => return FixnumGroup::result(Some(!left)),
+            _ => {}
         }
-        FixnumGroup::FxMin => result(Some(left.min(right)))?,
-        FixnumGroup::FxMax => result(Some(left.max(right)))?,
-        FixnumGroup::FxLshift => {
-            let count = shift(right)?;
-            let shifted = left << count;
-            if shifted >> count != left {
-                return Err(Fault::OutOfRange);
+        let right = FixnumGroup::number(operands.get(1))?;
+        Ok(match self {
+            FixnumGroup::FxQuotient => FixnumGroup::result(left.checked_div(FixnumGroup::divisor(right)?))?,
+            FixnumGroup::FxRemainder => FixnumGroup::result(left.checked_rem(FixnumGroup::divisor(right)?))?,
+            FixnumGroup::FxModulo => {
+                // The result has the sign of the divisor, as for `modulo`.
+                let remainder = left % FixnumGroup::divisor(right)?;
+                if remainder != 0 && (remainder < 0) != (right < 0) {
+                    FixnumGroup::result(Some(remainder + right))?
+                } else {
+                    FixnumGroup::result(Some(remainder))?
+                }
             }
-            result(Some(shifted))?
-        }
-        FixnumGroup::FxRshift => result(Some(left >> shift(right)?))?,
-        _ => return Err(Fault::Malformed),
-    })
+            FixnumGroup::FxMin => FixnumGroup::result(Some(left.min(right)))?,
+            FixnumGroup::FxMax => FixnumGroup::result(Some(left.max(right)))?,
+            FixnumGroup::FxLshift => {
+                let count = FixnumGroup::shift(right)?;
+                let shifted = left << count;
+                if shifted >> count != left {
+                    return Err(Fault::OutOfRange);
+                }
+                FixnumGroup::result(Some(shifted))?
+            }
+            FixnumGroup::FxRshift => FixnumGroup::result(Some(left >> FixnumGroup::shift(right)?))?,
+            _ => return Err(Fault::Malformed),
+        })
+    }
 }

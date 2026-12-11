@@ -13,7 +13,8 @@ use ragwort_types::gc::{Arena, Gc, Mutation, Value};
 use ragwort_types::vector::Vectors;
 use ragwort_vm::CoreIntrinsic::{Add, Eq};
 use ragwort_vm::objects::{Bytecode, Closure, Module, ModuleFields};
-use ragwort_vm::{Fault, HostArgs, HostContext, Machine, Op, Outcome, Reply, SEGMENT, module};
+use ragwort_vm::{Fault, HostArgs, HostContext, Machine, Op, Outcome, Reply, SEGMENT};
+use ragwort_vm_core::module::Modules;
 
 /// `(define (count n) (if (eq? 0 n) 0 (count (+ n -1))))`
 const COUNT: &[Op] = &[
@@ -176,13 +177,13 @@ fn time(name: &str, ops: &[Op], callee: Callee, n: i64, runs: usize) {
         let code = Bytecode::new(mc, mc.frozen(Box::from(ops)).expect("alloc"), constants, captures, 1, Some(owner), Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None, None).expect("alloc");
         Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID).expect("alloc"))
     }
-    let mut arena = Arena::new(1 << 28, 0);
+    let mut arena = Arena::new(1 << 28, 1);
     let mut best = f64::MAX;
     for _ in 0..runs {
         arena.collect();
         let mut machine = arena.mutate(|mc| {
             let empty = Vectors::new(mc).immutable_from_slice(&[]).expect("alloc").value(mc);
-            let owner = module::new(mc, Value::FALSE, &[fix(0)]).expect("alloc");
+            let owner = Modules(mc).make(Value::FALSE, &[fix(0)]).expect("alloc");
             let f = match callee {
                 Callee::None => Value::VOID,
                 Callee::Closure => closure(mc, owner, IDENTITY, empty),
@@ -191,15 +192,23 @@ fn time(name: &str, ops: &[Op], callee: Callee, n: i64, runs: usize) {
             let constants = Vectors::new(mc).immutable_from_slice(&[fix(0), fix(-1), f]).expect("alloc");
             let count = closure(mc, owner, ops, constants.value(mc));
             owner.items(mc).set(mc, 0, count);
-            Machine::start(mc, ragwort_vm::Groups::of::<Groups>(), SEGMENT, count, &[fix(n)]).expect("start")
+            // The countdown runs in a coroutine, so that it can yield to the host.
+            mc.set_root(0, ragwort_vm::Machine::make_coroutine(mc, count).expect("alloc"));
+            Machine::empty(mc, ragwort_vm::Groups::of::<Groups>(), SEGMENT).expect("machine")
         });
         let start = Instant::now();
+        let mut entered = false;
         while !arena
             .step(|mc| {
-                let mut outcome = machine.run(mc).expect("run");
+                let mut outcome = if entered {
+                    machine.run(mc).expect("run")
+                } else {
+                    entered = true;
+                    machine.resume_coroutine(mc, mc.root(0), &[fix(n)]).expect("enter")
+                };
                 loop {
                     match black_box(outcome) {
-                        Outcome::Yielded(_) => outcome = machine.resume(mc, &[Value::VOID]).expect("resume"),
+                        Outcome::Yielded(_) => outcome = machine.resume_coroutine(mc, mc.root(0), &[Value::VOID]).expect("resume"),
                         Outcome::Done(_) => return true,
                         _ => return false,
                     }

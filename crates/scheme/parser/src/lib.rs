@@ -3,13 +3,10 @@
 //! Decodes string and `|`-quoted identifier escapes, skips `;` line comments and nested `#| |#`
 //! block comments, and applies `#!fold-case` / `#!no-fold-case` directives.
 //!
-//! - [`number`] parses numeric tokens for any `ragwort-num` host.
 //! - `#~"` opens an interpolated string (e.g. `#~"hello {name}"`); text segments are read via
 //!   [`Lexer::piece`] with `{{`/`}}` as escaped braces, and holes are lexed normally.
 //!
 //! Bracket matching and datum construction are handled by the reader.
-
-pub use ragwort_num::literal as number;
 
 #[cfg(test)]
 #[path = "tests/lexer.rs"]

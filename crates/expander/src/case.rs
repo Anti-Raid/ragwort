@@ -11,7 +11,7 @@ use ragwort_front::{Core, Place, Prim, Var};
 use ragwort_types::gc::Value;
 use ragwort_types::syntax::{Syntax, SyntaxKind};
 use ragwort_vm_core::CoreIntrinsic;
-use ragwort_vm_core::syntax_case::{self, Pattern, PatternShape, Repeat, Template, TemplateShape};
+use ragwort_vm_core::syntax_case::{Pattern, PatternShape, Repeat, SyntaxCase, Template, TemplateShape};
 
 use crate::engine::{Binding, Engine};
 use crate::tree::{Stx, View};
@@ -144,7 +144,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             Template::Var(_) => local(used[0].0),
             Template::Seq { .. } => {
                 shape.depths = used.iter().map(|&(_, depth)| depth).collect();
-                let template = Core::Quote(syntax_case::template(self.mc, shape, &parts)?);
+                let template = Core::Quote(SyntaxCase(self.mc).template(shape, &parts)?);
                 let args = std::iter::once(template).chain(used.iter().map(|&(var, _)| local(var)));
                 Core::Intrinsic(Prim::Core(CoreIntrinsic::SyntaxBuild), args.collect(), None)
             }

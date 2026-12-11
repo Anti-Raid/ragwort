@@ -58,7 +58,7 @@ fn the_libraries_of_scheme_load_from_the_image() {
     arena.mutate(|mc| {
         let (_, libraries) = load(mc).unwrap();
         let names: Vec<&str> = libraries.modules.iter().map(|&(name, _)| name).collect();
-        assert_eq!(names.len(), ragwort_modules_core::libraries::scheme::LIBRARIES.len() + 1);
+        assert_eq!(names.len(), ragwort_modules_core::bundle::scheme::MODULES.len() + 1);
         assert_eq!(names.last(), Some(&"scheme"));
         assert!(names.contains(&"scheme/number"));
     });

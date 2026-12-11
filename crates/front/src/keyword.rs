@@ -12,7 +12,7 @@
 
 use ragwort_types::gc::Mutation;
 use ragwort_types::symbol::Keyword;
-use ragwort_vm_core::keyword;
+use ragwort_vm_core::keyword::Keywords;
 
 use crate::module::Import;
 use crate::Core;
@@ -38,7 +38,7 @@ impl<'gc> CallShape<'gc> {
     /// Computes the argument shape of `params`, including a rest parameter when `rest` is true.
     pub fn of(mc: &Mutation<'gc>, params: &[Param<'gc>], rest: bool) -> Self {
         let mut keywords: Vec<_> = params.iter().filter_map(|param| Some((param.keyword?, !param.optional))).collect();
-        keywords.sort_by(|left, right| keyword::order(mc, left.0, right.0));
+        keywords.sort_by(|left, right| Keywords(mc).order(left.0, right.0));
         let required = params.iter().filter(|param| param.keyword.is_none() && !param.optional).count();
         let optional = params.iter().filter(|param| param.keyword.is_none() && param.optional).count();
         CallShape { keywords, required, optional, rest }
@@ -49,7 +49,7 @@ impl<'gc> CallShape<'gc> {
     pub fn of_import(mc: &Mutation<'gc>, import: Import<'gc>) -> Option<(Import<'gc>, Self)> {
         let core = import.keyword_core()?;
         let Ok(Core::Quote(procedure)) = import.reference(mc) else { return None };
-        let (keywords, shape) = keyword::signature(mc, procedure)?;
+        let (keywords, shape) = Keywords(mc).signature(procedure)?;
         let (required, optional) = (usize::try_from(shape.required).ok()?, usize::try_from(shape.optional).ok()?);
         Some((core, CallShape { keywords, required, optional, rest: shape.rest }))
     }
@@ -69,12 +69,12 @@ impl<'gc> CallShape<'gc> {
 /// parameters.
 pub fn order<'gc>(mc: &Mutation<'gc>, params: &[Param<'gc>]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..params.len()).filter(|&i| params[i].keyword.is_some()).collect();
-    order.sort_by(|&left, &right| keyword::order(mc, params[left].keyword.expect("a keyword"), params[right].keyword.expect("a keyword")));
+    order.sort_by(|&left, &right| Keywords(mc).order(params[left].keyword.expect("a keyword"), params[right].keyword.expect("a keyword")));
     order.extend((0..params.len()).filter(|&i| params[i].keyword.is_none()));
     order
 }
 
 /// Sorts keywords into the order required by keyword procedures.
 pub fn sort<'gc>(mc: &Mutation<'gc>, keywords: &mut [Keyword<'gc>]) {
-    keywords.sort_by(|&left, &right| keyword::order(mc, left, right));
+    keywords.sort_by(|&left, &right| Keywords(mc).order(left, right));
 }

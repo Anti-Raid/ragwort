@@ -5,7 +5,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use ragwort_front::module::NoModules;
-use ragwort_scheme::{LIBRARIES, load};
+use ragwort_scheme::{MODULES, load};
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::syntax::SyntaxSession;
@@ -86,13 +86,14 @@ fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
 }
 
 /// Creates an arena with the symbol table in root 0 and a list of the modules of Scheme's libraries in root 1. The libraries have run.
+/// Root 2 is for the last form of a program. See [`prepared`].
 fn arena() -> Arena {
-    let mut arena = Arena::new(1 << 28, 2);
+    let mut arena = Arena::new(1 << 28, 3);
     arena.mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).expect("table");
         mc.set_root(0, symbols.value(mc));
         let mut libraries = Value::NULL;
-        for (name, source) in LIBRARIES {
+        for (name, source) in MODULES {
             let session = SyntaxSession::named(mc, name, source).expect("session");
             let loaded = load(mc, symbols, name, None, &[&session], &[], &mut NoModules).expect("a library");
             for thunk in loaded.thunks {
@@ -105,7 +106,7 @@ fn arena() -> Arena {
     arena
 }
 
-/// Creates a fresh arena, loads `text` in it, and runs all forms of `text` but the last. Returns the arena, the time that loading took, and a machine that is ready to run the last form.
+/// Creates a fresh arena, loads `text` in it, and runs all forms of `text` but the last. Returns the arena, the time that loading took, and a machine that is ready to run the last form. The last form is also in root 2.
 fn prepared(text: &str) -> (Arena, Duration, Machine) {
     let mut arena = arena();
     arena.collect();
@@ -121,6 +122,7 @@ fn prepared(text: &str) -> (Arena, Duration, Machine) {
         for thunk in thunks {
             run(mc, thunk);
         }
+        mc.set_root(2, last);
         (loaded, Machine::new(mc, MIN_SEGMENT, last, &[]).expect("machine"))
     });
     (arena, loaded, machine)
@@ -143,32 +145,40 @@ fn time(text: &str, run_all: bool) -> Duration {
     best
 }
 
-/// Returns the best time over a few runs of the last form of `text`, which yields to the host over and over. The host reads what is yielded and resumes the machine at once, in the same step, until a run pauses. If `answers`, it resumes with one value, and otherwise with none.
+/// Returns the best time over a few runs of the last form of `text`, which yields to the host over and over. The form runs in a
+/// coroutine that the host enters, because the machine's first task never yields. The host reads what is yielded and resumes the
+/// coroutine at once, in the same step, until a run pauses. If `answers`, it resumes with one value, and otherwise with none.
 fn time_yields(text: &str, answers: bool) -> Duration {
     let mut best = Duration::MAX;
     for _ in 0..5 {
-        let (mut arena, _, mut machine) = prepared(text);
+        let (mut arena, _, _) = prepared(text);
+        let mut machine = arena.mutate(|mc| {
+            mc.set_root(2, ragwort_vm::Machine::make_coroutine(mc, mc.root(2)).expect("coroutine"));
+            Machine::empty(mc, ragwort_vm::STANDARD, MIN_SEGMENT).expect("machine")
+        });
         let start = Instant::now();
-        // Whether the machine waits at a yield that the next step has to resume.
-        let mut waiting = false;
+        // Whether the coroutine has started, and whether the last run paused for the collector.
+        let (mut entered, mut paused) = (false, false);
         let mut done = false;
         while !done {
             done = arena
                 .step(|mc| {
                     loop {
-                        let outcome = if waiting && answers {
-                            machine.resume(mc, &[Value::TRUE])
-                        } else {
+                        let outcome = if paused {
                             machine.run(mc)
+                        } else if entered && answers {
+                            machine.resume_coroutine(mc, mc.root(2), &[Value::TRUE])
+                        } else {
+                            machine.resume_coroutine(mc, mc.root(2), &[])
                         };
+                        entered = true;
+                        paused = matches!(outcome, Ok(Outcome::Paused));
                         match outcome.expect("run") {
                             Outcome::Yielded(yielded) => {
                                 black_box(yielded);
-                                waiting = true;
                             }
                             // The machine pauses by itself when the collector is due. An answer it was given is kept, so the next step only runs it.
                             Outcome::Paused => {
-                                waiting = false;
                                 return false;
                             }
                             Outcome::Done(_) => return true,

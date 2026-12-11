@@ -103,7 +103,7 @@ macro_rules! handles {
 
 handles! {
     /// A handle of a string. A string of up to 7 bytes is not an object, and its handle costs the arena nothing.
-    String: Str<'gc>, "string", (mc, value) { Strings::new(mc).string(value) }
+    RagwortString: Str<'gc>, "string", (mc, value) { Strings::new(mc).string(value) }
 
     /// A handle of a symbol.
     Symbol: symbol::Symbol<'gc>, "symbol", (_mc, value) { symbol::Symbol::of(value) }
@@ -130,7 +130,7 @@ handles! {
     Struct: Gc<'gc, objects::Struct>, "struct", (mc, value) { value.downcast::<objects::Struct>(mc) }
 
     /// A handle of a procedure: a closure, a continuation or a keyword procedure.
-    Procedure: gc::Value<'gc>, "procedure", (mc, value) { if ragwort_vm::is_procedure(mc, value) {
+    Procedure: gc::Value<'gc>, "procedure", (mc, value) { if ragwort_vm::Procedures(mc).is_procedure(value) {
         Some(value)
     } else {
         None

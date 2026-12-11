@@ -8,11 +8,13 @@ use ragwort_types::symbol::Symbols;
 use ragwort_vm_core::HostContext;
 
 use crate::op::Fuel;
-use crate::report::Failure;
-use crate::{Fault, coroutine, prompts};
+use crate::report::{Failure, Reports};
+use crate::Fault;
+use crate::prompts::Delimited;
 use crate::objects::{self, Condition, ConditionFields, KeywordProcedureFields, Tag, Task, TaskFields};
+use crate::coroutine::Coroutine;
 
-use super::{CoreIntrinsic, Operands, boolean, is_procedure, made};
+use super::{CoreIntrinsic, Operands, Procedures};
 
 /// The intrinsics of this area.
 pub(super) trait ControlOps {
@@ -32,13 +34,13 @@ impl ControlOps for CoreIntrinsic {
             CoreIntrinsic::Taken => return Err(Fault::Malformed),
             CoreIntrinsic::MakeKeywordProcedure => {
                 let (plain, core) = (operands.get(0), operands.get(1));
-                if plain != Value::FALSE && !is_procedure(mc, plain) || !is_procedure(mc, core) {
+                if plain != Value::FALSE && !Procedures(mc).is_procedure(plain) || !Procedures(mc).is_procedure(core) {
                     return Err(Fault::WrongType);
                 }
-                made(mc, fuel, Value::object(mc, objects::KeywordProcedure::new(mc, plain, core, operands.get(2), operands.get(3))?))
+                fuel.made(mc, Value::object(mc, objects::KeywordProcedure::new(mc, plain, core, operands.get(2), operands.get(3))?))
             }
-            CoreIntrinsic::IsContinuation => boolean(operands.get(0).downcast::<objects::Continuation>(mc).is_some()),
-            CoreIntrinsic::IsCoroutine => boolean(coroutine::of(mc, operands.get(0)).is_some()),
+            CoreIntrinsic::IsContinuation => Value::boolean(operands.get(0).downcast::<objects::Continuation>(mc).is_some()),
+            CoreIntrinsic::IsCoroutine => Value::boolean(Coroutine::task_of(mc, operands.get(0)).is_some()),
             _ => unreachable!("{self:?} isn't a control procedure"),
         })
     }
@@ -54,7 +56,7 @@ impl ControlOps for CoreIntrinsic {
                 for i in (1..operands.count()).rev() {
                     irritants = pairs.cons(operands.get(i), irritants)?.value(mc);
                 }
-                made(mc, fuel, Value::object(mc, Condition::new(mc, mc.frozen(Failure { fault: Fault::Syntax, operation: None })?, operands.get(0), irritants, Value::FALSE)?))
+                fuel.made(mc, Value::object(mc, Condition::new(mc, mc.frozen(Failure { fault: Fault::Syntax, operation: None })?, operands.get(0), irritants, Value::FALSE)?))
             }
             _ => unreachable!("{self:?} isn't an error-object procedure"),
         })
@@ -63,7 +65,7 @@ impl ControlOps for CoreIntrinsic {
 
 ragwort_vm_core::group! {
     /// The operations of the group `control`.
-    pub enum ControlGroup in "control" calls run {
+    pub enum ControlGroup in "control" calls ControlGroup::dispatch {
         /// `(procedure-keywords f)`: returns a pair of two sorted lists. Its head lists the keywords
         /// procedure `f` requires and its tail the keywords `f` accepts. Both are empty if `f` accepts
         /// no keywords.
@@ -76,10 +78,10 @@ ragwort_vm_core::group! {
         DefaultPromptTag = value("default-continuation-prompt-tag", 0, FOLD | DISCARD | TRUTHY),
         /// `(make-continuation-prompt-tag [name])`: allocates a fresh unique continuation prompt tag,
         /// optionally annotated with symbol `name`.
-        MakePromptTag = value("make-continuation-prompt-tag", ragwort_vm_core::frame::between(0, 1), TRUTHY),
+        MakePromptTag = value("make-continuation-prompt-tag", ragwort_vm_core::frame::Shape::between(0, 1), TRUTHY),
         /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
         /// containing `message` and optional `irritants`, raised by standard `error`.
-        MakeError = value("make-error", ragwort_vm_core::frame::at_least(1), TRUTHY),
+        MakeError = value("make-error", ragwort_vm_core::frame::Shape::at_least(1), TRUTHY),
         /// `(make-coroutine f)`: constructs a new suspended coroutine initialized to invoke procedure
         /// `f` upon its first resumption via `co/resume`.
         MakeCoroutine = value("make-coroutine", 1, TRUTHY),
@@ -119,123 +121,125 @@ ragwort_vm_core::group! {
     }
 }
 
-/// Runs operation `op` of the group.
-#[inline(always)]
-fn run<'gc>(op: ControlGroup, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-    match op {
-        ControlGroup::CoroutineState | ControlGroup::MakeCoroutine | ControlGroup::MakePromptTag | ControlGroup::ProcedureKeywords => run_control(op, cx.mc, operands, &mut *cx.fuel),
-        ControlGroup::ErrorObjectIrritants | ControlGroup::ErrorObjectKind | ControlGroup::ErrorObjectMessage | ControlGroup::ErrorObjectTraceback | ControlGroup::ErrorObjectWho | ControlGroup::MakeError => run_condition(op, cx.mc, operands, &mut *cx.fuel),
-        ControlGroup::FrameMarks | ControlGroup::SetWinders => run_dynamic(op, cx.mc, cx.task.ok_or(Fault::Malformed)?, operands, &mut *cx.fuel),
-        ControlGroup::MarkValue | ControlGroup::FrameMark | ControlGroup::Running | ControlGroup::MakeWinder | ControlGroup::DefaultPromptTag => run_root(op, cx.mc, cx.task, operands, &mut *cx.fuel),
+impl ControlGroup {
+    /// Runs this operation.
+    #[inline(always)]
+    fn dispatch<'gc>(self, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        match self {
+            ControlGroup::CoroutineState | ControlGroup::MakeCoroutine | ControlGroup::MakePromptTag | ControlGroup::ProcedureKeywords => self.run_control(cx.mc, operands, &mut *cx.fuel),
+            ControlGroup::ErrorObjectIrritants | ControlGroup::ErrorObjectKind | ControlGroup::ErrorObjectMessage | ControlGroup::ErrorObjectTraceback | ControlGroup::ErrorObjectWho | ControlGroup::MakeError => self.run_condition(cx.mc, operands, &mut *cx.fuel),
+            ControlGroup::FrameMarks | ControlGroup::SetWinders => self.run_dynamic(cx.mc, cx.task.ok_or(Fault::Malformed)?, operands, &mut *cx.fuel),
+            ControlGroup::MarkValue | ControlGroup::FrameMark | ControlGroup::Running | ControlGroup::MakeWinder | ControlGroup::DefaultPromptTag => self.run_root(cx.mc, cx.task, operands, &mut *cx.fuel),
+        }
     }
-}
 
-/// Evaluates less common dynamic intrinsics that inspect or mutate the running `task`'s
-/// state.
-#[inline(always)]
-fn run_dynamic<'gc>(op: ControlGroup, mc: &Mutation<'gc>, task: Gc<'gc, Task>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    if op == ControlGroup::FrameMarks {
-        let tag = if operands.get(2).is_false() {
-            None
-        } else {
-            Some(prompts::tag_of(mc, operands.get(2))?)
-        };
-        return Ok(made(mc, fuel, prompts::part_marks(mc, task, operands.get(0), operands.get(1), tag)?));
-    }
-    let winders = operands.get(0);
-    if winders != Value::NULL && !Pair::of(winders).is_some_and(|cell| cell.head(mc).downcast::<objects::Winder>(mc).is_some()) {
-        return Err(Fault::WrongType);
-    }
-    task.set_winders(mc, winders);
-    Ok(Value::VOID)
-}
-
-/// Evaluates a prompt tag, multiple-value, keyword procedure, continuation or coroutine intrinsic on
-/// `operands`.
-#[inline(always)]
-fn run_control<'gc>(op: ControlGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    Ok(match op {
-        ControlGroup::MakePromptTag => match operands.count() {
-            0 => made(mc, fuel, Value::object(mc, Tag::new(mc, Value::VOID)?)),
-            1 => made(mc, fuel, Value::object(mc, Tag::new(mc, operands.get(0))?)),
-            _ => return Err(Fault::Arity),
-        },
-        ControlGroup::ProcedureKeywords => {
-            let procedure = operands.get(0);
-            if !is_procedure(mc, procedure) {
-                return Err(Fault::WrongType);
-            }
-            let (required, keywords) = match procedure.downcast::<objects::KeywordProcedure>(mc) {
-                Some(keyed) => (keyed.required(mc), keyed.keywords(mc)),
-                None => (Value::NULL, Value::NULL),
+    /// Evaluates less common dynamic intrinsics that inspect or mutate the running `task`'s
+    /// state.
+    #[inline(always)]
+    fn run_dynamic<'gc>(self, mc: &Mutation<'gc>, task: Gc<'gc, Task>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        if self == ControlGroup::FrameMarks {
+            let tag = if operands.get(2).is_false() {
+                None
+            } else {
+                Some(Delimited(mc).tag_of(operands.get(2))?)
             };
-            made(mc, fuel, Pairs::new(mc).cons(required, keywords)?.value(mc))
+            return Ok(fuel.made(mc, Delimited(mc).part_marks(task, operands.get(0), operands.get(1), tag)?));
         }
-        ControlGroup::MakeCoroutine => {
-            let body = operands.get(0);
-            if !is_procedure(mc, body) {
-                return Err(Fault::WrongType);
-            }
-            made(mc, fuel, Value::object(mc, coroutine::new(mc, body)?))
+        let winders = operands.get(0);
+        if winders != Value::NULL && !Pair::of(winders).is_some_and(|cell| cell.head(mc).downcast::<objects::Winder>(mc).is_some()) {
+            return Err(Fault::WrongType);
         }
-        ControlGroup::CoroutineState => {
-            let co = coroutine::of(mc, operands.get(0)).ok_or(Fault::WrongType)?;
-            Value::fixnum(i64::from(coroutine::status(mc, co))).expect("states are fixnums")
-        }
-        _ => return Err(Fault::Malformed),
-    })
-}
+        task.set_winders(mc, winders);
+        Ok(Value::VOID)
+    }
 
-/// Evaluates an error-object intrinsic on `operands`.
-#[inline(always)]
-fn run_condition<'gc>(op: ControlGroup, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    Ok(match op {
-        ControlGroup::MakeError if operands.count() == 0 => return Err(Fault::Arity),
-        ControlGroup::MakeError => {
-            let pairs = Pairs::new(mc);
-            let mut irritants = Value::NULL;
-            for i in (1..operands.count()).rev() {
-                irritants = pairs.cons(operands.get(i), irritants)?.value(mc);
-            }
-            made(mc, fuel, Value::object(mc, Condition::new(mc, mc.frozen(Failure { fault: Fault::Error, operation: None })?, operands.get(0), irritants, Value::FALSE)?))
-        }
-        ControlGroup::ErrorObjectMessage => {
-            let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
-            match condition.message(mc) {
-                Value::VOID => {
-                    let words = condition.failure(mc).ok_or(Fault::Malformed)?.fault.describe().to_string();
-                    made(mc, fuel, string::from_str(&Strings::new(mc), &words)?.value())
+    /// Evaluates a prompt tag, multiple-value, keyword procedure, continuation or coroutine intrinsic on
+    /// `operands`.
+    #[inline(always)]
+    fn run_control<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match self {
+            ControlGroup::MakePromptTag => match operands.count() {
+                0 => fuel.made(mc, Value::object(mc, Tag::new(mc, Value::VOID)?)),
+                1 => fuel.made(mc, Value::object(mc, Tag::new(mc, operands.get(0))?)),
+                _ => return Err(Fault::Arity),
+            },
+            ControlGroup::ProcedureKeywords => {
+                let procedure = operands.get(0);
+                if !Procedures(mc).is_procedure(procedure) {
+                    return Err(Fault::WrongType);
                 }
-                message => message,
+                let (required, keywords) = match procedure.downcast::<objects::KeywordProcedure>(mc) {
+                    Some(keyed) => (keyed.required(mc), keyed.keywords(mc)),
+                    None => (Value::NULL, Value::NULL),
+                };
+                fuel.made(mc, Pairs::new(mc).cons(required, keywords)?.value(mc))
             }
-        }
-        ControlGroup::ErrorObjectIrritants => crate::report::irritants(mc, operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?),
-        ControlGroup::ErrorObjectWho => {
-            let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
-            made(mc, fuel, crate::report::who(mc, condition)?)
-        }
-        ControlGroup::ErrorObjectTraceback => {
-            let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
-            made(mc, fuel, crate::report::traceback(mc, condition)?)
-        }
-        ControlGroup::ErrorObjectKind => {
-            let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
-            let name = Fault::KINDS[condition.failure(mc).ok_or(Fault::Malformed)?.fault.kind()];
-            made(mc, fuel, Symbols::of_arena(mc)?.intern_str(&Strings::new(mc), name)?.value(mc))
-        }
-        _ => return Err(Fault::Malformed),
-    })
-}
+            ControlGroup::MakeCoroutine => {
+                let body = operands.get(0);
+                if !Procedures(mc).is_procedure(body) {
+                    return Err(Fault::WrongType);
+                }
+                fuel.made(mc, Value::object(mc, Coroutine::pending(mc, body)?))
+            }
+            ControlGroup::CoroutineState => {
+                let co = Coroutine::task_of(mc, operands.get(0)).ok_or(Fault::WrongType)?;
+                Value::fixnum(i64::from(Coroutine(co).status(mc))).expect("states are fixnums")
+            }
+            _ => return Err(Fault::Malformed),
+        })
+    }
 
-/// Runs the operations of the group that have no function of their own.
-#[inline(always)]
-fn run_root<'gc>(op: ControlGroup, mc: &Mutation<'gc>, task: Option<Gc<'gc, Task>>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    Ok(match op {
-        ControlGroup::MarkValue => prompts::mark(mc, task.ok_or(Fault::Malformed)?, operands.get(0), operands.get(1))?,
-        ControlGroup::FrameMark => prompts::frame_mark(mc, task.ok_or(Fault::Malformed)?, operands.get(0), operands.get(1))?,
-        ControlGroup::Running => Value::object(mc, task.ok_or(Fault::Malformed)?),
-        ControlGroup::MakeWinder => made(mc, fuel, Value::object(mc, objects::Winder::new(mc, operands.get(0), operands.get(1))?)),
-        ControlGroup::DefaultPromptTag => prompts::default_tag(),
-        _ => return Err(Fault::Malformed),
-    })
+    /// Evaluates an error-object intrinsic on `operands`.
+    #[inline(always)]
+    fn run_condition<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match self {
+            ControlGroup::MakeError if operands.count() == 0 => return Err(Fault::Arity),
+            ControlGroup::MakeError => {
+                let pairs = Pairs::new(mc);
+                let mut irritants = Value::NULL;
+                for i in (1..operands.count()).rev() {
+                    irritants = pairs.cons(operands.get(i), irritants)?.value(mc);
+                }
+                fuel.made(mc, Value::object(mc, Condition::new(mc, mc.frozen(Failure { fault: Fault::Error, operation: None })?, operands.get(0), irritants, Value::FALSE)?))
+            }
+            ControlGroup::ErrorObjectMessage => {
+                let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
+                match condition.message(mc) {
+                    Value::VOID => {
+                        let words = condition.failure(mc).ok_or(Fault::Malformed)?.fault.describe().to_string();
+                        fuel.made(mc, string::from_str(&Strings::new(mc), &words)?.value())
+                    }
+                    message => message,
+                }
+            }
+            ControlGroup::ErrorObjectIrritants => Reports(mc).irritants(operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?),
+            ControlGroup::ErrorObjectWho => {
+                let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
+                fuel.made(mc, Reports(mc).who(condition)?)
+            }
+            ControlGroup::ErrorObjectTraceback => {
+                let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
+                fuel.made(mc, Reports(mc).traceback(condition)?)
+            }
+            ControlGroup::ErrorObjectKind => {
+                let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
+                let name = Fault::KINDS[condition.failure(mc).ok_or(Fault::Malformed)?.fault.kind()];
+                fuel.made(mc, Symbols::of_arena(mc)?.intern_str(&Strings::new(mc), name)?.value(mc))
+            }
+            _ => return Err(Fault::Malformed),
+        })
+    }
+
+    /// Runs the operations of the group that have no function of their own.
+    #[inline(always)]
+    fn run_root<'gc>(self, mc: &Mutation<'gc>, task: Option<Gc<'gc, Task>>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match self {
+            ControlGroup::MarkValue => Delimited(mc).mark(task.ok_or(Fault::Malformed)?, operands.get(0), operands.get(1))?,
+            ControlGroup::FrameMark => Delimited(mc).frame_mark(task.ok_or(Fault::Malformed)?, operands.get(0), operands.get(1))?,
+            ControlGroup::Running => Value::object(mc, task.ok_or(Fault::Malformed)?),
+            ControlGroup::MakeWinder => fuel.made(mc, Value::object(mc, objects::Winder::new(mc, operands.get(0), operands.get(1))?)),
+            ControlGroup::DefaultPromptTag => Delimited::default_tag(),
+            _ => return Err(Fault::Malformed),
+        })
+    }
 }

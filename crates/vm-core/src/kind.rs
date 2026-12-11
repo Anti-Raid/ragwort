@@ -248,30 +248,32 @@ impl Kind {
 const TYPES: usize = (Vm::END - Vm::BASE) as usize;
 
 /// Lookup table mapping each [`Vm`] object type index to its [`Kind`].
-static OBJECTS: [Kind; TYPES] = objects();
+static OBJECTS: [Kind; TYPES] = Kind::object_table();
 
-/// Records `kind` for object type `T` in `table`.
-const fn set<T: Object>(mut table: [Kind; TYPES], kind: Kind) -> [Kind; TYPES] {
-    if let Some(number) = T::DESC.number {
-        table[(number - Vm::BASE) as usize] = kind;
+impl Kind {
+    /// Records `kind` for object type `T` in `table`.
+    const fn set_object<T: Object>(mut table: [Kind; TYPES], kind: Kind) -> [Kind; TYPES] {
+        if let Some(number) = T::DESC.number {
+            table[(number - Vm::BASE) as usize] = kind;
+        }
+        table
     }
-    table
-}
 
-const fn objects() -> [Kind; TYPES] {
-    let mut table = [Kind::Object; TYPES];
-    table = set::<objects::Closure>(table, Kind::Procedure);
-    table = set::<objects::Continuation>(table, Kind::Procedure);
-    table = set::<objects::KeywordProcedure>(table, Kind::Procedure);
-    table = set::<objects::Task>(table, Kind::Coroutine);
-    table = set::<objects::Struct>(table, Kind::Struct);
-    table = set::<objects::StructType>(table, Kind::StructType);
-    table = set::<objects::Box>(table, Kind::Box);
-    table = set::<objects::Tag>(table, Kind::PromptTag);
-    table = set::<objects::Condition>(table, Kind::Error);
-    table = set::<objects::StringBuilder>(table, Kind::StringBuilder);
-    table = set::<objects::StringBuffer>(table, Kind::StringBuffer);
-    table = set::<objects::WeakRef>(table, Kind::Weak);
-    table = set::<objects::EphemeronTable>(table, Kind::EphemeronTable);
-    table
+    const fn object_table() -> [Kind; TYPES] {
+        let mut table = [Kind::Object; TYPES];
+        table = Self::set_object::<objects::Closure>(table, Kind::Procedure);
+        table = Self::set_object::<objects::Continuation>(table, Kind::Procedure);
+        table = Self::set_object::<objects::KeywordProcedure>(table, Kind::Procedure);
+        table = Self::set_object::<objects::Task>(table, Kind::Coroutine);
+        table = Self::set_object::<objects::Struct>(table, Kind::Struct);
+        table = Self::set_object::<objects::StructType>(table, Kind::StructType);
+        table = Self::set_object::<objects::Box>(table, Kind::Box);
+        table = Self::set_object::<objects::Tag>(table, Kind::PromptTag);
+        table = Self::set_object::<objects::Condition>(table, Kind::Error);
+        table = Self::set_object::<objects::StringBuilder>(table, Kind::StringBuilder);
+        table = Self::set_object::<objects::StringBuffer>(table, Kind::StringBuffer);
+        table = Self::set_object::<objects::WeakRef>(table, Kind::Weak);
+        table = Self::set_object::<objects::EphemeronTable>(table, Kind::EphemeronTable);
+        table
+    }
 }

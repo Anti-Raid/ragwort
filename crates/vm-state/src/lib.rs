@@ -9,5 +9,5 @@ pub mod report;
 pub mod segments;
 pub mod wind;
 
-use ragwort_vm_core::{intrinsics, failure, frame, keyword, objects, positions};
+use ragwort_vm_core::{intrinsics, failure, frame, objects, positions};
 use ragwort_vm_core::{Capture, Fault, GuardRange, CoreIntrinsic, Op};

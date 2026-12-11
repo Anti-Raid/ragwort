@@ -29,98 +29,102 @@ pub(crate) struct Snapshot<'gc> {
     pub(crate) whole: bool,
 }
 
-/// Returns the lambda that the code at `root` stores in module variable `slot`, if it stores one. The store is `root` or in the
-/// `let`s and sequences that `root` starts with, as a keyword procedure stores its core lambda and a struct form its procedures.
-pub(crate) fn stored<'id>(tree: &L2<'id, '_>, root: Id<'id>, slot: u32) -> Option<Fun<'id>> {
-    let mut todo = vec![root];
-    let mut fixed = HashMap::default();
-    while let Some(id) = todo.pop() {
-        match tree[id] {
-            Node::Let(binds, body) => {
-                todo.push(body);
-                for &bind in &tree[binds] {
-                    match bind {
-                        Bind::Val(_, value) => todo.push(value),
-                        Bind::Fix(group) => fixed.extend(tree[group].iter().copied()),
+impl<'id> L2<'id, '_> {
+    /// Returns the lambda that the code at `root` stores in module variable `slot`, if it stores one. The store is `root` or in the
+    /// `let`s and sequences that `root` starts with, as a keyword procedure stores its core lambda and a struct form its procedures.
+    pub(crate) fn stored(&self, root: Id<'id>, slot: u32) -> Option<Fun<'id>> {
+        let mut todo = vec![root];
+        let mut fixed = HashMap::default();
+        while let Some(id) = todo.pop() {
+            match self[id] {
+                Node::Let(binds, body) => {
+                    todo.push(body);
+                    for &bind in &self[binds] {
+                        match bind {
+                            Bind::Val(_, value) => todo.push(value),
+                            Bind::Fix(group) => fixed.extend(self[group].iter().copied()),
+                        }
                     }
                 }
+                Node::Seq(first, second) => todo.extend([second, first]),
+                Node::Intrinsic(Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, stored), values) if stored == slot => {
+                    return match self[*self[values].first()?] {
+                        Node::Lambda(fun) => Some(fun),
+                        Node::Ref(var) => fixed.get(&var).copied(),
+                        _ => None,
+                    };
+                }
+                _ => {}
             }
-            Node::Seq(first, second) => todo.extend([second, first]),
-            Node::Intrinsic(Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, stored), values) if stored == slot => {
-                return match tree[*tree[values].first()?] {
-                    Node::Lambda(fun) => Some(fun),
-                    Node::Ref(var) => fixed.get(&var).copied(),
-                    _ => None,
-                };
-            }
-            _ => {}
         }
+        None
     }
-    None
 }
 
-/// Makes the template of `fun`, the procedure that the form stores in variable `slot`. Returns `None` if the procedure's code is too
-/// big, refers to variables outside it, assigns a module variable, or shares a node.
-pub(crate) fn snapshot<'id, 'gc>(mc: &Mutation<'gc>, tree: &L2<'id, 'gc>, fun: Fun<'id>, slot: u32, names: &Origins<'gc>, unit: &Unit<'_, 'gc>) -> Option<Snapshot<'gc>> {
-    let at = names.get(tree[fun].id).at;
-    let mut made = Made {
-        tree,
-        unit,
-        recorder: Recorder::new(mc, &names.sites, at),
-        inline: Inline { origin: origin_of(mc, at), ..Inline::default() },
-        nodes: Vec::new(),
-        lines: Vec::new(),
-        lists: Lists::default(),
-        numbered: HashSet::default(),
-        loads: HashMap::default(),
-        aliases: HashMap::default(),
-        todo: Vec::new(),
-        functions: Vec::new(),
-        locals: HashMap::default(),
-        bound: HashSet::default(),
-        constants: Vec::new(),
-        constant_index: HashMap::default(),
-        slots: Vec::new(),
-    };
-    made.function(fun)?;
-    loop {
-        if let Some((number, fun)) = made.functions.pop() {
-            made.clauses(number, fun)?;
-        } else if let Some((number, id)) = made.todo.pop() {
-            made.node(number, id)?;
-        } else {
-            break;
+impl<'gc> Snapshot<'gc> {
+    /// Makes the template of `fun`, the procedure that the form stores in variable `slot`. Returns `None` if the procedure's code is too
+    /// big, refers to variables outside it, assigns a module variable, or shares a node.
+    pub(crate) fn make<'id>(mc: &Mutation<'gc>, tree: &L2<'id, 'gc>, fun: Fun<'id>, slot: u32, names: &Origins<'gc>, unit: &Unit<'_, 'gc>) -> Option<Snapshot<'gc>> {
+        let at = names.get(tree[fun].id).at;
+        let mut made = Made {
+            tree,
+            unit,
+            recorder: Recorder::new(mc, &names.sites, at),
+            inline: Inline { origin: origin_of(mc, at), ..Inline::default() },
+            nodes: Vec::new(),
+            lines: Vec::new(),
+            lists: Lists::default(),
+            numbered: HashSet::default(),
+            loads: HashMap::default(),
+            aliases: HashMap::default(),
+            todo: Vec::new(),
+            functions: Vec::new(),
+            locals: HashMap::default(),
+            bound: HashSet::default(),
+            constants: Vec::new(),
+            constant_index: HashMap::default(),
+            slots: Vec::new(),
+        };
+        made.function(fun)?;
+        loop {
+            if let Some((number, fun)) = made.functions.pop() {
+                made.clauses(number, fun)?;
+            } else if let Some((number, id)) = made.todo.pop() {
+                made.node(number, id)?;
+            } else {
+                break;
+            }
         }
+        // A variable bound outside the procedure is a captured one: the procedure is a closure.
+        if made.locals.keys().any(|var| !made.bound.contains(var)) {
+            return None;
+        }
+        let Made { recorder, mut inline, nodes, lines, lists, locals, constants, mut slots, .. } = made;
+        let (frames, whole) = recorder.finish();
+        slots.sort_unstable();
+        slots.dedup();
+        inline.nodes = nodes.into();
+        inline.lines = Inline::runs(&lines);
+        inline.ids = lists.ids.into();
+        inline.binds = lists.binds.into();
+        inline.groups = lists.groups.into();
+        inline.vars = lists.vars.into();
+        inline.functions = lists.functions.into();
+        inline.clauses = lists.clauses.into();
+        inline.locals = locals.len() as u32;
+        inline.pool = vec![0; constants.len()].into();
+        inline.frames = frames;
+        inline.slots = slots.into();
+        let first = inline.functions[0].clauses;
+        if inline.clauses[first.indices()].iter().all(|clause| clause.body == NO_BODY) {
+            return None;
+        }
+        inline.wrapper = first.len == 1 && inline.wraps(inline.clauses[first.start as usize].body);
+        Some(Snapshot { slot, inline, constants, whole })
     }
-    // A variable bound outside the procedure is a captured one: the procedure is a closure.
-    if made.locals.keys().any(|var| !made.bound.contains(var)) {
-        return None;
-    }
-    let Made { recorder, mut inline, nodes, lines, lists, locals, constants, mut slots, .. } = made;
-    let (frames, whole) = recorder.finish();
-    slots.sort_unstable();
-    slots.dedup();
-    inline.nodes = nodes.into();
-    inline.lines = Inline::runs(&lines);
-    inline.ids = lists.ids.into();
-    inline.binds = lists.binds.into();
-    inline.groups = lists.groups.into();
-    inline.vars = lists.vars.into();
-    inline.functions = lists.functions.into();
-    inline.clauses = lists.clauses.into();
-    inline.locals = locals.len() as u32;
-    inline.pool = vec![0; constants.len()].into();
-    inline.frames = frames;
-    inline.slots = slots.into();
-    let first = inline.functions[0].clauses;
-    if inline.clauses[first.indices()].iter().all(|clause| clause.body == NO_BODY) {
-        return None;
-    }
-    inline.wrapper = first.len == 1 && inline.wraps(inline.clauses[first.start as usize].body);
-    Some(Snapshot { slot, inline, constants, whole })
 }
 
-/// The state of [`snapshot`].
+/// The state of [`Snapshot::make`].
 struct Made<'t, 'id, 'gc> {
     tree: &'t L2<'id, 'gc>,
     unit: &'t Unit<'t, 'gc>,
@@ -146,7 +150,7 @@ struct Made<'t, 'id, 'gc> {
     aliases: HashMap<Var, u32>,
 }
 
-/// The lists of a template as [`snapshot`] fills them in.
+/// The lists of a template as [`Snapshot::make`] fills them in.
 #[derive(Default)]
 struct Lists {
     ids: Vec<u32>,
@@ -177,7 +181,7 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
             let number = self.number(id)?;
             self.lists.ids.push(number);
         }
-        Some(range(start, self.lists.ids.len()))
+        Some(Self::range(start, self.lists.ids.len()))
     }
 
     /// Numbers function `fun` and schedules its clauses.
@@ -224,7 +228,7 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
                 let local = self.binder(param)?;
                 self.lists.vars.push(local);
             }
-            let params = range(first, self.lists.vars.len());
+            let params = Self::range(first, self.lists.vars.len());
             let rest = match clause.rest {
                 Some(rest) => Some(self.binder(rest)?),
                 None => None,
@@ -243,7 +247,7 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
             };
             self.lists.clauses.push(StoredClause { optional: clause.optional, params, rest, body });
         }
-        let clauses = range(start, self.lists.clauses.len());
+        let clauses = Self::range(start, self.lists.clauses.len());
         self.lists.functions[number as usize].clauses = clauses;
         Some(())
     }
@@ -312,12 +316,12 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
                                 let member = (self.binder(var)?, self.function(fun)?);
                                 self.lists.groups.push(member);
                             }
-                            StoredBind::Fix(range(first, self.lists.groups.len()))
+                            StoredBind::Fix(Self::range(first, self.lists.groups.len()))
                         }
                     };
                     self.lists.binds.push(stored);
                 }
-                let binds = range(start, self.lists.binds.len());
+                let binds = Self::range(start, self.lists.binds.len());
                 Stored::Let(binds, self.number(body)?)
             }
             Node::Set(var, value) => Stored::Set(self.local(var), self.number(value)?),
@@ -363,9 +367,11 @@ impl<'id> Made<'_, 'id, '_> {
     }
 }
 
-/// Returns the range of a list's items from `start` to `end`.
-fn range(start: usize, end: usize) -> Range {
-    Range { start: start as u32, len: (end - start) as u32 }
+impl Made<'_, '_, '_> {
+    /// Returns the range of a list's items from `start` to `end`.
+    fn range(start: usize, end: usize) -> Range {
+        Range { start: start as u32, len: (end - start) as u32 }
+    }
 }
 
 /// Where a template comes from, which says how its reads of module variables are built.
@@ -377,7 +383,7 @@ pub(crate) enum Origin<'u, 'gc> {
     Own(&'u Unit<'u, 'gc>),
 }
 
-/// What [`expand`] adds to a table.
+/// What [`Copy::expand`] adds to a table.
 pub(crate) struct Copy<'x, 's, 'gc> {
     pub(crate) mc: &'x Mutation<'gc>,
     pub(crate) src: &'x mut L2<'s, 'gc>,
@@ -388,242 +394,263 @@ pub(crate) struct Copy<'x, 's, 'gc> {
     pub(crate) imports: &'x mut HashMap<u64, Import<'gc>>,
 }
 
-/// Copies the clause of `inline` that a call with `count` arguments runs into `copy.src`, with fresh variables, and returns it. The
-/// call is at site `call`. `placer` gives the sites of the copied code, if the call is recorded as an inlined call; otherwise the copy
-/// is at the call's site. `procedure` is the procedure the template was made from; its code holds the template's constants.
-///
-/// Returns `None` if the template's constants or variables are not available.
-pub(crate) fn expand<'s, 'gc>(copy: &mut Copy<'_, 's, 'gc>, inline: &Inline, count: usize, origin: Origin<'_, 'gc>, procedure: Option<Value<'gc>>, placer: Option<&mut Placer<'gc>>, call: u32) -> Result<Option<Clause<'s>>, CompileError> {
-    let mc = copy.mc;
-    let Some(&clause) = inline.clause(count) else { return Ok(None) };
-    let mut constants = Vec::with_capacity(inline.pool.len());
-    if !inline.pool.is_empty() {
-        let pool = procedure.and_then(|procedure| procedure.downcast::<Closure>(mc)).and_then(|closure| closure.code(mc)).and_then(|code| ImmutableVector::of(code.constants(mc)));
-        let Some(pool) = pool else { return Ok(None) };
-        for &index in &inline.pool {
-            let Some(value) = pool.get(mc, index as usize) else { return Ok(None) };
-            constants.push(value);
-        }
-    }
-    // Each node of the clause's body, in the order the nodes are numbered, with whether it is in a lambda of the template.
-    let mut order = Vec::new();
-    let joins = joins(inline);
-    let mut todo = vec![(clause.body, false)];
-    while let Some((number, in_lambda)) = todo.pop() {
-        order.push((number, in_lambda));
-        children(inline, &joins, number, in_lambda, &mut todo);
-    }
-    let locals: Vec<Var> = (0..inline.locals).map(|_| copy.supply.fresh_var()).collect();
-    let mut built: Vec<Option<Id<'s>>> = vec![None; inline.nodes.len()];
-    let mut placer = placer;
-    let mut made = Vec::new();
-    // A node's children come after it, so the copy goes backward.
-    for &(number, in_lambda) in order.iter().rev() {
-        let site = match placer.as_deref_mut() {
-            Some(placer) => placer.site(mc, &mut copy.names.sites, inline.line(number), in_lambda).ok_or(CompileError::OutOfMemory)?,
-            None => call,
-        };
-        copy.src.at(site);
-        let node = match inline.nodes[number as usize] {
-            Stored::Quote(Constant::Immediate(immediate)) => Node::Quote(immediate.value()),
-            Stored::Quote(Constant::Pooled(index)) => Node::Quote(constants[index as usize]),
-            Stored::Ref(local) => Node::Ref(locals[local as usize]),
-            Stored::Slot(slot) => match read(copy, origin, slot) {
-                Some(node) => node,
-                None => return Ok(None),
-            },
-            Stored::If(test, then, other) => Node::If(get(&built, test), get(&built, then), get(&built, other)),
-            Stored::Switch(index, arms, other) => {
-                let arms = copy.src.list(inline.ids[arms.indices()].iter().map(|&arm| get(&built, arm)));
-                Node::Switch(get(&built, index), arms, get(&built, other))
-            }
-            Stored::Seq(first, second) => Node::Seq(get(&built, first), get(&built, second)),
-            Stored::Guard(local, traced, body, handler) => Node::Guard(locals[local as usize], traced, get(&built, body), get(&built, handler)),
-            Stored::Outside(guards, call) => Node::Outside(guards, get(&built, call)),
-            Stored::Let(binds, body) => {
-                let mut copied = Vec::with_capacity(binds.len as usize);
-                for &bind in &inline.binds[binds.indices()] {
-                    copied.push(match bind {
-                        StoredBind::Val(local, init) => Bind::Val(locals[local as usize], get(&built, init)),
-                        StoredBind::Fix(group) => {
-                            let mut members = Vec::with_capacity(group.len as usize);
-                            for &(local, function) in &inline.groups[group.indices()] {
-                                let fun = function_of(copy, inline, function, &locals, &built, &mut made);
-                                members.push((locals[local as usize], fun));
-                            }
-                            Bind::Fix(copy.src.list(members))
-                        }
-                    });
-                }
-                let binds = copy.src.list(copied);
-                Node::Let(binds, get(&built, body))
-            }
-            Stored::Set(local, value) => Node::Set(locals[local as usize], get(&built, value)),
-            Stored::App(callee, args) => {
-                let args = copy.src.list(inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)));
-                Node::App(get(&built, callee), args)
-            }
-            Stored::Lambda(function) => Node::Lambda(function_of(copy, inline, function, &locals, &built, &mut made)),
-            Stored::Intrinsic(prim, args) => Node::Intrinsic(prim, copy.src.list(inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)))),
-            Stored::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, copy.src.list(inline.ids[args.indices()].iter().map(|&arg| get(&built, arg)))),
-        };
-        built[number as usize] = Some(copy.src.add(node));
-    }
-    if let Some(placer) = placer {
-        for lambda in made {
-            copy.names.made_in(lambda, placer.inlined());
-        }
-    }
-    copy.src.at(call);
-    let params = copy.src.list(inline.vars[clause.params.indices()].iter().map(|&local| locals[local as usize]));
-    let rest = clause.rest.map(|local| locals[local as usize]);
-    let body = built[clause.body as usize].expect("the body is copied");
-    Ok(Some(Clause { optional: clause.optional, params, rest, body }))
-}
-
-/// Returns the copy of template node `node`.
-fn get<'s>(built: &[Option<Id<'s>>], node: u32) -> Id<'s> {
-    built[node as usize].expect("a node's children are copied first")
-}
-
-/// Pushes the clause bodies of template function `function` onto `todo`. They are in a lambda.
-fn bodies(inline: &Inline, function: u32, in_lambda: bool, todo: &mut Vec<(u32, bool)>) {
-    let range = inline.functions[function as usize].clauses;
-    for clause in &inline.clauses[range.indices()] {
-        todo.push((clause.body, in_lambda));
-    }
-}
-
-/// Returns the locals bound by `Fix` groups whose every read is a tail call from the group's body or from a member. Such a function
-/// is a loop or a join, which runs in its caller's frame, so its code keeps the place of the code around it.
-fn joins(inline: &Inline) -> HashSet<u32> {
-    if inline.groups.is_empty() {
-        return HashSet::default();
-    }
-    let mut reads: HashMap<u32, u32> = HashMap::default();
-    for node in &inline.nodes {
-        if let Stored::Ref(local) = *node {
-            *reads.entry(local).or_default() += 1;
-        }
-    }
-    let mut joins = HashSet::default();
-    for node in &inline.nodes {
-        let Stored::Let(binds, body) = *node else { continue };
-        let mut members = HashMap::default();
-        let mut roots = vec![body];
-        for &bind in &inline.binds[binds.indices()] {
-            if let StoredBind::Fix(group) = bind {
-                for &(local, function) in &inline.groups[group.indices()] {
-                    members.insert(local, 0u32);
-                    let range = inline.functions[function as usize].clauses;
-                    roots.extend(inline.clauses[range.indices()].iter().map(|clause| clause.body).filter(|&body| body != NO_BODY));
-                }
+impl<'s, 'gc> Copy<'_, 's, 'gc> {
+    /// Copies the clause of `inline` that a call with `count` arguments runs into `copy.src`, with fresh variables, and returns it. The
+    /// call is at site `call`. `placer` gives the sites of the copied code, if the call is recorded as an inlined call; otherwise the copy
+    /// is at the call's site. `procedure` is the procedure the template was made from; its code holds the template's constants.
+    ///
+    /// Returns `None` if the template's constants or variables are not available.
+    pub(crate) fn expand(&mut self, inline: &Inline, count: usize, origin: Origin<'_, 'gc>, procedure: Option<Value<'gc>>, placer: Option<&mut Placer<'gc>>, call: u32) -> Result<Option<Clause<'s>>, CompileError> {
+        let mc = self.mc;
+        let Some(&clause) = inline.clause(count) else { return Ok(None) };
+        let mut constants = Vec::with_capacity(inline.pool.len());
+        if !inline.pool.is_empty() {
+            let pool = procedure.and_then(|procedure| procedure.downcast::<Closure>(mc)).and_then(|closure| closure.code(mc)).and_then(|code| ImmutableVector::of(code.constants(mc)));
+            let Some(pool) = pool else { return Ok(None) };
+            for &index in &inline.pool {
+                let Some(value) = pool.get(mc, index as usize) else { return Ok(None) };
+                constants.push(value);
             }
         }
-        if members.is_empty() {
-            continue;
+        // Each node of the clause's body, in the order the nodes are numbered, with whether it is in a lambda of the template.
+        let mut order = Vec::new();
+        let walk = Walk::new(inline);
+        let mut todo = vec![(clause.body, false)];
+        while let Some((number, in_lambda)) = todo.pop() {
+            order.push((number, in_lambda));
+            walk.children(number, in_lambda, &mut todo);
         }
-        // Counts the calls of members in tail position.
-        while let Some(at) = roots.pop() {
-            match inline.nodes[at as usize] {
-                Stored::If(_, then, other) => roots.extend([then, other]),
-                Stored::Switch(_, arms, other) => {
-                    roots.extend_from_slice(&inline.ids[arms.indices()]);
-                    roots.push(other);
-                }
-                Stored::Seq(_, second) => roots.push(second),
-                Stored::Let(_, body) => roots.push(body),
-                Stored::App(callee, _) => {
-                    if let Stored::Ref(local) = inline.nodes[callee as usize]
-                        && let Some(calls) = members.get_mut(&local)
-                    {
-                        *calls += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        for (local, calls) in members {
-            if reads.get(&local).copied().unwrap_or(0) == calls {
-                joins.insert(local);
-            }
-        }
-    }
-    joins
-}
-
-/// Pushes the children of template node `number` onto `todo`, with whether each is in a lambda.
-fn children(inline: &Inline, joins: &HashSet<u32>, number: u32, in_lambda: bool, todo: &mut Vec<(u32, bool)>) {
-    match inline.nodes[number as usize] {
-        Stored::Quote(_) | Stored::Ref(_) | Stored::Slot(_) => {}
-        Stored::If(test, then, other) => todo.extend([(test, in_lambda), (then, in_lambda), (other, in_lambda)]),
-        Stored::Switch(index, arms, other) => {
-            todo.push((index, in_lambda));
-            todo.extend(inline.ids[arms.indices()].iter().map(|&arm| (arm, in_lambda)));
-            todo.push((other, in_lambda));
-        }
-        Stored::Seq(first, second) | Stored::Guard(_, _, first, second) => todo.extend([(first, in_lambda), (second, in_lambda)]),
-        Stored::Outside(_, call) | Stored::Set(_, call) => todo.push((call, in_lambda)),
-        Stored::Let(binds, body) => {
-            for &bind in &inline.binds[binds.indices()] {
-                match bind {
-                    StoredBind::Val(_, init) => todo.push((init, in_lambda)),
-                    StoredBind::Fix(group) => {
-                        for &(local, member) in &inline.groups[group.indices()] {
-                            bodies(inline, member, in_lambda || !joins.contains(&local), todo);
-                        }
-                    }
-                }
-            }
-            todo.push((body, in_lambda));
-        }
-        Stored::App(callee, args) => {
-            todo.push((callee, in_lambda));
-            todo.extend(inline.ids[args.indices()].iter().map(|&arg| (arg, in_lambda)));
-        }
-        Stored::Lambda(member) => bodies(inline, member, true, todo),
-        Stored::Intrinsic(_, args) | Stored::ApplyIntrinsic(_, args) => todo.extend(inline.ids[args.indices()].iter().map(|&arg| (arg, in_lambda))),
-    }
-}
-
-/// Adds the copy of template function `function`, whose clause bodies are copied, and returns it. Records its lambda ID in `made`.
-fn function_of<'s, 'gc>(copy: &mut Copy<'_, 's, 'gc>, inline: &Inline, function: u32, locals: &[Var], built: &[Option<Id<'s>>], made: &mut Vec<u32>) -> Fun<'s> {
-    let range = inline.functions[function as usize].clauses;
-    let mut clauses = Vec::with_capacity(range.len as usize);
-    for clause in &inline.clauses[range.indices()] {
-        let params = copy.src.list(inline.vars[clause.params.indices()].iter().map(|&local| locals[local as usize]));
-        let rest = clause.rest.map(|local| locals[local as usize]);
-        let body = built[clause.body as usize].expect("a function's bodies are copied first");
-        clauses.push(Clause { optional: clause.optional, params, rest, body });
-    }
-    let id = copy.supply.fresh_lambda();
-    made.push(id);
-    let clauses = copy.src.list(clauses);
-    copy.src.function(Function { id, clauses })
-}
-
-/// Returns the node that reads module variable `slot` of the template's module.
-fn read<'s, 'gc>(copy: &mut Copy<'_, 's, 'gc>, origin: Origin<'_, 'gc>, slot: u32) -> Option<Node<'s, 'gc>> {
-    match origin {
-        Origin::Import(import) => {
-            let value = import.variable(copy.mc, slot)?;
-            // A variable that the module's interface keeps a template for may be called by the expansion.
-            if let Some((name, export)) = interface(copy.mc, import.module).and_then(|interface| interface.at_slot(slot)) {
-                copy.imports.insert(value.to_bits(), Import { module: import.module, export, name });
-            }
-            Some(Node::Quote(value))
-        }
-        Origin::Own(unit) => {
-            // A struct type or a variant without fields is a constant.
-            if let Some(value) = unit.constant(slot) {
-                return Some(Node::Quote(value));
-            }
-            let op = match unit.place(slot) {
-                Place::Slot { checked: true, .. } => SlotOp::LoadChecked,
-                _ => SlotOp::Load,
+        let locals: Vec<Var> = (0..inline.locals).map(|_| self.supply.fresh_var()).collect();
+        let mut built = Built(vec![None; inline.nodes.len()]);
+        let mut placer = placer;
+        let mut made = Vec::new();
+        // A node's children come after it, so the self goes backward.
+        for &(number, in_lambda) in order.iter().rev() {
+            let site = match placer.as_deref_mut() {
+                Some(placer) => placer.site(mc, &mut self.names.sites, inline.line(number), in_lambda).ok_or(CompileError::OutOfMemory)?,
+                None => call,
             };
-            let none = copy.src.list([]);
-            Some(Node::Intrinsic(Prim::Slot(op, slot), none))
+            self.src.at(site);
+            let node = match inline.nodes[number as usize] {
+                Stored::Quote(Constant::Immediate(immediate)) => Node::Quote(immediate.value()),
+                Stored::Quote(Constant::Pooled(index)) => Node::Quote(constants[index as usize]),
+                Stored::Ref(local) => Node::Ref(locals[local as usize]),
+                Stored::Slot(slot) => match self.read(origin, slot) {
+                    Some(node) => node,
+                    None => return Ok(None),
+                },
+                Stored::If(test, then, other) => Node::If(built.get(test), built.get(then), built.get(other)),
+                Stored::Switch(index, arms, other) => {
+                    let arms = self.src.list(inline.ids[arms.indices()].iter().map(|&arm| built.get(arm)));
+                    Node::Switch(built.get(index), arms, built.get(other))
+                }
+                Stored::Seq(first, second) => Node::Seq(built.get(first), built.get(second)),
+                Stored::Guard(local, traced, body, handler) => Node::Guard(locals[local as usize], traced, built.get(body), built.get(handler)),
+                Stored::Outside(guards, call) => Node::Outside(guards, built.get(call)),
+                Stored::Let(binds, body) => {
+                    let mut copied = Vec::with_capacity(binds.len as usize);
+                    for &bind in &inline.binds[binds.indices()] {
+                        copied.push(match bind {
+                            StoredBind::Val(local, init) => Bind::Val(locals[local as usize], built.get(init)),
+                            StoredBind::Fix(group) => {
+                                let mut members = Vec::with_capacity(group.len as usize);
+                                for &(local, function) in &inline.groups[group.indices()] {
+                                    let fun = self.function_of(inline, function, &locals, &built, &mut made);
+                                    members.push((locals[local as usize], fun));
+                                }
+                                Bind::Fix(self.src.list(members))
+                            }
+                        });
+                    }
+                    let binds = self.src.list(copied);
+                    Node::Let(binds, built.get(body))
+                }
+                Stored::Set(local, value) => Node::Set(locals[local as usize], built.get(value)),
+                Stored::App(callee, args) => {
+                    let args = self.src.list(inline.ids[args.indices()].iter().map(|&arg| built.get(arg)));
+                    Node::App(built.get(callee), args)
+                }
+                Stored::Lambda(function) => Node::Lambda(self.function_of(inline, function, &locals, &built, &mut made)),
+                Stored::Intrinsic(prim, args) => Node::Intrinsic(prim, self.src.list(inline.ids[args.indices()].iter().map(|&arg| built.get(arg)))),
+                Stored::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, self.src.list(inline.ids[args.indices()].iter().map(|&arg| built.get(arg)))),
+            };
+            built.0[number as usize] = Some(self.src.add(node));
+        }
+        if let Some(placer) = placer {
+            for lambda in made {
+                self.names.made_in(lambda, placer.inlined());
+            }
+        }
+        self.src.at(call);
+        let params = self.src.list(inline.vars[clause.params.indices()].iter().map(|&local| locals[local as usize]));
+        let rest = clause.rest.map(|local| locals[local as usize]);
+        let body = built.0[clause.body as usize].expect("the body is copied");
+        Ok(Some(Clause { optional: clause.optional, params, rest, body }))
+    }
+}
+
+/// The copies of the nodes of a template, by node number, as [`Copy::expand`] makes them.
+struct Built<'s>(Vec<Option<Id<'s>>>);
+
+impl<'s> Built<'s> {
+    /// Returns the copy of template node `node`.
+    fn get(&self, node: u32) -> Id<'s> {
+        self.0[node as usize].expect("a node's children are copied first")
+    }
+}
+
+/// A walk over the nodes of a template, with the locals that are joins (see [`Walk::joins`]).
+struct Walk<'i> {
+    inline: &'i Inline,
+    joins: HashSet<u32>,
+}
+
+impl<'i> Walk<'i> {
+    fn new(inline: &'i Inline) -> Self {
+        Walk { inline, joins: Self::joins(inline) }
+    }
+
+    /// Pushes the clause bodies of template function `function` onto `todo`. They are in a lambda.
+    fn bodies(&self, function: u32, in_lambda: bool, todo: &mut Vec<(u32, bool)>) {
+        let range = self.inline.functions[function as usize].clauses;
+        for clause in &self.inline.clauses[range.indices()] {
+            todo.push((clause.body, in_lambda));
+        }
+    }
+
+    /// Returns the locals bound by `Fix` groups whose every read is a tail call from the group's body or from a member. Such a function
+    /// is a loop or a join, which runs in its caller's frame, so its code keeps the place of the code around it.
+    fn joins(inline: &Inline) -> HashSet<u32> {
+        if inline.groups.is_empty() {
+            return HashSet::default();
+        }
+        let mut reads: HashMap<u32, u32> = HashMap::default();
+        for node in &inline.nodes {
+            if let Stored::Ref(local) = *node {
+                *reads.entry(local).or_default() += 1;
+            }
+        }
+        let mut joins = HashSet::default();
+        for node in &inline.nodes {
+            let Stored::Let(binds, body) = *node else { continue };
+            let mut members = HashMap::default();
+            let mut roots = vec![body];
+            for &bind in &inline.binds[binds.indices()] {
+                if let StoredBind::Fix(group) = bind {
+                    for &(local, function) in &inline.groups[group.indices()] {
+                        members.insert(local, 0u32);
+                        let range = inline.functions[function as usize].clauses;
+                        roots.extend(inline.clauses[range.indices()].iter().map(|clause| clause.body).filter(|&body| body != NO_BODY));
+                    }
+                }
+            }
+            if members.is_empty() {
+                continue;
+            }
+            // Counts the calls of members in tail position.
+            while let Some(at) = roots.pop() {
+                match inline.nodes[at as usize] {
+                    Stored::If(_, then, other) => roots.extend([then, other]),
+                    Stored::Switch(_, arms, other) => {
+                        roots.extend_from_slice(&inline.ids[arms.indices()]);
+                        roots.push(other);
+                    }
+                    Stored::Seq(_, second) => roots.push(second),
+                    Stored::Let(_, body) => roots.push(body),
+                    Stored::App(callee, _) => {
+                        if let Stored::Ref(local) = inline.nodes[callee as usize]
+                            && let Some(calls) = members.get_mut(&local)
+                        {
+                            *calls += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (local, calls) in members {
+                if reads.get(&local).copied().unwrap_or(0) == calls {
+                    joins.insert(local);
+                }
+            }
+        }
+        joins
+    }
+
+    /// Pushes the children of template node `number` onto `todo`, with whether each is in a lambda.
+    fn children(&self, number: u32, in_lambda: bool, todo: &mut Vec<(u32, bool)>) {
+        match self.inline.nodes[number as usize] {
+            Stored::Quote(_) | Stored::Ref(_) | Stored::Slot(_) => {}
+            Stored::If(test, then, other) => todo.extend([(test, in_lambda), (then, in_lambda), (other, in_lambda)]),
+            Stored::Switch(index, arms, other) => {
+                todo.push((index, in_lambda));
+                todo.extend(self.inline.ids[arms.indices()].iter().map(|&arm| (arm, in_lambda)));
+                todo.push((other, in_lambda));
+            }
+            Stored::Seq(first, second) | Stored::Guard(_, _, first, second) => todo.extend([(first, in_lambda), (second, in_lambda)]),
+            Stored::Outside(_, call) | Stored::Set(_, call) => todo.push((call, in_lambda)),
+            Stored::Let(binds, body) => {
+                for &bind in &self.inline.binds[binds.indices()] {
+                    match bind {
+                        StoredBind::Val(_, init) => todo.push((init, in_lambda)),
+                        StoredBind::Fix(group) => {
+                            for &(local, member) in &self.inline.groups[group.indices()] {
+                                self.bodies(member, in_lambda || !self.joins.contains(&local), todo);
+                            }
+                        }
+                    }
+                }
+                todo.push((body, in_lambda));
+            }
+            Stored::App(callee, args) => {
+                todo.push((callee, in_lambda));
+                todo.extend(self.inline.ids[args.indices()].iter().map(|&arg| (arg, in_lambda)));
+            }
+            Stored::Lambda(member) => self.bodies(member, true, todo),
+            Stored::Intrinsic(_, args) | Stored::ApplyIntrinsic(_, args) => todo.extend(self.inline.ids[args.indices()].iter().map(|&arg| (arg, in_lambda))),
+        }
+    }
+}
+
+impl<'s, 'gc> Copy<'_, 's, 'gc> {
+    /// Adds the copy of template function `function`, whose clause bodies are copied, and returns it. Records its lambda ID in `made`.
+    fn function_of(&mut self, inline: &Inline, function: u32, locals: &[Var], built: &Built<'s>, made: &mut Vec<u32>) -> Fun<'s> {
+        let range = inline.functions[function as usize].clauses;
+        let mut clauses = Vec::with_capacity(range.len as usize);
+        for clause in &inline.clauses[range.indices()] {
+            let params = self.src.list(inline.vars[clause.params.indices()].iter().map(|&local| locals[local as usize]));
+            let rest = clause.rest.map(|local| locals[local as usize]);
+            let body = built.0[clause.body as usize].expect("a function's bodies are copied first");
+            clauses.push(Clause { optional: clause.optional, params, rest, body });
+        }
+        let id = self.supply.fresh_lambda();
+        made.push(id);
+        let clauses = self.src.list(clauses);
+        self.src.function(Function { id, clauses })
+    }
+
+    /// Returns the node that reads module variable `slot` of the template's module.
+    fn read(&mut self, origin: Origin<'_, 'gc>, slot: u32) -> Option<Node<'s, 'gc>> {
+        match origin {
+            Origin::Import(import) => {
+                let value = import.variable(self.mc, slot)?;
+                // A variable that the module's interface keeps a template for may be called by the expansion.
+                if let Some((name, export)) = interface(self.mc, import.module).and_then(|interface| interface.at_slot(slot)) {
+                    self.imports.insert(value.to_bits(), Import { module: import.module, export, name });
+                }
+                Some(Node::Quote(value))
+            }
+            Origin::Own(unit) => {
+                // A struct type or a variant without fields is a constant.
+                if let Some(value) = unit.constant(slot) {
+                    return Some(Node::Quote(value));
+                }
+                let op = match unit.place(slot) {
+                    Place::Slot { checked: true, .. } => SlotOp::LoadChecked,
+                    _ => SlotOp::Load,
+                };
+                let none = self.src.list([]);
+                Some(Node::Intrinsic(Prim::Slot(op, slot), none))
+            }
         }
     }
 }

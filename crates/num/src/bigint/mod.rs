@@ -12,12 +12,6 @@ mod vector;
 #[path = "../tests/bigint.rs"]
 mod tests;
 
-pub use bitwise::*;
-pub use div::*;
-pub use mul::*;
-pub use string::*;
-pub use vector::*;
-
 use std::cell::Cell;
 
 pub type Digit = u64;
@@ -25,25 +19,36 @@ pub type Digit = u64;
 pub type TwoDigits = u128;
 pub const DIGIT_BITS: usize = Digit::BITS as usize;
 
-/// Returns the low digit of `a + b + carry`, and the new carry.
-#[inline]
-pub fn digit_add(a: Digit, b: Digit, carry: Digit) -> (Digit, Digit) {
-    let sum = a as TwoDigits + b as TwoDigits + carry as TwoDigits;
-    (sum as Digit, (sum >> DIGIT_BITS) as Digit)
+/// Arithmetic on single digits that returns a carry or a high digit.
+pub trait DigitOps: Copy {
+    /// Returns the low digit of `self + b + carry`, and the new carry.
+    fn add_carry(self, b: Digit, carry: Digit) -> (Digit, Digit);
+
+    /// Returns the low digit of `self - b - borrow`, and the new borrow.
+    fn sub_borrow(self, b: Digit, borrow: Digit) -> (Digit, Digit);
+
+    /// Returns `self * b + add + carry` as a low digit and a high digit.
+    fn mul_add_carry(self, b: Digit, add: Digit, carry: Digit) -> (Digit, Digit);
 }
 
-/// Returns the low digit of `a - b - borrow`, and the new borrow.
-#[inline]
-pub fn digit_sub(a: Digit, b: Digit, borrow: Digit) -> (Digit, Digit) {
-    let diff = (a as TwoDigits).wrapping_sub(b as TwoDigits).wrapping_sub(borrow as TwoDigits);
-    (diff as Digit, (diff >> (2 * DIGIT_BITS - 1)) as Digit)
-}
+impl DigitOps for Digit {
+    #[inline]
+    fn add_carry(self, b: Digit, carry: Digit) -> (Digit, Digit) {
+        let sum = self as TwoDigits + b as TwoDigits + carry as TwoDigits;
+        (sum as Digit, (sum >> DIGIT_BITS) as Digit)
+    }
 
-/// Returns `a * b + add + carry` as a low digit and a high digit.
-#[inline]
-pub fn digit_mul_add(a: Digit, b: Digit, add: Digit, carry: Digit) -> (Digit, Digit) {
-    let total = a as TwoDigits * b as TwoDigits + add as TwoDigits + carry as TwoDigits;
-    (total as Digit, (total >> DIGIT_BITS) as Digit)
+    #[inline]
+    fn sub_borrow(self, b: Digit, borrow: Digit) -> (Digit, Digit) {
+        let diff = (self as TwoDigits).wrapping_sub(b as TwoDigits).wrapping_sub(borrow as TwoDigits);
+        (diff as Digit, (diff >> (2 * DIGIT_BITS - 1)) as Digit)
+    }
+
+    #[inline]
+    fn mul_add_carry(self, b: Digit, add: Digit, carry: Digit) -> (Digit, Digit) {
+        let total = self as TwoDigits * b as TwoDigits + add as TwoDigits + carry as TwoDigits;
+        (total as Digit, (total >> DIGIT_BITS) as Digit)
+    }
 }
 
 /// A read-only view of digits. The digits are in cells, so that a host can lend the words in which it stores them.

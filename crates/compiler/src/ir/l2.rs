@@ -44,6 +44,16 @@ pub(crate) enum Bind<'id> {
     Fix(Span<'id, (Var, Fun<'id>)>),
 }
 
+impl<'gc> Node<'_, 'gc> {
+    /// Returns the value of the node if it is a constant.
+    pub(crate) fn quoted(self) -> Option<Value<'gc>> {
+        match self {
+            Node::Quote(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
 impl<'id, 'gc> Children<'id, 'gc> for Bind<'id> {
     fn each(self, _: &L2<'id, 'gc>, visit: &mut impl FnMut(Id<'id>)) {
         if let Bind::Val(_, init) = self {

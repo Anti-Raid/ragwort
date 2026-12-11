@@ -53,6 +53,7 @@ use ragwort_vm::{IntrinsicTable, Fault, MIN_SEGMENT, Machine, Outcome};
 
 use crate::args::{ModuleDir, is_source};
 use crate::{listing, output};
+use ragwort_vm::printer::Printers;
 
 /// The default memory limit of a program, in bytes: the capacity of the object region.
 pub const HEAP: usize = REGION;
@@ -473,7 +474,7 @@ fn run(arena: &mut Arena, machine: &mut Option<Machine>, thunk: &ValueRoot, mut 
 /// Installs the Scheme printer as the arena default for code without a dedicated printer (e.g., Scheme libraries).
 fn with_printer<T>(mc: &Mutation<'_>, started: Result<T, String>) -> Result<T, String> {
     let started = started?;
-    ragwort_vm::printer::set_arena(mc, &ragwort_printer_scheme::PRINTER).map_err(|_| OUT_OF_MEMORY.to_string())?;
+    Printers(mc).set_arena(&ragwort_printer_scheme::PRINTER).map_err(|_| OUT_OF_MEMORY.to_string())?;
     Ok(started)
 }
 

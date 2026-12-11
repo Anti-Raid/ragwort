@@ -20,16 +20,18 @@ use crate::ir::l4::{self, Fun, Id, JoinCode, L4, Node};
 use crate::ir::{UpvalSource, VarRef};
 use crate::{Prim, Var};
 
-/// Lowers the L3 expression rooted at `root` in `from` into closure-converted L4 form in `tree`,
-/// returning the new root expression ID.
-pub(crate) fn closure_convert<'s, 'id, 'gc>(tree: &mut L4<'id, 'gc>, from: &L3<'s, 'gc>, root: l3::Id<'s>) -> Id<'id> {
-    let mut pass = Convert { from, tree, envs: vec![Env::new(HashSet::default(), None)], vals: Vec::new(), funs: Vec::new(), binds: Vec::new(), codes: Vec::new() };
-    let mut todo = vec![Task::Expr(root)];
-    while let Some(task) = todo.pop() {
-        pass.run(task, &mut todo);
+impl<'id, 'gc> L4<'id, 'gc> {
+    /// Lowers the L3 expression rooted at `root` in `from` into closure-converted L4 form in this table,
+    /// returning the new root expression ID.
+    pub(crate) fn closure_convert<'s>(&mut self, from: &L3<'s, 'gc>, root: l3::Id<'s>) -> Id<'id> {
+        let mut pass = Convert { from, tree: self, envs: vec![Env::new(HashSet::default(), None)], vals: Vec::new(), funs: Vec::new(), binds: Vec::new(), codes: Vec::new() };
+        let mut todo = vec![Task::Expr(root)];
+        while let Some(task) = todo.pop() {
+            pass.run(task, &mut todo);
+        }
+        debug_assert!(pass.envs[0].upvalues.is_empty(), "top-level expression has no free variables");
+        pass.vals.pop().expect("the root's converted")
     }
-    debug_assert!(pass.envs[0].upvalues.is_empty(), "top-level expression has no free variables");
-    pass.vals.pop().expect("the root's converted")
 }
 
 /// A deferred task in the iterative closure-conversion worklist: either an L3 expression to visit,
@@ -131,6 +133,8 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
         self.vals.push(id);
     }
 
+    /// `#[inline]` keeps this in the codegen unit of the loop in [`L4::closure_convert`], which is compiled with its tree type.
+    #[inline]
     fn run(&mut self, task: Task<'s>, todo: &mut Vec<Task<'s>>) {
         let from = self.from;
         match task {
@@ -262,9 +266,6 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
     fn expr(&mut self, id: l3::Id<'s>, todo: &mut Vec<Task<'s>>) {
         let from = self.from;
         let at = todo.len();
-        fn all<'s>(from: &L3<'s, '_>, args: l3::Span<'s, l3::Id<'s>>, todo: &mut Vec<Task<'s>>) {
-            todo.extend(from[args].iter().map(|&arg| Task::Expr(arg)));
-        }
         let site = from.site(id);
         self.tree.at(site);
         match from[id] {
@@ -276,7 +277,7 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
             l3::Node::If(test, then, other) => todo.extend([Task::Expr(test), Task::Expr(then), Task::Expr(other), Task::If]),
             l3::Node::Switch(index, arms, other) => {
                 todo.push(Task::Expr(index));
-                all(from, arms, todo);
+                todo.extend(from[arms].iter().map(|&arg| Task::Expr(arg)));
                 todo.extend([Task::Expr(other), Task::Switch(from[arms].len())]);
             }
             l3::Node::Seq(first, second) => todo.extend([Task::Expr(first), Task::Expr(second), Task::Seq]),
@@ -290,19 +291,19 @@ impl<'s, 'id, 'gc> Convert<'_, 's, 'id, 'gc> {
             }
             l3::Node::App(function, args) => {
                 todo.push(Task::Expr(function));
-                all(from, args, todo);
+                todo.extend(from[args].iter().map(|&arg| Task::Expr(arg)));
                 todo.extend([Task::At(site), Task::App(from[args].len())]);
             }
             l3::Node::Jump(join, args) => {
-                all(from, args, todo);
+                todo.extend(from[args].iter().map(|&arg| Task::Expr(arg)));
                 todo.extend([Task::At(site), Task::Jump(join, from[args].len())]);
             }
             l3::Node::Intrinsic(prim, args) => {
-                all(from, args, todo);
+                todo.extend(from[args].iter().map(|&arg| Task::Expr(arg)));
                 todo.extend([Task::At(site), Task::Intrinsic(prim, from[args].len())]);
             }
             l3::Node::ApplyIntrinsic(prim, args) => {
-                all(from, args, todo);
+                todo.extend(from[args].iter().map(|&arg| Task::Expr(arg)));
                 todo.extend([Task::At(site), Task::ApplyIntrinsic(prim, from[args].len())]);
             }
             l3::Node::Lambda(fun) => {

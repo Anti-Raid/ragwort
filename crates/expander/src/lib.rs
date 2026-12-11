@@ -87,9 +87,11 @@ pub enum ExpandErrorKind {
     /// The expander does not support this syntax yet. Examples are `quasisyntax` and its unquotes, a
     /// `syntax-rules` form with a custom ellipsis, and an unquote inside a quasiquoted vector.
     Unsupported,
-    /// A macro transformer failed: it raised an error, ran out of fuel, or yielded to the host. Also
+    /// A macro transformer failed: it raised an error or yielded to the host. Also
     /// reported when a transformer expression does not evaluate to a procedure.
     Transformer,
+    /// The macro transformers of a load used up their shared fuel budget ([`MACRO_FUEL`]).
+    MacroOutOfFuel,
     /// A macro transformer refers to a variable of the surrounding code. The variable does not
     /// exist when the transformer runs, because the code is still being expanded.
     Phase,
@@ -171,6 +173,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::Ambiguous => "ambiguous identifier binding",
             ExpandErrorKind::Unsupported => "unsupported syntax",
             ExpandErrorKind::Transformer => "macro transformer failed",
+            ExpandErrorKind::MacroOutOfFuel => "macro transformer ran out of fuel",
             ExpandErrorKind::Phase => "macro transformer references runtime variable",
             ExpandErrorKind::ForSyntax => "for-syntax binding used in runtime code",
             ExpandErrorKind::NotAForm => "list does not start with a form name",

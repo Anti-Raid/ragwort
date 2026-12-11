@@ -14,13 +14,14 @@ use ragwort_static_types::Value;
 use ragwort_types::bytevector::Bytevectors;
 use ragwort_types::external::{ExternalKind, ExternalRefs};
 use ragwort_types::gc::{self, Arena, Mutation};
-use ragwort_types::num::{Nums, int};
+use ragwort_types::num::{Ints, Nums};
 use ragwort_types::pair::Pairs;
 use ragwort_types::string::{self, Strings};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::table::Tables;
 use ragwort_types::vector::Vectors;
-use ragwort_vm::{objects, structs};
+use ragwort_vm::objects;
+use ragwort_vm::structs::Structs;
 
 /// The number of conversions.
 const ROUNDS: usize = 2_000_000;
@@ -47,13 +48,13 @@ fn made<'gc>(mc: &Mutation<'gc>, kind: &str) -> Option<gc::Value<'gc>> {
         "keyword" => symbols.keyword(mc, name).ok()?.value(mc),
         "big" => {
             let nums = Nums::new(mc);
-            int::expt(&nums, nums.integer(fix(2))?, 100).ok()?.value()
+            Ints(&nums).expt(nums.integer(fix(2))?, 100).ok()?.value()
         }
         "bytevector" => Bytevectors::new(mc).make(4, 0).ok()?.value(mc),
         "struct" => {
             let fields = pairs.list(&[symbols.intern_str(&strings, "x").ok()?.value(mc)]).ok()?;
-            let kind = structs::make_type(mc, name.value(mc), gc::Value::FALSE, fields, pairs.list(&[fix(0)]).ok()?, fix(0), gc::Value::FALSE).ok()?;
-            gc::Value::object(mc, structs::make(mc, kind, [fix(1)].into_iter()).ok()?)
+            let kind = Structs(mc).make_type(name.value(mc), gc::Value::FALSE, fields, pairs.list(&[fix(0)]).ok()?, fix(0), gc::Value::FALSE).ok()?;
+            gc::Value::object(mc, Structs(mc).make(kind, [fix(1)].into_iter()).ok()?)
         }
         "external" => ExternalRefs::new(mc).make(&ID, 7, 0, gc::Value::NULL).ok()?.value(mc),
         "box" => gc::Value::object(mc, objects::Box::new(mc, fix(1)).ok()?),

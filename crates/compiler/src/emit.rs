@@ -21,35 +21,36 @@ use ragwort_vm_core::frame::{self, ARGS, MAX_PARAMS, Shape};
 use ragwort_vm_core::objects::{self, Bytecode, ModuleFields};
 use ragwort_vm_core::{Capture, Clause, Compare, GuardRange, CoreIntrinsic, Op, Request};
 
-use crate::allocate::{self, LIMIT, Loc, Places, SCRATCH, STAGE};
+use crate::allocate::{LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
 use crate::ir::Origins;
 use crate::l5::{self, Block, Captured, Code, Function, Program, Val};
 use crate::l6::{self, End, Inst, Kind, Limit, On, Single};
-use crate::select;
 use crate::template::Snapshot;
 use crate::{CompileError, Prim, SlotOp};
 
-/// Writes the code of `program`. The constants of the templates in `snapshots` join the constant pool, and their indices fill in the
-/// templates' pools.
-pub(crate) fn emit<'gc>(mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, program: &Program<'_, 'gc>, names: &Origins<'gc>, snapshots: &mut [Snapshot<'gc>]) -> Result<Emitted<'gc>, CompileError> {
-    let mut module = Module { pool: Pool::new(mc, owner, names) };
-    for snapshot in snapshots {
-        let mut pool = Vec::with_capacity(snapshot.constants.len());
-        for &constant in &snapshot.constants {
-            pool.push(module.pool.constant(constant)?);
+impl<'gc> Program<'_, 'gc> {
+    /// Writes the code of `program`. The constants of the templates in `snapshots` join the constant pool, and their indices fill in the
+    /// templates' pools.
+    pub(crate) fn emit(&self, mc: &Mutation<'gc>, owner: Option<Gc<'gc, objects::Module>>, names: &Origins<'gc>, snapshots: &mut [Snapshot<'gc>]) -> Result<Emitted<'gc>, CompileError> {
+        let mut module = Module { pool: Pool::new(mc, owner, names) };
+        for snapshot in snapshots {
+            let mut pool = Vec::with_capacity(snapshot.constants.len());
+            for &constant in &snapshot.constants {
+                pool.push(module.pool.constant(constant)?);
+            }
+            snapshot.inline.pool = pool.into();
         }
-        snapshot.inline.pool = pool.into();
+        let root = u32::try_from(self.functions.len() - 1).map_err(|_| CompileError::TooManyConstants)?;
+        let code = module.function(self, root, &[])?;
+        // Only the top level's stores are kept. The stores of the functions inside it are recorded as they are emitted below.
+        let stored = std::mem::take(&mut module.pool.stored);
+        while let Some(Pending { slot, function, captures, closure }) = module.pool.pending.pop() {
+            let bytecode = module.function(self, function, &captures)?;
+            module.pool.fill(slot, bytecode, closure)?;
+        }
+        module.pool.finish(code, &stored)
     }
-    let root = u32::try_from(program.functions.len() - 1).map_err(|_| CompileError::TooManyConstants)?;
-    let code = module.function(program, root, &[])?;
-    // Only the top level's stores are kept. The stores of the functions inside it are recorded as they are emitted below.
-    let stored = std::mem::take(&mut module.pool.stored);
-    while let Some(Pending { slot, function, captures, closure }) = module.pool.pending.pop() {
-        let bytecode = module.function(program, function, &captures)?;
-        module.pool.fill(slot, bytecode, closure)?;
-    }
-    module.pool.finish(code, &stored)
 }
 
 /// The functions of a program as they are written. A function waiting to be written is named by its index in the program.
@@ -68,10 +69,10 @@ impl<'a, 'gc> Module<'a, 'gc> {
         clauses.extend(function.more.iter().map(|&clause| &program.functions[clause as usize]));
         let mut arities = Vec::with_capacity(clauses.len());
         for &clause in &clauses {
-            arities.push(arity_of(clause)?);
+            arities.push(clause.encoded_arity()?);
         }
         // Every clause finds the link where the widest clause has it.
-        let link = frame::link_slot_of_clauses(arities.iter().copied());
+        let link = frame::Link::slot_of_clauses(arities.iter().copied());
         let lines_start = self.pool.line_count();
         let mut code = Emitting::default();
         for (&clause, &arity) in clauses.iter().zip(&arities) {
@@ -88,8 +89,8 @@ impl<'a, 'gc> Module<'a, 'gc> {
         // Scratch arena for intra-function compiler data structures, deallocated immediately after function emission.
         let scratch = Arena::new();
         let arena = &scratch;
-        let selected = select::select(arena, function, (code.hint_keys.len(), code.owners.len()));
-        let places = allocate::allocate(arena, &selected, link);
+        let selected = function.select(arena, (code.hint_keys.len(), code.owners.len()));
+        let places = Places::allocate(arena, &selected, link);
         let mut emitter = Emitter {
             module: self,
             arena,
@@ -196,7 +197,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
             let mut far = arena.vec_of(false, ops.len());
             let mut count = 0;
             for &(at, to) in jumps.iter() {
-                if near_branch(&mut ops[at]).is_some() && i16::try_from(offset(&starts, at, to)).is_err() {
+                if Module::near_branch(&mut ops[at]).is_some() && i16::try_from(to.offset(&starts, at)).is_err() {
                     far[at] = true;
                     count += 1;
                 }
@@ -209,7 +210,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
             for (at, mut op) in ops.into_iter().enumerate() {
                 moved.push(relaxed.len());
                 if far[at]
-                    && let Some((branch_if, jump)) = near_branch(&mut op)
+                    && let Some((branch_if, jump)) = Module::near_branch(&mut op)
                 {
                     *branch_if = !*branch_if;
                     *jump = 1;
@@ -233,10 +234,10 @@ impl<'a, 'gc> Module<'a, 'gc> {
             }
         }
         for (at, to) in jumps {
-            let offset = offset(&starts, at, to);
+            let offset = to.offset(&starts, at);
             match &mut ops[at] {
                 Op::Jump { offset: jump } | Op::JumpIfFalse { offset: jump, .. } => *jump = offset,
-                op => match near_branch(op) {
+                op => match Module::near_branch(op) {
                     Some((_, jump)) => *jump = i16::try_from(offset).expect("every fused branch was relaxed to reach"),
                     None => unreachable!("only jumps go to blocks"),
                 },
@@ -247,7 +248,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
         self.pool.lines(offset, &sited);
         code.hint_keys.extend_from_slice(hint_keys);
         code.owners.extend_from_slice(owners);
-        for range in guard_ranges(function, &selected.order, &starts, ops.len(), &places) {
+        for range in function.guard_ranges(&selected.order, &starts, ops.len(), &places) {
             let moved = offset as u32;
             code.ranges.push(GuardRange { start: range.start + moved, end: range.end + moved, handler: range.handler + moved, ..range });
         }
@@ -256,72 +257,78 @@ impl<'a, 'gc> Module<'a, 'gc> {
     }
 }
 
-/// Returns the offset of a jump at `at` to the start of block `to`.
-fn offset(starts: &[usize], at: usize, to: Block) -> i32 {
-    i32::try_from(starts[to.0 as usize] as isize - (at as isize + 1)).expect("functions are shorter than 2^31 ops")
-}
-
-/// Returns the condition and the `i16` offset of a fused branch.
-fn near_branch(op: &mut Op) -> Option<(&mut bool, &mut i16)> {
-    match op {
-        Op::BranchCore1 { branch_if, offset, .. }
-        | Op::BranchCore2 { branch_if, offset, .. }
-        | Op::BranchCmp { branch_if, offset, .. }
-        | Op::BranchCmpImm { branch_if, offset, .. }
-        | Op::LoopNext { branch_if, offset, .. }
-        | Op::LoopNextImm { branch_if, offset, .. } => Some((branch_if, offset)),
-        _ => None,
+impl Block {
+    /// Returns the offset of a jump at `at` to the start of block `to`.
+    fn offset(self, starts: &[usize], at: usize) -> i32 {
+        i32::try_from(starts[self.0 as usize] as isize - (at as isize + 1)).expect("functions are shorter than 2^31 ops")
     }
 }
 
-/// Returns the encoded arity of `function`, a clause of a procedure.
-fn arity_of(function: &Function<'_, '_>) -> Result<i64, CompileError> {
-    if function.takes_none {
-        return Ok(Shape::NONE);
-    }
-    let (count, optional) = (function.params.len() as u64, u64::from(function.optional));
-    let shape = Shape { required: count - optional, optional, rest: function.rest.is_some() };
-    // Optional parameters must reside in frame registers; reject parameter shapes exceeding `MAX_PARAMS`.
-    if optional > 0 && shape.slots() > u64::from(MAX_PARAMS) {
-        return Err(CompileError::TooManyRegisters);
-    }
-    shape.encode().ok_or(CompileError::TooManyRegisters)
-}
-
-/// Returns the guard table of `function`: for each guard, the runs of emitted instructions of the blocks in its body. `order` is the
-/// order the blocks were emitted in, `starts` holds where each block starts, and `len` is the number of instructions.
-fn guard_ranges(function: &Function<'_, '_>, order: &[usize], starts: &[usize], len: usize, places: &Places<'_>) -> Vec<GuardRange> {
-    let mut ranges: Vec<GuardRange> = Vec::new();
-    let mut last = None;
-    for (i, &block) in order.iter().enumerate() {
-        let Some(index) = function.blocks[block].guard else { continue };
-        let start = starts[block] as u32;
-        let end = order.get(i + 1).map_or(len, |&next| starts[next]) as u32;
-        if start == end {
-            continue;
-        }
-        // A run that goes on from the run before it in the same guard joins it.
-        if let Some(range) = ranges.last_mut()
-            && last == Some(index)
-            && range.end == start
-        {
-            range.end = end;
-            continue;
-        }
-        let guard = function.guards[index as usize];
-        let handler = guard.handler.0 as usize;
-        let winders = match function.blocks[handler].insts.first() {
-            Some(l5::Inst::Caught { winders: Some(winders), .. }) => places.loc(*winders),
+impl Module<'_, '_> {
+    /// Returns the condition and the `i16` offset of a fused branch.
+    fn near_branch(op: &mut Op) -> Option<(&mut bool, &mut i16)> {
+        match op {
+            Op::BranchCore1 { branch_if, offset, .. }
+            | Op::BranchCore2 { branch_if, offset, .. }
+            | Op::BranchCmp { branch_if, offset, .. }
+            | Op::BranchCmpImm { branch_if, offset, .. }
+            | Op::LoopNext { branch_if, offset, .. }
+            | Op::LoopNextImm { branch_if, offset, .. } => Some((branch_if, offset)),
             _ => None,
-        };
-        let winders = winders.map(|loc| match loc {
-            Loc::Reg(register) => Capture::Register(register),
-            Loc::Slot(slot) => Capture::Spill { spill: places.spill.expect("a function with a spilled value has a spill array"), slot },
-        });
-        ranges.push(GuardRange { start, end, handler: starts[handler] as u32, winders, traced: guard.traced });
-        last = Some(index);
+        }
     }
-    ranges
+}
+
+impl Function<'_, '_> {
+    /// Returns the encoded arity of `function`, a clause of a procedure.
+    fn encoded_arity(&self) -> Result<i64, CompileError> {
+        if self.takes_none {
+            return Ok(Shape::NONE);
+        }
+        let (count, optional) = (self.params.len() as u64, u64::from(self.optional));
+        let shape = Shape { required: count - optional, optional, rest: self.rest.is_some() };
+        // Optional parameters must reside in frame registers; reject parameter shapes exceeding `MAX_PARAMS`.
+        if optional > 0 && shape.slots() > u64::from(MAX_PARAMS) {
+            return Err(CompileError::TooManyRegisters);
+        }
+        shape.encode().ok_or(CompileError::TooManyRegisters)
+    }
+
+    /// Returns the guard table of `function`: for each guard, the runs of emitted instructions of the blocks in its body. `order` is the
+    /// order the blocks were emitted in, `starts` holds where each block starts, and `len` is the number of instructions.
+    fn guard_ranges(&self, order: &[usize], starts: &[usize], len: usize, places: &Places<'_>) -> Vec<GuardRange> {
+        let mut ranges: Vec<GuardRange> = Vec::new();
+        let mut last = None;
+        for (i, &block) in order.iter().enumerate() {
+            let Some(index) = self.blocks[block].guard else { continue };
+            let start = starts[block] as u32;
+            let end = order.get(i + 1).map_or(len, |&next| starts[next]) as u32;
+            if start == end {
+                continue;
+            }
+            // A run that goes on from the run before it in the same guard joins it.
+            if let Some(range) = ranges.last_mut()
+                && last == Some(index)
+                && range.end == start
+            {
+                range.end = end;
+                continue;
+            }
+            let guard = self.guards[index as usize];
+            let handler = guard.handler.0 as usize;
+            let winders = match self.blocks[handler].insts.first() {
+                Some(l5::Inst::Caught { winders: Some(winders), .. }) => places.loc(*winders),
+                _ => None,
+            };
+            let winders = winders.map(|loc| match loc {
+                Loc::Reg(register) => Capture::Register(register),
+                Loc::Slot(slot) => Capture::Spill { spill: places.spill.expect("a self with a spilled value has a spill array"), slot },
+            });
+            ranges.push(GuardRange { start, end, handler: starts[handler] as u32, winders, traced: guard.traced });
+            last = Some(index);
+        }
+        ranges
+    }
 }
 
 struct Emitter<'m, 'a, 't, 'gc> {
@@ -967,7 +974,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             (tested.target, tested.fall)
         } else {
             // The copy jumps where the branch falls through, so it tests the opposite way.
-            if let Some((branch_if, _)) = near_branch(&mut back) {
+            if let Some((branch_if, _)) = Module::near_branch(&mut back) {
                 *branch_if = !*branch_if;
             }
             (tested.fall, tested.target)

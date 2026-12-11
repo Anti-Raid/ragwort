@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::gc::{Arena, GcVec, slot};
-use crate::num::{int, rational};
+use crate::num::{Complexes, Ints, Rationals};
 use crate::pair::Pairs;
 use crate::symbol::Symbols;
 
@@ -32,8 +32,8 @@ fn make<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, i: usize) -> Result<Valu
                 _ => string::concat(&h, string::from_str(&h, a)?, string::from_str(&h, b)?)?.value(),
             }
         }
-        2 => int::expt(&n, n.integer(fix(2)).unwrap(), 64 + (k % 5) as u64)?.value(),
-        3 => rational::div(&n, n.rational(fix((k % 6) as i64 + 1)).unwrap(), n.rational(fix(7)).unwrap())?.value(),
+        2 => Ints(&n).expt(n.integer(fix(2)).unwrap(), 64 + (k % 5) as u64)?.value(),
+        3 => Rationals(&n).div(n.rational(fix((k % 6) as i64 + 1)).unwrap(), n.rational(fix(7)).unwrap())?.value(),
         _ => Value::flonum(mc, 1e300 * (k % 3 + 1) as f64)?,
     })
 }
@@ -49,7 +49,7 @@ fn describe<'gc>(mc: &Mutation<'gc>, v: Value<'gc>) -> String {
     if let Some(f) = v.as_flonum(mc) {
         return format!("{f:e}");
     }
-    rational::to_string(&n, n.rational(v).expect("a constant the test made"), 10).unwrap()
+    Rationals(&n).to_string(n.rational(v).expect("a constant the test made"), 10).unwrap()
 }
 
 #[test]
@@ -104,19 +104,19 @@ fn kinds_and_exactness_stay_apart() {
         let symbols = Symbols::of_arena(mc).unwrap();
         let mut pool = ConstPool::new(mc).unwrap();
         let two = n.integer(fix(2)).unwrap();
-        let big = int::expt(&n, two, 1000).unwrap().value();
+        let big = Ints(&n).expt(two, 1000).unwrap().value();
         let values = [
             symbols.intern_str(&h, "abcdefgh").unwrap().value(mc),
             string::from_str(&h, "abcdefgh").unwrap().value(),
             big,
             Value::flonum(mc, 2f64.powi(1000)).unwrap(),
             Value::flonum(mc, -2f64.powi(1000)).unwrap(),
-            complex::rectangular(&n, n.real(fix(1)).unwrap(), n.real(big).unwrap()).unwrap().value(),
-            complex::rectangular(&n, n.real(fix(1)).unwrap(), n.real(Value::flonum(mc, 2f64.powi(1000)).unwrap()).unwrap()).unwrap().value(),
+            Complexes(&n).rectangular(n.real(fix(1)).unwrap(), n.real(big).unwrap()).unwrap().value(),
+            Complexes(&n).rectangular(n.real(fix(1)).unwrap(), n.real(Value::flonum(mc, 2f64.powi(1000)).unwrap()).unwrap()).unwrap().value(),
         ];
         let consts: Vec<_> = values.iter().map(|&v| pooled(pool.add(mc, v).unwrap())).collect();
         assert_eq!(consts.iter().map(|c| c.index()).collect::<Vec<_>>(), (0..values.len() as u32).collect::<Vec<_>>());
-        let again = complex::rectangular(&n, n.real(fix(1)).unwrap(), n.real(big).unwrap()).unwrap().value();
+        let again = Complexes(&n).rectangular(n.real(fix(1)).unwrap(), n.real(big).unwrap()).unwrap().value();
         assert_eq!(pool.add(mc, again), Ok(Constant::Pooled(consts[5])));
     });
 }

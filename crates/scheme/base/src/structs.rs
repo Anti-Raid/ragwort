@@ -240,7 +240,7 @@ use ragwort_front::Core;
 use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::string::chars;
 use ragwort_types::syntax::SyntaxSpan;
-use ragwort_vm::structs::TypeFlags;
+use ragwort_vm::structs::{Structs, TypeFlags};
 
 use crate::expand::{Binding, Expander};
 use crate::tree::{Stx, View};
@@ -600,7 +600,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         };
         let unit = value.filter(|value| {
             let kind = value.downcast::<Struct>(mc).and_then(|made| made.kind(mc));
-            kind.is_some_and(|kind| ragwort_vm::structs::variant_of(mc, kind).is_some() && kind.fields(mc) == 0)
+            kind.is_some_and(|kind| Structs(mc).variant_of(kind).is_some() && kind.fields(mc) == 0)
         });
         Ok(unit)
     }
@@ -632,7 +632,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     /// Returns the indices of the fields of `info` that the module's code sees: all but the private fields of types that other modules
-    /// declare. See [`ragwort_vm::structs::is_visible`].
+    /// declare. See [`ragwort_vm::structs::Structs::is_visible`].
     pub(crate) fn visible_fields(&mut self, info: &Info<'gc>) -> Result<Vec<usize>, ExpandError> {
         let mc = self.engine.mc;
         let all = (0..info.fields.len()).collect();
@@ -644,7 +644,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let owner = self.engine.module.owner(mc)?;
         let mut visible = Vec::with_capacity(info.fields.len());
         for index in 0..info.fields.len() {
-            if ragwort_vm::structs::is_visible(mc, kind, index, owner) {
+            if Structs(mc).is_visible(kind, index, owner) {
                 visible.push(index);
             }
         }
@@ -669,7 +669,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         // An enum has no constructor, and a variant without fields has nothing to copy.
         let mc = self.engine.mc;
         let kind = info.kind.downcast::<StructType>(mc);
-        if kind.is_some_and(|kind| !ragwort_vm::structs::variants(mc, kind).is_empty() || ragwort_vm::structs::variant_of(mc, kind).is_some() && kind.fields(mc) == 0) {
+        if kind.is_some_and(|kind| !Structs(mc).variants(kind).is_empty() || Structs(mc).variant_of(kind).is_some() && kind.fields(mc) == 0) {
             return Err(self.error(BAD, name));
         }
         let (is, get) = ("struct-derived-from?", self.internal("struct-ref", stx)?);

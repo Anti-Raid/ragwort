@@ -15,7 +15,7 @@
 //! # Enums
 //!
 //! An [`Enum`] declares a sum type: `Option`, with the variants `None` and `(Some value)`, is declared
-//! as a type and one subtype for each variant. See [`ragwort_vm_core::structs::make_enum`].
+//! as a type and one subtype for each variant. See [`ragwort_vm_core::structs::Structs::make_enum`].
 //!
 //! A variant's name is the enum's name, a colon and the name in the declaration: `Option:Some`. The
 //! bare name `Some` is not defined.
@@ -31,7 +31,7 @@ use ragwort_types::pair::Pairs;
 use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::SyntaxSpan;
-use ragwort_vm_core::structs::{self, FieldFlags, TypeFlags};
+use ragwort_vm_core::structs::{FieldFlags, Structs, TypeFlags};
 use ragwort_vm_core::objects::Module;
 use ragwort_vm_core::{Fault, CoreIntrinsic};
 
@@ -106,7 +106,7 @@ fn bits<'gc>(flags: TypeFlags) -> Value<'gc> {
 /// `parent` (or `#f` for no parent), and the declaration's flags. `owner` is the token of the declaring module. See [`ModuleBuilder::owner`].
 fn make_type<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, parent: Value<'gc>, fields: &[Declaration<'gc>], flags: TypeFlags, owner: Value<'gc>) -> Result<Value<'gc>, Fault> {
     let (names, field_flags) = listed(mc, fields)?;
-    structs::make_type(mc, name, parent, names, field_flags, bits(flags), owner).map(|kind| Value::object(mc, kind))
+    Structs(mc).make_type(name, parent, names, field_flags, bits(flags), owner).map(|kind| Value::object(mc, kind))
 }
 
 fn index<'gc>(position: u32) -> Core<'gc> {
@@ -404,7 +404,7 @@ impl<'gc> Enum<'gc> {
             listed.push((symbol, pairs.list(&field_names)?, pairs.list(&field_flags)?));
             names.push(full);
         }
-        let (base, kinds) = structs::make_enum_with(mc, self.name.0, &listed, self.fold).map_err(module_error)?;
+        let (base, kinds) = Structs(mc).make_enum_with(self.name.0, &listed, self.fold).map_err(module_error)?;
         let own = vec![(Named::Own, Member::Type), (Named::Derived(format!("{name}?")), Member::Is)];
         let mut parts = vec![Planned { kind: Value::object(mc, base), fields: Vec::new(), sealed: true, unit: None, inherited: Vec::new(), members: own }];
         for ((variant, kind), name) in self.variants.iter().zip(kinds).zip(names) {
@@ -413,7 +413,7 @@ impl<'gc> Enum<'gc> {
                 fields.push(Field { name: text(mc, &strings, field.name).ok_or(ModuleError::Struct)?.into(), mutable: false, private: false, checked: field.checked, holder: None });
             }
             let unit = if fields.is_empty() {
-                Some(Value::object(mc, structs::make(mc, kind, std::iter::empty()).map_err(module_error)?))
+                Some(Value::object(mc, Structs(mc).make(kind, std::iter::empty()).map_err(module_error)?))
             } else {
                 None
             };
@@ -577,7 +577,7 @@ impl Declared {
         for (part_index, part) in self.parts.into_iter().enumerate() {
             let (def, kind) = builder.struct_def(part.constructor).expect("a declared type has its definition");
             let fields = def.fields.to_vec();
-            let type_name = ragwort_vm_core::structs::type_of(mc, kind).ok().and_then(|kind| text(mc, &strings, ragwort_vm_core::objects::StructTypeFields::name(kind, mc))).unwrap_or_default();
+            let type_name = Structs(mc).type_of(kind).ok().and_then(|kind| text(mc, &strings, ragwort_vm_core::objects::StructTypeFields::name(kind, mc))).unwrap_or_default();
             let mut checks = Checks { fields: Vec::with_capacity(fields.len()), make_error };
             for (field_index, field) in fields.iter().enumerate() {
                 if !field.checked {

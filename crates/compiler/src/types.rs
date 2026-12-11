@@ -79,17 +79,19 @@ struct Types<'id> {
     todo: Vec<Task<'id>>,
 }
 
-/// Folds the type tests under `root` that the kinds of their arguments decide.
-pub(crate) fn refine<'id, 'gc>(tree: &mut L2<'id, 'gc>, root: Id<'id>) {
-    let mut assigned = HashSet::default();
-    for node in tree.nodes() {
-        if let Node::Set(var, _) = node {
-            assigned.insert(*var);
+impl<'id> L2<'id, '_> {
+    /// Folds the type tests under `root` that the kinds of their arguments decide.
+    pub(crate) fn refine_types(&mut self, root: Id<'id>) {
+        let mut assigned = HashSet::default();
+        for node in self.nodes() {
+            if let Node::Set(var, _) = node {
+                assigned.insert(*var);
+            }
         }
-    }
-    let mut types = Types { assigned, known: HashMap::default(), log: Vec::new(), returns: vec![Kinds::ALL; tree.nodes().len()], gathered: Vec::new(), todo: vec![Task::Expr(root)] };
-    while let Some(task) = types.todo.pop() {
-        types.step(tree, task);
+        let mut types = Types { assigned, known: HashMap::default(), log: Vec::new(), returns: vec![Kinds::ALL; self.nodes().len()], gathered: Vec::new(), todo: vec![Task::Expr(root)] };
+        while let Some(task) = types.todo.pop() {
+            types.step(self, task);
+        }
     }
 }
 
@@ -149,6 +151,8 @@ impl<'id> Types<'id> {
         self.todo.push(Task::Open);
     }
 
+    /// `#[inline]` keeps this in the codegen unit of the loop in [`L2::refine_types`], which is compiled with its tree type.
+    #[inline]
     fn step<'gc>(&mut self, tree: &mut L2<'id, 'gc>, task: Task<'id>) {
         match task {
             Task::Expr(id) => self.enter(tree, id),

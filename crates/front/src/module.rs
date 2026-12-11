@@ -25,12 +25,15 @@ use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::SyntaxSpan;
 use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::objects::{Module, ModuleFields};
+use ragwort_vm_core::structs::Structs;
 use ragwort_vm_core::{CoreIntrinsic, Groups, PrinterDef};
 
 use crate::keyword::{self, CallShape};
 use crate::structs::{self, Call, Declared, Member};
 use crate::template::{self, Inline};
 use crate::{Backend, Callable, CompileError, Core, GlobalError, Place, Prim, Var, compile_in};
+use ragwort_vm_core::printer::Printers;
+use ragwort_vm_core::module::Modules;
 
 /// Returns whether `name` is private (starts with `%`), excluding it from `all-defined-out` and `all-var-defined-out`.
 /// Private definitions can still be exported explicitly by name.
@@ -259,7 +262,7 @@ pub struct StructDef {
 
 /// Retrieves the compiled [`Interface`] of `module`, if compilation has completed.
 pub fn interface<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, Module>) -> Option<&'gc Interface> {
-    ragwort_vm_core::module::interface(mc, module)
+    Modules(mc).interface(module)
 }
 
 /// Resolves imported module names to compiled [`Module`] instances.
@@ -1199,7 +1202,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         if let Some(object) = self.printer_object {
             return Ok(object);
         }
-        let object = ragwort_vm_core::printer::new(mc, printer)?;
+        let object = Printers(mc).make(printer)?;
         self.printer_object = Some(object);
         Ok(object)
     }
@@ -1541,7 +1544,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
 
     /// Allocates and initializes the runtime [`Module`] once all definitions are declared.
     pub fn start(&mut self, mc: &Mutation<'gc>) -> Result<Gc<'gc, Module>, OutOfMemory> {
-        let module = ragwort_vm_core::module::new(mc, self.name, &self.names)?;
+        let module = Modules(mc).make(self.name, &self.names)?;
         for &(held, holder) in &self.holders {
             module.items(mc).set(mc, holder as usize, Value::object(mc, held));
         }
@@ -1590,7 +1593,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     /// Returns the variable that holds the predicate of field `index` of the struct type `kind`, if a type of this module declares
     /// the field and its form is compiled.
     pub fn field_holder(&self, mc: &Mutation<'gc>, kind: Value<'gc>, index: usize) -> Option<u32> {
-        let declaring = Value::object(mc, ragwort_vm_core::structs::declaring(mc, ragwort_vm_core::structs::type_of(mc, kind).ok()?, index));
+        let declaring = Value::object(mc, Structs(mc).declaring(Structs(mc).type_of(kind).ok()?, index));
         let slot = self.constant_slot(declaring)?;
         let def = self.structs.values().find(|def| def.kind == slot)?;
         def.fields.get(index)?.holder
@@ -2048,7 +2051,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             hidden.insert(slot, (self.text(mc, slot).into(), export));
         }
         let named = self.keep_templates(mc, &exports, &mut hidden);
-        ragwort_vm_core::module::set_interface(mc, module, Interface { exports, locals, forwards, hidden, named })?;
+        Modules(mc).set_interface(module, Interface { exports, locals, forwards, hidden, named })?;
         Ok(module)
     }
 }

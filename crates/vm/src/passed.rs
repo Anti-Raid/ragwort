@@ -22,7 +22,7 @@ use ragwort_types::pair::{Pair, Pairs};
 use crate::Fault;
 use crate::frame::ARGS;
 use crate::machine::{Outer, Then};
-use crate::run::MAX_ARGS;
+use crate::frame::MAX_ARGS;
 
 /// Values held in stack slots, followed by the elements of the list `rest`.
 #[derive(Clone, Copy)]

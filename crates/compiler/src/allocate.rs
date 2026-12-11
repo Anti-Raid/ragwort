@@ -67,100 +67,114 @@ impl Places<'_> {
     }
 }
 
-/// Allocates registers and spill slots for the values of `function`. `link` is the register of the frame's link, which follows the parameters.
-pub(crate) fn allocate<'t>(arena: &'t Arena, function: &Function<'_, '_>, link: u8) -> Places<'t> {
-    let source = function.source;
-    let values = source.values as usize;
-    let mut fixed = arena.vec_of(None, values);
-    fixed[source.this.0 as usize] = Some(CLOSURE);
-    if function.unpacked.is_empty() {
-        source.params.iter().chain(&source.rest).zip(ARGS..).for_each(|(param, register)| fixed[param.0 as usize] = Some(register));
-    } else {
-        // The last argument register holds the surplus arguments as a list. The rest parameter is what remains of that list after the function unpacks its surplus parameters.
-        let keep = usize::from(MAX_PARAMS - 1);
-        source.params[..keep].iter().zip(ARGS..).for_each(|(param, register)| fixed[param.0 as usize] = Some(register));
-        source.rest.iter().for_each(|rest| fixed[rest.0 as usize] = Some(ARGS + MAX_PARAMS - 1));
-    }
-    let live = liveness(arena, function);
-    let pinned: AVec<'_, bool> = fixed.iter().map(Option::is_some).collect_in(arena);
-    let colours = colour(arena, function, &live, &pinned);
+impl<'t> Places<'t> {
+    /// Allocates registers and spill slots for the values of `function`. `link` is the register of the frame's link, which follows the parameters.
+    pub(crate) fn allocate(arena: &'t Arena, function: &Function<'_, '_>, link: u8) -> Places<'t> {
+        let source = function.source;
+        let values = source.values as usize;
+        let mut fixed = arena.vec_of(None, values);
+        fixed[source.this.0 as usize] = Some(CLOSURE);
+        if function.unpacked.is_empty() {
+            source.params.iter().chain(&source.rest).zip(ARGS..).for_each(|(param, register)| fixed[param.0 as usize] = Some(register));
+        } else {
+            // The last argument register holds the surplus arguments as a list. The rest parameter is what remains of that list after the function unpacks its surplus parameters.
+            let keep = usize::from(MAX_PARAMS - 1);
+            source.params[..keep].iter().zip(ARGS..).for_each(|(param, register)| fixed[param.0 as usize] = Some(register));
+            source.rest.iter().for_each(|rest| fixed[rest.0 as usize] = Some(ARGS + MAX_PARAMS - 1));
+        }
+        let live = Live::of(arena, function);
+        let pinned: AVec<'_, bool> = fixed.iter().map(Option::is_some).collect_in(arena);
+        let colours = Colours::of(arena, function, &live, &pinned);
 
-    let own = LIMIT.saturating_sub(link + 1);
-    let (spill, first) = if colours.count > u32::from(own) {
-        (Some(link + 1), link + 2)
-    } else {
-        (None, link + 1)
-    };
-    let own = u32::from(LIMIT.saturating_sub(first));
-    let locs = fixed
-        .iter()
-        .zip(&colours.of)
-        .map(|(&register, &colour)| match (register, colour) {
-            (Some(register), _) => Some(Loc::Reg(register)),
-            (None, Some(colour)) if colour < own => Some(Loc::Reg(first + colour as u8)),
-            (None, Some(colour)) => Some(Loc::Slot(colour - own)),
-            (None, None) => None,
-        })
-        .collect_in(arena);
-    let mut starts = arena.vec_of(0, function.blocks.len());
-    let mut total = 0;
-    for (index, block) in function.blocks.iter().enumerate() {
-        starts[index] = total;
-        total += block.insts.len();
+        let own = LIMIT.saturating_sub(link + 1);
+        let (spill, first) = if colours.count > u32::from(own) {
+            (Some(link + 1), link + 2)
+        } else {
+            (None, link + 1)
+        };
+        let own = u32::from(LIMIT.saturating_sub(first));
+        let locs = fixed
+            .iter()
+            .zip(&colours.of)
+            .map(|(&register, &colour)| match (register, colour) {
+                (Some(register), _) => Some(Loc::Reg(register)),
+                (None, Some(colour)) if colour < own => Some(Loc::Reg(first + colour as u8)),
+                (None, Some(colour)) => Some(Loc::Slot(colour - own)),
+                (None, None) => None,
+            })
+            .collect_in(arena);
+        let mut starts = arena.vec_of(0, function.blocks.len());
+        let mut total = 0;
+        for (index, block) in function.blocks.iter().enumerate() {
+            starts[index] = total;
+            total += block.insts.len();
+        }
+        let mut aiming = Aiming {
+            function,
+            locs,
+            first,
+            aims: arena.vec_of(None, values),
+            at: arena.vec_of(0, live.words),
+            seen: arena.vec(),
+            highs: arena.vec(),
+            after: arena.vec(),
+            bases: arena.vec_of(first, total),
+        };
+        for &index in function.order.iter() {
+            aiming.block(index, &live, starts[index]);
+        }
+        let Aiming { locs, bases, .. } = aiming;
+        Places { locs, spill, slots: colours.count.saturating_sub(own), first, bases, starts }
     }
-    let mut aiming = Aiming {
-        function,
-        locs,
-        first,
-        aims: arena.vec_of(None, values),
-        at: arena.vec_of(0, live.words),
-        seen: arena.vec(),
-        highs: arena.vec(),
-        after: arena.vec(),
-        bases: arena.vec_of(first, total),
-    };
-    for &index in function.order.iter() {
-        aiming.block(index, &live, starts[index]);
-    }
-    let Aiming { locs, bases, .. } = aiming;
-    Places { locs, spill, slots: colours.count.saturating_sub(own), first, bases, starts }
 }
 
-fn has(set: &[u64], value: Val) -> bool {
-    set[value.0 as usize / 64] & (1 << (value.0 % 64)) != 0
-}
+/// Bitsets of values: one bit per value, in words of 64.
+impl Val {
+    /// Returns whether the value is in `set`.
+    fn is_in(self, set: &[u64]) -> bool {
+        set[self.0 as usize / 64] & (1 << (self.0 % 64)) != 0
+    }
 
-/// Inserts value `value` into bitset `set`, returning `true` if `value` was not previously present.
-fn add(set: &mut [u64], value: Val) -> bool {
-    let (word, bit) = (&mut set[value.0 as usize / 64], 1 << (value.0 % 64));
-    let new = *word & bit == 0;
-    *word |= bit;
-    new
-}
+    /// Inserts the value into `set`, returning `true` if it was not there before.
+    fn add_to(self, set: &mut [u64]) -> bool {
+        let (word, bit) = (&mut set[self.0 as usize / 64], 1 << (self.0 % 64));
+        let new = *word & bit == 0;
+        *word |= bit;
+        new
+    }
 
-fn remove(set: &mut [u64], value: Val) {
-    set[value.0 as usize / 64] &= !(1 << (value.0 % 64));
+    /// Removes the value from `set`.
+    fn remove_from(self, set: &mut [u64]) {
+        set[self.0 as usize / 64] &= !(1 << (self.0 % 64));
+    }
 }
 
 /// A bitset representing a set of physical registers within the register window (`WINDOW`).
-type Regs = [u64; WINDOW / 64];
+#[derive(Clone, Copy)]
+struct Regs([u64; WINDOW / 64]);
 
-fn has_reg(regs: &Regs, register: u8) -> bool {
-    regs[usize::from(register) / 64] & (1 << (register % 64)) != 0
-}
+impl Regs {
+    /// The set without registers.
+    const EMPTY: Regs = Regs([0; WINDOW / 64]);
 
-fn set_reg(regs: &mut Regs, register: u8, to: bool) {
-    let (word, bit) = (&mut regs[usize::from(register) / 64], 1 << (register % 64));
-    *word = if to {
-        *word | bit
-    } else {
-        *word & !bit
-    };
-}
+    fn has(&self, register: u8) -> bool {
+        self.0[usize::from(register) / 64] & (1 << (register % 64)) != 0
+    }
 
-fn highest(regs: &Regs) -> Option<u8> {
-    let i = regs.iter().rposition(|&word| word != 0)?;
-    Some((i * 64 + 63 - regs[i].leading_zeros() as usize) as u8)
+    fn set(&mut self, register: u8, to: bool) {
+        let (word, bit) = (&mut self.0[usize::from(register) / 64], 1 << (register % 64));
+        *word = if to {
+            *word | bit
+        } else {
+            *word & !bit
+        };
+    }
+
+    /// Returns the highest register in the set, if any.
+    fn highest(&self) -> Option<u8> {
+        let i = self.0.iter().rposition(|&word| word != 0)?;
+        Some((i * 64 + 63 - self.0[i].leading_zeros() as usize) as u8)
+    }
 }
 
 /// Live-out variable analysis results: contains the set of SSA values live exiting each basic block
@@ -183,71 +197,73 @@ impl Live<'_> {
 /// Sentinel value representing an unassigned block index, or indicating that a value is defined at function entry.
 const NOWHERE: u32 = u32::MAX;
 
-/// Computes live-out value sets for each basic block by traversing backwards from each use site
-/// to its definition block. This sparse backward traversal avoids the memory overhead of a full dense block-by-value matrix.
-fn liveness<'t>(arena: &'t Arena, function: &Function<'_, '_>) -> Live<'t> {
-    let source = function.source;
-    let (count, values) = (function.blocks.len(), source.values as usize);
-    let mut preds = arena.vec_of(arena.vec(), count);
-    for (index, block) in source.blocks.iter().enumerate() {
-        for to in block.end.successors() {
-            preds[to.0 as usize].push(index);
-        }
-        // A raise in the body of a guard goes on at its handler. So every block of the body counts as a predecessor of the handler.
-        // The values that the handler reads then stay live, in their places, across the whole body. The dominators do not change,
-        // as the block that starts the guard dominates the body.
-        if let Some(handler) = source.handler_of(index) {
-            preds[handler.0 as usize].push(index);
-        }
-    }
-    let mut home = arena.vec_of(NOWHERE, values);
-    for (index, block) in function.blocks.iter().enumerate() {
-        source.blocks[index].params.iter().for_each(|param| home[param.0 as usize] = index as u32);
-        block.insts.iter().flat_map(|inst| inst.defs).for_each(|def| home[def.0 as usize] = index as u32);
-    }
-    // Identifies upwards-exposed values: values used in a block before being defined in that block.
-    let mut exposed = arena.vec();
-    for (index, block) in function.blocks.iter().enumerate() {
-        for value in block.insts.iter().flat_map(Inst::reads).chain(block.end.reads()) {
-            if home[value.0 as usize] != index as u32 {
-                exposed.push((value.0, index as u32));
+impl<'t> Live<'t> {
+    /// Computes live-out value sets for each basic block by traversing backwards from each use site
+    /// to its definition block. This sparse backward traversal avoids the memory overhead of a full dense block-by-value matrix.
+    fn of(arena: &'t Arena, function: &Function<'_, '_>) -> Live<'t> {
+        let source = function.source;
+        let (count, values) = (function.blocks.len(), source.values as usize);
+        let mut preds = arena.vec_of(arena.vec(), count);
+        for (index, block) in source.blocks.iter().enumerate() {
+            for to in block.end.successors() {
+                preds[to.0 as usize].push(index);
+            }
+            // A raise in the body of a guard goes on at its handler. So every block of the body counts as a predecessor of the handler.
+            // The values that the handler reads then stay live, in their places, across the whole body. The dominators do not change,
+            // as the block that starts the guard dominates the body.
+            if let Some(handler) = source.handler_of(index) {
+                preds[handler.0 as usize].push(index);
             }
         }
-    }
-    exposed.sort_unstable();
-    // Tracks the most recent SSA value processed for each block's live-in and live-out sets to avoid redundant visits.
-    let (mut into, mut out) = (arena.vec_of(NOWHERE, count), arena.vec_of(NOWHERE, count));
-    let (mut found, mut stack) = (arena.vec(), arena.vec());
-    for &(value, block) in exposed.iter() {
-        if into[block as usize] == value {
-            continue;
+        let mut home = arena.vec_of(NOWHERE, values);
+        for (index, block) in function.blocks.iter().enumerate() {
+            source.blocks[index].params.iter().for_each(|param| home[param.0 as usize] = index as u32);
+            block.insts.iter().flat_map(|inst| inst.defs).for_each(|def| home[def.0 as usize] = index as u32);
         }
-        into[block as usize] = value;
-        stack.push(block as usize);
-        while let Some(current) = stack.pop() {
-            for &pred in &preds[current] {
-                if out[pred] != value {
-                    out[pred] = value;
-                    found.push((pred, Val(value)));
-                }
-                if home[value as usize] != pred as u32 && into[pred] != value {
-                    into[pred] = value;
-                    stack.push(pred);
+        // Identifies upwards-exposed values: values used in a block before being defined in that block.
+        let mut exposed = arena.vec();
+        for (index, block) in function.blocks.iter().enumerate() {
+            for value in block.insts.iter().flat_map(Inst::reads).chain(block.end.reads()) {
+                if home[value.0 as usize] != index as u32 {
+                    exposed.push((value.0, index as u32));
                 }
             }
         }
+        exposed.sort_unstable();
+        // Tracks the most recent SSA value processed for each block's live-in and live-out sets to avoid redundant visits.
+        let (mut into, mut out) = (arena.vec_of(NOWHERE, count), arena.vec_of(NOWHERE, count));
+        let (mut found, mut stack) = (arena.vec(), arena.vec());
+        for &(value, block) in exposed.iter() {
+            if into[block as usize] == value {
+                continue;
+            }
+            into[block as usize] = value;
+            stack.push(block as usize);
+            while let Some(current) = stack.pop() {
+                for &pred in &preds[current] {
+                    if out[pred] != value {
+                        out[pred] = value;
+                        found.push((pred, Val(value)));
+                    }
+                    if home[value as usize] != pred as u32 && into[pred] != value {
+                        into[pred] = value;
+                        stack.push(pred);
+                    }
+                }
+            }
+        }
+        // Groups live-out values by basic block, sorted by SSA value index to build compact contiguous slices.
+        let mut starts = arena.vec_of(0, count + 1);
+        found.iter().for_each(|&(block, _)| starts[block + 1] += 1);
+        (0..count).for_each(|block| starts[block + 1] += starts[block]);
+        let mut next = starts.clone();
+        let mut outs = arena.vec_of(Val(0), found.len());
+        for &(block, value) in found.iter() {
+            outs[next[block]] = value;
+            next[block] += 1;
+        }
+        Live { preds, starts, outs, words: values.div_ceil(64).max(1) }
     }
-    // Groups live-out values by basic block, sorted by SSA value index to build compact contiguous slices.
-    let mut starts = arena.vec_of(0, count + 1);
-    found.iter().for_each(|&(block, _)| starts[block + 1] += 1);
-    (0..count).for_each(|block| starts[block + 1] += starts[block]);
-    let mut next = starts.clone();
-    let mut outs = arena.vec_of(Val(0), found.len());
-    for &(block, value) in found.iter() {
-        outs[next[block]] = value;
-        next[block] += 1;
-    }
-    Live { preds, starts, outs, words: values.div_ceil(64).max(1) }
 }
 
 /// Register allocation colors (virtual register indices) assigned to SSA values, along with the total color count.
@@ -256,88 +272,90 @@ struct Colours<'t> {
     count: u32,
 }
 
-/// Performs register coloring on all unpinned SSA values in dominator tree order, allocating values defined
-/// at function entry first.
-fn colour<'t>(arena: &'t Arena, function: &Function<'_, '_>, live: &Live<'_>, pinned: &[bool]) -> Colours<'t> {
-    let source = function.source;
-    let count = function.blocks.len();
-    let mut children = arena.vec_of(arena.vec(), count);
-    if count > 1 {
-        let idom = l5::dominators(&source.blocks, &live.preds).expect("lowering reaches every block");
-        for block in 1..count {
-            children[idom[block]].push(block);
+impl<'t> Colours<'t> {
+    /// Performs register coloring on all unpinned SSA values in dominator tree order, allocating values defined
+    /// at function entry first.
+    fn of(arena: &'t Arena, function: &Function<'_, '_>, live: &Live<'_>, pinned: &[bool]) -> Colours<'t> {
+        let source = function.source;
+        let count = function.blocks.len();
+        let mut children = arena.vec_of(arena.vec(), count);
+        if count > 1 {
+            let idom = l5::Flow::dominators(&source.blocks, &live.preds).expect("lowering reaches every block");
+            for block in 1..count {
+                children[idom[block]].push(block);
+            }
         }
-    }
-    let colours = Colours { of: arena.vec_of(None, source.values as usize), count: 0 };
-    let mut colouring = Colouring { colours, taken: arena.vec(), pinned, uses: &function.uses };
-    // Bitset of values currently live during backward block scanning, accompanied by an undo log of visited values.
-    let (mut at, mut seen) = (arena.vec_of(0, live.words), arena.vec());
-    // Records values whose live ranges terminate at instruction `i`, indexed via `dying[spans[i].0..spans[i].1]`.
-    let (mut dying, mut spans) = (arena.vec(), arena.vec());
-    let mut stack = ragwort_alloc::vec_in![arena; 0];
-    while let Some(index) = stack.pop() {
-        stack.extend(children[index].iter().rev().copied());
-        let block = &function.blocks[index];
-        seen.clear();
-        for &value in live.outs(index) {
-            add(&mut at, value);
-            seen.push(value);
-        }
-        dying.clear();
-        for value in block.end.reads() {
-            if add(&mut at, value) {
+        let colours = Colours { of: arena.vec_of(None, source.values as usize), count: 0 };
+        let mut colouring = Colouring { colours, taken: arena.vec(), pinned, uses: &function.uses };
+        // Bitset of values currently live during backward block scanning, accompanied by an undo log of visited values.
+        let (mut at, mut seen) = (arena.vec_of(0, live.words), arena.vec());
+        // Records values whose live ranges terminate at instruction `i`, indexed via `dying[spans[i].0..spans[i].1]`.
+        let (mut dying, mut spans) = (arena.vec(), arena.vec());
+        let mut stack = ragwort_alloc::vec_in![arena; 0];
+        while let Some(index) = stack.pop() {
+            stack.extend(children[index].iter().rev().copied());
+            let block = &function.blocks[index];
+            seen.clear();
+            for &value in live.outs(index) {
+                value.add_to(&mut at);
                 seen.push(value);
             }
-        }
-        spans.clear();
-        spans.resize(block.insts.len(), (0, 0));
-        for (i, inst) in block.insts.iter().enumerate().rev() {
-            let start = dying.len();
-            for value in inst.reads() {
-                if !has(&at, value) && !dying[start..].contains(&value) {
-                    dying.push(value);
-                }
-            }
-            spans[i] = (start, dying.len());
-            for &def in inst.defs {
-                remove(&mut at, def);
-            }
-            for value in inst.reads() {
-                if add(&mut at, value) {
+            dying.clear();
+            for value in block.end.reads() {
+                if value.add_to(&mut at) {
                     seen.push(value);
                 }
             }
-        }
-        // Marks the colours of the values that are live on entry to the block as taken, then assigns colours to the block's parameters.
-        colouring.taken.clear();
-        colouring.taken.resize(colouring.colours.count as usize, false);
-        for &value in seen.iter() {
-            if has(&at, value)
-                && let Some(colour) = colouring.colours.of[value.0 as usize]
-            {
-                colouring.taken[colour as usize] = true;
+            spans.clear();
+            spans.resize(block.insts.len(), (0, 0));
+            for (i, inst) in block.insts.iter().enumerate().rev() {
+                let start = dying.len();
+                for value in inst.reads() {
+                    if !value.is_in(&at) && !dying[start..].contains(&value) {
+                        dying.push(value);
+                    }
+                }
+                spans[i] = (start, dying.len());
+                for &def in inst.defs {
+                    def.remove_from(&mut at);
+                }
+                for value in inst.reads() {
+                    if value.add_to(&mut at) {
+                        seen.push(value);
+                    }
+                }
             }
-            remove(&mut at, value);
-        }
-        if index == 0 {
-            function.unpacked.iter().for_each(|&value| colouring.take(value));
-        }
-        for (position, &param) in source.blocks[index].params.iter().enumerate() {
-            let passed = colouring.passed(function, &live.preds[index], index, position);
-            colouring.take_preferring(param, passed);
-        }
-        for (inst, &(start, end)) in block.insts.iter().zip(&spans) {
-            // The closure object's destination register is defined prior to capturing environment values.
-            if let Kind::Closures(_) = inst.kind {
-                inst.defs.iter().for_each(|&def| colouring.take(def));
-                dying[start..end].iter().for_each(|&value| colouring.free(value));
-            } else {
-                dying[start..end].iter().for_each(|&value| colouring.free(value));
-                inst.defs.iter().for_each(|&def| colouring.take(def));
+            // Marks the colours of the values that are live on entry to the block as taken, then assigns colours to the block's parameters.
+            colouring.taken.clear();
+            colouring.taken.resize(colouring.colours.count as usize, false);
+            for &value in seen.iter() {
+                if value.is_in(&at)
+                    && let Some(colour) = colouring.colours.of[value.0 as usize]
+                {
+                    colouring.taken[colour as usize] = true;
+                }
+                value.remove_from(&mut at);
+            }
+            if index == 0 {
+                function.unpacked.iter().for_each(|&value| colouring.take(value));
+            }
+            for (position, &param) in source.blocks[index].params.iter().enumerate() {
+                let passed = colouring.passed(function, &live.preds[index], index, position);
+                colouring.take_preferring(param, passed);
+            }
+            for (inst, &(start, end)) in block.insts.iter().zip(&spans) {
+                // The closure object's destination register is defined prior to capturing environment values.
+                if let Kind::Closures(_) = inst.kind {
+                    inst.defs.iter().for_each(|&def| colouring.take(def));
+                    dying[start..end].iter().for_each(|&value| colouring.free(value));
+                } else {
+                    dying[start..end].iter().for_each(|&value| colouring.free(value));
+                    inst.defs.iter().for_each(|&def| colouring.take(def));
+                }
             }
         }
+        colouring.colours
     }
-    colouring.colours
 }
 
 /// State for greedy register coloring: maintains assigned colors and tracks which colors are currently occupied.
@@ -430,15 +448,15 @@ impl Aiming<'_, '_, '_> {
         let count = block.insts.len();
         // Computes the set of active registers following each instruction, identifying the highest live register
         // to establish the frame base for nested calls.
-        let mut taken = [0; WINDOW / 64];
+        let mut taken = Regs::EMPTY;
         self.seen.clear();
         for &value in live.outs(index) {
-            add(&mut self.at, value);
+            value.add_to(&mut self.at);
             self.seen.push(value);
             self.mark(&mut taken, value, true);
         }
         for value in block.end.reads() {
-            if add(&mut self.at, value) {
+            if value.add_to(&mut self.at) {
                 self.seen.push(value);
                 self.mark(&mut taken, value, true);
             }
@@ -451,13 +469,13 @@ impl Aiming<'_, '_, '_> {
         for (i, inst) in block.insts.iter().enumerate().rev() {
             self.after[i] = taken;
             for &def in inst.defs {
-                remove(&mut self.at, def);
+                def.remove_from(&mut self.at);
                 self.mark(&mut taken, def, false);
             }
-            self.highs[i] = highest(&taken);
+            self.highs[i] = taken.highest();
             self.aim_args(index, i, inst);
             for value in inst.reads() {
-                if add(&mut self.at, value) {
+                if value.add_to(&mut self.at) {
                     self.seen.push(value);
                     self.mark(&mut taken, value, true);
                 }
@@ -465,7 +483,7 @@ impl Aiming<'_, '_, '_> {
         }
         for i in 0..self.seen.len() {
             let value = self.seen[i];
-            remove(&mut self.at, value);
+            value.remove_from(&mut self.at);
         }
         for (j, inst) in block.insts.iter().enumerate() {
             if let &[def] = inst.defs
@@ -479,7 +497,7 @@ impl Aiming<'_, '_, '_> {
 
     fn mark(&self, taken: &mut Regs, value: Val, to: bool) {
         if let Some(Loc::Reg(register)) = self.locs[value.0 as usize] {
-            set_reg(taken, register, to);
+            taken.set(register, to);
         }
     }
 
@@ -547,11 +565,11 @@ impl Aiming<'_, '_, '_> {
             return;
         }
         let target = target as u8;
-        if self.locs[value.0 as usize] == Some(Loc::Reg(target)) || self.after[j..at].iter().any(|regs| has_reg(regs, target)) {
+        if self.locs[value.0 as usize] == Some(Loc::Reg(target)) || self.after[j..at].iter().any(|regs| regs.has(target)) {
             return;
         }
         self.locs[value.0 as usize] = Some(Loc::Reg(target));
-        self.after[j..at].iter_mut().for_each(|regs| set_reg(regs, target, true));
+        self.after[j..at].iter_mut().for_each(|regs| regs.set(target, true));
         self.highs[j + 1..at].iter_mut().for_each(|high| *high = Some(high.map_or(target, |current| current.max(target))));
     }
 }

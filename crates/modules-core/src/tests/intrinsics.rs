@@ -1,5 +1,5 @@
 use ragwort_front::Callable;
-use ragwort_front::libraries::BuildError;
+use ragwort_front::bundle::BundleError;
 use ragwort_vm::{Group, Groups, HostArgs, Operands, Reply};
 
 use super::*;
@@ -131,10 +131,10 @@ type CalcOnly = ragwort_vm::Standard<ragwort_vm::intrinsics!(Calc)>;
 type CalcAndOther = ragwort_vm::Standard<ragwort_vm::intrinsics!(Calc, Other)>;
 
 /// A library whose procedures call the operations of `calc`.
-static CALC: Library = Library {
+static CALC: PrebuiltModule = PrebuiltModule {
     name: "lib/calc",
     implicit: &[],
-    files: &[LibraryFile::scheme(
+    files: &[ModuleFile::scheme(
         "calc.rg",
         "(provide twice call-with raise-it wait wait1 wait3 doubled yield0 yield1 yield3 yield1-then each then)
          (define (each f n) (rg/intr calc-each f n))
@@ -157,36 +157,35 @@ static CALC: Library = Library {
 };
 
 /// The libraries of the tests, built for machines with the groups `groups`.
-fn calc_libraries(groups: Groups) -> Result<Libraries, BuildError<crate::Located>> {
+fn calc_libraries(groups: Groups) -> Result<Bundle, BundleError<crate::Located>> {
     let libraries = [
         &CALC,
-        scheme::library("scheme/number"),
-        scheme::library("scheme/list"),
-        scheme::library("scheme/coro"),
-        scheme::library("scheme/error"),
-        scheme::library("scheme/core"),
-        scheme::library("scheme/vector"),
-        scheme::library("scheme/dynamic-wind"),
-        scheme::library("scheme/cont"),
+        scheme::module("scheme/number"),
+        scheme::module("scheme/list"),
+        scheme::module("scheme/coro"),
+        scheme::module("scheme/error"),
+        scheme::module("scheme/core"),
+        scheme::module("scheme/vector"),
+        scheme::module("scheme/dynamic-wind"),
+        scheme::module("scheme/cont"),
     ];
-    Libraries::build_with(&SchemeLoader, &libraries, 64 << 20, groups, ragwort_vm::Runs::boxed)
+    Bundle::build_with(&SchemeLoader, &libraries, 64 << 20, groups, ragwort_vm::MachineRunner::boxed)
 }
 
-/// What a program ended with: the written form of its value, a raised value, or a wait for the host.
+/// What a program ended with: the written form of its value, or a raised value.
 #[derive(Debug, PartialEq, Eq)]
 enum Ended {
     Done(String),
     Raised(String),
-    Waiting,
 }
 
 /// Compiles `text` as a module and runs it in a machine with the groups `B`. Its code names the operations of `calc` too.
-fn run_calc<B: ragwort_vm::Intrinsics>(libraries: &Libraries, text: &str) -> Ended {
+fn run_calc<B: ragwort_vm::Intrinsics>(libraries: &Bundle, text: &str) -> Ended {
     run_calc_in::<B>(libraries, text, ragwort_printer_scheme::Mode::Write)
 }
 
 /// Works like [`run_calc`], and writes or displays the value that the program ended with, as `mode` says.
-fn run_calc_in<B: ragwort_vm::Intrinsics>(libraries: &Libraries, text: &str, mode: ragwort_printer_scheme::Mode) -> Ended {
+fn run_calc_in<B: ragwort_vm::Intrinsics>(libraries: &Bundle, text: &str, mode: ragwort_printer_scheme::Mode) -> Ended {
     let mut arena = started(libraries);
     arena.mutate(|mc| {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
@@ -204,7 +203,7 @@ fn run_calc_in<B: ragwort_vm::Intrinsics>(libraries: &Libraries, text: &str, mod
                     Outcome::Paused => {}
                     Outcome::Done(value) => break Ended::Done(ragwort_printer_scheme::to_string(mc, value, mode, usize::MAX).unwrap()),
                     Outcome::Raised(raised) => break Ended::Raised(ragwort_printer_scheme::to_string(mc, raised, mode, usize::MAX).unwrap()),
-                    Outcome::Yielded(_) => break Ended::Waiting,
+                    Outcome::Yielded(_) => panic!("the machine's first task yielded"),
                 }
             };
         }
@@ -223,7 +222,8 @@ fn a_library_calls_the_operations_of_its_groups() {
                 (list doubled (twice 5) (call-with (lambda (x) (+ x 1)) 41) (rg/intr calc-twice 4))";
     assert_eq!(run_calc::<CalcOnly>(&libraries, text), Ended::Done("(42 10 42 8)".into()));
     assert_eq!(run_calc::<CalcOnly>(&libraries, "(require lib/calc) (raise-it 'oops)"), Ended::Raised("oops".into()));
-    assert_eq!(run_calc::<CalcOnly>(&libraries, "(require lib/calc) (wait)"), Ended::Waiting);
+    // A program's top level runs in the machine's first task, where nothing waits for the host.
+    assert_eq!(run_calc::<CalcOnly>(&libraries, "(require lib/calc) (wait)"), Ended::Raised("#<error calc-wait: yield outside a coroutine>".into()));
     // A machine with more groups after `calc` runs the same images.
     assert_eq!(run_calc::<CalcAndOther>(&libraries, "(require lib/calc) (twice 7)"), Ended::Done("14".into()));
 }
@@ -271,10 +271,6 @@ enum Host {
     Call(usize),
     /// Resumes the coroutine with the empty list as its one value.
     ResumeNull(usize),
-    /// Resumes the machine's first task, which waits for the host, with fixnums.
-    Answer(&'static [i64]),
-    /// Raises a fixnum in the machine's first task, where it waits for the host.
-    Fail(i64),
     Fuel(u64),
     /// Ends the tasks of a run that ran out of fuel or was cancelled, with this much fuel.
     Unwind(u64),
@@ -371,11 +367,6 @@ fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host, harness
         Host::Kill(index, fuel) => machine.kill_coroutine(mc, element(mc, index), fuel),
         Host::Call(index) => machine.restart(mc, element(mc, index), &[]).and_then(|()| machine.run(mc)),
         Host::ResumeNull(index) => machine.resume_coroutine(mc, element(mc, index), &[Value::NULL]),
-        Host::Answer(args) => {
-            let args: Vec<Value<'gc>> = args.iter().map(|&number| fix(number)).collect();
-            machine.resume(mc, &args)
-        }
-        Host::Fail(raised) => machine.raise(mc, fix(raised)),
         Host::Unwind(fuel) => machine.unwind(mc, fuel),
         Host::Fuel(fuel) => {
             machine.set_fuel(fuel);
@@ -612,12 +603,14 @@ fn a_call_that_waits_for_the_host_is_answered() {
                 (list (make-coroutine (lambda () (let* ([first (co/resume inner)] [second (co/resume inner)]) (list first second)))))";
     let steps = [Resume(0, &[]), Resume(0, &[1]), Raise(0, 2)];
     assert_eq!(hosted(text, &steps, true), ["yielded ()", "yielded ()", "done (((inner 1) (inner-caught 2)))"]);
-    // A call in tail position, and a call below more frames than a parked task keeps on its stack. The machine's first task waits
-    // too: the machine then takes no coroutine until the host has answered.
+    // A call in tail position, and a call below more frames than a parked task keeps on its stack. In a run of the machine's first
+    // task the call fails, at any depth: no coroutine that the host entered can wait. The machine goes on.
     let text = "(define (deep n) (if (= n 0) (wait) (car (list (deep (- n 1))))))
-                (list (make-coroutine (lambda () (wait))) (make-coroutine (lambda () (deep 300))) (lambda () (+ 1 (deep 300))) (lambda () (wait)))";
-    let steps = [Resume(0, &[]), Resume(0, &[3]), Resume(1, &[]), Resume(1, &[4]), Resume(1, &[]), Call(2), Resume(0, &[]), Answer(&[5]), Call(3), Fail(6), Call(2), Fail(7)];
-    let seen = ["yielded ()", "done (3)", "yielded ()", "done (4)", "fault NotPending", "yielded ()", "fault NotPending", "done (6)", "yielded ()", "raised 6", "yielded ()", "raised 7"];
+                (list (make-coroutine (lambda () (wait))) (make-coroutine (lambda () (deep 300)))
+                      (lambda () (guard (e (#t (error-object-kind e))) (+ 1 (deep 300)))) (lambda () (wait)))";
+    let steps = [Resume(0, &[]), Resume(0, &[3]), Resume(1, &[]), Resume(1, &[4]), Resume(1, &[]), Call(2), Call(3), Call(2)];
+    let failed = "raised #<error calc-wait: yield outside a coroutine>";
+    let seen = ["yielded ()", "done (3)", "yielded ()", "done (4)", "fault NotPending", "done (no-coroutine)", failed, "done (no-coroutine)"];
     assert_eq!(hosted(text, &steps, true), seen);
 }
 
@@ -711,12 +704,10 @@ fn coroutines_that_wait_in_a_chain_keep_little_memory() {
 #[test]
 fn the_machine_tells_a_yield_of_a_host_function_from_a_coroutines_own() {
     use Host::*;
-    let text = "(list (make-coroutine (lambda () (wait) (co/yield) (yield0) (co/resume (make-coroutine (lambda () (wait1 'inner)))) 'end))
-                      (lambda () (wait))
-                      (lambda () (co/yield)))";
-    let steps = [Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked, Call(1), Asked, Answer(&[]), Call(2), Asked];
+    let text = "(list (make-coroutine (lambda () (wait) (co/yield) (yield0) (co/resume (make-coroutine (lambda () (wait1 'inner)))) 'end)))";
+    let steps = [Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked, Resume(0, &[]), Asked];
     let (asked, not) = ("host yielded: true", "host yielded: false");
-    let seen = ["yielded ()", asked, "yielded ()", not, "yielded ()", not, "yielded (inner)", asked, "done (end)", not, "yielded ()", asked, "done ()", "yielded ()", not];
+    let seen = ["yielded ()", asked, "yielded ()", not, "yielded ()", not, "yielded (inner)", asked, "done (end)", not];
     assert_eq!(hosted(text, &steps, true), seen);
 }
 
@@ -759,14 +750,15 @@ fn a_reply_goes_on_after_a_procedure_that_waits() {
                       (make-coroutine (lambda () (list 'after (then (lambda () 'v) 2))))
                       (make-coroutine (lambda () (list 'answer (then (lambda () 1) 4))))
                       (make-coroutine (lambda () (each (lambda (i) (wait)) 2)))
-                      (lambda () (then (lambda () 1) 4))
+                      (lambda () (guard (e (#t (error-object-kind e))) (then (lambda () 1) 4)))
                       (lambda () (then (lambda () (lambda () 1)) 5)))";
     // The procedure yields from a host function, and the host resumes it.
     let steps = [Resume(0, &[]), Resume(0, &[5]), Resume(0, &[6]), Resume(0, &[7])];
     assert_eq!(hosted(text, &steps, true), ["yielded (0)", "yielded (1)", "yielded (2)", "done (21)"]);
-    // The second operation yields, and it waits for the host. The answer is the value of the first call.
-    let steps = [Resume(1, &[]), Resume(1, &[9]), Resume(2, &[]), Resume(2, &[8]), Call(4), Fail(3)];
-    assert_eq!(hosted(text, &steps, true), ["yielded (v)", "done ((after 9))", "yielded ()", "done ((answer 8))", "yielded ()", "raised 3"]);
+    // The second operation yields, and it waits for the host. The answer is the value of the first call. In a run of the machine's
+    // first task the wait fails.
+    let steps = [Resume(1, &[]), Resume(1, &[9]), Resume(2, &[]), Resume(2, &[8]), Call(4)];
+    assert_eq!(hosted(text, &steps, true), ["yielded (v)", "done ((after 9))", "yielded ()", "done ((answer 8))", "done (no-coroutine)"]);
     // The procedure waits for the host in each call.
     let steps = [Resume(3, &[]), Resume(3, &[1]), Resume(3, &[2])];
     assert_eq!(hosted(text, &steps, true), ["yielded ()", "yielded ()", "done (3)"]);
@@ -959,7 +951,7 @@ fn a_run_ends_after_a_slice_and_a_cancel_stops_the_machine() {
 
 #[test]
 fn a_library_that_names_a_group_of_no_machine_does_not_build() {
-    let Err(BuildError::Load { library: "lib/calc", error }) = calc_libraries(Groups::NONE) else { panic!("built") };
+    let Err(BundleError::Load { module: "lib/calc", error }) = calc_libraries(Groups::NONE) else { panic!("built") };
     let crate::Error::Expand(error) = error.error else { panic!("not an expansion error: {error:?}") };
     assert_eq!(error.kind, ragwort_scheme::ExpandErrorKind::MissingGroup { group: "calc" });
 }

@@ -105,7 +105,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             let rewrite = rule(&mut Simplify::new(self.mc, callee, &known, &mut fuel));
             if let Some(rewrite) = rewrite
                 && rewrite.fits(&known)
-                && !remakes(&rewrite, &sources)
+                && !Source::remakes(&rewrite, &sources)
             {
                 self.rule_budget -= 1;
                 return Ok(self.rewritten(&rewrite, args, sources));
@@ -114,7 +114,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if self.passes.contains(Cp0Passes::FOLD)
             && traits.contains(Traits::FOLD)
             && let Some(values) = self.all_constants(&args)
-            && (traits.is_stable() || fixed(self.mc, &values))
+            && (traits.is_stable() || Self::fixed(self.mc, &values))
         {
             // Leave faulting or out-of-fuel calls to run at runtime.
             let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
@@ -136,7 +136,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             let source = match self.out[arg] {
                 Node::Quote(value) => Source::Constant(value),
                 // Do not unpack dynamic calls; reconstructing them later could observe different task state.
-                Node::Intrinsic(prim, parts) if prim.is_discardable() && !prim.is_dynamic() && let Some(callee) = callee_of(prim) => Source::Call(callee, self.out[parts].to_vec()),
+                Node::Intrinsic(prim, parts) if prim.is_discardable() && !prim.is_dynamic() && let Some(callee) = prim.callee() => Source::Call(callee, self.out[parts].to_vec()),
                 Node::Ref(var) => self.bound_source(var),
                 _ => Source::Plain,
             };
@@ -165,12 +165,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         match source {
             Source::Call(_, parts) => {
                 for &part in parts {
-                    constants.push(quoted(self.out[part]));
+                    constants.push(self.out[part].quoted());
                 }
             }
             Source::Bound(_, nodes) => {
                 for &node in nodes {
-                    constants.push(quoted(node));
+                    constants.push(node.quoted());
                 }
             }
             Source::Plain | Source::Constant(_) => {}
@@ -182,7 +182,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     fn all_constants(&self, args: &[Id<'d>]) -> Option<Vec<Value<'gc>>> {
         let mut values = Vec::with_capacity(args.len());
         for &arg in args {
-            values.push(quoted(self.out[arg])?);
+            values.push(self.out[arg].quoted()?);
         }
         Some(values)
     }
@@ -239,7 +239,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
             }
         }
-        let events = events(rewrite, &opened, &first_slot);
+        let events = Event::order(rewrite, &opened, &first_slot);
         for event in &events {
             if let Event::Slot(slot) = *event {
                 slots[slot].uses += 1;
@@ -255,7 +255,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         for slot in &mut slots[first_slot[arg]..first_slot[arg] + count] {
                             operands.push(self.use_slot(slot));
                         }
-                        self.make(prim_of(callee), operands)
+                        self.make(Prim::from(callee), operands)
                     }
                     Opened::No | Opened::Known(_) => self.use_slot(&mut slots[first_slot[arg]]),
                 },
@@ -274,7 +274,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         operands.push(built[operand]);
                     }
                     self.rule_depth += 1;
-                    let id = self.opt_intrinsic(prim_of(callee), operands);
+                    let id = self.opt_intrinsic(Prim::from(callee), operands);
                     self.rule_depth -= 1;
                     id
                 }
@@ -356,126 +356,109 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 }
 
-/// Records slot reads and calls in evaluation order for `rewrite`.
-fn events(rewrite: &Rewrite<'_>, opened: &[Opened<'_, '_>], first_slot: &[usize]) -> Vec<Event> {
-    let parts = rewrite.parts();
-    let mut events = Vec::new();
-    let mut todo = vec![(parts.len() - 1, false)];
-    while let Some((part, expanded)) = todo.pop() {
-        match parts[part] {
-            Part::Call { first, count, .. } => {
-                if expanded {
-                    events.push(Event::Call);
-                } else {
-                    todo.push((part, true));
-                    for &operand in rewrite.operands(first, count).iter().rev() {
-                        todo.push((operand, false));
+impl Event {
+    /// Records slot reads and calls in evaluation order for `rewrite`.
+    fn order(rewrite: &Rewrite<'_>, opened: &[Opened<'_, '_>], first_slot: &[usize]) -> Vec<Event> {
+        let parts = rewrite.parts();
+        let mut events = Vec::new();
+        let mut todo = vec![(parts.len() - 1, false)];
+        while let Some((part, expanded)) = todo.pop() {
+            match parts[part] {
+                Part::Call { first, count, .. } => {
+                    if expanded {
+                        events.push(Event::Call);
+                    } else {
+                        todo.push((part, true));
+                        for &operand in rewrite.operands(first, count).iter().rev() {
+                            todo.push((operand, false));
+                        }
                     }
                 }
-            }
-            Part::Arg(arg) => match opened[arg] {
-                Opened::Split(_, count) => {
-                    for slot in first_slot[arg]..first_slot[arg] + count {
-                        events.push(Event::Slot(slot));
+                Part::Arg(arg) => match opened[arg] {
+                    Opened::Split(_, count) => {
+                        for slot in first_slot[arg]..first_slot[arg] + count {
+                            events.push(Event::Slot(slot));
+                        }
+                        events.push(Event::Call);
                     }
-                    events.push(Event::Call);
+                    Opened::No | Opened::Known(_) => events.push(Event::Slot(first_slot[arg])),
+                },
+                Part::Part { arg, index } => {
+                    if let Opened::Split(..) = opened[arg] {
+                        events.push(Event::Slot(first_slot[arg] + index));
+                    }
                 }
-                Opened::No | Opened::Known(_) => events.push(Event::Slot(first_slot[arg])),
-            },
-            Part::Part { arg, index } => {
-                if let Opened::Split(..) = opened[arg] {
-                    events.push(Event::Slot(first_slot[arg] + index));
-                }
+                Part::Constant(_) => {}
             }
-            Part::Constant(_) => {}
         }
+        events
     }
-    events
 }
 
-/// Returns `true` if `rewrite` both unpacks a `Source::Call` argument and reuses the whole argument
-/// more than once (which would duplicate the call and break object identity).
-fn remakes(rewrite: &Rewrite<'_>, sources: &[Source<'_, '_>]) -> bool {
-    let mut opens = vec![false; sources.len()];
-    let mut wholes = vec![0usize; sources.len()];
-    for part in rewrite.parts() {
-        match *part {
-            Part::Part { arg, .. } => opens[arg] = true,
-            Part::Arg(arg) => wholes[arg] += 1,
-            Part::Constant(_) | Part::Call { .. } => {}
+impl Source<'_, '_> {
+    /// Returns `true` if `rewrite` both unpacks a `Source::Call` argument and reuses the whole argument
+    /// more than once (which would duplicate the call and break object identity).
+    fn remakes(rewrite: &Rewrite<'_>, sources: &[Source<'_, '_>]) -> bool {
+        let mut opens = vec![false; sources.len()];
+        let mut wholes = vec![0usize; sources.len()];
+        for part in rewrite.parts() {
+            match *part {
+                Part::Part { arg, .. } => opens[arg] = true,
+                Part::Arg(arg) => wholes[arg] += 1,
+                Part::Constant(_) | Part::Call { .. } => {}
+            }
         }
-    }
-    let mut remakes = false;
-    for (index, source) in sources.iter().enumerate() {
-        if let Source::Call(..) = source
-            && opens[index]
-            && wholes[index] > 1
-        {
-            remakes = true;
+        let mut remakes = false;
+        for (index, source) in sources.iter().enumerate() {
+            if let Source::Call(..) = source
+                && opens[index]
+                && wholes[index] > 1
+            {
+                remakes = true;
+            }
         }
-    }
-    remakes
-}
-
-/// Extracts a [`Callee`] if `prim` is a core or value intrinsic.
-fn callee_of(prim: Prim) -> Option<Callee> {
-    match prim {
-        Prim::Core(intrinsic) => Some(Callee::Core(intrinsic)),
-        Prim::Intrinsic(intrinsic) => Some(Callee::Intrinsic(intrinsic)),
-        Prim::Request(_) | Prim::Slot(..) => None,
+        remakes
     }
 }
 
-fn prim_of(callee: Callee) -> Prim {
-    match callee {
-        Callee::Core(intrinsic) => Prim::Core(intrinsic),
-        Callee::Intrinsic(intrinsic) => Prim::Intrinsic(intrinsic),
-    }
-}
 
-/// Returns the value of `node` if it is a constant.
-fn quoted<'gc>(node: Node<'_, 'gc>) -> Option<Value<'gc>> {
-    match node {
-        Node::Quote(value) => Some(value),
-        _ => None,
-    }
-}
-
-/// The most values that [`fixed`] looks at.
+/// The most values that [`Cp0::fixed`] looks at.
 const MAX_FIXED_PARTS: usize = 256;
 
-/// Returns whether nothing can change `values`, however deep. Such a value is a list or an immutable vector of such values,
-/// an immutable bytevector, or a value without parts.
-///
-/// The answer is `false` for a value with more than [`MAX_FIXED_PARTS`] parts.
-pub(super) fn fixed<'gc>(mc: &Mutation<'gc>, values: &[Value<'gc>]) -> bool {
-    let mut todo = values.to_vec();
-    let mut seen = 0;
-    while let Some(value) = todo.pop() {
-        seen += 1;
-        if seen > MAX_FIXED_PARTS {
-            return false;
-        }
-        match Kind::of(value) {
-            Kind::Number | Kind::String | Kind::Null | Kind::Symbol | Kind::Boolean | Kind::Keyword | Kind::Char | Kind::Void | Kind::Nil | Kind::None => {}
-            Kind::Pair => {
-                let Some(pair) = Pair::of(value) else { return false };
-                todo.extend([pair.head(mc), pair.tail(mc)]);
+impl<'gc> Cp0<'_, '_, '_, '_, 'gc> {
+    /// Returns whether nothing can change `values`, however deep. Such a value is a list or an immutable vector of such values,
+    /// an immutable bytevector, or a value without parts.
+    ///
+    /// The answer is `false` for a value with more than [`MAX_FIXED_PARTS`] parts.
+    pub(super) fn fixed(mc: &Mutation<'gc>, values: &[Value<'gc>]) -> bool {
+        let mut todo = values.to_vec();
+        let mut seen = 0;
+        while let Some(value) = todo.pop() {
+            seen += 1;
+            if seen > MAX_FIXED_PARTS {
+                return false;
             }
-            Kind::Vector => {
-                let Some(AnyVector::Immutable(vector)) = AnyVector::of(value) else { return false };
-                let vector = AnyVector::Immutable(vector);
-                for index in 0..vector.len(mc) {
-                    todo.extend(vector.get(mc, index));
+            match Kind::of(value) {
+                Kind::Number | Kind::String | Kind::Null | Kind::Symbol | Kind::Boolean | Kind::Keyword | Kind::Char | Kind::Void | Kind::Nil | Kind::None => {}
+                Kind::Pair => {
+                    let Some(pair) = Pair::of(value) else { return false };
+                    todo.extend([pair.head(mc), pair.tail(mc)]);
                 }
-            }
-            Kind::Bytevector => {
-                if AnyBytevector::of(value).is_none_or(|bytes| bytes.is_mutable() || bytes.is_external()) {
-                    return false;
+                Kind::Vector => {
+                    let Some(AnyVector::Immutable(vector)) = AnyVector::of(value) else { return false };
+                    let vector = AnyVector::Immutable(vector);
+                    for index in 0..vector.len(mc) {
+                        todo.extend(vector.get(mc, index));
+                    }
                 }
+                Kind::Bytevector => {
+                    if AnyBytevector::of(value).is_none_or(|bytes| bytes.is_mutable() || bytes.is_external()) {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
-            _ => return false,
         }
+        true
     }
-    true
 }

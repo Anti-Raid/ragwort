@@ -1,5 +1,5 @@
 use ragwort_front::module::NoModules;
-use ragwort_scheme::LIBRARIES;
+use ragwort_scheme::MODULES;
 use ragwort_types::external::{ExternalKind, ExternalRefs};
 use ragwort_types::gc::{self, Arena, Mutation};
 use ragwort_types::string::Strings;
@@ -9,6 +9,7 @@ use ragwort_vm::objects::Module;
 use ragwort_vm::{MIN_SEGMENT, Machine, Outcome};
 
 use crate::{Error, Number, Pair, Table, Value};
+use ragwort_vm::structs::Structs;
 
 /// Creates an arena whose root 0 holds the symbol table and whose root 1 holds a list of the modules of Scheme's libraries, which have run.
 fn arena() -> Arena {
@@ -17,7 +18,7 @@ fn arena() -> Arena {
         let symbols = Symbols::with_seed(mc, 1).unwrap();
         mc.set_root(0, symbols.value(mc));
         let mut libraries = gc::Value::NULL;
-        for (name, source) in LIBRARIES {
+        for (name, source) in MODULES {
             let session = SyntaxSession::named(mc, name, source).unwrap();
             let loaded = ragwort_scheme::load(mc, symbols, name, None, &[&session], &[], &mut NoModules).unwrap();
             for thunk in loaded.thunks {
@@ -59,7 +60,7 @@ fn kept(arena: &mut Arena, text: &str) -> Value {
     arena.mutate(|mc| Value::from_gc(mc, eval(mc, text)).unwrap())
 }
 
-fn show(arena: &mut Arena, value: &Value) -> std::string::String {
+fn show(arena: &mut Arena, value: &Value) -> String {
     arena.mutate(|mc| ragwort_printer_scheme::to_string(mc, value.to_gc(mc).unwrap(), ragwort_printer_scheme::Mode::Write, usize::MAX).unwrap())
 }
 
@@ -145,7 +146,7 @@ fn tables_structs_procedures_and_coroutines_have_handle_types() {
         let key = Symbols::of(mc.root(0)).unwrap().intern_str(&Strings::new(mc), "answer").unwrap().value(mc);
         assert_eq!(table.get(mc).unwrap().get(mc, key).unwrap().and_then(gc::Value::as_fixnum), Some(42));
         let Value::Struct(instance) = &instance else { panic!("a struct") };
-        let fields = ragwort_vm::structs::field(mc, instance.value(mc).unwrap(), 1).unwrap();
+        let fields = Structs(mc).field(instance.value(mc).unwrap(), 1).unwrap();
         assert_eq!(fields.as_fixnum(), Some(4));
         // A procedure that is kept can be called in a later step.
         let Value::Procedure(procedure) = &procedure else { panic!("a procedure") };
@@ -238,7 +239,7 @@ fn a_weak_handle_is_made_of_a_value_without_a_strong_one() {
         // A value of another kind gives no weak handle of this kind.
         assert!(Weak::<Table>::of(mc, pair).unwrap().is_none());
         let short = ragwort_types::string::from_str(&Strings::new(mc), "abc").unwrap().value();
-        (Weak::<Pair>::of(mc, pair).unwrap().unwrap(), crate::String::weak_of(mc, short).unwrap().unwrap())
+        (Weak::<Pair>::of(mc, pair).unwrap().unwrap(), crate::RagwortString::weak_of(mc, short).unwrap().unwrap())
     });
     assert_eq!(arena.handles(), 0);
     arena.set_evacuate_all(true);

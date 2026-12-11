@@ -6,7 +6,7 @@ use ragwort_types::pair::Pairs;
 
 use crate::coroutine::*;
 use crate::passed::Passed;
-use crate::prompts;
+use crate::prompts::Delimited;
 use crate::machine::{Outer, Step, Then};
 use crate::objects::{Task, TaskFields};
 use crate::{Fault, Outcome};
@@ -16,8 +16,8 @@ impl<'gc> Outer<'_, 'gc> {
     /// frames are parked or its continuation has been saved to its chain.
     pub(crate) fn resume_coroutine(&mut self, co: Value<'gc>, args: Passed<'gc>) -> Step<'gc> {
         let mc = self.mc();
-        let co = of(mc, co).ok_or(Fault::WrongType)?;
-        if state(mc, co) != PENDING {
+        let co = Coroutine::task_of(mc, co).ok_or(Fault::WrongType)?;
+        if Coroutine(co).state(mc) != PENDING {
             return Err(Fault::NotPending);
         }
         // The values are taken off this task's stack before the stack moves to the coroutine's.
@@ -39,8 +39,8 @@ impl<'gc> Outer<'_, 'gc> {
     /// not started fails without running its body.
     pub(crate) fn resume_error(&mut self, co: Value<'gc>, raised: Value<'gc>) -> Step<'gc> {
         let mc = self.mc();
-        let co = of(mc, co).ok_or(Fault::WrongType)?;
-        if state(mc, co) != PENDING {
+        let co = Coroutine::task_of(mc, co).ok_or(Fault::WrongType)?;
+        if Coroutine(co).state(mc) != PENDING {
             return Err(Fault::NotPending);
         }
         self.switch_to(co, RUNNING)?;
@@ -65,10 +65,10 @@ impl<'gc> Outer<'_, 'gc> {
     /// Fails with [`Fault::NotPending`] for a coroutine that is running or closing.
     pub(crate) fn close_coroutine(&mut self, co: Value<'gc>, renew: Value<'gc>) -> Step<'gc> {
         let mc = self.mc();
-        let co = of(mc, co).ok_or(Fault::WrongType)?;
-        match state(mc, co) {
+        let co = Coroutine::task_of(mc, co).ok_or(Fault::WrongType)?;
+        match Coroutine(co).state(mc) {
             PENDING => {
-                let winds = prompts::winds(mc, co, None)?;
+                let winds = Delimited(mc).winds(co, None)?;
                 self.fuel.spend(winds.len() as u64)?;
                 if !winds.is_empty() {
                     self.switch_to(co, CLOSING)?;
@@ -80,12 +80,12 @@ impl<'gc> Outer<'_, 'gc> {
                     return self.then(then);
                 }
                 self.discard(co)?;
-                set_state(mc, co, DEAD);
+                Coroutine(co).set_state(mc, DEAD);
             }
             DEAD | FAILED => {}
             _ => return Err(Fault::NotPending),
         }
-        self.then(closed(mc, co, renew))
+        self.then(Self::closed(mc, co, renew))
     }
 
     /// Makes the suspended coroutine `co` the running task, in `state`, on its own stack. The caller's
@@ -96,8 +96,8 @@ impl<'gc> Outer<'_, 'gc> {
     pub(crate) fn switch_to(&mut self, co: Gc<'gc, Task>, state: u32) -> Result<Value<'gc>, Fault> {
         let mc = self.mc();
         let from = self.task();
-        leave(mc, self.segments.stack, from)?;
-        resumed(mc, from, co, state);
+        Coroutine(from).leave(mc, self.segments.stack)?;
+        Coroutine(co).mark_resumed(mc, from, state);
         // The body starts a new task. No frame of it was replaced.
         self.tailed = false;
         let body = co.body(mc);
@@ -117,20 +117,20 @@ impl<'gc> Outer<'_, 'gc> {
     /// task's spare segment if nothing else holds the frames on it. [`compact`] makes the same check.
     fn discard(&mut self, task: Gc<'gc, Task>) -> Result<(), Fault> {
         let mc = self.mc();
-        unlist(mc, self.root, task);
+        Coroutine(self.root).unlist(mc, task);
         if let Some(segment) = task.segment(mc) {
             let base = task.base(mc) as usize;
-            if held(mc, task.chain(mc), segment, base).is_some() {
+            if Coroutine::held(mc, task.chain(mc), segment, base).is_some() {
                 // Parked frames lie above `base`. They are dropped with the rest.
-                let top = parked_top(mc, task).unwrap_or(base);
+                let top = Coroutine(task).parked_top(mc).unwrap_or(base);
                 segment.slots(mc).slice(0..top).ok_or(Fault::Malformed)?.fill(mc, Value::VOID);
-                give(mc, self.task(), segment);
+                Coroutine(self.task()).give(mc, segment);
             }
             task.set_segment(mc, None);
             task.set_base(mc, 0);
         }
         task.set_park_base(mc, 0);
-        prompts::empty(mc, task);
+        Delimited(mc).empty(task);
         task.set_prompts(mc, Value::NULL);
         task.set_spare(mc, None);
         task.set_body(mc, Value::FALSE);
@@ -143,28 +143,21 @@ impl<'gc> Outer<'_, 'gc> {
         let mc = self.mc();
         let from = self.task();
         // A coroutine that is being closed runs only to unwind. The task that closed it is not waiting for a yield.
-        if state(mc, from) == CLOSING {
+        if Coroutine(from).state(mc) == CLOSING {
             return Err(Fault::NotPending);
         }
-        let Some(to) = of(mc, from.resumer(mc)) else {
-            if !Pairs::new(mc).is_list(yielded.rest) {
-                return Err(Fault::WrongType);
-            }
-            let yielded = yielded.to_list(mc)?;
-            // If the next `Machine::run` resumes the machine without values, the yield returns no values.
-            self.regs.set_values(mc, Value::NULL);
-            return Ok(Some(Outcome::Yielded(yielded)));
-        };
+        // The machine's first task has no resumer, and it never yields.
+        let Some(to) = Coroutine::task_of(mc, from.resumer(mc)) else { return Err(Fault::NoCoroutine) };
         // The values are taken off this task's stack before the stack moves back to the resumer's.
         let yielded = yielded.take(mc)?;
-        leave(mc, self.segments.stack, from)?;
-        suspended(mc, from, to);
-        let evicted = idle(mc, self.root, from, self.idle)?;
+        Coroutine(from).leave(mc, self.segments.stack)?;
+        Coroutine(from).mark_suspended(mc, to);
+        let evicted = Coroutine(self.root).keep_idle(mc, from, self.idle)?;
         self.enter_task(to)?;
         if let Some(task) = evicted
-            && let Some(segment) = compact(mc, task)?
+            && let Some(segment) = Coroutine(task).compact(mc)?
         {
-            give(mc, to, segment);
+            Coroutine(to).give(mc, segment);
         }
         // The host entered the coroutine from a root task with no frames. The values go to the host.
         if self.hosted && to == self.root {
@@ -177,8 +170,9 @@ impl<'gc> Outer<'_, 'gc> {
     /// waits at the call, with its frames parked or on its chain.
     ///
     /// No resumer sees the yield. The host entered a coroutine, and every task from that one to the running one goes on waiting
-    /// for the next. The machine's first task has frames of its own, so in a run of that task the machine waits as a whole, as
-    /// after its `co/yield`.
+    /// for the next.
+    ///
+    /// Fails with [`Fault::NoCoroutine`] in a run of the machine's first task, from any coroutine: the host entered none.
     ///
     /// A task that is being closed waits too, in the middle of a `dynamic-wind` exit. What closes it is another task of the chain,
     /// or the host, and neither sees the yield. See [`Machine::close_coroutine`](crate::Machine::close_coroutine).
@@ -192,6 +186,9 @@ impl<'gc> Outer<'_, 'gc> {
         }
         if self.abandoning.is_some() {
             return Err(Fault::NotPending);
+        }
+        if !self.hosted {
+            return Err(Fault::NoCoroutine);
         }
         // Nothing is switched here. The task stays on its stack, and the machine notes that it waits in place: the host often
         // resumes the same coroutine next, and the call then goes on where it is. Before the machine runs anything else, it
@@ -210,10 +207,10 @@ impl<'gc> Outer<'_, 'gc> {
     pub(crate) fn rejoin(&mut self, head: Gc<'gc, Task>) -> Result<(), Fault> {
         let mc = self.mc();
         let from = self.task();
-        let (inner, count) = innermost(mc, head);
+        let (inner, count) = Coroutine(head).innermost(mc);
         self.fuel.spend(count)?;
-        leave(mc, self.segments.stack, from)?;
-        rejoined(mc, from, head);
+        Coroutine(from).leave(mc, self.segments.stack)?;
+        Coroutine(head).mark_rejoined(mc, from);
         self.tailed = false;
         self.enter_task(inner)
     }
@@ -232,17 +229,17 @@ impl<'gc> Outer<'_, 'gc> {
         } else {
             None
         };
-        set_state(mc, task, state);
+        Coroutine(task).set_state(mc, state);
         task.set_resumer(mc, Value::FALSE);
-        prompts::empty(mc, task);
+        Delimited(mc).empty(task);
         task.set_prompts(mc, Value::NULL);
         task.set_spare(mc, None);
         // A task that has ended has no frames, so it records no segment.
         task.set_segment(mc, None);
-        unlist(mc, self.root, task);
+        Coroutine(self.root).unlist(mc, task);
         self.back(to)?;
         if let Some(segment) = freed {
-            give(mc, to, segment);
+            Coroutine(to).give(mc, segment);
         }
         Ok(())
     }
@@ -286,15 +283,16 @@ impl<'gc> Outer<'_, 'gc> {
         self.segments.task = task;
         Ok(())
     }
+
+    /// Returns the action that completes a `co/close` or `co/reset` of `task`. `task` must have ended and
+    /// hold nothing. For a close, `renew` is `#f` and the action returns void. A reset first makes `task`
+    /// pending again with the procedure `renew` as its body, and then returns the coroutine.
+    pub(crate) fn closed(mc: &Mutation<'gc>, task: Gc<'gc, Task>, renew: Value<'gc>) -> Then<'gc> {
+        if renew == Value::FALSE {
+            return Then::Return(Value::VOID);
+        }
+        Coroutine(task).reset(mc, renew);
+        Then::Return(Value::object(mc, task))
+    }
 }
 
-/// Returns the action that completes a `co/close` or `co/reset` of `task`. `task` must have ended and
-/// hold nothing. For a close, `renew` is `#f` and the action returns void. A reset first makes `task`
-/// pending again with the procedure `renew` as its body, and then returns the coroutine.
-pub(crate) fn closed<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, renew: Value<'gc>) -> Then<'gc> {
-    if renew == Value::FALSE {
-        return Then::Return(Value::VOID);
-    }
-    reset(mc, task, renew);
-    Then::Return(Value::object(mc, task))
-}

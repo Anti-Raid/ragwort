@@ -193,7 +193,7 @@ fn macro_mistakes_point_at_themselves() {
     assert_eq!(kind, OutOfMemory.into());
     assert!(["(loop)", "(+ 1 (loop))"].contains(&at), "{at}");
     // A transformer that runs forever runs out of fuel.
-    assert_eq!(error("(define-syntax spin (lambda (s) (let f () (f)))) (spin)"), (Transformer, "(spin)"));
+    assert_eq!(error("(define-syntax spin (lambda (s) (let f () (f)))) (spin)"), (MacroOutOfFuel, "(spin)"));
 }
 
 #[test]

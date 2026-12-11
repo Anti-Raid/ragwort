@@ -18,7 +18,7 @@ use crate::kind::Kind;
 use crate::simplify::Rule;
 use crate::{Context, Fault, Fuel};
 use crate::frame::{ExpectedArity, Shape};
-use crate::module::{HostArgs, HostContext, Reply, takes};
+use crate::module::{HostArgs, HostContext, Modules, Reply};
 use std::any::TypeId;
 use std::sync::OnceLock;
 
@@ -97,6 +97,73 @@ pub struct ValueFns {
     pub three: ThreeFn,
 }
 
+impl ValueFns {
+    /// Fallback [`ValueFns`] slice entry for reply operations; always fails with [`Fault::Malformed`].
+    fn refuse_slice<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: &[Value<'gc>]) -> Value<'gc> {
+        Self::failed(fault, Fault::Malformed)
+    }
+
+    /// Fallback 1-argument [`ValueFns`] entry for reply operations.
+    fn refuse_one<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>) -> Value<'gc> {
+        Self::failed(fault, Fault::Malformed)
+    }
+
+    /// Fallback 2-argument [`ValueFns`] entry for reply operations.
+    fn refuse_two<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>, _: Value<'gc>) -> Value<'gc> {
+        Self::failed(fault, Fault::Malformed)
+    }
+
+    /// Fallback 3-argument [`ValueFns`] entry for reply operations.
+    fn refuse_three<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>, _: Value<'gc>, _: Value<'gc>) -> Value<'gc> {
+        Self::failed(fault, Fault::Malformed)
+    }
+
+    /// Unwraps `result`, or writes the error into `fault` and returns [`Value::VALUES`] as a sentinel. Used by [`group!`](crate::group!) wrappers; see [`ValueFns`].
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn returned<'gc>(result: Result<Value<'gc>, Fault>, fault: &mut Fault) -> Value<'gc> {
+        match result {
+            Ok(value) => value,
+            Err(error) => {
+                *fault = error;
+                Value::VALUES
+            }
+        }
+    }
+
+    /// Writes `error` to `fault` and returns [`Value::VALUES`]. See [`ValueFns::returned`].
+    #[doc(hidden)]
+    #[cold]
+    pub fn failed<'gc>(fault: &mut Fault, error: Fault) -> Value<'gc> {
+        *fault = error;
+        Value::VALUES
+    }
+
+    /// Converts a [`ValueFns`] return value and out-parameter `fault` back into a `Result`. Callers initialize `fault` to [`Fault::WrongType`] so an accidental [`Value::VALUES`] return still fails cleanly.
+    #[inline(always)]
+    fn checked<'gc>(value: Value<'gc>, fault: Fault) -> Result<Value<'gc>, Fault> {
+        if value == Value::VALUES {
+            return Err(fault);
+        }
+        Ok(value)
+    }
+
+    /// Compile-time arity check used by [`group!`](crate::group!) wrappers.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn accepts(arity: i64, count: u64) -> bool {
+        Shape::of(arity).takes(count)
+    }
+
+    /// Returns `true` if `arity` only accepts 1, 2, or 3 arguments (fixed-size array fast path).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn in_arrays(arity: i64) -> bool {
+        let shape = Shape::of(arity);
+        shape.required >= 1 && !shape.rest && shape.required + shape.optional <= 3
+    }
+}
+
 /// Dispatch table entry for one operation; the mismatched kind's entry points return [`Fault::Malformed`].
 #[derive(Clone, Copy, Debug)]
 pub struct OpFns {
@@ -106,14 +173,31 @@ pub struct OpFns {
 
 impl OpFns {
     /// Stub value entry points that always fail with [`Fault::Malformed`].
-    const REFUSED: ValueFns = ValueFns { slice: refuse_slice, one: refuse_one, two: refuse_two, three: refuse_three };
+    const REFUSED: ValueFns = ValueFns { slice: ValueFns::refuse_slice, one: ValueFns::refuse_one, two: ValueFns::refuse_two, three: ValueFns::refuse_three };
 
     /// Builds dispatch entry points for `op`.
     pub fn of(op: &IntrinsicOp) -> OpFns {
         match op.run {
-            IntrinsicFn::Value(values) => OpFns { values, reply: refuse_reply },
+            IntrinsicFn::Value(values) => OpFns { values, reply: OpFns::refuse_reply },
             IntrinsicFn::Reply(reply) => OpFns { values: OpFns::REFUSED, reply },
         }
+    }
+
+    /// Fallback [`ReplyFn`] for value operations; always fails with [`Fault::Malformed`].
+    fn refuse_reply<'s, 'gc>(_: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+        Err(Fault::Malformed)
+    }
+
+    /// Looks up `OpFns` at flat `index`, failing with [`Fault::Malformed`] if out of bounds.
+    #[inline(always)]
+    fn find(intrinsics: &[OpFns], index: u16) -> Result<&OpFns, Fault> {
+        intrinsics.get(usize::from(index)).ok_or(Fault::Malformed)
+    }
+
+    /// Dispatches the reply operation at flat `index`. Fails with [`Fault::Malformed`] if out of bounds or not a reply op.
+    #[inline(always)]
+    pub fn reply<'s, 'gc>(intrinsics: &[OpFns], index: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+        (Self::find(intrinsics, index)?.reply)(cx, args)
     }
 }
 
@@ -167,7 +251,7 @@ impl IntrinsicOp {
     /// Returns whether the operation takes `count` arguments.
     #[inline]
     pub fn takes(&self, count: usize) -> bool {
-        takes(self.arity, count)
+        Modules::takes(self.arity, count)
     }
 
     /// Returns the numbers of arguments the operation takes.
@@ -247,6 +331,12 @@ impl IntrinsicOp {
         self.has(Traits::CONSTRUCTS) && self.has(Traits::DISCARD)
     }
 
+    /// Evaluates value operation `def` with `args` outside the VM loop (with no active task). Fails with [`Fault::Malformed`] for reply operations.
+    pub fn run_outside<'gc>(&self, mc: &Mutation<'gc>, args: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let IntrinsicFn::Value(values) = self.run else { return Err(Fault::Malformed) };
+        let mut fault = Fault::WrongType;
+        ValueFns::checked((values.slice)(mc, fuel, None, &mut fault, args), fault)
+    }
 }
 
 /// Static descriptor table for an intrinsic group. `name` identifies the group in images and diagnostics.
@@ -313,7 +403,7 @@ impl IntrinsicRef {
     /// Evaluates this operation with `args` outside the VM loop (for constant folding). Fails with [`Fault::Malformed`] for reply operations.
     #[inline]
     pub fn run<'gc>(self, mc: &Mutation<'gc>, args: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        run_outside(self.def(), mc, args, fuel)
+        self.def().run_outside(mc, args, fuel)
     }
 
     /// Returns a handle to operation `op` in the same group, if valid.
@@ -353,49 +443,26 @@ pub struct GroupList {
     id: fn() -> TypeId,
 }
 
+impl GroupList {
+    /// Returns the entry of this group in [`REGISTERED`], adding one if needed. Returns `None` if all entries are taken.
+    fn register(&'static self) -> Option<u8> {
+        let id = (self.id)();
+        for (index, entry) in REGISTERED.iter().enumerate() {
+            // Another thread may take a free entry first. The loop then checks that entry's group.
+            let &(taken, _) = entry.get_or_init(|| (id, self.table));
+            if taken == id {
+                return u8::try_from(index).ok();
+            }
+        }
+        None
+    }
+}
+
 /// The most groups that a program can make references to.
 const MAX_REGISTERED: usize = 255;
 
 /// The groups that references were made to, in order of first use, with their types.
 static REGISTERED: [OnceLock<(TypeId, &'static IntrinsicTable)>; MAX_REGISTERED] = [const { OnceLock::new() }; MAX_REGISTERED];
-
-/// Returns the entry of the group of `list` in [`REGISTERED`], adding one if needed. Returns `None` if all entries are taken.
-fn register(list: &'static GroupList) -> Option<u8> {
-    let id = (list.id)();
-    for (index, entry) in REGISTERED.iter().enumerate() {
-        // Another thread may take a free entry first. The loop then checks that entry's group.
-        let &(taken, _) = entry.get_or_init(|| (id, list.table));
-        if taken == id {
-            return u8::try_from(index).ok();
-        }
-    }
-    None
-}
-
-/// Fallback [`ValueFns`] slice entry for reply operations; always fails with [`Fault::Malformed`].
-fn refuse_slice<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: &[Value<'gc>]) -> Value<'gc> {
-    failed(fault, Fault::Malformed)
-}
-
-/// Fallback 1-argument [`ValueFns`] entry for reply operations.
-fn refuse_one<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>) -> Value<'gc> {
-    failed(fault, Fault::Malformed)
-}
-
-/// Fallback 2-argument [`ValueFns`] entry for reply operations.
-fn refuse_two<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>, _: Value<'gc>) -> Value<'gc> {
-    failed(fault, Fault::Malformed)
-}
-
-/// Fallback [`ReplyFn`] for value operations; always fails with [`Fault::Malformed`].
-fn refuse_reply<'s, 'gc>(_: &mut HostContext<'s, 'gc>, _: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    Err(Fault::Malformed)
-}
-
-/// Fallback 3-argument [`ValueFns`] entry for reply operations.
-fn refuse_three<'gc>(_: &Mutation<'gc>, _: &mut Fuel, _: Option<Gc<'gc, Task>>, fault: &mut Fault, _: Value<'gc>, _: Value<'gc>, _: Value<'gc>) -> Value<'gc> {
-    failed(fault, Fault::Malformed)
-}
 
 /// A set of groups, numbered from 0 in order. See the [module documentation](self).
 pub trait Intrinsics: 'static {
@@ -413,127 +480,61 @@ impl<First: Group, Others: Intrinsics> Intrinsics for (First, Others) {
     const GROUPS: Option<&'static GroupList> = Some(&GroupList { table: First::TABLE, next: Others::GROUPS, id: TypeId::of::<First> });
 }
 
-/// Evaluates value operation `def` with `args` outside the VM loop (with no active task). Fails with [`Fault::Malformed`] for reply operations.
-pub fn run_outside<'gc>(def: &IntrinsicOp, mc: &Mutation<'gc>, args: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-    let IntrinsicFn::Value(values) = def.run else { return Err(Fault::Malformed) };
-    let mut fault = Fault::WrongType;
-    checked((values.slice)(mc, fuel, None, &mut fault, args), fault)
-}
-
-/// Unwraps `result`, or writes the error into `fault` and returns [`Value::VALUES`] as a sentinel. Used by [`group!`](crate::group!) wrappers; see [`ValueFns`].
-#[doc(hidden)]
-#[inline(always)]
-pub fn returned<'gc>(result: Result<Value<'gc>, Fault>, fault: &mut Fault) -> Value<'gc> {
-    match result {
-        Ok(value) => value,
-        Err(error) => {
-            *fault = error;
-            Value::VALUES
-        }
-    }
-}
-
-/// Writes `error` to `fault` and returns [`Value::VALUES`]. See [`returned`].
-#[doc(hidden)]
-#[cold]
-pub fn failed<'gc>(fault: &mut Fault, error: Fault) -> Value<'gc> {
-    *fault = error;
-    Value::VALUES
-}
-
-/// Converts a [`ValueFns`] return value and out-parameter `fault` back into a `Result`. Callers initialize `fault` to [`Fault::WrongType`] so an accidental [`Value::VALUES`] return still fails cleanly.
-#[inline(always)]
-fn checked<'gc>(value: Value<'gc>, fault: Fault) -> Result<Value<'gc>, Fault> {
-    if value == Value::VALUES {
-        return Err(fault);
-    }
-    Ok(value)
-}
-
-/// Compile-time arity check used by [`group!`](crate::group!) wrappers.
-#[doc(hidden)]
-#[inline(always)]
-pub const fn accepts(arity: i64, count: u64) -> bool {
-    Shape::of(arity).takes(count)
-}
-
-/// Returns `true` if `arity` only accepts 1, 2, or 3 arguments (fixed-size array fast path).
-#[doc(hidden)]
-#[inline(always)]
-pub const fn in_arrays(arity: i64) -> bool {
-    let shape = Shape::of(arity);
-    shape.required >= 1 && !shape.rest && shape.required + shape.optional <= 3
-}
-
-/// Looks up `OpFns` at flat `index`, failing with [`Fault::Malformed`] if out of bounds.
-#[inline(always)]
-fn find(intrinsics: &[OpFns], index: u16) -> Result<&OpFns, Fault> {
-    intrinsics.get(usize::from(index)).ok_or(Fault::Malformed)
-}
-
-/// Dispatches the value operation at flat `index` (see [`IntrinsicRef::index`]) with `args`. Fails with [`Fault::Malformed`] if out of bounds or not a value op, and [`Fault::Arity`] on argument-count mismatch.
-#[inline(always)]
-pub fn value<'gc>(cx: &mut Context<'_, 'gc>, index: u16, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
-    let run = find(cx.intrinsics, index)?.values.slice;
-    let mut fault = Fault::WrongType;
-    checked(run(cx.mc, &mut cx.fuel, Some(cx.task), &mut fault, args), fault)
-}
-
-/// 1-argument fast path for [`value`].
-#[inline(always)]
-pub fn value1<'gc>(cx: &mut Context<'_, 'gc>, index: u16, first: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let run = find(cx.intrinsics, index)?.values.one;
-    let mut fault = Fault::WrongType;
-    checked(run(cx.mc, &mut cx.fuel, Some(cx.task), &mut fault, first), fault)
-}
-
-/// 2-argument fast path for [`value`].
-#[inline(always)]
-pub fn value2<'gc>(cx: &mut Context<'_, 'gc>, index: u16, first: Value<'gc>, second: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let run = find(cx.intrinsics, index)?.values.two;
-    let mut fault = Fault::WrongType;
-    checked(run(cx.mc, &mut cx.fuel, Some(cx.task), &mut fault, first, second), fault)
-}
-
-/// 3-argument fast path for [`value`].
-#[inline(always)]
-pub fn value3<'gc>(cx: &mut Context<'_, 'gc>, index: u16, first: Value<'gc>, second: Value<'gc>, third: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let run = find(cx.intrinsics, index)?.values.three;
-    let mut fault = Fault::WrongType;
-    checked(run(cx.mc, &mut cx.fuel, Some(cx.task), &mut fault, first, second, third), fault)
-}
-
-/// Max register-argument count copied to a stack array in [`value_in_registers`] before spilling to a `Vec`.
+/// Max register-argument count copied to a stack array in [`Context::run_value_in_registers`] before spilling to a `Vec`.
 const ON_STACK: usize = 8;
 
-/// Dispatches [`value`] using `count` consecutive registers starting at `base` in `frame`.
-#[inline(always)]
-pub fn value_in_registers<'gc>(cx: &mut Context<'_, 'gc>, index: u16, frame: Frame<'_, 'gc>, base: u8, count: u8) -> Result<Value<'gc>, Fault> {
-    match count {
-        1 => return value1(cx, index, frame.get(base)),
-        2 => return value2(cx, index, frame.get(base), frame.get(base.wrapping_add(1))),
-        3 => return value3(cx, index, frame.get(base), frame.get(base.wrapping_add(1)), frame.get(base.wrapping_add(2))),
-        _ => {}
+impl<'gc> Context<'_, 'gc> {
+    /// Dispatches the value operation at flat `index` (see [`IntrinsicRef::index`]) with `args`. Fails with [`Fault::Malformed`] if out of bounds or not a value op, and [`Fault::Arity`] on argument-count mismatch.
+    #[inline(always)]
+    pub fn run_value(&mut self, index: u16, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
+        let run = OpFns::find(self.intrinsics, index)?.values.slice;
+        let mut fault = Fault::WrongType;
+        ValueFns::checked(run(self.mc, &mut self.fuel, Some(self.task), &mut fault, args), fault)
     }
-    let count = usize::from(count);
-    if count <= ON_STACK {
-        let mut values = [Value::VOID; ON_STACK];
-        for (offset, slot) in values[..count].iter_mut().enumerate() {
-            *slot = frame.get(base.wrapping_add(offset as u8));
+    /// 1-argument fast path for [`Context::run_value`].
+    #[inline(always)]
+    pub fn run_value1(&mut self, index: u16, first: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        let run = OpFns::find(self.intrinsics, index)?.values.one;
+        let mut fault = Fault::WrongType;
+        ValueFns::checked(run(self.mc, &mut self.fuel, Some(self.task), &mut fault, first), fault)
+    }
+    /// 2-argument fast path for [`Context::run_value`].
+    #[inline(always)]
+    pub fn run_value2(&mut self, index: u16, first: Value<'gc>, second: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        let run = OpFns::find(self.intrinsics, index)?.values.two;
+        let mut fault = Fault::WrongType;
+        ValueFns::checked(run(self.mc, &mut self.fuel, Some(self.task), &mut fault, first, second), fault)
+    }
+    /// 3-argument fast path for [`Context::run_value`].
+    #[inline(always)]
+    pub fn run_value3(&mut self, index: u16, first: Value<'gc>, second: Value<'gc>, third: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        let run = OpFns::find(self.intrinsics, index)?.values.three;
+        let mut fault = Fault::WrongType;
+        ValueFns::checked(run(self.mc, &mut self.fuel, Some(self.task), &mut fault, first, second, third), fault)
+    }
+    /// Dispatches [`Context::run_value`] using `count` consecutive registers starting at `base` in `frame`.
+    #[inline(always)]
+    pub fn run_value_in_registers(&mut self, index: u16, frame: Frame<'_, 'gc>, base: u8, count: u8) -> Result<Value<'gc>, Fault> {
+        match count {
+            1 => return self.run_value1(index, frame.get(base)),
+            2 => return self.run_value2(index, frame.get(base), frame.get(base.wrapping_add(1))),
+            3 => return self.run_value3(index, frame.get(base), frame.get(base.wrapping_add(1)), frame.get(base.wrapping_add(2))),
+            _ => {}
         }
-        return value(cx, index, &values[..count]);
+        let count = usize::from(count);
+        if count <= ON_STACK {
+            let mut values = [Value::VOID; ON_STACK];
+            for (offset, slot) in values[..count].iter_mut().enumerate() {
+                *slot = frame.get(base.wrapping_add(offset as u8));
+            }
+            return self.run_value(index, &values[..count]);
+        }
+        let mut values = Vec::with_capacity(count);
+        for offset in 0..count {
+            values.push(frame.get(base.wrapping_add(offset as u8)));
+        }
+        self.run_value(index, &values)
     }
-    let mut values = Vec::with_capacity(count);
-    for offset in 0..count {
-        values.push(frame.get(base.wrapping_add(offset as u8)));
-    }
-    value(cx, index, &values)
-}
-
-/// Dispatches the reply operation at flat `index`. Fails with [`Fault::Malformed`] if out of bounds or not a reply op.
-#[inline(always)]
-pub fn reply<'s, 'gc>(intrinsics: &[OpFns], index: u16, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    (find(intrinsics, index)?.reply)(cx, args)
 }
 
 /// Runtime handle to an ordered set of intrinsic groups (wrapping [`Intrinsics::GROUPS`]).
@@ -604,7 +605,7 @@ impl Groups {
             if number == usize::from(group) {
                 list.table.ops.get(usize::from(op))?;
                 u16::try_from(first + usize::from(op)).ok()?;
-                return Some(IntrinsicRef { table: register(list)?, group, op, first: first as u16 });
+                return Some(IntrinsicRef { table: list.register()?, group, op, first: first as u16 });
             }
             first += list.table.ops.len();
         }
@@ -728,7 +729,7 @@ macro_rules! group {
 
             /// Evaluates this operation with `args` outside the VM loop; see [`IntrinsicRef::run`](crate::IntrinsicRef::run).
             pub fn run<'gc>(self, mc: &$crate::gc::Mutation<'gc>, args: &[$crate::gc::Value<'gc>], fuel: &mut $crate::Fuel) -> Result<$crate::gc::Value<'gc>, $crate::Fault> {
-                $crate::intrinsics::run_outside(self.def(), mc, args, fuel)
+                self.def().run_outside(mc, args, fuel)
             }
 
             $(
@@ -741,19 +742,19 @@ macro_rules! group {
                     fault: &mut $crate::Fault,
                     args: &[$crate::gc::Value<'gc>],
                 ) -> $crate::gc::Value<'gc> {
-                    if !$crate::intrinsics::accepts(ARITY, args.len() as u64) {
-                        return $crate::intrinsics::failed(fault, $crate::Fault::Arity);
+                    if !$crate::intrinsics::ValueFns::accepts(ARITY, args.len() as u64) {
+                        return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity);
                     }
-                    if $crate::intrinsics::in_arrays(ARITY) {
+                    if $crate::intrinsics::ValueFns::in_arrays(ARITY) {
                         return match *args {
                             [first] => $name::call_one::<OP, ARITY>(mc, fuel, task, fault, first),
                             [first, second] => $name::call_two::<OP, ARITY>(mc, fuel, task, fault, first, second),
                             [first, second, third] => $name::call_three::<OP, ARITY>(mc, fuel, task, fault, first, second, third),
-                            _ => $crate::intrinsics::failed(fault, $crate::Fault::Arity),
+                            _ => $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity),
                         };
                     }
-                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, args), fault)
+                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
+                    $crate::intrinsics::ValueFns::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, args), fault)
                 }
 
                 /// 1-argument wrapper for value operation `OP`. See [`ValueFns`](crate::ValueFns).
@@ -765,11 +766,11 @@ macro_rules! group {
                     fault: &mut $crate::Fault,
                     first: $crate::gc::Value<'gc>,
                 ) -> $crate::gc::Value<'gc> {
-                    if !$crate::intrinsics::accepts(ARITY, 1) {
-                        return $crate::intrinsics::failed(fault, $crate::Fault::Arity);
+                    if !$crate::intrinsics::ValueFns::accepts(ARITY, 1) {
+                        return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity);
                     }
-                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first]), fault)
+                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
+                    $crate::intrinsics::ValueFns::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first]), fault)
                 }
 
                 /// 2-argument wrapper for value operation `OP`. See [`ValueFns`](crate::ValueFns).
@@ -782,11 +783,11 @@ macro_rules! group {
                     first: $crate::gc::Value<'gc>,
                     second: $crate::gc::Value<'gc>,
                 ) -> $crate::gc::Value<'gc> {
-                    if !$crate::intrinsics::accepts(ARITY, 2) {
-                        return $crate::intrinsics::failed(fault, $crate::Fault::Arity);
+                    if !$crate::intrinsics::ValueFns::accepts(ARITY, 2) {
+                        return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity);
                     }
-                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first, second]), fault)
+                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
+                    $crate::intrinsics::ValueFns::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first, second]), fault)
                 }
 
                 /// 3-argument wrapper for value operation `OP`. See [`ValueFns`](crate::ValueFns).
@@ -800,11 +801,11 @@ macro_rules! group {
                     second: $crate::gc::Value<'gc>,
                     third: $crate::gc::Value<'gc>,
                 ) -> $crate::gc::Value<'gc> {
-                    if !$crate::intrinsics::accepts(ARITY, 3) {
-                        return $crate::intrinsics::failed(fault, $crate::Fault::Arity);
+                    if !$crate::intrinsics::ValueFns::accepts(ARITY, 3) {
+                        return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity);
                     }
-                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first, second, third]), fault)
+                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
+                    $crate::intrinsics::ValueFns::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first, second, third]), fault)
                 }
             )?
 
@@ -812,7 +813,7 @@ macro_rules! group {
                 /// Wrapper for reply operation `OP` with encoded arity `ARITY`.
                 fn reply_op<'s, 'gc, const OP: u16, const ARITY: i64>(cx: &mut $crate::HostContext<'s, 'gc>, args: $crate::HostArgs<'s, 'gc>) -> Result<$crate::Reply<'gc>, $crate::Fault> {
                     let Some(op) = $name::of(OP) else { return Err($crate::Fault::Malformed) };
-                    if !$crate::intrinsics::accepts(ARITY, args.len() as u64) {
+                    if !$crate::intrinsics::ValueFns::accepts(ARITY, args.len() as u64) {
                         return Err($crate::Fault::Arity);
                     }
                     $reply(op, cx, args)

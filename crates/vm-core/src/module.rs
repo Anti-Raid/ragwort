@@ -109,35 +109,44 @@ impl fmt::Debug for HostArgs<'_, '_> {
     }
 }
 
+/// Module objects and their compiler interfaces: `Modules(mc).interface::<T>(module)`.
+#[derive(Clone, Copy)]
+pub struct Modules<'m, 'gc>(pub &'m Mutation<'gc>);
 
-/// Creates a new [`Module`] named `name` with uninitialized top-level variable slots corresponding to `names`.
-pub fn new<'gc>(mc: &Mutation<'gc>, name: Value<'gc>, names: &[Value<'gc>]) -> Result<Gc<'gc, Module>, OutOfMemory> {
-    let vector = Vectors::new(mc).immutable_from_slice(names)?.value(mc);
-    let interface: Box<dyn Any> = Box::new(());
-    Module::new(mc, name, vector, mc.frozen(interface)?, names.len(), Value::UNDEFINED)
-}
+impl<'gc> Modules<'_, 'gc> {
+    /// Creates a new [`Module`] named `name` with uninitialized top-level variable slots corresponding to `names`.
+    pub fn make(self, name: Value<'gc>, names: &[Value<'gc>]) -> Result<Gc<'gc, Module>, OutOfMemory> {
+        let mc = self.0;
+        let vector = Vectors::new(mc).immutable_from_slice(names)?.value(mc);
+        let interface: Box<dyn Any> = Box::new(());
+        Module::new(mc, name, vector, mc.frozen(interface)?, names.len(), Value::UNDEFINED)
+    }
 
-/// Downcasts and returns a reference to the compiler export interface stored in `module` if it matches type `T`.
-pub fn interface<'gc, T: Any>(mc: &Mutation<'gc>, module: Gc<'gc, Module>) -> Option<&'gc T> {
-    module.interface(mc)?.downcast_ref()
-}
+    /// Downcasts and returns a reference to the compiler export interface stored in `module` if it matches type `T`.
+    pub fn interface<T: Any>(self, module: Gc<'gc, Module>) -> Option<&'gc T> {
+        let mc = self.0;
+        module.interface(mc)?.downcast_ref()
+    }
 
-/// Stores compiler export metadata `interface` into `module`.
-pub fn set_interface<'gc, T: Any>(mc: &Mutation<'gc>, module: Gc<'gc, Module>, interface: T) -> Result<(), OutOfMemory> {
-    let interface: Box<dyn Any> = Box::new(interface);
-    module.set_interface(mc, mc.frozen(interface)?);
-    Ok(())
-}
+    /// Stores compiler export metadata `interface` into `module`.
+    pub fn set_interface<T: Any>(self, module: Gc<'gc, Module>, interface: T) -> Result<(), OutOfMemory> {
+        let mc = self.0;
+        let interface: Box<dyn Any> = Box::new(interface);
+        module.set_interface(mc, mc.frozen(interface)?);
+        Ok(())
+    }
 
-/// Returns `true` if an encoded arity integer (formatted as in [`Bytecode`](crate::objects::Bytecode)) accepts `count` arguments.
-#[inline]
-pub fn takes(arity: i64, count: usize) -> bool {
-    let count = count as i64;
-    if arity == count {
-        true
-    } else if arity < 0 {
-        count >= -(arity + 1)
-    } else {
-        crate::frame::Shape::of(arity).takes(count as u64)
+    /// Returns `true` if an encoded arity integer (formatted as in [`Bytecode`](crate::objects::Bytecode)) accepts `count` arguments.
+    #[inline]
+    pub fn takes(arity: i64, count: usize) -> bool {
+        let count = count as i64;
+        if arity == count {
+            true
+        } else if arity < 0 {
+            count >= -(arity + 1)
+        } else {
+            crate::frame::Shape::of(arity).takes(count as u64)
+        }
     }
 }
+

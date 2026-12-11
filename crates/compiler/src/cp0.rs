@@ -47,6 +47,7 @@ mod intrinsics;
 mod trial;
 
 use trial::{Logged, LoggedSet};
+use ragwort_vm_core::structs::Structs;
 
 /// Maximum fuel (execution step limit) permitted during compile-time constant folding.
 const FOLD_FUEL: u64 = 1 << 16;
@@ -56,132 +57,136 @@ const MAX_REST_INLINE: usize = 16;
 /// The most values that a `take-values` takes. They come back in a row of registers of the caller.
 const MAX_TAKEN: usize = 8;
 
-/// Optimizes the L2 expression rooted at `root` in `src`, writing the optimized AST into `out`
-/// and returning the new root expression ID. Cloned functions during inlining are temporarily added to `src`.
-///
-/// `unit` provides module context (when present) for folding immutable frozen-table slots and for the templates of the module's
-/// procedures. `imports` names the imports that the form reads as constants (see [`Lowered::imports`](ragwort_front::Lowered::imports)).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn optimize<'s, 'd, 'gc>(
-    mc: &Mutation<'gc>,
-    src: &mut L2<'s, 'gc>,
-    root: Id<'s>,
-    out: &mut L2<'d, 'gc>,
-    supply: Supply,
-    names: &mut Origins<'gc>,
-    unit: Option<&Unit<'_, 'gc>>,
-    imports: &mut HashMap<u64, Import<'gc>>,
-    options: CompilerOptions,
-) -> (Id<'d>, Supply) {
-    let mut counts = Counts::default();
-    let mut kept_calls = HashSet::default();
-    count_uses(src, root, &mut counts, &mut kept_calls);
-    let Counts { uses, used, assigned, .. } = counts;
-    let budget = if options.cp0.contains(Cp0Passes::INLINE) {
-        trial::budget(src.nodes().len())
-    } else {
-        0
-    };
-    let mut pass = Cp0 {
-        mc,
-        src,
-        out,
-        supply,
-        names,
-        uses: Logged::new(uses),
-        counts: Counts::default(),
-        kept_calls,
-        used: LoggedSet::new(used),
-        assigned: LoggedSet::new(assigned),
-        subst: Logged::default(),
-        truthy_vars: LoggedSet::new(HashSet::default()),
-        falsy_vars: LoggedSet::new(HashSet::default()),
-        pred_facts: Logged::default(),
-        single_use: Logged::default(),
-        local_funs: Logged::default(),
-        shapes: HashMap::default(),
-        lone_funcs: Logged::default(),
-        known_pairs: Logged::default(),
-        known_made: Logged::default(),
-        known_structs: Logged::default(),
-        known_tables: Logged::default(),
-        known_kinds: Logged::default(),
-        unit,
-        derived: Logged::default(),
-        slot_derived: HashMap::default(),
-        hidden: Vec::new(),
-        learned: Vec::new(),
-        rule_depth: 0,
-        rule_budget: intrinsics::RULE_BUDGET,
-        arms: Vec::new(),
-        lets: Vec::new(),
-        vals: Vec::new(),
-        imports,
-        trials: Vec::new(),
-        budget,
-        always_abort: options.abort_trials,
-        passes: options.cp0,
-        kept_log: Vec::new(),
-        src_sites: Vec::new(),
-        out_sites: Vec::new(),
-        operands: Vec::new(),
-        todo_len: 0,
-    };
-    let mut todo = vec![Task::Expr(root)];
-    let mut then = Vec::new();
-    while let Some(task) = todo.pop() {
-        pass.todo_len = todo.len();
-        pass.run(task, &mut then);
-        todo.extend(then.drain(..).rev());
-        if let Some(mark) = pass.over() {
-            todo.truncate(mark);
-            pass.abort(&mut then);
+impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
+    /// Optimizes the L2 expression rooted at `root` in `src`, writing the optimized AST into `out`
+    /// and returning the new root expression ID. Cloned functions during inlining are temporarily added to `src`.
+    ///
+    /// `unit` provides module context (when present) for folding immutable frozen-table slots and for the templates of the module's
+    /// procedures. `imports` names the imports that the form reads as constants (see [`Lowered::imports`](ragwort_front::Lowered::imports)).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn optimize(
+        mc: &Mutation<'gc>,
+        src: &mut L2<'s, 'gc>,
+        root: Id<'s>,
+        out: &mut L2<'d, 'gc>,
+        supply: Supply,
+        names: &mut Origins<'gc>,
+        unit: Option<&Unit<'_, 'gc>>,
+        imports: &mut HashMap<u64, Import<'gc>>,
+        options: CompilerOptions,
+    ) -> (Id<'d>, Supply) {
+        let mut counts = Counts::default();
+        let mut kept_calls = HashSet::default();
+        counts.count(src, root, &mut kept_calls);
+        let Counts { uses, used, assigned, .. } = counts;
+        let budget = if options.cp0.contains(Cp0Passes::INLINE) {
+            Trial::budget(src.nodes().len())
+        } else {
+            0
+        };
+        let mut pass = Cp0 {
+            mc,
+            src,
+            out,
+            supply,
+            names,
+            uses: Logged::new(uses),
+            counts: Counts::default(),
+            kept_calls,
+            used: LoggedSet::new(used),
+            assigned: LoggedSet::new(assigned),
+            subst: Logged::default(),
+            truthy_vars: LoggedSet::new(HashSet::default()),
+            falsy_vars: LoggedSet::new(HashSet::default()),
+            pred_facts: Logged::default(),
+            single_use: Logged::default(),
+            local_funs: Logged::default(),
+            shapes: HashMap::default(),
+            lone_funcs: Logged::default(),
+            known_pairs: Logged::default(),
+            known_made: Logged::default(),
+            known_structs: Logged::default(),
+            known_tables: Logged::default(),
+            known_kinds: Logged::default(),
+            unit,
+            derived: Logged::default(),
+            slot_derived: HashMap::default(),
+            hidden: Vec::new(),
+            learned: Vec::new(),
+            rule_depth: 0,
+            rule_budget: intrinsics::RULE_BUDGET,
+            arms: Vec::new(),
+            lets: Vec::new(),
+            vals: Vec::new(),
+            imports,
+            trials: Vec::new(),
+            budget,
+            always_abort: options.abort_trials,
+            passes: options.cp0,
+            kept_log: Vec::new(),
+            src_sites: Vec::new(),
+            out_sites: Vec::new(),
+            operands: Vec::new(),
+            todo_len: 0,
+        };
+        let mut todo = vec![Task::Expr(root)];
+        let mut then = Vec::new();
+        while let Some(task) = todo.pop() {
+            pass.todo_len = todo.len();
+            pass.run(task, &mut then);
             todo.extend(then.drain(..).rev());
+            if let Some(mark) = pass.over() {
+                todo.truncate(mark);
+                pass.abort(&mut then);
+                todo.extend(then.drain(..).rev());
+            }
         }
+        let root = pass.pop();
+        (root, pass.supply)
     }
-    let root = pass.pop();
-    (root, pass.supply)
 }
 
-/// Counts the references, assignments and calls of each variable in the code at `root`, nested functions included.
-fn count_uses<'s>(src: &L2<'s, '_>, root: Id<'s>, counts: &mut Counts<'s>, kept_calls: &mut HashSet<Id<'s>>) {
-    let Counts { uses, used, assigned, outside } = counts;
-    // `Outside` calls run after leaving guards; their callees are never inlined, so exclude them from call counts. The walk visits
-    // a parent before its children, so an `Outside` comes before its call.
-    outside.clear();
-    for id in src.deep(root) {
-        match src[id] {
-            Node::Outside(_, call) => _ = outside.insert(call),
-            Node::Ref(var) => {
-                used.insert(var);
-                uses.entry(var).or_default().total += 1;
-            }
-            Node::Set(var, _) => {
-                assigned.insert(var);
-                uses.entry(var).or_default().total += 2;
-            }
-            Node::App(function, args) if !outside.contains(&id) => {
-                if let Node::Ref(var) = src[function] {
-                    let entry = uses.entry(var).or_default();
-                    entry.valid_calls += 1;
-                    entry.call_arity = src[args].len();
+impl<'s> Counts<'s> {
+    /// Counts the references, assignments and calls of each variable in the code at `root`, nested functions included.
+    fn count(&mut self, src: &L2<'s, '_>, root: Id<'s>, kept_calls: &mut HashSet<Id<'s>>) {
+        let Counts { uses, used, assigned, outside } = self;
+        // `Outside` calls run after leaving guards; their callees are never inlined, so exclude them from call self. The walk visits
+        // a parent before its children, so an `Outside` comes before its call.
+        outside.clear();
+        for id in src.deep(root) {
+            match src[id] {
+                Node::Outside(_, call) => _ = outside.insert(call),
+                Node::Ref(var) => {
+                    used.insert(var);
+                    uses.entry(var).or_default().total += 1;
                 }
-            }
-            Node::Let(binds, _) => {
-                for &bind in &src[binds] {
-                    if let Bind::Val(var, init) = bind
-                        && let Node::Lambda(fun) = src[init]
-                    {
-                        mark_targets(src, var, fun, uses, kept_calls);
+                Node::Set(var, _) => {
+                    assigned.insert(var);
+                    uses.entry(var).or_default().total += 2;
+                }
+                Node::App(function, args) if !outside.contains(&id) => {
+                    if let Node::Ref(var) = src[function] {
+                        let entry = uses.entry(var).or_default();
+                        entry.valid_calls += 1;
+                        entry.call_arity = src[args].len();
                     }
                 }
+                Node::Let(binds, _) => {
+                    for &bind in &src[binds] {
+                        if let Bind::Val(var, init) = bind
+                            && let Node::Lambda(fun) = src[init]
+                        {
+                            src.mark_targets(var, fun, uses, kept_calls);
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
 
-/// What [`count_uses`] counts. [`Cp0::count_more`] reuses one, so a trial allocates no new tables.
+/// What [`Counts::count`] counts. [`Cp0::count_more`] reuses one, so a trial allocates no new tables.
 #[derive(Default)]
 struct Counts<'s> {
     uses: HashMap<Var, UseStats>,
@@ -191,28 +196,30 @@ struct Counts<'s> {
     outside: HashSet<Id<'s>>,
 }
 
-/// Marks `fun`, bound to `var`, if it is a dispatcher: a thunk whose body is a tree of `if`s with calls of variables without
-/// operands at the leaves. `match` builds these, and [`Cp0::picked`] resolves a call of one when the tests are known. So nothing
-/// is integrated at those calls, and the dispatcher and its targets stay procedures even when called once. A call of the
-/// dispatcher integrates a copy, which has none of these limits.
-fn mark_targets<'s>(src: &L2<'s, '_>, var: Var, fun: Fun<'s>, uses: &mut HashMap<Var, UseStats>, kept_calls: &mut HashSet<Id<'s>>) {
-    let &[clause] = &src[src[fun].clauses] else { return };
-    if !src[clause.params].is_empty() || clause.rest.is_some() || !matches!(src[clause.body], Node::If(..)) {
-        return;
-    }
-    let mut targets = Vec::new();
-    let mut todo = vec![clause.body];
-    while let Some(id) = todo.pop() {
-        match src[id] {
-            Node::If(_, then, other) => todo.extend([then, other]),
-            Node::App(to, args) if src[args].is_empty() && let Node::Ref(var) = src[to] => targets.push((id, var)),
-            _ => return,
+impl<'s> L2<'s, '_> {
+    /// Marks `fun`, bound to `var`, if it is a dispatcher: a thunk whose body is a tree of `if`s with calls of variables without
+    /// operands at the leaves. `match` builds these, and [`Cp0::picked`] resolves a call of one when the tests are known. So nothing
+    /// is integrated at those calls, and the dispatcher and its targets stay procedures even when called once. A call of the
+    /// dispatcher integrates a copy, which has none of these limits.
+    fn mark_targets(&self, var: Var, fun: Fun<'s>, uses: &mut HashMap<Var, UseStats>, kept_calls: &mut HashSet<Id<'s>>) {
+        let &[clause] = &self[self[fun].clauses] else { return };
+        if !self[clause.params].is_empty() || clause.rest.is_some() || !matches!(self[clause.body], Node::If(..)) {
+            return;
         }
-    }
-    uses.entry(var).or_default().kept = true;
-    for (call, target) in targets {
-        kept_calls.insert(call);
-        uses.entry(target).or_default().kept = true;
+        let mut targets = Vec::new();
+        let mut todo = vec![clause.body];
+        while let Some(id) = todo.pop() {
+            match self[id] {
+                Node::If(_, then, other) => todo.extend([then, other]),
+                Node::App(to, args) if self[args].is_empty() && let Node::Ref(var) = self[to] => targets.push((id, var)),
+                _ => return,
+            }
+        }
+        uses.entry(var).or_default().kept = true;
+        for (call, target) in targets {
+            kept_calls.insert(call);
+            uses.entry(target).or_default().kept = true;
+        }
     }
 }
 
@@ -401,7 +408,7 @@ enum Task<'s, 'd, 'gc> {
     ApplyIntrinsic(Prim, usize),
     /// Integrates the call of local procedure `var` with the `usize` operands on the value stack, above the callee, at a site.
     Local(Var, usize, u32),
-    /// Builds a call without operands at a leaf of a dispatcher (see [`mark_targets`]), resolving it but integrating nothing.
+    /// Builds a call without operands at a leaf of a dispatcher (see [`L2::mark_targets`]), resolving it but integrating nothing.
     Kept,
     /// Integrates the template of `source` at the call at `site` once the operands that are not lazy are built. Bit `i` of `lazy` is
     /// set if operand `i` is a lambda left in source form.
@@ -419,7 +426,7 @@ enum Task<'s, 'd, 'gc> {
     Joined { join: Var, count: usize, end: Id<'d> },
 }
 
-struct Cp0<'m, 't, 's, 'd, 'gc> {
+pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
     mc: &'m Mutation<'gc>,
     src: &'t mut L2<'s, 'gc>,
     out: &'t mut L2<'d, 'gc>,
@@ -427,7 +434,7 @@ struct Cp0<'m, 't, 's, 'd, 'gc> {
     names: &'t mut Origins<'gc>,
     /// Usage statistics for each variable across the input AST. Because variable IDs are globally unique, this also reflects occurrences in its binding scope.
     uses: Logged<Var, UseStats>,
-    /// The calls at the leaves of dispatchers (see [`mark_targets`]). They are built without integrating anything. New ids are
+    /// The calls at the leaves of dispatchers (see [`L2::mark_targets`]). They are built without integrating anything. New ids are
     /// only added, so an aborted trial leaves nothing wrong here.
     kept_calls: HashSet<Id<'s>>,
     /// Scratch tables for [`Cp0::count_more`].
@@ -935,10 +942,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             let pairs = ragwort_types::pair::Pairs::new(mc);
             pairs.list_len(constant)?;
             for element in pairs.elements(constant) {
-                kinds = kinds.or(kind_named_by(mc, element));
+                kinds = kinds.or(Self::kind_named_by(mc, element));
             }
         } else {
-            kinds = kind_named_by(mc, constant);
+            kinds = Self::kind_named_by(mc, constant);
         }
         if kinds.is_empty() {
             return Some(self.truth(false));
@@ -1184,7 +1191,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 && stats.valid_calls == 1
                 && !stats.kept
                 && self.passes.contains(Cp0Passes::BETA)
-                && chosen(self.src, fun, stats.call_arity).is_some()
+                && self.src.chosen(fun, stats.call_arity).is_some()
             {
                 self.single_use.insert(var, (fun, operand));
                 return;
@@ -1353,7 +1360,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let call = self.src.add(Node::App(body, args));
                 return then.push(Task::Expr(self.src.add(Node::Let(binds, call))));
             }
-            Node::Lambda(fun) if self.passes.contains(Cp0Passes::BETA) && let Some(index) = chosen(self.src, fun, self.src[args].len()) => {
+            Node::Lambda(fun) if self.passes.contains(Cp0Passes::BETA) && let Some(index) = self.src.chosen(fun, self.src[args].len()) => {
                 let clause = self.src[self.src[fun].clauses][index];
                 let binds = self.bind_src(clause, args);
                 self.inlined_src(self.src[fun].id, clause.body, site);
@@ -1374,7 +1381,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             if operand {
                 then.push(Task::OperandStart);
             }
-            if let Some(index) = chosen(self.src, fun, count) {
+            if let Some(index) = self.src.chosen(fun, count) {
                 let clause = self.src[self.src[fun].clauses][index];
                 let binds = self.bind_src(clause, args);
                 self.inlined_src(self.src[fun].id, clause.body, site);
@@ -1492,7 +1499,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         let made = match self.out[function] {
             // Direct beta-reduction of an already-optimized lambda: binds parameters to arguments around the existing body without re-optimizing it.
-            Node::Lambda(fun) if self.passes.contains(Cp0Passes::BETA) && let Some(index) = chosen(self.out, fun, args.len()) => {
+            Node::Lambda(fun) if self.passes.contains(Cp0Passes::BETA) && let Some(index) = self.out.chosen(fun, args.len()) => {
                 let func = self.out[self.out[fun].clauses][index];
                 let params = self.out[func.params].to_vec();
                 self.inlined_out(self.out[fun].id, func.body, self.out.current());
@@ -1505,7 +1512,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Node::Ref(var)
                 if self.passes.contains(Cp0Passes::INLINE)
                     && let Some(&fun) = self.local_funs.get(&var)
-                    && chosen(self.out, fun, args.len()).is_some() =>
+                    && self.out.chosen(fun, args.len()).is_some() =>
             {
                 let count = args.len();
                 let site = self.out.current();
@@ -1532,7 +1539,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let prim = Prim::Request(Request::Receive);
         let direct = match *args.as_slice() {
             [consumer, producer] if self.reads_alike(consumer) => self.lambda(producer).and_then(|fun| {
-                let function = self.out[self.out[fun].clauses][chosen(self.out, fun, 0)?];
+                let function = self.out[self.out[fun].clauses][self.out.chosen(fun, 0)?];
                 if self.out[function.params].is_empty() && function.rest.is_none() {
                     Some((consumer, producer, function.body))
                 } else {
@@ -1628,7 +1635,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let request = Prim::Request(Request::Take);
         let quoted = Value::fixnum(count as i64).expect("a small count is a fixnum");
         let opened = self.lambda(thunk).and_then(|fun| {
-            let function = self.out[self.out[fun].clauses][chosen(self.out, fun, 0)?];
+            let function = self.out[self.out[fun].clauses][self.out.chosen(fun, 0)?];
             if self.out[function.params].is_empty() && function.rest.is_none() {
                 Some(function.body)
             } else {
@@ -1836,7 +1843,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// Calls `consumer` with `values`, beta-reducing directly when `consumer` is an exact-arity plain lambda.
     fn pass(&mut self, consumer: Id<'d>, values: Vec<Id<'d>>) -> Id<'d> {
         if let Some(fun) = self.lambda(consumer)
-            && let Some(index) = chosen(self.out, fun, values.len())
+            && let Some(index) = self.out.chosen(fun, values.len())
         {
             let function = self.out[self.out[fun].clauses][index];
             if function.optional == 0 && function.rest.is_none() && self.out[function.params].len() == values.len() {
@@ -2242,7 +2249,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     ///
     /// For example, given `(lambda () (if (point? x) (matched) (next)))`, if `x` is known not to be a `point`, a call resolves directly to `(next)`.
     fn picked(&self, fun: Fun<'d>) -> Option<Id<'d>> {
-        let index = chosen(self.out, fun, 0)?;
+        let index = self.out.chosen(fun, 0)?;
         let func = self.out[self.out[fun].clauses][index];
         if !self.out[func.params].is_empty() || func.rest.is_some() {
             return None;
@@ -2273,7 +2280,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     fn switched(&self, index: Id<'d>) -> Option<(Subject, Vec<Gc<'gc, StructType>>)> {
         let Node::Intrinsic(Prim::Core(CoreIntrinsic::VariantIndex), args) = self.out[index] else { return None };
         let [tested, kind] = self.out[args] else { return None };
-        Some((self.subject(tested)?, structs::variants(self.mc, self.struct_type(kind)?)))
+        Some((self.subject(tested)?, Structs(self.mc).variants(self.struct_type(kind)?)))
     }
 
     /// Encodes a statically known `variant-index` result (fixnum index or `#f`).
@@ -2344,17 +2351,17 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if let Subject::Local(var) = subject
             && let Some(&(made_as, _)) = self.known_structs.get(&var)
         {
-            return Some(structs::derives(mc, made_as, kind));
+            return Some(Structs(mc).derives(made_as, kind));
         }
         let known = self.known(subject)?;
         // If a value is not an instance of a base type, it cannot be an instance of any subtype deriving from that base type.
-        if known.isnt.iter().any(|&isnt| structs::derives(mc, kind, isnt)) {
+        if known.isnt.iter().any(|&isnt| Structs(mc).derives(kind, isnt)) {
             return Some(false);
         }
         known.is.iter().find_map(|&is| {
-            if structs::derives(mc, is, kind) {
+            if Structs(mc).derives(is, kind) {
                 Some(true)
-            } else if structs::derives(mc, kind, is) {
+            } else if Structs(mc).derives(kind, is) {
                 None
             } else {
                 // Under single-inheritance struct hierarchies, two types can only overlap if one is an ancestor of the other; disjoint branches imply the value cannot be both.
@@ -2377,7 +2384,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return Some(made_as);
         }
         let known = self.known(subject?)?;
-        known.is.iter().copied().find(|&kind| structs::type_flags(mc, kind).contains(structs::TypeFlags::SEALED) && structs::variants(mc, kind).is_empty())
+        known.is.iter().copied().find(|&kind| Structs(mc).type_flags(kind).contains(structs::TypeFlags::SEALED) && Structs(mc).variants(kind).is_empty())
     }
 
     /// Returns the type whose meta table `expr` has, if known: a constant type or instance, an exact type, or an enum, whose
@@ -2385,13 +2392,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     fn meta_type(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
         let mc = self.mc;
         if let Node::Quote(value) = self.out[expr] {
-            return structs::meta_type(mc, value).ok();
+            return Structs(mc).meta_type(value).ok();
         }
         if let Some(exact) = self.exact_type(expr) {
             return Some(exact);
         }
         let known = self.known(self.subject(expr)?)?;
-        known.is.iter().copied().find(|&kind| !structs::variants(mc, kind).is_empty())
+        known.is.iter().copied().find(|&kind| !Structs(mc).variants(kind).is_empty())
     }
 
     /// Extracts a constant non-negative field index from `expr`.
@@ -2412,13 +2419,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     return self.derives(subject, kind).map(|known| self.truth(known));
                 }
                 let (made_as, made) = self.out.made_struct(mc, tested)?;
-                let res = self.truth(structs::derives(mc, made_as, kind));
+                let res = self.truth(Structs(mc).derives(made_as, kind));
                 Some(self.seq_all(self.out[made][1..].to_vec(), res))
             }
             // A meta table that exists at compile time is final: frozen and set once. So `struct-meta` and `struct-meta-ref` with a
             // constant key fold on a value of known type.
             (CoreIntrinsic::StructMeta | CoreIntrinsic::StructMetaRef, &[tested, ..]) => {
-                let meta = structs::known_meta(mc, self.meta_type(tested)?)?;
+                let meta = Structs(mc).known_meta(self.meta_type(tested)?)?;
                 let folded = match args {
                     [_] => meta,
                     &[_, key] => {
@@ -2439,7 +2446,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             // Fold `variant-index` when the subject is statically known to be one variant or none of them.
             (CoreIntrinsic::VariantIndex, &[tested, kind]) => {
-                let variants = structs::variants(mc, self.struct_type(kind)?);
+                let variants = Structs(mc).variants(self.struct_type(kind)?);
                 if variants.is_empty() {
                     return None;
                 }
@@ -2454,7 +2461,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
                 let (made_as, made) = self.out.made_struct(mc, tested)?;
                 for (position, &variant) in variants.iter().enumerate() {
-                    if structs::derives(mc, made_as, variant) {
+                    if Structs(mc).derives(made_as, variant) {
                         found = Some(position);
                     }
                 }
@@ -2464,7 +2471,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             // Fold `#:fold-const` struct constructors with all-constant arguments at compile time.
             (CoreIntrinsic::MakeStruct, [kind, values @ ..]) => {
                 let kind = self.struct_type(*kind)?;
-                if !structs::type_flags(mc, kind).contains(structs::TypeFlags::FOLD_CONST) || values.len() != kind.fields(mc) as usize {
+                if !Structs(mc).type_flags(kind).contains(structs::TypeFlags::FOLD_CONST) || values.len() != kind.fields(mc) as usize {
                     return None;
                 }
                 let mut constants = Vec::with_capacity(values.len());
@@ -2472,18 +2479,18 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     let Node::Quote(constant) = self.out[value] else { return None };
                     constants.push(constant);
                 }
-                let made = structs::make(mc, kind, constants.into_iter()).ok()?;
+                let made = Structs(mc).make(kind, constants.into_iter()).ok()?;
                 Some(self.quote(Value::object(mc, made)))
             }
             // Lower `dot-ref`/`dot-set!` on an exact struct type to `struct-ref`/`struct-set!` (leaving missing or immutable fields to fail at runtime).
             (CoreIntrinsic::DotRef | CoreIntrinsic::DotSet, &[read, name, owner, ..]) => {
                 let exact = self.exact_type(read)?;
                 let (Node::Quote(name), Node::Quote(owner)) = (self.out[name], self.out[owner]) else { return None };
-                let field = structs::field_named(mc, exact, name, owner)?;
+                let field = Structs(mc).field_named(exact, name, owner)?;
                 let position = Value::fixnum(i64::try_from(field).ok()?)?;
                 let set = intrinsic == CoreIntrinsic::DotSet;
                 // A field with a predicate is assigned by its mutator only, which checks the value.
-                if set && structs::dot_assignable(mc, exact, field).is_err() {
+                if set && Structs(mc).dot_assignable(exact, field).is_err() {
                     return None;
                 }
                 let (kind, at) = (self.quote(Value::object(mc, exact)), self.quote(position));
@@ -2497,7 +2504,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             (CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField, &[read, at]) => {
                 let (Node::Ref(var), position) = (self.out[read], self.index(at)?) else { return None };
                 let (made_as, parts) = self.known_structs.get(&var)?;
-                if structs::is_mutable(mc, *made_as, position) {
+                if Structs(mc).is_mutable(*made_as, position) {
                     return None;
                 }
                 let part = *parts.get(position)?;
@@ -2513,7 +2520,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         return None;
                     }
                     // Because the struct type is statically verified, replace the checked accessor with an unchecked field read; immutable fields return constant values.
-                    let unchecked = if structs::is_mutable(mc, kind, position) {
+                    let unchecked = if Structs(mc).is_mutable(kind, position) {
                         CoreIntrinsic::StructField
                     } else {
                         CoreIntrinsic::StructFixedField
@@ -2522,7 +2529,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
                 // When an ephemeral struct is constructed solely to read a single field, extract that field directly and sequence remaining field expressions for effects.
                 let (made_as, made) = self.out.made_struct(mc, read)?;
-                if !structs::derives(mc, made_as, kind) {
+                if !Structs(mc).derives(made_as, kind) {
                     return None;
                 }
                 let (mut binds, mut field) = (Vec::new(), None);
@@ -2640,14 +2647,16 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 }
 
-/// Returns the first clause of `fun` accepting `argc` arguments, or `None` if none matches or the rest list exceeds [`MAX_REST_INLINE`].
-fn chosen<'x>(tree: &L2<'x, '_>, fun: Fun<'x>, argc: usize) -> Option<usize> {
-    let index = tree.clause_taking(fun, argc)?;
-    let clause = tree[tree[fun].clauses][index];
-    if clause.rest.is_some() && argc.saturating_sub(tree[clause.params].len()) > MAX_REST_INLINE {
-        return None;
+impl<'x> L2<'x, '_> {
+    /// Returns the first clause of `fun` accepting `argc` arguments, or `None` if none matches or the rest list exceeds [`MAX_REST_INLINE`].
+    fn chosen(&self, fun: Fun<'x>, argc: usize) -> Option<usize> {
+        let index = self.clause_taking(fun, argc)?;
+        let clause = self[self[fun].clauses][index];
+        if clause.rest.is_some() && argc.saturating_sub(self[clause.params].len()) > MAX_REST_INLINE {
+            return None;
+        }
+        Some(index)
     }
-    Some(index)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2655,20 +2664,22 @@ struct UseStats {
     total: usize,
     valid_calls: usize,
     call_arity: usize,
-    /// Whether the variable is a dispatcher or a dispatcher's target (see [`mark_targets`]).
+    /// Whether the variable is a dispatcher or a dispatcher's target (see [`L2::mark_targets`]).
     kept: bool,
 }
 
-/// Returns the [`Kinds`] bitset for an interned `type-of` symbol name, or empty otherwise.
-fn kind_named_by<'gc>(mc: &Mutation<'gc>, constant: Value<'gc>) -> Kinds {
-    let Some(symbol) = Symbol::of(constant).filter(|symbol| symbol.is_interned(mc)) else { return Kinds::NONE };
-    let strings = Strings::new(mc);
-    // Skip copying long symbol names since all `Kind` names are short.
-    if ragwort_types::string::byte_len(&strings, symbol.name(mc)) > 32 {
-        return Kinds::NONE;
-    }
-    match Kind::named(&ragwort_types::string::to_string(&strings, symbol.name(mc))) {
-        Some(kind) => Kinds::of(kind),
-        None => Kinds::NONE,
+impl<'gc> Cp0<'_, '_, '_, '_, 'gc> {
+    /// Returns the [`Kinds`] bitset for an interned `type-of` symbol name, or empty otherwise.
+    fn kind_named_by(mc: &Mutation<'gc>, constant: Value<'gc>) -> Kinds {
+        let Some(symbol) = Symbol::of(constant).filter(|symbol| symbol.is_interned(mc)) else { return Kinds::NONE };
+        let strings = Strings::new(mc);
+        // Skip copying long symbol names since all `Kind` names are short.
+        if ragwort_types::string::byte_len(&strings, symbol.name(mc)) > 32 {
+            return Kinds::NONE;
+        }
+        match Kind::named(&ragwort_types::string::to_string(&strings, symbol.name(mc))) {
+            Some(kind) => Kinds::of(kind),
+            None => Kinds::NONE,
+        }
     }
 }

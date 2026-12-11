@@ -8,7 +8,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 
 use crate::Error;
 use crate::gc::{GcVec, Immediate, Mutation, Root, Value, VecHead, slot};
-use crate::num::{Number, Nums, complex};
+use crate::num::{Complexes, Number, Nums};
 use crate::string::{self, Str, Strings};
 use crate::symbol::{Keyword, Symbol};
 use crate::vector::{ImmutableVector, Vectors};
@@ -157,7 +157,7 @@ impl ConstPool {
             Content::String(text) => string::hash(&Strings::new(mc), text, self.seed)?,
             Content::Number(number) => {
                 let mut state = self.state.build_hasher();
-                complex::hash(&Nums::new(mc), number, &mut state);
+                Complexes(&Nums::new(mc)).hash(number, &mut state);
                 state.finish()
             }
         })
@@ -182,7 +182,7 @@ fn same<'gc>(mc: &Mutation<'gc>, key: Content<'gc>, old: Value<'gc>) -> Result<b
         (Content::Symbol(left), Some(Content::Symbol(right))) => left == right,
         (Content::Keyword(left), Some(Content::Keyword(right))) => left == right,
         (Content::String(left), Some(Content::String(right))) => string::equal(&Strings::new(mc), left, right)?,
-        (Content::Number(left), Some(Content::Number(right))) => complex::eqv(&Nums::new(mc), left, right),
+        (Content::Number(left), Some(Content::Number(right))) => Complexes(&Nums::new(mc)).eqv(left, right),
         _ => false,
     })
 }

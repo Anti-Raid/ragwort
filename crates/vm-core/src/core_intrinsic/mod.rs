@@ -69,22 +69,22 @@ named! {
         /// (`cdr`).
         Cons = ("cons", takes(2, DISCARD | TRUTHY).makes(Kind::Pair)),
         /// `(car lst)`: returns the head (first element) of pair `lst`.
-        Car = ("car", takes(1, FOLD | REORDER | DIRECT).rule(rules::car).needs_first(Kinds::of(Kind::Pair))),
+        Car = ("car", takes(1, FOLD | REORDER | DIRECT).rule(CoreIntrinsic::car).needs_first(Kinds::of(Kind::Pair))),
         /// `(cdr lst)`: returns the tail (second element) of pair `lst`.
-        Cdr = ("cdr", takes(1, FOLD | REORDER | DIRECT).rule(rules::cdr).needs_first(Kinds::of(Kind::Pair))),
+        Cdr = ("cdr", takes(1, FOLD | REORDER | DIRECT).rule(CoreIntrinsic::cdr).needs_first(Kinds::of(Kind::Pair))),
         // The composite accessors `caar` through `cddddr` apply `car` and `cdr` operations in
         // right-to-left order according to the characters in their names.
         /// `(eq? a b)`: returns `#t` if `a` and `b` share identical pointer or immediate value identity,
         /// and `#f` otherwise.
-        Eq = ("eq?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT).rule(rules::same).returns(BOOLEAN)),
+        Eq = ("eq?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT).rule(CoreIntrinsic::same).returns(BOOLEAN)),
         /// `(eqv? a b)`: returns `#t` if `a` and `b` satisfy `eq?` or are numbers with identical numeric
         /// value and exactness, and `#f` otherwise.
-        Eqv = ("eqv?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT).rule(rules::same).returns(BOOLEAN)),
+        Eqv = ("eqv?", takes(2, FOLD | DISCARD | COMMUTE | DIRECT).rule(CoreIntrinsic::same).returns(BOOLEAN)),
         /// `(equal? a b)`: returns `#t` if `a` and `b` satisfy `eqv?` or are recursively structurally
         /// equivalent (comparing strings, pairs, vectors, boxes, or tables by content). Terminates on cyclic
         /// structures and deducts one VM fuel unit per 1,024 comparisons, raising [`Fault::OutOfFuel`](crate::Fault::OutOfFuel)
         /// if fuel is exhausted.
-        Equal = ("equal?", takes(2, FOLD | COMMUTE | CHANGES).rule(rules::same).returns(BOOLEAN)),
+        Equal = ("equal?", takes(2, FOLD | COMMUTE | CHANGES).rule(CoreIntrinsic::same).returns(BOOLEAN)),
         /// `(null? x)`: returns `#t` if `x` is the empty list `'()`, and `#f` otherwise.
         IsNull = ("null?", kind(Kind::Null, DIRECT)),
         /// `(pair? x)`: returns `#t` if `x` is a pair, and `#f` otherwise.
@@ -157,7 +157,7 @@ named! {
         /// the core takes the internal "unsupplied" value for an omitted keyword, which code must not see.
         MakeKeywordProcedure = ("keyword-procedure", takes(4, COMPILER_ONLY)),
         /// `(make-struct-type name parent fields field-flags flags)`: internal compiler intrinsic
-        /// constructing a new struct type descriptor; see [`crate::structs::make_type`]. Flagged as
+        /// constructing a new struct type descriptor; see [`crate::structs::Structs::make_type`]. Flagged as
         /// [compiler-only](CoreIntrinsic::is_compiler_only).
         MakeStructType = ("make-struct-type", takes(5, TRUTHY | COMPILER_ONLY)),
         /// `(make-struct type v ...)`: internal compiler intrinsic allocating an instance of struct
@@ -172,7 +172,7 @@ named! {
         /// `(struct-derived-from? v type)`: returns `#t` if `v` is an instance of `type` or any
         /// descendant subtype in its inheritance hierarchy, and `#f` otherwise.
         IsStructDerivedFrom = ("struct-derived-from?", takes(2, FOLD | REORDER)),
-        /// `(variant-index v type)`: returns `v`'s 0-based variant index within enum `type`, or `#f` if `v` is not an instance of `type`. See [`crate::structs::variant_index`].
+        /// `(variant-index v type)`: returns `v`'s 0-based variant index within enum `type`, or `#f` if `v` is not an instance of `type`. See [`crate::structs::Structs::variant_index`].
         VariantIndex = ("variant-index", takes(2, FOLD | REORDER)),
         /// `(struct-ref s type k)`: internal compiler intrinsic reading field index `k` of struct
         /// instance `s`, validating that `s` instantiates `type`. Flagged as
@@ -205,14 +205,14 @@ named! {
         /// `(struct-field-check type k)`: returns the predicate of field `k` of `type`, or `#f`. A constructor of a subtype gets the
         /// predicates of the fields that it inherits this way.
         StructFieldCheck = ("struct-field-check", takes(2, REORDER | COMPILER_ONLY)),
-        /// `(dot-ref v name owner)`: evaluates `v.name`. For tables, returns the entry for `name` or `#nil` if absent. For structs, returns field `name` (using module token `owner` to permit private field access; see [`crate::structs::field_named`]), failing with [`Fault::NoField`](crate::Fault::NoField) if absent. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
+        /// `(dot-ref v name owner)`: evaluates `v.name`. For tables, returns the entry for `name` or `#nil` if absent. For structs, returns field `name` (using module token `owner` to permit private field access; see [`crate::structs::Structs::field_named`]), failing with [`Fault::NoField`](crate::Fault::NoField) if absent. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
         DotRef = ("dot-ref", takes(3, REORDER | COMPILER_ONLY)),
         /// `(dot-set! v name owner value)`: sets `v.name` to `value` using the same lookup rules as `dot-ref`, inserting missing keys into tables and requiring mutable fields on structs. Flagged as [compiler-only](CoreIntrinsic::is_compiler_only).
         DotSet = ("dot-set!", takes(4, TRUTHY | COMPILER_ONLY)),
         /// `(external? x)`: returns `#t` if `x` is an external reference, a value of a host type, and `#f` otherwise.
         IsExternal = ("external?", kind(Kind::External, 0)),
         /// `(void x ...)`: ignores all arguments and returns the Scheme void value `#<void>`.
-        Void = ("void", any(FOLD | DISCARD | TRUTHY).rule(rules::void)),
+        Void = ("void", any(FOLD | DISCARD | TRUTHY).rule(CoreIntrinsic::void)),
         /// `(bytevector? x)`: returns `#t` if `x` is a bytevector, and `#f` otherwise.
         IsBytevector = ("bytevector?", kind(Kind::Bytevector, 0)),
         /// `(vector? x)`: returns `#t` if `x` is a vector, and `#f` otherwise.
@@ -242,7 +242,7 @@ named! {
         /// `(box x)`: allocates and returns a newly created mutable box initialized with value `x`.
         MakeBox = ("box", takes(1, DISCARD | TRUTHY).makes(Kind::Box)),
         /// `(unbox b)`: dereferences box `b`, returning its current stored value.
-        Unbox = ("unbox", takes(1, REORDER).rule(rules::unbox).needs_first(Kinds::of(Kind::Box))),
+        Unbox = ("unbox", takes(1, REORDER).rule(CoreIntrinsic::unbox).needs_first(Kinds::of(Kind::Box))),
         /// `(set-box! b x)`: mutates box `b` to store value `x`, returning `#<void>`.
         SetBox = ("set-box!", takes(2, TRUTHY).needs_first(Kinds::of(Kind::Box))),
         /// `(values x)`: returns `x`; fails with [`Fault::ValueCount`](crate::Fault::ValueCount) for any other argument count because intrinsics return a single value. Tail-position `values` compiles to [`Op::ReturnValues`](crate::Op::ReturnValues) instead.

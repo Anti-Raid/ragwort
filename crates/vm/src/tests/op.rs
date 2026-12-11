@@ -2,12 +2,15 @@ use ragwort_types::gc::{Arena, Mutation, Segment, Slots, Value};
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::string::{self, Strings};
 use ragwort_types::constant::Constants;
+use ragwort_types::num::Complexes;
 use ragwort_types::vector::Vectors;
 
 use ragwort_intrinsics::{ControlGroup, ListsGroup, NumericGroup, StructsGroup, TextGroup, VectorsGroup};
 use super::*;
 use crate::objects::BoxFields;
+use crate::Fuel;
 use crate::{Clause, Clauses, Loaded, Procedure, Request};
+use crate::structs::Structs;
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).unwrap()
@@ -47,7 +50,7 @@ fn steps_run_against_the_frame() {
         let constants = Constants::of(vectors.immutable_from_slice(&[fix(7)]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[Value::TRUE]).unwrap().items(mc);
         let loaded = loaded(mc, constants, upvalues);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
+        let mut cx = Context { mc, task: crate::coroutine::Coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
 
         assert_eq!(step(Op::LoadConst { dst: 0, index: 0 }, &mut cx), Ok(Control::Next));
         assert_eq!(step(Op::Move { dst: 1, src: 0 }, &mut cx), Ok(Control::Next));
@@ -115,7 +118,7 @@ fn malformed_bytecode_faults() {
         let constants = Constants::of(vectors.immutable_from_slice(&[]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[]).unwrap().items(mc);
         let loaded = loaded(mc, constants, upvalues);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
+        let mut cx = Context { mc, task: crate::coroutine::Coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
         frame.set(0, fix(1));
         let requests = [
             Op::CallRequest { base: 1, args: 1, request: Request::WithMark },
@@ -156,7 +159,7 @@ fn closures_capture_registers_upvalues_and_each_other() {
         let constants = Constants::of(vectors.immutable_from_slice(&[fix(7), even, odd, stray]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[fix(11)]).unwrap().items(mc);
         let loaded = loaded(mc, constants, upvalues);
-        let mut cx = Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
+        let mut cx = Context { mc, task: crate::coroutine::Coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] };
 
         frame.set(0, fix(5));
         assert_eq!(step(Op::NewClosure { dst: 1, count: 2, code: 1 }, &mut cx), Ok(Control::Next));
@@ -188,7 +191,7 @@ fn with_frame(f: impl for<'s, 'gc> FnOnce(&mut Context<'s, 'gc>)) {
         let constants = Constants::of(vectors.immutable_from_slice(&[]).unwrap().value(mc)).unwrap();
         let upvalues = vectors.from_slice(&[]).unwrap().items(mc);
         let loaded = loaded(mc, constants, upvalues);
-        f(&mut Context { mc, task: crate::coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] });
+        f(&mut Context { mc, task: crate::coroutine::Coroutine::root(mc).unwrap(), frame, loaded: &loaded, ops: &[], acc: Value::VOID, values: Value::NULL, fuel: Fuel { run: u64::MAX, rest: 0 }, intrinsics: &[] });
     });
 }
 
@@ -274,7 +277,7 @@ fn equality_goes_as_deep_as_it_should() {
         fn big<'gc>(mc: &Mutation<'gc>, addend: i64) -> Value<'gc> {
             let nums = ragwort_types::num::Nums::new(mc);
             let (most, addend) = (nums.number(fix(Value::MAX_FIXNUM)).unwrap(), nums.number(fix(addend)).unwrap());
-            ragwort_types::num::complex::add(&nums, most, addend).unwrap().value()
+            Complexes(&nums).add(most, addend).unwrap().value()
         }
 
         // Under `eqv?`, numbers are equivalent if they have identical exactness and numerical value, irrespective of whether they share the same heap object identity (e.g. comparing separately allocated bignums or flonums).
@@ -766,11 +769,11 @@ fn enums_are_sealed_types_of_sealed_variants() {
             ragwort_types::symbol::Symbols::of_arena(mc).unwrap().intern_str(&Strings::new(mc), name).unwrap().value(mc)
         }
         let value_field = pairs.list(&[symbol(mc, "value")]).unwrap();
-        let (option, made) = crate::structs::make_enum(mc, symbol(mc, "Option"), &[(symbol(mc, "None"), Value::NULL), (symbol(mc, "Some"), value_field)], false).unwrap();
+        let (option, made) = Structs(mc).make_enum(symbol(mc, "Option"), &[(symbol(mc, "None"), Value::NULL), (symbol(mc, "Some"), value_field)], false).unwrap();
         let [none, some] = made[..] else { panic!("two variants") };
-        assert_eq!(crate::structs::variants(mc, option), [none, some]);
-        assert_eq!(crate::structs::variant_of(mc, some), Some((option, 1)));
-        assert_eq!(crate::structs::variant_of(mc, option), None);
+        assert_eq!(Structs(mc).variants(option), [none, some]);
+        assert_eq!(Structs(mc).variant_of(some), Some((option, 1)));
+        assert_eq!(Structs(mc).variant_of(option), None);
         let (option, some) = (Value::object(mc, option), Value::object(mc, some));
         let one = run(mc, CoreIntrinsic::MakeStruct, &[some, fix(1)]).unwrap();
         assert_eq!(run(mc, CoreIntrinsic::IsStructDerivedFrom, &[one, option]), Ok(Value::TRUE));
@@ -780,7 +783,7 @@ fn enums_are_sealed_types_of_sealed_variants() {
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[one, option]), Ok(fix(1)));
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[none, option]), Ok(fix(0)));
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[fix(5), option]), Ok(Value::FALSE));
-        let (other, _) = crate::structs::make_enum(mc, symbol(mc, "Other"), &[(symbol(mc, "None"), Value::NULL)], false).unwrap();
+        let (other, _) = Structs(mc).make_enum(symbol(mc, "Other"), &[(symbol(mc, "None"), Value::NULL)], false).unwrap();
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[none, Value::object(mc, other)]), Ok(Value::FALSE));
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[one, some]), Err(Fault::WrongType));
         assert_eq!(run(mc, CoreIntrinsic::VariantIndex, &[one, fix(1)]), Err(Fault::WrongType));

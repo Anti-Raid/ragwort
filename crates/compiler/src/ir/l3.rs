@@ -152,6 +152,21 @@ impl<'id, 'gc> L3<'id, 'gc> {
         }
     }
 
+    /// Marks `fun` as having a parent in `funs`. Fails if it already has one, or if a clause has more optional parameters than
+    /// parameters.
+    #[cfg(any(debug_assertions, test))]
+    fn own_function(&self, funs: &mut [bool], fun: Fun<'id>) -> Result<(), String> {
+        if std::mem::replace(&mut funs[fun.0 as usize], true) {
+            return Err(format!("{fun:?} has two parents"));
+        }
+        for clause in &self[self[fun].clauses] {
+            if clause.optional as usize > self[clause.params].len() {
+                return Err(format!("{fun:?} has more optional parameters than parameters"));
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the tree and function bodies reachable from `root`. Nodes and functions must have one
     /// parent; variables must be uniquely bound and used within scope. Jumps must target an in-scope
     /// join in the same frame with matching arity. Joins cannot have optional or rest parameters.
@@ -177,17 +192,6 @@ impl<'id, 'gc> L3<'id, 'gc> {
         let mut frames: Vec<HashMap<Var, usize>> = vec![HashMap::default()];
         let mut todo = vec![Task::Expr(root)];
         let mut then = Vec::new();
-        fn own<'id>(tree: &L3<'id, '_>, funs: &mut [bool], fun: Fun<'id>) -> Result<(), String> {
-            if std::mem::replace(&mut funs[fun.0 as usize], true) {
-                return Err(format!("{fun:?} has two parents"));
-            }
-            for clause in &tree[tree[fun].clauses] {
-                if clause.optional as usize > tree[clause.params].len() {
-                    return Err(format!("{fun:?} has more optional parameters than parameters"));
-                }
-            }
-            Ok(())
-        }
         while let Some(task) = todo.pop() {
             let joins = frames.last_mut().expect("the code's frame is never left");
             match task {
@@ -200,7 +204,7 @@ impl<'id, 'gc> L3<'id, 'gc> {
                 Task::Unbind(var) => _ = locals.remove(&var),
                 Task::Joins(codes) => {
                     for code in &self[codes] {
-                        own(self, &mut funs, code.fun)?;
+                        self.own_function(&mut funs, code.fun)?;
                         let Some(fun) = self.single(code.fun) else { return Err(format!("join {:?} has several clauses", code.id)) };
                         if fun.optional != 0 || fun.rest.is_some() {
                             return Err(format!("join {:?} takes optional or rest values", code.id));
@@ -213,7 +217,7 @@ impl<'id, 'gc> L3<'id, 'gc> {
                 Task::Unjoin(codes) => self[codes].iter().for_each(|code| _ = joins.remove(&code.id)),
                 Task::Leave => _ = frames.pop(),
                 Task::Function(fun) => {
-                    own(self, &mut funs, fun)?;
+                    self.own_function(&mut funs, fun)?;
                     frames.push(HashMap::default());
                     todo.push(Task::Leave);
                     for clause in &self[self[fun].clauses] {

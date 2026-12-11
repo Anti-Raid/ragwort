@@ -10,6 +10,8 @@ use crate::frame::{ExpectedArity, MAX_PARAMS, Shape};
 use crate::objects::{Bytecode, BytecodeFields, ClauseTable, Closure, ClosureFields, Condition, ConditionFields, GuardTable, Tag};
 use crate::objects::Module;
 use crate::{Intrinsics, Capture, Clause, Fault, GuardRange, HostArgs, HostContext, Op, Reply, Request, Run};
+use ragwort_vm_core::module::Modules;
+use crate::report::Reports;
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).unwrap()
@@ -117,6 +119,20 @@ fn to_end<'gc>(mc: &Mutation<'gc>, machine: &mut Machine) -> Result<Outcome<'gc>
             outcome => return Ok(outcome),
         }
     }
+}
+
+/// Goes on with a run that started with `first` through any pauses for the collector.
+fn settled<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, first: Result<Outcome<'gc>, Fault>) -> Result<Outcome<'gc>, Fault> {
+    match first? {
+        Outcome::Paused => to_end(mc, machine),
+        outcome => Ok(outcome),
+    }
+}
+
+/// Returns a finished machine with the test groups, and a coroutine that calls `code` for the host to enter.
+fn hosted_calc<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> (Machine, Value<'gc>) {
+    let machine = Machine::empty(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT).unwrap();
+    (machine, Machine::make_coroutine(mc, closure(mc, code)).unwrap())
 }
 
 /// Executes `code` with `args` to completion in a single GC step. Fixnum returns are preserved directly, while linked lists representing digit sequences (e.g. `(1 2 3)`) are flattened into integers (e.g. `123`).
@@ -1102,7 +1118,7 @@ fn running_out_of_fuel_finishes_the_task() {
 fn module_variables_are_checked_until_defined() {
     let mut arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        let instance = crate::module::new(mc, Value::FALSE, &[fix(0), fix(1)]).unwrap();
+        let instance = Modules(mc).make(Value::FALSE, &[fix(0), fix(1)]).unwrap();
         let constants = [Value::VOID, fix(5), fix(6)];
         let funcs: [Func<'_>; 6] = [
             (0, &[], &[Op::LoadSlotChecked { dst: 2, slot: 0 }, Op::Return { src: 2 }]),
@@ -1192,19 +1208,43 @@ fn a_host_yield_waits_for_the_host() {
             Op::Return { src: 3 },
         ];
         let code = module(mc, &[fix(10)], &[(0, &[], code)])[0];
-        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
-        let Ok(Outcome::Yielded(yielded)) = to_end(mc, &mut machine) else { panic!("not waiting") };
+        let (mut machine, co) = hosted_calc(mc, code);
+        let first = machine.resume_coroutine(mc, co, &[]);
+        let Ok(Outcome::Yielded(yielded)) = settled(mc, &mut machine, first) else { panic!("not waiting") };
         assert_eq!(Pairs::new(mc).elements(yielded).collect::<Vec<_>>(), [fix(10)]);
-        // A run without a resume gives the call no values, and the addition needs one.
-        let Ok(Outcome::Raised(raised)) = machine.run(mc) else { panic!("not raised") };
+        // A resume without values gives the call no values, and the addition needs one.
+        let first = machine.resume_coroutine(mc, co, &[]);
+        let Ok(Outcome::Raised(raised)) = settled(mc, &mut machine, first) else { panic!("not raised") };
         assert_eq!(fault(mc, raised), Fault::ValueCount);
-        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
-        assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Yielded(_))));
-        assert_eq!(machine.resume(mc, &[fix(41)]), Ok(Outcome::Done(fix(42))));
-        assert_eq!(machine.raise(mc, fix(1)).err(), Some(Fault::Finished));
-        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
-        assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Yielded(_))));
-        assert_eq!(machine.raise(mc, fix(7)), Ok(Outcome::Raised(fix(7))));
+        let (mut machine, co) = hosted_calc(mc, code);
+        let first = machine.resume_coroutine(mc, co, &[]);
+        assert!(matches!(settled(mc, &mut machine, first), Ok(Outcome::Yielded(_))));
+        let first = machine.resume_coroutine(mc, co, &[fix(41)]);
+        assert_eq!(settled(mc, &mut machine, first), Ok(Outcome::Done(fix(42))));
+        assert_eq!(machine.raise_in_coroutine(mc, co, fix(1)).err(), Some(Fault::NotPending));
+        let (mut machine, co) = hosted_calc(mc, code);
+        let first = machine.resume_coroutine(mc, co, &[]);
+        assert!(matches!(settled(mc, &mut machine, first), Ok(Outcome::Yielded(_))));
+        let first = machine.raise_in_coroutine(mc, co, fix(7));
+        assert_eq!(settled(mc, &mut machine, first), Ok(Outcome::Raised(fix(7))));
+    });
+}
+
+#[test]
+fn the_first_task_does_not_wait_for_the_host() {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        // `(defer 10)` in a run of the machine's first task, alone and in a guard that returns what it catches.
+        let code: &[Op] = &[Op::LoadConst { dst: 2, index: 0 }, Op::TailCallIntrinsic { base: 2, args: 1, index: DEFER }];
+        let handler = [Op::Return { src: 1 }];
+        let codes = module(mc, &[fix(10)], &[(0, &[], code), (1, &[], &handler)]);
+        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
+        let Ok(Outcome::Raised(raised)) = to_end(mc, &mut machine) else { panic!("not raised") };
+        assert_eq!(fault(mc, raised), Fault::NoCoroutine);
+        let thunk = guarded(mc, closure(mc, codes[1]), closure(mc, codes[0]));
+        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
+        let Ok(Outcome::Done(caught)) = to_end(mc, &mut machine) else { panic!("not caught") };
+        assert_eq!(fault(mc, caught), Fault::NoCoroutine);
     });
 }
 
@@ -1327,7 +1367,7 @@ fn external_refs_hold_the_hosts_data_and_trace_their_value() {
     assert!(dropped.get());
 }
 
-/// A machine that is waiting for its host does not resume while a collection step is due. The answer it was given is kept, and the next run delivers it.
+/// A coroutine that is waiting for its host does not resume while a collection step is due. The answer it was given is kept, and the next run delivers it.
 #[test]
 fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
     let mut arena = Arena::new(1 << 24, 0);
@@ -1342,23 +1382,25 @@ fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
         ];
         let code = module(mc, &[fix(10)], &[(0, &[], code)])[0];
         let mut waiting = [0; 3].map(|_| {
-            let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
-            assert!(matches!(to_end(mc, &mut machine), Ok(Outcome::Yielded(_))));
-            machine
+            let (mut machine, co) = hosted_calc(mc, code);
+            let first = machine.resume_coroutine(mc, co, &[]);
+            assert!(matches!(settled(mc, &mut machine, first), Ok(Outcome::Yielded(_))));
+            (machine, co)
         });
         // Allocate until a collection step is due.
         let mut made = Value::NULL;
         while !mc.step_due() {
             made = Pairs::new(mc).cons(Value::TRUE, made).unwrap().value(mc);
         }
-        let [replied, raised, asked_twice] = &mut waiting;
-        assert_eq!(replied.resume(mc, &[fix(41)]), Ok(Outcome::Paused));
+        let [(replied, replied_co), (raised, raised_co), (answered_twice, answered_twice_co)] = &mut waiting;
+        assert_eq!(replied.resume_coroutine(mc, *replied_co, &[fix(41)]), Ok(Outcome::Paused));
         assert_eq!(replied.run(mc), Ok(Outcome::Done(fix(42))));
-        assert_eq!(raised.raise(mc, fix(7)), Ok(Outcome::Paused));
+        assert_eq!(raised.raise_in_coroutine(mc, *raised_co, fix(7)), Ok(Outcome::Paused));
         assert_eq!(raised.run(mc), Ok(Outcome::Raised(fix(7))));
-        // The host may also make the same call again. The second call resumes the machine, although the step is still due.
-        assert_eq!(asked_twice.raise(mc, fix(7)), Ok(Outcome::Paused));
-        assert_eq!(asked_twice.raise(mc, fix(8)), Ok(Outcome::Raised(fix(8))));
+        // A second answer is refused while the first is kept.
+        assert_eq!(answered_twice.raise_in_coroutine(mc, *answered_twice_co, fix(7)), Ok(Outcome::Paused));
+        assert_eq!(answered_twice.raise_in_coroutine(mc, *answered_twice_co, fix(8)), Err(Fault::NotPending));
+        assert_eq!(answered_twice.run(mc), Ok(Outcome::Raised(fix(7))));
     });
 }
 
@@ -1375,10 +1417,13 @@ fn what_the_host_raises_goes_to_the_raise_handler() {
         // The guard's handler returns the raised value.
         for (code, raised) in [(codes[0], fix(1)), (codes[1], fix(7))] {
             let thunk = guarded(mc, closure(mc, codes[2]), closure(mc, code));
-            let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
-            let mut outcome = to_end(mc, &mut machine).unwrap();
+            let mut machine = Machine::empty(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT).unwrap();
+            let co = Machine::make_coroutine(mc, thunk).unwrap();
+            let first = machine.resume_coroutine(mc, co, &[]);
+            let mut outcome = settled(mc, &mut machine, first).unwrap();
             if let Outcome::Yielded(_) = outcome {
-                outcome = machine.raise(mc, raised).unwrap();
+                let first = machine.raise_in_coroutine(mc, co, raised);
+                outcome = settled(mc, &mut machine, first).unwrap();
             }
             assert_eq!(outcome, Outcome::Done(raised));
         }
@@ -1542,7 +1587,7 @@ fn a_case_procedure_runs_the_first_clause_that_takes_the_arguments() {
         assert_eq!(run(mc, codes[5], &[procedure, fix(7), Value::NULL]), Ok(vec![7]));
         assert_eq!(run(mc, codes[5], &[procedure, fix(1), list(mc, &[2, 3, 4, 5])]), Ok(vec![45]));
         assert_eq!(run(mc, codes[5], &[procedure, fix(1), fix(2)]), Err(Fault::WrongType));
-        assert_eq!(crate::report::procedure_expected_arity(mc, procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(1) }));
+        assert_eq!(Reports(mc).procedure_expected_arity(procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(1) }));
     });
 }
 
@@ -1560,7 +1605,7 @@ fn a_wide_first_clause_leaves_the_arguments_for_the_next_clause() {
         let procedure = closure(mc, codes[0]);
         assert_eq!(run(mc, codes[0], &[fix(1), fix(2), fix(3)]), Ok(vec![123]));
         assert_eq!(run(mc, codes[1], &[procedure, fix(1), list(mc, &[2, 3])]), Ok(vec![123]));
-        assert_eq!(crate::report::procedure_expected_arity(mc, procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(0) }));
+        assert_eq!(Reports(mc).procedure_expected_arity(procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(0) }));
     });
 }
 
@@ -1573,7 +1618,7 @@ fn a_procedure_without_clauses_refuses_every_call() {
         assert_eq!(run(mc, codes[0], &[]), Err(Fault::Arity));
         assert_eq!(run(mc, codes[0], &[fix(1)]), Err(Fault::Arity));
         assert_eq!(run(mc, codes[1], &[]), Err(Fault::Arity));
-        let expected = crate::report::procedure_expected_arity(mc, closure(mc, codes[0]));
+        let expected = Reports(mc).procedure_expected_arity(closure(mc, codes[0]));
         assert_eq!(expected, Some(ExpectedArity::OneOf { counts: 0, at_least: None }));
         assert_eq!(expected.map(|expected| expected.to_string()).as_deref(), Some("takes no number of arguments"));
     });
@@ -1741,10 +1786,12 @@ fn reply_intrinsics_call_raise_and_defer() {
             Op::Return { src: 3 },
         ]);
         let codes = module(mc, &constants, &[deferred]);
-        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
-        let Ok(Outcome::Yielded(waiting)) = to_end(mc, &mut machine) else { panic!("not waiting") };
+        let (mut machine, co) = hosted_calc(mc, codes[0]);
+        let first = machine.resume_coroutine(mc, co, &[]);
+        let Ok(Outcome::Yielded(waiting)) = settled(mc, &mut machine, first) else { panic!("not waiting") };
         assert_eq!(Pairs::new(mc).elements(waiting).collect::<Vec<_>>(), [fix(10)]);
-        assert_eq!(machine.resume(mc, &[fix(41)]), Ok(Outcome::Done(fix(42))));
+        let first = machine.resume_coroutine(mc, co, &[fix(41)]);
+        assert_eq!(settled(mc, &mut machine, first), Ok(Outcome::Done(fix(42))));
     });
 }
 

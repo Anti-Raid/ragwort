@@ -118,7 +118,7 @@ named! {
         /// Inline-cached `(table-has? table key)` for a constant key stored in `hint`.
         TableHasHinted { dst: u8, table: u8, hint: u16 } = "table-has-hinted",
         /// Inline-cached `(dot-ref object name owner)` (`object.name`) for a constant field name in `hint` and module owner token at `owner` from the end of `Hints`.
-        /// Tables default to `#nil`; structs cache `(StructType, field_index)` on hit and check privacy via [`crate::structs::field_named`] on miss.
+        /// Tables default to `#nil`; structs cache `(StructType, field_index)` on hit and check privacy via [`crate::structs::Structs::field_named`] on miss.
         DotRefHinted { dst: u8, object: u8, hint: u16, owner: u16 } = "dot-ref-hinted",
         /// Inline-cached `(dot-set! object name owner value)` for a constant field name in `hint`; writes `#<void>` to `dst`.
         DotSetHinted { dst: u8, object: u8, value: u8, hint: u16, owner: u16 } = "dot-set-hinted",
@@ -304,7 +304,7 @@ pub struct Clause {
 pub struct Clauses {
     list: Box<[Clause]>,
     counts: Box<[u32]>,
-    /// The register slot of the return link. See [`crate::frame::link_slot_of_clauses`].
+    /// The register slot of the return link. See [`crate::frame::Link::slot_of_clauses`].
     link: u8,
 }
 
@@ -326,7 +326,7 @@ impl Clauses {
             let first = list.iter().position(|clause| clause.arity != Shape::NONE && Shape::of(clause.arity).takes(count));
             counts.push(first.and_then(|index| u32::try_from(index).ok()).unwrap_or(Self::NO_CLAUSE));
         }
-        let link = crate::frame::link_slot_of_clauses(list.iter().map(|clause| clause.arity));
+        let link = crate::frame::Link::slot_of_clauses(list.iter().map(|clause| clause.arity));
         Clauses { list, counts: counts.into_boxed_slice(), link }
     }
 
@@ -499,6 +499,23 @@ pub struct Context<'s, 'gc> {
     pub intrinsics: &'s [crate::intrinsics::OpFns],
 }
 
+impl<'gc> Context<'_, 'gc> {
+    /// Returns what [`Context::values`] holds for `count` values that a procedure left in registers from `first`: both numbers, as a
+    /// fixnum. A list of values is never a fixnum, so the two forms tell themselves apart.
+    #[inline]
+    pub fn place(first: u8, count: u8) -> Value<'gc> {
+        Value::fixnum(i64::from(first) << 8 | i64::from(count)).expect("two bytes are a fixnum")
+    }
+
+    /// Returns the first register and the number of the values that `values` places in registers, or `None` if it is a list. See
+    /// [`Context::place`].
+    #[inline]
+    pub fn placed(values: Value<'_>) -> Option<(u8, u8)> {
+        let both = values.as_fixnum()?;
+        Some(((both >> 8) as u8, both as u8))
+    }
+}
+
 /// Tracks remaining execution fuel for cooperative multitasking and bounded execution: calls and branches consume one unit from `run`, pausing execution when exhausted. Computationally heavy intrinsics deduct from `run` and then `rest`. Pausing execution (e.g. for GC step cycles) transfers remaining `run` fuel to `rest`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fuel {
@@ -517,6 +534,17 @@ impl Fuel {
     #[inline]
     pub fn pause(&mut self) {
         (self.run, self.rest) = (0, self.left());
+    }
+
+    /// Returns newly allocated `value`, pausing the VM fuel budget if GC step thresholds have
+    /// been reached so the execution step can yield and the garbage collector can proceed at the next
+    /// call or jump boundary.
+    #[inline(always)]
+    pub fn made<'gc>(&mut self, mc: &Mutation<'gc>, value: Value<'gc>) -> Value<'gc> {
+        if mc.step_due() {
+            self.pause();
+        }
+        value
     }
 
     /// Returns how many bytes of text the remaining fuel covers (1 unit per 1,024 bytes).

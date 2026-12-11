@@ -1,10 +1,10 @@
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_vm::{Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome};
 use ragwort_front::Callable;
-use ragwort_front::libraries::BuildError;
+use ragwort_front::bundle::BundleError;
 
 use super::*;
-use ragwort_front::libraries::{Libraries, Shelf};
+use ragwort_front::bundle::{Bundle, Shelf};
 use crate::{Error, load};
 
 ragwort_vm::group! {
@@ -23,15 +23,15 @@ fn twice<'gc>(_: Twice, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) 
 type TwiceOnly = ragwort_vm::Standard<ragwort_vm::intrinsics!(Twice)>;
 
 /// Builds `libraries` for machines with the groups [`TwiceOnly`].
-fn build(libraries: &[&'static Library]) -> Result<Libraries, BuildError<Located>> {
-    Libraries::build_with(&SchemeLoader, libraries, 64 << 20, Groups::of::<TwiceOnly>(), ragwort_vm::Runs::boxed)
+fn build(libraries: &[&'static PrebuiltModule]) -> Result<Bundle, BundleError<Located>> {
+    Bundle::build_with(&SchemeLoader, libraries, 64 << 20, Groups::of::<TwiceOnly>(), ragwort_vm::MachineRunner::boxed)
 }
 
 /// A library with state: each arena counts the counters that it made. It requires the two libraries of Scheme that its code uses.
-static COUNTER: Library = Library {
+static COUNTER: PrebuiltModule = PrebuiltModule {
     name: "lib/counter",
     implicit: &[],
-    files: &[LibraryFile::scheme(
+    files: &[ModuleFile::scheme(
         "counter.rg",
         "(require scheme/number scheme/table)
          (provide make-counter counters-made)
@@ -44,16 +44,16 @@ static COUNTER: Library = Library {
     )],
     intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
-    requires: &[scheme::library("scheme/number"), scheme::library("scheme/table")],
+    requires: &[scheme::module("scheme/number"), scheme::module("scheme/table")],
 };
 
 /// A library of two files that requires another library and calls a host function.
-static TEXT: Library = Library {
+static TEXT: PrebuiltModule = PrebuiltModule {
     name: "lib/text",
     implicit: &[],
     files: &[
-        LibraryFile::scheme("host.rg", "(define (twice n) (rg/intr twice n))"),
-        LibraryFile::scheme(
+        ModuleFile::scheme("host.rg", "(define (twice n) (rg/intr twice n))"),
+        ModuleFile::scheme(
             "text.rg",
             "(require lib/counter scheme/string)
              (provide shout doubled-counter label)
@@ -64,24 +64,24 @@ static TEXT: Library = Library {
     ],
     intrinsics: &[Twice::TABLE],
     printer: Some(&ragwort_printer_scheme::PRINTER),
-    requires: &[&COUNTER, scheme::library("scheme/string")],
+    requires: &[&COUNTER, scheme::module("scheme/string")],
 };
 
 /// A library with a large value, which an arena should hold only if it requires the library.
-static LARGE: Library = Library {
+static LARGE: PrebuiltModule = PrebuiltModule {
     name: "lib/large",
     implicit: &[],
-    files: &[LibraryFile::scheme("large.rg", "(require scheme/vector) (provide large) (define large (make-vector 5000 0))")],
+    files: &[ModuleFile::scheme("large.rg", "(require scheme/vector) (provide large) (define large (make-vector 5000 0))")],
     intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
-    requires: &[scheme::library("scheme/vector")],
+    requires: &[scheme::module("scheme/vector")],
 };
 
 /// A library that makes tables of two fields.
-static POINTS: Library = Library {
+static POINTS: PrebuiltModule = PrebuiltModule {
     name: "lib/points",
     implicit: &[],
-    files: &[LibraryFile::scheme("points.rg", "(provide point) (define (point x y) {'x x 'y y})")],
+    files: &[ModuleFile::scheme("points.rg", "(provide point) (define (point x y) {'x x 'y y})")],
     intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
@@ -89,17 +89,17 @@ static POINTS: Library = Library {
 
 /// A library that freezes a table whose shape another library made. The frozen twin of that shape is in this library's image, and the
 /// shape itself is in the image of `lib/points`.
-static ORIGIN: Library = Library {
+static ORIGIN: PrebuiltModule = PrebuiltModule {
     name: "lib/origin",
     implicit: &[],
-    files: &[LibraryFile::scheme("origin.rg", "(require lib/points scheme/table) (provide origin) (define origin (table-freeze! (point 0 0)))")],
+    files: &[ModuleFile::scheme("origin.rg", "(require lib/points scheme/table) (provide origin) (define origin (table-freeze! (point 0 0)))")],
     intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
-    requires: &[&POINTS, scheme::library("scheme/table")],
+    requires: &[&POINTS, scheme::module("scheme/table")],
 };
 
 /// Starts an arena from `libraries`. Root 0 holds the shelf.
-fn started(libraries: &Libraries) -> Arena {
+fn started(libraries: &Bundle) -> Arena {
     let mut arena = Arena::new(1 << 24, 1);
     arena.mutate(|mc| mc.set_root(0, libraries.start(mc).unwrap().value(mc)));
     arena
@@ -118,7 +118,7 @@ fn finish<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
 
 /// Compiles `text` as a module in the arena and runs it. The module starts with no procedure. The code can require the libraries in `allowed`, or all of them for `None`.
 /// Returns the written form of the last form's value.
-fn program(arena: &mut Arena, libraries: &Libraries, allowed: Option<&[&str]>, text: &str) -> Result<String, Error> {
+fn program(arena: &mut Arena, libraries: &Bundle, allowed: Option<&[&str]>, text: &str) -> Result<String, Error> {
     arena.mutate(|mc| {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
@@ -143,7 +143,7 @@ fn loaded(arena: &mut Arena) -> usize {
 /// arena makes with the same keys are not frozen.
 #[test]
 fn a_frozen_table_of_a_library_stays_frozen() {
-    let libraries = build(&[&ORIGIN, scheme::library("scheme/error"), scheme::library("scheme/core"), scheme::library("scheme/list")]).unwrap();
+    let libraries = build(&[&ORIGIN, scheme::module("scheme/error"), scheme::module("scheme/core"), scheme::module("scheme/list")]).unwrap();
     let text = "(require lib/origin lib/points scheme/table scheme/error scheme/core scheme/list)
                 (define made (point 1 2))
                 (table-set! made 'x 10)
@@ -228,21 +228,21 @@ fn code_requires_only_the_libraries_that_it_is_allowed() {
     assert_eq!(program(&mut other, &small, None, "(require lib/counter) (counters-made)").unwrap(), "0");
 }
 
-static FIRST_OF_TWO: Library = Library { name: "lib/first", implicit: &[&SCHEME], files: &[], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&SECOND_OF_TWO] };
-static SECOND_OF_TWO: Library = Library { name: "lib/second", implicit: &[&SCHEME], files: &[], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&FIRST_OF_TWO] };
-static FAILING: Library = Library { name: "lib/failing", implicit: &[&SCHEME], files: &[LibraryFile::scheme("failing.rg", "(car 5)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
-static FAILING_LATER: Library = Library { name: "lib/later", implicit: &[&SCHEME], files: &[LibraryFile::scheme("later.rg", "(define (fail) (car 5))")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
-static UNBOUND: Library = Library { name: "lib/unbound", implicit: &[&SCHEME], files: &[LibraryFile::scheme("unbound.rg", "(define x 1)\n(no-such-procedure x)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
-static OTHER_COUNTER: Library = Library { name: "lib/counter", implicit: &[&SCHEME], files: &[LibraryFile::scheme("other.rg", "(provide one) (define one 1)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static FIRST_OF_TWO: PrebuiltModule = PrebuiltModule { name: "lib/first", implicit: &[&SCHEME], files: &[], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&SECOND_OF_TWO] };
+static SECOND_OF_TWO: PrebuiltModule = PrebuiltModule { name: "lib/second", implicit: &[&SCHEME], files: &[], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&FIRST_OF_TWO] };
+static FAILING: PrebuiltModule = PrebuiltModule { name: "lib/failing", implicit: &[&SCHEME], files: &[ModuleFile::scheme("failing.rg", "(car 5)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static FAILING_LATER: PrebuiltModule = PrebuiltModule { name: "lib/later", implicit: &[&SCHEME], files: &[ModuleFile::scheme("later.rg", "(define (fail) (car 5))")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static UNBOUND: PrebuiltModule = PrebuiltModule { name: "lib/unbound", implicit: &[&SCHEME], files: &[ModuleFile::scheme("unbound.rg", "(define x 1)\n(no-such-procedure x)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static OTHER_COUNTER: PrebuiltModule = PrebuiltModule { name: "lib/counter", implicit: &[&SCHEME], files: &[ModuleFile::scheme("other.rg", "(provide one) (define one 1)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 /// A Scheme library that uses only the forms of the language needs no other library.
-static BARE: Library = Library { name: "lib/bare", implicit: &[], files: &[LibraryFile::scheme("bare.rg", "(provide x) (define x 'bare)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static BARE: PrebuiltModule = PrebuiltModule { name: "lib/bare", implicit: &[], files: &[ModuleFile::scheme("bare.rg", "(provide x) (define x 'bare)")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 
 #[test]
 fn a_set_that_cannot_be_built_says_which_library_is_wrong() {
-    assert!(matches!(build(&[&FIRST_OF_TWO]), Err(BuildError::Cycle(_))));
-    assert!(matches!(build(&[&COUNTER, &FAILING]), Err(BuildError::Raised { library: "lib/failing", fault: Some(Fault::WrongType) })));
-    assert!(matches!(build(&[&UNBOUND]), Err(BuildError::Load { library: "lib/unbound", error: Located { file: Some(0), .. } })));
-    assert!(matches!(build(&[&COUNTER, &OTHER_COUNTER]), Err(BuildError::SameName("lib/counter"))));
+    assert!(matches!(build(&[&FIRST_OF_TWO]), Err(BundleError::Cycle(_))));
+    assert!(matches!(build(&[&COUNTER, &FAILING]), Err(BundleError::Raised { module: "lib/failing", fault: Some(Fault::WrongType) })));
+    assert!(matches!(build(&[&UNBOUND]), Err(BundleError::Load { module: "lib/unbound", error: Located { file: Some(0), .. } })));
+    assert!(matches!(build(&[&COUNTER, &OTHER_COUNTER]), Err(BundleError::SameName("lib/counter"))));
     assert_eq!(build(&[&BARE]).unwrap().names().collect::<Vec<_>>(), ["lib/bare"]);
     // The same library twice is one library. The libraries that it requires join by themselves.
     assert_eq!(build(&[&COUNTER, &TEXT, &COUNTER]).unwrap().names().collect::<Vec<_>>(), ["scheme/number", "scheme/table", "lib/counter", "scheme/string", "lib/text"]);
@@ -251,20 +251,20 @@ fn a_set_that_cannot_be_built_says_which_library_is_wrong() {
 }
 
 /// A library that stands for the base library of another language. It uses no library of Scheme: it calls an intrinsic and a host function itself.
-static OTHER_BASE: Library = Library {
+static OTHER_BASE: PrebuiltModule = PrebuiltModule {
     name: "other/base",
     implicit: &[],
-    files: &[LibraryFile::scheme("base.rg", "(provide add twice) (define (add a b) (rg/intr + a b)) (define (twice n) (rg/intr twice n))")],
+    files: &[ModuleFile::scheme("base.rg", "(provide add twice) (define (add a b) (rg/intr + a b)) (define (twice n) (rg/intr twice n))")],
     intrinsics: &[Twice::TABLE],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[],
 };
 
 /// A second library of that language, which requires the first.
-static OTHER_LIBRARY: Library = Library {
+static OTHER_LIBRARY: PrebuiltModule = PrebuiltModule {
     name: "other/math",
     implicit: &[],
-    files: &[LibraryFile::scheme("math.rg", "(require other/base) (provide add-twice) (define (add-twice a b) (twice (add a b)))")],
+    files: &[ModuleFile::scheme("math.rg", "(require other/base) (provide add-twice) (define (add-twice a b) (twice (add a b)))")],
     intrinsics: &[],
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&OTHER_BASE],
@@ -297,10 +297,10 @@ fn code_that_needs_no_library_of_scheme_loads_none() {
 
 /// A library that exports macros. Its macros use a procedure that it does not export. It requires no library, so it calls the
 /// intrinsic `+` itself.
-static LOOPS: Library = Library {
+static LOOPS: PrebuiltModule = PrebuiltModule {
     name: "lib/loops",
     implicit: &[],
-    files: &[LibraryFile::scheme(
+    files: &[ModuleFile::scheme(
         "loops.rg",
         "(define-syntax while
            (syntax-rules ()
@@ -319,10 +319,10 @@ static LOOPS: Library = Library {
 };
 
 /// A Scheme library that exports a macro. The macro uses a macro of another library and a procedure of its own.
-static REPEAT: Library = Library {
+static REPEAT: PrebuiltModule = PrebuiltModule {
     name: "lib/repeat",
     implicit: &[&SCHEME],
-    files: &[LibraryFile::scheme(
+    files: &[ModuleFile::scheme(
         "repeat.rg",
         "(require lib/loops)
          (provide repeat tally)
@@ -353,7 +353,7 @@ fn a_librarys_macros_work_from_its_image() {
 }
 
 /// A library whose `match` has a clause that never runs.
-static WARNED: Library = Library { name: "lib/warned", implicit: &[&SCHEME], files: &[LibraryFile::scheme("warned.rg", "(define (f x) (match x [y 1] [_ 2]))")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+static WARNED: PrebuiltModule = PrebuiltModule { name: "lib/warned", implicit: &[&SCHEME], files: &[ModuleFile::scheme("warned.rg", "(define (f x) (match x [y 1] [_ 2]))")], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 
 #[test]
 fn a_library_with_warnings_is_built_and_keeps_them() {

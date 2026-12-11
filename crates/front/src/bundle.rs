@@ -1,40 +1,39 @@
-//! Pre-built library modules shared across arenas and loaded on demand.
+//! Modules built ahead of time and shared between arenas.
 //!
-//! A [`Library`] declares a static module (name, source files, dependencies, and intrinsics).
-//! [`Libraries::build`] compiles and initializes a set of libraries once into heap images; each arena
-//! then lazily loads only the libraries it actually requires.
+//! A [`PrebuiltModule`] declares a module statically: its name, source files, the prebuilt modules it requires, and its intrinsics.
+//! [`Bundle::build`] compiles and runs a set of them once, and saves each as an image. Each arena then loads only the modules its code
+//! requires, when it first requires them.
 //!
-//! Language-specific compilation is provided by a [`Load`] implementation (e.g. in `ragwort-modules-core`).
+//! A [`Load`] implementation compiles the source, such as the one in `ragwort-modules-core`.
 //!
 //! ```text
-//! static QUEUE: Library = Library { name: "std/queue", implicit: &[&SCHEME], files: &[LibraryFile::scheme("queue.rg", QUEUE_SOURCE)], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
 //! // Once at startup:
-//! let libraries = Libraries::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::Runs::boxed)?;
+//! let bundle = Bundle::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::MachineRunner::boxed)?;
 //! // Per arena:
-//! let shelf = arena.mutate(|mc| libraries.start(mc))?;
-//! let mut resolver = libraries.resolver(shelf, None);
+//! let shelf = arena.mutate(|mc| bundle.start(mc))?;
+//! let mut resolver = bundle.resolver(shelf, None);
 //! ```
 //!
-//! Libraries listed in [`Library::implicit`] are imported automatically without explicit `require`.
+//! The modules of [`PrebuiltModule::implicit`] are imported without a `require`.
 //!
 //! # Sharing and linking
 //!
-//! Frozen data (such as bytecode) is shared across arenas; mutable heap objects and hash seeds are
-//! instantiated per arena (see [`image::Template`]). Images reference their dependencies by link
-//! rather than duplicating them, so loading a library loads its transitive dependencies first.
+//! Frozen data, such as bytecode, is shared between arenas. Mutable objects and hash seeds are made in each arena (see
+//! [`image::Template`]). An image refers to the objects of the images it depends on by link, so loading a module loads its dependencies
+//! first.
 //!
 //! # Constraints
 //!
-//! Each library executes once during [`Libraries::build`] and its resulting state is snapshotted:
-//! - Top-level initialization must be deterministic and independent of external state (e.g. wall-clock time).
-//! - Top-level variables cannot retain host-owned values (images cannot serialize them), though procedures may create them at runtime.
-//! - Top-level initialization must not mutate objects owned by other libraries; such mutations are not captured in any image.
+//! Each module's top level runs once, in [`Bundle::build`], and its state is saved:
+//! - The top level must be deterministic and must not depend on outside state, such as the time.
+//! - Top-level variables cannot keep host values, which images cannot save. Procedures may still make them at run time.
+//! - The top level must not change objects of other modules. Such changes are in no image.
 //!
 //! # Visibility
 //!
-//! Only libraries included in the [`Libraries`] set can be loaded, and [`Libraries::resolver`] can
-//! further restrict which library names an arena may require.
+//! An arena can load only the modules of its [`Bundle`], and [`Bundle::resolver`] can restrict which of them it may require.
 
 use ragwort_types::gc::image::{Exports, Known, SaveError};
 use ragwort_types::gc::{Arena, Gc, Mutation, OutOfMemory, Value};
@@ -47,93 +46,93 @@ use crate::image::{self, ImageError, Template};
 use crate::module::{Loaded, Resolver};
 use crate::Callable;
 
-/// Static descriptor for a shared library module (see [module docs](self)). `F` is the source-file descriptor consumed by [`Load`].
+/// A module to build ahead of time (see [module docs](self)). `F` describes a source file for the [`Load`].
 ///
 /// - `name`: Module name used in `require` (e.g. `std/queue`).
-/// - `implicit`: Libraries imported implicitly in order (later exports shadow earlier ones); built as transitive dependencies.
+/// - `implicit`: Prebuilt modules imported without a `require`, in order (later exports shadow earlier ones); built as dependencies.
 /// - `files`: Source files in compilation order, sharing one top-level body.
 /// - `intrinsics`: Extra intrinsic groups accessible via `rg/intr` (must be present in the build VM).
 /// - `printer`: Value printer for interpolated strings.
-/// - `requires`: Libraries explicitly required by this library; built as transitive dependencies.
+/// - `requires`: Prebuilt modules that this module's code requires; built as dependencies.
 #[derive(Debug)]
-pub struct Library<F: 'static> {
+pub struct PrebuiltModule<F: 'static> {
     pub name: &'static str,
-    pub implicit: &'static [&'static Library<F>],
+    pub implicit: &'static [&'static PrebuiltModule<F>],
     pub files: &'static [F],
     pub intrinsics: &'static [&'static IntrinsicTable],
     pub printer: Option<&'static PrinterDef>,
-    pub requires: &'static [&'static Library<F>],
+    pub requires: &'static [&'static PrebuiltModule<F>],
 }
 
-impl<F: 'static> Clone for Library<F> {
+impl<F: 'static> Clone for PrebuiltModule<F> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<F: 'static> Copy for Library<F> {}
+impl<F: 'static> Copy for PrebuiltModule<F> {}
 
-/// Language-specific loader that compiles a [`Library`]'s source files into a module.
+/// Language-specific loader that compiles a [`PrebuiltModule`]'s source files into a module.
 pub trait Load {
     /// Source-file descriptor type.
     type File: PartialEq + 'static;
     /// Compilation error type.
     type Error;
-    /// Build identifier stamped into library images (see [`image::stamp`]).
+    /// Build identifier stamped into the images (see [`image::stamp`]).
     const BUILD: &'static str;
 
-    /// Compiles `library`, interning names in `symbols`, using VM/visible intrinsics `callable`,
+    /// Compiles `prebuilt`, interning names in `symbols`, using VM/visible intrinsics `callable`,
     /// pre-initialized `implicit` modules, and `resolver` for explicit requires.
     fn load<'gc>(
         &self,
         mc: &Mutation<'gc>,
         symbols: Symbols<'gc>,
-        library: &'static Library<Self::File>,
+        prebuilt: &'static PrebuiltModule<Self::File>,
         callable: Callable,
         implicit: &[Gc<'gc, Module>],
         resolver: &mut dyn Resolver<'gc>,
     ) -> Result<Loaded<'gc>, Self::Error>;
 }
 
-/// Failure from [`Libraries::build`]; `E` is the [`Load::Error`] type.
+/// Failure from [`Bundle::build`]; `E` is the [`Load::Error`] type.
 #[derive(Debug)]
-pub enum BuildError<E> {
+pub enum BundleError<E> {
     OutOfMemory,
-    /// Two distinct libraries share this name.
+    /// Two different prebuilt modules share this name.
     SameName(&'static str),
-    /// Circular dependency involving this library.
+    /// Circular dependency involving this module.
     Cycle(&'static str),
-    /// Compilation failed for `library`.
-    Load { library: &'static str, error: E },
-    /// Top-level initialization of `library` raised an exception (with `fault` if it was a VM fault).
-    Raised { library: &'static str, fault: Option<Fault> },
-    /// Failed to serialize `library` into a heap image (see [`SaveError`]).
-    Save { library: &'static str, error: SaveError },
+    /// Compilation failed for `module`.
+    Load { module: &'static str, error: E },
+    /// Top-level initialization of `module` raised an exception (with `fault` if it was a VM fault).
+    Raised { module: &'static str, fault: Option<Fault> },
+    /// Failed to serialize `module` into a heap image (see [`SaveError`]).
+    Save { module: &'static str, error: SaveError },
     Image(ImageError),
 }
 
-impl<E> From<OutOfMemory> for BuildError<E> {
+impl<E> From<OutOfMemory> for BundleError<E> {
     fn from(_: OutOfMemory) -> Self {
         Self::OutOfMemory
     }
 }
 
-/// A serialized library image and the object indices exported to downstream images.
+/// A serialized module image and the object indices exported to downstream images.
 struct Linked {
     template: Template,
     exports: Vec<u32>,
 }
 
-/// A built library entry; `needs` lists transitive dependency indices in ascending order.
+/// A built module; `needs` lists transitive dependency indices in ascending order.
 struct Built {
     name: &'static str,
     image: Linked,
     needs: Vec<usize>,
 }
 
-/// Pre-built set of shared libraries (see [module docs](self)).
-pub struct Libraries {
-    libraries: Vec<Built>,
+/// Prebuilt modules, linked to each other and shared between arenas (see [module docs](self)).
+pub struct Bundle {
+    modules: Vec<Built>,
     warnings: Vec<(&'static str, String)>,
 }
 
@@ -146,48 +145,48 @@ const SYMBOLS: usize = 0;
 const SAVED: usize = 1;
 /// Cons-list of built modules, newest first.
 const MODULES: usize = 2;
-/// Vector of initialization thunks for the currently executing library.
+/// Vector of initialization thunks for the module being built.
 const THUNKS: usize = 3;
 const ROOTS: usize = 4;
 
-impl Libraries {
-    /// Builds `libraries` and their transitive dependencies in a temporary arena of `limit` bytes
+impl Bundle {
+    /// Builds `modules` and their transitive dependencies in a temporary arena of `limit` bytes
     /// using the standard intrinsic groups and `runner`.
-    pub fn build<L: Load>(loader: &L, libraries: &[&'static Library<L::File>], limit: usize, runner: MakeRunner) -> Result<Self, BuildError<L::Error>> {
-        Self::build_with(loader, libraries, limit, ragwort_intrinsics::STANDARD, runner)
+    pub fn build<L: Load>(loader: &L, modules: &[&'static PrebuiltModule<L::File>], limit: usize, runner: MakeRunner) -> Result<Self, BundleError<L::Error>> {
+        Self::build_with(loader, modules, limit, ragwort_intrinsics::STANDARD, runner)
     }
 
-    /// Like [`Libraries::build`], targeting VMs with intrinsic `groups` (images only load into VMs
+    /// Like [`Bundle::build`], targeting VMs with intrinsic `groups` (images only load into VMs
     /// whose leading groups match `groups`; see [`crate::image::stamp_for`]).
-    pub fn build_with<L: Load>(loader: &L, libraries: &[&'static Library<L::File>], limit: usize, groups: Groups, runner: MakeRunner) -> Result<Self, BuildError<L::Error>> {
-        let order = ordered(libraries)?;
-        let printers: Vec<&'static PrinterDef> = order.iter().filter_map(|library| library.printer).collect();
+    pub fn build_with<L: Load>(loader: &L, modules: &[&'static PrebuiltModule<L::File>], limit: usize, groups: Groups, runner: MakeRunner) -> Result<Self, BundleError<L::Error>> {
+        let order = ordered(modules)?;
+        let printers: Vec<&'static PrinterDef> = order.iter().filter_map(|prebuilt| prebuilt.printer).collect();
         let mut arena = Arena::new(limit, ROOTS);
         arena.mutate(|mc| {
             mc.set_root(SYMBOLS, Symbols::of_arena(mc)?.value(mc));
-            Ok::<(), BuildError<L::Error>>(())
+            Ok::<(), BundleError<L::Error>>(())
         })?;
         let mut saved = Vec::with_capacity(order.len());
         // Cross-image object references per built image.
         let mut imports: Vec<Imports> = Vec::with_capacity(order.len());
         let mut warnings = Vec::new();
-        for (position, library) in order.iter().enumerate() {
-            let callable = Callable::new(groups, library.intrinsics);
-            let thunks = arena.mutate(|mc| compile(mc, loader, library, callable, &order[..position], &mut warnings))?;
-            run(&mut arena, thunks, library.name, groups, runner)?;
-            let (bytes, imported) = save(&mut arena, L::BUILD, groups, library.name)?;
+        for (position, prebuilt) in order.iter().enumerate() {
+            let callable = Callable::new(groups, prebuilt.intrinsics);
+            let thunks = arena.mutate(|mc| compile(mc, loader, prebuilt, callable, &order[..position], &mut warnings))?;
+            run(&mut arena, thunks, prebuilt.name, groups, runner)?;
+            let (bytes, imported) = save(&mut arena, L::BUILD, groups, prebuilt.name)?;
             saved.push(bytes);
             imports.push(imported);
         }
         let mut built: Vec<Built> = Vec::with_capacity(order.len());
-        for (position, library) in order.iter().enumerate() {
+        for (position, prebuilt) in order.iter().enumerate() {
             let mut exports: Vec<u32> = imports.iter().flatten().filter(|&&(image, _)| image as usize == position).map(|&(_, place)| place).collect();
             exports.sort_unstable();
             exports.dedup();
-            let image = Linked { template: Template::new(L::BUILD, groups, &saved[position], printers.iter().copied()).map_err(BuildError::Image)?, exports };
-            // Collect direct and transitive dependencies (earlier libraries already have complete `needs`).
+            let image = Linked { template: Template::new(L::BUILD, groups, &saved[position], printers.iter().copied()).map_err(BundleError::Image)?, exports };
+            // Collect direct and transitive dependencies (earlier modules already have complete `needs`).
             let mut needs: Vec<usize> = imports[position].iter().map(|&(image, _)| image as usize).collect();
-            for required in library.requires.iter().chain(library.implicit.iter()) {
+            for required in prebuilt.requires.iter().chain(prebuilt.implicit.iter()) {
                 needs.extend(order.iter().position(|other| other.name == required.name));
             }
             let mut index = 0;
@@ -198,40 +197,40 @@ impl Libraries {
             }
             needs.sort_unstable();
             needs.dedup();
-            built.push(Built { name: library.name, image, needs });
+            built.push(Built { name: prebuilt.name, image, needs });
         }
-        Ok(Self { libraries: built, warnings })
+        Ok(Self { modules: built, warnings })
     }
 
-    /// Returns formatted compilation warnings `(library_name, message)` (via [`Warning::describe`](crate::module::Warning::describe)).
+    /// Returns formatted compilation warnings `(module_name, message)` (via [`Warning::describe`](crate::module::Warning::describe)).
     pub fn warnings(&self) -> &[(&'static str, String)] {
         &self.warnings
     }
 
-    /// Returns the built library names in topological build order.
+    /// Returns the names of the built modules in topological build order.
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.libraries.iter().map(|library| library.name)
+        self.modules.iter().map(|prebuilt| prebuilt.name)
     }
 
     /// Allocates an empty [`Shelf`] for a new arena. Callers must root the shelf to keep it alive.
     pub fn start<'gc>(&self, mc: &Mutation<'gc>) -> Result<Shelf<'gc>, OutOfMemory> {
         let symbols = Symbols::of_arena(mc)?;
-        let slots = Vectors::new(mc).make(Shelf::IMAGES + 2 * self.libraries.len(), Value::FALSE)?;
+        let slots = Vectors::new(mc).make(Shelf::IMAGES + 2 * self.modules.len(), Value::FALSE)?;
         slots.items(mc).set(mc, Shelf::SYMBOLS, symbols.value(mc));
         Ok(Shelf(slots))
     }
 
     /// Returns the module for `name`, lazily loading it and its dependencies into the arena if needed,
-    /// or `None` if not in this set. Safe to call during compilation because libraries are already initialized.
+    /// or `None` if not in this bundle. Safe to call during compilation because prebuilt modules are already initialized.
     pub fn require<'gc>(&self, mc: &Mutation<'gc>, shelf: Shelf<'gc>, name: &str) -> Result<Option<Gc<'gc, Module>>, ImageError> {
-        let Some(position) = self.libraries.iter().position(|library| library.name == name) else { return Ok(None) };
-        for &needed in &self.libraries[position].needs {
+        let Some(position) = self.modules.iter().position(|prebuilt| prebuilt.name == name) else { return Ok(None) };
+        for &needed in &self.modules[position].needs {
             self.load(mc, shelf, needed)?;
         }
         self.load(mc, shelf, position).map(Some)
     }
 
-    /// Loads library `position` into `shelf` if not already loaded. Assumes all `needs` are loaded.
+    /// Loads module `position` into `shelf` if not already loaded. Assumes all `needs` are loaded.
     fn load<'gc>(&self, mc: &Mutation<'gc>, shelf: Shelf<'gc>, position: usize) -> Result<Gc<'gc, Module>, ImageError> {
         let malformed = ImageError::Load(ragwort_types::gc::image::LoadError::Malformed);
         let items = shelf.0.items(mc);
@@ -239,10 +238,10 @@ impl Libraries {
             return Ok(module);
         }
         let mut links = Vec::with_capacity(position);
-        for (earlier, library) in self.libraries.iter().enumerate().take(position) {
-            links.push(ImmutableVector::of(items.get(Shelf::IMAGES + 2 * earlier)).map(|objects| Exports { places: &library.image.exports, objects }));
+        for (earlier, prebuilt) in self.modules.iter().enumerate().take(position) {
+            links.push(ImmutableVector::of(items.get(Shelf::IMAGES + 2 * earlier)).map(|objects| Exports { places: &prebuilt.image.exports, objects }));
         }
-        let image = &self.libraries[position].image;
+        let image = &self.modules[position].image;
         let loaded = image.template.load_linked(mc, &links, &image.exports)?;
         let &[module] = loaded.roots.as_slice() else { return Err(malformed) };
         let Some(module) = module.downcast::<Module>(mc) else { return Err(malformed) };
@@ -251,10 +250,10 @@ impl Libraries {
         Ok(module)
     }
 
-    /// Returns a [`Resolver`] backed by `shelf` that lazily loads libraries on require.
-    /// `allowed` restricts visible library names (`None` permits all libraries in the set).
+    /// Returns a [`Resolver`] backed by `shelf` that lazily loads prebuilt modules on require.
+    /// `allowed` restricts the names it may load (`None` permits every module of the bundle).
     pub fn resolver<'a, 'gc>(&'a self, shelf: Shelf<'gc>, allowed: Option<&'a [&'a str]>) -> Requires<'a, 'gc> {
-        Requires { libraries: self, shelf, allowed, failed: None }
+        Requires { bundle: self, shelf, allowed, failed: None }
     }
 }
 
@@ -262,8 +261,8 @@ fn out_of_memory(_: OutOfMemory) -> ImageError {
     ImageError::Load(ragwort_types::gc::image::LoadError::OutOfMemory)
 }
 
-/// Per-arena state for a [`Libraries`] set: a vector holding the symbol table in slot 0 followed by
-/// two slots per library `(exported_objects, module)`, both `#f` until loaded.
+/// Per-arena state for a [`Bundle`]: a vector holding the symbol table in slot 0 followed by
+/// two slots per prebuilt module `(exported_objects, module)`, both `#f` until loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Shelf<'gc>(Vector<'gc>);
 
@@ -290,23 +289,23 @@ impl<'gc> Shelf<'gc> {
         Symbols::of(self.0.items(mc).get(Self::SYMBOLS)).expect("a shelf holds the symbol table")
     }
 
-    /// Returns the number of libraries loaded in this arena.
+    /// Returns the number of prebuilt modules loaded in this arena.
     pub fn loaded(self, mc: &Mutation<'gc>) -> usize {
         let items = self.0.items(mc);
         (Self::IMAGES..items.len()).step_by(2).filter(|&slot| items.get(slot + 1).downcast::<Module>(mc).is_some()).count()
     }
 }
 
-/// [`Resolver`] that lazily loads libraries from a [`Libraries`] set (see [`Libraries::resolver`]).
+/// [`Resolver`] that lazily loads prebuilt modules from a [`Bundle`] (see [`Bundle::resolver`]).
 pub struct Requires<'a, 'gc> {
-    libraries: &'a Libraries,
+    bundle: &'a Bundle,
     shelf: Shelf<'gc>,
     allowed: Option<&'a [&'a str]>,
     failed: Option<ImageError>,
 }
 
 impl Requires<'_, '_> {
-    /// Returns the last [`ImageError`] if loading a required library failed (which caused resolution to return `None`).
+    /// Returns the last [`ImageError`] if loading a required module failed (which caused resolution to return `None`).
     pub fn failed(&self) -> Option<&ImageError> {
         self.failed.as_ref()
     }
@@ -317,7 +316,7 @@ impl<'gc> Resolver<'gc> for Requires<'_, 'gc> {
         if self.allowed.is_some_and(|allowed| !allowed.contains(&name)) {
             return None;
         }
-        match self.libraries.require(mc, self.shelf, name) {
+        match self.bundle.require(mc, self.shelf, name) {
             Ok(module) => module,
             Err(error) => {
                 self.failed = Some(error);
@@ -327,35 +326,35 @@ impl<'gc> Resolver<'gc> for Requires<'_, 'gc> {
     }
 }
 
-/// Topologically sorts `libraries` and their transitive dependencies (dependencies first).
-fn ordered<F: PartialEq + 'static, E>(libraries: &[&'static Library<F>]) -> Result<Vec<&'static Library<F>>, BuildError<E>> {
+/// Topologically sorts `modules` and their transitive dependencies (dependencies first).
+fn ordered<F: PartialEq + 'static, E>(modules: &[&'static PrebuiltModule<F>]) -> Result<Vec<&'static PrebuiltModule<F>>, BundleError<E>> {
     struct Visit<F: 'static> {
-        library: &'static Library<F>,
+        prebuilt: &'static PrebuiltModule<F>,
         next: usize,
     }
-    let mut order: Vec<&'static Library<F>> = Vec::new();
-    for &library in libraries {
-        let mut path = vec![Visit { library, next: 0 }];
+    let mut order: Vec<&'static PrebuiltModule<F>> = Vec::new();
+    for &prebuilt in modules {
+        let mut path = vec![Visit { prebuilt, next: 0 }];
         while let Some(visit) = path.last_mut() {
-            let library = visit.library;
-            if let Some(placed) = order.iter().find(|placed| placed.name == library.name) {
-                if placed.files != library.files {
-                    return Err(BuildError::SameName(library.name));
+            let prebuilt = visit.prebuilt;
+            if let Some(placed) = order.iter().find(|placed| placed.name == prebuilt.name) {
+                if placed.files != prebuilt.files {
+                    return Err(BundleError::SameName(prebuilt.name));
                 }
                 path.pop();
                 continue;
             }
-            let wanted = library.implicit.iter().chain(library.requires.iter()).nth(visit.next).copied();
+            let wanted = prebuilt.implicit.iter().chain(prebuilt.requires.iter()).nth(visit.next).copied();
             match wanted {
                 Some(required) => {
                     visit.next += 1;
-                    if path.iter().any(|earlier| earlier.library.name == required.name) {
-                        return Err(BuildError::Cycle(required.name));
+                    if path.iter().any(|earlier| earlier.prebuilt.name == required.name) {
+                        return Err(BundleError::Cycle(required.name));
                     }
-                    path.push(Visit { library: required, next: 0 });
+                    path.push(Visit { prebuilt: required, next: 0 });
                 }
                 None => {
-                    order.push(library);
+                    order.push(prebuilt);
                     path.pop();
                 }
             }
@@ -364,25 +363,25 @@ fn ordered<F: PartialEq + 'static, E>(libraries: &[&'static Library<F>]) -> Resu
     Ok(order)
 }
 
-/// Compiles `library` in the build arena, prepending its module to `MODULES`, storing its thunks in
+/// Compiles `prebuilt` in the build arena, prepending its module to `MODULES`, storing its thunks in
 /// `THUNKS`, and appending any warnings. Returns the thunk count.
 fn compile<'gc, L: Load>(
     mc: &Mutation<'gc>,
     loader: &L,
-    library: &'static Library<L::File>,
+    prebuilt: &'static PrebuiltModule<L::File>,
     callable: Callable,
-    built: &[&'static Library<L::File>],
+    built: &[&'static PrebuiltModule<L::File>],
     warnings: &mut Vec<(&'static str, String)>,
-) -> Result<usize, BuildError<L::Error>> {
+) -> Result<usize, BundleError<L::Error>> {
     let symbols = Symbols::of(mc.root(SYMBOLS)).expect("the symbol table");
-    let mut resolver = Earlier { built, required: library.requires };
-    let mut implicit = Vec::with_capacity(library.implicit.len());
-    for used in library.implicit {
-        implicit.push(module_of(mc, built, used.name).expect("a library is built after the libraries that it uses"));
+    let mut resolver = Earlier { built, required: prebuilt.requires };
+    let mut implicit = Vec::with_capacity(prebuilt.implicit.len());
+    for used in prebuilt.implicit {
+        implicit.push(module_of(mc, built, used.name).expect("a module is built after the modules that it uses"));
     }
-    let loaded = loader.load(mc, symbols, library, callable, &implicit, &mut resolver).map_err(|error| BuildError::Load { library: library.name, error })?;
+    let loaded = loader.load(mc, symbols, prebuilt, callable, &implicit, &mut resolver).map_err(|error| BundleError::Load { module: prebuilt.name, error })?;
     for warning in &loaded.warnings {
-        warnings.push((library.name, warning.describe(mc)));
+        warnings.push((prebuilt.name, warning.describe(mc)));
     }
     let pairs = ragwort_types::pair::Pairs::new(mc);
     mc.set_root(MODULES, pairs.cons(Value::object(mc, loaded.module), mc.root(MODULES))?.value(mc));
@@ -391,21 +390,21 @@ fn compile<'gc, L: Load>(
 }
 
 /// Looks up the already-built module for `name` in the newest-first `MODULES` root.
-fn module_of<'gc, F: 'static>(mc: &Mutation<'gc>, built: &[&'static Library<F>], name: &str) -> Option<Gc<'gc, Module>> {
-    let position = built.iter().position(|library| library.name == name)?;
+fn module_of<'gc, F: 'static>(mc: &Mutation<'gc>, built: &[&'static PrebuiltModule<F>], name: &str) -> Option<Gc<'gc, Module>> {
+    let position = built.iter().position(|prebuilt| prebuilt.name == name)?;
     let pairs = ragwort_types::pair::Pairs::new(mc);
     pairs.elements(mc.root(MODULES)).nth(built.len() - 1 - position)?.downcast::<Module>(mc)
 }
 
-/// Build-time resolver restricted to libraries listed in `required` that have already been built.
+/// Build-time resolver restricted to the modules listed in `required` that have already been built.
 struct Earlier<'a, F: 'static> {
-    built: &'a [&'static Library<F>],
-    required: &'static [&'static Library<F>],
+    built: &'a [&'static PrebuiltModule<F>],
+    required: &'static [&'static PrebuiltModule<F>],
 }
 
 impl<'gc, F: 'static> Resolver<'gc> for Earlier<'_, F> {
     fn resolve(&mut self, mc: &Mutation<'gc>, name: &str, _: Value<'gc>) -> Option<Gc<'gc, Module>> {
-        if !self.required.iter().any(|library| library.name == name) {
+        if !self.required.iter().any(|prebuilt| prebuilt.name == name) {
             return None;
         }
         module_of(mc, self.built, name)
@@ -414,7 +413,7 @@ impl<'gc, F: 'static> Resolver<'gc> for Earlier<'_, F> {
 
 /// Runs all thunks in `THUNKS` sequentially using a single runner (reusing its stack across thunks
 /// so GC pressure does not accumulate), then clears `THUNKS` and collects.
-fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str, groups: Groups, make: MakeRunner) -> Result<(), BuildError<E>> {
+fn run<E>(arena: &mut Arena, thunks: usize, module: &'static str, groups: Groups, make: MakeRunner) -> Result<(), BundleError<E>> {
     let mut runner = make(groups, SEGMENT, u64::MAX);
     for index in 0..thunks {
         let started = arena.mutate(|mc| {
@@ -422,7 +421,7 @@ fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str, groups: Group
             runner.start(mc, thunk, &[])
         });
         if let Err(fault) = started {
-            return Err(BuildError::Raised { library, fault: Some(fault) });
+            return Err(BundleError::Raised { module, fault: Some(fault) });
         }
         loop {
             let step = arena.step(|mc| match runner.run(mc) {
@@ -435,8 +434,8 @@ fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str, groups: Group
             match step {
                 Ok(Ok(true)) => break,
                 Ok(Ok(false)) => {}
-                Ok(Err(fault)) => return Err(BuildError::Raised { library, fault }),
-                Err(_) => return Err(BuildError::OutOfMemory),
+                Ok(Err(fault)) => return Err(BundleError::Raised { module, fault }),
+                Err(_) => return Err(BundleError::OutOfMemory),
             }
         }
     }
@@ -448,7 +447,7 @@ fn run<E>(arena: &mut Arena, thunks: usize, library: &'static str, groups: Group
 
 /// Saves the most recently built module as a linked image against all previously saved images,
 /// returning `(image_bytes, imports)`.
-fn save<E>(arena: &mut Arena, build: &str, groups: Groups, name: &'static str) -> Result<(Vec<u8>, Imports), BuildError<E>> {
+fn save<E>(arena: &mut Arena, build: &str, groups: Groups, name: &'static str) -> Result<(Vec<u8>, Imports), BundleError<E>> {
     arena.mutate(|mc| {
         let (pairs, vectors) = (ragwort_types::pair::Pairs::new(mc), Vectors::new(mc));
         // `SAVED` is newest-first; image indices are oldest-first (0-based).
@@ -459,7 +458,7 @@ fn save<E>(arena: &mut Arena, build: &str, groups: Groups, name: &'static str) -
             known.add((earlier.len() - 1 - back) as u32, (0..objects.len()).map(|at| objects.get(at)));
         }
         let module = pairs.elements(mc.root(MODULES)).next().expect("the module that was built");
-        let saved = image::save_linked(mc, build, groups, &[module], &known).map_err(|error| BuildError::Save { library: name, error })?;
+        let saved = image::save_linked(mc, build, groups, &[module], &known).map_err(|error| BundleError::Save { module: name, error })?;
         let objects = vectors.from_slice(&saved.objects)?;
         mc.set_root(SAVED, pairs.cons(objects.value(mc), mc.root(SAVED))?.value(mc));
         Ok((saved.bytes, saved.imports))
