@@ -13,7 +13,7 @@
 //! let bundle = Bundle::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::MachineRunner::boxed)?;
 //! // Per arena:
 //! let shelf = arena.mutate(|mc| bundle.start(mc))?;
-//! let mut resolver = bundle.resolver(shelf, None);
+//! let mut resolver = bundle.resolver(shelf);
 //! ```
 //!
 //! The modules of [`PrebuiltModule::implicit`] are imported without a `require`.
@@ -251,9 +251,8 @@ impl Bundle {
     }
 
     /// Returns a [`Resolver`] backed by `shelf` that lazily loads prebuilt modules on require.
-    /// `allowed` restricts the names it may load (`None` permits every module of the bundle).
-    pub fn resolver<'a, 'gc>(&'a self, shelf: Shelf<'gc>, allowed: Option<&'a [&'a str]>) -> Requires<'a, 'gc> {
-        Requires { bundle: self, shelf, allowed, failed: None }
+    pub fn resolver<'a, 'gc>(&'a self, shelf: Shelf<'gc>) -> Requires<'a, 'gc> {
+        Requires { bundle: self, shelf, failed: None }
     }
 }
 
@@ -300,7 +299,6 @@ impl<'gc> Shelf<'gc> {
 pub struct Requires<'a, 'gc> {
     bundle: &'a Bundle,
     shelf: Shelf<'gc>,
-    allowed: Option<&'a [&'a str]>,
     failed: Option<ImageError>,
 }
 
@@ -313,9 +311,6 @@ impl Requires<'_, '_> {
 
 impl<'gc> Resolver<'gc> for Requires<'_, 'gc> {
     fn resolve(&mut self, mc: &Mutation<'gc>, name: &str, _: Value<'gc>) -> Option<Gc<'gc, Module>> {
-        if self.allowed.is_some_and(|allowed| !allowed.contains(&name)) {
-            return None;
-        }
         match self.bundle.require(mc, self.shelf, name) {
             Ok(module) => module,
             Err(error) => {

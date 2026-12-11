@@ -1,5 +1,7 @@
 use std::rc::Rc;
 
+use ragwort_vm::Group;
+
 use crate::{Bundle, Error, Fault, Limits, ModuleBuilder, Ragwort, SCHEME, Value};
 
 thread_local! {
@@ -48,17 +50,6 @@ fn a_module_imports_prebuilt_and_other_modules_implicitly() {
     assert_eq!(last_value(ModuleBuilder::new("main").file("main.rg", "answer").implicit(&util), &ragwort).unwrap(), Value::Integer(42));
     let missing = ModuleBuilder::new("main").file("main.rg", "1").implicit_prebuilt("no/such");
     assert!(matches!(missing.run(&ragwort), Err(Error::UnknownModule(name)) if name == "no/such"));
-}
-
-#[test]
-fn a_module_uses_only_the_prebuilt_modules_it_is_allowed() {
-    let ragwort = ragwort(LIMITS);
-    let allowed = ModuleBuilder::new("main").file("main.rg", "(require scheme/number) (+ 1 2)").allow(["scheme/number"]);
-    assert_eq!(last_value(allowed, &ragwort).unwrap(), Value::Integer(3));
-    let refused = ModuleBuilder::new("main").file("main.rg", "(require scheme/list) 1").allow(["scheme/number"]);
-    assert!(matches!(refused.run(&ragwort), Err(Error::Compile(_))));
-    let refused = ModuleBuilder::new("main").file("main.rg", "1").implicit_prebuilt("scheme").allow(["scheme/number"]);
-    assert!(matches!(refused.run(&ragwort), Err(Error::UnknownModule(name)) if name == "scheme"));
 }
 
 #[test]
@@ -173,3 +164,90 @@ fn a_module_given_again_by_name_replaces_the_first() {
     let builder = main("(require scheme util) which").require(&first).require(&second);
     assert_eq!(last_value(builder, &ragwort).unwrap(), Value::Integer(2));
 }
+
+ragwort_vm::group! {
+    /// A group whose one operation reaches the runtime in [`RUNTIME`] from inside a run. See [`reenter`].
+    enum Reenter in "reenter" replies reenter {
+        Reenter = reply("reenter", 1),
+    }
+}
+
+thread_local! {
+    /// The runtime that `reenter` reaches.
+    static RUNTIME: std::cell::RefCell<Option<Ragwort>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `(reenter mode)`. Mode 0 runs another module and returns 1 if that is busy. Mode 1 makes 10,000 pairs in a nested step and
+/// returns their count. Mode 2 asks for a step that collects and returns 2 if that is busy. Mode 3 panics.
+fn reenter<'s, 'gc>(_: Reenter, _: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
+    let ragwort = RUNTIME.with(|runtime| runtime.borrow().clone()).expect("a runtime to reach");
+    let mode = args.get(0).and_then(ragwort_types::gc::Value::as_fixnum);
+    let answer = match mode {
+        Some(0) => i64::from(matches!(main("1").run(&ragwort), Err(Error::Busy))),
+        Some(1) => ragwort.raw().mutate(made_pairs).expect("a nested step"),
+        Some(2) => {
+            let busy = matches!(ragwort.raw().step(|_| ()), Err(Error::Busy));
+            if busy {
+                2
+            } else {
+                0
+            }
+        }
+        _ => panic!("a host function panics"),
+    };
+    Ok(ragwort_vm::Reply::Value(ragwort_types::gc::Value::fixnum(answer).ok_or(Fault::OutOfRange)?))
+}
+
+/// Makes a list of 10,000 pairs and returns its length.
+fn made_pairs(mc: &ragwort_types::gc::Mutation<'_>) -> i64 {
+    let pairs = ragwort_types::pair::Pairs::new(mc);
+    let mut list = ragwort_types::gc::Value::NULL;
+    for _ in 0..10_000 {
+        list = pairs.cons(ragwort_types::gc::Value::NULL, list).expect("room for a pair").value(mc);
+    }
+    pairs.list_len(list).map_or(0, |len| len as i64)
+}
+
+/// Runs `(reenter mode)` in a runtime with the `reenter` group, which `reenter` reaches through [`RUNTIME`].
+fn reentered(ragwort: &Ragwort, mode: i64) -> Result<Value, Error> {
+    let text = format!("(require scheme) (rg/intr reenter {mode})");
+    let builder = ModuleBuilder::new("main").file("main.rg", text).intrinsics(&[Reenter::TABLE]);
+    builder.run(ragwort).map(|(_, value)| value)
+}
+
+/// A runtime with the `reenter` group, set as the one that `reenter` reaches.
+fn reentrant() -> Ragwort {
+    let groups = ragwort_vm::Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Reenter)>>();
+    let bundle = Ragwort::build_bundle_with(&[&SCHEME], 64 << 20, groups).expect("the bundle builds");
+    let ragwort = Ragwort::with_groups(bundle, groups, LIMITS).expect("a runtime starts");
+    RUNTIME.with(|runtime| *runtime.borrow_mut() = Some(ragwort.clone()));
+    ragwort
+}
+
+/// A host function reaches its runtime while the runtime runs it. A nested step works. Running code and collecting are busy, and
+/// leave the run alone. A panic poisons the runtime.
+#[test]
+fn a_host_function_reaches_its_runtime() {
+    let ragwort = reentrant();
+    assert_eq!(reentered(&ragwort, 0).unwrap(), Value::Integer(1));
+    assert_eq!(reentered(&ragwort, 1).unwrap(), Value::Integer(10_000));
+    assert_eq!(reentered(&ragwort, 2).unwrap(), Value::Integer(2));
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reentered(&ragwort, 3)));
+    assert!(panicked.is_err());
+    assert!(matches!(last_value(main("1"), &ragwort), Err(Error::Poisoned)));
+    RUNTIME.with(|runtime| *runtime.borrow_mut() = None);
+}
+
+/// The garbage of nested steps is collected once the step of the run ends. A run whose host function makes many times the heap
+/// limit in garbage, a little at each call, finishes.
+#[test]
+fn nested_steps_are_collected_after_the_run_step() {
+    let ragwort = reentrant();
+    let text = "(require scheme) (let loop ([i 0]) (if (< i 2000) (begin (rg/intr reenter 1) (loop (+ i 1))) i))";
+    let builder = ModuleBuilder::new("main").file("main.rg", text).intrinsics(&[Reenter::TABLE]);
+    let ran = builder.run(&ragwort).map(|(_, value)| value);
+    RUNTIME.with(|runtime| *runtime.borrow_mut() = None);
+    assert_eq!(ran.unwrap(), Value::Integer(2000));
+}
+

@@ -623,6 +623,7 @@ impl Machine {
             };
             // A fault here is raised in the task, as a fault of an exit is. A record on the task's chain can fail when the answer returns to it.
             let step = outer.raised(step, Blame::Nothing);
+            self.host_yielded = outer.waited;
             self.pending = outer.called;
             *task = outer.task();
             if let Some(outcome) = step? {

@@ -18,7 +18,8 @@ pub enum Error {
     OutOfMemory,
     /// The executor stopped with a fault that is not an error of the program. The `Ragwort` can still be used.
     Fault(Fault),
-    /// The `Ragwort` cannot be used again: its arena ran out of memory, or the cleanup of a run that ran out of fuel did not finish.
+    /// The `Ragwort` cannot be used again: its arena ran out of memory, the cleanup of a run that ran out of fuel did not finish,
+    /// or a call panicked.
     Poisoned,
     /// The `Ragwort` is already running code.
     Busy,

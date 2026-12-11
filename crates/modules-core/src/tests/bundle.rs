@@ -116,14 +116,14 @@ fn finish<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
     }
 }
 
-/// Compiles `text` as a module in the arena and runs it. The module starts with no procedure. The code can require the libraries in `allowed`, or all of them for `None`.
+/// Compiles `text` as a module in the arena and runs it. The module starts with no procedure. The code can require every library of `libraries`.
 /// Returns the written form of the last form's value.
-fn program(arena: &mut Arena, libraries: &Bundle, allowed: Option<&[&str]>, text: &str) -> Result<String, Error> {
+fn program(arena: &mut Arena, libraries: &Bundle, text: &str) -> Result<String, Error> {
     arena.mutate(|mc| {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [&session];
-        let mut resolver = libraries.resolver(shelf, allowed);
+        let mut resolver = libraries.resolver(shelf);
         let source = Source { name: "main", callable: Callable::new(Groups::of::<TwiceOnly>(), &[]), printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver)?;
         assert!(resolver.failed().is_none());
@@ -151,9 +151,9 @@ fn a_frozen_table_of_a_library_stays_frozen() {
                       (table-frozen? made) (table->list made) (table-frozen? (table-freeze! (point 3 4))) (equal? origin (point 0 0)))";
     for _ in 0..2 {
         let mut arena = started(&libraries);
-        assert_eq!(program(&mut arena, &libraries, None, text).unwrap(), "(#t immutable ((x . 0) (y . 0)) #f ((x . 10) (y . 2)) #t #t)");
+        assert_eq!(program(&mut arena, &libraries, text).unwrap(), "(#t immutable ((x . 0) (y . 0)) #f ((x . 10) (y . 2)) #t #t)");
         // A second program of the arena uses the shapes that the first one left.
-        assert_eq!(program(&mut arena, &libraries, None, text).unwrap(), "(#t immutable ((x . 0) (y . 0)) #f ((x . 10) (y . 2)) #t #t)");
+        assert_eq!(program(&mut arena, &libraries, text).unwrap(), "(#t immutable ((x . 0) (y . 0)) #f ((x . 10) (y . 2)) #t #t)");
     }
 }
 
@@ -168,64 +168,59 @@ fn an_arena_loads_a_library_when_its_code_requires_it() {
     let mut first = started(&libraries);
     // A new arena holds no library. A program that uses only the forms of the language loads none.
     assert_eq!(loaded(&mut first), 0);
-    assert_eq!(program(&mut first, &libraries, None, "(let ((x 'a)) (if x 'yes 'no))").unwrap(), "yes");
+    assert_eq!(program(&mut first, &libraries, "(let ((x 'a)) (if x 'yes 'no))").unwrap(), "yes");
     assert_eq!(loaded(&mut first), 0);
     // A procedure is in a library. Without the library, the name is unbound.
-    assert!(program(&mut first, &libraries, None, "(+ 1 2)").is_err());
-    assert_eq!(program(&mut first, &libraries, None, "(require scheme/number) (+ 1 2)").unwrap(), "3");
+    assert!(program(&mut first, &libraries, "(+ 1 2)").is_err());
+    assert_eq!(program(&mut first, &libraries, "(require scheme/number) (+ 1 2)").unwrap(), "3");
     assert_eq!(loaded(&mut first), 1);
     first.collect();
     let bare = first.objects();
     // The program requires one library. The arena loads it, and the libraries that it requires.
     let text = "(require lib/text) (define next (doubled-counter 10)) (vector (next) (next) (shout label))";
-    assert!(program(&mut first, &libraries, None, text).is_err());
+    assert!(program(&mut first, &libraries, text).is_err());
     let text = "(require lib/text scheme/vector) (define next (doubled-counter 10)) (vector (next) (next) (shout label))";
-    assert_eq!(program(&mut first, &libraries, None, text).unwrap(), "#(22 24 \"made by lib/text, in a string that is an object!\")");
+    assert_eq!(program(&mut first, &libraries, text).unwrap(), "#(22 24 \"made by lib/text, in a string that is an object!\")");
     assert_eq!(loaded(&mut first), 6);
     // The library's code keeps working after a collection that moves its objects, and a second requirement finds the loaded library.
     first.set_evacuate_all(true);
     first.collect();
     let again = "(require lib/text) (require lib/counter scheme/vector) (vector (shout \"again\") (counters-made))";
-    assert_eq!(program(&mut first, &libraries, None, again).unwrap(), "#(\"again!\" 1)");
+    assert_eq!(program(&mut first, &libraries, again).unwrap(), "#(\"again!\" 1)");
     assert_eq!(loaded(&mut first), 6);
 
     // A second arena has its own state of the library, and loads only what it requires.
     let mut second = started(&libraries);
     let counting = "(require lib/counter scheme/vector) (define a (make-counter 0)) (define b (make-counter 5)) (vector (a) (b) (counters-made))";
-    assert_eq!(program(&mut second, &libraries, None, counting).unwrap(), "#(1 6 2)");
+    assert_eq!(program(&mut second, &libraries, counting).unwrap(), "#(1 6 2)");
     assert_eq!(loaded(&mut second), 4);
-    assert_eq!(program(&mut first, &libraries, None, "(require lib/counter) (counters-made)").unwrap(), "1");
+    assert_eq!(program(&mut first, &libraries, "(require lib/counter) (counters-made)").unwrap(), "1");
 
     // Neither arena holds the large library. A third arena that requires it holds its vector of 5000 slots, which a fourth arena with
     // only the vector procedures does not.
     first.collect();
     second.collect();
     let mut third = started(&libraries);
-    assert_eq!(program(&mut third, &libraries, None, "(require lib/large scheme/vector) (vector-length large)").unwrap(), "5000");
+    assert_eq!(program(&mut third, &libraries, "(require lib/large scheme/vector) (vector-length large)").unwrap(), "5000");
     third.collect();
     let mut fourth = started(&libraries);
-    assert_eq!(program(&mut fourth, &libraries, None, "(require scheme/vector) (vector-length (vector 'a))").unwrap(), "1");
+    assert_eq!(program(&mut fourth, &libraries, "(require scheme/vector) (vector-length (vector 'a))").unwrap(), "1");
     fourth.collect();
     assert!(fourth.occupied_bytes() + 40_000 <= third.occupied_bytes(), "{} and {} bytes", fourth.occupied_bytes(), third.occupied_bytes());
     assert!(first.objects() > bare && second.objects() < first.objects());
 }
 
-/// The embedder chooses the libraries that an arena's code can require.
+/// Code can require only the libraries of its bundle.
 #[test]
-fn code_requires_only_the_libraries_that_it_is_allowed() {
+fn code_requires_only_the_libraries_of_its_bundle() {
     let libraries = build(&[&TEXT, &LARGE]).unwrap();
     let mut arena = started(&libraries);
-    assert!(program(&mut arena, &libraries, Some(&["lib/counter"]), "(require lib/text) (shout \"no\")").is_err());
-    // Nothing was loaded.
-    assert_eq!(loaded(&mut arena), 0);
-    assert_eq!(program(&mut arena, &libraries, Some(&["lib/counter"]), "(require lib/counter) (counters-made)").unwrap(), "0");
-    // A name that no library has is not found either.
-    assert!(program(&mut arena, &libraries, None, "(require lib/missing) 1").is_err());
+    assert!(program(&mut arena, &libraries, "(require lib/missing) 1").is_err());
     // A set that was built without a library does not have it.
     let small = build(&[&COUNTER]).unwrap();
     let mut other = started(&small);
-    assert!(program(&mut other, &small, None, "(require lib/large) 1").is_err());
-    assert_eq!(program(&mut other, &small, None, "(require lib/counter) (counters-made)").unwrap(), "0");
+    assert!(program(&mut other, &small, "(require lib/large) 1").is_err());
+    assert_eq!(program(&mut other, &small, "(require lib/counter) (counters-made)").unwrap(), "0");
 }
 
 static FIRST_OF_TWO: PrebuiltModule = PrebuiltModule { name: "lib/first", implicit: &[&SCHEME], files: &[], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[&SECOND_OF_TWO] };
@@ -285,13 +280,13 @@ fn code_that_needs_no_library_of_scheme_loads_none() {
         libraries.require(mc, shelf, "other/math").unwrap().unwrap();
         assert!(libraries.require(mc, shelf, "other/none").unwrap().is_none());
     });
-    assert_eq!(program(&mut arena, &libraries, None, "(require other/math) (add-twice 3 4)").unwrap(), "14");
+    assert_eq!(program(&mut arena, &libraries, "(require other/math) (add-twice 3 4)").unwrap(), "14");
     assert_eq!(loaded(&mut arena), 2);
     arena.collect();
     // The libraries of Scheme are tens of kilobytes of objects. This arena holds a page or two more than an empty one.
     assert!(arena.occupied_bytes() <= bare + 2 * 16384, "{} bytes, {bare} when empty", arena.occupied_bytes());
     // The same arena can run Scheme code later, and loads the libraries of Scheme that the code needs then.
-    assert_eq!(program(&mut arena, &libraries, None, "(require lib/text) (shout \"both\")").unwrap(), "\"both!\"");
+    assert_eq!(program(&mut arena, &libraries, "(require lib/text) (shout \"both\")").unwrap(), "\"both!\"");
     assert_eq!(loaded(&mut arena), 7);
 }
 
@@ -346,10 +341,10 @@ fn a_librarys_macros_work_from_its_image() {
                 (define total 0)
                 (repeat 4 times (set! total (+ total 10)))
                 (list total (tally 'done) (tally 'again))";
-    assert_eq!(program(&mut arena, &libraries, None, text).unwrap(), "(40 1 2)");
+    assert_eq!(program(&mut arena, &libraries, text).unwrap(), "(40 1 2)");
     // Each arena has its own state of the library that the macro's output uses. `lib/repeat` passes on `tally` from `lib/loops`.
     let mut other = started(&libraries);
-    assert_eq!(program(&mut other, &libraries, None, "(require lib/repeat) (tally 'first)").unwrap(), "1");
+    assert_eq!(program(&mut other, &libraries, "(require lib/repeat) (tally 'first)").unwrap(), "1");
 }
 
 /// A library whose `match` has a clause that never runs.

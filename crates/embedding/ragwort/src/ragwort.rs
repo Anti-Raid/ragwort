@@ -1,6 +1,6 @@
 //! The runtime: an arena, its bundle of prebuilt modules and the machine that runs its code.
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
 
 use ragwort_front::bundle::Bundle;
@@ -39,20 +39,33 @@ pub struct Ragwort {
 }
 
 /// The state behind a [`Ragwort`]. A [`Module`](crate::Module) refers to it weakly.
+///
+/// The arena and the machine have cells of their own. A step borrows the arena shared, so steps nest, and only the collector's
+/// work between steps borrows it mutably. See [`RawRagwort::step`].
 pub(crate) struct RawRagwort {
     pub(crate) bundle: Rc<Bundle>,
     pub(crate) groups: Groups,
     limits: Limits,
-    state: RefCell<State>,
+    arena: RefCell<Arena>,
+    /// The machine that runs every top level. A run that stops in the middle of its task leaves it to a new one.
+    machine: RefCell<Machine>,
+    /// Set when the arena ran out of memory, a stopped run was not cleaned up, or a call panicked. Every later call fails.
+    poisoned: Cell<bool>,
 }
 
-/// The parts of a runtime that change.
-pub(crate) struct State {
-    pub(crate) arena: Arena,
-    /// The machine that runs every top level. A run that stops in the middle of its task leaves it to a new one.
-    machine: Machine,
-    /// Set when the arena ran out of memory or a stopped run was not cleaned up. Every later call fails.
-    poisoned: bool,
+/// One call of the API, which borrows the machine until it returns. A panic during the call poisons the runtime: a host function
+/// that panics can leave the machine in the middle of a run.
+pub(crate) struct Call<'a> {
+    raw: &'a RawRagwort,
+    machine: RefMut<'a, Machine>,
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.raw.poisoned.set(true);
+        }
+    }
 }
 
 impl Ragwort {
@@ -84,8 +97,8 @@ impl Ragwort {
             Machine::empty(mc, groups, MIN_SEGMENT)
         });
         let Ok(Ok(machine)) = started else { return Err(Error::OutOfMemory) };
-        let state = RefCell::new(State { arena, machine, poisoned: false });
-        Ok(Self { raw: Rc::new(RawRagwort { bundle, groups, limits, state }) })
+        let (arena, machine, poisoned) = (RefCell::new(arena), RefCell::new(machine), Cell::new(false));
+        Ok(Self { raw: Rc::new(RawRagwort { bundle, groups, limits, arena, machine, poisoned }) })
     }
 
     pub(crate) fn from_raw(raw: Rc<RawRagwort>) -> Self {
@@ -146,71 +159,101 @@ enum Cleaned {
     Failed,
 }
 
-impl State {
-    /// Marks the runtime unusable after the arena ran out of memory, and returns the error.
-    pub(crate) fn out_of_memory(&mut self) -> Error {
-        self.poisoned = true;
-        Error::OutOfMemory
+impl RawRagwort {
+    /// Starts one call of the API. Fails with [`Error::Busy`] while another call runs, such as the run that called a host function.
+    pub(crate) fn call(&self) -> Result<Call<'_>, Error> {
+        if self.poisoned.get() {
+            return Err(Error::Poisoned);
+        }
+        let machine = self.machine.try_borrow_mut().map_err(|_| Error::Busy)?;
+        Ok(Call { raw: self, machine })
     }
 
-    /// Replaces a machine that stopped in the middle of a task with a new one. A machine that cannot be made poisons the runtime.
-    fn replace_machine(&mut self, groups: Groups) {
-        match self.arena.step(|mc| Machine::empty(mc, groups, MIN_SEGMENT)) {
-            Ok(Ok(machine)) => self.machine = machine,
-            _ => self.poisoned = true,
+    /// Runs `body` in a step of the arena, and lets the collector work after it.
+    ///
+    /// The body borrows the arena shared, so it can run steps of its own, which never collect. The collector's work borrows the
+    /// arena mutably. So it fails with [`Error::Busy`] while a step is alive, and touches nothing. An allocation that failed, in
+    /// the body or a step inside it, poisons the runtime.
+    pub(crate) fn step<R>(&self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, Error> {
+        let arena = &self.arena;
+        let begun = arena.try_borrow_mut().map_err(|_| Error::Busy)?.begin_step();
+        if begun.is_err() {
+            return Err(self.out_of_memory());
         }
+        let result = arena.try_borrow().map_err(|_| Error::Busy)?.mutate(body);
+        let ended = arena.try_borrow_mut().map_err(|_| Error::Busy)?.end_step();
+        if ended.is_err() {
+            return Err(self.out_of_memory());
+        }
+        Ok(result)
+    }
+
+    /// Runs `body` in a step that never collects. Inside a host function, it nests in the step of the run. It fails with
+    /// [`Error::Busy`] only while the collector works, which no host function sees. An allocation that fails in it fails the
+    /// step around it.
+    // Only the tests call it until the runtime's handles do.
+    #[cfg(test)]
+    pub(crate) fn mutate<R>(&self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, Error> {
+        if self.poisoned.get() {
+            return Err(Error::Poisoned);
+        }
+        Ok(self.arena.try_borrow().map_err(|_| Error::Busy)?.mutate(body))
+    }
+
+    /// Marks the runtime unusable after the arena ran out of memory, and returns the error.
+    pub(crate) fn out_of_memory(&self) -> Error {
+        self.poisoned.set(true);
+        Error::OutOfMemory
     }
 }
 
-impl RawRagwort {
-    /// Borrows the state for one call of the API.
-    pub(crate) fn state(&self) -> Result<RefMut<'_, State>, Error> {
-        let state = self.state.try_borrow_mut().map_err(|_| Error::Busy)?;
-        if state.poisoned {
-            return Err(Error::Poisoned);
+impl Call<'_> {
+    /// Replaces a machine that stopped in the middle of a task with a new one. A machine that cannot be made poisons the runtime.
+    fn replace_machine(&mut self) {
+        let groups = self.raw.groups;
+        match self.raw.step(|mc| Machine::empty(mc, groups, MIN_SEGMENT)) {
+            Ok(Ok(machine)) => *self.machine = machine,
+            _ => self.raw.poisoned.set(true),
         }
-        Ok(state)
     }
 
     /// Runs `thunks` in order with one budget of fuel. Returns the value of the last one, or void if there is none.
-    pub(crate) fn run(&self, state: &mut State, thunks: &[Handle]) -> Result<Value, Error> {
-        state.machine.set_fuel(self.limits.fuel);
+    pub(crate) fn run(&mut self, thunks: &[Handle]) -> Result<Value, Error> {
+        self.machine.set_fuel(self.raw.limits.fuel);
         let mut last = Value::Void;
         for thunk in thunks {
-            last = self.run_one(state, thunk)?;
+            last = self.run_one(thunk)?;
         }
         Ok(last)
     }
 
     /// Runs one thunk on the runtime's machine. The machine keeps the fuel left for the next thunk.
-    fn run_one(&self, state: &mut State, thunk: &Handle) -> Result<Value, Error> {
-        let State { arena, machine, .. } = &mut *state;
-        let started = arena.step(|mc| {
+    fn run_one(&mut self, thunk: &Handle) -> Result<Value, Error> {
+        let Call { raw, machine } = self;
+        let started = raw.step(|mc| {
             let thunk = thunk.get(mc)?;
             machine.restart(mc, thunk, &[]).map_err(Error::Fault)
         });
         match started {
             Ok(Ok(())) => {}
-            Ok(Err(Error::Fault(Fault::OutOfMemory))) | Err(_) => return Err(state.out_of_memory()),
+            Ok(Err(Error::Fault(Fault::OutOfMemory))) => return Err(self.raw.out_of_memory()),
             Ok(Err(Error::Fault(fault))) => {
-                state.replace_machine(self.groups);
+                self.replace_machine();
                 return Err(Error::Fault(fault));
             }
-            Ok(Err(error)) => return Err(error),
+            Ok(Err(error)) | Err(error) => return Err(error),
         }
         loop {
-            let State { arena, machine, .. } = &mut *state;
-            let Ok(stepped) = arena.step(|mc| Ran::of(mc, machine.run(mc))) else {
-                return Err(state.out_of_memory());
-            };
+            let Call { raw, machine } = self;
+            let stepped = raw.step(|mc| Ran::of(mc, machine.run(mc)))?;
             match stepped {
                 Ran::More => {}
                 Ran::Done(value) => return Ok(value),
                 Ran::Raised(error) => return Err(error),
-                Ran::OutOfFuel => return self.clean_up(state),
-                Ran::OutOfMemory => return Err(state.out_of_memory()),
+                Ran::OutOfFuel => return self.clean_up(),
+                Ran::OutOfMemory => return Err(self.raw.out_of_memory()),
                 Ran::Fault(fault) => {
-                    state.replace_machine(self.groups);
+                    self.replace_machine();
                     return Err(Error::Fault(fault));
                 }
             }
@@ -218,12 +261,12 @@ impl RawRagwort {
     }
 
     /// Ends a run that ran out of fuel. Its `dynamic-wind` exits run with the cleanup fuel.
-    fn clean_up(&self, state: &mut State) -> Result<Value, Error> {
-        let cleanup_fuel = self.limits.cleanup_fuel;
+    fn clean_up(&mut self) -> Result<Value, Error> {
+        let cleanup_fuel = self.raw.limits.cleanup_fuel;
         let mut first = true;
         loop {
-            let State { arena, machine, .. } = &mut *state;
-            let stepped = arena.step(|mc| {
+            let Call { raw, machine } = self;
+            let stepped = raw.step(|mc| {
                 let outcome = if first {
                     machine.unwind(mc, cleanup_fuel)
                 } else {
@@ -235,16 +278,15 @@ impl RawRagwort {
                     Ok(Outcome::Raised(_)) => Cleaned::Done,
                     _ => Cleaned::Failed,
                 }
-            });
+            })?;
             first = false;
             match stepped {
-                Ok(Cleaned::More) => {}
-                Ok(Cleaned::Done) => return Err(Error::OutOfFuel),
-                Ok(Cleaned::Failed) => {
-                    state.poisoned = true;
+                Cleaned::More => {}
+                Cleaned::Done => return Err(Error::OutOfFuel),
+                Cleaned::Failed => {
+                    self.raw.poisoned.set(true);
                     return Err(Error::Poisoned);
                 }
-                Err(_) => return Err(state.out_of_memory()),
             }
         }
     }

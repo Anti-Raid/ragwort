@@ -2103,7 +2103,19 @@ impl Arena {
 
     /// Finishes a step that [`Arena::begin_step`] started: does the collector's work that
     /// [`Arena::step`] does after its body, and fails in the same way.
+    ///
+    /// Without a matching `begin_step`, it still paces the collector by what was made since the
+    /// last step ended.
     pub fn end_step(&mut self) -> Result<(), StepError> {
+        let allocated = self.meta.made().saturating_sub(self.meta.step_start.get());
+        let ended = self.after_step(allocated);
+        // A minor collection lowers `made`, so the next count starts after the work.
+        self.meta.step_start.set(self.meta.made());
+        ended
+    }
+
+    /// Does the collector's work after a step in which `allocated` bytes were made.
+    fn after_step(&mut self, allocated: usize) -> Result<(), StepError> {
         if self.meta.budget.failed() {
             return Err(self.failed_step());
         }
@@ -2113,7 +2125,6 @@ impl Arena {
             self.meta.starved.set(self.meta.short_of_free());
             return Ok(());
         }
-        let allocated = self.meta.made().saturating_sub(self.meta.step_start.get());
         if let Some(work) = self.meta.stress.get() {
             self.heap().minor();
             self.heap().start();

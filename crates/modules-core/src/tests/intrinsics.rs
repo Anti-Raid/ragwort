@@ -226,7 +226,7 @@ fn run_calc_in<B: ragwort_vm::Intrinsics>(libraries: &Bundle, text: &str, mode: 
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [&session];
-        let mut resolver = libraries.resolver(shelf, None);
+        let mut resolver = libraries.resolver(shelf);
         let callable = Callable::new(Groups::of::<B>(), &[Calc::TABLE]);
         let source = Source { name: "main", callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).unwrap();
@@ -357,7 +357,7 @@ fn hosted(text: &str, steps: &[Host], collect: bool) -> Vec<String> {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, &text).unwrap();
         let files = [&session];
-        let mut resolver = libraries.resolver(shelf, None);
+        let mut resolver = libraries.resolver(shelf);
         let callable = Callable::new(Groups::of::<CalcOnly>(), &[Calc::TABLE]);
         let source = Source { name: "main", callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).unwrap();
@@ -760,7 +760,7 @@ fn waiting_bytes(maker: &str, count: usize) -> usize {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, &text).unwrap();
         let files = [&session];
-        let mut resolver = libraries.resolver(shelf, None);
+        let mut resolver = libraries.resolver(shelf);
         let callable = Callable::new(Groups::of::<CalcOnly>(), &[Calc::TABLE]);
         let source = Source { name: "main", callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).unwrap();

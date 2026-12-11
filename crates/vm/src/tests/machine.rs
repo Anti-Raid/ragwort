@@ -1933,6 +1933,23 @@ fn host_calls_from_any_place() {
     });
 }
 
+/// An answer that yields to the host waits as a host function's yield does, and [`Machine::host_yielded`] says so.
+#[test]
+fn an_answer_can_yield_to_the_host() {
+    let arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let (mut machine, co) = hosted_calc(mc, outside_codes(mc)[0]);
+        let first = machine.resume_coroutine(mc, co, &[]);
+        assert_eq!(settled(mc, &mut machine, first), Ok(Outcome::HostCall));
+        let values = Pairs::new(mc).list(&[fix(3)]).unwrap();
+        let Ok(Outcome::Yielded(yielded)) = machine.answer(mc, Reply::HostYield(values)) else { panic!("not yielded") };
+        assert_eq!(spread(mc, yielded), [fix(3)]);
+        assert!(machine.host_yielded());
+        let first = machine.resume_coroutine(mc, co, &[fix(41)]);
+        assert_eq!(settled(mc, &mut machine, first), Ok(Outcome::Done(fix(42))));
+    });
+}
+
 /// An answer in a step that is due for the collector is applied, and then the run pauses.
 #[test]
 fn an_answer_pauses_for_the_collector() {

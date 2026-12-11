@@ -114,7 +114,7 @@ fn shared_tenant(libraries: &Bundle) -> Arena {
         let session = SyntaxSession::new(mc, &text).expect("session");
         let files = [&session];
         let source = Source { name: "bot", callable: Default::default(), printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
-        let mut resolver = libraries.resolver(shelf, None);
+        let mut resolver = libraries.resolver(shelf);
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).expect("load");
         let (last, first) = loaded.thunks.split_last().expect("a form");
         for &thunk in first {

@@ -29,15 +29,12 @@ enum Implicit {
 }
 
 impl Implicit {
-    /// Returns the module to import. A prebuilt one is loaded onto `shelf` on first use, if `allowed` lets the module have it.
-    fn load<'gc>(&self, mc: &Mutation<'gc>, bundle: &Bundle, shelf: Shelf<'gc>, allowed: Option<&[&str]>) -> Result<Gc<'gc, ModuleObject>, Error> {
+    /// Returns the module to import. A prebuilt one is loaded onto `shelf` on first use.
+    fn load<'gc>(&self, mc: &Mutation<'gc>, bundle: &Bundle, shelf: Shelf<'gc>) -> Result<Gc<'gc, ModuleObject>, Error> {
         let name = match self {
             Implicit::Module(module) => return module.get(mc),
             Implicit::Prebuilt(name) => name.as_str(),
         };
-        if allowed.is_some_and(|allowed| !allowed.contains(&name)) {
-            return Err(Error::UnknownModule(name.to_string()));
-        }
         match bundle.require(mc, shelf, name) {
             Ok(Some(module)) => Ok(module),
             Ok(None) => Err(Error::UnknownModule(name.to_string())),
@@ -52,8 +49,7 @@ impl Implicit {
 /// # use ragwort::ModuleBuilder;
 /// let builder = ModuleBuilder::new("bot")
 ///     .file("bot.rg", "(provide greet) (define (greet) \"hi\")")
-///     .implicit_prebuilt("scheme")
-///     .allow(["scheme", "scheme/list"]);
+///     .implicit_prebuilt("scheme");
 /// ```
 pub struct ModuleBuilder {
     name: String,
@@ -61,8 +57,6 @@ pub struct ModuleBuilder {
     /// Modules in the order they were given. A `require` finds the last one of its name.
     requires: Vec<Module>,
     implicit: Vec<Implicit>,
-    /// The prebuilt modules that the module may use. `None` allows every module of the bundle.
-    allowed: Option<Vec<String>>,
     intrinsics: &'static [&'static IntrinsicTable],
     printer: Option<&'static PrinterDef>,
 }
@@ -70,7 +64,7 @@ pub struct ModuleBuilder {
 impl ModuleBuilder {
     /// Starts a module called `name`, with no file.
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), files: Vec::new(), requires: Vec::new(), implicit: Vec::new(), allowed: None, intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER) }
+        Self { name: name.into(), files: Vec::new(), requires: Vec::new(), implicit: Vec::new(), intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER) }
     }
 
     /// Adds a source file. Files are compiled in the order they are added, as one module. `path` names the file in errors.
@@ -99,12 +93,6 @@ impl ModuleBuilder {
         self
     }
 
-    /// Lets the module use only the prebuilt modules named in `names`. By default it may use every module of the bundle.
-    pub fn allow<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
-        self.allowed = Some(names.into_iter().map(Into::into).collect());
-        self
-    }
-
     /// Sets the extra intrinsic groups that the module's code names with `rg/intr`. The runtime's groups must include them.
     pub fn intrinsics(mut self, tables: &'static [&'static IntrinsicTable]) -> Self {
         self.intrinsics = tables;
@@ -121,14 +109,14 @@ impl ModuleBuilder {
     /// has none. If either step fails, there is no module.
     pub fn run(self, ragwort: &Ragwort) -> Result<(Module, Value), Error> {
         let raw = ragwort.raw();
-        let mut state = raw.state()?;
+        let mut call = raw.call()?;
         let (bundle, groups) = (&*raw.bundle, raw.groups);
-        let parts = match state.arena.step(|mc| self.compile(mc, bundle, groups)) {
+        let parts = match raw.step(|mc| self.compile(mc, bundle, groups)) {
             Ok(Ok(parts)) => parts,
-            Ok(Err(Error::OutOfMemory)) | Err(_) => return Err(state.out_of_memory()),
-            Ok(Err(error)) => return Err(error),
+            Ok(Err(Error::OutOfMemory)) => return Err(raw.out_of_memory()),
+            Ok(Err(error)) | Err(error) => return Err(error),
         };
-        let value = raw.run(&mut state, &parts.thunks)?;
+        let value = call.run(&parts.thunks)?;
         let module = Compiled { name: self.name, module: parts.module, warnings: parts.warnings, ragwort: Rc::downgrade(raw) };
         Ok((Module(Rc::new(module)), value))
     }
@@ -136,7 +124,6 @@ impl ModuleBuilder {
     /// Compiles the module in the arena of `mc`. Its top level does not run yet.
     fn compile<'gc>(&self, mc: &Mutation<'gc>, bundle: &Bundle, groups: Groups) -> Result<Parts, Error> {
         let shelf = Shelf::of(mc, mc.root(SHELF)).ok_or(Error::Fault(Fault::Malformed))?;
-        let allowed: Option<Vec<&str>> = self.allowed.as_ref().map(|names| names.iter().map(String::as_str).collect());
         let mut sessions = Vec::with_capacity(self.files.len());
         for file in &self.files {
             sessions.push(SyntaxSession::named(mc, &file.path, file.text.as_bytes())?);
@@ -144,13 +131,13 @@ impl ModuleBuilder {
         let files: Vec<&SyntaxSession> = sessions.iter().collect();
         let mut implicit = Vec::with_capacity(self.implicit.len());
         for entry in &self.implicit {
-            implicit.push(entry.load(mc, bundle, shelf, allowed.as_deref())?);
+            implicit.push(entry.load(mc, bundle, shelf)?);
         }
         // A module of another runtime is refused even if the source does not require it.
         for module in &self.requires {
             module.get(mc)?;
         }
-        let mut finder = Finder { required: &self.requires, bundle: bundle.resolver(shelf, allowed.as_deref()) };
+        let mut finder = Finder { required: &self.requires, bundle: bundle.resolver(shelf) };
         let source = Source { name: &self.name, callable: Callable::new(groups, self.intrinsics), printer: self.printer, files: &files, implicit: &implicit };
         let loaded = match load_located(mc, shelf.symbols(mc), &source, &mut finder) {
             Ok(loaded) => loaded,

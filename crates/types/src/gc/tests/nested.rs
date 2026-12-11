@@ -76,3 +76,17 @@ fn split_steps_collect() {
     assert!(majors + minors > 0);
     assert!(arena.peak() <= arena.limit());
 }
+
+/// Steps with no `begin_step` still collect, and stay within the limit.
+#[test]
+fn unmatched_end_steps_collect() {
+    let mut arena = Arena::new(1 << 20, 1);
+    for _ in 0..200 {
+        arena.mutate(|mc| (0..1000).try_for_each(|_| pair(mc, Value::NULL, Value::NULL).map(drop))).unwrap();
+        arena.end_step().unwrap();
+        arena.end_step().unwrap();
+    }
+    let (majors, minors) = arena.collections();
+    assert!(majors + minors > 0);
+    assert!(arena.peak() <= arena.limit());
+}
