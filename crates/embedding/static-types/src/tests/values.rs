@@ -13,7 +13,7 @@ use ragwort_vm::structs::Structs;
 
 /// Creates an arena whose root 0 holds the symbol table and whose root 1 holds a list of the modules of Scheme's libraries, which have run.
 fn arena() -> Arena {
-    let mut arena = Arena::new(1 << 24, 2);
+    let arena = Arena::new(1 << 24, 2);
     arena.mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).unwrap();
         mc.set_root(0, symbols.value(mc));
@@ -181,7 +181,7 @@ fn external_values_and_short_strings() {
         assert_eq!(ragwort_types::string::to_string(&strings, long.get(mc).unwrap()), "longer than seven bytes");
     });
     // A value that is no object is the same in every arena. A handle of an object is refused by another arena.
-    let mut other = Arena::new(1 << 20, 0);
+    let other = Arena::new(1 << 20, 0);
     other.mutate(|mc| {
         assert!(short.to_gc(mc).is_ok());
         assert_eq!((long.to_gc(mc).err(), external.to_gc(mc).err()), (Some(Error::Foreign), Some(Error::Foreign)));
@@ -191,7 +191,7 @@ fn external_values_and_short_strings() {
 /// A typed handle is made only of a value of its kind. Handles compare by identity.
 #[test]
 fn typed_handles_check_the_kind_and_compare_by_identity() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let pairs = ragwort_types::pair::Pairs::new(mc);
         let pair = pairs.cons(gc::Value::fixnum(1).unwrap(), gc::Value::NULL).unwrap().value(mc);

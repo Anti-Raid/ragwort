@@ -133,7 +133,7 @@ fn main() {
     });
 
     time("host get 50M", 7, || {
-        let mut arena = Arena::new(1 << 20, 1);
+        let arena = Arena::new(1 << 20, 1);
         arena.mutate(|mc| {
             let host = mc.host(7u64).expect("host");
             let object = HostBox::new(mc, Some(host)).expect("alloc");

@@ -3,7 +3,7 @@ use crate::gc::Arena;
 
 #[test]
 fn scratch_vecs_count_against_the_budget_while_they_live() {
-    let mut arena = Arena::new(4 << 20, 1);
+    let arena = Arena::new(4 << 20, 1);
     let before = arena.used();
     arena.mutate(|mc| {
         let mut scratch = ScratchVec::new(mc);
@@ -24,7 +24,7 @@ fn scratch_vecs_count_against_the_budget_while_they_live() {
 
 #[test]
 fn large_scratch_vecs_grow_by_an_eighth() {
-    let mut arena = Arena::new(64 << 20, 1);
+    let arena = Arena::new(64 << 20, 1);
     let before = arena.used();
     arena.mutate(|mc| {
         let mut scratch = ScratchVec::new(mc);

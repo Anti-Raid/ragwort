@@ -64,7 +64,7 @@ fn made<'gc>(mc: &Mutation<'gc>, kind: &str) -> Option<gc::Value<'gc>> {
 
 fn main() {
     let kind = std::env::args().nth(1).unwrap_or_default();
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         if kind == "none" {
             for round in 0..ROUNDS {

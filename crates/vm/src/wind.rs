@@ -77,6 +77,7 @@ impl<'gc> Outer<'_, 'gc> {
             }
             Kind::Collect => Then::Return(self.regs.list(mc)?),
             Kind::Reply => self.go_on(first, second)?,
+            Kind::TryReply => self.go_on_try(first, second)?,
             Kind::Abandoned => Then::Abandoned,
             Kind::Closed => {
                 let (to, renew) = (Coroutine::task_of(mc, task.resumer(mc)).ok_or(Fault::Malformed)?, task.body(mc));
@@ -103,6 +104,8 @@ impl<'gc> Outer<'_, 'gc> {
         // Record the call trace before unwinding unless the catching guard opts out.
         let traced = match &found {
             Some(Found { catcher: Catcher::Frame { traced, .. }, .. }) => *traced,
+            // The operation that catches gets the condition with its trace, for the host.
+            Some(Found { catcher: Catcher::Reply { .. }, .. }) => true,
             None => true,
         };
         if traced {
@@ -157,6 +160,7 @@ impl<'gc> Outer<'_, 'gc> {
                 let winders = match catcher {
                     Catcher::Frame { winders: Some(saved), .. } => saved,
                     Catcher::Frame { winders: None, .. } => winders,
+                    Catcher::Reply { winders: saved, .. } => saved,
                 };
                 return Ok(Some(Found { catcher, cut, part, under, winders }));
             }
@@ -187,8 +191,10 @@ impl<'gc> Outer<'_, 'gc> {
         }
         task.set_prompts(mc, under);
         Delimited(mc).install(task, chain, marks, winders);
-        let Catcher::Frame { .. } = catcher;
-        Ok(Then::Return(obj))
+        match catcher {
+            Catcher::Frame { .. } => Ok(Then::Return(obj)),
+            Catcher::Reply { record, .. } => self.caught(record, obj),
+        }
     }
 
     /// Executes all remaining `after` winders for an unhandled exception `obj`, then transitions to

@@ -42,7 +42,7 @@ fn jumped<'gc>(op: Op, cx: &mut Context<'_, 'gc>) -> Result<isize, Fault> {
 
 #[test]
 fn steps_run_against_the_frame() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let stack = mc.stack(Segment::new(mc, 512).unwrap()).unwrap();
         let frame = stack.frame(mc, 0).unwrap();
@@ -110,7 +110,7 @@ fn steps_run_against_the_frame() {
 
 #[test]
 fn malformed_bytecode_faults() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let stack = mc.stack(Segment::new(mc, 512).unwrap()).unwrap();
         let frame = stack.frame(mc, 0).unwrap();
@@ -148,7 +148,7 @@ fn code<'gc>(mc: &Mutation<'gc>, captures: &[Capture]) -> Value<'gc> {
 
 #[test]
 fn closures_capture_registers_upvalues_and_each_other() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let stack = mc.stack(Segment::new(mc, 512).unwrap()).unwrap();
         let frame = stack.frame(mc, 0).unwrap();
@@ -183,7 +183,7 @@ fn closures_capture_registers_upvalues_and_each_other() {
 
 /// Initializes an arena and fresh VM execution frame with empty constant and upvalue tables, then executes `f` within that context.
 fn with_frame(f: impl for<'s, 'gc> FnOnce(&mut Context<'s, 'gc>)) {
-    let mut arena = Arena::new(1 << 26, 0);
+    let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let stack = mc.stack(Segment::new(mc, 512).unwrap()).unwrap();
         let frame = stack.frame(mc, 0).unwrap();
@@ -472,7 +472,7 @@ fn every_built_in_is_listed_once_by_name() {
 
 #[test]
 fn intrinsics_run_without_a_frame() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let mut fuel = Fuel { run: u64::MAX, rest: 0 };
         assert_eq!(CoreIntrinsic::Add.run(mc, &[fix(1), fix(2), fix(3)], &mut fuel), Ok(fix(6)));
@@ -488,7 +488,7 @@ fn intrinsics_run_without_a_frame() {
 
 #[test]
 fn every_cxr_follows_its_name_from_the_last_letter() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let mut fuel = Fuel { run: u64::MAX, rest: 0 };
         let pairs = Pairs::new(mc);
@@ -516,7 +516,7 @@ fn every_cxr_follows_its_name_from_the_last_letter() {
 
 #[test]
 fn shifts_and_bit_fields_are_charged_for_what_their_counts_make() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let bits = fix(12_800_000);
         let calls = [
@@ -557,7 +557,7 @@ fn run_group<'gc>(mc: &Mutation<'gc>, op: StructsGroup, args: &[Value<'gc>]) -> 
 fn predicates_that_hold_for_one_value_name_that_value() {
     let sole: Vec<CoreIntrinsic> = CoreIntrinsic::ALL.iter().copied().filter(|predicate| predicate.sole_value().is_some()).collect();
     assert_eq!(sole, [CoreIntrinsic::IsNull, CoreIntrinsic::IsNil, CoreIntrinsic::IsNone, CoreIntrinsic::IsVoid]);
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let others = [Value::FALSE, Value::TRUE, Value::fixnum(0).unwrap()];
         for &predicate in &sole {
@@ -614,7 +614,7 @@ fn intrinsics_on_the_task_need_one_and_are_never_folded_or_moved() {
             assert!(i.arity().is_none_or(|n| n == 2), "{i:?}");
         }
     }
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         for &i in &dynamic {
             let args = vec![Value::NULL; usize::from(i.arity().unwrap())];
@@ -630,7 +630,7 @@ fn intrinsics_on_the_task_need_one_and_are_never_folded_or_moved() {
 /// Tests struct type inheritance and equality: a struct instance satisfies type predicates for its concrete type and all ancestor supertypes; instances of the same struct type are `equal?` if their corresponding fields are `equal?`, unless the type was declared with identity equality, in which case instances are only equal to themselves.
 #[test]
 fn structs_are_of_their_types_and_equal_by_their_fields_or_themselves() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let pairs = Pairs::new(mc);
         fn symbol<'gc>(mc: &Mutation<'gc>, name: &str) -> Value<'gc> {
@@ -762,7 +762,7 @@ fn structs_are_of_their_types_and_equal_by_their_fields_or_themselves() {
 
 #[test]
 fn enums_are_sealed_types_of_sealed_variants() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let pairs = Pairs::new(mc);
         fn symbol<'gc>(mc: &Mutation<'gc>, name: &str) -> Value<'gc> {
@@ -799,7 +799,7 @@ fn enums_are_sealed_types_of_sealed_variants() {
 /// Verifies that an external bytevector backed by host-owned memory supports standard bytevector read operations, as well as write operations when backed by a mutable buffer.
 #[test]
 fn external_bytevectors_read_and_write_like_others() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let mut fuel = Fuel { run: u64::MAX, rest: 0 };
         let h = ragwort_types::bytevector::Bytevectors::new(mc);
@@ -826,7 +826,7 @@ fn external_bytevectors_read_and_write_like_others() {
 
 #[test]
 fn booleans_void_and_bytevectors() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let mut fuel = Fuel { run: u64::MAX, rest: 0 };
         assert_eq!(CoreIntrinsic::IsBoolean.run(mc, &[Value::FALSE], &mut fuel), Ok(Value::TRUE));
@@ -859,7 +859,7 @@ fn booleans_void_and_bytevectors() {
 
 #[test]
 fn string_comparisons_spend_fuel_for_what_they_compare() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         fn spent<'gc>(mc: &Mutation<'gc>, op: TextGroup, args: &[Value<'gc>]) -> u64 {
             let mut fuel = Fuel { run: 100, rest: 0 };

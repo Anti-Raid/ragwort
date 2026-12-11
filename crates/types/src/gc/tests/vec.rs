@@ -24,7 +24,7 @@ fn churn(mc: &Mutation<'_>) {
 }
 
 fn word_arena(limit: usize) -> Arena {
-    let mut arena = Arena::new(limit, 1);
+    let arena = Arena::new(limit, 1);
     arena.mutate(|mc| {
         let v = GcVec::<slot::u64>::new(mc).unwrap();
         mc.set_root(0, Value::object(mc, v.head()));
@@ -34,7 +34,7 @@ fn word_arena(limit: usize) -> Arena {
 
 #[test]
 fn iterators_keep_their_range_and_storage() {
-    let mut arena = word_arena(1 << 20);
+    let arena = word_arena(1 << 20);
     arena.mutate(|mc| {
         let v = words(mc);
         assert_eq!(v.iter(mc).len(), 0);
@@ -116,7 +116,7 @@ fn stores_into_old_slots_survive_minor_collections() {
 /// A stored length greater than the number of slots, as corrupted memory could hold, reads as the number of slots.
 #[test]
 fn damaged_lengths_are_bounded() {
-    let mut arena = word_arena(1 << 20);
+    let arena = word_arena(1 << 20);
     arena.mutate(|mc| {
         let v = words(mc);
         for i in 0..8 {

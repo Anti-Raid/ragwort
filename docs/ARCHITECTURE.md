@@ -50,7 +50,7 @@ Cross-module compilation (`compiler/src/module.rs`) records immutable exports an
 
 ## 4. Memory Safety, GC & Runtime Types (`crates/types`, `crates/gc-region`, `crates/derive`)
 
-- **Zero `unsafe` above `gc-region`**: Workspace lints forbid `unsafe_code`, `unwrap_used`, and raw pointers everywhere except `crates/gc-region/src/mmap.rs` (121 LOC).
+- **Zero `unsafe` above `gc-region`**: Workspace lints forbid `unsafe_code`, `unwrap_used`, and raw pointers everywhere except `crates/gc-region/src/mmap.rs` (121 LOC) and one cast in `crates/gc-region/src/boxed.rs`.
 - **Word-addressed heap**: The heap is a contiguous region of `Cell<u64>` words (default 64 MiB, configurable via `RAGWORT_REGION_MB`), where every GC reference is a word index rather than a raw pointer. On Unix (`mmap` feature), unused pages are returned to the OS via `madvise(MADV_DONTNEED)` (Linux) or `MAP_FIXED` (macOS/BSD); without `mmap`, it falls back to a safe `Box<[u64]>`.
 - **Collector (`types/src/gc`)**: 4 KiB pages (16 KiB with the `pages-16k` feature of `ragwort-types`), 128-byte lines, 512-byte cards, sticky mark bits for minor collections, incremental major marking, weak references and ephemerons, forwarding-header evacuation of fragmented pages, lazy sweeping, and strict memory budgets.
 - **Typed descriptors (`crates/derive`)**: The `objects!` macro generates both safe Rust getters/setters and the GC's field descriptors from a single declaration so they cannot disagree.

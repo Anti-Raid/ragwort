@@ -303,7 +303,7 @@ fn bulk_stores_into_old_items_are_seen_by_minor_collections() {
 #[test]
 #[should_panic(expected = "isn't of type")]
 fn member_item_reads_check_the_target_type() {
-    let mut arena = Arena::new(1 << 20, 1);
+    let arena = Arena::new(1 << 20, 1);
     arena.mutate(|mc| {
         let array = Nodes::new(mc, 4, None).unwrap();
         let pair = Pair::new(mc, Value::NULL, Value::NULL).unwrap();
@@ -315,7 +315,7 @@ fn member_item_reads_check_the_target_type() {
 #[test]
 #[should_panic(expected = "isn't of type")]
 fn weak_item_reads_check_the_target_type() {
-    let mut arena = Arena::new(1 << 20, 1);
+    let arena = Arena::new(1 << 20, 1);
     arena.mutate(|mc| {
         let array = Weaks::new(mc, 4, None).unwrap();
         let pair = Pair::new(mc, Value::NULL, Value::NULL).unwrap();

@@ -49,7 +49,7 @@ fn layouts_match_hand_written_descriptions() {
 
 #[test]
 fn fields_read_back_what_was_written() {
-    let mut arena = Arena::new(1 << 20, 4);
+    let arena = Arena::new(1 << 20, 4);
     arena.mutate(|mc| {
         let w = Words::new(mc, u64::MAX, 7, -0.5, true, -3).unwrap();
         assert_eq!((w.a(mc), w.b(mc), w.c(mc), w.d(mc), w.e(mc)), (u64::MAX, 7, -0.5, true, -3));
@@ -197,7 +197,7 @@ fn word_and_ephemeron_items() {
 
 #[test]
 fn kinds_tell_the_group_types_apart() {
-    let mut arena = Arena::new(1 << 20, 1);
+    let arena = Arena::new(1 << 20, 1);
     arena.mutate(|mc| {
         let p = Pair::new(mc, Value::NULL, Value::NULL).unwrap();
         let n = Node::new(mc, 1, None).unwrap();
@@ -255,7 +255,7 @@ mod overlapping {
 #[test]
 #[should_panic(expected = "two types have type number")]
 fn groups_that_overlap_panic() {
-    let mut arena = Arena::new(1 << 20, 1);
+    let arena = Arena::new(1 << 20, 1);
     arena.mutate(|mc| {
         Pair::new(mc, Value::NULL, Value::NULL).unwrap();
         overlapping::Clashing::new(mc, Value::NULL).unwrap();
@@ -265,7 +265,7 @@ fn groups_that_overlap_panic() {
 #[test]
 #[should_panic(expected = "isn't of type")]
 fn member_reads_check_the_target_type() {
-    let mut arena = Arena::new(1 << 20, 1);
+    let arena = Arena::new(1 << 20, 1);
     arena.mutate(|mc| {
         let pair = Pair::new(mc, Value::NULL, Value::NULL).unwrap();
         let node = Node::new(mc, 1, None).unwrap();

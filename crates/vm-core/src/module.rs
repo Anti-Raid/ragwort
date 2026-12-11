@@ -37,6 +37,19 @@ pub enum Reply<'gc> {
     /// again runs the second operation again with the same `state`. So what the operations keep between calls goes in `state`, which
     /// they should not change in place.
     CallThen { procedure: Value<'gc>, args: Value<'gc>, then: u16, state: Value<'gc> },
+    /// Works as [`Reply::CallThen`], and also catches what the call raises. The operation numbered `catch` then runs instead of
+    /// `then`, with `state` and the raised value, after the `dynamic-wind` exits between the raise and the call. Its reply is the
+    /// reply of the first operation's call. A fault that stops the machine, such as running out of fuel, is not caught.
+    ///
+    /// The record of the call catches only while the call runs: a raise in `then` or `catch` goes past it.
+    TryCallThen { procedure: Value<'gc>, args: Value<'gc>, then: u16, catch: u16, state: Value<'gc> },
+    /// Ends the run with `ragwort_vm::Outcome::HostCall`, so the host makes the call between steps and the collector can run
+    /// meanwhile. The arguments stay in the caller's registers, where `ragwort_vm::Machine::pending_call` reads them.
+    /// `ragwort_vm::Machine::answer` gives the call's reply.
+    ///
+    /// Allowed in every task, the machine's first task included, and in the `dynamic-wind` exits that
+    /// `ragwort_vm::Machine::unwind` and `ragwort_vm::Machine::kill_coroutine` run. Nothing else runs before the answer.
+    HostCall,
 }
 
 /// Provides host functions with execution context: access to the garbage collector mutation context and VM fuel management.

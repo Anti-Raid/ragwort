@@ -46,6 +46,7 @@ Every step follows the same routine.
 | 4 | The `Runtime` type and its tasks | `ragwort`, `front`, `cli` |
 | 4a | A host function replies with a yield, and the host resumes a coroutine | `vm-core`, `vm` |
 | 4b | Arenas that share the code of Scheme's libraries | `scheme/prebuilt`, `ragwort`, `cli` |
+| 4c | Host functions that use the runtime: nested steps, host calls between steps, runtime handles | `gc-region`, `types`, `vm-core`, `vm`, `ragwort` |
 | 5 | The `hosts!` macro | `ragwort`, `vm-core` |
 | 5a | Replies that call a procedure and go on | `vm-core`, `vm` |
 | 6 | The scheduler: the queue, timers, requests, the `task` library and the async driver | `scheduler`, `cli` |
@@ -57,7 +58,7 @@ Every step follows the same routine.
 The steps that change the VM come first. The `ragwort` crate's API is built on them afterwards.
 
 1. **The VM.** Steps 4a, 5a, 0, 2 and 7, in that order. All five are built. Step 4a comes first, because the waiting functions of every later step reply with a yield. Step 4a was built on 2026-12-06.
-2. **The API.** Steps 3, 4, 4b, 5 and 6. They build on each other. A first version of steps 3 and 5 was built and dropped on 2026-12-10; each step lists what was decided for the next one.
+2. **The API.** Steps 3, 4, 4b, 4c, 5 and 6. They build on each other. A first version of steps 3 and 5 was built and dropped on 2026-12-10; each step lists what was decided for the next one.
 3. **Hot reload.** Step 8, when it is needed.
 
 Step 1 can be built at any point. Until it exists, a step measures with the examples of the crates it touches, such as `intrinsic_bench` of `ragwort-vm`.
@@ -188,6 +189,13 @@ The wanted message is `double: wrong type of argument: "hi"`.
 - Host types implement a `UserData` trait (`const NAME`), with a blanket `IntoValue` for every `T: UserData`, as mlua does. `#[derive(UserData)] #[ragwort(name = "…")]` is sugar for the trait. Parameters are `UserDataRef<T>` and `UserDataRefMut<T>` over a `RefCell<T>`; a second mutable borrow is a fault.
 - `Vec<T>` is a vector and only a vector, `List<T>` a list and only a list, and `ByteVector` a bytevector; `Vec<u8>` is a vector like any other. A vector parameter that borrows is `VecRef<T>`, never `&[T]`. Proposed and not yet decided: `Vec<T>` is always a copied plain vector, and a host-only `typed-vector` kind (`TypedVec<T>`) is the zero-copy path, with type-checked stores and fuel passed to `ExternalVector::set`.
 - `FromValue` and `IntoValue` are to be refined before they are built again.
+- Every host function gets `&Ragwort` as its first parameter (step 4c), as an mlua callback gets `&Lua`.
+
+**Decided for later (user, 2026-12-11).** Built after `FromValue` and `IntoValue`.
+
+- **Serde.** `rg.to_value(&data)` and `rg.from_value::<T>(handle)`. The deserializer can lend `&str`s out of the arena for the length of a step.
+- The first version converts in one step, with no rooting. A large structure is measured: the length of the step, peak memory, and what a collection would have freed.
+- If those numbers call for it, a conversion is split across steps with a **local root stack** in `types`' root table: a push when a container opens, a truncate when it closes. The half-built tree survives the collector between steps, and the serializer reads it back from its slots after each step, because objects move. Serde nests strictly and never awaits, so the stack stays last in, first out. The stack is internal: embedders never see a local handle. Other conversions that run across steps can use it too.
 
 **Done when.** Each conversion has a test in both directions, and a wrong argument produces a message that names its position.
 
@@ -362,6 +370,72 @@ scheduler.run().await?;
 - Whether the objects of the libraries can be shared too. They are most of the 178 KB that an arena holds live after loading. Sharing them needs copy-on-write pages, and those conflict with the hash seed that each arena has. Nothing of this is started.
 
 **Done when.** `ragwort_prebuilt_scheme::load` is gone. On the runtime, `tenant_bench` holds no more memory for each arena than its `--shared` mode does today: 289 KB on Linux after events and a trim.
+
+---
+
+## Step 4c: host functions that use the runtime
+
+**Goal.** Every host function gets `&Ragwort` and works with handles, as an mlua callback works with `&Lua`. A host function that allocates a lot is collected while it runs. Static safety stays where it is: the collector still needs `&mut Arena`.
+
+**Today.**
+
+- A host function runs inside the arena step of the run. It gets `mc` through `HostContext` and its arguments as a window of the caller's registers (`HostArgs`).
+- The runtime keeps the arena in `RefCell<State>`, borrowed for the whole run. A `Ragwort` method called from a host function fails with `Error::Busy`.
+- `Arena::step` takes `&mut self` and does the collector's work after its body. `Arena::mutate` also takes `&mut self`. So no step can start inside another.
+- `Region::words` takes `&mut self` (`gc-region`). That keeps two threads from writing the same words: `Region` is `Sync`, because memmap2's `MmapRaw` is. The fallback backing (`boxed.rs`) also needs `&mut` to turn its `u64`s into `Cell`s without `unsafe`.
+- The collector moves objects and stack segments, so a `Gc` that a host function or the VM holds across a collection goes stale.
+- The machine can already stop mid-run with its stack in place and continue later (`Outcome::Paused`, and `Reply::HostYield` in coroutines).
+
+**Build.**
+
+1. **Nested steps that never collect.**
+   - `gc-region`: `Region::words(&self)`. `Region` becomes `!Sync` with a marker. The arena is `!Sync` already, so nothing in ragwort notices. `release` keeps `&mut self`, so no page is released while a view of the words is alive.
+   - The fallback backing stores `Box<[Cell<u64>]>`. It is made from the lazily zeroed `Box<[u64]>` by a one-line `unsafe` cast, sound because `Cell` is `repr(transparent)`. Writing zeros into every word instead would commit the whole heap up front on the platforms that use it. (User, 2026-12-11: the `unsafe` stays in `gc-region`.) `gc-region` becomes the one crate that allows `unsafe` (`mmap.rs` and this cast), and the rule in `CLAUDE.md` says so.
+   - `types`: `Arena::mutate(&self)` is a step that never collects. The collector's work that `step` does after its body moves into a method that takes `&mut self`. Every `Mutation` borrows `&Arena`, so the compiler still checks that no collection runs while a step is alive.
+   - A nested step leaves the outer step's allocation window (`step_end`) as it is. An allocation that fails in a nested step fails the outer step as out of memory, which poisons the runtime as today.
+   - The runtime keeps `RefCell<Arena>`. A step takes `borrow()`, so steps nest as shared borrows. The collector's work takes `borrow_mut()` after the outer step. If a step were still alive, it would fail with an error and touch nothing.
+   - The machine stays in its own `RefCell`. A host function that calls a procedure directly still gets `Error::Busy`. It replies with `CallThen` instead, or awaits (see below).
+2. **Host calls between steps.** For a host function that allocates a lot and should be collected while it runs.
+   - `Reply::HostCall` ends the run with `Outcome::HostCall`. It is allowed in every task, including the machine's first task: the program sees no yield, so the reasons for dropping root yields do not apply. The machine waits for the answer and is not finished.
+   - `Machine::pending_call(mc)` gives the operation and its arguments as a view of the caller's registers. While the task waits, they stay in the stack segment, where the task roots them. So the host reads them again in any later step, and nothing is copied or rooted for them.
+   - `Machine::answer(mc, reply)` applies the host's answer with the code that applies a reply in the loop today: a value, `Raise`, `Call`, `CallThen` or `HostYield`. Faults, tracebacks and `value-count` behave as for any reply, and errors name the operation (step 0).
+   - The host function runs outside any step. Its API calls open ordinary steps, and the collector works between them.
+   - The time spent in the host is charged explicitly: the API gets a `charge` that takes fuel from the machine.
+   - No new kind of operation. The macro writes a small reply operation that replies `HostCall`. A call costs one dispatch in the loop plus leaving and entering the machine.
+3. **The runtime's handles.** `ragwort::Table`, `ragwort::RagwortString` and the rest: the handle of `ragwort-static-types` plus a weak reference to the runtime. Each method opens a step of its own: a nested one inside a host function, an ordinary one outside. They have no lifetime, drop on their own, and can be held across an `.await`. The inner handle stays reachable for code that already has a step. `ragwort.step(|mc| ..)` does bulk work in one step.
+4. **Where a host function runs.** The default is the loop: cheap, with the handle API through nested steps, but nothing is collected until the step ends. `#[ragwort(outside)]` runs it between steps (item 2): each call pays for leaving and entering the machine, and the collector works while it runs. The choice is about speed only: the API is the same in both.
+
+**Built (2026-12-11): items 1 and 2, without the runtime's part of item 1.**
+
+- `gc-region`: `Region::words(&self)`. The `!Sync` marker sits on the mmap `Backing`, the type whose `unsafe` relies on it, and compile-time checks reject a `Sync` `Backing` or `Region`. The boxed fallback stores `Box<[Cell<u64>]>` through the one cast.
+- Miri runs the `gc-region` tests: mmap and boxed backings, macOS and Linux targets, Stacked and Tree Borrows. Under `cfg(miri)` the mapping skips `MAP_NORESERVE` and `NoHugePage`, and a release frees nothing, because Miri cannot run those calls. The tests shrink their regions under Miri. The `types` tests do not fit: an arena maps at least 32 MB, and Miri, which tracks every byte, swapped past 5 GB on the four nested-step tests. `types` has no `unsafe`, so Miri would only check `gc-region` again there.
+- `types`: `Arena::mutate(&self)` never collects. A depth counter, reset on unwind, makes only the outermost step set `step_end`. `begin_step` and `end_step` (`&mut self`) split `step`, which is now those two around `mutate`. A failed allocation in a nested step fails `end_step`.
+- VM: `Reply::HostCall`, `Outcome::HostCall`, `Machine::pending_call`, `Machine::answer` and `Machine::charge_fuel`.
+  - The run ends as a pause does, in the caller's frame, so the arguments stay in its registers. A value answer to a call that is not in tail position goes on in that frame, as a reply in the loop does, and allocates nothing. Any other answer keeps the frames on the chain, then applies the reply with the code that `CallThen`'s second operation uses (`Outer::reply_then`). Keeping them at the exit would move the stack base above the arguments.
+  - After applying an answer, the run pauses if a step is due. Without that, a host that answers every call in the same step never let the collector run, and ran out of memory.
+  - The second operation of a `CallThen` can reply `HostCall` too. Its arguments wait in the bottom frame.
+  - An answer costs one unit of fuel, so `charge_fuel` that empties the fuel makes the answer fail with `OutOfFuel`. `unwind` cleans up, as after a cancel while the call waits.
+  - While a call waits, `run`, the coroutine entries and `restart` fail with `NotPending`. Answering with `HostCall` fails with `WrongType` and leaves the call waiting.
+  - The open question is settled: host calls work in the `dynamic-wind` exits that `unwind` and `kill_coroutine` run (user, 2026-12-11). The host answers before anything else runs, so the cleanup goes on where it stopped, as after a pause. A raised answer is dropped, as any value that an exit raises is. Waits stay refused there. Closing a coroutine is an ordinary run, so host calls work there too.
+- Costs, from `intrinsic_bench` (instructions for each call, aligned release build, the loop subtracted): a reply operation in the loop 239; a host call answered in the same step 1,569, and in the next step 2,043 (that includes one `Arena::step`). A host yield costs 1,644 and 2,116. The benchmarks of `ab.py` are unchanged against step 6 (all within ±0.25%, except `fib` +0.7%, which flips sign between runs).
+- `Reply::TryCallThen { procedure, args, then, catch, state }` (built 2026-12-11, ahead of the async functions it is for). It pushes a `Kind::TryReply` record that holds the three operation indexes, the winders of the call and the state. `Chains::catcher_in` stops at it as at a guard, and skips it when the task has left the winders of the call, as a guard in a `dynamic-wind` that is being left is skipped. The chain is cut below the record after the `after` thunks have run, and the `catch` operation runs with the state and the raised value, traced. A raise of `then` or `catch` goes past the record, and faults that stop the machine are not caught. The operation that catches can reply `HostCall` too. Benchmarks unchanged.
+- Not built: the runtime still keeps `RefCell<State>`. Its arena and machine split into their own cells with item 3, when host functions get `&Ragwort`. The runtime and the CLI report an `Outcome::HostCall` as an error until then.
+
+**Documented now, built after step 3's `FromValue` and `IntoValue` (user, 2026-12-11).**
+
+- **Async host functions.** A host function can be an `async fn`. The macro polls its future. An `.await` on `rg.call(&procedure, args)` leaves a call request in the scope, and the macro boxes the future into an external value and replies `CallThen` with a resume operation that it writes. The resume operation hands the future the returned values and polls it again, until it is ready. The embedder writes `.await` and never sees `CallThen`.
+  - The future lives across steps, so it holds only handles, never a `Gc`. The compiler checks this: the future is `'static`.
+  - A call is one-shot. A continuation that enters the procedure again after the future moved on raises an error, as a one-shot continuation does. A hand-written `CallThen` stays possible for the rare function that needs more.
+  - An error of the procedure unwinds past the record and drops the future. `rg.try_call(..).await` returns it as `Err` instead, through `Reply::TryCallThen`: a `CallThen` whose record also catches. That reply is the only change to the VM.
+  - A function with no `.await` stays synchronous and boxes nothing.
+  - An `.await` on a host future, such as a network request, yields the task to the scheduler of step 6 instead, as mlua's async functions do. So calling a script and waiting for the host look the same to the embedder.
+
+**Open.**
+
+- Whether a host call between steps may happen inside a `dynamic-wind` exit while a run is cancelled or a coroutine closed. Waiting is refused there today (`NotPending`). A host call does not wait, since the host answers before anything else runs, but the state of the cleanup has to survive the exit.
+- The cost of each piece, measured when it is built: a nested step from a host function, and a host call between steps against one in the loop (about 170 instructions).
+
+**Done when.** A host function in the loop reads and makes values through `&Ragwort`. An `outside` host function that allocates many times the heap limit in garbage finishes, because the collector ran during the call. Benchmarks in the loop are unchanged. The costs above are written down.
 
 ---
 
@@ -564,3 +638,4 @@ A pool of groups inside the VM was built first and taken out (`~/rgy/late-groups
   - The errors of such a procedure still need step 0, and the compiler still knows nothing about it.
   - Step 5 covers registration at run time without closures, so this form is needed only for a function that must own data of its own.
 - **A second language.** The plan does not depend on it and does not prevent it.
+- **A C API in the style of Lua's.** Maybe later (user, 2026-12-11). Step 4c prepares it: every `rg_*` call opens a step, nested inside a C host function that runs in the loop, so cheap C functions need no exit from the machine. Handles are slot numbers, usable as C indexes. A C function calls a script through a `callk`-style continuation over `CallThen`, never by entering the machine again. The crate needs `unsafe` for `extern "C"` and raw pointers, which is a new exception for the owner to approve. Errors are return codes, and every entry catches panics.

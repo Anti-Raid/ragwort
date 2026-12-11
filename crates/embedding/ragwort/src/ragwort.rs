@@ -130,6 +130,8 @@ impl Ran {
             }
             // The machine's first task never yields: a yield there raises an error in the program.
             Ok(Outcome::Yielded(_)) => Ran::Fault(Fault::NoCoroutine),
+            // The runtime does not answer host calls between steps yet.
+            Ok(Outcome::HostCall) => Ran::Fault(Fault::NotPending),
             Err(Fault::OutOfFuel) => Ran::OutOfFuel,
             Err(Fault::OutOfMemory) => Ran::OutOfMemory,
             Err(fault) => Ran::Fault(fault),

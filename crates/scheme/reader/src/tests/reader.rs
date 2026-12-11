@@ -6,7 +6,7 @@ use super::*;
 
 /// Creates an arena for a test. Root 0 holds the symbol table, and root 1 is free for the test to use.
 fn arena() -> Arena {
-    let mut arena = Arena::new(64 << 20, 2);
+    let arena = Arena::new(64 << 20, 2);
     arena.mutate(|mc| mc.set_root(0, Symbols::with_seed(mc, 1).unwrap().value(mc)));
     arena
 }
@@ -23,7 +23,7 @@ fn show<'gc>(mc: &Mutation<'gc>, node: Syntax<'gc>) -> String {
 
 /// Reads every datum in `text` and returns each one written back as text, or returns the read error.
 fn read(text: &str) -> Result<Vec<String>, ReadError> {
-    let mut arena = arena();
+    let arena = arena();
     arena.mutate(|mc| {
         let session = SyntaxSession::new(mc, text).unwrap();
         Ok(read_all(mc, symbols(mc), &session)?.into_iter().map(|node| show(mc, node)).collect())
@@ -61,7 +61,7 @@ fn keywords_read_back_as_themselves() {
     assert_eq!(read("#!fold-case #:When").unwrap(), ["#:when"]);
     assert_eq!(read("#:|two words| #:|k|").unwrap(), ["#:|two words|", "#:k"]);
     assert_eq!(error("(#: x)"), (ErrorKind::Unsupported, 1, 3));
-    let mut arena = arena();
+    let arena = arena();
     arena.mutate(|mc| {
         let session = SyntaxSession::new(mc, "#:k #:k k").unwrap();
         let nodes = read_all(mc, symbols(mc), &session).unwrap();
@@ -73,7 +73,7 @@ fn keywords_read_back_as_themselves() {
 
 #[test]
 fn identifiers_are_interned() {
-    let mut arena = arena();
+    let arena = arena();
     arena
         .mutate(|mc| {
             let session = SyntaxSession::new(mc, "(a a b) a").unwrap();
@@ -90,7 +90,7 @@ fn identifiers_are_interned() {
 
 #[test]
 fn spans_cover_each_datum() {
-    let mut arena = arena();
+    let arena = arena();
     arena
         .mutate(|mc| {
             let session = SyntaxSession::new(mc, "foo\n  '(a [b] . c)").unwrap();
@@ -187,7 +187,7 @@ fn reads_vectors_quasiquotes_and_comments() {
 
 #[test]
 fn an_error_ends_the_text() {
-    let mut arena = arena();
+    let arena = arena();
     arena
         .mutate(|mc| {
             let session = SyntaxSession::new(mc, "a ) b").unwrap();
@@ -200,7 +200,7 @@ fn an_error_ends_the_text() {
 
 #[test]
 fn text_that_isnt_utf8_is_an_error() {
-    let mut arena = arena();
+    let arena = arena();
     arena
         .mutate(|mc| {
             let session = SyntaxSession::new(mc, b"(a \xff)").unwrap();
@@ -214,7 +214,7 @@ fn text_that_isnt_utf8_is_an_error() {
 fn deep_nesting_reads_without_recursion() {
     const DEPTH: usize = 200_000;
     let text = format!("{}x{}", "(".repeat(DEPTH), ")".repeat(DEPTH));
-    let mut arena = arena();
+    let arena = arena();
     arena
         .mutate(|mc| {
             let session = SyntaxSession::new(mc, &text).unwrap();
@@ -316,7 +316,7 @@ fn reads_quoted_identifiers() {
     assert_eq!(error(r"|a\qb|"), (ErrorKind::BadEscape, 2, 4));
     // Line continuations are only for strings.
     assert_eq!(error("|a\\\nb|"), (ErrorKind::BadEscape, 2, 4));
-    let mut arena = arena();
+    let arena = arena();
     arena.mutate(|mc| {
         let session = SyntaxSession::new(mc, "|abc| abc").unwrap();
         let nodes = read_all(mc, symbols(mc), &session).unwrap();
@@ -335,7 +335,7 @@ fn reads_bytevectors() {
     assert_eq!(error("#u8((1))"), (ErrorKind::BadByte, 4, 7));
     assert_eq!(error("#u8(1 . 2)"), (ErrorKind::BadDot, 6, 7));
     assert_eq!(error("#u8(1 2"), (ErrorKind::Unclosed, 0, 1));
-    let mut arena = arena();
+    let arena = arena();
     arena.mutate(|mc| {
         let session = SyntaxSession::new(mc, "#u8(7)").unwrap();
         let node = read_all(mc, symbols(mc), &session).unwrap()[0];

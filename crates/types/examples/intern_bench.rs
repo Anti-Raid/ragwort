@@ -12,7 +12,7 @@ use ragwort_types::symbol::Symbols;
 
 /// Returns an arena whose root 0 holds a symbol table.
 fn new_arena() -> Arena {
-    let mut arena = Arena::new(256 << 20, 1);
+    let arena = Arena::new(256 << 20, 1);
     arena.mutate(|mc| mc.set_root(0, Symbols::with_seed(mc, 1).expect("table").value(mc)));
     arena
 }
@@ -81,7 +81,7 @@ fn time(label: &str, ops: usize, mut run: impl FnMut() -> Duration) {
 fn intern_file(path: &str) {
     let text = std::fs::read_to_string(path).expect("names file");
     let tokens: Vec<&str> = text.lines().collect();
-    let mut arena = new_arena();
+    let arena = new_arena();
     time(&format!("intern_str, {} names from {path}", tokens.len()), tokens.len(), || {
         arena
             .mutate(|mc| {
@@ -109,7 +109,7 @@ fn main() {
         let names = names(distinct, &mut rng);
         let source = source(&names, TOKENS, &mut rng);
         let tokens: Vec<&str> = source.split(' ').collect();
-        let mut arena = new_arena();
+        let arena = new_arena();
         arena
             .mutate(|mc| {
                 let root = table(mc);
@@ -182,7 +182,7 @@ fn main() {
     }
 
     let long: Vec<String> = (0..1000).map(|i| format!("guild-member-role-permission-cache-{i}")).collect();
-    let mut arena = new_arena();
+    let arena = new_arena();
     time("intern_str hit, 40-byte names", TOKENS, || {
         arena
             .mutate(|mc| {
@@ -206,7 +206,7 @@ fn main() {
     });
 
     time("intern_str miss (new names)", 200_000, || {
-        let mut arena = new_arena();
+        let arena = new_arena();
         let fresh: Vec<String> = (0..200_000).map(|i| format!("name-{i}")).collect();
         arena
             .mutate(|mc| {

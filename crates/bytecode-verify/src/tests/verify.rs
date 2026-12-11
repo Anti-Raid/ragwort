@@ -7,7 +7,7 @@ use super::{Problem, Rejected, verify};
 
 /// Makes code of `arity` from `ops` with one constant, the fixnum 1, and guard ranges `guards`, and checks it.
 fn checked(ops: &[Op], arity: i64, guards: &[GuardRange], groups: Option<Groups>) -> Result<(), Rejected> {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let code = code(mc, ops, arity, guards);
         verify(mc, code, groups)
@@ -164,7 +164,7 @@ fn saved(winders: Capture) -> GuardRange {
 
 #[test]
 fn owner_tokens_follow_the_hints() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let ops = [Op::DotRefHinted { dst: 2, object: 0, hint: 0, owner: 0 }, Op::Return { src: 2 }];
         let code = code(mc, &ops, 0, &[]);

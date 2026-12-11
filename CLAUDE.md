@@ -7,7 +7,7 @@
 - Prefer one short sentence over a multi-sentence paragraph whenever possible.
 
 ## Codebase Invariants
-- Keep `unsafe_code = "forbid"` everywhere outside `crates/gc-region/src/mmap.rs`.
+- Keep `unsafe_code = "forbid"` everywhere outside `crates/gc-region` (`src/mmap.rs` and the cast in `src/boxed.rs`).
 - Keep `size_of::<Op>() == 8` in `crates/vm-core/src/op.rs`.
 - Avoid `unwrap()` (forbidden by workspace clippy lints).
 

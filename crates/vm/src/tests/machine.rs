@@ -146,7 +146,7 @@ fn run_in<'gc, B: Intrinsics>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, args:
     let values = match to_end(mc, &mut machine)? {
         Outcome::Done(value) => spread(mc, value),
         Outcome::Raised(raised) => return Err(fault(mc, raised)),
-        Outcome::Paused | Outcome::Yielded(_) => unreachable!(),
+        Outcome::Paused | Outcome::Yielded(_) | Outcome::HostCall => unreachable!(),
     };
     Ok(values.iter().map(|&v| if Pair::of(v).is_some() {
         items(mc, v).iter().fold(0, |a, &n| a * 10 + n)
@@ -163,7 +163,7 @@ fn finish(arena: &mut Arena, mut machine: Machine) -> Result<(Vec<i64>, usize), 
                 Outcome::Done(value) => Some(vec![value.as_fixnum().unwrap()]),
                 Outcome::Raised(raised) => return Err(fault(mc, raised)),
                 Outcome::Paused => None,
-                Outcome::Yielded(_) => unreachable!(),
+                Outcome::Yielded(_) | Outcome::HostCall => unreachable!(),
             })
         })
         .map_err(|_| Fault::OutOfMemory)??;
@@ -176,7 +176,7 @@ fn finish(arena: &mut Arena, mut machine: Machine) -> Result<(Vec<i64>, usize), 
 
 /// Initializes an arena and runs function 0 of the module with `args` to completion in a single execution step, returning the resulting values as fixnums.
 fn call(constants: &[i64], funcs: &[Func<'_>], args: &[i64]) -> Result<Vec<i64>, Fault> {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let constants = table(mc, constants);
         let codes = module(mc, &constants, funcs);
@@ -185,14 +185,14 @@ fn call(constants: &[i64], funcs: &[Func<'_>], args: &[i64]) -> Result<Vec<i64>,
         match to_end(mc, &mut machine)? {
             Outcome::Done(value) => Ok(fixnums(mc, value)),
             Outcome::Raised(raised) => Err(fault(mc, raised)),
-            Outcome::Paused | Outcome::Yielded(_) => unreachable!(),
+            Outcome::Paused | Outcome::Yielded(_) | Outcome::HostCall => unreachable!(),
         }
     })
 }
 
 /// Initializes an arena, runs function 0 of the module to completion, and supplies the final [`Outcome`] to the provided `check` closure.
 fn outcome(constants: &[i64], funcs: &[Func<'_>], check: impl for<'gc> FnOnce(&Mutation<'gc>, Outcome<'gc>)) {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let constants = table(mc, constants);
         let codes = module(mc, &constants, funcs);
@@ -279,7 +279,7 @@ fn calls_start_past_the_callers_link() {
 
 #[test]
 fn a_finished_machine_stays_finished() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let codes = module(mc, &[fix(0), fix(-1)], &[(1, &[], SUM)]);
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[fix(3)]).unwrap();
@@ -348,7 +348,7 @@ fn rest_arguments_and_apply() {
         Op::Return { src: 5 },
     ];
     let apply: Func<'_> = (3, &[], &apply);
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let codes = module(mc, &[], &[variadic, exact, tail_apply, apply]);
         let (variadic, exact) = (closure(mc, codes[0]), closure(mc, codes[1]));
@@ -559,7 +559,7 @@ fn prelude_main<'gc>(mc: &Mutation<'gc>, constants: &[i64], funcs: &[Func<'_>]) 
 
 /// Executes function 0 within the prelude's delimited prompt environment—supplying prelude procedures as upvalues and directing VM faults to `raise`—and passes the final [`Outcome`] to `check`.
 fn prelude_outcome(constants: &[i64], funcs: &[Func<'_>], check: impl for<'gc> FnOnce(&Mutation<'gc>, Outcome<'gc>)) {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let (run, main) = prelude_main(mc, constants, funcs);
         let mut machine = Machine::new(mc, MIN_SEGMENT, run, &[main]).unwrap();
@@ -569,7 +569,7 @@ fn prelude_outcome(constants: &[i64], funcs: &[Func<'_>], check: impl for<'gc> F
 
 /// Executes function 0 as [`prelude_outcome`] does and returns all the values it returned, which must be fixnums.
 fn prelude_call(constants: &[i64], funcs: &[Func<'_>]) -> Vec<i64> {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let (run, main) = prelude_main(mc, constants, funcs);
         let mut machine = collecting::<crate::Standard>(mc, run, &[main]).unwrap();
@@ -1017,7 +1017,7 @@ fn faults_go_to_the_raise_handler() {
     });
 
     // A guard whose handler is not a procedure faults with `Fault::NotProcedure` when it catches.
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let constants = table(mc, &[5]);
         let thunk = guarded(mc, fix(3), closure(mc, module(mc, &constants, &[(0, &[], &main)])[0]));
@@ -1056,7 +1056,7 @@ fn equal_spends_fuel_as_it_goes() {
         Op::Jump { offset: 0 },
         Op::Return { src: 4 },
     ];
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let vectors = Vectors::new(mc);
         let items: Vec<_> = (0..10_240).map(fix).collect();
@@ -1092,7 +1092,7 @@ fn a_branch_whose_test_ends_the_step_runs_it_once() {
         Op::Return { src: 3 },
         Op::Return { src: 2 },
     ];
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let codes = module(mc, &[fix(400_000), fix(0)], &[(0, &[], &main)]);
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
@@ -1103,7 +1103,7 @@ fn a_branch_whose_test_ends_the_step_runs_it_once() {
 
 #[test]
 fn running_out_of_fuel_finishes_the_task() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let codes = module(mc, &[fix(0), fix(-1)], &[(1, &[], SUM)]);
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[fix(3000)]).unwrap();
@@ -1116,7 +1116,7 @@ fn running_out_of_fuel_finishes_the_task() {
 
 #[test]
 fn module_variables_are_checked_until_defined() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let instance = Modules(mc).make(Value::FALSE, &[fix(0), fix(1)]).unwrap();
         let constants = [Value::VOID, fix(5), fix(6)];
@@ -1183,7 +1183,7 @@ type State = (Dropped, std::cell::Cell<i64>);
 /// `Value::VALUES`, the marker the accumulator holds for several values, is not a value. A host cannot return it or pass it to a machine.
 #[test]
 fn the_values_marker_is_not_a_value_a_host_can_pass() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let tail: Func<'_> = (0, &[], &[Op::TailCallIntrinsic { base: 2, args: 0, index: REPLY_MARKER }]);
         let loaded: Func<'_> = (0, &[], &[Op::CallIntrinsic { base: 2, args: 0, index: REPLY_MARKER }, Op::LoadAcc { dst: 2 }, Op::Return { src: 2 }]);
@@ -1197,7 +1197,7 @@ fn the_values_marker_is_not_a_value_a_host_can_pass() {
 
 #[test]
 fn a_host_yield_waits_for_the_host() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         // A reply operation that yields to the host: `(+ 1 (defer 10))`.
         let code: &[Op] = &[
@@ -1232,7 +1232,7 @@ fn a_host_yield_waits_for_the_host() {
 
 #[test]
 fn the_first_task_does_not_wait_for_the_host() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         // `(defer 10)` in a run of the machine's first task, alone and in a guard that returns what it catches.
         let code: &[Op] = &[Op::LoadConst { dst: 2, index: 0 }, Op::TailCallIntrinsic { base: 2, args: 1, index: DEFER }];
@@ -1253,7 +1253,7 @@ fn intrinsics_spend_the_machines_fuel() {
     fn call(index: u32) -> [Op; 2] {
         [Op::LoadConst { dst: 2, index }, Op::TailIntrinsic { base: 2, args: 1, index: BURN }]
     }
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let (fifty, five_hundred) = (call(0), call(1));
         let codes = module(mc, &[fix(50), fix(500)], &[(0, &[], &fifty), (0, &[], &five_hundred)]);
@@ -1370,7 +1370,7 @@ fn external_refs_hold_the_hosts_data_and_trace_their_value() {
 /// A coroutine that is waiting for its host does not resume while a collection step is due. The answer it was given is kept, and the next run delivers it.
 #[test]
 fn a_waiting_machine_pauses_for_the_collector_and_keeps_its_answer() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         // `(+ 1 (defer 10))`
         let code: &[Op] = &[
@@ -1409,7 +1409,7 @@ fn what_the_host_raises_goes_to_the_raise_handler() {
     fn call(operation: u16) -> [Op; 3] {
         [Op::LoadConst { dst: 2, index: 0 }, Op::CallIntrinsic { base: 2, args: 1, index: operation }, Op::Return { src: 2 }]
     }
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let (raising, deferring) = (call(CALC_RAISE), call(DEFER));
         let handler = [Op::Return { src: 1 }];
@@ -1479,7 +1479,7 @@ fn hinted_table_instructions_keep_where_a_key_was_found() {
         Op::TableRefOrHinted { dst: 6, table: 2, default: 2, hint: 0 },
         Op::Return { src: 6 },
     ];
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let table = ragwort_types::table::Tables::new(mc).make().unwrap();
         for key in 0..8 {
@@ -1524,7 +1524,7 @@ fn equal_spends_fuel_for_the_string_keys_of_tables() {
         Op::Jump { offset: 0 },
         Op::Return { src: 4 },
     ];
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let long = "k".repeat(1 << 20);
         let mut tables = Vec::new();
@@ -1568,7 +1568,7 @@ fn a_case_procedure_runs_the_first_clause_that_takes_the_arguments() {
     ];
     let identity: Func<'_> = (1, &[], &[Op::Return { src: 1 }]);
     let tail_apply: Func<'_> = (3, &[], &[Op::TailCallRequest { base: 1, args: 3, request: Request::Apply }]);
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let codes = module(mc, &[], &[(1, &[], &case), CALLERS[0], CALLERS[1], CALLERS[2], identity, tail_apply]);
         with_clauses(mc, codes[0], &[Clause { arity: 1, pc: 0 }, Clause { arity: 2, pc: 5 }, Clause { arity: -4, pc: 6 }]);
@@ -1598,7 +1598,7 @@ fn a_wide_first_clause_leaves_the_arguments_for_the_next_clause() {
     let ops = [Op::Return { src: 1 }, Op::Return { src: 1 }];
     let tail_apply: Func<'_> = (3, &[], &[Op::TailCallRequest { base: 1, args: 3, request: Request::Apply }]);
     let wide = i64::from(MAX_PARAMS) + 2;
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let codes = module(mc, &[], &[(wide, &[], &ops), tail_apply]);
         with_clauses(mc, codes[0], &[Clause { arity: wide, pc: 0 }, Clause { arity: -1, pc: 1 }]);
@@ -1612,7 +1612,7 @@ fn a_wide_first_clause_leaves_the_arguments_for_the_next_clause() {
 #[test]
 fn a_procedure_without_clauses_refuses_every_call() {
     let caller: Func<'_> = (0, &[], &[Op::NewClosure { dst: 2, count: 1, code: 0 }, Op::Call { base: 2, args: 0 }, Op::LoadAcc { dst: 2 }, Op::Return { src: 2 }]);
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let codes = module(mc, &[], &[(Shape::NONE, &[], &[Op::Return { src: 0 }]), caller]);
         assert_eq!(run(mc, codes[0], &[]), Err(Fault::Arity));
@@ -1668,6 +1668,8 @@ crate::group! {
         ReplyMarker = reply("reply-marker", 0),
         Burn = value("burn", 1),
         Count = value("count", 1),
+        Outside = reply("outside", -1),
+        ThenOutside = reply("then-outside", 2),
     }
 }
 
@@ -1692,7 +1694,7 @@ fn calc<'gc>(op: Calc, cx: &mut HostContext<'_, 'gc>, args: impl crate::Operands
             counted.set(counted.get() + 1);
             Ok(fix(counted.get()))
         }
-        Calc::CallWith | Calc::Raise | Calc::Defer | Calc::ReplyMarker => Err(Fault::Malformed),
+        Calc::CallWith | Calc::Raise | Calc::Defer | Calc::ReplyMarker | Calc::Outside | Calc::ThenOutside => Err(Fault::Malformed),
     }
 }
 
@@ -1702,6 +1704,12 @@ fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'
         Calc::Raise => raise_host(cx, args),
         Calc::Defer => defer_host(cx, args),
         Calc::ReplyMarker => Ok(Reply::Value(Value::VALUES)),
+        Calc::Outside => Ok(Reply::HostCall),
+        // `(then-outside f x)` calls `f` with `x`, then makes a host call of `outside` with the state and what `f` returned.
+        Calc::ThenOutside => {
+            let list = Pairs::new(cx.mc()).list(&[args.get(1).unwrap()])?;
+            Ok(Reply::CallThen { procedure: args.get(0).unwrap(), args: list, then: Calc::Outside.op(), state: fix(-1) })
+        }
         Calc::Sum | Calc::Double | Calc::Marker | Calc::Burn | Calc::Count => Err(Fault::Malformed),
     }
 }
@@ -1711,6 +1719,8 @@ const DEFER: u16 = Calc::Defer.op();
 const REPLY_MARKER: u16 = Calc::ReplyMarker.op();
 const BURN: u16 = Calc::Burn.op();
 const COUNT: u16 = Calc::Count.op();
+const OUTSIDE: u16 = Calc::Outside.op();
+const THEN_OUTSIDE: u16 = Calc::ThenOutside.op();
 
 /// The groups of the tests: `calc` is group 0.
 type Calc0 = crate::intrinsics!(Calc);
@@ -1724,7 +1734,7 @@ fn run_calc<'gc>(mc: &Mutation<'gc>, constants: &[Value<'gc>], funcs: &[Func<'_>
 
 #[test]
 fn value_intrinsics_run_in_their_instruction() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let constants = [fix(10), fix(20)];
         // `(+ 1 (sum 10 20))`, with the result in the accumulator.
@@ -1754,7 +1764,7 @@ fn value_intrinsics_run_in_their_instruction() {
 
 #[test]
 fn reply_intrinsics_call_raise_and_defer() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let constants = [fix(10), fix(1)];
         let inc: Func<'_> = (1, &[], &[Op::AddImm { dst: 1, a: 1, imm: 1 }, Op::Return { src: 1 }]);
@@ -1795,10 +1805,176 @@ fn reply_intrinsics_call_raise_and_defer() {
     });
 }
 
+/// `(+ 1 (outside 10))` with the test groups, and the procedure `inc` after it.
+fn outside_codes<'gc>(mc: &Mutation<'gc>) -> Vec<Gc<'gc, Bytecode>> {
+    let added: Func<'_> = (0, &[], &[
+        Op::LoadConst { dst: 2, index: 0 },
+        Op::CallIntrinsic { base: 2, args: 1, index: OUTSIDE },
+        Op::LoadAcc { dst: 3 },
+        Op::AddImm { dst: 3, a: 3, imm: 1 },
+        Op::Return { src: 3 },
+    ]);
+    let inc: Func<'_> = (1, &[], &[Op::AddImm { dst: 1, a: 1, imm: 1 }, Op::Return { src: 1 }]);
+    module(mc, &[fix(10)], &[added, inc])
+}
+
+/// Returns a machine that waits for the answer to the host call of `code`.
+fn waiting<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Machine {
+    let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, code), &[]).unwrap();
+    assert_eq!(to_end(mc, &mut machine), Ok(Outcome::HostCall));
+    machine
+}
+
+/// Returns the fault of the condition that `outcome` raised, and the name of the operation that it names.
+fn raised_by<'gc>(mc: &Mutation<'gc>, outcome: Result<Outcome<'gc>, Fault>) -> (Fault, Option<&'static str>) {
+    let Ok(Outcome::Raised(raised)) = outcome else { panic!("not raised: {outcome:?}") };
+    let failure = raised.downcast::<Condition>(mc).unwrap().failure(mc).unwrap();
+    (failure.fault, failure.operation.and_then(crate::report::Operation::name))
+}
+
+/// A host call ends the run in the machine's first task. Its arguments stay where the task roots them, so they survive collections
+/// that move objects, and the answer is the value of the call.
+#[test]
+fn a_host_call_waits_between_steps() {
+    let mut arena = Arena::new(1 << 24, 0);
+    arena.set_evacuate_all(true);
+    // `(+ 1 (outside x))`, called with a fresh pair.
+    let code: &[Op] = &[
+        Op::Move { dst: 3, src: 1 },
+        Op::CallIntrinsic { base: 3, args: 1, index: OUTSIDE },
+        Op::LoadAcc { dst: 4 },
+        Op::AddImm { dst: 4, a: 4, imm: 1 },
+        Op::Return { src: 4 },
+    ];
+    let mut machine = arena.mutate(|mc| {
+        let codes = module(mc, &[], &[(1, &[], code)]);
+        let made = Pairs::new(mc).cons(fix(5), Value::NULL).unwrap().value(mc);
+        let mut machine = Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, codes[0]), &[made]).unwrap();
+        assert_eq!(to_end(mc, &mut machine), Ok(Outcome::HostCall));
+        machine
+    });
+    for _ in 0..3 {
+        arena.step(|_| ()).unwrap();
+        arena.collect();
+    }
+    arena.mutate(|mc| {
+        let call = machine.pending_call(mc).unwrap();
+        assert_eq!((call.index, call.args.len()), (OUTSIDE, 1));
+        assert_eq!(Pair::of(call.args.get(0).unwrap()).unwrap().head(mc), fix(5));
+        // Nothing else runs the machine while the call waits.
+        assert_eq!(machine.run(mc), Err(Fault::NotPending));
+        assert_eq!(machine.answer(mc, Reply::Value(fix(41))), Ok(Outcome::Done(fix(42))));
+        assert!(machine.pending_call(mc).is_none());
+        assert_eq!(machine.answer(mc, Reply::Value(fix(1))), Err(Fault::NotPending));
+    });
+}
+
+/// The answer acts as the operation's reply would in the loop, and its faults name the operation.
+#[test]
+fn a_host_call_takes_any_reply() {
+    let arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let codes = outside_codes(mc);
+        let inc = closure(mc, codes[1]);
+        let pairs = Pairs::new(mc);
+        let mut machine = waiting(mc, codes[0]);
+        assert_eq!(machine.answer(mc, Reply::Raise(fix(7))), Ok(Outcome::Raised(fix(7))));
+        let mut machine = waiting(mc, codes[0]);
+        let args = pairs.list(&[fix(41)]).unwrap();
+        let answered = machine.answer(mc, Reply::Call(inc, args));
+        assert_eq!(settled(mc, &mut machine, answered), Ok(Outcome::Done(fix(43))));
+        // A refused answer leaves the call waiting.
+        let mut machine = waiting(mc, codes[0]);
+        assert_eq!(machine.answer(mc, Reply::HostCall), Err(Fault::WrongType));
+        assert!(machine.pending_call(mc).is_some());
+        let answered = machine.answer(mc, Reply::Value(Value::VALUES));
+        assert_eq!(raised_by(mc, answered), (Fault::WrongType, Some("outside")));
+        // The machine's first task does not wait for the host.
+        let mut machine = waiting(mc, codes[0]);
+        let answered = machine.answer(mc, Reply::HostYield(Value::NULL));
+        assert_eq!(raised_by(mc, answered), (Fault::NoCoroutine, Some("outside")));
+        // `inc` returns 2, and `outside` goes on with the state and 2 in a second host call.
+        let mut machine = waiting(mc, codes[0]);
+        let args = pairs.list(&[fix(1)]).unwrap();
+        let answered = machine.answer(mc, Reply::CallThen { procedure: inc, args, then: Calc::Outside.op(), state: fix(-1) });
+        assert_eq!(settled(mc, &mut machine, answered), Ok(Outcome::HostCall));
+        let call = machine.pending_call(mc).unwrap();
+        assert_eq!((call.index, call.args.iter().collect::<Vec<_>>()), (OUTSIDE, vec![fix(-1), fix(2)]));
+        assert_eq!(machine.answer(mc, Reply::Value(fix(9))), Ok(Outcome::Done(fix(10))));
+    });
+}
+
+/// A host call in tail position, after a call that goes on, and in a coroutine that the host entered.
+#[test]
+fn host_calls_from_any_place() {
+    let arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let tail: Func<'_> = (0, &[], &[Op::LoadConst { dst: 2, index: 0 }, Op::TailCallIntrinsic { base: 2, args: 1, index: OUTSIDE }]);
+        // `(then-outside inc 1)`.
+        let then: Func<'_> = (0, &[], &[
+            Op::NewClosure { dst: 2, count: 1, code: 4 },
+            Op::LoadConst { dst: 3, index: 1 },
+            Op::TailCallIntrinsic { base: 2, args: 2, index: THEN_OUTSIDE },
+        ]);
+        let inc: Func<'_> = (1, &[], &[Op::AddImm { dst: 1, a: 1, imm: 1 }, Op::Return { src: 1 }]);
+        let codes = module(mc, &[fix(10), fix(1)], &[tail, then, inc]);
+        let mut machine = waiting(mc, codes[0]);
+        assert_eq!(machine.pending_call(mc).unwrap().args.get(0), Some(fix(10)));
+        assert_eq!(machine.answer(mc, Reply::Value(fix(9))), Ok(Outcome::Done(fix(9))));
+        let mut machine = waiting(mc, codes[1]);
+        let call = machine.pending_call(mc).unwrap();
+        assert_eq!((call.index, call.args.iter().collect::<Vec<_>>()), (OUTSIDE, vec![fix(-1), fix(2)]));
+        assert_eq!(machine.answer(mc, Reply::Value(fix(5))), Ok(Outcome::Done(fix(5))));
+        let (mut machine, co) = hosted_calc(mc, outside_codes(mc)[0]);
+        let first = machine.resume_coroutine(mc, co, &[]);
+        assert_eq!(settled(mc, &mut machine, first), Ok(Outcome::HostCall));
+        assert_eq!(machine.resume_coroutine(mc, co, &[]), Err(Fault::NotPending));
+        assert_eq!(machine.answer(mc, Reply::Value(fix(1))), Ok(Outcome::Done(fix(2))));
+    });
+}
+
+/// An answer in a step that is due for the collector is applied, and then the run pauses.
+#[test]
+fn an_answer_pauses_for_the_collector() {
+    let arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let mut machine = waiting(mc, outside_codes(mc)[0]);
+        while !mc.step_due() {
+            Pairs::new(mc).cons(Value::NULL, Value::NULL).unwrap();
+        }
+        assert_eq!(machine.answer(mc, Reply::Value(fix(41))), Ok(Outcome::Paused));
+        assert!(machine.pending_call(mc).is_none());
+        assert_eq!(machine.run(mc), Ok(Outcome::Done(fix(42))));
+    });
+}
+
+/// Fuel that the host charges for a call, and a cancel while it waits, stop the run, and [`Machine::unwind`] cleans up.
+#[test]
+fn a_waiting_host_call_can_be_stopped() {
+    let arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let codes = outside_codes(mc);
+        let mut machine = waiting(mc, codes[0]);
+        let left = machine.fuel();
+        assert_eq!(machine.charge_fuel(10), Ok(()));
+        assert_eq!(machine.fuel(), left - 10);
+        assert_eq!(machine.charge_fuel(u64::MAX), Err(Fault::OutOfFuel));
+        assert_eq!(machine.answer(mc, Reply::Value(fix(1))), Err(Fault::OutOfFuel));
+        assert_eq!(raised_by(mc, machine.unwind(mc, 100)).0, Fault::OutOfFuel);
+        let mut machine = waiting(mc, codes[0]);
+        let token = crate::CancelToken::new();
+        machine.set_cancel_token(token.clone());
+        token.cancel();
+        assert_eq!(machine.answer(mc, Reply::Value(fix(1))), Err(Fault::Cancelled));
+        assert!(machine.pending_call(mc).is_none());
+        assert_eq!(raised_by(mc, machine.unwind(mc, 100)).0, Fault::Cancelled);
+    });
+}
+
 /// Runs `ops` with the test groups and returns the fault it raised and the name of the operation that its report names. A fatal
 /// fault names no operation.
 fn failed_calc(ops: &[Op]) -> (Fault, Option<&'static str>) {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         match run_calc(mc, &[Value::TRUE], &[(0, &[], ops)]) {
             Ok(Outcome::Raised(raised)) => {

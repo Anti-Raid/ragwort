@@ -14,7 +14,7 @@ use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
 use crate::report::{self, Failure, Origin, Reports};
 use crate::cancel::CancelToken;
 use crate::intrinsics::{Groups, OpFns};
-use crate::{Fault, Fuel, GuardRange, Request, coroutine};
+use crate::{Fault, Fuel, GuardRange, HostArgs, Reply, Request, coroutine};
 use crate::keyword::KeywordCalls;
 use crate::coroutine::Coroutine;
 use crate::prompts::Delimited;
@@ -36,6 +36,34 @@ enum Waiting {
     Enter(Entry),
     /// Host requested unwinding abandoned tasks after fuel exhaustion or cancellation. See [`Machine::unwind`].
     Unwind,
+    /// The host answered a host call. See [`Machine::answer`].
+    Answer,
+}
+
+/// A host call that waits for the host's answer. See [`Machine::pending_call`].
+#[derive(Clone, Copy)]
+pub(crate) struct Called {
+    /// The operation that replied [`Reply::HostCall`].
+    pub(crate) index: u16,
+    /// The operation that the program called, which faults name. It differs from `index` after a [`Reply::CallThen`].
+    pub(crate) called: u16,
+    /// The frame whose registers from `base` hold the `len` arguments.
+    pub(crate) fp: usize,
+    pub(crate) base: u8,
+    pub(crate) len: u8,
+    /// Whether the call was in tail position. See [`Outer::keep`].
+    pub(crate) tail: bool,
+    /// Whether the frames of the caller are on the chain already. Otherwise the run ended as a pause does, in the caller's frame,
+    /// and the answer keeps them first.
+    pub(crate) kept: bool,
+}
+
+/// A host call that waits for the host's answer: the operation and its arguments. See [`Machine::pending_call`].
+pub struct PendingCall<'s, 'gc> {
+    /// The index of the operation in the machine's groups. See [`crate::IntrinsicRef::index`].
+    pub index: u16,
+    /// The arguments, read from the registers of the call.
+    pub args: HostArgs<'s, 'gc>,
 }
 
 /// Host coroutine entry mode; arguments are passed via the root task's `values` field.
@@ -91,6 +119,8 @@ pub struct Machine {
     abandoning: Option<Fault>,
     /// Whether ending tasks from the host charges fuel for walking their winders. See [`Machine::set_charge_cleanup`].
     charge_cleanup: bool,
+    /// The host call that waits for [`Machine::answer`].
+    pending: Option<Called>,
     groups: Groups,
     /// Intrinsic dispatch table indexed by [`crate::IntrinsicRef::index`].
     intrinsics: Box<[OpFns]>,
@@ -116,7 +146,7 @@ impl Machine {
         let intrinsics = groups.calls();
         let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &intrinsics };
         Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups, hosted: false, abandoning: None, charge_cleanup: false }, calls).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, charge_cleanup: false, groups, intrinsics };
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, charge_cleanup: false, pending: None, groups, intrinsics };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
@@ -129,7 +159,7 @@ impl Machine {
         let task = Coroutine::root(mc)?;
         Coroutine(task).set_state(mc, coroutine::DEAD);
         let intrinsics = groups.calls();
-        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, charge_cleanup: false, groups, intrinsics })
+        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, charge_cleanup: false, pending: None, groups, intrinsics })
     }
 
     /// Restarts a completed machine with a new procedure call and arguments, reusing the existing stack
@@ -244,6 +274,46 @@ impl Machine {
     /// two apart: only a host function's yield waits for the host's answer.
     pub fn host_yielded(&self) -> bool {
         self.host_yielded
+    }
+
+    /// Returns the host call that the last run ended with, while it waits for [`Machine::answer`]. See [`Outcome::HostCall`].
+    ///
+    /// The arguments stay in the stack segment of the task that made the call, which roots them. So a later step reads the same
+    /// values, also after a collection.
+    pub fn pending_call<'s, 'gc: 's>(&'s self, mc: &Mutation<'gc>) -> Option<PendingCall<'s, 'gc>> {
+        let call = self.pending?;
+        let frame = self.stack.frame(mc, call.fp)?;
+        Some(PendingCall { index: call.index, args: HostArgs::registers(frame, call.base, call.len) })
+    }
+
+    /// Answers the host call that the last run ended with, and goes on as [`Machine::run`] does.
+    ///
+    /// `reply` acts as the operation's reply would in the loop: a value returns from the call, and the other replies call, raise or
+    /// yield from there. Faults name the operation that the program called. The answer costs one unit of fuel.
+    ///
+    /// Fails with [`Fault::NotPending`] if no call waits. [`Reply::HostCall`] fails with [`Fault::WrongType`], and the call goes
+    /// on waiting.
+    pub fn answer<'gc>(&mut self, mc: &Mutation<'gc>, reply: Reply<'gc>) -> Result<Outcome<'gc>, Fault> {
+        let Some(call) = self.pending else { return Err(Fault::NotPending) };
+        if let Reply::HostCall = reply {
+            return Err(Fault::WrongType);
+        }
+        (self.pending, self.waiting, self.held) = (None, Waiting::Answer, false);
+        self.go(mc, Some((call, reply)))
+    }
+
+    /// Takes `units` of fuel for work that the host did, as [`HostContext::charge`](crate::HostContext::charge) does in the loop.
+    /// A host call between steps pays for itself this way.
+    ///
+    /// If less fuel is left, takes all of it and fails with [`Fault::OutOfFuel`]. An answer, which costs one unit, then fails
+    /// with that fault too, and [`Machine::unwind`] cleans up.
+    pub fn charge_fuel(&mut self, units: u64) -> Result<(), Fault> {
+        let Some(left) = self.fuel.checked_sub(units) else {
+            self.fuel = 0;
+            return Err(Fault::OutOfFuel);
+        };
+        self.fuel = left;
+        Ok(())
     }
 
     /// Returns the task that made the call that waits, if the chain of `co` waits for the host in place: `co` is the coroutine
@@ -416,7 +486,7 @@ impl Machine {
 
     /// Marks the machine cancelled while preserving active tasks for [`Machine::unwind`].
     fn cancelled<'gc>(&mut self, mc: &Mutation<'gc>) -> Fault {
-        (self.finished, self.waiting, self.held) = (true, Waiting::No, false);
+        (self.finished, self.waiting, self.held, self.pending) = (true, Waiting::No, false, None);
         (self.reusable, self.stuck) = (false, Some(Fault::Cancelled));
         Coroutine(self.task.get(mc).expect("a machine runs in its own arena")).set_state(mc, coroutine::FAILED);
         Fault::Cancelled
@@ -429,7 +499,17 @@ impl Machine {
     /// If paused on a yield while a GC step is due, `run`, [`Machine::resume_coroutine`]
     /// and [`Machine::raise_in_coroutine`] return [`Outcome::Paused`] once (retaining any
     /// supplied value) so the host can step the collector; the following call always resumes.
+    ///
+    /// Fails with [`Fault::NotPending`] while a host call waits for [`Machine::answer`].
     pub fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
+        if self.pending.is_some() {
+            return Err(Fault::NotPending);
+        }
+        self.go(mc, None)
+    }
+
+    /// Runs as [`Machine::run`] describes. `answer` is the host call that [`Machine::answer`] answers, with its reply.
+    fn go<'gc>(&mut self, mc: &Mutation<'gc>, answer: Option<(Called, Reply<'gc>)>) -> Result<Outcome<'gc>, Fault> {
         if self.finished {
             return Err(Fault::Finished);
         }
@@ -437,7 +517,8 @@ impl Machine {
         if self.abandoning.is_none() && self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(self.cancelled(mc));
         }
-        if self.waiting != Waiting::No {
+        // An answer is applied at once. It is not held in the machine, which has no place for its values.
+        if self.waiting != Waiting::No && self.waiting != Waiting::Answer {
             let held = std::mem::replace(&mut self.held, false);
             if !held && mc.step_due() {
                 self.held = true;
@@ -452,12 +533,14 @@ impl Machine {
         let mut fuel = Fuel { run: slice, rest: self.fuel - slice };
         // The collections since the last run did work for the task. It pays for that work as it pays for copying text.
         let collected = mc.take_collector_work(crate::equal::PER_FUEL as usize) as u64;
-        let outcome = match fuel.spend(collected) {
+        // An answer costs one unit, as a call does. So a run with no fuel left takes no answer.
+        let owed = collected.saturating_add(u64::from(answer.is_some()));
+        let outcome = match fuel.spend(owed) {
             Err(fault) => {
                 fuel = Fuel { run: 0, rest: 0 };
                 Err(fault)
             }
-            Ok(()) => match self.drive(mc, &mut task, &mut regs, &mut fuel) {
+            Ok(()) => match self.drive(mc, &mut task, &mut regs, &mut fuel, answer) {
                 Ok(Outcome::Paused) if fuel.left() == 0 => Err(Fault::OutOfFuel),
                 outcome => outcome,
             },
@@ -488,6 +571,11 @@ impl Machine {
         // After a host function's yield the stack is still on the segment of the task that made the call. See `Machine::settle_waiting`.
         self.in_place = handed_back && task != self.task.get(mc).expect("a machine runs in its own arena");
         self.save(mc, task, &regs);
+        // The arguments of a host call that waits stay live: the window of their frame stays on the stack.
+        if let Some(call) = self.pending {
+            let end = (call.fp + WINDOW).min(self.stack.segment(mc).len(mc));
+            self.stack.set_top(self.stack.top().max(end));
+        }
         // The root task of a coroutine that the host entered has no frames. Nothing on its stack is live once the coroutine handed control back.
         if self.reusable && !self.in_place {
             self.stack.set_top(self.stack.base());
@@ -516,7 +604,7 @@ impl Machine {
     /// Drives the outer VM loop, dispatching inner loop execution and handling exit conditions (stack
     /// adjustments, requests, host calls, and coroutine context switches) until the task pauses or
     /// terminates.
-    fn drive<'gc>(&mut self, mc: &Mutation<'gc>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel) -> Result<Outcome<'gc>, Fault> {
+    fn drive<'gc>(&mut self, mc: &Mutation<'gc>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, answer: Option<(Called, Reply<'gc>)>) -> Result<Outcome<'gc>, Fault> {
         let root = self.task.get(mc).expect("a machine runs in its own arena");
         let setup = self.setup();
         let waiting = std::mem::replace(&mut self.waiting, Waiting::No);
@@ -527,13 +615,22 @@ impl Machine {
                 Waiting::Raise => outer.settle().and_then(|()| outer.raise(outer.regs.acc)),
                 Waiting::Enter(entry) => outer.enter_for_host(entry),
                 Waiting::Unwind => outer.abandon(),
+                Waiting::Answer => match answer {
+                    Some((call, reply)) => outer.answer(call, reply),
+                    None => Err(Fault::Malformed),
+                },
                 _ => outer.resume(),
             };
             // A fault here is raised in the task, as a fault of an exit is. A record on the task's chain can fail when the answer returns to it.
             let step = outer.raised(step, Blame::Nothing);
+            self.pending = outer.called;
             *task = outer.task();
             if let Some(outcome) = step? {
                 return Ok(outcome);
+            }
+            // A host that answers each call in the same step must still let the collector work. The answer is applied, so the run can pause.
+            if waiting == Waiting::Answer && mc.step_due() {
+                return Ok(Outcome::Paused);
             }
         }
         let recent = run::Recent::new(root, self.idle);
@@ -542,6 +639,7 @@ impl Machine {
             let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });
             let step = outer.exit(exit);
             self.host_yielded = outer.waited;
+            self.pending = outer.called;
             *task = outer.task();
             if let Some(outcome) = step? {
                 return Ok(outcome);
@@ -597,6 +695,8 @@ pub(crate) enum Then<'gc> {
     Yield(Value<'gc>),
     /// Hands the values in the given proper list to the host, for a host function. The continuation is on the chain. See [`Outer::wait`].
     HostYield(Value<'gc>),
+    /// Ends the run for a host call. The continuation is on the chain. See [`Machine::answer`].
+    HostCall(Called),
     /// The `after` winders of an abandoned task have run. See [`Outer::abandoned`].
     Abandoned,
     /// An uncaught exception value, indicating whether all `dynamic-wind` `after` thunks have already
@@ -696,6 +796,8 @@ pub(crate) struct Outer<'a, 'gc> {
     pub(crate) hosted: bool,
     /// Whether a host function's yield ended the run. See [`Machine::host_yielded`].
     pub(crate) waited: bool,
+    /// The host call that ended the run. See [`Machine::pending_call`].
+    pub(crate) called: Option<Called>,
     /// The fault that stopped the machine, while [`Machine::unwind`] ends its tasks.
     pub(crate) abandoning: Option<Fault>,
     /// Whether [`Outer::abandon`] charges fuel for its walk. See [`Machine::set_charge_cleanup`].
@@ -710,7 +812,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, setup: Setup, calls: Calls<'a>) -> Self {
         let Setup { size, idle, groups, hosted, abandoning, charge_cleanup } = setup;
         let Calls { fuel, intrinsics } = calls;
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, replying: None, tailed: false, groups, hosted, waited: false, abandoning, charge_cleanup, fuel, intrinsics }
+        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, replying: None, tailed: false, groups, hosted, waited: false, called: None, abandoning, charge_cleanup, fuel, intrinsics }
     }
 
     /// Enters the coroutine that the host asked for, from the root task. The accumulator holds the coroutine, and the list of values
@@ -817,7 +919,12 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                     self.park(base, tail).and_then(|()| self.wait(values))
                 }
                 HostThen::Raise(raised) => self.keep(base, tail).and_then(|()| self.raise(raised)),
-                HostThen::Call { index, then } => self.call_then(base, tail, index, then),
+                HostThen::Call { index, then, catch } => self.call_then(base, tail, index, then, catch),
+                // The frames stay live, as in a pause, so the arguments stay in the registers of the call.
+                HostThen::HostCall { index, args } => {
+                    blame = Blame::Instruction;
+                    self.host_call(Called { index, called: index, fp: self.regs.fp, base, len: args, tail, kept: false })
+                }
             },
         };
         self.raised(step, blame)
@@ -1101,8 +1208,18 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 self.yield_coroutine(Passed::list(values))
             }
             Then::HostYield(values) => self.wait(values),
+            Then::HostCall(call) => self.host_call(call),
             Then::Abandoned => self.abandoned(),
         }
+    }
+
+    /// Ends the run for the host call `call`. See [`Machine::answer`].
+    ///
+    /// Unlike a wait, it is allowed while [`Machine::unwind`] ends tasks. The host answers before anything else runs, so the cleanup
+    /// goes on where it stopped, as after a pause.
+    fn host_call(&mut self, call: Called) -> Step<'gc> {
+        self.called = Some(call);
+        Ok(Some(Outcome::HostCall))
     }
 
     /// Applies `procedure` to `args`. For a closure, establishes a new bottom frame; for a continuation,

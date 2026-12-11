@@ -12,7 +12,7 @@ use super::*;
 
 /// Returns an arena. Root 0 holds the symbol table. Root 1 holds the values that a test keeps across collections.
 fn arena() -> Arena {
-    let mut arena = Arena::new(64 << 20, 2);
+    let arena = Arena::new(64 << 20, 2);
     arena.mutate(|mc| mc.set_root(0, Symbols::with_seed(mc, 1).unwrap().value(mc)));
     arena
 }
@@ -183,7 +183,7 @@ fn entries_stay_in_the_order_they_were_added() {
 
 #[test]
 fn a_table_made_with_room_takes_that_many_entries_as_it_is() {
-    let mut arena = arena();
+    let arena = arena();
     arena.mutate(|mc| mc.set_root(1, Tables::new(mc).with_room(100).unwrap().value(mc)));
     let before = arena.used();
     arena.mutate(|mc| {

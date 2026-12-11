@@ -442,7 +442,7 @@ fn dropped_host_slots_never_reuse_a_generation() {
 #[test]
 fn host_tables_grow_within_the_limit() {
     for limit in (512..1024).step_by(32).map(|k| k << 10) {
-        let mut arena = Arena::new(limit, 1);
+        let arena = Arena::new(limit, 1);
         let made = arena.mutate(|mc| (0..).take_while(|_| mc.host(()).is_ok()).count());
         assert!(made > 1000);
         assert!(arena.peak() <= limit, "peak {} of {limit}", arena.peak());

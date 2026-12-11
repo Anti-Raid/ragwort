@@ -88,7 +88,7 @@ fn page_size() -> String {
 
 /// Makes an arena that holds the libraries and the module. Root 0 holds the module, and root 1 the thunk of its last form.
 fn tenant() -> Arena {
-    let mut arena = Arena::new(LIMIT, 2);
+    let arena = Arena::new(LIMIT, 2);
     arena.mutate(|mc| {
         let (symbols, libraries) = ragwort_prebuilt_scheme::load(mc).expect("the image of this build");
         let session = SyntaxSession::new(mc, BOT).expect("session");
@@ -107,7 +107,7 @@ fn tenant() -> Arena {
 
 /// Makes an arena that starts from `libraries` and holds the module. Root 0 holds the shelf, and root 1 the thunk of the module's last form.
 fn shared_tenant(libraries: &Bundle) -> Arena {
-    let mut arena = Arena::new(LIMIT, 2);
+    let arena = Arena::new(LIMIT, 2);
     arena.mutate(|mc| {
         let shelf = libraries.start(mc).expect("a shelf");
         let text = format!("(require scheme)\n{BOT}");

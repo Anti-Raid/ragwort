@@ -1,6 +1,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -9,6 +10,8 @@ use memmap2::{MmapOptions, MmapRaw};
 pub(crate) struct Backing {
     map: MmapRaw,
     len: usize,
+    /// Makes the backing `!Sync`, which `MmapRaw` is not: `words` gives out `Cell`s through `&self`.
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl Backing {
@@ -16,12 +19,17 @@ impl Backing {
         let bytes = len.checked_mul(8)?.max(8);
         // Most of the region is never touched, so the mapping reserves no swap. Many regions
         // can then exist on a system that limits committed memory.
-        let map = MmapRaw::from(MmapOptions::new().len(bytes).no_reserve_swap().map_anon().ok()?);
+        let mut options = MmapOptions::new();
+        options.len(bytes);
+        // Miri runs only private anonymous mappings.
+        #[cfg(not(miri))]
+        options.no_reserve_swap();
+        let map = MmapRaw::from(options.map_anon().ok()?);
         // With transparent huge pages, Linux can back a touched part of the region with a 2 MB page. An arena uses its region a few
         // pages at a time, so that would multiply its memory. The advice only affects memory use, so a failure is ignored.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
         let _ = map.advise(memmap2::Advice::NoHugePage);
-        Some(Self { map, len })
+        Some(Self { map, len, _not_sync: PhantomData })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -29,10 +37,11 @@ impl Backing {
     }
 
     #[inline]
-    pub(crate) fn words(&mut self) -> &[Cell<u64>] {
+    pub(crate) fn words(&self) -> &[Cell<u64>] {
         // SAFETY: the mapping is `len` words, aligned to an OS page, zeroed, readable and
-        // writable, and lives as long as `self`. Every bit pattern is a valid `u64`, and `Cell`
-        // makes writes through the shared view sound.
+        // writable, and lives as long as `self`. Every bit pattern is a valid `u64`. Views only
+        // alias each other on one thread, because `Backing` is `!Sync`, and `Cell` makes writes
+        // through them sound. Pages are only released through `&mut self`.
         unsafe { std::slice::from_raw_parts(self.map.as_mut_ptr().cast::<Cell<u64>>(), self.len) }
     }
 
@@ -40,24 +49,49 @@ impl Backing {
         let Some(page) = os_page() else { return 0..0 };
         let lo = (range.start.min(self.len) * 8).next_multiple_of(page);
         let hi = range.end.min(self.len) * 8 / page * page;
-        if lo >= hi || !self.free_pages(lo, hi - lo) {
+        if lo >= hi {
+            return 0..0;
+        }
+        // SAFETY: `lo` and `hi` are multiples of the OS page size, and `lo < hi <= self.len * 8`,
+        // which is inside the mapping.
+        let freed = unsafe { self.free_pages(lo, hi - lo) };
+        if !freed {
             return 0..0;
         }
         lo / 8..hi / 8
     }
 
+    /// Miri cannot run `madvise` or fixed mappings, so it frees nothing. Callers handle that, as they handle a failed release.
+    ///
+    /// # Safety
+    ///
+    /// None here. It is unsafe to match the versions that free pages.
+    #[cfg(miri)]
+    unsafe fn free_pages(&mut self, _offset: usize, _len: usize) -> bool {
+        false
+    }
+
     /// Frees the pages immediately and leaves zeroed pages in their place. Returns whether the pages were freed.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn free_pages(&mut self, offset: usize, len: usize) -> bool {
-        // SAFETY: `&mut self` means that no view of the words is alive. The pages stay mapped.
-        // They read back as zero, or as their previous contents if the advice fails. Both are valid `u64`s.
+    ///
+    /// # Safety
+    ///
+    /// `offset..offset + len` must be whole OS pages inside the mapping.
+    #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
+    unsafe fn free_pages(&mut self, offset: usize, len: usize) -> bool {
+        // SAFETY: `&mut self` means that no view of the words is alive. The caller keeps the range
+        // inside the mapping, which memmap2 does not check. The pages stay mapped. They read back
+        // as zero, or as their previous contents if the advice fails. Both are valid `u64`s.
         unsafe { self.map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len) }.is_ok()
     }
 
     /// Outside Linux, `DontNeed` needn't free the pages: macOS and the BSDs keep anonymous
     /// pages after it. So fresh zeroed pages are mapped over them instead, as wasmtime does.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn free_pages(&mut self, offset: usize, len: usize) -> bool {
+    ///
+    /// # Safety
+    ///
+    /// `offset..offset + len` must be whole OS pages inside the mapping.
+    #[cfg(all(not(miri), not(any(target_os = "linux", target_os = "android"))))]
+    unsafe fn free_pages(&mut self, offset: usize, len: usize) -> bool {
         let at = self.map.as_mut_ptr().wrapping_add(offset);
         let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | MAP_NORESERVE;
         // SAFETY: `&mut self` means no view of the words is alive, and the range is whole OS

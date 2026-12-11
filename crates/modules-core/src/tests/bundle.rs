@@ -100,7 +100,7 @@ static ORIGIN: PrebuiltModule = PrebuiltModule {
 
 /// Starts an arena from `libraries`. Root 0 holds the shelf.
 fn started(libraries: &Bundle) -> Arena {
-    let mut arena = Arena::new(1 << 24, 1);
+    let arena = Arena::new(1 << 24, 1);
     arena.mutate(|mc| mc.set_root(0, libraries.start(mc).unwrap().value(mc)));
     arena
 }

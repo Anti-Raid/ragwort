@@ -99,7 +99,7 @@ fn maps_find_what_they_hold() {
 /// A key that is removed and inserted again reuses its old slot without a rebuild.
 #[test]
 fn churn_leaves_the_table_small() {
-    let mut arena = Arena::new(8 << 20, 1);
+    let arena = Arena::new(8 << 20, 1);
     arena.mutate(|mc| {
         let t = Map::new(mc).unwrap();
         for n in 0..100 {
@@ -298,7 +298,7 @@ fn failures_leave_the_table_as_it_was() {
 /// insertion rebuilds the table.
 #[test]
 fn damaged_keys_end_probes() {
-    let mut arena = Arena::new(4 << 20, 1);
+    let arena = Arena::new(4 << 20, 1);
     arena.mutate(|mc| {
         let t = Map::new(mc).unwrap();
         insert(mc, t, 1, 1, u64::MAX);
@@ -312,7 +312,7 @@ fn damaged_keys_end_probes() {
 /// A table that is read as the wrong kind reads as empty.
 #[test]
 fn the_wrong_kind_is_empty() {
-    let mut arena = Arena::new(4 << 20, 1);
+    let arena = Arena::new(4 << 20, 1);
     arena.mutate(|mc| {
         let t = Map::new(mc).unwrap();
         insert(mc, t, 1, 1, u64::MAX);
@@ -326,7 +326,7 @@ fn the_wrong_kind_is_empty() {
 /// the 64-bit hash of the new entry differs in its upper bits.
 #[test]
 fn dead_entries_are_reused_by_colliding_hashes() {
-    let mut arena = Arena::new(4 << 20, 1);
+    let arena = Arena::new(4 << 20, 1);
     arena.mutate(|mc| {
         let t = Map::new(mc).unwrap();
         for i in 0..20 {

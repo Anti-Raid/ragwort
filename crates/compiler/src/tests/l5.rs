@@ -62,7 +62,7 @@ fn set<'gc>(v: u32, value: Core<'gc>) -> Core<'gc> {
 
 /// Lowers the expression from `build` to L5 and validates the result.
 fn l5_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let trees = ragwort_alloc::Arena::new();
         let f = crate::Compiler::core_to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default()).unwrap();
@@ -343,7 +343,7 @@ const LAMBDAS: u32 = 10_000;
 #[test]
 fn deep_code_needs_no_stack() {
     fn compile(run: bool) {
-        let mut arena = Arena::new(1 << 26, 0);
+        let arena = Arena::new(1 << 26, 0);
         arena.mutate(|mc| {
             let trees = Trees::new();
             l4::scope(|mut t| {
@@ -487,7 +487,7 @@ fn outside_call<'id, 'gc>(t: &mut L4<'id, 'gc>, guards: u32, outer: u32, add: bo
 }
 
 fn lowered_outside(guards: u32, outer: u32, add: bool) -> String {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let trees = Trees::new();
         l4::scope(|mut t| {

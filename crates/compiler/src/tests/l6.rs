@@ -39,7 +39,7 @@ fn app<'gc>(f: Core<'gc>, args: Vec<Core<'gc>>) -> Core<'gc> {
 
 /// Lowers the expression from `build` to L5, selects the instructions of each function, and returns their text. The top-level function comes last, as in the program.
 fn l6_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let trees = ragwort_alloc::Arena::new();
         let program = Compiler::core_to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default()).unwrap();

@@ -376,7 +376,7 @@ fn a_scheme_module_starts_with_the_forms_and_no_procedure() {
 
 #[test]
 fn the_list_of_what_each_library_provides_matches_the_libraries() {
-    let mut arena = arena();
+    let arena = arena();
     arena.mutate(|mc| {
         let mut total = 0;
         for (library, _) in ragwort_scheme::MODULES {

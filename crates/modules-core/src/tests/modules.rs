@@ -13,7 +13,7 @@ mod macros;
 /// Creates an arena for a test. Root 0 holds the symbol table. Root 1 holds the `scheme` module, which every test module requires implicitly. Root 2 holds the
 /// modules that other modules can require, as a list of `(name . module)` pairs. It starts with Scheme's libraries, which have already run.
 fn arena() -> Arena {
-    let mut arena = Arena::new(1 << 24, 3);
+    let arena = Arena::new(1 << 24, 3);
     arena.mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).unwrap();
         mc.set_root(0, symbols.value(mc));
@@ -567,7 +567,7 @@ fn an_image_holds_modules_for_another_arena() {
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
 
     fn restored(bytes: &[u8]) -> Arena {
-        let mut arena = Arena::new(1 << 24, 3);
+        let arena = Arena::new(1 << 24, 3);
         arena.mutate(|mc| {
             let roots = image::load_with(mc, GROUPS, bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             assert_eq!(roots.len(), 3);

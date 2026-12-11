@@ -160,7 +160,7 @@ fn called(ops: &[Op]) -> Vec<u16> {
 
 /// Returns the operations of [`Rules`] that the procedure `(lambda (x y) body)` calls. `x` is variable 0 and `y` is variable 1.
 fn called_by(body: for<'gc> fn(&Mutation<'gc>) -> Core<'gc>) -> Vec<u16> {
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| called(&ops(mc, lambda(&[0, 1], None, body(mc)))))
 }
 

@@ -15,7 +15,7 @@ fn string<'gc>(h: &Strings<'_, 'gc>, text: &str) -> Str<'gc> {
 }
 
 fn arena(limit: usize) -> Arena {
-    let mut arena = Arena::new(limit, 1);
+    let arena = Arena::new(limit, 1);
     arena.mutate(|mc| {
         let v = GcVec::<slot::Value>::new(mc).unwrap();
         mc.set_root(0, Value::object(mc, v.head()));
@@ -224,7 +224,7 @@ fn young_strings_free_their_characters() {
 
 #[test]
 fn errors_come_back_as_the_crate_error() {
-    let mut arena = arena(1 << 20);
+    let arena = arena(1 << 20);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         let s = from_str(&h, "abc").unwrap();
@@ -300,7 +300,7 @@ fn external_strings_keep_their_owner_while_reachable() {
 /// An external string holds text of any characters as the host has it. Its characters are counted when it is first read.
 #[test]
 fn external_text_of_any_characters_stays_outside() {
-    let mut arena = arena(1 << 20);
+    let arena = arena(1 << 20);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         let text: Arc<str> = Arc::from("😀 é ".repeat(20));
@@ -361,7 +361,7 @@ fn a_string_keeps_its_hash() {
 /// A flat string cannot be longer than its length field holds. The request fails before anything is allocated.
 #[test]
 fn a_flat_string_has_a_longest_length() {
-    let mut arena = arena(1 << 20);
+    let arena = arena(1 << 20);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         assert_eq!(h.flat(FLAT_MAX + 1, FLAT_MAX + 1, |_| {}).err(), Some(Error::Str(StrError::TooLong)));
@@ -373,7 +373,7 @@ fn a_flat_string_has_a_longest_length() {
 #[test]
 fn a_text_has_one_flat_string() {
     const LONG: &str = "a string that is long enough to be an object";
-    let mut arena = arena(1 << 22);
+    let arena = arena(1 << 22);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         assert_eq!(h.interned_count(), 0);
@@ -404,7 +404,7 @@ fn a_text_has_one_flat_string() {
 /// A rope is interned as it is when it is first compared with a string of its length, or interned by name. It keeps its halves. A flat string that is made with its characters afterwards becomes its flat copy. An external string is not interned yet.
 #[test]
 fn ropes_and_external_strings_meet_the_interned_strings() {
-    let mut arena = arena(1 << 22);
+    let arena = arena(1 << 22);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         let (head, tail) = ("x".repeat(600), "y".repeat(40));
@@ -598,7 +598,7 @@ fn interned_strings_outlive_their_neighbors() {
 /// A flat string object has the hash that its text has as a `&str`, at every length around the limits between the three forms of the hash, and at each width of unit.
 #[test]
 fn a_flat_string_hashes_as_its_text() {
-    let mut arena = arena(1 << 22);
+    let arena = arena(1 << 22);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         let seed = Symbols::of_arena(mc).unwrap().seed(mc);

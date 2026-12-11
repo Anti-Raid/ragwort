@@ -26,7 +26,7 @@ fn kind(node: Node<'_, '_>) -> &'static str {
 
 /// Lowers `build`'s form and runs the `params` pass on it.
 fn kinds(build: for<'gc> fn(&Mutation<'gc>) -> Core<'gc>) -> Kinds {
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let core = build(mc);
         scope(|mut tree| {

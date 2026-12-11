@@ -33,6 +33,9 @@ pub enum Outcome<'gc> {
     ///
     /// A host function that replies with [`Reply::HostYield`](crate::Reply::HostYield) ends the run this way too, from any coroutine.
     Yielded(Value<'gc>),
+    /// A host function replied with [`Reply::HostCall`](crate::Reply::HostCall). The machine waits for
+    /// `ragwort_vm::Machine::answer`, and every other way to run it fails with [`Fault::NotPending`].
+    HostCall,
 }
 
 /// Runs code on a machine that it keeps for the next call. The front end, the expander and the builds of libraries run code through

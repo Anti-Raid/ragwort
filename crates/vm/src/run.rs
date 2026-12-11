@@ -101,7 +101,11 @@ pub(crate) enum HostThen<'gc> {
     HostYield(Value<'gc>),
     /// The operation at `index` replied with [`Reply::CallThen`], and `then` is the number of the operation to go on with. The
     /// registers of the call hold the procedure, the list of its arguments and the state, in that order.
-    Call { index: u16, then: u16 },
+    ///
+    /// `catch` is the number of the operation that catches a raise, for a [`Reply::TryCallThen`].
+    Call { index: u16, then: u16, catch: Option<u16> },
+    /// The operation at `index` replied with [`Reply::HostCall`]. Its `args` arguments are in the registers from `base`.
+    HostCall { index: u16, args: u8 },
 }
 
 impl From<Fault> for Exit<'_> {
@@ -656,11 +660,26 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if mc.step_due() {
             self.cx.fuel.pause();
         }
-        self.replied(reply, base, index, tail)
+        self.replied(reply, base, args, index, tail)
     }
 
-    /// Handles the reply of the reply operation at `index`, called with its arguments at `base`.
-    fn replied(&mut self, reply: Reply<'gc>, base: u8, index: u16, tail: bool) -> Result<(), Exit<'gc>> {
+    /// Leaves the inner loop for the call of a [`Reply::CallThen`] or [`Reply::TryCallThen`]. `held` is the procedure, the list of
+    /// its arguments and the state.
+    fn call_then(&mut self, held: [Value<'gc>; 3], base: u8, tail: bool, then: HostThen<'gc>) -> Result<(), Exit<'gc>> {
+        // The outer loop makes the call. The three values wait for it in the registers of this call, where a call's own
+        // values go. A frame's window has room for them past any register.
+        if usize::from(base) + 3 > WINDOW {
+            return Err(Fault::Malformed.into());
+        }
+        let frame = self.cx.frame;
+        frame.set(base, held[0]);
+        frame.set(base + 1, held[1]);
+        frame.set(base + 2, held[2]);
+        Err(Exit::Host { base, tail, then })
+    }
+
+    /// Handles the reply of the reply operation at `index`, called with its `args` arguments at `base`.
+    fn replied(&mut self, reply: Reply<'gc>, base: u8, args: u8, index: u16, tail: bool) -> Result<(), Exit<'gc>> {
         match reply {
             // `Value::VALUES` is the multiple-values marker, not a value. If a host returned it, the accumulator would claim a list of values that does not exist.
             Reply::Value(Value::VALUES) => Err(Fault::WrongType.into()),
@@ -684,18 +703,11 @@ impl<'s, 'gc> Run<'s, 'gc> {
             }
             Reply::Raise(raised) => Err(Exit::Host { base, tail, then: HostThen::Raise(raised) }),
             Reply::HostYield(values) => Err(Exit::Host { base, tail, then: HostThen::HostYield(values) }),
+            Reply::HostCall => Err(Exit::Host { base, tail, then: HostThen::HostCall { index, args } }),
             Reply::Yield(values) => self.yield_reply(values, base, tail),
-            Reply::CallThen { procedure, args, then, state } => {
-                // The outer loop makes the call. The three values wait for it in the registers of this call, where a call's own
-                // values go. A frame's window has room for them past any register.
-                if usize::from(base) + 3 > WINDOW {
-                    return Err(Fault::Malformed.into());
-                }
-                let frame = self.cx.frame;
-                frame.set(base, procedure);
-                frame.set(base + 1, args);
-                frame.set(base + 2, state);
-                Err(Exit::Host { base, tail, then: HostThen::Call { index, then } })
+            Reply::CallThen { procedure, args, then, state } => self.call_then([procedure, args, state], base, tail, HostThen::Call { index, then, catch: None }),
+            Reply::TryCallThen { procedure, args, then, catch, state } => {
+                self.call_then([procedure, args, state], base, tail, HostThen::Call { index, then, catch: Some(catch) })
             }
         }
     }

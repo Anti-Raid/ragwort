@@ -61,7 +61,7 @@ fn main() {
     let mut data = 0;
     let (mut best, mut best_session) = (Duration::MAX, Duration::MAX);
     for _ in 0..7 {
-        let mut arena = Arena::new(64 << 20, 1);
+        let arena = Arena::new(64 << 20, 1);
         arena.mutate(|mc| mc.set_root(0, Symbols::with_seed(mc, 1).expect("table").value(mc)));
         let (session, read) = arena.mutate(|mc| {
                 let symbols = Symbols::of(mc.root(0)).expect("table");

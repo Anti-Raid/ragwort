@@ -35,10 +35,14 @@ pub enum Kind {
     /// The `after` winders of a task that the machine is abandoning have all run. Ends the task as failed, and goes on to abandon
     /// the task that resumed it. See `ragwort_vm::Machine::unwind`.
     Abandoned,
+    /// The procedure that a reply operation called with [`Reply::TryCallThen`](ragwort_vm_core::Reply::TryCallThen) returned,
+    /// or raised past this record. `a` is a pair of the three indexes of operations and the winders of the call, and `b` is the
+    /// state. See `Chains::catcher_in`.
+    TryReply,
 }
 
 impl Kind {
-    const ALL: [Kind; 11] = [
+    const ALL: [Kind; 12] = [
         Kind::Winds,
         Kind::Abort,
         Kind::Escape,
@@ -50,6 +54,7 @@ impl Kind {
         Kind::Closed,
         Kind::Reply,
         Kind::Abandoned,
+        Kind::TryReply,
     ];
 
     #[inline]

@@ -1,34 +1,52 @@
+use std::ops::Range;
+
 use super::Region;
+
+/// The length of the regions that the tests fill. Miri checks every word, so it gets fewer.
+const WORDS: usize = if cfg!(miri) { 1 << 12 } else { 1 << 20 };
+/// The words that `released_words_stay_usable` releases.
+const RELEASED: Range<usize> = if cfg!(miri) { 100..3900 } else { 1000..900_000 };
 
 #[test]
 fn words_start_zeroed_and_hold_writes() {
-    let mut region = Region::new(1 << 20).unwrap();
+    let region = Region::new(WORDS).unwrap();
     let words = region.words();
-    assert_eq!(words.len(), 1 << 20);
-    assert!(words.iter().step_by(4096).all(|w| w.get() == 0));
-    words[12345].set(7);
-    assert_eq!(region.words()[12345].get(), 7);
+    assert_eq!(words.len(), WORDS);
+    assert!(words.iter().step_by(512).all(|w| w.get() == 0));
+    words[WORDS - 7].set(7);
+    assert_eq!(region.words()[WORDS - 7].get(), 7);
+}
+
+/// Two views of the words can be alive at once, and each sees the other's writes.
+#[test]
+fn views_share_the_words() {
+    let region = Region::new(4096).unwrap();
+    let (first, second) = (region.words(), region.words());
+    first[100].set(3);
+    assert_eq!(second[100].get(), 3);
+    second[4095].set(9);
+    assert_eq!(first[4095].get(), 9);
 }
 
 /// Released words stay usable: they read as zero or as before, and take new writes.
 #[test]
 fn released_words_stay_usable() {
-    let mut region = Region::new(1 << 20).unwrap();
+    let mut region = Region::new(WORDS).unwrap();
     for (i, w) in region.words().iter().enumerate() {
         w.set(i as u64);
     }
-    region.release(1000..900_000);
+    region.release(RELEASED);
     let words = region.words();
     for (i, w) in words.iter().enumerate() {
         let v = w.get();
-        if (1000..900_000).contains(&i) {
+        if RELEASED.contains(&i) {
             assert!(v == 0 || v == i as u64);
         } else {
             assert_eq!(v, i as u64);
         }
     }
-    words[5000].set(1);
-    assert_eq!(words[5000].get(), 1);
+    words[WORDS / 2].set(1);
+    assert_eq!(words[WORDS / 2].get(), 1);
 }
 
 #[test]
@@ -46,6 +64,7 @@ fn odd_ranges_are_harmless() {
 
 /// A release returns memory to the system, so the memory that the process holds drops.
 #[cfg(all(feature = "mmap", unix))]
+#[cfg_attr(miri, ignore = "reads the memory that the system counts as held")]
 #[test]
 fn release_gives_memory_back() {
     use crate::mmap::held_bytes;

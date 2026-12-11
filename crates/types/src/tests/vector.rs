@@ -288,7 +288,7 @@ impl ExternalVector for Squares {
 #[test]
 fn a_long_external_vector_remembers_what_is_read_in_chunks() {
     let reads = Rc::new(Cell::new(0));
-    let mut arena = Arena::new(4 << 20, 1);
+    let arena = Arena::new(4 << 20, 1);
     arena.mutate(|mc| mc.set_root(0, Vectors::new(mc).external(Squares { len: 10_000, reads: reads.clone() }, 0).unwrap().value(mc)));
     let before = arena.used();
     arena.mutate(|mc| {

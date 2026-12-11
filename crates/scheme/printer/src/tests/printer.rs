@@ -12,7 +12,7 @@ use super::*;
 use ragwort_vm::structs::Structs;
 
 fn with<R>(f: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| f(mc))
 }
 

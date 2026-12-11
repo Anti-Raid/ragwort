@@ -6,7 +6,7 @@ fn root<'gc>(mc: &Mutation<'gc>) -> GcVec<'gc> {
 }
 
 fn arena(limit: usize) -> Arena {
-    let mut arena = Arena::new(limit, 1);
+    let arena = Arena::new(limit, 1);
     arena.mutate(|mc| {
         let v = GcVec::<slot::Value>::new(mc).unwrap();
         mc.set_root(0, Value::object(mc, v.head()));
@@ -21,7 +21,7 @@ fn parse<'gc>(h: &Nums<'_, 'gc>, text: &str) -> Integer<'gc> {
 
 #[test]
 fn arithmetic_crosses_the_fixnum_edge() {
-    let mut arena = arena(4 << 20);
+    let arena = arena(4 << 20);
     arena.mutate(|mc| {
         let h = Nums::new(mc);
         let max = Ints(&h).from_i64(Value::MAX_FIXNUM).unwrap();
@@ -111,7 +111,7 @@ fn ratios_live_in_the_arena() {
 
 #[test]
 fn running_out_of_memory_is_an_error() {
-    let mut arena = arena(1 << 20);
+    let arena = arena(1 << 20);
     arena.mutate(|mc| {
         let h = Nums::new(mc);
         let two = Ints(&h).from_i64(2).unwrap();

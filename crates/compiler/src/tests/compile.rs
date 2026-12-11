@@ -104,14 +104,14 @@ fn set<'gc>(v: u32, value: Core<'gc>) -> Core<'gc> {
 
 /// Compiles and runs the expression from `build`, then passes its result or fault to `check`.
 fn eval(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>, check: impl for<'gc> FnOnce(&Mutation<'gc>, Result<Value<'gc>, Fault>)) {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let thunk = Compiler::DEFAULT.compile_core(mc, Some(hosting(mc)), &build(mc)).unwrap();
         let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
         let result = loop {
             match machine.run(mc).unwrap() {
                 Outcome::Paused => {}
-                Outcome::Yielded(_) => panic!("yielded"),
+                Outcome::Yielded(_) | Outcome::HostCall => panic!("yielded"),
                 Outcome::Done(value) => break Ok(value),
                 Outcome::Raised(raised) => break Err(raised.downcast::<Condition>(mc).unwrap().failure(mc).unwrap().fault),
             }
@@ -138,7 +138,7 @@ fn items<'gc>(mc: &Mutation<'gc>, mut v: Value<'gc>) -> Vec<i64> {
 }
 
 fn error(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> CompileError {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| Compiler::DEFAULT.compile_core(mc, Some(hosting(mc)), &build(mc)).unwrap_err())
 }
 
@@ -249,7 +249,7 @@ fn lambdas_only_called_in_tail_position_are_jumps() {
     // Run `(f 0)`, `(f 1)`, and `(f 2)` for the generated recursive `f`, encode their results in base
     // 1000, and count generated closures.
     fn check(name: &str, body: impl for<'gc> Fn(&Mutation<'gc>) -> Core<'gc>, expect: i64, closures: usize) {
-        let mut arena = Arena::new(1 << 24, 0);
+        let arena = Arena::new(1 << 24, 0);
         arena.mutate(|mc| {
             fn call<'gc>(argument: i64) -> Core<'gc> {
                 app(var(9), vec![q(argument)])
@@ -333,7 +333,7 @@ fn lambdas_only_called_in_tail_position_are_jumps() {
 fn letrec_groups_only_called_in_tail_position_are_jumps() {
     // Runs the generated program through pauses and checks its closure-allocation and call counts.
     fn check(name: &str, build: impl for<'gc> Fn(&Mutation<'gc>) -> Core<'gc>, expect: i64, closures: usize, calls: bool) {
-        let mut arena = Arena::new(1 << 24, 0);
+        let arena = Arena::new(1 << 24, 0);
         arena.mutate(|mc| {
             let thunk = Compiler::DEFAULT.compile_core(mc, None, &build(mc)).unwrap();
             let ops = all_ops(mc, thunk);
@@ -784,7 +784,7 @@ fn has_box_op(ops: &[Op]) -> bool {
 #[test]
 fn assigned_variables_stay_in_registers_where_nothing_else_sees_them() {
     fn ops_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Vec<Op> {
-        let mut arena = Arena::new(1 << 24, 0);
+        let arena = Arena::new(1 << 24, 0);
         arena.mutate(|mc| all_ops(mc, Compiler::DEFAULT.compile_core(mc, Some(hosting(mc)), &build(mc)).unwrap()))
     }
     // An opaque call may capture a continuation.
@@ -837,7 +837,7 @@ fn assigned_variables_stay_in_registers_where_nothing_else_sees_them() {
 #[test]
 fn long_sequences_compile_without_deep_recursion() {
     // (lambda (f) (f) (f) ... 0). A body of many forms has this shape: one wide `let` whose variables are unused.
-    let mut arena = Arena::new(1 << 26, 0);
+    let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let calls = (1..100_000).map(|i| (i, app(var(0), vec![]))).collect();
         Compiler::DEFAULT.compile_core(mc, None, &lambda(&[0], None, let_(calls, q(0)))).unwrap();
@@ -876,7 +876,7 @@ fn deep_expressions_compile_on_a_small_stack() {
         (0..10_000).fold(q(0), |e, _| lambda(&[], None, e))
     }
     fn run() {
-        let mut arena = Arena::new(1 << 26, 0);
+        let arena = Arena::new(1 << 26, 0);
         arena.mutate(|mc| {
             for core in [sum(mc), ifs(mc), lambdas(mc)] {
                 Compiler::DEFAULT.compile_core(mc, None, &core).unwrap();
@@ -897,7 +897,7 @@ fn long_chains_of_definitions_compile_without_deep_recursion() {
         count + 1 + i
     }
     let n = 20_000;
-    let mut arena = Arena::new(1 << 26, 0);
+    let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let mut binds: Vec<_> = (0..n).map(|i| (i, lambda(&[x_var(n, i)], None, app(var(i + 1), vec![var(x_var(n, i))])))).collect();
         binds.push((n, lambda(&[x_var(n, n)], None, var(x_var(n, n)))));
@@ -914,7 +914,7 @@ fn long_chains_of_definitions_compile_without_deep_recursion() {
     assert_eq!(chain, Ok(i64::from(n)));
     // Each function is called once, so inline the entire chain and fold it to `n`, regardless of the
     // resulting nesting depth.
-    let mut arena = Arena::new(1 << 26, 0);
+    let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let mut binds: Vec<_> = (0..n).map(|i| (i, lambda(&[x_var(n, i)], None, add(q(1), app(var(i + 1), vec![var(x_var(n, i))]))))).collect();
         binds.push((n, lambda(&[x_var(n, n)], None, var(x_var(n, n)))));
@@ -967,7 +967,7 @@ fn joins_go_where_they_are_called_however_deep() {
     // (eq? x -2) -2 ... (if (eq? x 0) (k 1) (k 2))))))
     // The chain of `if`s and the body of `k` are both deep. Placing `k` as a join puts its body under the `if`s, so the combined code is deeper than either.
     let (ifs, height) = (200, 150);
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let mut code = var(2);
         for _ in 0..height {
@@ -990,7 +990,7 @@ fn joins_go_where_they_are_called_however_deep() {
 #[test]
 fn values_are_made_where_they_go() {
     fn ops_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Vec<Op> {
-        let mut arena = Arena::new(1 << 24, 0);
+        let arena = Arena::new(1 << 24, 0);
         arena.mutate(|mc| all_ops(mc, Compiler::DEFAULT.compile_core(mc, None, &build(mc)).unwrap()))
     }
     fn moves(ops: &[Op]) -> usize {
@@ -1053,7 +1053,7 @@ fn forwarded_pairs_mean_what_they_did() {
 
 #[test]
 fn micropass_optimizations() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         // 1. Unmutated captured variables are never boxed (`assign` pass only boxes `Set` vars).
         let unmutated_capture = lambda(&[0], None, lambda(&[], None, var(0)));
@@ -1472,7 +1472,7 @@ fn exporting_with<'gc>(mc: &Mutation<'gc>, imports: &[(&str, Import<'gc>)], defs
 
 #[test]
 fn items_refer_to_the_module_by_name() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let symbols = Symbols::of_arena(mc).unwrap();
         fn name<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, text: &str) -> Value<'gc> {
@@ -1540,7 +1540,7 @@ impl<'gc> crate::module::Resolver<'gc> for OnlyLib<'gc> {
 
 #[test]
 fn a_description_builds_a_whole_module() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let symbols = Symbols::of_arena(mc).unwrap();
         fn name<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, text: &str) -> Value<'gc> {
@@ -1616,7 +1616,7 @@ fn a_description_builds_a_whole_module() {
 
 #[test]
 fn an_enum_declares_its_type_and_its_variants() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let symbols = Symbols::of_arena(mc).unwrap();
         fn name<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, text: &str) -> Value<'gc> {
@@ -1694,7 +1694,7 @@ fn run_to_end<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Result<Value<'gc>, 
 
 #[test]
 fn modules_export_what_code_that_requires_them_needs() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         fn spread<'gc>(intrinsic: CoreIntrinsic) -> Core<'gc> {
             Core::ApplyIntrinsic(Prim::Core(intrinsic), vec![var(0)], None)
@@ -1783,7 +1783,7 @@ fn modules_export_what_code_that_requires_them_needs() {
 
 #[test]
 fn intrinsic_calls_inline_into_the_modules_that_require_them() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         // The first module exports a wrapper of an intrinsic call, the second inlines that wrapper, and the third imports only the second.
         let lib = exporting_with(mc, &[], vec![("plus", lambda(&[0, 1], None, intrinsic(ADD, vec![var(0), var(1)])), false)]);
@@ -1806,7 +1806,7 @@ fn intrinsic_calls_inline_into_the_modules_that_require_them() {
 
 #[test]
 fn procedures_with_strings_and_thunks_inline() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         // `(define (pick x) (let ((unused (lambda () 1)) (once (lambda () "none"))) (if (eq? x 0) (once) x)))`. A `match` makes
         // procedures like `unused` and `once`.
@@ -1831,7 +1831,7 @@ fn procedures_with_strings_and_thunks_inline() {
 /// A call of an import whose template calls another import integrates both.
 #[test]
 fn nested_imports_are_integrated() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let lib = exporting_with(mc, &[], vec![("plus", lambda(&[0, 1], None, intrinsic(ADD, vec![var(0), var(1)])), false)]);
         let plus = imported(mc, lib, "plus");
@@ -1853,7 +1853,7 @@ fn ragwort_compiler_interface<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, ragwort_v
 
 #[test]
 fn module_builders_check_names_and_where_variables_are_defined() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let lib = exporting(mc, vec![("a", q(1), false), ("b", q(2), false)]);
         let (a, b, c) = (symbol(mc, "a"), symbol(mc, "b"), symbol(mc, "c"));
@@ -1941,7 +1941,7 @@ fn asked_in<'gc>(mc: &Mutation<'gc>, test: Core<'gc>, asked: CoreIntrinsic) -> u
 #[test]
 fn reads_of_constant_vectors_fold() {
     use CoreIntrinsic::{IsPair, IsVector, VectorRef};
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         assert!(folds(mc, prim(VectorRef, vec![constant(mc, &[1, 2]), q(1)])));
         assert!(folds(mc, std_call("vector-length", vec![constant(mc, &[1, 2, 3])])));
@@ -2005,7 +2005,7 @@ fn ops<'gc>(mc: &Mutation<'gc>, core: Core<'gc>) -> Vec<Op> {
 
 #[test]
 fn intrinsics_on_the_task_get_register_forms_and_unused_ones_go() {
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let tail = ops(mc, lambda(&[0], None, std_call("mark-value", vec![var(0), q(0)])));
         assert!(tail.iter().any(|op| matches!(op, Op::TailIntrinsic { args: 2, .. }) && runs(op, "mark-value")), "{tail:?}");
@@ -2151,7 +2151,7 @@ fn module_variables_are_slots() {
     assert_eq!(error(|_| define(3, q(1))), CompileError::UnknownSlot(3));
     assert_eq!(error(|_| Core::Intrinsic(Prim::Slot(SlotOp::Store, 0), vec![], None)), CompileError::Arity { prim: Prim::Slot(SlotOp::Store, 0), expected: ragwort_vm::ExpectedArity::Exactly(1), got: 0 });
     assert_eq!(error(|_| Core::ApplyIntrinsic(Prim::Slot(SlotOp::Load, 0), vec![q(1)], None)), CompileError::Arity { prim: Prim::Slot(SlotOp::Load, 0), expected: ragwort_vm::ExpectedArity::Exactly(0), got: 1 });
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         assert_eq!(Compiler::DEFAULT.compile_core(mc, None, &slot(0)), Err(CompileError::UnknownSlot(0)));
         // Remove unused unchecked loads, but preserve checked loads because they may fault.
@@ -2197,7 +2197,7 @@ fn intrinsics_are_called_in_the_loop() {
     assert_eq!(error(|_| intrinsic(CALL_WITH, vec![q(1)])), CompileError::Arity { prim: Prim::Intrinsic(calc(CALL_WITH)), expected, got: 1 });
     let expected = calc(CALL_WITH).def().expected_arity();
     assert_eq!(error(|_| Core::ApplyIntrinsic(Prim::Intrinsic(calc(CALL_WITH)), vec![q(1)], None)), CompileError::Arity { prim: Prim::Intrinsic(calc(CALL_WITH)), expected, got: 1 });
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let called = ops(mc, add(q(1), intrinsic(ADD, vec![q(10), q(20)])));
         assert!(called.iter().any(|op| matches!(op, Op::Intrinsic2 { .. })), "{called:?}");
@@ -2215,7 +2215,7 @@ fn intrinsics_are_called_in_the_loop() {
 #[test]
 fn argument_order_hazard_boxing_and_deep_calls() {
     fn ops_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Vec<Op> {
-        let mut arena = Arena::new(1 << 24, 0);
+        let arena = Arena::new(1 << 24, 0);
         arena.mutate(|mc| all_ops(mc, Compiler::DEFAULT.compile_core(mc, Some(hosting(mc)), &build(mc)).expect("compiled")))
     }
 
@@ -2322,7 +2322,7 @@ fn argument_hazards_are_found_among_many_assigned_variables() {
         program(prim(Cons, vec![seq(2000, set(LAST, q(2)), q(3)), var(LAST)]))
     }
     fn boxes(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> bool {
-        let mut arena = Arena::new(1 << 24, 0);
+        let arena = Arena::new(1 << 24, 0);
         arena.mutate(|mc| has_box_op(&all_ops(mc, Compiler::DEFAULT.compile_core(mc, Some(hosting(mc)), &build(mc)).expect("compiled"))))
     }
     let total = i64::from(LAST) * 5 + 2;
@@ -2371,7 +2371,7 @@ fn block<'gc>(first: u32, mut statements: Vec<Core<'gc>>) -> Core<'gc> {
 
 /// Compiles the expression from `build`, checks that its code makes no closure and calls nothing, and returns its fixnum result.
 fn looped(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> i64 {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let thunk = Compiler::DEFAULT.compile_core(mc, None, &build(mc)).unwrap();
         let ops = all_ops(mc, thunk);
@@ -2526,7 +2526,7 @@ fn blocks_evaluate_to_the_value_of_a_break() {
 #[test]
 fn escape_only_call_cc_becomes_a_block() {
     fn check(name: &str, build: impl for<'gc> Fn(&Mutation<'gc>) -> Core<'gc>, expect: i64, becomes_a_block: bool) {
-        let mut arena = Arena::new(1 << 24, 0);
+        let arena = Arena::new(1 << 24, 0);
         arena.mutate(|mc| {
             let thunk = Compiler::DEFAULT.compile_core(mc, Some(hosting(mc)), &build(mc)).unwrap();
             let ops = all_ops(mc, thunk);
@@ -2653,7 +2653,7 @@ fn guard_handlers_read_values_that_spilled() {
         deep_raise(letrec(vec![(22, same)], let_(binds, guard(0, app(var(20), vec![q(3)]), sum))))
     }
     assert_eq!(number(spilled), Ok(7 + 299 * 300 / 2));
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let thunk = Compiler::DEFAULT.compile_core(mc, None, &spilled(mc)).unwrap();
         let code = thunk.downcast::<Closure>(mc).unwrap().code(mc).unwrap();
@@ -2681,7 +2681,7 @@ fn counting<'gc>(body: Core<'gc>) -> Core<'gc> {
 #[test]
 fn a_local_case_procedure_called_with_known_counts_becomes_a_procedure_for_each_clause() {
     // Each clause is a procedure of its own. The second one calls itself in tail position, so it is a loop.
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     let ops = arena.mutate(|mc| all_ops(mc, Compiler::DEFAULT.compile_core(mc, None, &counting(app(var(0), vec![q(5)]))).unwrap()));
     assert_eq!(calls_and_closures(&ops), (0, 0), "{ops:?}");
     assert_eq!(number(|_| counting(app(var(0), vec![q(5)]))), Ok(10));
@@ -2715,7 +2715,7 @@ fn a_small_clause_of_an_escaping_case_procedure_is_inlined_even_if_another_claus
         let f = case(vec![clause(&[1], None, add(var(1), q(1))), clause(&[2, 3], None, big)]);
         let_(vec![(0, f)], prim(Car, vec![prim(Cons, vec![app(var(0), vec![q(5)]), var(0)])]))
     }
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     let ops = arena.mutate(|mc| all_ops(mc, Compiler::DEFAULT.compile_core(mc, None, &build()).unwrap()));
     assert_eq!(calls_and_closures(&ops).0, 0, "{ops:?}");
     assert_eq!(number(|_| build()), Ok(6));

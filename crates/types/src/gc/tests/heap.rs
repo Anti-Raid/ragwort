@@ -736,7 +736,7 @@ fn large_first_allocation_is_not_none() {
 #[test]
 #[should_panic(expected = "field 2 of 2")]
 fn fields_past_the_declared_ones_panic() {
-    let mut arena = Arena::new(1 << 20, 1);
+    let arena = Arena::new(1 << 20, 1);
     arena.mutate(|mc| {
         let pair = mc.alloc::<Pair, 2>([0, 0]).unwrap();
         pair.set_value(mc, 2, Value::NULL);

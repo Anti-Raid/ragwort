@@ -78,7 +78,7 @@ fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
     loop {
         match machine.run(mc).expect("run") {
             Outcome::Paused => {}
-            Outcome::Yielded(_) => panic!("yielded"),
+            Outcome::Yielded(_) | Outcome::HostCall => panic!("yielded"),
             Outcome::Done(value) => return value,
             Outcome::Raised(_) => panic!("raised"),
         }
@@ -88,7 +88,7 @@ fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
 /// Creates an arena with the symbol table in root 0 and a list of the modules of Scheme's libraries in root 1. The libraries have run.
 /// Root 2 is for the last form of a program. See [`prepared`].
 fn arena() -> Arena {
-    let mut arena = Arena::new(1 << 28, 3);
+    let arena = Arena::new(1 << 28, 3);
     arena.mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).expect("table");
         mc.set_root(0, symbols.value(mc));
@@ -182,7 +182,7 @@ fn time_yields(text: &str, answers: bool) -> Duration {
                                 return false;
                             }
                             Outcome::Done(_) => return true,
-                            Outcome::Raised(_) => panic!("raised"),
+                            Outcome::Raised(_) | Outcome::HostCall => panic!("raised"),
                         }
                     }
                 })

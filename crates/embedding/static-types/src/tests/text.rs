@@ -7,7 +7,7 @@ use crate::{RagwortString, TextBuffer};
 
 #[test]
 fn text_is_borrowed_or_copied() {
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let strings = Strings::new(mc);
         let mut buffer = TextBuffer::new();
@@ -38,7 +38,7 @@ fn text_is_borrowed_or_copied() {
 /// A join of up to 512 bytes is copied into one flat string. A longer one is a rope, which is flattened once when it is read.
 #[test]
 fn short_joins_are_flat_and_long_joins_are_ropes() {
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let strings = Strings::new(mc);
         let mut buffer = TextBuffer::new();
@@ -68,7 +68,7 @@ fn short_joins_are_flat_and_long_joins_are_ropes() {
 
 #[test]
 fn a_rope_is_read_in_pieces() {
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let strings = Strings::new(mc);
         let words = "xy".repeat(500);

@@ -18,7 +18,23 @@ mod boxed;
 #[cfg(not(all(feature = "mmap", unix)))]
 use boxed::Backing;
 
+/// A region is `Send` but not `Sync`. [`Region::words`] gives out `Cell`s through `&self`, so
+/// two threads must never reach the same region. The backing itself is `!Sync`, so the unsafe
+/// code that relies on this holds even for code inside this crate.
 pub struct Region(Backing);
+
+/// Fails to compile if the type is `Sync`: both impls then apply, and the path is ambiguous.
+trait NotSync<Marker> {
+    fn check() {}
+}
+impl<T: ?Sized> NotSync<()> for T {}
+impl<T: ?Sized + Sync> NotSync<u8> for T {}
+const _: fn() = <Backing as NotSync<_>>::check;
+const _: fn() = <Region as NotSync<_>>::check;
+
+/// Fails to compile if `Region` is not `Send`.
+const _: fn() = sendable::<Region>;
+fn sendable<T: Send>() {}
 
 impl Region {
     /// Returns a region of `len` zeroed words, or `None` if the system cannot reserve the memory.
@@ -35,8 +51,10 @@ impl Region {
     }
 
     /// Returns the words. They are `Cell`s, so they can be written through a shared reference.
+    /// Any number of views can be alive at once, on one thread. [`Region::release`] takes `&mut self`, so no
+    /// view is alive while pages are released.
     #[inline]
-    pub fn words(&mut self) -> &[Cell<u64>] {
+    pub fn words(&self) -> &[Cell<u64>] {
         self.0.words()
     }
 

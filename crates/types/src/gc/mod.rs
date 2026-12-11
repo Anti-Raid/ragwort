@@ -206,6 +206,9 @@ mod stack_tests;
 #[path = "tests/budget.rs"]
 mod budget_tests;
 #[cfg(test)]
+#[path = "tests/nested.rs"]
+mod nested_tests;
+#[cfg(test)]
 #[path = "tests/objects.rs"]
 mod objects_tests;
 #[cfg(test)]
@@ -1729,6 +1732,10 @@ struct Meta {
     starved: Cell<bool>,
     /// True if the previous [`Arena::step`] failed an allocation.
     failed_last: Cell<bool>,
+    /// The number of [`Arena::mutate`] calls running, counting nested ones.
+    depth: Cell<usize>,
+    /// `made()` when [`Arena::begin_step`] last ran.
+    step_start: Cell<usize>,
     /// Unaccounted collector work bytes for VM fuel (see [`Mutation::take_collector_work`]).
     unpaid: Cell<usize>,
     collections: Cell<u64>,
@@ -1855,8 +1862,17 @@ const STARVED_FREE: usize = 8;
 /// The most dead host values, and the most dead frozen values, that are freed after one step.
 const FREE_BATCH: usize = 1024;
 
+/// Counts a running [`Arena::mutate`] until it returns or unwinds.
+struct Nested<'a>(&'a Cell<usize>);
+
+impl Drop for Nested<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
 /// Returns the collector's view of an arena's parts.
-fn view<'a>(memory: &'a mut Region, meta: &'a Meta) -> Heap<'a> {
+fn view<'a>(memory: &'a Region, meta: &'a Meta) -> Heap<'a> {
     let whole = memory.words().first_chunk().expect("the region is WORDS + SLACK + RECORDS long");
     Heap { whole, m: meta }
 }
@@ -1938,6 +1954,8 @@ impl Arena {
             last_work: Cell::new(0),
             starved: Cell::new(false),
             failed_last: Cell::new(false),
+            depth: Cell::new(0),
+            step_start: Cell::new(0),
             unpaid: Cell::new(0),
             collections: Cell::new(0),
             minors: Cell::new(0),
@@ -1950,8 +1968,8 @@ impl Arena {
         Ok(Self { memory, meta })
     }
 
-    fn heap(&mut self) -> Heap<'_> {
-        view(&mut self.memory, &self.meta)
+    fn heap(&self) -> Heap<'_> {
+        view(&self.memory, &self.meta)
     }
 
     /// Finalizes a collection: releases excess free pages, drops up to `free` dead host and frozen
@@ -2023,9 +2041,19 @@ impl Arena {
         meta.drop_released_end();
     }
 
-    pub fn mutate<R>(&mut self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
+    /// Runs `body` in a step that never collects. It takes `&self`, so `body` can run further
+    /// steps on the same arena. A nested step allocates from the window of the step it runs in.
+    ///
+    /// The collector works only through methods that take `&mut self`, such as [`Arena::step`] and
+    /// [`Arena::end_step`]. So no object or stack segment moves while any step is alive.
+    pub fn mutate<R>(&self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
         let meta = &self.meta;
-        meta.step_end.set(meta.made().saturating_add(meta.step_allowance()));
+        let depth = meta.depth.get();
+        if depth == 0 {
+            meta.step_end.set(meta.made().saturating_add(meta.step_allowance()));
+        }
+        meta.depth.set(depth + 1);
+        let _nested = Nested(&meta.depth);
         body(&Mutation { heap: self.heap(), _brand: PhantomData })
     }
 
@@ -2040,7 +2068,25 @@ impl Arena {
     ///   [`StepError::OutOfMemory`] (or [`StepError::OutOfMemoryCollectionFailed`] if starved or
     ///   if the previous step also failed). Mutations made before the failure persist so the caller
     ///   can resume/retry.
+    ///
+    /// This is [`Arena::begin_step`], [`Arena::mutate`] and [`Arena::end_step`] in one call.
     pub fn step<R>(&mut self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, StepError> {
+        self.begin_step()?;
+        let result = self.mutate(body);
+        if self.meta.budget.failed() {
+            drop(result);
+            return Err(self.failed_step());
+        }
+        self.end_step()?;
+        Ok(result)
+    }
+
+    /// Starts a step whose body runs through [`Arena::mutate`], for a host that keeps the arena where
+    /// only `&Arena` reaches it during the body. [`Arena::end_step`] finishes the step.
+    ///
+    /// Fails with [`StepError::OutOfMemoryCollectionFailed`] if the arena is starved and a full
+    /// collection frees too little.
+    pub fn begin_step(&mut self) -> Result<(), StepError> {
         if self.meta.starved.get() {
             self.collect();
             self.meta.starved.set(self.meta.short_of_free());
@@ -2051,31 +2097,29 @@ impl Arena {
             self.meta.failed_last.set(false);
         }
         self.meta.budget.clear_failed();
-        let before = self.meta.made();
-        let result = self.mutate(body);
+        self.meta.step_start.set(self.meta.made());
+        Ok(())
+    }
+
+    /// Finishes a step that [`Arena::begin_step`] started: does the collector's work that
+    /// [`Arena::step`] does after its body, and fails in the same way.
+    pub fn end_step(&mut self) -> Result<(), StepError> {
         if self.meta.budget.failed() {
-            drop(result);
-            self.collect();
-            self.meta.starved.set(self.meta.short_of_free());
-            // A step after a failed one starts after a full collection. If it fails again, the allocation cannot be made.
-            if self.meta.failed_last.replace(true) || self.meta.starved.get() {
-                return Err(StepError::OutOfMemoryCollectionFailed);
-            }
-            return Err(StepError::OutOfMemory);
+            return Err(self.failed_step());
         }
         self.meta.failed_last.set(false);
         if self.meta.budget.due() {
             self.collect();
             self.meta.starved.set(self.meta.short_of_free());
-            return Ok(result);
+            return Ok(());
         }
-        let allocated = self.meta.made().saturating_sub(before);
+        let allocated = self.meta.made().saturating_sub(self.meta.step_start.get());
         if let Some(work) = self.meta.stress.get() {
             self.heap().minor();
             self.heap().start();
             self.heap().work(work);
             self.finish(FREE_BATCH);
-            return Ok(result);
+            return Ok(());
         }
         let meta = &self.meta;
         if meta.phase.get() == Phase::Idle && meta.young_bytes() >= meta.nursery.get() {
@@ -2102,7 +2146,18 @@ impl Arena {
             }
         }
         self.finish(FREE_BATCH);
-        Ok(result)
+        Ok(())
+    }
+
+    /// Handles a step in which an allocation failed: runs a full collection and returns the error.
+    fn failed_step(&mut self) -> StepError {
+        self.collect();
+        self.meta.starved.set(self.meta.short_of_free());
+        // A step after a failed one starts after a full collection. If it fails again, the allocation cannot be made.
+        if self.meta.failed_last.replace(true) || self.meta.starved.get() {
+            return StepError::OutOfMemoryCollectionFailed;
+        }
+        StepError::OutOfMemory
     }
 
     /// Finishes any cycle in progress, then runs a full cycle.

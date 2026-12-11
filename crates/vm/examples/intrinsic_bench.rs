@@ -7,7 +7,8 @@
 //! ```
 //!
 //! The variants are `none` (the loop alone), `core`, `value` and `reply`. `type-of` and `void?` call those core intrinsics on the counter. Two more yield each call to the host, which answers it:
-//! `wait` answers in the same step, and `wait-step` in the next step, as an async host does.
+//! `wait` answers in the same step, and `wait-step` in the next step, as an async host does. `outside` and `outside-step` make each
+//! call a host call between steps ([`Reply::HostCall`]), which the host answers in the same step or the next one.
 //!
 //! With the environment variable `SLICES` set, the run prints the number of times that it paused and the time that it took. A run
 //! pauses after each slice of fuel.
@@ -29,6 +30,7 @@ ragwort_vm::group! {
         IsSame = value("same?", 2, FOLD | DISCARD),
         ReplySame = reply("reply-same?", 2),
         Wait = reply("wait", 2),
+        Outside = reply("outside", 2),
     }
 }
 
@@ -39,6 +41,9 @@ fn call<'gc>(_: Bench, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -
 fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
     if op == Bench::Wait {
         return Ok(Reply::HostYield(Value::NULL));
+    }
+    if op == Bench::Outside {
+        return Ok(Reply::HostCall);
     }
     Ok(Reply::Value(same(args.get(0).unwrap_or(Value::VOID), args.get(1).unwrap_or(Value::VOID))))
 }
@@ -92,6 +97,13 @@ fn start<'gc>(mc: &Mutation<'gc>, ops: Vec<Op>) -> Machine {
     Machine::empty(mc, ragwort_vm::Groups::of::<Groups>(), SEGMENT).expect("machine")
 }
 
+/// Answers the host call that `machine` waits for with `eq?` of its two arguments.
+fn answer<'gc>(mc: &Mutation<'gc>, machine: &mut Machine) -> Outcome<'gc> {
+    let call = machine.pending_call(mc).expect("a host call");
+    let answer = same(call.args.get(0).unwrap_or(Value::VOID), call.args.get(1).unwrap_or(Value::VOID));
+    machine.answer(mc, Reply::Value(answer)).expect("answer")
+}
+
 fn main() {
     let variant = std::env::args().nth(1).unwrap_or_default();
     let body: Vec<Op> = match variant.as_str() {
@@ -102,16 +114,19 @@ fn main() {
         "value" => vec![Op::Intrinsic2 { dst: 6, a: 1, b: 1, index: 0 }],
         "reply" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 1 }, Op::LoadAcc { dst: 6 }],
         "wait" | "wait-step" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 2 }, Op::LoadAcc { dst: 6 }],
+        "outside" | "outside-step" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 3 }, Op::LoadAcc { dst: 6 }],
         _ => {
-            eprintln!("usage: intrinsic_bench none|core|type-of|void?|value|reply|wait|wait-step");
+            eprintln!("usage: intrinsic_bench none|core|type-of|void?|value|reply|wait|wait-step|outside|outside-step");
             std::process::exit(2);
         }
     };
     let mut arena = Arena::new(1 << 28, 1);
     let mut machine = arena.mutate(|mc| start(mc, countdown(&body)));
-    let same_step = variant == "wait";
+    let same_step = variant == "wait" || variant == "outside";
     let mut entered = false;
     let mut waiting = false;
+    let mut calling = false;
+    let mut calls = 0u64;
     let mut pauses = 0u64;
     let started = std::time::Instant::now();
     while !arena
@@ -121,6 +136,10 @@ fn main() {
                 machine.resume_coroutine(mc, mc.root(0), &[fix(ROUNDS)]).expect("enter")
             } else if waiting {
                 machine.resume_coroutine(mc, mc.root(0), &[Value::TRUE]).expect("resume")
+            } else if calling {
+                calling = false;
+                calls += 1;
+                answer(mc, &mut machine)
             } else {
                 machine.run(mc).expect("run")
             };
@@ -137,6 +156,14 @@ fn main() {
                         waiting = true;
                         return false;
                     }
+                    Outcome::HostCall if same_step => {
+                        calls += 1;
+                        outcome = answer(mc, &mut machine);
+                    }
+                    Outcome::HostCall => {
+                        calling = true;
+                        return false;
+                    }
                     _ => panic!("the countdown stopped"),
                 }
             }
@@ -146,5 +173,6 @@ fn main() {
     if std::env::var_os("SLICES").is_some() {
         let elapsed = started.elapsed();
         eprintln!("{pauses} pauses in {elapsed:?}: {:.1} microseconds for each", elapsed.as_secs_f64() * 1e6 / pauses.max(1) as f64);
+        eprintln!("{calls} host calls");
     }
 }

@@ -52,7 +52,7 @@ fn kinds() -> Vec<Kind> {
 }
 
 fn saved() -> Vec<u8> {
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| save(mc, STAMP, &[sample(mc), fix(9)], &kinds())).unwrap()
 }
 
@@ -133,7 +133,7 @@ fn bytes_that_are_not_an_image_do_not_load() {
 
 #[test]
 fn what_the_host_owns_is_not_saved() {
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let host: HostRef<u32> = mc.host(5u32).unwrap();
         let holder = Holder::new(mc, Some(host), Value::NULL).unwrap();
@@ -158,7 +158,7 @@ fn what_the_host_owns_is_not_saved() {
 fn loaded_strings_are_the_interned_strings_of_the_arena() {
     const FIRST: &str = "a string that the image holds";
     const SECOND: &str = "another string of the image, with two-byte characters: Ārvīds";
-    let mut saving = Arena::new(1 << 22, 0);
+    let saving = Arena::new(1 << 22, 0);
     let bytes = saving.mutate(|mc| {
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
         let first = string::from_str(&strings, FIRST).unwrap().value();
@@ -167,7 +167,7 @@ fn loaded_strings_are_the_interned_strings_of_the_arena() {
         save(mc, STAMP, &[pairs.list(&[first, second, first]).unwrap()], &kinds()).unwrap()
     });
     // An arena that has not made the texts takes the loaded strings as its interned strings.
-    let mut fresh = Arena::new(1 << 22, 0);
+    let fresh = Arena::new(1 << 22, 0);
     fresh.mutate(|mc| {
         let roots = load(mc, STAMP, &bytes, &descs(), &kinds(), &()).unwrap();
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
@@ -179,7 +179,7 @@ fn loaded_strings_are_the_interned_strings_of_the_arena() {
     });
     // An arena with the same seed that made the first text before the load keeps its own string, and the loaded data refers to it.
     let seed = fresh.mutate(|mc| Symbols::of_arena(mc).unwrap().seed(mc));
-    let mut used = Arena::new(1 << 22, 0);
+    let used = Arena::new(1 << 22, 0);
     used.mutate(|mc| {
         Symbols::with_seed(mc, seed).unwrap();
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
@@ -195,7 +195,7 @@ fn loaded_strings_are_the_interned_strings_of_the_arena() {
 fn an_interned_rope_is_loaded_as_the_interned_string() {
     let (head, tail) = ("a piece that ropes share. ".repeat(30), "the end of the first rope");
     let whole = format!("{head}{tail}");
-    let mut saving = Arena::new(1 << 22, 0);
+    let saving = Arena::new(1 << 22, 0);
     let bytes = saving.mutate(|mc| {
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
         let piece = string::from_str(&strings, &head).unwrap();
@@ -207,7 +207,7 @@ fn an_interned_rope_is_loaded_as_the_interned_string() {
         let plain = string::concat(&strings, piece, string::from_str(&strings, "the end of a rope that is not interned").unwrap()).unwrap();
         save(mc, STAMP, &[pairs.list(&[interned.value(), twin.value(), plain.value(), interned.value()]).unwrap()], &kinds()).unwrap()
     });
-    let mut fresh = Arena::new(1 << 22, 0);
+    let fresh = Arena::new(1 << 22, 0);
     fresh.mutate(|mc| {
         let roots = load(mc, STAMP, &bytes, &descs(), &kinds(), &()).unwrap();
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
@@ -220,7 +220,7 @@ fn an_interned_rope_is_loaded_as_the_interned_string() {
     });
     // An arena whose interned string of the text is a rope keeps that rope, and the loaded data refers to it.
     let seed = fresh.mutate(|mc| Symbols::of_arena(mc).unwrap().seed(mc));
-    let mut used = Arena::new(1 << 22, 0);
+    let used = Arena::new(1 << 22, 0);
     used.mutate(|mc| {
         Symbols::with_seed(mc, seed).unwrap();
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
@@ -236,14 +236,14 @@ fn an_interned_rope_is_loaded_as_the_interned_string() {
 #[test]
 fn an_interned_external_string_is_loaded_as_text() {
     let name: std::sync::Arc<str> = std::sync::Arc::from("a text of the host that is long enough to be kept outside the arena");
-    let mut saving = Arena::new(1 << 22, 0);
+    let saving = Arena::new(1 << 22, 0);
     let bytes = saving.mutate(|mc| {
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
         let outside = strings.external(string::ExternalText::new(name.clone())).unwrap();
         assert_eq!((strings.intern(outside), strings.is_external(outside)), (Ok(outside), true));
         save(mc, STAMP, &[pairs.list(&[outside.value(), outside.value()]).unwrap()], &kinds()).unwrap()
     });
-    let mut fresh = Arena::new(1 << 22, 0);
+    let fresh = Arena::new(1 << 22, 0);
     fresh.mutate(|mc| {
         let roots = load(mc, STAMP, &bytes, &descs(), &kinds(), &()).unwrap();
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
@@ -258,14 +258,14 @@ fn an_interned_external_string_is_loaded_as_text() {
 #[test]
 fn a_long_string_is_saved_as_its_text() {
     let long = "a line of a long text that a program holds. ".repeat(40);
-    let mut saving = Arena::new(1 << 22, 0);
+    let saving = Arena::new(1 << 22, 0);
     let bytes = saving.mutate(|mc| {
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
         let held = string::from_str(&strings, &long).unwrap();
         assert!(strings.is_external(held) && !strings.is_interned(held));
         save(mc, STAMP, &[pairs.list(&[held.value(), held.value()]).unwrap()], &kinds()).unwrap()
     });
-    let mut fresh = Arena::new(1 << 22, 0);
+    let fresh = Arena::new(1 << 22, 0);
     fresh.mutate(|mc| {
         let roots = load(mc, STAMP, &bytes, &descs(), &kinds(), &()).unwrap();
         let (strings, pairs) = (Strings::new(mc), Pairs::new(mc));
@@ -325,7 +325,7 @@ fn arenas_that_load_a_template_share_its_frozen_values() {
     assert_eq!((second.frozen_values(), Rc::strong_count(&template.frozen)), (count, 3));
     // The arena saves its shared values like its own, and the image loads into an arena that shares nothing.
     let again = first.mutate(|mc| save(mc, STAMP, &[mc.root(0)], &kinds())).unwrap();
-    let mut plain = Arena::new(1 << 22, 1);
+    let plain = Arena::new(1 << 22, 1);
     plain.mutate(|mc| {
         let roots = load(mc, STAMP, &again, &descs(), &kinds(), &()).unwrap();
         let items: Vec<Value> = Pairs::new(mc).elements(roots[0]).collect();
@@ -387,7 +387,7 @@ fn keyed<'gc>(mc: &Mutation<'gc>) -> Value<'gc> {
 /// finds every key of the loaded tables and shapes.
 #[test]
 fn an_arena_that_loads_an_image_hashes_with_its_own_seed() {
-    let mut saving = Arena::new(1 << 22, 0);
+    let saving = Arena::new(1 << 22, 0);
     let bytes = saving.mutate(|mc| {
         Symbols::with_seed(mc, 777).unwrap();
         save(mc, STAMP, &[keyed(mc)], &kinds()).unwrap()
@@ -479,7 +479,7 @@ fn a_symbol_that_is_not_interned_stays_one_object_in_an_image() {
             save(mc, STAMP, &[pairs.list(&[unique, unique, other, interned]).unwrap()], &kinds())
         })
         .unwrap();
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let (symbols, strings, pairs) = (Symbols::of_arena(mc).unwrap(), Strings::new(mc), Pairs::new(mc));
         let own = symbols.unique_str(&strings, "tag").unwrap();
@@ -504,7 +504,7 @@ fn a_symbol_that_is_not_interned_stays_one_object_in_an_image() {
 /// A later image refers to a symbol that is not interned of an earlier image, as it refers to any object of it.
 #[test]
 fn a_later_image_refers_to_a_symbol_that_is_not_interned() {
-    let mut saving = Arena::new(1 << 22, 2);
+    let saving = Arena::new(1 << 22, 2);
     let base = saving.mutate(|mc| {
         let (symbols, strings, vectors) = (Symbols::of_arena(mc).unwrap(), Strings::new(mc), Vectors::new(mc));
         let root = vectors.from_slice(&[symbols.unique_str(&strings, "shared").unwrap().value(mc)]).unwrap().value(mc);
@@ -526,7 +526,7 @@ fn a_later_image_refers_to_a_symbol_that_is_not_interned() {
     assert_eq!(imports.len(), 1, "{imports:?}");
     let templates = [Template::new(STAMP, &base, &kinds(), &()).unwrap(), Template::new(STAMP, &library, &kinds(), &()).unwrap()];
     let exports = wanted(0, &[&imports]);
-    let mut arena = Arena::new(1 << 22, 0);
+    let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         let vectors = Vectors::new(mc);
         let loaded = templates[0].load_linked(mc, &descs(), &[], &exports).unwrap();

@@ -14,7 +14,7 @@ fn all<'gc>(mc: &Mutation<'gc>, passed: Passed<'gc>) -> Vec<Value<'gc>> {
 
 #[test]
 fn passed_values_are_read_skipped_and_spread() {
-    let mut arena = Arena::new(1 << 20, 0);
+    let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let pairs = Pairs::new(mc);
         let stored: Vec<Value<'_>> = (0..4).map(fix).collect();

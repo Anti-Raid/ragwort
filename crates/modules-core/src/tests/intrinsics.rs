@@ -10,6 +10,8 @@ ragwort_vm::group! {
     ///
     /// Two operations call a procedure and go on. `(calc-each f n)` calls `f` with each number below `n` and adds up the results.
     /// `(calc-then f mode)` calls `f` with no arguments, and `mode` chooses the reply that it goes on with. See [`then_next`].
+    /// `calc-outside` is a host call between steps, which the host answers. `(calc-try f mode)` calls `f` with no arguments and
+    /// catches what it raises. See [`try_next`] and [`try_caught`].
     enum Calc in "calc" calls calc, replies calc_reply {
         Twice = value("calc-twice", 1, FOLD | DISCARD),
         Call = reply("calc-call", 2),
@@ -23,6 +25,10 @@ ragwort_vm::group! {
         For = value("calc-for", -2, FOR_FIRST),
         ForReply = reply("calc-for-reply", -2, FOR_FIRST),
         Text = value("calc-text", 2),
+        Outside = reply("calc-outside", -1),
+        Try = reply("calc-try", 2),
+        TryNext = reply("calc-try-next", -2),
+        TryCaught = reply("calc-try-caught", 2),
     }
 }
 
@@ -83,6 +89,13 @@ fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'
             let rest: Vec<Value<'gc>> = args.after(1).iter().collect();
             Ok(Reply::Value(sum_for(&rest)?))
         }
+        Calc::Outside => Ok(Reply::HostCall),
+        Calc::Try => {
+            let mode = args.get(1).unwrap_or(Value::VOID);
+            Ok(Reply::TryCallThen { procedure: first, args: Value::NULL, then: Calc::TryNext as u16, catch: Calc::TryCaught as u16, state: mode })
+        }
+        Calc::TryNext => try_next(cx, first, args.after(1)),
+        Calc::TryCaught => try_caught(cx, first, args.get(1).unwrap_or(Value::VOID)),
         Calc::Twice | Calc::For | Calc::Text => Err(Fault::Malformed),
     }
 }
@@ -116,6 +129,26 @@ fn then_next<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, mode: Value<'gc>, results: 
     })
 }
 
+/// Goes on after the procedure of `calc-try` returned `results`. Mode 3 raises the first result, and every other mode returns
+/// `(0 result ...)`.
+fn try_next<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, mode: Value<'gc>, results: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
+    if mode.as_fixnum() == Some(3) {
+        return Ok(Reply::Raise(results.get(0).unwrap_or(Value::VOID)));
+    }
+    let mut values = vec![fix(0)];
+    values.extend(results.iter());
+    Ok(Reply::Value(ragwort_types::pair::Pairs::new(cx.mc()).list(&values)?))
+}
+
+/// Catches `raised` for `calc-try`. Mode 0 returns `(1 raised)`, 1 raises it again, and 2 makes a host call.
+fn try_caught<'gc>(cx: &mut HostContext<'_, 'gc>, mode: Value<'gc>, raised: Value<'gc>) -> Result<Reply<'gc>, Fault> {
+    Ok(match mode.as_fixnum() {
+        Some(1) => Reply::Raise(raised),
+        Some(2) => Reply::HostCall,
+        _ => Reply::Value(ragwort_types::pair::Pairs::new(cx.mc()).list(&[fix(1), raised])?),
+    })
+}
+
 ragwort_vm::group! {
     /// Another group, which a machine can have after `calc`.
     enum Other in "other" calls other {
@@ -136,7 +169,9 @@ static CALC: PrebuiltModule = PrebuiltModule {
     implicit: &[],
     files: &[ModuleFile::scheme(
         "calc.rg",
-        "(provide twice call-with raise-it wait wait1 wait3 doubled yield0 yield1 yield3 yield1-then each then)
+        "(provide twice call-with raise-it wait wait1 wait3 doubled yield0 yield1 yield3 yield1-then each then outside try-call)
+         (define (outside x) (rg/intr calc-outside x))
+         (define (try-call f mode) (rg/intr calc-try f mode))
          (define (each f n) (rg/intr calc-each f n))
          (define (then f mode) (rg/intr calc-then f mode))
          (define (twice n) (rg/intr calc-twice n))
@@ -186,7 +221,7 @@ fn run_calc<B: ragwort_vm::Intrinsics>(libraries: &Bundle, text: &str) -> Ended 
 
 /// Works like [`run_calc`], and writes or displays the value that the program ended with, as `mode` says.
 fn run_calc_in<B: ragwort_vm::Intrinsics>(libraries: &Bundle, text: &str, mode: ragwort_printer_scheme::Mode) -> Ended {
-    let mut arena = started(libraries);
+    let arena = started(libraries);
     arena.mutate(|mc| {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
@@ -203,7 +238,7 @@ fn run_calc_in<B: ragwort_vm::Intrinsics>(libraries: &Bundle, text: &str, mode: 
                     Outcome::Paused => {}
                     Outcome::Done(value) => break Ended::Done(ragwort_printer_scheme::to_string(mc, value, mode, usize::MAX).unwrap()),
                     Outcome::Raised(raised) => break Ended::Raised(ragwort_printer_scheme::to_string(mc, raised, mode, usize::MAX).unwrap()),
-                    Outcome::Yielded(_) => panic!("the machine's first task yielded"),
+                    Outcome::Yielded(_) | Outcome::HostCall => panic!("the machine's first task yielded"),
                 }
             };
         }
@@ -290,6 +325,10 @@ enum Host {
     ChargeCleanup,
     /// Reports the fuel that is left.
     Left,
+    /// Answers the host call that waits with a fixnum.
+    Answer(i64),
+    /// Answers the host call that waits by raising a fixnum.
+    AnswerRaise(i64),
 }
 
 /// What [`hosted`] keeps between its steps.
@@ -399,6 +438,8 @@ fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host, harness
             return "charge".to_string();
         }
         Host::Left => return machine.fuel().to_string(),
+        Host::Answer(value) => machine.answer(mc, Reply::Value(fix(value))),
+        Host::AnswerRaise(value) => machine.answer(mc, Reply::Raise(fix(value))),
     };
     while outcome == Ok(Outcome::Paused) {
         harness.pauses += 1;
@@ -417,6 +458,10 @@ fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host, harness
         Ok(Outcome::Done(_)) => format!("done {}", written(mc, machine.returned(mc).unwrap())),
         Ok(Outcome::Raised(raised)) => format!("raised {}", written(mc, raised)),
         Ok(Outcome::Paused) => "paused".to_string(),
+        Ok(Outcome::HostCall) => {
+            let args: Vec<Value<'gc>> = machine.pending_call(mc).unwrap().args.iter().collect();
+            format!("host call {}", written(mc, ragwort_types::pair::Pairs::new(mc).list(&args).unwrap()))
+        }
         Err(fault) => format!("fault {fault:?}"),
     }
 }
@@ -642,6 +687,66 @@ fn the_host_kills_coroutines() {
     // An exit that never ends uses the fuel of the kill up. `unwind` goes on with the exits that have not started.
     let steps = [Resume(4, &[]), Kill(4, 10_000), Unwind(10_000), Fuel(u64::MAX), Resume(4, &[])];
     assert_eq!(hosted(text, &steps, true), ["yielded ()", "fault OutOfFuel", "raised #<error out of fuel>", "fuel", "fault NotPending"]);
+}
+
+/// The exits that a kill or an unwind runs can make host calls. The cleanup goes on after each answer, also across collections,
+/// and a raised answer is dropped as any value that an exit raises is.
+#[test]
+fn exits_make_host_calls_while_tasks_end() {
+    use Host::*;
+    let killed = "raised #<error the program was cancelled>";
+    let text = "(define seen '())
+                (define (note! what) (set! seen (cons what seen)))
+                (list (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (wait)) (lambda () (note! (outside 1)) (note! (outside 2))))))
+                      (lambda () seen)
+                      (lambda () (dynamic-wind (lambda () #f) (lambda () (let loop () (loop))) (lambda () (note! (outside 3))))))";
+    let steps = [Resume(0, &[]), Kill(0, 100_000), Answer(10), AnswerRaise(5), Fuel(u64::MAX), Call(1)];
+    let seen = ["yielded ()", "host call (1)", "host call (2)", killed, "fuel", "done ((10))"];
+    assert_eq!(hosted(text, &steps, true), seen);
+    let steps = [Fuel(10_000), Call(2), Unwind(10_000), Answer(30), Fuel(u64::MAX), Call(1)];
+    let seen = ["fuel", "fault OutOfFuel", "host call (3)", "raised #<error out of fuel>", "fuel", "done ((30))"];
+    assert_eq!(hosted(text, &steps, true), seen);
+}
+
+/// `calc-try` catches what its procedure raises, after the `dynamic-wind` exits in between, and only while the procedure runs.
+#[test]
+fn a_try_call_catches_what_its_procedure_raises() {
+    let cases = [
+        ("(try-call (lambda () 5) 0)", "(0 5)"),
+        ("(try-call (lambda () (values 1 2)) 0)", "(0 1 2)"),
+        ("(try-call (lambda () (raise 7)) 0)", "(1 7)"),
+        // A fault of the procedure is raised as a condition, and caught.
+        ("(error-object-kind (cadr (try-call (lambda () (car 5)) 0)))", "wrong-type"),
+        // A guard inside the procedure catches first. One outside sees nothing.
+        ("(try-call (lambda () (guard (e (#t (list 'inner e))) (raise 3))) 0)", "(0 (inner 3))"),
+        ("(guard (e (#t (list 'outer e))) (try-call (lambda () (raise 4)) 0))", "(1 4)"),
+        // A raise of the operation that catches, or of the one that goes on, goes past the call.
+        ("(guard (e (#t (list 'outer e))) (try-call (lambda () (raise 4)) 1))", "(outer 4)"),
+        ("(guard (e (#t (list 'outer e))) (try-call (lambda () 9) 3))", "(outer 9)"),
+        // The exits between the raise and the call run first.
+        ("(define seen '())
+          (define (note! x) (set! seen (cons x seen)))
+          (let ([r (try-call (lambda () (dynamic-wind (lambda () (note! 'in)) (lambda () (raise 'boom)) (lambda () (note! 'out)))) 0)])
+            (list r seen))", "((1 boom) (out in))"),
+        // An exit of a `dynamic-wind` inside the procedure that raises is caught too.
+        ("(try-call (lambda () (dynamic-wind (lambda () #f) (lambda () 1) (lambda () (raise 'in-after)))) 0)", "(1 in-after)"),
+        // An escape leaves a `dynamic-wind` around the call. A raise in its exit goes past the call, which the task is leaving.
+        ("(guard (e (#t (list 'outer e)))
+            (call/ec (lambda (k)
+              (dynamic-wind (lambda () #f) (lambda () (try-call (lambda () (k 'escaped)) 0)) (lambda () (raise 'from-after))))))",
+         "(outer from-after)"),
+    ];
+    for (text, seen) in cases {
+        assert_eq!(run_main(text), Ended::Done(seen.into()), "{text}");
+    }
+}
+
+/// The operation that catches can make a host call. Its arguments are the state and the raised value.
+#[test]
+fn a_try_call_catches_into_a_host_call() {
+    use Host::*;
+    let text = "(list (lambda () (try-call (lambda () (raise 7)) 2)))";
+    assert_eq!(hosted(text, &[Call(0), Answer(5)], true), ["host call (2 7)", "done (5)"]);
 }
 
 /// Returns the live bytes of an arena where `count` coroutines wait for the host. `maker` is the source of a procedure that makes
@@ -959,7 +1064,7 @@ fn a_library_that_names_a_group_of_no_machine_does_not_build() {
 /// An image of code that calls `calc` loads for a machine whose first group is `calc`, and for no other.
 #[test]
 fn an_image_loads_where_its_groups_come_first() {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     let bytes = arena.mutate(|mc| {
         let symbols = ragwort_types::symbol::Symbols::of_arena(mc).unwrap();
         let session = SyntaxSession::new(mc, "(define (twice n) (rg/intr calc-twice n))").unwrap();

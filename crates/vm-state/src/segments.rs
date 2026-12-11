@@ -20,6 +20,7 @@ use ragwort_types::pair::{Pair, Pairs};
 
 use crate::{Capture, Fault, GuardRange};
 use crate::frame::{Caller, Kept, Link, Linkage};
+use crate::wind::Kind;
 use crate::objects::{BytecodeFields, Closure, ClosureFields, Frames, FramesFields, GuardTableFields, Native, NativeFields, Spill, SpillFields, Task, TaskFields};
 
 pub use ragwort_vm_core::runner::CHUNK;
@@ -532,6 +533,11 @@ impl<'m, 'gc> Chains<'m, 'gc> {
         loop {
             *work += 1;
             if let Some(native) = chain.downcast::<Native>(mc) {
+                if native.kind(mc) == Kind::TryReply as u32
+                    && let Some(found) = self.catching(native, current, work)?
+                {
+                    return Ok(Some(found));
+                }
                 chain = native.next(mc);
                 continue;
             }
@@ -574,6 +580,21 @@ impl<'m, 'gc> Chains<'m, 'gc> {
             }
             chain = record.next(mc);
         }
+    }
+
+    /// Returns the catcher of the [`Kind::TryReply`] record `native` and the chain cut below it, unless the task has left the
+    /// winders of its call. As for a guard, a raise in an `after` thunk of a `dynamic-wind` around the call goes past it.
+    #[cold]
+    #[inline(never)]
+    fn catching(self, native: Gc<'gc, Native>, current: Value<'gc>, work: &mut u64) -> Result<Option<(Catcher<'gc>, Cut<'gc>)>, Fault> {
+        let mc = self.0;
+        let winders = Pair::of(native.a(mc)).ok_or(Fault::Malformed)?.tail(mc);
+        if winders != current && !self.is_tail(winders, current, work) {
+            return Ok(None);
+        }
+        let below = native.next(mc);
+        let cut = Cut { chain: below, marks: native.attachments(mc), free: self.free(below, None), split: None };
+        Ok(Some((Catcher::Reply { record: native, winders }, cut)))
     }
 
     /// Returns the winders that the guard `range` of the frame at `at` saved, if it saved them.
@@ -750,6 +771,8 @@ pub enum Catcher<'gc> {
     /// Bytecode guard in a frame; resumes at the guard handler with the raised value. `winders` is
     /// the saved `dynamic-wind` state at guard entry, or `None` if the guard body makes no calls.
     Frame { winders: Option<Value<'gc>>, traced: bool },
+    /// A [`Kind::TryReply`] record. Its catch operation runs with the raised value. `winders` are the winders of its call.
+    Reply { record: Gc<'gc, Native>, winders: Value<'gc> },
 }
 
 /// Represents a continuation sliced at a guard boundary via [`Chains::catcher_in`]: contains the resumed

@@ -5,7 +5,7 @@ use crate::string::*;
 
 /// Returns an arena. Root 0 holds the intern table. Root 1 holds the symbols that a test keeps.
 fn arena() -> Arena {
-    let mut arena = Arena::new(16 << 20, 2);
+    let arena = Arena::new(16 << 20, 2);
     arena.mutate(|mc| {
         mc.set_root(0, Symbols::with_seed(mc, 1).unwrap().value(mc));
         mc.set_root(1, Value::object(mc, GcVec::<slot::Value>::new(mc).unwrap().head()));
@@ -24,7 +24,7 @@ fn names(n: usize) -> Vec<String> {
 /// A name has one symbol, however the string of the name is stored. The symbol stores the name and its hash.
 #[test]
 fn one_symbol_per_name() {
-    let mut arena = arena();
+    let arena = arena();
     arena.mutate(|mc| {
         let (symbols, _) = roots(mc);
         let h = Strings::new(mc);

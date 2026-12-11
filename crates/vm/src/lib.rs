@@ -29,6 +29,6 @@ pub use segments::CHUNK;
 pub use ragwort_intrinsics::Run;
 pub use ragwort_vm_core::Procedures;
 pub use cancel::CancelToken;
-pub use machine::{Machine, MachineRunner, SLICE};
+pub use machine::{Machine, MachineRunner, PendingCall, SLICE};
 pub use ragwort_intrinsics::{STANDARD, Standard};
 pub use ragwort_vm_core::{MIN_SEGMENT, MakeRunner, Outcome, Runner, SEGMENT};

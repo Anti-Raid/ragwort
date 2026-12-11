@@ -47,8 +47,8 @@ fn dropping_every_clone_frees_the_object() {
 
 #[test]
 fn another_arenas_root_is_refused() {
-    let mut a = Arena::new(1 << 20, 1);
-    let mut b = Arena::new(1 << 20, 1);
+    let a = Arena::new(1 << 20, 1);
+    let b = Arena::new(1 << 20, 1);
     let root = a.mutate(|mc| Root::new(mc, Node::new(mc, 1, None).unwrap()).unwrap());
     assert_eq!(b.mutate(|mc| root.get(mc).err()), Some(ForeignRoot));
 }
@@ -70,7 +70,7 @@ fn value_roots_keep_objects_and_hold_the_rest() {
     drop(node);
     arena.collect();
     assert_eq!(arena.objects(), 0);
-    let mut other = Arena::new(1 << 20, 1);
+    let other = Arena::new(1 << 20, 1);
     assert_eq!(other.mutate(|mc| five.get(mc).err()), Some(ForeignRoot));
 }
 
@@ -169,7 +169,7 @@ fn handles_hold_values_that_are_no_objects_themselves() {
         assert_eq!(node.get(mc).unwrap(), same.get(mc).unwrap());
     });
     // A handle of an object belongs to its arena. A value that is no object is the same in every arena.
-    let mut second = Arena::new(1 << 20, 1);
+    let second = Arena::new(1 << 20, 1);
     let foreign = second.mutate(|mc| Handle::new(mc, Value::object(mc, Node::new(mc, 7, None).unwrap())).unwrap());
     assert!(foreign != node);
     second.mutate(|mc| {
@@ -260,7 +260,7 @@ fn weak_handles_do_not_keep_objects() {
     assert!(young.upgrade().is_none());
     // A value that is no object never dies.
     assert_eq!(arena.mutate(|mc| five.upgrade().unwrap().get(mc).unwrap().as_fixnum()), Some(5));
-    let mut other = Arena::new(1 << 20, 1);
+    let other = Arena::new(1 << 20, 1);
     let foreign = other.mutate(|mc| Handle::new(mc, Value::object(mc, Node::new(mc, 1, None).unwrap())).unwrap());
     assert_eq!(arena.mutate(|mc| foreign.downgrade().get(mc).err()), Some(ForeignRoot));
 }

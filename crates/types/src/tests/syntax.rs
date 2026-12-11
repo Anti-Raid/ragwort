@@ -156,8 +156,8 @@ fn locations_handle_line_endings_empty_sources_and_eof() {
 
 #[test]
 fn sessions_reject_other_arenas() {
-    let mut a = arena(1 << 20);
-    let mut b = arena(1 << 20);
+    let a = arena(1 << 20);
+    let b = arena(1 << 20);
     let session = a.mutate(|mc| SyntaxSession::new(mc, "hello").unwrap());
     b.mutate(|mc| {
         assert!(session.source(mc).is_err());

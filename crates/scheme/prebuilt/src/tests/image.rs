@@ -29,7 +29,7 @@ fn finish<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
 /// Loads the image into a new arena, then compiles `text` as a module that can require the libraries, and runs it. Returns the written
 /// form of the last form's value.
 fn program(text: &str) -> String {
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let (symbols, libraries) = load(mc).unwrap();
         assert!(libraries.thunks.is_empty());
@@ -54,7 +54,7 @@ fn the_libraries_of_scheme_load_from_the_image() {
     assert_eq!(program("(require scheme) (define t (table 'a 1)) (table-set! t 'b (string-append \"x\" (number->string 2))) (table->list t)"), "((a . 1) (b . \"x2\"))");
     assert_eq!(program("(require scheme) (define co (make-coroutine (lambda (a) (co/yield (+ a 1)) 'end))) (list (co/resume co 1) (co/resume co) (co/status co))"), "(2 end dead)");
     // The modules are in the order of the libraries, with the `scheme` module last.
-    let mut arena = Arena::new(1 << 24, 0);
+    let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let (_, libraries) = load(mc).unwrap();
         let names: Vec<&str> = libraries.modules.iter().map(|&(name, _)| name).collect();

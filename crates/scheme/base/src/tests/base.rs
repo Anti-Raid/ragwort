@@ -17,7 +17,7 @@ fn arena() -> Arena {
 
 /// Creates an arena of `bytes` bytes, set up as [`arena`] describes.
 fn arena_of(bytes: usize) -> Arena {
-    let mut arena = Arena::new(bytes, 4);
+    let arena = Arena::new(bytes, 4);
     arena.mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).unwrap();
         mc.set_root(0, symbols.value(mc));
@@ -64,7 +64,7 @@ fn run_raising<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Result<Value<'gc>,
     loop {
         match machine.run(mc).unwrap() {
             Outcome::Paused => {}
-            Outcome::Yielded(_) => panic!("yielded"),
+            Outcome::Yielded(_) | Outcome::HostCall => panic!("yielded"),
             Outcome::Done(value) => return Ok(value),
             Outcome::Raised(raised) => return Err(raised),
         }
@@ -2342,7 +2342,7 @@ fn let_forms_bind_a_continuation_around_a_body() {
     assert_eq!(error("(let/cc (k) 1)"), (BadSyntax, "(let/cc (k) 1)"));
     assert_eq!(error("(let/ec k)"), (BadSyntax, "(let/ec k)"));
     // The forms work in a module that requires no library.
-    let mut arena = arena();
+    let arena = arena();
     let bare = arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, "(let/ec k (k 4))").unwrap();
@@ -4330,7 +4330,7 @@ fn tables_built_in_different_ways_share_a_shape() {
                 (define (numbered n) (let ((t (make-table))) (table-set! t (+ n (vector-ref parts 2)) n) t))
                 (define (reordered n) (let ((t (make-table))) (table-set! t 'name \"x\") (table-set! t 'id n) t))
                 (list (literal 1) (stepwise 2) (through-a-helper 3) (from-a-list 4) (copied 5) (computed 6) (grown 7) (updated 8) (mapped 9) (numbered 10) (reordered 11))";
-    let mut arena = arena();
+    let arena = arena();
     arena.mutate(|mc| {
         let mut last = Value::VOID;
         for thunk in load_text(mc, text).unwrap() {

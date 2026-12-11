@@ -262,6 +262,7 @@ fn ran<'gc>(mc: &Mutation<'gc>, outcome: Result<Outcome<'gc>, Fault>) -> Ran<'gc
         Ok(Outcome::Done(value)) => Ran::Done(value),
         Ok(Outcome::Raised(raised)) => Ran::Failed(render(mc, &Report::of(mc, raised), SHOWN)),
         Ok(Outcome::Yielded(_)) => Ran::Failed("error: a yield with nothing to resume it".to_string()),
+        Ok(Outcome::HostCall) => Ran::Failed("error: a host call with nothing to answer it".to_string()),
         Err(error) => Ran::Failed(fault(error)),
     }
 }
@@ -611,7 +612,7 @@ impl Program {
     /// Creates a program that starts from the state in the image `bytes`. Its code can also require the modules of
     /// `dirs`.
     pub fn from_image(heap: usize, dirs: Vec<ModuleDir>, bytes: &[u8]) -> Result<Self, Vec<String>> {
-        let mut arena = Arena::new(heap, 0);
+        let arena = Arena::new(heap, 0);
         let mut modules = Modules { dirs, loaded: Vec::new(), wanted: None, errors: Vec::new(), warnings: Vec::new(), listing: None };
         let (symbols, scheme_module) = arena.mutate(|mc| with_printer(mc, restore(mc, bytes, &mut modules))).map_err(|message| vec![message])?;
         let repl = modules.loaded.iter().find(|(name, _)| name == output::NAME).map(|(_, module)| module.clone());
