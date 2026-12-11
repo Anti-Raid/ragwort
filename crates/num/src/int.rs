@@ -122,6 +122,9 @@ impl<'a> Signed<'a> {
 /// small never allocates.
 const STACK: usize = 4;
 
+/// The digit operations that one division step of a conversion to text is charged as.
+const DIVIDE_WORK: u64 = 8;
+
 impl<H: Host> Ints<'_, H> {
     /// Returns the integer that `init` computes into a buffer of `len` digits. The result is normalized.
     #[inline]
@@ -375,6 +378,8 @@ impl<H: Host> Ints<'_, H> {
         let (mut bx, mut by) = ([0], [0]);
         match (self.0.view(x), self.0.view(y)) {
             (IntView::Small(a), IntView::Small(b)) => self.from_i128(a as i128 * b as i128),
+            // A zero product keeps no digits, which `make_long` does not allow.
+            (IntView::Small(0), _) | (_, IntView::Small(0)) => self.from_i64(0),
             (x, y) => {
                 let (x, y) = (Signed::new(x, &mut bx), Signed::new(y, &mut by));
                 self.0.charge(x.digits.len() as u64 * y.digits.len() as u64)?;
@@ -446,6 +451,9 @@ impl<H: Host> Ints<'_, H> {
             (xv, yv) => (Signed::new(xv, &mut bx), Signed::new(yv, &mut by)),
         };
         let (xd, yd) = (xs.digits, ys.digits);
+        if yd.is_zero() {
+            return Err(NumError::DivideByZero.into());
+        }
         let q_negative = xs.negative != ys.negative;
         // Flooring needs an adjustment when the remainder is nonzero and the signs of the operands differ. The quotient is one less than
         // the truncated quotient, and the remainder becomes `|y| - |remainder|` with the sign of `y`.
@@ -906,7 +914,8 @@ impl<H: Host> Ints<'_, H> {
         let mut bx = [0];
         let x = Signed::new(self.0.view(x), &mut bx);
         let chars = x.digits.to_string_len(radix);
-        self.0.charge((x.digits.len() as u64).saturating_mul(x.digits.len() as u64))?;
+        // Each step is a division, which is slower than the multiplication that other charges count.
+        self.0.charge((x.digits.len() as u64).saturating_mul(x.digits.len() as u64).saturating_mul(DIVIDE_WORK))?;
         self.0.scratch(x.digits.len() + chars.div_ceil(size_of::<Digit>()))?;
         let mut out = vec![0; chars + 1];
         let mut scratch = vec![0; x.digits.len()];

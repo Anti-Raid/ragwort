@@ -12,7 +12,7 @@
 //!
 //! // Once for the process. Many `Ragwort`s can share the bundle through an `Rc`.
 //! let bundle = Ragwort::build_bundle(&[&SCHEME], 64 << 20).unwrap();
-//! let ragwort = Ragwort::new(bundle, Limits { heap: 16 << 20, fuel: 10_000_000, cleanup_fuel: 100_000 }).unwrap();
+//! let ragwort = Ragwort::new(bundle, Limits { heap: 16 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000 }).unwrap();
 //!
 //! let (util, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide twice) (define (twice x) (* 2 x))").run(&ragwort).unwrap();
 //! let (_main, value) = ModuleBuilder::new("main").file("main.rg", "(require util) (twice 21)").require(&util).run(&ragwort).unwrap();

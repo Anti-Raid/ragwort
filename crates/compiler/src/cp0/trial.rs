@@ -21,7 +21,7 @@ use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
 use ragwort_vm_core::{CoreIntrinsic, Request};
 
-use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, Source, Task, Trial, Who};
+use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, MAX_WALK, Source, Task, Trial, Who};
 use crate::hash::{HashMap, HashSet};
 use crate::ir::l2::{Bind, Clause, Id, L2, Node, Span};
 use crate::template::{self as templates, Origin};
@@ -525,8 +525,21 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Returns whether the code at `id` is only intrinsic operations of constants and variables: no call, branch or binding. Such an
     /// operand can move into an operand list.
+    ///
+    /// Code of more than [`MAX_WALK`] nodes is refused unread. Each level of nested calls asks about its whole operand, so reading
+    /// all of it would be quadratic.
     fn flat(&self, id: Id<'d>) -> bool {
-        self.out.frame(id).all(|node| matches!(self.out[node], Node::Quote(_) | Node::Ref(_) | Node::Intrinsic(Prim::Core(_) | Prim::Intrinsic(_), _)))
+        let mut nodes = self.out.frame(id);
+        let flat = nodes.by_ref().take(MAX_WALK).all(|node| matches!(self.out[node], Node::Quote(_) | Node::Ref(_) | Node::Intrinsic(Prim::Core(_) | Prim::Intrinsic(_), _)));
+        flat && nodes.next().is_none()
+    }
+
+    /// Returns whether the code at `root`, nested functions included, never reads `var`. Code of more than [`MAX_WALK`] nodes is
+    /// taken to read it, for the reason [`Cp0::flat`] gives.
+    pub(super) fn free_of(&self, root: Id<'d>, var: Var) -> bool {
+        let mut nodes = self.out.deep(root);
+        let free = nodes.by_ref().take(MAX_WALK).all(|id| !matches!(self.out[id], Node::Ref(named) if named == var));
+        free && nodes.next().is_none()
     }
 
     /// Integrates the call of local procedure `var` with the `count` operands on the value stack. The procedure's optimized clause is

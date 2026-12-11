@@ -90,7 +90,8 @@ impl<'a, 'gc> Module<'a, 'gc> {
         let scratch = Arena::new();
         let arena = &scratch;
         let selected = function.select(arena, (code.hint_keys.len(), code.owners.len()));
-        let places = Places::allocate(arena, &selected, link);
+        let places = Places::allocate(self.pool.mc, arena, &selected, link)?;
+        crate::Compiler::admit_bytes(self.pool.mc, arena.used(), arena.used())?;
         let mut emitter = Emitter {
             module: self,
             arena,

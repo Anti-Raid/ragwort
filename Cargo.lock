@@ -134,6 +134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ragwort-fuzz"
+version = "0.1.0"
+dependencies = [
+ "ragwort",
+]
+
+[[package]]
 name = "ragwort-gc-region"
 version = "0.1.0"
 dependencies = [

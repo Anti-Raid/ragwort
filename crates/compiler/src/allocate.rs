@@ -19,10 +19,10 @@
 //!    it. The pass records that register for each instruction.
 
 use ragwort_alloc::{Arena, CollectIn, Vec as AVec};
-use ragwort_types::gc::WINDOW;
+use ragwort_types::gc::{Mutation, WINDOW};
 use ragwort_vm_core::frame::{ARGS, CLOSURE, MAX_PARAMS};
 
-use crate::Prim;
+use crate::{CompileError, Prim};
 use crate::l5::{self, Val};
 use crate::l6::{End, Function, Inst, Kind, Single};
 
@@ -69,7 +69,9 @@ impl Places<'_> {
 
 impl<'t> Places<'t> {
     /// Allocates registers and spill slots for the values of `function`. `link` is the register of the frame's link, which follows the parameters.
-    pub(crate) fn allocate(arena: &'t Arena, function: &Function<'_, '_>, link: u8) -> Places<'t> {
+    ///
+    /// Fails if the sets of live values pass the limits of the compile. See [`Live::of`].
+    pub(crate) fn allocate(mc: &Mutation<'_>, arena: &'t Arena, function: &Function<'_, '_>, link: u8) -> Result<Places<'t>, CompileError> {
         let source = function.source;
         let values = source.values as usize;
         let mut fixed = arena.vec_of(None, values);
@@ -82,7 +84,7 @@ impl<'t> Places<'t> {
             source.params[..keep].iter().zip(ARGS..).for_each(|(param, register)| fixed[param.0 as usize] = Some(register));
             source.rest.iter().for_each(|rest| fixed[rest.0 as usize] = Some(ARGS + MAX_PARAMS - 1));
         }
-        let live = Live::of(arena, function);
+        let live = Live::of(mc, arena, function)?;
         let pinned: AVec<'_, bool> = fixed.iter().map(Option::is_some).collect_in(arena);
         let colours = Colours::of(arena, function, &live, &pinned);
 
@@ -124,7 +126,7 @@ impl<'t> Places<'t> {
             aiming.block(index, &live, starts[index]);
         }
         let Aiming { locs, bases, .. } = aiming;
-        Places { locs, spill, slots: colours.count.saturating_sub(own), first, bases, starts }
+        Ok(Places { locs, spill, slots: colours.count.saturating_sub(own), first, bases, starts })
     }
 }
 
@@ -197,10 +199,16 @@ impl Live<'_> {
 /// Sentinel value representing an unassigned block index, or indicating that a value is defined at function entry.
 const NOWHERE: u32 = u32::MAX;
 
+/// The number of entries that the live sets grow by between two checks of the compile's limits.
+const CHECKED: usize = 1 << 12;
+
 impl<'t> Live<'t> {
     /// Computes live-out value sets for each basic block by traversing backwards from each use site
     /// to its definition block. This sparse backward traversal avoids the memory overhead of a full dense block-by-value matrix.
-    fn of(arena: &'t Arena, function: &Function<'_, '_>) -> Live<'t> {
+    ///
+    /// A value that is live across many blocks is in the set of each, so the sets can grow with the square of the function's
+    /// size. They are counted against the limits of the compile as they grow, and the compile fails when they pass one.
+    fn of(mc: &Mutation<'_>, arena: &'t Arena, function: &Function<'_, '_>) -> Result<Live<'t>, CompileError> {
         let source = function.source;
         let (count, values) = (function.blocks.len(), source.values as usize);
         let mut preds = arena.vec_of(arena.vec(), count);
@@ -243,7 +251,12 @@ impl<'t> Live<'t> {
                 for &pred in &preds[current] {
                     if out[pred] != value {
                         out[pred] = value;
-                        found.push((pred, Val(value)));
+                        found.push((pred as u32, Val(value)));
+                        if found.len() % CHECKED == 0 {
+                            // Each entry is kept twice: here, and grouped by block below.
+                            let entry = 2 * size_of::<(u32, Val)>();
+                            crate::Compiler::admit_bytes(mc, found.len() * entry, CHECKED * entry)?;
+                        }
                     }
                     if home[value as usize] != pred as u32 && into[pred] != value {
                         into[pred] = value;
@@ -254,15 +267,15 @@ impl<'t> Live<'t> {
         }
         // Groups live-out values by basic block, sorted by SSA value index to build compact contiguous slices.
         let mut starts = arena.vec_of(0, count + 1);
-        found.iter().for_each(|&(block, _)| starts[block + 1] += 1);
+        found.iter().for_each(|&(block, _)| starts[block as usize + 1] += 1);
         (0..count).for_each(|block| starts[block + 1] += starts[block]);
         let mut next = starts.clone();
         let mut outs = arena.vec_of(Val(0), found.len());
         for &(block, value) in found.iter() {
-            outs[next[block]] = value;
-            next[block] += 1;
+            outs[next[block as usize]] = value;
+            next[block as usize] += 1;
         }
-        Live { preds, starts, outs, words: values.div_ceil(64).max(1) }
+        Ok(Live { preds, starts, outs, words: values.div_ceil(64).max(1) })
     }
 }
 

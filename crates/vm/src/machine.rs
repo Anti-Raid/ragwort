@@ -540,10 +540,20 @@ impl Machine {
                 fuel = Fuel { run: 0, rest: 0 };
                 Err(fault)
             }
-            Ok(()) => match self.drive(mc, &mut task, &mut regs, &mut fuel, answer) {
-                Ok(Outcome::Paused) if fuel.left() == 0 => Err(Fault::OutOfFuel),
-                outcome => outcome,
-            },
+            Ok(()) => {
+                // String and number operations count their work against this allowance, so one of them stops when the fuel
+                // cannot pay for it. The run pays below: one unit of fuel for `PER_FUEL` units of work, as for copied text.
+                let outer = mc.begin_work(fuel.left().saturating_mul(crate::equal::PER_FUEL));
+                let outcome = self.drive(mc, &mut task, &mut regs, &mut fuel, answer);
+                let worked = mc.end_work(outer).div_ceil(crate::equal::PER_FUEL);
+                if fuel.spend(worked).is_err() {
+                    fuel = Fuel { run: 0, rest: 0 };
+                }
+                match outcome {
+                    Ok(Outcome::Paused) if fuel.left() == 0 => Err(Fault::OutOfFuel),
+                    outcome => outcome,
+                }
+            }
         };
         self.fuel = fuel.left();
         let ended = matches!(outcome, Ok(Outcome::Done(_) | Outcome::Raised(_)) | Err(Fault::OutOfFuel));
@@ -677,6 +687,12 @@ enum Blame<'gc> {
 /// `Ok(None)` to continue running, or `Err(fault)` on error.
 pub(crate) type Step<'gc> = Result<Option<Outcome<'gc>>, Fault>;
 
+/// What follows an action of the outer loop: the result of the step, or another action.
+pub(crate) enum Next<'gc> {
+    Step(Option<Outcome<'gc>>),
+    Then(Then<'gc>),
+}
+
 /// The next execution action to perform in the outer loop after a request has processed its
 /// continuation modifications.
 pub(crate) enum Then<'gc> {
@@ -749,6 +765,17 @@ impl Runner for MachineRunner {
 
     fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
         self.machine.as_mut().ok_or(Fault::NotPending)?.run(mc)
+    }
+
+    fn fuel(&self) -> u64 {
+        self.machine.as_ref().map_or(self.fuel, Machine::fuel)
+    }
+
+    fn set_fuel(&mut self, fuel: u64) {
+        self.fuel = fuel;
+        if let Some(machine) = &mut self.machine {
+            machine.set_fuel(fuel);
+        }
     }
 }
 
@@ -826,8 +853,8 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         let step = match (waiting, entry) {
             (Some(head), _) => self.enter_waiting(head, with, entry),
             (None, Entry::Resume) => self.resume_coroutine(co, Passed::list(with)),
-            (None, Entry::Raise) => self.resume_error(co, with),
-            (None, Entry::Close) => self.close_coroutine(co, Value::FALSE),
+            (None, Entry::Raise) => self.resume_error(co, with).and_then(|then| self.then(then)),
+            (None, Entry::Close) => self.close_coroutine(co, Value::FALSE).and_then(|then| self.then(then)),
             (None, Entry::Kill) => self.kill(co),
         };
         self.raised(step, Blame::Nothing)
@@ -842,7 +869,8 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         let mc = self.mc();
         if entry == Entry::Close && head.resumed(mc) == Value::FALSE && Coroutine(head).state(mc) == coroutine::RUNNING {
             Coroutine(head).suspend_waiting(mc);
-            return self.close_coroutine(Value::object(mc, head), Value::FALSE);
+            let then = self.close_coroutine(Value::object(mc, head), Value::FALSE)?;
+            return self.then(then);
         }
         self.rejoin(head)?;
         match entry {
@@ -1078,18 +1106,17 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     /// Handles an uncaught exception: runs any remaining `dynamic-wind` `after` thunks (unless already
     /// unwound), then fails the coroutine and propagates the exception to its resumer, or terminates the
     /// root task with [`Outcome::Raised`].
-    fn uncaught(&mut self, obj: Value<'gc>, unwound: bool) -> Step<'gc> {
+    fn uncaught(&mut self, obj: Value<'gc>, unwound: bool) -> Result<Next<'gc>, Fault> {
         let mc = self.mc();
         let task = self.task();
         if !unwound {
-            let then = self.unwind_all(obj)?;
-            return self.then(then);
+            return self.unwind_all(obj).map(Next::Then);
         }
         // An `after` thunk of an abandoned task raised, and the rest of its winders have run. The value is dropped.
         if Coroutine(task).is_abandoned(mc) {
-            return self.abandoned();
+            return Ok(Next::Then(Then::Abandoned));
         }
-        let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else { return Ok(Some(Outcome::Raised(obj))) };
+        let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else { return Ok(Next::Step(Some(Outcome::Raised(obj)))) };
         // A coroutine that fails while a reset is closing it is still reset. The value is still raised in the task that requested the reset.
         let renew = if Coroutine(task).state(mc) == coroutine::CLOSING {
             task.body(mc)
@@ -1102,7 +1129,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         }
         // The value is raised on top of the resumer's frames, so they are saved first.
         self.settle()?;
-        self.raise(obj)
+        Ok(Next::Then(Then::Raise(obj)))
     }
 
     /// Executes `request` using arguments starting at register `base` (spreading the final argument as a
@@ -1122,7 +1149,8 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         if matches!(request, Request::Resume | Request::Yield) {
             self.park(base, tail)?;
             if request == Request::Yield {
-                return self.yield_coroutine(args);
+                let next = self.yield_coroutine(args)?;
+                return self.go(next);
             }
             return self.resume_coroutine(args.get(mc, 0)?, args.skip(mc, 1)?);
         } else if request != Request::Abort {
@@ -1186,20 +1214,42 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         self.resume()
     }
 
-    pub(crate) fn then(&mut self, then: Then<'gc>) -> Step<'gc> {
+    /// Carries out `then` and every action that follows from it.
+    ///
+    /// It loops and never calls itself. A script decides how many actions follow one another: an uncaught raise ends every
+    /// nested coroutine in turn, so a recursion would overflow the host's stack.
+    pub(crate) fn then(&mut self, mut then: Then<'gc>) -> Step<'gc> {
+        loop {
+            then = match self.next(then)? {
+                Next::Step(step) => return Ok(step),
+                Next::Then(next) => next,
+            };
+        }
+    }
+
+    /// Finishes the step with `next`.
+    pub(crate) fn go(&mut self, next: Next<'gc>) -> Step<'gc> {
+        match next {
+            Next::Step(step) => Ok(step),
+            Next::Then(then) => self.then(then),
+        }
+    }
+
+    /// Carries out `then` alone. No procedure it calls may call [`Outer::then`]: see there.
+    fn next(&mut self, then: Then<'gc>) -> Result<Next<'gc>, Fault> {
         match then {
             Then::Call(procedure, args) => self.apply(procedure, args),
             Then::Return(value) => {
                 self.regs.acc = value;
-                self.resume()
+                self.returning()
             }
             Then::ReturnValues(list) => {
                 self.regs.set_values(self.mc(), list);
-                self.resume()
+                self.returning()
             }
-            Then::ResumeError(co, raised) => self.resume_error(co, raised),
-            Then::Close(co, renew) => self.close_coroutine(co, renew),
-            Then::Raise(obj) => self.raise(obj),
+            Then::ResumeError(co, raised) => self.resume_error(co, raised).map(Next::Then),
+            Then::Close(co, renew) => self.close_coroutine(co, renew).map(Next::Then),
+            Then::Raise(obj) => self.raising(obj, None).map(Next::Then),
             Then::Uncaught(obj, unwound) => self.uncaught(obj, unwound),
             Then::Yield(values) => {
                 // As for a reply of the inner loop: the machine's first task does not yield this way.
@@ -1208,8 +1258,8 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 }
                 self.yield_coroutine(Passed::list(values))
             }
-            Then::HostYield(values) => self.wait(values),
-            Then::HostCall(call) => self.host_call(call),
+            Then::HostYield(values) => self.wait(values).map(Next::Step),
+            Then::HostCall(call) => self.host_call(call).map(Next::Step),
             Then::Abandoned => self.abandoned(),
         }
     }
@@ -1225,17 +1275,15 @@ impl<'a, 'gc> Outer<'a, 'gc> {
 
     /// Applies `procedure` to `args`. For a closure, establishes a new bottom frame; for a continuation,
     /// unwinds and rewinds intervening winders before resuming with the provided arguments.
-    fn apply(&mut self, procedure: Value<'gc>, args: Passed<'gc>) -> Step<'gc> {
+    fn apply(&mut self, procedure: Value<'gc>, args: Passed<'gc>) -> Result<Next<'gc>, Fault> {
         if let Some(continuation) = procedure.downcast::<Continuation>(self.mc()) {
-            let then = self.go_to(continuation, args)?;
-            return self.then(then);
+            return self.go_to(continuation, args).map(Next::Then);
         }
         if let Some(callee) = procedure.downcast::<KeywordProcedure>(self.mc()) {
-            let then = KeywordCalls(self.mc()).positional(callee, args)?;
-            return self.then(then);
+            return KeywordCalls(self.mc()).positional(callee, args).map(Next::Then);
         }
         self.start(procedure, args)?;
-        Ok(None)
+        Ok(Next::Step(None))
     }
 
     /// Slices and saves active stack frames below the current call or request into the continuation
@@ -1316,6 +1364,14 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     /// native continuation frames. If no continuation frames remain, completes the task (returning to the
     /// resumer for coroutines).
     pub(crate) fn resume(&mut self) -> Step<'gc> {
+        let next = self.returning()?;
+        self.go(next)
+    }
+
+    /// Does the work of [`Outer::resume`] up to the first record on the chain that asks for another action, and returns that
+    /// action.
+    #[inline]
+    fn returning(&mut self) -> Result<Next<'gc>, Fault> {
         let mc = self.mc();
         loop {
             let task = self.task();
@@ -1324,7 +1380,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             if park != 0 {
                 task.set_park_base(mc, 0);
                 (self.regs.fp, self.regs.pc) = (task.park_fp(mc) as usize, task.park_pc(mc) as usize);
-                return Ok(None);
+                return Ok(Next::Step(None));
             }
             if let Some(native) = task.chain(mc).downcast::<Native>(mc) {
                 task.set_chain(mc, native.next(mc));
@@ -1332,19 +1388,19 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 match self.native(native)? {
                     Then::Return(value) => self.regs.acc = value,
                     Then::ReturnValues(list) => self.regs.set_values(mc, list),
-                    then => return self.then(then),
+                    then => return Ok(Next::Then(then)),
                 }
                 continue;
             }
             if let Some(Resume { fp, pc }) = self.segments.underflow()? {
                 (self.regs.fp, self.regs.pc) = (fp, pc);
-                return Ok(None);
+                return Ok(Next::Step(None));
             }
             let task = self.task();
             if Delimited(mc).pop(task)? {
                 continue;
             }
-            let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else { return Ok(Some(Outcome::Done(self.regs.first(mc)))) };
+            let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else { return Ok(Next::Step(Some(Outcome::Done(self.regs.first(mc))))) };
             self.end(task, coroutine::DEAD, to)?;
         }
     }
@@ -1390,6 +1446,9 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         };
         self.segments.frame(fp)?.set(CLOSURE, procedure);
         let link = Link { tail: std::mem::take(&mut self.tailed), ..Link::BOTTOM };
+        // The frames above the base are kept already or dropped, as after an abort. If the call fails, the fault must not put
+        // them back on the chain, so the frame pointer leaves them first.
+        self.regs.fp = fp;
         self.enter(fp, argc, args.rest, link)
     }
 

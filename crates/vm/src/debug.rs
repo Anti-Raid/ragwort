@@ -47,6 +47,7 @@ use crate::passed::Passed;
 use crate::report::{self, Entry, Reports};
 use crate::segments::Chains;
 use crate::{ExpectedArity, Fault};
+use crate::equal::STEP_WORK;
 use crate::coroutine::Coroutine;
 use crate::prompts::Delimited;
 
@@ -138,6 +139,7 @@ impl<'gc> Walk<'gc> {
         }
         for caller in Linkage(mc).callers(slots, task.base(mc) as usize, fp, link) {
             let Caller { at, pc, link } = caller?;
+            mc.spend_work(STEP_WORK)?;
             if !self.frame(mc, slots.get(at), pc, link.tail) {
                 return Ok(false);
             }
@@ -148,6 +150,7 @@ impl<'gc> Walk<'gc> {
     /// Walks continuation records in `chain`; returns `true` if more levels are needed.
     fn chained(&mut self, mc: &Mutation<'gc>, chain: Value<'gc>) -> Result<bool, Fault> {
         for record in Chains(mc).records(chain) {
+            mc.spend_work(STEP_WORK)?;
             // A one-shot record whose segment was reclaimed has no remaining frames.
             let Some(segment) = record.segment(mc) else { return Ok(true) };
             let link = Link::of(record.link(mc)).ok_or(Fault::Malformed)?;
@@ -158,6 +161,7 @@ impl<'gc> Walk<'gc> {
             let slots = segment.slots(mc);
             for caller in Linkage(mc).callers(slots, record.start(mc) as usize, record.end(mc) as usize, link) {
                 let Caller { at, pc, link } = caller?;
+                mc.spend_work(STEP_WORK)?;
                 if !self.frame(mc, slots.get(at), pc, link.tail) {
                     return Ok(false);
                 }

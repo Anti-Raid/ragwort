@@ -101,8 +101,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     Source::Call(callee, _) | Source::Bound(callee, _) => simplify::Known::Made { callee: *callee, parts },
                 });
             }
-            let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
-            let rewrite = rule(&mut Simplify::new(self.mc, callee, &known, &mut fuel));
+            let mut fold = Fold::begin(self.mc);
+            let rewrite = rule(&mut Simplify::new(self.mc, callee, &known, &mut fold.fuel));
+            fold.end(self.mc);
             if let Some(rewrite) = rewrite
                 && rewrite.fits(&known)
                 && !Source::remakes(&rewrite, &sources)
@@ -117,11 +118,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             && (traits.is_stable() || Self::fixed(self.mc, &values))
         {
             // Leave faulting or out-of-fuel calls to run at runtime.
-            let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
+            let mut fold = Fold::begin(self.mc);
             let ran = match callee {
-                Callee::Core(intrinsic) => intrinsic.run(self.mc, &values, &mut fuel),
-                Callee::Intrinsic(intrinsic) => intrinsic.run(self.mc, &values, &mut fuel),
+                Callee::Core(intrinsic) => intrinsic.run(self.mc, &values, &mut fold.fuel),
+                Callee::Intrinsic(intrinsic) => intrinsic.run(self.mc, &values, &mut fold.fuel),
             };
+            fold.end(self.mc);
             if let Ok(value) = ran {
                 return Ok(self.quote(value));
             }

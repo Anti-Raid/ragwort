@@ -183,7 +183,8 @@ impl From<OutOfMemory> for LoadError {
 impl From<crate::Error> for LoadError {
     fn from(error: crate::Error) -> Self {
         match error {
-            crate::Error::OutOfMemory => Self::OutOfMemory,
+            // A load has no error for a spent work allowance. It is a limit of the arena too.
+            crate::Error::OutOfMemory | crate::Error::OutOfWork => Self::OutOfMemory,
             // If a string or a number cannot be constructed, no build wrote these bytes.
             crate::Error::Num(_) | crate::Error::Str(_) => Self::Malformed,
         }

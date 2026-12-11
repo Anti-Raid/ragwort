@@ -146,11 +146,54 @@ impl ControlGroup {
             return Ok(fuel.made(mc, Delimited(mc).part_marks(task, operands.get(0), operands.get(1), tag)?));
         }
         let winders = operands.get(0);
-        if winders != Value::NULL && !Pair::of(winders).is_some_and(|cell| cell.head(mc).downcast::<objects::Winder>(mc).is_some()) {
-            return Err(Fault::WrongType);
-        }
+        Self::check_winders(mc, task, winders, fuel)?;
         task.set_winders(mc, winders);
         Ok(Value::VOID)
+    }
+
+    /// Checks that `winders` is a proper list of winders, so that it can replace the winders of `task`. The VM stops the run
+    /// with [`Fault::Malformed`] if it finds anything else there.
+    ///
+    /// The lists that `dynamic-wind` sets need no walk: one more winder on the task's list, or the rest of that list. Any other
+    /// list costs one unit of fuel for each pair that is walked.
+    fn check_winders<'gc>(mc: &Mutation<'gc>, task: Gc<'gc, Task>, winders: Value<'gc>, fuel: &mut Fuel) -> Result<(), Fault> {
+        let current = task.winders(mc);
+        if winders == Value::NULL || winders == current {
+            return Ok(());
+        }
+        if let Some(cell) = Pair::of(winders)
+            && cell.tail(mc) == current
+        {
+            if cell.head(mc).downcast::<objects::Winder>(mc).is_none() {
+                return Err(Fault::WrongType);
+            }
+            return Ok(());
+        }
+        // A tail of the task's list was checked when it was set.
+        let mut rest = current;
+        let mut first = true;
+        while let Some(cell) = Pair::of(rest) {
+            rest = cell.tail(mc);
+            if rest == winders {
+                return Ok(());
+            }
+            if !first {
+                fuel.spend(1)?;
+            }
+            first = false;
+        }
+        let mut rest = winders;
+        while let Some(cell) = Pair::of(rest) {
+            fuel.spend(1)?;
+            if cell.head(mc).downcast::<objects::Winder>(mc).is_none() {
+                return Err(Fault::WrongType);
+            }
+            rest = cell.tail(mc);
+        }
+        if rest != Value::NULL {
+            return Err(Fault::WrongType);
+        }
+        Ok(())
     }
 
     /// Evaluates a prompt tag, multiple-value, keyword procedure, continuation or coroutine intrinsic on

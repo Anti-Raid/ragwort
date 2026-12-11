@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use ragwort_types::gc::Arena;
 use ragwort_types::string::{self as text, ExternalText, Strings};
 
-use crate::{RagwortString, TextBuffer};
+use crate::{Error, RagwortString, TextBuffer};
 
 #[test]
 fn text_is_borrowed_or_copied() {
@@ -86,3 +86,25 @@ fn a_rope_is_read_in_pieces() {
         assert_eq!(RagwortString::known(mc, short.value()).unwrap().pieces(mc).unwrap().collect::<Vec<_>>(), vec![Cow::Borrowed("tail")]);
     });
 }
+
+/// Flattening a rope is work of the run. With too little fuel left it fails as out of fuel, not as out of memory, and the rope
+/// stays a rope.
+#[test]
+fn a_flatten_that_the_fuel_cannot_pay_for_is_out_of_fuel() {
+    let arena = Arena::new(1 << 22, 0);
+    arena.mutate(|mc| {
+        let strings = Strings::new(mc);
+        let mut buffer = TextBuffer::new();
+        let words = "ab".repeat(1000);
+        let long = strings.external(ExternalText::new(words.clone())).unwrap();
+        let tail = text::from_str(&strings, "abcdefgh").unwrap();
+        let rope = RagwortString::known(mc, text::concat(&strings, long, tail).unwrap().value()).unwrap();
+        let outer = mc.begin_work(100);
+        assert_eq!(rope.text(mc, &mut buffer).err(), Some(Error::OutOfFuel));
+        assert_eq!(rope.flatten(mc).err(), Some(Error::OutOfFuel));
+        let _ = mc.end_work(outer);
+        assert!(rope.is_rope(mc).unwrap());
+        assert_eq!(rope.text(mc, &mut buffer).unwrap(), format!("{words}abcdefgh"));
+    });
+}
+

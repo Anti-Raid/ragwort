@@ -8,7 +8,7 @@ use ragwort_types::vector::Vectors;
 use ragwort_vm_core::HostContext;
 
 use crate::op::Fuel;
-use crate::{Fault, equal};
+use crate::Fault;
 
 use super::{CoreIntrinsic, Operands, Argument};
 
@@ -27,7 +27,7 @@ impl TablesOps for CoreIntrinsic {
                 if count % 2 != 0 {
                     return Err(Fault::Arity);
                 }
-                fuel.spend(count as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, count as u64)?;
                 // A table whose first key is a symbol is likely a record, so it starts with a shape, which it keeps while its keys are symbols. Any other table gets room for its entries as a map.
                 let tables = Tables::new(mc);
                 let table = if count > 0 && Symbol::of(operands.get(0)).is_some() {
@@ -52,7 +52,7 @@ impl TablesOps for CoreIntrinsic {
                 if shape.len(mc) != count - 1 {
                     return Err(Fault::Arity);
                 }
-                fuel.spend(count as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, count as u64)?;
                 let table = Tables::new(mc).shaped(shape, (1..count).map(|position| Some(operands.get(position))))?;
                 fuel.made(mc, table.value(mc))
             }
@@ -103,10 +103,10 @@ impl TablesGroup {
     pub(super) fn charge<'gc>(mc: &Mutation<'gc>, table: Table<'gc>, key: Value<'gc>, fuel: &mut Fuel) -> Result<(), Fault> {
         let strings = Strings::new(mc);
         if let Some(text) = strings.string(key) {
-            fuel.spend(string::len(&strings, text) as u64 / equal::PER_FUEL)?;
+            fuel.spend_work(mc, string::len(&strings, text) as u64)?;
         }
         if table.is_stale(mc) {
-            fuel.spend(table.len(mc) as u64 / equal::PER_FUEL)?;
+            fuel.spend_work(mc, table.len(mc) as u64)?;
         }
         Ok(())
     }
@@ -169,7 +169,7 @@ impl TablesGroup {
             }
             TablesGroup::TableToVector => {
                 let table = TablesGroup::table_of(operands.get(0))?;
-                fuel.spend(table.len(mc) as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, table.len(mc) as u64)?;
                 let entries = table.entries(mc)?;
                 // The host of an external table can list fewer entries than the table's length, so the listed entries are counted.
                 let count = if table.is_external() {
@@ -187,13 +187,13 @@ impl TablesGroup {
             }
             TablesGroup::TableCopy => {
                 let table = TablesGroup::table_of(operands.get(0))?;
-                fuel.spend(table.len(mc) as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, table.len(mc) as u64)?;
                 // A table with a shape is copied without a look at its keys. Any other copy hashes every key, and hashing a string key reads all its characters.
                 if table.is_external() || table.shape(mc).is_none() {
                     let strings = Strings::new(mc);
                     for (key, _) in table.entries(mc)? {
                         if let Some(text) = strings.string(key) {
-                            fuel.spend(string::len(&strings, text) as u64 / equal::PER_FUEL)?;
+                            fuel.spend_work(mc, string::len(&strings, text) as u64)?;
                         }
                     }
                 }

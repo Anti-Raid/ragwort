@@ -897,7 +897,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         self.enter(callee, end, closure, Call { base, argc: 0, rest: Value::NULL }, bottom)
     }
 
-    /// Inner-loop fast path for `(abort tag value ...)` via [`prompts::Delimited::try_abort`]: calls the
+    /// Inner-loop fast path for `(abort tag value ...)` via [`prompts::Delimited::abortable`]: calls the
     /// prompt's closure handler at the stack base when no winders run. Exits to the outer loop
     /// otherwise.
     #[inline(never)]
@@ -907,11 +907,17 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if task.park_base(mc) != 0 {
             return Err(exit);
         }
-        let Some(handler) = Delimited(mc).try_abort(task, frame.get(base))? else { return Err(exit) };
+        let Some(found) = Delimited(mc).abortable(task, frame.get(base))? else { return Err(exit) };
+        let (handler, argc) = (found.handler, args - 1);
+        // The abort drops this frame and its callers. A fault after it would be raised in a frame that is gone, so a handler
+        // that refuses the values is left to the outer loop.
+        if !self.takes(handler, argc, Value::NULL) {
+            return Err(exit);
+        }
+        Delimited(mc).abort_to(task, &found);
         let at = self.stack.base();
         let callee = self.frames.frame(at).ok_or(Fault::Malformed)?;
         // The callee's registers are at or below the values. So each value is read before a write can reach it.
-        let argc = args - 1;
         for index in 0..argc {
             callee.set(ARGS + index, frame.get(base + 1 + index));
         }
@@ -1300,7 +1306,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// Spends the fuel for rebuilding the index of `table`, if the next access will rebuild it. See `Table::is_stale`.
     fn charge_rebuild(&mut self, table: Table<'gc>) -> Result<(), Fault> {
         if table.is_stale(self.cx.mc) {
-            self.cx.fuel.spend(table.len(self.cx.mc) as u64 / crate::equal::PER_FUEL)?;
+            self.cx.fuel.spend_work(self.cx.mc, table.len(self.cx.mc) as u64)?;
         }
         Ok(())
     }

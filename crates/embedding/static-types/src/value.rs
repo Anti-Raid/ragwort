@@ -18,6 +18,18 @@ pub enum Error {
     OutOfMemory,
     /// The handle is of an object of another arena.
     Foreign,
+    /// The fuel of the run cannot pay for the work, such as flattening a long rope.
+    OutOfFuel,
+}
+
+impl Error {
+    /// Converts the error of an operation that fails only for lack of memory or of fuel.
+    pub(crate) fn of(error: gc::Error) -> Self {
+        match error {
+            gc::Error::OutOfWork => Self::OutOfFuel,
+            _ => Self::OutOfMemory,
+        }
+    }
 }
 
 impl From<OutOfMemory> for Error {
@@ -37,6 +49,7 @@ impl fmt::Display for Error {
         match self {
             Self::OutOfMemory => formatter.write_str("out of memory"),
             Self::Foreign => formatter.write_str("the value belongs to another arena"),
+            Self::OutOfFuel => formatter.write_str("out of fuel"),
         }
     }
 }
@@ -186,7 +199,7 @@ impl Value {
             Self::Integer(integer) => match gc::Value::fixnum(*integer) {
                 Some(value) => value,
                 // The only failure of making an integer is the lack of memory.
-                None => Ints(&Nums::new(mc)).from_i64(*integer).map_err(|_| Error::OutOfMemory)?.value(),
+                None => Ints(&Nums::new(mc)).from_i64(*integer).map_err(Error::of)?.value(),
             },
             Self::Float(float) => gc::Value::flonum(mc, *float)?,
             Self::Char(character) => gc::Value::char(*character),

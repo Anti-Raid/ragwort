@@ -34,6 +34,7 @@ impl From<ragwort_static_types::Error> for Error {
         match error {
             ragwort_static_types::Error::OutOfMemory => Self::OutOfMemory,
             ragwort_static_types::Error::Foreign => Self::Foreign,
+            ragwort_static_types::Error::OutOfFuel => Self::OutOfFuel,
         }
     }
 }

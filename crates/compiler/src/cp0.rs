@@ -25,7 +25,7 @@
 
 use crate::hash::{HashMap, HashSet};
 
-use ragwort_types::gc::{Gc, Mutation, Value};
+use ragwort_types::gc::{Allowance, Gc, Mutation, Value};
 use ragwort_types::num::Nums;
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::{Keyword, Symbol};
@@ -33,6 +33,7 @@ use ragwort_types::table::{Shape, Table, Tables};
 use ragwort_vm_core::objects::{StructType, StructTypeFields};
 use ragwort_intrinsics::Run;
 use ragwort_vm_core::{Fuel, CoreIntrinsic, Request, structs};
+use ragwort_vm_core::equal::PER_FUEL;
 use ragwort_vm_core::kind::{Kind, Kinds};
 
 use ragwort_front::ir::SitesMark;
@@ -51,8 +52,34 @@ use ragwort_vm_core::structs::Structs;
 
 /// Maximum fuel (execution step limit) permitted during compile-time constant folding.
 const FOLD_FUEL: u64 = 1 << 16;
+
+/// The fuel and work allowance of one operation that runs at compile time.
+struct Fold {
+    fuel: Fuel,
+    granted: u64,
+    outer: Allowance,
+}
+
+impl Fold {
+    /// Starts a fold with [`FOLD_FUEL`], or with what is left of the compile's own allowance if that is less. A compile that
+    /// used up its allowance gets none, so its remaining folds fail at once and are left for run time.
+    fn begin(mc: &Mutation<'_>) -> Self {
+        let granted = FOLD_FUEL.min(mc.work_left() / PER_FUEL);
+        Self { fuel: Fuel { run: granted, rest: 0 }, granted, outer: mc.begin_work(granted.saturating_mul(PER_FUEL)) }
+    }
+
+    /// Ends the fold and counts its fuel and work against the compile's allowance.
+    fn end(self, mc: &Mutation<'_>) {
+        let work = mc.end_work(self.outer);
+        let fuel = self.granted.saturating_sub(self.fuel.left());
+        // The pass cannot fail. A compile that is over its allowance fails at the next checkpoint between passes.
+        let _ = mc.spend_work(work.saturating_add(fuel.saturating_mul(PER_FUEL)));
+    }
+}
 /// Maximum number of rest-argument elements that may be expanded inline into an explicit `cons` chain.
 const MAX_REST_INLINE: usize = 16;
+/// The most nodes that a check of a whole subtree reads. See `Cp0::flat`.
+const MAX_WALK: usize = 256;
 
 /// The most values that a `take-values` takes. They come back in a row of registers of the caller.
 const MAX_TAKEN: usize = 8;
@@ -1086,7 +1113,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         && self.uses.get(&temp).is_some_and(|uses| uses.total == 2)
                         && !self.assigned.contains(&temp)
                         // The count is of the source. A variable that was bound to `temp` there is `temp` itself by now.
-                        && !self.out.deep(inner_then).any(|id| matches!(self.out[id], Node::Ref(named) if named == temp))
+                        && self.free_of(inner_then, temp)
                         && matches!(self.arms[other], Arm::Raw(expr) if matches!(self.src[expr], Node::Quote(_) | Node::Ref(_))) =>
                 {
                     let Arm::Raw(expr) = self.arms[other] else { unreachable!() };
@@ -2013,8 +2040,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
         }
         // A part whose text is too long to make within the fuel is left for run time.
-        let mut fuel = Fuel { run: FOLD_FUEL, rest: 0 };
-        match CoreIntrinsic::StringInterpolate.run(self.mc, &values, &mut fuel) {
+        let mut fold = Fold::begin(self.mc);
+        let ran = CoreIntrinsic::StringInterpolate.run(self.mc, &values, &mut fold.fuel);
+        fold.end(self.mc);
+        match ran {
             Ok(joined) => {
                 let joined = self.quote(joined);
                 kept.push(joined);

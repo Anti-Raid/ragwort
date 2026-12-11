@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::fmt;
 
 use ragwort_types::{Error, Wire, named};
-use ragwort_types::gc::{Frame, Gc, Mutation, OutOfMemory, Slots, Value};
+use ragwort_types::gc::{Frame, Gc, Mutation, OutOfMemory, OutOfWork, Slots, Value};
 use ragwort_types::constant::Constants;
 use ragwort_types::num::NumError;
 use ragwort_types::string::StrError;
@@ -553,10 +553,20 @@ impl Fuel {
         self.left().saturating_mul(crate::equal::PER_FUEL)
     }
 
-    /// Deducts the fuel for writing `bytes` bytes of text.
+    /// Charges `work` units of work: a unit of fuel for each [`PER_FUEL`](crate::equal::PER_FUEL) units. What is left over
+    /// counts against the work allowance, so that many small operations between two calls add up. See
+    /// [`Mutation::spend_work`].
     #[inline]
-    pub fn spend_bytes(&mut self, bytes: usize) -> Result<(), Fault> {
-        self.spend(bytes as u64 / crate::equal::PER_FUEL)
+    pub fn spend_work(&mut self, mc: &Mutation<'_>, work: u64) -> Result<(), Fault> {
+        self.spend(work / crate::equal::PER_FUEL)?;
+        mc.spend_work(work % crate::equal::PER_FUEL)?;
+        Ok(())
+    }
+
+    /// Charges for writing `bytes` bytes of text.
+    #[inline]
+    pub fn spend_bytes(&mut self, mc: &Mutation<'_>, bytes: usize) -> Result<(), Fault> {
+        self.spend_work(mc, bytes as u64)
     }
 
     /// Deducts `units` of fuel, consuming from `run` first and then `rest`. Returns [`Fault::OutOfFuel`] if the total remaining fuel is insufficient.
@@ -877,6 +887,13 @@ impl Fault {
     }
 }
 
+impl From<OutOfWork> for Fault {
+    #[inline]
+    fn from(_: OutOfWork) -> Self {
+        Self::OutOfFuel
+    }
+}
+
 impl From<OutOfMemory> for Fault {
     #[inline]
     fn from(_: OutOfMemory) -> Self {
@@ -914,6 +931,7 @@ impl From<Error> for Fault {
     fn from(error: Error) -> Self {
         match error {
             Error::OutOfMemory => Self::OutOfMemory,
+            Error::OutOfWork => Self::OutOfFuel,
             Error::Num(error) => Self::Num(error),
             Error::Str(error) => Self::Str(error),
         }

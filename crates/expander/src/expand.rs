@@ -45,6 +45,9 @@ pub trait Host<'a, 'gc: 'a>: DerefMut<Target = Engine<'a, 'gc, Self::Keyword>> +
     fn assign(&mut self, id: Stx, value: Stx) -> Result<Ex<'a, 'gc, Self>, ExpandError>;
 }
 
+/// The units of work that expanding one expression counts as. See [`Mutation::spend_work`](ragwort_types::gc::Mutation::spend_work).
+const EXPAND_WORK: u64 = 8192;
+
 /// The operations of the engine that expand expressions. Every [`Host`] has them.
 pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
     /// Expands the expression `stx` to a core form. The step driver keeps the pending continuations on a heap-allocated
@@ -57,7 +60,13 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
     /// the expression being expanded.
     fn step(&mut self, call: Call<'a, 'gc, Self>) -> Result<Ex<'a, 'gc, Self>, ExpandError> {
         match call {
-            Call::Expr(stx) => self.expand(stx).map_err(|error| self.placed(error, stx)),
+            Call::Expr(stx) => {
+                // Each expression that is expanded counts as work, so the limit of a load bounds what its macros produce.
+                if self.mc.spend_work(EXPAND_WORK).is_err() {
+                    return Err(self.placed(ragwort_types::Error::OutOfWork.into(), stx));
+                }
+                self.expand(stx).map_err(|error| self.placed(error, stx))
+            }
             Call::Run(run) => run(self),
         }
     }

@@ -47,6 +47,16 @@ impl Arena {
         let bytes = 0;
         bytes
     }
+
+    /// Returns the number of bytes of the arena that are in use. Unlike [`Arena::allocated`], it leaves out the free room of the
+    /// newest chunk. Without the `bumpalo` feature, this is always 0.
+    pub fn used(&self) -> usize {
+        #[cfg(feature = "bumpalo")]
+        let bytes = self.bump.allocated_bytes().saturating_sub(self.bump.chunk_capacity());
+        #[cfg(not(feature = "bumpalo"))]
+        let bytes = 0;
+        bytes
+    }
 }
 
 impl fmt::Debug for Arena {

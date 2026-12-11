@@ -52,15 +52,48 @@ views! {
     Number,
 }
 
+/// The units of work that one digit operation counts as. See [`Mutation::spend_work`].
+///
+/// A digit operation takes about as long as copying 16 bytes of text, which is one unit each.
+pub const DIGIT_WORK: u64 = 16;
+
 /// The arena as a [`Host`] for `ragwort-num`.
 #[derive(Clone, Copy)]
 pub struct Nums<'a, 'gc> {
     mc: &'a Mutation<'gc>,
 }
 
+impl<'gc> Nums<'_, 'gc> {
+    /// Returns the number of digits in the bignums of `number`. A comparison or a hash of `number` reads at most that many.
+    pub fn digits(&self, number: Number<'gc>) -> u64 {
+        match Numbers::of(number.0) {
+            Some(Numbers::Big(big)) => big.digits(self.mc),
+            Some(Numbers::Ratio(ratio)) => self.digits(Number(ratio.num(self.mc))) + self.digits(Number(ratio.den(self.mc))),
+            Some(Numbers::Complex(complex)) => self.digits(Number(complex.re(self.mc))) + self.digits(Number(complex.im(self.mc))),
+            None => 0,
+        }
+    }
+
+    /// Counts the work of hashing `number`, which reads every digit.
+    #[inline]
+    pub fn charge_hash(&self, number: Number<'gc>) -> Result<(), Error> {
+        self.charge(self.digits(number))
+    }
+
+    /// Counts the work of comparing `left` with `right`, which reads the digits of the shorter one.
+    #[inline]
+    pub fn charge_compare(&self, left: Number<'gc>, right: Number<'gc>) -> Result<(), Error> {
+        self.charge(self.digits(left).min(self.digits(right)))
+    }
+}
+
 impl<'a, 'gc> Nums<'a, 'gc> {
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
         Self { mc }
+    }
+
+    pub fn mutation(&self) -> &'a Mutation<'gc> {
+        self.mc
     }
 
     #[inline]
@@ -192,6 +225,11 @@ impl<'gc> Host for Nums<'_, 'gc> {
 
     fn scratch(&self, digits: usize) -> Result<(), Error> {
         Ok(self.mc.ensure(digits.saturating_mul(size_of::<u64>()))?)
+    }
+
+    #[inline]
+    fn charge(&self, work: u64) -> Result<(), Error> {
+        Ok(self.mc.spend_work(work.saturating_mul(DIGIT_WORK))?)
     }
 
     #[inline]

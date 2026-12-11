@@ -364,6 +364,17 @@ type Brand<'gc> = PhantomData<Cell<&'gc ()>>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OutOfMemory;
 
+/// The work allowance is spent. See [`Mutation::spend_work`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OutOfWork;
+
+/// The work allowance that [`Mutation::begin_work`] replaced. [`Mutation::end_work`] takes it back.
+#[must_use]
+pub struct Allowance {
+    spent: u64,
+    limit: u64,
+}
+
 /// Failure reason returned by [`Arena::step`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StepError {
@@ -378,8 +389,16 @@ pub enum StepError {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
     OutOfMemory,
+    /// The work allowance is spent. The VM reports it as running out of fuel.
+    OutOfWork,
     Num(ragwort_num::NumError),
     Str(ragwort_string::StrError),
+}
+
+impl From<OutOfWork> for Error {
+    fn from(_: OutOfWork) -> Self {
+        Self::OutOfWork
+    }
 }
 
 impl From<OutOfMemory> for Error {
@@ -1738,6 +1757,9 @@ struct Meta {
     step_start: Cell<usize>,
     /// Unaccounted collector work bytes for VM fuel (see [`Mutation::take_collector_work`]).
     unpaid: Cell<usize>,
+    /// The work done under the current allowance, and the allowance. See [`Mutation::spend_work`].
+    work_spent: Cell<u64>,
+    work_limit: Cell<u64>,
     collections: Cell<u64>,
     minors: Cell<u64>,
     /// Count of evacuating collections (invalidates identity-hashed tables).
@@ -1957,6 +1979,8 @@ impl Arena {
             depth: Cell::new(0),
             step_start: Cell::new(0),
             unpaid: Cell::new(0),
+            work_spent: Cell::new(0),
+            work_limit: Cell::new(u64::MAX),
             collections: Cell::new(0),
             minors: Cell::new(0),
             evacuations: Cell::new(0),
@@ -2483,9 +2507,50 @@ impl<'gc> Mutation<'gc> {
         units
     }
 
+    /// Counts `work` units of work against the allowance: about one unit for each byte of text or digit of a number that an
+    /// operation handles. Fails once the allowance is spent, so that no single operation runs long on untrusted data.
+    ///
+    /// There is no allowance until [`Mutation::begin_work`] sets one.
+    #[inline]
+    pub fn spend_work(&self, work: u64) -> Result<(), OutOfWork> {
+        let meta = self.heap.m;
+        let spent = meta.work_spent.get().saturating_add(work);
+        if spent > meta.work_limit.get() {
+            meta.work_spent.set(meta.work_limit.get());
+            return Err(OutOfWork);
+        }
+        meta.work_spent.set(spent);
+        Ok(())
+    }
+
+    /// Returns the units of work that are left of the allowance.
+    pub fn work_left(&self) -> u64 {
+        let meta = self.heap.m;
+        meta.work_limit.get().saturating_sub(meta.work_spent.get())
+    }
+
+    /// Starts an allowance of `limit` units of work. Returns the allowance it replaces, for [`Mutation::end_work`].
+    pub fn begin_work(&self, limit: u64) -> Allowance {
+        let meta = self.heap.m;
+        Allowance { spent: meta.work_spent.replace(0), limit: meta.work_limit.replace(limit) }
+    }
+
+    /// Ends the allowance that [`Mutation::begin_work`] started and puts `outer` back. Returns the work done under it.
+    pub fn end_work(&self, outer: Allowance) -> u64 {
+        let meta = self.heap.m;
+        meta.work_limit.set(outer.limit);
+        meta.work_spent.replace(outer.spent)
+    }
+
     /// Returns an empty [`Charge`] against the budget, for memory kept outside the arena.
     pub fn charge(&self) -> Charge<'gc> {
         Charge::new(self)
+    }
+
+    /// Returns whether `bytes` more bytes fit in the budget. Unlike [`Mutation::ensure`], a `false` does not fail the step. It
+    /// is for memory outside the arena that is freed again within the step, such as a compiler's tables.
+    pub fn fits(&self, bytes: usize) -> bool {
+        self.heap.m.budget.fits(bytes)
     }
 
     /// Checks whether `bytes` fit in the budget without charging them.

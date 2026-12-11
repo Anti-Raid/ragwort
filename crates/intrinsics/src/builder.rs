@@ -18,7 +18,7 @@ use ragwort_vm_core::HostContext;
 
 use crate::objects::{StringBuffer, StringBufferFields, StringBuilder, StringBuilderFields};
 use crate::op::Fuel;
-use crate::{Fault, equal};
+use crate::Fault;
 
 use super::{CoreIntrinsic, Operands, Argument};
 
@@ -73,7 +73,7 @@ impl BuilderGroup {
 
     /// Returns the string of the first `length` bytes of `builder`, which are `chars` characters.
     fn finished<'gc>(mc: &Mutation<'gc>, builder: Gc<'gc, StringBuilder>, length: usize, chars: usize, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        fuel.spend(length as u64 / equal::PER_FUEL)?;
+        fuel.spend_work(mc, length as u64)?;
         let units = Units::Packed(Packed::new(builder.items(mc).words(), length));
         Ok(Strings::new(mc).flat(length, chars, |mut out| out.copy_from(units))?.value())
     }
@@ -130,7 +130,7 @@ impl BuilderGroup {
     /// Returns a new builder with room for at least `end` bytes, which holds the first `length` bytes of `builder`.
     fn grown<'gc>(mc: &Mutation<'gc>, builder: Gc<'gc, StringBuilder>, length: usize, end: usize, fuel: &mut Fuel) -> Result<Gc<'gc, StringBuilder>, Fault> {
         let room = end.max(2 * 8 * builder.items(mc).len()).min(FLAT_MAX);
-        fuel.spend(length as u64 / equal::PER_FUEL)?;
+        fuel.spend_work(mc, length as u64)?;
         let fresh = StringBuilder::new(mc, 0, room.div_ceil(8), 0)?;
         let (from, to) = (builder.items(mc).words(), fresh.items(mc).words());
         for (source, target) in from.iter().zip(to).take(length.div_ceil(8)) {

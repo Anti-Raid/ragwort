@@ -105,6 +105,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::EmptyHole => "empty {} in interpolated string",
             ErrorKind::UnclosedHole => "expected } after the datum in interpolated string",
             ErrorKind::Arena(Error::OutOfMemory) => "out of memory",
+            ErrorKind::Arena(Error::OutOfWork) => "out of fuel",
             ErrorKind::Arena(_) => "failed to allocate value in arena",
         })
     }

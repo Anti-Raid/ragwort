@@ -164,6 +164,7 @@ impl Backend for Compiler {
     ) -> Result<Compiled<'gc>, CompileError> {
         let arena = Arena::new();
         let (mut l5, mut snapshots) = self.lower_to_l5(mc, &arena, form, names, unit)?;
+        Self::admit_bytes(mc, arena.used(), arena.used())?;
         // Neither pass changes the jumps of a function, so they share its flow.
         let passes = self.options.passes;
         if passes.intersects(Passes::MERGE | Passes::LICM) {
@@ -191,7 +192,36 @@ impl Backend for Compiler {
     }
 }
 
+/// The units of work that one entry of a table costs the passes that read it. See [`Mutation::spend_work`].
+const ENTRY_WORK: u64 = 2048;
+/// The units of work that one byte of the back end's data costs.
+const BYTE_WORK: u64 = 16;
+
 impl Compiler {
+    /// Applies the limits of a compile to a table of `sizes` that takes `bytes`, before the next passes read it. The passes
+    /// themselves cannot fail, so the limits are applied between them.
+    ///
+    /// The next pass builds a table of about the same size while this one is alive, so twice the bytes must fit in what is
+    /// left of the arena's budget.
+    fn admit(mc: &Mutation<'_>, bytes: usize, sizes: ragwort_front::ir::Sizes) -> Result<(), CompileError> {
+        if !mc.fits(bytes.saturating_mul(2)) {
+            return Err(CompileError::TooLarge);
+        }
+        let entries = sizes.nodes.saturating_add(sizes.functions);
+        mc.spend_work((entries as u64).saturating_mul(ENTRY_WORK))?;
+        Ok(())
+    }
+
+    /// Applies the limits of a compile to the back end's data: `held` bytes in all, of which `new` bytes were not counted as
+    /// work before. See [`Compiler::admit`].
+    pub(crate) fn admit_bytes(mc: &Mutation<'_>, held: usize, new: usize) -> Result<(), CompileError> {
+        if !mc.fits(held) {
+            return Err(CompileError::TooLarge);
+        }
+        mc.spend_work((new as u64).saturating_mul(BYTE_WORK))?;
+        Ok(())
+    }
+
     /// Checks the code of every function that a compile made. A problem is a bug of the compiler. See `ragwort_bytecode_verify`.
     #[cfg(any(test, feature = "verify"))]
     fn verified<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, ragwort_vm_core::objects::Bytecode>], unit: Option<&module::Unit<'_, 'gc>>) -> Result<(), CompileError> {
@@ -230,6 +260,7 @@ impl Compiler {
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
         let Lowered { tree, root, supply, mut imports } = form;
+        Self::admit(mc, tree.bytes(), tree.sizes())?;
         // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
         ir::l1::scope_sized(tree.sizes(), |mut l1| {
             let root = l1.copy(&tree, root)?;
@@ -240,6 +271,7 @@ impl Compiler {
                 drop(l1);
                 #[cfg(debug_assertions)]
                 src.check(root);
+                Self::admit(mc, src.bytes(), src.sizes())?;
                 if !self.options.passes.contains(Passes::CP0) {
                     return self.after_cp0(mc, arena, src, root, supply, names, unit);
                 }
@@ -265,6 +297,7 @@ impl Compiler {
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
         let passes = self.options.passes;
+        Self::admit(mc, l2.bytes(), l2.sizes())?;
         if passes.contains(Passes::ESCAPES) {
             l2.convert_escapes(root, &mut supply);
         }
@@ -289,11 +322,13 @@ impl Compiler {
                 }
             }
         }
+        Self::admit(mc, l2.bytes(), l2.sizes())?;
         ir::l3::scope_sized(l2.sizes(), move |mut l3| {
             let (root, assigned) = l3.lower(&l2, root);
             drop(l2);
             #[cfg(debug_assertions)]
             l3.check(root);
+            Self::admit(mc, l3.bytes(), l3.sizes())?;
             if passes.contains(Passes::CONTIFY) {
                 l3.contify(root);
                 #[cfg(debug_assertions)]
@@ -302,9 +337,11 @@ impl Compiler {
             l3.box_assigned(root, &assigned, &mut supply);
             #[cfg(debug_assertions)]
             l3.check(root);
+            Self::admit(mc, l3.bytes(), l3.sizes())?;
             ir::l4::scope_sized(l3.sizes(), move |mut l4| {
                 let root = l4.closure_convert(&l3, root);
                 drop(l3);
+                Self::admit(mc, l4.bytes(), l4.sizes())?;
                 if passes.contains(Passes::CASES) {
                     l4.find_cases(mc, root);
                 }

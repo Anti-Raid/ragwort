@@ -3809,6 +3809,53 @@ fn winders_run_on_the_way_in_and_out() {
     assert_eq!(wind(log, guarded), "(g (in out (caught x)))");
 }
 
+/// An abort drops the frames above its prompt before it calls the handler. If the handler refuses the values, the error is raised
+/// in the prompt's continuation: a guard in the dropped frames does not catch it, and they are not gone back to.
+#[test]
+fn a_failed_abort_handler_does_not_bring_back_the_aborted_frames() {
+    let aborting = "(define tag (make-continuation-prompt-tag))
+                    (define (g) (abort-current-continuation tag 1 2))
+                    (define (m) (guard (e (#t 'inner)) (car (list (g)))))
+                    (define (winding) (guard (e (#t 'inner)) (dynamic-wind (lambda () 1) (lambda () (car (list (g)))) (lambda () 2))))";
+    for body in ["m", "winding"] {
+        let refused = format!("{aborting} (guard (e (#t 'outer)) (call-with-continuation-prompt (lambda () (cons 0 ({body}))) tag (lambda (x) x)))");
+        assert_eq!(eval(&refused), "outer", "{body}");
+        let taken = format!("{aborting} (call-with-continuation-prompt (lambda () (cons 0 ({body}))) tag (lambda (x . more) (list x more)))");
+        assert_eq!(eval(&taken), "(1 (2))", "{body}");
+    }
+    // With no prompt for the default tag, the first value is called. It is not a procedure, and nothing is left to catch that.
+    let unprompted = "(define f #f) (set! f (lambda () (abort-current-continuation (default-continuation-prompt-tag) 1)))
+                      (guard (e (#t 'caught)) (car (list (f))))";
+    assert_eq!(eval_in(&mut arena(), unprompted), Ok(Err(Fault::NotProcedure)));
+}
+
+/// A raise that nothing catches ends every nested coroutine in turn. So does the cleanup of a run that was stopped. Neither
+/// uses the host's stack for each coroutine, which would overflow it.
+#[test]
+fn nested_coroutines_end_without_host_recursion() {
+    let nest = "(define (nest n last) (if (= n 0) (last) (co/resume (make-coroutine (lambda () (nest (- n 1) last))))))";
+    assert_eq!(eval(&format!("{nest} (guard (e (#t e)) (nest 6000 (lambda () (raise 'deep))))")), "deep");
+    arena().mutate(|mc| {
+        let thunks = load_text(mc, &format!("{nest} (define (spin) (spin)) (nest 6000 spin)")).unwrap();
+        let (&last, before) = thunks.split_last().unwrap();
+        for &thunk in before {
+            run(mc, thunk).unwrap();
+        }
+        let mut machine = Machine::new(mc, MIN_SEGMENT, last, &[]).unwrap();
+        machine.set_fuel(1_000_000);
+        let mut outcome = machine.run(mc);
+        while outcome == Ok(Outcome::Paused) {
+            outcome = machine.run(mc);
+        }
+        assert_eq!(outcome, Err(Fault::OutOfFuel));
+        let mut cleaned = machine.unwind(mc, 1_000_000);
+        while cleaned == Ok(Outcome::Paused) {
+            cleaned = machine.run(mc);
+        }
+        assert!(matches!(cleaned, Ok(Outcome::Raised(_))), "{cleaned:?}");
+    });
+}
+
 #[test]
 fn errors_no_handler_takes_run_the_afters_first() {
     let mut arena = arena();
@@ -4624,6 +4671,118 @@ fn weak_references_do_not_keep_their_value_alive() {
     let after = "(list (weak/upgrade held) (weak/upgrade lost) (weak/upgrade number) (eq? (weak/upgrade procedure) car))";
     assert_eq!(eval_in(&mut arena, after).unwrap(), Ok("(#(1 1) #nil 5 #t)".to_string()));
     assert_eq!(eval_in(&mut arena, "(weak/upgrade 5)").unwrap(), Err(Fault::WrongType));
+    // The call can fail, so a guard around it catches the error even if the result is not used.
+    assert_eq!(eval_in(&mut arena, "(guard (e (#t 'caught)) (weak/upgrade 5) 'missed)").unwrap(), Ok("caught".to_string()));
+}
+
+/// Runs the forms of `text` and returns how the last one ended. Only the last form is limited to `fuel` units.
+fn last_with_fuel(text: &str, fuel: u64) -> Result<String, Fault> {
+    arena_of(1 << 26).mutate(|mc| {
+        let thunks = load_text(mc, text).unwrap();
+        let (&last, before) = thunks.split_last().unwrap();
+        for &thunk in before {
+            run(mc, thunk).unwrap();
+        }
+        let mut machine = Machine::new(mc, MIN_SEGMENT, last, &[]).unwrap();
+        machine.set_fuel(fuel);
+        loop {
+            match machine.run(mc) {
+                Ok(Outcome::Paused) => {}
+                Ok(Outcome::Done(value)) => return Ok(show(mc, value)),
+                Ok(other) => panic!("{text}: {other:?}"),
+                Err(fault) => return Err(fault),
+            }
+        }
+    })
+}
+
+/// An operation whose time grows with its operands costs fuel for it, so a script with little fuel cannot run long: arithmetic,
+/// comparison, hashing and printing of bignums, text that is hashed or indexed by character, and walks over a task's prompts and
+/// frames.
+#[test]
+fn long_operations_stop_for_fuel() {
+    let big = "(define x (- (arithmetic-shift 1 4000000) 1)) (define y (- (arithmetic-shift 1 4000000) 1)) (define z (- (arithmetic-shift 1 8000000) 3))
+               (define (spin k thunk) (if (= k 0) 0 (begin (thunk) (spin (- k 1) thunk))))";
+    for last in ["(* x x)", "(quotient z x)", "(remainder z x)", "(/ z x)", "(gcd z x)", "(number->string x)", "(string-length #~\"{x}\")"] {
+        assert_eq!(last_with_fuel(&format!("{big} {last}"), 10_000), Err(Fault::OutOfFuel), "{last}");
+    }
+    let loops = ["(eqv? x y)", "(= x y)", "(< x y)", "(memv x (list z y))", "(equal? (list x) (list y))", "(table-ref (let ((t (make-table))) (table-set! t x 1) t) y 0)"];
+    for body in loops {
+        assert_eq!(last_with_fuel(&format!("{big} (spin 20000 (lambda () {body}))"), 200_000), Err(Fault::OutOfFuel), "{body}");
+    }
+    // The same operations on small numbers cost no more than the calls around them.
+    let small = "(define x 5) (define y 5) (define (spin k thunk) (if (= k 0) 0 (begin (thunk) (spin (- k 1) thunk)))) (spin 20000 (lambda () (eqv? x y)))";
+    assert_eq!(last_with_fuel(small, 200_000), Ok("0".to_string()));
+    let text = "(define s (make-string 200000 #\\λ)) (define (spin k thunk) (if (= k 0) 0 (begin (thunk) (spin (- k 1) thunk))))";
+    for body in ["(string-ref s 199999)", "(substring s 199998 199999)", "(string-find s \"x\")"] {
+        assert_eq!(last_with_fuel(&format!("{text} (spin 20000 (lambda () {body}))"), 100_000), Err(Fault::OutOfFuel), "{body}");
+    }
+    // A rope is hashed for its first cursor, which reads all of its text.
+    let rope = "(define s (let loop ((s \"\u{e9}\") (i 0)) (if (= i 36) s (loop (string-append s s) (+ i 1))))) (string-cursor-end s)";
+    assert_eq!(last_with_fuel(rope, 10_000), Err(Fault::OutOfFuel));
+    let nested = "(define tag (make-continuation-prompt-tag)) (define missing (make-continuation-prompt-tag))
+                  (define (spin k thunk) (if (= k 0) 0 (begin (thunk) (spin (- k 1) thunk))))
+                  (define (nest n thunk) (if (= n 0) (thunk) (call-with-continuation-prompt (lambda () (nest (- n 1) thunk)) tag (lambda (x) x))))
+                  (define (deep n thunk) (if (= n 0) (thunk) (+ 1 (deep (- n 1) thunk))))";
+    let walks = [
+        "(nest 2000 (lambda () (spin 20000 (lambda () (mark-value 'nokey 0)))))",
+        "(nest 2000 (lambda () (spin 20000 (lambda () (guard (e (#t 1)) (abort-current-continuation missing 1))))))",
+        "(deep 2000 (lambda () (spin 20000 (lambda () (debug/info 100000000 \"l\")))))",
+    ];
+    for last in walks {
+        assert_eq!(last_with_fuel(&format!("{nested} {last}"), 400_000), Err(Fault::OutOfFuel), "{last}");
+    }
+}
+
+/// An escape-only continuation becomes jumps. A loop in a guard's body inside it must then become jumps too, or stay a closure
+/// together with the continuation.
+#[test]
+fn a_loop_in_a_guard_inside_an_escape_compiles() {
+    // The value of the loop leaves the guard from inside the loop's body.
+    assert_eq!(eval("(call/ec (lambda (k) (begin (guard (e (#t 'caught)) (let loop ((left 3)) (if (> left 0) (loop (- left 1)) 'done))) 7)))"), "7");
+    assert_eq!(eval("(call/ec (lambda (k) (guard (e (#t 'caught)) (let loop ((left 3)) (if (> left 0) (loop (- left 1)) 'done)))))"), "done");
+    assert_eq!(eval("(call/ec (lambda (k) (begin (guard (e (#t (k 'caught))) (let loop ((left 3)) (if (> left 0) (loop (- left 1)) (raise 'x)))) 7)))"), "caught");
+    assert_eq!(eval("(call/ec (lambda (k) (begin (guard (e (#t 'caught)) (let loop ((left 3)) (if (> left 0) (loop (- left 1)) (k 'out)))) 7)))"), "out");
+    // A call of the loop with the wrong number of arguments keeps it a closure. The call fails when it runs.
+    assert_eq!(eval("(guard (e (#t 'arity)) (call/ec (lambda (k) (begin (guard (e (#f 0)) (let loop ((left 3)) (if left (loop)))) 0))))"), "arity");
+}
+
+/// A continuation captured up to a prompt keeps its frames when the prompt is aborted and a guard under it then catches an
+/// error. The guard must not reclaim the stack that the continuation's frames are on.
+#[test]
+fn a_captured_continuation_survives_an_abort_and_a_catch() {
+    let setup = "(define saved #f) (define tag (make-continuation-prompt-tag))";
+    let capture = "(car (call-with-composable-continuation (lambda (inner) (set! saved inner) (abort-current-continuation tag 1)) tag))";
+    // The handler refuses the aborted value, so the abort ends in an error that the guard catches.
+    let text = format!("{setup} (define got (guard (e (#t 10)) (call-with-continuation-prompt (lambda () {capture}) tag (lambda () 0)))) (+ got (saved (list 6)))");
+    assert_eq!(eval(&text), "16");
+    // The same with a handler that is a primitive.
+    let text = format!("{setup} (define got (guard (e (#t 10)) (call-with-continuation-prompt (lambda () {capture}) tag car))) (+ got (saved (list 6)))");
+    assert_eq!(eval(&text), "16");
+}
+
+/// `set-winders!` takes only a proper list of winders. Anything else would stop the run when the VM unwinds.
+#[test]
+fn set_winders_checks_the_whole_list() {
+    let winder = "(rg/intr make-winder (lambda () 1) (lambda () 2))";
+    for bad in [format!("(rg/intr cons {winder} 5)"), format!("(rg/intr cons {winder} (rg/intr cons 1 '()))"), "5".to_string(), "(rg/intr cons 1 '())".to_string()] {
+        let text = format!("(guard (e (#t 'refused)) (rg/intr set-winders! {bad}) (rg/intr set-winders! '()) 'set)");
+        assert_eq!(eval(&text), "refused", "{bad}");
+    }
+    let good = format!("(rg/intr set-winders! (rg/intr cons {winder} (rg/intr cons {winder} '()))) (rg/intr set-winders! '()) 'set");
+    assert_eq!(eval(&good), "set");
+    // A long list is walked for fuel.
+    arena().mutate(|mc| {
+        let text = format!("(define w {winder}) (define (many n all) (if (= n 0) all (many (- n 1) (cons w all)))) (define long (many 100000 '())) (rg/intr set-winders! long)");
+        let thunks = load_text(mc, &text).unwrap();
+        let (&last, before) = thunks.split_last().unwrap();
+        for &thunk in before {
+            run(mc, thunk).unwrap();
+        }
+        let mut machine = Machine::new(mc, MIN_SEGMENT, last, &[]).unwrap();
+        machine.set_fuel(1_000);
+        assert_eq!(machine.run(mc), Err(Fault::OutOfFuel));
+    });
 }
 
 #[test]

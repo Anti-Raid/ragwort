@@ -1369,7 +1369,11 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             names.push(Required { external: name.into_boxed_str(), name: symbol.value(mc) });
         }
         match self.required.iter_mut().find(|(module, _)| **module == *from) {
-            Some((_, required)) => required.extend(names),
+            // A module that is required again adds only the names that are new, so the list does not grow with each require.
+            Some((_, required)) => {
+                let known: HashSet<u64> = required.iter().map(|entry| entry.name.to_bits()).collect();
+                required.extend(names.into_iter().filter(|entry| !known.contains(&entry.name.to_bits())));
+            }
             None => self.required.push((from.into(), names)),
         }
         Ok(())

@@ -111,7 +111,14 @@ impl ModuleBuilder {
         let raw = ragwort.raw();
         let mut call = raw.call()?;
         let (bundle, groups) = (&*raw.bundle, raw.groups);
-        let parts = match raw.step(|mc| self.compile(mc, bundle, groups)) {
+        let compile_fuel = raw.compile_fuel();
+        let compiled = raw.step(|mc| {
+            let outer = mc.begin_work(compile_fuel.saturating_mul(ragwort_vm::PER_FUEL));
+            let parts = self.compile(mc, bundle, groups);
+            let _ = mc.end_work(outer);
+            parts
+        });
+        let parts = match compiled {
             Ok(Ok(parts)) => parts,
             Ok(Err(Error::OutOfMemory)) => return Err(raw.out_of_memory()),
             Ok(Err(error)) | Err(error) => return Err(error),

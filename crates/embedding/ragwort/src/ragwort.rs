@@ -28,6 +28,9 @@ pub struct Limits {
     pub fuel: u64,
     /// The fuel for the `dynamic-wind` exits of a run that ran out of fuel.
     pub cleanup_fuel: u64,
+    /// The fuel of one compile of a module: reading, macro expansion and the compiler's passes. The compile fails with
+    /// [`Error::Compile`] when it is used up. The compiler's own memory is checked against `heap` as it grows.
+    pub compile_fuel: u64,
 }
 
 /// A runtime: one arena, the prebuilt modules its code can require, and the machine that runs the code.
@@ -160,6 +163,11 @@ enum Cleaned {
 }
 
 impl RawRagwort {
+    /// Returns the fuel of one compile. See [`Limits::compile_fuel`].
+    pub(crate) fn compile_fuel(&self) -> u64 {
+        self.limits.compile_fuel
+    }
+
     /// Starts one call of the API. Fails with [`Error::Busy`] while another call runs, such as the run that called a host function.
     pub(crate) fn call(&self) -> Result<Call<'_>, Error> {
         if self.poisoned.get() {

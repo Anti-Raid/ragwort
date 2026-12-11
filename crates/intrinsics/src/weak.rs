@@ -16,7 +16,7 @@ use ragwort_vm_core::HostContext;
 use ragwort_vm_core::simplify::{Known, Rewrite, Simplify};
 use crate::objects::{self, EphemeronTableFields, WeakRefFields};
 
-use crate::{Fault, equal};
+use crate::Fault;
 
 use super::{Operands};
 
@@ -32,7 +32,7 @@ ragwort_vm_core::group! {
         MakeWeak = value("make-weak", 1, DISCARD | TRUTHY | CONSTRUCTS) makes Weak,
         /// `(weak/upgrade w)`: returns the value of weak reference `w`, or `#nil` once a collection has freed it. The result depends on
         /// when collections run, so calls are not folded or reordered.
-        WeakUpgrade = value("weak/upgrade", 1, DISCARD),
+        WeakUpgrade = value("weak/upgrade", 1),
         /// `(make-ephemeron-table)`: allocates an empty ephemeron table. It compares keys by identity, and an entry stays only while
         /// its key is alive.
         MakeEphemeronTable = value("make-ephemeron-table", 0, DISCARD | TRUTHY | CONSTRUCTS) makes EphemeronTable,
@@ -76,12 +76,12 @@ impl WeakGroup {
             WeakGroup::EphemeronTableLength => {
                 // Counting reads every slot.
                 let table = WeakGroup::table_of(mc, args.get(0))?;
-                cx.fuel.spend(table.capacity(mc) as u64 / equal::PER_FUEL)?;
+                cx.fuel.spend_work(mc, table.capacity(mc) as u64)?;
                 Value::fixnum(table.count(mc) as i64).expect("lengths are fixnums")
             }
             WeakGroup::EphemeronTableToVector => {
                 let table = WeakGroup::table_of(mc, args.get(0))?;
-                cx.fuel.spend(table.capacity(mc) as u64 / equal::PER_FUEL)?;
+                cx.fuel.spend_work(mc, table.capacity(mc) as u64)?;
                 let count = table.count(mc);
                 let vector = Vectors::new(mc).make(2 * count, Value::VOID)?;
                 let items = vector.items(mc);

@@ -14,6 +14,7 @@ pub use crate::failure::{Failure, Operation};
 pub use crate::positions::{Line, Scope, Table};
 use crate::objects::{Bytecode, BytecodeFields, HINT_KEY, HINT_SLOTS, HintsFields, Sites, SitesFields, Closure, ClosureFields, Condition, ConditionFields, FramesFields, KeywordProcedure, KeywordProcedureFields, ModuleFields, Prompt, PromptFields, StructType, StructTypeFields, Task, TaskFields};
 use crate::segments::Chains;
+use ragwort_vm_core::equal::STEP_WORK;
 use crate::intrinsics::Groups;
 use crate::{Fault, CoreIntrinsic, Op};
 use crate::coroutine::Coroutine;
@@ -285,6 +286,8 @@ impl<'gc> Reports<'_, 'gc> {
             complete = self.parked(task, &mut entries) && self.calls(task.chain(mc), &mut entries);
             let mut prompts = task.prompts(mc);
             while let Some(prompt) = prompts.downcast::<Prompt>(mc).filter(|_| complete) {
+                // A prompt with no frames adds no entry, so the limit of the trace does not bound this walk.
+                mc.spend_work(STEP_WORK)?;
                 complete = self.calls(prompt.chain(mc), &mut entries);
                 prompts = prompt.next(mc);
             }

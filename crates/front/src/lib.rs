@@ -28,7 +28,7 @@ use std::fmt;
 
 
 use ragwort_types::Wire;
-use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
+use ragwort_types::gc::{Gc, Mutation, OutOfMemory, OutOfWork, Value};
 use ragwort_types::symbol::Keyword;
 use ragwort_types::syntax::SyntaxSpan;
 use ragwort_types::vector::AnyVector;
@@ -589,6 +589,10 @@ pub enum CompileError {
     /// the problem is about, such as a register.
     Unverified { pc: u32, problem: &'static str, operand: Option<u32> },
     OutOfMemory,
+    /// The compile used up its work allowance. See [`Mutation::spend_work`].
+    OutOfFuel,
+    /// The compiler's tables for one form do not fit in what is left of the arena's budget. See [`Mutation::fits`].
+    TooLarge,
 }
 
 /// Error kind for a [`Core::Global`] or [`Core::SetGlobal`].
@@ -618,9 +622,18 @@ impl From<OutOfMemory> for CompileError {
     }
 }
 
+impl From<OutOfWork> for CompileError {
+    fn from(_: OutOfWork) -> Self {
+        Self::OutOfFuel
+    }
+}
+
 impl From<ragwort_types::Error> for CompileError {
-    fn from(_: ragwort_types::Error) -> Self {
-        Self::OutOfMemory
+    fn from(error: ragwort_types::Error) -> Self {
+        match error {
+            ragwort_types::Error::OutOfWork => Self::OutOfFuel,
+            _ => Self::OutOfMemory,
+        }
     }
 }
 
@@ -652,6 +665,8 @@ impl fmt::Display for CompileError {
             Self::Unverified { pc, problem, operand: Some(operand) } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem} ({operand})"),
             Self::Unverified { pc, problem, operand: None } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem}"),
             Self::OutOfMemory => write!(formatter, "out of memory"),
+            Self::OutOfFuel => write!(formatter, "out of fuel"),
+            Self::TooLarge => write!(formatter, "code too large: the compiler needs more memory than the heap limit allows"),
         }
     }
 }

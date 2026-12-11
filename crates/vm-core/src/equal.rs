@@ -17,6 +17,10 @@ use crate::structs::{Structs, TypeFlags};
 /// The number of value comparisons performed by `equal?` per unit of VM fuel consumed.
 pub const PER_FUEL: u64 = 1024;
 
+/// The units of work that one step of a walk over a task's prompts, marks, winders or frames counts as. A script decides how
+/// long those lists are, so eight steps cost one unit of fuel. See [`Mutation::spend_work`].
+pub const STEP_WORK: u64 = PER_FUEL / 8;
+
 /// Threshold of compound value comparisons performed before activating union-find cycle detection
 /// (avoiding hash table overhead when comparing small values). Corresponds to Chez Scheme's `k0`
 /// and defines the mean length of fast comparison intervals.
@@ -47,6 +51,27 @@ impl<'gc> Equality<'_, 'gc> {
         match (nums.number(left), nums.number(right)) {
             (Some(first), Some(second)) => Complexes(&nums).eqv(first, second),
             _ => false,
+        }
+    }
+
+    /// Compares as [`Equality::eqv`] does, and counts the digits of bignums it reads as work. Fails with
+    /// [`Fault::OutOfFuel`] when the work allowance is spent. See [`Mutation::spend_work`].
+    #[inline]
+    pub fn eqv_charged(self, left: Value<'gc>, right: Value<'gc>) -> Result<bool, Fault> {
+        let mc = self.0;
+        if left == right {
+            return Ok(true);
+        }
+        if left.as_fixnum().is_some() && right.as_fixnum().is_some() {
+            return Ok(false);
+        }
+        let nums = Nums::new(mc);
+        match (nums.number(left), nums.number(right)) {
+            (Some(first), Some(second)) => {
+                nums.charge_compare(first, second)?;
+                Ok(Complexes(&nums).eqv(first, second))
+            }
+            _ => Ok(false),
         }
     }
 
@@ -107,7 +132,7 @@ impl<'gc> Equality<'_, 'gc> {
             if compared > most {
                 return Err(Fault::OutOfFuel);
             }
-            if self.eqv(left, right) {
+            if self.eqv_charged(left, right)? {
                 continue;
             }
             if let (Some(first), Some(second)) = (strings.string(left), strings.string(right)) {

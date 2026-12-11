@@ -258,6 +258,15 @@ macro_rules! language {
                 $crate::ir::Sizes { nodes: self.nodes.len(), functions: self.$functions.len(), items }
             }
 
+            /// Returns the bytes that the table's entries take.
+            #[allow(dead_code)]
+            $vis fn bytes(&self) -> usize {
+                let mut bytes = size_of_val(self.nodes.as_slice()) + size_of_val(self.sites.as_slice());
+                bytes += size_of_val(self.$functions.as_slice()) + size_of_val(self.$clauses.as_slice());
+                $(bytes += size_of_val(self.$list.as_slice());)*
+                bytes
+            }
+
             $vis fn add(&mut self, node: $node<'id, 'gc>) -> Id<'id> {
                 let id = Id(count(self.nodes.len()), std::marker::PhantomData);
                 self.nodes.push(node);

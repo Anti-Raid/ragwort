@@ -11,7 +11,7 @@ use ragwort_vm_core::HostContext;
 
 use crate::op::Fuel;
 use crate::printer::PrinterDef;
-use crate::{Fault, equal};
+use crate::Fault;
 
 use super::{CoreIntrinsic, Operands, Argument, Bounds};
 use ragwort_vm_core::printer::Printers;
@@ -125,7 +125,7 @@ impl TextGroup {
     // Deducts VM fuel proportional to the string's character length for a full traversal.
     #[inline(always)]
     fn spend_chars<'gc>(fuel: &mut Fuel, strings: &Strings<'_, 'gc>, string: Str<'gc>) -> Result<(), Fault> {
-        fuel.spend(string::len(strings, string) as u64 / equal::PER_FUEL)
+        fuel.spend_work(strings.mutation(), string::len(strings, string) as u64)
     }
 
     /// Strips occurrences of `sep` (or whitespace if `sep` is `None`) from the start (`left`) and/or
@@ -267,7 +267,7 @@ impl TextGroup {
         if count == 0 {
             return Ok(string::empty(&strings)?.value());
         }
-        fuel.spend(count / equal::PER_FUEL)?;
+        fuel.spend_work(mc, count)?;
         let mut items = pairs.elements(strs).map(|value| strings.string(value).ok_or(Fault::WrongType));
         // Small joins consisting of up to four strings use a stack-allocated buffer to avoid
         // heap allocation overhead.
@@ -300,7 +300,7 @@ impl TextGroup {
             if let Some(previous) = before
                 && so_far
             {
-                fuel.spend(string::len(&strings, previous).min(string::len(&strings, string)) as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, string::len(&strings, previous).min(string::len(&strings, string)) as u64)?;
                 so_far = if folded {
                     order.holds(string::compare_ci(&strings, previous, string)?)
                 } else if order == Order::Eq {
@@ -323,7 +323,7 @@ impl TextGroup {
             Some(Printers(mc).of(printer).ok_or(Fault::WrongType)?)
         };
         let strings = Strings::new(mc);
-        fuel.spend(parts.len() as u64 / equal::PER_FUEL)?;
+        fuel.spend_work(mc, parts.len() as u64)?;
         let mut joined = ScratchVec::new(mc);
         let mut text = String::new();
         for part in parts {
@@ -348,7 +348,7 @@ impl TextGroup {
         let paid = usize::try_from(fuel.bytes_left()).unwrap_or(usize::MAX);
         let limit = string::FLAT_MAX.min(room).min(paid);
         let printed = (printer.display)(mc, part, limit, fuel, text);
-        fuel.spend_bytes(text.len())?;
+        fuel.spend_bytes(mc, text.len())?;
         match printed {
             Err(Fault::Str(StrError::TooLong)) if limit == paid => Err(Fault::OutOfFuel),
             Err(Fault::Str(StrError::TooLong)) if limit == room => Err(Fault::OutOfMemory),
@@ -359,7 +359,7 @@ impl TextGroup {
     pub(super) fn string_append<'gc>(mc: &Mutation<'gc>, args: impl ExactSizeIterator<Item = Value<'gc>>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         let strings = Strings::new(mc);
         let count = args.len();
-        fuel.spend(count as u64 / equal::PER_FUEL)?;
+        fuel.spend_work(mc, count as u64)?;
         let mut args = args.map(|value| strings.string(value).ok_or(Fault::WrongType));
         let Some(first) = args.next().transpose()? else { return Ok(string::empty(&strings)?.value()) };
         // Common string concatenations with up to eight arguments use a stack-allocated array
@@ -655,13 +655,13 @@ impl TextGroup {
                 } else {
                     ' '
                 };
-                fuel.spend(len as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, len as u64)?;
                 string::repeat(&strings, fill, len)?.value()
             }
             TextGroup::ListToString => {
                 let pairs = Pairs::new(mc);
                 let len = pairs.list_len(operands.get(0)).ok_or(Fault::WrongType)?;
-                fuel.spend(len / equal::PER_FUEL)?;
+                fuel.spend_work(mc, len)?;
                 let mut chars = ScratchVec::new(mc);
                 for item in pairs.elements(operands.get(0)) {
                     chars.push(item.as_character()?)?;
@@ -686,7 +686,7 @@ impl TextGroup {
                 let (start, end) = operands.range(string::len(&strings, string))?;
                 // A string is stored as UTF-8, so its bytes are copied as they are. Nothing is encoded.
                 let (from, to) = (string::byte_offset_of(&strings, string, start)?, string::byte_offset_of(&strings, string, end)?);
-                fuel.spend((to - from) as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, (to - from) as u64)?;
                 // The result is read-only, so a large part of a long string is not copied: the bytevector reads the bytes of the string.
                 strings.utf8_of(string, from, to)?.value(mc)
             }
@@ -703,7 +703,7 @@ impl TextGroup {
             TextGroup::VectorToString => {
                 let vector = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(vector.len(mc))?;
-                fuel.spend((end - start) as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, (end - start) as u64)?;
                 let mut chars = ScratchVec::new(mc);
                 for i in start..end {
                     chars.push(vector.get(mc, i)?.ok_or(Fault::OutOfRange)?.as_character()?)?;
@@ -713,7 +713,7 @@ impl TextGroup {
             TextGroup::Utf8ToString => {
                 let bytes = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(bytes.len(mc))?;
-                fuel.spend((end - start) as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, (end - start) as u64)?;
                 // The bytes are checked once. A large part of an external bytevector is not copied: the string reads the same bytes.
                 strings.from_utf8_of(bytes, start, end)?.value()
             }
@@ -936,7 +936,7 @@ impl TextGroup {
                 if self == TextGroup::Substring {
                     fuel.made(mc, part.value())
                 } else {
-                    fuel.spend(string::len(&strings, part) as u64 / equal::PER_FUEL)?;
+                    fuel.spend_work(mc, string::len(&strings, part) as u64)?;
                     let mut chars = ScratchVec::new(mc);
                     for character in string::chars(&strings, part) {
                         chars.push(Value::char(character))?;

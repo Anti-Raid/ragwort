@@ -141,6 +141,16 @@ pub(crate) fn info<H: Host>(h: &H, string: H::Str) -> Info {
     h.info(string)
 }
 
+/// Charges for finding character `index` in the flat string `units`, which holds `chars` characters. Text that is not ASCII is
+/// scanned from its start, so the cost grows with `index`.
+#[inline]
+pub(crate) fn charge_scan<H: Host>(h: &H, units: Units<'_>, chars: usize, index: usize) -> Result<(), H::Error> {
+    if chars == units.len() {
+        return Ok(());
+    }
+    h.charge(index.min(chars) as u64)
+}
+
 /// Returns the byte offset of character `index` in the flat string `units`, which holds `chars` characters. `index` is at most `chars`.
 #[inline]
 pub(crate) fn offset(units: Units<'_>, chars: usize, index: usize) -> usize {
@@ -152,12 +162,15 @@ pub(crate) fn offset(units: Units<'_>, chars: usize, index: usize) -> usize {
 }
 
 /// Returns the byte offset of character `index` of `string`. `index` is at most the number of characters.
-pub(crate) fn byte_offset<H: Host>(h: &H, mut string: H::Str, mut index: usize) -> usize {
+pub(crate) fn byte_offset<H: Host>(h: &H, mut string: H::Str, mut index: usize) -> Result<usize, H::Error> {
     let mut base = 0;
     loop {
         match h.view(string) {
-            StrView::Flat { units, chars } => return base + offset(units, chars, index),
-            StrView::Rope { info, .. } if info.chars == info.bytes => return base + index,
+            StrView::Flat { units, chars } => {
+                charge_scan(h, units, chars, index)?;
+                return Ok(base + offset(units, chars, index));
+            }
+            StrView::Rope { info, .. } if info.chars == info.bytes => return Ok(base + index),
             StrView::Rope { flat: Some(flat), .. } => string = flat,
             StrView::Rope { left, right, .. } => {
                 let left_info = info(h, left);
@@ -292,7 +305,7 @@ pub fn byte_offset_of<H: Host>(h: &H, string: H::Str, index: usize) -> Result<us
     if index > len(h, string) {
         return Err(StrError::OutOfRange.into());
     }
-    Ok(byte_offset(h, string, index))
+    byte_offset(h, string, index)
 }
 
 pub fn empty<H: Host>(h: &H) -> Res<H> {
@@ -360,7 +373,10 @@ pub fn is_flat<H: Host>(h: &H, string: H::Str) -> bool {
 #[inline]
 pub fn char_at<H: Host>(h: &H, string: H::Str, i: usize) -> Result<char, H::Error> {
     match h.view(string) {
-        StrView::Flat { units, chars } => flat_char_at(units, chars, i).ok_or_else(|| StrError::OutOfRange.into()),
+        StrView::Flat { units, chars } => {
+            charge_scan(h, units, chars, i)?;
+            flat_char_at(units, chars, i).ok_or_else(|| StrError::OutOfRange.into())
+        }
         StrView::Rope { .. } => rope_char_at(h, string, i),
     }
 }
@@ -390,7 +406,10 @@ fn rope_char_at<H: Host>(h: &H, mut string: H::Str, mut i: usize) -> Result<char
     }
     loop {
         match h.view(string) {
-            StrView::Flat { units, chars } => return flat_char_at(units, chars, i).ok_or_else(|| StrError::OutOfRange.into()),
+            StrView::Flat { units, chars } => {
+                charge_scan(h, units, chars, i)?;
+                return flat_char_at(units, chars, i).ok_or_else(|| StrError::OutOfRange.into());
+            }
             StrView::Rope { flat: Some(flat), .. } => string = flat,
             StrView::Rope { left, right, info, .. } => {
                 if i >= info.chars {

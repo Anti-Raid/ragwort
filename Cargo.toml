@@ -8,6 +8,7 @@ members = [
     "crates/expander",
     "crates/intrinsics",
     "crates/front",
+    "crates/fuzz",
     "crates/gc-region",
     "crates/num",
     "crates/modules-core",

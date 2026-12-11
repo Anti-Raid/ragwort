@@ -20,7 +20,7 @@ impl ListsGroup {
         if len == 0 {
             return Ok(Value::NULL);
         }
-        fuel.spend(len / equal::PER_FUEL)?;
+        fuel.spend_work(mc, len)?;
         let mut acc = Value::NULL;
         for item in pairs.elements(xs) {
             acc = pairs.cons(item, acc)?.value(mc);
@@ -28,6 +28,9 @@ impl ListsGroup {
         Ok(fuel.made(mc, acc))
     }
 }
+
+/// The fewest steps that a list search pays for at a time.
+const FIND_BATCH: u64 = 16;
 
 /// The equality that a list search compares with.
 #[derive(Clone, Copy)]
@@ -42,6 +45,8 @@ impl ListsGroup {
     /// using the equality semantics appropriate for each variant. With `assoc`, the elements are pairs and their heads are compared.
     pub(super) fn find<'gc>(mc: &Mutation<'gc>, kind: Same, assoc: bool, target: Value<'gc>, mut xs: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         let mut steps = 0u64;
+        // The steps paid for so far. They are paid for ahead and a batch at a time, so that the loop does not charge at each element.
+        let mut paid = 0u64;
         while xs != Value::NULL {
             let pair = Pair::of(xs).ok_or(Fault::WrongType)?;
             let item = pair.head(mc);
@@ -50,7 +55,6 @@ impl ListsGroup {
             } else {
                 item
             };
-            let prev = steps / equal::PER_FUEL;
             let matched = match kind {
                 Same::Eq => {
                     steps += 1;
@@ -58,7 +62,7 @@ impl ListsGroup {
                 }
                 Same::Eqv => {
                     steps += 1;
-                    Equality(mc).eqv(target, candidate)
+                    Equality(mc).eqv_charged(target, candidate)?
                 }
                 Same::Equal => {
                     // `most` is the largest number of comparisons that the remaining fuel pays for. The search spends one unit for every `PER_FUEL` steps, counted over the whole list. The `steps % PER_FUEL` steps since the last whole unit already count towards the next unit, so they are subtracted.
@@ -73,7 +77,11 @@ impl ListsGroup {
                     same
                 }
             };
-            fuel.spend(steps / equal::PER_FUEL - prev)?;
+            if steps > paid {
+                let batch = (steps - paid).max(FIND_BATCH);
+                fuel.spend_work(mc, batch)?;
+                paid += batch;
+            }
             if matched {
                 let found = if assoc {
                     item
@@ -109,7 +117,7 @@ impl ListsGroup {
         if total == 0 {
             return Ok(tail);
         }
-        fuel.spend(total / equal::PER_FUEL)?;
+        fuel.spend_work(mc, total)?;
         let mut items = ScratchVec::new(mc);
         for &list in &lists[..last] {
             for item in pairs.elements(list) {
@@ -132,7 +140,7 @@ impl ListsGroup {
                 return Err(Fault::OutOfRange);
             }
         }
-        fuel.spend(count as u64 / equal::PER_FUEL)?;
+        fuel.spend_work(mc, count as u64)?;
         for _ in 0..count {
             let fault = if xs == Value::NULL {
                 Fault::OutOfRange

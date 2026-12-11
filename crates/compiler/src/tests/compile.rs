@@ -104,7 +104,8 @@ fn set<'gc>(v: u32, value: Core<'gc>) -> Core<'gc> {
 
 /// Compiles and runs the expression from `build`, then passes its result or fault to `check`.
 fn eval(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>, check: impl for<'gc> FnOnce(&Mutation<'gc>, Result<Value<'gc>, Fault>)) {
-    let arena = Arena::new(1 << 24, 0);
+    // Room for the compiler's tables of the largest programs here, which count against the limit.
+    let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let thunk = Compiler::DEFAULT.compile_core(mc, Some(hosting(mc)), &build(mc)).unwrap();
         let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();

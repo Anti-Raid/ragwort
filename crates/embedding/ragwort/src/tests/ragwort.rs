@@ -10,7 +10,7 @@ thread_local! {
 }
 
 /// The limits of most tests.
-const LIMITS: Limits = Limits { heap: 64 << 20, fuel: 10_000_000, cleanup_fuel: 100_000 };
+const LIMITS: Limits = Limits { heap: 64 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000 };
 
 fn ragwort(limits: Limits) -> Ragwort {
     Ragwort::new(BUNDLE.with(Rc::clone), limits).expect("a runtime starts")
@@ -113,6 +113,31 @@ fn running_out_of_memory_poisons_the_runtime() {
     let huge = main("(require scheme) (make-vector 10000000 0)");
     assert!(matches!(huge.run(&ragwort), Err(Error::OutOfMemory)));
     assert!(matches!(main("1").run(&ragwort), Err(Error::Poisoned)));
+}
+
+#[test]
+fn a_compile_stops_when_its_fuel_is_used_up() {
+    let ragwort = ragwort(Limits { compile_fuel: 100_000, ..LIMITS });
+    // A macro that never returns.
+    let spin = main("(require scheme) (define-syntax spin (lambda (stx) (let loop () (loop)))) (spin)");
+    let Err(Error::Compile(message)) = spin.run(&ragwort) else { panic!("compiled") };
+    assert!(message.contains("out of fuel"), "{message}");
+    // A file of many requires.
+    let requires = "(require scheme) ".repeat(5_000);
+    let Err(Error::Compile(message)) = ModuleBuilder::new("main").file("main.rg", requires).run(&ragwort) else { panic!("compiled") };
+    assert!(message.contains("out of fuel"), "{message}");
+    // The runtime goes on.
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+}
+
+#[test]
+fn code_too_large_for_the_heap_does_not_compile() {
+    let ragwort = ragwort(Limits { heap: 8 << 20, ..LIMITS });
+    // Each branch result stays live until the call, so the sets of live values grow with the square of the count.
+    let text = format!("(require scheme) (define (f x) (vector {}))", "(or x 1) ".repeat(3_000));
+    let Err(Error::Compile(message)) = ModuleBuilder::new("main").file("main.rg", text).run(&ragwort) else { panic!("compiled") };
+    assert!(message.contains("code too large"), "{message}");
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
 }
 
 #[test]

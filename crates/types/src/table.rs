@@ -2586,22 +2586,23 @@ fn hash<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Result<Hashed, E
     if let Some(text) = strings.string(key) {
         return Ok(Hashed { hash: mix(u64::from(strings.hash(text)?) ^ STRING), by_place: false });
     }
-    Ok(hash_other(mc, seed, key))
+    hash_other(mc, seed, key)
 }
 
 /// Out-of-line hash path for numbers (by value), external refs (via kind hook), and other values (by word).
 #[inline(never)]
-fn hash_other<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Hashed {
+fn hash_other<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Result<Hashed, Error> {
     let nums = Nums::new(mc);
     if let Some(number) = nums.number(key) {
+        nums.charge_hash(number)?;
         let mut state = Mixer(seed);
         Complexes(&nums).hash(number, &mut state);
-        return Hashed { hash: state.finish(), by_place: false };
+        return Ok(Hashed { hash: state.finish(), by_place: false });
     }
     if let Some(hash) = ExternalRef::of(key).and_then(|external| external.hash(mc)) {
-        return Hashed { hash: mix(hash ^ seed ^ EXTERNAL), by_place: false };
+        return Ok(Hashed { hash: mix(hash ^ seed ^ EXTERNAL), by_place: false });
     }
-    Hashed { hash: mix(key.to_bits() ^ seed), by_place: key.object_parts().is_some() }
+    Ok(Hashed { hash: mix(key.to_bits() ^ seed), by_place: key.object_parts().is_some() })
 }
 
 /// Normalizes `key` for storage (interns string keys so stored strings compare equal by value word).
@@ -2646,6 +2647,7 @@ fn same_contents<'gc>(mc: &Mutation<'gc>, held: Value<'gc>, key: Value<'gc>) -> 
     }
     let nums = Nums::new(mc);
     if let (Some(first), Some(second)) = (nums.number(held), nums.number(key)) {
+        nums.charge_compare(first, second)?;
         return Ok(Complexes(&nums).eqv(first, second));
     }
     match (ExternalRef::of(held), ExternalRef::of(key)) {

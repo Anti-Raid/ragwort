@@ -8,7 +8,7 @@ use ragwort_types::vector::{AnyVector, EveryVector, ExternVector, Vectors};
 use ragwort_vm_core::HostContext;
 
 use crate::op::Fuel;
-use crate::{Fault, equal};
+use crate::Fault;
 
 use super::{Operands, Argument, Bounds};
 
@@ -123,7 +123,7 @@ impl VectorsGroup {
                     _ => return Err(Fault::Arity),
                 };
                 let len = operands.get(0).as_index()?;
-                fuel.spend(len as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, len as u64)?;
                 fuel.made(mc, Vectors::new(mc).make(len, fill)?.value(mc))
             }
             VectorsGroup::MakeVectorOf => {
@@ -135,7 +135,7 @@ impl VectorsGroup {
             VectorsGroup::VectorToList => {
                 let vector = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let len = vector.len(mc);
-                fuel.spend(len as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, len as u64)?;
                 let pairs = Pairs::new(mc);
                 let mut list = Value::NULL;
                 for i in (0..len).rev() {
@@ -146,7 +146,7 @@ impl VectorsGroup {
             VectorsGroup::ListToVector => {
                 let pairs = Pairs::new(mc);
                 let len = pairs.list_len(operands.get(0)).ok_or(Fault::WrongType)?;
-                fuel.spend(len / equal::PER_FUEL)?;
+                fuel.spend_work(mc, len)?;
                 let vector = Vectors::new(mc).make(usize::try_from(len).map_err(|_| Fault::OutOfMemory)?, Value::VOID)?;
                 let items = vector.items(mc);
                 pairs.elements(operands.get(0)).enumerate().for_each(|(i, item)| items.set(mc, i, item));
@@ -174,7 +174,7 @@ impl VectorsGroup {
                 }
                 let bytes = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(bytes.len(mc))?;
-                fuel.spend((end - start) as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, (end - start) as u64)?;
                 fuel.made(mc, Bytevectors::new(mc).from_slice(&bytes.bytes(mc, start, end))?.value(mc))
             }
             VectorsGroup::IsBytevectorMutable => Value::boolean(AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?.is_mutable()),

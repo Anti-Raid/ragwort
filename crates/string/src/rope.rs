@@ -75,6 +75,7 @@ pub fn substring<H: Host>(h: &H, string: H::Str, start: usize, end: usize) -> Re
                 (start, end)
             } else {
                 // The end is found from the start, so the characters before the start are counted once.
+                crate::charge_scan(h, units, chars, end)?;
                 let from = units.offset_of(start);
                 (from, from + units.slice(from..units.len()).offset_of(end - start))
             }
@@ -86,7 +87,7 @@ pub fn substring<H: Host>(h: &H, string: H::Str, start: usize, end: usize) -> Re
             if start == 0 && end == info.chars {
                 return Ok(string);
             }
-            (byte_offset(h, string, start), byte_offset(h, string, end))
+            (byte_offset(h, string, start)?, byte_offset(h, string, end)?)
         }
     };
     sub(h, string, from, to, Some(end - start))

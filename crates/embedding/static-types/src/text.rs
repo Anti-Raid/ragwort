@@ -11,7 +11,9 @@
 //!
 //! A rope is a `RagwortString` handle like any other string. [`RagwortString::is_rope`] tells the two apart.
 //!
-//! Nothing here charges fuel. A host function that reads text for a program charges for its length, as the intrinsics do.
+//! Flattening a rope counts as work of the run it happens in, and fails with [`Error::OutOfFuel`] when the run's fuel cannot pay
+//! for it. Nothing else here charges fuel. A host function that reads text for a program charges for its length, as the
+//! intrinsics do.
 
 use std::borrow::Cow;
 
@@ -58,7 +60,7 @@ impl RagwortString {
                 return Ok(copied);
             }
         } else {
-            let flat = text::flatten(&strings, string).map_err(|_| Error::OutOfMemory)?;
+            let flat = text::flatten(&strings, string).map_err(Error::of)?;
             if let Some(borrowed) = strings.as_str(flat) {
                 return Ok(borrowed);
             }
@@ -96,7 +98,7 @@ impl RagwortString {
     /// call costs nothing. A flat string is returned as it is.
     pub fn flatten(&self, mc: &Mutation<'_>) -> Result<RagwortString, Error> {
         let strings = Strings::new(mc);
-        let flat = text::flatten(&strings, self.get(mc)?).map_err(|_| Error::OutOfMemory)?;
+        let flat = text::flatten(&strings, self.get(mc)?).map_err(Error::of)?;
         Ok(RagwortString::known(mc, flat.value())?)
     }
 

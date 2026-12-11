@@ -733,4 +733,9 @@ impl<'gc> Host for Strings<'_, 'gc> {
         object.set_reads(self.mc, word & !READS | reads);
         reads
     }
+
+    #[inline]
+    fn charge(&self, work: u64) -> Result<(), Error> {
+        Ok(self.mc.spend_work(work)?)
+    }
 }

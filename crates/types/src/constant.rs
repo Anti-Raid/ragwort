@@ -156,8 +156,10 @@ impl ConstPool {
             Content::Keyword(keyword) => keyword.symbol(mc).hash(mc),
             Content::String(text) => string::hash(&Strings::new(mc), text, self.seed)?,
             Content::Number(number) => {
+                let nums = Nums::new(mc);
+                nums.charge_hash(number)?;
                 let mut state = self.state.build_hasher();
-                Complexes(&Nums::new(mc)).hash(number, &mut state);
+                Complexes(&nums).hash(number, &mut state);
                 state.finish()
             }
         })

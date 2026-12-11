@@ -28,7 +28,7 @@ use crate::Var;
 use crate::ir::l3::{Bind, Fun, Id, JoinCode, L3, Node};
 
 /// Maximum aggregate number of parameters allowed for a group of join points, bounded by register capacity.
-const MAX_PARAMS: usize = 32;
+pub(crate) const MAX_PARAMS: usize = 32;
 
 impl<'id> L3<'id, '_> {
     pub(crate) fn contify(&mut self, root: Id<'id>) {
@@ -121,6 +121,9 @@ struct Call<'id> {
     site: Site<Box<[Id<'id>]>>,
     /// The call, which becomes a jump.
     at: Id<'id>,
+    /// The candidate whose body holds the call, for the call of an [`Node::Outside`] that leaves a guard of an outer frame. The
+    /// call is only a jump if that candidate becomes a join of the guard's frame.
+    within: Option<Var>,
 }
 
 /// A guard whose body the survey is in.
@@ -275,7 +278,7 @@ impl<'id> Survey<'_, 'id, '_> {
                         let chain = self.chain[self.base..].into();
                         let candidate = self.candidates.get_mut(&var).expect("a candidate");
                         if candidate.arity == tree[args].len() {
-                            candidate.calls.push(Call { site: Site { chain, frame: self.frame }, at: id });
+                            candidate.calls.push(Call { site: Site { chain, frame: self.frame }, at: id, within: None });
                         } else {
                             candidate.called = false;
                         }
@@ -300,14 +303,21 @@ impl<'id> Survey<'_, 'id, '_> {
     fn outside(&mut self, guards: u32, call: Id<'id>, todo: &mut Vec<Task<'id>>) {
         let tree = self.tree;
         let entered = self.guards.len().checked_sub(guards as usize).and_then(|index| self.guards.get(index)).copied();
+        // The guard is in an outer frame when the call is in the body of a local function, such as a loop in the guard's body.
+        let owner = self.frame.checked_sub(1).and_then(|index| self.frames.get(index as usize)).and_then(|frame| frame.of);
         if let Node::App(function, args) = tree[call]
             && let Node::Ref(var) = tree[function]
-            && let Some(entered) = entered.filter(|entered| entered.frame == self.frame)
+            && let Some(entered) = entered.filter(|entered| entered.frame == self.frame || owner.is_some())
             && let Some(candidate) = self.candidates.get_mut(&var)
         {
             if candidate.arity == tree[args].len() {
                 let chain = self.chain[entered.base..entered.end].into();
-                candidate.calls.push(Call { site: Site { chain, frame: self.frame }, at: call });
+                let within = if entered.frame == self.frame {
+                    None
+                } else {
+                    owner
+                };
+                candidate.calls.push(Call { site: Site { chain, frame: entered.frame }, at: call, within });
             } else {
                 candidate.called = false;
             }
@@ -388,6 +398,13 @@ impl<'id> Survey<'_, 'id, '_> {
             let mut fits = true;
             'calls: for member in members {
                 for call in &self.candidates[member].calls {
+                    // The call leaves a guard of another frame. That is only possible from a join of that frame.
+                    if let Some(owner) = call.within
+                        && placed.get(&owner).is_none_or(|site| site.frame != call.site.frame)
+                    {
+                        fits = false;
+                        break 'calls;
+                    }
                     // `chain[0]` is the node where the call's tail chain starts. If that node is the body of a function that was already placed as a join, the call is in tail position of the join body.
                     // The call then continues the tail chain of the join's placement site, so prepend that chain and use its frame. Repeat, because the prepended chain may itself start at the body of another placed join.
                     let mut chain = call.site.chain.to_vec();

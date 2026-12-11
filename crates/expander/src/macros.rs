@@ -15,6 +15,7 @@ use ragwort_types::gc::{OutOfMemory, Value};
 use ragwort_types::pair::Pair;
 use ragwort_types::syntax::{Syntax, SyntaxSpan};
 use ragwort_vm_core::objects::{self, BoxFields, Closure, Condition, ConditionFields};
+use ragwort_vm_core::equal::PER_FUEL;
 use ragwort_vm_core::{Fault, MIN_SEGMENT, Outcome};
 
 use crate::engine::{Binding, Engine};
@@ -121,6 +122,11 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             self.runner = Some(runner);
             return Err(self.failed(fault, at));
         }
+        // The transformer also draws on the work allowance of the load, which the host sets. So it gets no more fuel than
+        // the allowance can pay for.
+        let before = runner.fuel();
+        let allowed = before.min(mc.work_left() / PER_FUEL);
+        runner.set_fuel(allowed);
         let mut outcome = runner.run(mc);
         let result = loop {
             match outcome {
@@ -131,7 +137,12 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                 Ok(_) => break Err(self.error(ExpandErrorKind::Transformer, at)),
             }
         };
+        let used = allowed.saturating_sub(runner.fuel());
+        runner.set_fuel(before - used);
         self.runner = Some(runner);
+        if mc.spend_work(used.saturating_mul(PER_FUEL)).is_err() {
+            return Err(self.error(ExpandErrorKind::MacroOutOfFuel, at));
+        }
         result
     }
 

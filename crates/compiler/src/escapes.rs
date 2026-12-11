@@ -25,6 +25,7 @@ use ragwort_types::gc::Value;
 use crate::hash::{HashMap, HashSet};
 use crate::ir::Supply;
 use crate::ir::l2::{Bind, Clause, Function, Id, L2, Node, Span};
+use crate::contify::MAX_PARAMS;
 use crate::{Prim, Var};
 
 impl<'id> L2<'id, '_> {
@@ -215,6 +216,8 @@ struct Check<'t, 'id, 'gc> {
     refused: HashSet<u32>,
     /// Carried lambda variables mapped to `(group_id, continuation_id)`.
     members: HashMap<Var, (u32, u32)>,
+    /// The number of parameters of each carried lambda.
+    arities: HashMap<Var, usize>,
     /// Groups disqualified during the current scan pass.
     newly_refused: Vec<u32>,
     /// Groups accepted during the current scan pass.
@@ -238,6 +241,7 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
                 breaking,
                 refused,
                 members: HashMap::default(),
+                arities: HashMap::default(),
                 newly_refused: Vec::new(),
                 groups: HashSet::default(),
                 ways: 0,
@@ -275,8 +279,9 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
     /// Registers `binds` as carried group `group` with continuation `way` and queues its lambda bodies.
     fn carry(&mut self, group: u32, binds: Span<'id, Bind<'id>>, way: u32, todo: &mut Vec<(Id<'id>, Spot)>) {
         self.groups.insert(group);
-        for (var, body) in self.tree.lambdas(binds) {
+        for (var, body, params) in self.tree.lambdas(binds) {
             self.members.insert(var, (group, way));
+            self.arities.insert(var, params);
             todo.push((body, Spot::Statement(way)));
         }
     }
@@ -345,7 +350,9 @@ impl<'t, 'id, 'gc> Check<'t, 'id, 'gc> {
                 Node::App(callee, args) => match tree[callee] {
                     Node::Ref(var) if var == self.exits.own => return false,
                     Node::Ref(var) if let Some(&(_, way)) = self.members.get(&var) => {
-                        if spot != Spot::Statement(way) {
+                        // A call with the wrong number of arguments must fail when it runs, so contification keeps the lambda
+                        // as a closure.
+                        if spot != Spot::Statement(way) || self.arities.get(&var) != Some(&tree[args].len()) {
                             self.refuse(var);
                         }
                         todo.extend(tree[args].iter().map(|&arg| (arg, spot.value())));
@@ -433,6 +440,7 @@ impl<'id> L2<'id, '_> {
     /// Returns the first lambda's ID if `binds` binds only lambdas of one clause with plain parameters.
     fn first_lambda(&self, binds: Span<'id, Bind<'id>>) -> Option<u32> {
         let mut first = None;
+        let mut params = 0;
         for &bind in &self[binds] {
             let funs = match bind {
                 Bind::Val(_, init) => {
@@ -446,28 +454,33 @@ impl<'id> L2<'id, '_> {
                 if clause.optional != 0 || clause.rest.is_some() {
                     return None;
                 }
+                params += self[clause.params].len();
                 first = first.or(Some(self[fun].id));
             }
+        }
+        // Contification leaves a group with more parameters as closures, and an exit cannot leave a closure.
+        if params > MAX_PARAMS {
+            return None;
         }
         first
     }
 
-    /// Returns the variable and the body of each lambda that `binds` binds. See [`L2::first_lambda`].
-    fn lambdas(&self, binds: Span<'id, Bind<'id>>) -> Vec<(Var, Id<'id>)> {
+    /// Returns the variable, the body and the number of parameters of each lambda that `binds` binds. See [`L2::first_lambda`].
+    fn lambdas(&self, binds: Span<'id, Bind<'id>>) -> Vec<(Var, Id<'id>, usize)> {
         let mut found = Vec::new();
         for &bind in &self[binds] {
             match bind {
                 Bind::Val(var, init) => {
                     if let Node::Lambda(fun) = self[init] {
                         for clause in &self[self[fun].clauses] {
-                            found.push((var, clause.body));
+                            found.push((var, clause.body, self[clause.params].len()));
                         }
                     }
                 }
                 Bind::Fix(group) => {
                     for &(var, fun) in &self[group] {
                         for clause in &self[self[fun].clauses] {
-                            found.push((var, clause.body));
+                            found.push((var, clause.body, self[clause.params].len()));
                         }
                     }
                 }
@@ -523,7 +536,7 @@ impl<'id, 'gc> Rewrite<'_, 'id, 'gc> {
                 }
                 Node::Guard(_, _, body, handler) => todo.extend([(body, exit, guards + 1), (handler, exit, guards)]),
                 Node::Let(binds, body) if self.is_carried(binds) => {
-                    for (_, lambda_body) in self.tree.lambdas(binds) {
+                    for (_, lambda_body, _) in self.tree.lambdas(binds) {
                         todo.push((lambda_body, exit, guards));
                     }
                     todo.push((body, exit, guards));

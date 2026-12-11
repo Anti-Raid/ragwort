@@ -7,7 +7,7 @@ use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::HostContext;
 
 use crate::op::Fuel;
-use crate::{Fault, equal};
+use crate::Fault;
 use crate::objects::{self, StructFields, StructTypeFields};
 
 use super::{Argument, CoreIntrinsic, Operands, TablesGroup};
@@ -64,7 +64,7 @@ impl StructsOps for CoreIntrinsic {
                 // Hashing a string key reads all its characters.
                 let strings = ragwort_types::string::Strings::new(mc);
                 if let Some(text) = strings.string(key) {
-                    fuel.spend(ragwort_types::string::len(&strings, text) as u64 / equal::PER_FUEL)?;
+                    fuel.spend_work(mc, ragwort_types::string::len(&strings, text) as u64)?;
                 }
                 Structs(mc).meta_entry(kind, key)?.0
             }
@@ -135,7 +135,7 @@ impl StructsGroup {
             StructsGroup::StructFields => {
                 let kind = Structs(mc).type_of(operands.get(0))?;
                 let names = AnyVector::of(kind.names(mc)).ok_or(Fault::Malformed)?;
-                fuel.spend(names.len(mc) as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, names.len(mc) as u64)?;
                 let mut listed = ScratchVec::new(mc);
                 for i in 0..names.len(mc) {
                     if !Structs(mc).is_private(kind, i) {
@@ -157,7 +157,7 @@ impl StructsGroup {
             StructsGroup::StructToList => {
                 let instance = operands.get(0).downcast::<objects::Struct>(mc).ok_or(Fault::WrongType)?;
                 let (kind, fields) = (instance.kind(mc).ok_or(Fault::Malformed)?, instance.items(mc));
-                fuel.spend(fields.len() as u64 / equal::PER_FUEL)?;
+                fuel.spend_work(mc, fields.len() as u64)?;
                 let mut listed = ScratchVec::new(mc);
                 for i in 0..fields.len() {
                     if !Structs(mc).is_private(kind, i) {

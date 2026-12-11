@@ -582,6 +582,12 @@ impl<'gc> Printer<'_, 'gc> {
     }
 
     fn number(&mut self, number: ragwort_types::num::Number<'gc>) -> Result<(), PrintError> {
+        // The conversion of a bignum is quadratic, so one that cannot fit is refused before it is converted. Each digit
+        // below the first is at least 19 characters.
+        let least = self.nums.digits(number).saturating_sub(1).saturating_mul(19);
+        if usize::try_from(least).unwrap_or(usize::MAX) > self.room() {
+            return Err(PrintError::TooLong);
+        }
         self.out.push_str(&Complexes(&self.nums).to_string(number, 10)?);
         Ok(())
     }

@@ -116,6 +116,12 @@ impl Budget {
         Ok(())
     }
 
+    /// Returns whether `bytes` more bytes fit under the limit. Unlike [`Budget::ensure`], it changes nothing: no collection
+    /// becomes due, and the step does not fail.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        bytes <= self.limit.saturating_sub(self.used.get())
+    }
+
     pub(crate) fn charge(&self, bytes: usize) -> Result<(), OutOfMemory> {
         self.ensure(bytes)?;
         self.force(bytes);

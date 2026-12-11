@@ -50,6 +50,23 @@ fn multiplication() {
     binary("mul", 13, 4, |h, x, y| Ints(h).mul(x, y));
 }
 
+/// Zero times an integer too long for the stack is the small zero, in either order. Dividing by it is a division by zero.
+#[test]
+fn zero_times_long() {
+    for bits in WIDTHS {
+        let h = TestHost::new(bits);
+        let ints = Ints(&h);
+        let zero = ints.from_i64(0).expect("zero");
+        let long = ints.arithmetic_shift(ints.from_i64(-3).expect("small"), 400).expect("shift");
+        for product in [ints.mul(zero, long), ints.mul(long, zero)] {
+            let product = product.expect("product");
+            assert_eq!(h.show(product), h.show(zero));
+            assert_eq!(ints.sign(product), Ordering::Equal);
+            assert!(matches!(ints.quotient(long, product), Err(TestError::Num(NumError::DivideByZero))));
+        }
+    }
+}
+
 #[test]
 fn quotients() {
     binary("quot", 14, 6, |h, x, y| Ints(h).quotient(x, y));

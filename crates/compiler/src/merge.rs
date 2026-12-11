@@ -277,9 +277,25 @@ impl<'gc> Function<'_, 'gc> {
             return;
         }
         merged.sort_unstable();
-        for &(block, i) in merged.iter().rev() {
-            self.blocks[block].insts.remove(i);
-            self.blocks[block].sites.remove(i);
+        // Each block is compacted in one pass. Removing the instructions one by one is quadratic in a long block.
+        let mut rest = merged.as_slice();
+        while let Some(&(block, _)) = rest.first() {
+            let (gone, later) = rest.split_at(rest.partition_point(|&(of, _)| of == block));
+            rest = later;
+            let data = &mut self.blocks[block];
+            let mut gone = gone.iter().map(|&(_, index)| index).peekable();
+            let mut kept = 0;
+            for index in 0..data.insts.len() {
+                if gone.peek() == Some(&index) {
+                    gone.next();
+                    continue;
+                }
+                data.insts.swap(kept, index);
+                data.sites.swap(kept, index);
+                kept += 1;
+            }
+            data.insts.truncate(kept);
+            data.sites.truncate(kept);
         }
         for block in &mut self.blocks {
             block.insts.iter_mut().for_each(|inst| inst.each_use_mut(|value| *value = value.replaced(&same)));

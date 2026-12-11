@@ -15,7 +15,7 @@ use ragwort_types::pair::{Pair, Pairs};
 
 use crate::{Fault, Outcome, coroutine};
 use crate::passed::Passed;
-use crate::machine::{Outer, Step, Then};
+use crate::machine::{Next, Outer, Step, Then};
 use crate::report::Failure;
 use crate::objects::{Condition, Bytecode, Continuation, ContinuationFields, FramesFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
 use crate::prompts::{self, Delimited, Part, Wind};
@@ -223,10 +223,20 @@ impl<'gc> Outer<'_, 'gc> {
     ///
     /// Uncaught raises from `after` thunks abort that thunk and continue with remaining winders.
     pub(crate) fn abandon(&mut self) -> Step<'gc> {
+        let then = self.abandon_then()?;
+        self.then(then)
+    }
+
+    /// Does the work of [`Outer::abandon`] and returns the action that runs the first `after` winder.
+    fn abandon_then(&mut self) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         // The prompts are dropped below, so the winders are one part. The walk is charged only if the host asked for it: a
         // cleanup should not fail for fuel by default, and a task is abandoned once.
-        let all = Part { winds: Delimited(mc).winds(task, None)?, prompt: Value::NULL };
+        // For the same reason the walk does not count as work.
+        let unmetered = mc.begin_work(u64::MAX);
+        let winds = Delimited(mc).winds(task, None);
+        let _ = mc.end_work(unmetered);
+        let all = Part { winds: winds?, prompt: Value::NULL };
         if self.charge_cleanup {
             self.fuel.spend(Self::walked(std::slice::from_ref(&all)))?;
         }
@@ -237,23 +247,22 @@ impl<'gc> Outer<'_, 'gc> {
         self.segments.stack.set_top(self.segments.stack.base());
         Coroutine(task).abandon(mc);
         self.tailed = false;
-        let then = self.unwind(todo, Kind::Abandoned, Value::VOID, Value::VOID)?;
-        self.then(then)
+        self.unwind(todo, Kind::Abandoned, Value::VOID, Value::VOID)
     }
 
     /// Completes abandonment after a task's `after` winders finish: marks the task failed and abandons its resumer,
     /// or terminates the machine with a condition for the triggering fault at the root task.
-    pub(crate) fn abandoned(&mut self) -> Step<'gc> {
+    pub(crate) fn abandoned(&mut self) -> Result<Next<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
         let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else {
             // No fault stopped the run: the host closed a chain of tasks that waited for it. See `Outer::enter_waiting`.
             let Some(fault) = self.abandoning else {
                 self.regs.acc = Value::VOID;
-                return Ok(Some(Outcome::Done(Value::VOID)));
+                return Ok(Next::Step(Some(Outcome::Done(Value::VOID))));
             };
             let failure = Failure { fault, operation: None };
             let raised = Condition::new(mc, mc.frozen(failure)?, Value::VOID, Value::NULL, Value::FALSE)?;
-            return Ok(Some(Outcome::Raised(Value::object(mc, raised))));
+            return Ok(Next::Step(Some(Outcome::Raised(Value::object(mc, raised)))));
         };
         let state = if self.abandoning.is_some() {
             coroutine::FAILED
@@ -261,7 +270,7 @@ impl<'gc> Outer<'_, 'gc> {
             coroutine::DEAD
         };
         self.end(task, state, to)?;
-        self.abandon()
+        self.abandon_then().map(Next::Then)
     }
 
     /// Aborts to the nearest prompt matching `tag` with `args`, after unwinding all `after` winders up to

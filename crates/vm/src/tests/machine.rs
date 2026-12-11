@@ -1061,20 +1061,20 @@ fn equal_spends_fuel_as_it_goes() {
         let vectors = Vectors::new(mc);
         let items: Vec<_> = (0..10_240).map(fix).collect();
         let codes = module(mc, &[vectors.from_slice(&items).unwrap().value(mc), vectors.from_slice(&items).unwrap().value(mc)], &[(0, &[], &main)]);
-        // The compared vector structures contain 10,241 total elements, which consumes 10 fuel units (1 unit per 1,024 elements), plus 1 fuel unit for the jump instruction (11 fuel units total).
+        // The compared vector structures contain 10,241 total elements, which consumes 10 fuel units (1 unit per 1,024 elements), plus 1 unit for the element left over, plus 1 fuel unit for the jump instruction (12 fuel units total).
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
         assert_eq!(to_end(mc, &mut machine).unwrap(), Outcome::Done(Value::TRUE));
-        assert_eq!(machine.fuel(), u64::MAX - 11);
+        assert_eq!(machine.fuel(), u64::MAX - 12);
 
-        // With less than 11 fuel units allocated (e.g. 9), comparison halts mid-execution with `Fault::OutOfFuel`, transitioning the task to finished so further runs return `Fault::Finished`.
+        // With less than 12 fuel units allocated (e.g. 9), comparison halts mid-execution with `Fault::OutOfFuel`, transitioning the task to finished so further runs return `Fault::Finished`.
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
         machine.set_fuel(9);
         assert_eq!(to_end(mc, &mut machine), Err(Fault::OutOfFuel));
         assert_eq!(machine.run(mc), Err(Fault::Finished));
 
-        // The comparison and the jump spend 11 units. A collection step is due here, so the machine pauses at the jump. A machine that pauses must have fuel left to continue. With 12 units it finishes with one unit left.
+        // The comparison and the jump spend 12 units. A collection step is due here, so the machine pauses at the jump. A machine that pauses must have fuel left to continue. With 13 units it finishes with one unit left.
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
-        machine.set_fuel(12);
+        machine.set_fuel(13);
         assert_eq!(to_end(mc, &mut machine).unwrap(), Outcome::Done(Value::TRUE));
         assert_eq!(machine.fuel(), 1);
     });
@@ -1535,10 +1535,10 @@ fn equal_spends_fuel_for_the_string_keys_of_tables() {
             tables.push(table.value(mc));
         }
         let codes = module(mc, &tables, &[(0, &[], &main)]);
-        // The comparisons are: the two tables (1), a key of 2^20 characters counted as one comparison for every 8 characters (131,072), and the key's value (1). These 131,074 comparisons cost 128 units of fuel. The jump costs one more unit.
+        // The comparisons are: the two tables (1), a key of 2^20 characters counted as one comparison for every 8 characters (131,072), and the key's value (1). These 131,074 comparisons cost 128 units of fuel, and one more for the 2 comparisons left over. The jump costs one more unit.
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
         assert_eq!(to_end(mc, &mut machine).unwrap(), Outcome::Done(Value::TRUE));
-        assert_eq!(machine.fuel(), u64::MAX - 129);
+        assert_eq!(machine.fuel(), u64::MAX - 130);
         let mut machine = Machine::new(mc, MIN_SEGMENT, closure(mc, codes[0]), &[]).unwrap();
         machine.set_fuel(100);
         assert_eq!(to_end(mc, &mut machine), Err(Fault::OutOfFuel));

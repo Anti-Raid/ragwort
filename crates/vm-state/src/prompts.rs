@@ -13,6 +13,7 @@ use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_types::pair::{Pair, Pairs};
 
 use crate::Fault;
+use ragwort_vm_core::equal::STEP_WORK;
 use crate::objects::{Closure, Continuation, ContinuationFields, Frames, FramesFields, Prompt, PromptFields, Tag, Task, TaskFields, Winder};
 use crate::segments::Chains;
 
@@ -95,8 +96,9 @@ impl<'m, 'gc> Delimited<'m, 'gc> {
         }
     }
 
-    /// Fast-path [`Delimited::abort`] when no winders are active above the target prompt and its handler is a closure; returns `None` without modifying state otherwise.
-    pub fn try_abort(self, task: Gc<'gc, Task>, tag: Value<'gc>) -> Result<Option<Gc<'gc, Closure>>, Fault> {
+    /// Finds the prompt for the fast path of [`Delimited::abort`]: no winders are active above the prompt for `tag`, and its
+    /// handler is a closure. Returns `None` otherwise. It modifies nothing: [`Delimited::abort_to`] does the abort.
+    pub fn abortable(self, task: Gc<'gc, Task>, tag: Value<'gc>) -> Result<Option<Abortable<'gc>>, Fault> {
         let mc = self.0;
         if task.winders(mc) != Value::NULL || self.tag_of(tag).is_err() {
             return Ok(None);
@@ -105,15 +107,20 @@ impl<'m, 'gc> Delimited<'m, 'gc> {
             let (prompt, under) = entry?;
             if prompt.tag(mc) == tag {
                 let Some(handler) = prompt.handler(mc).downcast::<Closure>(mc) else { return Ok(None) };
-                self.restore(task, prompt);
-                task.set_prompts(mc, under);
-                return Ok(Some(handler));
+                return Ok(Some(Abortable { prompt, under, handler }));
             }
             if prompt.winders(mc) != Value::NULL {
                 return Ok(None);
             }
         }
         Ok(None)
+    }
+
+    /// Aborts to the prompt that [`Delimited::abortable`] found. This drops the frames above the stack's base, so the caller
+    /// must not go back to them.
+    pub fn abort_to(self, task: Gc<'gc, Task>, found: &Abortable<'gc>) {
+        self.restore(task, found.prompt);
+        task.set_prompts(self.0, found.under);
     }
 
     /// Captures the delimited continuation up to the nearest prompt matching `tag` as a continuation of `kind`. Promotes captured
@@ -127,6 +134,9 @@ impl<'m, 'gc> Delimited<'m, 'gc> {
         let prompts = match self.find(task, tag)? {
             Some(found) => {
                 found.above.iter().for_each(|entry| Chains(mc).promote(entry.chain(mc)));
+                // The prompt's own chain is not captured. But an abort to the prompt makes it the task's chain, with the
+                // captured frames above it on the segment. As a one-shot chain, a guard in it would then reclaim them.
+                Chains(mc).promote(found.prompt.chain(mc));
                 self.list(&found.above, Value::NULL)?
             }
             None => {
@@ -426,6 +436,7 @@ impl<'m, 'gc> Delimited<'m, 'gc> {
             if mark.head(mc) == key {
                 return Ok(Some(mark.tail(mc)));
             }
+            mc.spend_work(STEP_WORK)?;
             marks = cell.tail(mc);
         }
         Ok(None)
@@ -500,6 +511,7 @@ impl<'m, 'gc> Delimited<'m, 'gc> {
     fn gather(self, mut from: Value<'gc>, stop: Value<'gc>, winds: &mut Vec<Wind<'gc>>) -> Result<(), Fault> {
         let mc = self.0;
         while from != stop {
+            mc.spend_work(STEP_WORK)?;
             let cell = Pair::of(from).ok_or(Fault::Malformed)?;
             winds.push((cell.head(mc).downcast::<Winder>(mc).ok_or(Fault::Malformed)?, cell.tail(mc)));
             from = cell.tail(mc);
@@ -530,6 +542,13 @@ pub struct Part<'gc> {
     pub prompt: Value<'gc>,
 }
 
+/// A prompt that [`Delimited::abortable`] found, with the prompts under it and its handler.
+pub struct Abortable<'gc> {
+    prompt: Gc<'gc, Prompt>,
+    under: Value<'gc>,
+    pub handler: Gc<'gc, Closure>,
+}
+
 /// Search result locating a target prompt: contains the prompt itself, intermediate prompts above it,
 /// and the remaining prompt list below it.
 struct Found<'gc> {
@@ -555,6 +574,10 @@ impl<'gc> Iterator for Prompts<'_, 'gc> {
             self.at = Value::NULL;
             return Some(Err(Fault::Malformed));
         };
+        if let Err(spent) = self.mc.spend_work(STEP_WORK) {
+            self.at = Value::NULL;
+            return Some(Err(spent.into()));
+        }
         self.at = prompt.next(self.mc);
         Some(Ok((prompt, self.at)))
     }

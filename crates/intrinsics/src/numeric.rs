@@ -124,10 +124,10 @@ impl NumericGroup {
     fn charge_bits(mc: &Mutation<'_>, fuel: &mut Fuel, bits: u64) -> Result<(), Fault> {
         let words = bits / 64;
         if words < equal::PER_FUEL {
-            return Ok(());
+            return fuel.spend_work(mc, words);
         }
         mc.ensure(usize::try_from(words.saturating_mul(8)).unwrap_or(usize::MAX))?;
-        fuel.spend(words / equal::PER_FUEL)
+        fuel.spend_work(mc, words)
     }
 
     /// Extracts and validates bit indices `(start, end)`, ensuring `start <= end` and returning
@@ -237,7 +237,7 @@ impl NumericGroup {
     /// modeling the quadratic complexity of multi-precision division and multiplication.
     fn charge_squared<'gc>(nums: &Nums<'_, 'gc>, fuel: &mut Fuel, number: Number<'gc>) -> Result<(), Fault> {
         let words = NumericGroup::exact_bits(nums, number) / 64;
-        fuel.spend(words.saturating_mul(words) / equal::PER_FUEL)
+        fuel.spend_work(nums.mutation(), words.saturating_mul(words))
     }
 
     /// Extracts `value` as an exact integer and returns a tuple containing the integer and a boolean
@@ -266,7 +266,7 @@ impl NumericGroup {
         let Some(power) = Ints(nums).to_i64(power) else { return Ok(()) };
         let words = NumericGroup::exact_bits(nums, base).saturating_mul(power.unsigned_abs()) / 64;
         mc.ensure(usize::try_from(words.saturating_mul(8)).unwrap_or(usize::MAX))?;
-        fuel.spend(words.saturating_mul(words) / equal::PER_FUEL)
+        fuel.spend_work(mc, words.saturating_mul(words))
     }
 
     #[inline(always)]
@@ -308,8 +308,15 @@ impl NumericGroup {
             if so_far {
                 so_far = match fixnums {
                     Some((left, right)) => NumericGroup::holds(op, left.cmp(&right)),
-                    None if op == CoreIntrinsic::NumEq => Complexes(&nums).equal(before.as_number(&nums)?, next.as_number(&nums)?)?,
-                    None => Reals(&nums).compare(before.as_real(&nums)?, next.as_real(&nums)?)?.is_some_and(|order| NumericGroup::holds(op, order)),
+                    None => {
+                        let (left, right) = (before.as_number(&nums)?, next.as_number(&nums)?);
+                        nums.charge_compare(left, right)?;
+                        if op == CoreIntrinsic::NumEq {
+                            Complexes(&nums).equal(left, right)?
+                        } else {
+                            Reals(&nums).compare(before.as_real(&nums)?, next.as_real(&nums)?)?.is_some_and(|order| NumericGroup::holds(op, order))
+                        }
+                    }
                 };
             }
             before = next;
@@ -571,7 +578,7 @@ impl NumericGroup {
                     let (integer, is_exact) = NumericGroup::integral(mc, &nums, operands.get(i))?;
                     exact &= is_exact;
                     let words = Ints(&nums).integer_length(acc).max(Ints(&nums).integer_length(integer)) / 64;
-                    fuel.spend(words.saturating_mul(words) / equal::PER_FUEL)?;
+                    fuel.spend_work(mc, words.saturating_mul(words))?;
                     acc = if gcd {
                         Ints(&nums).gcd(acc, integer)?
                     } else {
@@ -626,7 +633,7 @@ impl NumericGroup {
                 // complexity relative to its digit count (up to 4 bits per digit).
                 let len = string::len(&strings, string);
                 let words = (len as u64).saturating_mul(4) / 64;
-                fuel.spend(words.saturating_mul(words) / equal::PER_FUEL)?;
+                fuel.spend_work(mc, words.saturating_mul(words))?;
                 mc.ensure(len.saturating_mul(4))?;
                 let text: String = string::chars(&strings, string).collect();
                 match Complexes(&nums).parse_in(&text, radix)? {
@@ -719,7 +726,7 @@ impl NumericGroup {
                 let bits = if self == NumericGroup::IntegerLength {
                     Ints(&nums).integer_length(integer)
                 } else {
-                    fuel.spend(Ints(&nums).integer_length(integer) / 64 / equal::PER_FUEL)?;
+                    fuel.spend_work(mc, Ints(&nums).integer_length(integer) / 64)?;
                     Ints(&nums).bit_count(integer)?
                 };
                 Value::small_fixnum(i64::try_from(bits).map_err(|_| Fault::OutOfRange)?)
@@ -730,7 +737,7 @@ impl NumericGroup {
                 // Testing bit flags on a negative multi-precision integer may require scanning
                 // past its least significant set bit, traversing multiple words.
                 if Ints(&nums).sign(integer) == Ordering::Less {
-                    fuel.spend(Ints(&nums).integer_length(integer) / 64 / equal::PER_FUEL)?;
+                    fuel.spend_work(mc, Ints(&nums).integer_length(integer) / 64)?;
                 }
                 Value::boolean(Ints(&nums).bit_set(integer, operands.get(0).as_index()? as u64))
             }
@@ -767,7 +774,7 @@ impl NumericGroup {
                 // Formatting a multi-precision integer as text has approximately quadratic
                 // computational complexity relative to its digit count.
                 let words = NumericGroup::exact_bits(&nums, number) / 64;
-                fuel.spend(words.saturating_mul(words) / equal::PER_FUEL)?;
+                fuel.spend_work(mc, words.saturating_mul(words))?;
                 let text = Complexes(&nums).to_string(number, radix)?;
                 fuel.made(mc, string::from_str(&Strings::new(mc), &text)?.value())
             }

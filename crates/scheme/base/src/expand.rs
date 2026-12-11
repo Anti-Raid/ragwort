@@ -131,6 +131,9 @@ pub enum Keyword {
     Aux(Aux),
 }
 
+/// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
+const NAME_WORK: u64 = 4096;
+
 const KEYWORDS: [(&str, Keyword); 66] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
@@ -522,6 +525,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             SpecError::NotProvided(at) => self.error(ExpandErrorKind::NotProvided, at),
         })?;
         for (module, imports) in parts {
+            // Each require binds every name again, so a file of many requires would otherwise cost far more than its size.
+            let work = (imports.0.len() as u64).saturating_mul(NAME_WORK);
+            if self.engine.mc.spend_work(work).is_err() {
+                return Err(self.error(ragwort_types::Error::OutOfWork, spec));
+            }
             if for_syntax || !self.for_syntax.is_empty() {
                 for (name, import) in &imports.0 {
                     let key = self.engine.symbol(name)?.value(self.engine.mc);

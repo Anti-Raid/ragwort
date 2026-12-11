@@ -5,9 +5,9 @@ use ragwort_types::gc::{Gc, Mutation, Segment, Value};
 use ragwort_types::pair::Pairs;
 
 use crate::coroutine::*;
-use crate::passed::Passed;
+use crate::passed::{Passed, Taken};
 use crate::prompts::Delimited;
-use crate::machine::{Outer, Step, Then};
+use crate::machine::{Next, Outer, Step, Then};
 use crate::objects::{Task, TaskFields};
 use crate::{Fault, Outcome};
 
@@ -37,7 +37,7 @@ impl<'gc> Outer<'_, 'gc> {
     /// after any resume. If nothing catches the value, the coroutine fails and the value is raised
     /// again in the resuming task, as when a resumed coroutine fails by itself. A coroutine that has
     /// not started fails without running its body.
-    pub(crate) fn resume_error(&mut self, co: Value<'gc>, raised: Value<'gc>) -> Step<'gc> {
+    pub(crate) fn resume_error(&mut self, co: Value<'gc>, raised: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
         let co = Coroutine::task_of(mc, co).ok_or(Fault::WrongType)?;
         if Coroutine(co).state(mc) != PENDING {
@@ -46,7 +46,7 @@ impl<'gc> Outer<'_, 'gc> {
         self.switch_to(co, RUNNING)?;
         // The value is raised on top of the coroutine's frames, so they are saved first.
         self.settle()?;
-        self.then(Then::Raise(raised))
+        Ok(Then::Raise(raised))
     }
 
     /// Closes coroutine `co` (implementing `co/close`). If `renew` is a procedure, the coroutine is then
@@ -63,7 +63,7 @@ impl<'gc> Outer<'_, 'gc> {
     /// task that closed it. A reset still installs the new body, so the coroutine can be used again.
     ///
     /// Fails with [`Fault::NotPending`] for a coroutine that is running or closing.
-    pub(crate) fn close_coroutine(&mut self, co: Value<'gc>, renew: Value<'gc>) -> Step<'gc> {
+    pub(crate) fn close_coroutine(&mut self, co: Value<'gc>, renew: Value<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
         let co = Coroutine::task_of(mc, co).ok_or(Fault::WrongType)?;
         match Coroutine(co).state(mc) {
@@ -76,8 +76,7 @@ impl<'gc> Outer<'_, 'gc> {
                     self.settle()?;
                     // The new body of a reset is stored in `body` until the close ends. A started coroutine does not use that field. The new body is installed when the close ends, whether the `after` thunks return or one of them fails.
                     co.set_body(mc, renew);
-                    let then = self.unwind_closing()?;
-                    return self.then(then);
+                    return self.unwind_closing();
                 }
                 self.discard(co)?;
                 Coroutine(co).set_state(mc, DEAD);
@@ -85,7 +84,7 @@ impl<'gc> Outer<'_, 'gc> {
             DEAD | FAILED => {}
             _ => return Err(Fault::NotPending),
         }
-        self.then(Self::closed(mc, co, renew))
+        Ok(Self::closed(mc, co, renew))
     }
 
     /// Makes the suspended coroutine `co` the running task, in `state`, on its own stack. The caller's
@@ -139,7 +138,7 @@ impl<'gc> Outer<'_, 'gc> {
 
     /// Suspends the active coroutine (implementing `co/yield`), returning `yielded` to its resumer,
     /// assuming the coroutine's frames are parked or its continuation is preserved on its chain.
-    pub(crate) fn yield_coroutine(&mut self, yielded: Passed<'gc>) -> Step<'gc> {
+    pub(crate) fn yield_coroutine(&mut self, yielded: Passed<'gc>) -> Result<Next<'gc>, Fault> {
         let mc = self.mc();
         let from = self.task();
         // A coroutine that is being closed runs only to unwind. The task that closed it is not waiting for a yield.
@@ -161,9 +160,12 @@ impl<'gc> Outer<'_, 'gc> {
         }
         // The host entered the coroutine from a root task with no frames. The values go to the host.
         if self.hosted && to == self.root {
-            return Ok(Some(Outcome::Yielded(yielded.list(mc)?)));
+            return Ok(Next::Step(Some(Outcome::Yielded(yielded.list(mc)?))));
         }
-        self.returned(yielded)
+        Ok(Next::Then(match yielded {
+            Taken::One(value) => Then::Return(value),
+            Taken::List(list) => Then::ReturnValues(list),
+        }))
     }
 
     /// Hands the values in the proper list `values` to the host, for an operation that replied with a host yield. The running task

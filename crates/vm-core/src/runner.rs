@@ -49,6 +49,12 @@ pub trait Runner {
 
     /// Runs the call, as `ragwort_vm::Machine::run` does. Fails with [`Fault::NotPending`] if no call was started.
     fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault>;
+
+    /// Returns the fuel that the machine has left.
+    fn fuel(&self) -> u64;
+
+    /// Sets the fuel that the machine has left.
+    fn set_fuel(&mut self, fuel: u64);
 }
 
 /// Makes a [`Runner`] for code that calls the groups `groups`. Its machines have stack segments of at least `segment` slots and
