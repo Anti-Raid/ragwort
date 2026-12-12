@@ -3,9 +3,9 @@
 use std::fmt;
 
 use ragwort_static_types::Value;
-use ragwort_types::gc::{self, Mutation};
 use ragwort_vm::{Expected, Fault};
 
+use crate::gc::{self, Mutation};
 use crate::{Error, Ragwort};
 
 /// A Rust type that a [`Value`] converts to.

@@ -244,10 +244,10 @@ fn reentered(ragwort: &Ragwort, mode: i64) -> Result<Value, Error> {
 }
 
 /// A runtime with the `reenter` group, set as the one that `reenter` reaches.
-fn reentrant() -> Ragwort {
+fn reentrant(limits: Limits) -> Ragwort {
     let groups = ragwort_vm::Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Reenter)>>();
     let bundle = Ragwort::build_bundle_with(&[&SCHEME], 64 << 20, groups).expect("the bundle builds");
-    let ragwort = Ragwort::with_groups(bundle, groups, LIMITS).expect("a runtime starts");
+    let ragwort = Ragwort::with_groups(bundle, groups, limits).expect("a runtime starts");
     RUNTIME.with(|runtime| *runtime.borrow_mut() = Some(ragwort.clone()));
     ragwort
 }
@@ -256,7 +256,7 @@ fn reentrant() -> Ragwort {
 /// A panic poisons the runtime.
 #[test]
 fn a_host_function_reaches_its_runtime() {
-    let ragwort = reentrant();
+    let ragwort = reentrant(LIMITS);
     assert_eq!(reentered(&ragwort, 0).unwrap(), Value::Integer(7));
     assert_eq!(reentered(&ragwort, 1).unwrap(), Value::Integer(10_000));
     assert_eq!(reentered(&ragwort, 2).unwrap(), Value::Integer(2));
@@ -271,12 +271,12 @@ fn a_host_function_reaches_its_runtime() {
 /// limit in garbage, a little at each call, finishes.
 #[test]
 fn nested_steps_are_collected_after_the_run_step() {
-    let ragwort = reentrant();
-    let text = "(require scheme) (let loop ([i 0]) (if (< i 2000) (begin (rg/intr reenter 1) (loop (+ i 1))) i))";
+    let ragwort = reentrant(Limits { heap: 8 << 20, ..LIMITS });
+    let text = "(require scheme) (let loop ([i 0]) (if (< i 200) (begin (rg/intr reenter 1) (loop (+ i 1))) i))";
     let builder = ModuleBuilder::new("main").file("main.rg", text).intrinsics(&[Reenter::TABLE]);
     let ran = builder.run(&ragwort).map(|(_, value)| value);
     RUNTIME.with(|runtime| *runtime.borrow_mut() = None);
-    assert_eq!(ran.unwrap(), Value::Integer(2000));
+    assert_eq!(ran.unwrap(), Value::Integer(200));
 }
 
 

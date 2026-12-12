@@ -1,7 +1,5 @@
 use std::rc::Rc;
 
-use ragwort_types::gc;
-
 use super::*;
 use crate::{Bundle, Limits, ModuleBuilder, RagwortString, SCHEME};
 

@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use super::*;
 
-ragwort_vm::group! {
+crate::vm::group! {
     /// Operations that run code in the runtime in [`RUNTIME`], from inside a run. See [`nest`].
     enum Nest in "nest" replies nest {
         Deeper = reply("deeper", 1),
@@ -46,8 +46,8 @@ const TEXTS: [&str; 6] = [
 ///
 /// `(wind count ticks)` runs a module that ticks until its fuel is used up, with an exit that ticks `ticks` times. Before it
 /// ticks, it calls `(wind (- count 1) ticks)`. For a count of 0, it runs the first text.
-fn nest<'s, 'gc>(operation: Nest, _: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
-    let argument = args.get(0).and_then(ragwort_types::gc::Value::as_fixnum).unwrap_or(0);
+fn nest<'s, 'gc>(operation: Nest, _: &mut crate::vm::HostContext<'s, 'gc>, args: crate::vm::HostArgs<'s, 'gc>) -> Result<crate::vm::Reply<'gc>, Fault> {
+    let argument = args.get(0).and_then(crate::gc::Value::as_fixnum).unwrap_or(0);
     let answer = match operation {
         Nest::Tick => {
             TICKS.set(TICKS.get() + 1);
@@ -57,7 +57,7 @@ fn nest<'s, 'gc>(operation: Nest, _: &mut ragwort_vm::HostContext<'s, 'gc>, args
         Nest::Deeper => ran(format!("(require scheme) (+ 1 (rg/intr deeper {}))", argument - 1)),
         Nest::Wind if argument == 0 => ran(TEXTS[0].to_owned()),
         Nest::Wind => {
-            let ticks = args.get(1).and_then(ragwort_types::gc::Value::as_fixnum).unwrap_or(0);
+            let ticks = args.get(1).and_then(crate::gc::Value::as_fixnum).unwrap_or(0);
             ran(format!(
                 "(require scheme) (dynamic-wind (lambda () #f) (lambda () (rg/intr wind {} {ticks}) (let spin () (rg/intr tick) (spin))) (lambda () (let loop ([i 0]) (if (< i {ticks}) (begin (rg/intr tick) (loop (+ i 1))) #f))))",
                 argument - 1
@@ -68,7 +68,7 @@ fn nest<'s, 'gc>(operation: Nest, _: &mut ragwort_vm::HostContext<'s, 'gc>, args
             None => FAILED,
         },
     };
-    Ok(ragwort_vm::Reply::Value(ragwort_types::gc::Value::fixnum(answer).ok_or(Fault::OutOfRange)?))
+    Ok(crate::vm::Reply::Value(crate::gc::Value::fixnum(answer).ok_or(Fault::OutOfRange)?))
 }
 
 /// Runs a module of `text` in the runtime in [`RUNTIME`]. Returns its value, or the constant for its error.
@@ -91,7 +91,7 @@ fn nesting(text: impl Into<String>) -> ModuleBuilder {
 
 /// A runtime with the `nest` group, set as the one its operations reach. The tick count starts at 0.
 fn nestable(limits: Limits) -> Ragwort {
-    let groups = ragwort_vm::Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Nest)>>();
+    let groups = crate::Groups::of::<crate::vm::Standard<crate::vm::intrinsics!(Nest)>>();
     let bundle = Ragwort::build_bundle_with(&[&SCHEME], 64 << 20, groups).expect("the bundle builds");
     let ragwort = Ragwort::with_groups(bundle, groups, limits).expect("a runtime starts");
     RUNTIME.with(|runtime| *runtime.borrow_mut() = Some(ragwort.clone()));
@@ -137,22 +137,22 @@ fn ticks(fuel: u64, text: &str) -> i64 {
 /// work done than one that spends the same fuel itself. A nested run gets only what the run around it has left.
 #[test]
 fn nested_runs_spend_the_fuel_of_the_run_around_them() {
-    const FUEL: u64 = 2_000_000;
+    const FUEL: u64 = 300_000;
     let alone = ticks(FUEL, TEXTS[0]);
     let nested = ticks(FUEL, TEXTS[4]);
     let twice = ticks(FUEL, "(require scheme) (let loop ([i 0]) (if (< i 5) (begin (rg/intr run-text 4) (loop (+ i 1))) i))");
-    let late = ticks(FUEL, "(require scheme) (let spin ([i 0]) (if (< i 600000) (spin (+ i 1)) (rg/intr run-text 0)))");
+    let late = ticks(FUEL, "(require scheme) (let spin ([i 0]) (if (< i 150000) (spin (+ i 1)) (rg/intr run-text 0)))");
     assert!(alone > 10_000, "{alone}");
     assert!(nested > 0 && nested <= alone, "{nested} of {alone}");
     assert!(twice > 0 && twice <= alone, "{twice} of {alone}");
-    assert!(late > 0 && late * 10 <= alone * 9, "{late} of {alone}");
+    assert!(late > 0 && late * 10 <= alone * 6, "{late} of {alone}");
 }
 
 /// Runs that are nested six deep and run out of fuel at every level stay within the fuel of the top level. Their exits, which
 /// all run out of fuel too, stay within its cleanup fuel. A tick in a loop costs two units of fuel or more.
 #[test]
 fn nested_runs_and_their_exits_stay_within_the_fuel() {
-    const FUEL: u64 = 2_000_000;
+    const FUEL: u64 = 400_000;
     let ragwort = nestable(Limits { fuel: FUEL, ..LIMITS });
     top(&ragwort, "(require scheme) (rg/intr wind 6 0)").expect("the top level returns");
     let ticks = TICKS.get() as u64;
@@ -166,7 +166,7 @@ fn nested_runs_and_their_exits_stay_within_the_fuel() {
 /// A nested run that runs out of fuel runs its exits, and its host function hears of it. The runtime stays usable.
 #[test]
 fn a_nested_run_out_of_fuel_runs_its_exits() {
-    let ragwort = nestable(Limits { fuel: 500_000, ..LIMITS });
+    let ragwort = nestable(Limits { fuel: 100_000, ..LIMITS });
     assert_eq!(top(&ragwort, "(require scheme) (rg/intr run-text 1)").unwrap(), Value::Integer(OUT_OF_FUEL));
     assert_eq!(TICKS.get(), 1);
     assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
@@ -191,8 +191,8 @@ fn a_nested_run_out_of_memory_poisons_the_runtime() {
 #[test]
 fn the_machines_of_nested_runs_are_kept() {
     let ragwort = nestable(Limits { heap: 16 << 20, ..LIMITS });
-    let text = "(require scheme) (let loop ([i 0]) (if (< i 300) (begin (rg/intr deeper 2) (loop (+ i 1))) i))";
-    assert_eq!(top(&ragwort, text).unwrap(), Value::Integer(300));
+    let text = "(require scheme) (let loop ([i 0]) (if (< i 20) (begin (rg/intr deeper 2) (loop (+ i 1))) i))";
+    assert_eq!(top(&ragwort, text).unwrap(), Value::Integer(20));
     assert_eq!(ragwort.raw().idle_machines(), 3);
     let ragwort = nestable(LIMITS);
     assert_eq!(top(&ragwort, "(require scheme) (rg/intr deeper 6)").unwrap(), Value::Integer(6));

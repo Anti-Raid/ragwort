@@ -75,3 +75,13 @@ pub use ragwort_vm::{Expected, Fault, Groups, IntrinsicTable, PrinterDef};
 pub use ragwort_static_types::*;
 /// The error of a handle: no room in the arena, or an object of another arena.
 pub use ragwort_static_types::Error as HandleError;
+
+pub mod gc {
+    pub use ragwort_types::gc::{Gc, Mutation, Value};
+}
+
+pub mod vm {
+    pub use ragwort_vm::objects::Task;
+    pub use ragwort_vm::{Argument, Fuel, Group, HostArgs, HostContext, Reply, Standard, Traits, group, intrinsics};
+    pub use ragwort_vm::{IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns};
+}
