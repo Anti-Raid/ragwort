@@ -9,14 +9,42 @@ use crate::{Error, load};
 
 ragwort_vm::group! {
     /// A group with one operation: `twice` doubles a fixnum.
-    enum Twice in "twice" number 263 calls twice {
+    ///
+    /// It also has a struct. `make-span` makes a span, `span?` is its test, and `span-widen!` adds one to its `high`.
+    #[allow(clippy::enum_variant_names)]
+    enum Twice in "twice" number 263 structs Spans calls twice {
         Twice = value("twice", 1),
+        MakeSpan = value("make-span", 2, DISCARD) builds Spans::Span,
+        IsSpan = builtin_test("span?", Spans::Span),
+        Widen = value("span-widen!", 1),
+        SpanLow = builtin_get("span-low", Spans::Span, "low"),
     }
 }
 
-fn twice<'gc>(_: Twice, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-    let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
-    Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
+ragwort_vm::builtin_structs! {
+    /// The struct of [`Twice`]. Only `span-widen!` writes `high`.
+    enum Spans of Twice {
+        Span = "span" [SEALED] { "low", "high": MUTABLE | HOST_WRITTEN },
+    }
+}
+
+fn twice<'gc>(op: Twice, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    let mc = cx.mc();
+    match op {
+        Twice::Twice => {
+            let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
+            Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
+        }
+        Twice::MakeSpan => Ok(Value::object(mc, Spans::Span.make(mc, &[args.get(0), args.get(1)])?)),
+        Twice::Widen => {
+            let fields = Spans::Span.fields(mc, args.get(0)).ok_or(Fault::WrongType)?;
+            let high = fields.get(1).as_fixnum().ok_or(Fault::WrongType)?;
+            fields.set(mc, 1, Value::fixnum(high + 1).ok_or(Fault::OutOfRange)?);
+            Ok(Value::VOID)
+        }
+        // The macro writes the code of a test and of an accessor.
+        Twice::IsSpan | Twice::SpanLow => Err(Fault::Malformed),
+    }
 }
 
 /// The groups of the machines that run the libraries of the tests.
@@ -97,6 +125,72 @@ static ORIGIN: PrebuiltModule = PrebuiltModule {
     printer: Some(&ragwort_printer_scheme::PRINTER),
     requires: &[&POINTS, scheme::module("scheme/table")],
 };
+
+/// A library over the struct of [`Twice`]. `unit` is an instance that the library's image holds.
+static SPAN: PrebuiltModule = PrebuiltModule {
+    name: "lib/span",
+    implicit: &[],
+    files: &[ModuleFile::scheme(
+        "span.rg",
+        "(require scheme/number)
+         (provide span span? widen! span-width span-low unit)
+         (define (span-low s) (rg/intr span-low s))
+         (define (span low high) (rg/intr make-span low high))
+         (define (span? x) (rg/intr span? x))
+         (define (widen! s) (rg/intr span-widen! s))
+         (define (span-width s) (if (span? s) (- s.high s.low) #f))
+         (define unit (span 0 1))",
+    )],
+    intrinsics: &[Twice::TABLE],
+    printer: Some(&ragwort_printer_scheme::PRINTER),
+    requires: &[scheme::module("scheme/number")],
+};
+
+/// The operations of a group accept the instances of its struct that an arena makes, and the ones that a library's image holds.
+/// A program reads the fields, and cannot assign the one that only the group writes.
+#[test]
+fn a_library_uses_the_struct_of_its_group() {
+    let libraries = build(&[&SPAN, scheme::module("scheme/error"), scheme::module("scheme/core"), scheme::module("scheme/list")]).unwrap();
+    let text = "(require lib/span scheme/error scheme/core scheme/list)
+                (define made (span 2 5))
+                (widen! made)
+                (widen! unit)
+                (list (span? made) (span? unit) (span? 5) (span-width made) (span-width unit) (span-width 5) made.high unit.low
+                      (guard (e (#t (error-object-kind e))) (set! made.high 9))
+                      (guard (e (#t (error-object-kind e))) (widen! (list 1 2)))
+                      (rg/intr struct? made) (span-low made) (map span-low (list made unit))
+                      (guard (e (#t (error-object-kind e))) (span-low 5)))";
+    let mut arena = started(&libraries);
+    assert_eq!(program(&mut arena, &libraries, text).unwrap(), "(#t #t #f 4 2 #f 6 0 immutable wrong-type #t 2 (2 0) wrong-type)");
+    // The arena has one type object for the spans it makes. The library's own instance came with the image.
+    arena.mutate(|mc| assert_eq!(ragwort_types::vector::Vector::of(mc.builtin_structs()).unwrap().items(mc).len(), 2));
+    // An image is for the structs it was compiled with: compiled code holds the positions of the fields.
+    let stamp = ragwort_front::image::stamp_for("build", Groups::of::<TwiceOnly>());
+    assert_eq!(stamp, ragwort_front::image::stamp_for("build", Groups::of::<TwiceOnly>()));
+    assert_ne!(stamp, ragwort_front::image::stamp_for("build", Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Wider)>>()));
+}
+
+ragwort_vm::group! {
+    /// [`Twice`] with one more field in its struct.
+    #[allow(clippy::enum_variant_names)]
+    enum Wider in "twice" number 275 structs WiderSpans calls wider {
+        Twice = value("twice", 1),
+        MakeSpan = value("make-span", 2, DISCARD) builds WiderSpans::Span,
+        IsSpan = builtin_test("span?", WiderSpans::Span),
+        Widen = value("span-widen!", 1),
+        SpanLow = builtin_get("span-low", WiderSpans::Span, "low"),
+    }
+}
+
+ragwort_vm::builtin_structs! {
+    enum WiderSpans of Wider {
+        Span = "span" [SEALED] { "low", "high": MUTABLE | HOST_WRITTEN, "step" },
+    }
+}
+
+fn wider<'gc>(_: Wider, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+    Err(Fault::Malformed)
+}
 
 /// Starts an arena from `libraries`. Root 0 holds the shelf.
 fn started(libraries: &Bundle) -> Arena {

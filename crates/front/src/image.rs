@@ -78,7 +78,9 @@ pub fn stamp(build: &str) -> u64 {
 }
 
 /// Returns the stamp of the images of a build whose code runs in machines with the intrinsic groups `groups`. It adds the name of each
-/// group and the names, arities and kinds of its operations to [`stamp`]. Without groups, it is the stamp of the build.
+/// group and the names, arities and kinds of its operations to [`stamp`]. It also adds the number of a group that declares
+/// structs, and their names, flags and fields: compiled code holds the positions of the fields. Without groups, it is the stamp
+/// of the build.
 pub fn stamp_for(build: &str, groups: Groups) -> u64 {
     let mut stamp = stamp(build);
     for table in groups.iter() {
@@ -92,6 +94,12 @@ fn with_group(stamp: u64, table: &IntrinsicTable) -> u64 {
     let mut stamp = mix(stamp, shape_of(table.name));
     for op in table.ops {
         stamp = mix(mix(stamp, shape_of(op.name)), mix(op.arity as u64, u64::from(op.calls())));
+    }
+    for declared in table.structs {
+        stamp = mix(mix(stamp, declared.id()), mix(shape_of(declared.name), u64::from(declared.flags.bits())));
+        for field in declared.fields {
+            stamp = mix(stamp, mix(shape_of(field.name), u64::from(field.flags.bits())));
+        }
     }
     stamp
 }

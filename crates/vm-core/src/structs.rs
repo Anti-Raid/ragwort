@@ -55,6 +55,8 @@
 //! - The type object carries the id of its declaration. [`Structs::builtin_of`] recognises an instance by this id, in one
 //!   comparison. No program can make a type with an id, so an operation can trust the layout of what it recognises.
 //! - A subtype of a builtin struct keeps the id. Its instances have the declared fields first, so the operations accept them.
+//! - A field that only the operations write is [`FieldFlags::HOST_WRITTEN`]. A program reads it and cannot assign it.
+//! - An operation can tell the compiler what it knows about a struct, with a [`StructFact`](crate::intrinsics::StructFact).
 //!
 //! # Enums
 //!
@@ -103,6 +105,9 @@ bitflags::bitflags! {
         const PRIVATE = 1 << 1;
         /// The field is declared with a predicate. Its constructor and its mutator call the predicate before they write the field.
         const CHECKED = 1 << 2;
+        /// Only the host writes the field. A program cannot assign it. The field must also be [`FieldFlags::MUTABLE`], so that the
+        /// compiler reads it again after a call.
+        const HOST_WRITTEN = 1 << 3;
     }
 }
 
@@ -141,6 +146,43 @@ impl BuiltinStruct {
     pub const fn group(&self) -> u16 {
         ((self.id >> 16) - 1) as u16
     }
+
+    /// Returns the position of the field `name`. Panics if the struct declares no such field: a group that names one in `builtin_get`
+    /// or `builtin_set` does not compile.
+    pub const fn position(&self, name: &str) -> u16 {
+        let mut position = 0;
+        while position < self.fields.len() {
+            if Self::same(self.fields[position].name.as_bytes(), name.as_bytes()) {
+                return position as u16;
+            }
+            position += 1;
+        }
+        panic!("the struct has no field of this name")
+    }
+
+    /// Returns the position of the field `name`, which an operation writes. Panics if the field is not
+    /// [`FieldFlags::MUTABLE`]: the compiler takes such a field for a constant.
+    pub const fn written_position(&self, name: &str) -> u16 {
+        let position = self.position(name);
+        if self.fields[position as usize].flags.bits() & FieldFlags::MUTABLE.bits() == 0 {
+            panic!("an operation sets a field that is not MUTABLE");
+        }
+        position
+    }
+
+    const fn same(left: &[u8], right: &[u8]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut at = 0;
+        while at < left.len() {
+            if left[at] != right[at] {
+                return false;
+            }
+            at += 1;
+        }
+        true
+    }
 }
 
 /// Operations on struct types and their instances: `Structs(mc).type_of(value)`.
@@ -171,7 +213,9 @@ impl<'gc> Structs<'_, 'gc> {
     ///
     /// Inherited fields from `above` (if any) are placed first, followed by the direct fields specified by
     /// `own` (a list of symbols) and their corresponding flags in `flags` (a list of fixnum bitmasks).
-    fn fields_of(self, above: Option<Gc<'gc, StructType>>, own: Value<'gc>, flags: Value<'gc>) -> Result<(Value<'gc>, Value<'gc>, u32), Fault> {
+    ///
+    /// Only the declaration of a builtin struct has a [`FieldFlags::HOST_WRITTEN`] field. `declared` says that the fields are of one.
+    fn fields_of(self, above: Option<Gc<'gc, StructType>>, own: Value<'gc>, flags: Value<'gc>, declared: bool) -> Result<(Value<'gc>, Value<'gc>, u32), Fault> {
         let mc = self.0;
         let pairs = Pairs::new(mc);
         if pairs.list_len(own).is_none() || pairs.list_len(own) != pairs.list_len(flags) {
@@ -188,6 +232,9 @@ impl<'gc> Structs<'_, 'gc> {
         for (name, flag) in pairs.elements(own).zip(pairs.elements(flags)) {
             Symbol::of(name).ok_or(Fault::WrongType)?;
             let flag = flag.as_fixnum().and_then(|bits| u8::try_from(bits).ok()).and_then(FieldFlags::from_bits).ok_or(Fault::WrongType)?;
+            if flag.contains(FieldFlags::HOST_WRITTEN) && !declared {
+                return Err(Fault::WrongType);
+            }
             names.push(name)?;
             bits.push(flag.bits())?;
         }
@@ -315,7 +362,7 @@ impl<'gc> Structs<'_, 'gc> {
             return Err(Fault::WrongType);
         }
         flags |= above & TypeFlags::IDENTITY;
-        let (names, field_flags, count) = self.fields_of(parent, fields, field_flags)?;
+        let (names, field_flags, count) = self.fields_of(parent, fields, field_flags, builtin != 0)?;
         let kind = match parent {
             None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, builtin, 0, Value::VOID)?,
             Some(parent) => {
@@ -366,6 +413,13 @@ impl<'gc> Structs<'_, 'gc> {
         self.field_flags(kind, index).contains(FieldFlags::MUTABLE)
     }
 
+    /// Returns whether a program may assign field `index` of `kind`: the field is mutable, and not [`FieldFlags::HOST_WRITTEN`].
+    #[inline]
+    pub fn is_assignable(self, kind: Gc<'gc, StructType>, index: usize) -> bool {
+        let flags = self.field_flags(kind, index);
+        flags.contains(FieldFlags::MUTABLE) && !flags.contains(FieldFlags::HOST_WRITTEN)
+    }
+
     /// Returns `true` if field index `index` of struct type `kind` is declared with a predicate.
     #[inline]
     pub fn is_checked(self, kind: Gc<'gc, StructType>, index: usize) -> bool {
@@ -377,7 +431,7 @@ impl<'gc> Structs<'_, 'gc> {
     #[inline]
     pub fn dot_assignable(self, kind: Gc<'gc, StructType>, index: usize) -> Result<(), Fault> {
         let flags = self.field_flags(kind, index);
-        if !flags.contains(FieldFlags::MUTABLE) {
+        if !flags.contains(FieldFlags::MUTABLE) || flags.contains(FieldFlags::HOST_WRITTEN) {
             return Err(Fault::Immutable);
         }
         if flags.contains(FieldFlags::CHECKED) {
@@ -621,6 +675,29 @@ impl<'gc> Structs<'_, 'gc> {
     }
 
     /// Makes a type object of `declared`.
+    /// Returns field `field` of `value`, which must be an instance of the builtin struct `declared` or of a subtype. It is what
+    /// a `builtin_get` operation of a group runs.
+    #[inline]
+    pub fn builtin_field(self, value: Value<'gc>, declared: &BuiltinStruct, field: usize) -> Result<Value<'gc>, Fault> {
+        let fields = self.builtin_of(value, declared).ok_or(Fault::WrongType)?.items(self.0);
+        // An instance has the declared fields. This catches a type that another set of groups made with the same id.
+        if field >= fields.len() {
+            return Err(Fault::Malformed);
+        }
+        Ok(fields.get(field))
+    }
+
+    /// Sets field `field` of `value` to `stored`, for a `builtin_set` operation of a group. See [`Structs::builtin_field`].
+    #[inline]
+    pub fn set_builtin_field(self, value: Value<'gc>, declared: &BuiltinStruct, field: usize, stored: Value<'gc>) -> Result<(), Fault> {
+        let fields = self.builtin_of(value, declared).ok_or(Fault::WrongType)?.items(self.0);
+        if field >= fields.len() {
+            return Err(Fault::Malformed);
+        }
+        fields.set(self.0, field, stored);
+        Ok(())
+    }
+
     fn declared(self, declared: &BuiltinStruct) -> Result<Gc<'gc, StructType>, Fault> {
         let mc = self.0;
         if declared.flags.contains(TypeFlags::VARIANT) {
@@ -634,6 +711,10 @@ impl<'gc> Structs<'_, 'gc> {
         for field in declared.fields.iter().rev() {
             // No procedure of a program checks what Rust code stores in a field.
             if field.flags.contains(FieldFlags::CHECKED) {
+                return Err(Fault::Malformed);
+            }
+            // The compiler takes a field that is not mutable for a constant.
+            if field.flags.contains(FieldFlags::HOST_WRITTEN) && !field.flags.contains(FieldFlags::MUTABLE) {
                 return Err(Fault::Malformed);
             }
             let name = symbols.intern_str(&strings, field.name)?;
@@ -730,6 +811,14 @@ macro_rules! builtin_structs {
             #[inline]
             pub fn of<'gc>(self, mc: &$crate::gc::Mutation<'gc>, value: $crate::gc::Value<'gc>) -> Option<$crate::gc::Gc<'gc, $crate::objects::Struct>> {
                 $crate::structs::Structs(mc).builtin_of(value, self.def())
+            }
+
+            /// Returns the fields of `value`, if it is an instance of this struct or of a subtype of it. The declared fields come
+            /// first, in their order.
+            #[inline]
+            pub fn fields<'gc>(self, mc: &$crate::gc::Mutation<'gc>, value: $crate::gc::Value<'gc>) -> Option<$crate::gc::Slots<'gc>> {
+                let made = self.of(mc, value)?;
+                Some($crate::objects::StructFields::items(made, mc))
             }
 
             /// Makes an instance of this struct with the values of `fields`, one for each declared field.

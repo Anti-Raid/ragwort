@@ -32,7 +32,8 @@ use ragwort_types::symbol::{Keyword, Symbol};
 use ragwort_types::table::{Shape, Table, Tables};
 use ragwort_vm_core::objects::{StructType, StructTypeFields};
 use ragwort_intrinsics::Run;
-use ragwort_vm_core::{Fuel, CoreIntrinsic, Request, structs};
+use ragwort_vm_core::{Fuel, CoreIntrinsic, Request, StructFact, structs};
+use ragwort_vm_core::structs::BuiltinStruct;
 use ragwort_vm_core::equal::PER_FUEL;
 use ragwort_vm_core::kind::{Kind, Kinds};
 
@@ -1146,11 +1147,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     then.extend([Task::Arm(consequent), Task::VarElse { v: var, newly, other, test }]);
                 }
                 // Records struct type test outcomes: in `then`, the subject is an instance of the struct type; in `other`, it is not.
-                Node::Intrinsic(Prim::Core(CoreIntrinsic::IsStructDerivedFrom), args)
-                    if let [tested, kind] = self.out[args]
-                        && let Some(subject) = self.subject(tested)
-                        && let Some(kind) = self.struct_type(kind) =>
-                {
+                Node::Intrinsic(..) if let Some((subject, kind)) = self.struct_test(test) => {
                     let truthy = match subject {
                         Subject::Local(var) => if self.truthy_vars.insert(var) {
                             Some(var)
@@ -1284,6 +1281,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
             };
             self.known_kinds.insert(var, named);
+        }
+        if let Node::Intrinsic(maker, _) = self.out[init]
+            && let Some(StructFact::Builds(declared)) = maker.struct_fact()
+            && let Some(kind) = self.builtin_type(declared)
+        {
+            self.learn(Subject::Local(var), kind, true);
         }
         if let Some((kind, args)) = self.out.made_struct(self.mc, init) {
             // Ensures each struct field argument is a named variable or constant so subsequent field reads resolve cleanly; complex field expressions are bound to fresh variables.
@@ -1921,6 +1924,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if prim == Prim::Request(Request::Receive) && self.passes.contains(Cp0Passes::REWRITE) {
             return self.receive(args);
         }
+        if self.passes.contains(Cp0Passes::FACTS)
+            && let Some(fact) = prim.struct_fact()
+            && let Some(made) = self.builtin_rules(fact, &args)
+        {
+            return made;
+        }
         if let Prim::Intrinsic(intrinsic) = prim
             && (intrinsic.def().rule.is_some() || intrinsic.def().is_pure_foldable())
         {
@@ -2255,7 +2264,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Node::Quote(value) => Some(value.is_true()),
             Node::Ref(var) if self.truthy_vars.contains(&var) => Some(true),
             Node::Ref(var) if self.falsy_vars.contains(&var) => Some(false),
-            Node::Intrinsic(Prim::Core(CoreIntrinsic::IsStructDerivedFrom), args) if let [tested, kind] = self.out[args] => self.derives(self.subject(tested)?, self.struct_type(kind)?),
+            Node::Intrinsic(..) if let Some((subject, kind)) = self.struct_test(test) => self.derives(subject, kind),
             Node::Intrinsic(Prim::Core(pred), args) if pred.is_type_predicate() && let [tested] = self.out[args] => self.of_kind(pred, tested),
             _ => None,
         }
@@ -2303,6 +2312,75 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Node::Quote(kind) => kind.downcast::<StructType>(self.mc),
             _ => None,
         }
+    }
+
+    /// Returns the subject and the struct type of `test`, if it tests whether a subject is an instance of a struct type:
+    /// `(struct-derived-from? subject 'type)`, or the test of a builtin struct.
+    fn struct_test(&self, test: Id<'d>) -> Option<(Subject, Gc<'gc, StructType>)> {
+        let Node::Intrinsic(prim, args) = self.out[test] else { return None };
+        match (prim, &self.out[args]) {
+            (Prim::Core(CoreIntrinsic::IsStructDerivedFrom), &[tested, kind]) => Some((self.subject(tested)?, self.struct_type(kind)?)),
+            (Prim::Intrinsic(_), &[tested]) => {
+                let Some(StructFact::Tests(declared)) = prim.struct_fact() else { return None };
+                Some((self.subject(tested)?, self.builtin_type(declared)?))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns this arena's type object of the builtin struct `declared`. The facts name it. Compiled code must not hold it:
+    /// an arena that loads the code has its own.
+    fn builtin_type(&self, declared: &BuiltinStruct) -> Option<Gc<'gc, StructType>> {
+        Structs(self.mc).builtin(declared).ok()
+    }
+
+    /// Simplifies a call with `args` of an operation that states `fact` about a builtin struct. Returns `None` for a call that stays.
+    fn builtin_rules(&mut self, fact: StructFact, args: &[Id<'d>]) -> Option<Id<'d>> {
+        match (fact, args) {
+            (StructFact::Tests(declared), &[tested]) => self.builtin_test(declared, tested),
+            (StructFact::Reads(declared, field), &[read]) => {
+                let (subject, kind) = (self.subject(read)?, self.builtin_type(declared)?);
+                if self.derives(subject, kind) != Some(true) {
+                    // The call checks its argument. What runs after it knows the type.
+                    self.learn(subject, kind, true);
+                    return None;
+                }
+                let unchecked = if Structs(self.mc).is_mutable(kind, usize::from(field)) {
+                    CoreIntrinsic::StructField
+                } else {
+                    CoreIntrinsic::StructFixedField
+                };
+                let at = self.quote(Value::fixnum(i64::from(field))?);
+                Some(self.opt_intrinsic(Prim::Core(unchecked), vec![read, at]))
+            }
+            (StructFact::Writes(declared, _), &[written, _]) => {
+                let (subject, kind) = (self.subject(written)?, self.builtin_type(declared)?);
+                self.learn(subject, kind, true);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Decides the test of the builtin struct `declared` on `tested`, from the facts or from the operation that makes the value.
+    fn builtin_test(&mut self, declared: &BuiltinStruct, tested: Id<'d>) -> Option<Id<'d>> {
+        if let Some(subject) = self.subject(tested) {
+            let kind = self.builtin_type(declared)?;
+            return self.derives(subject, kind).map(|known| self.truth(known));
+        }
+        let Node::Intrinsic(maker, made) = self.out[tested] else { return None };
+        let passes = match (maker.struct_fact(), maker.makes()) {
+            // A builtin struct has no supertype, so an instance of another one fails the test.
+            (Some(StructFact::Builds(built)), _) => built.id() == declared.id(),
+            (_, Some(kind)) if kind != Kind::Struct => false,
+            _ => return None,
+        };
+        let res = self.truth(passes);
+        // A maker that can fail on its arguments still runs.
+        if maker.is_discardable() {
+            return Some(self.seq_all(self.out[made].to_vec(), res));
+        }
+        Some(self.seq(tested, res))
     }
 
     /// Returns the subject and the enum's variants if `index` is `(variant-index subject 'enum)`.
@@ -2521,6 +2599,20 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 // A field with a predicate is assigned by its mutator only, which checks the value.
                 if set && Structs(mc).dot_assignable(exact, field).is_err() {
                     return None;
+                }
+                if exact.builtin(mc) != 0 {
+                    // `struct-ref` and `struct-set!` take the type as a constant, and code must not hold the type of a builtin
+                    // struct. A read needs no type. An assignment stays a `dot-set!`.
+                    if set || self.subject(read).is_none() {
+                        return None;
+                    }
+                    let unchecked = if Structs(mc).is_mutable(exact, field) {
+                        CoreIntrinsic::StructField
+                    } else {
+                        CoreIntrinsic::StructFixedField
+                    };
+                    let at = self.quote(position);
+                    return Some(self.opt_intrinsic(Prim::Core(unchecked), vec![read, at]));
                 }
                 let (kind, at) = (self.quote(Value::object(mc, exact)), self.quote(position));
                 if set {

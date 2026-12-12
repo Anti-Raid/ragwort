@@ -41,7 +41,7 @@ impl StructsOps for CoreIntrinsic {
                 if field >= kind.fields(mc) as usize {
                     return Err(Fault::OutOfRange);
                 }
-                if !Structs(mc).is_mutable(kind, field) {
+                if !Structs(mc).is_assignable(kind, field) {
                     return Err(Fault::Immutable);
                 }
                 fields.set(mc, field, operands.get(3));

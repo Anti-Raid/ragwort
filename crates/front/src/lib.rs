@@ -104,6 +104,14 @@ impl Prim {
         }
     }
 
+    /// Returns what the primitive tells the compiler about a builtin struct, if it is an operation of a group that does.
+    pub fn struct_fact(self) -> Option<ragwort_vm_core::StructFact> {
+        match self {
+            Prim::Intrinsic(intrinsic) => intrinsic.def().shows,
+            Prim::Core(_) | Prim::Request(_) | Prim::Slot(..) => None,
+        }
+    }
+
     /// Returns the kinds of the values that a call returns. See [`CoreIntrinsic::returns`].
     pub fn returns(self) -> ragwort_vm_core::kind::Kinds {
         match self {
