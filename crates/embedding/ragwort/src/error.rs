@@ -5,6 +5,8 @@ use std::fmt;
 use ragwort_static_types::Value;
 use ragwort_vm::Fault;
 
+use crate::ConversionError;
+
 /// The reason why a call of the API failed.
 #[derive(Debug)]
 pub enum Error {
@@ -21,12 +23,16 @@ pub enum Error {
     /// The `Ragwort` cannot be used again: its arena ran out of memory, the cleanup of a run that ran out of fuel did not finish,
     /// or a call panicked.
     Poisoned,
-    /// The `Ragwort` is already running code.
+    /// The call was made while the collector of the `Ragwort` works.
     Busy,
+    /// A host function nested more runs than [`Limits::depth`](crate::Limits::depth) allows.
+    TooDeep,
     /// A module or value of another `Ragwort`.
     Foreign,
     /// No prebuilt module of this name is in the bundle, or the module may not use it.
     UnknownModule(String),
+    /// A value did not convert to a Rust type, or a Rust value to a value.
+    Conversion(ConversionError),
 }
 
 impl From<ragwort_static_types::Error> for Error {
@@ -62,9 +68,11 @@ impl fmt::Display for Error {
                 write!(formatter, "the executor stopped: {} ({code})", fault.message())
             }
             Self::Poisoned => formatter.write_str("the runtime cannot be used again"),
-            Self::Busy => formatter.write_str("the runtime is already running code"),
+            Self::Busy => formatter.write_str("the runtime is collecting"),
+            Self::TooDeep => formatter.write_str("too many nested runs"),
             Self::Foreign => formatter.write_str("the value belongs to another runtime"),
             Self::UnknownModule(name) => write!(formatter, "unknown module `{name}`"),
+            Self::Conversion(error) => write!(formatter, "{error}"),
         }
     }
 }

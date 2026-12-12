@@ -15,7 +15,7 @@ fn main() {
     let given: usize = std::env::args().nth(1).map_or(100, |given| given.parse().expect("a number of modules"));
     let rounds: usize = std::env::args().nth(2).map_or(2000, |rounds| rounds.parse().expect("a number of rounds"));
     let bundle = Ragwort::build_bundle(&[&SCHEME], 64 << 20).expect("bundle");
-    let ragwort = Ragwort::new(bundle, Limits { heap: 256 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000 }).expect("runtime");
+    let ragwort = Ragwort::new(bundle, Limits { heap: 256 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000, depth: Limits::DEPTH }).expect("runtime");
     let mut modules = Vec::with_capacity(given);
     for index in 0..given.max(1) {
         let builder = ModuleBuilder::new(format!("m{index}")).file("m.rg", "(require scheme) (provide f) (define (f) 1)");

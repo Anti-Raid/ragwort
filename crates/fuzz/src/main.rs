@@ -46,7 +46,7 @@ impl Options {
             generator: None,
             corpus: None,
             out: PathBuf::from("fuzz-out"),
-            limits: Limits { heap: 16 << 20, fuel: 200_000, cleanup_fuel: 20_000, compile_fuel: 2_000_000 },
+            limits: Limits { heap: 16 << 20, fuel: 200_000, cleanup_fuel: 20_000, compile_fuel: 2_000_000, depth: Limits::DEPTH },
             slow: Duration::from_secs(2),
             timeout: Duration::from_secs(20),
             print: false,

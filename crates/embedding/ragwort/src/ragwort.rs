@@ -1,6 +1,6 @@
 //! The runtime: an arena, its bundle of prebuilt modules and the machine that runs its code.
 
-use std::cell::{Cell, RefCell, RefMut};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ragwort_front::bundle::Bundle;
@@ -9,7 +9,7 @@ use ragwort_printer_scheme::render;
 use ragwort_static_types::Value;
 use ragwort_types::gc::{Arena, Handle, Mutation};
 use ragwort_vm::report::Report;
-use ragwort_vm::{Fault, Groups, MIN_SEGMENT, Machine, MachineRunner, Outcome};
+use ragwort_vm::{Fault, Groups, MIN_SEGMENT, Machine, MachineRunner, Outcome, PER_FUEL, SLICE};
 
 use crate::Error;
 
@@ -18,19 +18,38 @@ pub(crate) const SHELF: usize = 0;
 const ROOTS: usize = 1;
 /// The longest report of a raised value, in bytes.
 const REPORT: usize = 1 << 16;
+/// The most machines that stay ready between top-level calls. A deeper nested run leaves a machine that is dropped.
+const KEPT_MACHINES: usize = 4;
 
 /// The limits of a [`Ragwort`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// The most memory the arena may use, in bytes.
     pub heap: usize,
-    /// The fuel of one top level. The run fails with [`Error::OutOfFuel`] when it is used up.
+    /// The fuel of one top level. The run fails with [`Error::OutOfFuel`] when it is used up. A nested run draws on it, and
+    /// starts only while more than 32,768 units are left.
     pub fuel: u64,
-    /// The fuel for the `dynamic-wind` exits of a run that ran out of fuel.
+    /// The fuel for the `dynamic-wind` exits of a run that ran out of fuel. Nested runs share the one of their top level.
     pub cleanup_fuel: u64,
     /// The fuel of one compile of a module: reading, macro expansion and the compiler's passes. The compile fails with
     /// [`Error::Compile`] when it is used up. The compiler's own memory is checked against `heap` as it grows.
     pub compile_fuel: u64,
+    /// The most runs that host functions may nest in a top-level run. A host function that runs code in its own runtime starts a
+    /// nested run. A deeper run fails with [`Error::TooDeep`].
+    ///
+    /// Each nested run uses the host's stack: about 6 KB in an optimized build and about 150 KB in an unoptimized one, plus the
+    /// frames of the host function. A stack that overflows ends the process, so the limit must fit the thread. See
+    /// [`Limits::DEPTH`].
+    pub depth: usize,
+}
+
+impl Limits {
+    /// A value of [`Limits::depth`] that fits a stack of 2 MiB: 200 in an optimized build, 8 in an unoptimized one.
+    pub const DEPTH: usize = if cfg!(debug_assertions) {
+        8
+    } else {
+        200
+    };
 }
 
 /// A runtime: one arena, the prebuilt modules its code can require, and the machine that runs the code.
@@ -43,30 +62,50 @@ pub struct Ragwort {
 
 /// The state behind a [`Ragwort`]. A [`Module`](crate::Module) refers to it weakly.
 ///
-/// The arena and the machine have cells of their own. A step borrows the arena shared, so steps nest, and only the collector's
-/// work between steps borrows it mutably. See [`RawRagwort::step`].
+/// A step borrows the arena shared, so steps nest, and only the collector's work between steps borrows it mutably. See
+/// [`RawRagwort::step`]. A call takes a machine of its own, so a host function can run code while a run is in progress. See
+/// [`RawRagwort::call`].
 pub(crate) struct RawRagwort {
     pub(crate) bundle: Rc<Bundle>,
     pub(crate) groups: Groups,
     limits: Limits,
     arena: RefCell<Arena>,
-    /// The machine that runs every top level. A run that stops in the middle of its task leaves it to a new one.
-    machine: RefCell<Machine>,
+    /// The machines that no call uses. Each has finished its run, so the next call restarts it.
+    idle: RefCell<Vec<Machine>>,
+    /// The number of calls in progress. A call that starts while it is not zero is a nested run.
+    depth: Cell<usize>,
+    /// What is left of the cleanup fuel of the top-level call in progress. Its nested runs share it, so the exits of all of them
+    /// together get no more than one top level's.
+    cleanup: Cell<u64>,
     /// Set when the arena ran out of memory, a stopped run was not cleaned up, or a call panicked. Every later call fails.
     poisoned: Cell<bool>,
 }
 
-/// One call of the API, which borrows the machine until it returns. A panic during the call poisons the runtime: a host function
+/// One call of the API, which holds a machine until it returns. A panic during the call poisons the runtime: a host function
 /// that panics can leave the machine in the middle of a run.
 pub(crate) struct Call<'a> {
     raw: &'a RawRagwort,
-    machine: RefMut<'a, Machine>,
+    /// `None` once a fault left the machine in the middle of a run. Such a machine is never restarted.
+    machine: Option<Machine>,
+    /// The number of calls around this one. It is zero for a top-level call.
+    depth: usize,
 }
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
+        let raw = self.raw;
+        raw.depth.set(self.depth);
         if std::thread::panicking() {
-            self.raw.poisoned.set(true);
+            raw.poisoned.set(true);
+        }
+        if let Some(machine) = self.machine.take()
+            && let Ok(mut idle) = raw.idle.try_borrow_mut()
+        {
+            idle.push(machine);
+            // The machines of a deep nest hold their stacks. They go once no run is left that could need them.
+            if self.depth == 0 {
+                idle.truncate(KEPT_MACHINES);
+            }
         }
     }
 }
@@ -100,8 +139,8 @@ impl Ragwort {
             Machine::empty(mc, groups, MIN_SEGMENT)
         });
         let Ok(Ok(machine)) = started else { return Err(Error::OutOfMemory) };
-        let (arena, machine, poisoned) = (RefCell::new(arena), RefCell::new(machine), Cell::new(false));
-        Ok(Self { raw: Rc::new(RawRagwort { bundle, groups, limits, arena, machine, poisoned }) })
+        let (arena, idle) = (RefCell::new(arena), RefCell::new(vec![machine]));
+        Ok(Self { raw: Rc::new(RawRagwort { bundle, groups, limits, arena, idle, depth: Cell::new(0), cleanup: Cell::new(0), poisoned: Cell::new(false) }) })
     }
 
     pub(crate) fn from_raw(raw: Rc<RawRagwort>) -> Self {
@@ -155,6 +194,13 @@ impl Ran {
     }
 }
 
+/// How the run of a thunk ended.
+enum Ended {
+    Value(Value),
+    /// Out of fuel. The machine waits for [`Call::clean_up`] to run its exits.
+    OutOfFuel,
+}
+
 /// How a step of a cleanup ended.
 enum Cleaned {
     More,
@@ -168,23 +214,51 @@ impl RawRagwort {
         self.limits.compile_fuel
     }
 
-    /// Starts one call of the API. Fails with [`Error::Busy`] while another call runs, such as the run that called a host function.
+    /// Starts one call of the API. A call made while another one runs, such as from a host function, is a nested run: it gets a
+    /// machine of its own. Fails with [`Error::TooDeep`] past [`Limits::depth`] nested runs.
     pub(crate) fn call(&self) -> Result<Call<'_>, Error> {
         if self.poisoned.get() {
             return Err(Error::Poisoned);
         }
-        let machine = self.machine.try_borrow_mut().map_err(|_| Error::Busy)?;
-        Ok(Call { raw: self, machine })
+        let depth = self.depth.get();
+        if depth > self.limits.depth {
+            return Err(Error::TooDeep);
+        }
+        // A kept machine is restarted. A new one for each nested run would fill the arena: nothing is collected inside a run.
+        let kept = self.idle.try_borrow_mut().map_err(|_| Error::Busy)?.pop();
+        let machine = match kept {
+            Some(machine) => machine,
+            None => self.new_machine()?,
+        };
+        self.depth.set(depth + 1);
+        Ok(Call { raw: self, machine: Some(machine), depth })
+    }
+
+    /// Makes a machine with no run. An arena with no room for it poisons the runtime.
+    fn new_machine(&self) -> Result<Machine, Error> {
+        let groups = self.groups;
+        match self.step(|mc| Machine::empty(mc, groups, MIN_SEGMENT))? {
+            Ok(machine) => Ok(machine),
+            Err(Fault::OutOfMemory) => Err(self.out_of_memory()),
+            Err(fault) => Err(Error::Fault(fault)),
+        }
     }
 
     /// Runs `body` in a step of the arena, and lets the collector work after it.
     ///
-    /// The body borrows the arena shared, so it can run steps of its own, which never collect. The collector's work borrows the
-    /// arena mutably. So it fails with [`Error::Busy`] while a step is alive, and touches nothing. An allocation that failed, in
-    /// the body or a step inside it, poisons the runtime.
+    /// The body borrows the arena shared, so it can run steps of its own. The collector's work borrows the arena mutably, so a
+    /// step inside another one never collects: it leaves that work to the outermost step. An allocation that failed, in the
+    /// body or a step inside it, poisons the runtime when the outermost step ends.
+    ///
+    /// Fails with [`Error::Busy`] only while the collector works.
     pub(crate) fn step<R>(&self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, Error> {
         let arena = &self.arena;
-        let begun = arena.try_borrow_mut().map_err(|_| Error::Busy)?.begin_step();
+        // A step is alive, such as the one of the run that called a host function. This one nests in it.
+        let Ok(mut collector) = arena.try_borrow_mut() else {
+            return Ok(arena.try_borrow().map_err(|_| Error::Busy)?.mutate(body));
+        };
+        let begun = collector.begin_step();
+        drop(collector);
         if begun.is_err() {
             return Err(self.out_of_memory());
         }
@@ -208,6 +282,20 @@ impl RawRagwort {
         Ok(self.arena.try_borrow().map_err(|_| Error::Busy)?.mutate(body))
     }
 
+    /// Returns the work that the run of this step can still pay for a nested run, in units of work.
+    ///
+    /// Two slices are held back. The run spends up to one slice itself before it pays, and a nested run that ends out of fuel
+    /// can have used up to one slice more than it was given.
+    pub(crate) fn payable(mc: &Mutation<'_>) -> u64 {
+        mc.work_left().saturating_sub(SLICE.saturating_mul(2).saturating_mul(PER_FUEL))
+    }
+
+    /// Returns the number of machines that no call uses.
+    #[cfg(test)]
+    pub(crate) fn idle_machines(&self) -> usize {
+        self.idle.borrow().len()
+    }
+
     /// Marks the runtime unusable after the arena ran out of memory, and returns the error.
     pub(crate) fn out_of_memory(&self) -> Error {
         self.poisoned.set(true);
@@ -216,28 +304,65 @@ impl RawRagwort {
 }
 
 impl Call<'_> {
-    /// Replaces a machine that stopped in the middle of a task with a new one. A machine that cannot be made poisons the runtime.
-    fn replace_machine(&mut self) {
-        let groups = self.raw.groups;
-        match self.raw.step(|mc| Machine::empty(mc, groups, MIN_SEGMENT)) {
-            Ok(Ok(machine)) => *self.machine = machine,
-            _ => self.raw.poisoned.set(true),
+    /// Returns whether the call was made inside another one.
+    pub(crate) fn is_nested(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Returns the fuel of this call's run. A nested run draws on the run around it: it gets what that run can still pay for.
+    fn granted(&self) -> Result<u64, Error> {
+        let fuel = self.raw.limits.fuel;
+        if !self.is_nested() {
+            return Ok(fuel);
         }
+        Ok(fuel.min(self.raw.step(RawRagwort::payable)? / PER_FUEL))
+    }
+
+    /// Counts the fuel that a nested run used against the allowance of the run around it, which pays for it as for its own work.
+    fn pay(&self, used: u64) {
+        if !self.is_nested() {
+            return;
+        }
+        // A refusal means the allowance is spent. The run around this one then stops for lack of fuel by itself.
+        let _ = self.raw.step(|mc| mc.spend_work(used.saturating_mul(PER_FUEL)).is_ok());
     }
 
     /// Runs `thunks` in order with one budget of fuel. Returns the value of the last one, or void if there is none.
     pub(crate) fn run(&mut self, thunks: &[Handle]) -> Result<Value, Error> {
-        self.machine.set_fuel(self.raw.limits.fuel);
-        let mut last = Value::Void;
-        for thunk in thunks {
-            last = self.run_one(thunk)?;
+        let granted = self.granted()?;
+        if granted == 0 {
+            return Err(Error::OutOfFuel);
         }
-        Ok(last)
+        if !self.is_nested() {
+            self.raw.cleanup.set(self.raw.limits.cleanup_fuel);
+        }
+        if let Some(machine) = &mut self.machine {
+            machine.set_fuel(granted);
+        }
+        let mut last = Ok(Ended::Value(Value::Void));
+        for thunk in thunks {
+            last = self.run_one(thunk);
+            if !matches!(last, Ok(Ended::Value(_))) {
+                break;
+            }
+        }
+        let used = match (&last, &self.machine) {
+            // A run that ends out of fuel can have used up to a slice more than it had.
+            (Ok(Ended::OutOfFuel), _) | (_, None) => granted.saturating_add(SLICE),
+            (_, Some(machine)) => granted.saturating_sub(machine.fuel()),
+        };
+        self.pay(used);
+        match last {
+            Ok(Ended::Value(value)) => Ok(value),
+            // The run is paid for by now, so its exits cannot draw on the same fuel again.
+            Ok(Ended::OutOfFuel) => self.clean_up(),
+            Err(error) => Err(error),
+        }
     }
 
-    /// Runs one thunk on the runtime's machine. The machine keeps the fuel left for the next thunk.
-    fn run_one(&mut self, thunk: &Handle) -> Result<Value, Error> {
-        let Call { raw, machine } = self;
+    /// Runs one thunk on the call's machine. The machine keeps the fuel left for the next thunk.
+    fn run_one(&mut self, thunk: &Handle) -> Result<Ended, Error> {
+        let Call { raw, machine: Some(machine), .. } = self else { return Err(Error::Fault(Fault::NotPending)) };
         let started = raw.step(|mc| {
             let thunk = thunk.get(mc)?;
             machine.restart(mc, thunk, &[]).map_err(Error::Fault)
@@ -246,34 +371,46 @@ impl Call<'_> {
             Ok(Ok(())) => {}
             Ok(Err(Error::Fault(Fault::OutOfMemory))) => return Err(self.raw.out_of_memory()),
             Ok(Err(Error::Fault(fault))) => {
-                self.replace_machine();
+                self.machine = None;
                 return Err(Error::Fault(fault));
             }
             Ok(Err(error)) | Err(error) => return Err(error),
         }
         loop {
-            let Call { raw, machine } = self;
+            let Call { raw, machine: Some(machine), .. } = self else { return Err(Error::Fault(Fault::NotPending)) };
             let stepped = raw.step(|mc| Ran::of(mc, machine.run(mc)))?;
             match stepped {
                 Ran::More => {}
-                Ran::Done(value) => return Ok(value),
+                Ran::Done(value) => return Ok(Ended::Value(value)),
                 Ran::Raised(error) => return Err(error),
-                Ran::OutOfFuel => return self.clean_up(),
+                Ran::OutOfFuel => return Ok(Ended::OutOfFuel),
                 Ran::OutOfMemory => return Err(self.raw.out_of_memory()),
+                // The machine stopped in the middle of its task, and only a run out of fuel can be unwound.
                 Ran::Fault(fault) => {
-                    self.replace_machine();
+                    self.machine = None;
                     return Err(Error::Fault(fault));
                 }
             }
         }
     }
 
-    /// Ends a run that ran out of fuel. Its `dynamic-wind` exits run with the cleanup fuel.
+    /// Ends a run that ran out of fuel. Its `dynamic-wind` exits run with what is left of the top level's cleanup fuel, which
+    /// nested runs share. So a run inside an exit that runs out of fuel has none for exits of its own.
     fn clean_up(&mut self) -> Result<Value, Error> {
-        let cleanup_fuel = self.raw.limits.cleanup_fuel;
+        let cleanup_fuel = self.raw.cleanup.replace(0);
+        let ended = self.unwind(cleanup_fuel);
+        if let (Err(Error::OutOfFuel), Some(machine)) = (&ended, &self.machine) {
+            self.raw.cleanup.set(machine.fuel().min(cleanup_fuel));
+        }
+        ended
+    }
+
+    /// Runs the exits of a run that ran out of fuel, with `cleanup_fuel`. Fails with [`Error::OutOfFuel`], the error of the run,
+    /// once they have all run.
+    fn unwind(&mut self, cleanup_fuel: u64) -> Result<Value, Error> {
         let mut first = true;
         loop {
-            let Call { raw, machine } = self;
+            let Call { raw, machine: Some(machine), .. } = self else { return Err(Error::Fault(Fault::NotPending)) };
             let stepped = raw.step(|mc| {
                 let outcome = if first {
                     machine.unwind(mc, cleanup_fuel)

@@ -112,10 +112,20 @@ impl ModuleBuilder {
         let mut call = raw.call()?;
         let (bundle, groups) = (&*raw.bundle, raw.groups);
         let compile_fuel = raw.compile_fuel();
+        let nested = call.is_nested();
         let compiled = raw.step(|mc| {
-            let outer = mc.begin_work(compile_fuel.saturating_mul(ragwort_vm::PER_FUEL));
+            let mut allowance = compile_fuel.saturating_mul(ragwort_vm::PER_FUEL);
+            // A nested compile draws on the run around it: it gets no more than that run can still pay for.
+            if nested {
+                allowance = allowance.min(RawRagwort::payable(mc));
+            }
+            let outer = mc.begin_work(allowance);
             let parts = self.compile(mc, bundle, groups);
-            let _ = mc.end_work(outer);
+            let worked = mc.end_work(outer);
+            if nested {
+                // The allowance was no more than what was left, so this is not refused.
+                let _ = mc.spend_work(worked);
+            }
             parts
         });
         let parts = match compiled {

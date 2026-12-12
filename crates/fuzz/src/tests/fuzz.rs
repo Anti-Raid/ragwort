@@ -8,7 +8,7 @@ use crate::rng::Rng;
 use crate::run::Runner;
 use crate::tokens::{datum_end, tokens};
 
-const LIMITS: Limits = Limits { heap: 16 << 20, fuel: 50_000, cleanup_fuel: 10_000, compile_fuel: 2_000_000 };
+const LIMITS: Limits = Limits { heap: 16 << 20, fuel: 50_000, cleanup_fuel: 10_000, compile_fuel: 2_000_000, depth: Limits::DEPTH };
 
 #[test]
 fn a_seed_gives_the_same_program() {

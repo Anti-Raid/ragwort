@@ -10,7 +10,7 @@ thread_local! {
 }
 
 /// The limits of most tests.
-const LIMITS: Limits = Limits { heap: 64 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000 };
+const LIMITS: Limits = Limits { heap: 64 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000, depth: Limits::DEPTH };
 
 fn ragwort(limits: Limits) -> Ragwort {
     Ragwort::new(BUNDLE.with(Rc::clone), limits).expect("a runtime starts")
@@ -202,17 +202,20 @@ thread_local! {
     static RUNTIME: std::cell::RefCell<Option<Ragwort>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `(reenter mode)`. Mode 0 runs another module and returns 1 if that is busy. Mode 1 makes 10,000 pairs in a nested step and
-/// returns their count. Mode 2 asks for a step that collects and returns 2 if that is busy. Mode 3 panics.
+/// `(reenter mode)`. Mode 0 runs another module and returns its value. Mode 1 makes 10,000 pairs in a nested step and
+/// returns their count. Mode 2 asks for a step and returns 2 if it gets one. Mode 3 panics.
 fn reenter<'s, 'gc>(_: Reenter, _: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
     let ragwort = RUNTIME.with(|runtime| runtime.borrow().clone()).expect("a runtime to reach");
     let mode = args.get(0).and_then(ragwort_types::gc::Value::as_fixnum);
     let answer = match mode {
-        Some(0) => i64::from(matches!(main("1").run(&ragwort), Err(Error::Busy))),
+        Some(0) => match last_value(main("7"), &ragwort) {
+            Ok(Value::Integer(value)) => value,
+            _ => -1,
+        },
         Some(1) => ragwort.raw().mutate(made_pairs).expect("a nested step"),
         Some(2) => {
-            let busy = matches!(ragwort.raw().step(|_| ()), Err(Error::Busy));
-            if busy {
+            let stepped = ragwort.raw().step(|_| ()).is_ok();
+            if stepped {
                 2
             } else {
                 0
@@ -249,12 +252,12 @@ fn reentrant() -> Ragwort {
     ragwort
 }
 
-/// A host function reaches its runtime while the runtime runs it. A nested step works. Running code and collecting are busy, and
-/// leave the run alone. A panic poisons the runtime.
+/// A host function reaches its runtime while the runtime runs it. It runs code there, and its steps nest in the step of the run.
+/// A panic poisons the runtime.
 #[test]
 fn a_host_function_reaches_its_runtime() {
     let ragwort = reentrant();
-    assert_eq!(reentered(&ragwort, 0).unwrap(), Value::Integer(1));
+    assert_eq!(reentered(&ragwort, 0).unwrap(), Value::Integer(7));
     assert_eq!(reentered(&ragwort, 1).unwrap(), Value::Integer(10_000));
     assert_eq!(reentered(&ragwort, 2).unwrap(), Value::Integer(2));
     assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
@@ -276,3 +279,6 @@ fn nested_steps_are_collected_after_the_run_step() {
     assert_eq!(ran.unwrap(), Value::Integer(2000));
 }
 
+
+#[path = "nested.rs"]
+mod nested;

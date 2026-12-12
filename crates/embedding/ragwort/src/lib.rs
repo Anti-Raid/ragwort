@@ -24,6 +24,7 @@
 //!     fuel: 10_000_000,
 //!     cleanup_fuel: 100_000,
 //!     compile_fuel: 10_000_000,
+//!     depth: Limits::DEPTH,
 //! };
 //! let ragwort = Ragwort::new(bundle, limits).unwrap();
 //!
@@ -48,10 +49,13 @@
 //! inside Rust data placed in the arena as an external value—doing so creates a reference cycle
 //! that prevents the arena from ever being freed.
 //!
-//! All methods take `&self`, using interior mutability. Re-entrant calls into a [`Ragwort`] that
+//! All methods take `&self`, using interior mutability. A re-entrant call into a [`Ragwort`] that
 //! is already executing code (for example, from a host function invoked via an external value)
-//! fail with [`Error::Busy`].
+//! starts a nested run. A nested run draws on the fuel of the run around it, and the arena is not
+//! collected until it returns. More than [`Limits::depth`] nested runs fail with
+//! [`Error::TooDeep`].
 
+mod conversion;
 mod error;
 mod module;
 mod ragwort;
@@ -60,12 +64,13 @@ mod ragwort;
 #[path = "tests/ragwort.rs"]
 mod tests;
 
+pub use conversion::{ConversionContext, ConversionError, FromValue, IntoValue};
 pub use error::Error;
 pub use module::{Module, ModuleBuilder};
 pub use ragwort::{Limits, Ragwort};
 pub use ragwort_front::bundle::Bundle;
 pub use ragwort_modules_core::bundle::{BundleError, ModuleFile, PrebuiltModule, SCHEME};
-pub use ragwort_vm::{Fault, Groups, IntrinsicTable, PrinterDef};
+pub use ragwort_vm::{Expected, Fault, Groups, IntrinsicTable, PrinterDef};
 /// The values and handles of [`ragwort_static_types`]. Its `Error` is [`HandleError`] here.
 pub use ragwort_static_types::*;
 /// The error of a handle: no room in the arena, or an object of another arena.
