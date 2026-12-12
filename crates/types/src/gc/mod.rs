@@ -2284,6 +2284,12 @@ impl Arena {
         self.meta.rooted.held()
     }
 
+    /// Returns the number of strong and of weak root-table slots in use, for tests that check which handles share one.
+    #[cfg(test)]
+    pub(crate) fn root_slots(&self) -> (usize, usize) {
+        self.meta.rooted.used()
+    }
+
     /// Returns the bytes that the root table takes, for tests that check that it does not grow.
     #[cfg(test)]
     pub(crate) fn root_table_bytes(&self) -> usize {

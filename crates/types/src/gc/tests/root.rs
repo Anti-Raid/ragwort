@@ -111,7 +111,7 @@ fn handles_keep_objects_across_collections_and_moves() {
     });
 }
 
-/// A clone has a slot of its own, so the object lives until every handle of it is dropped. A dropped handle's slot is used again, so the table does not grow.
+/// A clone shares the slot of its handle, and the object lives until every handle of it is dropped. A dropped handle's slot is used again, so the table does not grow.
 #[test]
 fn a_handle_and_its_clones_are_dropped_one_by_one() {
     let mut arena = Arena::new(1 << 20, 1);
@@ -133,7 +133,7 @@ fn a_handle_and_its_clones_are_dropped_one_by_one() {
     assert_eq!(arena.handles(), 0);
     arena.collect();
     assert!(!alive(&mut arena));
-    // The two slots are free. Handles that come and go take them again and again.
+    // The slot is free. Handles that come and go take it again and again.
     let before = arena.root_table_bytes();
     for round in 0..10_000 {
         let (first, second) = arena.mutate(|mc| {
@@ -146,7 +146,7 @@ fn a_handle_and_its_clones_are_dropped_one_by_one() {
     }
     arena.collect();
     assert_eq!((arena.handles(), arena.objects()), (0, 1));
-    assert_eq!(arena.root_table_bytes(), before, "the table kept its two slots");
+    assert_eq!(arena.root_table_bytes(), before, "the table kept its one slot");
 }
 
 /// A value that is not an object is kept in the handle, and takes no slot. Handles are equal if they keep the same value.
@@ -284,3 +284,93 @@ fn a_weak_handle_breaks_a_cycle_through_the_roots() {
     assert_eq!(arena.objects(), 0);
 }
 
+/// Clones of a handle share one slot. The slot follows the object when it moves, and is freed by the last handle, in whatever order they are dropped.
+#[test]
+fn clones_of_a_handle_share_one_slot() {
+    let mut arena = Arena::new(1 << 20, 1);
+    let handle = arena.mutate(|mc| Handle::new(mc, Value::object(mc, Node::new(mc, 4, None).unwrap())).unwrap());
+    let mut clones: Vec<Handle> = (0..5).map(|_| handle.clone()).collect();
+    clones.push(clones[2].clone());
+    assert_eq!((arena.handles(), arena.root_slots()), (7, (1, 0)));
+    arena.collect_minor();
+    arena.set_evacuate_all(true);
+    arena.collect();
+    arena.collect();
+    arena.mutate(|mc| {
+        for clone in &clones {
+            assert_eq!(clone.get(mc).unwrap().downcast::<Node>(mc).unwrap().n(mc), 4);
+            assert!(*clone == handle);
+        }
+    });
+    // A clone belongs to the arena of its handle.
+    let second = Arena::new(1 << 20, 1);
+    second.mutate(|mc| assert_eq!(clones[0].get(mc).err(), Some(ForeignRoot)));
+    // The first handle goes first, then the clones from the middle outwards. The object stays until the last one.
+    drop(handle);
+    while clones.len() > 1 {
+        clones.remove(clones.len() / 2);
+        arena.collect();
+        assert_eq!((arena.objects(), arena.handles(), arena.root_slots()), (1, clones.len(), (1, 0)));
+    }
+    arena.mutate(|mc| assert_eq!(clones[0].get(mc).unwrap().downcast::<Node>(mc).unwrap().n(mc), 4));
+    clones.clear();
+    arena.collect();
+    assert_eq!((arena.objects(), arena.handles(), arena.root_slots()), (0, 0, (0, 0)));
+    // The freed slot starts unshared for the next handle.
+    let next = arena.mutate(|mc| Handle::new(mc, Value::object(mc, Node::new(mc, 5, None).unwrap())).unwrap());
+    assert_eq!((arena.handles(), arena.root_slots()), (1, (1, 0)));
+    drop(next);
+    assert_eq!((arena.handles(), arena.root_slots()), (0, (0, 0)));
+}
+
+/// A slot is shared by at most 65,536 handles. The next clone takes a slot of its own, and its clones share that one.
+#[test]
+fn a_full_slot_gives_the_next_clone_a_slot_of_its_own() {
+    let mut arena = Arena::new(1 << 20, 1);
+    let handle = arena.mutate(|mc| Handle::new(mc, Value::object(mc, Node::new(mc, 6, None).unwrap())).unwrap());
+    let mut clones: Vec<Handle> = (0..usize::from(u16::MAX)).map(|_| handle.clone()).collect();
+    assert_eq!((arena.handles(), arena.root_slots()), (65_536, (1, 0)));
+    let apart = handle.clone();
+    let beside = apart.clone();
+    assert_eq!((arena.handles(), arena.root_slots()), (65_538, (2, 0)));
+    assert!(apart == handle && beside == handle);
+    // The full slot loses all its handles. The other slot still keeps the object, also when it moves.
+    drop(handle);
+    clones.clear();
+    assert_eq!((arena.handles(), arena.root_slots()), (2, (1, 0)));
+    arena.set_evacuate_all(true);
+    arena.collect();
+    arena.collect();
+    arena.mutate(|mc| assert_eq!(beside.get(mc).unwrap().downcast::<Node>(mc).unwrap().n(mc), 6));
+    drop((apart, beside));
+    arena.collect();
+    assert_eq!((arena.objects(), arena.handles(), arena.root_slots()), (0, 0, (0, 0)));
+}
+
+/// Clones of a weak handle share one weak slot. They all lose the object together, and the last one frees the slot.
+#[test]
+fn clones_of_a_weak_handle_share_one_slot() {
+    let mut arena = Arena::new(1 << 20, 1);
+    let handle = arena.mutate(|mc| Handle::new(mc, Value::object(mc, Node::new(mc, 8, None).unwrap())).unwrap());
+    let weak = handle.downgrade();
+    let clones: Vec<WeakHandle> = (0..4).map(|_| weak.clone()).collect();
+    assert_eq!(arena.root_slots(), (1, 1));
+    arena.set_evacuate_all(true);
+    arena.collect();
+    arena.mutate(|mc| {
+        for clone in &clones {
+            assert_eq!(clone.get(mc).unwrap(), Some(handle.get(mc).unwrap()));
+        }
+    });
+    drop(weak);
+    drop(handle);
+    arena.collect();
+    assert_eq!((arena.objects(), arena.root_slots()), (0, (0, 1)));
+    for clone in &clones {
+        assert!(clone.upgrade().is_none());
+    }
+    // A clone of a weak handle that lost its object has lost it too.
+    assert!(clones[0].clone().upgrade().is_none());
+    drop(clones);
+    assert_eq!(arena.root_slots(), (0, 0));
+}

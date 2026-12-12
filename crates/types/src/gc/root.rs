@@ -118,36 +118,79 @@ pub(crate) struct RootTable {
 
 /// Free-list-managed slot array holding value words (or `0` when free or cleared).
 struct Slots {
-    words: RefCell<Vec<Cell<u64>>>,
+    cells: RefCell<Cells>,
     free: RefCell<Vec<u32>>,
 }
 
+/// The two arrays of a slot table, of one length. They are behind one `RefCell`, so a handle borrows once to read both.
+struct Cells {
+    words: Vec<Cell<u64>>,
+    /// For each slot, the number of handles that share it with the first one. A free slot has `0`.
+    shares: Vec<Cell<u16>>,
+}
+
 impl Slots {
+    /// Bytes that one more slot takes outside the region.
+    const SLOT_BYTES: usize = size_of::<Cell<u64>>() + size_of::<Cell<u16>>();
+
     fn new() -> Self {
-        Self { words: RefCell::new(Vec::new()), free: RefCell::new(Vec::new()) }
+        Self { cells: RefCell::new(Cells { words: Vec::new(), shares: Vec::new() }), free: RefCell::new(Vec::new()) }
     }
 
     fn bytes(&self) -> usize {
-        self.words.borrow().capacity() * size_of::<Cell<u64>>() + self.free.borrow().capacity() * size_of::<u32>()
+        let cells = self.cells.borrow();
+        cells.words.capacity() * size_of::<Cell<u64>>() + cells.shares.capacity() * size_of::<Cell<u16>>() + self.free.borrow().capacity() * size_of::<u32>()
+    }
+
+    /// Number of slots in use.
+    fn used(&self) -> usize {
+        self.cells.borrow().words.len() - self.free.borrow().len()
+    }
+
+    /// The value words, for the collector.
+    fn words(&self) -> Ref<'_, Vec<Cell<u64>>> {
+        Ref::map(self.cells.borrow(), |cells| &cells.words)
     }
 
     /// Stores `word` in a free slot (growing the table if needed) and returns its index.
     fn take(&self, word: u64) -> u32 {
         if let Some(slot) = self.free.borrow_mut().pop() {
-            self.words.borrow()[slot as usize].set(word);
+            self.cells.borrow().words[slot as usize].set(word);
             return slot;
         }
-        let mut words = self.words.borrow_mut();
-        words.push(Cell::new(word));
-        (words.len() - 1) as u32
+        let mut cells = self.cells.borrow_mut();
+        cells.words.push(Cell::new(word));
+        cells.shares.push(Cell::new(0));
+        (cells.words.len() - 1) as u32
+    }
+
+    /// Adds a handle to `slot` and returns the slot of that handle. A slot shared [`u16::MAX`] times is full: the handle
+    /// then takes a slot of its own with the same word.
+    fn share(&self, slot: u32) -> u32 {
+        let cells = self.cells.borrow();
+        let shares = &cells.shares[slot as usize];
+        if let Some(more) = shares.get().checked_add(1) {
+            shares.set(more);
+            return slot;
+        }
+        let word = cells.words[slot as usize].get();
+        drop(cells);
+        self.take(word)
     }
 
     fn word(&self, slot: u32) -> u64 {
-        self.words.borrow()[slot as usize].get()
+        self.cells.borrow().words[slot as usize].get()
     }
 
+    /// Drops one handle of `slot`. The last one frees the slot.
     fn release(&self, slot: u32) {
-        self.words.borrow()[slot as usize].set(0);
+        let cells = self.cells.borrow();
+        let shares = &cells.shares[slot as usize];
+        if shares.get() > 0 {
+            shares.set(shares.get() - 1);
+            return;
+        }
+        cells.words[slot as usize].set(0);
         self.free.borrow_mut().push(slot);
     }
 }
@@ -159,12 +202,12 @@ impl RootTable {
 
     /// Strong handle slots for GC tracing.
     pub(crate) fn slots(&self) -> Ref<'_, Vec<Cell<u64>>> {
-        self.strong.words.borrow()
+        self.strong.words()
     }
 
     /// Weak handle slots for GC clearing and fixup.
     pub(crate) fn weak_slots(&self) -> Ref<'_, Vec<Cell<u64>>> {
-        self.weak.words.borrow()
+        self.weak.words()
     }
 
     /// Out-of-region bytes currently used by this table.
@@ -172,16 +215,26 @@ impl RootTable {
         self.strong.bytes() + self.weak.bytes()
     }
 
-    /// Number of active strong handle slots.
+    /// Number of strong handles: one for each slot in use, and one for each handle that shares a slot.
     pub(crate) fn held(&self) -> usize {
-        self.strong.words.borrow().len() - self.strong.free.borrow().len()
+        let mut handles = self.strong.used();
+        for shares in self.strong.cells.borrow().shares.iter() {
+            handles += usize::from(shares.get());
+        }
+        handles
+    }
+
+    /// Number of strong and of weak slots in use.
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> (usize, usize) {
+        (self.strong.used(), self.weak.used())
     }
 }
 
 /// Unbranded strong handle backed by a slot in the arena's root table.
 ///
-/// Creating a handle reuses a free slot without allocating (growing only when full). Clones take
-/// separate slots and drop independently; immediate values are stored inline without taking a slot.
+/// Creating a handle reuses a free slot without allocating (growing only when full). Clones share
+/// the slot, which is freed when the last one is dropped; immediate values are stored inline without taking a slot.
 ///
 /// Call [`Handle::get`] inside a step to access the value. Object handles are rejected by other arenas.
 pub struct Handle {
@@ -201,7 +254,7 @@ impl Handle {
         // Growing the table allocates outside the region and is subject to the arena budget.
         if table.strong.free.borrow().is_empty() {
             meta.budget.count_allocation()?;
-            meta.budget.ensure(size_of::<Cell<u64>>())?;
+            meta.budget.ensure(Slots::SLOT_BYTES)?;
         }
         Ok(Self { table: Some(table.clone()), word: u64::from(table.strong.take(word)) })
     }
@@ -239,10 +292,10 @@ impl Handle {
 }
 
 impl Clone for Handle {
-    /// Clones the handle. For objects, allocates a separate root-table slot so clones drop independently.
+    /// Clones the handle. For objects, the clone shares the root-table slot.
     fn clone(&self) -> Self {
         match &self.table {
-            Some(table) => Self { table: Some(table.clone()), word: u64::from(table.strong.take(table.strong.word(self.word as u32))) },
+            Some(table) => Self { table: Some(table.clone()), word: u64::from(table.strong.share(self.word as u32)) },
             None => Self { table: None, word: self.word },
         }
     }
@@ -284,7 +337,7 @@ impl WeakHandle {
         // Growing the table allocates outside the region and is subject to the arena budget.
         if table.weak.free.borrow().is_empty() {
             meta.budget.count_allocation()?;
-            meta.budget.ensure(size_of::<Cell<u64>>())?;
+            meta.budget.ensure(Slots::SLOT_BYTES)?;
         }
         Ok(Self { table: Some(table.clone()), word: u64::from(table.weak.take(word)) })
     }
@@ -315,9 +368,10 @@ impl WeakHandle {
 }
 
 impl Clone for WeakHandle {
+    /// Clones the weak handle. For objects, the clone shares the weak slot.
     fn clone(&self) -> Self {
         match &self.table {
-            Some(table) => Self { table: Some(table.clone()), word: u64::from(table.weak.take(table.weak.word(self.word as u32))) },
+            Some(table) => Self { table: Some(table.clone()), word: u64::from(table.weak.share(self.word as u32)) },
             None => Self { table: None, word: self.word },
         }
     }
