@@ -4,7 +4,7 @@ members = [
     "crates/bytecode-verify",
     "crates/cli",
     "crates/compiler",
-    "crates/derive",
+    "crates/internal-derive",
     "crates/expander",
     "crates/intrinsics",
     "crates/front",

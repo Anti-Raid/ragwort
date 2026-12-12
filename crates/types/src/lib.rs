@@ -6,7 +6,7 @@
 extern crate self as ragwort_types;
 
 pub use gc::Error;
-pub use ragwort_derive::{Wire, named};
+pub use ragwort_internal_derive::{Wire, named};
 pub use wire::Wire;
 
 /// The error for a name that no variant of an enum has. The `FromStr` implementation that [`named!`] generates returns it.

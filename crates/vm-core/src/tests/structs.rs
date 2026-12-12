@@ -4,7 +4,7 @@ use ragwort_types::string::Strings;
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::vector::Vector;
 
-use super::{FieldFlags, Structs, TypeFlags};
+use super::{BuiltinStruct, FieldFlags, Structs, TypeFlags};
 use crate::kind::Kind;
 use crate::{Fault, Group, Groups, HostContext};
 use crate::objects::{StructFields, StructTypeFields};
@@ -12,8 +12,8 @@ use crate::objects::{StructFields, StructTypeFields};
 crate::builtin_structs! {
     /// The structs of a group of the tests.
     enum Shape of Shapes {
-        Point = "point" [CONSTRUCTIBLE] { "x", "y": MUTABLE },
-        Key = "key" { "secret": PRIVATE },
+        Point = "point" { "x", "y": MUTABLE },
+        Key = "key" [OMIT_CONSTRUCTOR] { "secret": PRIVATE },
     }
 }
 
@@ -98,8 +98,8 @@ fn an_arena_has_one_type_for_a_builtin_struct() {
         assert!(Symbol::of(point.name(mc)).is_some() && point.name(mc) == Pairs::new(mc).elements(symbols(mc, &["point"])).next().unwrap());
         assert_eq!((point.fields(mc), point.builtin(mc), key.builtin(mc)), (2, Shape::Point.def().id(), Shape::Key.def().id()));
         assert_eq!((structs.field_flags(point, 0), structs.field_flags(point, 1)), (FieldFlags::empty(), FieldFlags::MUTABLE));
-        // A struct that is not constructible is sealed.
-        assert_eq!((structs.type_flags(point), structs.type_flags(key)), (TypeFlags::CONSTRUCTIBLE, TypeFlags::SEALED));
+        // A struct without a constructor is sealed.
+        assert_eq!((structs.type_flags(point), structs.type_flags(key)), (TypeFlags::empty(), TypeFlags::OMIT_CONSTRUCTOR | TypeFlags::SEALED));
         assert_eq!(structs.field_named(point, Pairs::new(mc).elements(symbols(mc, &["y"])).next().unwrap(), Value::FALSE), Some(1));
         // No dot site of a program sees a private field.
         assert_eq!(structs.field_named(key, Pairs::new(mc).elements(symbols(mc, &["secret"])).next().unwrap(), Value::FALSE), None);
@@ -183,13 +183,12 @@ fn a_group_declares_the_struct_that_an_operation_builds() {
 }
 
 crate::builtin_structs! {
-    /// `Written` is a struct with a field that only the host writes. No arena makes the others: a field with a predicate, a
-    /// field that only the host writes but that is not mutable, and a private field in a struct that programs make.
+    /// `Written` is a struct with a field that only the host writes. No arena makes the others: a field with a predicate, and
+    /// a field that only the host writes but that is not mutable.
     enum Refused of Others {
         Checked = "checked" { "x": CHECKED },
-        Constant = "constant" { "x": HOST_WRITTEN },
-        Written = "written" { "x": MUTABLE | HOST_WRITTEN },
-        Hidden = "hidden" [CONSTRUCTIBLE] { "x": PRIVATE },
+        Constant = "constant" [OMIT_CONSTRUCTOR] { "x": HOST_WRITTEN },
+        Written = "written" [OMIT_CONSTRUCTOR] { "x": MUTABLE | HOST_WRITTEN },
     }
 }
 
@@ -200,8 +199,12 @@ fn a_program_cannot_assign_a_host_written_field() {
     arena.mutate(|mc| {
         assert_eq!(Refused::Checked.kind(mc).err(), Some(Fault::Malformed));
         assert_eq!(Refused::Constant.kind(mc).err(), Some(Fault::Malformed));
-        // A program that makes instances would store the private field.
-        assert_eq!(Refused::Hidden.kind(mc).err(), Some(Fault::Malformed));
+        // A program that makes instances would store a private field, and a field that only the host writes. The macro refuses
+        // such a struct when it is compiled.
+        for (number, kept) in [Shape::Key.def(), Refused::Written.def()].into_iter().enumerate() {
+            let open = BuiltinStruct { name: kept.name, fields: kept.fields, flags: TypeFlags::empty(), id: kept.id + 100 + number as u64 };
+            assert_eq!(Structs(mc).builtin(&open).err(), Some(Fault::Malformed));
+        }
         let written = Refused::Written.kind(mc).unwrap();
         let structs = Structs(mc);
         assert!(structs.is_mutable(written, 0) && !structs.is_assignable(written, 0));

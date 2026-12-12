@@ -243,8 +243,8 @@
 //!
 //! - A private field has no accessor. Only the group's operations read it.
 //! - A field that only the host writes has an accessor and no mutator.
-//! - `name` is the constructor only if the struct is declared `CONSTRUCTIBLE`. A program can then also declare subtypes.
-//!   Otherwise `name` is valid only in a `match` pattern, as with `(struct-out name #:omit-constructor)`.
+//! - `name` is the constructor, and a program can declare subtypes. A struct that is declared `OMIT_CONSTRUCTOR` has none:
+//!   `name` is then valid only in a `match` pattern, as with `(struct-out name #:omit-constructor)`, and the struct is sealed.
 //!
 //! # How it is built
 //!

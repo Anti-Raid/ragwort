@@ -104,15 +104,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ragwort-derive"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "ragwort-expander"
 version = "0.1.0"
 dependencies = [
@@ -146,6 +137,15 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "memmap2",
+]
+
+[[package]]
+name = "ragwort-internal-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
@@ -241,8 +241,8 @@ version = "0.1.0"
 name = "ragwort-types"
 version = "0.1.0"
 dependencies = [
- "ragwort-derive",
  "ragwort-gc-region",
+ "ragwort-internal-derive",
  "ragwort-num",
  "ragwort-string",
 ]

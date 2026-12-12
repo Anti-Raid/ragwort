@@ -27,8 +27,8 @@ ragwort_vm::group! {
 ragwort_vm::builtin_structs! {
     /// The structs of [`Rules`]. The operations of the group write `y`, and a program cannot.
     pub enum Shapes of Rules {
-        Point = "point" [SEALED] { "x", "y": MUTABLE | HOST_WRITTEN, "z": MUTABLE },
-        Size = "size" [CONSTRUCTIBLE] { "w", "h": MUTABLE | HOST_WRITTEN },
+        Point = "point" [OMIT_CONSTRUCTOR] { "x", "y": MUTABLE | HOST_WRITTEN, "z": MUTABLE },
+        Size = "size" { "w" },
     }
 }
 
@@ -290,7 +290,7 @@ fn a_dot_on_a_known_builtin_struct_reads_the_field_by_position() {
         assert!(!has_dot(&known) && known.iter().any(|op| matches!(op, Op::StructField { k: 1, .. })));
         // Nothing is known about `p`.
         assert!(has_dot(&ops(mc, lambda(&[0], None, dot(mc, var(0), "y")))));
-        // A size is constructible, so it can be of a subtype, which could have another field `w`.
+        // A size is not sealed, so it can be of a subtype, which could have another field `w`.
         assert!(has_dot(&ops(mc, lambda(&[0], None, when(is(mc, Shapes::Size, var(0)), dot(mc, var(0), "w"), q(0))))));
     });
     assert_eq!(number(|mc| app(lambda(&[0], None, when(is(mc, Shapes::Point, var(0)), dot(mc, var(0), "y"), q(0))), vec![rules(MAKE_POINT, vec![q(1), q(2)])])), Ok(2));
@@ -308,20 +308,20 @@ fn a_program_cannot_assign_a_field_that_the_host_writes() {
 }
 
 /// The compiler keeps the fields of a struct that does not escape in registers. A write of a field that only the host writes
-/// still faults.
+/// still faults. No front end makes such code: the struct has no constructor.
 #[test]
 fn a_struct_in_registers_refuses_the_write_of_a_host_written_field() {
-    // (let ((s (make-struct 'size 1 2))) (struct-set! s 'size k 5) (struct-ref s 'size k)), for the field `h`, then for `w`.
+    // (let ((p (make-struct 'point 1 2 3))) (struct-set! p 'point k 5) (struct-ref p 'point k)), for the field `y`, then for `x`.
     assert_eq!(number(|mc| written(mc, 1)), Err(Fault::Immutable));
     assert_eq!(number(|mc| written(mc, 0)), Err(Fault::Immutable));
 }
 
-/// Returns code that makes a size, sets its field `field` to 5, and reads the field.
+/// Returns code that makes a point, sets its field `field` to 5, and reads the field.
 fn written<'gc>(mc: &Mutation<'gc>, field: i64) -> Core<'gc> {
-    let kind = Value::object(mc, Shapes::Size.kind(mc).unwrap());
+    let kind = Value::object(mc, Shapes::Point.kind(mc).unwrap());
     let set = prim(CoreIntrinsic::StructSet, vec![var(0), Core::Quote(kind), q(field), q(5)]);
     let read = prim(CoreIntrinsic::StructRef, vec![var(0), Core::Quote(kind), q(field)]);
-    let_(vec![(0, prim(CoreIntrinsic::MakeStruct, vec![Core::Quote(kind), q(1), q(2)]))], seq(1, set, read))
+    let_(vec![(0, prim(CoreIntrinsic::MakeStruct, vec![Core::Quote(kind), q(1), q(2), q(3)]))], seq(1, set, read))
 }
 
 /// Returns `(dot-set! read 'name 5)`.

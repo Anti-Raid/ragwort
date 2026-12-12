@@ -11,6 +11,7 @@ ragwort_vm::group! {
     /// A group with one operation: `twice` doubles a fixnum.
     ///
     /// It also has structs. `make-span` makes a span, and `span-widen!` adds one to its `high`.
+    #[allow(clippy::enum_variant_names)]
     enum Twice in "twice" number 263 structs Spans calls twice {
         Twice = value("twice", 1),
         MakeSpan = value("make-span", 2, DISCARD) builds Spans::Span,
@@ -21,9 +22,9 @@ ragwort_vm::group! {
 ragwort_vm::builtin_structs! {
     /// The struct of [`Twice`]. Only `span-widen!` writes `high`, and no program sees `secret`.
     enum Spans of Twice {
-        Span = "span" [SEALED] { "low", "high": MUTABLE | HOST_WRITTEN, "secret": PRIVATE },
+        Span = "span" [OMIT_CONSTRUCTOR] { "low", "high": MUTABLE | HOST_WRITTEN, "secret": PRIVATE },
         /// A struct that a program makes instances and subtypes of.
-        Size = "size" [CONSTRUCTIBLE] { "w", "h": MUTABLE },
+        Size = "size" { "w", "h": MUTABLE },
     }
 }
 
@@ -172,8 +173,8 @@ fn a_library_uses_the_struct_of_its_group() {
 }
 
 /// A program uses a builtin struct through its bindings as it uses any struct: accessors, `match`, `struct-copy`, and a subtype
-/// of one that is constructible. It gets no accessor of a private field, no mutator of a field that the host writes, and no
-/// constructor of a struct that is not constructible.
+/// of one that has a constructor. It gets no accessor of a private field, no mutator of a field that the host writes, and no
+/// constructor of a struct that omits it.
 #[test]
 fn a_builtin_struct_has_the_bindings_of_a_struct() {
     let libraries = build(&[&SPAN, scheme::module("scheme/error"), scheme::module("scheme/core"), scheme::module("scheme/list"), scheme::module("scheme/number")]).unwrap();
@@ -194,7 +195,7 @@ fn a_builtin_struct_has_the_bindings_of_a_struct() {
     let mut arena = started(&libraries);
     let seen = "(#t 2 6 (6 1) #t 3 9 #t #t #f 3 2 (4 27 6 0 #f) #(struct:size 10 9) (w h) #t wrong-type #<struct-type:span> #t)";
     assert_eq!(program(&mut arena, &libraries, text).unwrap(), seen);
-    // The name of a struct that is not constructible is valid only in a pattern.
+    // The name of a struct that omits its constructor is valid only in a pattern.
     for used in ["(span 1 2)", "span", "(struct-copy span (make-span 1 2) [low 3])"] {
         let failed = program(&mut arena, &libraries, &format!("(require lib/span) {used}"));
         assert!(matches!(&failed, Err(Error::Expand(error)) if error.kind == ragwort_scheme::ExpandErrorKind::NoConstructor), "{used}: {failed:?}");
@@ -272,7 +273,7 @@ ragwort_vm::group! {
 
 ragwort_vm::builtin_structs! {
     enum WiderSpans of Wider {
-        Span = "span" [SEALED] { "low", "high": MUTABLE | HOST_WRITTEN, "secret": PRIVATE, "step" },
+        Span = "span" [OMIT_CONSTRUCTOR] { "low", "high": MUTABLE | HOST_WRITTEN, "secret": PRIVATE, "step" },
     }
 }
 

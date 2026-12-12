@@ -185,7 +185,7 @@ pub use frozen::FrozenRef;
 use budget::Budget;
 pub use budget::Charge;
 use raw::Raw;
-pub use ragwort_derive::objects;
+pub use ragwort_internal_derive::objects;
 use root::{ROOT_COST, RootRecord};
 use root::RootTable;
 pub use root::{ForeignRoot, Handle, Root, ValueRoot, WeakHandle};

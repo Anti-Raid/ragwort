@@ -488,7 +488,7 @@ impl<'gc> Form<'gc> {
 ///
 /// - A private field has no accessor. Only the operations of the group read it.
 /// - A field that only the host writes has no mutator.
-/// - The struct's own name is the constructor only if the struct is [`TypeFlags::CONSTRUCTIBLE`]. Otherwise it is valid only in a
+/// - The struct's own name is the constructor, unless the struct is [`TypeFlags::OMIT_CONSTRUCTOR`]. Then it is valid only in a
 ///   `match` pattern, as the name of a struct that a module provides without its constructor.
 pub struct Builtin<'gc> {
     /// The struct's name (a symbol).
@@ -501,7 +501,7 @@ impl<'gc> Builtin<'gc> {
     pub fn plan(&self, mc: &Mutation<'gc>) -> Result<Planned<'gc>, ModuleError> {
         let strings = Strings::new(mc);
         let kind = Structs(mc).builtin(self.declared).map_err(module_error)?;
-        let constructible = self.declared.flags.contains(TypeFlags::CONSTRUCTIBLE);
+        let constructible = !self.declared.flags.contains(TypeFlags::OMIT_CONSTRUCTOR);
         let mut fields = Vec::with_capacity(self.declared.fields.len());
         for field in self.declared.fields {
             let mutable = field.flags.contains(FieldFlags::MUTABLE) && !field.flags.contains(FieldFlags::HOST_WRITTEN);

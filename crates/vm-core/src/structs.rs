@@ -56,8 +56,9 @@
 //!   comparison. No program can make a type with an id, so an operation can trust the layout of what it recognises.
 //! - A subtype of a builtin struct keeps the id. Its instances have the declared fields first, so the operations accept them.
 //! - A field that only the operations write is [`FieldFlags::HOST_WRITTEN`]. A program reads it and cannot assign it.
-//! - Only the operations make instances, unless the struct is [`TypeFlags::CONSTRUCTIBLE`]. A program then gets a constructor
-//!   and can declare subtypes. A struct with a private field cannot be constructible.
+//! - A program makes instances and declares subtypes, as of any struct, unless the struct is [`TypeFlags::OMIT_CONSTRUCTOR`].
+//!   Then only the operations make instances. A struct with a private field, or with a field that only the operations
+//!   write, must be declared so, or it does not compile.
 //! - An operation can tell the compiler that it returns instances of a struct. See [`IntrinsicOp::builds`](crate::IntrinsicOp::builds).
 //! - A program names a struct through the bindings that a front end declares for it: the type, the test, and an accessor or
 //!   mutator for each field it may read or assign. They are the bindings of a `struct` form.
@@ -98,9 +99,9 @@ bitflags::bitflags! {
         const VARIANT = 1 << 2;
         /// Permits compile-time constant folding of constructor calls with constant arguments, sharing a single instance across evaluations. Requires no mutable fields and no [`TypeFlags::IDENTITY`]; not inherited by subtypes.
         const FOLD_CONST = 1 << 3;
-        /// A program may make instances of the builtin struct, and subtypes of it. Only the declaration of a builtin struct sets
-        /// it. A builtin struct without it is sealed, and only the operations of its group make instances.
-        const CONSTRUCTIBLE = 1 << 4;
+        /// No program makes instances of the builtin struct: only the operations of its group do. The struct is also sealed. It
+        /// is `#:omit-constructor` of `struct-out`, set where the struct is declared. Only a builtin struct has it.
+        const OMIT_CONSTRUCTOR = 1 << 4;
     }
 
     /// Configuration flags declared for an individual struct field.
@@ -113,7 +114,7 @@ bitflags::bitflags! {
         /// The field is declared with a predicate. Its constructor and its mutator call the predicate before they write the field.
         const CHECKED = 1 << 2;
         /// Only the host writes the field. A program cannot assign it. The field must also be [`FieldFlags::MUTABLE`], so that the
-        /// compiler reads it again after a call.
+        /// compiler reads it again after a call. Its struct must be [`TypeFlags::OMIT_CONSTRUCTOR`]: a constructor would write it.
         const HOST_WRITTEN = 1 << 3;
     }
 }
@@ -138,7 +139,23 @@ pub struct BuiltinStruct {
 
 impl BuiltinStruct {
     /// Returns the declaration of the struct at `position` in the list of the group numbered `group`.
+    ///
+    /// Panics for a struct that is not [`TypeFlags::OMIT_CONSTRUCTOR`] and has a private field, or a field that only the host
+    /// writes. So such a declaration does not compile. A program that makes instances stores every field, and it must not
+    /// store one that only the group sees or writes.
     pub const fn new(group: u16, position: u16, name: &'static str, fields: &'static [BuiltinField], flags: TypeFlags) -> Self {
+        if flags.bits() & TypeFlags::OMIT_CONSTRUCTOR.bits() == 0 {
+            let mut position = 0;
+            while position < fields.len() {
+                if fields[position].flags.bits() & FieldFlags::PRIVATE.bits() != 0 {
+                    panic!("a struct with a PRIVATE field must be OMIT_CONSTRUCTOR");
+                }
+                if fields[position].flags.bits() & FieldFlags::HOST_WRITTEN.bits() != 0 {
+                    panic!("a struct with a HOST_WRITTEN field must be OMIT_CONSTRUCTOR");
+                }
+                position += 1;
+            }
+        }
         BuiltinStruct { name, fields, flags, id: ((group as u64 + 1) << 16) | position as u64 }
     }
 
@@ -258,7 +275,7 @@ impl<'gc> Structs<'_, 'gc> {
         owner: Value<'gc>,
     ) -> Result<Gc<'gc, StructType>, Fault> {
         let flags = flags.as_fixnum().and_then(|bits| u32::try_from(bits).ok()).and_then(TypeFlags::from_bits).ok_or(Fault::WrongType)?;
-        if flags.intersects(TypeFlags::VARIANT | TypeFlags::CONSTRUCTIBLE) {
+        if flags.intersects(TypeFlags::VARIANT | TypeFlags::OMIT_CONSTRUCTOR) {
             return Err(Fault::WrongType);
         }
         self.type_with(name, parent, fields, field_flags, flags, owner)
@@ -687,8 +704,8 @@ impl<'gc> Structs<'_, 'gc> {
             if field.flags.contains(FieldFlags::CHECKED) {
                 return Err(Fault::Malformed);
             }
-            // A program that makes instances stores every field, and it must not store one that only the group sees.
-            if field.flags.contains(FieldFlags::PRIVATE) && declared.flags.contains(TypeFlags::CONSTRUCTIBLE) {
+            // A program that makes instances stores every field, and it must not store one that only the group sees or writes.
+            if field.flags.intersects(FieldFlags::PRIVATE | FieldFlags::HOST_WRITTEN) && !declared.flags.contains(TypeFlags::OMIT_CONSTRUCTOR) {
                 return Err(Fault::Malformed);
             }
             // The compiler takes a field that is not mutable for a constant.
@@ -702,7 +719,7 @@ impl<'gc> Structs<'_, 'gc> {
         let name = symbols.intern_str(&strings, declared.name)?;
         let mut type_flags = declared.flags;
         // A subtype's constructor stores every field, so a program that cannot make instances cannot make subtypes either.
-        if !type_flags.contains(TypeFlags::CONSTRUCTIBLE) {
+        if type_flags.contains(TypeFlags::OMIT_CONSTRUCTOR) {
             type_flags |= TypeFlags::SEALED;
         }
         self.type_as(name.value(mc), Value::FALSE, names, flags, type_flags, Value::FALSE, declared.id)
