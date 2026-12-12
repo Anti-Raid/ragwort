@@ -6,7 +6,9 @@ use ragwort_num::bigint::{Digits, RWDigits};
 pub use ragwort_num::*;
 
 pub use crate::gc::Error;
-use crate::gc::{Mutation, Value};
+use std::marker::PhantomData;
+
+use crate::gc::{Meter, Metered, Mutation, Unmetered, Value};
 
 #[cfg(test)]
 #[path = "tests/nums.rs"]
@@ -59,11 +61,12 @@ pub const DIGIT_WORK: u64 = 16;
 
 /// The arena as a [`Host`] for `ragwort-num`.
 #[derive(Clone, Copy)]
-pub struct Nums<'a, 'gc> {
+pub struct Nums<'a, 'gc, M = Metered> {
     mc: &'a Mutation<'gc>,
+    meter: PhantomData<M>,
 }
 
-impl<'gc> Nums<'_, 'gc> {
+impl<'gc, M: Meter> Nums<'_, 'gc, M> {
     /// Returns the number of digits in the bignums of `number`. A comparison or a hash of `number` reads at most that many.
     pub fn digits(&self, number: Number<'gc>) -> u64 {
         match Numbers::of(number.0) {
@@ -89,9 +92,18 @@ impl<'gc> Nums<'_, 'gc> {
 
 impl<'a, 'gc> Nums<'a, 'gc> {
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
-        Self { mc }
+        Self { mc, meter: PhantomData }
     }
+}
 
+impl<'a, 'gc> Nums<'a, 'gc, Unmetered> {
+    /// Returns the arena as a host whose work is not counted against the allowance. See [`Unmetered`].
+    pub fn unmetered(mc: &'a Mutation<'gc>) -> Self {
+        Self { mc, meter: PhantomData }
+    }
+}
+
+impl<'a, 'gc, M: Meter> Nums<'a, 'gc, M> {
     pub fn mutation(&self) -> &'a Mutation<'gc> {
         self.mc
     }
@@ -133,7 +145,7 @@ impl<'a, 'gc> Nums<'a, 'gc> {
     }
 }
 
-impl<'gc> ComplexHost for Nums<'_, 'gc> {
+impl<'gc, M: Meter> ComplexHost for Nums<'_, 'gc, M> {
     type Number = Number<'gc>;
 
     #[inline]
@@ -154,7 +166,7 @@ impl<'gc> ComplexHost for Nums<'_, 'gc> {
     }
 }
 
-impl<'gc> RealHost for Nums<'_, 'gc> {
+impl<'gc, M: Meter> RealHost for Nums<'_, 'gc, M> {
     type Real = Real<'gc>;
 
     #[inline]
@@ -176,7 +188,7 @@ impl<'gc> RealHost for Nums<'_, 'gc> {
     }
 }
 
-impl<'gc> RationalHost for Nums<'_, 'gc> {
+impl<'gc, M: Meter> RationalHost for Nums<'_, 'gc, M> {
     type Rational = Rational<'gc>;
 
     #[inline]
@@ -197,7 +209,7 @@ impl<'gc> RationalHost for Nums<'_, 'gc> {
     }
 }
 
-impl<'gc> Host for Nums<'_, 'gc> {
+impl<'gc, M: Meter> Host for Nums<'_, 'gc, M> {
     type Int = Integer<'gc>;
     type Error = Error;
 
@@ -229,7 +241,7 @@ impl<'gc> Host for Nums<'_, 'gc> {
 
     #[inline]
     fn charge(&self, work: u64) -> Result<(), Error> {
-        Ok(self.mc.spend_work(work.saturating_mul(DIGIT_WORK))?)
+        Ok(M::spend(self.mc, work.saturating_mul(DIGIT_WORK))?)
     }
 
     #[inline]

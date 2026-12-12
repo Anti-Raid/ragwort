@@ -108,3 +108,21 @@ fn a_flatten_that_the_fuel_cannot_pay_for_is_out_of_fuel() {
     });
 }
 
+/// A string is made from Rust text of any length and reads back as the same text.
+#[test]
+fn a_string_is_made_from_rust_text() {
+    let arena = Arena::new(1 << 22, 0);
+    arena.mutate(|mc| {
+        let long = "wörd ".repeat(400);
+        for contents in ["", "héllo", "a string that is longer than a value word", long.as_str()] {
+            let made = RagwortString::new(mc, contents).unwrap();
+            assert_eq!(made.to_text(mc).unwrap(), contents);
+            assert_eq!((made.byte_len(mc).unwrap(), made.len(mc).unwrap(), made.is_rope(mc).unwrap()), (contents.len(), contents.chars().count(), false));
+        }
+        // The copy is not work of the run.
+        let outer = mc.begin_work(100);
+        assert_eq!(RagwortString::new(mc, &long).unwrap().to_text(mc).unwrap(), long);
+        assert_eq!(mc.work_left(), 100);
+        let _ = mc.end_work(outer);
+    });
+}

@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::rc::Rc;
 
 use super::*;
-use crate::{Bundle, Limits, ModuleBuilder, SCHEME};
+use crate::{Bundle, Charged, Limits, ModuleBuilder, SCHEME};
 
 thread_local! {
     /// Scheme's prebuilt modules, built once for the tests of a thread.
@@ -47,6 +47,11 @@ fn made<Converted: IntoValue + Clone>(ragwort: &Ragwort, rust: Converted) -> Val
     match (&public, &hidden) {
         // Two number objects are two handles. Their digits are compared below, where a test reads them back.
         (Value::Number(_), Value::Number(_)) => {}
+        // Two long strings made from the same text are two objects with the same text.
+        (Value::String(first), Value::String(second)) if first != second => {
+            let texts = ragwort.raw().step(|mc| (first.to_text(mc), second.to_text(mc))).expect("a step");
+            assert_eq!(texts.0, texts.1);
+        }
         _ => assert_eq!(public, hidden),
     }
     public
@@ -162,6 +167,10 @@ fn a_number_and_an_other_take_more_than_their_variant() {
         }
     }
     assert_eq!(converted::<Number>(&ragwort, &Value::Boolean(true)), Err("wrong type (expected a number)".to_owned()));
+    // A charged number converts as a number does. A handle copies nothing, so there is nothing to pay.
+    let big = made(&ragwort, u128::MAX);
+    let charged = converted::<Charged<Number>>(&ragwort, &big).expect("a number");
+    assert_eq!((charged.0.work(), Value::Number(charged.0)), (0, big));
     let pair = value_of(&ragwort, "(require scheme) (cons 1 2)");
     for value in [Value::Integer(5), Value::Nil, pair] {
         let handle = converted::<Other>(&ragwort, &value).expect("any value");
@@ -198,4 +207,75 @@ fn a_value_converts_as_itself() {
         assert_eq!(converted::<Value>(&ragwort, &value), Ok(value.clone()));
         assert_eq!(made(&ragwort, value.clone()), value);
     }
+}
+
+/// Text converts both ways in every form that the arena keeps it in, from a `String` and from a `&str`.
+#[test]
+fn text_converts_both_ways() {
+    let ragwort = ragwort();
+    let long = "wörd ".repeat(400);
+    for contents in ["", "héllo", "a string that is longer than a value word", long.as_str()] {
+        let borrowed = made(&ragwort, contents);
+        assert!(matches!(borrowed, Value::String(_)));
+        assert_eq!(converted::<String>(&ragwort, &made(&ragwort, contents.to_owned())), Ok(contents.to_owned()));
+        assert_eq!(converted::<String>(&ragwort, &borrowed), Ok(contents.to_owned()));
+    }
+    // A rope is copied piece by piece, and stays a rope.
+    let rope = value_of(&ragwort, "(require scheme) (string-append (make-string 600 #\\a) (make-string 600 #\\b))");
+    assert_eq!(converted::<String>(&ragwort, &rope), Ok(format!("{}{}", "a".repeat(600), "b".repeat(600))));
+    let Value::String(string) = &rope else { panic!("a string") };
+    assert_eq!(ragwort.raw().step(|mc| string.is_rope(mc)).expect("a step"), Ok(true));
+}
+
+/// Only a string converts to a `String`. A symbol, a keyword, a character and a number are refused.
+#[test]
+fn only_a_string_converts_to_text() {
+    let ragwort = ragwort();
+    for source in ["(require scheme) 'name", "(require scheme) '#:name", "(require scheme) #\\a", "(require scheme) (list \"a\")"] {
+        assert_eq!(converted::<String>(&ragwort, &value_of(&ragwort, source)), Err("wrong type (expected a string)".to_owned()), "{source}");
+    }
+    assert_eq!(converted::<String>(&ragwort, &Value::Integer(12)), Err("wrong type (expected a string)".to_owned()));
+}
+
+/// No conversion is work of the run it happens in, whatever it copies or computes. A `Charged` one is, in both directions.
+/// Text that the heap has no room for is out of memory, and the runtime goes on.
+#[test]
+fn only_a_charged_conversion_is_work_of_the_run() {
+    let ragwort = ragwort();
+    let long = "ab".repeat(2000);
+    let value = made(&ragwort, long.as_str());
+    // A fraction of two long integers, whose conversion to a float takes a division.
+    let fraction = value_of(&ragwort, "(require scheme) (/ (expt 3 20000) (expt 7 20000))");
+    let (left, from, into) = ragwort
+        .raw()
+        .step(|mc| {
+            let context = ConversionContext::new(mc, &ragwort);
+            let string = value.to_gc(mc).expect("a value of this arena");
+            let fraction = fraction.to_gc(mc).expect("a value of this arena");
+            let outer = mc.begin_work(100);
+            assert_eq!(String::from_gc_value(&context, string).map_err(|error| error.to_string()), Ok(long.clone()));
+            assert!("cd".repeat(2000).into_gc_value(&context).is_ok());
+            assert!("cd".repeat(2000).as_str().into_gc_value(&context).is_ok());
+            assert_eq!(f64::from_gc_value(&context, fraction).map_err(|error| error.to_string()), Ok(0.0));
+            assert!(u128::MAX.into_gc_value(&context).is_ok());
+            let left = mc.work_left();
+            let from = Charged::<String>::from_gc_value(&context, string).map(drop);
+            let _ = mc.end_work(outer);
+            let outer = mc.begin_work(100);
+            let into = Charged("cd".repeat(2000)).into_gc_value(&context).map(drop);
+            let _ = mc.end_work(outer);
+            (left, from, into)
+        })
+        .expect("a step");
+    assert_eq!(left, 100);
+    assert!(matches!(from.map_err(Error::from), Err(Error::OutOfFuel)));
+    assert!(matches!(into.map_err(Error::from), Err(Error::OutOfFuel)));
+    let huge = "x".repeat(32 << 20);
+    assert!(matches!(huge.as_str().into_value(&ragwort), Err(Error::OutOfMemory)));
+    assert!(matches!(huge.into_value(&ragwort), Err(Error::OutOfMemory)));
+    assert_eq!(converted::<String>(&ragwort, &made(&ragwort, "still running")), Ok("still running".to_owned()));
+    // With fuel to pay, a charged conversion gives the same text, and refuses the same values.
+    assert_eq!(converted::<Charged<String>>(&ragwort, &value), Ok(Charged(long.clone())));
+    assert_eq!(converted::<Charged<String>>(&ragwort, &Value::Integer(1)), Err("wrong type (expected a string)".to_owned()));
+    assert_eq!(converted::<String>(&ragwort, &made(&ragwort, Charged(long.clone()))), Ok(long));
 }

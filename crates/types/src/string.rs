@@ -74,8 +74,9 @@ pub use ragwort_string::*;
 
 pub use crate::gc::Error;
 use std::cell::Cell;
+use std::marker::PhantomData;
 
-use crate::gc::{Gc, INLINE_STRING, Mutation, Slots, TAG, Value, slot};
+use crate::gc::{Gc, INLINE_STRING, Meter, Metered, Mutation, Slots, TAG, Unmetered, Value, slot};
 use crate::bytevector::{AnyBytevector, Bytevectors};
 use crate::gc::{FrozenRef, ScratchVec};
 use crate::objects::{InternSlots, InternSlotsFields};
@@ -164,15 +165,25 @@ impl<'gc> Str<'gc> {
 
 /// The arena as a [`Host`] for `ragwort-string`.
 #[derive(Clone, Copy)]
-pub struct Strings<'a, 'gc> {
+pub struct Strings<'a, 'gc, M = Metered> {
     pub(crate) mc: &'a Mutation<'gc>,
+    meter: PhantomData<M>,
 }
 
 impl<'a, 'gc> Strings<'a, 'gc> {
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
-        Self { mc }
+        Self { mc, meter: PhantomData }
     }
+}
 
+impl<'a, 'gc> Strings<'a, 'gc, Unmetered> {
+    /// Returns the arena as a host whose work is not counted against the allowance. See [`Unmetered`].
+    pub fn unmetered(mc: &'a Mutation<'gc>) -> Self {
+        Self { mc, meter: PhantomData }
+    }
+}
+
+impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
     pub fn mutation(&self) -> &'a Mutation<'gc> {
         self.mc
     }
@@ -559,7 +570,7 @@ fn narrowed(hash: u64) -> u32 {
     (hash as u32).max(1)
 }
 
-impl<'gc> Strings<'_, 'gc> {
+impl<'gc, M: Meter> Strings<'_, 'gc, M> {
     /// Out-of-line [`Host::view`] slow path for ropes and external strings so flat views stay inline.
     #[inline(never)]
     fn view_rest(&self, string: Str<'gc>) -> StrView<'_, Str<'gc>> {
@@ -606,7 +617,7 @@ fn rope_info<'gc>(mc: &Mutation<'gc>, rope: Gc<'gc, Rope>) -> Info {
     Info { bytes: (word & MAX_LEN as u64) as usize, chars: rope.chars(mc) as usize, depth: (word >> DEPTH_SHIFT) as u8 }
 }
 
-impl<'gc> Host for Strings<'_, 'gc> {
+impl<'gc, M: Meter> Host for Strings<'_, 'gc, M> {
     type Str = Str<'gc>;
     type Error = Error;
 
@@ -736,6 +747,6 @@ impl<'gc> Host for Strings<'_, 'gc> {
 
     #[inline]
     fn charge(&self, work: u64) -> Result<(), Error> {
-        Ok(self.mc.spend_work(work)?)
+        Ok(M::spend(self.mc, work)?)
     }
 }

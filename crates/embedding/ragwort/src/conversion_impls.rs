@@ -8,6 +8,10 @@
 //! - The handle types, such as [`Pair`] and [`Table`]: a value of the handle's kind converts, with nothing copied. A [`Number`]
 //!   takes every number and an [`Other`] takes every value.
 //! - [`Value`] itself: every value converts, as it is.
+//! - `String` and `&str`: text converts to a string, which holds a copy of it. Only a string converts to a `String`, which
+//!   is a copy of its text. No value converts to a `&str`: [`RagwortString::text`] borrows the text of a string.
+//!
+//! No conversion here counts as work of the run it happens in. [`Charged`](crate::Charged) is what charges for one.
 
 use ragwort_static_types::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder,
@@ -16,10 +20,11 @@ use ragwort_static_types::{
 use ragwort_types::gc::Handle;
 use ragwort_types::num::bigint::{DIGIT_BITS, Digit, Digits};
 use ragwort_types::num::{Host, IntView, Ints, Nums, Reals};
+use ragwort_types::string::{self as text, Strings};
 use ragwort_vm::{Expected, Fault};
 
 use crate::gc::{self, Mutation};
-use crate::{ConversionContext, ConversionError, Error, FromValue, IntoValue, Ragwort};
+use crate::{Chargeable, ConversionContext, ConversionError, Error, FromValue, IntoValue, Ragwort};
 
 #[cfg(test)]
 #[path = "tests/conversion_impls.rs"]
@@ -67,14 +72,6 @@ struct IntBuilder {
 }
 
 impl IntBuilder {
-    /// Returns the error of a number operation, which fails only for lack of memory or of fuel.
-    fn failed(error: ragwort_types::gc::Error) -> ConversionError {
-        match error {
-            ragwort_types::gc::Error::OutOfWork => Fault::OutOfFuel.into(),
-            _ => Fault::OutOfMemory.into(),
-        }
-    }
-
     fn signed(integer: i128) -> Self {
         IntBuilder { negative: integer < 0, magnitude: integer.unsigned_abs() }
     }
@@ -88,7 +85,7 @@ impl IntBuilder {
         if let Some(integer) = value.as_fixnum() {
             return Ok(Self::signed(i128::from(integer)));
         }
-        let nums = Nums::new(mc);
+        let nums = Nums::unmetered(mc);
         let Some(integer) = nums.integer(value) else { return Err(ConversionError::wrong_type(expected)) };
         match nums.view(integer) {
             IntView::Small(small) => Ok(Self::signed(i128::from(small))),
@@ -147,9 +144,9 @@ impl IntBuilder {
             return Ok(value);
         }
         let mut digits = [self.magnitude as Digit, (self.magnitude >> DIGIT_BITS) as Digit];
-        match Ints(&Nums::new(mc)).from_digits(self.negative, Digits::of_mut(&mut digits)) {
+        match Ints(&Nums::unmetered(mc)).from_digits(self.negative, Digits::of_mut(&mut digits)) {
             Ok(made) => Ok(made.value()),
-            Err(error) => Err(IntBuilder::failed(error)),
+            Err(_) => Err(Fault::OutOfMemory.into()),
         }
     }
 
@@ -224,11 +221,12 @@ impl FloatBuilder {
         if let Some(integer) = value.as_fixnum() {
             return Ok(integer as f64);
         }
-        let nums = Nums::new(mc);
+        // A long fraction takes a division. The run does not pay for it.
+        let nums = Nums::unmetered(mc);
         let Some(real) = nums.real(value) else { return Err(ConversionError::wrong_type(Expected::Real)) };
         match Reals(&nums).to_f64(real) {
             Ok(float) => FloatBuilder::finite(float),
-            Err(error) => Err(IntBuilder::failed(error)),
+            Err(_) => Err(Fault::OutOfMemory.into()),
         }
     }
 
@@ -329,6 +327,75 @@ impl IntoValue for Value {
             Ok(value) => Ok(value),
             Err(error) => Err(Error::from(error).into()),
         }
+    }
+}
+
+/// The steps that the conversions of text need.
+struct TextBuilder;
+
+impl TextBuilder {
+    /// Returns a copy of the text of `value`, which must be a string.
+    fn copied<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<String, ConversionError> {
+        let strings = Strings::unmetered(mc);
+        let Some(string) = strings.string(value) else {
+            return Err(ConversionError::wrong_type(Expected::String));
+        };
+        Ok(text::to_string(&strings, string))
+    }
+
+    /// Returns a string of the arena that holds a copy of `contents`.
+    fn value<'gc>(mc: &Mutation<'gc>, contents: &str) -> Result<gc::Value<'gc>, ConversionError> {
+        match text::from_str(&Strings::unmetered(mc), contents) {
+            Ok(string) => Ok(string.value()),
+            Err(_) => Err(Fault::OutOfMemory.into()),
+        }
+    }
+
+    /// Returns a string of `ragwort` that holds a copy of `contents`.
+    fn static_value(ragwort: &Ragwort, contents: &str) -> Result<Value, Error> {
+        ragwort.raw().step(|mc| Ok(Value::String(RagwortString::new(mc, contents)?)))?
+    }
+}
+
+impl FromValue for String {
+    fn from_value(value: Value, ragwort: &Ragwort) -> Result<Self, Error> {
+        match value {
+            Value::String(string) => ragwort.raw().step(|mc| {
+                let value = string.value(mc)?;
+                Ok(TextBuilder::copied(mc, value)?)
+            })?,
+            _ => Err(ConversionError::wrong_type(Expected::String).into()),
+        }
+    }
+
+    fn from_gc_value<'gc>(context: &ConversionContext<'_, 'gc>, value: gc::Value<'gc>) -> Result<Self, ConversionError> {
+        TextBuilder::copied(context.mc(), value)
+    }
+}
+
+impl Chargeable for String {
+    fn work(&self) -> u64 {
+        self.len() as u64
+    }
+}
+
+impl IntoValue for String {
+    fn into_value(self, ragwort: &Ragwort) -> Result<Value, Error> {
+        TextBuilder::static_value(ragwort, &self)
+    }
+
+    fn into_gc_value<'gc>(self, context: &ConversionContext<'_, 'gc>) -> Result<gc::Value<'gc>, ConversionError> {
+        TextBuilder::value(context.mc(), &self)
+    }
+}
+
+impl IntoValue for &str {
+    fn into_value(self, ragwort: &Ragwort) -> Result<Value, Error> {
+        TextBuilder::static_value(ragwort, self)
+    }
+
+    fn into_gc_value<'gc>(self, context: &ConversionContext<'_, 'gc>) -> Result<gc::Value<'gc>, ConversionError> {
+        TextBuilder::value(context.mc(), self)
     }
 }
 
@@ -433,6 +500,13 @@ impl FromValue for Number {
             Ok(None) => Err(ConversionError::wrong_type(Expected::Number)),
             Err(_) => Err(Fault::OutOfMemory.into()),
         }
+    }
+}
+
+/// A handle of a number copies no digit, so its conversion did no work, however long the number is.
+impl Chargeable for Number {
+    fn work(&self) -> u64 {
+        0
     }
 }
 

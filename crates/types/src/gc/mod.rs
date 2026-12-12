@@ -368,6 +368,34 @@ pub struct OutOfMemory;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OutOfWork;
 
+/// What an adapter of the arena does with the work that a library reports. See [`Mutation::spend_work`].
+pub trait Meter: Copy {
+    fn spend(mc: &Mutation<'_>, work: u64) -> Result<(), OutOfWork>;
+}
+
+/// Counts the work against the allowance. Everything that a program can run uses it.
+#[derive(Clone, Copy)]
+pub struct Metered;
+
+/// Counts no work. For host code that the run does not pay for, such as a conversion of the embedding API. The memory budget
+/// still applies.
+#[derive(Clone, Copy)]
+pub struct Unmetered;
+
+impl Meter for Metered {
+    #[inline]
+    fn spend(mc: &Mutation<'_>, work: u64) -> Result<(), OutOfWork> {
+        mc.spend_work(work)
+    }
+}
+
+impl Meter for Unmetered {
+    #[inline]
+    fn spend(_: &Mutation<'_>, _: u64) -> Result<(), OutOfWork> {
+        Ok(())
+    }
+}
+
 /// The work allowance that [`Mutation::begin_work`] replaced. [`Mutation::end_work`] takes it back.
 #[must_use]
 pub struct Allowance {

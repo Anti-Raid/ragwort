@@ -34,6 +34,62 @@ pub trait IntoValue: Sized {
     }
 }
 
+/// A Rust type whose conversion from a value does work that grows with the value, such as the copy of a string's text.
+///
+/// A conversion charges no fuel by itself, in either direction. [`Charged`] charges what this trait says.
+pub trait Chargeable {
+    /// Returns the work of converting `self` from or to a value, in units of work: about one for each byte that is copied.
+    /// 1,024 units are one unit of fuel.
+    fn work(&self) -> u64;
+}
+
+/// A `T` whose conversion from or to a value counts against the fuel of the run it happens in.
+///
+/// A script can pass a long string to a host function again and again. Each call copies the text, at the price of one call. A
+/// host function that takes a `Charged<String>` makes the script pay for each copy. The conversion fails with
+/// [`Error::OutOfFuel`] when the run's fuel cannot pay. A value is converted to a `T` first, so the last such conversion of a
+/// run can go over the fuel by its own work. A `T` is paid for before it is converted to a value.
+///
+/// Nothing is charged while no run is in progress.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Charged<T>(pub T);
+
+impl<T: FromValue + Chargeable> FromValue for Charged<T> {
+    fn from_value(value: Value, ragwort: &Ragwort) -> Result<Self, Error> {
+        let converted = T::from_value(value, ragwort)?;
+        let work = converted.work();
+        if ragwort.raw().step(|mc| mc.spend_work(work).is_err())? {
+            return Err(Error::OutOfFuel);
+        }
+        Ok(Self(converted))
+    }
+
+    fn from_gc_value<'gc>(context: &ConversionContext<'_, 'gc>, value: gc::Value<'gc>) -> Result<Self, ConversionError> {
+        let converted = T::from_gc_value(context, value)?;
+        if context.mc().spend_work(converted.work()).is_err() {
+            return Err(Fault::OutOfFuel.into());
+        }
+        Ok(Self(converted))
+    }
+}
+
+impl<T: IntoValue + Chargeable> IntoValue for Charged<T> {
+    fn into_value(self, ragwort: &Ragwort) -> Result<Value, Error> {
+        let work = self.0.work();
+        if ragwort.raw().step(|mc| mc.spend_work(work).is_err())? {
+            return Err(Error::OutOfFuel);
+        }
+        self.0.into_value(ragwort)
+    }
+
+    fn into_gc_value<'gc>(self, context: &ConversionContext<'_, 'gc>) -> Result<gc::Value<'gc>, ConversionError> {
+        if context.mc().spend_work(self.0.work()).is_err() {
+            return Err(Fault::OutOfFuel.into());
+        }
+        self.0.into_gc_value(context)
+    }
+}
+
 /// What the conversions of one call share: the step they run in, and the runtime of its arena.
 pub struct ConversionContext<'a, 'gc> {
     mc: &'a Mutation<'gc>,
