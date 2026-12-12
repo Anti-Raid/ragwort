@@ -85,11 +85,11 @@ fn module_calling(arena: &mut Arena, name: &str, visible: &'static [&'static Int
     })
 }
 
-ragwort_vm::group! {
-    /// A group with one operation: `add` adds two fixnums.
-    enum Calc in "calc" number 271 calls add {
-        Add = value("add", 2),
-    }
+/// A group with one operation: `add` adds two fixnums.
+#[derive(ragwort_vm::Group)]
+#[group(crate = ragwort_vm, name = "calc", number = 271, calls = add)]
+enum Calc {
+    #[op("add", 2)] Add,
 }
 
 fn add<'gc>(_: Calc, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -1020,13 +1020,13 @@ mod events {
         }
     }
 
-    ragwort_vm::group! {
-        /// The group whose operations make the host's tables.
-        pub enum Events in "events" number 267 calls make {
-            Message = value("message", 0),
-            Counters = value("counters", 0),
-            Numbers = value("numbers", 0),
-        }
+    /// The group whose operations make the host's tables.
+    #[derive(ragwort_vm::Group)]
+    #[group(crate = ragwort_vm, name = "events", number = 267, calls = make)]
+    pub enum Events {
+        #[op("message", 0)] Message,
+        #[op("counters", 0)] Counters,
+        #[op("numbers", 0)] Numbers,
     }
 
     fn make<'gc>(op: Events, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -1115,10 +1115,10 @@ fn programs_use_tables_the_host_holds() {
 mod sums {
     use super::*;
 
-    ragwort_vm::group! {
-        pub enum Sums in "sums" number 268 calls combine {
-            Combine = value("combine", 2),
-        }
+    #[derive(ragwort_vm::Group)]
+    #[group(crate = ragwort_vm, name = "sums", number = 268, calls = combine)]
+    pub enum Sums {
+        #[op("combine", 2)] Combine,
     }
 
     fn combine<'gc>(_: Sums, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -1131,10 +1131,10 @@ mod sums {
 mod products {
     use super::*;
 
-    ragwort_vm::group! {
-        pub enum Products in "products" number 269 calls combine {
-            Combine = value("combine", 2),
-        }
+    #[derive(ragwort_vm::Group)]
+    #[group(crate = ragwort_vm, name = "products", number = 269, calls = combine)]
+    pub enum Products {
+        #[op("combine", 2)] Combine,
     }
 
     fn combine<'gc>(_: Products, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -1698,14 +1698,14 @@ mod shaped {
         }
     }
 
-    ragwort_vm::group! {
-        /// The group of the shaped events. `event-shape` makes the shape of the events of the kind that the caller passes. The module
-        /// that names the group calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind
-        /// `kind` with the shape that the caller passes.
-        pub enum Shaped in "shaped" number 270 calls make {
-            EventShape = value("event-shape", 1),
-            Event = value("event", 3),
-        }
+    /// The group of the shaped events. `event-shape` makes the shape of the events of the kind that the caller passes. The module
+    /// that names the group calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind
+    /// `kind` with the shape that the caller passes.
+    #[derive(ragwort_vm::Group)]
+    #[group(crate = ragwort_vm, name = "shaped", number = 270, calls = make)]
+    pub enum Shaped {
+        #[op("event-shape", 1)] EventShape,
+        #[op("event", 3)] Event,
     }
 
     fn make<'gc>(op: Shaped, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {

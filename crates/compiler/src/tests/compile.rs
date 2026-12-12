@@ -2028,14 +2028,14 @@ fn intrinsics_on_the_task_get_register_forms_and_unused_ones_go() {
     assert_eq!(error(|_| std_call("mark-value", vec![q(1)])), CompileError::Arity { prim: standard("mark-value"), expected: ragwort_vm::ExpectedArity::Exactly(2), got: 1 });
 }
 
-ragwort_vm::group! {
-    /// The group of the tests. `add` adds fixnums, `add-discardable` does too and may be dropped when unused, and `call-with` calls a
-    /// procedure with a value.
-    enum Calc in "calc" number 257 calls sum, replies call_with {
-        Add = value("add", -1),
-        AddDiscardable = value("add-discardable", -1, DISCARD),
-        CallWith = reply("call-with", 2),
-    }
+/// The group of the tests. `add` adds fixnums, `add-discardable` does too and may be dropped when unused, and `call-with` calls a
+/// procedure with a value.
+#[derive(ragwort_vm::Group)]
+#[group(name = "calc", number = 257, calls = sum, replies = call_with)]
+enum Calc {
+    #[op("add", -1)] Add,
+    #[op("add-discardable", -1, DISCARD)] AddDiscardable,
+    #[reply("call-with", 2)] CallWith,
 }
 
 fn sum<'gc>(_: Calc, _: &mut ragwort_vm::HostContext<'_, 'gc>, args: impl ragwort_vm::Operands<'gc>) -> Result<Value<'gc>, Fault> {

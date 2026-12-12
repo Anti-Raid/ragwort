@@ -4,33 +4,33 @@ use ragwort_vm::{Group, Groups, HostArgs, Operands, Reply};
 
 use super::*;
 
-ragwort_vm::group! {
-    /// A group for the tests: `calc-twice` doubles a fixnum, `calc-call` calls a procedure with a value, `calc-raise` raises its
-    /// argument, `calc-wait` yields its arguments to the host and `calc-yield` yields its arguments from the running coroutine.
-    ///
-    /// Two operations call a procedure and go on. `(calc-each f n)` calls `f` with each number below `n` and adds up the results.
-    /// `(calc-then f mode)` calls `f` with no arguments, and `mode` chooses the reply that it goes on with. See [`then_next`].
-    /// `calc-outside` is a host call between steps, which the host answers. `(calc-try f mode)` calls `f` with no arguments and
-    /// catches what it raises. See [`try_next`] and [`try_caught`]. `calc-nest` runs a procedure in a second machine. See [`nested`].
-    enum Calc in "calc" number 266 calls calc, replies calc_reply {
-        Twice = value("calc-twice", 1, FOLD | DISCARD),
-        Call = reply("calc-call", 2),
-        Raise = reply("calc-raise", 1),
-        Wait = reply("calc-wait", -1),
-        Yield = reply("calc-yield", -1),
-        Each = reply("calc-each", 2),
-        EachNext = reply("calc-each-next", 2),
-        Then = reply("calc-then", 2),
-        ThenNext = reply("calc-then-next", -2),
-        For = value("calc-for", -2, FOR_FIRST),
-        ForReply = reply("calc-for-reply", -2, FOR_FIRST),
-        Text = value("calc-text", 2),
-        Outside = reply("calc-outside", -1),
-        Try = reply("calc-try", 2),
-        TryNext = reply("calc-try-next", -2),
-        TryCaught = reply("calc-try-caught", 2),
-        Nest = reply("calc-nest", -2),
-    }
+/// A group for the tests: `calc-twice` doubles a fixnum, `calc-call` calls a procedure with a value, `calc-raise` raises its
+/// argument, `calc-wait` yields its arguments to the host and `calc-yield` yields its arguments from the running coroutine.
+///
+/// Two operations call a procedure and go on. `(calc-each f n)` calls `f` with each number below `n` and adds up the results.
+/// `(calc-then f mode)` calls `f` with no arguments, and `mode` chooses the reply that it goes on with. See [`then_next`].
+/// `calc-outside` is a host call between steps, which the host answers. `(calc-try f mode)` calls `f` with no arguments and
+/// catches what it raises. See [`try_next`] and [`try_caught`]. `calc-nest` runs a procedure in a second machine. See [`nested`].
+#[derive(ragwort_vm::Group)]
+#[group(crate = ragwort_vm, name = "calc", number = 266, calls = calc, replies = calc_reply)]
+enum Calc {
+    #[op("calc-twice", 1, FOLD | DISCARD)] Twice,
+    #[reply("calc-call", 2)] Call,
+    #[reply("calc-raise", 1)] Raise,
+    #[reply("calc-wait", -1)] Wait,
+    #[reply("calc-yield", -1)] Yield,
+    #[reply("calc-each", 2)] Each,
+    #[reply("calc-each-next", 2)] EachNext,
+    #[reply("calc-then", 2)] Then,
+    #[reply("calc-then-next", -2)] ThenNext,
+    #[op("calc-for", -2, FOR_FIRST)] For,
+    #[reply("calc-for-reply", -2, FOR_FIRST)] ForReply,
+    #[op("calc-text", 2)] Text,
+    #[reply("calc-outside", -1)] Outside,
+    #[reply("calc-try", 2)] Try,
+    #[reply("calc-try-next", -2)] TryNext,
+    #[reply("calc-try-caught", 2)] TryCaught,
+    #[reply("calc-nest", -2)] Nest,
 }
 
 fn calc<'gc>(op: Calc, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -151,11 +151,11 @@ fn try_caught<'gc>(cx: &mut HostContext<'_, 'gc>, mode: Value<'gc>, raised: Valu
     })
 }
 
-ragwort_vm::group! {
-    /// Another group, which a machine can have after `calc`.
-    enum Other in "other" number 265 calls other {
-        Zero = value("other-zero", 0),
-    }
+/// Another group, which a machine can have after `calc`.
+#[derive(ragwort_vm::Group)]
+#[group(crate = ragwort_vm, name = "other", number = 265, calls = other)]
+enum Other {
+    #[op("other-zero", 0)] Zero,
 }
 
 fn other<'gc>(_: Other, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -1094,14 +1094,14 @@ fn an_image_loads_where_its_groups_come_first() {
     assert!(!loads(&bytes, Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Reordered)>>()));
 }
 
-ragwort_vm::group! {
-    /// `calc` with its first two operations swapped. The image test never runs them.
-    enum Reordered in "calc" number 264 calls refuse, replies refuse_reply {
-        Call = reply("calc-call", 2),
-        Twice = value("calc-twice", 1, FOLD | DISCARD),
-        Raise = reply("calc-raise", 1),
-        Wait = reply("calc-wait", -1),
-    }
+/// `calc` with its first two operations swapped. The image test never runs them.
+#[derive(ragwort_vm::Group)]
+#[group(crate = ragwort_vm, name = "calc", number = 264, calls = refuse, replies = refuse_reply)]
+enum Reordered {
+    #[reply("calc-call", 2)] Call,
+    #[op("calc-twice", 1, FOLD | DISCARD)] Twice,
+    #[reply("calc-raise", 1)] Raise,
+    #[reply("calc-wait", -1)] Wait,
 }
 
 fn refuse<'gc>(_: Reordered, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {

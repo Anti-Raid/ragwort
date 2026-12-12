@@ -325,167 +325,167 @@ impl NumericGroup {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `numeric`.
-    pub enum NumericGroup in "numeric" number 1 calls NumericGroup::dispatch {
-        /// `/`: unary `(/ z)` computes the reciprocal `1 / z`; variadic `(/ z1 z2 ...)` divides `z1` by each
-        /// subsequent number. Exact integer divisions that divide evenly remain fixnums; dividing by an
-        /// exact zero raises [`NumError::DivideByZero`](ragwort_types::num::NumError::DivideByZero).
-        Div = value("/", ragwort_vm_core::frame::Shape::at_least(1), FOLD | TRUTHY),
-        /// `(expt z w)`: computes `z` raised to the power `w`, returning an exact result when `z` and `w`
-        /// are both exact and `w` is an integer. Pre-charges VM fuel based on the estimated bit size of
-        /// exact results prior to computation.
-        Expt = value("expt", 2, FOLD | TRUTHY),
-        /// `(quotient n m)`: computes the truncated quotient `n / m` for exact or inexact integers.
-        Quotient = value("quotient", 2, FOLD | TRUTHY),
-        /// `(remainder n m)`: computes the remainder of truncated division `n / m`, matching the sign
-        /// of dividend `n`.
-        Remainder = value("remainder", 2, FOLD | TRUTHY),
-        /// `(modulo n m)`: computes `n` modulo `m` (floor division remainder), matching the sign of
-        /// divisor `m`.
-        Modulo = value("modulo", 2, FOLD | TRUTHY),
-        /// `(floor-quotient n m)`: computes the quotient `n / m` rounded toward negative infinity (floor
-        /// division) for exact or inexact integers.
-        FloorQuotient = value("floor-quotient", 2, FOLD | TRUTHY),
-        /// `(bitwise-and n ...)`: computes the bitwise AND of exact integers in two's complement
-        /// representation; returns `-1` if called with no arguments.
-        BitwiseAnd = value("bitwise-and", -1, FOLD | TRUTHY | COMMUTE),
-        /// `(bitwise-ior n ...)`: computes the bitwise inclusive OR of exact integers in two's complement
-        /// representation; returns `0` if called with no arguments.
-        BitwiseIor = value("bitwise-ior", -1, FOLD | TRUTHY | COMMUTE),
-        /// `(bitwise-xor n ...)`: computes the bitwise exclusive OR of exact integers in two's complement
-        /// representation; returns `0` if called with no arguments.
-        BitwiseXor = value("bitwise-xor", -1, FOLD | TRUTHY | COMMUTE),
-        /// `(bitwise-not n)`: computes the bitwise NOT (one's complement, `-n - 1`) of an exact integer.
-        BitwiseNot = value("bitwise-not", 1, FOLD | TRUTHY),
-        /// `(arithmetic-shift n count)`: performs an arithmetic shift of `n` by `count` bit positions
-        /// (`n * 2^count`), shifting left for positive counts and right with sign extension (rounding down)
-        /// for negative counts.
-        ArithmeticShift = value("arithmetic-shift", 2, FOLD | TRUTHY),
-        /// `(integer-length n)`: returns the number of bits required to represent exact integer `n` in
-        /// two's complement form, excluding the sign bit.
-        IntegerLength = value("integer-length", 1, FOLD | TRUTHY),
-        /// `(bit-count n)`: returns the population count (number of set bits) of non-negative integer `n`,
-        /// or the number of cleared bits if `n` is negative.
-        BitCount = value("bit-count", 1, FOLD | TRUTHY),
-        /// `(bit-set? index n)`: returns `#t` if the bit at zero-based position `index` in exact integer `n`
-        /// is set (1), and `#f` otherwise.
-        IsBitSet = value("bit-set?", 2, FOLD),
-        /// `(bit-field n start end)`: extracts the bits in the half-open index range `[start, end)` from
-        /// integer `n` as an unsigned non-negative integer.
-        BitField = value("bit-field", 3, FOLD | TRUTHY),
-        /// `(bit-field-replace dest source start end)`: returns `dest` with the bits in index range
-        /// `[start, end)` replaced by the lowest `end - start` bits of `source`.
-        BitFieldReplace = value("bit-field-replace", 4, FOLD | TRUTHY),
-        /// `(exact? z)`: returns `#t` if number `z` is exact, and `#f` otherwise.
-        IsExact = value("exact?", 1, FOLD),
-        /// `(inexact? z)`: returns `#t` if number `z` is inexact, and `#f` otherwise.
-        IsInexact = value("inexact?", 1, FOLD),
-        /// `(nan? z)`: returns `#t` if either the real or imaginary component of `z` is NaN, and `#f`
-        /// otherwise.
-        IsNan = value("nan?", 1, FOLD),
-        /// `(infinite? z)`: returns `#t` if either the real or imaginary component of `z` is infinite,
-        /// and `#f` otherwise.
-        IsInfinite = value("infinite?", 1, FOLD),
-        /// `(finite? z)`: returns `#t` if all components of `z` are finite (neither infinite nor NaN),
-        /// and `#f` otherwise.
-        IsFinite = value("finite?", 1, FOLD),
-        /// `(zero? z)`: returns `#t` if `z` is numerically zero (exact `0`, `0.0`, or `-0.0`), and `#f`
-        /// otherwise.
-        IsZero = value("zero?", 1, FOLD),
-        /// `(positive? x)`: returns `#t` if real number `x` is strictly positive (`x > 0`); returns `#f`
-        /// for zero, negative numbers, or NaN.
-        IsPositive = value("positive?", 1, FOLD),
-        /// `(negative? x)`: returns `#t` if real number `x` is strictly negative (`x < 0`); returns `#f`
-        /// for zero (including `-0.0`), positive numbers, or NaN.
-        IsNegative = value("negative?", 1, FOLD),
-        /// `(odd? n)`: returns `#t` if integer `n` (exact or inexact) is odd, and `#f` otherwise.
-        IsOdd = value("odd?", 1, FOLD),
-        /// `(even? n)`: returns `#t` if integer `n` (exact or inexact) is even, and `#f` otherwise.
-        IsEven = value("even?", 1, FOLD),
-        /// `(max x1 x2 ...)`: returns the maximum of the real arguments, coercing the result to inexact
-        /// if any argument is inexact.
-        Max = value("max", ragwort_vm_core::frame::Shape::at_least(1), FOLD | TRUTHY),
-        /// `(min x1 x2 ...)`: returns the minimum of the real arguments, coercing the result to inexact
-        /// if any argument is inexact.
-        Min = value("min", ragwort_vm_core::frame::Shape::at_least(1), FOLD | TRUTHY),
-        /// `(abs x)`: returns the absolute value of real number `x`.
-        Abs = value("abs", 1, FOLD | TRUTHY),
-        /// `(gcd n ...)`: returns the non-negative greatest common divisor of integer arguments (or `0`
-        /// if called with no arguments); result is inexact if any argument is inexact.
-        Gcd = value("gcd", -1, FOLD | TRUTHY),
-        /// `(lcm n ...)`: returns the non-negative least common multiple of integer arguments (or `1`
-        /// if called with no arguments); result is inexact if any argument is inexact.
-        Lcm = value("lcm", -1, FOLD | TRUTHY),
-        /// `(numerator x)`: returns the numerator of rational number `x` reduced to lowest terms,
-        /// preserving the exactness of `x`.
-        Numerator = value("numerator", 1, FOLD | TRUTHY),
-        /// `(denominator x)`: returns the positive denominator of rational number `x` reduced to lowest
-        /// terms, preserving the exactness of `x`.
-        Denominator = value("denominator", 1, FOLD | TRUTHY),
-        /// `(floor x)`: rounds real number `x` to the nearest integer toward negative infinity,
-        /// preserving inexact representation for flonums.
-        Floor = value("floor", 1, FOLD | TRUTHY),
-        /// `(ceiling x)`: rounds real number `x` to the nearest integer toward positive infinity,
-        /// preserving inexact representation for flonums.
-        Ceiling = value("ceiling", 1, FOLD | TRUTHY),
-        /// `(truncate x)`: rounds real number `x` to the nearest integer toward zero, preserving inexact
-        /// representation for flonums.
-        Truncate = value("truncate", 1, FOLD | TRUTHY),
-        /// `(round x)`: rounds real number `x` to the nearest integer, breaking ties toward the nearest
-        /// even integer (round-to-even) and preserving inexact representation for flonums.
-        Round = value("round", 1, FOLD | TRUTHY),
-        /// `(integer-sqrt n)`: returns the integer square root `⌊√n⌋` of non-negative exact integer `n`.
-        IntegerSqrt = value("integer-sqrt", 1, FOLD | TRUTHY),
-        /// `(exact z)`: converts number `z` to an exact representation, raising a fault if `z` is
-        /// infinite or NaN.
-        Exact = value("exact", 1, FOLD | TRUTHY),
-        /// `(inexact z)`: converts number `z` to an inexact representation.
-        Inexact = value("inexact", 1, FOLD | TRUTHY),
-        /// `(string->number s [radix])`: parses string `s` as a number using the specified `radix`
-        /// (2, 8, 10, or 16; default 10 unless overridden by an explicit radix prefix), returning `#f`
-        /// if parsing fails.
-        StringToNumber = value("string->number", ragwort_vm_core::frame::Shape::between(1, 2), FOLD),
-        /// `(exp z)`: computes the exponential `e^z`, returning exact `1` when `z` is exact `0`.
-        Exp = value("exp", 1, FOLD | TRUTHY),
-        /// `(log z [base])`: computes the natural logarithm of `z`, or the logarithm of `z` with respect
-        /// to the given `base`.
-        Log = value("log", ragwort_vm_core::frame::Shape::between(1, 2), FOLD | TRUTHY),
-        /// `(sin z)`: computes the sine of `z`.
-        Sin = value("sin", 1, FOLD | TRUTHY),
-        /// `(cos z)`: computes the cosine of `z`.
-        Cos = value("cos", 1, FOLD | TRUTHY),
-        /// `(tan z)`: computes the tangent of `z`.
-        Tan = value("tan", 1, FOLD | TRUTHY),
-        /// `(asin z)`: computes the arc sine of `z`.
-        Asin = value("asin", 1, FOLD | TRUTHY),
-        /// `(acos z)`: computes the arc cosine of `z`.
-        Acos = value("acos", 1, FOLD | TRUTHY),
-        /// `(atan z)` or `(atan y x)`: computes the arc tangent of `z`, or the angle (argument) of the
-        /// Cartesian coordinate `(x, y)`.
-        Atan = value("atan", ragwort_vm_core::frame::Shape::between(1, 2), FOLD | TRUTHY),
-        /// `(sqrt z)`: computes the principal square root of `z`, returning an exact result when `z` is an
-        /// exact number whose square root is rational.
-        Sqrt = value("sqrt", 1, FOLD | TRUTHY),
-        /// `(make-rectangular x y)`: constructs the complex number `x + yi` from real components `x`
-        /// and `y`.
-        MakeRectangular = value("make-rectangular", 2, FOLD | TRUTHY),
-        /// `(make-polar m a)`: constructs a complex number from polar magnitude `m` and angle `a`.
-        MakePolar = value("make-polar", 2, FOLD | TRUTHY),
-        /// `(real-part z)`: returns the real component of complex number `z`.
-        RealPart = value("real-part", 1, FOLD | TRUTHY),
-        /// `(imag-part z)`: returns the imaginary component of complex number `z`, returning exact `0`
-        /// if `z` is real.
-        ImagPart = value("imag-part", 1, FOLD | TRUTHY),
-        /// `(magnitude z)`: returns the magnitude (absolute value) of complex number `z`.
-        Magnitude = value("magnitude", 1, FOLD | TRUTHY),
-        /// `(angle z)`: returns the angle (argument in radians) of complex number `z`.
-        Angle = value("angle", 1, FOLD | TRUTHY),
-        /// `(number->string z [radix])`: formats number `z` as a string in radix 2, 8, 10, or 16
-        /// (default 10); non-decimal radixes format inexact numbers by converting them to exact
-        /// rationals first.
-        NumberToString = value("number->string", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY),
-    }
+/// The operations of the group `numeric`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "numeric", number = 1, calls = NumericGroup::dispatch)]
+pub enum NumericGroup {
+    /// `/`: unary `(/ z)` computes the reciprocal `1 / z`; variadic `(/ z1 z2 ...)` divides `z1` by each
+    /// subsequent number. Exact integer divisions that divide evenly remain fixnums; dividing by an
+    /// exact zero raises [`NumError::DivideByZero`](ragwort_types::num::NumError::DivideByZero).
+    #[op("/", ragwort_vm_core::frame::Shape::at_least(1), FOLD | TRUTHY)] Div,
+    /// `(expt z w)`: computes `z` raised to the power `w`, returning an exact result when `z` and `w`
+    /// are both exact and `w` is an integer. Pre-charges VM fuel based on the estimated bit size of
+    /// exact results prior to computation.
+    #[op("expt", 2, FOLD | TRUTHY)] Expt,
+    /// `(quotient n m)`: computes the truncated quotient `n / m` for exact or inexact integers.
+    #[op("quotient", 2, FOLD | TRUTHY)] Quotient,
+    /// `(remainder n m)`: computes the remainder of truncated division `n / m`, matching the sign
+    /// of dividend `n`.
+    #[op("remainder", 2, FOLD | TRUTHY)] Remainder,
+    /// `(modulo n m)`: computes `n` modulo `m` (floor division remainder), matching the sign of
+    /// divisor `m`.
+    #[op("modulo", 2, FOLD | TRUTHY)] Modulo,
+    /// `(floor-quotient n m)`: computes the quotient `n / m` rounded toward negative infinity (floor
+    /// division) for exact or inexact integers.
+    #[op("floor-quotient", 2, FOLD | TRUTHY)] FloorQuotient,
+    /// `(bitwise-and n ...)`: computes the bitwise AND of exact integers in two's complement
+    /// representation; returns `-1` if called with no arguments.
+    #[op("bitwise-and", -1, FOLD | TRUTHY | COMMUTE)] BitwiseAnd,
+    /// `(bitwise-ior n ...)`: computes the bitwise inclusive OR of exact integers in two's complement
+    /// representation; returns `0` if called with no arguments.
+    #[op("bitwise-ior", -1, FOLD | TRUTHY | COMMUTE)] BitwiseIor,
+    /// `(bitwise-xor n ...)`: computes the bitwise exclusive OR of exact integers in two's complement
+    /// representation; returns `0` if called with no arguments.
+    #[op("bitwise-xor", -1, FOLD | TRUTHY | COMMUTE)] BitwiseXor,
+    /// `(bitwise-not n)`: computes the bitwise NOT (one's complement, `-n - 1`) of an exact integer.
+    #[op("bitwise-not", 1, FOLD | TRUTHY)] BitwiseNot,
+    /// `(arithmetic-shift n count)`: performs an arithmetic shift of `n` by `count` bit positions
+    /// (`n * 2^count`), shifting left for positive counts and right with sign extension (rounding down)
+    /// for negative counts.
+    #[op("arithmetic-shift", 2, FOLD | TRUTHY)] ArithmeticShift,
+    /// `(integer-length n)`: returns the number of bits required to represent exact integer `n` in
+    /// two's complement form, excluding the sign bit.
+    #[op("integer-length", 1, FOLD | TRUTHY)] IntegerLength,
+    /// `(bit-count n)`: returns the population count (number of set bits) of non-negative integer `n`,
+    /// or the number of cleared bits if `n` is negative.
+    #[op("bit-count", 1, FOLD | TRUTHY)] BitCount,
+    /// `(bit-set? index n)`: returns `#t` if the bit at zero-based position `index` in exact integer `n`
+    /// is set (1), and `#f` otherwise.
+    #[op("bit-set?", 2, FOLD)] IsBitSet,
+    /// `(bit-field n start end)`: extracts the bits in the half-open index range `[start, end)` from
+    /// integer `n` as an unsigned non-negative integer.
+    #[op("bit-field", 3, FOLD | TRUTHY)] BitField,
+    /// `(bit-field-replace dest source start end)`: returns `dest` with the bits in index range
+    /// `[start, end)` replaced by the lowest `end - start` bits of `source`.
+    #[op("bit-field-replace", 4, FOLD | TRUTHY)] BitFieldReplace,
+    /// `(exact? z)`: returns `#t` if number `z` is exact, and `#f` otherwise.
+    #[op("exact?", 1, FOLD)] IsExact,
+    /// `(inexact? z)`: returns `#t` if number `z` is inexact, and `#f` otherwise.
+    #[op("inexact?", 1, FOLD)] IsInexact,
+    /// `(nan? z)`: returns `#t` if either the real or imaginary component of `z` is NaN, and `#f`
+    /// otherwise.
+    #[op("nan?", 1, FOLD)] IsNan,
+    /// `(infinite? z)`: returns `#t` if either the real or imaginary component of `z` is infinite,
+    /// and `#f` otherwise.
+    #[op("infinite?", 1, FOLD)] IsInfinite,
+    /// `(finite? z)`: returns `#t` if all components of `z` are finite (neither infinite nor NaN),
+    /// and `#f` otherwise.
+    #[op("finite?", 1, FOLD)] IsFinite,
+    /// `(zero? z)`: returns `#t` if `z` is numerically zero (exact `0`, `0.0`, or `-0.0`), and `#f`
+    /// otherwise.
+    #[op("zero?", 1, FOLD)] IsZero,
+    /// `(positive? x)`: returns `#t` if real number `x` is strictly positive (`x > 0`); returns `#f`
+    /// for zero, negative numbers, or NaN.
+    #[op("positive?", 1, FOLD)] IsPositive,
+    /// `(negative? x)`: returns `#t` if real number `x` is strictly negative (`x < 0`); returns `#f`
+    /// for zero (including `-0.0`), positive numbers, or NaN.
+    #[op("negative?", 1, FOLD)] IsNegative,
+    /// `(odd? n)`: returns `#t` if integer `n` (exact or inexact) is odd, and `#f` otherwise.
+    #[op("odd?", 1, FOLD)] IsOdd,
+    /// `(even? n)`: returns `#t` if integer `n` (exact or inexact) is even, and `#f` otherwise.
+    #[op("even?", 1, FOLD)] IsEven,
+    /// `(max x1 x2 ...)`: returns the maximum of the real arguments, coercing the result to inexact
+    /// if any argument is inexact.
+    #[op("max", ragwort_vm_core::frame::Shape::at_least(1), FOLD | TRUTHY)] Max,
+    /// `(min x1 x2 ...)`: returns the minimum of the real arguments, coercing the result to inexact
+    /// if any argument is inexact.
+    #[op("min", ragwort_vm_core::frame::Shape::at_least(1), FOLD | TRUTHY)] Min,
+    /// `(abs x)`: returns the absolute value of real number `x`.
+    #[op("abs", 1, FOLD | TRUTHY)] Abs,
+    /// `(gcd n ...)`: returns the non-negative greatest common divisor of integer arguments (or `0`
+    /// if called with no arguments); result is inexact if any argument is inexact.
+    #[op("gcd", -1, FOLD | TRUTHY)] Gcd,
+    /// `(lcm n ...)`: returns the non-negative least common multiple of integer arguments (or `1`
+    /// if called with no arguments); result is inexact if any argument is inexact.
+    #[op("lcm", -1, FOLD | TRUTHY)] Lcm,
+    /// `(numerator x)`: returns the numerator of rational number `x` reduced to lowest terms,
+    /// preserving the exactness of `x`.
+    #[op("numerator", 1, FOLD | TRUTHY)] Numerator,
+    /// `(denominator x)`: returns the positive denominator of rational number `x` reduced to lowest
+    /// terms, preserving the exactness of `x`.
+    #[op("denominator", 1, FOLD | TRUTHY)] Denominator,
+    /// `(floor x)`: rounds real number `x` to the nearest integer toward negative infinity,
+    /// preserving inexact representation for flonums.
+    #[op("floor", 1, FOLD | TRUTHY)] Floor,
+    /// `(ceiling x)`: rounds real number `x` to the nearest integer toward positive infinity,
+    /// preserving inexact representation for flonums.
+    #[op("ceiling", 1, FOLD | TRUTHY)] Ceiling,
+    /// `(truncate x)`: rounds real number `x` to the nearest integer toward zero, preserving inexact
+    /// representation for flonums.
+    #[op("truncate", 1, FOLD | TRUTHY)] Truncate,
+    /// `(round x)`: rounds real number `x` to the nearest integer, breaking ties toward the nearest
+    /// even integer (round-to-even) and preserving inexact representation for flonums.
+    #[op("round", 1, FOLD | TRUTHY)] Round,
+    /// `(integer-sqrt n)`: returns the integer square root `⌊√n⌋` of non-negative exact integer `n`.
+    #[op("integer-sqrt", 1, FOLD | TRUTHY)] IntegerSqrt,
+    /// `(exact z)`: converts number `z` to an exact representation, raising a fault if `z` is
+    /// infinite or NaN.
+    #[op("exact", 1, FOLD | TRUTHY)] Exact,
+    /// `(inexact z)`: converts number `z` to an inexact representation.
+    #[op("inexact", 1, FOLD | TRUTHY)] Inexact,
+    /// `(string->number s [radix])`: parses string `s` as a number using the specified `radix`
+    /// (2, 8, 10, or 16; default 10 unless overridden by an explicit radix prefix), returning `#f`
+    /// if parsing fails.
+    #[op("string->number", ragwort_vm_core::frame::Shape::between(1, 2), FOLD)] StringToNumber,
+    /// `(exp z)`: computes the exponential `e^z`, returning exact `1` when `z` is exact `0`.
+    #[op("exp", 1, FOLD | TRUTHY)] Exp,
+    /// `(log z [base])`: computes the natural logarithm of `z`, or the logarithm of `z` with respect
+    /// to the given `base`.
+    #[op("log", ragwort_vm_core::frame::Shape::between(1, 2), FOLD | TRUTHY)] Log,
+    /// `(sin z)`: computes the sine of `z`.
+    #[op("sin", 1, FOLD | TRUTHY)] Sin,
+    /// `(cos z)`: computes the cosine of `z`.
+    #[op("cos", 1, FOLD | TRUTHY)] Cos,
+    /// `(tan z)`: computes the tangent of `z`.
+    #[op("tan", 1, FOLD | TRUTHY)] Tan,
+    /// `(asin z)`: computes the arc sine of `z`.
+    #[op("asin", 1, FOLD | TRUTHY)] Asin,
+    /// `(acos z)`: computes the arc cosine of `z`.
+    #[op("acos", 1, FOLD | TRUTHY)] Acos,
+    /// `(atan z)` or `(atan y x)`: computes the arc tangent of `z`, or the angle (argument) of the
+    /// Cartesian coordinate `(x, y)`.
+    #[op("atan", ragwort_vm_core::frame::Shape::between(1, 2), FOLD | TRUTHY)] Atan,
+    /// `(sqrt z)`: computes the principal square root of `z`, returning an exact result when `z` is an
+    /// exact number whose square root is rational.
+    #[op("sqrt", 1, FOLD | TRUTHY)] Sqrt,
+    /// `(make-rectangular x y)`: constructs the complex number `x + yi` from real components `x`
+    /// and `y`.
+    #[op("make-rectangular", 2, FOLD | TRUTHY)] MakeRectangular,
+    /// `(make-polar m a)`: constructs a complex number from polar magnitude `m` and angle `a`.
+    #[op("make-polar", 2, FOLD | TRUTHY)] MakePolar,
+    /// `(real-part z)`: returns the real component of complex number `z`.
+    #[op("real-part", 1, FOLD | TRUTHY)] RealPart,
+    /// `(imag-part z)`: returns the imaginary component of complex number `z`, returning exact `0`
+    /// if `z` is real.
+    #[op("imag-part", 1, FOLD | TRUTHY)] ImagPart,
+    /// `(magnitude z)`: returns the magnitude (absolute value) of complex number `z`.
+    #[op("magnitude", 1, FOLD | TRUTHY)] Magnitude,
+    /// `(angle z)`: returns the angle (argument in radians) of complex number `z`.
+    #[op("angle", 1, FOLD | TRUTHY)] Angle,
+    /// `(number->string z [radix])`: formats number `z` as a string in radix 2, 8, 10, or 16
+    /// (default 10); non-decimal radixes format inexact numbers by converting them to exact
+    /// rationals first.
+    #[op("number->string", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY)] NumberToString,
 }
 
 impl NumericGroup {

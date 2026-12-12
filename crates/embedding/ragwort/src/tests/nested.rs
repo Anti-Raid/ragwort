@@ -4,14 +4,14 @@ use std::cell::Cell;
 
 use super::*;
 
-crate::vm::group! {
-    /// Operations that run code in the runtime in [`RUNTIME`], from inside a run. See [`nest`].
-    enum Nest in "nest" number 259 replies nest {
-        Deeper = reply("deeper", 1),
-        Text = reply("run-text", 1),
-        Wind = reply("wind", 2),
-        Tick = reply("tick", 0),
-    }
+/// Operations that run code in the runtime in [`RUNTIME`], from inside a run. See [`nest`].
+#[derive(crate::vm::Group)]
+#[group(crate = crate::vm, name = "nest", number = 259, replies = nest)]
+enum Nest {
+    #[reply("deeper", 1)] Deeper,
+    #[reply("run-text", 1)] Text,
+    #[reply("wind", 2)] Wind,
+    #[reply("tick", 0)] Tick,
 }
 
 thread_local! {

@@ -1,7 +1,11 @@
 //! Procedural macros for `ragwort_types`: `objects!`, which declares `ragwort_types::gc` object
 //! types, `named!`, which declares enums of named built-ins, and `#[derive(Wire)]`. The code they
 //! generate is safe Rust.
+//!
+//! `#[derive(Group)]` and `#[derive(BuiltinStruct)]` are for `ragwort_vm_core`, which exports them and documents them.
 
+mod builtin;
+mod group;
 mod named;
 mod objects;
 mod wire;
@@ -48,4 +52,18 @@ pub fn named(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro_derive(Wire)]
 pub fn wire(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     wire::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Implements `ragwort_vm_core::Group` for an enum of operations. See the docs of that trait for the syntax and the
+/// generated code.
+#[proc_macro_derive(Group, attributes(group, op, reply))]
+pub fn group(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    group::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Declares a builtin struct with the fields of a Rust struct. See the docs of `ragwort_vm_core::structs::Declaration` for
+/// the syntax and the generated code.
+#[proc_macro_derive(BuiltinStruct, attributes(builtin, field, mutable, host_written, private))]
+pub fn builtin_struct(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    builtin::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }

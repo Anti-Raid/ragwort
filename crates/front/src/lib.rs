@@ -236,6 +236,24 @@ impl Callable {
         }
         Ok(None)
     }
+
+    /// Returns the operation that a program makes instances of the builtin struct `declared` with, if the struct names one.
+    /// See [`BuiltinStruct::constructor`](ragwort_vm_core::structs::BuiltinStruct::constructor).
+    pub fn constructor_of(self, declared: &ragwort_vm_core::structs::BuiltinStruct) -> Option<IntrinsicRef> {
+        let op = declared.constructor()?;
+        for table in self.visible.iter().chain(ragwort_intrinsics::TABLES) {
+            let mut listed = false;
+            for other in table.structs {
+                if other.id() == declared.id() {
+                    listed = true;
+                }
+            }
+            if listed {
+                return self.groups.op(self.groups.number(table.name)?, op);
+            }
+        }
+        None
+    }
 }
 
 /// The operation performed by a [`Prim::Slot`]: load operations take 0 arguments, while store operations

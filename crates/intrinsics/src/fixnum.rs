@@ -73,28 +73,28 @@ impl FixnumGroup {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `fixnum`.
-    pub enum FixnumGroup in "fixnum" number 2 calls FixnumGroup::dispatch {
-        /// `(fxquotient a b)`: divides fixnum `a` by fixnum `b`, rounding toward zero.
-        FxQuotient = value("fxquotient", 2, FOLD | TRUTHY),
-        /// `(fxremainder a b)`: the remainder of `fxquotient`. It has the sign of `a`.
-        FxRemainder = value("fxremainder", 2, FOLD | TRUTHY),
-        /// `(fxmodulo a b)`: the remainder of dividing `a` by `b` rounding down. It has the sign of `b`.
-        FxModulo = value("fxmodulo", 2, FOLD | TRUTHY),
-        /// `(fxabs a)`: the absolute value of fixnum `a`.
-        FxAbs = value("fxabs", 1, FOLD | TRUTHY),
-        /// `(fxmin a b)`: the smaller of two fixnums.
-        FxMin = value("fxmin", 2, FOLD | TRUTHY | COMMUTE),
-        /// `(fxmax a b)`: the larger of two fixnums.
-        FxMax = value("fxmax", 2, FOLD | TRUTHY | COMMUTE),
-        /// `(fxnot a)`: the bitwise complement of fixnum `a`.
-        FxNot = value("fxnot", 1, FOLD | TRUTHY),
-        /// `(fxlshift a count)`: shifts fixnum `a` left by `count` bits, from 0 to 63. The result must be a fixnum.
-        FxLshift = value("fxlshift", 2, FOLD | TRUTHY),
-        /// `(fxrshift a count)`: shifts fixnum `a` right by `count` bits, from 0 to 63, copying its sign bit.
-        FxRshift = value("fxrshift", 2, FOLD | TRUTHY),
-    }
+/// The operations of the group `fixnum`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "fixnum", number = 2, calls = FixnumGroup::dispatch)]
+pub enum FixnumGroup {
+    /// `(fxquotient a b)`: divides fixnum `a` by fixnum `b`, rounding toward zero.
+    #[op("fxquotient", 2, FOLD | TRUTHY)] FxQuotient,
+    /// `(fxremainder a b)`: the remainder of `fxquotient`. It has the sign of `a`.
+    #[op("fxremainder", 2, FOLD | TRUTHY)] FxRemainder,
+    /// `(fxmodulo a b)`: the remainder of dividing `a` by `b` rounding down. It has the sign of `b`.
+    #[op("fxmodulo", 2, FOLD | TRUTHY)] FxModulo,
+    /// `(fxabs a)`: the absolute value of fixnum `a`.
+    #[op("fxabs", 1, FOLD | TRUTHY)] FxAbs,
+    /// `(fxmin a b)`: the smaller of two fixnums.
+    #[op("fxmin", 2, FOLD | TRUTHY | COMMUTE)] FxMin,
+    /// `(fxmax a b)`: the larger of two fixnums.
+    #[op("fxmax", 2, FOLD | TRUTHY | COMMUTE)] FxMax,
+    /// `(fxnot a)`: the bitwise complement of fixnum `a`.
+    #[op("fxnot", 1, FOLD | TRUTHY)] FxNot,
+    /// `(fxlshift a count)`: shifts fixnum `a` left by `count` bits, from 0 to 63. The result must be a fixnum.
+    #[op("fxlshift", 2, FOLD | TRUTHY)] FxLshift,
+    /// `(fxrshift a count)`: shifts fixnum `a` right by `count` bits, from 0 to 63, copying its sign bit.
+    #[op("fxrshift", 2, FOLD | TRUTHY)] FxRshift,
 }
 
 impl FixnumGroup {

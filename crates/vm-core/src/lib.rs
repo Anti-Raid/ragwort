@@ -23,9 +23,16 @@ pub mod structs;
 pub mod syntax;
 pub mod syntax_case;
 
-/// For [`group!`].
+// The code of `#[derive(Group)]` and `#[derive(BuiltinStruct)]` names this crate, also in the tests of this crate.
+extern crate self as ragwort_vm_core;
+
+/// For [`Group`](derive@Group).
 #[doc(hidden)]
 pub use ragwort_types::gc;
+/// Implements [`Group`] for an enum of operations. See the trait.
+pub use ragwort_internal_derive::Group;
+/// Declares a builtin struct with the fields of a Rust struct. See [`structs::Declaration`].
+pub use ragwort_internal_derive::BuiltinStruct;
 pub use intrinsics::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
 pub use frame::ExpectedArity;
 pub use core_intrinsic::CoreIntrinsic;

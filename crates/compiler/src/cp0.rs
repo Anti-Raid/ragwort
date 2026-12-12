@@ -2410,10 +2410,20 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         })
     }
 
+    /// Returns the builtin struct that `expr` is an instance of, if `expr` is a call of an operation that builds one. See
+    /// [`Prim::builds`]. [`Cp0::learn_made`] learns the same of a variable bound to such a call.
+    fn built(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
+        let Node::Intrinsic(maker, _) = self.out[expr] else { return None };
+        Structs(self.mc).builtin(maker.builds()?).ok()
+    }
+
     /// Returns the exact concrete struct type of `expr` (from a constructor call, bound constructor,
     /// or sealed variantless type). Other type facts allow subtypes that could shadow field names.
     fn exact_type(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
         let mc = self.mc;
+        if let Some(built) = self.built(expr) {
+            return Some(built);
+        }
         let subject = self.subject(expr);
         if let Some(Subject::Local(var)) = subject
             && let Some(&(made_as, _)) = self.known_structs.get(&var)
@@ -2457,6 +2467,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let kind = self.struct_type(kind)?;
                 if let Some(subject) = self.subject(tested) {
                     return self.derives(subject, kind).map(|known| self.truth(known));
+                }
+                // The call still runs, for its effects and its errors.
+                if let Some(built) = self.built(tested) {
+                    let res = self.truth(Structs(mc).derives(built, kind));
+                    return Some(self.seq_all(vec![tested], res));
                 }
                 let (made_as, made) = self.out.made_struct(mc, tested)?;
                 let res = self.truth(Structs(mc).derives(made_as, kind));
@@ -2555,8 +2570,15 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 if position >= kind.fields(mc) as usize {
                     return None;
                 }
+                let mut known = None;
                 if let Some(subject) = self.subject(read) {
-                    if self.derives(subject, kind) != Some(true) {
+                    known = Some(self.derives(subject, kind) == Some(true));
+                } else if let Some(built) = self.built(read) {
+                    // A call of an operation that builds the struct gives an instance, with no variable to hold the fact.
+                    known = Some(Structs(mc).derives(built, kind));
+                }
+                if let Some(known) = known {
+                    if !known {
                         return None;
                     }
                     // Because the struct type is statically verified, replace the checked accessor with an unchecked field read; immutable fields return constant values.

@@ -59,46 +59,46 @@ impl VectorsGroup {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `vectors`.
-    pub enum VectorsGroup in "vectors" number 5 calls VectorsGroup::dispatch {
-        /// `(make-bytevector k [byte])`: allocates a mutable bytevector of length `k` initialized with
-        /// `byte` (defaulting to 0).
-        MakeBytevector = value("make-bytevector", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY),
-        /// `(bytevector-length bv)`: returns the length in bytes of bytevector `bv`.
-        BytevectorLength = value("bytevector-length", 1, FOLD | TRUTHY),
-        /// `(bytevector-copy bv [start [end]])`: returns a new mutable bytevector with the bytes of `bv` in range `[start, end)`.
-        /// It is the way to get bytes that can be written from a read-only bytevector, such as the result of `string->utf8` or 
-        /// an immutable external bytevector.
-        BytevectorCopy = value("bytevector-copy", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY),
-        /// `(bytevector-mutable? bv)`: returns `#t` if the bytes of bytevector `bv` can be written, and `#f` if `bv` is read-only:
-        /// a literal, the result of `string->utf8`, or bytes that the host handed over as read-only.
-        IsBytevectorMutable = value("bytevector-mutable?", 1, FOLD),
-        /// `(bytevector-int-ref bv k big kind)`: decodes an integer starting at byte offset `k` in
-        /// bytevector `bv`; `big` specifies endianness (`#t` for big-endian, `#f` for little-endian), and
-        /// `kind` indicates byte width (1 to 8), with negative values indicating signed integers and
-        /// positive values indicating unsigned.
-        BytevectorRef = value("bytevector-int-ref", 4, FOLD | TRUTHY | CHANGES),
-        /// `(bytevector-int-set! bv k n big kind)`: encodes exact integer `n` into mutable bytevector
-        /// `bv` at byte offset `k` using the endianness `big` and byte-width/signedness format `kind`,
-        /// returning `#<void>`.
-        BytevectorSet = value("bytevector-int-set!", 5, TRUTHY),
-        /// `(make-vector k [fill])`: allocates a mutable vector of length `k` with each element
-        /// initialized to `fill` (defaulting to `0`).
-        MakeVector = value("make-vector", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY),
-        /// `(vector x ...)`: allocates and returns a mutable vector containing the argument elements `x ...`.
-        MakeVectorOf = value("vector", -1, DISCARD | TRUTHY),
-        /// `(vector-length v)`: returns the number of elements in vector `v`.
-        VectorLength = value("vector-length", 1, FOLD | TRUTHY),
-        /// `(vector-set! v k x)`: mutates index `k` of vector `v` to hold `x`, returning `#<void>`.
-        VectorSet = value("vector-set!", 3, TRUTHY),
-        /// `(vector->list v)`: constructs and returns a newly allocated list containing the elements
-        /// of vector `v`.
-        VectorToList = value("vector->list", 1, TRUTHY),
-        /// `(list->vector xs)`: allocates and returns a mutable vector populated with the elements of
-        /// proper list `xs`.
-        ListToVector = value("list->vector", 1, TRUTHY),
-    }
+/// The operations of the group `vectors`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "vectors", number = 5, calls = VectorsGroup::dispatch)]
+pub enum VectorsGroup {
+    /// `(make-bytevector k [byte])`: allocates a mutable bytevector of length `k` initialized with
+    /// `byte` (defaulting to 0).
+    #[op("make-bytevector", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY)] MakeBytevector,
+    /// `(bytevector-length bv)`: returns the length in bytes of bytevector `bv`.
+    #[op("bytevector-length", 1, FOLD | TRUTHY)] BytevectorLength,
+    /// `(bytevector-copy bv [start [end]])`: returns a new mutable bytevector with the bytes of `bv` in range `[start, end)`.
+    /// It is the way to get bytes that can be written from a read-only bytevector, such as the result of `string->utf8` or 
+    /// an immutable external bytevector.
+    #[op("bytevector-copy", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY)] BytevectorCopy,
+    /// `(bytevector-mutable? bv)`: returns `#t` if the bytes of bytevector `bv` can be written, and `#f` if `bv` is read-only:
+    /// a literal, the result of `string->utf8`, or bytes that the host handed over as read-only.
+    #[op("bytevector-mutable?", 1, FOLD)] IsBytevectorMutable,
+    /// `(bytevector-int-ref bv k big kind)`: decodes an integer starting at byte offset `k` in
+    /// bytevector `bv`; `big` specifies endianness (`#t` for big-endian, `#f` for little-endian), and
+    /// `kind` indicates byte width (1 to 8), with negative values indicating signed integers and
+    /// positive values indicating unsigned.
+    #[op("bytevector-int-ref", 4, FOLD | TRUTHY | CHANGES)] BytevectorRef,
+    /// `(bytevector-int-set! bv k n big kind)`: encodes exact integer `n` into mutable bytevector
+    /// `bv` at byte offset `k` using the endianness `big` and byte-width/signedness format `kind`,
+    /// returning `#<void>`.
+    #[op("bytevector-int-set!", 5, TRUTHY)] BytevectorSet,
+    /// `(make-vector k [fill])`: allocates a mutable vector of length `k` with each element
+    /// initialized to `fill` (defaulting to `0`).
+    #[op("make-vector", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY)] MakeVector,
+    /// `(vector x ...)`: allocates and returns a mutable vector containing the argument elements `x ...`.
+    #[op("vector", -1, DISCARD | TRUTHY)] MakeVectorOf,
+    /// `(vector-length v)`: returns the number of elements in vector `v`.
+    #[op("vector-length", 1, FOLD | TRUTHY)] VectorLength,
+    /// `(vector-set! v k x)`: mutates index `k` of vector `v` to hold `x`, returning `#<void>`.
+    #[op("vector-set!", 3, TRUTHY)] VectorSet,
+    /// `(vector->list v)`: constructs and returns a newly allocated list containing the elements
+    /// of vector `v`.
+    #[op("vector->list", 1, TRUTHY)] VectorToList,
+    /// `(list->vector xs)`: allocates and returns a mutable vector populated with the elements of
+    /// proper list `xs`.
+    #[op("list->vector", 1, TRUTHY)] ListToVector,
 }
 
 impl VectorsGroup {

@@ -1655,22 +1655,22 @@ fn a_run_pays_fuel_for_the_collections_before_it() {
     });
 }
 
-crate::group! {
-    /// An intrinsic group for the tests. Its operations are those of the test host functions, plus `double` and one that returns the
-    /// marker of several values.
-    enum Calc in "calc" number 274 calls calc, replies calc_reply {
-        Sum = value("sum", -1, FOLD),
-        Double = value("double", 1, FOLD),
-        CallWith = reply("call-with", 2),
-        Raise = reply("raise", 1),
-        Defer = reply("defer", 1),
-        Marker = value("marker", 0),
-        ReplyMarker = reply("reply-marker", 0),
-        Burn = value("burn", 1),
-        Count = value("count", 1),
-        Outside = reply("outside", -1),
-        ThenOutside = reply("then-outside", 2),
-    }
+/// An intrinsic group for the tests. Its operations are those of the test host functions, plus `double` and one that returns the
+/// marker of several values.
+#[derive(crate::Group)]
+#[group(name = "calc", number = 274, calls = calc, replies = calc_reply)]
+enum Calc {
+    #[op("sum", -1, FOLD)] Sum,
+    #[op("double", 1, FOLD)] Double,
+    #[reply("call-with", 2)] CallWith,
+    #[reply("raise", 1)] Raise,
+    #[reply("defer", 1)] Defer,
+    #[op("marker", 0)] Marker,
+    #[reply("reply-marker", 0)] ReplyMarker,
+    #[op("burn", 1)] Burn,
+    #[op("count", 1)] Count,
+    #[reply("outside", -1)] Outside,
+    #[reply("then-outside", 2)] ThenOutside,
 }
 
 fn calc<'gc>(op: Calc, cx: &mut HostContext<'_, 'gc>, args: impl crate::Operands<'gc>) -> Result<Value<'gc>, Fault> {

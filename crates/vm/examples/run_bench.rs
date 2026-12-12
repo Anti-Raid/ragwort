@@ -124,12 +124,12 @@ const CHECKED_COUNT: &[Op] = &[
 /// `(lambda (x) x)`
 const IDENTITY: &[Op] = &[Op::Return { src: 1 }];
 
-ragwort_vm::group! {
-    /// A group of two reply operations: `identity` returns its argument and `defer` yields to the host and waits for it.
-    enum Bench in "bench" number 273 replies reply {
-        Identity = reply("identity", 1),
-        Defer = reply("defer", 1),
-    }
+/// A group of two reply operations: `identity` returns its argument and `defer` yields to the host and waits for it.
+#[derive(ragwort_vm::Group)]
+#[group(name = "bench", number = 273, replies = reply)]
+enum Bench {
+    #[reply("identity", 1)] Identity,
+    #[reply("defer", 1)] Defer,
 }
 
 fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {

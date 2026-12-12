@@ -38,31 +38,31 @@ impl SyntaxOps for CoreIntrinsic {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `syntax`.
-    pub enum SyntaxGroup in "syntax" number 9 calls SyntaxGroup::dispatch {
-        /// `(syntax-e stx)`: unwraps the immediate syntax layer of `stx`, returning an interned symbol,
-        /// list/vector of syntax objects, or literal datum.
-        SyntaxE = value("syntax-e", 1),
-        /// `(syntax->datum stx)`: recursively unwraps syntax object `stx` and all nested syntax
-        /// wrappers, producing a pure Scheme datum.
-        SyntaxToDatum = value("syntax->datum", 1),
-        /// `(datum->syntax context datum)`: wraps `datum` as a syntax object inheriting lexical scopes
-        /// and source spans from `context` (or empty scopes if `context` is `#f`); existing nested
-        /// syntax objects retain their original scoping.
-        DatumToSyntax = value("datum->syntax", 2),
-        /// `(bound-identifier=? a b)`: returns `#t` if identifiers `a` and `b` share identical symbolic
-        /// names and identical lexical scope sets, meaning a binding for `a` would capture `b`.
-        BoundIdentifierEq = value("bound-identifier=?", 2),
-        /// `(free-identifier=? a b)`: returns `#t` if identifiers `a` and `b` resolve to the same lexical
-        /// or top-level binding in their respective lexical environments.
-        FreeIdentifierEq = value("free-identifier=?", 2),
-        /// `(generate-temporaries list name)`: generates a list of fresh temporary identifiers
-        /// corresponding to the elements of `list`, each tagged with a unique scope to prevent
-        /// unintended capture; identifiers take their base symbol from the corresponding element (if an
-        /// identifier) or default to `name`.
-        GenerateTemporaries = value("generate-temporaries", 2),
-    }
+/// The operations of the group `syntax`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "syntax", number = 9, calls = SyntaxGroup::dispatch)]
+pub enum SyntaxGroup {
+    /// `(syntax-e stx)`: unwraps the immediate syntax layer of `stx`, returning an interned symbol,
+    /// list/vector of syntax objects, or literal datum.
+    #[op("syntax-e", 1)] SyntaxE,
+    /// `(syntax->datum stx)`: recursively unwraps syntax object `stx` and all nested syntax
+    /// wrappers, producing a pure Scheme datum.
+    #[op("syntax->datum", 1)] SyntaxToDatum,
+    /// `(datum->syntax context datum)`: wraps `datum` as a syntax object inheriting lexical scopes
+    /// and source spans from `context` (or empty scopes if `context` is `#f`); existing nested
+    /// syntax objects retain their original scoping.
+    #[op("datum->syntax", 2)] DatumToSyntax,
+    /// `(bound-identifier=? a b)`: returns `#t` if identifiers `a` and `b` share identical symbolic
+    /// names and identical lexical scope sets, meaning a binding for `a` would capture `b`.
+    #[op("bound-identifier=?", 2)] BoundIdentifierEq,
+    /// `(free-identifier=? a b)`: returns `#t` if identifiers `a` and `b` resolve to the same lexical
+    /// or top-level binding in their respective lexical environments.
+    #[op("free-identifier=?", 2)] FreeIdentifierEq,
+    /// `(generate-temporaries list name)`: generates a list of fresh temporary identifiers
+    /// corresponding to the elements of `list`, each tagged with a unique scope to prevent
+    /// unintended capture; identifiers take their base symbol from the corresponding element (if an
+    /// identifier) or default to `name`.
+    #[op("generate-temporaries", 2)] GenerateTemporaries,
 }
 
 impl SyntaxGroup {

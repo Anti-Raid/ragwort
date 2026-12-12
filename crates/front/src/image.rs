@@ -98,6 +98,10 @@ fn with_group(stamp: u64, table: &IntrinsicTable) -> u64 {
     }
     for declared in table.structs {
         stamp = mix(mix(stamp, declared.id()), mix(shape_of(declared.name), u64::from(declared.flags.bits())));
+        // Compiled code calls the constructor of a struct by its index.
+        if let Some(op) = declared.constructor() {
+            stamp = mix(stamp, u64::from(op) + 1);
+        }
         for field in declared.fields {
             stamp = mix(stamp, mix(shape_of(field.name), u64::from(field.flags.bits())));
         }

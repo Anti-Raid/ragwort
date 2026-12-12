@@ -83,6 +83,10 @@ pub mod gc {
 
 pub mod vm {
     pub use ragwort_vm::objects::Task;
-    pub use ragwort_vm::{Argument, Fuel, Group, HostArgs, HostContext, Reply, Standard, Traits, builtin_structs, group, intrinsics};
+    // `Group` is the trait and its derive. `BuiltinStruct` is the derive. Both are written with `crate = ragwort::vm`.
+    pub use ragwort_vm::{Argument, BuiltinStruct, Fuel, Group, HostArgs, HostContext, Operands, Reply, Standard, Traits, intrinsics};
+    /// For the code of the derives.
+    #[doc(hidden)]
+    pub use ragwort_vm::{Fault, IntrinsicTable, gc, kind, objects, structs};
     pub use ragwort_vm::{IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns};
 }

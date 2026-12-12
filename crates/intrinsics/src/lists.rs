@@ -162,60 +162,60 @@ impl ListsGroup {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `lists`.
-    pub enum ListsGroup in "lists" number 0 calls ListsGroup::dispatch {
-        Caar = value("caar", 1, FOLD | REORDER) rule ListsGroup::cxr,
-        Cadr = value("cadr", 1, FOLD | REORDER) rule ListsGroup::cxr,
-        Cdar = value("cdar", 1, FOLD | REORDER) rule ListsGroup::cxr,
-        Cddr = value("cddr", 1, FOLD | REORDER) rule ListsGroup::cxr,
-        Caaar = value("caaar", 1, FOLD) rule ListsGroup::cxr,
-        Caadr = value("caadr", 1, FOLD) rule ListsGroup::cxr,
-        Cadar = value("cadar", 1, FOLD) rule ListsGroup::cxr,
-        Caddr = value("caddr", 1, FOLD) rule ListsGroup::cxr,
-        Cdaar = value("cdaar", 1, FOLD) rule ListsGroup::cxr,
-        Cdadr = value("cdadr", 1, FOLD) rule ListsGroup::cxr,
-        Cddar = value("cddar", 1, FOLD) rule ListsGroup::cxr,
-        Cdddr = value("cdddr", 1, FOLD) rule ListsGroup::cxr,
-        Caaaar = value("caaaar", 1, FOLD) rule ListsGroup::cxr,
-        Caaadr = value("caaadr", 1, FOLD) rule ListsGroup::cxr,
-        Caadar = value("caadar", 1, FOLD) rule ListsGroup::cxr,
-        Caaddr = value("caaddr", 1, FOLD) rule ListsGroup::cxr,
-        Cadaar = value("cadaar", 1, FOLD) rule ListsGroup::cxr,
-        Cadadr = value("cadadr", 1, FOLD) rule ListsGroup::cxr,
-        Caddar = value("caddar", 1, FOLD) rule ListsGroup::cxr,
-        Cadddr = value("cadddr", 1, FOLD) rule ListsGroup::cxr,
-        Cdaaar = value("cdaaar", 1, FOLD) rule ListsGroup::cxr,
-        Cdaadr = value("cdaadr", 1, FOLD) rule ListsGroup::cxr,
-        Cdadar = value("cdadar", 1, FOLD) rule ListsGroup::cxr,
-        Cdaddr = value("cdaddr", 1, FOLD) rule ListsGroup::cxr,
-        Cddaar = value("cddaar", 1, FOLD) rule ListsGroup::cxr,
-        Cddadr = value("cddadr", 1, FOLD) rule ListsGroup::cxr,
-        Cdddar = value("cdddar", 1, FOLD) rule ListsGroup::cxr,
-        Cddddr = value("cddddr", 1, FOLD) rule ListsGroup::cxr,
-        /// `(length xs)`: returns the number of elements in proper list `xs`, evaluated in $O(1)$
-        /// constant time.
-        Length = value("length", 1, FOLD | TRUTHY),
-        /// `(list-tail xs k)`: returns the sublist resulting from omitting the first `k` elements of list `xs`.
-        ListTail = value("list-tail", 2, FOLD),
-        /// `(list-ref xs k)`: returns the `k`th element (zero-indexed) of list `xs`.
-        ListRef = value("list-ref", 2, FOLD),
-        /// `(reverse xs)`: returns a newly allocated list containing the elements of proper list `xs` in
-        /// reverse order.
-        Reverse = value("reverse", 1, TRUTHY),
-        /// `(append list ... [obj])`: concatenates proper lists onto a final terminal value `obj` without
-        /// copying the final argument.
-        Append = value("append", -1),
-        /// `(assq x xs)`: returns the first pair in association list `xs` whose `car` is `eq?` to `x`,
-        /// or `#f` if not found.
-        Assq = value("assq", 2, FOLD),
-        /// `(assv x xs)`: returns the first pair in association list `xs` whose `car` is `eqv?` to `x`,
-        /// or `#f` if not found.
-        Assv = value("assv", 2, FOLD),
-        /// `(assoc x xs)`: returns the first pair in association list `xs` whose `car` is `equal?` to `x`,
-        /// or `#f` if not found.
-        Assoc = value("assoc", 2, FOLD | CHANGES),
-    }
+/// The operations of the group `lists`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "lists", number = 0, calls = ListsGroup::dispatch)]
+pub enum ListsGroup {
+    #[op("caar", 1, FOLD | REORDER, rule = ListsGroup::cxr)] Caar,
+    #[op("cadr", 1, FOLD | REORDER, rule = ListsGroup::cxr)] Cadr,
+    #[op("cdar", 1, FOLD | REORDER, rule = ListsGroup::cxr)] Cdar,
+    #[op("cddr", 1, FOLD | REORDER, rule = ListsGroup::cxr)] Cddr,
+    #[op("caaar", 1, FOLD, rule = ListsGroup::cxr)] Caaar,
+    #[op("caadr", 1, FOLD, rule = ListsGroup::cxr)] Caadr,
+    #[op("cadar", 1, FOLD, rule = ListsGroup::cxr)] Cadar,
+    #[op("caddr", 1, FOLD, rule = ListsGroup::cxr)] Caddr,
+    #[op("cdaar", 1, FOLD, rule = ListsGroup::cxr)] Cdaar,
+    #[op("cdadr", 1, FOLD, rule = ListsGroup::cxr)] Cdadr,
+    #[op("cddar", 1, FOLD, rule = ListsGroup::cxr)] Cddar,
+    #[op("cdddr", 1, FOLD, rule = ListsGroup::cxr)] Cdddr,
+    #[op("caaaar", 1, FOLD, rule = ListsGroup::cxr)] Caaaar,
+    #[op("caaadr", 1, FOLD, rule = ListsGroup::cxr)] Caaadr,
+    #[op("caadar", 1, FOLD, rule = ListsGroup::cxr)] Caadar,
+    #[op("caaddr", 1, FOLD, rule = ListsGroup::cxr)] Caaddr,
+    #[op("cadaar", 1, FOLD, rule = ListsGroup::cxr)] Cadaar,
+    #[op("cadadr", 1, FOLD, rule = ListsGroup::cxr)] Cadadr,
+    #[op("caddar", 1, FOLD, rule = ListsGroup::cxr)] Caddar,
+    #[op("cadddr", 1, FOLD, rule = ListsGroup::cxr)] Cadddr,
+    #[op("cdaaar", 1, FOLD, rule = ListsGroup::cxr)] Cdaaar,
+    #[op("cdaadr", 1, FOLD, rule = ListsGroup::cxr)] Cdaadr,
+    #[op("cdadar", 1, FOLD, rule = ListsGroup::cxr)] Cdadar,
+    #[op("cdaddr", 1, FOLD, rule = ListsGroup::cxr)] Cdaddr,
+    #[op("cddaar", 1, FOLD, rule = ListsGroup::cxr)] Cddaar,
+    #[op("cddadr", 1, FOLD, rule = ListsGroup::cxr)] Cddadr,
+    #[op("cdddar", 1, FOLD, rule = ListsGroup::cxr)] Cdddar,
+    #[op("cddddr", 1, FOLD, rule = ListsGroup::cxr)] Cddddr,
+    /// `(length xs)`: returns the number of elements in proper list `xs`, evaluated in $O(1)$
+    /// constant time.
+    #[op("length", 1, FOLD | TRUTHY)] Length,
+    /// `(list-tail xs k)`: returns the sublist resulting from omitting the first `k` elements of list `xs`.
+    #[op("list-tail", 2, FOLD)] ListTail,
+    /// `(list-ref xs k)`: returns the `k`th element (zero-indexed) of list `xs`.
+    #[op("list-ref", 2, FOLD)] ListRef,
+    /// `(reverse xs)`: returns a newly allocated list containing the elements of proper list `xs` in
+    /// reverse order.
+    #[op("reverse", 1, TRUTHY)] Reverse,
+    /// `(append list ... [obj])`: concatenates proper lists onto a final terminal value `obj` without
+    /// copying the final argument.
+    #[op("append", -1)] Append,
+    /// `(assq x xs)`: returns the first pair in association list `xs` whose `car` is `eq?` to `x`,
+    /// or `#f` if not found.
+    #[op("assq", 2, FOLD)] Assq,
+    /// `(assv x xs)`: returns the first pair in association list `xs` whose `car` is `eqv?` to `x`,
+    /// or `#f` if not found.
+    #[op("assv", 2, FOLD)] Assv,
+    /// `(assoc x xs)`: returns the first pair in association list `xs` whose `car` is `equal?` to `x`,
+    /// or `#f` if not found.
+    #[op("assoc", 2, FOLD | CHANGES)] Assoc,
 }
 
 impl ListsGroup {

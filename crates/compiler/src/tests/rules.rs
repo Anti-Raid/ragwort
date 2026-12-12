@@ -1,35 +1,46 @@
 //! Tests of the rules of intrinsic operations in cp0, and of folding intrinsic calls.
 
 use ragwort_vm::simplify::{Callee, Known, Rewrite, Simplify};
+use ragwort_vm::structs::{BuiltinStruct, Structs};
 use ragwort_vm::{IntrinsicRef, Groups, HostContext, Operands};
 
 use super::*;
 
-ragwort_vm::group! {
-    /// The group whose operations have rules. Each operation's constant says what it does when it runs, then what its rule does.
-    pub enum Rules in "rules" number 258 structs Shapes calls run {
-        Pair = value("pair", 2, DISCARD | CONSTRUCTS),
-        Left = value("left", 1, DISCARD) rule left,
-        FirstOf = value("first-of", 2) rule first_of,
-        SecondOf = value("second-of", 2) rule second_of,
-        Twice = value("twice", 1) rule twice,
-        SwapSub = value("swap-sub", 2) rule swap_sub,
-        Ping = value("ping", 1) rule ping,
-        Pong = value("pong", 1) rule pong,
-        Seven = value("seven", 0) rule seven,
-        Opaque = value("opaque", 1) rule opaque,
-        Malformed = value("malformed", 1) rule malformed,
-        Double = value("double", 1, FOLD | DISCARD),
-        MakePoint = value("make-point", 2, DISCARD) builds Shapes::Point,
-    }
+/// The group whose operations have rules. Each operation's constant says what it does when it runs, then what its rule does.
+#[derive(ragwort_vm::Group)]
+#[group(name = "rules", number = 258, calls = run, structs(Point, Size))]
+pub enum Rules {
+    #[op("pair", 2, DISCARD | CONSTRUCTS)] Pair,
+    #[op("left", 1, DISCARD, rule = left)] Left,
+    #[op("first-of", 2, rule = first_of)] FirstOf,
+    #[op("second-of", 2, rule = second_of)] SecondOf,
+    #[op("twice", 1, rule = twice)] Twice,
+    #[op("swap-sub", 2, rule = swap_sub)] SwapSub,
+    #[op("ping", 1, rule = ping)] Ping,
+    #[op("pong", 1, rule = pong)] Pong,
+    #[op("seven", 0, rule = seven)] Seven,
+    #[op("opaque", 1, rule = opaque)] Opaque,
+    #[op("malformed", 1, rule = malformed)] Malformed,
+    #[op("double", 1, FOLD | DISCARD)] Double,
+    #[op("make-point", 2, DISCARD, builds = Point)] MakePoint,
 }
 
-ragwort_vm::builtin_structs! {
-    /// The structs of [`Rules`]. The operations of the group write `y`, and a program cannot.
-    pub enum Shapes of Rules {
-        Point = "point" [OMIT_CONSTRUCTOR] { "x", "y": MUTABLE | HOST_WRITTEN, "z": MUTABLE },
-        Size = "size" { "w" },
-    }
+/// A struct of [`Rules`]. The operations of the group write `y`, and a program cannot.
+#[derive(ragwort_vm::BuiltinStruct)]
+#[builtin(name = "point")]
+pub struct Point<'gc> {
+    x: Value<'gc>,
+    #[host_written]
+    y: Value<'gc>,
+    #[mutable]
+    z: Value<'gc>,
+}
+
+/// A struct of [`Rules`] that a program makes instances of.
+#[derive(ragwort_vm::BuiltinStruct)]
+#[builtin(name = "size")]
+pub struct Size<'gc> {
+    w: Value<'gc>,
 }
 
 /// Makes a pair. Its calls can be taken apart.
@@ -56,7 +67,7 @@ const OPAQUE: u16 = Rules::Opaque.op();
 const MALFORMED: u16 = Rules::Malformed.op();
 /// Doubles a fixnum. It has no rule, but folds.
 const DOUBLE: u16 = Rules::Double.op();
-/// Makes a point of the builtin struct [`Shapes::Point`].
+/// Makes a point of the builtin struct [`Point`].
 const MAKE_POINT: u16 = Rules::MakePoint.op();
 
 fn run<'gc>(op: Rules, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -71,7 +82,7 @@ fn run<'gc>(op: Rules, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) 
             Value::fixnum(difference).ok_or(Fault::OutOfRange)
         }
         Rules::Seven => Ok(fix(7)),
-        Rules::MakePoint => Ok(Value::object(cx.mc(), Shapes::Point.make(cx.mc(), &[first, args.get(1), fix(0)])?)),
+        Rules::MakePoint => Ok(Point { x: first, y: args.get(1), z: fix(0) }.make(cx.mc())?.value(cx.mc())),
         Rules::FirstOf | Rules::Ping | Rules::Pong | Rules::Opaque | Rules::Malformed => Ok(first),
     }
 }
@@ -252,8 +263,8 @@ fn has_dot(ops: &[Op]) -> bool {
 }
 
 /// Returns `(struct-derived-from? tested 'type)` with the type of `shape`: the test that the bindings of a builtin struct declare.
-fn is<'gc>(mc: &Mutation<'gc>, shape: Shapes, tested: Core<'gc>) -> Core<'gc> {
-    prim(CoreIntrinsic::IsStructDerivedFrom, vec![tested, Core::Quote(Value::object(mc, shape.kind(mc).unwrap()))])
+fn is<'gc>(mc: &Mutation<'gc>, shape: &BuiltinStruct, tested: Core<'gc>) -> Core<'gc> {
+    prim(CoreIntrinsic::IsStructDerivedFrom, vec![tested, Core::Quote(Value::object(mc, Structs(mc).builtin(shape).unwrap()))])
 }
 
 /// Returns whether `ops` test the type of a struct.
@@ -267,16 +278,16 @@ fn an_operation_says_which_builtin_struct_it_builds() {
     let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         // (lambda (x) (let ((p (make-point x 2))) (cons (point? p) p)))
-        let made = ops(mc, lambda(&[0], None, let_(vec![(2, rules(MAKE_POINT, vec![var(0), q(2)]))], prim(Cons, vec![is(mc, Shapes::Point, var(2)), var(2)]))));
+        let made = ops(mc, lambda(&[0], None, let_(vec![(2, rules(MAKE_POINT, vec![var(0), q(2)]))], prim(Cons, vec![is(mc, Point::DECLARED, var(2)), var(2)]))));
         assert!(!has_test(&made) && called(&made) == [MAKE_POINT]);
         // Nothing is known about a parameter.
-        assert!(has_test(&ops(mc, lambda(&[0], None, is(mc, Shapes::Point, var(0))))));
+        assert!(has_test(&ops(mc, lambda(&[0], None, is(mc, Point::DECLARED, var(0))))));
         // (lambda (x) (let ((p (make-point x 2))) p.y))
         let read = ops(mc, lambda(&[0], None, let_(vec![(2, rules(MAKE_POINT, vec![var(0), q(2)]))], dot(mc, var(2), "y"))));
         assert!(!has_dot(&read) && read.iter().any(|op| matches!(op, Op::StructField { k: 1, .. })));
     });
-    assert_eq!(number(|mc| let_(vec![(2, rules(MAKE_POINT, vec![q(1), q(2)]))], when(is(mc, Shapes::Point, var(2)), q(1), q(2)))), Ok(1));
-    assert_eq!(number(|mc| let_(vec![(2, rules(MAKE_POINT, vec![q(1), q(2)]))], when(is(mc, Shapes::Size, var(2)), q(1), q(2)))), Ok(2));
+    assert_eq!(number(|mc| let_(vec![(2, rules(MAKE_POINT, vec![q(1), q(2)]))], when(is(mc, Point::DECLARED, var(2)), q(1), q(2)))), Ok(1));
+    assert_eq!(number(|mc| let_(vec![(2, rules(MAKE_POINT, vec![q(1), q(2)]))], when(is(mc, Size::DECLARED, var(2)), q(1), q(2)))), Ok(2));
     assert_eq!(number(|mc| let_(vec![(2, rules(MAKE_POINT, vec![q(1), q(2)]))], dot(mc, var(2), "y"))), Ok(2));
 }
 
@@ -286,16 +297,35 @@ fn a_dot_on_a_known_builtin_struct_reads_the_field_by_position() {
     let arena = Arena::new(1 << 22, 0);
     arena.mutate(|mc| {
         // (lambda (p) (if (point? p) p.y 0))
-        let known = ops(mc, lambda(&[0], None, when(is(mc, Shapes::Point, var(0)), dot(mc, var(0), "y"), q(0))));
+        let known = ops(mc, lambda(&[0], None, when(is(mc, Point::DECLARED, var(0)), dot(mc, var(0), "y"), q(0))));
         assert!(!has_dot(&known) && known.iter().any(|op| matches!(op, Op::StructField { k: 1, .. })));
         // Nothing is known about `p`.
         assert!(has_dot(&ops(mc, lambda(&[0], None, dot(mc, var(0), "y")))));
         // A size is not sealed, so it can be of a subtype, which could have another field `w`.
-        assert!(has_dot(&ops(mc, lambda(&[0], None, when(is(mc, Shapes::Size, var(0)), dot(mc, var(0), "w"), q(0))))));
+        assert!(has_dot(&ops(mc, lambda(&[0], None, when(is(mc, Size::DECLARED, var(0)), dot(mc, var(0), "w"), q(0))))));
     });
-    assert_eq!(number(|mc| app(lambda(&[0], None, when(is(mc, Shapes::Point, var(0)), dot(mc, var(0), "y"), q(0))), vec![rules(MAKE_POINT, vec![q(1), q(2)])])), Ok(2));
-    assert_eq!(number(|mc| app(lambda(&[0], None, when(is(mc, Shapes::Point, var(0)), dot(mc, var(0), "y"), q(0))), vec![q(7)])), Ok(0));
+    assert_eq!(number(|mc| app(lambda(&[0], None, when(is(mc, Point::DECLARED, var(0)), dot(mc, var(0), "y"), q(0))), vec![rules(MAKE_POINT, vec![q(1), q(2)])])), Ok(2));
+    assert_eq!(number(|mc| app(lambda(&[0], None, when(is(mc, Point::DECLARED, var(0)), dot(mc, var(0), "y"), q(0))), vec![q(7)])), Ok(0));
     assert_eq!(number(|mc| app(lambda(&[0], None, dot(mc, var(0), "x")), vec![rules(MAKE_POINT, vec![q(1), q(2)])])), Ok(1));
+}
+
+/// A call of an operation that builds a struct is an instance of it, also when no variable holds the result.
+#[test]
+fn a_call_of_a_building_operation_is_a_known_struct() {
+    let arena = Arena::new(1 << 22, 0);
+    arena.mutate(|mc| {
+        let kind = Value::object(mc, Point::kind(mc).unwrap());
+        // (lambda (a) (struct-ref (make-point a 2) point 1))
+        let read = ops(mc, lambda(&[0], None, prim(CoreIntrinsic::StructRef, vec![rules(MAKE_POINT, vec![var(0), q(2)]), Core::Quote(kind), q(1)])));
+        assert!(read.iter().any(|op| matches!(op, Op::StructField { k: 1, .. })) && !read.iter().any(|op| matches!(op, Op::StructRef { .. })), "{read:?}");
+        // (lambda (a) (point? (make-point a 2))) and (lambda (a) (make-point a 2).y)
+        assert!(!has_test(&ops(mc, lambda(&[0], None, is(mc, Point::DECLARED, rules(MAKE_POINT, vec![var(0), q(2)]))))));
+        assert!(!has_dot(&ops(mc, lambda(&[0], None, dot(mc, rules(MAKE_POINT, vec![var(0), q(2)]), "y")))));
+    });
+    assert_eq!(number(|mc| dot(mc, rules(MAKE_POINT, vec![q(1), q(2)]), "y")), Ok(2));
+    assert_eq!(number(|mc| when(is(mc, Point::DECLARED, rules(MAKE_POINT, vec![q(1), q(2)])), q(1), q(2))), Ok(1));
+    // A point is not a size.
+    assert_eq!(number(|mc| when(is(mc, Size::DECLARED, rules(MAKE_POINT, vec![q(1), q(2)])), q(1), q(2))), Ok(2));
 }
 
 #[test]
@@ -318,7 +348,7 @@ fn a_struct_in_registers_refuses_the_write_of_a_host_written_field() {
 
 /// Returns code that makes a point, sets its field `field` to 5, and reads the field.
 fn written<'gc>(mc: &Mutation<'gc>, field: i64) -> Core<'gc> {
-    let kind = Value::object(mc, Shapes::Point.kind(mc).unwrap());
+    let kind = Value::object(mc, Point::kind(mc).unwrap());
     let set = prim(CoreIntrinsic::StructSet, vec![var(0), Core::Quote(kind), q(field), q(5)]);
     let read = prim(CoreIntrinsic::StructRef, vec![var(0), Core::Quote(kind), q(field)]);
     let_(vec![(0, prim(CoreIntrinsic::MakeStruct, vec![Core::Quote(kind), q(1), q(2), q(3)]))], seq(1, set, read))

@@ -63,62 +63,62 @@ impl ControlOps for CoreIntrinsic {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `control`.
-    pub enum ControlGroup in "control" number 8 calls ControlGroup::dispatch {
-        /// `(procedure-keywords f)`: returns a pair of two sorted lists. Its head lists the keywords
-        /// procedure `f` requires and its tail the keywords `f` accepts. Both are empty if `f` accepts
-        /// no keywords.
-        ProcedureKeywords = value("procedure-keywords", 1),
-        /// `(make-winder before after)`: constructs a dynamic winder object with `before` and `after`
-        /// thunks for stack unwinding and rewinding in `dynamic-wind`.
-        MakeWinder = value("make-winder", 2, DISCARD | TRUTHY),
-        /// `(default-continuation-prompt-tag)`: returns the default continuation prompt tag for
-        /// delimited continuations.
-        DefaultPromptTag = value("default-continuation-prompt-tag", 0, FOLD | DISCARD | TRUTHY),
-        /// `(make-continuation-prompt-tag [name])`: allocates a fresh unique continuation prompt tag,
-        /// optionally annotated with symbol `name`.
-        MakePromptTag = value("make-continuation-prompt-tag", ragwort_vm_core::frame::Shape::between(0, 1), TRUTHY),
-        /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
-        /// containing `message` and optional `irritants`, raised by standard `error`.
-        MakeError = value("make-error", ragwort_vm_core::frame::Shape::at_least(1), TRUTHY),
-        /// `(make-coroutine f)`: constructs a new suspended coroutine initialized to invoke procedure
-        /// `f` upon its first resumption via `co/resume`.
-        MakeCoroutine = value("make-coroutine", 1, TRUTHY),
-        /// `(coroutine-state co)`: returns an integer encoding the execution state of coroutine `co`
-        /// (0: pending, 1: running, 2: dead, 3: failed, 4: closing).
-        CoroutineState = value("coroutine-state", 1, TRUTHY),
-        /// `(error-object-message c)`: returns the error message string from condition `c`, or a
-        /// descriptive textual representation of the fault kind for VM-generated faults.
-        ErrorObjectMessage = value("error-object-message", 1, TRUTHY),
-        /// `(error-object-irritants c)`: returns the list of irritant objects associated with condition `c`.
-        ErrorObjectIrritants = value("error-object-irritants", 1, TRUTHY),
-        /// `(error-object-kind c)`: returns the fault kind symbol corresponding to condition `c` from
-        /// [`Fault::KINDS`](crate::Fault::KINDS).
-        ErrorObjectKind = value("error-object-kind", 1, TRUTHY),
-        /// `(error-object-traceback c)`: returns the calls in progress when condition `c` was first raised, innermost first, as a list of `(name file line)` entries. `name` is the procedure's symbol or `#f`. `file` and `line` give the position of the call or operation that was in progress in the procedure, or of the procedure's definition if its code records no positions. They are `#f` when unknown.
-        ErrorObjectTraceback = value("error-object-traceback", 1),
-        /// `(error-object-who c)`: returns the name of the built-in operation or host function that raised condition `c` as a symbol, or `#f` if no such operation raised `c`.
-        ErrorObjectWho = value("error-object-who", 1),
-        /// `(mark-value key default)`: retrieves the value of the closest continuation mark associated
-        /// with `key` in the running task's continuation, or returns `default` if no such mark exists.
-        MarkValue = value("mark-value", 2, DISCARD | DYNAMIC),
-        /// `(frame-mark key default)`: retrieves the value of the closest continuation mark for `key`
-        /// within the current delimited prompt frame, or returns `default` if none is found prior to the
-        /// prompt.
-        FrameMark = value("frame-mark", 2, DISCARD | DYNAMIC),
-        /// `(frame-marks key default tag)`: returns a list containing the nearest continuation mark for
-        /// `key` in each delimited prompt segment (innermost segment first), substituting `default` for
-        /// segments lacking a mark, delimited by prompt `tag` (or traversing the entire continuation if
-        /// `tag` is `#f`).
-        FrameMarks = value("frame-marks", 3, DYNAMIC),
-        /// `(co/running)`: returns the currently executing coroutine object, or in a standalone task,
-        /// returns the task itself.
-        Running = value("co/running", 0, DISCARD | TRUTHY | DYNAMIC),
-        /// `(set-winders! winders)`: replaces the active dynamic winders of the current task with
-        /// `winders` (which must be `'()` or a list of winder objects).
-        SetWinders = value("set-winders!", 1, DYNAMIC),
-    }
+/// The operations of the group `control`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "control", number = 8, calls = ControlGroup::dispatch)]
+pub enum ControlGroup {
+    /// `(procedure-keywords f)`: returns a pair of two sorted lists. Its head lists the keywords
+    /// procedure `f` requires and its tail the keywords `f` accepts. Both are empty if `f` accepts
+    /// no keywords.
+    #[op("procedure-keywords", 1)] ProcedureKeywords,
+    /// `(make-winder before after)`: constructs a dynamic winder object with `before` and `after`
+    /// thunks for stack unwinding and rewinding in `dynamic-wind`.
+    #[op("make-winder", 2, DISCARD | TRUTHY)] MakeWinder,
+    /// `(default-continuation-prompt-tag)`: returns the default continuation prompt tag for
+    /// delimited continuations.
+    #[op("default-continuation-prompt-tag", 0, FOLD | DISCARD | TRUTHY)] DefaultPromptTag,
+    /// `(make-continuation-prompt-tag [name])`: allocates a fresh unique continuation prompt tag,
+    /// optionally annotated with symbol `name`.
+    #[op("make-continuation-prompt-tag", ragwort_vm_core::frame::Shape::between(0, 1), TRUTHY)] MakePromptTag,
+    /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
+    /// containing `message` and optional `irritants`, raised by standard `error`.
+    #[op("make-error", ragwort_vm_core::frame::Shape::at_least(1), TRUTHY)] MakeError,
+    /// `(make-coroutine f)`: constructs a new suspended coroutine initialized to invoke procedure
+    /// `f` upon its first resumption via `co/resume`.
+    #[op("make-coroutine", 1, TRUTHY)] MakeCoroutine,
+    /// `(coroutine-state co)`: returns an integer encoding the execution state of coroutine `co`
+    /// (0: pending, 1: running, 2: dead, 3: failed, 4: closing).
+    #[op("coroutine-state", 1, TRUTHY)] CoroutineState,
+    /// `(error-object-message c)`: returns the error message string from condition `c`, or a
+    /// descriptive textual representation of the fault kind for VM-generated faults.
+    #[op("error-object-message", 1, TRUTHY)] ErrorObjectMessage,
+    /// `(error-object-irritants c)`: returns the list of irritant objects associated with condition `c`.
+    #[op("error-object-irritants", 1, TRUTHY)] ErrorObjectIrritants,
+    /// `(error-object-kind c)`: returns the fault kind symbol corresponding to condition `c` from
+    /// [`Fault::KINDS`](crate::Fault::KINDS).
+    #[op("error-object-kind", 1, TRUTHY)] ErrorObjectKind,
+    /// `(error-object-traceback c)`: returns the calls in progress when condition `c` was first raised, innermost first, as a list of `(name file line)` entries. `name` is the procedure's symbol or `#f`. `file` and `line` give the position of the call or operation that was in progress in the procedure, or of the procedure's definition if its code records no positions. They are `#f` when unknown.
+    #[op("error-object-traceback", 1)] ErrorObjectTraceback,
+    /// `(error-object-who c)`: returns the name of the built-in operation or host function that raised condition `c` as a symbol, or `#f` if no such operation raised `c`.
+    #[op("error-object-who", 1)] ErrorObjectWho,
+    /// `(mark-value key default)`: retrieves the value of the closest continuation mark associated
+    /// with `key` in the running task's continuation, or returns `default` if no such mark exists.
+    #[op("mark-value", 2, DISCARD | DYNAMIC)] MarkValue,
+    /// `(frame-mark key default)`: retrieves the value of the closest continuation mark for `key`
+    /// within the current delimited prompt frame, or returns `default` if none is found prior to the
+    /// prompt.
+    #[op("frame-mark", 2, DISCARD | DYNAMIC)] FrameMark,
+    /// `(frame-marks key default tag)`: returns a list containing the nearest continuation mark for
+    /// `key` in each delimited prompt segment (innermost segment first), substituting `default` for
+    /// segments lacking a mark, delimited by prompt `tag` (or traversing the entire continuation if
+    /// `tag` is `#f`).
+    #[op("frame-marks", 3, DYNAMIC)] FrameMarks,
+    /// `(co/running)`: returns the currently executing coroutine object, or in a standalone task,
+    /// returns the task itself.
+    #[op("co/running", 0, DISCARD | TRUTHY | DYNAMIC)] Running,
+    /// `(set-winders! winders)`: replaces the active dynamic winders of the current task with
+    /// `winders` (which must be `'()` or a list of winder objects).
+    #[op("set-winders!", 1, DYNAMIC)] SetWinders,
 }
 
 impl ControlGroup {

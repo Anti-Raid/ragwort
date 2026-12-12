@@ -165,17 +165,17 @@ fn reversed_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fa
     Ok(Tables::new(mc).external_shaped(shape(mc, true)?, Positional { reversed: true }, 0)?.value(mc))
 }
 
-ragwort_vm::group! {
-    /// The group of the operations that make the tables.
-    enum Events in "events" number 261 calls make {
-        Zero = value("zero", 0),
-        Message = value("message", 0),
-        Record = value("record", 0),
-        ShapedRecord = value("shaped-record", 0),
-        ShapedMessage = value("shaped-message", 0),
-        PositionalMessage = value("positional-message", 0),
-        ReversedMessage = value("reversed-message", 0),
-    }
+/// The group of the operations that make the tables.
+#[derive(ragwort_vm::Group)]
+#[group(crate = ragwort_vm, name = "events", number = 261, calls = make)]
+enum Events {
+    #[op("zero", 0)] Zero,
+    #[op("message", 0)] Message,
+    #[op("record", 0)] Record,
+    #[op("shaped-record", 0)] ShapedRecord,
+    #[op("shaped-message", 0)] ShapedMessage,
+    #[op("positional-message", 0)] PositionalMessage,
+    #[op("reversed-message", 0)] ReversedMessage,
 }
 
 fn make<'gc>(op: Events, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {

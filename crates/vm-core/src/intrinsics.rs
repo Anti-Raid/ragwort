@@ -33,6 +33,9 @@ bitflags::bitflags! {
         /// A call with constant arguments can run at compile time.
         const FOLD = 1;
         /// A call whose result is unused can be dropped. It can also move, unless it is [`Traits::DYNAMIC`].
+        ///
+        /// So the operation must not refuse its arguments. The error of a dropped call is lost, and a call that moved fails
+        /// outside the `guard` that it was written in. Running out of memory is the one failure it may have.
         const DISCARD = 1 << 1;
         /// Calls have no effect that another such call could see, so they can run in any order. A call may still fault.
         const REORDER = 1 << 2;
@@ -119,7 +122,7 @@ impl ValueFns {
         Self::failed(fault, Fault::Malformed)
     }
 
-    /// Unwraps `result`, or writes the error into `fault` and returns [`Value::VALUES`] as a sentinel. Used by [`group!`](crate::group!) wrappers; see [`ValueFns`].
+    /// Unwraps `result`, or writes the error into `fault` and returns [`Value::VALUES`] as a sentinel. Used by the wrappers of [`Group`](derive@crate::Group); see [`ValueFns`].
     #[doc(hidden)]
     #[inline(always)]
     pub fn returned<'gc>(result: Result<Value<'gc>, Fault>, fault: &mut Fault) -> Value<'gc> {
@@ -149,7 +152,7 @@ impl ValueFns {
         Ok(value)
     }
 
-    /// Compile-time arity check used by [`group!`](crate::group!) wrappers.
+    /// Compile-time arity check used by the wrappers of [`Group`](derive@crate::Group).
     #[doc(hidden)]
     #[inline(always)]
     pub const fn accepts(arity: i64, count: u64) -> bool {
@@ -440,11 +443,54 @@ impl PartialEq for IntrinsicRef {
 
 impl Eq for IntrinsicRef {}
 
-/// A group of operations. The [`group!`](crate::group!) macro declares one.
+/// A group of operations. `#[derive(Group)]` declares one, on an enum with a variant for each operation.
+///
+/// ```ignore
+/// /// Weak references.
+/// #[derive(Group)]
+/// #[group(name = "weak", number = 10, calls = Weak::run)]
+/// pub enum Weak {
+///     /// `(make-weak x)`: ...
+///     #[op("make-weak", 1, DISCARD | TRUTHY | CONSTRUCTS, makes = Weak)] MakeWeak,
+///     #[op("weak?", 1, FOLD | DISCARD | PREDICATE, rule = Weak::is_weak)] IsWeak,
+/// }
+/// ```
+///
+/// # The group
+///
+/// `#[group(..)]` has these parts:
+///
+/// - `name = ".."` is the name of the group in images and diagnostics.
+/// - `number = N` is [`Group::NUMBER`].
+/// - `calls = function` names the function that runs the value operations, and `replies = function` the one that runs the
+///   reply operations. A group has at least one. Both take the operation as the enum.
+/// - `structs(A, B)` lists the builtin structs of the group. See [`Declaration`](crate::structs::Declaration).
+/// - `crate = path` names this crate, for a crate that does not depend on it by the name `ragwort_vm_core`. The path can be
+///   of a module that exports the same items, as `ragwort_vm` does.
+///
+/// # An operation
+///
+/// `#[op("name", arity, FLAGS)]` declares a value operation, as [`IntrinsicOp::value`] does, and `#[reply(..)]` a reply
+/// operation, as [`IntrinsicOp::reply`] does. The flags are [`Traits`], written `A | B`, and can be left out. These can follow:
+///
+/// - `rule = function` gives the operation a [`Rule`].
+/// - `makes = Kind` says that the operation returns a new object of this [`Kind`].
+/// - `builds = Struct` says that the operation returns instances of a struct of the group. See [`IntrinsicOp::builds`].
+///
+/// An operation that refuses some arguments is not [`Traits::DISCARD`]. This is easy to get wrong for the constructor of a
+/// struct, which often checks what it is given.
+///
+/// # Generated code
+///
+/// - `Clone`, `Copy`, `Debug`, `PartialEq`, `Eq` and `Hash` for the enum. A derive cannot see the other derives of its
+///   item, so it cannot add only the missing ones.
+/// - `ALL`, `of`, `op`, `def`, `name` and `run` on the enum.
+/// - The table, in a `static`. It names one function for each operation and number of arguments, so that the compiler
+///   resolves the `match` of the group's function for each.
 pub trait Group: 'static {
     const TABLE: &'static IntrinsicTable;
     /// The number of the group. No other group of a set may have it, and numbers below 256 are for Ragwort's own groups. The
-    /// ids of the group's struct types hold it. See [`builtin_structs!`](crate::builtin_structs!).
+    /// ids of the group's struct types hold it. See [`BuiltinStruct`].
     const NUMBER: u16;
 }
 
@@ -675,220 +721,4 @@ impl std::fmt::Debug for Groups {
 macro_rules! intrinsics {
     () => { () };
     ($first:ty $(, $others:ty)* $(,)?) => { ($first, $crate::intrinsics!($($others),*)) };
-}
-
-/// Declares an intrinsic group enum and its [`Group`] implementation. `calls` specifies the
-/// value-op dispatcher and `replies` the reply-op dispatcher (at least one is required); both
-/// receive the operation as the generated enum.
-///
-/// `number N` gives the group its number. See [`Group::NUMBER`]. `structs Name` after it gives
-/// the group the struct types of `Name`, which [`builtin_structs!`](crate::builtin_structs!) declares.
-///
-/// Operations use `Variant = value(name, arity, FLAGS)` or `reply(...)` (matching
-/// [`IntrinsicOp::value`] / [`IntrinsicOp::reply`] and [`Traits`] flags), with optional `rule f`
-/// attaching a [`Rule`].
-///
-/// `builds Structs::Struct` after an operation says that it returns instances of the struct. See [`IntrinsicOp::builds`].
-///
-/// Generates per-operation monomorphized wrapper functions in the static table so LLVM can
-/// constant-fold the enum dispatch.
-///
-/// ```ignore
-/// ragwort_vm_core::group! {
-///     /// Weak references.
-///     pub enum Weak in "weak" number 10 calls run {
-///         /// `(make-weak x)`: ...
-///         MakeWeak = value("make-weak", 1, DISCARD | TRUTHY | CONSTRUCTS),
-///         IsWeak = value("weak?", 1, FOLD | DISCARD | PREDICATE) rule is_weak,
-///     }
-/// }
-/// ```
-#[macro_export]
-macro_rules! group {
-    (
-        $(#[$meta:meta])*
-        $vis:vis enum $name:ident in $group:literal number $number:literal $(structs $structs:ident)? calls $call:path, replies $reply:path { $($body:tt)* }
-    ) => {
-        $crate::group!(@define [$(#[$meta])*] $vis $name $group $number [$($structs)?] [$call] [$reply] { $($body)* });
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis enum $name:ident in $group:literal number $number:literal $(structs $structs:ident)? calls $call:path { $($body:tt)* }
-    ) => {
-        $crate::group!(@define [$(#[$meta])*] $vis $name $group $number [$($structs)?] [$call] [] { $($body)* });
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis enum $name:ident in $group:literal number $number:literal $(structs $structs:ident)? replies $reply:path { $($body:tt)* }
-    ) => {
-        $crate::group!(@define [$(#[$meta])*] $vis $name $group $number [$($structs)?] [] [$reply] { $($body)* });
-    };
-    (
-        @define [$($meta:tt)*] $vis:vis $name:ident $group:literal $number:literal [$($structs:ident)?] [$($call:path)?] [$($reply:path)?] {
-            $($(#[$doc:meta])* $variant:ident = $kind:ident($text:literal, $arity:expr $(, $($flag:ident)|+)?) $(makes $made:ident)? $(builds $built:ident :: $built_as:ident)? $(rule $rule:path)?),* $(,)?
-        }
-    ) => {
-        $($meta)*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        #[repr(u16)]
-        $vis enum $name {
-            $($(#[$doc])* $variant),*
-        }
-
-        impl $name {
-            /// All operations in declaration order.
-            pub const ALL: &'static [$name] = &[$($name::$variant),*];
-
-            /// Converts a numeric index to its enum variant.
-            pub const fn of(op: u16) -> Option<$name> {
-                if (op as usize) < Self::ALL.len() {
-                    Some(Self::ALL[op as usize])
-                } else {
-                    None
-                }
-            }
-
-            /// Returns the numeric index of this operation.
-            pub const fn op(self) -> u16 {
-                self as u16
-            }
-
-            /// Returns this operation's [`IntrinsicOp`](crate::IntrinsicOp) descriptor.
-            pub fn def(self) -> &'static $crate::IntrinsicOp {
-                &<$name as $crate::Group>::TABLE.ops[self as usize]
-            }
-
-            /// Returns this operation's Scheme name.
-            pub fn name(self) -> &'static str {
-                self.def().name
-            }
-
-            /// Evaluates this operation with `args` outside the VM loop; see [`IntrinsicRef::run`](crate::IntrinsicRef::run).
-            pub fn run<'gc>(self, mc: &$crate::gc::Mutation<'gc>, args: &[$crate::gc::Value<'gc>], fuel: &mut $crate::Fuel) -> Result<$crate::gc::Value<'gc>, $crate::Fault> {
-                self.def().run_outside(mc, args, fuel)
-            }
-
-            $(
-                /// Slice-argument wrapper for value operation `OP` with encoded arity `ARITY` (delegates 1–3 arg fixed-arity ops to specialized wrappers). See [`ValueFns`](crate::ValueFns).
-                #[inline(never)]
-                fn call_slice<'gc, const OP: u16, const ARITY: i64>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    fuel: &mut $crate::Fuel,
-                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    args: &[$crate::gc::Value<'gc>],
-                ) -> $crate::gc::Value<'gc> {
-                    if !$crate::intrinsics::ValueFns::accepts(ARITY, args.len() as u64) {
-                        return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity);
-                    }
-                    if $crate::intrinsics::ValueFns::in_arrays(ARITY) {
-                        return match *args {
-                            [first] => $name::call_one::<OP, ARITY>(mc, fuel, task, fault, first),
-                            [first, second] => $name::call_two::<OP, ARITY>(mc, fuel, task, fault, first, second),
-                            [first, second, third] => $name::call_three::<OP, ARITY>(mc, fuel, task, fault, first, second, third),
-                            _ => $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity),
-                        };
-                    }
-                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::ValueFns::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, args), fault)
-                }
-
-                /// 1-argument wrapper for value operation `OP`. See [`ValueFns`](crate::ValueFns).
-                #[inline(never)]
-                fn call_one<'gc, const OP: u16, const ARITY: i64>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    fuel: &mut $crate::Fuel,
-                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    first: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    if !$crate::intrinsics::ValueFns::accepts(ARITY, 1) {
-                        return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity);
-                    }
-                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::ValueFns::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first]), fault)
-                }
-
-                /// 2-argument wrapper for value operation `OP`. See [`ValueFns`](crate::ValueFns).
-                #[inline(never)]
-                fn call_two<'gc, const OP: u16, const ARITY: i64>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    fuel: &mut $crate::Fuel,
-                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    first: $crate::gc::Value<'gc>,
-                    second: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    if !$crate::intrinsics::ValueFns::accepts(ARITY, 2) {
-                        return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity);
-                    }
-                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::ValueFns::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first, second]), fault)
-                }
-
-                /// 3-argument wrapper for value operation `OP`. See [`ValueFns`](crate::ValueFns).
-                #[inline(never)]
-                fn call_three<'gc, const OP: u16, const ARITY: i64>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    fuel: &mut $crate::Fuel,
-                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    first: $crate::gc::Value<'gc>,
-                    second: $crate::gc::Value<'gc>,
-                    third: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    if !$crate::intrinsics::ValueFns::accepts(ARITY, 3) {
-                        return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity);
-                    }
-                    let Some(op) = $name::of(OP) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::ValueFns::returned($call(op, &mut $crate::HostContext { mc, fuel, task }, [first, second, third]), fault)
-                }
-            )?
-
-            $(
-                /// Wrapper for reply operation `OP` with encoded arity `ARITY`.
-                fn reply_op<'s, 'gc, const OP: u16, const ARITY: i64>(cx: &mut $crate::HostContext<'s, 'gc>, args: $crate::HostArgs<'s, 'gc>) -> Result<$crate::Reply<'gc>, $crate::Fault> {
-                    let Some(op) = $name::of(OP) else { return Err($crate::Fault::Malformed) };
-                    if !$crate::intrinsics::ValueFns::accepts(ARITY, args.len() as u64) {
-                        return Err($crate::Fault::Arity);
-                    }
-                    $reply(op, cx, args)
-                }
-            )?
-        }
-
-        impl $crate::Group for $name {
-            const NUMBER: u16 = $number;
-
-            // Stored in a `static` so wrapper functions are monomorphized once in the defining crate.
-            const TABLE: &'static $crate::IntrinsicTable = {
-                static TABLE: $crate::IntrinsicTable = $crate::IntrinsicTable {
-                    name: $group,
-                    ops: &[$($crate::group!(@op $name, $variant, $kind, $text, $arity, [$($($flag)|+)?] $(, $rule)?)$(.with_kind($crate::kind::Kind::$made))?$(.building($built::$built_as.def()))?),*],
-                    structs: $crate::group!(@structs $($structs)?),
-                };
-                &TABLE
-            };
-        }
-    };
-    (@structs) => {
-        &[]
-    };
-    (@structs $structs:ident) => {
-        $structs::TABLE
-    };
-    (@op $name:ident, $variant:ident, value, $text:literal, $arity:expr, [$($flag:ident)|*]) => {
-        $crate::IntrinsicOp::value($text, $arity, $crate::Traits::from_bits_truncate(0 $(| $crate::Traits::$flag.bits())*), $crate::ValueFns {
-            slice: $name::call_slice::<{ $name::$variant as u16 }, { $arity }>,
-            one: $name::call_one::<{ $name::$variant as u16 }, { $arity }>,
-            two: $name::call_two::<{ $name::$variant as u16 }, { $arity }>,
-            three: $name::call_three::<{ $name::$variant as u16 }, { $arity }>,
-        })
-    };
-    (@op $name:ident, $variant:ident, reply, $text:literal, $arity:expr, [$($flag:ident)|*]) => {
-        $crate::IntrinsicOp::reply($text, $arity, $crate::Traits::from_bits_truncate(0 $(| $crate::Traits::$flag.bits())*), $name::reply_op::<{ $name::$variant as u16 }, { $arity }>)
-    };
-    (@op $name:ident, $variant:ident, $kind:ident, $text:literal, $arity:expr, [$($flag:ident)|*], $rule:path) => {
-        $crate::group!(@op $name, $variant, $kind, $text, $arity, [$($flag)|*]).with_rule($rule)
-    };
 }

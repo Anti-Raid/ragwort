@@ -489,7 +489,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Ok(None) => return Err(self.error(ExpandErrorKind::BadSyntax, name)),
             Err(group) => return Err(self.error(ExpandErrorKind::MissingGroup { group }, name)),
         };
-        let planned = structs::Builtin { name: symbol, declared }.plan(self.engine.mc).map_err(|error| self.module_error(error, form))?;
+        let constructor = self.engine.module.callable().constructor_of(declared);
+        let planned = structs::Builtin { name: symbol, declared, constructor }.plan(self.engine.mc).map_err(|error| self.module_error(error, form))?;
         let mut slots = Vec::with_capacity(planned.members.len());
         for (named, _) in &planned.members {
             let id = match named {
@@ -717,6 +718,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         // An enum has no constructor, and a variant without fields has nothing to copy.
         let mc = self.engine.mc;
         let kind = info.kind.downcast::<StructType>(mc);
+        // The name of a builtin struct can call an operation of its group. That operation does not take the fields.
+        if kind.is_some_and(|kind| Structs(mc).type_flags(kind).contains(TypeFlags::OMIT_CONSTRUCTOR)) {
+            return Err(self.error(ExpandErrorKind::NoConstructor, name));
+        }
         if kind.is_some_and(|kind| !Structs(mc).variants(kind).is_empty() || Structs(mc).variant_of(kind).is_some() && kind.fields(mc) == 0) {
             return Err(self.error(BAD, name));
         }

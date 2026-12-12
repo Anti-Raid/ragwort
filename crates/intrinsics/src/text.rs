@@ -382,202 +382,202 @@ impl TextGroup {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `text`.
-    pub enum TextGroup in "text" number 3 calls TextGroup::dispatch {
-        /// `(string-length s)`: returns the character count (Unicode scalar values) of string `s`.
-        StringLength = value("string-length", 1, FOLD | TRUTHY),
-        /// `(string-append s ...)`: concatenates string arguments into a newly constructed string, using
-        /// shared immutable representations for long strings to avoid copying.
-        StringAppend = value("string-append", -1, TRUTHY),
-        /// `(substring s start [end])`: extracts a substring of `s` over index range `[start, end)`
-        /// (defaulting `end` to the length of `s`). `start` and `end` are character indices or string cursors.
-        Substring = value("substring", ragwort_vm_core::frame::Shape::between(2, 3), TRUTHY),
-        /// `(string-ref s k)`: returns the `k`th character (zero-indexed Unicode scalar value) of string `s`.
-        /// `k` can also be a string cursor, which gives the character at the cursor.
-        StringRef = value("string-ref", 2, FOLD | TRUTHY),
-        /// `(string=? s1 s2 ...)`: returns `#t` if all string arguments contain identical sequences
-        /// of characters; all arguments are checked for correct types even if a comparison fails.
-        StringEq = value("string=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string<? s1 s2 ...)`: returns `#t` if the string arguments form a strictly increasing
-        /// sequence in lexicographical order by Unicode code point.
-        StringLt = value("string<?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string>? s1 s2 ...)`: returns `#t` if the string arguments form a strictly decreasing
-        /// sequence in lexicographical order by Unicode code point.
-        StringGt = value("string>?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string<=? s1 s2 ...)`: returns `#t` if the string arguments form a monotonically
-        /// non-decreasing sequence in lexicographical order by Unicode code point.
-        StringLe = value("string<=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string>=? s1 s2 ...)`: returns `#t` if the string arguments form a monotonically
-        /// non-increasing sequence in lexicographical order by Unicode code point.
-        StringGe = value("string>=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string->list s [start [end]])`: returns a newly allocated list of characters from string
-        /// `s` within the optional index range `[start, end)`.
-        StringToList = value("string->list", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY),
-        /// `(string-join strs [sep])`: concatenates the elements of string list `strs`, inserting
-        /// delimiter `sep` (default `" "`) between adjacent elements.
-        StringJoin = value("string-join", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY),
-        /// `(char->integer c)`: returns the Unicode code point of character `c` as an exact integer.
-        CharToInteger = value("char->integer", 1, FOLD | TRUTHY),
-        /// `(integer->char n)`: converts an exact integer code point `n` into a character, requiring
-        /// `n` to be a valid Unicode scalar value (in `0..=0xD7FF` or `0xE000..=0x10FFFF`).
-        IntegerToChar = value("integer->char", 1, FOLD | TRUTHY),
-        /// `(char-alphabetic? c)`: returns `#t` if character `c` possesses the Unicode `Alphabetic`
-        /// property, and `#f` otherwise.
-        IsCharAlphabetic = value("char-alphabetic?", 1, FOLD),
-        /// `(char-numeric? c)`: returns `#t` if character `c` is a decimal digit in any Unicode script,
-        /// and `#f` otherwise.
-        IsCharNumeric = value("char-numeric?", 1, FOLD),
-        /// `(char-whitespace? c)`: returns `#t` if character `c` possesses the Unicode `White_Space`
-        /// property, and `#f` otherwise.
-        IsCharWhitespace = value("char-whitespace?", 1, FOLD),
-        /// `(char-upper-case? c)`: returns `#t` if character `c` possesses the Unicode `Uppercase`
-        /// property, and `#f` otherwise.
-        IsCharUpperCase = value("char-upper-case?", 1, FOLD),
-        /// `(char-lower-case? c)`: returns `#t` if character `c` possesses the Unicode `Lowercase`
-        /// property, and `#f` otherwise.
-        IsCharLowerCase = value("char-lower-case?", 1, FOLD),
-        /// `(digit-value c)`: returns the numeric value (0–9) of character `c` if it represents a
-        /// decimal digit in any Unicode script, or `#f` otherwise.
-        DigitValue = value("digit-value", 1, FOLD),
-        /// `(char-upcase c)`: returns the uppercase mapping of character `c` if the mapping produces
-        /// a single character, or `c` unchanged if multi-character expansion is required.
-        CharUpcase = value("char-upcase", 1, FOLD | TRUTHY),
-        /// `(char-downcase c)`: returns the lowercase mapping of character `c` if the mapping
-        /// produces a single character, or `c` unchanged otherwise.
-        CharDowncase = value("char-downcase", 1, FOLD | TRUTHY),
-        /// `(char-foldcase c)`: returns the Unicode case-folded equivalent of character `c` if the
-        /// result is a single character, or `c` unchanged otherwise.
-        CharFoldcase = value("char-foldcase", 1, FOLD | TRUTHY),
-        /// `(char-ci=? c1 c2 ...)`: case-insensitive character equality; returns `#t` if all arguments
-        /// are equal after Unicode case-folding.
-        CharCiEq = value("char-ci=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(char-ci<? c1 c2 ...)`: returns `#t` if the characters form a strictly increasing sequence
-        /// after Unicode case-folding.
-        CharCiLt = value("char-ci<?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(char-ci>? c1 c2 ...)`: returns `#t` if the characters form a strictly decreasing sequence
-        /// after Unicode case-folding.
-        CharCiGt = value("char-ci>?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(char-ci<=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-decreasing
-        /// sequence after Unicode case-folding.
-        CharCiLe = value("char-ci<=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(char-ci>=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-increasing
-        /// sequence after Unicode case-folding.
-        CharCiGe = value("char-ci>=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(make-string k [c])`: allocates a newly constructed string of length `k` filled with
-        /// character `c` (defaulting to space `' '`).
-        MakeString = value("make-string", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY),
-        /// `(list->string chars)`: constructs and returns a string from a proper list of characters `chars`.
-        ListToString = value("list->string", 1, TRUTHY),
-        /// `(string-upcase s)`: returns a newly allocated string containing the full Unicode uppercase
-        /// mapping of `s`, expanding single characters to multi-character sequences where standard
-        /// mappings require.
-        StringUpcase = value("string-upcase", 1, TRUTHY),
-        /// `(string-downcase s)`: returns a newly allocated string containing the full Unicode
-        /// lowercase mapping of `s`.
-        StringDowncase = value("string-downcase", 1, TRUTHY),
-        /// `(string-foldcase s)`: returns a newly allocated string transformed according to full
-        /// Unicode case folding, normalizing case distinctions for case-insensitive comparisons.
-        StringFoldcase = value("string-foldcase", 1, TRUTHY),
-        /// `(string-ci=? s1 s2 ...)`: returns `#t` if all string arguments are identical after applying
-        /// full Unicode case folding.
-        StringCiEq = value("string-ci=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string-ci<? s1 s2 ...)`: returns `#t` if the strings form a strictly increasing sequence
-        /// under Unicode case-folded lexicographical comparison.
-        StringCiLt = value("string-ci<?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string-ci>? s1 s2 ...)`: returns `#t` if the strings form a strictly decreasing sequence
-        /// under Unicode case-folded lexicographical comparison.
-        StringCiGt = value("string-ci>?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string-ci<=? s1 s2 ...)`: returns `#t` if the strings form a monotonically non-decreasing
-        /// sequence under Unicode case-folded lexicographical comparison.
-        StringCiLe = value("string-ci<=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string-ci>=? s1 s2 ...)`: returns `#t` if the strings form a monotonically non-increasing
-        /// sequence under Unicode case-folded lexicographical comparison.
-        StringCiGe = value("string-ci>=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD),
-        /// `(string->vector s [start [end]])`: allocates a mutable vector containing the characters of
-        /// string `s` within index range `[start, end)`.
-        StringToVector = value("string->vector", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY),
-        /// `(vector->string v [start [end]])`: constructs a string from the characters in vector `v`
-        /// within index range `[start, end)`.
-        VectorToString = value("vector->string", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY),
-        /// `(string->utf8 s [start [end]])`: returns the UTF-8 bytes of the characters of `s` in range `[start, end)`
-        /// as a read-only bytevector. A large part of a long string is not copied. `bytevector-copy` gives bytes that can be written.
-        StringToUtf8 = value("string->utf8", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY),
-        /// `(utf8->string bv [start [end]])`: decodes the bytes of bytevector `bv` in range `[start, end)`
-        /// into a string, raising a fault if the bytes do not form valid UTF-8.
-        Utf8ToString = value("utf8->string", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY),
-        /// `(string-prefix? s prefix)`: returns `#t` if string `s` begins with `prefix`, and `#f`
-        /// otherwise.
-        IsStringPrefix = value("string-prefix?", 2, FOLD),
-        /// `(string-suffix? s suffix)`: returns `#t` if string `s` ends with `suffix`, and `#f`
-        /// otherwise.
-        IsStringSuffix = value("string-suffix?", 2, FOLD),
-        /// `(string-contains? s part)`: returns `#t` if substring `part` occurs anywhere within
-        /// string `s`, and `#f` otherwise.
-        IsStringContains = value("string-contains?", 2, FOLD),
-        /// `(string-find s part [start])`: returns the character index of the first occurrence of
-        /// `part` in `s` at or after `start`, or `#f` if not found. `start` is a character index or a string cursor.
-        StringFind = value("string-find", ragwort_vm_core::frame::Shape::between(2, 3), FOLD),
-        /// `(string-find-last s part [end])`: returns the character index of the last occurrence of
-        /// `part` in `s` ending before index `end`, or `#f` if not found. `end` is a character index or a string cursor.
-        StringFindLast = value("string-find-last", ragwort_vm_core::frame::Shape::between(2, 3), FOLD),
-        /// `(string-find-cursor s part [start])`: like `string-find`, but returns a string cursor at the occurrence.
-        /// No characters are counted, so the search takes the same time in any text.
-        StringFindCursor = value("string-find-cursor", ragwort_vm_core::frame::Shape::between(2, 3)),
-        /// `(string-find-last-cursor s part [end])`: like `string-find-last`, but returns a string cursor at the occurrence.
-        StringFindLastCursor = value("string-find-last-cursor", ragwort_vm_core::frame::Shape::between(2, 3)),
-        /// `(string-cursor-start s)`: returns the cursor at the first character of string `s`.
-        StringCursorStart = value("string-cursor-start", 1, TRUTHY),
-        /// `(string-cursor-end s)`: returns the cursor after the last character of string `s`.
-        StringCursorEnd = value("string-cursor-end", 1, TRUTHY),
-        /// `(string-cursor-next s cursor)`: returns the cursor one character after `cursor` in string `s`. It is an error at the end of `s`.
-        StringCursorNext = value("string-cursor-next", 2, TRUTHY),
-        /// `(string-cursor-prev s cursor)`: returns the cursor one character before `cursor` in string `s`. It is an error at the start of `s`.
-        StringCursorPrev = value("string-cursor-prev", 2, TRUTHY),
-        /// `(string-cursor->index s cursor)`: returns the character index of `cursor` in string `s`. The characters before it are counted.
-        StringCursorToIndex = value("string-cursor->index", 2, TRUTHY),
-        /// `(string-index->cursor s k)`: returns the cursor at character index `k` of string `s`. The characters before it are counted.
-        StringIndexToCursor = value("string-index->cursor", 2, TRUTHY),
-        /// `(string-cursor<? a b)`: returns `#t` if cursor `a` is before cursor `b`. It is an error if the two were made for different texts.
-        StringCursorLt = value("string-cursor<?", 2),
-        /// `(string-cursor-offset cursor)`: returns the byte offset that `cursor` holds, as an exact integer.
-        StringCursorOffset = value("string-cursor-offset", 1, TRUTHY),
-        /// `(string-offset->cursor s offset)`: returns the cursor at byte offset `offset` of string `s`. It is an error if no character starts there.
-        StringOffsetToCursor = value("string-offset->cursor", 2, TRUTHY),
-        /// `(string-byte-length s)`: returns the number of bytes that string `s` takes as UTF-8.
-        StringByteLength = value("string-byte-length", 1, FOLD | TRUTHY),
-        /// `(string-byte-ref s offset)`: returns the byte at byte offset `offset` of the UTF-8 of string `s`, as an exact integer.
-        StringByteRef = value("string-byte-ref", 2, FOLD | TRUTHY),
-        /// `(string-split s sep trim? repeat?)`: splits `s` by delimiter string `sep` (or runs of
-        /// whitespace if `sep` is `#f`), returning a list of substrings with optional boundary trimming
-        /// (`trim?`) and collapsing of repeated delimiters (`repeat?`).
-        StringSplit = value("string-split", 4, TRUTHY),
-        /// `(string-trim s sep left? right? repeat?)`: strips occurrences of delimiter `sep` (or
-        /// whitespace if `sep` is `#f`) from the start (`left?`) and/or end (`right?`) of string `s`,
-        /// collapsing repeated occurrences if `repeat?` is true.
-        StringTrim = value("string-trim", 5, TRUTHY),
-        /// `(string-replace s from to all?)`: replaces occurrences of substring `from` with `to` in
-        /// string `s`, substituting all matches if `all?` is true or only the first match if `#f`.
-        StringReplace = value("string-replace", 4, TRUTHY),
-        /// `(symbol->string s)`: returns the string representation of interned symbol `s`.
-        SymbolToString = value("symbol->string", 1),
-        /// `(string->symbol s)`: interns string `s` and returns the corresponding canonical symbol.
-        StringToSymbol = value("string->symbol", 1),
-        /// `(gensym [base])`: returns a new symbol that is not interned, so it is `eq?` to no other symbol. Its name is `base`, a
-        /// string or a symbol, and a number. Without `base` it starts with `g`.
-        Gensym = value("gensym", ragwort_vm_core::frame::Shape::between(0, 1), TRUTHY),
-        /// `(string->uninterned-symbol s)`: returns a new symbol named `s` that is not interned.
-        StringToUninternedSymbol = value("string->uninterned-symbol", 1, TRUTHY),
-        /// `(symbol-interned? symbol)`: whether `symbol` is the interned symbol of its name.
-        IsSymbolInterned = value("symbol-interned?", 1, FOLD),
-        /// `(keyword->string k)`: returns the string name of keyword `k`, excluding its leading `#:`. 
-        KeywordToString = value("keyword->string", 1),
-        /// `(string->keyword s)`: constructs an interned keyword corresponding to identifier string
-        /// `s` (read as `#:s`).
-        StringToKeyword = value("string->keyword", 1),
-        /// `(external-kind x)`: returns the name of the kind of external reference `x`, as a symbol. The host chose the name.
-        ExternalKind = value("external-kind", 1, REORDER | TRUTHY),
-    }
+/// The operations of the group `text`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "text", number = 3, calls = TextGroup::dispatch)]
+pub enum TextGroup {
+    /// `(string-length s)`: returns the character count (Unicode scalar values) of string `s`.
+    #[op("string-length", 1, FOLD | TRUTHY)] StringLength,
+    /// `(string-append s ...)`: concatenates string arguments into a newly constructed string, using
+    /// shared immutable representations for long strings to avoid copying.
+    #[op("string-append", -1, TRUTHY)] StringAppend,
+    /// `(substring s start [end])`: extracts a substring of `s` over index range `[start, end)`
+    /// (defaulting `end` to the length of `s`). `start` and `end` are character indices or string cursors.
+    #[op("substring", ragwort_vm_core::frame::Shape::between(2, 3), TRUTHY)] Substring,
+    /// `(string-ref s k)`: returns the `k`th character (zero-indexed Unicode scalar value) of string `s`.
+    /// `k` can also be a string cursor, which gives the character at the cursor.
+    #[op("string-ref", 2, FOLD | TRUTHY)] StringRef,
+    /// `(string=? s1 s2 ...)`: returns `#t` if all string arguments contain identical sequences
+    /// of characters; all arguments are checked for correct types even if a comparison fails.
+    #[op("string=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringEq,
+    /// `(string<? s1 s2 ...)`: returns `#t` if the string arguments form a strictly increasing
+    /// sequence in lexicographical order by Unicode code point.
+    #[op("string<?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringLt,
+    /// `(string>? s1 s2 ...)`: returns `#t` if the string arguments form a strictly decreasing
+    /// sequence in lexicographical order by Unicode code point.
+    #[op("string>?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringGt,
+    /// `(string<=? s1 s2 ...)`: returns `#t` if the string arguments form a monotonically
+    /// non-decreasing sequence in lexicographical order by Unicode code point.
+    #[op("string<=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringLe,
+    /// `(string>=? s1 s2 ...)`: returns `#t` if the string arguments form a monotonically
+    /// non-increasing sequence in lexicographical order by Unicode code point.
+    #[op("string>=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringGe,
+    /// `(string->list s [start [end]])`: returns a newly allocated list of characters from string
+    /// `s` within the optional index range `[start, end)`.
+    #[op("string->list", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY)] StringToList,
+    /// `(string-join strs [sep])`: concatenates the elements of string list `strs`, inserting
+    /// delimiter `sep` (default `" "`) between adjacent elements.
+    #[op("string-join", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY)] StringJoin,
+    /// `(char->integer c)`: returns the Unicode code point of character `c` as an exact integer.
+    #[op("char->integer", 1, FOLD | TRUTHY)] CharToInteger,
+    /// `(integer->char n)`: converts an exact integer code point `n` into a character, requiring
+    /// `n` to be a valid Unicode scalar value (in `0..=0xD7FF` or `0xE000..=0x10FFFF`).
+    #[op("integer->char", 1, FOLD | TRUTHY)] IntegerToChar,
+    /// `(char-alphabetic? c)`: returns `#t` if character `c` possesses the Unicode `Alphabetic`
+    /// property, and `#f` otherwise.
+    #[op("char-alphabetic?", 1, FOLD)] IsCharAlphabetic,
+    /// `(char-numeric? c)`: returns `#t` if character `c` is a decimal digit in any Unicode script,
+    /// and `#f` otherwise.
+    #[op("char-numeric?", 1, FOLD)] IsCharNumeric,
+    /// `(char-whitespace? c)`: returns `#t` if character `c` possesses the Unicode `White_Space`
+    /// property, and `#f` otherwise.
+    #[op("char-whitespace?", 1, FOLD)] IsCharWhitespace,
+    /// `(char-upper-case? c)`: returns `#t` if character `c` possesses the Unicode `Uppercase`
+    /// property, and `#f` otherwise.
+    #[op("char-upper-case?", 1, FOLD)] IsCharUpperCase,
+    /// `(char-lower-case? c)`: returns `#t` if character `c` possesses the Unicode `Lowercase`
+    /// property, and `#f` otherwise.
+    #[op("char-lower-case?", 1, FOLD)] IsCharLowerCase,
+    /// `(digit-value c)`: returns the numeric value (0–9) of character `c` if it represents a
+    /// decimal digit in any Unicode script, or `#f` otherwise.
+    #[op("digit-value", 1, FOLD)] DigitValue,
+    /// `(char-upcase c)`: returns the uppercase mapping of character `c` if the mapping produces
+    /// a single character, or `c` unchanged if multi-character expansion is required.
+    #[op("char-upcase", 1, FOLD | TRUTHY)] CharUpcase,
+    /// `(char-downcase c)`: returns the lowercase mapping of character `c` if the mapping
+    /// produces a single character, or `c` unchanged otherwise.
+    #[op("char-downcase", 1, FOLD | TRUTHY)] CharDowncase,
+    /// `(char-foldcase c)`: returns the Unicode case-folded equivalent of character `c` if the
+    /// result is a single character, or `c` unchanged otherwise.
+    #[op("char-foldcase", 1, FOLD | TRUTHY)] CharFoldcase,
+    /// `(char-ci=? c1 c2 ...)`: case-insensitive character equality; returns `#t` if all arguments
+    /// are equal after Unicode case-folding.
+    #[op("char-ci=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] CharCiEq,
+    /// `(char-ci<? c1 c2 ...)`: returns `#t` if the characters form a strictly increasing sequence
+    /// after Unicode case-folding.
+    #[op("char-ci<?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] CharCiLt,
+    /// `(char-ci>? c1 c2 ...)`: returns `#t` if the characters form a strictly decreasing sequence
+    /// after Unicode case-folding.
+    #[op("char-ci>?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] CharCiGt,
+    /// `(char-ci<=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-decreasing
+    /// sequence after Unicode case-folding.
+    #[op("char-ci<=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] CharCiLe,
+    /// `(char-ci>=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-increasing
+    /// sequence after Unicode case-folding.
+    #[op("char-ci>=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] CharCiGe,
+    /// `(make-string k [c])`: allocates a newly constructed string of length `k` filled with
+    /// character `c` (defaulting to space `' '`).
+    #[op("make-string", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY)] MakeString,
+    /// `(list->string chars)`: constructs and returns a string from a proper list of characters `chars`.
+    #[op("list->string", 1, TRUTHY)] ListToString,
+    /// `(string-upcase s)`: returns a newly allocated string containing the full Unicode uppercase
+    /// mapping of `s`, expanding single characters to multi-character sequences where standard
+    /// mappings require.
+    #[op("string-upcase", 1, TRUTHY)] StringUpcase,
+    /// `(string-downcase s)`: returns a newly allocated string containing the full Unicode
+    /// lowercase mapping of `s`.
+    #[op("string-downcase", 1, TRUTHY)] StringDowncase,
+    /// `(string-foldcase s)`: returns a newly allocated string transformed according to full
+    /// Unicode case folding, normalizing case distinctions for case-insensitive comparisons.
+    #[op("string-foldcase", 1, TRUTHY)] StringFoldcase,
+    /// `(string-ci=? s1 s2 ...)`: returns `#t` if all string arguments are identical after applying
+    /// full Unicode case folding.
+    #[op("string-ci=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringCiEq,
+    /// `(string-ci<? s1 s2 ...)`: returns `#t` if the strings form a strictly increasing sequence
+    /// under Unicode case-folded lexicographical comparison.
+    #[op("string-ci<?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringCiLt,
+    /// `(string-ci>? s1 s2 ...)`: returns `#t` if the strings form a strictly decreasing sequence
+    /// under Unicode case-folded lexicographical comparison.
+    #[op("string-ci>?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringCiGt,
+    /// `(string-ci<=? s1 s2 ...)`: returns `#t` if the strings form a monotonically non-decreasing
+    /// sequence under Unicode case-folded lexicographical comparison.
+    #[op("string-ci<=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringCiLe,
+    /// `(string-ci>=? s1 s2 ...)`: returns `#t` if the strings form a monotonically non-increasing
+    /// sequence under Unicode case-folded lexicographical comparison.
+    #[op("string-ci>=?", ragwort_vm_core::frame::Shape::at_least(1), FOLD)] StringCiGe,
+    /// `(string->vector s [start [end]])`: allocates a mutable vector containing the characters of
+    /// string `s` within index range `[start, end)`.
+    #[op("string->vector", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY)] StringToVector,
+    /// `(vector->string v [start [end]])`: constructs a string from the characters in vector `v`
+    /// within index range `[start, end)`.
+    #[op("vector->string", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY)] VectorToString,
+    /// `(string->utf8 s [start [end]])`: returns the UTF-8 bytes of the characters of `s` in range `[start, end)`
+    /// as a read-only bytevector. A large part of a long string is not copied. `bytevector-copy` gives bytes that can be written.
+    #[op("string->utf8", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY)] StringToUtf8,
+    /// `(utf8->string bv [start [end]])`: decodes the bytes of bytevector `bv` in range `[start, end)`
+    /// into a string, raising a fault if the bytes do not form valid UTF-8.
+    #[op("utf8->string", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY)] Utf8ToString,
+    /// `(string-prefix? s prefix)`: returns `#t` if string `s` begins with `prefix`, and `#f`
+    /// otherwise.
+    #[op("string-prefix?", 2, FOLD)] IsStringPrefix,
+    /// `(string-suffix? s suffix)`: returns `#t` if string `s` ends with `suffix`, and `#f`
+    /// otherwise.
+    #[op("string-suffix?", 2, FOLD)] IsStringSuffix,
+    /// `(string-contains? s part)`: returns `#t` if substring `part` occurs anywhere within
+    /// string `s`, and `#f` otherwise.
+    #[op("string-contains?", 2, FOLD)] IsStringContains,
+    /// `(string-find s part [start])`: returns the character index of the first occurrence of
+    /// `part` in `s` at or after `start`, or `#f` if not found. `start` is a character index or a string cursor.
+    #[op("string-find", ragwort_vm_core::frame::Shape::between(2, 3), FOLD)] StringFind,
+    /// `(string-find-last s part [end])`: returns the character index of the last occurrence of
+    /// `part` in `s` ending before index `end`, or `#f` if not found. `end` is a character index or a string cursor.
+    #[op("string-find-last", ragwort_vm_core::frame::Shape::between(2, 3), FOLD)] StringFindLast,
+    /// `(string-find-cursor s part [start])`: like `string-find`, but returns a string cursor at the occurrence.
+    /// No characters are counted, so the search takes the same time in any text.
+    #[op("string-find-cursor", ragwort_vm_core::frame::Shape::between(2, 3))] StringFindCursor,
+    /// `(string-find-last-cursor s part [end])`: like `string-find-last`, but returns a string cursor at the occurrence.
+    #[op("string-find-last-cursor", ragwort_vm_core::frame::Shape::between(2, 3))] StringFindLastCursor,
+    /// `(string-cursor-start s)`: returns the cursor at the first character of string `s`.
+    #[op("string-cursor-start", 1, TRUTHY)] StringCursorStart,
+    /// `(string-cursor-end s)`: returns the cursor after the last character of string `s`.
+    #[op("string-cursor-end", 1, TRUTHY)] StringCursorEnd,
+    /// `(string-cursor-next s cursor)`: returns the cursor one character after `cursor` in string `s`. It is an error at the end of `s`.
+    #[op("string-cursor-next", 2, TRUTHY)] StringCursorNext,
+    /// `(string-cursor-prev s cursor)`: returns the cursor one character before `cursor` in string `s`. It is an error at the start of `s`.
+    #[op("string-cursor-prev", 2, TRUTHY)] StringCursorPrev,
+    /// `(string-cursor->index s cursor)`: returns the character index of `cursor` in string `s`. The characters before it are counted.
+    #[op("string-cursor->index", 2, TRUTHY)] StringCursorToIndex,
+    /// `(string-index->cursor s k)`: returns the cursor at character index `k` of string `s`. The characters before it are counted.
+    #[op("string-index->cursor", 2, TRUTHY)] StringIndexToCursor,
+    /// `(string-cursor<? a b)`: returns `#t` if cursor `a` is before cursor `b`. It is an error if the two were made for different texts.
+    #[op("string-cursor<?", 2)] StringCursorLt,
+    /// `(string-cursor-offset cursor)`: returns the byte offset that `cursor` holds, as an exact integer.
+    #[op("string-cursor-offset", 1, TRUTHY)] StringCursorOffset,
+    /// `(string-offset->cursor s offset)`: returns the cursor at byte offset `offset` of string `s`. It is an error if no character starts there.
+    #[op("string-offset->cursor", 2, TRUTHY)] StringOffsetToCursor,
+    /// `(string-byte-length s)`: returns the number of bytes that string `s` takes as UTF-8.
+    #[op("string-byte-length", 1, FOLD | TRUTHY)] StringByteLength,
+    /// `(string-byte-ref s offset)`: returns the byte at byte offset `offset` of the UTF-8 of string `s`, as an exact integer.
+    #[op("string-byte-ref", 2, FOLD | TRUTHY)] StringByteRef,
+    /// `(string-split s sep trim? repeat?)`: splits `s` by delimiter string `sep` (or runs of
+    /// whitespace if `sep` is `#f`), returning a list of substrings with optional boundary trimming
+    /// (`trim?`) and collapsing of repeated delimiters (`repeat?`).
+    #[op("string-split", 4, TRUTHY)] StringSplit,
+    /// `(string-trim s sep left? right? repeat?)`: strips occurrences of delimiter `sep` (or
+    /// whitespace if `sep` is `#f`) from the start (`left?`) and/or end (`right?`) of string `s`,
+    /// collapsing repeated occurrences if `repeat?` is true.
+    #[op("string-trim", 5, TRUTHY)] StringTrim,
+    /// `(string-replace s from to all?)`: replaces occurrences of substring `from` with `to` in
+    /// string `s`, substituting all matches if `all?` is true or only the first match if `#f`.
+    #[op("string-replace", 4, TRUTHY)] StringReplace,
+    /// `(symbol->string s)`: returns the string representation of interned symbol `s`.
+    #[op("symbol->string", 1)] SymbolToString,
+    /// `(string->symbol s)`: interns string `s` and returns the corresponding canonical symbol.
+    #[op("string->symbol", 1)] StringToSymbol,
+    /// `(gensym [base])`: returns a new symbol that is not interned, so it is `eq?` to no other symbol. Its name is `base`, a
+    /// string or a symbol, and a number. Without `base` it starts with `g`.
+    #[op("gensym", ragwort_vm_core::frame::Shape::between(0, 1), TRUTHY)] Gensym,
+    /// `(string->uninterned-symbol s)`: returns a new symbol named `s` that is not interned.
+    #[op("string->uninterned-symbol", 1, TRUTHY)] StringToUninternedSymbol,
+    /// `(symbol-interned? symbol)`: whether `symbol` is the interned symbol of its name.
+    #[op("symbol-interned?", 1, FOLD)] IsSymbolInterned,
+    /// `(keyword->string k)`: returns the string name of keyword `k`, excluding its leading `#:`. 
+    #[op("keyword->string", 1)] KeywordToString,
+    /// `(string->keyword s)`: constructs an interned keyword corresponding to identifier string
+    /// `s` (read as `#:s`).
+    #[op("string->keyword", 1)] StringToKeyword,
+    /// `(external-kind x)`: returns the name of the kind of external reference `x`, as a symbol. The host chose the name.
+    #[op("external-kind", 1, REORDER | TRUTHY)] ExternalKind,
 }
 
 impl TextGroup {

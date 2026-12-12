@@ -161,23 +161,23 @@ impl BuilderGroup {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `builder`.
-    pub enum BuilderGroup in "builder" number 4 calls BuilderGroup::dispatch {
-        /// `(string-builder-add! builder length x)`: appends character or string `x` to the first `length` bytes of `builder`.
-        /// Returns the builder that holds the result: `builder` itself if `length` is all it holds and it has room, or else a new one.
-        /// So the first `length` bytes of a builder never change, and a loop that a continuation enters again builds the right string.
-        StringBuilderAdd = value("string-builder-add!", 3, TRUTHY),
-        /// `(string-builder->string builder length)`: returns the string of the first `length` bytes of `builder`.
-        StringBuilderToString = value("string-builder->string", 2, TRUTHY),
-        /// `(string-buffer-add! buffer x)`: appends character or string `x` to string buffer `buffer`.
-        StringBufferAdd = value("string-buffer-add!", 2, TRUTHY),
-        /// `(string-buffer-length buffer)`: returns the number of characters in string buffer `buffer`.
-        StringBufferLength = value("string-buffer-length", 1, REORDER | TRUTHY),
-        /// `(string-buffer->string buffer)`: returns the string of the characters in string buffer `buffer`. The buffer can still be
-        /// added to. That does not change the string.
-        StringBufferToString = value("string-buffer->string", 1, TRUTHY),
-    }
+/// The operations of the group `builder`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "builder", number = 4, calls = BuilderGroup::dispatch)]
+pub enum BuilderGroup {
+    /// `(string-builder-add! builder length x)`: appends character or string `x` to the first `length` bytes of `builder`.
+    /// Returns the builder that holds the result: `builder` itself if `length` is all it holds and it has room, or else a new one.
+    /// So the first `length` bytes of a builder never change, and a loop that a continuation enters again builds the right string.
+    #[op("string-builder-add!", 3, TRUTHY)] StringBuilderAdd,
+    /// `(string-builder->string builder length)`: returns the string of the first `length` bytes of `builder`.
+    #[op("string-builder->string", 2, TRUTHY)] StringBuilderToString,
+    /// `(string-buffer-add! buffer x)`: appends character or string `x` to string buffer `buffer`.
+    #[op("string-buffer-add!", 2, TRUTHY)] StringBufferAdd,
+    /// `(string-buffer-length buffer)`: returns the number of characters in string buffer `buffer`.
+    #[op("string-buffer-length", 1, REORDER | TRUTHY)] StringBufferLength,
+    /// `(string-buffer->string buffer)`: returns the string of the characters in string buffer `buffer`. The buffer can still be
+    /// added to. That does not change the string.
+    #[op("string-buffer->string", 1, TRUTHY)] StringBufferToString,
 }
 
 impl BuilderGroup {

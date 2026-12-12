@@ -112,29 +112,29 @@ impl TablesGroup {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `tables`.
-    pub enum TablesGroup in "tables" number 6 calls TablesGroup::dispatch {
-        /// `(make-table [room])`: allocates an empty table. With `room`, the table can take that many
-        /// entries before it has to grow.
-        MakeTable = value("make-table", ragwort_vm_core::frame::Shape::between(0, 1), TRUTHY),
-        /// `(table-delete! t key)`: removes the entry of `key` from table `t`. Returns `#t` if `t` had
-        /// one, and `#f` otherwise.
-        TableDelete = value("table-delete!", 2),
-        /// `(table-clear! t)`: removes every entry from table `t`, returning `#<void>`.
-        TableClear = value("table-clear!", 1, TRUTHY),
-        /// `(table->vector t)`: allocates a mutable vector of the keys and values of table `t`: each key
-        /// followed by its value, in the order the entries were added.
-        TableToVector = value("table->vector", 1, TRUTHY),
-        /// `(table-copy t)`: allocates a table with the entries of table `t`, in the same order. The new
-        /// table can be changed, whatever `t` is. If `t` has a shape or a meta table, the new table has it too.
-        TableCopy = value("table-copy", 1, TRUTHY),
-        /// `(table-meta t)`: returns the meta table of table `t`, or `#f` if it has none.
-        TableMeta = value("table-meta", 1),
-        /// `(table-set-meta! t meta)`: sets the meta table of table `t` to the table `meta`, or clears it with `#f`. A
-        /// frozen table keeps its meta table.
-        SetTableMeta = value("table-set-meta!", 2, TRUTHY),
-    }
+/// The operations of the group `tables`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "tables", number = 6, calls = TablesGroup::dispatch)]
+pub enum TablesGroup {
+    /// `(make-table [room])`: allocates an empty table. With `room`, the table can take that many
+    /// entries before it has to grow.
+    #[op("make-table", ragwort_vm_core::frame::Shape::between(0, 1), TRUTHY)] MakeTable,
+    /// `(table-delete! t key)`: removes the entry of `key` from table `t`. Returns `#t` if `t` had
+    /// one, and `#f` otherwise.
+    #[op("table-delete!", 2)] TableDelete,
+    /// `(table-clear! t)`: removes every entry from table `t`, returning `#<void>`.
+    #[op("table-clear!", 1, TRUTHY)] TableClear,
+    /// `(table->vector t)`: allocates a mutable vector of the keys and values of table `t`: each key
+    /// followed by its value, in the order the entries were added.
+    #[op("table->vector", 1, TRUTHY)] TableToVector,
+    /// `(table-copy t)`: allocates a table with the entries of table `t`, in the same order. The new
+    /// table can be changed, whatever `t` is. If `t` has a shape or a meta table, the new table has it too.
+    #[op("table-copy", 1, TRUTHY)] TableCopy,
+    /// `(table-meta t)`: returns the meta table of table `t`, or `#f` if it has none.
+    #[op("table-meta", 1)] TableMeta,
+    /// `(table-set-meta! t meta)`: sets the meta table of table `t` to the table `meta`, or clears it with `#f`. A
+    /// frozen table keeps its meta table.
+    #[op("table-set-meta!", 2, TRUTHY)] SetTableMeta,
 }
 
 impl TablesGroup {

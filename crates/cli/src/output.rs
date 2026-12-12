@@ -12,13 +12,13 @@ use ragwort_vm::{IntrinsicTable, Fault, Group, Groups, HostContext, Operands};
 pub const NAME: &str = "repl";
 pub const SOURCE: &str = include_str!("repl.rg");
 
-ragwort_vm::group! {
-    /// The group of the `repl` module's operations. They write to the standard output, so the compiler keeps every call.
-    pub enum Repl in "repl" number 256 calls run {
-        Display = value("display", 1),
-        Write = value("write", 1),
-        Newline = value("newline", 0),
-    }
+/// The group of the `repl` module's operations. They write to the standard output, so the compiler keeps every call.
+#[derive(ragwort_vm::Group)]
+#[group(crate = ragwort_vm, name = "repl", number = 256, calls = run)]
+pub enum Repl {
+    #[op("display", 1)] Display,
+    #[op("write", 1)] Write,
+    #[op("newline", 0)] Newline,
 }
 
 /// Runs operation `op` of the group.

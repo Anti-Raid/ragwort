@@ -103,24 +103,24 @@ impl StructsOps for CoreIntrinsic {
     }
 }
 
-ragwort_vm_core::group! {
-    /// The operations of the group `structs`.
-    pub enum StructsGroup in "structs" number 7 calls StructsGroup::dispatch {
-        /// `(struct-fields type)`: returns a list of symbols representing field names declared by
-        /// `type`, ordering inherited supertype fields before subtype fields. Private fields are left out.
-        StructFields = value("struct-fields", 1, TRUTHY),
-        /// `(struct-field-mutable? type k)`: returns `#t` if the field at position `k` of
-        /// `(struct-fields type)` is declared mutable, and `#f` otherwise.
-        IsStructFieldMutable = value("struct-field-mutable?", 2, FOLD | REORDER),
-        /// `(struct-type s)`: returns the struct type descriptor associated with struct instance `s`.
-        StructType = value("struct-type", 1, FOLD | REORDER | TRUTHY),
-        /// `(struct->list s)`: returns a newly allocated list containing the field values of struct
-        /// instance `s`, ordered according to `(struct-fields (struct-type s))`. Private fields are left out.
-        StructToList = value("struct->list", 1, TRUTHY),
-        /// `(struct-field-writable? type k)`: returns `#t` if a program can assign the field at position `k` of
-        /// `(struct-fields type)`, and `#f` otherwise. A mutable field that only the host writes is not writable.
-        IsStructFieldWritable = value("struct-field-writable?", 2, FOLD | REORDER),
-    }
+/// The operations of the group `structs`.
+#[derive(ragwort_vm_core::Group)]
+#[group(name = "structs", number = 7, calls = StructsGroup::dispatch)]
+pub enum StructsGroup {
+    /// `(struct-fields type)`: returns a list of symbols representing field names declared by
+    /// `type`, ordering inherited supertype fields before subtype fields. Private fields are left out.
+    #[op("struct-fields", 1, TRUTHY)] StructFields,
+    /// `(struct-field-mutable? type k)`: returns `#t` if the field at position `k` of
+    /// `(struct-fields type)` is declared mutable, and `#f` otherwise.
+    #[op("struct-field-mutable?", 2, FOLD | REORDER)] IsStructFieldMutable,
+    /// `(struct-type s)`: returns the struct type descriptor associated with struct instance `s`.
+    #[op("struct-type", 1, FOLD | REORDER | TRUTHY)] StructType,
+    /// `(struct->list s)`: returns a newly allocated list containing the field values of struct
+    /// instance `s`, ordered according to `(struct-fields (struct-type s))`. Private fields are left out.
+    #[op("struct->list", 1, TRUTHY)] StructToList,
+    /// `(struct-field-writable? type k)`: returns `#t` if a program can assign the field at position `k` of
+    /// `(struct-fields type)`, and `#f` otherwise. A mutable field that only the host writes is not writable.
+    #[op("struct-field-writable?", 2, FOLD | REORDER)] IsStructFieldWritable,
 }
 
 impl StructsGroup {

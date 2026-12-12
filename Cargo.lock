@@ -263,6 +263,7 @@ name = "ragwort-vm-core"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "ragwort-internal-derive",
  "ragwort-types",
 ]
 

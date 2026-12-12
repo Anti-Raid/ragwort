@@ -38,18 +38,18 @@ use ragwort_vm::{Fault, Group, Groups, HostArgs, HostContext, MIN_SEGMENT, Machi
 /// The rounds of the loop, unless the second argument gives another number.
 const ROUNDS: usize = 1_000_000;
 
-ragwort_vm::group! {
-    /// The operations of the benchmark: `zero` returns 0, `host-yield` yields its argument and `host-value` returns it.
-    /// `host-wait` yields its argument to the host.
-    /// `(host-each f n)` calls `f` with each number from `n` down to 1, and goes on in `host-each-next` after each call.
-    enum Yields in "yields" number 262 calls call, replies reply {
-        Zero = value("zero", 0),
-        HostYield = reply("host-yield", 1),
-        HostValue = reply("host-value", 1),
-        HostEach = reply("host-each", 2),
-        HostEachNext = reply("host-each-next", 2),
-        HostWait = reply("host-wait", 1),
-    }
+/// The operations of the benchmark: `zero` returns 0, `host-yield` yields its argument and `host-value` returns it.
+/// `host-wait` yields its argument to the host.
+/// `(host-each f n)` calls `f` with each number from `n` down to 1, and goes on in `host-each-next` after each call.
+#[derive(ragwort_vm::Group)]
+#[group(crate = ragwort_vm, name = "yields", number = 262, calls = call, replies = reply)]
+enum Yields {
+    #[op("zero", 0)] Zero,
+    #[reply("host-yield", 1)] HostYield,
+    #[reply("host-value", 1)] HostValue,
+    #[reply("host-each", 2)] HostEach,
+    #[reply("host-each-next", 2)] HostEachNext,
+    #[reply("host-wait", 1)] HostWait,
 }
 
 fn call<'gc>(_: Yields, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {

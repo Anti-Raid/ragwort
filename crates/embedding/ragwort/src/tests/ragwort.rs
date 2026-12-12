@@ -206,11 +206,11 @@ fn a_module_given_again_by_name_replaces_the_first() {
     assert_eq!(last_value(builder, &ragwort).unwrap(), Value::Integer(2));
 }
 
-ragwort_vm::group! {
-    /// A group whose one operation reaches the runtime in [`RUNTIME`] from inside a run. See [`reenter`].
-    enum Reenter in "reenter" number 260 replies reenter {
-        Reenter = reply("reenter", 1),
-    }
+/// A group whose one operation reaches the runtime in [`RUNTIME`] from inside a run. See [`reenter`].
+#[derive(crate::vm::Group)]
+#[group(crate = crate::vm, name = "reenter", number = 260, replies = reenter)]
+enum Reenter {
+    #[reply("reenter", 1)] Reenter,
 }
 
 thread_local! {

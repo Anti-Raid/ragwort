@@ -45,8 +45,8 @@
 //!
 //! # Builtin Structs
 //!
-//! A group of intrinsics can declare struct types of its own, with [`builtin_structs!`](crate::builtin_structs!). Its operations are written in
-//! Rust and read the fields of an instance by index.
+//! A group of intrinsics can declare struct types of its own. Each is a Rust struct with `#[derive(BuiltinStruct)]`, which
+//! the group lists. See [`Declaration`]. Its operations are written in Rust and read the fields of an instance by name.
 //!
 //! - A [`BuiltinStruct`] is the declaration: a name, the fields with their [`FieldFlags`], and the [`TypeFlags`].
 //! - The id of a struct is the number of its group and its position in the group's list. No two groups of a set have the
@@ -58,7 +58,9 @@
 //! - A field that only the operations write is [`FieldFlags::HOST_WRITTEN`]. A program reads it and cannot assign it.
 //! - A program makes instances and declares subtypes, as of any struct, unless the struct is [`TypeFlags::OMIT_CONSTRUCTOR`].
 //!   Then only the operations make instances. A struct with a private field, or with a field that only the operations
-//!   write, must be declared so, or it does not compile.
+//!   write, is always so.
+//! - Such a struct can name one operation as its constructor. A program then calls it by the name of the struct. See
+//!   [`BuiltinStruct::constructor`].
 //! - An operation can tell the compiler that it returns instances of a struct. See [`IntrinsicOp::builds`](crate::IntrinsicOp::builds).
 //! - A program names a struct through the bindings that a front end declares for it: the type, the test, and an accessor or
 //!   mutator for each field it may read or assign. They are the bindings of a `struct` form.
@@ -119,6 +121,102 @@ bitflags::bitflags! {
     }
 }
 
+/// The name, fields and flags of a builtin struct. `#[derive(BuiltinStruct)]` implements it for a Rust struct, whose fields
+/// are the fields of the builtin struct, in order. See [Builtin Structs](self#builtin-structs). The derive is
+/// [`ragwort_vm_core::BuiltinStruct`](derive@crate::BuiltinStruct).
+///
+/// ```ignore
+/// /// A range of numbers. Only `span-widen!` writes `high`, and no program sees `secret`.
+/// #[derive(BuiltinStruct)]
+/// #[builtin(name = "span")]
+/// pub struct Span<'gc> {
+///     pub low: Value<'gc>,
+///     #[host_written]
+///     pub high: Value<'gc>,
+///     #[private]
+///     secret: Value<'gc>,
+/// }
+///
+/// let span = Span { low, high, secret }.make(mc)?;
+/// span.set_high(mc, wider);
+/// assert!(Span::of(mc, span.value(mc)).is_some());
+/// ```
+///
+/// The group of the struct lists it, as `structs(Span)` in its `#[group(..)]`. See [`Group`](crate::Group). A struct is in
+/// one group, and a struct in no group does not compile.
+///
+/// # The struct
+///
+/// The Rust struct has one parameter, the lifetime of the arena, and each field is a [`Value`]. A struct without fields has
+/// no parameter. `#[builtin(..)]` has these parts:
+///
+/// - `name = ".."` is the name of the type, which the printer shows.
+/// - `sealed` and `identity` are [`TypeFlags::SEALED`] and [`TypeFlags::IDENTITY`].
+/// - `omit_constructor` is [`TypeFlags::OMIT_CONSTRUCTOR`]. A struct with a `#[host_written]` or `#[private]` field has it
+///   without being told.
+/// - `constructor = Group::Operation` names an operation of the struct's group, which a program then makes instances with:
+///   the name of the struct calls it. The operation is declared with `builds = Struct`. The struct is
+///   [`TypeFlags::OMIT_CONSTRUCTOR`] too, so no program stores the fields itself. See [`BuiltinStruct::constructor`].
+///   An operation that refuses some arguments must not be [`Traits::DISCARD`](crate::Traits::DISCARD).
+/// - `crate = path` names this crate, as for a group. See [`Group`](crate::Group).
+///
+/// # A field
+///
+/// A program names a field by its Rust name with `-` for each `_`, or by the name of `#[field(name = "..")]`.
+///
+/// - A field with no attribute never changes. The compiler takes it for a constant, so it has no setter.
+/// - `#[mutable]`: a program and Rust code assign it.
+/// - `#[host_written]`: only Rust code assigns it. See [`FieldFlags::HOST_WRITTEN`].
+/// - `#[private]`: no program sees it. See [`FieldFlags::PRIVATE`]. It goes with either of the others.
+///
+/// # Generated code
+///
+/// For a struct `Span`:
+///
+/// - `Span::DECLARED`, the [`BuiltinStruct`] with the id, and `Span::kind`, the arena's type object.
+/// - `Span { .. }.make(mc)` makes an instance, and `Span::of(mc, value)` recognises one, or one of a subtype. Both return a
+///   `SpanRef`.
+/// - `SpanRef` has a function for each field that returns it, and `set_field` for each field that Rust code may assign.
+///   `get` returns all the fields as a `Span`, and `instance` and `value` return the instance.
+pub trait Declaration {
+    const NAME: &'static str;
+    const FIELDS: &'static [BuiltinField];
+    const FLAGS: TypeFlags;
+    /// The operation that a program makes instances with. See [`BuiltinStruct::constructor`].
+    const CONSTRUCTOR: Option<Constructor>;
+}
+
+/// The operation that makes the instances of a builtin struct for a program: the number of its group and its index in the
+/// group. `#[builtin(constructor = Group::Operation)]` names it.
+#[derive(Clone, Copy, Debug)]
+pub struct Constructor {
+    group: u16,
+    op: u16,
+}
+
+impl Constructor {
+    /// Returns the operation `op` of the group of `operation`.
+    pub const fn of<G: crate::Group>(operation: &G, op: u16) -> Self {
+        let _ = operation;
+        Constructor { group: G::NUMBER, op }
+    }
+
+    /// Returns the index of the operation in its group.
+    #[inline]
+    pub const fn op(&self) -> u16 {
+        self.op
+    }
+}
+
+/// A builtin struct that a group lists. `#[derive(Group)]` implements it for each struct of `structs(..)`, so a struct is in
+/// one group. The implementation is for the view of the struct, such as `SpanRef<'static>`: an `impl` cannot leave out the
+/// lifetime of the struct, and a struct without fields has none.
+#[diagnostic::on_unimplemented(message = "no group lists the builtin struct of `{Self}`", note = "name the struct in `structs(..)` of the `#[group(..)]` of its group")]
+pub trait Grouped {
+    /// The declaration of the struct, with the number of its group and its position in the group's list.
+    const DECLARED: &'static BuiltinStruct;
+}
+
 /// A field of a [`BuiltinStruct`].
 #[derive(Clone, Copy, Debug)]
 pub struct BuiltinField {
@@ -135,6 +233,8 @@ pub struct BuiltinStruct {
     pub flags: TypeFlags,
     /// The number of the group and the position of the struct in the group's list. It is never zero.
     id: u64,
+    /// The index in the group of the operation that a program makes instances with.
+    constructor: Option<u16>,
 }
 
 impl BuiltinStruct {
@@ -156,7 +256,31 @@ impl BuiltinStruct {
                 position += 1;
             }
         }
-        BuiltinStruct { name, fields, flags, id: ((group as u64 + 1) << 16) | position as u64 }
+        BuiltinStruct { name, fields, flags, id: ((group as u64 + 1) << 16) | position as u64, constructor: None }
+    }
+
+    /// Returns the declaration with the operation that a program makes instances with, if `constructor` names one.
+    ///
+    /// Panics if the operation is of another group, or if the struct is not [`TypeFlags::OMIT_CONSTRUCTOR`]: a program must
+    /// not also store the fields itself, past the operation.
+    pub const fn constructed_by(self, constructor: Option<Constructor>) -> Self {
+        let Some(constructor) = constructor else { return self };
+        if constructor.group != self.group() {
+            panic!("the constructor of a struct is an operation of the struct's group");
+        }
+        if self.flags.bits() & TypeFlags::OMIT_CONSTRUCTOR.bits() == 0 {
+            panic!("a struct with a constructor operation must be OMIT_CONSTRUCTOR");
+        }
+        BuiltinStruct { constructor: Some(constructor.op), ..self }
+    }
+
+    /// Returns the index in the struct's group of the operation that a program makes instances with, or `None`.
+    ///
+    /// A front end binds the name of the struct to this operation. The struct is sealed, and no program copies an instance
+    /// with other fields: both would store the fields past the operation.
+    #[inline]
+    pub const fn constructor(&self) -> Option<u16> {
+        self.constructor
     }
 
     /// Returns the id that the struct's type objects carry. No other struct of a set of groups has it.
@@ -743,90 +867,3 @@ impl<'gc> Structs<'_, 'gc> {
         self.make(self.builtin(declared)?, fields.iter().copied())
     }
 }
-
-/// Declares the struct types of a group of intrinsics, as an enum with one variant for each. See
-/// [Builtin Structs](crate::structs#builtin-structs).
-///
-/// A struct is `Variant = "name" { "field", ... }`. [`TypeFlags`](crate::structs::TypeFlags) follow the name in brackets, and
-/// [`FieldFlags`](crate::structs::FieldFlags) follow a field after a colon. The group names the enum after `structs` in its
-/// [`group!`](crate::group!) declaration.
-///
-/// `of Group` names the group, whose number the ids of the structs hold.
-///
-/// ```ignore
-/// ragwort_vm_core::builtin_structs! {
-///     /// The struct types of the collections group.
-///     pub enum CollectionStruct of Collections {
-///         /// A vector that grows.
-///         Vec = "vec" [SEALED] { "items": MUTABLE | PRIVATE, "count": MUTABLE },
-///     }
-/// }
-///
-/// let made = CollectionStruct::Vec.make(mc, &[items, count])?;
-/// assert!(CollectionStruct::Vec.of(mc, Value::object(mc, made)).is_some());
-/// ```
-#[macro_export]
-macro_rules! builtin_structs {
-    (
-        $(#[$meta:meta])*
-        $vis:vis enum $name:ident of $group:ty {
-            $($(#[$doc:meta])* $variant:ident = $text:literal $([$($flag:ident)|+])? { $($field:literal $(: $($bit:ident)|+)?),* $(,)? }),* $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        #[repr(u16)]
-        $vis enum $name {
-            $($(#[$doc])* $variant),*
-        }
-
-        // A group need not use every struct in every way.
-        #[allow(dead_code)]
-        impl $name {
-            /// The number of the group that declares these structs.
-            pub const GROUP: u16 = <$group as $crate::Group>::NUMBER;
-
-            /// The declarations, in the order of the variants.
-            pub const TABLE: &'static [$crate::structs::BuiltinStruct] = &[$(
-                $crate::structs::BuiltinStruct::new(
-                    Self::GROUP,
-                    $name::$variant as u16,
-                    $text,
-                    &[$($crate::structs::BuiltinField { name: $field, flags: $crate::structs::FieldFlags::from_bits_truncate(0 $($(| $crate::structs::FieldFlags::$bit.bits())+)?) }),*],
-                    $crate::structs::TypeFlags::from_bits_truncate(0 $($(| $crate::structs::TypeFlags::$flag.bits())+)?),
-                )
-            ),*];
-
-            /// Returns the declaration of this struct.
-            #[inline]
-            pub const fn def(self) -> &'static $crate::structs::BuiltinStruct {
-                &Self::TABLE[self as usize]
-            }
-
-            /// Returns the arena's type object of this struct, and makes it on first use.
-            pub fn kind<'gc>(self, mc: &$crate::gc::Mutation<'gc>) -> Result<$crate::gc::Gc<'gc, $crate::objects::StructType>, $crate::Fault> {
-                $crate::structs::Structs(mc).builtin(self.def())
-            }
-
-            /// Returns `value` as an instance of this struct or of a subtype of it, or `None` if it is not one.
-            #[inline]
-            pub fn of<'gc>(self, mc: &$crate::gc::Mutation<'gc>, value: $crate::gc::Value<'gc>) -> Option<$crate::gc::Gc<'gc, $crate::objects::Struct>> {
-                $crate::structs::Structs(mc).builtin_of(value, self.def())
-            }
-
-            /// Returns the fields of `value`, if it is an instance of this struct or of a subtype of it. The declared fields come
-            /// first, in their order.
-            #[inline]
-            pub fn fields<'gc>(self, mc: &$crate::gc::Mutation<'gc>, value: $crate::gc::Value<'gc>) -> Option<$crate::gc::Slots<'gc>> {
-                let made = self.of(mc, value)?;
-                Some($crate::objects::StructFields::items(made, mc))
-            }
-
-            /// Makes an instance of this struct with the values of `fields`, one for each declared field.
-            pub fn make<'gc>(self, mc: &$crate::gc::Mutation<'gc>, fields: &[$crate::gc::Value<'gc>]) -> Result<$crate::gc::Gc<'gc, $crate::objects::Struct>, $crate::Fault> {
-                $crate::structs::Structs(mc).make_builtin(self.def(), fields)
-            }
-        }
-    };
-}
-
