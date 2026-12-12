@@ -18,14 +18,18 @@ env:
 
 jobs:
   check:
-    name: test (${{ matrix.os }}, ${{ matrix.features || 'default features' }})
+    name: test (${{ matrix.os }}, ${{ matrix.label || matrix.features || 'default features' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        features: ["", "--all-features", "--no-default-features"]
+        features: ["", "--no-default-features"]
         include:
+          # Every optional feature but `become`, which needs nightly. A new feature goes here.
+          - os: ubuntu-latest
+            label: all stable features
+            features: --features ragwort-types/pages-16k,ragwort-compiler/verify,ragwort-cli/verify
           - os: ubuntu-24.04-arm
             features: ""
           - os: macos-latest
@@ -35,6 +39,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: cargo clippy --locked --workspace --all-targets ${{ matrix.features }}
       - run: cargo test --locked --workspace ${{ matrix.features }}
+
+  nightly:
+    name: test (ubuntu-latest, nightly, --all-features)
+    runs-on: ubuntu-latest
+    env:
+      # Pinned, so a new nightly cannot fail the build. Moved forward by hand.
+      NIGHTLY: nightly-2026-10-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install $NIGHTLY --profile minimal --component clippy && rustup default $NIGHTLY
+      - run: cargo clippy --locked --workspace --all-targets --all-features
+      - run: cargo test --locked --workspace --all-features
 
   freebsd:
     name: test (freebsd, default features)
