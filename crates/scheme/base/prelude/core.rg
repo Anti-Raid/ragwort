@@ -88,6 +88,7 @@
 (define struct-meta-ref (lambda (v key) (rg/intr struct-meta-ref v key)))
 (define struct-fields (lambda (type) (rg/intr struct-fields type)))
 (define struct-field-mutable? (lambda (type k) (rg/intr struct-field-mutable? type k)))
+(define struct-field-writable? (lambda (type k) (rg/intr struct-field-writable? type k)))
 
 ; `(or/c pred ...)` returns a predicate that is true for a value if one of the predicates is. `(and/c pred ...)` is true if all are,
 ; and `(not/c pred)` if `pred` is not. They are for the predicate of a struct field, such as `[nick (or/c string? none?)]`.

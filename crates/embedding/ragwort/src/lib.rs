@@ -83,6 +83,6 @@ pub mod gc {
 
 pub mod vm {
     pub use ragwort_vm::objects::Task;
-    pub use ragwort_vm::{Argument, Fuel, Group, HostArgs, HostContext, Reply, Standard, StructFact, Traits, builtin_structs, group, intrinsics};
+    pub use ragwort_vm::{Argument, Fuel, Group, HostArgs, HostContext, Reply, Standard, Traits, builtin_structs, group, intrinsics};
     pub use ragwort_vm::{IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns};
 }

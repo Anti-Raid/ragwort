@@ -6,14 +6,14 @@ use ragwort_types::vector::Vector;
 
 use super::{FieldFlags, Structs, TypeFlags};
 use crate::kind::Kind;
-use crate::{Fault, Fuel, Group, Groups, HostContext, StructFact, Traits};
+use crate::{Fault, Group, Groups, HostContext};
 use crate::objects::{StructFields, StructTypeFields};
 
 crate::builtin_structs! {
     /// The structs of a group of the tests.
     enum Shape of Shapes {
-        Point = "point" { "x", "y": MUTABLE },
-        Key = "key" [SEALED] { "secret": PRIVATE },
+        Point = "point" [CONSTRUCTIBLE] { "x", "y": MUTABLE },
+        Key = "key" { "secret": PRIVATE },
     }
 }
 
@@ -35,11 +35,7 @@ mod groups {
         /// The group of [`Shape`].
         pub(super) enum Shapes in "shapes" number 300 structs Shape calls refuse {
             Nothing = value("nothing", 0),
-            IsPoint = builtin_test("point?", Shape::Point),
             MakeKey = value("make-key", 1, DISCARD) builds Shape::Key,
-            PointY = builtin_get("point-y", Shape::Point, "y"),
-            SetPointY = builtin_set("set-point-y!", Shape::Point, "y"),
-            KeySecret = builtin_get("key-secret", Shape::Key, "secret"),
         }
     }
 
@@ -102,7 +98,8 @@ fn an_arena_has_one_type_for_a_builtin_struct() {
         assert!(Symbol::of(point.name(mc)).is_some() && point.name(mc) == Pairs::new(mc).elements(symbols(mc, &["point"])).next().unwrap());
         assert_eq!((point.fields(mc), point.builtin(mc), key.builtin(mc)), (2, Shape::Point.def().id(), Shape::Key.def().id()));
         assert_eq!((structs.field_flags(point, 0), structs.field_flags(point, 1)), (FieldFlags::empty(), FieldFlags::MUTABLE));
-        assert_eq!((structs.type_flags(point), structs.type_flags(key)), (TypeFlags::empty(), TypeFlags::SEALED));
+        // A struct that is not constructible is sealed.
+        assert_eq!((structs.type_flags(point), structs.type_flags(key)), (TypeFlags::CONSTRUCTIBLE, TypeFlags::SEALED));
         assert_eq!(structs.field_named(point, Pairs::new(mc).elements(symbols(mc, &["y"])).next().unwrap(), Value::FALSE), Some(1));
         // No dot site of a program sees a private field.
         assert_eq!(structs.field_named(key, Pairs::new(mc).elements(symbols(mc, &["secret"])).next().unwrap(), Value::FALSE), None);
@@ -164,54 +161,35 @@ fn a_builtin_struct_is_recognised_by_its_id() {
     });
 }
 
-/// `builtin_test` in a group declares the test of a struct and writes its code. The operation tells the compiler which struct it tests, and
-/// `builds` tells it which struct an operation returns.
+/// `builds` in a group tells the compiler which struct an operation returns.
 #[test]
-fn a_group_declares_the_test_of_a_struct() {
-    let test = Shapes::IsPoint.def();
-    assert_eq!((test.name, test.traits), ("point?", Traits::FOLD | Traits::DISCARD | Traits::PREDICATE));
-    assert!(matches!(test.shows, Some(StructFact::Tests(tested)) if tested.id() == Shape::Point.def().id()));
+fn a_group_declares_the_struct_that_an_operation_builds() {
     let maker = Shapes::MakeKey.def();
     assert_eq!(maker.makes, Some(Kind::Struct));
-    assert!(matches!(maker.shows, Some(StructFact::Builds(built)) if built.id() == Shape::Key.def().id()));
-    assert!(Shapes::Nothing.def().shows.is_none());
+    assert!(maker.builds.is_some_and(|built| built.id() == Shape::Key.def().id()));
+    assert!(Shapes::Nothing.def().builds.is_none());
+    assert_eq!((Shape::Point.def().position("x"), Shape::Point.def().position("y")), (0, 1));
     let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
-        let mut fuel = Fuel { run: u64::MAX, rest: 0 };
         let point = Value::object(mc, Shape::Point.make(mc, &[fixnum(1), fixnum(2)]).unwrap());
         let key = Value::object(mc, Shape::Key.make(mc, &[fixnum(1)]).unwrap());
-        assert_eq!(Shapes::IsPoint.run(mc, &[point], &mut fuel), Ok(Value::TRUE));
-        assert_eq!(Shapes::IsPoint.run(mc, &[key], &mut fuel), Ok(Value::FALSE));
-        assert_eq!(Shapes::IsPoint.run(mc, &[fixnum(1)], &mut fuel), Ok(Value::FALSE));
-        assert_eq!(Shapes::IsPoint.run(mc, &[point, point], &mut fuel), Err(Fault::Arity));
-        assert_eq!(Shapes::IsPoint.run(mc, &[], &mut fuel), Err(Fault::Arity));
-        // `builtin_get` and `builtin_set` declare the accessor and the mutator of a field. An accessor also reads a private field.
-        assert!(matches!(Shapes::PointY.def().shows, Some(StructFact::Reads(read, 1)) if read.id() == Shape::Point.def().id()));
-        assert!(matches!(Shapes::SetPointY.def().shows, Some(StructFact::Writes(written, 1)) if written.id() == Shape::Point.def().id()));
-        assert!(!Shapes::PointY.def().traits.contains(Traits::DISCARD));
-        assert_eq!(Shapes::PointY.run(mc, &[point], &mut fuel), Ok(fixnum(2)));
-        assert_eq!(Shapes::SetPointY.run(mc, &[point, fixnum(9)], &mut fuel), Ok(Value::VOID));
-        assert_eq!(Shapes::PointY.run(mc, &[point], &mut fuel), Ok(fixnum(9)));
-        assert_eq!(Shapes::KeySecret.run(mc, &[key], &mut fuel), Ok(fixnum(1)));
-        assert_eq!(Shapes::PointY.run(mc, &[key], &mut fuel), Err(Fault::WrongType));
-        assert_eq!(Shapes::SetPointY.run(mc, &[fixnum(1), fixnum(9)], &mut fuel), Err(Fault::WrongType));
-        assert_eq!(Shapes::PointY.run(mc, &[point, point], &mut fuel), Err(Fault::Arity));
-        assert_eq!(Shapes::SetPointY.run(mc, &[point], &mut fuel), Err(Fault::Arity));
-        assert_eq!((Shape::Point.def().position("x"), Shape::Point.def().written_position("y")), (0, 1));
         // The fields of an instance, for the code of an operation.
         let fields = Shape::Point.fields(mc, point).unwrap();
         fields.set(mc, 1, fixnum(7));
         assert_eq!((fields.get(0), fields.get(1)), (fixnum(1), fixnum(7)));
-        assert!(Shape::Point.fields(mc, key).is_none());
+        assert!(Shape::Point.fields(mc, key).is_none() && Shape::Point.fields(mc, fixnum(1)).is_none());
+        assert_eq!(Shape::Key.fields(mc, key).unwrap().get(0), fixnum(1));
     });
 }
 
 crate::builtin_structs! {
-    /// Structs that no arena makes: a field with a predicate, and a field that only the host writes but that is not mutable.
+    /// `Written` is a struct with a field that only the host writes. No arena makes the others: a field with a predicate, a
+    /// field that only the host writes but that is not mutable, and a private field in a struct that programs make.
     enum Refused of Others {
         Checked = "checked" { "x": CHECKED },
         Constant = "constant" { "x": HOST_WRITTEN },
         Written = "written" { "x": MUTABLE | HOST_WRITTEN },
+        Hidden = "hidden" [CONSTRUCTIBLE] { "x": PRIVATE },
     }
 }
 
@@ -222,6 +200,8 @@ fn a_program_cannot_assign_a_host_written_field() {
     arena.mutate(|mc| {
         assert_eq!(Refused::Checked.kind(mc).err(), Some(Fault::Malformed));
         assert_eq!(Refused::Constant.kind(mc).err(), Some(Fault::Malformed));
+        // A program that makes instances would store the private field.
+        assert_eq!(Refused::Hidden.kind(mc).err(), Some(Fault::Malformed));
         let written = Refused::Written.kind(mc).unwrap();
         let structs = Structs(mc);
         assert!(structs.is_mutable(written, 0) && !structs.is_assignable(written, 0));

@@ -80,7 +80,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
         let field = match (intrinsic, args.len()) {
             (CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField, 2) => Use::Read(self.field_index(args[1]).filter(|&position| position < made_as.fields(mc) as usize)?),
             (CoreIntrinsic::StructRef, 3) => Use::Read(self.typed_field(mc, made_as, args[1], args[2])?),
-            (CoreIntrinsic::StructSet, 4) => Use::Write(self.typed_field(mc, made_as, args[1], args[2]).filter(|&position| Structs(mc).is_mutable(made_as, position))?, args[3]),
+            (CoreIntrinsic::StructSet, 4) => Use::Write(self.typed_field(mc, made_as, args[1], args[2]).filter(|&position| Structs(mc).is_assignable(made_as, position))?, args[3]),
             _ => return None,
         };
         Some((var, field))

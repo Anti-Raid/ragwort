@@ -2450,6 +2450,9 @@ impl<'gc> Mutation<'gc> {
 
     /// Returns the value that holds the arena's builtin struct types, or `()` before the first one is made. The VM keeps one
     /// type object for each builtin struct there.
+    ///
+    /// It is a vector that holds an id as a fixnum and then the object with that id, for each object. An image saves such an
+    /// object as its id. See [`image`].
     pub fn builtin_structs(&self) -> Value<'gc> {
         let roots = &self.heap.m.roots;
         Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 1].get())

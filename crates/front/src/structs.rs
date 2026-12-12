@@ -31,7 +31,7 @@ use ragwort_types::pair::Pairs;
 use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::SyntaxSpan;
-use ragwort_vm_core::structs::{FieldFlags, Structs, TypeFlags};
+use ragwort_vm_core::structs::{BuiltinStruct, FieldFlags, Structs, TypeFlags};
 use ragwort_vm_core::objects::Module;
 use ragwort_vm_core::{Fault, CoreIntrinsic};
 
@@ -293,6 +293,8 @@ pub struct Planned<'gc> {
     kind: Value<'gc>,
     fields: Vec<Field>,
     sealed: bool,
+    /// Whether the type's name is valid only in a `match` pattern. See [`StructDef::match_only`].
+    match_only: bool,
     /// The instance of a variant without fields.
     unit: Option<Value<'gc>>,
     /// The code that names the predicate of each inherited field of another module's type that has one, by the field's index.
@@ -326,7 +328,7 @@ impl<'gc> Planned<'gc> {
         for (index, code) in self.inherited {
             builder.set_inherited_check(own, index, code);
         }
-        Part::new(builder, self.kind, self.fields, self.sealed, own, members)
+        Part::new(builder, self.kind, self.fields, self.sealed, self.match_only, own, members)
     }
 }
 
@@ -406,7 +408,7 @@ impl<'gc> Enum<'gc> {
         }
         let (base, kinds) = Structs(mc).make_enum_with(self.name.0, &listed, self.fold).map_err(module_error)?;
         let own = vec![(Named::Own, Member::Type), (Named::Derived(format!("{name}?")), Member::Is)];
-        let mut parts = vec![Planned { kind: Value::object(mc, base), fields: Vec::new(), sealed: true, unit: None, inherited: Vec::new(), members: own }];
+        let mut parts = vec![Planned { kind: Value::object(mc, base), fields: Vec::new(), sealed: true, match_only: false, unit: None, inherited: Vec::new(), members: own }];
         for ((variant, kind), name) in self.variants.iter().zip(kinds).zip(names) {
             let mut fields = Vec::with_capacity(variant.fields.len());
             for field in &variant.fields {
@@ -426,7 +428,7 @@ impl<'gc> Enum<'gc> {
                 };
                 members.push((Named::Derived(text), member));
             }
-            parts.push(Planned { kind: Value::object(mc, kind), fields, sealed: true, unit, inherited: Vec::new(), members });
+            parts.push(Planned { kind: Value::object(mc, kind), fields, sealed: true, match_only: false, unit, inherited: Vec::new(), members });
         }
         Ok(PlannedEnum { parts })
     }
@@ -475,7 +477,53 @@ impl<'gc> Form<'gc> {
                 members.extend((0..self.constructors.len()).map(|i| (Named::Constructor(i), Member::Make)));
             }
         }
-        Ok(Planned { kind, fields, sealed: self.flags.contains(TypeFlags::SEALED), unit: None, inherited: checks, members })
+        Ok(Planned { kind, fields, sealed: self.flags.contains(TypeFlags::SEALED), match_only: false, unit: None, inherited: checks, members })
+    }
+}
+
+/// The bindings of a builtin struct, which a group of intrinsics declares. See [`ragwort_vm_core::structs`].
+///
+/// A module that declares them sees the struct as it sees one of a `struct` form. The bindings are the ones that a `struct` form
+/// defines, with these differences:
+///
+/// - A private field has no accessor. Only the operations of the group read it.
+/// - A field that only the host writes has no mutator.
+/// - The struct's own name is the constructor only if the struct is [`TypeFlags::CONSTRUCTIBLE`]. Otherwise it is valid only in a
+///   `match` pattern, as the name of a struct that a module provides without its constructor.
+pub struct Builtin<'gc> {
+    /// The struct's name (a symbol).
+    pub name: Value<'gc>,
+    pub declared: &'static BuiltinStruct,
+}
+
+impl<'gc> Builtin<'gc> {
+    /// Plans the declaration: gets the arena's type object of the struct, and lists the bindings to define.
+    pub fn plan(&self, mc: &Mutation<'gc>) -> Result<Planned<'gc>, ModuleError> {
+        let strings = Strings::new(mc);
+        let kind = Structs(mc).builtin(self.declared).map_err(module_error)?;
+        let constructible = self.declared.flags.contains(TypeFlags::CONSTRUCTIBLE);
+        let mut fields = Vec::with_capacity(self.declared.fields.len());
+        for field in self.declared.fields {
+            let mutable = field.flags.contains(FieldFlags::MUTABLE) && !field.flags.contains(FieldFlags::HOST_WRITTEN);
+            fields.push(Field { name: field.name.into(), mutable, private: field.flags.contains(FieldFlags::PRIVATE), checked: false, holder: None });
+        }
+        let name = text(mc, &strings, self.name).ok_or(ModuleError::Struct)?;
+        let mut members = Vec::new();
+        for (text, member) in self::members(&name, &fields, 0).ok_or(ModuleError::OutOfMemory)? {
+            match member {
+                // The name stands for the type in a pattern. It comes first, so that the declaration is known by it.
+                Member::Type if !constructible => {
+                    members.push((Named::Own, Member::Type));
+                    members.push((Named::Derived(text), Member::Type));
+                }
+                Member::Make if !constructible => {}
+                Member::Make => members.push((Named::Own, Member::Make)),
+                Member::Ref(position) | Member::Set(position) if fields[position as usize].private => {}
+                _ => members.push((Named::Derived(text), member)),
+            }
+        }
+        let sealed = Structs(mc).type_flags(kind).contains(TypeFlags::SEALED);
+        Ok(Planned { kind: Value::object(mc, kind), fields, sealed, match_only: !constructible, unit: None, inherited: Vec::new(), members })
     }
 }
 
@@ -498,9 +546,10 @@ impl Part {
     /// - `kind` is the runtime type object.
     /// - `fields` includes inherited fields first.
     /// - `sealed` records whether subtyping is forbidden.
+    /// - `match_only` records whether the type's name is valid only in a pattern.
     /// - `own` is the slot of the binding named after the type.
     /// - `members` contains generated slots, starting with the type.
-    fn new<'gc>(builder: &mut ModuleBuilder<'_, 'gc>, kind: Value<'gc>, fields: Vec<Field>, sealed: bool, own: u32, members: Vec<(u32, Member)>) -> Self {
+    fn new<'gc>(builder: &mut ModuleBuilder<'_, 'gc>, kind: Value<'gc>, fields: Vec<Field>, sealed: bool, match_only: bool, own: u32, members: Vec<(u32, Member)>) -> Self {
         let holder = members[0].0;
         let count = u32::try_from(fields.len()).expect("a type's fields are counted");
         for &(slot, member) in &members {
@@ -508,7 +557,7 @@ impl Part {
                 builder.struct_procedure(slot, inline, kind);
             }
         }
-        builder.define_struct(own, StructDef { kind: holder, fields: fields.into(), sealed, match_only: false }, kind, members.clone());
+        builder.define_struct(own, StructDef { kind: holder, fields: fields.into(), sealed, match_only }, kind, members.clone());
         Self { constructor: own, members, fields: count }
     }
 }

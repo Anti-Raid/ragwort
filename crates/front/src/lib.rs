@@ -104,10 +104,10 @@ impl Prim {
         }
     }
 
-    /// Returns what the primitive tells the compiler about a builtin struct, if it is an operation of a group that does.
-    pub fn struct_fact(self) -> Option<ragwort_vm_core::StructFact> {
+    /// Returns the builtin struct that the primitive returns instances of, if it is an operation of a group that says so.
+    pub fn builds(self) -> Option<&'static ragwort_vm_core::structs::BuiltinStruct> {
         match self {
-            Prim::Intrinsic(intrinsic) => intrinsic.def().shows,
+            Prim::Intrinsic(intrinsic) => intrinsic.def().builds,
             Prim::Core(_) | Prim::Request(_) | Prim::Slot(..) => None,
         }
     }
@@ -220,6 +220,19 @@ impl Callable {
             let Some(op) = table.find(name) else { continue };
             let Some(group) = self.groups.number(table.name) else { return Err(table.name) };
             return Ok(self.groups.op(group, op));
+        }
+        Ok(None)
+    }
+
+    /// Looks up the builtin struct `name` in the groups that [`Callable::find`] searches.
+    /// Returns `Err(group_name)` if the group that declares it is not installed in `self.groups`.
+    pub fn builtin_struct(self, name: &str) -> Result<Option<&'static ragwort_vm_core::structs::BuiltinStruct>, &'static str> {
+        for table in self.visible.iter().chain(ragwort_intrinsics::TABLES) {
+            let Some(declared) = table.structs.iter().find(|declared| declared.name == name) else { continue };
+            if self.groups.number(table.name).is_none() {
+                return Err(table.name);
+            }
+            return Ok(Some(declared));
         }
         Ok(None)
     }

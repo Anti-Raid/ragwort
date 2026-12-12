@@ -62,6 +62,9 @@ pub enum Form {
     QuoteSyntax,
     Struct,
     Enum,
+    /// `(rg/builtin-struct name)`: defines the bindings of a builtin struct of the module's intrinsic groups. See
+    /// [`Expander::declare_builtin_struct`].
+    BuiltinStruct,
     /// `(struct-ref s type k)`: reads field `k` of `s`, an instance of `type`. Only the expander
     /// generates this form, for `match` and `struct-copy`. See [`Expander::internal`].
     StructRef,
@@ -134,7 +137,8 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 66] = [
+const KEYWORDS: [(&str, Keyword); 67] = [
+    ("rg/builtin-struct", Keyword::Form(Form::BuiltinStruct)),
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -244,6 +248,7 @@ enum Head {
     Provide(Stx),
     Begin(Vec<Stx>),
     Struct(Stx),
+    BuiltinStruct(Stx),
     Enum(Stx),
     Expr(Stx),
 }
@@ -441,6 +446,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     let (declared, predicates) = self.declare_struct(parts, form, index)?;
                     out.push(Top(TopForm::Struct(declared, predicates, meta)));
                 }
+                Head::BuiltinStruct(form) => {
+                    let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
+                    let declared = self.declare_builtin_struct(form, index)?;
+                    out.push(Top(TopForm::Struct(declared, Vec::new(), None)));
+                }
                 Head::Enum(form) => {
                     let mut checks = self.enum_predicates(form)?;
                     for check in &mut checks {
@@ -495,7 +505,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
                 Head::Begin(forms) | Head::BeginForSyntax(forms) => queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => items.push((None, expr, expr)),
-                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::BuiltinStruct(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
             }
         }
         for (variable, expr, form) in items {
@@ -757,6 +767,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Keyword(Keyword::Form(Form::Provide)) => return Ok(Head::Provide(form)),
                 Binding::Keyword(Keyword::Form(Form::Begin)) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
                 Binding::Keyword(Keyword::Form(Form::Struct)) => return Ok(Head::Struct(form)),
+                Binding::Keyword(Keyword::Form(Form::BuiltinStruct)) => return Ok(Head::BuiltinStruct(form)),
                 Binding::Keyword(Keyword::Form(Form::Enum)) => return Ok(Head::Enum(form)),
                 Binding::Core(CoreForm::Define) => return Ok(Head::Define(form)),
                 Binding::Core(CoreForm::DefineSyntax) => return Ok(Head::DefineSyntax(form)),
@@ -890,7 +901,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let lambda = self.introduce("lambda", stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)
             }
-            (Form::Define | Form::Require | Form::Provide | Form::Struct | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
+            (Form::Define | Form::Require | Form::Provide | Form::Struct | Form::BuiltinStruct | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
             (Form::Set, &[target, value]) if self.is_dot(target)? => {
                 let (object, names) = ragwort_expander::forms::dot_parts(self, target)?;
@@ -1182,7 +1193,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         this.scan(scan)
                     });
                 }
-                Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::Enum(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::BuiltinStruct(form) | Head::Enum(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::BeginForSyntax(_) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::Begin(forms) => scan.queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => scan.items.push(Item::Expr(expr)),

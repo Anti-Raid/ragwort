@@ -212,22 +212,6 @@ pub enum IntrinsicFn {
     Reply(ReplyFn),
 }
 
-/// What an operation tells the compiler about a [`BuiltinStruct`]. The compiler trusts it, as it trusts the [`Traits`].
-#[derive(Clone, Copy, Debug)]
-pub enum StructFact {
-    /// The operation is a test of one value. It returns `#t` for an instance of the struct or of a subtype, and `#f` for any
-    /// other value. `builtin_test` in [`group!`](crate::group!) declares such an operation and writes its code.
-    Tests(&'static BuiltinStruct),
-    /// Every value that the operation returns is an instance of the struct itself, and not of a subtype.
-    Builds(&'static BuiltinStruct),
-    /// The operation takes one value and returns its field at this position. It faults unless the value is an instance of
-    /// the struct or of a subtype. `builtin_get` in [`group!`](crate::group!) declares such an operation and writes its code.
-    Reads(&'static BuiltinStruct, u16),
-    /// The operation takes a value and what to store in its field at this position. It faults unless the value is an
-    /// instance of the struct or of a subtype. `builtin_set` in [`group!`](crate::group!) declares such an operation and writes its code.
-    Writes(&'static BuiltinStruct, u16),
-}
-
 /// Metadata and entry points for one operation in an [`IntrinsicTable`].
 #[derive(Clone, Copy, Debug)]
 pub struct IntrinsicOp {
@@ -240,21 +224,22 @@ pub struct IntrinsicOp {
     pub rule: Option<Rule>,
     /// The kind of every value it returns, for an operation that makes a new object.
     pub makes: Option<Kind>,
-    /// What the operation tells the compiler about a builtin struct.
-    pub shows: Option<StructFact>,
+    /// The builtin struct that every returned value is an instance of. The instance is of the struct itself, and not of a
+    /// subtype. The compiler trusts it, as it trusts the [`Traits`].
+    pub builds: Option<&'static BuiltinStruct>,
 }
 
 impl IntrinsicOp {
     /// Returns an operation that returns a value. `run` runs it, and checks the number of arguments against `arity`.
     #[inline]
     pub const fn value(name: &'static str, arity: i64, traits: Traits, run: ValueFns) -> Self {
-        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Value(run), rule: None, makes: None, shows: None }
+        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Value(run), rule: None, makes: None, builds: None }
     }
 
     /// Returns an operation that returns a [`Reply`]. `run` runs it, and checks the number of arguments against `arity`.
     #[inline]
     pub const fn reply(name: &'static str, arity: i64, traits: Traits, run: ReplyFn) -> Self {
-        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Reply(run), rule: None, makes: None, shows: None }
+        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Reply(run), rule: None, makes: None, builds: None }
     }
 
     /// Returns the operation with the rule `rule`.
@@ -267,24 +252,9 @@ impl IntrinsicOp {
         IntrinsicOp { makes: Some(kind), ..self }
     }
 
-    /// Returns the operation as the test of the builtin struct `tested`. See [`StructFact::Tests`].
-    pub const fn testing(self, tested: &'static BuiltinStruct) -> Self {
-        IntrinsicOp { shows: Some(StructFact::Tests(tested)), ..self }
-    }
-
-    /// Returns the operation as the read of field `field` of the builtin struct `read`. See [`StructFact::Reads`].
-    pub const fn reading(self, read: &'static BuiltinStruct, field: u16) -> Self {
-        IntrinsicOp { shows: Some(StructFact::Reads(read, field)), ..self }
-    }
-
-    /// Returns the operation as the write of field `field` of the builtin struct `written`. See [`StructFact::Writes`].
-    pub const fn writing(self, written: &'static BuiltinStruct, field: u16) -> Self {
-        IntrinsicOp { shows: Some(StructFact::Writes(written, field)), ..self }
-    }
-
-    /// Returns the operation as one that returns instances of the builtin struct `built`. See [`StructFact::Builds`].
+    /// Returns the operation as one that returns instances of the builtin struct `built`. See [`IntrinsicOp::builds`].
     pub const fn building(self, built: &'static BuiltinStruct) -> Self {
-        IntrinsicOp { makes: Some(Kind::Struct), shows: Some(StructFact::Builds(built)), ..self }
+        IntrinsicOp { makes: Some(Kind::Struct), builds: Some(built), ..self }
     }
 
     /// Returns whether the operation takes `count` arguments.
@@ -718,15 +688,7 @@ macro_rules! intrinsics {
 /// [`IntrinsicOp::value`] / [`IntrinsicOp::reply`] and [`Traits`] flags), with optional `rule f`
 /// attaching a [`Rule`].
 ///
-/// These forms tell the compiler about the group's structs. See [`StructFact`]. The macro writes the code of the first three,
-/// so no dispatcher runs them.
-///
-/// - `Variant = builtin_test(name, Structs::Struct)` declares the test of a struct.
-/// - `Variant = builtin_get(name, Structs::Struct, "field")` declares the accessor of a field. It also reads a private field.
-/// - `Variant = builtin_set(name, Structs::Struct, "field")` declares the mutator of a field, which must be `MUTABLE`.
-/// - `builds Structs::Struct` after an operation says that it returns instances of the struct.
-///
-/// A field that the struct does not declare is an error when the group is compiled.
+/// `builds Structs::Struct` after an operation says that it returns instances of the struct. See [`IntrinsicOp::builds`].
 ///
 /// Generates per-operation monomorphized wrapper functions in the static table so LLVM can
 /// constant-fold the enum dispatch.
@@ -763,7 +725,7 @@ macro_rules! group {
     };
     (
         @define [$($meta:tt)*] $vis:vis $name:ident $group:literal $number:literal [$($structs:ident)?] [$($call:path)?] [$($reply:path)?] {
-            $($(#[$doc:meta])* $variant:ident = $kind:ident($text:literal, $arity:expr $(, $($flag:ident)|+)? $(, $field:literal)?) $(makes $made:ident)? $(builds $built:ident :: $built_as:ident)? $(rule $rule:path)?),* $(,)?
+            $($(#[$doc:meta])* $variant:ident = $kind:ident($text:literal, $arity:expr $(, $($flag:ident)|+)?) $(makes $made:ident)? $(builds $built:ident :: $built_as:ident)? $(rule $rule:path)?),* $(,)?
         }
     ) => {
         $($meta)*
@@ -884,135 +846,6 @@ macro_rules! group {
             )?
 
             $(
-                /// Slice-argument wrapper for the test of the struct at `AT` in the group's list. See [`StructFact::Tests`](crate::intrinsics::StructFact::Tests).
-                #[allow(dead_code)]
-                fn test_slice<'gc, const AT: u16>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    fuel: &mut $crate::Fuel,
-                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    args: &[$crate::gc::Value<'gc>],
-                ) -> $crate::gc::Value<'gc> {
-                    match *args {
-                        [first] => $name::test_one::<AT>(mc, fuel, task, fault, first),
-                        _ => $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity),
-                    }
-                }
-
-                /// 1-argument wrapper for the test of the struct at `AT`.
-                #[allow(dead_code)]
-                fn test_one<'gc, const AT: u16>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    _: &mut $crate::Fuel,
-                    _: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    first: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    let Some(declared) = $structs::TABLE.get(AT as usize) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
-                    $crate::gc::Value::boolean($crate::structs::Structs(mc).builtin_of(first, declared).is_some())
-                }
-
-                /// Slice-argument wrapper for the read of field `FIELD` of the struct at `AT`. See [`StructFact::Reads`](crate::intrinsics::StructFact::Reads).
-                #[allow(dead_code)]
-                fn get_slice<'gc, const AT: u16, const FIELD: u16>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    fuel: &mut $crate::Fuel,
-                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    args: &[$crate::gc::Value<'gc>],
-                ) -> $crate::gc::Value<'gc> {
-                    match *args {
-                        [first] => $name::get_one::<AT, FIELD>(mc, fuel, task, fault, first),
-                        _ => $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity),
-                    }
-                }
-
-                /// 1-argument wrapper for the read of field `FIELD` of the struct at `AT`.
-                #[allow(dead_code)]
-                fn get_one<'gc, const AT: u16, const FIELD: u16>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    _: &mut $crate::Fuel,
-                    _: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    first: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    let Some(declared) = $structs::TABLE.get(AT as usize) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
-                    $crate::intrinsics::ValueFns::returned($crate::structs::Structs(mc).builtin_field(first, declared, FIELD as usize), fault)
-                }
-
-                /// Slice-argument wrapper for the write of field `FIELD` of the struct at `AT`. See [`StructFact::Writes`](crate::intrinsics::StructFact::Writes).
-                #[allow(dead_code)]
-                fn set_slice<'gc, const AT: u16, const FIELD: u16>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    fuel: &mut $crate::Fuel,
-                    task: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    args: &[$crate::gc::Value<'gc>],
-                ) -> $crate::gc::Value<'gc> {
-                    match *args {
-                        [first, second] => $name::set_two::<AT, FIELD>(mc, fuel, task, fault, first, second),
-                        _ => $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity),
-                    }
-                }
-
-                /// 2-argument wrapper for the write of field `FIELD` of the struct at `AT`.
-                #[allow(dead_code)]
-                fn set_two<'gc, const AT: u16, const FIELD: u16>(
-                    mc: &$crate::gc::Mutation<'gc>,
-                    _: &mut $crate::Fuel,
-                    _: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    first: $crate::gc::Value<'gc>,
-                    second: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    let Some(declared) = $structs::TABLE.get(AT as usize) else { return $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Malformed) };
-                    match $crate::structs::Structs(mc).set_builtin_field(first, declared, FIELD as usize, second) {
-                        Ok(()) => $crate::gc::Value::VOID,
-                        Err(refused) => $crate::intrinsics::ValueFns::failed(fault, refused),
-                    }
-                }
-
-                /// 1-argument wrapper for a generated operation that takes two arguments.
-                #[allow(dead_code)]
-                fn refuse_one<'gc>(
-                    _: &$crate::gc::Mutation<'gc>,
-                    _: &mut $crate::Fuel,
-                    _: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    _: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity)
-                }
-
-                /// 2-argument wrapper for a generated operation that takes one argument.
-                #[allow(dead_code)]
-                fn refuse_two<'gc>(
-                    _: &$crate::gc::Mutation<'gc>,
-                    _: &mut $crate::Fuel,
-                    _: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    _: $crate::gc::Value<'gc>,
-                    _: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity)
-                }
-
-                /// 3-argument wrapper for a generated operation, which takes fewer arguments.
-                #[allow(dead_code)]
-                fn refuse_three<'gc>(
-                    _: &$crate::gc::Mutation<'gc>,
-                    _: &mut $crate::Fuel,
-                    _: Option<$crate::gc::Gc<'gc, $crate::objects::Task>>,
-                    fault: &mut $crate::Fault,
-                    _: $crate::gc::Value<'gc>,
-                    _: $crate::gc::Value<'gc>,
-                    _: $crate::gc::Value<'gc>,
-                ) -> $crate::gc::Value<'gc> {
-                    $crate::intrinsics::ValueFns::failed(fault, $crate::Fault::Arity)
-                }
-            )?
-
-            $(
                 /// Wrapper for reply operation `OP` with encoded arity `ARITY`.
                 fn reply_op<'s, 'gc, const OP: u16, const ARITY: i64>(cx: &mut $crate::HostContext<'s, 'gc>, args: $crate::HostArgs<'s, 'gc>) -> Result<$crate::Reply<'gc>, $crate::Fault> {
                     let Some(op) = $name::of(OP) else { return Err($crate::Fault::Malformed) };
@@ -1031,7 +864,7 @@ macro_rules! group {
             const TABLE: &'static $crate::IntrinsicTable = {
                 static TABLE: $crate::IntrinsicTable = $crate::IntrinsicTable {
                     name: $group,
-                    ops: &[$($crate::group!(@op $name, $variant, $kind, $text, $arity, [$($($flag)|+)?] $(, field $field)? $(, $rule)?)$(.with_kind($crate::kind::Kind::$made))?$(.building($built::$built_as.def()))?),*],
+                    ops: &[$($crate::group!(@op $name, $variant, $kind, $text, $arity, [$($($flag)|+)?] $(, $rule)?)$(.with_kind($crate::kind::Kind::$made))?$(.building($built::$built_as.def()))?),*],
                     structs: $crate::group!(@structs $($structs)?),
                 };
                 &TABLE
@@ -1051,31 +884,6 @@ macro_rules! group {
             two: $name::call_two::<{ $name::$variant as u16 }, { $arity }>,
             three: $name::call_three::<{ $name::$variant as u16 }, { $arity }>,
         })
-    };
-    (@op $name:ident, $variant:ident, builtin_test, $text:literal, $tested:expr, []) => {
-        $crate::IntrinsicOp::value($text, 1, $crate::Traits::from_bits_truncate($crate::Traits::FOLD.bits() | $crate::Traits::DISCARD.bits() | $crate::Traits::PREDICATE.bits()), $crate::ValueFns {
-            slice: $name::test_slice::<{ $tested as u16 }>,
-            one: $name::test_one::<{ $tested as u16 }>,
-            two: $name::refuse_two,
-            three: $name::refuse_three,
-        }).testing($tested.def())
-    };
-    // Not `DISCARD`: the compiler learns from a read that returned that its argument is an instance.
-    (@op $name:ident, $variant:ident, builtin_get, $text:literal, $read:expr, [], field $field:literal) => {
-        $crate::IntrinsicOp::value($text, 1, $crate::Traits::REORDER, $crate::ValueFns {
-            slice: $name::get_slice::<{ $read as u16 }, { $read.def().position($field) }>,
-            one: $name::get_one::<{ $read as u16 }, { $read.def().position($field) }>,
-            two: $name::refuse_two,
-            three: $name::refuse_three,
-        }).reading($read.def(), $read.def().position($field))
-    };
-    (@op $name:ident, $variant:ident, builtin_set, $text:literal, $written:expr, [], field $field:literal) => {
-        $crate::IntrinsicOp::value($text, 2, $crate::Traits::empty(), $crate::ValueFns {
-            slice: $name::set_slice::<{ $written as u16 }, { $written.def().written_position($field) }>,
-            one: $name::refuse_one,
-            two: $name::set_two::<{ $written as u16 }, { $written.def().written_position($field) }>,
-            three: $name::refuse_three,
-        }).writing($written.def(), $written.def().written_position($field))
     };
     (@op $name:ident, $variant:ident, reply, $text:literal, $arity:expr, [$($flag:ident)|*]) => {
         $crate::IntrinsicOp::reply($text, $arity, $crate::Traits::from_bits_truncate(0 $(| $crate::Traits::$flag.bits())*), $name::reply_op::<{ $name::$variant as u16 }, { $arity }>)

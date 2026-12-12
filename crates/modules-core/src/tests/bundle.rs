@@ -10,21 +10,20 @@ use crate::{Error, load};
 ragwort_vm::group! {
     /// A group with one operation: `twice` doubles a fixnum.
     ///
-    /// It also has a struct. `make-span` makes a span, `span?` is its test, and `span-widen!` adds one to its `high`.
-    #[allow(clippy::enum_variant_names)]
+    /// It also has structs. `make-span` makes a span, and `span-widen!` adds one to its `high`.
     enum Twice in "twice" number 263 structs Spans calls twice {
         Twice = value("twice", 1),
         MakeSpan = value("make-span", 2, DISCARD) builds Spans::Span,
-        IsSpan = builtin_test("span?", Spans::Span),
         Widen = value("span-widen!", 1),
-        SpanLow = builtin_get("span-low", Spans::Span, "low"),
     }
 }
 
 ragwort_vm::builtin_structs! {
-    /// The struct of [`Twice`]. Only `span-widen!` writes `high`.
+    /// The struct of [`Twice`]. Only `span-widen!` writes `high`, and no program sees `secret`.
     enum Spans of Twice {
-        Span = "span" [SEALED] { "low", "high": MUTABLE | HOST_WRITTEN },
+        Span = "span" [SEALED] { "low", "high": MUTABLE | HOST_WRITTEN, "secret": PRIVATE },
+        /// A struct that a program makes instances and subtypes of.
+        Size = "size" [CONSTRUCTIBLE] { "w", "h": MUTABLE },
     }
 }
 
@@ -35,15 +34,13 @@ fn twice<'gc>(op: Twice, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>
             let number = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
             Value::fixnum(number * 2).ok_or(Fault::OutOfRange)
         }
-        Twice::MakeSpan => Ok(Value::object(mc, Spans::Span.make(mc, &[args.get(0), args.get(1)])?)),
+        Twice::MakeSpan => Ok(Value::object(mc, Spans::Span.make(mc, &[args.get(0), args.get(1), Value::fixnum(99).ok_or(Fault::OutOfRange)?])?)),
         Twice::Widen => {
             let fields = Spans::Span.fields(mc, args.get(0)).ok_or(Fault::WrongType)?;
             let high = fields.get(1).as_fixnum().ok_or(Fault::WrongType)?;
             fields.set(mc, 1, Value::fixnum(high + 1).ok_or(Fault::OutOfRange)?);
             Ok(Value::VOID)
         }
-        // The macro writes the code of a test and of an accessor.
-        Twice::IsSpan | Twice::SpanLow => Err(Fault::Malformed),
     }
 }
 
@@ -126,20 +123,22 @@ static ORIGIN: PrebuiltModule = PrebuiltModule {
     requires: &[&POINTS, scheme::module("scheme/table")],
 };
 
-/// A library over the struct of [`Twice`]. `unit` is an instance that the library's image holds.
+/// A library over the structs of [`Twice`]. It declares their bindings, as a `struct` form declares the bindings of its struct.
+/// `unit` and `origin` are instances that the library's image holds.
 static SPAN: PrebuiltModule = PrebuiltModule {
     name: "lib/span",
     implicit: &[],
     files: &[ModuleFile::scheme(
         "span.rg",
         "(require scheme/number)
-         (provide span span? widen! span-width span-low unit)
-         (define (span-low s) (rg/intr span-low s))
-         (define (span low high) (rg/intr make-span low high))
-         (define (span? x) (rg/intr span? x))
+         (provide (struct-out span) (struct-out size) make-span widen! span-width unit origin)
+         (rg/builtin-struct span)
+         (rg/builtin-struct size)
+         (define (make-span low high) (rg/intr make-span low high))
          (define (widen! s) (rg/intr span-widen! s))
          (define (span-width s) (if (span? s) (- s.high s.low) #f))
-         (define unit (span 0 1))",
+         (define unit (make-span 0 1))
+         (define origin (size 0 0))",
     )],
     intrinsics: &[Twice::TABLE],
     printer: Some(&ragwort_printer_scheme::PRINTER),
@@ -147,44 +146,133 @@ static SPAN: PrebuiltModule = PrebuiltModule {
 };
 
 /// The operations of a group accept the instances of its struct that an arena makes, and the ones that a library's image holds.
+/// Both have the arena's one type object: an image holds the type as its id.
 /// A program reads the fields, and cannot assign the one that only the group writes.
 #[test]
 fn a_library_uses_the_struct_of_its_group() {
     let libraries = build(&[&SPAN, scheme::module("scheme/error"), scheme::module("scheme/core"), scheme::module("scheme/list")]).unwrap();
     let text = "(require lib/span scheme/error scheme/core scheme/list)
-                (define made (span 2 5))
+                (define made (make-span 2 5))
                 (widen! made)
                 (widen! unit)
                 (list (span? made) (span? unit) (span? 5) (span-width made) (span-width unit) (span-width 5) made.high unit.low
                       (guard (e (#t (error-object-kind e))) (set! made.high 9))
                       (guard (e (#t (error-object-kind e))) (widen! (list 1 2)))
                       (rg/intr struct? made) (span-low made) (map span-low (list made unit))
-                      (guard (e (#t (error-object-kind e))) (span-low 5)))";
+                      (guard (e (#t (error-object-kind e))) (span-low 5))
+                      (rg/intr eq? (rg/intr struct-type made) (rg/intr struct-type unit)))";
     let mut arena = started(&libraries);
-    assert_eq!(program(&mut arena, &libraries, text).unwrap(), "(#t #t #f 4 2 #f 6 0 immutable wrong-type #t 2 (2 0) wrong-type)");
-    // The arena has one type object for the spans it makes. The library's own instance came with the image.
-    arena.mutate(|mc| assert_eq!(ragwort_types::vector::Vector::of(mc.builtin_structs()).unwrap().items(mc).len(), 2));
+    assert_eq!(program(&mut arena, &libraries, text).unwrap(), "(#t #t #f 4 2 #f 6 0 immutable wrong-type #t 2 (2 0) wrong-type #t)");
+    // The arena has one type object for each struct. The load of the library made them, before the program made a span.
+    arena.mutate(|mc| assert_eq!(ragwort_types::vector::Vector::of(mc.builtin_structs()).unwrap().items(mc).len(), 4));
     // An image is for the structs it was compiled with: compiled code holds the positions of the fields.
     let stamp = ragwort_front::image::stamp_for("build", Groups::of::<TwiceOnly>());
     assert_eq!(stamp, ragwort_front::image::stamp_for("build", Groups::of::<TwiceOnly>()));
     assert_ne!(stamp, ragwort_front::image::stamp_for("build", Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Wider)>>()));
 }
 
+/// A program uses a builtin struct through its bindings as it uses any struct: accessors, `match`, `struct-copy`, and a subtype
+/// of one that is constructible. It gets no accessor of a private field, no mutator of a field that the host writes, and no
+/// constructor of a struct that is not constructible.
+#[test]
+fn a_builtin_struct_has_the_bindings_of_a_struct() {
+    let libraries = build(&[&SPAN, scheme::module("scheme/error"), scheme::module("scheme/core"), scheme::module("scheme/list"), scheme::module("scheme/number")]).unwrap();
+    let text = "(require lib/span scheme/error scheme/core scheme/list scheme/number)
+                (struct wide size (d))
+                (define s (make-span 2 5))
+                (define z (size 3 4))
+                (define w (wide 1 2 3))
+                (widen! s)
+                (set-size-h! z 9)
+                (define (area v) (match v [(span low high) (- high low)] [(wide w h d) (* w (* h d))] [(size w h) (* w h)] [_ #f]))
+                (list (span? s) (span-low s) (span-high s) (map span-high (list s (make-span 0 1)))
+                      (size? z) (size-w z) (size-h z) (size? w) (wide? w) (wide? z) (wide-d w) (size-h w)
+                      (map area (list s z w origin 5))
+                      (struct-copy size z [w 10]) (struct-fields struct:size) (eq? struct:size (struct-type origin))
+                      (guard (e (#t (error-object-kind e))) (span-low z))
+                      struct:span (eq? struct:span (struct-type s)))";
+    let mut arena = started(&libraries);
+    let seen = "(#t 2 6 (6 1) #t 3 9 #t #t #f 3 2 (4 27 6 0 #f) #(struct:size 10 9) (w h) #t wrong-type #<struct-type:span> #t)";
+    assert_eq!(program(&mut arena, &libraries, text).unwrap(), seen);
+    // The name of a struct that is not constructible is valid only in a pattern.
+    for used in ["(span 1 2)", "span", "(struct-copy span (make-span 1 2) [low 3])"] {
+        let failed = program(&mut arena, &libraries, &format!("(require lib/span) {used}"));
+        assert!(matches!(&failed, Err(Error::Expand(error)) if error.kind == ragwort_scheme::ExpandErrorKind::NoConstructor), "{used}: {failed:?}");
+    }
+    // It is sealed: a subtype's constructor would store its fields.
+    let subtype = program(&mut arena, &libraries, "(require lib/span) (struct wide span (d))");
+    assert!(matches!(&subtype, Err(Error::Expand(error)) if error.kind == ragwort_scheme::ExpandErrorKind::BadSyntax), "{subtype:?}");
+    for name in ["span-secret", "set-span-high!", "set-size-w!"] {
+        let failed = program(&mut arena, &libraries, &format!("(require lib/span) (define (never) {name}) 1"));
+        assert!(matches!(&failed, Err(Error::Expand(error)) if error.kind == ragwort_scheme::ExpandErrorKind::Unbound), "{name}: {failed:?}");
+    }
+}
+
+/// The reflection operations treat an instance of a group's struct as any struct. They leave its private field out.
+#[test]
+fn reflection_sees_the_struct_of_a_group_as_any_struct() {
+    let libraries = build(&[&SPAN, scheme::module("scheme/error"), scheme::module("scheme/core"), scheme::module("scheme/list")]).unwrap();
+    let text = "(require lib/span scheme/error scheme/core scheme/list)
+                (define made (make-span 2 5))
+                (define type (rg/intr struct-type made))
+                (struct cell ((held #:mutable)))
+                (list (rg/intr struct? made) (rg/intr struct-type? type) (rg/intr type-of made)
+                      (rg/intr struct-fields type) (rg/intr struct->list made)
+                      (rg/intr struct-field-mutable? type 0) (rg/intr struct-field-mutable? type 1)
+                      (struct-field-writable? type 0) (struct-field-writable? type 1) (struct-field-writable? struct:cell 0)
+                      (guard (e (#t (error-object-kind e))) (rg/intr struct-field-mutable? type 2))
+                      (rg/intr struct-derived-from? made type) (rg/intr struct-derived-from? unit type) (rg/intr struct-derived-from? 5 type)
+                      (rg/intr struct-meta made)
+                      (equal? made (make-span 2 5)) (equal? made unit) (rg/intr eq? made (make-span 2 5))
+                      (guard (e (#t (error-object-kind e))) made.secret)
+                      made type)";
+    let mut arena = started(&libraries);
+    let seen = "(#t #t struct (low high) (2 5) #f #t #f #f #t out-of-range #t #t #f #f #t #f #f no-field #(struct:span 2 5) #<struct-type:span>)";
+    assert_eq!(program(&mut arena, &libraries, text).unwrap(), seen);
+}
+
+/// An image is checked before the arena gets the types of the builtin structs that it names. An image that is refused leaves
+/// the arena as it was, and fails with the error of the check.
+#[test]
+fn a_refused_image_declares_no_builtin_struct() {
+    use ragwort_front::image::{self, ImageError};
+    use ragwort_types::gc::image::LoadError;
+    use ragwort_types::vector::Vector;
+    let groups = Groups::of::<TwiceOnly>();
+    let saved = Arena::new(1 << 22, 1).mutate(|mc| {
+        let span = Spans::Span.make(mc, &[Value::fixnum(1).unwrap(), Value::fixnum(2).unwrap(), Value::fixnum(3).unwrap()]).unwrap();
+        image::save(mc, "build", groups, &[Value::object(mc, span)]).unwrap()
+    });
+    let mut damaged = saved.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    let arena = Arena::new(1 << 22, 1);
+    arena.mutate(|mc| {
+        // Another build, then damaged bytes, then the groups of another machine.
+        assert!(matches!(image::load(mc, "other", groups, &saved, []), Err(ImageError::Load(LoadError::Stamp))));
+        assert!(matches!(image::load(mc, "build", groups, &damaged, []), Err(ImageError::Load(LoadError::Malformed))));
+        let wider = Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Wider)>>();
+        assert!(matches!(image::load(mc, "build", wider, &saved, []), Err(ImageError::Load(LoadError::Stamp))));
+        assert!(matches!(image::Template::new("other", groups, &saved, []), Err(ImageError::Load(LoadError::Stamp))));
+        assert!(Vector::of(mc.builtin_structs()).is_none());
+        let roots = image::load(mc, "build", groups, &saved, []).unwrap();
+        assert!(Spans::Span.of(mc, roots[0]).is_some());
+        assert_eq!(Vector::of(mc.builtin_structs()).unwrap().items(mc).len(), 2);
+    });
+}
+
 ragwort_vm::group! {
     /// [`Twice`] with one more field in its struct.
-    #[allow(clippy::enum_variant_names)]
     enum Wider in "twice" number 275 structs WiderSpans calls wider {
         Twice = value("twice", 1),
         MakeSpan = value("make-span", 2, DISCARD) builds WiderSpans::Span,
-        IsSpan = builtin_test("span?", WiderSpans::Span),
         Widen = value("span-widen!", 1),
-        SpanLow = builtin_get("span-low", WiderSpans::Span, "low"),
     }
 }
 
 ragwort_vm::builtin_structs! {
     enum WiderSpans of Wider {
-        Span = "span" [SEALED] { "low", "high": MUTABLE | HOST_WRITTEN, "step" },
+        Span = "span" [SEALED] { "low", "high": MUTABLE | HOST_WRITTEN, "secret": PRIVATE, "step" },
     }
 }
 

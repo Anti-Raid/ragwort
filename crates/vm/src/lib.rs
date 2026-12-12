@@ -23,7 +23,7 @@ use ragwort_vm_core::{equal, op};
 pub use ragwort_vm_core::equal::PER_FUEL;
 pub use ragwort_vm_core::equal::Equality;
 
-pub use ragwort_vm_core::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, StructFact, Traits};
+pub use ragwort_vm_core::{OpFns, IntrinsicFn, IntrinsicOp, ReplyFn, ValueFns, IntrinsicRef, IntrinsicTable, Intrinsics, Group, Groups, Operands, Traits};
 pub use ragwort_vm_core::{Argument, Capture, Clause, Clauses, Compare, Context, Control, Described, Expected, Fault, Fuel, GuardRange, Loaded, Op, Procedure};
 pub use ragwort_vm_core::{ExpectedArity, HostArgs, HostContext, CoreIntrinsic, PrinterDef, Reply, Request};
 pub use ragwort_vm_state::report;

@@ -33,6 +33,8 @@
 //! - The hash seed of the arena is not saved. Each arena that loads an image hashes with its own seed, and the loader rebuilds the
 //!   indexes of the loaded tables with it. So the arenas that load one image do not share a seed, and a saved image does not fix one.
 //! - A frozen value is saved by the [`Kind`] that matches its type, in the format that [`Wire`] writes.
+//! - An object that the arena lists by an id is saved as the id, and loaded as the object that the loading arena lists by it.
+//!   The type of a builtin struct is such an object. See [`Mutation::builtin_structs`] and [`Opened::named`].
 //!
 //! # What can't be
 //!
@@ -67,7 +69,7 @@ use crate::string::{Strings, chars};
 use crate::symbol::{Keyword, Symbol, Symbols};
 use crate::wire::{Malformed, Reader, Wire, Writer, mix, shape_of};
 
-const MAGIC: &[u8; 8] = b"ragwort\x02";
+const MAGIC: &[u8; 8] = b"ragwort\x03";
 
 /// The tag of an object's entry in the image's object table. It tells how the object is saved.
 const PLAIN: u8 = 0;
@@ -80,6 +82,9 @@ const STRING: u8 = 4;
 const IMPORT: u8 = 5;
 /// A symbol that is not interned. It is saved as its name, and loaded as a new symbol of that kind.
 const UNIQUE: u8 = 6;
+
+/// An object that the arena lists by an id. It is saved as the id.
+const NAMED: u8 = 7;
 
 /// A kind of frozen value that can be saved.
 #[derive(Clone, Copy)]
@@ -161,6 +166,8 @@ pub enum LoadError {
     Malformed,
     /// Another build wrote the image: its stamp differs.
     Stamp,
+    /// The image refers to an object by an id, and the arena lists no object by that id. See [`Opened::named`].
+    Unnamed,
     /// The arena holds as many [`Template`]s as it can, or the template has too many frozen values.
     TooMany,
     /// The image refers to an object of an image that the arena has not loaded, or that the given [`Exports`] do not hold.
@@ -209,6 +216,23 @@ struct Saver<'k, 'gc> {
     known: &'k Known,
     /// The objects of earlier images that were reached, as image and position.
     imports: Vec<(u32, u32)>,
+    /// Maps the index of each object that the arena lists by an id to the id.
+    named: HashMap<u32, u64>,
+    /// The ids of the listed objects that were reached.
+    named_reached: Vec<u64>,
+}
+
+/// Returns the objects that the arena lists by an id, each with its id. See [`Mutation::builtin_structs`].
+fn listed<'gc>(mc: &Mutation<'gc>) -> Vec<(u64, Value<'gc>)> {
+    let Some(list) = crate::vector::Vector::of(mc.builtin_structs()) else { return Vec::new() };
+    let items = list.items(mc);
+    let mut listed = Vec::with_capacity(items.len() / 2);
+    for entry in 0..items.len() / 2 {
+        if let Some(id) = items.get(2 * entry).as_fixnum() {
+            listed.push((id as u64, items.get(2 * entry + 1)));
+        }
+    }
+    listed
 }
 
 impl<'gc> Saver<'_, 'gc> {
@@ -331,6 +355,10 @@ impl<'gc> Saver<'_, 'gc> {
                 table.u8(STRING);
                 let text: String = chars(&Strings::new(self.mc), string).collect();
                 table.bytes(text.as_bytes());
+            } else if let Some(&id) = self.named.get(&index) {
+                table.u8(NAMED);
+                table.u64(id);
+                self.named_reached.push(id);
             } else if let Some(&(image, place)) = self.known.objects.get(&index) {
                 table.u8(IMPORT);
                 table.u32(image);
@@ -414,7 +442,13 @@ pub struct Saved<'gc> {
 /// A symbol, a keyword or a string is saved as its name or text all the same, and is loaded as the arena's own.
 pub fn save_linked<'gc>(mc: &Mutation<'gc>, stamp: u64, roots: &[Value<'gc>], kinds: &[Kind], known: &Known) -> Result<Saved<'gc>, SaveError> {
     let heap = mc.heap;
-    let mut saver = Saver { mc, heap, kinds, places: HashMap::new(), order: Vec::new(), frozen: HashMap::new(), frozen_out: Writer::new(), known, imports: Vec::new() };
+    let mut named = HashMap::new();
+    for (id, object) in listed(mc) {
+        if object.to_bits() & TAG == OBJECT {
+            named.insert((object.to_bits() >> 32) as u32, id);
+        }
+    }
+    let mut saver = Saver { mc, heap, kinds, places: HashMap::new(), order: Vec::new(), frozen: HashMap::new(), frozen_out: Writer::new(), known, imports: Vec::new(), named, named_reached: Vec::new() };
     let mut rooted = Writer::new();
     rooted.length(roots.len());
     for root in roots {
@@ -425,6 +459,10 @@ pub fn save_linked<'gc>(mc: &Mutation<'gc>, stamp: u64, roots: &[Value<'gc>], ki
     saver.objects(&mut table, &mut words)?;
     let mut body = Writer::new();
     body.u64(heap.m.evacuations.get());
+    body.length(saver.named_reached.len());
+    for &id in &saver.named_reached {
+        body.u64(id);
+    }
     body.length(saver.frozen.len());
     body.bytes(&saver.frozen_out.finish());
     body.length(saver.order.len());
@@ -583,6 +621,8 @@ enum Entry {
     String,
     /// An object of an image that the arena loaded earlier.
     Import,
+    /// An object that the arena lists by an id.
+    Named,
 }
 
 /// The objects of one loaded image that later images refer to. `places` are their positions in the image, in ascending order, and
@@ -601,6 +641,37 @@ pub struct Loaded<'gc> {
     pub exported: Vec<Value<'gc>>,
 }
 
+/// An image that is checked, with its frozen values read. Nothing of an arena has changed yet. [`Opened::load`] rebuilds the objects.
+pub struct Opened<'a> {
+    head: Head,
+    bytes: &'a [u8],
+}
+
+/// Checks that `bytes` is an image that [`save`] wrote with `stamp`, and reads its frozen values. The arguments are as for [`load`].
+///
+/// A caller that must prepare the arena for the image does it between this call and [`Opened::load`]. See [`Opened::named`].
+pub fn open<'a>(stamp: u64, bytes: &'a [u8], kinds: &[Kind], context: &dyn Any) -> Result<Opened<'a>, LoadError> {
+    Ok(Opened { head: Head::read(stamp, bytes, kinds, context)?, bytes })
+}
+
+impl Opened<'_> {
+    /// Returns the ids of the listed objects that the image refers to. The arena must list an object by each id before it
+    /// loads the image. See [`Mutation::builtin_structs`].
+    pub fn named(&self) -> &[u64] {
+        &self.head.named
+    }
+
+    /// Rebuilds the objects of the image in the arena and returns the roots. See [`load`].
+    pub fn load<'gc>(self, mc: &Mutation<'gc>, descs: &[&'static Desc]) -> Result<Vec<Value<'gc>>, LoadError> {
+        let frozen = &mc.heap.m.frozen;
+        let mut words = Vec::with_capacity(self.head.frozen.len());
+        for value in self.head.frozen {
+            words.push(u64::from(frozen.alloc_boxed(&mc.heap.m.budget, false, value.value, value.cost)?) + 1);
+        }
+        Ok(build(mc, self.head.moved, &words, &self.bytes[self.head.rest..], descs, &[], &[])?.roots)
+    }
+}
+
 /// Rebuilds the objects serialized in `bytes`, which [`save`] wrote, and returns the roots that `save` was given.
 ///
 /// - `stamp`: the stamp that `save` was given.
@@ -612,13 +683,7 @@ pub struct Loaded<'gc> {
 /// the same seed. So load into a new arena, or into an arena whose intern table was created by a load
 /// of an image with the same seed.
 pub fn load<'gc>(mc: &Mutation<'gc>, stamp: u64, bytes: &[u8], descs: &[&'static Desc], kinds: &[Kind], context: &dyn Any) -> Result<Vec<Value<'gc>>, LoadError> {
-    let head = Head::read(stamp, bytes, kinds, context)?;
-    let frozen = &mc.heap.m.frozen;
-    let mut words = Vec::with_capacity(head.frozen.len());
-    for value in head.frozen {
-        words.push(u64::from(frozen.alloc_boxed(&mc.heap.m.budget, false, value.value, value.cost)?) + 1);
-    }
-    Ok(build(mc, head.moved, &words, &bytes[head.rest..], descs, &[], &[])?.roots)
+    open(stamp, bytes, kinds, context)?.load(mc, descs)
 }
 
 /// An image that is ready to be loaded into many arenas of one thread.
@@ -628,6 +693,8 @@ pub fn load<'gc>(mc: &Mutation<'gc>, stamp: u64, bytes: &[u8], descs: &[&'static
 /// values in full, so its limit means the same as it does without a template.
 pub struct Template {
     moved: u64,
+    /// The ids of the listed objects that the image refers to.
+    named: Box<[u64]>,
     frozen: Rc<[Shared]>,
     /// The part of the image after the frozen values: the object table, the words of the objects and the roots.
     rest: Box<[u8]>,
@@ -637,7 +704,12 @@ impl Template {
     /// Reads the image in `bytes`, which [`save`] wrote. `stamp`, `kinds` and `context` are as for [`load`].
     pub fn new(stamp: u64, bytes: &[u8], kinds: &[Kind], context: &dyn Any) -> Result<Self, LoadError> {
         let head = Head::read(stamp, bytes, kinds, context)?;
-        Ok(Self { moved: head.moved, rest: bytes[head.rest..].into(), frozen: head.frozen.into() })
+        Ok(Self { moved: head.moved, named: head.named.into(), rest: bytes[head.rest..].into(), frozen: head.frozen.into() })
+    }
+
+    /// Returns the ids of the listed objects that the image refers to. See [`Opened::named`].
+    pub fn named(&self) -> &[u64] {
+        &self.named
     }
 
     /// Rebuilds the image's objects in the arena and returns the roots that the image was saved with. See [`load`].
@@ -670,6 +742,8 @@ impl Template {
 struct Head {
     /// The evacuation count of the arena that saved the image.
     moved: u64,
+    /// The ids of the listed objects that the image refers to.
+    named: Vec<u64>,
     /// The frozen values in the order of their positions, each with the bytes to charge for it.
     frozen: Vec<Shared>,
     /// Where the rest of the image starts in its bytes.
@@ -695,6 +769,7 @@ impl Head {
         }
         let mut body = Reader::new(body_bytes, context);
         let moved = body.u64()?;
+        let named = Self::named(&mut body)?;
         let frozen_count = body.length()?;
         let mut frozen_in = Reader::new(body.bytes()?, context);
         let mut frozen = Vec::with_capacity(frozen_count);
@@ -710,7 +785,21 @@ impl Head {
         if !frozen_in.is_empty() {
             return Err(LoadError::Malformed);
         }
-        Ok(Self { moved, frozen, rest: bytes.len() - body.remaining() })
+        Ok(Self { moved, named, frozen, rest: bytes.len() - body.remaining() })
+    }
+
+    /// Reads the ids of the listed objects that the image refers to.
+    fn named(body: &mut Reader<'_>) -> Result<Vec<u64>, Malformed> {
+        let count = body.length()?;
+        // An id takes eight bytes, so a count that the bytes cannot hold is refused before anything is reserved.
+        if count > body.remaining() / 8 {
+            return Err(Malformed);
+        }
+        let mut named = Vec::with_capacity(count);
+        for _ in 0..count {
+            named.push(body.u64()?);
+        }
+        Ok(named)
     }
 }
 
@@ -737,6 +826,7 @@ fn build<'gc>(mc: &Mutation<'gc>, moved: u64, frozen: &[u64], rest: &[u8], descs
     let strings = Strings::new(mc);
     let mut entries = Vec::with_capacity(count);
     let mut loader = Loader { heap, indices: Vec::with_capacity(count), frozen: frozen.to_vec() };
+    let listed = listed(mc);
     #[inline(always)]
     fn index_of(value: Value<'_>) -> u32 {
         (value.to_bits() >> 32) as u32
@@ -778,6 +868,14 @@ fn build<'gc>(mc: &Mutation<'gc>, moved: u64, frozen: &[u64], rest: &[u8], descs
                 let found = exports.places.binary_search(&place).map_err(|_| LoadError::Unlinked)?;
                 let object = exports.objects.get(mc, found).filter(|object| object.to_bits() & TAG == OBJECT).ok_or(LoadError::Unlinked)?;
                 (Entry::Import, index_of(object))
+            }
+            NAMED => {
+                let id = table.u64()?;
+                let &(_, object) = listed.iter().find(|&&(listed, _)| listed == id).ok_or(LoadError::Unnamed)?;
+                if object.to_bits() & TAG != OBJECT {
+                    return Err(LoadError::Unnamed);
+                }
+                (Entry::Named, index_of(object))
             }
             _ => return Err(LoadError::Malformed),
         };

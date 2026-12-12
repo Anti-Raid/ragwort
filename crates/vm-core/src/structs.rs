@@ -56,7 +56,11 @@
 //!   comparison. No program can make a type with an id, so an operation can trust the layout of what it recognises.
 //! - A subtype of a builtin struct keeps the id. Its instances have the declared fields first, so the operations accept them.
 //! - A field that only the operations write is [`FieldFlags::HOST_WRITTEN`]. A program reads it and cannot assign it.
-//! - An operation can tell the compiler what it knows about a struct, with a [`StructFact`](crate::intrinsics::StructFact).
+//! - Only the operations make instances, unless the struct is [`TypeFlags::CONSTRUCTIBLE`]. A program then gets a constructor
+//!   and can declare subtypes. A struct with a private field cannot be constructible.
+//! - An operation can tell the compiler that it returns instances of a struct. See [`IntrinsicOp::builds`](crate::IntrinsicOp::builds).
+//! - A program names a struct through the bindings that a front end declares for it: the type, the test, and an accessor or
+//!   mutator for each field it may read or assign. They are the bindings of a `struct` form.
 //!
 //! # Enums
 //!
@@ -94,6 +98,9 @@ bitflags::bitflags! {
         const VARIANT = 1 << 2;
         /// Permits compile-time constant folding of constructor calls with constant arguments, sharing a single instance across evaluations. Requires no mutable fields and no [`TypeFlags::IDENTITY`]; not inherited by subtypes.
         const FOLD_CONST = 1 << 3;
+        /// A program may make instances of the builtin struct, and subtypes of it. Only the declaration of a builtin struct sets
+        /// it. A builtin struct without it is sealed, and only the operations of its group make instances.
+        const CONSTRUCTIBLE = 1 << 4;
     }
 
     /// Configuration flags declared for an individual struct field.
@@ -147,8 +154,8 @@ impl BuiltinStruct {
         ((self.id >> 16) - 1) as u16
     }
 
-    /// Returns the position of the field `name`. Panics if the struct declares no such field: a group that names one in `builtin_get`
-    /// or `builtin_set` does not compile.
+    /// Returns the position of the field `name`. Panics if the struct declares no such field, so a constant with a wrong name
+    /// does not compile.
     pub const fn position(&self, name: &str) -> u16 {
         let mut position = 0;
         while position < self.fields.len() {
@@ -158,16 +165,6 @@ impl BuiltinStruct {
             position += 1;
         }
         panic!("the struct has no field of this name")
-    }
-
-    /// Returns the position of the field `name`, which an operation writes. Panics if the field is not
-    /// [`FieldFlags::MUTABLE`]: the compiler takes such a field for a constant.
-    pub const fn written_position(&self, name: &str) -> u16 {
-        let position = self.position(name);
-        if self.fields[position as usize].flags.bits() & FieldFlags::MUTABLE.bits() == 0 {
-            panic!("an operation sets a field that is not MUTABLE");
-        }
-        position
     }
 
     const fn same(left: &[u8], right: &[u8]) -> bool {
@@ -261,7 +258,7 @@ impl<'gc> Structs<'_, 'gc> {
         owner: Value<'gc>,
     ) -> Result<Gc<'gc, StructType>, Fault> {
         let flags = flags.as_fixnum().and_then(|bits| u32::try_from(bits).ok()).and_then(TypeFlags::from_bits).ok_or(Fault::WrongType)?;
-        if flags.contains(TypeFlags::VARIANT) {
+        if flags.intersects(TypeFlags::VARIANT | TypeFlags::CONSTRUCTIBLE) {
             return Err(Fault::WrongType);
         }
         self.type_with(name, parent, fields, field_flags, flags, owner)
@@ -675,29 +672,6 @@ impl<'gc> Structs<'_, 'gc> {
     }
 
     /// Makes a type object of `declared`.
-    /// Returns field `field` of `value`, which must be an instance of the builtin struct `declared` or of a subtype. It is what
-    /// a `builtin_get` operation of a group runs.
-    #[inline]
-    pub fn builtin_field(self, value: Value<'gc>, declared: &BuiltinStruct, field: usize) -> Result<Value<'gc>, Fault> {
-        let fields = self.builtin_of(value, declared).ok_or(Fault::WrongType)?.items(self.0);
-        // An instance has the declared fields. This catches a type that another set of groups made with the same id.
-        if field >= fields.len() {
-            return Err(Fault::Malformed);
-        }
-        Ok(fields.get(field))
-    }
-
-    /// Sets field `field` of `value` to `stored`, for a `builtin_set` operation of a group. See [`Structs::builtin_field`].
-    #[inline]
-    pub fn set_builtin_field(self, value: Value<'gc>, declared: &BuiltinStruct, field: usize, stored: Value<'gc>) -> Result<(), Fault> {
-        let fields = self.builtin_of(value, declared).ok_or(Fault::WrongType)?.items(self.0);
-        if field >= fields.len() {
-            return Err(Fault::Malformed);
-        }
-        fields.set(self.0, field, stored);
-        Ok(())
-    }
-
     fn declared(self, declared: &BuiltinStruct) -> Result<Gc<'gc, StructType>, Fault> {
         let mc = self.0;
         if declared.flags.contains(TypeFlags::VARIANT) {
@@ -713,6 +687,10 @@ impl<'gc> Structs<'_, 'gc> {
             if field.flags.contains(FieldFlags::CHECKED) {
                 return Err(Fault::Malformed);
             }
+            // A program that makes instances stores every field, and it must not store one that only the group sees.
+            if field.flags.contains(FieldFlags::PRIVATE) && declared.flags.contains(TypeFlags::CONSTRUCTIBLE) {
+                return Err(Fault::Malformed);
+            }
             // The compiler takes a field that is not mutable for a constant.
             if field.flags.contains(FieldFlags::HOST_WRITTEN) && !field.flags.contains(FieldFlags::MUTABLE) {
                 return Err(Fault::Malformed);
@@ -722,7 +700,12 @@ impl<'gc> Structs<'_, 'gc> {
             flags = pairs.cons(Value::fixnum(i64::from(field.flags.bits())).ok_or(Fault::Malformed)?, flags)?.value(mc);
         }
         let name = symbols.intern_str(&strings, declared.name)?;
-        self.type_as(name.value(mc), Value::FALSE, names, flags, declared.flags, Value::FALSE, declared.id)
+        let mut type_flags = declared.flags;
+        // A subtype's constructor stores every field, so a program that cannot make instances cannot make subtypes either.
+        if !type_flags.contains(TypeFlags::CONSTRUCTIBLE) {
+            type_flags |= TypeFlags::SEALED;
+        }
+        self.type_as(name.value(mc), Value::FALSE, names, flags, type_flags, Value::FALSE, declared.id)
     }
 
     /// Returns `value` as an instance of the builtin struct `declared` or of a subtype of it, or `None` if it is not one.
@@ -730,7 +713,8 @@ impl<'gc> Structs<'_, 'gc> {
     pub fn builtin_of(self, value: Value<'gc>, declared: &BuiltinStruct) -> Option<Gc<'gc, Struct>> {
         let mc = self.0;
         let made = value.downcast::<Struct>(mc)?;
-        if made.kind(mc)?.builtin(mc) == declared.id {
+        // The count catches a type that another set of groups made with the same id. The caller reads the declared fields.
+        if made.kind(mc)?.builtin(mc) == declared.id && made.items(mc).len() >= declared.fields.len() {
             Some(made)
         } else {
             None

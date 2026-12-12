@@ -117,6 +117,9 @@ ragwort_vm_core::group! {
         /// `(struct->list s)`: returns a newly allocated list containing the field values of struct
         /// instance `s`, ordered according to `(struct-fields (struct-type s))`. Private fields are left out.
         StructToList = value("struct->list", 1, TRUTHY),
+        /// `(struct-field-writable? type k)`: returns `#t` if a program can assign the field at position `k` of
+        /// `(struct-fields type)`, and `#f` otherwise. A mutable field that only the host writes is not writable.
+        IsStructFieldWritable = value("struct-field-writable?", 2, FOLD | REORDER),
     }
 }
 
@@ -149,6 +152,11 @@ impl StructsGroup {
                 let kind = Structs(mc).type_of(operands.get(0))?;
                 let field = Structs(mc).public_field(kind, operands.get(1).as_index()?).ok_or(Fault::OutOfRange)?;
                 Value::boolean(Structs(mc).is_mutable(kind, field))
+            }
+            StructsGroup::IsStructFieldWritable => {
+                let kind = Structs(mc).type_of(operands.get(0))?;
+                let field = Structs(mc).public_field(kind, operands.get(1).as_index()?).ok_or(Fault::OutOfRange)?;
+                Value::boolean(Structs(mc).is_assignable(kind, field))
             }
             StructsGroup::StructType => {
                 let made_as = operands.get(0).downcast::<objects::Struct>(mc).and_then(|instance| instance.kind(mc)).ok_or(Fault::WrongType)?;
