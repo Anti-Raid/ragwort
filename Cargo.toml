@@ -37,3 +37,7 @@ disallowed_types = "forbid"
 ref_as_ptr = "forbid"
 borrow_as_ptr = "forbid"
 fn_to_numeric_cast_any = "forbid"
+
+# Tests run the compiler and the VM, which are several times slower unoptimized. Debug assertions and overflow checks stay on.
+[profile.test]
+opt-level = 1

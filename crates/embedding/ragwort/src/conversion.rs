@@ -70,6 +70,8 @@ pub struct ConversionError {
 #[derive(Debug)]
 enum Reason {
     WrongType(Expected),
+    /// A wrong type whose expected kind [`Expected`] has no name for, with the name as a message says it.
+    WrongTypeNamed(&'static str),
     OutOfRange(Expected),
     Fault(Fault),
     Message(String),
@@ -87,6 +89,12 @@ impl ConversionError {
         Self::of(Reason::WrongType(expected))
     }
 
+    /// Returns the error of a value that is not of a type of the host, which [`Expected`] has no name for. `expected` names the
+    /// type as a message says it, such as `a player`.
+    pub fn wrong_type_named(expected: &'static str) -> Self {
+        Self::of(Reason::WrongTypeNamed(expected))
+    }
+
     /// Returns the error of a value of the right kind that is outside the range `expected`.
     pub fn out_of_range(expected: Expected) -> Self {
         Self::of(Reason::OutOfRange(expected))
@@ -100,6 +108,16 @@ impl ConversionError {
     /// Returns the same error, for an element of the converted value.
     pub fn in_element(self) -> Self {
         Self { element: true, ..self }
+    }
+
+    /// Writes the message of a wrong type. `expected` is the description of the kind that was expected.
+    fn write_wrong_type(&self, formatter: &mut fmt::Formatter<'_>, expected: &str) -> fmt::Result {
+        let problem = if self.element {
+            "wrong type of an element"
+        } else {
+            "wrong type"
+        };
+        write!(formatter, "{problem} (expected {expected})")
     }
 }
 
@@ -136,14 +154,8 @@ impl From<ConversionError> for Error {
 impl fmt::Display for ConversionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.reason {
-            Reason::WrongType(expected) => {
-                let problem = if self.element {
-                    "wrong type of an element"
-                } else {
-                    "wrong type"
-                };
-                write!(formatter, "{problem} (expected {})", expected.describe())
-            }
+            Reason::WrongType(expected) => self.write_wrong_type(formatter, expected.describe()),
+            Reason::WrongTypeNamed(expected) => self.write_wrong_type(formatter, expected),
             Reason::OutOfRange(expected) => {
                 let problem = if self.element {
                     "out of range: an element"

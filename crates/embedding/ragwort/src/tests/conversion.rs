@@ -111,6 +111,9 @@ fn a_conversion_error_describes_itself() {
     assert_eq!(ConversionError::wrong_type(Expected::String).in_element().to_string(), "wrong type of an element (expected a string)");
     assert_eq!(ConversionError::out_of_range(Expected::U8).in_element().to_string(), "out of range: an element (expected an exact integer from 0 to 255)");
     assert_eq!(ConversionError::from(Fault::OutOfFuel).to_string(), Fault::OutOfFuel.describe().to_string());
+    assert_eq!(ConversionError::wrong_type_named("a player").to_string(), "wrong type (expected a player)");
+    assert_eq!(ConversionError::wrong_type_named("a player").in_element().to_string(), "wrong type of an element (expected a player)");
+    assert_eq!(Error::from(ConversionError::wrong_type_named("a player")).to_string(), "wrong type (expected a player)");
 }
 
 /// An error of the API becomes a conversion error and comes back as the same error.
