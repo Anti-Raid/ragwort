@@ -2031,7 +2031,7 @@ fn intrinsics_on_the_task_get_register_forms_and_unused_ones_go() {
 ragwort_vm::group! {
     /// The group of the tests. `add` adds fixnums, `add-discardable` does too and may be dropped when unused, and `call-with` calls a
     /// procedure with a value.
-    enum Calc in "calc" calls sum, replies call_with {
+    enum Calc in "calc" number 257 calls sum, replies call_with {
         Add = value("add", -1),
         AddDiscardable = value("add-discardable", -1, DISCARD),
         CallWith = reply("call-with", 2),

@@ -42,7 +42,7 @@ ragwort_vm::group! {
     /// The operations of the benchmark: `zero` returns 0, `host-yield` yields its argument and `host-value` returns it.
     /// `host-wait` yields its argument to the host.
     /// `(host-each f n)` calls `f` with each number from `n` down to 1, and goes on in `host-each-next` after each call.
-    enum Yields in "yields" calls call, replies reply {
+    enum Yields in "yields" number 262 calls call, replies reply {
         Zero = value("zero", 0),
         HostYield = reply("host-yield", 1),
         HostValue = reply("host-value", 1),

@@ -327,7 +327,7 @@ impl NumericGroup {
 
 ragwort_vm_core::group! {
     /// The operations of the group `numeric`.
-    pub enum NumericGroup in "numeric" calls NumericGroup::dispatch {
+    pub enum NumericGroup in "numeric" number 1 calls NumericGroup::dispatch {
         /// `/`: unary `(/ z)` computes the reciprocal `1 / z`; variadic `(/ z1 z2 ...)` divides `z1` by each
         /// subsequent number. Exact integer divisions that divide evenly remain fixnums; dividing by an
         /// exact zero raises [`NumError::DivideByZero`](ragwort_types::num::NumError::DivideByZero).

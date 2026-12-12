@@ -208,7 +208,7 @@ fn a_module_given_again_by_name_replaces_the_first() {
 
 ragwort_vm::group! {
     /// A group whose one operation reaches the runtime in [`RUNTIME`] from inside a run. See [`reenter`].
-    enum Reenter in "reenter" replies reenter {
+    enum Reenter in "reenter" number 260 replies reenter {
         Reenter = reply("reenter", 1),
     }
 }

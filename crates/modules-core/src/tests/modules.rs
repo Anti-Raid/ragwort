@@ -87,7 +87,7 @@ fn module_calling(arena: &mut Arena, name: &str, visible: &'static [&'static Int
 
 ragwort_vm::group! {
     /// A group with one operation: `add` adds two fixnums.
-    enum Calc in "calc" calls add {
+    enum Calc in "calc" number 271 calls add {
         Add = value("add", 2),
     }
 }
@@ -1022,7 +1022,7 @@ mod events {
 
     ragwort_vm::group! {
         /// The group whose operations make the host's tables.
-        pub enum Events in "events" calls make {
+        pub enum Events in "events" number 267 calls make {
             Message = value("message", 0),
             Counters = value("counters", 0),
             Numbers = value("numbers", 0),
@@ -1116,7 +1116,7 @@ mod sums {
     use super::*;
 
     ragwort_vm::group! {
-        pub enum Sums in "sums" calls combine {
+        pub enum Sums in "sums" number 268 calls combine {
             Combine = value("combine", 2),
         }
     }
@@ -1132,7 +1132,7 @@ mod products {
     use super::*;
 
     ragwort_vm::group! {
-        pub enum Products in "products" calls combine {
+        pub enum Products in "products" number 269 calls combine {
             Combine = value("combine", 2),
         }
     }
@@ -1702,7 +1702,7 @@ mod shaped {
         /// The group of the shaped events. `event-shape` makes the shape of the events of the kind that the caller passes. The module
         /// that names the group calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind
         /// `kind` with the shape that the caller passes.
-        pub enum Shaped in "shaped" calls make {
+        pub enum Shaped in "shaped" number 270 calls make {
             EventShape = value("event-shape", 1),
             Event = value("event", 3),
         }

@@ -164,7 +164,7 @@ impl ListsGroup {
 
 ragwort_vm_core::group! {
     /// The operations of the group `lists`.
-    pub enum ListsGroup in "lists" calls ListsGroup::dispatch {
+    pub enum ListsGroup in "lists" number 0 calls ListsGroup::dispatch {
         Caar = value("caar", 1, FOLD | REORDER) rule ListsGroup::cxr,
         Cadr = value("cadr", 1, FOLD | REORDER) rule ListsGroup::cxr,
         Cdar = value("cdar", 1, FOLD | REORDER) rule ListsGroup::cxr,

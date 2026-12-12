@@ -126,7 +126,7 @@ const IDENTITY: &[Op] = &[Op::Return { src: 1 }];
 
 ragwort_vm::group! {
     /// A group of two reply operations: `identity` returns its argument and `defer` yields to the host and waits for it.
-    enum Bench in "bench" replies reply {
+    enum Bench in "bench" number 273 replies reply {
         Identity = reply("identity", 1),
         Defer = reply("defer", 1),
     }

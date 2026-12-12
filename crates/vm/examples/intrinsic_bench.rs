@@ -26,7 +26,7 @@ const ROUNDS: i64 = 10_000_000;
 ragwort_vm::group! {
     /// A group with two operations that are `eq?` of two values: `same?`, a value operation, and `reply-same?`, a reply operation.
     /// `wait` yields to the host and waits for it.
-    enum Bench in "same" calls call, replies reply {
+    enum Bench in "same" number 272 calls call, replies reply {
         IsSame = value("same?", 2, FOLD | DISCARD),
         ReplySame = reply("reply-same?", 2),
         Wait = reply("wait", 2),

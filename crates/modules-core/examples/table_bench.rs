@@ -167,7 +167,7 @@ fn reversed_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fa
 
 ragwort_vm::group! {
     /// The group of the operations that make the tables.
-    enum Events in "events" calls make {
+    enum Events in "events" number 261 calls make {
         Zero = value("zero", 0),
         Message = value("message", 0),
         Record = value("record", 0),

@@ -163,7 +163,7 @@ impl BuilderGroup {
 
 ragwort_vm_core::group! {
     /// The operations of the group `builder`.
-    pub enum BuilderGroup in "builder" calls BuilderGroup::dispatch {
+    pub enum BuilderGroup in "builder" number 4 calls BuilderGroup::dispatch {
         /// `(string-builder-add! builder length x)`: appends character or string `x` to the first `length` bytes of `builder`.
         /// Returns the builder that holds the result: `builder` itself if `length` is all it holds and it has room, or else a new one.
         /// So the first `length` bytes of a builder never change, and a loop that a continuation enters again builds the right string.

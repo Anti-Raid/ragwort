@@ -114,7 +114,7 @@ impl TablesGroup {
 
 ragwort_vm_core::group! {
     /// The operations of the group `tables`.
-    pub enum TablesGroup in "tables" calls TablesGroup::dispatch {
+    pub enum TablesGroup in "tables" number 6 calls TablesGroup::dispatch {
         /// `(make-table [room])`: allocates an empty table. With `room`, the table can take that many
         /// entries before it has to grow.
         MakeTable = value("make-table", ragwort_vm_core::frame::Shape::between(0, 1), TRUTHY),

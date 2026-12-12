@@ -16,6 +16,7 @@ use ragwort_types::gc::{Frame, Gc, Mutation, Value};
 use crate::objects::Task;
 use crate::kind::Kind;
 use crate::simplify::Rule;
+use crate::structs::BuiltinStruct;
 use crate::{Context, Fault, Fuel};
 use crate::frame::{ExpectedArity, Shape};
 use crate::module::{HostArgs, HostContext, Modules, Reply};
@@ -344,6 +345,8 @@ impl IntrinsicOp {
 pub struct IntrinsicTable {
     pub name: &'static str,
     pub ops: &'static [IntrinsicOp],
+    /// The struct types that the group declares. See [`BuiltinStruct`].
+    pub structs: &'static [BuiltinStruct],
 }
 
 impl IntrinsicTable {
@@ -432,6 +435,9 @@ impl Eq for IntrinsicRef {}
 /// A group of operations. The [`group!`](crate::group!) macro declares one.
 pub trait Group: 'static {
     const TABLE: &'static IntrinsicTable;
+    /// The number of the group. No other group of a set may have it, and numbers below 256 are for Ragwort's own groups. The
+    /// ids of the group's struct types hold it. See [`builtin_structs!`](crate::builtin_structs!).
+    const NUMBER: u16;
 }
 
 /// Singly-linked list of group tables in registration order (used by [`Intrinsics::GROUPS`]).
@@ -441,9 +447,22 @@ pub struct GroupList {
     next: Option<&'static GroupList>,
     /// The type of the group, which tells groups with the same name apart.
     id: fn() -> TypeId,
+    /// The group's number. See [`Group::NUMBER`].
+    number: u16,
 }
 
 impl GroupList {
+    /// Returns whether a group of `list` has the number `number`.
+    const fn numbered(mut list: Option<&'static GroupList>, number: u16) -> bool {
+        while let Some(entry) = list {
+            if entry.number == number {
+                return true;
+            }
+            list = entry.next;
+        }
+        false
+    }
+
     /// Returns the entry of this group in [`REGISTERED`], adding one if needed. Returns `None` if all entries are taken.
     fn register(&'static self) -> Option<u8> {
         let id = (self.id)();
@@ -477,7 +496,11 @@ impl Intrinsics for () {
 
 /// Prepends group `First` (index 0) before `Others`.
 impl<First: Group, Others: Intrinsics> Intrinsics for (First, Others) {
-    const GROUPS: Option<&'static GroupList> = Some(&GroupList { table: First::TABLE, next: Others::GROUPS, id: TypeId::of::<First> });
+    const GROUPS: Option<&'static GroupList> = {
+        // The id of a builtin struct holds the number of its group. Two groups with one number would share ids.
+        assert!(!GroupList::numbered(Others::GROUPS, First::NUMBER), "two groups of the set have the same number");
+        Some(&GroupList { table: First::TABLE, next: Others::GROUPS, id: TypeId::of::<First>, number: First::NUMBER })
+    };
 }
 
 /// Max register-argument count copied to a stack array in [`Context::run_value_in_registers`] before spilling to a `Vec`.
@@ -650,6 +673,9 @@ macro_rules! intrinsics {
 /// value-op dispatcher and `replies` the reply-op dispatcher (at least one is required); both
 /// receive the operation as the generated enum.
 ///
+/// `number N` gives the group its number. See [`Group::NUMBER`]. `structs Name` after it gives
+/// the group the struct types of `Name`, which [`builtin_structs!`](crate::builtin_structs!) declares.
+///
 /// Operations use `Variant = value(name, arity, FLAGS)` or `reply(...)` (matching
 /// [`IntrinsicOp::value`] / [`IntrinsicOp::reply`] and [`Traits`] flags), with optional `rule f`
 /// attaching a [`Rule`].
@@ -660,7 +686,7 @@ macro_rules! intrinsics {
 /// ```ignore
 /// ragwort_vm_core::group! {
 ///     /// Weak references.
-///     pub enum Weak in "weak" calls run {
+///     pub enum Weak in "weak" number 10 calls run {
 ///         /// `(make-weak x)`: ...
 ///         MakeWeak = value("make-weak", 1, DISCARD | TRUTHY | CONSTRUCTS),
 ///         IsWeak = value("weak?", 1, FOLD | DISCARD | PREDICATE) rule is_weak,
@@ -671,24 +697,24 @@ macro_rules! intrinsics {
 macro_rules! group {
     (
         $(#[$meta:meta])*
-        $vis:vis enum $name:ident in $group:literal calls $call:path, replies $reply:path { $($body:tt)* }
+        $vis:vis enum $name:ident in $group:literal number $number:literal $(structs $structs:ident)? calls $call:path, replies $reply:path { $($body:tt)* }
     ) => {
-        $crate::group!(@define [$(#[$meta])*] $vis $name $group [$call] [$reply] { $($body)* });
+        $crate::group!(@define [$(#[$meta])*] $vis $name $group $number [$($structs)?] [$call] [$reply] { $($body)* });
     };
     (
         $(#[$meta:meta])*
-        $vis:vis enum $name:ident in $group:literal calls $call:path { $($body:tt)* }
+        $vis:vis enum $name:ident in $group:literal number $number:literal $(structs $structs:ident)? calls $call:path { $($body:tt)* }
     ) => {
-        $crate::group!(@define [$(#[$meta])*] $vis $name $group [$call] [] { $($body)* });
+        $crate::group!(@define [$(#[$meta])*] $vis $name $group $number [$($structs)?] [$call] [] { $($body)* });
     };
     (
         $(#[$meta:meta])*
-        $vis:vis enum $name:ident in $group:literal replies $reply:path { $($body:tt)* }
+        $vis:vis enum $name:ident in $group:literal number $number:literal $(structs $structs:ident)? replies $reply:path { $($body:tt)* }
     ) => {
-        $crate::group!(@define [$(#[$meta])*] $vis $name $group [] [$reply] { $($body)* });
+        $crate::group!(@define [$(#[$meta])*] $vis $name $group $number [$($structs)?] [] [$reply] { $($body)* });
     };
     (
-        @define [$($meta:tt)*] $vis:vis $name:ident $group:literal [$($call:path)?] [$($reply:path)?] {
+        @define [$($meta:tt)*] $vis:vis $name:ident $group:literal $number:literal [$($structs:ident)?] [$($call:path)?] [$($reply:path)?] {
             $($(#[$doc:meta])* $variant:ident = $kind:ident($text:literal, $arity:expr $(, $($flag:ident)|+)?) $(makes $made:ident)? $(rule $rule:path)?),* $(,)?
         }
     ) => {
@@ -822,15 +848,24 @@ macro_rules! group {
         }
 
         impl $crate::Group for $name {
+            const NUMBER: u16 = $number;
+
             // Stored in a `static` so wrapper functions are monomorphized once in the defining crate.
             const TABLE: &'static $crate::IntrinsicTable = {
                 static TABLE: $crate::IntrinsicTable = $crate::IntrinsicTable {
                     name: $group,
                     ops: &[$($crate::group!(@op $name, $variant, $kind, $text, $arity, [$($($flag)|+)?] $(, $rule)?)$(.with_kind($crate::kind::Kind::$made))?),*],
+                    structs: $crate::group!(@structs $($structs)?),
                 };
                 &TABLE
             };
         }
+    };
+    (@structs) => {
+        &[]
+    };
+    (@structs $structs:ident) => {
+        $structs::TABLE
     };
     (@op $name:ident, $variant:ident, value, $text:literal, $arity:expr, [$($flag:ident)|*]) => {
         $crate::IntrinsicOp::value($text, $arity, $crate::Traits::from_bits_truncate(0 $(| $crate::Traits::$flag.bits())*), $crate::ValueFns {

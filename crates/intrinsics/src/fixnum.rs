@@ -75,7 +75,7 @@ impl FixnumGroup {
 
 ragwort_vm_core::group! {
     /// The operations of the group `fixnum`.
-    pub enum FixnumGroup in "fixnum" calls FixnumGroup::dispatch {
+    pub enum FixnumGroup in "fixnum" number 2 calls FixnumGroup::dispatch {
         /// `(fxquotient a b)`: divides fixnum `a` by fixnum `b`, rounding toward zero.
         FxQuotient = value("fxquotient", 2, FOLD | TRUTHY),
         /// `(fxremainder a b)`: the remainder of `fxquotient`. It has the sign of `a`.

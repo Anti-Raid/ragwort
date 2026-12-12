@@ -1658,7 +1658,7 @@ fn a_run_pays_fuel_for_the_collections_before_it() {
 crate::group! {
     /// An intrinsic group for the tests. Its operations are those of the test host functions, plus `double` and one that returns the
     /// marker of several values.
-    enum Calc in "calc" calls calc, replies calc_reply {
+    enum Calc in "calc" number 274 calls calc, replies calc_reply {
         Sum = value("sum", -1, FOLD),
         Double = value("double", 1, FOLD),
         CallWith = reply("call-with", 2),

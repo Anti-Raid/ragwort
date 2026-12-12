@@ -61,7 +61,7 @@ impl VectorsGroup {
 
 ragwort_vm_core::group! {
     /// The operations of the group `vectors`.
-    pub enum VectorsGroup in "vectors" calls VectorsGroup::dispatch {
+    pub enum VectorsGroup in "vectors" number 5 calls VectorsGroup::dispatch {
         /// `(make-bytevector k [byte])`: allocates a mutable bytevector of length `k` initialized with
         /// `byte` (defaulting to 0).
         MakeBytevector = value("make-bytevector", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY),

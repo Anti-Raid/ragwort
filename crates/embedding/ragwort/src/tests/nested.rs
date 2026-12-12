@@ -6,7 +6,7 @@ use super::*;
 
 crate::vm::group! {
     /// Operations that run code in the runtime in [`RUNTIME`], from inside a run. See [`nest`].
-    enum Nest in "nest" replies nest {
+    enum Nest in "nest" number 259 replies nest {
         Deeper = reply("deeper", 1),
         Text = reply("run-text", 1),
         Wind = reply("wind", 2),

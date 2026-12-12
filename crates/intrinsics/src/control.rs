@@ -65,7 +65,7 @@ impl ControlOps for CoreIntrinsic {
 
 ragwort_vm_core::group! {
     /// The operations of the group `control`.
-    pub enum ControlGroup in "control" calls ControlGroup::dispatch {
+    pub enum ControlGroup in "control" number 8 calls ControlGroup::dispatch {
         /// `(procedure-keywords f)`: returns a pair of two sorted lists. Its head lists the keywords
         /// procedure `f` requires and its tail the keywords `f` accepts. Both are empty if `f` accepts
         /// no keywords.

@@ -105,7 +105,7 @@ impl StructsOps for CoreIntrinsic {
 
 ragwort_vm_core::group! {
     /// The operations of the group `structs`.
-    pub enum StructsGroup in "structs" calls StructsGroup::dispatch {
+    pub enum StructsGroup in "structs" number 7 calls StructsGroup::dispatch {
         /// `(struct-fields type)`: returns a list of symbols representing field names declared by
         /// `type`, ordering inherited supertype fields before subtype fields. Private fields are left out.
         StructFields = value("struct-fields", 1, TRUTHY),

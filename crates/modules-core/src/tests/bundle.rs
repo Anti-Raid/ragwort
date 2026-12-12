@@ -9,7 +9,7 @@ use crate::{Error, load};
 
 ragwort_vm::group! {
     /// A group with one operation: `twice` doubles a fixnum.
-    enum Twice in "twice" calls twice {
+    enum Twice in "twice" number 263 calls twice {
         Twice = value("twice", 1),
     }
 }

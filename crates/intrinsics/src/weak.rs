@@ -22,7 +22,7 @@ use super::{Operands};
 
 ragwort_vm_core::group! {
     /// The operations of the group `weak`.
-    pub enum WeakGroup in "weak" calls WeakGroup::dispatch {
+    pub enum WeakGroup in "weak" number 10 calls WeakGroup::dispatch {
         /// `(weak? x)`: returns `#t` if `x` is a weak reference, and `#f` otherwise.
         IsWeak = value("weak?", 1, FOLD | DISCARD | PREDICATE) rule WeakGroup::is_weak,
         /// `(ephemeron-table? x)`: returns `#t` if `x` is an ephemeron table, and `#f` otherwise.

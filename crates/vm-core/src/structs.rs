@@ -43,6 +43,19 @@
 //! A sealed type cannot be extended as a supertype; attempting to define a subtype of a sealed type
 //! raises a fault.
 //!
+//! # Builtin Structs
+//!
+//! A group of intrinsics can declare struct types of its own, with [`builtin_structs!`](crate::builtin_structs!). Its operations are written in
+//! Rust and read the fields of an instance by index.
+//!
+//! - A [`BuiltinStruct`] is the declaration: a name, the fields with their [`FieldFlags`], and the [`TypeFlags`].
+//! - The id of a struct is the number of its group and its position in the group's list. No two groups of a set have the
+//!   same number.
+//! - An arena has one type object for each builtin struct. [`Structs::builtin`] makes it on first use.
+//! - The type object carries the id of its declaration. [`Structs::builtin_of`] recognises an instance by this id, in one
+//!   comparison. No program can make a type with an id, so an operation can trust the layout of what it recognises.
+//! - A subtype of a builtin struct keeps the id. Its instances have the declared fields first, so the operations accept them.
+//!
 //! # Enums
 //!
 //! [`Structs::make_enum`] creates an enum base type and its variant subtypes (e.g. `Option` with `None` and `(Some value)`):
@@ -55,12 +68,17 @@
 use ragwort_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_types::gc::{Gc, Mutation, ScratchVec, Value};
 use ragwort_types::pair::Pairs;
-use ragwort_types::symbol::Symbol;
+use ragwort_types::string::Strings;
+use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::table::Table;
 use ragwort_types::vector::{AnyVector, Vector, Vectors};
 
 use crate::Fault;
 use crate::objects::{Struct, StructFields, StructType, StructTypeFields};
+
+#[cfg(test)]
+#[path = "tests/structs.rs"]
+mod tests;
 
 bitflags::bitflags! {
     /// Configuration flags declared on a struct type by a `struct` form.
@@ -85,6 +103,43 @@ bitflags::bitflags! {
         const PRIVATE = 1 << 1;
         /// The field is declared with a predicate. Its constructor and its mutator call the predicate before they write the field.
         const CHECKED = 1 << 2;
+    }
+}
+
+/// A field of a [`BuiltinStruct`].
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinField {
+    pub name: &'static str,
+    pub flags: FieldFlags,
+}
+
+/// A struct type that a group of intrinsics declares. See [Builtin Structs](self#builtin-structs).
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinStruct {
+    /// The name of the type, which the printer shows.
+    pub name: &'static str,
+    pub fields: &'static [BuiltinField],
+    pub flags: TypeFlags,
+    /// The number of the group and the position of the struct in the group's list. It is never zero.
+    id: u64,
+}
+
+impl BuiltinStruct {
+    /// Returns the declaration of the struct at `position` in the list of the group numbered `group`.
+    pub const fn new(group: u16, position: u16, name: &'static str, fields: &'static [BuiltinField], flags: TypeFlags) -> Self {
+        BuiltinStruct { name, fields, flags, id: ((group as u64 + 1) << 16) | position as u64 }
+    }
+
+    /// Returns the id that the struct's type objects carry. No other struct of a set of groups has it.
+    #[inline]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Returns the number of the struct's group.
+    #[inline]
+    pub const fn group(&self) -> u16 {
+        ((self.id >> 16) - 1) as u16
     }
 }
 
@@ -240,7 +295,14 @@ impl<'gc> Structs<'_, 'gc> {
     }
 
     /// Shared implementation of [`Structs::make_type`] and [`Structs::make_enum`] without rejecting [`TypeFlags::VARIANT`].
-    fn type_with(self, name: Value<'gc>, parent: Value<'gc>, fields: Value<'gc>, field_flags: Value<'gc>, mut flags: TypeFlags, owner: Value<'gc>) -> Result<Gc<'gc, StructType>, Fault> {
+    fn type_with(self, name: Value<'gc>, parent: Value<'gc>, fields: Value<'gc>, field_flags: Value<'gc>, flags: TypeFlags, owner: Value<'gc>) -> Result<Gc<'gc, StructType>, Fault> {
+        self.type_as(name, parent, fields, field_flags, flags, owner, 0)
+    }
+
+    /// Makes a struct type as [`Structs::make_type`] does. `builtin` is the id of the builtin struct that the type is, or zero. A
+    /// subtype of a builtin struct keeps the id of its supertype.
+    #[allow(clippy::too_many_arguments)]
+    fn type_as(self, name: Value<'gc>, parent: Value<'gc>, fields: Value<'gc>, field_flags: Value<'gc>, mut flags: TypeFlags, owner: Value<'gc>, builtin: u64) -> Result<Gc<'gc, StructType>, Fault> {
         let mc = self.0;
         Symbol::of(name).ok_or(Fault::WrongType)?;
         let parent = if parent == Value::FALSE {
@@ -255,10 +317,10 @@ impl<'gc> Structs<'_, 'gc> {
         flags |= above & TypeFlags::IDENTITY;
         let (names, field_flags, count) = self.fields_of(parent, fields, field_flags)?;
         let kind = match parent {
-            None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, 0, Value::VOID)?,
+            None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, builtin, 0, Value::VOID)?,
             Some(parent) => {
                 let above = parent.items(mc);
-                let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, above.len() + 1, Value::object(mc, parent))?;
+                let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, parent.builtin(mc), above.len() + 1, Value::object(mc, parent))?;
                 let supertypes = kind.items(mc);
                 (0..above.len()).for_each(|i| supertypes.set(mc, i, above.get(i)));
                 kind
@@ -520,5 +582,161 @@ impl<'gc> Structs<'_, 'gc> {
             None
         }
     }
+
+    /// Returns the arena's type object of the builtin struct `declared`, and makes it on first use.
+    pub fn builtin(self, declared: &BuiltinStruct) -> Result<Gc<'gc, StructType>, Fault> {
+        let mc = self.0;
+        let id = Value::fixnum(declared.id as i64).ok_or(Fault::Malformed)?;
+        // The list holds an id and then its type, for each builtin struct made so far.
+        let listed = Vector::of(mc.builtin_structs());
+        let mut count = 0;
+        if let Some(listed) = listed {
+            let items = listed.items(mc);
+            count = items.len();
+            for index in (0..count).step_by(2) {
+                if items.get(index) != id {
+                    continue;
+                }
+                let kind = self.type_of(items.get(index + 1))?;
+                // The groups of a set have different numbers. This catches an arena that two sets have used.
+                if kind.fields(mc) as usize != declared.fields.len() {
+                    return Err(Fault::Malformed);
+                }
+                return Ok(kind);
+            }
+        }
+        let kind = self.declared(declared)?;
+        let longer = Vectors::new(mc).make(count + 2, Value::FALSE)?;
+        let grown = longer.items(mc);
+        if let Some(listed) = listed {
+            let items = listed.items(mc);
+            for index in 0..count {
+                grown.set(mc, index, items.get(index));
+            }
+        }
+        grown.set(mc, count, id);
+        grown.set(mc, count + 1, Value::object(mc, kind));
+        mc.set_builtin_structs(longer.value(mc));
+        Ok(kind)
+    }
+
+    /// Makes a type object of `declared`.
+    fn declared(self, declared: &BuiltinStruct) -> Result<Gc<'gc, StructType>, Fault> {
+        let mc = self.0;
+        if declared.flags.contains(TypeFlags::VARIANT) {
+            return Err(Fault::Malformed);
+        }
+        let symbols = Symbols::of_arena(mc)?;
+        let strings = Strings::new(mc);
+        let pairs = Pairs::new(mc);
+        let mut names = Value::NULL;
+        let mut flags = Value::NULL;
+        for field in declared.fields.iter().rev() {
+            // No procedure of a program checks what Rust code stores in a field.
+            if field.flags.contains(FieldFlags::CHECKED) {
+                return Err(Fault::Malformed);
+            }
+            let name = symbols.intern_str(&strings, field.name)?;
+            names = pairs.cons(name.value(mc), names)?.value(mc);
+            flags = pairs.cons(Value::fixnum(i64::from(field.flags.bits())).ok_or(Fault::Malformed)?, flags)?.value(mc);
+        }
+        let name = symbols.intern_str(&strings, declared.name)?;
+        self.type_as(name.value(mc), Value::FALSE, names, flags, declared.flags, Value::FALSE, declared.id)
+    }
+
+    /// Returns `value` as an instance of the builtin struct `declared` or of a subtype of it, or `None` if it is not one.
+    #[inline]
+    pub fn builtin_of(self, value: Value<'gc>, declared: &BuiltinStruct) -> Option<Gc<'gc, Struct>> {
+        let mc = self.0;
+        let made = value.downcast::<Struct>(mc)?;
+        if made.kind(mc)?.builtin(mc) == declared.id {
+            Some(made)
+        } else {
+            None
+        }
+    }
+
+    /// Makes an instance of the builtin struct `declared` with the values of `fields`, one for each declared field.
+    pub fn make_builtin(self, declared: &BuiltinStruct, fields: &[Value<'gc>]) -> Result<Gc<'gc, Struct>, Fault> {
+        self.make(self.builtin(declared)?, fields.iter().copied())
+    }
+}
+
+/// Declares the struct types of a group of intrinsics, as an enum with one variant for each. See
+/// [Builtin Structs](crate::structs#builtin-structs).
+///
+/// A struct is `Variant = "name" { "field", ... }`. [`TypeFlags`](crate::structs::TypeFlags) follow the name in brackets, and
+/// [`FieldFlags`](crate::structs::FieldFlags) follow a field after a colon. The group names the enum after `structs` in its
+/// [`group!`](crate::group!) declaration.
+///
+/// `of Group` names the group, whose number the ids of the structs hold.
+///
+/// ```ignore
+/// ragwort_vm_core::builtin_structs! {
+///     /// The struct types of the collections group.
+///     pub enum CollectionStruct of Collections {
+///         /// A vector that grows.
+///         Vec = "vec" [SEALED] { "items": MUTABLE | PRIVATE, "count": MUTABLE },
+///     }
+/// }
+///
+/// let made = CollectionStruct::Vec.make(mc, &[items, count])?;
+/// assert!(CollectionStruct::Vec.of(mc, Value::object(mc, made)).is_some());
+/// ```
+#[macro_export]
+macro_rules! builtin_structs {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident of $group:ty {
+            $($(#[$doc:meta])* $variant:ident = $text:literal $([$($flag:ident)|+])? { $($field:literal $(: $($bit:ident)|+)?),* $(,)? }),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u16)]
+        $vis enum $name {
+            $($(#[$doc])* $variant),*
+        }
+
+        // A group need not use every struct in every way.
+        #[allow(dead_code)]
+        impl $name {
+            /// The number of the group that declares these structs.
+            pub const GROUP: u16 = <$group as $crate::Group>::NUMBER;
+
+            /// The declarations, in the order of the variants.
+            pub const TABLE: &'static [$crate::structs::BuiltinStruct] = &[$(
+                $crate::structs::BuiltinStruct::new(
+                    Self::GROUP,
+                    $name::$variant as u16,
+                    $text,
+                    &[$($crate::structs::BuiltinField { name: $field, flags: $crate::structs::FieldFlags::from_bits_truncate(0 $($(| $crate::structs::FieldFlags::$bit.bits())+)?) }),*],
+                    $crate::structs::TypeFlags::from_bits_truncate(0 $($(| $crate::structs::TypeFlags::$flag.bits())+)?),
+                )
+            ),*];
+
+            /// Returns the declaration of this struct.
+            #[inline]
+            pub const fn def(self) -> &'static $crate::structs::BuiltinStruct {
+                &Self::TABLE[self as usize]
+            }
+
+            /// Returns the arena's type object of this struct, and makes it on first use.
+            pub fn kind<'gc>(self, mc: &$crate::gc::Mutation<'gc>) -> Result<$crate::gc::Gc<'gc, $crate::objects::StructType>, $crate::Fault> {
+                $crate::structs::Structs(mc).builtin(self.def())
+            }
+
+            /// Returns `value` as an instance of this struct or of a subtype of it, or `None` if it is not one.
+            #[inline]
+            pub fn of<'gc>(self, mc: &$crate::gc::Mutation<'gc>, value: $crate::gc::Value<'gc>) -> Option<$crate::gc::Gc<'gc, $crate::objects::Struct>> {
+                $crate::structs::Structs(mc).builtin_of(value, self.def())
+            }
+
+            /// Makes an instance of this struct with the values of `fields`, one for each declared field.
+            pub fn make<'gc>(self, mc: &$crate::gc::Mutation<'gc>, fields: &[$crate::gc::Value<'gc>]) -> Result<$crate::gc::Gc<'gc, $crate::objects::Struct>, $crate::Fault> {
+                $crate::structs::Structs(mc).make_builtin(self.def(), fields)
+            }
+        }
+    };
 }
 

@@ -384,7 +384,7 @@ impl TextGroup {
 
 ragwort_vm_core::group! {
     /// The operations of the group `text`.
-    pub enum TextGroup in "text" calls TextGroup::dispatch {
+    pub enum TextGroup in "text" number 3 calls TextGroup::dispatch {
         /// `(string-length s)`: returns the character count (Unicode scalar values) of string `s`.
         StringLength = value("string-length", 1, FOLD | TRUTHY),
         /// `(string-append s ...)`: concatenates string arguments into a newly constructed string, using

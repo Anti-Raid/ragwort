@@ -40,7 +40,7 @@ impl SyntaxOps for CoreIntrinsic {
 
 ragwort_vm_core::group! {
     /// The operations of the group `syntax`.
-    pub enum SyntaxGroup in "syntax" calls SyntaxGroup::dispatch {
+    pub enum SyntaxGroup in "syntax" number 9 calls SyntaxGroup::dispatch {
         /// `(syntax-e stx)`: unwraps the immediate syntax layer of `stx`, returning an interned symbol,
         /// list/vector of syntax objects, or literal datum.
         SyntaxE = value("syntax-e", 1),

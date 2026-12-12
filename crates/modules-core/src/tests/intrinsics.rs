@@ -12,7 +12,7 @@ ragwort_vm::group! {
     /// `(calc-then f mode)` calls `f` with no arguments, and `mode` chooses the reply that it goes on with. See [`then_next`].
     /// `calc-outside` is a host call between steps, which the host answers. `(calc-try f mode)` calls `f` with no arguments and
     /// catches what it raises. See [`try_next`] and [`try_caught`]. `calc-nest` runs a procedure in a second machine. See [`nested`].
-    enum Calc in "calc" calls calc, replies calc_reply {
+    enum Calc in "calc" number 266 calls calc, replies calc_reply {
         Twice = value("calc-twice", 1, FOLD | DISCARD),
         Call = reply("calc-call", 2),
         Raise = reply("calc-raise", 1),
@@ -153,7 +153,7 @@ fn try_caught<'gc>(cx: &mut HostContext<'_, 'gc>, mode: Value<'gc>, raised: Valu
 
 ragwort_vm::group! {
     /// Another group, which a machine can have after `calc`.
-    enum Other in "other" calls other {
+    enum Other in "other" number 265 calls other {
         Zero = value("other-zero", 0),
     }
 }
@@ -1096,7 +1096,7 @@ fn an_image_loads_where_its_groups_come_first() {
 
 ragwort_vm::group! {
     /// `calc` with its first two operations swapped. The image test never runs them.
-    enum Reordered in "calc" calls refuse, replies refuse_reply {
+    enum Reordered in "calc" number 264 calls refuse, replies refuse_reply {
         Call = reply("calc-call", 2),
         Twice = value("calc-twice", 1, FOLD | DISCARD),
         Raise = reply("calc-raise", 1),

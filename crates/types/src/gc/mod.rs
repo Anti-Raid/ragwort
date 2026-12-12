@@ -1981,7 +1981,7 @@ impl Arena {
             low: Cell::new(1),
             next: Cell::new(TYPES - 1),
             cache: [const { Cell::new(None) }; 64],
-            // Two more roots, after the program's roots, hold the arena's printer and its intern table.
+            // Three more roots, after the program's roots, hold the arena's printer, its builtin struct types and its intern table.
             roots: vec![Cell::new(Value::NULL.word); roots + RESERVED_ROOTS].into_boxed_slice(),
             stacks: RefCell::new(Vec::new()),
             lingering: RefCell::new(Vec::new()),
@@ -2448,6 +2448,19 @@ impl<'gc> Mutation<'gc> {
         roots[roots.len() - RESERVED_ROOTS].set(value.word);
     }
 
+    /// Returns the value that holds the arena's builtin struct types, or `()` before the first one is made. The VM keeps one
+    /// type object for each builtin struct there.
+    pub fn builtin_structs(&self) -> Value<'gc> {
+        let roots = &self.heap.m.roots;
+        Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 1].get())
+    }
+
+    /// Stores the value that holds the arena's builtin struct types. See [`Mutation::builtin_structs`].
+    pub fn set_builtin_structs(&self, value: Value<'gc>) {
+        let roots = &self.heap.m.roots;
+        roots[roots.len() - RESERVED_ROOTS + 1].set(value.word);
+    }
+
     /// Returns the root that holds the arena's intern table, once the table exists.
     pub(crate) fn interned(&self) -> &Cell<u64> {
         self.heap.m.roots.last().expect("the arena has a root for its intern table")
@@ -2601,8 +2614,8 @@ impl<'gc> Mutation<'gc> {
     }
 }
 
-/// The roots after the program's roots: the arena's printer, then its intern table.
-const RESERVED_ROOTS: usize = 2;
+/// The roots after the program's roots: the arena's printer, its builtin struct types, then its intern table.
+const RESERVED_ROOTS: usize = 3;
 
 /// Maps `type_id` to a `Meta::cache` slot (reads `TypeId`'s pre-hashed bits directly without extra mixing).
 #[inline]

@@ -14,7 +14,7 @@ pub const SOURCE: &str = include_str!("repl.rg");
 
 ragwort_vm::group! {
     /// The group of the `repl` module's operations. They write to the standard output, so the compiler keeps every call.
-    pub enum Repl in "repl" calls run {
+    pub enum Repl in "repl" number 256 calls run {
         Display = value("display", 1),
         Write = value("write", 1),
         Newline = value("newline", 0),

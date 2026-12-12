@@ -7,7 +7,7 @@ use super::*;
 
 ragwort_vm::group! {
     /// The group whose operations have rules. Each operation's constant says what it does when it runs, then what its rule does.
-    pub enum Rules in "rules" calls run {
+    pub enum Rules in "rules" number 258 calls run {
         Pair = value("pair", 2, DISCARD | CONSTRUCTS),
         Left = value("left", 1, DISCARD) rule left,
         FirstOf = value("first-of", 2) rule first_of,
