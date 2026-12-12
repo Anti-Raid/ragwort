@@ -1,31 +1,56 @@
-//! The high-level API for embedding Ragwort in a Rust program.
+//! High-level API for embedding Ragwort in a Rust application.
 //!
-//! - [`Ragwort`] owns an arena and the machine that runs its code. It has no lifetime: values leave it as a [`Value`], and objects
-//!   as handles such as [`RagwortString`] and [`Table`].
-//! - [`ModuleBuilder`] describes a module: its files, the modules it may require, and the prebuilt modules it may use.
-//! - [`ModuleBuilder::run`] compiles the module and runs its top level. A [`Module`] exists only once its top level has run.
+//! # Core Types
+//!
+//! - [`Ragwort`]: A self-contained runtime owning a garbage-collected arena and VM. It carries no
+//!   lifetime parameter—values cross the boundary as [`Value`]s, and heap-allocated objects as
+//!   typed handles (such as [`RagwortString`] and [`Table`]).
+//! - [`Bundle`]: Precompiled standard/prebuilt modules (like [`SCHEME`]) that can be built once
+//!   via [`Ragwort::build_bundle`] and shared across multiple [`Ragwort`] instances via `Rc`.
+//! - [`ModuleBuilder`]: Configures a module's source files, dependencies on other [`Module`]s, and
+//!   available prebuilt modules.
+//! - [`Module`]: A compiled, evaluated module produced by [`ModuleBuilder::run`]. A `Module` only
+//!   exists after its top-level code has finished running.
 //!
 //! # Example
 //!
 //! ```
 //! use ragwort::{Limits, ModuleBuilder, Ragwort, SCHEME, Value};
 //!
-//! // Once for the process. Many `Ragwort`s can share the bundle through an `Rc`.
+//! // Build once per process; multiple `Ragwort` instances can share the bundle via `Rc`.
 //! let bundle = Ragwort::build_bundle(&[&SCHEME], 64 << 20).unwrap();
-//! let ragwort = Ragwort::new(bundle, Limits { heap: 16 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000 }).unwrap();
+//! let limits = Limits {
+//!     heap: 16 << 20,
+//!     fuel: 10_000_000,
+//!     cleanup_fuel: 100_000,
+//!     compile_fuel: 10_000_000,
+//! };
+//! let ragwort = Ragwort::new(bundle, limits).unwrap();
 //!
-//! let (util, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide twice) (define (twice x) (* 2 x))").run(&ragwort).unwrap();
-//! let (_main, value) = ModuleBuilder::new("main").file("main.rg", "(require util) (twice 21)").require(&util).run(&ragwort).unwrap();
+//! let (util, _) = ModuleBuilder::new("util")
+//!     .file("util.rg", "(require scheme) (provide twice) (define (twice x) (* 2 x))")
+//!     .run(&ragwort)
+//!     .unwrap();
+//!
+//! let (_main, value) = ModuleBuilder::new("main")
+//!     .file("main.rg", "(require util) (twice 21)")
+//!     .require(&util)
+//!     .run(&ragwort)
+//!     .unwrap();
+//!
 //! assert_eq!(value, Value::Integer(42));
 //! ```
 //!
-//! # Sharing
+//! # Ownership and Re-entrancy
 //!
-//! A [`Ragwort`] is a reference-counted handle, and so is a [`Module`]. A module refers to its `Ragwort` weakly. Rust data stored in
-//! the arena as an external value should not hold a `Ragwort`, or the arena is never freed.
+//! Both [`Ragwort`] and [`Module`] are cheaply cloneable, reference-counted handles, and a
+//! [`Module`] holds only a weak reference to its [`Ragwort`]. Avoid storing a [`Ragwort`] handle
+//! inside Rust data placed in the arena as an external value—doing so creates a reference cycle
+//! that prevents the arena from ever being freed.
 //!
-//! Every method takes `&self`. A `Ragwort` that is already running code, for example because a host function reached it through an
-//! external value, fails with [`Error::Busy`].
+//! All methods take `&self`, using interior mutability. Re-entrant calls into a [`Ragwort`] that
+//! is already executing code (for example, from a host function invoked via an external value)
+//! fail with [`Error::Busy`].
 
 mod error;
 mod module;

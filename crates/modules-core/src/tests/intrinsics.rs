@@ -11,7 +11,7 @@ ragwort_vm::group! {
     /// Two operations call a procedure and go on. `(calc-each f n)` calls `f` with each number below `n` and adds up the results.
     /// `(calc-then f mode)` calls `f` with no arguments, and `mode` chooses the reply that it goes on with. See [`then_next`].
     /// `calc-outside` is a host call between steps, which the host answers. `(calc-try f mode)` calls `f` with no arguments and
-    /// catches what it raises. See [`try_next`] and [`try_caught`].
+    /// catches what it raises. See [`try_next`] and [`try_caught`]. `calc-nest` runs a procedure in a second machine. See [`nested`].
     enum Calc in "calc" calls calc, replies calc_reply {
         Twice = value("calc-twice", 1, FOLD | DISCARD),
         Call = reply("calc-call", 2),
@@ -29,6 +29,7 @@ ragwort_vm::group! {
         Try = reply("calc-try", 2),
         TryNext = reply("calc-try-next", -2),
         TryCaught = reply("calc-try-caught", 2),
+        Nest = reply("calc-nest", -2),
     }
 }
 
@@ -96,6 +97,7 @@ fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'
         }
         Calc::TryNext => try_next(cx, first, args.after(1)),
         Calc::TryCaught => try_caught(cx, first, args.get(1).unwrap_or(Value::VOID)),
+        Calc::Nest => nested::call(cx, first, args.after(1)),
         Calc::Twice | Calc::For | Calc::Text => Err(Fault::Malformed),
     }
 }
@@ -169,7 +171,9 @@ static CALC: PrebuiltModule = PrebuiltModule {
     implicit: &[],
     files: &[ModuleFile::scheme(
         "calc.rg",
-        "(provide twice call-with raise-it wait wait1 wait3 doubled yield0 yield1 yield3 yield1-then each then outside try-call)
+        "(provide twice call-with raise-it wait wait1 wait3 doubled yield0 yield1 yield3 yield1-then each then outside try-call nest nest1)
+         (define (nest f) (rg/intr calc-nest f))
+         (define (nest1 f x) (rg/intr calc-nest f x))
          (define (outside x) (rg/intr calc-outside x))
          (define (try-call f mode) (rg/intr calc-try f mode))
          (define (each f n) (rg/intr calc-each f n))
@@ -222,6 +226,7 @@ fn run_calc<B: ragwort_vm::Intrinsics>(libraries: &Bundle, text: &str) -> Ended 
 /// Works like [`run_calc`], and writes or displays the value that the program ended with, as `mode` says.
 fn run_calc_in<B: ragwort_vm::Intrinsics>(libraries: &Bundle, text: &str, mode: ragwort_printer_scheme::Mode) -> Ended {
     let arena = started(libraries);
+    nested::forget();
     arena.mutate(|mc| {
         let shelf = Shelf::of(mc, mc.root(0)).unwrap();
         let session = SyntaxSession::new(mc, text).unwrap();
@@ -329,6 +334,8 @@ enum Host {
     Answer(i64),
     /// Answers the host call that waits by raising a fixnum.
     AnswerRaise(i64),
+    /// Runs the machine on from where it stopped.
+    Run,
 }
 
 /// What [`hosted`] keeps between its steps.
@@ -363,6 +370,8 @@ fn hosted(text: &str, steps: &[Host], collect: bool) -> Vec<String> {
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).unwrap();
         let mut machine = Machine::empty(mc, Groups::of::<CalcOnly>(), MIN_SEGMENT).unwrap();
         machine.set_cancel_token(token.clone());
+        nested::TOKEN.set(Some(token.clone()));
+        nested::forget();
         assert_eq!(machine.run(mc), Err(Fault::Finished));
         for thunk in loaded.thunks {
             machine.restart(mc, thunk, &[]).unwrap();
@@ -383,6 +392,7 @@ fn hosted(text: &str, steps: &[Host], collect: bool) -> Vec<String> {
         }
         seen.push(arena.mutate(|mc| host_step(mc, &mut machine, step, &mut harness)));
     }
+    nested::forget();
     seen
 }
 
@@ -440,6 +450,7 @@ fn host_step<'gc>(mc: &Mutation<'gc>, machine: &mut Machine, step: Host, harness
         Host::Left => return machine.fuel().to_string(),
         Host::Answer(value) => machine.answer(mc, Reply::Value(fix(value))),
         Host::AnswerRaise(value) => machine.answer(mc, Reply::Raise(fix(value))),
+        Host::Run => machine.run(mc),
     };
     while outcome == Ok(Outcome::Paused) {
         harness.pauses += 1;
@@ -1105,3 +1116,6 @@ fn refuse_reply<'s, 'gc>(_: Reordered, _: &mut HostContext<'s, 'gc>, _: HostArgs
 fn loads(bytes: &[u8], groups: Groups) -> bool {
     Arena::new(1 << 24, 0).mutate(|mc| crate::image::load_with(mc, groups, bytes, []).is_ok())
 }
+
+#[path = "nested.rs"]
+mod nested;
