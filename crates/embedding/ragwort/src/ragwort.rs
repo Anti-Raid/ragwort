@@ -12,6 +12,7 @@ use ragwort_vm::report::Report;
 use ragwort_vm::{Fault, Groups, MIN_SEGMENT, Machine, MachineRunner, Outcome, PER_FUEL, SLICE};
 
 use crate::Error;
+use crate::conversion::{ChargedComparison, Compared};
 
 /// The arena root that holds the shelf of loaded prebuilt modules.
 pub(crate) const SHELF: usize = 0;
@@ -154,6 +155,36 @@ impl Ragwort {
     /// Returns the bundle of prebuilt modules that the runtime's code can require.
     pub fn bundle(&self) -> &Rc<Bundle> {
         &self.raw.bundle
+    }
+
+    /// Returns whether the two values are the same for `eqv?`. See [`Value::eqv`].
+    ///
+    /// The comparison is not work of a run, unless one of the values is [`Charged`](crate::Charged).
+    pub fn eqv(&self, first: &impl Compared, second: &impl Compared) -> Result<bool, Error> {
+        let charged = first.is_charged() || second.is_charged();
+        let first = first.value();
+        let second = second.value();
+        let same = if charged {
+            self.raw.step(|mc| ChargedComparison::Eqv.of(mc, first, second))?
+        } else {
+            self.raw.step(|mc| first.eqv(mc, second))?
+        };
+        Ok(same?)
+    }
+
+    /// Returns whether the two values are the same for `equal?`. See [`Value::equal`].
+    ///
+    /// The comparison is not work of a run, so no fuel limits it, unless one of the values is [`Charged`](crate::Charged).
+    pub fn equal(&self, first: &impl Compared, second: &impl Compared) -> Result<bool, Error> {
+        let charged = first.is_charged() || second.is_charged();
+        let first = first.value();
+        let second = second.value();
+        let same = if charged {
+            self.raw.step(|mc| ChargedComparison::Equal.of(mc, first, second))?
+        } else {
+            self.raw.step(|mc| first.equal(mc, second))?
+        };
+        Ok(same?)
     }
 }
 

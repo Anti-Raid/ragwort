@@ -301,3 +301,43 @@ fn the_other_kinds_of_a_program_have_handle_types_too() {
     drop(values);
     assert_eq!(arena.handles(), 0);
 }
+
+/// `eqv` takes the same object, the same plain data and numbers of the same value. `equal` also compares contents, and ends on
+/// data with a cycle. Neither is work of a run.
+#[test]
+fn values_compare_as_eqv_and_equal() {
+    let mut arena = arena();
+    let cycle = "(let ([v (vector 1 2)]) (vector-set! v 1 v) v)";
+    // Two texts, and whether their values are the same for `eqv?` and for `equal?`.
+    let cases = [
+        ("5", "5", true, true),
+        ("5", "5.0", false, false),
+        ("(expt 3 200)", "(expt 3 200)", true, true),
+        ("(cons 1 2)", "(cons 1 2)", false, true),
+        ("(cons 1 2)", "(cons 1 3)", false, false),
+        // Short strings of the same text are one object.
+        ("\"text\"", "\"text\"", true, true),
+        ("\"text\"", "\"other\"", false, false),
+        (cycle, cycle, false, true),
+    ];
+    for (first, second, eqv, equal) in cases {
+        let left = kept(&mut arena, first);
+        let right = kept(&mut arena, second);
+        let found = arena.mutate(|mc| (left.eqv(mc, &right).unwrap(), left.equal(mc, &right).unwrap()));
+        assert_eq!(found, (eqv, equal), "{first} and {second}");
+        assert!(arena.mutate(|mc| left.eqv(mc, &left).unwrap()), "{first} is itself");
+    }
+    // A run with little work left still compares two long strings, and pays nothing.
+    let left = kept(&mut arena, "(make-string 5000 #\\a)");
+    let right = kept(&mut arena, "(make-string 5000 #\\a)");
+    arena.mutate(|mc| {
+        let outer = mc.begin_work(100);
+        assert_eq!((left.eqv(mc, &right), left.equal(mc, &right)), (Ok(false), Ok(true)));
+        assert_eq!(mc.work_left(), 100);
+        mc.end_work(outer);
+    });
+    // A handle of another arena is refused.
+    let mut other = self::arena();
+    let foreign = kept(&mut other, "(cons 1 2)");
+    arena.mutate(|mc| assert_eq!((left.eqv(mc, &foreign), left.equal(mc, &foreign)), (Err(Error::Foreign), Err(Error::Foreign))));
+}

@@ -1,12 +1,13 @@
 //! The conversions between Rust values and the values of a [`Ragwort`].
 
+use std::borrow::Borrow;
 use std::fmt;
 
 use ragwort_static_types::Value;
-use ragwort_vm::{Expected, Fault};
+use ragwort_vm::{Equality, Expected, Fault};
 
 use crate::gc::{self, Mutation};
-use crate::{Error, Ragwort};
+use crate::{Error, HandleError, Ragwort};
 
 /// A Rust type that a [`Value`] converts to.
 pub trait FromValue: Sized {
@@ -50,9 +51,86 @@ pub trait Chargeable {
 /// [`Error::OutOfFuel`] when the run's fuel cannot pay. A value is converted to a `T` first, so the last such conversion of a
 /// run can go over the fuel by its own work. A `T` is paid for before it is converted to a value.
 ///
+/// A comparison of a charged value counts in the same way. See [`Charged::equal`] and [`Ragwort::equal`].
+///
 /// Nothing is charged while no run is in progress.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Charged<T>(pub T);
+
+impl<T: Borrow<Value>> Charged<T> {
+    /// Compares as [`Value::eqv`] does, and counts the comparison as work of the run in progress. Fails with
+    /// [`HandleError::OutOfFuel`] when the run's fuel cannot pay.
+    pub fn eqv(&self, mc: &Mutation<'_>, other: &Value) -> Result<bool, HandleError> {
+        ChargedComparison::Eqv.of(mc, self.0.borrow(), other)
+    }
+
+    /// Compares as [`Value::equal`] does, and counts the comparison as work of the run in progress. Fails with
+    /// [`HandleError::OutOfFuel`] when the run's fuel cannot pay.
+    pub fn equal(&self, mc: &Mutation<'_>, other: &Value) -> Result<bool, HandleError> {
+        ChargedComparison::Equal.of(mc, self.0.borrow(), other)
+    }
+}
+
+/// A value that [`Ragwort::eqv`] and [`Ragwort::equal`] compare: a [`Value`], or a [`Charged`] one.
+pub trait Compared {
+    /// Returns the value to compare.
+    fn value(&self) -> &Value;
+
+    /// Returns whether the comparison counts as work of the run in progress.
+    fn is_charged(&self) -> bool;
+}
+
+impl Compared for Value {
+    fn value(&self) -> &Value {
+        self
+    }
+
+    fn is_charged(&self) -> bool {
+        false
+    }
+}
+
+impl<T: Borrow<Value>> Compared for Charged<T> {
+    fn value(&self) -> &Value {
+        self.0.borrow()
+    }
+
+    fn is_charged(&self) -> bool {
+        true
+    }
+}
+
+/// A comparison of two values that counts as work of the run in progress.
+#[derive(Clone, Copy)]
+pub(crate) enum ChargedComparison {
+    Eqv,
+    Equal,
+}
+
+impl ChargedComparison {
+    /// Compares the two values inside a step. Fails once the work allowance of the run is spent.
+    pub(crate) fn of(self, mc: &Mutation<'_>, first: &Value, second: &Value) -> Result<bool, HandleError> {
+        let first = first.to_gc(mc)?;
+        let second = second.to_gc(mc)?;
+        let compared = match self {
+            Self::Eqv => Equality(mc).eqv_charged(first, second),
+            Self::Equal => Self::equal(mc, first, second),
+        };
+        match compared {
+            Ok(same) => Ok(same),
+            Err(Fault::OutOfMemory) => Err(HandleError::OutOfMemory),
+            Err(Fault::OutOfFuel) => Err(HandleError::OutOfFuel),
+            Err(fault) => Err(HandleError::Fault(fault)),
+        }
+    }
+
+    /// Runs `equal?` with the work that is left, and counts the comparisons that it made.
+    fn equal<'gc>(mc: &Mutation<'gc>, first: gc::Value<'gc>, second: gc::Value<'gc>) -> Result<bool, Fault> {
+        let (same, compared) = Equality(mc).equal(first, second, mc.work_left())?;
+        mc.spend_work(compared)?;
+        Ok(same)
+    }
+}
 
 impl<T: FromValue + Chargeable> FromValue for Charged<T> {
     fn from_value(value: Value, ragwort: &Ragwort) -> Result<Self, Error> {

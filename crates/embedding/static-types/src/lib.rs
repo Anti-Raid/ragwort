@@ -38,6 +38,8 @@
 //!
 //! Two handles are equal if they hold the same object. This is the comparison of `eq?`. Two strings with the same text are not always the same object.
 //!
+//! [`Value::eqv`] and [`Value::equal`] compare two values as `eqv?` and `equal?` do, inside a step.
+//!
 //! # Handles and cycles
 //!
 //! A handle keeps its object alive whatever else happens in the arena. Rust data that an arena object owns should hold a [`Weak`] instead.

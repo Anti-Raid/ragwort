@@ -65,7 +65,7 @@ mod ragwort;
 #[path = "tests/ragwort.rs"]
 mod tests;
 
-pub use conversion::{Chargeable, Charged, ConversionContext, ConversionError, FromValue, IntoValue};
+pub use conversion::{Chargeable, Charged, Compared, ConversionContext, ConversionError, FromValue, IntoValue};
 pub use error::Error;
 pub use module::{Module, ModuleBuilder};
 pub use ragwort::{Limits, Ragwort};

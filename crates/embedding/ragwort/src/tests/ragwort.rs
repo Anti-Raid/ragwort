@@ -26,6 +26,22 @@ fn last_value(builder: ModuleBuilder, ragwort: &Ragwort) -> Result<Value, Error>
     builder.run(ragwort).map(|(_, value)| value)
 }
 
+/// The runtime compares two values as `eqv?` and `equal?` do. A value of another runtime is refused.
+#[test]
+fn the_runtime_compares_values() {
+    let ragwort = ragwort(LIMITS);
+    let text = "(require scheme) (list 1 \"two\" (vector 3))";
+    let first = last_value(main(text), &ragwort).unwrap();
+    let second = last_value(main(text), &ragwort).unwrap();
+    assert!(ragwort.eqv(&first, &first).unwrap() && !ragwort.eqv(&first, &second).unwrap());
+    assert!(ragwort.equal(&first, &second).unwrap() && !ragwort.equal(&first, &Value::Integer(1)).unwrap());
+    assert!(ragwort.eqv(&Value::Integer(7), &Value::Integer(7)).unwrap() && !ragwort.eqv(&Value::Integer(7), &Value::Float(7.0)).unwrap());
+    let other = self::ragwort(LIMITS);
+    let foreign = last_value(main(text), &other).unwrap();
+    assert!(matches!(ragwort.eqv(&first, &foreign), Err(Error::Foreign)));
+    assert!(matches!(ragwort.equal(&first, &foreign), Err(Error::Foreign)));
+}
+
 #[test]
 fn run_returns_the_last_value() {
     let ragwort = ragwort(LIMITS);

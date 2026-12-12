@@ -5,6 +5,7 @@ use std::fmt;
 use ragwort_types::gc::{self, ForeignRoot, Mutation, OutOfMemory};
 use ragwort_types::num::{Ints, Nums};
 use ragwort_vm::kind::Kind;
+use ragwort_vm::{Equality, Fault};
 
 use crate::handle::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder, StringCursor,
@@ -20,6 +21,8 @@ pub enum Error {
     Foreign,
     /// The fuel of the run cannot pay for the work, such as flattening a long rope.
     OutOfFuel,
+    /// An operation of the VM stopped with a fault that is none of the above.
+    Fault(Fault),
 }
 
 impl Error {
@@ -28,6 +31,17 @@ impl Error {
         match error {
             gc::Error::OutOfWork => Self::OutOfFuel,
             _ => Self::OutOfMemory,
+        }
+    }
+}
+
+impl Error {
+    /// Converts the fault of an operation of the VM.
+    fn of_fault(fault: Fault) -> Self {
+        match fault {
+            Fault::OutOfMemory => Self::OutOfMemory,
+            Fault::OutOfFuel => Self::OutOfFuel,
+            other => Self::Fault(other),
         }
     }
 }
@@ -50,6 +64,7 @@ impl fmt::Display for Error {
             Self::OutOfMemory => formatter.write_str("out of memory"),
             Self::Foreign => formatter.write_str("the value belongs to another arena"),
             Self::OutOfFuel => formatter.write_str("out of fuel"),
+            Self::Fault(fault) => formatter.write_str(fault.message()),
         }
     }
 }
@@ -62,6 +77,7 @@ impl std::error::Error for Error {}
 /// [`Value::from_gc`] makes one inside a step, and [`Value::to_gc`] gives the arena's value back inside a later step.
 ///
 /// Two values are equal if they are the same plain data, or handles of the same object.
+/// [`Value::eqv`] and [`Value::equal`] compare two values as `eqv?` and `equal?` do.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Value {
     /// `#t` or `#f`.
@@ -229,6 +245,31 @@ impl Value {
         })
     }
 
+    /// Returns whether the two values are the same for `eqv?`: the same object, the same plain data, or numbers of the same
+    /// value and exactness.
+    ///
+    /// Fails if a handle is of an object of another arena.
+    pub fn eqv(&self, mc: &Mutation<'_>, other: &Self) -> Result<bool, Error> {
+        // The comparison is work of the host. A run in progress does not pay for it.
+        let outer = mc.begin_work(u64::MAX);
+        let same = Comparison::Eqv.of(mc, self, other);
+        mc.end_work(outer);
+        same
+    }
+
+    /// Returns whether the two values are the same for `equal?`: the same for [`Value::eqv`], or strings, bytevectors, pairs,
+    /// vectors, boxes, structs or tables with the same contents.
+    ///
+    /// The comparison takes time in proportion to the contents, and ends on data with cycles. It uses memory of the arena, so
+    /// it can fail for lack of it. It also fails if a handle is of an object of another arena.
+    pub fn equal(&self, mc: &Mutation<'_>, other: &Self) -> Result<bool, Error> {
+        // The comparison is work of the host. A run in progress does not pay for it.
+        let outer = mc.begin_work(u64::MAX);
+        let same = Comparison::Equal.of(mc, self, other);
+        mc.end_work(outer);
+        same
+    }
+
     /// Returns the name of the value's kind, for messages.
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -263,6 +304,28 @@ impl Value {
             Self::WeakRef(_) => "weak reference",
             Self::EphemeronTable(_) => "ephemeron table",
             Self::Other(_) => "value",
+        }
+    }
+}
+
+/// A comparison of two static values.
+#[derive(Clone, Copy)]
+enum Comparison {
+    Eqv,
+    Equal,
+}
+
+impl Comparison {
+    /// Compares the two values as values of the arena.
+    fn of(self, mc: &Mutation<'_>, left: &Value, right: &Value) -> Result<bool, Error> {
+        let left = left.to_gc(mc)?;
+        let right = right.to_gc(mc)?;
+        match self {
+            Self::Eqv => Ok(Equality(mc).eqv(left, right)),
+            Self::Equal => match Equality(mc).equal(left, right, u64::MAX) {
+                Ok((same, _)) => Ok(same),
+                Err(fault) => Err(Error::of_fault(fault)),
+            },
         }
     }
 }

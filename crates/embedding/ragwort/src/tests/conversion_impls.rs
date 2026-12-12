@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::rc::Rc;
 
 use super::*;
-use crate::{Bundle, Charged, Limits, ModuleBuilder, SCHEME};
+use crate::{Bundle, Charged, HandleError, Limits, ModuleBuilder, SCHEME};
 
 thread_local! {
     /// Scheme's prebuilt modules, built once for the tests of a thread.
@@ -278,4 +278,41 @@ fn only_a_charged_conversion_is_work_of_the_run() {
     assert_eq!(converted::<Charged<String>>(&ragwort, &value), Ok(Charged(long.clone())));
     assert_eq!(converted::<Charged<String>>(&ragwort, &Value::Integer(1)), Err("wrong type (expected a string)".to_owned()));
     assert_eq!(converted::<String>(&ragwort, &made(&ragwort, Charged(long.clone()))), Ok(long));
+}
+
+/// A comparison is no work of the run it happens in. One of a `Charged` value is, as a method and through the runtime.
+#[test]
+fn only_a_charged_comparison_is_work_of_the_run() {
+    let ragwort = ragwort();
+    let text = "ab".repeat(2000);
+    let first = made(&ragwort, text.as_str());
+    let second = made(&ragwort, text.as_str());
+    let big = value_of(&ragwort, "(require scheme) (expt 3 20000)");
+    let twin = value_of(&ragwort, "(require scheme) (expt 3 20000)");
+    let (left, method, runtime, numbers) = ragwort
+        .raw()
+        .step(|mc| {
+            let outer = mc.begin_work(100);
+            assert!(matches!(ragwort.equal(&first, &second), Ok(true)));
+            assert!(matches!(ragwort.eqv(&big, &twin), Ok(true)));
+            assert_eq!((first.equal(mc, &second), big.eqv(mc, &twin)), (Ok(true), Ok(true)));
+            let left = mc.work_left();
+            let method = Charged(&first).equal(mc, &second);
+            let _ = mc.end_work(outer);
+            let outer = mc.begin_work(100);
+            let runtime = ragwort.equal(&first, &Charged(second.clone()));
+            let _ = mc.end_work(outer);
+            let outer = mc.begin_work(100);
+            let numbers = (Charged(&big).eqv(mc, &twin), ragwort.eqv(&Charged(&big), &twin));
+            let _ = mc.end_work(outer);
+            (left, method, runtime, numbers)
+        })
+        .expect("a step");
+    assert_eq!((left, method, numbers.0), (100, Err(HandleError::OutOfFuel), Err(HandleError::OutOfFuel)));
+    assert!(matches!(runtime, Err(Error::OutOfFuel)));
+    assert!(matches!(numbers.1, Err(Error::OutOfFuel)));
+    // With fuel to pay, a charged comparison gives the same answers.
+    assert!(matches!(ragwort.equal(&Charged(&first), &second), Ok(true)));
+    assert!(matches!(ragwort.eqv(&Charged(&first), &second), Ok(false)));
+    assert!(matches!(ragwort.eqv(&Charged(&big), &Charged(&twin)), Ok(true)));
 }
