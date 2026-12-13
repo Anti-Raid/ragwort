@@ -166,6 +166,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ragwort_gc_region::Region;
+#[cfg(all(feature = "mmap", unix, not(miri)))]
+pub use ragwort_gc_region::SharedRegion;
 
 
 mod frozen;
@@ -260,9 +262,12 @@ const fn region() -> usize {
 const WORDS: usize = 2 * REGION / 8;
 /// Object storage array plus `SLACK` trailing words so constant field offsets skip bounds checks.
 type RegionWords = [Cell<u64>; WORDS + SLACK];
-/// Backing array for both object words and page metadata; accessed separately via [`Heap::words`]
-/// and [`Heap::records`] so out-of-bounds object indices cannot reach page metadata.
-type WholeRegion = [Cell<u64>; WORDS + SLACK + RECORDS];
+/// Page metadata array, kept in its own region separate from object words so a Wasm linear memory
+/// over object words can never reach collector metadata.
+type RecordWords = [Cell<u64>; RECORDS];
+/// Word count rounded up to a 64 KiB WebAssembly page (`8192` words) for shared/guarded arenas.
+#[cfg(all(feature = "mmap", unix, not(miri)))]
+const WASM_ALIGNED_WORDS: usize = (WORDS + SLACK).next_multiple_of(8192);
 /// Page size in words: 4 KiB by default (matching typical OS pages to minimize RSS for small arenas),
 /// or 16 KiB with the `pages-16k` feature.
 #[cfg(not(feature = "pages-16k"))]
@@ -279,7 +284,7 @@ const LINES: usize = PAGE / LINE;
 const FULL: u128 = u128::MAX >> (128 - LINES);
 const _: () = assert!(LINES <= 128 && PAGE.is_multiple_of(64) && PAGE.is_multiple_of(CARD));
 /// Words per [`Page`] metadata record.
-const PAGE_WORDS: usize = 2 * (PAGE / 64) + 6;
+const PAGE_WORDS: usize = 2 * (PAGE / 64) + 7;
 /// Total words for all page records, stored in the mmap region so unused pages stay uncommitted.
 const RECORDS: usize = PAGES * PAGE_WORDS;
 
@@ -1452,6 +1457,7 @@ enum Lines {
 /// - `PAGE/64..2*(PAGE/64)`: mark bitmap (`Bits::Marks`)
 /// - `2*(PAGE/64)`: dirty-card bitmask
 /// - next 4 words: `Marked` and `Used` 128-bit line masks ([`Lines`])
+/// - next word: the words of the marked objects ([`Page::live`])
 /// - last word: flags (`EVACUATING`/`SWEPT`/`COUNTED`/`LARGE`) and large-object start page in upper 32 bits
 ///
 /// An all-zero record represents an empty page. Release status is tracked separately in `Meta::released`.
@@ -1494,6 +1500,13 @@ impl<'a> Page<'a> {
     #[inline]
     fn used(self) -> LineMask<'a> {
         self.line_mask(Lines::Used)
+    }
+
+    /// Returns the words of the objects marked on the page since the last major cycle started. Evacuation candidates are
+    /// chosen by this count, because a few live objects keep many lines in use.
+    #[inline]
+    fn live(self) -> &'a Cell<u64> {
+        &self.0[2 * (PAGE / 64) + 5]
     }
 
     #[inline]
@@ -1590,11 +1603,11 @@ impl Flag<'_> {
 
 /// Releases contiguous runs of free pages in ascending `pages` to the OS, keeping `warm` free pages committed.
 /// Only pages fully released by the OS are refunded.
-fn give_back(memory: &mut Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
+fn give_back(memory: &mut ArenaMemory, records: &Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
     let mut run: Option<Range<usize>> = None;
     for index in pages.map(Some).chain([None]) {
         let handed = index.filter(|&index| index < meta.used.get() && !meta.released.contains(index));
-        let free = handed.is_some_and(|index| view(memory, meta).page(index).used().get() == 0);
+        let free = handed.is_some_and(|index| view(memory, records, meta).page(index).used().get() == 0);
         let release = if free && warm > 0 {
             warm -= 1;
             false
@@ -1723,8 +1736,18 @@ struct Meta {
     /// Evacuation copy-target bump range (`to_cursor..to_end`).
     to_cursor: Cell<usize>,
     to_end: Cell<usize>,
+    /// The bytes of pages that evacuation may still take in this cycle. It starts at half the room left when evacuation
+    /// begins, so the copies leave the mutator room after the cycle as well.
+    to_room: Cell<usize>,
+    /// The bytes of fresh pages that evacuation may still take in this cycle.
+    to_fresh: Cell<usize>,
+    /// Whether evacuation found no page in this cycle. Evacuated objects fit in one page and evacuation frees no page, so
+    /// later objects would find none either. Without this, each of them would search every page again.
+    to_failed: Cell<bool>,
     /// Bytes allocated since the last collection.
     young: Cell<usize>,
+    /// The bytes of objects that the last minor collection found young.
+    last_young: Cell<usize>,
     /// Count of pages that held live objects at their last sweep.
     occupied: Cell<usize>,
     /// Pages allocated into since the last allocator reset (the only pages that can hold young objects).
@@ -1789,6 +1812,12 @@ struct Meta {
     last_work: Cell<usize>,
     /// True if the last reserve-triggered full GC left less than `1 / STARVED_FREE` free (see [`STARVED_FREE`]).
     starved: Cell<bool>,
+    /// Whether the arena's memory can give free pages back to the system.
+    releases: bool,
+    /// One past the highest page ever handed out. No page at or past it was written.
+    high_water: Cell<usize>,
+    /// The number of major cycles in a row that left the arena short of room, so that the next cycle had to start at once.
+    cramped: Cell<usize>,
     /// True if the previous [`Arena::step`] failed an allocation.
     failed_last: Cell<bool>,
     /// The number of [`Arena::mutate`] calls running, counting nested ones.
@@ -1812,7 +1841,8 @@ struct Meta {
 
 #[derive(Clone, Copy)]
 struct Heap<'a> {
-    whole: &'a WholeRegion,
+    words: &'a RegionWords,
+    records: &'a RecordWords,
     m: &'a Meta,
 }
 
@@ -1921,6 +1951,16 @@ const MAX_PACE: usize = 16;
 /// GC; falling below this marks the arena starved so [`Arena::step`] fails fast with
 /// [`StepError::OutOfMemoryCollectionFailed`] instead of thrashing.
 const STARVED_FREE: usize = 8;
+/// Major cycles in a row that may leave the arena short of room before it counts as having reached the reserve.
+const CRAMPED_CYCLES: usize = 8;
+
+/// The most items an object can have. The header holds 32 bits of length. On 32-bit targets the cap is lower, so an object's
+/// size in words and its end index cannot overflow.
+const MAX_ITEMS: usize = if usize::BITS > 32 {
+    u32::MAX as usize
+} else {
+    usize::MAX / 16
+};
 /// The most dead host values, and the most dead frozen values, that are freed after one step.
 const FREE_BATCH: usize = 1024;
 
@@ -1933,15 +1973,60 @@ impl Drop for Nested<'_> {
     }
 }
 
+enum ArenaMemory {
+    Owned(Region),
+    #[cfg(all(feature = "mmap", unix, not(miri)))]
+    Shared(SharedRegion),
+}
+
+impl ArenaMemory {
+    #[inline]
+    fn words(&self) -> &[Cell<u64>] {
+        match self {
+            ArenaMemory::Owned(region) => region.words(),
+            #[cfg(all(feature = "mmap", unix, not(miri)))]
+            ArenaMemory::Shared(region) => region.words(),
+        }
+    }
+
+    fn release(&mut self, range: Range<usize>) -> Range<usize> {
+        match self {
+            ArenaMemory::Owned(region) => region.release(range),
+            #[cfg(all(feature = "mmap", unix, not(miri)))]
+            ArenaMemory::Shared(region) => region.release(range),
+        }
+    }
+
+    fn written_below(&mut self, words: usize) {
+        match self {
+            ArenaMemory::Owned(region) => region.written_below(words),
+            #[cfg(all(feature = "mmap", unix, not(miri)))]
+            ArenaMemory::Shared(_) => {}
+        }
+    }
+}
+
 /// Returns the collector's view of an arena's parts.
-fn view<'a>(memory: &'a Region, meta: &'a Meta) -> Heap<'a> {
-    let whole = memory.words().first_chunk().expect("the region is WORDS + SLACK + RECORDS long");
-    Heap { whole, m: meta }
+fn view<'a>(memory: &'a ArenaMemory, records: &'a Region, meta: &'a Meta) -> Heap<'a> {
+    let words = memory.words().first_chunk().expect("the word region is at least WORDS + SLACK long");
+    let records = records.words().first_chunk().expect("the record region is RECORDS long");
+    Heap { words, records, m: meta }
 }
 
 pub struct Arena {
-    memory: Region,
+    memory: ArenaMemory,
+    records: Region,
     meta: Meta,
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // The arena writes only the words and records of pages it handed out. Memory that a later region reuses is zeroed
+        // only below them.
+        let pages = self.meta.high_water.get();
+        self.memory.written_below(pages * PAGE);
+        self.records.written_below(pages * PAGE_WORDS);
+    }
 }
 
 impl Arena {
@@ -1957,7 +2042,47 @@ impl Arena {
 
     /// Like [`Arena::new`], but returns `OutOfMemory` if the system cannot reserve the region's address space.
     pub fn try_new(limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
-        let memory = Region::new(WORDS + SLACK + RECORDS).ok_or(OutOfMemory)?;
+        let memory = ArenaMemory::Owned(Region::new(WORDS + SLACK).ok_or(OutOfMemory)?);
+        Self::try_new_with_memory(memory, limit, roots)
+    }
+
+    /// Creates an arena backed by an `Rc`-owned [`SharedRegion`] whose object-word length is a
+    /// whole multiple of a 64 KiB WebAssembly page, allowing a long-lived Wasm store to share the
+    /// arena across steps and collections.
+    #[cfg(all(feature = "mmap", unix, not(miri)))]
+    pub fn try_new_shared(limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
+        let memory = ArenaMemory::Shared(SharedRegion::new(WASM_ALIGNED_WORDS).ok_or(OutOfMemory)?);
+        Self::try_new_with_memory(memory, limit, roots)
+    }
+
+    /// Creates an arena backed by a guard-paged [`SharedRegion`] (4 GiB + 32 MiB `PROT_NONE`
+    /// reservation) so a Wasm JIT can elide software bounds checks on linear memory accesses.
+    ///
+    /// Returns `OutOfMemory` if `WORDS + SLACK` rounded to 64 KiB exceeds the 4 GiB wasm32 limit
+    /// (for example when `RAGWORT_REGION_MB >= 2048`) or if the OS rejects the mapping.
+    #[cfg(all(feature = "guard-pages", unix, not(miri)))]
+    pub fn try_new_guarded(limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
+        let memory = ArenaMemory::Shared(SharedRegion::new_guarded(WASM_ALIGNED_WORDS).ok_or(OutOfMemory)?);
+        Self::try_new_with_memory(memory, limit, roots)
+    }
+
+    /// Returns a cloned [`SharedRegion`] handle if this arena was created with
+    /// `Arena::try_new_shared` or `Arena::try_new_guarded`.
+    #[cfg(all(feature = "mmap", unix, not(miri)))]
+    pub fn shared_region(&self) -> Option<SharedRegion> {
+        match &self.memory {
+            ArenaMemory::Owned(_) => None,
+            ArenaMemory::Shared(region) => Some(region.clone()),
+        }
+    }
+
+    fn try_new_with_memory(memory: ArenaMemory, limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
+        let releases = match &memory {
+            ArenaMemory::Owned(_) => Region::releases(),
+            #[cfg(all(feature = "mmap", unix, not(miri)))]
+            ArenaMemory::Shared(_) => true,
+        };
+        let records = Region::new(RECORDS).ok_or(OutOfMemory)?;
         // Page 0 holds no object, so index 0 can mean no object. The page table covers twice the limit, so evacuation has room
         // to copy every object.
         let pages = (limit / (PAGE * 8)).clamp(1, PAGES / 2 - 1);
@@ -1977,7 +2102,11 @@ impl Arena {
             segment_scan: Cell::new(LINES),
             to_cursor: Cell::new(0),
             to_end: Cell::new(0),
+            to_room: Cell::new(0),
+            to_fresh: Cell::new(0),
+            to_failed: Cell::new(false),
             young: Cell::new(0),
+            last_young: Cell::new(0),
             occupied: Cell::new(0),
             young_pages: PageSet::new(count),
             dirty_pages: PageSet::new(count),
@@ -2018,6 +2147,9 @@ impl Arena {
             cycle_work: Cell::new(0),
             last_work: Cell::new(0),
             starved: Cell::new(false),
+            releases,
+            high_water: Cell::new(1),
+            cramped: Cell::new(0),
             failed_last: Cell::new(false),
             depth: Cell::new(0),
             step_start: Cell::new(0),
@@ -2032,11 +2164,11 @@ impl Arena {
             boxed.set(Some(&Boxed::DESC));
         }
         meta.budget.force((roots + RESERVED_ROOTS) * 8);
-        Ok(Self { memory, meta })
+        Ok(Self { memory, records, meta })
     }
 
     fn heap(&self) -> Heap<'_> {
-        view(&self.memory, &self.meta)
+        view(&self.memory, &self.records, &self.meta)
     }
 
     /// Finalizes a collection: releases excess free pages, drops up to `free` dead host and frozen
@@ -2078,17 +2210,18 @@ impl Arena {
 
     /// Releases freed pages to the OS after sweeping (keeping one nursery's worth warm) and trims `used`.
     fn settle(&mut self) {
-        let Self { memory, meta } = self;
+        let Self { memory, records, meta } = self;
         if meta.phase.get() != Phase::Idle {
             return;
         }
         let emptied = std::mem::take(&mut *meta.emptied.borrow_mut());
-        // One nursery's worth of free pages is kept.
-        let warm = meta.nursery.get() / (PAGE * 8);
+        // Free pages are kept for the objects of one nursery. Pacing counts them as room, but frozen values and other charges
+        // outside the pages cannot use them, so only as many are kept as the objects of the last nursery filled.
+        let warm = meta.nursery.get().min(meta.last_young.get()) / (PAGE * 8);
         if meta.settle.replace(false) {
-            give_back(memory, meta, 1..meta.used.get(), warm);
+            give_back(memory, records, meta, 1..meta.used.get(), warm);
         } else if !emptied.is_empty() {
-            give_back(memory, meta, emptied.into_iter().map(|page| page as usize), warm);
+            give_back(memory, records, meta, emptied.into_iter().map(|page| page as usize), warm);
         } else {
             return;
         }
@@ -2103,8 +2236,8 @@ impl Arena {
         }
         self.heap().minor();
         self.finish(usize::MAX);
-        let Self { memory, meta } = self;
-        give_back(memory, meta, 1..meta.used.get(), 0);
+        let Self { memory, records, meta } = self;
+        give_back(memory, records, meta, 1..meta.used.get(), 0);
         meta.drop_released_end();
     }
 
@@ -2205,6 +2338,14 @@ impl Arena {
         }
         let meta = &self.meta;
         if meta.phase.get() == Phase::Idle && (meta.paced_bytes() >= meta.threshold.get() || meta.short_of_room()) {
+            // Cycles that each leave the arena short of room follow each other at once, and each frees little. Many in a row
+            // could run for a long time without reaching the reserve, so the arena is then treated as if it had reached it.
+            if meta.cramped.get() > CRAMPED_CYCLES {
+                meta.cramped.set(0);
+                self.collect();
+                self.meta.starved.set(self.meta.short_of_free());
+                return Ok(());
+            }
             if meta.young_bytes() > 0 {
                 self.heap().minor();
             }
@@ -2694,13 +2835,13 @@ impl<'a> Heap<'a> {
     /// Returns the words that hold objects.
     #[inline(always)]
     fn words(self) -> &'a RegionWords {
-        self.whole.first_chunk().expect("the region starts with the words of the objects")
+        self.words
     }
 
     /// Returns the words that hold the records of the pages. See [`Page`].
     #[inline(always)]
-    fn records(self) -> &'a [Cell<u64>; RECORDS] {
-        self.whole.last_chunk().expect("the region ends with the records of the pages")
+    fn records(self) -> &'a RecordWords {
+        self.records
     }
 
     #[inline]
@@ -2759,7 +2900,7 @@ impl<'a> Heap<'a> {
         } else {
             len
         };
-        if len > u32::MAX as usize {
+        if len > MAX_ITEMS {
             return Err(self.m.budget.fail());
         }
         let size = 1 + desc.fields as usize + len;
@@ -2784,7 +2925,7 @@ impl<'a> Heap<'a> {
     /// outlives them would pin their pages.
     pub(crate) fn alloc_segment(self, desc: &'static Desc, fields: &[u64], len: usize, item: u64) -> Result<u32, OutOfMemory> {
         let ty = self.type_index(desc).ok_or_else(|| self.m.budget.fail())?;
-        if desc.items == Items::None || len > u32::MAX as usize {
+        if desc.items == Items::None || len > MAX_ITEMS {
             return Err(self.m.budget.fail());
         }
         let size = 1 + desc.fields as usize + len;
@@ -2807,7 +2948,7 @@ impl<'a> Heap<'a> {
 
     #[inline(always)]
     fn alloc_zeroed(self, desc: &'static Desc, fields: &[u64], len: usize) -> Result<u32, OutOfMemory> {
-        if desc.items == Items::None || len > u32::MAX as usize {
+        if desc.items == Items::None || len > MAX_ITEMS {
             return self.alloc(desc, fields, len, 0);
         }
         let ty = self.type_index(desc).ok_or_else(|| self.m.budget.fail())?;
@@ -3049,6 +3190,7 @@ impl<'a> Heap<'a> {
         self.m.budget.charge(count * PAGE_COST)?;
         self.m.committed.set(self.m.committed.get() + count);
         self.m.used.set(first + count);
+        self.m.high_water.set(self.m.high_water.get().max(first + count));
         self.m.young_pages.insert_all(first..first + count);
         // A fresh page holds no object from before the cycle, so the lazy sweep has nothing to do on it.
         for page in first..first + count {
@@ -3207,7 +3349,7 @@ impl<'a> Heap<'a> {
         if self.has_bit(owner as usize, Bits::Marks) {
             self.dirty(slot);
             if self.m.phase.get() == Phase::Marking {
-                shade(self.whole, self.m, slot, owner, target);
+                shade(self.words, self.records, self.m, slot, owner, target);
             }
         }
     }
@@ -3273,6 +3415,7 @@ impl<'a> Heap<'a> {
         self.trace_ephemerons(&mut work);
         self.clear_weaks(&mut work);
         self.m.frozen.sweep_young();
+        self.m.last_young.set(self.m.young.get());
         work.holders.clear();
         work.weak_runs.clear();
         work.ephemerons.clear();
@@ -3289,22 +3432,25 @@ impl<'a> Heap<'a> {
         if meta.phase.get() != Phase::Idle {
             return;
         }
-        // A page is a candidate for evacuation if at most half of it is in use. Candidates are taken while half of the free room can hold their objects.
+        // A page is a candidate for evacuation if its objects fill at most half of it. Candidates are taken while half of the free room can hold their objects.
         // Pages of large objects are never evacuated. Segment pages are evacuated only when every page is, so segments do not
-        // move back among small objects.
+        // move back among small objects. Lines claimed since the last sweep hold young objects that were never marked, so they
+        // count as full.
         let pages = self.pages(0..meta.used.get());
         let all = meta.evacuate_all.get();
-        let occupied: usize = pages.clone().map(|page| page.used().get().count_ones() as usize * LINE).sum();
-        let mut room = (meta.budget.limit() / 8).saturating_sub(occupied) / 2;
+        // The room counts every charge against the limit, frozen values included, and leaves the reserve alone.
+        let mut room = meta.room() / 8 / 2;
         let mut count = 0;
         for (index, page) in pages.clone().enumerate() {
+            let used = page.used().get();
+            let live = page.live().get() as usize + (used & !page.lines().get()).count_ones() as usize * LINE;
             self.bitmap(index, Bits::Marks).iter().for_each(|word| word.set(0));
             page.lines().set(0);
+            page.live().set(0);
             self.clear_cards(index);
-            let used = page.used().get().count_ones() as usize * LINE;
-            let candidate = page.large().is_none() && used > 0 && (all || (!page.segments().get() && used <= PAGE / 2 && used <= room));
+            let candidate = page.large().is_none() && used != 0 && (all || (!page.segments().get() && live <= PAGE / 2 && live <= room));
             if candidate {
-                room = room.saturating_sub(used);
+                room = room.saturating_sub(live);
                 count += 1;
             }
             page.evacuating().set(candidate);
@@ -3319,6 +3465,7 @@ impl<'a> Heap<'a> {
         meta.evacuating.set(evacuating);
         meta.to_cursor.set(0);
         meta.to_end.set(0);
+        meta.to_failed.set(false);
         meta.phase.set(Phase::Marking);
         meta.cycle_work.set(0);
         let mut work = std::mem::take(&mut *meta.work.borrow_mut());
@@ -3463,6 +3610,12 @@ impl<'a> Heap<'a> {
         meta.threshold.set((size * 2).max(MIN_THRESHOLD).min(size + limit.saturating_sub(size) / 2));
         meta.size_nursery();
         meta.last_work.set(meta.cycle_work.get());
+        let cramped = if meta.short_of_room() {
+            meta.cramped.get() + 1
+        } else {
+            0
+        };
+        meta.cramped.set(cramped);
         meta.phase.set(Phase::Idle);
         meta.settle.set(true);
         meta.collections.set(meta.collections.get() + 1);
@@ -3671,7 +3824,9 @@ impl<'a> Heap<'a> {
         }
         let Some(desc) = self.desc(self.words()[at].get()) else { return false };
         marks.set(marks.get() | bit);
-        self.cover_lines(at, desc.size(self.words()[at].get()), Lines::Marked);
+        let size = desc.size(self.words()[at].get());
+        page.live().set(page.live().get() + size as u64);
+        self.cover_lines(at, size, Lines::Marked);
         if desc.traces {
             work.gray.push(index);
         }
@@ -3799,6 +3954,20 @@ impl<'a> Heap<'a> {
     fn evacuate(self, work: &mut Work) {
         debug_assert!(self.m.lingering.borrow().is_empty(), "a lingering segment was not settled before collector work");
         let used = self.m.used.get();
+        let room = if self.m.evacuate_all.get() {
+            usize::MAX
+        } else {
+            self.m.room() / 2
+        };
+        self.m.to_room.set(room);
+        // A fresh page that cannot be given back stays charged after the sweep frees the pages copied from, and frozen values
+        // cannot use it. So without a way to give pages back, fresh pages take at most half the budget's own room.
+        let fresh = if self.m.releases {
+            usize::MAX
+        } else {
+            self.m.budget.room_past(self.m.budget.used()) / 2
+        };
+        self.m.to_fresh.set(fresh);
         for index in 0..used {
             let page = self.page(index);
             if !page.evacuating().get() {
@@ -3912,6 +4081,12 @@ impl<'a> Heap<'a> {
         self.cover_lines(new, size, Lines::Marked);
         self.words()[index].set((new as u64) << 32 | FORWARDED | header & TYPE_BITS);
         self.clear_bit(index, Bits::Marks);
+        if let Some(page) = self.page_at(index / PAGE) {
+            page.live().set(page.live().get().saturating_sub(size as u64));
+        }
+        if let Some(page) = self.page_at(new / PAGE) {
+            page.live().set(page.live().get() + size as u64);
+        }
     }
 
     fn to_reserve(self, size: usize) -> Option<usize> {
@@ -3922,7 +4097,25 @@ impl<'a> Heap<'a> {
         }
         // An object that finds no room stays where it is.
         let count = size.div_ceil(PAGE);
-        let first = self.m.budget.optional(|| self.free_run(count, true)?.map_or_else(|| self.fresh_pages(count), Ok)).ok()?;
+        let Some(room) = self.m.to_room.get().checked_sub(count * PAGE_COST).filter(|_| !self.m.to_failed.get()) else {
+            self.m.to_failed.set(true);
+            return None;
+        };
+        let found = self.m.budget.optional(|| match self.free_run(count, true)? {
+            Some(first) => Ok(Some(first)),
+            None => match self.m.to_fresh.get().checked_sub(count * PAGE_COST) {
+                Some(fresh) => {
+                    self.m.to_fresh.set(fresh);
+                    self.fresh_pages(count).map(Some)
+                }
+                None => Ok(None),
+            },
+        });
+        let Ok(Some(first)) = found else {
+            self.m.to_failed.set(true);
+            return None;
+        };
+        self.m.to_room.set(room);
         // Mark every line as used, so the allocator leaves the pages alone. The sweep later sets the lines from the marked objects.
         self.pages(first..first + count).for_each(|page| page.used().set(FULL));
         let start = first * PAGE;
@@ -4041,10 +4234,10 @@ impl<'a> Heap<'a> {
     }
 }
 
-/// Write-barrier slow path. Takes `whole` and `meta` separately rather than `Heap` so callers
-/// avoid spilling `Heap` to the stack on the fast path.
+/// Write-barrier slow path. Takes `words`, `records`, and `meta` separately rather than `Heap` so
+/// callers avoid spilling `Heap` to the stack on the fast path.
 #[cold]
 #[inline(never)]
-fn shade(whole: &WholeRegion, meta: &Meta, slot: usize, owner: u32, target: u32) {
-    Heap { whole, m: meta }.shade_marked(slot, owner, target);
+fn shade(words: &RegionWords, records: &RecordWords, meta: &Meta, slot: usize, owner: u32, target: u32) {
+    Heap { words, records, m: meta }.shade_marked(slot, owner, target);
 }

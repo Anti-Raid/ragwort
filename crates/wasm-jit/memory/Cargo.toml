@@ -4,15 +4,19 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-gc-region = { path = "../../gc-region", optional = true, default-features = false }
+ragwort-gc-region = { path = "../../gc-region", default-features = false }
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [dev-dependencies]
+ragwort-types = { path = "../../types" }
 wasmtime = { version = "51", default-features = false, features = ["wat"] }
 
 [features]
+default = ["mmap"]
+# Enables `ArenaStore::from_shared` using `ragwort-gc-region`'s `Rc`-owned `SharedRegion`.
+mmap = ["ragwort-gc-region/mmap"]
 # Enables hardware guard-page bounds-check elision using `ragwort-gc-region/guard-pages`.
-guard-pages = ["dep:ragwort-gc-region", "ragwort-gc-region/guard-pages"]
+guard-pages = ["mmap", "ragwort-gc-region/guard-pages"]
 
 # Like `ragwort-gc-region`, unsafe code is denied everywhere except `src/raw.rs`, which exposes a
 # safe scoped abstraction over Wasmtime's linear memory and host callback trampolines.

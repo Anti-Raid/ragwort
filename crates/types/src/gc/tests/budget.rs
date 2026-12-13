@@ -346,6 +346,10 @@ fn dead_hosts_and_frozen_values_pace_major_cycles() {
 /// With most of the limit live, major cycles still start early enough to finish in slices between the
 /// steps. So the reserve never forces a full collection, which would be one pause as long as a whole cycle.
 #[test]
+#[cfg_attr(
+    not(all(feature = "mmap", unix)),
+    ignore = "free pages cannot be given back, so pacing counts room that frozen values cannot use"
+)]
 fn a_nearly_full_heap_is_collected_in_slices() {
     let limit = 8 << 20;
     let mut arena = Arena::new(limit, 1);
@@ -546,4 +550,61 @@ fn a_heap_three_quarters_full_of_live_data_keeps_running() {
         made += n * 24 + 24;
     }
     assert!(arena.collections().0 > 1, "{:?} collections", arena.collections());
+}
+
+/// One pair in six survives, so a survivor sits in almost every line and no line becomes free. Evacuation chooses pages by
+/// the words of their live objects, not by their lines in use, so the survivors are packed and the arena does not fill up.
+#[test]
+fn scattered_survivors_are_packed() {
+    let mut arena = Arena::new(8 << 20, 1);
+    arena.mutate(|mc| mc.set_root(0, Value::NULL));
+    for _ in 0..200 {
+        arena
+            .step(|mc| {
+                let mut kept = mc.root(0);
+                for index in 0..3000 {
+                    if index % 6 == 0 {
+                        kept = pair(mc, Value::fixnum(index).unwrap(), kept).unwrap();
+                    } else {
+                        pair(mc, Value::fixnum(index).unwrap(), Value::NULL).unwrap();
+                    }
+                }
+                mc.set_root(0, kept);
+            })
+            .unwrap();
+    }
+    // 100,000 pairs of 24 bytes are kept. With a survivor in every line they would hold about 13 MB of lines.
+    arena.collect();
+    assert!(arena.occupied_bytes() < 6 << 20, "{} bytes occupied", arena.occupied_bytes());
+}
+
+/// The arena writes only the words and records of pages it handed out. So memory that a later region reuses from a dropped
+/// one is zeroed only below the highest page handed out.
+#[test]
+fn nothing_past_the_high_water_page_is_written() {
+    let mut arena = Arena::new(8 << 20, 1);
+    arena.mutate(|mc| mc.set_root(0, Value::object(mc, GcVec::<slot::Value>::new(mc).unwrap().head())));
+    for round in 0..40 {
+        arena
+            .step(|mc| {
+                let table = GcVec::<slot::Value>::of(mc.root(0).downcast(mc).unwrap());
+                for index in 0..500 {
+                    let entry = pair(mc, Value::fixnum(index).unwrap(), Value::NULL).unwrap();
+                    if index % 5 == 0 {
+                        table.push(mc, entry).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+        if round % 10 == 9 {
+            arena.set_evacuate_all(true);
+            arena.collect();
+            arena.set_evacuate_all(false);
+        }
+    }
+    arena.trim();
+    let high = arena.meta.high_water.get();
+    assert!(high > 1);
+    assert!(arena.memory.words()[high * PAGE..].iter().all(|word| word.get() == 0), "a word past page {high} was written");
+    assert!(arena.records.words()[high * PAGE_WORDS..].iter().all(|word| word.get() == 0), "a record past page {high} was written");
 }

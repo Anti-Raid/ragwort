@@ -45,7 +45,12 @@ pub use search::{Split, SplitWhitespace, ends_with, find, find_bytes, rfind, rfi
 pub use units::{Inline, Packed, PackedMut, Units, UnitsMut};
 
 /// Maximum string length in bytes (ropes can share subtrees, so memory alone does not bound length).
-pub const MAX_LEN: usize = (1 << 48) - 1;
+// A 32-bit `usize` cannot hold 2^48. There the limit is half of `usize::MAX`, so the sum of two lengths cannot overflow.
+pub const MAX_LEN: usize = if usize::BITS > 48 {
+    ((1u64 << 48) - 1) as usize
+} else {
+    isize::MAX as usize
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StrError {

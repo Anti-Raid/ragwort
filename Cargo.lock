@@ -854,6 +854,7 @@ name = "ragwort-wasm-memory"
 version = "0.1.0"
 dependencies = [
  "ragwort-gc-region",
+ "ragwort-types",
  "wasmtime",
 ]
 

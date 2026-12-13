@@ -10,8 +10,8 @@ use ragwort_wasm_memory::wasmtime::{
     self, AsContextMut, Caller, Config, Engine, Extern, ExternType, Func, Instance, Linker, Memory, MemoryType, Module, Store, Trap, Val,
 };
 #[cfg(unix)]
-use ragwort_wasm_memory::GuardedRegion;
-use ragwort_wasm_memory::{ArenaEngine, ArenaStore, Host, HostCall};
+use ragwort_wasm_memory::{GuardedRegion, SharedRegion};
+use ragwort_wasm_memory::{ArenaEngine, ArenaInstance, ArenaScope, ArenaStore, Host, HostCall, ReenterScope};
 
 use crate::case::{Argument, Call, Case};
 
@@ -138,7 +138,7 @@ pub struct Context<'gc> {
     /// The words Wasm sees.
     words: &'gc [Cell<u64>],
     exports: &'gc [String],
-    depth: u32,
+    depth: Cell<u32>,
 }
 
 /// Runs `case` on plain Wasmtime, starting from `initial`.
@@ -222,26 +222,36 @@ pub fn region(engine: &ArenaEngine, module: &Module, case: &Case, region: &Guard
     }
 }
 
+/// Runs `case` on a long-lived `SharedRegion`-backed store (reusing `store` across rounds).
+#[cfg(unix)]
+pub fn shared_round(engine: &ArenaEngine, store: &mut ArenaStore<'static, FuzzHost>, region: &SharedRegion, module: &Module, case: &Case) -> Run {
+    arena_run_mut(engine, store, region.words(), module, case, false)
+}
+
 /// `words` is the backing the store was made from. Wasm sees all of it, since its length is whole pages.
 fn arena_run<'a>(engine: &ArenaEngine, mut store: ArenaStore<'a, FuzzHost>, words: &'a [Cell<u64>], module: &Module, case: &Case, outside: bool) -> Run {
+    arena_run_mut(engine, &mut store, words, module, case, outside)
+}
+
+fn arena_run_mut(engine: &ArenaEngine, store: &mut ArenaStore<'_, FuzzHost>, words: &[Cell<u64>], module: &Module, case: &Case, outside: bool) -> Run {
     let mut run = Run::new();
     let words = &words[..store.word_len().min(words.len())];
     let mut linker = engine.linker::<FuzzHost>();
-    if FuzzHost::define(&mut linker, &store).is_err() {
+    if FuzzHost::define(&mut linker, store).is_err() {
         return Run::failed();
     }
-    let _ = store.as_context_mut().set_fuel(FUEL);
+    let _ = store.set_fuel(FUEL);
     let exports = export_names(module);
-    let mut context = Context { words, exports: &exports, depth: 0 };
-    let instantiated = panic::catch_unwind(AssertUnwindSafe(|| store.enter(&mut context, |entered| linker.instantiate(entered, module).map_err(inner_error))));
+    let context = Context { words, exports: &exports, depth: Cell::new(0) };
+    let instantiated = panic::catch_unwind(AssertUnwindSafe(|| store.enter(&context, |entered| entered.instantiate(&linker, module).map_err(inner_error))));
     if let Some(instance) = Run::instantiate(instantiated, &mut run) {
-        run.calls = store.enter(&mut context, |mut entered| call_all(&mut entered, instance, &case.calls));
-        run.globals = globals(&mut store, instance, module);
+        run.calls = store.enter(&context, |entered| call_all_scope(entered, instance, &case.calls));
+        run.globals = arena_globals(store, instance, module);
         for cell in words {
             run.words.push(cell.get());
         }
         if outside {
-            let result = panic::catch_unwind(AssertUnwindSafe(|| call_all(&mut store, instance, &case.calls)));
+            let result = panic::catch_unwind(AssertUnwindSafe(|| call_all_outside(store, instance, &case.calls)));
             run.outside_panicked = result.is_err();
         }
     } else {
@@ -264,7 +274,7 @@ impl Run {
     }
 
     /// Records how instantiation ended. A start function can trap, fail, or reach the panicking host function.
-    fn instantiate(result: std::thread::Result<wasmtime::Result<Instance>>, run: &mut Run) -> Option<Instance> {
+    fn instantiate<I>(result: std::thread::Result<wasmtime::Result<I>>, run: &mut Run) -> Option<I> {
         match result {
             Ok(Ok(instance)) => Some(instance),
             Ok(Err(error)) => {
@@ -347,6 +357,105 @@ fn globals<T: 'static>(mut store: impl AsContextMut<Data = T>, instance: Instanc
     values
 }
 
+fn arena_globals(store: &mut ArenaStore<'_, FuzzHost>, instance: ArenaInstance, module: &Module) -> Vec<Value> {
+    let mut values = Vec::new();
+    for export in module.exports() {
+        if !matches!(export.ty(), ExternType::Global(_)) {
+            continue;
+        }
+        if let Some(val) = store.get_global(instance, export.name()) {
+            values.push(Value::of(&val));
+        }
+    }
+    values
+}
+
+fn call_all_scope(scope: &mut ArenaScope<'_, FuzzHost>, instance: ArenaInstance, calls: &[Call]) -> Vec<Outcome> {
+    let mut outcomes = Vec::with_capacity(calls.len());
+    let mut panicked = false;
+    for call in calls {
+        if panicked {
+            outcomes.push(Outcome::Skipped);
+            continue;
+        }
+        let outcome = call_one_scope(scope, instance, call);
+        panicked = outcome == Outcome::Panicked;
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
+fn call_one_scope(scope: &mut ArenaScope<'_, FuzzHost>, instance: ArenaInstance, call: &Call) -> Outcome {
+    let Some(arguments) = &call.arguments else {
+        return Outcome::Skipped;
+    };
+    let Some(ty) = scope.func_ty(instance, &call.name) else {
+        return Outcome::Failed;
+    };
+    let Some(params) = build_params(arguments, &ty) else {
+        return Outcome::Skipped;
+    };
+    let mut results = vec![Val::I32(0); ty.results().len()];
+    let _ = scope.set_fuel(FUEL);
+    let called = panic::catch_unwind(AssertUnwindSafe(|| scope.call_dynamic(instance, &call.name, &params, &mut results).map_err(inner_error)));
+    match called {
+        Ok(Ok(())) => Outcome::Returned(results.iter().map(Value::of).collect()),
+        Ok(Err(error)) => outcome_of_error(&error),
+        Err(_) => Outcome::Panicked,
+    }
+}
+
+fn call_all_outside(store: &mut ArenaStore<'_, FuzzHost>, instance: ArenaInstance, calls: &[Call]) -> Vec<Outcome> {
+    let mut outcomes = Vec::with_capacity(calls.len());
+    let mut panicked = false;
+    for call in calls {
+        if panicked {
+            outcomes.push(Outcome::Skipped);
+            continue;
+        }
+        let outcome = call_one_outside(store, instance, call);
+        panicked = outcome == Outcome::Panicked;
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
+fn call_one_outside(store: &mut ArenaStore<'_, FuzzHost>, instance: ArenaInstance, call: &Call) -> Outcome {
+    let Some(arguments) = &call.arguments else {
+        return Outcome::Skipped;
+    };
+    let Some(ty) = store.func_ty(instance, &call.name) else {
+        return Outcome::Failed;
+    };
+    let Some(params) = build_params(arguments, &ty) else {
+        return Outcome::Skipped;
+    };
+    let mut results = vec![Val::I32(0); ty.results().len()];
+    let _ = store.set_fuel(FUEL);
+    let called = panic::catch_unwind(AssertUnwindSafe(|| store.call_dynamic_without_host(instance, &call.name, &params, &mut results).map_err(inner_error)));
+    match called {
+        Ok(Ok(())) => Outcome::Returned(results.iter().map(Value::of).collect()),
+        Ok(Err(error)) => outcome_of_error(&error),
+        Err(_) => Outcome::Panicked,
+    }
+}
+
+fn build_params(arguments: &[Argument], ty: &wasmtime::FuncType) -> Option<Vec<Val>> {
+    let mut params = Vec::with_capacity(arguments.len());
+    for (argument, param) in arguments.iter().zip(ty.params()) {
+        let value = match argument {
+            Argument::I32(number) => Val::I32(*number),
+            Argument::I64(number) => Val::I64(*number),
+            Argument::F32(bits) => Val::F32(*bits),
+            Argument::F64(bits) => Val::F64(*bits),
+            Argument::V128(bits) => Val::V128((*bits).into()),
+            Argument::Null => param.default_value()?,
+        };
+        params.push(value);
+    }
+    Some(params)
+}
+
 fn export_names(module: &Module) -> Vec<String> {
     let mut names = Vec::new();
     for export in module.exports() {
@@ -418,6 +527,29 @@ mod shared {
         }
         let mut results = vec![Val::I32(0); ty.results().len()];
         let Err(error) = function.call(&mut *caller, &params, &mut results) else {
+            return Ok(0);
+        };
+        match error.downcast_ref::<Trap>() {
+            Some(Trap::StackOverflow) => Err(error),
+            Some(trap) => Ok(code_of(&format!("{trap:?}"))),
+            None => Ok(1),
+        }
+    }
+
+    /// Calls export `name` with default arguments through a narrow `ReenterScope`.
+    pub fn reenter_scope(scope: &mut ReenterScope<'_, '_, FuzzHost>, name: &str) -> wasmtime::Result<i32> {
+        let Some(ty) = scope.export_func_ty(name) else {
+            return Ok(-2);
+        };
+        let mut params = Vec::new();
+        for param in ty.params() {
+            let Some(value) = param.default_value() else {
+                return Ok(-3);
+            };
+            params.push(value);
+        }
+        let mut results = vec![Val::I32(0); ty.results().len()];
+        let Err(error) = scope.call_export_dynamic(name, &params, &mut results).map_err(inner_error) else {
             return Ok(0);
         };
         match error.downcast_ref::<Trap>() {
@@ -517,43 +649,43 @@ impl FuzzHost {
         Ok(())
     }
 
-    fn add(_call: HostCall<'_, '_, FuzzHost>, _context: &mut Context<'_>, left: i32, right: i32) -> wasmtime::Result<i32> {
+    fn add(_call: HostCall<'_, '_, FuzzHost>, _context: &Context<'_>, left: i32, right: i32) -> wasmtime::Result<i32> {
         Ok(shared::add(left, right))
     }
 
-    fn load(_call: HostCall<'_, '_, FuzzHost>, context: &mut Context<'_>, word: i32) -> wasmtime::Result<i64> {
+    fn load(_call: HostCall<'_, '_, FuzzHost>, context: &Context<'_>, word: i32) -> wasmtime::Result<i64> {
         match context.words.get(shared::word_index(word)) {
             Some(cell) => Ok(cell.get() as i64),
             None => Ok(-1),
         }
     }
 
-    fn store(_call: HostCall<'_, '_, FuzzHost>, context: &mut Context<'_>, word: i32, value: i64) -> wasmtime::Result<()> {
+    fn store(_call: HostCall<'_, '_, FuzzHost>, context: &Context<'_>, word: i32, value: i64) -> wasmtime::Result<()> {
         if let Some(cell) = context.words.get(shared::word_index(word)) {
             cell.set(value as u64);
         }
         Ok(())
     }
 
-    fn reenter(mut call: HostCall<'_, '_, FuzzHost>, context: &mut Context<'_>, index: i32) -> wasmtime::Result<i32> {
-        if context.depth >= MAX_DEPTH {
+    fn reenter(mut call: HostCall<'_, '_, FuzzHost>, context: &Context<'_>, index: i32) -> wasmtime::Result<i32> {
+        if context.depth.get() >= MAX_DEPTH {
             return Ok(-1);
         }
         let exports = context.exports;
         let Some(name) = exports.get(shared::word_index(index) % exports.len().max(1)) else {
             return Ok(-2);
         };
-        context.depth += 1;
-        let result = call.reenter(context, |caller| shared::reenter(caller, name));
-        context.depth -= 1;
+        context.depth.set(context.depth.get() + 1);
+        let result = call.reenter(context, |scope| shared::reenter_scope(scope, name));
+        context.depth.set(context.depth.get() - 1);
         result
     }
 
-    fn fail(_call: HostCall<'_, '_, FuzzHost>, _context: &mut Context<'_>, code: i32) -> wasmtime::Result<()> {
+    fn fail(_call: HostCall<'_, '_, FuzzHost>, _context: &Context<'_>, code: i32) -> wasmtime::Result<()> {
         shared::fail(code)
     }
 
-    fn panic(_call: HostCall<'_, '_, FuzzHost>, _context: &mut Context<'_>, code: i32) -> wasmtime::Result<()> {
+    fn panic(_call: HostCall<'_, '_, FuzzHost>, _context: &Context<'_>, code: i32) -> wasmtime::Result<()> {
         shared::panic(code);
         Ok(())
     }

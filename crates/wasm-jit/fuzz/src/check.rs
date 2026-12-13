@@ -5,7 +5,7 @@
 
 use ragwort_wasm_memory::wasmtime::Module;
 #[cfg(unix)]
-use ragwort_wasm_memory::{GuardedRegion, PAGE_WORDS};
+use ragwort_wasm_memory::{ArenaStore, GuardedRegion, PAGE_WORDS, SharedRegion};
 
 use crate::case::Case;
 use crate::run::{self, Engines, Outcome, Run};
@@ -63,15 +63,23 @@ fn check_rounds(case: &Case, engines: &Engines, plain_module: &Module) -> Verdic
     let Some(unguarded) = filled_region(words, &case.initial) else {
         return Verdict::finding("region", format!("GuardedRegion::new({words}) failed"));
     };
+    let Some(shared) = filled_shared_region(words, &case.initial) else {
+        return Verdict::finding("region", format!("SharedRegion::new_guarded({words}) failed"));
+    };
+    let Ok(mut shared_store) = ArenaStore::from_shared(&engines.guarded, shared.clone()) else {
+        return Verdict::finding("region", format!("ArenaStore::from_shared({words}) failed"));
+    };
 
     let reference = run::reference(&engines.reference, case, &case.initial);
     let plain = run::plain(&engines.arena, plain_module, case, &case.initial);
     let on_guarded = run::region(&engines.guarded, &guarded_module, case, &guarded);
     let on_unguarded = run::region(&engines.arena, plain_module, case, &unguarded);
+    let on_shared = run::shared_round(&engines.guarded, &mut shared_store, &shared, &guarded_module, case);
     let others = [
         Observed { name: "plain slice", run: &plain },
         Observed { name: "guarded region", run: &on_guarded },
         Observed { name: "region on the unguarded engine", run: &on_unguarded },
+        Observed { name: "shared guarded store", run: &on_shared },
     ];
     let first = compare_all(&reference, &others, "round 1");
     if !matches!(first, Verdict::Passed) {
@@ -82,6 +90,10 @@ fn check_rounds(case: &Case, engines: &Engines, plain_module: &Module) -> Verdic
     }
 
     let released = guarded.release(case.release.clone());
+    let shared_released = shared.release(case.release.clone());
+    if shared_released != released {
+        return Verdict::finding("release", format!("SharedRegion::release returned {shared_released:?}, GuardedRegion::release returned {released:?}"));
+    }
     let mut expected = reference.words.clone();
     for (index, cell) in guarded.words().iter().enumerate() {
         let inside = released.contains(&index);
@@ -103,7 +115,12 @@ fn check_rounds(case: &Case, engines: &Engines, plain_module: &Module) -> Verdic
     let reference = run::reference(&engines.reference, case, &expected);
     let plain = run::plain(&engines.arena, plain_module, case, &expected);
     let on_guarded = run::region(&engines.guarded, &guarded_module, case, &guarded);
-    let others = [Observed { name: "plain slice", run: &plain }, Observed { name: "guarded region", run: &on_guarded }];
+    let on_shared = run::shared_round(&engines.guarded, &mut shared_store, &shared, &guarded_module, case);
+    let others = [
+        Observed { name: "plain slice", run: &plain },
+        Observed { name: "guarded region", run: &on_guarded },
+        Observed { name: "shared guarded store", run: &on_shared },
+    ];
     let second = compare_all(&reference, &others, "round 2");
     if !matches!(second, Verdict::Passed) {
         return second;
@@ -131,6 +148,15 @@ fn check_rounds(case: &Case, engines: &Engines, plain_module: &Module) -> Verdic
 #[cfg(unix)]
 fn filled_region(words: usize, initial: &[u64]) -> Option<GuardedRegion> {
     let region = GuardedRegion::new(words)?;
+    for (cell, word) in region.words().iter().zip(initial) {
+        cell.set(*word);
+    }
+    Some(region)
+}
+
+#[cfg(unix)]
+fn filled_shared_region(words: usize, initial: &[u64]) -> Option<SharedRegion> {
+    let region = SharedRegion::new_guarded(words)?;
     for (cell, word) in region.words().iter().zip(initial) {
         cell.set(*word);
     }

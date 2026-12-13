@@ -24,11 +24,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use raw::{ArenaMemoryCreator, HostSlot, LocalMarker, MAX_WASM32_BYTES, REGISTER_TOKEN, WASM_PAGE_BYTES, arm_memory};
-use wasmtime::{AsContext, AsContextMut, Caller, Config, Engine, Linker, Memory, MemoryType, Store, StoreContext, StoreContextMut};
+use wasmtime::{Caller, Config, Engine, FuncType, Instance, Linker, Memory, MemoryType, Store, TypedFunc, Val, WasmParams, WasmResults};
 
 pub use raw::IntoHostFunc;
 #[cfg(all(feature = "guard-pages", unix, not(miri)))]
 pub use ragwort_gc_region::{GUARD_RESERVATION_BYTES, GUARD_SIZE_BYTES, GuardedRegion};
+#[cfg(all(feature = "mmap", unix, not(miri)))]
+pub use ragwort_gc_region::SharedRegion;
 pub use wasmtime;
 
 /// Standard WebAssembly linear memory page size in bytes (64 KiB).
@@ -43,7 +45,10 @@ pub const PAGE_WORDS: usize = WASM_PAGE_BYTES / 8;
 /// [`ArenaStore`] can match host callbacks to the right context type without requiring `'static` on
 /// the context itself (allowing `&Mutation<'gc>` inside `Context<'gc>`).
 pub trait Host: 'static {
-    /// The Rust context made available as `&mut Self::Context<'_>` inside host callbacks.
+    /// The Rust context made available as `&Self::Context<'_>` inside host callbacks.
+    ///
+    /// Taking a shared reference lets invariant GC tokens like `Mutation<'gc>` be passed directly
+    /// from `Arena::step(|mc| store.enter(mc, ...))`.
     type Context<'gc>;
 }
 
@@ -73,7 +78,13 @@ impl fmt::Display for Error {
             Error::UnalignedGuardedRegion { words } => {
                 write!(f, "guarded region has {words} words, which must be a multiple of {PAGE_WORDS} (one 64 KiB Wasm page)")
             }
-            Error::Wasmtime(err) => write!(f, "{err}"),
+            Error::Wasmtime(err) => {
+                if f.alternate() {
+                    write!(f, "{err:#}")
+                } else {
+                    write!(f, "{err}")
+                }
+            }
         }
     }
 }
@@ -95,8 +106,8 @@ impl From<wasmtime::Error> for Error {
 
 /// Internal per-store state owned by Wasmtime, statically tied to host marker `H`.
 ///
-/// `!Send` and `!Sync` (via `Rc<HostSlot>`), so `StoreContextMut<'_, StoreData<H>>` and
-/// `Caller<'_, StoreData<H>>` cannot cross threads.
+/// `!Send` and `!Sync` (via `Rc<HostSlot>`), so no store handle can cross threads.
+#[doc(hidden)]
 pub struct StoreData<H: Host> {
     pub(crate) host: Rc<HostSlot>,
     _host: PhantomData<fn(&mut H)>,
@@ -122,10 +133,10 @@ impl Host for DummyHost {
 }
 const _: fn() = <StoreData<DummyHost> as NotSend<_>>::check;
 const _: fn() = <StoreData<DummyHost> as NotSync<_>>::check;
-const _: fn() = <StoreContextMut<'static, StoreData<DummyHost>> as NotSend<_>>::check;
-const _: fn() = <StoreContextMut<'static, StoreData<DummyHost>> as NotSync<_>>::check;
 const _: fn() = <ArenaStore<'static, DummyHost> as NotSend<_>>::check;
 const _: fn() = <ArenaStore<'static, DummyHost> as NotSync<_>>::check;
+const _: fn() = <ArenaScope<'static, DummyHost> as NotSend<_>>::check;
+const _: fn() = <ArenaScope<'static, DummyHost> as NotSync<_>>::check;
 
 /// A Wasmtime [`Engine`] configured to back linear memories with Ragwort's `&[Cell<u64>]` arena.
 ///
@@ -195,6 +206,117 @@ impl ArenaEngine {
     }
 }
 
+/// Opaque handle to an instantiated Wasm module inside an [`ArenaStore`].
+///
+/// Intentionally hides `wasmtime::Instance` so callers cannot extract a `wasmtime::Memory` handle
+/// and call `Memory::data` / `Memory::data_mut` (which would alias Ragwort's `&[Cell<u64>]`).
+#[derive(Clone, Copy)]
+pub struct ArenaInstance {
+    instance: Instance,
+}
+
+/// Opaque handle to a typed Wasm export inside an [`ArenaStore`].
+pub struct ArenaFunc<Params, Results> {
+    func: TypedFunc<Params, Results>,
+}
+
+impl<Params, Results> Clone for ArenaFunc<Params, Results> {
+    fn clone(&self) -> Self {
+        Self { func: self.func.clone() }
+    }
+}
+
+/// Narrow execution scope passed to [`ArenaStore::enter`].
+///
+/// Exposes instantiation, typed/dynamic function calls, globals, and fuel without handing out a
+/// `wasmtime::StoreContextMut` or `wasmtime::Memory`, preventing safe code from forming `&[u8]` /
+/// `&mut [u8]` aliases over Ragwort's `&[Cell<u64>]` arena words.
+pub struct ArenaScope<'a, H: Host> {
+    store: &'a mut Store<StoreData<H>>,
+}
+
+impl<H: Host> ArenaScope<'_, H> {
+    /// Instantiates `module` using `linker` while the host context from [`ArenaStore::enter`] is
+    /// active (allowing Wasm `start` functions to invoke host imports).
+    pub fn instantiate(&mut self, linker: &ArenaLinker<H>, module: &wasmtime::Module) -> Result<ArenaInstance, Error> {
+        Ok(ArenaInstance { instance: linker.linker.instantiate(&mut *self.store, module)? })
+    }
+
+    /// Looks up a typed exported function on `instance`.
+    pub fn get_typed_func<Params: WasmParams, Results: WasmResults>(&mut self, instance: ArenaInstance, name: &str) -> Result<ArenaFunc<Params, Results>, Error> {
+        Ok(ArenaFunc { func: instance.instance.get_typed_func(&mut *self.store, name)? })
+    }
+
+    /// Calls a typed exported function.
+    pub fn call<Params: WasmParams, Results: WasmResults>(&mut self, func: &ArenaFunc<Params, Results>, params: Params) -> Result<Results, Error> {
+        Ok(func.func.call(&mut *self.store, params)?)
+    }
+
+    /// Returns the signature of an exported function on `instance`, if it exists.
+    pub fn func_ty(&mut self, instance: ArenaInstance, name: &str) -> Option<FuncType> {
+        instance.instance.get_func(&mut *self.store, name).map(|f| f.ty(&*self.store))
+    }
+
+    /// Calls an exported function dynamically with [`Val`] slices.
+    pub fn call_dynamic(&mut self, instance: ArenaInstance, name: &str, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
+        let Some(func) = instance.instance.get_func(&mut *self.store, name) else {
+            return Err(Error::Wasmtime(wasmtime::format_err!("missing exported function `{name}`")));
+        };
+        Ok(func.call(&mut *self.store, params, results)?)
+    }
+
+    /// Reads an exported global's current value on `instance`, if it exists.
+    pub fn get_global(&mut self, instance: ArenaInstance, name: &str) -> Option<Val> {
+        instance.instance.get_global(&mut *self.store, name).map(|g| g.get(&mut *self.store))
+    }
+
+    /// Sets the remaining fuel on the underlying store.
+    pub fn set_fuel(&mut self, fuel: u64) -> Result<(), Error> {
+        Ok(self.store.set_fuel(fuel)?)
+    }
+
+    /// Returns the remaining fuel on the underlying store.
+    pub fn get_fuel(&self) -> Result<u64, Error> {
+        Ok(self.store.get_fuel()?)
+    }
+}
+
+/// Narrow re-entrancy scope passed to [`HostCall::reenter`].
+///
+/// Allows a host callback to call back into Wasm (Wasm → Rust → Wasm) without exposing
+/// `wasmtime::Caller` or `wasmtime::Memory`.
+pub struct ReenterScope<'a, 's, H: Host> {
+    caller: &'a mut Caller<'s, StoreData<H>>,
+}
+
+impl<H: Host> ReenterScope<'_, '_, H> {
+    /// Calls a previously looked-up typed Wasm function.
+    pub fn call<Params: WasmParams, Results: WasmResults>(&mut self, func: &ArenaFunc<Params, Results>, params: Params) -> Result<Results, Error> {
+        Ok(func.func.call(&mut *self.caller, params)?)
+    }
+
+    /// Looks up a typed exported function on the calling Wasm instance.
+    pub fn get_export_func<Params: WasmParams, Results: WasmResults>(&mut self, name: &str) -> Result<ArenaFunc<Params, Results>, Error> {
+        let Some(func) = self.caller.get_export(name).and_then(|e| e.into_func()) else {
+            return Err(Error::Wasmtime(wasmtime::format_err!("missing exported function `{name}`")));
+        };
+        Ok(ArenaFunc { func: func.typed(&*self.caller)? })
+    }
+
+    /// Returns the signature of an exported function on the calling Wasm instance, if it exists.
+    pub fn export_func_ty(&mut self, name: &str) -> Option<FuncType> {
+        self.caller.get_export(name).and_then(|e| e.into_func()).map(|f| f.ty(&*self.caller))
+    }
+
+    /// Calls an exported function on the calling Wasm instance dynamically with [`Val`] slices.
+    pub fn call_export_dynamic(&mut self, name: &str, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
+        let Some(func) = self.caller.get_export(name).and_then(|e| e.into_func()) else {
+            return Err(Error::Wasmtime(wasmtime::format_err!("missing exported function `{name}`")));
+        };
+        Ok(func.call(&mut *self.caller, params, results)?)
+    }
+}
+
 /// Typed wrapper over [`wasmtime::Linker`] for registering safe Rust host callbacks that receive
 /// `&mut H::Context<'_>` when called from Wasm.
 pub struct ArenaLinker<H: Host> {
@@ -222,14 +344,12 @@ impl<H: Host> ArenaLinker<H> {
         Ok(self)
     }
 
-    /// Instantiates `module` against `store`, linking all registered host functions and the arena
-    /// memory.
+    /// Instantiates `module` against `store` outside [`ArenaStore::enter`].
     ///
-    /// Pass the context given by [`ArenaStore::enter`] so a start function can call host functions.
-    /// Passing the `ArenaStore` itself works too, but host calls made during instantiation then fail.
-    /// Only an `ArenaStore` holds `StoreData<H>`, so every store accepted here is backed by an arena.
-    pub fn instantiate(&self, store: impl AsContextMut<Data = StoreData<H>>, module: &wasmtime::Module) -> Result<wasmtime::Instance, Error> {
-        Ok(self.linker.instantiate(store, module)?)
+    /// If `module` has a `start` function that calls host imports, use [`ArenaScope::instantiate`]
+    /// inside [`ArenaStore::enter`] instead.
+    pub fn instantiate(&self, store: &mut ArenaStore<'_, H>, module: &wasmtime::Module) -> Result<ArenaInstance, Error> {
+        Ok(ArenaInstance { instance: self.linker.instantiate(&mut store.store, module)? })
     }
 }
 
@@ -251,22 +371,27 @@ impl<'c, 's, H: Host> HostCall<'c, 's, H> {
 
     /// Re-installs `context` for a nested Wasm call (Wasm → Rust → Wasm) and clears it again on
     /// return or panic.
-    pub fn reenter<'gc, R>(&mut self, context: &mut H::Context<'gc>, f: impl FnOnce(&mut Caller<'s, StoreData<H>>) -> R) -> R {
+    pub fn reenter<'gc, R>(&mut self, context: &H::Context<'gc>, f: impl FnOnce(&mut ReenterScope<'_, 's, H>) -> R) -> R {
         let _guard = self.slot.install(context);
-        f(self.caller)
+        let mut scope = ReenterScope { caller: self.caller };
+        f(&mut scope)
     }
 }
 
-/// A Wasmtime [`Store`] whose linear memory is directly backed by a borrowed Ragwort
-/// `&'a [Cell<u64>]` arena slice.
+/// A Wasmtime [`Store`] whose linear memory is directly backed by a Ragwort `&[Cell<u64>]` arena
+/// (either borrowed for `'a`, or kept alive via an `Rc`-owned [`SharedRegion`] with `'static`
+/// lifetime via [`ArenaStore::from_shared`]).
 ///
-/// `ArenaStore` is `!Send` and `!Sync` and drops its Wasmtime [`Store`] when dropped, guaranteeing
-/// the underlying `&'a [Cell<u64>]` outlives all Wasm execution.
+/// `ArenaStore` is `!Send` and `!Sync` and drops its Wasmtime [`Store`] before releasing its
+/// region handle (fields drop in declaration order), guaranteeing the underlying mapping outlives
+/// all Wasm execution.
 pub struct ArenaStore<'a, H: Host> {
     store: Store<StoreData<H>>,
     host: Rc<HostSlot>,
     memory: Memory,
     byte_len: usize,
+    #[cfg(all(feature = "mmap", unix, not(miri)))]
+    shared: Option<SharedRegion>,
     _arena: PhantomData<&'a [Cell<u64>]>,
     _host: PhantomData<fn(&mut H)>,
     _local: LocalMarker,
@@ -298,7 +423,17 @@ impl<'a, H: Host> ArenaStore<'a, H> {
             let _armed = arm_memory(words, byte_len, 0, 0);
             Memory::new(&mut store, MemoryType::new(pages, Some(pages))?)?
         };
-        Ok(Self { store, host, memory, byte_len, _arena: PhantomData, _host: PhantomData, _local: PhantomData })
+        Ok(Self {
+            store,
+            host,
+            memory,
+            byte_len,
+            #[cfg(all(feature = "mmap", unix, not(miri)))]
+            shared: None,
+            _arena: PhantomData,
+            _host: PhantomData,
+            _local: PhantomData,
+        })
     }
 
     /// Creates a new [`ArenaStore`] backed by a [`GuardedRegion`] (compatible with both guarded
@@ -326,12 +461,16 @@ impl<'a, H: Host> ArenaStore<'a, H> {
             let _armed = arm_memory(words, raw_bytes, region.reservation_bytes(), region.guard_bytes());
             Memory::new(&mut store, MemoryType::new(pages, Some(pages))?)?
         };
-        Ok(Self { store, host, memory, byte_len: raw_bytes, _arena: PhantomData, _host: PhantomData, _local: PhantomData })
-    }
-
-    /// Returns the Wasm linear memory handle backed by the arena.
-    pub fn memory(&self) -> Memory {
-        self.memory
+        Ok(Self {
+            store,
+            host,
+            memory,
+            byte_len: raw_bytes,
+            shared: None,
+            _arena: PhantomData,
+            _host: PhantomData,
+            _local: PhantomData,
+        })
     }
 
     /// Returns the number of bytes exposed to Wasm (a multiple of [`PAGE_BYTES`]).
@@ -344,29 +483,106 @@ impl<'a, H: Host> ArenaStore<'a, H> {
         self.byte_len / 8
     }
 
+    /// Looks up a typed exported function on `instance`.
+    pub fn get_typed_func<Params: WasmParams, Results: WasmResults>(&mut self, instance: ArenaInstance, name: &str) -> Result<ArenaFunc<Params, Results>, Error> {
+        Ok(ArenaFunc { func: instance.instance.get_typed_func(&mut self.store, name)? })
+    }
+
+    /// Calls a typed exported function without installing a host context (any host import traps).
+    pub fn call_without_host<Params: WasmParams, Results: WasmResults>(&mut self, func: &ArenaFunc<Params, Results>, params: Params) -> Result<Results, Error> {
+        #[cfg(all(feature = "mmap", unix, not(miri)))]
+        let _active = self.shared.as_ref().map(SharedRegion::enter_active);
+        Ok(func.func.call(&mut self.store, params)?)
+    }
+
+    /// Returns the signature of an exported function on `instance`, if it exists.
+    pub fn func_ty(&mut self, instance: ArenaInstance, name: &str) -> Option<FuncType> {
+        instance.instance.get_func(&mut self.store, name).map(|f| f.ty(&self.store))
+    }
+
+    /// Calls an exported function dynamically without installing a host context (any host import
+    /// traps).
+    pub fn call_dynamic_without_host(&mut self, instance: ArenaInstance, name: &str, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
+        #[cfg(all(feature = "mmap", unix, not(miri)))]
+        let _active = self.shared.as_ref().map(SharedRegion::enter_active);
+        let Some(func) = instance.instance.get_func(&mut self.store, name) else {
+            return Err(Error::Wasmtime(wasmtime::format_err!("missing exported function `{name}`")));
+        };
+        Ok(func.call(&mut self.store, params, results)?)
+    }
+
+    /// Reads an exported global's current value on `instance`, if it exists.
+    pub fn get_global(&mut self, instance: ArenaInstance, name: &str) -> Option<Val> {
+        instance.instance.get_global(&mut self.store, name).map(|g| g.get(&mut self.store))
+    }
+
+    /// Sets the remaining fuel on the underlying store.
+    pub fn set_fuel(&mut self, fuel: u64) -> Result<(), Error> {
+        Ok(self.store.set_fuel(fuel)?)
+    }
+
+    /// Returns the remaining fuel on the underlying store.
+    pub fn get_fuel(&self) -> Result<u64, Error> {
+        Ok(self.store.get_fuel()?)
+    }
+
     /// Installs `context` for the duration of `f` so any Wasm → Rust host callback invoked during
     /// `f` safely receives `&mut H::Context<'gc>`.
     ///
-    /// Passes [`StoreContextMut`] by value rather than `&mut Store` so callers cannot swap two
-    /// stores across different arena lifetimes. An RAII guard clears the installed pointer on
-    /// normal return or panic, ensuring `context` can never dangle after `enter` returns.
-    pub fn enter<'gc, R>(&mut self, context: &mut H::Context<'gc>, f: impl FnOnce(StoreContextMut<'_, StoreData<H>>) -> R) -> R {
+    /// Passes a narrow [`ArenaScope`] rather than a Wasmtime store context so callers can neither
+    /// swap stores across arena lifetimes nor extract a `Memory` handle to call `data`/`data_mut`.
+    /// An RAII guard clears the installed pointer on normal return or panic, ensuring `context`
+    /// can never dangle after `enter` returns.
+    pub fn enter<'gc, R>(&mut self, context: &H::Context<'gc>, f: impl FnOnce(&mut ArenaScope<'_, H>) -> R) -> R {
+        #[cfg(all(feature = "mmap", unix, not(miri)))]
+        let _active = self.shared.as_ref().map(SharedRegion::enter_active);
         let _guard = self.host.install(context);
-        f(self.store.as_context_mut())
+        let mut scope = ArenaScope { store: &mut self.store };
+        f(&mut scope)
     }
 }
 
-impl<H: Host> AsContext for ArenaStore<'_, H> {
-    type Data = StoreData<H>;
-
-    fn as_context(&self) -> StoreContext<'_, Self::Data> {
-        self.store.as_context()
-    }
-}
-
-impl<H: Host> AsContextMut for ArenaStore<'_, H> {
-    fn as_context_mut(&mut self) -> StoreContextMut<'_, Self::Data> {
-        self.store.as_context_mut()
+#[cfg(all(feature = "mmap", unix, not(miri)))]
+impl<H: Host> ArenaStore<'static, H> {
+    /// Creates a long-lived [`ArenaStore`] that co-owns `region` via `Rc`, surviving across GC
+    /// steps and [`SharedRegion::release`] calls without re-instantiating Wasm modules.
+    ///
+    /// Fails with [`Error::GuardedRegionRequired`] if `engine` uses guard pages and `region` is
+    /// not guarded, or [`Error::UnalignedGuardedRegion`] if a guarded `region` is not a whole
+    /// multiple of [`PAGE_WORDS`].
+    pub fn from_shared(engine: &ArenaEngine, region: SharedRegion) -> Result<Self, Error> {
+        if engine.is_guarded() && !region.is_guarded() {
+            return Err(Error::GuardedRegionRequired);
+        }
+        let words = region.words();
+        let raw_bytes = words.len().checked_mul(8).ok_or(Error::ArenaTooLarge { bytes: usize::MAX })?;
+        if raw_bytes < WASM_PAGE_BYTES {
+            return Err(Error::ArenaTooSmall { words: words.len() });
+        }
+        if raw_bytes > MAX_WASM32_BYTES {
+            return Err(Error::ArenaTooLarge { bytes: raw_bytes });
+        }
+        if region.is_guarded() && !raw_bytes.is_multiple_of(WASM_PAGE_BYTES) {
+            return Err(Error::UnalignedGuardedRegion { words: words.len() });
+        }
+        let byte_len = raw_bytes & !(WASM_PAGE_BYTES - 1);
+        let pages = (byte_len / WASM_PAGE_BYTES) as u32;
+        let host = HostSlot::empty();
+        let mut store = Store::new(engine.engine(), StoreData { host: Rc::clone(&host), _host: PhantomData });
+        let memory = {
+            let _armed = arm_memory(words, byte_len, region.reservation_bytes(), region.guard_bytes());
+            Memory::new(&mut store, MemoryType::new(pages, Some(pages))?)?
+        };
+        Ok(Self {
+            store,
+            host,
+            memory,
+            byte_len,
+            shared: Some(region),
+            _arena: PhantomData,
+            _host: PhantomData,
+            _local: PhantomData,
+        })
     }
 }
 

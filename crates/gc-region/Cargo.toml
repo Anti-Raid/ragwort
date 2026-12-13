@@ -18,8 +18,8 @@ mmap = ["dep:memmap2", "dep:libc"]
 # Wasm JIT can elide software bounds checks on linear memory accesses.
 guard-pages = ["mmap"]
 
-# Not the workspace lints, which forbid unsafe code: `src/mmap.rs`, `src/guarded.rs`, and
-# `src/boxed.rs` allow it, nothing else.
+# Not the workspace lints, which forbid unsafe code: `src/mmap.rs`, `src/guarded.rs`,
+# `src/shared.rs`, `src/wasm.rs`, and `src/boxed.rs` allow it, nothing else.
 [lints.rust]
 unsafe_code = "deny"
 

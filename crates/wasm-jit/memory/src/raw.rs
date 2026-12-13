@@ -165,39 +165,39 @@ unsafe impl LinearMemory for ArenaLinearMemory {
 /// 3. [`HostSlot::with_borrowed`] temporarily swaps the pointer to null while invoking the Rust
 ///    callback and restores it on drop, preventing aliased `&mut H::Context<'gc>` references.
 pub(crate) struct HostSlot {
-    ptr: Cell<*mut ()>,
+    ptr: Cell<*const ()>,
 }
 
 impl HostSlot {
     pub(crate) fn empty() -> Rc<Self> {
-        Rc::new(Self { ptr: Cell::new(std::ptr::null_mut()) })
+        Rc::new(Self { ptr: Cell::new(std::ptr::null()) })
     }
 
     /// Installs `context` into `self` for the lifetime of the returned [`HostGuard`].
     ///
     /// Panics if another host context is already installed (which should be impossible through the
     /// safe API, since [`HostSlot::with_borrowed`] clears the slot while running a callback).
-    pub(crate) fn install<'h, C>(&'h self, context: &'h mut C) -> HostGuard<'h> {
-        let prev = self.ptr.replace(std::ptr::from_mut(context).cast::<()>());
+    pub(crate) fn install<'h, C>(&'h self, context: &'h C) -> HostGuard<'h> {
+        let prev = self.ptr.replace(std::ptr::from_ref(context).cast::<()>());
         assert!(prev.is_null(), "ragwort-wasm-memory: host context already installed");
         HostGuard { slot: self, prev }
     }
 
-    /// Temporarily takes exclusive access to the installed `&mut C` and passes it to `f`, along
-    /// with a `&HostSlot` so `f` can re-install `context` if it needs to call back into Wasm.
+    /// Temporarily borrows the installed `&C` and passes it to `f`, along with a `&HostSlot` so
+    /// `f` can re-install `context` if it needs to call back into Wasm.
     ///
     /// # Safety
     ///
     /// The caller must guarantee that whatever non-null pointer is installed in `self` points to a
     /// live `C`.
-    unsafe fn with_borrowed<C, R>(&self, f: impl FnOnce(&mut C, &Self) -> R) -> Option<R> {
-        let raw = self.ptr.replace(std::ptr::null_mut());
+    unsafe fn with_borrowed<C, R>(&self, f: impl FnOnce(&C, &Self) -> R) -> Option<R> {
+        let raw = self.ptr.replace(std::ptr::null());
         if raw.is_null() {
             return None;
         }
         struct Restore<'a> {
             slot: &'a HostSlot,
-            raw: *mut (),
+            raw: *const (),
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
@@ -205,27 +205,26 @@ impl HostSlot {
             }
         }
         let _restore = Restore { slot: self, raw };
-        // SAFETY: `raw` was installed from a valid `&mut C` by `HostSlot::install`, and we just
-        // swapped `self.ptr` to null so no other `&mut C` can be derived while `f` runs.
-        let context = unsafe { &mut *raw.cast::<C>() };
+        // SAFETY: `raw` was installed from a valid `&C` by `HostSlot::install` and outlives `f`.
+        let context = unsafe { &*raw.cast::<C>() };
         Some(f(context, self))
     }
 }
 
-/// Helper invoked by each [`IntoHostFunc`] impl to borrow `&mut H::Context<'_>` from `caller` and
+/// Helper invoked by each [`IntoHostFunc`] impl to borrow `&H::Context<'_>` from `caller` and
 /// run `f`.
 fn invoke_host<H, R>(
     mut caller: Caller<'_, StoreData<H>>,
     module: &str,
     name: &str,
-    f: impl for<'c, 's, 'gc> FnOnce(HostCall<'c, 's, H>, &mut H::Context<'gc>) -> WasmResult<R>,
+    f: impl for<'c, 's, 'gc> FnOnce(HostCall<'c, 's, H>, &H::Context<'gc>) -> WasmResult<R>,
 ) -> WasmResult<R>
 where
     H: Host,
 {
     let host = Rc::clone(&caller.data().host);
     // SAFETY: `StoreData<H>` is `!Send + !Sync` and statically tied to `H`, so `StoreData::host`
-    // only ever holds a pointer to `&mut H::Context<'_>` installed on this thread by
+    // only ever holds a pointer to `&H::Context<'_>` installed on this thread by
     // `ArenaStore<'_, H>` or `HostCall<'_, '_, H>`.
     let result = unsafe {
         host.with_borrowed::<H::Context<'_>, WasmResult<R>>(|ctx, slot| f(HostCall::new(slot, &mut caller), ctx))
@@ -258,7 +257,7 @@ macro_rules! impl_into_host_func {
             H: Host,
             $($ty: WasmTy + 'static,)*
             WasmResult<Results>: WasmRet + 'static,
-            F: for<'c, 's, 'gc> Fn(HostCall<'c, 's, H>, &mut H::Context<'gc>, $($ty,)*) -> WasmResult<Results> + Send + Sync + 'static,
+            F: for<'c, 's, 'gc> Fn(HostCall<'c, 's, H>, &H::Context<'gc>, $($ty,)*) -> WasmResult<Results> + Send + Sync + 'static,
         {
             fn register(self, _token: RegisterToken, linker: &mut Linker<StoreData<H>>, module: &str, name: &str) -> WasmResult<()> {
                 let mod_name = module.to_owned();
@@ -275,7 +274,7 @@ macro_rules! impl_into_host_func {
             H: Host,
             $($ty: WasmTy + 'static,)*
             WasmResult<Results>: WasmRet + 'static,
-            F: for<'c, 's, 'gc> Fn(HostCall<'c, 's, H>, &mut H::Context<'gc>, $($ty,)*) -> WasmResult<Results> + Send + Sync + 'static,
+            F: for<'c, 's, 'gc> Fn(HostCall<'c, 's, H>, &H::Context<'gc>, $($ty,)*) -> WasmResult<Results> + Send + Sync + 'static,
         {}
     };
 }
@@ -293,7 +292,7 @@ impl_into_host_func!(a: A, b: B, c: C, d: D, e: E, f: F0, g: G, h: H0);
 /// RAII guard that restores [`HostSlot`] back to its previous pointer on drop.
 pub(crate) struct HostGuard<'h> {
     slot: &'h HostSlot,
-    prev: *mut (),
+    prev: *const (),
 }
 
 impl Drop for HostGuard<'_> {
