@@ -485,7 +485,8 @@ impl Machine {
     /// the start of each run for coroutines that went two major collections without running, a few at a time.
     pub fn compact_idle<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<(), Fault> {
         let root = self.task.get(mc).expect("a machine runs in its own arena");
-        Idle(mc).compact_all(Coroutine(root).current(mc))
+        Idle(mc).compact_all(Coroutine(root).current(mc))?;
+        Ok(())
     }
 
     /// Sets the total execution fuel available to the task. Each call, jump, and intrinsic execution
@@ -610,6 +611,14 @@ impl Machine {
             }
         };
         self.fuel = fuel.left();
+        // An allocation drew on the arena's reserve, so a full collection runs at the end of this step. Every idle coroutine is
+        // compacted first, so that collection frees their stack segments, which sit on pages of their own. The task pays for the
+        // walk. A compaction that runs out of memory has already failed the step, and the host sees that error.
+        if mc.collection_due()
+            && let Ok(work) = Idle(mc).compact_all(task)
+        {
+            self.fuel = self.fuel.saturating_sub(work as u64);
+        }
         let root = self.task.get(mc).expect("a machine runs in its own arena");
         let task_ended = matches!(outcome, Ok(Outcome::Done(_) | Outcome::Raised(_)) | Err(Fault::OutOfFuel));
         self.ended = match &outcome {

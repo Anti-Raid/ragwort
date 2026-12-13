@@ -555,13 +555,16 @@ impl<'m, 'gc> Idle<'m, 'gc> {
     }
 
     /// Compacts every listed coroutine that has left its stack, however recently. A freed segment becomes the spare segment of
-    /// `to`. The host calls it to shrink memory now, for example before a collection.
-    pub fn compact_all(self, to: Gc<'gc, Task>) -> Result<(), Fault> {
+    /// `to`. It shrinks memory now, for example before a collection. Returns the entries examined plus the coroutines
+    /// compacted, which the caller charges as fuel.
+    pub fn compact_all(self, to: Gc<'gc, Task>) -> Result<usize, Fault> {
         let mc = self.0;
-        let Some(list) = IdleList::of(mc) else { return Ok(()) };
+        let Some(list) = IdleList::of(mc) else { return Ok(0) };
+        let mut work = 0;
         let mut entry = 0;
         while entry < list.number(COUNT) {
             let Some(task) = list.entry(mc, entry) else { break };
+            work += 1;
             if !Coroutine(task).has_left(mc) {
                 entry += 1;
                 continue;
@@ -569,10 +572,11 @@ impl<'m, 'gc> Idle<'m, 'gc> {
             let segment = Coroutine(task).compact(mc)?;
             self.unlist(task);
             if let Some(segment) = segment {
+                work += 1;
                 Coroutine(to).give(mc, segment);
             }
         }
-        Ok(())
+        Ok(work)
     }
 }
 

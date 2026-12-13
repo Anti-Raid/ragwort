@@ -743,3 +743,32 @@ fn a_frame_cannot_write_captured_slots_in_debug_builds() {
         frame.set(7, Value::NULL);
     });
 }
+
+/// Segments sit on pages of their own. Dropping them frees whole pages, although small objects made between them stay live.
+#[test]
+fn dropped_segments_free_their_pages() {
+    let mut arena = arena();
+    arena.collect();
+    let empty = arena.occupied_bytes();
+    arena.mutate(|mc| {
+        let mut kept = Value::NULL;
+        let mut segments = Value::NULL;
+        for index in 0..200 {
+            let segment = Segment::new(mc, 128).unwrap();
+            segments = Value::object(mc, Pair::new(mc, Value::object(mc, segment), segments).unwrap());
+            kept = Value::object(mc, Pair::new(mc, num(mc, index), kept).unwrap());
+        }
+        mc.set_root(0, Value::object(mc, Pair::new(mc, kept, segments).unwrap()));
+    });
+    arena.collect();
+    let full = arena.occupied_bytes();
+    arena.mutate(|mc| {
+        let both = mc.root(0).downcast::<Pair>(mc).unwrap();
+        both.set_cdr(mc, Value::NULL);
+    });
+    arena.collect();
+    let after = arena.occupied_bytes();
+    // 200 segments of 129 words take about 200 KB. The 200 small pairs left take a few pages.
+    assert!(full - empty >= 200 << 10, "{full} - {empty}");
+    assert!(after - empty <= 32 << 10, "{after} - {empty}");
+}

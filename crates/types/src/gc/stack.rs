@@ -50,7 +50,7 @@ impl Object for Segment {
 impl Segment {
     /// Allocates a `len`-slot segment initialized to void. A frame requires [`WINDOW`] slots from its base.
     pub fn new<'gc>(mc: &Mutation<'gc>, len: usize) -> Result<Gc<'gc, Segment>, OutOfMemory> {
-        mc.alloc_items::<Segment, 1>([0], len, Value::VOID)
+        mc.heap.alloc_segment(&Segment::DESC, &[0], len, Value::VOID.word).map(Gc::new)
     }
 
     /// Allocates a segment copying `frames` as ordinary GC-traced slots (e.g., for detached continuation frames).

@@ -1951,16 +1951,17 @@ fn a_suspended_coroutine_keeps_little_memory() {
     }
 }
 
-/// Suspended coroutines that the program keeps fit in an arena too small for their stack segments. The allocations make major
-/// collections run, and the runs between them compact the coroutines that went two of them without running.
+/// Suspended coroutines that the program keeps fit in an arena too small for their stack segments. The runs between major
+/// collections compact the coroutines that went two of them without running, and an allocation that reaches the reserve
+/// compacts the rest. Segments have pages of their own, so their collection frees whole pages.
 #[test]
 fn kept_coroutines_fit_once_they_go_cold() {
-    // 12,000 segments of about 1.2 KB each would not fit in the 16 MB arena next to the 4 MB of libraries.
+    // 40,000 segments of about 1.2 KB each would not fit in the 16 MB arena next to the 4 MB of libraries.
     let mut arena = arena();
     arena.collect();
-    let text = "(let loop ((i 0) (acc '())) (if (eqv? i 12000) (length acc) (loop (+ i 1) (cons (let ((c (make-coroutine (lambda () (co/yield i) i)))) (co/resume c) c) acc))))";
+    let text = "(let loop ((i 0) (acc '())) (if (eqv? i 40000) (length acc) (loop (+ i 1) (cons (let ((c (make-coroutine (lambda () (co/yield i) i)))) (co/resume c) c) acc))))";
     let mut machine = machine(&mut arena, text);
-    assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 12000");
+    assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 40000");
 }
 
 /// `call-with-exception-handler` calls its handler with what the thunk raised, and then raises it again. A handler that only

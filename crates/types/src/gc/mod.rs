@@ -1466,6 +1466,9 @@ const SWEPT: u64 = 2;
 const COUNTED: u64 = 4;
 /// Whether the page holds part of a large object. The upper half of the word is then the object's first page.
 const LARGE: u64 = 8;
+/// Whether the page holds stack segments. Segments get pages of their own, so freeing the segment of a coroutine frees its
+/// page instead of leaving a hole between objects that stay live. The flag is cleared when a sweep finds the page empty.
+const SEGMENTS: u64 = 16;
 
 impl<'a> Page<'a> {
     #[inline]
@@ -1508,6 +1511,10 @@ impl<'a> Page<'a> {
 
     fn counted(self) -> Flag<'a> {
         self.flag(COUNTED)
+    }
+
+    fn segments(self) -> Flag<'a> {
+        self.flag(SEGMENTS)
     }
 
     /// Returns the first page of a large object, if this page holds part of one. A large object has its own run of pages. Such a page is not
@@ -1708,6 +1715,11 @@ struct Meta {
     hole_end: Cell<usize>,
     /// Line index (`page * LINES + line`) where the next hole search resumes.
     scan: Cell<usize>,
+    /// The bump hole for stack segments (`segment_cursor..segment_end`), on pages flagged `SEGMENTS`.
+    segment_cursor: Cell<usize>,
+    segment_end: Cell<usize>,
+    /// The line where the search for the next segment hole starts.
+    segment_scan: Cell<usize>,
     /// Evacuation copy-target bump range (`to_cursor..to_end`).
     to_cursor: Cell<usize>,
     to_end: Cell<usize>,
@@ -1960,6 +1972,9 @@ impl Arena {
             end: Cell::new(0),
             hole_end: Cell::new(0),
             scan: Cell::new(LINES),
+            segment_cursor: Cell::new(0),
+            segment_end: Cell::new(0),
+            segment_scan: Cell::new(LINES),
             to_cursor: Cell::new(0),
             to_end: Cell::new(0),
             young: Cell::new(0),
@@ -2765,6 +2780,31 @@ impl<'a> Heap<'a> {
         Ok(at as u32)
     }
 
+    /// Allocates an object as [`Heap::alloc`] does, but on segment pages. Only stack segments go there: a short frame copy that
+    /// outlives them would pin their pages.
+    pub(crate) fn alloc_segment(self, desc: &'static Desc, fields: &[u64], len: usize, item: u64) -> Result<u32, OutOfMemory> {
+        let ty = self.type_index(desc).ok_or_else(|| self.m.budget.fail())?;
+        if desc.items == Items::None || len > u32::MAX as usize {
+            return Err(self.m.budget.fail());
+        }
+        let size = 1 + desc.fields as usize + len;
+        let at = self.reserve_segment(size)?;
+        let object = &self.words()[at..at + size];
+        object[0].set(u64::from(ty) | (len as u64) << 32);
+        let (head, items) = object[1..].split_at(desc.fields as usize);
+        for (slot, &word) in head.iter().zip(fields.iter().chain(std::iter::repeat(&0))) {
+            slot.set(word);
+        }
+        for slot in items {
+            slot.set(item);
+        }
+        self.m.young.set(self.m.young.get() + size * 8);
+        if self.m.phase.get() == Phase::Marking {
+            self.color_marked(at);
+        }
+        Ok(at as u32)
+    }
+
     #[inline(always)]
     fn alloc_zeroed(self, desc: &'static Desc, fields: &[u64], len: usize) -> Result<u32, OutOfMemory> {
         if desc.items == Items::None || len > u32::MAX as usize {
@@ -2877,6 +2917,70 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// Reserves `size` words on segment pages. A segment too big for a hole gets its own run of pages, as any large object.
+    #[inline(never)]
+    fn reserve_segment(self, size: usize) -> Result<usize, OutOfMemory> {
+        if size > PAGE - LINE {
+            return self.reserve(size);
+        }
+        let meta = self.m;
+        let at = meta.segment_cursor.get();
+        // Failure injection counts every allocation, as `reserve` does while injecting.
+        if at + size > meta.segment_end.get() || meta.budget.injecting() {
+            meta.budget.count_allocation()?;
+        }
+        let at = if at + size <= meta.segment_end.get() {
+            meta.segment_cursor.set(at + size);
+            at
+        } else {
+            loop {
+                let (start, end) = match self.next_segment_hole()? {
+                    Some(hole) => hole,
+                    None => {
+                        let page = self.fresh_pages(1)?;
+                        self.page(page).used().set(FULL);
+                        self.page(page).segments().set(true);
+                        (page * PAGE, (page + 1) * PAGE)
+                    }
+                };
+                if end - start >= size {
+                    meta.segment_cursor.set(start + size);
+                    meta.segment_end.set(end);
+                    break start;
+                }
+            }
+        };
+        self.set_bit(at, Bits::Starts);
+        Ok(at)
+    }
+
+    /// Claims the next run of free lines on a segment page or an empty page, starting from `segment_scan`.
+    fn next_segment_hole(self) -> Result<Option<(usize, usize)>, OutOfMemory> {
+        let mut scan = self.m.segment_scan.get();
+        while scan < self.m.used.get() * LINES {
+            let (page, line) = (scan / LINES, scan % LINES);
+            self.sweep_before_use(page);
+            let entry = self.page(page);
+            let used = entry.used().get();
+            let free = !used & FULL & (u128::MAX << line);
+            let ours = entry.segments().get() || used == 0;
+            if free == 0 || !ours || entry.evacuating().get() {
+                scan = (page + 1) * LINES;
+                continue;
+            }
+            self.recommit(page..page + 1)?;
+            self.m.young_pages.insert(page);
+            entry.segments().set(true);
+            let start = free.trailing_zeros() as usize;
+            let end = ((used | !FULL) & (u128::MAX << start)).trailing_zeros() as usize;
+            entry.used().set(used | (u128::MAX >> (128 - end)) & (u128::MAX << start));
+            self.m.segment_scan.set(page * LINES + end);
+            return Ok(Some((page * PAGE + start * LINE, page * PAGE + end * LINE)));
+        }
+        self.m.segment_scan.set(scan);
+        Ok(None)
+    }
+
     /// Claims the next contiguous run of free lines starting from `scan`, returning its word range or `None`.
     fn next_hole(self) -> Result<Option<(usize, usize)>, OutOfMemory> {
         let mut scan = self.m.scan.get();
@@ -2886,8 +2990,8 @@ impl<'a> Heap<'a> {
             let entry = self.page(page);
             let used = entry.used().get();
             let free = !used & FULL & (u128::MAX << line);
-            // Filling pages chosen for evacuation would undo the compaction.
-            if free == 0 || entry.evacuating().get() {
+            // Filling pages chosen for evacuation would undo the compaction. Segment pages are left to segments.
+            if free == 0 || entry.evacuating().get() || entry.segments().get() {
                 scan = (page + 1) * LINES;
                 continue;
             }
@@ -2962,12 +3066,15 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Abandons the current hole. The search for the next hole starts from line `scan`.
+    /// Abandons the current holes. The search for the next hole starts from line `scan`.
     fn reset_allocator(self, scan: usize) {
         self.m.cursor.set(0);
         self.m.end.set(0);
         self.m.hole_end.set(0);
         self.m.scan.set(scan);
+        self.m.segment_cursor.set(0);
+        self.m.segment_end.set(0);
+        self.m.segment_scan.set(self.m.segment_scan.get().min(scan));
         self.m.young.set(0);
     }
 
@@ -3183,7 +3290,8 @@ impl<'a> Heap<'a> {
             return;
         }
         // A page is a candidate for evacuation if at most half of it is in use. Candidates are taken while half of the free room can hold their objects.
-        // Pages of large objects are never evacuated.
+        // Pages of large objects are never evacuated. Segment pages are evacuated only when every page is, so segments do not
+        // move back among small objects.
         let pages = self.pages(0..meta.used.get());
         let all = meta.evacuate_all.get();
         let occupied: usize = pages.clone().map(|page| page.used().get().count_ones() as usize * LINE).sum();
@@ -3194,7 +3302,7 @@ impl<'a> Heap<'a> {
             page.lines().set(0);
             self.clear_cards(index);
             let used = page.used().get().count_ones() as usize * LINE;
-            let candidate = page.large().is_none() && used > 0 && (all || (used <= PAGE / 2 && used <= room));
+            let candidate = page.large().is_none() && used > 0 && (all || (!page.segments().get() && used <= PAGE / 2 && used <= room));
             if candidate {
                 room = room.saturating_sub(used);
                 count += 1;
@@ -3427,6 +3535,9 @@ impl<'a> Heap<'a> {
         // The last page of a large object can also hold small objects, which can outlive the large object. So `large` is cleared once the large object is dead.
         if lines == 0 || page.large().is_some_and(|first| !self.has_bit(first as usize * PAGE, Bits::Marks)) {
             page.set_large(None);
+        }
+        if lines == 0 {
+            page.segments().set(false);
         }
         page.swept().set(true);
     }
