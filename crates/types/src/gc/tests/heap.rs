@@ -1009,37 +1009,3 @@ fn a_position_past_the_objects_reaches_no_record() {
     assert_eq!(sum(&mut arena), (100 * 99 / 2, 100));
 }
 
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-#[test]
-fn shared_arena_collects_trims_and_exposes_aligned_region() {
-    let mut arena = Arena::try_new_shared(1 << 20, 2).expect("shared arena");
-    let shared = arena.shared_region().expect("shared handle");
-    assert!(!shared.is_guarded());
-    assert!((shared.len() * 8).is_multiple_of(65_536));
-    assert!(shared.len() >= WORDS + SLACK);
-
-    build(&mut arena, 200);
-    arena.collect();
-    arena.trim();
-    assert_eq!(sum(&mut arena), (200 * 199 / 2, 200));
-
-    // Plain `Arena::new` does not expose a shared handle.
-    assert!(Arena::new(1 << 20, 1).shared_region().is_none());
-}
-
-#[cfg(all(feature = "guard-pages", unix, not(miri)))]
-#[test]
-fn guarded_arena_collects_trims_and_exposes_guarded_region() {
-    let mut arena = Arena::try_new_guarded(1 << 20, 2).expect("guarded arena");
-    let shared = arena.shared_region().expect("guarded handle");
-    assert!(shared.is_guarded());
-    assert!((shared.len() * 8).is_multiple_of(65_536));
-    assert!(shared.len() >= WORDS + SLACK);
-
-    build(&mut arena, 200);
-    arena.set_evacuate_all(true);
-    arena.collect();
-    arena.trim();
-    assert_eq!(sum(&mut arena), (200 * 199 / 2, 200));
-}
-

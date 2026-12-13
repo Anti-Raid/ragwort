@@ -51,6 +51,12 @@ pub struct Pairs<'a, 'gc> {
 }
 
 impl<'a, 'gc> Pairs<'a, 'gc> {
+    /// Returns the bytes that `count` new pairs take from the budget.
+    pub const fn room(count: usize) -> usize {
+        // A header, the head, the tail and the length.
+        crate::gc::room_for_words(count.saturating_mul(4))
+    }
+
     #[inline(always)]
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
         Self { mc }

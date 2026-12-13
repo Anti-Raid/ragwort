@@ -166,8 +166,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ragwort_gc_region::Region;
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-pub use ragwort_gc_region::SharedRegion;
 
 
 mod frozen;
@@ -265,12 +263,8 @@ const fn region() -> usize {
 const WORDS: usize = 2 * REGION / 8;
 /// Object storage array plus `SLACK` trailing words so constant field offsets skip bounds checks.
 type RegionWords = [Cell<u64>; WORDS + SLACK];
-/// Page metadata array, kept in its own region separate from object words so a Wasm linear memory
-/// over object words can never reach collector metadata.
+/// Page metadata array, kept in its own region separate from object words.
 type RecordWords = [Cell<u64>; RECORDS];
-/// Word count rounded up to a 64 KiB WebAssembly page (`8192` words) for shared/guarded arenas.
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-const WASM_ALIGNED_WORDS: usize = (WORDS + SLACK).next_multiple_of(8192);
 /// Page size in words: 4 KiB by default (matching typical OS pages to minimize RSS for small arenas),
 /// or 16 KiB with the `pages-16k` feature.
 #[cfg(not(feature = "pages-16k"))]
@@ -952,6 +946,14 @@ impl<T> Clone for TypeTag<'_, T> {
 
 impl<T> Copy for TypeTag<'_, T> {}
 
+impl<T> TypeTag<'_, T> {
+    /// Returns the numeric type tag stored in object value words.
+    #[inline]
+    pub fn number(self) -> u16 {
+        self.ty
+    }
+}
+
 /// A reference to an object: the index of the object's header in the region.
 pub struct Gc<'gc, T> {
     index: u32,
@@ -1606,7 +1608,7 @@ impl Flag<'_> {
 
 /// Releases contiguous runs of free pages in ascending `pages` to the OS, keeping `warm` free pages committed.
 /// Only pages fully released by the OS are refunded.
-fn give_back(memory: &mut ArenaMemory, records: &Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
+fn give_back(memory: &mut Region, records: &Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
     let mut run: Option<Range<usize>> = None;
     for index in pages.map(Some).chain([None]) {
         let handed = index.filter(|&index| index < meta.used.get() && !meta.released.contains(index));
@@ -1970,6 +1972,20 @@ fn shrink<T>(table: &mut Vec<T>) {
 }
 /// The bytes charged for a committed page: its words and its `Page` record.
 const PAGE_COST: usize = (PAGE + PAGE_WORDS) * 8;
+
+/// Returns the bytes that objects of `words` words in all, headers included, take from the budget. The metadata of their
+/// pages is charged with them. Objects that do not fill their last line take a little more.
+#[inline]
+pub const fn room_for_words(words: usize) -> usize {
+    // The clamp keeps the product in range. An operation calls this for each run, so it avoids a saturating multiply.
+    let most = usize::MAX / PAGE_COST;
+    let words = if words < most {
+        words
+    } else {
+        most
+    };
+    words * PAGE_COST / PAGE
+}
 /// Sweeping one page counts as this many bytes of slice work.
 const SWEEP_COST: usize = PAGE;
 const MIN_SLICE: usize = 64 << 10;
@@ -2001,48 +2017,15 @@ impl Drop for Nested<'_> {
     }
 }
 
-enum ArenaMemory {
-    Owned(Region),
-    #[cfg(all(feature = "mmap", unix, not(miri)))]
-    Shared(SharedRegion),
-}
-
-impl ArenaMemory {
-    #[inline]
-    fn words(&self) -> &[Cell<u64>] {
-        match self {
-            ArenaMemory::Owned(region) => region.words(),
-            #[cfg(all(feature = "mmap", unix, not(miri)))]
-            ArenaMemory::Shared(region) => region.words(),
-        }
-    }
-
-    fn release(&mut self, range: Range<usize>) -> Range<usize> {
-        match self {
-            ArenaMemory::Owned(region) => region.release(range),
-            #[cfg(all(feature = "mmap", unix, not(miri)))]
-            ArenaMemory::Shared(region) => region.release(range),
-        }
-    }
-
-    fn written_below(&mut self, words: usize) {
-        match self {
-            ArenaMemory::Owned(region) => region.written_below(words),
-            #[cfg(all(feature = "mmap", unix, not(miri)))]
-            ArenaMemory::Shared(_) => {}
-        }
-    }
-}
-
 /// Returns the collector's view of an arena's parts.
-fn view<'a>(memory: &'a ArenaMemory, records: &'a Region, meta: &'a Meta) -> Heap<'a> {
+fn view<'a>(memory: &'a Region, records: &'a Region, meta: &'a Meta) -> Heap<'a> {
     let words = memory.words().first_chunk().expect("the word region is at least WORDS + SLACK long");
     let records = records.words().first_chunk().expect("the record region is RECORDS long");
     Heap { words, records, m: meta }
 }
 
 pub struct Arena {
-    memory: ArenaMemory,
+    memory: Region,
     records: Region,
     meta: Meta,
 }
@@ -2070,46 +2053,8 @@ impl Arena {
 
     /// Like [`Arena::new`], but returns `OutOfMemory` if the system cannot reserve the region's address space.
     pub fn try_new(limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
-        let memory = ArenaMemory::Owned(Region::new(WORDS + SLACK).ok_or(OutOfMemory)?);
-        Self::try_new_with_memory(memory, limit, roots)
-    }
-
-    /// Creates an arena backed by an `Rc`-owned [`SharedRegion`] whose object-word length is a
-    /// whole multiple of a 64 KiB WebAssembly page, allowing a long-lived Wasm store to share the
-    /// arena across steps and collections.
-    #[cfg(all(feature = "mmap", unix, not(miri)))]
-    pub fn try_new_shared(limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
-        let memory = ArenaMemory::Shared(SharedRegion::new(WASM_ALIGNED_WORDS).ok_or(OutOfMemory)?);
-        Self::try_new_with_memory(memory, limit, roots)
-    }
-
-    /// Creates an arena backed by a guard-paged [`SharedRegion`] (4 GiB + 32 MiB `PROT_NONE`
-    /// reservation) so a Wasm JIT can elide software bounds checks on linear memory accesses.
-    ///
-    /// Returns `OutOfMemory` if `WORDS + SLACK` rounded to 64 KiB exceeds the 4 GiB wasm32 limit
-    /// (for example when `RAGWORT_REGION_MB >= 2048`) or if the OS rejects the mapping.
-    #[cfg(all(feature = "guard-pages", unix, not(miri)))]
-    pub fn try_new_guarded(limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
-        let memory = ArenaMemory::Shared(SharedRegion::new_guarded(WASM_ALIGNED_WORDS).ok_or(OutOfMemory)?);
-        Self::try_new_with_memory(memory, limit, roots)
-    }
-
-    /// Returns a cloned [`SharedRegion`] handle if this arena was created with
-    /// `Arena::try_new_shared` or `Arena::try_new_guarded`.
-    #[cfg(all(feature = "mmap", unix, not(miri)))]
-    pub fn shared_region(&self) -> Option<SharedRegion> {
-        match &self.memory {
-            ArenaMemory::Owned(_) => None,
-            ArenaMemory::Shared(region) => Some(region.clone()),
-        }
-    }
-
-    fn try_new_with_memory(memory: ArenaMemory, limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
-        let releases = match &memory {
-            ArenaMemory::Owned(_) => Region::releases(),
-            #[cfg(all(feature = "mmap", unix, not(miri)))]
-            ArenaMemory::Shared(_) => true,
-        };
+        let memory = Region::new(WORDS + SLACK).ok_or(OutOfMemory)?;
+        let releases = Region::releases();
         let records = Region::new(RECORDS).ok_or(OutOfMemory)?;
         // Page 0 holds no object, so index 0 can mean no object. The page table covers twice the limit, so evacuation has room
         // to copy every object.
@@ -2524,6 +2469,12 @@ impl Arena {
         self.meta.rooted.bytes()
     }
 
+    /// Returns the base address of the arena's object-word array (useful for Wasm linear-memory
+    /// direct indexing at `words_addr + (word_index << 3)`).
+    pub fn words_addr(&self) -> usize {
+        self.memory.words().as_ptr() as usize
+    }
+
     /// Returns the number of frozen values not yet freed. The count includes values that a collection found dead and
     /// that are still waiting to be freed.
     pub fn frozen_values(&self) -> usize {
@@ -2650,6 +2601,16 @@ impl<'gc> Mutation<'gc> {
         Some(TypeTag { ty, _marker: PhantomData })
     }
 
+    /// Applies the write barrier after an external writer (such as Wasm linear memory) stores
+    /// `value` at word `owner_index + slot_offset` inside `owner`. No-op if `owner` is not an
+    /// object.
+    #[inline]
+    pub fn write_barrier(&self, owner: Value<'gc>, slot_offset: usize, value: Value<'gc>) {
+        if let Some((_, owner_idx)) = owner.object_parts() {
+            self.heap.barrier((owner_idx as usize).saturating_add(slot_offset), owner_idx, value.word);
+        }
+    }
+
     pub fn root(&self, index: usize) -> Value<'gc> {
         let roots = &self.heap.m.roots;
         Value::from_bits(roots[..roots.len() - RESERVED_ROOTS][index].get())
@@ -2693,12 +2654,12 @@ impl<'gc> Mutation<'gc> {
     ///
     /// That is the case when the bytes would draw on the reserve, the operation runs in the outermost instruction loop (see
     /// [`Mutation::enter_loop`]) outside any scope, the step is not nested, and a collection may run now. Right after a
-    /// collection it is false, so the operation does not stop again when it runs again.
+    /// collection it is false, so the operation does not stop again when it runs again. It is also false for less than a
+    /// page: the reserve is there for small allocations, and the collection at the step's end follows them.
     #[inline]
     pub fn needs_collection(&self, bytes: usize) -> bool {
-        let budget = &self.heap.m.budget;
-        // Most allocations fit, so the room is checked first.
-        if bytes <= budget.room_past(budget.used()) {
+        // Most allocations are small or fit, so these are checked first.
+        if bytes < PAGE_COST || self.heap.m.budget.fits_before_reserve(bytes) {
             return false;
         }
         self.heap.needs_collection()

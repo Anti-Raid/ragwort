@@ -124,7 +124,7 @@ const MAP_NORESERVE: libc::c_int = libc::MAP_NORESERVE;
 )))]
 const MAP_NORESERVE: libc::c_int = 0;
 
-pub(crate) fn os_page() -> Option<usize> {
+fn os_page() -> Option<usize> {
     static PAGE: OnceLock<Option<usize>> = OnceLock::new();
     *PAGE.get_or_init(|| {
         // SAFETY: `sysconf` only reads a system setting.

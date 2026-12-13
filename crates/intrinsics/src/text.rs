@@ -655,7 +655,7 @@ impl TextGroup {
                 } else {
                     ' '
                 };
-                Fault::check_room(mc, crate::Room::bytes(len.saturating_mul(fill.len_utf8())))?;
+                Fault::check_room(mc, ragwort_types::string::Strings::room(len.saturating_mul(fill.len_utf8())))?;
                 fuel.spend_work(mc, len as u64)?;
                 string::repeat(&strings, fill, len)?.value()
             }
@@ -663,7 +663,7 @@ impl TextGroup {
                 let pairs = Pairs::new(mc);
                 let len = pairs.list_len(operands.get(0)).ok_or(Fault::WrongType)?;
                 // A character takes up to four bytes, in the scratch vector and in the string.
-                Fault::check_room(mc, crate::Room::bytes(usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(8)))?;
+                Fault::check_room(mc, ragwort_types::string::Strings::room(usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(8)))?;
                 fuel.spend_work(mc, len)?;
                 let mut chars = ScratchVec::new(mc);
                 for item in pairs.elements(operands.get(0)) {
@@ -673,7 +673,7 @@ impl TextGroup {
             }
             TextGroup::StringUpcase | TextGroup::StringDowncase | TextGroup::StringFoldcase => {
                 let string = operands.get(0).as_string(&strings)?;
-                Fault::check_room(mc, crate::Room::bytes(string::byte_len(&strings, string)))?;
+                Fault::check_room(mc, ragwort_types::string::Strings::room(string::byte_len(&strings, string)))?;
                 TextGroup::spend_chars(fuel, &strings, string)?;
                 let mapped = match self {
                     TextGroup::StringUpcase => string::upcase(&strings, string)?,
@@ -697,7 +697,7 @@ impl TextGroup {
             TextGroup::StringToVector => {
                 let string = operands.get(0).as_string(&strings)?;
                 let (start, end) = operands.range(string::len(&strings, string))?;
-                Fault::check_room(mc, crate::Room::vector(end - start))?;
+                Fault::check_room(mc, ragwort_types::vector::Vectors::room(end - start))?;
                 let part = string::substring(&strings, string, start, end)?;
                 TextGroup::spend_chars(fuel, &strings, part)?;
                 let vector = Vectors::new(mc).make(end - start, Value::VOID)?;
@@ -709,7 +709,7 @@ impl TextGroup {
                 let vector = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(vector.len(mc))?;
                 // A character takes up to four bytes, in the scratch vector and in the string.
-                Fault::check_room(mc, crate::Room::bytes((end - start).saturating_mul(8)))?;
+                Fault::check_room(mc, ragwort_types::string::Strings::room((end - start).saturating_mul(8)))?;
                 fuel.spend_work(mc, (end - start) as u64)?;
                 let mut chars = ScratchVec::new(mc);
                 for i in start..end {
@@ -720,7 +720,7 @@ impl TextGroup {
             TextGroup::Utf8ToString => {
                 let bytes = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(bytes.len(mc))?;
-                Fault::check_room(mc, crate::Room::bytes(end - start))?;
+                Fault::check_room(mc, ragwort_types::string::Strings::room(end - start))?;
                 fuel.spend_work(mc, (end - start) as u64)?;
                 // The bytes are checked once. A large part of an external bytevector is not copied: the string reads the same bytes.
                 strings.from_utf8_of(bytes, start, end)?.value()
@@ -946,7 +946,7 @@ impl TextGroup {
                 } else {
                     // The characters are gathered in a scratch vector first.
                     let count = string::len(&strings, part);
-                    Fault::check_room(mc, crate::Room::pairs(count).saturating_add(crate::Room::vector(count)))?;
+                    Fault::check_room(mc, ragwort_types::pair::Pairs::room(count).saturating_add(ragwort_types::vector::Vectors::room(count)))?;
                     fuel.spend_work(mc, count as u64)?;
                     let mut chars = ScratchVec::new(mc);
                     for character in string::chars(&strings, part) {

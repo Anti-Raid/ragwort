@@ -131,6 +131,18 @@ fn running_out_of_memory_poisons_the_runtime() {
     assert!(matches!(main("1").run(&ragwort), Err(Error::Poisoned)));
 }
 
+/// An intrinsic that builds a list too long for the room left collects inside its step first. Before, the garbage of the last
+/// run made the second run fail in a 16 MB heap, depending on where the collector was in its cycle.
+#[test]
+fn a_long_reverse_collects_the_garbage_of_the_last_run() {
+    let ragwort = ragwort(Limits { heap: 16 << 20, ..LIMITS });
+    for round in 0..3 {
+        let reversed = main("(require scheme) (define (build i acc) (if (= i 0) acc (build (- i 1) (cons i acc)))) (length (reverse (build 125000 '())))");
+        let value = last_value(reversed, &ragwort);
+        assert!(matches!(value, Ok(Value::Integer(125_000))), "round {round}: {value:?}");
+    }
+}
+
 #[test]
 fn a_compile_stops_when_its_fuel_is_used_up() {
     let ragwort = ragwort(Limits { compile_fuel: 100_000, ..LIMITS });

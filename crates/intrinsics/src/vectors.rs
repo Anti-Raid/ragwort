@@ -123,12 +123,12 @@ impl VectorsGroup {
                     _ => return Err(Fault::Arity),
                 };
                 let len = operands.get(0).as_index()?;
-                Fault::check_room(mc, crate::Room::vector(len))?;
+                Fault::check_room(mc, ragwort_types::vector::Vectors::room(len))?;
                 fuel.spend_work(mc, len as u64)?;
                 fuel.made(mc, Vectors::new(mc).make(len, fill)?.value(mc))
             }
             VectorsGroup::MakeVectorOf => {
-                Fault::check_room(mc, crate::Room::vector(operands.count()))?;
+                Fault::check_room(mc, ragwort_types::vector::Vectors::room(operands.count()))?;
                 let vector = Vectors::new(mc).make(operands.count(), Value::VOID)?;
                 let items = vector.items(mc);
                 (0..operands.count()).for_each(|i| items.set(mc, i, operands.get(i)));
@@ -137,7 +137,7 @@ impl VectorsGroup {
             VectorsGroup::VectorToList => {
                 let vector = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let len = vector.len(mc);
-                Fault::check_room(mc, crate::Room::pairs(len))?;
+                Fault::check_room(mc, ragwort_types::pair::Pairs::room(len))?;
                 fuel.spend_work(mc, len as u64)?;
                 let pairs = Pairs::new(mc);
                 let mut list = Value::NULL;
@@ -149,7 +149,7 @@ impl VectorsGroup {
             VectorsGroup::ListToVector => {
                 let pairs = Pairs::new(mc);
                 let len = pairs.list_len(operands.get(0)).ok_or(Fault::WrongType)?;
-                Fault::check_room(mc, crate::Room::vector(usize::try_from(len).unwrap_or(usize::MAX)))?;
+                Fault::check_room(mc, ragwort_types::vector::Vectors::room(usize::try_from(len).unwrap_or(usize::MAX)))?;
                 fuel.spend_work(mc, len)?;
                 let vector = Vectors::new(mc).make(usize::try_from(len).map_err(|_| Fault::OutOfMemory)?, Value::VOID)?;
                 let items = vector.items(mc);
@@ -171,7 +171,7 @@ impl VectorsGroup {
                     _ => return Err(Fault::Arity),
                 };
                 let len = operands.get(0).as_index()?;
-                Fault::check_room(mc, crate::Room::bytes(len))?;
+                Fault::check_room(mc, ragwort_types::bytevector::Bytevectors::room(len))?;
                 fuel.made(mc, Bytevectors::new(mc).make(len, fill)?.value(mc))
             }
             VectorsGroup::BytevectorCopy => {
@@ -180,7 +180,7 @@ impl VectorsGroup {
                 }
                 let bytes = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(bytes.len(mc))?;
-                Fault::check_room(mc, crate::Room::bytes(end - start))?;
+                Fault::check_room(mc, ragwort_types::bytevector::Bytevectors::room(end - start))?;
                 fuel.spend_work(mc, (end - start) as u64)?;
                 fuel.made(mc, Bytevectors::new(mc).from_slice(&bytes.bytes(mc, start, end))?.value(mc))
             }

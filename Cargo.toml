@@ -42,3 +42,12 @@ fn_to_numeric_cast_any = "forbid"
 # Tests run the compiler and the VM, which are several times slower unoptimized. Debug assertions and overflow checks stay on.
 [profile.test]
 opt-level = 1
+
+# Optimized profile for standalone `.wasm` artifacts like `ragwort-wasm-gc`.
+[profile.wasm-release]
+inherits = "release"
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

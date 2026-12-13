@@ -6,14 +6,6 @@
 //! pages elsewhere. Otherwise the region is a plain allocation, and `release` does nothing.
 //! On wasm32 the region is memory taken with `memory.grow`, which costs memory only once touched, and `release` does
 //! nothing either.
-//!
-//! With the `guard-pages` feature on Unix (outside Miri), [`GuardedRegion`] reserves a
-//! `PROT_NONE` virtual range of [`GUARD_RESERVATION_BYTES`] + [`GUARD_SIZE_BYTES`] bytes around
-//! its read/write prefix so a Wasm JIT can elide software bounds checks on linear memory accesses.
-//!
-//! With `mmap` on Unix (outside Miri), [`SharedRegion`] wraps a plain or guarded mapping in an
-//! `Rc` so an arena and a long-lived Wasm store can share the same fixed-address backing across
-//! collections.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -22,16 +14,6 @@ use std::ops::Range;
 mod mmap;
 #[cfg(all(feature = "mmap", unix))]
 use mmap::Backing;
-
-#[cfg(all(feature = "guard-pages", unix, not(miri)))]
-mod guarded;
-#[cfg(all(feature = "guard-pages", unix, not(miri)))]
-pub use guarded::{GUARD_RESERVATION_BYTES, GUARD_SIZE_BYTES, GuardedRegion};
-
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-mod shared;
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-pub use shared::{ActiveGuard, SharedRegion};
 
 #[cfg(all(target_arch = "wasm32", not(all(feature = "mmap", unix))))]
 mod wasm;
@@ -48,16 +30,6 @@ use boxed::Backing;
 /// code that relies on this holds even for code inside this crate.
 pub struct Region(Backing);
 
-/// Fails to compile if the type is `Send`: both impls then apply, and the path is ambiguous.
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-trait NotSend<Marker> {
-    fn check() {}
-}
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-impl<T: ?Sized> NotSend<()> for T {}
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-impl<T: ?Sized + Send> NotSend<u8> for T {}
-
 /// Fails to compile if the type is `Sync`: both impls then apply, and the path is ambiguous.
 trait NotSync<Marker> {
     fn check() {}
@@ -66,17 +38,9 @@ impl<T: ?Sized> NotSync<()> for T {}
 impl<T: ?Sized + Sync> NotSync<u8> for T {}
 const _: fn() = <Backing as NotSync<_>>::check;
 const _: fn() = <Region as NotSync<_>>::check;
-#[cfg(all(feature = "guard-pages", unix, not(miri)))]
-const _: fn() = <GuardedRegion as NotSync<_>>::check;
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-const _: fn() = <SharedRegion as NotSend<_>>::check;
-#[cfg(all(feature = "mmap", unix, not(miri)))]
-const _: fn() = <SharedRegion as NotSync<_>>::check;
 
 /// Fails to compile if `Region` is not `Send`.
 const _: fn() = sendable::<Region>;
-#[cfg(all(feature = "guard-pages", unix, not(miri)))]
-const _: fn() = sendable::<GuardedRegion>;
 fn sendable<T: Send>() {}
 
 impl Region {
@@ -127,11 +91,3 @@ impl Region {
 #[cfg(test)]
 #[path = "tests/region.rs"]
 mod tests;
-
-#[cfg(all(test, feature = "guard-pages", unix, not(miri)))]
-#[path = "tests/guarded.rs"]
-mod guarded_tests;
-
-#[cfg(all(test, feature = "mmap", unix, not(miri)))]
-#[path = "tests/shared.rs"]
-mod shared_tests;

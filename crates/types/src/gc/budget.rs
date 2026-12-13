@@ -47,6 +47,13 @@ impl Budget {
         self.limit
     }
 
+    /// Returns whether `bytes` more can be charged without drawing on the reserve. It is [`Budget::room_past`] of the bytes
+    /// used, in fewer instructions.
+    #[inline]
+    pub(crate) fn fits_before_reserve(&self, bytes: usize) -> bool {
+        bytes.saturating_add(self.used.get()) <= self.limit.saturating_sub(self.reserve.get())
+    }
+
     /// Returns the bytes that could be allocated without drawing on the reserve if `used` bytes were charged.
     pub(crate) fn room_past(&self, used: usize) -> usize {
         self.limit.saturating_sub(self.reserve.get()).saturating_sub(used)

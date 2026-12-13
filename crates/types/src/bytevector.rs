@@ -316,6 +316,12 @@ pub struct Bytevectors<'a, 'gc> {
 }
 
 impl<'a, 'gc> Bytevectors<'a, 'gc> {
+    /// Returns the bytes that a new bytevector of `len` bytes takes from the budget.
+    pub const fn room(len: usize) -> usize {
+        // A header and the length, then the bytes packed into words.
+        crate::gc::room_for_words(len.div_ceil(8).saturating_add(2))
+    }
+
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
         Self { mc }
     }

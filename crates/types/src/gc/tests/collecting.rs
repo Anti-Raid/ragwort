@@ -253,3 +253,17 @@ fn a_loop_closes_the_scopes_that_are_open() {
     });
     assert!(matches!(built, Ok(Ok(()))), "{built:?}");
 }
+
+/// An allocation smaller than a page draws on the reserve instead of stopping for a collection, even when the room is short.
+#[test]
+fn an_allocation_below_a_page_does_not_stop() {
+    let arena = Arena::new(8 << 20, 1);
+    arena.mutate(|mc| {
+        while mc.heap.m.budget.fits_before_reserve(PAGE_COST) {
+            garbage(mc, 100).expect("the garbage fits");
+        }
+        let _in_loop = mc.enter_loop();
+        assert!(!mc.needs_collection(PAGE_COST - 1));
+        assert!(mc.needs_collection(PAGE_COST));
+    });
+}
