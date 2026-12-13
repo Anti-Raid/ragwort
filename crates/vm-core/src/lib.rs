@@ -3,6 +3,7 @@
 //!
 //! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 
+pub mod builder;
 pub mod intrinsics;
 pub mod equal;
 pub mod failure;

@@ -8,15 +8,19 @@
 //! exists) and record a status code readable via [`last_error`].
 
 mod abi;
+pub mod builders;
 pub mod collections;
 pub mod control;
+pub mod coroutines;
 pub mod nums;
+pub mod weak;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use ragwort_types::Error;
 use ragwort_types::gc::{Arena, Mutation, OutOfMemory, OutOfWork, Value};
 use ragwort_types::table::TableError;
+use ragwort_vm_core::Fault;
 use ragwort_types::string::{self, Strings};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::vector::{AnyVector, Vectors};
@@ -40,6 +44,16 @@ pub const ERR_NOT_FOUND: i32 = 7;
 /// Error: the work allowance that [`set_work`] started is spent.
 pub const ERR_OUT_OF_WORK: i32 = 8;
 
+/// Status inside the runtime: the operation would draw on the reserve and changed nothing. Its export collects inside the
+/// step and runs it again, so no export returns it.
+pub(crate) const ERR_NEEDS_COLLECTION: i32 = 9;
+
+/// The most value arguments that an export takes. `gc_make_struct_type` takes six.
+const HELD_MAX: usize = 8;
+
+/// Bytes assumed for an allocation of a small object.
+pub(crate) const SMALL: usize = 64;
+
 /// Impossible `Value` bit pattern (object tag `0b0001` with word index `0`, which page 0 never
 /// allocates) returned by `u64`-returning ABI functions on error.
 pub const ERROR_SENTINEL: u64 = 1;
@@ -58,35 +72,14 @@ mod objs {
     use ragwort_types::gc::objects;
 
     objects! {
-    pub(crate) kind WasmObj;
-
-    /// Single-slot mutable box for assigned/captured variables.
-    pub(crate) struct WasmBox {
-        val: Value,
-    }
+    // Numbered after the VM's objects, which the runtime uses for boxes, structs and conditions.
+    pub(crate) kind WasmObj after ragwort_vm_core::objects::Vm;
 
     /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
     /// carries encoded parameter arity, and `items` holds captured upvalues.
     pub(crate) struct WasmClosure {
         func_idx: u32,
         arity: u32,
-    } items Value
-
-    /// Struct type descriptor supporting single inheritance, sealed types, per-field mutability
-    /// (up to 64 fields in `mutable_mask`), and an optional metadata table.
-    pub(crate) struct WasmStructType {
-        name: Value,
-        parent: Value,
-        meta: Value,
-        field_count: u32,
-        total_fields: u32,
-        sealed: bool,
-        mutable_mask: u64,
-    }
-
-    /// Struct instance with its [`WasmStructType`] and `total_fields` GC-traced field slots.
-    pub(crate) struct WasmStruct {
-        ty: Value,
     } items Value
 
     /// Heap-materialized activation frame for Direct+Resume (`call/cc`, coroutines, fuel pauses).
@@ -112,26 +105,21 @@ mod objs {
         used: bool,
     }
 
-    /// Stackful coroutine backed by Direct+Resume heap frames.
+    /// Coroutine whose frames live on its own segment. See [`crate::coroutines`].
     pub(crate) struct WasmCoroutine {
         proc: Value,
-        frame: Value,
+        /// The coroutine's segment, replaced when it grows.
+        segment: Value,
+        /// The coroutine that resumed it while it runs, `#f` for the main program or while it is away.
+        resumer: Value,
         winders: Value,
+        /// Slots of the segment in use while it is away.
+        top: u32,
+        /// Byte offset of its innermost frame while it is suspended.
+        frame: u32,
         state: u32,
-    }
-
-    /// Structured Ragwort error object (`kind`, `message`, `irritants`, `traceback`).
-    pub(crate) struct WasmError {
-        kind: Value,
-        message: Value,
-        irritants: Value,
-        traceback: Value,
-    }
-
-    /// Opaque host-owned external value handle (`kind_id` + host `handle`).
-    pub(crate) struct WasmExternal {
-        kind_id: u32,
-        handle: u64,
+        /// The settle in which it was last entered. See [`crate::coroutines::Stacks`].
+        seen: u64,
     }
     }
 }
@@ -142,14 +130,119 @@ pub(crate) struct Runtime {
     /// Number of user-visible root slots (`0..roots`); slot `roots` is reserved for the shadow stack.
     pub(crate) roots: usize,
     pub(crate) shadow_depth: usize,
+    pub(crate) stacks: coroutines::Stacks,
+    /// True between `gc_begin_step` and `gc_end_step`, while the arena holds the step open. Every call in it then skips
+    /// the setup of a step.
+    pub(crate) in_step: bool,
     /// Reusable byte buffer for zero-unsafe string/symbol literal loading from Wasm data segments.
     pub(crate) scratch: Vec<u8>,
-    pub(crate) last_error: u32,
+}
+
+impl Runtime {
+    /// Holds the step open again after a collection that ran inside it.
+    pub(crate) fn reopen_step(&self) {
+        if self.in_step {
+            self.arena.open_step();
+        }
+    }
+
+    /// Stores `bits` on the shadow stack, growing it when full. It does not change the depth.
+    fn push_shadow(&self, bits: u64) -> Result<(), i32> {
+        let shadow_root = self.roots;
+        let depth = self.shadow_depth;
+        self.arena.mutate(|mc| {
+            let root_val = mc.root(shadow_root);
+            let Some(AnyVector::Mutable(vec)) = AnyVector::of(root_val) else {
+                return Err(ERR_TYPE);
+            };
+            let items = vec.items(mc);
+            if depth < items.len() {
+                items.set(mc, depth, Value::from_bits(bits));
+                return Ok(());
+            }
+            let new_cap = items.len().checked_mul(2).ok_or(ERR_OUT_OF_MEMORY)?;
+            room(mc, new_cap * 8 + SMALL)?;
+            // Growing copies every slot.
+            mc.spend_work(depth as u64).map_err(code)?;
+            let grown = Vectors::new(mc).make(new_cap, Value::NULL).map_err(|_| ERR_OUT_OF_MEMORY)?;
+            let new_items = grown.items(mc);
+            for i in 0..depth {
+                new_items.set(mc, i, items.get(i));
+            }
+            new_items.set(mc, depth, Value::from_bits(bits));
+            mc.set_root(shadow_root, grown.value(mc));
+            Ok(())
+        })
+    }
+
+    /// Charges for decoding `len` bytes of the scratch buffer into a string.
+    fn ready_scratch(&self, len: usize) -> Result<(), i32> {
+        self.arena.mutate(|mc| {
+            room(mc, len + SMALL)?;
+            // Decoding reads every byte.
+            mc.spend_work(len as u64).map_err(code)
+        })
+    }
+
+    /// Collects inside the held step for an operation that [`room`] stopped, keeping the value arguments that the export
+    /// recorded. The export then runs the operation again. Outside a held step nothing collects, and the operation goes
+    /// ahead.
+    pub(crate) fn collect_for_call(&mut self) -> Result<(), i32> {
+        let settled = self.settle_stacks();
+        let count = HELD_COUNT.get();
+        let collected: Result<(), i32> = self.arena.mutate(|mc| {
+            let mut kept = Vec::with_capacity(count);
+            for index in 0..count {
+                let bits = HELD.with(|held| held[index].get());
+                kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
+            }
+            mc.collect_in_held_step();
+            Ok(())
+        });
+        let status = self.collected(settled, OK);
+        collected?;
+        if status < 0 {
+            return Err(-status);
+        }
+        Ok(())
+    }
 }
 
 thread_local! {
+    /// `None` until [`collect_inside_steps`] turns collections on. Then the bytes allocated since the last collection,
+    /// by the estimates passed to [`room`].
+    static ASK: Cell<Option<usize>> = const { Cell::new(None) };
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
-    static LAST_ERROR: RefCell<u32> = const { RefCell::new(0) };
+    static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
+    /// The value arguments of the running export, which a collection inside it keeps. See [`hold_argument`].
+    static HELD: [Cell<u64>; HELD_MAX] = const { [const { Cell::new(0) }; HELD_MAX] };
+    /// How many entries of `HELD` the running export recorded.
+    static HELD_COUNT: Cell<usize> = const { Cell::new(0) };
+    /// Makes every call that reaches [`room`] collect first, so a test finds arguments that a call does not keep.
+    #[cfg(test)]
+    static STRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Starts an export call: it has recorded no value arguments yet. Every export shim calls it first.
+#[inline]
+pub(crate) fn start_call() {
+    HELD_COUNT.set(0);
+}
+
+/// Records `bits`, a value argument of the running export, so that a collection inside the call keeps it. The shims
+/// that `abi.rs` declares call it for each parameter of kind `value`.
+#[inline]
+pub(crate) fn hold_argument(bits: u64) {
+    let count = HELD_COUNT.get();
+    // An export declares at most `HELD_MAX` values, so `count` is in bounds.
+    HELD.with(|held| held[count].set(bits));
+    HELD_COUNT.set(count + 1);
+}
+
+/// Turns on or off a collection before every allocating call. See [`room`].
+#[cfg(test)]
+pub(crate) fn stress_collections(on: bool) {
+    STRESS.set(on);
 }
 
 /// An error of the types crate that has a status code.
@@ -179,6 +272,19 @@ impl ErrorCode for Error {
     }
 }
 
+impl ErrorCode for Fault {
+    fn code(self) -> i32 {
+        match self {
+            Fault::OutOfMemory | Fault::NeedsCollection => ERR_OUT_OF_MEMORY,
+            Fault::OutOfFuel => ERR_OUT_OF_WORK,
+            Fault::WrongType | Fault::WrongArgument(_) => ERR_TYPE,
+            Fault::OutOfRange | Fault::ArgumentOutOfRange(_) => ERR_OUT_OF_BOUNDS,
+            Fault::Immutable => ERR_IMMUTABLE,
+            _ => ERR_INVALID_ARG,
+        }
+    }
+}
+
 impl ErrorCode for TableError {
     fn code(self) -> i32 {
         match self {
@@ -189,26 +295,67 @@ impl ErrorCode for TableError {
     }
 }
 
+/// Fails with [`ERR_NEEDS_COLLECTION`] when an operation that is about to allocate `bytes` should wait for a
+/// collection. The operation calls it before it changes anything or spends work, and its export collects and runs it
+/// again.
+///
+/// It asks only once an eighth of the limit was allocated since the last collection. A collection does not lower the
+/// bytes in use, because freed pages stay charged for reuse, so that count is what shows that the collection can help.
+/// Right after a collection the count is zero, so the operation runs again without asking. It goes ahead into the
+/// reserve, or fails with [`ERR_OUT_OF_MEMORY`].
+pub(crate) fn room(mc: &Mutation<'_>, bytes: usize) -> Result<(), i32> {
+    let Some(since) = ASK.get() else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    if STRESS.get() && since > 0 {
+        return Err(ERR_NEEDS_COLLECTION);
+    }
+    if mc.fits_before_reserve(bytes) || since < mc.limit() / 8 {
+        ASK.set(Some(since.saturating_add(bytes)));
+        return Ok(());
+    }
+    Err(ERR_NEEDS_COLLECTION)
+}
+
+/// Records that a collection may have run, for [`room`].
+pub(crate) fn note_collection() {
+    if ASK.get().is_some() {
+        ASK.set(Some(0));
+    }
+}
+
+/// Turns collections inside a step on (`on != 0`) or off. With them on, a call that would allocate into the reserve
+/// first runs a collection that moves nothing, keeping its own arguments. The caller promises that between calls every
+/// value it still needs is in a root, in an object, or in a segment slot below `sp`. Calls that only read never
+/// collect. `gc_init` and `gc_reset` turn them off.
+pub fn collect_inside_steps(on: u32) -> i32 {
+    // Nothing is known of what the last collection freed, so the first allocation into the reserve asks.
+    let ask = if on != 0 {
+        Some(usize::MAX)
+    } else {
+        None
+    };
+    ASK.set(ask);
+    clear_error();
+    OK
+}
+
 /// Returns the status code of `error`.
 pub(crate) fn code<E: ErrorCode>(error: E) -> i32 {
     error.code()
 }
 
 pub(crate) fn set_last_error(code: i32) {
-    LAST_ERROR.with(|slot| *slot.borrow_mut() = code as u32);
+    LAST_ERROR.set(code as u32);
 }
 
 pub(crate) fn set_error(code: i32) {
     set_last_error(code);
-    RUNTIME.with(|rt| {
-        if let Some(rt) = rt.borrow_mut().as_mut() {
-            rt.last_error = code as u32;
-        }
-    });
 }
 
 pub(crate) fn clear_error() {
-    set_error(OK);
+    set_last_error(OK);
 }
 
 pub(crate) fn with_arena_mut<R>(on_uninit: R, f: impl FnOnce(&mut Runtime) -> R) -> R {
@@ -217,79 +364,98 @@ pub(crate) fn with_arena_mut<R>(on_uninit: R, f: impl FnOnce(&mut Runtime) -> R)
         match guard.as_mut() {
             Some(rt) => f(rt),
             None => {
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_NOT_INITIALIZED as u32);
+                set_last_error(ERR_NOT_INITIALIZED);
                 on_uninit
             }
         }
     })
 }
 
-pub(crate) fn with_mutation_u64(f: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<Value<'gc>, i32>) -> u64 {
+/// Runs `f` in a mutation and reports its result. If [`room`] stops it, collects and runs it again.
+pub(crate) fn with_mutation_u64(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<Value<'gc>, i32>) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
-        let res = rt.arena.mutate(|mc| f(mc).map(Value::to_bits));
-        match res {
-            Ok(bits) => {
-                rt.last_error = 0;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
-                bits
-            }
-            Err(code) => {
-                rt.last_error = code as u32;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = code as u32);
-                ERROR_SENTINEL
-            }
+        let mut res = rt.arena.mutate(|mc| f(mc).map(Value::to_bits));
+        if res == Err(ERR_NEEDS_COLLECTION) {
+            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| f(mc).map(Value::to_bits)));
         }
+        report_u64(res)
     })
 }
 
-pub(crate) fn with_mutation_i32(f: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<i32, i32>) -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let res = rt.arena.mutate(f);
-        match res {
-            Ok(val) => {
-                rt.last_error = 0;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
-                val
-            }
-            Err(code) => {
-                rt.last_error = code as u32;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = code as u32);
-                -code
-            }
+/// Records the error of `res`, if any, and returns its value or [`ERROR_SENTINEL`].
+fn report_u64(res: Result<u64, i32>) -> u64 {
+    match res {
+        Ok(bits) => {
+            set_last_error(OK);
+            bits
         }
+        Err(code) => {
+            set_last_error(code);
+            ERROR_SENTINEL
+        }
+    }
+}
+
+/// Like [`with_mutation_u64`] for an operation that returns a status.
+pub(crate) fn with_mutation_i32(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<i32, i32>) -> i32 {
+    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let mut res = rt.arena.mutate(&f);
+        if res == Err(ERR_NEEDS_COLLECTION) {
+            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(&f));
+        }
+        report_i32(res)
     })
+}
+
+/// Records the error of `res`, if any, and returns its value or the negated error.
+fn report_i32(res: Result<i32, i32>) -> i32 {
+    match res {
+        Ok(val) => {
+            set_last_error(OK);
+            val
+        }
+        Err(code) => {
+            set_last_error(code);
+            -code
+        }
+    }
 }
 
 /// Initializes (or re-initializes) the Wasm GC arena with a `limit_bytes` budget and `roots`
 /// root slots (plus one internal root slot for the shadow stack). Returns [`OK`] on success or a
 /// negative error code on failure.
 pub fn init(limit_bytes: u32, roots: u32) -> i32 {
+    ASK.set(None);
     let user_roots = roots as usize;
-    let total_roots = match user_roots.checked_add(1) {
+    // The shadow stack, the main program's segment and the running coroutine follow the user's roots.
+    let total_roots = match user_roots.checked_add(3) {
         Some(n) => n,
         None => {
             set_error(ERR_INVALID_ARG);
             return -ERR_INVALID_ARG;
         }
     };
+    // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
+    RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
     match Arena::try_new(limit_bytes as usize, total_roots) {
         Ok(arena) => {
-            let ok = arena.mutate(|mc| {
+            let made = arena.mutate(|mc| {
                 let vec = Vectors::new(mc).make(INITIAL_SHADOW_CAP, Value::NULL)?;
                 mc.set_root(user_roots, vec.value(mc));
-                Ok::<(), ragwort_types::gc::OutOfMemory>(())
+                coroutines::Stacks::new(mc, user_roots + 1, user_roots + 2)
             });
-            if ok.is_err() {
+            let Ok(stacks) = made else {
                 set_error(ERR_OUT_OF_MEMORY);
                 return -ERR_OUT_OF_MEMORY;
-            }
+            };
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(Runtime {
                     arena,
                     roots: user_roots,
                     shadow_depth: 0,
+                    stacks,
+                    in_step: false,
                     scratch: Vec::new(),
-                    last_error: 0,
                 });
             });
             clear_error();
@@ -310,6 +476,7 @@ pub fn heap_base() -> u32 {
 
 /// Drops the current GC arena, releasing its backing memory.
 pub fn reset() {
+    ASK.set(None);
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -318,7 +485,7 @@ pub fn reset() {
 
 /// Returns the last error code (`0` means no error).
 pub fn last_error() -> u32 {
-    LAST_ERROR.with(|slot| *slot.borrow())
+    LAST_ERROR.get()
 }
 
 /// Returns the number of bytes currently used in the arena (`0` if uninitialized).
@@ -343,63 +510,78 @@ pub fn minors() -> u64 {
 
 /// Begins a GC step (mirroring `Arena::begin_step`).
 pub fn begin_step() -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| match rt.arena.begin_step() {
-        Ok(()) => {
-            rt.last_error = 0;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
-            OK
-        }
-        Err(_) => {
-            rt.last_error = ERR_OUT_OF_MEMORY as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_MEMORY as u32);
-            -ERR_OUT_OF_MEMORY
-        }
+    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let synced = rt.settle_stacks();
+        rt.arena.close_step();
+        let status = match rt.arena.begin_step() {
+            Ok(()) => {
+                rt.arena.open_step();
+                rt.in_step = true;
+                set_last_error(OK);
+                OK
+            }
+            Err(_) => {
+                set_last_error(ERR_OUT_OF_MEMORY);
+                -ERR_OUT_OF_MEMORY
+            }
+        };
+        rt.collected(synced, status)
     })
 }
 
 /// Ends a GC step (mirroring `Arena::end_step`).
 pub fn end_step() -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| match rt.arena.end_step() {
-        Ok(()) => {
-            rt.last_error = 0;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
-            OK
-        }
-        Err(_) => {
-            rt.last_error = ERR_OUT_OF_MEMORY as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_MEMORY as u32);
-            -ERR_OUT_OF_MEMORY
-        }
+    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let synced = rt.settle_stacks();
+        rt.arena.close_step();
+        rt.in_step = false;
+        let status = match rt.arena.end_step() {
+            Ok(()) => {
+                set_last_error(OK);
+                OK
+            }
+            Err(_) => {
+                set_last_error(ERR_OUT_OF_MEMORY);
+                -ERR_OUT_OF_MEMORY
+            }
+        };
+        rt.collected(synced, status)
     })
 }
 
 /// Runs a full major collection.
 pub fn collect() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let synced = rt.settle_stacks();
+        rt.arena.close_step();
         rt.arena.collect();
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
-        OK
+        rt.reopen_step();
+        set_last_error(OK);
+        rt.collected(synced, OK)
     })
 }
 
 /// Runs a minor collection.
 pub fn collect_minor() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let synced = rt.settle_stacks();
+        rt.arena.close_step();
         rt.arena.collect_minor();
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
-        OK
+        rt.reopen_step();
+        set_last_error(OK);
+        rt.collected(synced, OK)
     })
 }
 
 /// Advances an incremental major collection by `work` units.
 pub fn collect_slice(work: u32) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let synced = rt.settle_stacks();
+        rt.arena.close_step();
         rt.arena.collect_slice(work as usize);
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
-        OK
+        rt.reopen_step();
+        set_last_error(OK);
+        rt.collected(synced, OK)
     })
 }
 
@@ -414,6 +596,13 @@ pub fn set_work(limit: u64) -> i32 {
     })
 }
 
+/// Returns the address of the `u64` that holds the work left (`0` if uninitialized). Compiled code counts its own work
+/// down there, so it shares one allowance with the runtime's operations. The address is fixed until `gc_init` or
+/// `gc_reset`.
+pub fn work_addr() -> u32 {
+    with_arena_mut(0, |rt| rt.arena.work_addr() as u32)
+}
+
 /// Returns the units of work left of the allowance (`0` if uninitialized).
 pub fn work_left() -> u64 {
     with_arena_mut(0, |rt| rt.arena.mutate(|mc| mc.work_left()))
@@ -422,9 +611,10 @@ pub fn work_left() -> u64 {
 /// Trims unused pages after a minor collection.
 pub fn trim() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        rt.arena.close_step();
         rt.arena.trim();
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+        rt.reopen_step();
+        set_last_error(OK);
         OK
     })
 }
@@ -434,12 +624,10 @@ pub fn get_root(index: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let idx = index as usize;
         if idx >= rt.roots {
-            rt.last_error = ERR_OUT_OF_BOUNDS as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_BOUNDS as u32);
+            set_last_error(ERR_OUT_OF_BOUNDS);
             return ERROR_SENTINEL;
         }
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+        set_last_error(OK);
         rt.arena.mutate(|mc| mc.root(idx).to_bits())
     })
 }
@@ -449,13 +637,11 @@ pub fn set_root(index: u32, bits: u64) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let idx = index as usize;
         if idx >= rt.roots {
-            rt.last_error = ERR_OUT_OF_BOUNDS as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_BOUNDS as u32);
+            set_last_error(ERR_OUT_OF_BOUNDS);
             return -ERR_OUT_OF_BOUNDS;
         }
         rt.arena.mutate(|mc| mc.set_root(idx, Value::from_bits(bits)));
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+        set_last_error(OK);
         OK
     })
 }
@@ -464,38 +650,19 @@ pub fn set_root(index: u32, bits: u64) -> i32 {
 /// error code.
 pub fn shadow_push(bits: u64) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let shadow_root = rt.roots;
         let depth = rt.shadow_depth;
-        let res = rt.arena.mutate(|mc| {
-            let root_val = mc.root(shadow_root);
-            let Some(AnyVector::Mutable(vec)) = AnyVector::of(root_val) else {
-                return Err(ERR_TYPE);
-            };
-            let items = vec.items(mc);
-            if depth < items.len() {
-                items.set(mc, depth, Value::from_bits(bits));
-                return Ok(());
-            }
-            let new_cap = items.len().checked_mul(2).ok_or(ERR_OUT_OF_MEMORY)?;
-            let grown = Vectors::new(mc).make(new_cap, Value::NULL).map_err(|_| ERR_OUT_OF_MEMORY)?;
-            let new_items = grown.items(mc);
-            for i in 0..depth {
-                new_items.set(mc, i, items.get(i));
-            }
-            new_items.set(mc, depth, Value::from_bits(bits));
-            mc.set_root(shadow_root, grown.value(mc));
-            Ok(())
-        });
+        let mut res = rt.push_shadow(bits);
+        if res == Err(ERR_NEEDS_COLLECTION) {
+            res = rt.collect_for_call().and_then(|()| rt.push_shadow(bits));
+        }
         match res {
             Ok(()) => {
                 rt.shadow_depth = depth + 1;
-                rt.last_error = 0;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+                set_last_error(OK);
                 depth as i32
             }
             Err(code) => {
-                rt.last_error = code as u32;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = code as u32);
+                set_last_error(code);
                 -code
             }
         }
@@ -508,24 +675,29 @@ pub fn shadow_pop(count: u32) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let count = count as usize;
         if count > rt.shadow_depth {
-            rt.last_error = ERR_OUT_OF_BOUNDS as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_BOUNDS as u32);
+            set_last_error(ERR_OUT_OF_BOUNDS);
             return -ERR_OUT_OF_BOUNDS;
         }
         let new_depth = rt.shadow_depth - count;
         let shadow_root = rt.roots;
         let old_depth = rt.shadow_depth;
-        rt.arena.mutate(|mc| {
+        let cleared = rt.arena.mutate(|mc| {
+            mc.spend_work(count as u64)?;
             if let Some(AnyVector::Mutable(vec)) = AnyVector::of(mc.root(shadow_root)) {
                 let items = vec.items(mc);
                 for i in new_depth..old_depth {
                     items.set(mc, i, Value::NULL);
                 }
             }
+            Ok(())
         });
+        if let Err(error) = cleared {
+            let status = code::<OutOfWork>(error);
+            set_last_error(status);
+            return -status;
+        }
         rt.shadow_depth = new_depth;
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+        set_last_error(OK);
         OK
     })
 }
@@ -535,13 +707,11 @@ pub fn shadow_get(index: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let idx = index as usize;
         if idx >= rt.shadow_depth {
-            rt.last_error = ERR_OUT_OF_BOUNDS as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_BOUNDS as u32);
+            set_last_error(ERR_OUT_OF_BOUNDS);
             return ERROR_SENTINEL;
         }
         let shadow_root = rt.roots;
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+        set_last_error(OK);
         rt.arena.mutate(|mc| {
             let Some(AnyVector::Mutable(vec)) = AnyVector::of(mc.root(shadow_root)) else {
                 return ERROR_SENTINEL;
@@ -556,8 +726,7 @@ pub fn shadow_set(index: u32, bits: u64) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let idx = index as usize;
         if idx >= rt.shadow_depth {
-            rt.last_error = ERR_OUT_OF_BOUNDS as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_BOUNDS as u32);
+            set_last_error(ERR_OUT_OF_BOUNDS);
             return -ERR_OUT_OF_BOUNDS;
         }
         let shadow_root = rt.roots;
@@ -566,8 +735,7 @@ pub fn shadow_set(index: u32, bits: u64) -> i32 {
                 vec.items(mc).set(mc, idx, Value::from_bits(bits));
             }
         });
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+        set_last_error(OK);
         OK
     })
 }
@@ -585,8 +753,7 @@ pub fn scratch_reserve(len: u32) -> u32 {
         if rt.scratch.len() < len {
             rt.scratch.resize(len, 0);
         }
-        rt.last_error = 0;
-        LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+        set_last_error(OK);
         rt.scratch.as_ptr() as usize as u32
     })
 }
@@ -596,26 +763,30 @@ pub fn string_from_scratch(len: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let len = len as usize;
         if len > rt.scratch.len() {
-            rt.last_error = ERR_OUT_OF_BOUNDS as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_BOUNDS as u32);
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return ERROR_SENTINEL;
+        }
+        let mut ready = rt.ready_scratch(len);
+        if ready == Err(ERR_NEEDS_COLLECTION) {
+            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
+        }
+        if let Err(status) = ready {
+            set_last_error(status);
             return ERROR_SENTINEL;
         }
         let Ok(text) = std::str::from_utf8(&rt.scratch[..len]) else {
-            rt.last_error = ERR_INVALID_ARG as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_INVALID_ARG as u32);
+            set_last_error(ERR_INVALID_ARG);
             return ERROR_SENTINEL;
         };
         let res = rt.arena.mutate(|mc| string::from_str(&Strings::new(mc), text).map(|s| s.value().to_bits()));
         match res {
             Ok(bits) => {
-                rt.last_error = 0;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+                set_last_error(OK);
                 bits
             }
             Err(error) => {
                 let status = code(error);
-                rt.last_error = status as u32;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = status as u32);
+                set_last_error(status);
                 ERROR_SENTINEL
             }
         }
@@ -627,13 +798,19 @@ pub fn intern_from_scratch(len: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let len = len as usize;
         if len > rt.scratch.len() {
-            rt.last_error = ERR_OUT_OF_BOUNDS as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_OUT_OF_BOUNDS as u32);
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return ERROR_SENTINEL;
+        }
+        let mut ready = rt.ready_scratch(len);
+        if ready == Err(ERR_NEEDS_COLLECTION) {
+            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
+        }
+        if let Err(status) = ready {
+            set_last_error(status);
             return ERROR_SENTINEL;
         }
         let Ok(text) = std::str::from_utf8(&rt.scratch[..len]) else {
-            rt.last_error = ERR_INVALID_ARG as u32;
-            LAST_ERROR.with(|slot| *slot.borrow_mut() = ERR_INVALID_ARG as u32);
+            set_last_error(ERR_INVALID_ARG);
             return ERROR_SENTINEL;
         };
         let res = rt.arena.mutate(|mc| {
@@ -643,13 +820,11 @@ pub fn intern_from_scratch(len: u32) -> u64 {
         });
         match res {
             Ok(bits) => {
-                rt.last_error = 0;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = 0);
+                set_last_error(OK);
                 bits
             }
             Err(code) => {
-                rt.last_error = code as u32;
-                LAST_ERROR.with(|slot| *slot.borrow_mut() = code as u32);
+                set_last_error(code);
                 ERROR_SENTINEL
             }
         }

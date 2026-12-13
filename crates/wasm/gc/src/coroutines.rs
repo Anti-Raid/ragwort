@@ -1,0 +1,425 @@
+//! Coroutine stacks for compiled code.
+//!
+//! Each coroutine runs on its own arena [`Segment`], and the main program runs on one more. One [`Stack`] moves between
+//! them, as in the VM, so the collector, lingering segments and idle compaction work the same way. Compiled code reaches
+//! the current segment through the [`Window`], at the fixed address that [`stack_window`] returns.
+//!
+//! # What compiled code promises
+//!
+//! - A frame bumps `sp`. Live values stay in Wasm locals and go to the frame only when the frame unwinds, so a plain call
+//!   writes no memory. With collections inside steps on (see [`crate::collect_inside_steps`]), a frame also stores the
+//!   values it still needs below `sp` before each call that may allocate.
+//! - The collector reads every slot below `sp` as a value. A word written to a segment is a value, or is even so that it
+//!   reads as a fixnum. A stale word below `sp` is safe: it was traced at the last collection or written since.
+//! - A frame header stores its parent as a byte offset from `base`, never as an address, because the segment can move
+//!   between steps.
+//! - No object moves inside a step. Addresses held in Wasm locals stay valid until the step ends, as long as the objects
+//!   they point to are alive.
+//!   Before `gc_end_step`, or any other call that collects, every frame has unwound and `sp` is current. After
+//!   `gc_begin_step`, compiled code reads the window again.
+//!
+//! # Switching
+//!
+//! [`resume`] moves to a coroutine's segment. The resumer's own frames stay where they are, on the Wasm stack and below
+//! the `sp` it left. [`suspend`] and [`finish`] move back to the resumer. Each saves how much of the segment it used, so
+//! the window shows the right `sp` after a switch.
+//!
+//! A switch only points the window at another segment. The [`Stack`] stays on the segment it was on, and the runtime
+//! notes each coroutine that it entered. Before a collection, the runtime moves the stack through every noted
+//! segment and ends on the running one, as the VM would have at each switch. So the collector sees each segment's frames
+//! and their write barriers, and the bookkeeping is paid once per segment and collection instead of at every switch.
+
+use std::cell::Cell;
+
+use ragwort_types::gc::raw::Raw;
+use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Segment, Stack, Value, slot};
+
+use crate::{
+    CORO_DEAD, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime,
+    ERR_NEEDS_COLLECTION, SMALL, WasmCoroutine, WasmCoroutineFields, code, room, set_last_error, with_arena_mut,
+    with_mutation_u64,
+};
+
+#[cfg(test)]
+#[path = "tests/coroutines.rs"]
+mod tests;
+
+/// Slots of the main program's segment.
+pub(crate) const MAIN_SLOTS: usize = 2048;
+
+/// Slots of a coroutine's segment when its maker asks for none.
+const DEFAULT_SLOTS: u32 = 128;
+
+/// Fewest slots of a coroutine's segment.
+const MIN_SLOTS: u32 = 8;
+
+/// Bytes of one slot.
+const SLOT: usize = 8;
+
+/// Where compiled code finds the current segment. In wasm32 it is four `u32`s: `base` at 0, `end` at 4, `sp` at 8 and
+/// `frame` at 12.
+#[repr(C)]
+pub struct Window {
+    /// Address of the segment's first slot.
+    base: Cell<usize>,
+    /// Address past the segment's last slot. A frame that would pass it asks for [`grow`] first.
+    end: Cell<usize>,
+    /// Address of the first free slot.
+    sp: Cell<usize>,
+    /// Byte offset from `base` of the innermost frame that a coroutine left when it was suspended. [`resume`] sets it
+    /// for the trampoline, which re-enters that frame.
+    frame: Cell<usize>,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self { base: Cell::new(0), end: Cell::new(0), sp: Cell::new(0), frame: Cell::new(0) }
+    }
+}
+
+/// The runtime's stack, the window onto it, and what the main program keeps while a coroutine runs.
+///
+/// It holds values as bits between calls. Nothing moves inside a step, and [`Stacks::refresh`] reads them again from
+/// their roots after each collection.
+pub(crate) struct Stacks {
+    /// On the segment that the last settle left it on.
+    stack: Stack,
+    /// Boxed so that its address stays the same while the runtime moves.
+    window: Box<Window>,
+    /// The running coroutine, `#f` for the main program. Its root slot is written when the stacks settle.
+    current: u64,
+    /// The main program's segment, also in its root slot.
+    main: u64,
+    /// Slots that the main program used when it last resumed a coroutine.
+    main_top: usize,
+    /// Counts the settles. A coroutine entered since the last one has this in its `seen` field.
+    epoch: u64,
+    /// True if the main program's segment was entered since the last settle.
+    main_seen: bool,
+    /// Coroutines entered since the last settle.
+    seen: Vec<u64>,
+    /// Root slot of the main program's segment.
+    main_root: usize,
+    /// Root slot of the running coroutine.
+    current_root: usize,
+    /// The coroutine, or `#f` for the main program, whose segment the last settle left the stack on.
+    on: u64,
+}
+
+impl Stacks {
+    /// Starts on a new main segment held in root slot `main_root`, with the running coroutine in `current_root`.
+    pub(crate) fn new(mc: &Mutation<'_>, main_root: usize, current_root: usize) -> Result<Self, OutOfMemory> {
+        let segment = Segment::new(mc, MAIN_SLOTS)?;
+        let main = Value::object(mc, segment);
+        mc.set_root(main_root, main);
+        mc.set_root(current_root, Value::FALSE);
+        let stack = mc.stack(segment)?;
+        stack.set_top_after_unseen_writes(0);
+        let stacks = Self {
+            stack,
+            window: Box::new(Window::new()),
+            current: Value::FALSE.to_bits(),
+            main: main.to_bits(),
+            main_top: 0,
+            epoch: 1,
+            main_seen: true,
+            seen: Vec::new(),
+            main_root,
+            current_root,
+            on: Value::FALSE.to_bits(),
+        };
+        stacks.show(mc, segment, 0);
+        Ok(stacks)
+    }
+
+    /// Returns the slots below `sp`. Fails with [`ERR_OUT_OF_BOUNDS`] if `sp` is outside the segment or between two slots.
+    fn used(&self) -> Result<usize, i32> {
+        let window = &*self.window;
+        let used = window.sp.get().checked_sub(window.base.get()).ok_or(ERR_OUT_OF_BOUNDS)?;
+        if !used.is_multiple_of(SLOT) || window.sp.get() > window.end.get() {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        Ok(used / SLOT)
+    }
+
+    /// Points the window at `segment`, whose live frames end at slot `top`.
+    fn show<'gc>(&self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, top: usize) {
+        // Only the address is taken. Compiled code writes the slots under the rules in the module docs.
+        let slots = segment.item_slots::<slot::u64>(mc).words();
+        let base = slots.as_ptr() as usize;
+        self.window.base.set(base);
+        self.window.end.set(base + slots.len() * SLOT);
+        self.window.sp.set(base + top * SLOT);
+    }
+
+    /// Returns the segment of `owner`, a coroutine or `#f` for the main program, and the slots it used when it left.
+    fn place<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>) -> Option<(Gc<'gc, Segment>, usize)> {
+        match owner.downcast::<WasmCoroutine>(mc) {
+            Some(made) => Some((made.segment(mc).downcast::<Segment>(mc)?, made.top(mc) as usize)),
+            None => Some((Value::from_bits(self.main).downcast::<Segment>(mc)?, self.main_top)),
+        }
+    }
+
+    /// Saves `top` as the slots that `owner`, a coroutine or `#f` for the main program, uses while it is away.
+    fn save_top<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>, top: usize) {
+        // A top is at most a segment's length, which fits.
+        let top = u32::try_from(top).unwrap_or(u32::MAX);
+        match owner.downcast::<WasmCoroutine>(mc) {
+            Some(made) => made.set_top(mc, top),
+            None => self.main_top = top as usize,
+        }
+    }
+
+    /// Notes that compiled code may write the segment of `owner` before the next settle.
+    fn enter<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>) {
+        match owner.downcast::<WasmCoroutine>(mc) {
+            Some(made) => {
+                if made.seen(mc) != self.epoch {
+                    made.set_seen(mc, self.epoch);
+                    self.seen.push(owner.to_bits());
+                }
+            }
+            None => self.main_seen = true,
+        }
+    }
+
+    /// Moves the stack through every segment entered since the last settle and ends on the running one, so the
+    /// collector can run. A bad `sp` keeps the running coroutine's last top, and its error is returned.
+    pub(crate) fn settle(&mut self, mc: &Mutation<'_>) -> Result<(), i32> {
+        let current = Value::from_bits(self.current);
+        let measured = self.used();
+        if let Ok(top) = measured {
+            self.save_top(mc, current, top);
+        }
+        // Compiled code may have written frames on the stack's segment since the last settle. A switch away retires the
+        // segment and clears the slots above its top, so the top must be current first.
+        if let Some((segment, top)) = self.place(mc, Value::from_bits(self.on))
+            && segment == self.stack.segment(mc)
+        {
+            self.stack.set_top_after_unseen_writes(top);
+        }
+        for index in 0..self.seen.len() {
+            let owner = Value::from_bits(self.seen[index]);
+            if let Some((segment, top)) = self.place(mc, owner) {
+                self.stack.switch(mc, segment);
+                self.stack.set_top_after_unseen_writes(top);
+            }
+        }
+        self.seen.clear();
+        if self.main_seen {
+            if let Some((segment, top)) = self.place(mc, Value::FALSE) {
+                self.stack.switch(mc, segment);
+                self.stack.set_top_after_unseen_writes(top);
+            }
+            self.main_seen = false;
+        }
+        if let Some((segment, top)) = self.place(mc, current) {
+            self.stack.switch(mc, segment);
+            self.stack.set_top_after_unseen_writes(top);
+        }
+        mc.set_root(self.current_root, current);
+        self.on = current.to_bits();
+        self.epoch += 1;
+        // The running program goes on writing its segment.
+        self.enter(mc, current);
+        measured.map(|_| ())
+    }
+
+    /// Reads the values held as bits again after a collection, which may have moved them, and points the window at the
+    /// running segment.
+    pub(crate) fn refresh(&mut self, mc: &Mutation<'_>) {
+        self.current = mc.root(self.current_root).to_bits();
+        self.main = mc.root(self.main_root).to_bits();
+        self.on = self.current;
+        let segment = self.stack.segment(mc);
+        self.show(mc, segment, self.stack.top());
+    }
+}
+
+impl Runtime {
+    /// Settles the stacks before a collection. See [`Stacks::settle`].
+    fn grow_stack(&mut self, slots: usize) -> Result<i32, i32> {
+        let Runtime { arena, stacks, .. } = self;
+        arena.mutate(|mc| stacks.grow(mc, slots))
+    }
+
+    pub(crate) fn settle_stacks(&mut self) -> Result<(), i32> {
+        let Runtime { arena, stacks, .. } = self;
+        arena.mutate(|mc| stacks.settle(mc))
+    }
+
+    /// Points the window at the segment again after a collection, which may have moved it, and returns `status`. A bad
+    /// `sp` before the collection, from [`Stacks::settle`], is returned as the error.
+    pub(crate) fn collected(&mut self, settled: Result<(), i32>, status: i32) -> i32 {
+        let Runtime { arena, stacks, .. } = self;
+        arena.mutate(|mc| stacks.refresh(mc));
+        crate::note_collection();
+        match settled {
+            Ok(()) => status,
+            Err(error) => {
+                set_last_error(error);
+                -error
+            }
+        }
+    }
+}
+
+/// Returns the address of the [`Window`] (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`.
+pub fn stack_window() -> u32 {
+    // `base` is the window's first field, so its address is the window's.
+    with_arena_mut(0, |rt| rt.stacks.window.base.as_ptr() as usize as u32)
+}
+
+/// Makes a new coroutine whose body is `entry`, on a segment of `slots` slots (a default when `0`).
+pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
+    with_mutation_u64(|mc| {
+        let slots = if slots == 0 {
+            DEFAULT_SLOTS
+        } else {
+            slots.max(MIN_SLOTS)
+        };
+        room(mc, slots as usize * SLOT + SMALL)?;
+        // The segment starts with every slot void.
+        mc.spend_work(u64::from(slots)).map_err(code)?;
+        let segment = Segment::new(mc, slots as usize).map_err(code)?;
+        let made = WasmCoroutine::new(mc, Value::from_bits(entry), Value::object(mc, segment), Value::FALSE, Value::FALSE, 0, 0, CORO_NEW, 0)
+            .map_err(code)?;
+        Ok(Value::object(mc, made))
+    })
+}
+
+/// Moves to coroutine `co`, which is new or suspended, and returns its state before: [`CORO_NEW`] tells the trampoline
+/// to call the entry, and [`CORO_SUSPENDED`] to re-enter the window's `frame`. A running or dead coroutine fails with
+/// [`ERR_INVALID_ARG`].
+pub fn resume(co: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.resume(mc, Value::from_bits(co)));
+        report(result)
+    })
+}
+
+/// Leaves the current coroutine suspended, with its innermost frame at byte offset `frame` from the window's `base`, and
+/// moves back to its resumer. The main program has nothing to leave and fails with [`ERR_INVALID_ARG`].
+pub fn suspend(frame: u32) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.leave(mc, frame as usize, CORO_SUSPENDED));
+        report(result)
+    })
+}
+
+/// Marks the current coroutine dead, because its body returned, and moves back to its resumer.
+pub fn finish() -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.leave(mc, 0, CORO_DEAD));
+        report(result)
+    })
+}
+
+/// Moves the current frames to a segment with at least `slots` more free slots, so a frame that would pass `end` fits.
+/// Every frame has unwound first: offsets stay valid, and addresses held in Wasm locals do not.
+pub fn grow(slots: u32) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let mut result = rt.grow_stack(slots as usize);
+        // The segment is a root, so the collection keeps nothing else.
+        if result == Err(ERR_NEEDS_COLLECTION) {
+            result = rt.collect_for_call().and_then(|()| rt.grow_stack(slots as usize));
+        }
+        report(result)
+    })
+}
+
+/// Returns the running coroutine, or `#f` while the main program runs.
+pub fn current() -> u64 {
+    with_arena_mut(crate::ERROR_SENTINEL, |rt| {
+        set_last_error(OK);
+        rt.stacks.current
+    })
+}
+
+/// Records `result` as the last error and returns it as a status.
+fn report(result: Result<i32, i32>) -> i32 {
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => -error,
+    };
+    let error = if status < 0 {
+        -status
+    } else {
+        OK
+    };
+    set_last_error(error);
+    status
+}
+
+impl Stacks {
+    fn resume<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<i32, i32> {
+        let made = co.downcast::<WasmCoroutine>(mc).ok_or(ERR_TYPE)?;
+        let state = made.state(mc);
+        if state != CORO_NEW && state != CORO_SUSPENDED {
+            return Err(ERR_INVALID_ARG);
+        }
+        let (segment, top) = self.place(mc, co).ok_or(ERR_INVALID_ARG)?;
+        let used = self.used()?;
+        let resumer = Value::from_bits(self.current);
+        self.save_top(mc, resumer, used);
+        made.set_resumer(mc, resumer);
+        made.set_state(mc, CORO_RUNNING);
+        self.current = co.to_bits();
+        self.enter(mc, co);
+        self.show(mc, segment, top);
+        self.window.frame.set(made.frame(mc) as usize);
+        Ok(state as i32)
+    }
+
+    fn leave<'gc>(&mut self, mc: &Mutation<'gc>, frame: usize, state: u32) -> Result<i32, i32> {
+        let made = Value::from_bits(self.current).downcast::<WasmCoroutine>(mc).ok_or(ERR_INVALID_ARG)?;
+        let top = self.used()?;
+        if state == CORO_SUSPENDED && (!frame.is_multiple_of(SLOT) || frame >= top * SLOT) {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let resumer = made.resumer(mc);
+        let (segment, resumer_top) = self.place(mc, resumer).ok_or(ERR_INVALID_ARG)?;
+        // A dead coroutine keeps no frames, so the collector frees what they held.
+        let kept = if state == CORO_DEAD {
+            0
+        } else {
+            top
+        };
+        made.set_top(mc, u32::try_from(kept).map_err(|_| ERR_OUT_OF_BOUNDS)?);
+        made.set_frame(mc, u32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)?);
+        made.set_state(mc, state);
+        made.set_resumer(mc, Value::FALSE);
+        self.current = resumer.to_bits();
+        self.enter(mc, resumer);
+        self.show(mc, segment, resumer_top);
+        Ok(OK)
+    }
+
+    fn grow<'gc>(&mut self, mc: &Mutation<'gc>, slots: usize) -> Result<i32, i32> {
+        let top = self.used()?;
+        let owner = Value::from_bits(self.current);
+        let (old, _) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
+        let wanted = top.checked_add(slots).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let len = wanted.max(old.len(mc).saturating_mul(2));
+        room(mc, len.saturating_mul(SLOT))?;
+        // Copying the frames costs one unit a slot, and the new segment starts with every slot void.
+        mc.spend_work(len as u64).map_err(code)?;
+        let segment = Segment::new(mc, len).map_err(code)?;
+        let frames = old.slots(mc).slice(0..top).ok_or(ERR_OUT_OF_BOUNDS)?;
+        segment.slots(mc).slice(0..top).ok_or(ERR_OUT_OF_BOUNDS)?.copy_from(mc, frames);
+        let made = Value::object(mc, segment);
+        match owner.downcast::<WasmCoroutine>(mc) {
+            Some(co) => co.set_segment(mc, made),
+            None => {
+                self.main = made.to_bits();
+                mc.set_root(self.main_root, made);
+            }
+        }
+        self.save_top(mc, owner, top);
+        self.show(mc, segment, top);
+        Ok(OK)
+    }
+}

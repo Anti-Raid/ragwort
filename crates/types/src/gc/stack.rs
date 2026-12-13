@@ -374,6 +374,14 @@ impl Stack {
         self.record.parked.set(false);
     }
 
+    /// Sets the live-frame end to `top` after writes that the stack did not see, such as compiled code's writes through the
+    /// segment's address. The next collection resets every slot above `top` to void, so a slot that the stack later covers
+    /// again holds no dead object.
+    pub fn set_top_after_unseen_writes(&self, top: usize) {
+        self.set_top(top);
+        self.record.written.set(self.record.len.get());
+    }
+
     /// Returns a [`Frame`] starting at `fp`, or `None` if `fp < base` or `fp + WINDOW` exceeds the segment.
     /// Borrows the stack to prevent capture, parking, or switching while barrierless writes are active.
     #[inline]

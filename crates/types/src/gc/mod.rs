@@ -401,7 +401,7 @@ impl Meter for Unmetered {
 /// The work allowance that [`Mutation::begin_work`] replaced. [`Mutation::end_work`] takes it back.
 #[must_use]
 pub struct Allowance {
-    spent: u64,
+    left: u64,
     limit: u64,
 }
 
@@ -1812,6 +1812,8 @@ struct Meta {
     debt: Cell<usize>,
     /// `made()` threshold at which the current step owes GC work.
     step_end: Cell<usize>,
+    /// True while a step that [`Arena::open_step`] opened is held. It counts as one level of `depth`.
+    held: Cell<bool>,
     /// Work bytes completed in the current (`cycle_work`) and previous (`last_work`) major cycles.
     cycle_work: Cell<usize>,
     last_work: Cell<usize>,
@@ -1844,8 +1846,9 @@ struct Meta {
     step_start: Cell<usize>,
     /// Unaccounted collector work bytes for VM fuel (see [`Mutation::take_collector_work`]).
     unpaid: Cell<usize>,
-    /// The work done under the current allowance, and the allowance. See [`Mutation::spend_work`].
-    work_spent: Cell<u64>,
+    /// The work left of the current allowance, and the allowance. See [`Mutation::spend_work`]. The work left is boxed so
+    /// that compiled code can count down at a fixed address while the arena moves. See [`Arena::work_addr`].
+    work_left: Box<Cell<u64>>,
     work_limit: Cell<u64>,
     collections: Cell<u64>,
     minors: Cell<u64>,
@@ -1947,6 +1950,15 @@ impl Meta {
         self.young_bytes() + self.host_bytes.get()
     }
 
+    /// Sets up a step that is not nested: its allowance and its counts.
+    fn start_step(&self) {
+        self.step_end.set(self.made().saturating_add(self.step_allowance()));
+        self.step_collected.set(0);
+        // A scope cannot outlive its step. One that was leaked must not let later steps collect.
+        self.collecting.set(0);
+        self.loops.set(0);
+    }
+
     /// Returns young bytes (objects + young frozen values) reclaimable by a minor collection.
     fn young_bytes(&self) -> usize {
         self.young.get() + self.frozen.young_bytes()
@@ -2018,6 +2030,7 @@ impl Drop for Nested<'_> {
 }
 
 /// Returns the collector's view of an arena's parts.
+#[inline]
 fn view<'a>(memory: &'a Region, records: &'a Region, meta: &'a Meta) -> Heap<'a> {
     let words = memory.words().first_chunk().expect("the word region is at least WORDS + SLACK long");
     let records = records.words().first_chunk().expect("the record region is RECORDS long");
@@ -2116,6 +2129,7 @@ impl Arena {
             stress: Cell::new(None),
             pace: Cell::new(STEP_MUL),
             step_end: Cell::new(0),
+            held: Cell::new(false),
             debt: Cell::new(0),
             cycle_work: Cell::new(0),
             last_work: Cell::new(0),
@@ -2133,7 +2147,7 @@ impl Arena {
             refunded_dead: Cell::new(false),
             step_start: Cell::new(0),
             unpaid: Cell::new(0),
-            work_spent: Cell::new(0),
+            work_left: Box::new(Cell::new(u64::MAX)),
             work_limit: Cell::new(u64::MAX),
             collections: Cell::new(0),
             minors: Cell::new(0),
@@ -2146,6 +2160,8 @@ impl Arena {
         Ok(Self { memory, records, meta })
     }
 
+    // Every `mutate` builds the view, so it is inlined into hosts that call `mutate` once per operation.
+    #[inline]
     fn heap(&self) -> Heap<'_> {
         view(&self.memory, &self.records, &self.meta)
     }
@@ -2235,15 +2251,36 @@ impl Arena {
         let meta = &self.meta;
         let depth = meta.depth.get();
         if depth == 0 {
-            meta.step_end.set(meta.made().saturating_add(meta.step_allowance()));
-            meta.step_collected.set(0);
-            // A scope cannot outlive its step. One that was leaked must not let later steps collect.
-            meta.collecting.set(0);
-            meta.loops.set(0);
+            meta.start_step();
         }
         meta.depth.set(depth + 1);
         let _nested = Nested(&meta.depth);
         body(&Mutation { heap: self.heap(), _brand: PhantomData })
+    }
+
+    /// Holds a step open until [`Arena::close_step`], for a host that enters the arena through many short calls, such as
+    /// the exports of a Wasm runtime. Each [`Arena::mutate`] then runs nested in it: it skips the setup of a step, and no
+    /// collection runs inside it except [`Mutation::collect_in_held_step`]. Opening a held step does nothing.
+    ///
+    /// Close the step before [`Arena::end_step`] or a collection, so that they see the step's end.
+    pub fn open_step(&self) {
+        let meta = &self.meta;
+        if meta.held.get() {
+            return;
+        }
+        if meta.depth.get() == 0 {
+            meta.start_step();
+        }
+        meta.depth.set(meta.depth.get() + 1);
+        meta.held.set(true);
+    }
+
+    /// Ends the step that [`Arena::open_step`] holds. Closing when none is held does nothing.
+    pub fn close_step(&self) {
+        let meta = &self.meta;
+        if meta.held.replace(false) {
+            meta.depth.set(meta.depth.get() - 1);
+        }
     }
 
     /// Runs `body` like `mutate`, then performs paced GC work (minor GC when the nursery fills,
@@ -2475,6 +2512,12 @@ impl Arena {
         self.memory.words().as_ptr() as usize
     }
 
+    /// Returns the address of the `u64` that holds the work left of the allowance. Compiled code counts its own work down
+    /// there, so it and [`Mutation::spend_work`] share one allowance. The address stays the same for the arena's life.
+    pub fn work_addr(&self) -> usize {
+        self.meta.work_left.as_ptr() as usize
+    }
+
     /// Returns the number of frozen values not yet freed. The count includes values that a collection found dead and
     /// that are still waiting to be freed.
     pub fn frozen_values(&self) -> usize {
@@ -2677,6 +2720,24 @@ impl<'gc> Mutation<'gc> {
         true
     }
 
+    /// Runs a collection that moves nothing, inside a step that [`Arena::open_step`] holds. Returns whether it ran.
+    ///
+    /// It is for a host that enters the arena through many short calls and, between them, stores every value it holds
+    /// where the collector traces them. The caller vouches for that, and keeps the values of its own call with
+    /// [`Mutation::keep`]. It runs only in a mutation directly inside the held step, outside any instruction loop or
+    /// [`Collecting`] scope.
+    pub fn collect_in_held_step(&self) -> bool {
+        let meta = self.heap.m;
+        if !meta.held.get() || meta.depth.get() != 2 || meta.loops.get() != 0 || meta.collecting.get() != 0 {
+            return false;
+        }
+        if meta.budget.injecting() || !meta.tables_free() {
+            return false;
+        }
+        self.heap.collect_in_step();
+        true
+    }
+
     /// Keeps `value` alive through the collections inside this step. See [`Mutation::collecting`].
     pub fn keep(&self, value: Value<'gc>) -> Result<Kept<'gc>, OutOfMemory> {
         Kept::new(self, value)
@@ -2849,33 +2910,32 @@ impl<'gc> Mutation<'gc> {
     /// There is no allowance until [`Mutation::begin_work`] sets one.
     #[inline]
     pub fn spend_work(&self, work: u64) -> Result<(), OutOfWork> {
-        let meta = self.heap.m;
-        let spent = meta.work_spent.get().saturating_add(work);
-        if spent > meta.work_limit.get() {
-            meta.work_spent.set(meta.work_limit.get());
+        let left = &self.heap.m.work_left;
+        if work > left.get() {
+            left.set(0);
             return Err(OutOfWork);
         }
-        meta.work_spent.set(spent);
+        left.set(left.get() - work);
         Ok(())
     }
 
     /// Returns the units of work that are left of the allowance.
     pub fn work_left(&self) -> u64 {
-        let meta = self.heap.m;
-        meta.work_limit.get().saturating_sub(meta.work_spent.get())
+        self.heap.m.work_left.get()
     }
 
     /// Starts an allowance of `limit` units of work. Returns the allowance it replaces, for [`Mutation::end_work`].
     pub fn begin_work(&self, limit: u64) -> Allowance {
         let meta = self.heap.m;
-        Allowance { spent: meta.work_spent.replace(0), limit: meta.work_limit.replace(limit) }
+        Allowance { left: meta.work_left.replace(limit), limit: meta.work_limit.replace(limit) }
     }
 
     /// Ends the allowance that [`Mutation::begin_work`] started and puts `outer` back. Returns the work done under it.
     pub fn end_work(&self, outer: Allowance) -> u64 {
         let meta = self.heap.m;
-        meta.work_limit.set(outer.limit);
-        meta.work_spent.replace(outer.spent)
+        let done = meta.work_limit.replace(outer.limit).saturating_sub(meta.work_left.get());
+        meta.work_left.set(outer.left);
+        done
     }
 
     /// Returns an empty [`Charge`] against the budget, for memory kept outside the arena.
@@ -2901,6 +2961,11 @@ impl<'gc> Mutation<'gc> {
 
     pub fn limit(&self) -> usize {
         self.heap.m.budget.limit()
+    }
+
+    /// Returns whether `bytes` more fit in the budget without drawing on the reserve.
+    pub fn fits_before_reserve(&self, bytes: usize) -> bool {
+        self.heap.m.budget.fits_before_reserve(bytes)
     }
 }
 

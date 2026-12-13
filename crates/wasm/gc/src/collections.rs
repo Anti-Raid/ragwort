@@ -3,8 +3,10 @@
 use std::cmp::Ordering;
 
 use ragwort_types::bytevector::{AnyBytevector, Bytevectors};
+use ragwort_types::Error;
+use ragwort_types::equal::Equality;
 use ragwort_types::gc::Value;
-use ragwort_types::num::{Complexes, Nums};
+use ragwort_vm_core::equal::VmContent;
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_types::string::{self, Strings};
 use ragwort_types::symbol::Symbols;
@@ -12,7 +14,7 @@ use ragwort_types::table::{Table, Tables};
 use ragwort_types::vector::{AnyVector, Vectors};
 
 use crate::{
-    ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, WasmBox, WasmBoxFields, clear_error,
+    ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_WORK, ERR_TYPE, OK, SMALL, clear_error, room,
     code, with_mutation_i32, with_mutation_u64,
 };
 
@@ -22,6 +24,7 @@ use crate::{
 
 pub fn cons(head: u64, tail: u64) -> u64 {
     with_mutation_u64(|mc| {
+        room(mc, SMALL)?;
         let pair = Pairs::new(mc)
             .cons(Value::from_bits(head), Value::from_bits(tail))
             .map_err(code)?;
@@ -49,6 +52,8 @@ pub fn cdr(pair: u64) -> u64 {
 
 pub fn make_vector(len: u32, fill: u64) -> u64 {
     with_mutation_u64(|mc| {
+        room(mc, (len as usize).saturating_mul(8) + SMALL)?;
+        mc.spend_work(u64::from(len)).map_err(code)?;
         let vec = Vectors::new(mc)
             .make(len as usize, Value::from_bits(fill))
             .map_err(code)?;
@@ -89,6 +94,8 @@ pub fn vector_set(vec: u64, index: u32, val: u64) -> i32 {
 pub fn vector_freeze(vec: u64) -> u64 {
     with_mutation_u64(|mc| {
         let vec = Vectors::new(mc).vector(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
+        room(mc, vec.len(mc).saturating_mul(8) + SMALL)?;
+        mc.spend_work(vec.len(mc) as u64).map_err(code)?;
         let frozen = Vectors::new(mc).freeze(vec).map_err(code)?;
         Ok(frozen.value(mc))
     })
@@ -101,6 +108,8 @@ pub fn vector_freeze(vec: u64) -> u64 {
 pub fn make_bytevector(len: u32, fill: u32) -> u64 {
     with_mutation_u64(|mc| {
         let byte = u8::try_from(fill).map_err(|_| ERR_INVALID_ARG)?;
+        room(mc, len as usize + SMALL)?;
+        mc.spend_work(u64::from(len.div_ceil(8))).map_err(code)?;
         let bv = Bytevectors::new(mc).make(len as usize, byte).map_err(code)?;
         Ok(bv.value(mc))
     })
@@ -140,6 +149,7 @@ pub fn bytevector_set(bv: u64, index: u32, byte: u32) -> i32 {
 
 pub fn make_table() -> u64 {
     with_mutation_u64(|mc| {
+        room(mc, SMALL)?;
         let table = Tables::new(mc).make().map_err(code)?;
         Ok(table.value(mc))
     })
@@ -174,6 +184,8 @@ pub fn table_has(table: u64, key: u64) -> i32 {
 pub fn table_set(table: u64, key: u64, val: u64) -> i32 {
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
+        // Growing may copy every entry into a table twice the size.
+        room(mc, table.len(mc).saturating_mul(32) + SMALL)?;
         match table.set(mc, Value::from_bits(key), Value::from_bits(val)) {
             Ok(()) => Ok(OK),
             Err(error) => Err(code(error)),
@@ -204,6 +216,8 @@ pub fn table_freeze(table: u64) -> i32 {
 pub fn table_keys(table: u64) -> u64 {
     with_mutation_u64(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
+        room(mc, table.len(mc).saturating_mul(8) + SMALL)?;
+        mc.spend_work(table.len(mc) as u64).map_err(code)?;
         let entries = table.entries(mc).map_err(code)?;
         let mut keys = Vec::with_capacity(table.len(mc));
         for (k, _v) in entries {
@@ -225,6 +239,7 @@ pub fn string_from_bv(bv: u64, start: u32, end: u32) -> u64 {
         if start > end || end > bv.len(mc) {
             return Err(ERR_OUT_OF_BOUNDS);
         }
+        room(mc, end - start + SMALL)?;
         let s = Strings::new(mc)
             .from_utf8_of(bv, start, end)
             .map_err(code)?;
@@ -277,6 +292,7 @@ pub fn string_concat(a: u64, b: u64) -> u64 {
         let strings = Strings::new(mc);
         let a = strings.string(Value::from_bits(a)).ok_or(ERR_TYPE)?;
         let b = strings.string(Value::from_bits(b)).ok_or(ERR_TYPE)?;
+        room(mc, string::byte_len(&strings, a) + string::byte_len(&strings, b) + SMALL)?;
         let out = string::concat(&strings, a, b).map_err(code)?;
         Ok(out.value())
     })
@@ -305,6 +321,7 @@ pub fn string_slice(s: u64, start: u32, end: u32) -> u64 {
         if start > end || end > string::len(&strings, s) {
             return Err(ERR_OUT_OF_BOUNDS);
         }
+        room(mc, string::byte_len(&strings, s) + SMALL)?;
         let out = string::substring(&strings, s, start, end).map_err(code)?;
         Ok(out.value())
     })
@@ -314,6 +331,7 @@ pub fn intern_symbol(s: u64) -> u64 {
     with_mutation_u64(|mc| {
         let strings = Strings::new(mc);
         let s = strings.string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
+        room(mc, string::byte_len(&strings, s) + SMALL)?;
         let symbols = Symbols::of_arena(mc).map_err(code)?;
         let sym = symbols.intern(&strings, s).map_err(code)?;
         Ok(sym.value(mc))
@@ -330,75 +348,31 @@ pub fn eqv(a: u64, b: u64) -> i32 {
         return 1;
     }
     with_mutation_i32(|mc| {
-        let nums = Nums::new(mc);
-        if let (Some(na), Some(nb)) = (nums.number(Value::from_bits(a)), nums.number(Value::from_bits(b))) {
-            return Ok(i32::from(Complexes(&nums).eqv(na, nb)));
-        }
-        Ok(0)
+        let same = Equality(mc).eqv_charged(Value::from_bits(a), Value::from_bits(b)).map_err(code)?;
+        Ok(i32::from(same))
     })
 }
 
+/// Compares with Scheme `equal?`, including cyclic values. Each comparison spends a unit of the work allowance.
 pub fn equal(a: u64, b: u64) -> i32 {
     if a == b {
         clear_error();
         return 1;
     }
     with_mutation_i32(|mc| {
-        let strings = Strings::new(mc);
-        let nums = Nums::new(mc);
-        let mut stack = vec![(a, b)];
-        while let Some((x, y)) = stack.pop() {
-            // Every comparison spends work, so a cyclic or widely shared value ends with `ERR_OUT_OF_WORK`.
-            mc.spend_work(1).map_err(code)?;
-            if x == y {
-                continue;
+        let most = mc.work_left();
+        // Boxes and structs are the VM's, so they compare as in the VM.
+        match Equality(mc).equal(VmContent, Value::from_bits(a), Value::from_bits(b), most) {
+            Ok((same, compared)) => {
+                mc.spend_work(compared).map_err(code)?;
+                Ok(i32::from(same))
             }
-            let vx = Value::from_bits(x);
-            let vy = Value::from_bits(y);
-            if let (Some(nx), Some(ny)) = (nums.number(vx), nums.number(vy)) {
-                if !Complexes(&nums).eqv(nx, ny) {
-                    return Ok(0);
-                }
-                continue;
+            Err(Error::OutOfWork) => {
+                // The comparison stopped at the bound, so the allowance is spent.
+                let _spent = mc.spend_work(u64::MAX);
+                Err(ERR_OUT_OF_WORK)
             }
-            if let (Some(sx), Some(sy)) = (strings.string(vx), strings.string(vy)) {
-                if !string::equal(&strings, sx, sy).map_err(code)? {
-                    return Ok(0);
-                }
-                continue;
-            }
-            if let (Some(bx), Some(by)) = (AnyBytevector::of(vx), AnyBytevector::of(vy)) {
-                mc.spend_work(bx.len(mc).div_ceil(8) as u64).map_err(code)?;
-                if !bx.same_bytes(mc, by) {
-                    return Ok(0);
-                }
-                continue;
-            }
-            if let (Some(px), Some(py)) = (Pair::of(vx), Pair::of(vy)) {
-                stack.push((px.tail(mc).to_bits(), py.tail(mc).to_bits()));
-                stack.push((px.head(mc).to_bits(), py.head(mc).to_bits()));
-                continue;
-            }
-            if let (Some(vec_x), Some(vec_y)) = (AnyVector::of(vx), AnyVector::of(vy)) {
-                let len = vec_x.len(mc);
-                if len != vec_y.len(mc) {
-                    return Ok(0);
-                }
-                // The items are pushed before they are compared, so they are paid for first. This also bounds the stack.
-                mc.spend_work(len as u64).map_err(code)?;
-                for i in (0..len).rev() {
-                    let ex = vec_x.get(mc, i).ok_or(ERR_OUT_OF_BOUNDS)?;
-                    let ey = vec_y.get(mc, i).ok_or(ERR_OUT_OF_BOUNDS)?;
-                    stack.push((ex.to_bits(), ey.to_bits()));
-                }
-                continue;
-            }
-            if let (Some(bx), Some(by)) = (vx.downcast::<WasmBox>(mc), vy.downcast::<WasmBox>(mc)) {
-                stack.push((bx.val(mc).to_bits(), by.val(mc).to_bits()));
-                continue;
-            }
-            return Ok(0);
+            Err(error) => Err(code(error)),
         }
-        Ok(1)
     })
 }

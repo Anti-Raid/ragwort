@@ -15,6 +15,7 @@ pub struct UnknownName;
 
 pub mod bytevector;
 pub mod constant;
+pub mod equal;
 pub mod external;
 pub mod gc;
 pub mod kind;

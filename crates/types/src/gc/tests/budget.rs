@@ -608,3 +608,75 @@ fn nothing_past_the_high_water_page_is_written() {
     assert!(arena.memory.words()[high * PAGE..].iter().all(|word| word.get() == 0), "a word past page {high} was written");
     assert!(arena.records.words()[high * PAGE_WORDS..].iter().all(|word| word.get() == 0), "a record past page {high} was written");
 }
+
+#[test]
+fn an_allowance_counts_down_and_gives_back_the_one_it_replaced() {
+    let arena = Arena::new(4 << 20, 1);
+    arena.mutate(|mc| {
+        let outer = mc.begin_work(100);
+        assert_eq!(mc.spend_work(30), Ok(()));
+        assert_eq!(mc.work_left(), 70);
+        let inner = mc.begin_work(10);
+        assert_eq!(mc.spend_work(11), Err(OutOfWork));
+        assert_eq!(mc.work_left(), 0);
+        assert_eq!(mc.end_work(inner), 10);
+        assert_eq!(mc.work_left(), 70);
+        assert_eq!(mc.end_work(outer), 30);
+        assert_eq!(mc.work_left(), u64::MAX);
+    });
+}
+
+#[test]
+fn the_work_left_stays_at_one_address_when_the_arena_moves() {
+    let arena = Arena::new(4 << 20, 1);
+    let address = arena.work_addr();
+    let moved = Box::new(arena);
+    assert_eq!(moved.work_addr(), address);
+}
+
+#[test]
+fn a_held_step_counts_the_allocations_of_every_mutation_in_it() {
+    let mut arena = Arena::new(1 << 22, 1);
+    arena.begin_step().expect("a fresh arena starts a step");
+    arena.open_step();
+    arena.open_step();
+    let mut calls = 0;
+    // Each call allocates one pair, far below a step's allowance, so only the held step makes the step due.
+    while !arena.mutate(|mc| pair(mc, Value::NULL, Value::NULL).is_ok() && mc.step_due()) {
+        calls += 1;
+        assert!(calls < 1 << 20, "the step never became due");
+    }
+    arena.close_step();
+    arena.close_step();
+    assert!(calls > 1);
+    arena.end_step().expect("the step ends");
+    // A plain mutation starts its own step again.
+    assert!(!arena.mutate(|mc| mc.step_due()));
+}
+
+#[test]
+fn a_held_step_collects_only_directly_inside_it_and_keeps_kept_values() {
+    let mut arena = Arena::new(1 << 22, 1);
+    arena.begin_step().expect("a fresh arena starts a step");
+    assert!(!arena.mutate(|mc| mc.collect_in_held_step()), "no step is held");
+    arena.open_step();
+    assert!(!arena.mutate(|_| arena.mutate(|mc| mc.collect_in_held_step())), "a nested mutation does not collect");
+    let car = arena.mutate(|mc| {
+        let mut garbage = Value::NULL;
+        for index in 0..10_000 {
+            garbage = pair(mc, Value::fixnum(index).expect("a small number"), garbage).expect("room for garbage");
+        }
+        let kept = mc.keep(pair(mc, Value::fixnum(7).expect("a small number"), Value::NULL).expect("room")).expect("a root");
+        let before = mc.step_collections();
+        assert!(mc.collect_in_held_step());
+        assert_eq!(mc.step_collections(), before + 1);
+        // New pairs reuse the garbage's memory but not the kept pair's.
+        for _ in 0..10_000 {
+            pair(mc, Value::NULL, Value::NULL).expect("room after the collection");
+        }
+        kept.get().downcast::<Pair>(mc).expect("still a pair").car(mc).as_fixnum()
+    });
+    assert_eq!(car, Some(7));
+    arena.close_step();
+    arena.end_step().expect("the step ends");
+}

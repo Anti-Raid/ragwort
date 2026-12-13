@@ -5,693 +5,228 @@
 
 #![allow(unsafe_code)]
 
+/// Declares exported functions, one per line: `fn gc_name(param: kind, ...) -> ret = crate::target;`.
+///
+/// A parameter of kind `value` is a Ragwort value passed as `u64`. The shim records it, so that a collection inside the
+/// call keeps it (see [`crate::hold_argument`]). Every other kind is a plain number that the collector never reads.
+macro_rules! exports {
+    ($(fn $export:ident($($param:ident: $kind:ident),*) $(-> $ret:ty)? = $target:path;)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $export($($param: abi_type!($kind)),*) $(-> $ret)? {
+                crate::start_call();
+                $(hold!($param, $kind);)*
+                $target($($param),*)
+            }
+        )*
+    };
+}
+
+/// The Wasm type of a parameter kind: `u64` for a value, the kind itself otherwise.
+macro_rules! abi_type {
+    (value) => {
+        u64
+    };
+    ($kind:ident) => {
+        $kind
+    };
+}
+
+/// Records parameter `param` if it is a value.
+macro_rules! hold {
+    ($param:ident, value) => {
+        crate::hold_argument($param)
+    };
+    ($param:ident, $kind:ident) => {};
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle, steps, roots, shadow stack, scratch, write barrier, tags
 // ---------------------------------------------------------------------------
 
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_init(limit_bytes: u32, roots: u32) -> i32 {
-    crate::init(limit_bytes, roots)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_heap_base() -> u32 {
-    crate::heap_base()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_reset() {
-    crate::reset();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_last_error() -> u32 {
-    crate::last_error()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_used_bytes() -> u32 {
-    crate::used_bytes()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_limit_bytes() -> u32 {
-    crate::limit_bytes()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_majors() -> u64 {
-    crate::majors()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_minors() -> u64 {
-    crate::minors()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_begin_step() -> i32 {
-    crate::begin_step()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_end_step() -> i32 {
-    crate::end_step()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_collect() -> i32 {
-    crate::collect()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_collect_minor() -> i32 {
-    crate::collect_minor()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_collect_slice(work: u32) -> i32 {
-    crate::collect_slice(work)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_set_work(limit: u64) -> i32 {
-    crate::set_work(limit)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_work_left() -> u64 {
-    crate::work_left()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_trim() -> i32 {
-    crate::trim()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_get_root(index: u32) -> u64 {
-    crate::get_root(index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_set_root(index: u32, bits: u64) -> i32 {
-    crate::set_root(index, bits)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_shadow_push(bits: u64) -> i32 {
-    crate::shadow_push(bits)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_shadow_pop(count: u32) -> i32 {
-    crate::shadow_pop(count)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_shadow_get(index: u32) -> u64 {
-    crate::shadow_get(index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_shadow_set(index: u32, bits: u64) -> i32 {
-    crate::shadow_set(index, bits)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_shadow_depth() -> u32 {
-    crate::shadow_depth()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_scratch_reserve(len: u32) -> u32 {
-    crate::scratch_reserve(len)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_from_scratch(len: u32) -> u64 {
-    crate::string_from_scratch(len)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_intern_from_scratch(len: u32) -> u64 {
-    crate::intern_from_scratch(len)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_write_barrier(owner: u64, slot_offset: u32, value: u64) -> i32 {
-    crate::write_barrier(owner, slot_offset, value)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_object_tag(bits: u64) -> i32 {
-    crate::object_tag(bits)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_tag_box() -> i32 {
-    crate::control::tag_box()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_tag_closure() -> i32 {
-    crate::control::tag_closure()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_tag_struct() -> i32 {
-    crate::control::tag_struct()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_tag_frame() -> i32 {
-    crate::control::tag_frame()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_tag_continuation() -> i32 {
-    crate::control::tag_continuation()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_tag_coroutine() -> i32 {
-    crate::control::tag_coroutine()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_tag_error() -> i32 {
-    crate::control::tag_error()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_tag_external() -> i32 {
-    crate::control::tag_external()
+exports! {
+    fn gc_init(limit_bytes: u32, roots: u32) -> i32 = crate::init;
+    fn gc_heap_base() -> u32 = crate::heap_base;
+    fn gc_reset() = crate::reset;
+    fn gc_last_error() -> u32 = crate::last_error;
+    fn gc_used_bytes() -> u32 = crate::used_bytes;
+    fn gc_limit_bytes() -> u32 = crate::limit_bytes;
+    fn gc_majors() -> u64 = crate::majors;
+    fn gc_minors() -> u64 = crate::minors;
+    fn gc_begin_step() -> i32 = crate::begin_step;
+    fn gc_end_step() -> i32 = crate::end_step;
+    fn gc_collect() -> i32 = crate::collect;
+    fn gc_collect_minor() -> i32 = crate::collect_minor;
+    fn gc_collect_slice(work: u32) -> i32 = crate::collect_slice;
+    fn gc_set_work(limit: u64) -> i32 = crate::set_work;
+    fn gc_work_left() -> u64 = crate::work_left;
+    fn gc_collect_inside_steps(on: u32) -> i32 = crate::collect_inside_steps;
+    fn gc_work_addr() -> u32 = crate::work_addr;
+    fn gc_trim() -> i32 = crate::trim;
+    fn gc_get_root(index: u32) -> u64 = crate::get_root;
+    fn gc_set_root(index: u32, bits: value) -> i32 = crate::set_root;
+    fn gc_shadow_push(bits: value) -> i32 = crate::shadow_push;
+    fn gc_shadow_pop(count: u32) -> i32 = crate::shadow_pop;
+    fn gc_shadow_get(index: u32) -> u64 = crate::shadow_get;
+    fn gc_shadow_set(index: u32, bits: value) -> i32 = crate::shadow_set;
+    fn gc_shadow_depth() -> u32 = crate::shadow_depth;
+    fn gc_scratch_reserve(len: u32) -> u32 = crate::scratch_reserve;
+    fn gc_string_from_scratch(len: u32) -> u64 = crate::string_from_scratch;
+    fn gc_intern_from_scratch(len: u32) -> u64 = crate::intern_from_scratch;
+    fn gc_write_barrier(owner: value, slot_offset: u32, value: value) -> i32 = crate::write_barrier;
+    fn gc_object_tag(bits: value) -> i32 = crate::object_tag;
+    fn gc_tag_box() -> i32 = crate::control::tag_box;
+    fn gc_tag_closure() -> i32 = crate::control::tag_closure;
+    fn gc_tag_struct() -> i32 = crate::control::tag_struct;
+    fn gc_tag_frame() -> i32 = crate::control::tag_frame;
+    fn gc_tag_continuation() -> i32 = crate::control::tag_continuation;
+    fn gc_tag_coroutine() -> i32 = crate::control::tag_coroutine;
+    fn gc_tag_error() -> i32 = crate::control::tag_error;
 }
 
 // ---------------------------------------------------------------------------
 // Collections, strings, symbols, equality
 // ---------------------------------------------------------------------------
 
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_cons(head: u64, tail: u64) -> u64 {
-    crate::collections::cons(head, tail)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_car(pair: u64) -> u64 {
-    crate::collections::car(pair)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_cdr(pair: u64) -> u64 {
-    crate::collections::cdr(pair)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_vector(len: u32, fill: u64) -> u64 {
-    crate::collections::make_vector(len, fill)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_vector_len(vec: u64) -> i32 {
-    crate::collections::vector_len(vec)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_vector_ref(vec: u64, index: u32) -> u64 {
-    crate::collections::vector_ref(vec, index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_vector_set(vec: u64, index: u32, val: u64) -> i32 {
-    crate::collections::vector_set(vec, index, val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_vector_freeze(vec: u64) -> u64 {
-    crate::collections::vector_freeze(vec)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_bytevector(len: u32, fill: u32) -> u64 {
-    crate::collections::make_bytevector(len, fill)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_bytevector_len(bv: u64) -> i32 {
-    crate::collections::bytevector_len(bv)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_bytevector_ref(bv: u64, index: u32) -> i32 {
-    crate::collections::bytevector_ref(bv, index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_bytevector_set(bv: u64, index: u32, byte: u32) -> i32 {
-    crate::collections::bytevector_set(bv, index, byte)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_table() -> u64 {
-    crate::collections::make_table()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_table_len(table: u64) -> i32 {
-    crate::collections::table_len(table)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_table_get(table: u64, key: u64) -> u64 {
-    crate::collections::table_get(table, key)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_table_has(table: u64, key: u64) -> i32 {
-    crate::collections::table_has(table, key)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_table_set(table: u64, key: u64, val: u64) -> i32 {
-    crate::collections::table_set(table, key, val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_table_delete(table: u64, key: u64) -> i32 {
-    crate::collections::table_delete(table, key)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_table_freeze(table: u64) -> i32 {
-    crate::collections::table_freeze(table)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_table_keys(table: u64) -> u64 {
-    crate::collections::table_keys(table)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_from_bv(bv: u64, start: u32, end: u32) -> u64 {
-    crate::collections::string_from_bv(bv, start, end)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_len(s: u64) -> i32 {
-    crate::collections::string_len(s)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_byte_len(s: u64) -> i32 {
-    crate::collections::string_byte_len(s)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_equal(a: u64, b: u64) -> i32 {
-    crate::collections::string_equal(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_compare(a: u64, b: u64) -> i32 {
-    crate::collections::string_compare(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_concat(a: u64, b: u64) -> u64 {
-    crate::collections::string_concat(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_char_at(s: u64, index: u32) -> i32 {
-    crate::collections::string_char_at(s, index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_string_slice(s: u64, start: u32, end: u32) -> u64 {
-    crate::collections::string_slice(s, start, end)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_intern_symbol(s: u64) -> u64 {
-    crate::collections::intern_symbol(s)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_eqv(a: u64, b: u64) -> i32 {
-    crate::collections::eqv(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_equal(a: u64, b: u64) -> i32 {
-    crate::collections::equal(a, b)
+exports! {
+    fn gc_cons(head: value, tail: value) -> u64 = crate::collections::cons;
+    fn gc_car(pair: value) -> u64 = crate::collections::car;
+    fn gc_cdr(pair: value) -> u64 = crate::collections::cdr;
+    fn gc_make_vector(len: u32, fill: value) -> u64 = crate::collections::make_vector;
+    fn gc_vector_len(vec: value) -> i32 = crate::collections::vector_len;
+    fn gc_vector_ref(vec: value, index: u32) -> u64 = crate::collections::vector_ref;
+    fn gc_vector_set(vec: value, index: u32, val: value) -> i32 = crate::collections::vector_set;
+    fn gc_vector_freeze(vec: value) -> u64 = crate::collections::vector_freeze;
+    fn gc_make_bytevector(len: u32, fill: u32) -> u64 = crate::collections::make_bytevector;
+    fn gc_bytevector_len(bv: value) -> i32 = crate::collections::bytevector_len;
+    fn gc_bytevector_ref(bv: value, index: u32) -> i32 = crate::collections::bytevector_ref;
+    fn gc_bytevector_set(bv: value, index: u32, byte: u32) -> i32 = crate::collections::bytevector_set;
+    fn gc_make_table() -> u64 = crate::collections::make_table;
+    fn gc_table_len(table: value) -> i32 = crate::collections::table_len;
+    fn gc_table_get(table: value, key: value) -> u64 = crate::collections::table_get;
+    fn gc_table_has(table: value, key: value) -> i32 = crate::collections::table_has;
+    fn gc_table_set(table: value, key: value, val: value) -> i32 = crate::collections::table_set;
+    fn gc_table_delete(table: value, key: value) -> i32 = crate::collections::table_delete;
+    fn gc_table_freeze(table: value) -> i32 = crate::collections::table_freeze;
+    fn gc_table_keys(table: value) -> u64 = crate::collections::table_keys;
+    fn gc_string_from_bv(bv: value, start: u32, end: u32) -> u64 = crate::collections::string_from_bv;
+    fn gc_string_len(s: value) -> i32 = crate::collections::string_len;
+    fn gc_string_byte_len(s: value) -> i32 = crate::collections::string_byte_len;
+    fn gc_string_equal(a: value, b: value) -> i32 = crate::collections::string_equal;
+    fn gc_string_compare(a: value, b: value) -> i32 = crate::collections::string_compare;
+    fn gc_string_concat(a: value, b: value) -> u64 = crate::collections::string_concat;
+    fn gc_string_char_at(s: value, index: u32) -> i32 = crate::collections::string_char_at;
+    fn gc_string_slice(s: value, start: u32, end: u32) -> u64 = crate::collections::string_slice;
+    fn gc_intern_symbol(s: value) -> u64 = crate::collections::intern_symbol;
+    fn gc_eqv(a: value, b: value) -> i32 = crate::collections::eqv;
+    fn gc_equal(a: value, b: value) -> i32 = crate::collections::equal;
 }
 
 // ---------------------------------------------------------------------------
 // Numbers
 // ---------------------------------------------------------------------------
 
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_flonum(val: f64) -> u64 {
-    crate::nums::flonum(val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_as_flonum(val: u64) -> f64 {
-    crate::nums::as_flonum(val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_from_i64(n: i64) -> u64 {
-    crate::nums::num_from_i64(n)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_add(a: u64, b: u64) -> u64 {
-    crate::nums::num_add(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_sub(a: u64, b: u64) -> u64 {
-    crate::nums::num_sub(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_mul(a: u64, b: u64) -> u64 {
-    crate::nums::num_mul(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_div(a: u64, b: u64) -> u64 {
-    crate::nums::num_div(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_equal(a: u64, b: u64) -> i32 {
-    crate::nums::num_equal(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_compare(a: u64, b: u64) -> i32 {
-    crate::nums::num_compare(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_quotient(a: u64, b: u64) -> u64 {
-    crate::nums::num_quotient(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_remainder(a: u64, b: u64) -> u64 {
-    crate::nums::num_remainder(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_modulo(a: u64, b: u64) -> u64 {
-    crate::nums::num_modulo(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_expt(a: u64, b: u64) -> u64 {
-    crate::nums::num_expt(a, b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_sqrt(a: u64) -> u64 {
-    crate::nums::num_sqrt(a)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_floor(a: u64) -> u64 {
-    crate::nums::num_floor(a)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_ceiling(a: u64) -> u64 {
-    crate::nums::num_ceiling(a)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_truncate(a: u64) -> u64 {
-    crate::nums::num_truncate(a)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_round(a: u64) -> u64 {
-    crate::nums::num_round(a)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_inexact(a: u64) -> u64 {
-    crate::nums::num_inexact(a)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_num_exact(a: u64) -> u64 {
-    crate::nums::num_exact(a)
+exports! {
+    fn gc_flonum(val: f64) -> u64 = crate::nums::flonum;
+    fn gc_as_flonum(val: value) -> f64 = crate::nums::as_flonum;
+    fn gc_num_from_i64(n: i64) -> u64 = crate::nums::num_from_i64;
+    fn gc_num_add(a: value, b: value) -> u64 = crate::nums::num_add;
+    fn gc_num_sub(a: value, b: value) -> u64 = crate::nums::num_sub;
+    fn gc_num_mul(a: value, b: value) -> u64 = crate::nums::num_mul;
+    fn gc_num_div(a: value, b: value) -> u64 = crate::nums::num_div;
+    fn gc_num_equal(a: value, b: value) -> i32 = crate::nums::num_equal;
+    fn gc_num_compare(a: value, b: value) -> i32 = crate::nums::num_compare;
+    fn gc_num_quotient(a: value, b: value) -> u64 = crate::nums::num_quotient;
+    fn gc_num_remainder(a: value, b: value) -> u64 = crate::nums::num_remainder;
+    fn gc_num_modulo(a: value, b: value) -> u64 = crate::nums::num_modulo;
+    fn gc_num_expt(a: value, b: value) -> u64 = crate::nums::num_expt;
+    fn gc_num_sqrt(a: value) -> u64 = crate::nums::num_sqrt;
+    fn gc_num_floor(a: value) -> u64 = crate::nums::num_floor;
+    fn gc_num_ceiling(a: value) -> u64 = crate::nums::num_ceiling;
+    fn gc_num_truncate(a: value) -> u64 = crate::nums::num_truncate;
+    fn gc_num_round(a: value) -> u64 = crate::nums::num_round;
+    fn gc_num_inexact(a: value) -> u64 = crate::nums::num_inexact;
+    fn gc_num_exact(a: value) -> u64 = crate::nums::num_exact;
 }
 
 // ---------------------------------------------------------------------------
 // Boxes, closures, structs/subtypes, Direct+Resume control objects, externals
 // ---------------------------------------------------------------------------
 
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_box(val: u64) -> u64 {
-    crate::control::make_box(val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_box_get(b: u64) -> u64 {
-    crate::control::box_get(b)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_box_set(b: u64, val: u64) -> i32 {
-    crate::control::box_set(b, val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_closure(func_idx: u32, arity: u32, upvalues: u32) -> u64 {
-    crate::control::make_closure(func_idx, arity, upvalues)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_closure_func(cl: u64) -> i32 {
-    crate::control::closure_func(cl)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_closure_arity(cl: u64) -> i32 {
-    crate::control::closure_arity(cl)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_closure_len(cl: u64) -> i32 {
-    crate::control::closure_len(cl)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_closure_get(cl: u64, index: u32) -> u64 {
-    crate::control::closure_get(cl, index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_closure_set(cl: u64, index: u32, val: u64) -> i32 {
-    crate::control::closure_set(cl, index, val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_struct_type(name: u64, parent: u64, meta: u64, field_count: u32, sealed: u32, mutable_mask: u64) -> u64 {
-    crate::control::make_struct_type(name, parent, meta, field_count, sealed, mutable_mask)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_struct(ty: u64) -> u64 {
-    crate::control::make_struct(ty)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_struct_type(inst: u64) -> u64 {
-    crate::control::struct_type(inst)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_struct_type_meta(ty: u64) -> u64 {
-    crate::control::struct_type_meta(ty)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_struct_is(inst: u64, ty: u64) -> i32 {
-    crate::control::struct_is(inst, ty)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_struct_ref(inst: u64, index: u32) -> u64 {
-    crate::control::struct_ref(inst, index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_struct_set(inst: u64, index: u32, val: u64) -> i32 {
-    crate::control::struct_set(inst, index, val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_struct_init_field(inst: u64, index: u32, val: u64) -> i32 {
-    crate::control::struct_init_field(inst, index, val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_frame(func_idx: u32, resume_pc: u32, parent: u64, marks: u64, locals: u32) -> u64 {
-    crate::control::make_frame(func_idx, resume_pc, parent, marks, locals)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_frame_func(frame: u64) -> i32 {
-    crate::control::frame_func(frame)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_frame_pc(frame: u64) -> i32 {
-    crate::control::frame_pc(frame)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_frame_parent(frame: u64) -> u64 {
-    crate::control::frame_parent(frame)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_frame_marks(frame: u64) -> u64 {
-    crate::control::frame_marks(frame)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_frame_get(frame: u64, index: u32) -> u64 {
-    crate::control::frame_get(frame, index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_frame_set(frame: u64, index: u32, val: u64) -> i32 {
-    crate::control::frame_set(frame, index, val)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_winder(before: u64, after: u64, parent: u64) -> u64 {
-    crate::control::make_winder(before, after, parent)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_winder_before(w: u64) -> u64 {
-    crate::control::winder_before(w)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_winder_after(w: u64) -> u64 {
-    crate::control::winder_after(w)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_winder_parent(w: u64) -> u64 {
-    crate::control::winder_parent(w)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_continuation(frame: u64, winders: u64, one_shot: u32) -> u64 {
-    crate::control::make_continuation(frame, winders, one_shot)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_continuation_frame(k: u64) -> u64 {
-    crate::control::continuation_frame(k)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_continuation_winders(k: u64) -> u64 {
-    crate::control::continuation_winders(k)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_continuation_consume(k: u64) -> i32 {
-    crate::control::continuation_consume(k)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_coroutine(entry: u64) -> u64 {
-    crate::control::make_coroutine(entry)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_coroutine_state(co: u64) -> i32 {
-    crate::control::coroutine_state(co)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_coroutine_set_state(co: u64, state: u32) -> i32 {
-    crate::control::coroutine_set_state(co, state)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_coroutine_entry(co: u64) -> u64 {
-    crate::control::coroutine_entry(co)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_coroutine_frame(co: u64) -> u64 {
-    crate::control::coroutine_frame(co)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_coroutine_set_frame(co: u64, frame: u64) -> i32 {
-    crate::control::coroutine_set_frame(co, frame)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_coroutine_winders(co: u64) -> u64 {
-    crate::control::coroutine_winders(co)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_coroutine_set_winders(co: u64, winders: u64) -> i32 {
-    crate::control::coroutine_set_winders(co, winders)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_error(kind: u64, message: u64, irritants: u64, traceback: u64) -> u64 {
-    crate::control::make_error(kind, message, irritants, traceback)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_error_kind(err: u64) -> u64 {
-    crate::control::error_kind(err)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_error_message(err: u64) -> u64 {
-    crate::control::error_message(err)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_error_irritants(err: u64) -> u64 {
-    crate::control::error_irritants(err)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_error_traceback(err: u64) -> u64 {
-    crate::control::error_traceback(err)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_make_external(kind_id: u32, handle: u64) -> u64 {
-    crate::control::make_external(kind_id, handle)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_external_kind(ext: u64) -> i32 {
-    crate::control::external_kind(ext)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gc_external_handle(ext: u64) -> u64 {
-    crate::control::external_handle(ext)
+exports! {
+    fn gc_make_box(val: value) -> u64 = crate::control::make_box;
+    fn gc_box_get(b: value) -> u64 = crate::control::box_get;
+    fn gc_box_set(b: value, val: value) -> i32 = crate::control::box_set;
+    fn gc_make_closure(func_idx: u32, arity: u32, upvalues: u32) -> u64 = crate::control::make_closure;
+    fn gc_closure_func(cl: value) -> i32 = crate::control::closure_func;
+    fn gc_closure_arity(cl: value) -> i32 = crate::control::closure_arity;
+    fn gc_closure_len(cl: value) -> i32 = crate::control::closure_len;
+    fn gc_closure_get(cl: value, index: u32) -> u64 = crate::control::closure_get;
+    fn gc_closure_set(cl: value, index: u32, val: value) -> i32 = crate::control::closure_set;
+    fn gc_make_struct_type(name: value, parent: value, fields: value, field_flags: value, flags: value, owner: value) -> u64 = crate::control::make_struct_type;
+    fn gc_struct_set_meta(ty: value, meta: value) -> i32 = crate::control::struct_set_meta;
+    fn gc_make_struct(ty: value) -> u64 = crate::control::make_struct;
+    fn gc_struct_type(inst: value) -> u64 = crate::control::struct_type;
+    fn gc_struct_type_meta(ty: value) -> u64 = crate::control::struct_type_meta;
+    fn gc_struct_is(inst: value, ty: value) -> i32 = crate::control::struct_is;
+    fn gc_struct_ref(inst: value, index: u32) -> u64 = crate::control::struct_ref;
+    fn gc_struct_set(inst: value, index: u32, val: value) -> i32 = crate::control::struct_set;
+    fn gc_struct_init_field(inst: value, index: u32, val: value) -> i32 = crate::control::struct_init_field;
+    fn gc_make_frame(func_idx: u32, resume_pc: u32, parent: value, marks: value, locals: u32) -> u64 = crate::control::make_frame;
+    fn gc_frame_func(frame: value) -> i32 = crate::control::frame_func;
+    fn gc_frame_pc(frame: value) -> i32 = crate::control::frame_pc;
+    fn gc_frame_parent(frame: value) -> u64 = crate::control::frame_parent;
+    fn gc_frame_marks(frame: value) -> u64 = crate::control::frame_marks;
+    fn gc_frame_get(frame: value, index: u32) -> u64 = crate::control::frame_get;
+    fn gc_frame_set(frame: value, index: u32, val: value) -> i32 = crate::control::frame_set;
+    fn gc_make_winder(before: value, after: value, parent: value) -> u64 = crate::control::make_winder;
+    fn gc_winder_before(w: value) -> u64 = crate::control::winder_before;
+    fn gc_winder_after(w: value) -> u64 = crate::control::winder_after;
+    fn gc_winder_parent(w: value) -> u64 = crate::control::winder_parent;
+    fn gc_make_continuation(frame: value, winders: value, one_shot: u32) -> u64 = crate::control::make_continuation;
+    fn gc_continuation_frame(k: value) -> u64 = crate::control::continuation_frame;
+    fn gc_continuation_winders(k: value) -> u64 = crate::control::continuation_winders;
+    fn gc_continuation_consume(k: value) -> i32 = crate::control::continuation_consume;
+    fn gc_make_coroutine(entry: value, slots: u32) -> u64 = crate::coroutines::make_coroutine;
+    fn gc_coroutine_state(co: value) -> i32 = crate::control::coroutine_state;
+    fn gc_coroutine_entry(co: value) -> u64 = crate::control::coroutine_entry;
+    fn gc_stack_window() -> u32 = crate::coroutines::stack_window;
+    fn gc_coroutine_resume(co: value) -> i32 = crate::coroutines::resume;
+    fn gc_coroutine_suspend(frame: u32) -> i32 = crate::coroutines::suspend;
+    fn gc_coroutine_finish() -> i32 = crate::coroutines::finish;
+    fn gc_coroutine_current() -> u64 = crate::coroutines::current;
+    fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
+    fn gc_coroutine_winders(co: value) -> u64 = crate::control::coroutine_winders;
+    fn gc_coroutine_set_winders(co: value, winders: value) -> i32 = crate::control::coroutine_set_winders;
+    fn gc_make_error(message: value, irritants: value) -> u64 = crate::control::make_error;
+    fn gc_error_kind(err: value) -> i32 = crate::control::error_kind;
+    fn gc_error_message(err: value) -> u64 = crate::control::error_message;
+    fn gc_error_irritants(err: value) -> u64 = crate::control::error_irritants;
+    fn gc_error_trace(err: value) -> u64 = crate::control::error_trace;
+    fn gc_error_set_trace(err: value, trace: value) -> i32 = crate::control::error_set_trace;
+    fn gc_make_external(kind_id: u32, handle: u64) -> u64 = crate::control::make_external;
+    fn gc_external_kind(ext: value) -> i32 = crate::control::external_kind;
+    fn gc_external_handle(ext: value) -> u64 = crate::control::external_handle;
+    fn gc_dead_handle() -> u64 = crate::control::dead_handle;
+    fn gc_tag_weak() -> i32 = crate::weak::tag_weak;
+    fn gc_tag_ephemeron_table() -> i32 = crate::weak::tag_ephemeron_table;
+    fn gc_make_weak(target: value) -> u64 = crate::weak::make_weak;
+    fn gc_weak_get(weak: value) -> u64 = crate::weak::weak_get;
+    fn gc_make_ephemeron_table() -> u64 = crate::weak::make_ephemeron_table;
+    fn gc_ephemeron_get(table: value, key: value) -> u64 = crate::weak::ephemeron_get;
+    fn gc_ephemeron_has(table: value, key: value) -> i32 = crate::weak::ephemeron_has;
+    fn gc_ephemeron_set(table: value, key: value, val: value) -> i32 = crate::weak::ephemeron_set;
+    fn gc_ephemeron_delete(table: value, key: value) -> i32 = crate::weak::ephemeron_delete;
+    fn gc_ephemeron_len(table: value) -> i32 = crate::weak::ephemeron_len;
+    fn gc_ephemeron_entries(table: value) -> u64 = crate::weak::ephemeron_entries;
+    fn gc_tag_string_builder() -> i32 = crate::builders::tag_string_builder;
+    fn gc_tag_string_buffer() -> i32 = crate::builders::tag_string_buffer;
+    fn gc_make_string_builder(bytes: u32) -> u64 = crate::builders::make_string_builder;
+    fn gc_string_builder_add(builder: value, length: u32, added: value) -> u64 = crate::builders::string_builder_add;
+    fn gc_string_builder_length_after(length: u32, added: value) -> i32 = crate::builders::string_builder_length_after;
+    fn gc_string_builder_to_string(builder: value, length: u32) -> u64 = crate::builders::string_builder_to_string;
+    fn gc_make_string_buffer(bytes: u32) -> u64 = crate::builders::make_string_buffer;
+    fn gc_string_buffer_add(buffer: value, added: value) -> i32 = crate::builders::string_buffer_add;
+    fn gc_string_buffer_len(buffer: value) -> i32 = crate::builders::string_buffer_len;
+    fn gc_string_buffer_to_string(buffer: value) -> u64 = crate::builders::string_buffer_to_string;
 }
