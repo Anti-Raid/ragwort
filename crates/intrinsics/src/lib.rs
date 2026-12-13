@@ -14,6 +14,29 @@ mod builder;
 mod fixnum;
 mod weak;
 
+/// Estimates of the bytes that a result takes, for [`Fault::check_room`]. They may be a little high, which only makes an
+/// operation stop for a collection a little early.
+struct Room;
+
+impl Room {
+    const WORD: usize = 8;
+
+    /// `count` pairs.
+    const fn pairs(count: usize) -> usize {
+        count.saturating_mul(3 * Room::WORD)
+    }
+
+    /// A vector of `len` items.
+    const fn vector(len: usize) -> usize {
+        len.saturating_add(2).saturating_mul(Room::WORD)
+    }
+
+    /// A string or bytevector of `len` bytes.
+    const fn bytes(len: usize) -> usize {
+        len.saturating_add(2 * Room::WORD)
+    }
+}
+
 use self::builder::BuilderOps;
 use self::control::ControlOps;
 use self::fixnum::FixnumOps;

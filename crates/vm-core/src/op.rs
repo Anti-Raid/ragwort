@@ -655,6 +655,9 @@ pub enum Fault {
     /// An argument was outside the range that the operation takes. Its kind is `out-of-range`, as for [`Fault::OutOfRange`], and the
     /// message names the argument.
     ArgumentOutOfRange(Argument),
+    /// An operation needs room that a collection inside the step could free. The instruction loop runs it again inside a
+    /// `Collecting` scope, so no program sees this fault. Anywhere else it counts as [`Fault::OutOfMemory`].
+    NeedsCollection,
 }
 
 /// Names the argument of a [`Fault::WrongArgument`] or a [`Fault::ArgumentOutOfRange`], and says what it should have been.
@@ -888,7 +891,7 @@ impl Fault {
     pub fn kind(self) -> usize {
         match self {
             Fault::Malformed => 0,
-            Fault::OutOfMemory => 1,
+            Fault::OutOfMemory | Fault::NeedsCollection => 1,
             Fault::WrongType | Fault::WrongArgument(_) => 2,
             Fault::OutOfRange | Fault::Str(StrError::OutOfRange) | Fault::ArgumentOutOfRange(_) => 3,
             Fault::Immutable => 4,
@@ -917,10 +920,21 @@ impl Fault {
         }
     }
 
+    /// Fails with [`Fault::NeedsCollection`] when allocating `bytes` should wait for a collection inside the step. An operation
+    /// calls it before it changes anything or charges fuel, so that its instruction loop can collect and run it again. See
+    /// [`Mutation::needs_collection`].
+    #[inline]
+    pub fn check_room(mc: &Mutation<'_>, bytes: usize) -> Result<(), Fault> {
+        if mc.needs_collection(bytes) {
+            return Err(Fault::NeedsCollection);
+        }
+        Ok(())
+    }
+
     /// Returns `true` for fatal faults that terminate execution immediately rather than raising a catchable condition (`Malformed`, `OutOfMemory`, `Finished`, `OutOfFuel`, `Cancelled`).
     #[inline]
     pub fn is_fatal(self) -> bool {
-        matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::Finished | Fault::OutOfFuel | Fault::Cancelled)
+        matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::NeedsCollection | Fault::Finished | Fault::OutOfFuel | Fault::Cancelled)
     }
 }
 

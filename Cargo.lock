@@ -850,6 +850,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ragwort-wasm-gc"
+version = "0.1.0"
+dependencies = [
+ "ragwort-types",
+]
+
+[[package]]
 name = "ragwort-wasm-memory"
 version = "0.1.0"
 dependencies = [

@@ -114,6 +114,8 @@ pub(crate) struct RootTable {
     strong: Slots,
     /// Weak handle slots; not traced as roots and cleared to `0` when their target is collected.
     weak: Slots,
+    /// Slots of [`Kept`] values, traced as roots. They live only within one step.
+    kept: Slots,
 }
 
 /// Free-list-managed slot array holding value words (or `0` when free or cleared).
@@ -197,12 +199,17 @@ impl Slots {
 
 impl RootTable {
     pub(crate) fn new(arena: u64) -> Self {
-        Self { arena, strong: Slots::new(), weak: Slots::new() }
+        Self { arena, strong: Slots::new(), weak: Slots::new(), kept: Slots::new() }
     }
 
     /// Strong handle slots for GC tracing.
     pub(crate) fn slots(&self) -> Ref<'_, Vec<Cell<u64>>> {
         self.strong.words()
+    }
+
+    /// Slots of [`Kept`] values for GC tracing.
+    pub(crate) fn kept_slots(&self) -> Ref<'_, Vec<Cell<u64>>> {
+        self.kept.words()
     }
 
     /// Weak handle slots for GC clearing and fixup.
@@ -212,7 +219,7 @@ impl RootTable {
 
     /// Out-of-region bytes currently used by this table.
     pub(crate) fn bytes(&self) -> usize {
-        self.strong.bytes() + self.weak.bytes()
+        self.strong.bytes() + self.weak.bytes() + self.kept.bytes()
     }
 
     /// Number of strong handles: one for each slot in use, and one for each handle that shares a slot.
@@ -228,6 +235,45 @@ impl RootTable {
     #[cfg(test)]
     pub(crate) fn used(&self) -> (usize, usize) {
         (self.strong.used(), self.weak.used())
+    }
+}
+
+/// A value that a step keeps alive through the collections that run inside it. See [`Mutation::collecting`].
+///
+/// It is a slot of the arena's root table that is freed when the `Kept` is dropped. It cannot leave the step, so nothing moves
+/// its value, and [`Kept::set`] can replace the value as an operation goes on.
+pub struct Kept<'gc> {
+    table: &'gc RootTable,
+    slot: u32,
+    _brand: PhantomData<Value<'gc>>,
+}
+
+impl<'gc> Kept<'gc> {
+    pub(crate) fn new(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Self, OutOfMemory> {
+        let meta = mc.heap.m;
+        let table: &'gc RootTable = &meta.rooted;
+        // Growing the table allocates outside the region and is subject to the arena budget.
+        if table.kept.free.borrow().is_empty() {
+            meta.budget.count_allocation()?;
+            meta.budget.ensure(Slots::SLOT_BYTES)?;
+        }
+        Ok(Self { table, slot: table.kept.take(value.to_bits()), _brand: PhantomData })
+    }
+
+    #[inline]
+    pub fn get(&self) -> Value<'gc> {
+        Value::from_bits(self.table.kept.word(self.slot))
+    }
+
+    #[inline]
+    pub fn set(&self, value: Value<'gc>) {
+        self.table.kept.cells.borrow().words[self.slot as usize].set(value.to_bits());
+    }
+}
+
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        self.table.kept.release(self.slot);
     }
 }
 

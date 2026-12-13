@@ -296,6 +296,8 @@ impl<'s, 'gc> Run<'s, 'gc> {
             Ok(run) => run,
             Err(fault) => return Exit::Fault(fault),
         };
+        // An operation that needs a collection asks for it with a fault, which only this loop handles. See `Run::rerun_collecting`.
+        let in_loop = mc.enter_loop();
         // A return from the bottom frame, and a call of an escape continuation, can often be handled without leaving. The loop then
         // goes on with the same state. Testing for them inside the instruction loop made every call and return slower.
         let exit = loop {
@@ -303,11 +305,17 @@ impl<'s, 'gc> Run<'s, 'gc> {
             let handled = match exit {
                 Exit::Underflow => run.underflow(),
                 Exit::Call { base, argc: 1, rest: Value::NULL, .. } => run.escape(base, exit),
+                Exit::Fault(Fault::NeedsCollection) => run.rerun_collecting(),
                 exit => break exit,
             };
             if let Err(exit) = handled {
                 break exit;
             }
+        };
+        drop(in_loop);
+        let exit = match exit {
+            Exit::Fault(Fault::NeedsCollection) => Exit::Fault(Fault::OutOfMemory),
+            exit => exit,
         };
         // Outside the loop, several values are always a list.
         let exit = match run.listed() {
@@ -318,6 +326,53 @@ impl<'s, 'gc> Run<'s, 'gc> {
         regs.code = Some(run.cx.loaded.code());
         *task = run.cx.task;
         exit
+    }
+
+    /// Collects and runs the instruction before `pc` again. It stopped with [`Fault::NeedsCollection`] before it changed
+    /// anything, because it needs room that a collection inside the step could free. The operation runs outside any
+    /// `Collecting` scope, so it can hold values in Rust locals.
+    ///
+    /// The collection traces what the task and the stack hold, as between steps. So the accumulator goes to the task first, and the
+    /// stack's top covers the frame's registers. Without that, the trace would miss the registers above the old top and clear them.
+    /// After a collection the run pauses: the cache of loaded closures can name objects that the collection freed.
+    ///
+    /// Only the intrinsic instructions run again. They change nothing before the operation runs. The fault can also come from
+    /// other paths, such as a call of an intrinsic procedure, and those count as out of memory.
+    #[cold]
+    #[inline(never)]
+    fn rerun_collecting(&mut self) -> Result<(), Exit<'gc>> {
+        let index = self.pc.checked_sub(1).ok_or(Fault::Malformed)?;
+        let op = *self.cx.ops.get(index).ok_or(Fault::Malformed)?;
+        let rerunnable = matches!(
+            op,
+            Op::Intrinsic { .. } | Op::TailIntrinsic { .. } | Op::Intrinsic1 { .. } | Op::Intrinsic2 { .. } | Op::Intrinsic3 { .. } | Op::ApplyIntrinsic { .. }
+        );
+        if !rerunnable {
+            return Err(Fault::OutOfMemory.into());
+        }
+        let mc = self.cx.mc;
+        let task = self.cx.task;
+        task.set_acc(mc, self.cx.acc);
+        let values = if self.cx.acc == Value::VALUES {
+            self.cx.values
+        } else {
+            Value::NULL
+        };
+        task.set_values(mc, values);
+        let len = self.stack.segment(mc).len(mc);
+        self.stack.set_top((self.fp + WINDOW).min(len));
+        let collected = mc.collect_now();
+        let stepped = op.step(&mut self.cx, &mut self.pc);
+        // Right after a collection the operation does not ask again. If it still cannot get the room, the arena is out of memory.
+        let control = match stepped {
+            Err(Fault::NeedsCollection) => Err(Fault::OutOfMemory),
+            other => other,
+        }?;
+        control!(self, control);
+        if collected {
+            return Err(Exit::Paused);
+        }
+        Ok(())
     }
 
     /// Returns whether `closure` takes `argc` arguments followed by the elements of `rest`. Returns `false` if `rest` is not a list.

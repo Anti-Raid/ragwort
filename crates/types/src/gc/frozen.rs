@@ -305,7 +305,9 @@ impl FrozenTable {
 
     /// Runs after the marking of a major collection. Every unmarked value is dead. That includes the values that a
     /// minor collection found dead and `free_dead` has not emptied yet, so the dead list is rebuilt from scratch.
-    pub(crate) fn sweep_all(&self) {
+    /// With `refund`, the cost of each dead value goes back to `budget` at once, although its memory is only freed by
+    /// `free_dead`. A collection inside a step does this, so the step can use the room.
+    pub(crate) fn sweep_all(&self, budget: &Budget, refund: bool) {
         let mut dead = self.dead.borrow_mut();
         dead.clear();
         let mut live = 0;
@@ -318,6 +320,9 @@ impl FrozenTable {
                 if slot.marked.get() {
                     live += slot.cost.get();
                 } else {
+                    if refund {
+                        budget.refund(slot.cost.take());
+                    }
                     dead.push((first(chunk_index) + i) as u32);
                 }
             }

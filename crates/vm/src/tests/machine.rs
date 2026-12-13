@@ -1671,6 +1671,7 @@ enum Calc {
     #[op("count", 1)] Count,
     #[reply("outside", -1)] Outside,
     #[reply("then-outside", 2)] ThenOutside,
+    #[op("build", 2)] Build,
 }
 
 fn calc<'gc>(op: Calc, cx: &mut HostContext<'_, 'gc>, args: impl crate::Operands<'gc>) -> Result<Value<'gc>, Fault> {
@@ -1694,6 +1695,21 @@ fn calc<'gc>(op: Calc, cx: &mut HostContext<'_, 'gc>, args: impl crate::Operands
             counted.set(counted.get() + 1);
             Ok(fix(counted.get()))
         }
+        // `count` pairs in front of the second argument, as a large allocation that asks for a collection when the room is short.
+        Calc::Build => {
+            let count = usize::try_from(args.get(0).as_fixnum().ok_or(Fault::WrongType)?).map_err(|_| Fault::OutOfRange)?;
+            let mc = cx.mc();
+            // A pair takes three words.
+            if mc.needs_collection(count.saturating_mul(24)) {
+                return Err(Fault::NeedsCollection);
+            }
+            let pairs = Pairs::new(mc);
+            let mut head = args.get(1);
+            for index in 0..count {
+                head = pairs.cons(fix(index as i64), head)?.value(mc);
+            }
+            Ok(head)
+        }
         Calc::CallWith | Calc::Raise | Calc::Defer | Calc::ReplyMarker | Calc::Outside | Calc::ThenOutside => Err(Fault::Malformed),
     }
 }
@@ -1710,7 +1726,7 @@ fn calc_reply<'s, 'gc>(op: Calc, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'
             let list = Pairs::new(cx.mc()).list(&[args.get(1).unwrap()])?;
             Ok(Reply::CallThen { procedure: args.get(0).unwrap(), args: list, then: Calc::Outside.op(), state: fix(-1) })
         }
-        Calc::Sum | Calc::Double | Calc::Marker | Calc::Burn | Calc::Count => Err(Fault::Malformed),
+        Calc::Sum | Calc::Double | Calc::Marker | Calc::Burn | Calc::Count | Calc::Build => Err(Fault::Malformed),
     }
 }
 
@@ -2019,3 +2035,95 @@ fn a_intrinsic_call_that_does_not_fit_its_operation_fails() {
     assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, index: 9 }]), (Fault::Malformed, None));
     assert_eq!(failed_calc(&[Op::TailIntrinsic { base: 2, args: 0, index: u16::MAX }]), (Fault::Malformed, None));
 }
+
+/// The code for the tests of operations that need a collection. It takes two values, a large count and a small count. It moves
+/// the first value to register 20, builds the small list in front of the second value into the accumulator, clears the values'
+/// registers, and builds the large list into a register. It returns a pair of the accumulator's list and the first value.
+/// Register 5 holds the return link.
+const BUILDS: Func<'static> = (4, &[], &[
+    Op::Move { dst: 20, src: 1 },
+    Op::LoadConst { dst: 1, index: 0 },
+    Op::Intrinsic { base: 3, args: 2, index: Calc::Build.op() },
+    Op::LoadConst { dst: 4, index: 0 },
+    Op::LoadConst { dst: 6, index: 0 },
+    Op::Intrinsic2 { dst: 7, a: 2, b: 6, index: Calc::Build.op() },
+    Op::LoadAcc { dst: 8 },
+    Op::Move { dst: 9, src: 20 },
+    Op::CallCore { base: 8, args: 2, intrinsic: Cons },
+    Op::LoadAcc { dst: 10 },
+    Op::Return { src: 10 },
+]);
+
+/// Calls [`BUILDS`] with its four arguments from register 55, so that the callee's register 20 lies past the window of the frame
+/// that the run started in.
+const CALLS_BUILDS: Func<'static> = (4, &[], &[
+    Op::NewClosure { dst: 55, count: 1, code: 2 },
+    Op::Move { dst: 56, src: 1 },
+    Op::Move { dst: 57, src: 2 },
+    Op::Move { dst: 58, src: 3 },
+    Op::Move { dst: 59, src: 4 },
+    Op::LoadConst { dst: 1, index: 0 },
+    Op::LoadConst { dst: 4, index: 0 },
+    Op::Call { base: 55, args: 4 },
+    Op::LoadAcc { dst: 6 },
+    Op::Return { src: 6 },
+]);
+
+/// Starts a machine that runs [`CALLS_BUILDS`] with `args`. The machine holds the arguments only in its registers.
+fn builds<'gc>(mc: &Mutation<'gc>, args: &[Value<'gc>]) -> Machine {
+    let codes = module(mc, &[Value::NULL], &[CALLS_BUILDS, BUILDS]);
+    Machine::start(mc, crate::Groups::of::<Calc0>(), MIN_SEGMENT, closure(mc, codes[0]), args).unwrap()
+}
+
+/// Makes about 2.4 MB of pairs that nothing keeps.
+fn garbage(mc: &Mutation<'_>) {
+    let pairs = Pairs::new(mc);
+    let mut list = Value::NULL;
+    for _ in 0..100_000 {
+        list = pairs.cons(Value::NULL, list).unwrap().value(mc);
+    }
+}
+
+/// Returns an external value whose data sets `dropped` when the arena frees it.
+fn watched<'gc>(mc: &Mutation<'gc>, dropped: &std::rc::Rc<std::cell::Cell<bool>>) -> Value<'gc> {
+    static WATCHED: ExternalKind<Dropped> = ExternalKind::by_identity("watched");
+    ExternalRefs::new(mc).make(&WATCHED, Dropped(dropped.clone()), 0, Value::NULL).unwrap().value(mc)
+}
+
+/// An operation that needs more room than is left runs again inside a collecting scope. The collection frees the garbage of the
+/// step, and the values that only the machine holds survive it: one in a register of a frame that the run called and one that the accumulator reaches.
+#[test]
+fn an_operation_that_needs_room_collects_inside_the_step() {
+    let mut arena = Arena::new(4 << 20, 1);
+    let in_register = std::rc::Rc::new(std::cell::Cell::new(false));
+    let in_accumulator = std::rc::Rc::new(std::cell::Cell::new(false));
+    arena.mutate(|mc| {
+        garbage(mc);
+        let args = [watched(mc, &in_register), fix(80_000), fix(3), watched(mc, &in_accumulator)];
+        let before = mc.step_collections();
+        let mut machine = builds(mc, &args);
+        let Outcome::Done(result) = to_end(mc, &mut machine).unwrap() else { panic!("the run did not end with a value") };
+        assert!(mc.step_collections() > before, "no collection ran inside the step");
+        let pair = Pair::of(result).unwrap();
+        assert_eq!(pair.tail(mc), args[0]);
+        mc.set_root(0, result);
+    });
+    // The data of a value that the collection missed is freed by the next call that may free memory.
+    arena.collect();
+    assert!(!in_register.get(), "the value in a register was freed");
+    assert!(!in_accumulator.get(), "the value that the accumulator reaches was freed");
+}
+
+/// A nested step cannot collect, so the same operation runs out of memory there.
+#[test]
+fn a_nested_step_runs_out_of_memory_instead() {
+    let arena = Arena::new(4 << 20, 0);
+    arena.mutate(|_| {
+        arena.mutate(|mc| {
+            garbage(mc);
+            let mut machine = builds(mc, &[Value::NULL, fix(80_000), fix(3), Value::NULL]);
+            assert_eq!(to_end(mc, &mut machine), Err(Fault::OutOfMemory));
+        });
+    });
+}
+

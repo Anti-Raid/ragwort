@@ -20,6 +20,7 @@ impl ListsGroup {
         if len == 0 {
             return Ok(Value::NULL);
         }
+        Fault::check_room(mc, crate::Room::pairs(usize::try_from(len).unwrap_or(usize::MAX)))?;
         fuel.spend_work(mc, len)?;
         let mut acc = Value::NULL;
         for item in pairs.elements(xs) {
@@ -117,6 +118,9 @@ impl ListsGroup {
         if total == 0 {
             return Ok(tail);
         }
+        // The items are gathered in a scratch vector first.
+        let count = usize::try_from(total).unwrap_or(usize::MAX);
+        Fault::check_room(mc, crate::Room::pairs(count).saturating_add(crate::Room::vector(count)))?;
         fuel.spend_work(mc, total)?;
         let mut items = ScratchVec::new(mc);
         for &list in &lists[..last] {
