@@ -1,4 +1,4 @@
-//! Scalar replacement of local structs and boxes (`L2 -> L2`).
+//! Optional pass (`L2 -> L2`, after `cp0`): scalar replacement of local structs and boxes.
 //!
 //! Runs after cp0 so uses exposed by inlining can qualify. A struct used only through eligible
 //! field reads and writes can be replaced by field variables. For example, `(let ((c (cell 0)))

@@ -86,7 +86,7 @@ impl<'t, 'gc> l5::Function<'t, 'gc> {
                 uses[args[1].0 as usize] -= 1;
             }
         }
-        let to = self.forwards(arena, &uses);
+        let to = self.forwarding_targets(arena, &uses);
         let (order, inverted, bodies) = self.layout(arena, &to, &fusable);
         // Hints are numbered in the order their instructions are emitted. `operands` marks at most 65,535 instructions, so every number fits.
         let mut hint_of = arena.vec_of(None, values);
@@ -302,7 +302,7 @@ impl<'gc> Imm<'gc> {
     /// Returns the immediate form of `(+ left right)` or `(- left right)`, given the fixnums among the arguments.
     ///
     /// `(- a 0)` keeps its own instruction: it is `0.0` for `-0.0`, and `(+ a 0)` is not.
-    fn added(intrinsic: CoreIntrinsic, left: Option<i64>, right: Option<i64>) -> Option<Imm<'gc>> {
+    fn add_immediate(intrinsic: CoreIntrinsic, left: Option<i64>, right: Option<i64>) -> Option<Imm<'gc>> {
         let (addend, operand) = match (intrinsic, left, right) {
             (CoreIntrinsic::Add, _, Some(addend)) => (addend, 0),
             (CoreIntrinsic::Add, Some(addend), None) => (addend, 1),
@@ -347,7 +347,7 @@ impl<'t, 'gc: 't> Operands<'t, 'gc> {
                 l5::Inst::Const(dst, value) => constants[dst.0 as usize] = Some(*value),
                 l5::Inst::Prim { dst, prim: Prim::Core(intrinsic), args, spread: false } => {
                     imms[dst.0 as usize] = match (intrinsic, args.as_slice()) {
-                        (CoreIntrinsic::Add | CoreIntrinsic::Sub, [left, right]) => Imm::added(*intrinsic, left.fixnum_in(&constants), right.fixnum_in(&constants)),
+                        (CoreIntrinsic::Add | CoreIntrinsic::Sub, [left, right]) => Imm::add_immediate(*intrinsic, left.fixnum_in(&constants), right.fixnum_in(&constants)),
                         (CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField, [_, field]) => field.fixnum_in(&constants).and_then(|number| u16::try_from(number).ok()).map(Imm::Field),
                         (CoreIntrinsic::StructRef, [_, kind, field]) => constants[kind.0 as usize].zip(field.fixnum_in(&constants).and_then(|number| u8::try_from(number).ok())).map(|(kind, field)| Imm::FieldOf(kind, field)),
                         _ => None,
@@ -544,7 +544,7 @@ impl l5::Function<'_, '_> {
                 l5::End::Branch { then, other, .. } => {
                     let (then, other) = (to[then.0 as usize], to[other.0 as usize]);
                     let (loops_then, loops_other) = if fusable[block] {
-                        (self.recurs(arena, to, &placed, then, block), self.recurs(arena, to, &placed, other, block))
+                        (self.reaches_loop_header(arena, to, &placed, then, block), self.reaches_loop_header(arena, to, &placed, other, block))
                     } else {
                         (false, false)
                     };
@@ -581,7 +581,7 @@ impl l5::Function<'_, '_> {
     /// Heuristically checks (up to a small bounded depth) whether all outgoing paths from block `start` lead to
     /// an already placed block, indicating a backward loop edge, and one of them leads back to `header`. The exit of an inner loop
     /// leads to the header of the outer loop, so it is not the inner loop's body.
-    fn recurs(&self, arena: &Arena, to: &[usize], placed: &[bool], start: usize, header: usize) -> bool {
+    fn reaches_loop_header(&self, arena: &Arena, to: &[usize], placed: &[bool], start: usize, header: usize) -> bool {
         let mut ways = ragwort_alloc::vec_in![arena; start];
         let mut seen = 0;
         let mut back = false;
@@ -608,14 +608,14 @@ impl l5::Function<'_, '_> {
 
     /// Computes the effective jump target for each basic block, bypassing intermediate blocks that contain only an unconditional jump.
     /// A constant that nothing reads does not count, and neither does an argument of a parameter that nothing reads.
-    fn forwards<'t>(&self, arena: &'t Arena, uses: &[u32]) -> AVec<'t, usize> {
+    fn forwarding_targets<'t>(&self, arena: &'t Arena, uses: &[u32]) -> AVec<'t, usize> {
         (0..self.blocks.len())
             .map(|index| {
-                if self.forwarded(uses, index).is_none() {
+                if self.forwarded_target(uses, index).is_none() {
                     return index;
                 }
                 let (mut at, mut seen) = (index, ragwort_alloc::vec_in![arena; index]);
-                while let Some(to) = self.forwarded(uses, at) {
+                while let Some(to) = self.forwarded_target(uses, at) {
                     if seen.contains(&to) {
                         return index;
                     }
@@ -627,8 +627,8 @@ impl l5::Function<'_, '_> {
             .collect_in(arena)
     }
 
-    /// Returns the block that block `index` forwards to, if it only jumps there. See [`l5::Function::forwards`].
-    fn forwarded(&self, uses: &[u32], index: usize) -> Option<usize> {
+    /// Returns the block that block `index` forwards to, if it only jumps there. See [`l5::Function::forwarding_targets`].
+    fn forwarded_target(&self, uses: &[u32], index: usize) -> Option<usize> {
         let block = &self.blocks[index];
         if index == 0 || !block.params.is_empty() {
             return None;

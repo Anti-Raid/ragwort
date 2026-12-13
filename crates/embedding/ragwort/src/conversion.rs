@@ -3,7 +3,7 @@
 use std::borrow::Borrow;
 use std::fmt;
 
-use ragwort_static_types::Value;
+use crate::static_types::Value;
 use ragwort_vm::{Equality, Expected, Fault, PER_FUEL};
 
 use crate::gc::{self, Mutation};

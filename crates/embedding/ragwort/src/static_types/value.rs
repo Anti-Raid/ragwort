@@ -7,7 +7,7 @@ use ragwort_types::num::{Ints, Nums};
 use ragwort_vm::kind::Kind;
 use ragwort_vm::{Equality, Fault};
 
-use crate::handle::{
+use super::handle::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder, StringCursor,
     Struct, StructType, Symbol, Syntax, Table, Vector, WeakRef,
 };

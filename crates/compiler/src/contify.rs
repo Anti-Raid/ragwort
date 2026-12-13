@@ -249,9 +249,9 @@ impl<'id> Survey<'_, 'id, '_> {
         let tree = self.tree;
         match tree[id] {
             Node::Quote(_) => {}
-            Node::Ref(var) => self.unfit(var),
+            Node::Ref(var) => self.disqualify(var),
             Node::Set(var, value) => {
-                self.unfit(var);
+                self.disqualify(var);
                 todo.push(Task::Fresh(value));
             }
             Node::If(test, then, other) => todo.extend([Task::Fresh(test), Task::Tail(then), Task::Tail(other)]),
@@ -328,14 +328,14 @@ impl<'id> Survey<'_, 'id, '_> {
     }
 
     /// Disqualifies candidate `var` if it is passed as a value, stored, or referenced other than in a direct call.
-    fn unfit(&mut self, var: Var) {
+    fn disqualify(&mut self, var: Var) {
         if let Some(candidate) = self.candidates.get_mut(&var) {
             candidate.called = false;
         }
     }
 
     /// Registers `var` as a contification candidate if `fun` has one clause without rest or optional parameters, and fits parameter limits.
-    fn candidate(&mut self, var: Var, fun: Fun<'id>) -> bool {
+    fn register_candidate(&mut self, var: Var, fun: Fun<'id>) -> bool {
         let Some(function) = self.tree.single(fun) else { return false };
         let params = self.tree[function.params].len();
         let fits = function.rest.is_none() && function.optional == 0 && params <= MAX_PARAMS;
@@ -346,13 +346,14 @@ impl<'id> Survey<'_, 'id, '_> {
         fits
     }
 
+    /// Registers any eligible lambda bindings in `bind` (within `let` node `at`) as contification candidates and schedules their bodies.
     fn bind(&mut self, at: Id<'id>, bind: Bind<'id>, todo: &mut Vec<Task<'id>>) {
         let tree = self.tree;
         let frame = self.frame;
         match bind {
             Bind::Val(var, init) => match tree[init] {
                 Node::Lambda(fun) => {
-                    let fits = self.candidate(var, fun);
+                    let fits = self.register_candidate(var, fun);
                     if fits {
                         self.mine.last_mut().expect("in a let").push(Binding { members: vec![var], frame, at });
                     }
@@ -367,7 +368,7 @@ impl<'id> Survey<'_, 'id, '_> {
             },
             Bind::Fix(group) => {
                 let group = &tree[group];
-                let fits: Vec<bool> = group.iter().map(|&(var, fun)| self.candidate(var, fun)).collect();
+                let fits: Vec<bool> = group.iter().map(|&(var, fun)| self.register_candidate(var, fun)).collect();
                 // Verifies that total parameters across all group members do not exceed available registers.
                 let params: usize = group.iter().map(|&(_, fun)| tree[tree[fun].clauses].iter().map(|clause| tree[clause.params].len()).sum::<usize>()).sum();
                 if fits.iter().all(|&fit| fit) && params <= MAX_PARAMS {
@@ -385,6 +386,7 @@ impl<'id> Survey<'_, 'id, '_> {
         }
     }
 
+    /// Computes the contification plan: for each eligible binding, finds the deepest common continuation site across its calls.
     fn decide(&self) -> Plan<'id> {
         let mut plan = Plan { at: HashMap::default(), joins: HashSet::default(), funs: HashMap::default() };
         // Tracks the chosen placement site and stack frame for each successfully contified function.
@@ -430,7 +432,7 @@ impl<'id> Survey<'_, 'id, '_> {
                     }
                 }
             }
-            let Some(Site { chain, frame }) = common.filter(|site| fits && (site.frame == binding.frame || self.moves(binding, site.frame))) else {
+            let Some(Site { chain, frame }) = common.filter(|site| fits && (site.frame == binding.frame || self.can_sink_to_frame(binding, site.frame))) else {
                 continue;
             };
             plan.at.entry(*chain.last().expect("a chain has its call")).or_default().push(members.clone());
@@ -445,11 +447,11 @@ impl<'id> Survey<'_, 'id, '_> {
 
     /// Checks whether `binding`'s functions can be placed into `frame` (nested inside their binding frame)
     /// without increasing the number of upvalues captured by intermediate closures.
-    fn moves(&self, binding: &Binding<'id>, frame: u32) -> bool {
+    fn can_sink_to_frame(&self, binding: &Binding<'id>, frame: u32) -> bool {
         let (mut uses, mut bound) = (HashSet::default(), HashSet::default());
         for member in &binding.members {
             bound.insert(*member);
-            self.vars(self.funs[member], &mut uses, &mut bound);
+            self.collect_vars(self.funs[member], &mut uses, &mut bound);
         }
         let uses: Vec<Var> = uses.difference(&bound).copied().collect();
         let mut at = frame;
@@ -459,7 +461,7 @@ impl<'id> Survey<'_, 'id, '_> {
                 return false;
             }
             let (mut captured, mut inside) = (HashSet::default(), HashSet::default());
-            self.vars(between.lambda, &mut captured, &mut inside);
+            self.collect_vars(between.lambda, &mut captured, &mut inside);
             let gone = binding.members.iter().filter(|member| captured.contains(member)).count();
             let come = uses.iter().filter(|var| !captured.contains(var)).count();
             if come > gone {
@@ -471,7 +473,7 @@ impl<'id> Survey<'_, 'id, '_> {
     }
 
     /// Collects all variables referenced by `fun` into `uses` and all variables locally bound within it into `bound`.
-    fn vars(&self, fun: Fun<'id>, uses: &mut HashSet<Var>, bound: &mut HashSet<Var>) {
+    fn collect_vars(&self, fun: Fun<'id>, uses: &mut HashSet<Var>, bound: &mut HashSet<Var>) {
         let tree = self.tree;
         bound.extend(tree.params(fun));
         for id in tree[tree[fun].clauses].iter().flat_map(|clause| tree.deep(clause.body)) {

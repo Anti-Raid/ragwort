@@ -1,7 +1,7 @@
 //! Counts the cost of `Value::from_gc` for one kind of value. It converts one value two million times:
 //!
 //! ```text
-//! cargo build --release -p ragwort-static-types --example from_gc_bench
+//! cargo build --release -p ragwort --example from_gc_bench
 //! /usr/bin/time -l target/release/examples/from_gc_bench pair
 //! ```
 //!
@@ -10,7 +10,7 @@
 
 use std::hint::black_box;
 
-use ragwort_static_types::Value;
+use ragwort::Value;
 use ragwort_types::bytevector::Bytevectors;
 use ragwort_types::external::{ExternalKind, ExternalRefs};
 use ragwort_types::gc::{self, Arena, Mutation};

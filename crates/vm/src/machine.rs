@@ -1,4 +1,8 @@
-
+//! The outer VM execution loop and [`Machine`] entry points.
+//!
+//! [`Machine`] owns a root task, segmented stack, fuel budget, and intrinsic dispatch table, driving
+//! the inner bytecode loop ([`run`](crate::run)) and handling stack overflows, requests, host calls,
+//! exceptions, and coroutine switches through [`Outer`].
 
 use ragwort_types::gc::raw::Raw;
 use ragwort_types::gc::{Gc, Mutation, Root, Segment, Slots, Stack, Value, WINDOW};
@@ -299,7 +303,7 @@ impl Machine {
             return Err(Fault::WrongType);
         }
         (self.pending, self.waiting, self.held) = (None, Waiting::Answer, false);
-        self.go(mc, Some((call, reply)))
+        self.run_slice(mc, Some((call, reply)))
     }
 
     /// Takes `units` of fuel for work that the host did, as [`HostContext::charge`](crate::HostContext::charge) does in the loop.
@@ -505,11 +509,11 @@ impl Machine {
         if self.pending.is_some() {
             return Err(Fault::NotPending);
         }
-        self.go(mc, None)
+        self.run_slice(mc, None)
     }
 
-    /// Runs as [`Machine::run`] describes. `answer` is the host call that [`Machine::answer`] answers, with its reply.
-    fn go<'gc>(&mut self, mc: &Mutation<'gc>, answer: Option<(Called, Reply<'gc>)>) -> Result<Outcome<'gc>, Fault> {
+    /// Runs one fuel slice as [`Machine::run`] describes. `answer` is the host call that [`Machine::answer`] answers, with its reply.
+    fn run_slice<'gc>(&mut self, mc: &Mutation<'gc>, answer: Option<(Called, Reply<'gc>)>) -> Result<Outcome<'gc>, Fault> {
         if self.finished {
             return Err(Fault::Finished);
         }
@@ -853,8 +857,8 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         let step = match (waiting, entry) {
             (Some(head), _) => self.enter_waiting(head, with, entry),
             (None, Entry::Resume) => self.resume_coroutine(co, Passed::list(with)),
-            (None, Entry::Raise) => self.resume_error(co, with).and_then(|then| self.then(then)),
-            (None, Entry::Close) => self.close_coroutine(co, Value::FALSE).and_then(|then| self.then(then)),
+            (None, Entry::Raise) => self.resume_error(co, with).and_then(|then| self.trampoline(then)),
+            (None, Entry::Close) => self.close_coroutine(co, Value::FALSE).and_then(|then| self.trampoline(then)),
             (None, Entry::Kill) => self.kill(co),
         };
         self.raised(step, Blame::Nothing)
@@ -870,7 +874,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         if entry == Entry::Close && head.resumed(mc) == Value::FALSE && Coroutine(head).state(mc) == coroutine::RUNNING {
             Coroutine(head).suspend_waiting(mc);
             let then = self.close_coroutine(Value::object(mc, head), Value::FALSE)?;
-            return self.then(then);
+            return self.trampoline(then);
         }
         self.rejoin(head)?;
         match entry {
@@ -881,7 +885,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             Entry::Raise => {
                 // The value is raised on top of the task's frames, so they are saved first.
                 self.settle()?;
-                self.then(Then::Raise(with))
+                self.trampoline(Then::Raise(with))
             }
             Entry::Close | Entry::Kill => self.abandon(),
         }
@@ -1057,7 +1061,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             let _ = self.segments.reify(self.regs.fp, link);
         }
         let then = self.raising(raised, first)?;
-        self.then(then)
+        self.trampoline(then)
     }
 
     /// Returns the guard of the running frame's code that covers the instruction before `pc`, if the frame is still on the stack. The
@@ -1105,7 +1109,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     /// Raises `obj`.
     fn raise(&mut self, obj: Value<'gc>) -> Step<'gc> {
         let then = self.raising(obj, None)?;
-        self.then(then)
+        self.trampoline(then)
     }
 
     /// Handles an uncaught exception: runs any remaining `dynamic-wind` `after` thunks (unless already
@@ -1128,7 +1132,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         } else {
             Value::FALSE
         };
-        self.end(task, coroutine::FAILED, to)?;
+        self.finish_task(task, coroutine::FAILED, to)?;
         if renew != Value::FALSE {
             Coroutine(task).reset(mc, renew);
         }
@@ -1155,7 +1159,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             self.park(base, tail)?;
             if request == Request::Yield {
                 let next = self.yield_coroutine(args)?;
-                return self.go(next);
+                return self.finish_next(next);
             }
             return self.resume_coroutine(args.get(mc, 0)?, args.skip(mc, 1)?);
         } else if request != Request::Abort {
@@ -1163,7 +1167,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             self.keep(base, tail)?;
         }
         let then = request.run(self, args, base, tail, spread)?;
-        self.then(then)
+        self.trampoline(then)
     }
 
     /// Lays out the `args` operands of `request` in registers from `base`, and returns the number of operands in registers and the list
@@ -1198,7 +1202,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         let slots = self.registers(base, argc + 1)?;
         let args = Passed::slots(slots.slice(1..slots.len()).ok_or(Fault::Malformed)?, rest);
         self.keep(base, tail)?;
-        self.then(Then::Call(slots.get(0), args))
+        self.trampoline(Then::Call(slots.get(0), args))
     }
 
     /// Returns a slice of `count` registers starting at offset `base` within the current frame window.
@@ -1223,9 +1227,9 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     ///
     /// It loops and never calls itself. A script decides how many actions follow one another: an uncaught raise ends every
     /// nested coroutine in turn, so a recursion would overflow the host's stack.
-    pub(crate) fn then(&mut self, mut then: Then<'gc>) -> Step<'gc> {
+    pub(crate) fn trampoline(&mut self, mut then: Then<'gc>) -> Step<'gc> {
         loop {
-            then = match self.next(then)? {
+            then = match self.step_then(then)? {
                 Next::Step(step) => return Ok(step),
                 Next::Then(next) => next,
             };
@@ -1233,15 +1237,15 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     }
 
     /// Finishes the step with `next`.
-    pub(crate) fn go(&mut self, next: Next<'gc>) -> Step<'gc> {
+    pub(crate) fn finish_next(&mut self, next: Next<'gc>) -> Step<'gc> {
         match next {
             Next::Step(step) => Ok(step),
-            Next::Then(then) => self.then(then),
+            Next::Then(then) => self.trampoline(then),
         }
     }
 
-    /// Carries out `then` alone. No procedure it calls may call [`Outer::then`]: see there.
-    fn next(&mut self, then: Then<'gc>) -> Result<Next<'gc>, Fault> {
+    /// Carries out `then` alone. No procedure it calls may call [`Outer::trampoline`]: see there.
+    fn step_then(&mut self, then: Then<'gc>) -> Result<Next<'gc>, Fault> {
         match then {
             Then::Call(procedure, args) => self.apply(procedure, args),
             Then::Return(value) => {
@@ -1370,7 +1374,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     /// resumer for coroutines).
     pub(crate) fn resume(&mut self) -> Step<'gc> {
         let next = self.returning()?;
-        self.go(next)
+        self.finish_next(next)
     }
 
     /// Does the work of [`Outer::resume`] up to the first record on the chain that asks for another action, and returns that
@@ -1406,7 +1410,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 continue;
             }
             let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else { return Ok(Next::Step(Some(Outcome::Done(self.regs.first(mc))))) };
-            self.end(task, coroutine::DEAD, to)?;
+            self.finish_task(task, coroutine::DEAD, to)?;
         }
     }
 

@@ -152,7 +152,7 @@ The wanted message is `double: wrong type of argument: "hi"`.
 
 **Goal.** A host function says what Rust types it takes and returns. Code that unpacks arguments by hand goes away.
 
-**Before the step.** A value operation reads its arguments through `Operands`, and a reply operation through `HostArgs`, one value at a time. Each checks the kinds itself. The static `Value` enum and the typed handles of `ragwort-static-types` exist, and convert in both directions inside a step.
+**Before the step.** A value operation reads its arguments through `Operands`, and a reply operation through `HostArgs`, one value at a time. Each checks the kinds itself. The static `Value` enum and the typed handles of `ragwort::static_types` exist, and convert in both directions inside a step.
 
 **Build.**
 
@@ -406,7 +406,7 @@ scheduler.run().await?;
    - The host function runs outside any step. Its API calls open ordinary steps, and the collector works between them.
    - The time spent in the host is charged explicitly: the API gets a `charge` that takes fuel from the machine.
    - No new kind of operation. The macro writes a small reply operation that replies `HostCall`. A call costs one dispatch in the loop plus leaving and entering the machine.
-3. **The runtime's handles.** `ragwort::Table`, `ragwort::RagwortString` and the rest: the handle of `ragwort-static-types` plus a weak reference to the runtime. Each method opens a step of its own: a nested one inside a host function, an ordinary one outside. They have no lifetime, drop on their own, and can be held across an `.await`. The inner handle stays reachable for code that already has a step. `ragwort.step(|mc| ..)` does bulk work in one step.
+3. **The runtime's handles.** `ragwort::Table`, `ragwort::RagwortString` and the rest: the handle of `ragwort::static_types` plus a weak reference to the runtime. Each method opens a step of its own: a nested one inside a host function, an ordinary one outside. They have no lifetime, drop on their own, and can be held across an `.await`. The inner handle stays reachable for code that already has a step. `ragwort.step(|mc| ..)` does bulk work in one step.
 4. **Where a host function runs.** The default is the loop: cheap, with the handle API through nested steps, but nothing is collected until the step ends. `#[ragwort(outside)]` runs it between steps (item 2): each call pays for leaving and entering the machine, and the collector works while it runs. The choice is about speed only: the API is the same in both.
 
 **Built (2026-12-11): items 1 and 2, without the runtime's part of item 1.**

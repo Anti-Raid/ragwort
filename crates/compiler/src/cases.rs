@@ -1,4 +1,4 @@
-//! Pass (`L4 -> L4`): turns a chain of `if` tests of one variable into a [`Node::Cases`], which [`crate::l5`] lowers to one jump.
+//! Optional pass (`L4 -> L4`, after `closure`): turns a chain of `if` tests of one variable into a [`Node::Cases`], which [`crate::l5`] lowers to one jump.
 //!
 //! Two kinds of chains qualify:
 //! - Tests against constant keys: `eq?`, `eqv?` or `equal?` with a constant, or `memq`, `memv` or `member` with a constant list.

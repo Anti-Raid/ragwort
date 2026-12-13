@@ -6,7 +6,7 @@ use std::rc::Rc;
 use ragwort_front::bundle::Bundle;
 use ragwort_modules_core::bundle::{BundleError, PrebuiltModule, SchemeLoader};
 use ragwort_printer_scheme::render;
-use ragwort_static_types::Value;
+use crate::static_types::Value;
 use ragwort_types::gc::{Arena, Handle, Mutation};
 use ragwort_vm::report::Report;
 use ragwort_vm::{CancelToken, Fault, Groups, MIN_SEGMENT, Machine, MachineRunner, Outcome, PER_FUEL, SLICE};

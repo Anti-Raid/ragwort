@@ -1,4 +1,4 @@
-//! Pass (`L2 -> L2`, after cp0): converts escape-only `call/cc`, `call/ec` and `call/1cc` calls into local control flow, so no
+//! Optional pass (`L2 -> L2`, after `cp0`): converts escape-only `call/cc`, `call/ec` and `call/1cc` calls into local control flow, so no
 //! continuation is captured:
 //!
 //! ```text

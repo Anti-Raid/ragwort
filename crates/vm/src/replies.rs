@@ -32,7 +32,7 @@ impl<'gc> Outer<'_, 'gc> {
         let (procedure, args, state) = (held.get(0), held.get(1), held.get(2));
         self.keep(base, tail)?;
         self.push_then(index, index, then, catch, state)?;
-        self.then(Then::Call(procedure, Passed::list(args)))
+        self.trampoline(Then::Call(procedure, Passed::list(args)))
     }
 
     /// Pushes the record that the procedure of a [`Reply::CallThen`] or [`Reply::TryCallThen`] returns to. The operation at `index`
@@ -185,7 +185,7 @@ impl<'gc> Outer<'_, 'gc> {
         self.tailed = call.tail;
         self.replying = Some((call.called, Value::NULL));
         let then = self.reply_then(call.called, call.index, reply)?;
-        self.then(then)
+        self.trampoline(then)
     }
 
     /// Packs two indexes of operations into the fixnum that a [`Kind::Reply`] record holds: `called`, the operation that the program

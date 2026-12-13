@@ -1,4 +1,4 @@
-//! Read reuse (`L5 -> L5`): replaces redundant reads with earlier SSA values.
+//! Optional pass (`L5 -> L5`, before `select`): common subexpression and redundant load elimination (read reuse).
 //!
 //! Immutable field reads can reuse a dominating read of the same field on the same struct. For
 //! example, `(* (point-x p) (point-x p))` needs only one field read.

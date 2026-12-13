@@ -13,7 +13,7 @@
 //!
 //! No conversion here counts as work of the run it happens in. [`Charged`](crate::Charged) is what limits one.
 
-use ragwort_static_types::{
+use crate::static_types::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder,
     StringCursor, Struct, StructType, Symbol, Syntax, Table, Value, Vector, WeakRef,
 };
@@ -418,14 +418,6 @@ impl HandleBuilder {
             Ok(Value::from_gc(mc, value)?)
         })?
     }
-
-    /// Returns the value of `handle` inside a step. Fails for a handle of an object of another arena.
-    fn value<'gc>(handle: &Handle, mc: &Mutation<'gc>) -> Result<gc::Value<'gc>, ConversionError> {
-        match handle.get(mc) {
-            Ok(value) => Ok(value),
-            Err(foreign) => Err(Error::from(foreign).into()),
-        }
-    }
 }
 
 /// Each entry gives a handle type, its variant of [`Value`], and its kind in a message.
@@ -454,7 +446,7 @@ macro_rules! handles {
             }
 
             fn into_gc_value<'gc>(self, context: &ConversionContext<'_, 'gc>) -> Result<gc::Value<'gc>, ConversionError> {
-                HandleBuilder::value(self.handle(), context.mc())
+                Ok(self.value(context.mc()).map_err(Error::from)?)
             }
         }
     )*};
@@ -516,7 +508,7 @@ impl IntoValue for Number {
     }
 
     fn into_gc_value<'gc>(self, context: &ConversionContext<'_, 'gc>) -> Result<gc::Value<'gc>, ConversionError> {
-        HandleBuilder::value(self.handle(), context.mc())
+        Ok(self.value(context.mc()).map_err(Error::from)?)
     }
 }
 
@@ -544,7 +536,7 @@ impl IntoValue for Other {
     }
 
     fn into_gc_value<'gc>(self, context: &ConversionContext<'_, 'gc>) -> Result<gc::Value<'gc>, ConversionError> {
-        HandleBuilder::value(self.handle(), context.mc())
+        Ok(self.value(context.mc()).map_err(Error::from)?)
     }
 }
 

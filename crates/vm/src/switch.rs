@@ -27,7 +27,7 @@ impl<'gc> Outer<'_, 'gc> {
             return self.returned(args);
         }
         let args = self.repass(args)?;
-        self.then(Then::Call(body, args))
+        self.trampoline(Then::Call(body, args))
     }
 
     /// Resumes coroutine `co` by raising `raised` inside it (implementing `co/resume-error`). The
@@ -219,7 +219,7 @@ impl<'gc> Outer<'_, 'gc> {
 
     /// Terminates the active coroutine with final status `state` (completed or failed) and switches back
     /// to its resumer `to`, releasing unheld stack segments.
-    pub(crate) fn end(&mut self, task: Gc<'gc, Task>, state: u32, to: Gc<'gc, Task>) -> Result<(), Fault> {
+    pub(crate) fn finish_task(&mut self, task: Gc<'gc, Task>, state: u32, to: Gc<'gc, Task>) -> Result<(), Fault> {
         let mc = self.mc();
         let stack = &self.segments.stack;
         let base = stack.base();
@@ -239,7 +239,7 @@ impl<'gc> Outer<'_, 'gc> {
         // A task that has ended has no frames, so it records no segment.
         task.set_segment(mc, None);
         Coroutine(self.root).unlist(mc, task);
-        self.back(to)?;
+        self.return_to_resumer(to)?;
         if let Some(segment) = freed {
             Coroutine(to).give(mc, segment);
         }
@@ -262,7 +262,7 @@ impl<'gc> Outer<'_, 'gc> {
     }
 
     /// Switches execution context back to coroutine `to`, which originally resumed the active task.
-    fn back(&mut self, to: Gc<'gc, Task>) -> Result<(), Fault> {
+    fn return_to_resumer(&mut self, to: Gc<'gc, Task>) -> Result<(), Fault> {
         to.set_resumed(self.mc(), Value::FALSE);
         self.enter_task(to)
     }

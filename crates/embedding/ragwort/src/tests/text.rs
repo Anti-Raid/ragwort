@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use ragwort_types::gc::Arena;
 use ragwort_types::string::{self as text, ExternalText, Strings};
 
-use crate::{Error, RagwortString, TextBuffer};
+use super::{Error, RagwortString, TextBuffer};
 
 #[test]
 fn text_is_borrowed_or_copied() {

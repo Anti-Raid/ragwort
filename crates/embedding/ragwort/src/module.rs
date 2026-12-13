@@ -7,7 +7,7 @@ use ragwort_front::Callable;
 use ragwort_front::bundle::{Bundle, Requires, Shelf};
 use ragwort_front::module::{Import, Resolver};
 use ragwort_modules_core::{Error as LoadError, Located, Source, library_of, load_located};
-use ragwort_static_types::Value;
+use crate::static_types::Value;
 use ragwort_types::gc::{self, Gc, Handle, Mutation};
 use ragwort_types::syntax::SyntaxSession;
 use ragwort_vm::objects::Module as ModuleObject;

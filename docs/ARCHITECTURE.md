@@ -70,4 +70,4 @@ Cross-module compilation (`compiler/src/module.rs`) records immutable exports an
 | **Numbers & Strings** | `num`, `string` |
 | **VM & Compiler** | `vm`, `compiler` |
 | **Front Ends & Printing** | `expander`, `scheme/parser`, `scheme/reader`, `scheme/base`, `scheme/printer` |
-| **Linking, Embedding & CLI** | `modules-core`, `embedding/static-types`, `ragwort`, `cli` |
+| **Linking, Embedding & CLI** | `modules-core`, `ragwort`, `cli` |

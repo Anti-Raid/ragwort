@@ -1,4 +1,4 @@
-//! Pass 10: bytecode emission from an [`L6`](crate::l6) function and its register allocation.
+//! Pass 10 (`L6 -> Bytecode`): bytecode emission from an [`L6`](crate::l6) function and its register allocation.
 //!
 //! For each function, [`select`] chooses the instructions and [`allocate`] places
 //! the values. This pass then writes the bytecode:
@@ -403,7 +403,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             Kind::Take => self.take_values(inst, base),
             Kind::Closures(codes) => self.closures(inst.defs, codes),
             Kind::Store => {
-                self.mov(self.loc(inst.args[0]), self.loc(inst.args[1]));
+                self.emit_move(self.loc(inst.args[0]), self.loc(inst.args[1]));
                 Ok(())
             }
         }
@@ -415,7 +415,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         let callee = inst.head.expect("a call has a procedure");
         let count = u8::try_from(inst.defs.len()).map_err(|_| CompileError::TooManyArguments)?;
         // The values come back in registers, so the call is laid out in registers too.
-        let base = self.stage(base, Some(callee), inst.args, false).ok_or(CompileError::TooManyArguments)?;
+        let base = self.stage_args(base, Some(callee), inst.args, false).ok_or(CompileError::TooManyArguments)?;
         if usize::from(base) + usize::from(count) > usize::from(SCRATCH) + STAGE {
             return Err(CompileError::TooManyArguments);
         }
@@ -435,7 +435,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         if !clash {
             for (index, &value) in inst.defs.iter().enumerate() {
                 if self.used(value) {
-                    self.mov(self.loc(value), Loc::Reg(base + index as u8));
+                    self.emit_move(self.loc(value), Loc::Reg(base + index as u8));
                 }
             }
             return Ok(());
@@ -444,16 +444,16 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         // the order that reads each before it is written.
         if base >= SCRATCH {
             for index in 0..count {
-                self.mov(Loc::Reg(SCRATCH + index), Loc::Reg(base + index));
+                self.emit_move(Loc::Reg(SCRATCH + index), Loc::Reg(base + index));
             }
         } else {
             for index in (0..count).rev() {
-                self.mov(Loc::Reg(SCRATCH + index), Loc::Reg(base + index));
+                self.emit_move(Loc::Reg(SCRATCH + index), Loc::Reg(base + index));
             }
         }
         for (index, &value) in inst.defs.iter().enumerate() {
             if self.used(value) {
-                self.mov(self.loc(value), Loc::Reg(SCRATCH + index as u8));
+                self.emit_move(self.loc(value), Loc::Reg(SCRATCH + index as u8));
             }
         }
         Ok(())
@@ -548,18 +548,18 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             Single::Prim { prim, spread } => self.prim(dst, prim, args, spread, base)?,
             Single::Call => {
                 let callee = inst.head.expect("a call has a procedure");
-                if let Some(base) = self.stage(base, Some(callee), args, false) {
+                if let Some(base) = self.stage_args(base, Some(callee), args, false) {
                     self.ops.push(Op::Call { base, args: args.len() as u8 });
                 } else {
-                    self.list(args, None);
-                    self.mov(Loc::Reg(SCRATCH), self.loc(callee));
+                    self.build_list(args, None);
+                    self.emit_move(Loc::Reg(SCRATCH), self.loc(callee));
                     self.ops.push(Op::CallRequest { base: SCRATCH, args: 2, request: Request::Apply });
                 }
-                self.take(dst);
+                self.load_acc(dst);
             }
             Single::Pin => {
                 if self.used(dst) {
-                    self.mov(self.loc(dst), self.loc(args[0]));
+                    self.emit_move(self.loc(dst), self.loc(args[0]));
                 }
             }
             Single::Caught => {
@@ -622,7 +622,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             return Ok(());
         }
         let count = args.len() as u8;
-        let staged = self.stage(base, None, args, !prim.calls());
+        let staged = self.stage_args(base, None, args, !prim.calls());
         // A `collect` is a call whose values are loaded as a list.
         if let (Prim::Request(Request::Collect), false, Some(base)) = (prim, spread, staged) {
             self.ops.push(Op::Call { base, args: count - 1 });
@@ -641,15 +641,15 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             }
             (Prim::Core(intrinsic), false, Some(base)) => Op::CallCore { base, args: count, intrinsic },
             (Prim::Core(intrinsic), true, Some(base)) => Op::ApplyCore { base, args: count, intrinsic },
-            (Prim::Core(intrinsic), _, None) => Op::ApplyCore { base: self.spread(args, spread), args: 1, intrinsic },
+            (Prim::Core(intrinsic), _, None) => Op::ApplyCore { base: self.build_spread_list(args, spread), args: 1, intrinsic },
             (Prim::Request(request), false, Some(base)) => Op::CallRequest { base, args: count, request },
             (Prim::Request(request), true, Some(base)) => Op::ApplyRequest { base, args: count, request },
-            (Prim::Request(request), _, None) => Op::ApplyRequest { base: self.spread(args, spread), args: 1, request },
+            (Prim::Request(request), _, None) => Op::ApplyRequest { base: self.build_spread_list(args, spread), args: 1, request },
             (Prim::Intrinsic(intrinsic), false, Some(base)) if intrinsic.def().calls() => Op::CallIntrinsic { base, args: count, index: intrinsic.index() },
             (Prim::Intrinsic(intrinsic), false, Some(base)) => Op::Intrinsic { base, args: count, index: intrinsic.index() },
             (Prim::Intrinsic(intrinsic), true, Some(base)) if !intrinsic.def().calls() => Op::ApplyIntrinsic { base, args: count, index: intrinsic.index() },
             (Prim::Intrinsic(intrinsic), _, None) if !intrinsic.def().calls() => {
-                Op::ApplyIntrinsic { base: self.spread(args, spread), args: 1, index: intrinsic.index() }
+                Op::ApplyIntrinsic { base: self.build_spread_list(args, spread), args: 1, index: intrinsic.index() }
             }
             (Prim::Intrinsic(_), false, None) => return Err(CompileError::TooManyArguments),
             (Prim::Intrinsic(_) | Prim::Slot(..), true, _) | (Prim::Slot(..), false, _) => {
@@ -657,7 +657,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             }
         };
         self.ops.push(op);
-        self.take(dst);
+        self.load_acc(dst);
         Ok(())
     }
 
@@ -741,7 +741,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         self.ops.push(Op::NewClosure { dst: SCRATCH, count: codes.len() as u8, code });
         for (dst, register) in peers {
             if self.used(dst) {
-                self.mov(self.loc(dst), Loc::Reg(register));
+                self.emit_move(self.loc(dst), Loc::Reg(register));
             }
         }
         Ok(())
@@ -797,12 +797,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 let mut moves = std::mem::replace(&mut self.moves, self.arena.vec());
                 moves.clear();
                 moves.extend(params.iter().zip(args).filter_map(|(param, &arg)| Some((self.places.loc(*param)?, self.loc(arg)))));
-                self.parallel(moves);
+                self.emit_parallel_moves(moves);
                 let header = self.function.to[to.0 as usize];
                 let blocks = &self.function.source.blocks;
                 match self.tests[header] {
-                    Some(tested) if blocks[header].guard == blocks[self.current].guard => self.rotate(tested, next),
-                    _ => self.go(to, next),
+                    Some(tested) if blocks[header].guard == blocks[self.current].guard => self.emit_rotated_loop(tested, next),
+                    _ => self.jump_unless_next(to, next),
                 }
             }
             End::LoopNext { to, args, at, counter, step, compare, limit, body, exit, branch_if } => {
@@ -818,7 +818,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                         moves.push((dst, self.loc(arg)));
                     }
                 }
-                self.parallel(moves);
+                self.emit_parallel_moves(moves);
                 match self.loc(counter) {
                     Loc::Reg(a) => {
                         let op = match limit {
@@ -838,21 +838,21 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                             }
                         };
                         self.jump(op, body);
-                        self.go(exit, next);
+                        self.jump_unless_next(exit, next);
                     }
                     // A spilled counter is added to in a scratch register, and the header compares it.
                     spilled @ Loc::Slot(_) => {
-                        self.mov(Loc::Reg(SCRATCH), spilled);
+                        self.emit_move(Loc::Reg(SCRATCH), spilled);
                         self.ops.push(Op::AddImm { dst: SCRATCH, a: SCRATCH, imm: i16::from(step) });
-                        self.mov(spilled, Loc::Reg(SCRATCH));
-                        self.go(to, next);
+                        self.emit_move(spilled, Loc::Reg(SCRATCH));
+                        self.jump_unless_next(to, next);
                     }
                 }
             }
             End::Branch { test, then, other } => {
                 let test = self.read(test, 0);
                 self.jump(Op::JumpIfFalse { test, offset: 0 }, other);
-                self.go(then, next);
+                self.jump_unless_next(then, next);
             }
             End::Switch { index, on, targets, default } => {
                 let index = self.read(index, 0);
@@ -908,32 +908,32 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                     self.tests[self.current] = Some(Tested { op, target, fall, body, site });
                 }
                 self.jump(op, target);
-                self.go(fall, next);
+                self.jump_unless_next(fall, next);
             }
             End::TailCall { f: callee, args } => {
-                if let Some(base) = self.stage(self.places.first, Some(callee), args, false) {
+                if let Some(base) = self.stage_args(self.places.first, Some(callee), args, false) {
                     self.ops.push(Op::TailCall { base, args: args.len() as u8 });
                 } else {
-                    self.list(args, None);
-                    self.mov(Loc::Reg(SCRATCH), self.loc(callee));
+                    self.build_list(args, None);
+                    self.emit_move(Loc::Reg(SCRATCH), self.loc(callee));
                     self.ops.push(Op::TailCallRequest { base: SCRATCH, args: 2, request: Request::Apply });
                 }
             }
             End::TailPrim { prim: Prim::Request(request), args, spread } => {
                 let count = args.len() as u8;
-                match (self.stage(self.places.first, None, args, false), spread) {
+                match (self.stage_args(self.places.first, None, args, false), spread) {
                     (Some(base), false) if request == Request::Collect => self.ops.extend([Op::Call { base, args: count - 1 }, Op::LoadValues { dst: SCRATCH }, Op::Return { src: SCRATCH }]),
                     (Some(base), false) if request == Request::Receive => self.ops.extend([Op::Call { base: base + 1, args: count - 2 }, Op::TailCallReceived { base }]),
                     (Some(base), false) => self.ops.push(Op::TailCallRequest { base, args: count, request }),
                     (Some(base), true) => self.ops.push(Op::TailApplyRequest { base, args: count, request }),
                     (None, _) => {
-                        let base = self.spread(args, spread);
+                        let base = self.build_spread_list(args, spread);
                         self.ops.push(Op::TailApplyRequest { base, args: 1, request });
                     }
                 }
             }
             End::TailPrim { prim: Prim::Intrinsic(intrinsic), args, .. } => {
-                let base = self.stage(self.places.first, None, args, false).ok_or(CompileError::TooManyArguments)?;
+                let base = self.stage_args(self.places.first, None, args, false).ok_or(CompileError::TooManyArguments)?;
                 self.ops.push(Op::TailCallIntrinsic { base, args: args.len() as u8, index: intrinsic.index() });
             }
             End::TailPrim { .. } => unreachable!("only requests and reply intrinsics are tail ends"),
@@ -947,19 +947,19 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         let first = self.places.first;
         // `values` in tail position returns its arguments as values. With one argument, this is an ordinary return.
         if prim == Prim::Core(CoreIntrinsic::Values) {
-            let op = match (self.stage(first, None, args, true), spread) {
+            let op = match (self.stage_args(first, None, args, true), spread) {
                 (Some(base), false) => Op::ReturnValues { src: base, count },
                 (Some(base), true) => Op::ReturnSpread { base, args: count },
-                (None, _) => Op::ReturnSpread { base: self.spread(args, spread), args: 1 },
+                (None, _) => Op::ReturnSpread { base: self.build_spread_list(args, spread), args: 1 },
             };
             self.ops.push(op);
             return;
         }
-        match (prim, self.stage(first, None, args, true)) {
+        match (prim, self.stage_args(first, None, args, true)) {
             (Prim::Core(intrinsic), Some(base)) => self.ops.push(Op::TailCallCore { base, args: count, intrinsic }),
             (Prim::Intrinsic(intrinsic), Some(base)) => self.ops.push(Op::TailIntrinsic { base, args: count, index: intrinsic.index() }),
             (Prim::Core(intrinsic), None) => {
-                let base = self.list(args, None);
+                let base = self.build_list(args, None);
                 self.ops.extend([Op::ApplyCore { base, args: 1, intrinsic }, Op::ReturnReceived]);
             }
             _ => unreachable!("only intrinsics return their own values"),
@@ -969,7 +969,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
     /// Ends a block that goes to a block that was emitted as one branch at the start of a loop, `tested`. A copy of the branch jumps
     /// to the target that goes on with the loop, and the block goes on to the other target otherwise. So a loop whose test is at its
     /// start takes one jump a round instead of two.
-    fn rotate(&mut self, tested: Tested, next: Option<usize>) {
+    fn emit_rotated_loop(&mut self, tested: Tested, next: Option<usize>) {
         let mut back = tested.op;
         let (body, exit) = if self.function.to[tested.body.0 as usize] == self.function.to[tested.target.0 as usize] {
             (tested.target, tested.fall)
@@ -982,16 +982,17 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         };
         self.site(tested.site);
         self.jump(back, body);
-        self.go(exit, next);
+        self.jump_unless_next(exit, next);
     }
 
+    /// Emits a branch or jump instruction `op` targeting block `to` and records it for offset patching.
     fn jump(&mut self, op: Op, to: Block) {
         self.jumps.push((self.ops.len(), Block(self.function.to[to.0 as usize] as u32)));
         self.ops.push(op);
     }
 
     /// Emits an unconditional jump to block `to`, omitting the instruction if execution naturally falls through to `next`.
-    fn go(&mut self, to: Block, next: Option<usize>) {
+    fn jump_unless_next(&mut self, to: Block, next: Option<usize>) {
         if Some(self.function.to[to.0 as usize]) != next {
             self.jump(Op::Jump { offset: 0 }, to);
         }
@@ -1001,9 +1002,9 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
     /// If they do not fit in available local registers, attempts staging into scratch registers.
     /// Returns the starting register index, or `None` if argument count exceeds available scratch registers.
     /// Values already arranged consecutively in eligible registers remain in place.
-    fn stage(&mut self, base: u8, head: Option<Val>, vals: &[Val], free: bool) -> Option<u8> {
+    fn stage_args(&mut self, base: u8, head: Option<Val>, vals: &[Val], free: bool) -> Option<u8> {
         let count = usize::from(head.is_some()) + vals.len();
-        if let Some(start) = self.row(head, vals)
+        if let Some(start) = self.contiguous_row(head, vals)
             && (start >= base || free && start >= ARGS)
         {
             return Some(start);
@@ -1018,12 +1019,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         let mut moves = std::mem::replace(&mut self.moves, self.arena.vec());
         moves.clear();
         moves.extend(head.iter().chain(vals).zip(base..).map(|(&value, register)| (Loc::Reg(register), self.loc(value))));
-        self.parallel(moves);
+        self.emit_parallel_moves(moves);
         Some(base)
     }
 
     /// Returns the starting register index if `head` and then `vals` already occupy a contiguous sequence of frame registers, or `None` otherwise.
-    fn row(&self, head: Option<Val>, vals: &[Val]) -> Option<u8> {
+    fn contiguous_row(&self, head: Option<Val>, vals: &[Val]) -> Option<u8> {
         let mut values = head.iter().chain(vals);
         let Loc::Reg(start) = self.loc(*values.next()?) else { return None };
         let mut next = start;
@@ -1038,26 +1039,27 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
 
     /// Builds a Scheme list from `args` into a scratch register and returns that register. If `spread` is true,
     /// prepends all leading arguments onto the final argument (which must already evaluate to a list).
-    fn spread(&mut self, args: &[Val], spread: bool) -> u8 {
+    fn build_spread_list(&mut self, args: &[Val], spread: bool) -> u8 {
         if spread {
             let (last, rest) = args.split_last().expect("a spread call has a list");
-            self.list(rest, Some(*last))
+            self.build_list(rest, Some(*last))
         } else {
-            self.list(args, None)
+            self.build_list(args, None)
         }
     }
 
-    fn list(&mut self, vals: &[Val], tail: Option<Val>) -> u8 {
+    /// Builds a Scheme list from `vals` terminated by `tail` (or `'()`) into `SCRATCH + 1` and returns that register.
+    fn build_list(&mut self, vals: &[Val], tail: Option<Val>) -> u8 {
         let list = SCRATCH + 1;
         match tail {
-            Some(tail) => self.mov(Loc::Reg(list), self.loc(tail)),
+            Some(tail) => self.emit_move(Loc::Reg(list), self.loc(tail)),
             None => {
                 let index = self.module.pool.constant(Value::NULL).expect("the constants have room for '()");
                 self.ops.push(Op::LoadConst { dst: list, index });
             }
         }
         for &value in vals.iter().rev() {
-            self.mov(Loc::Reg(SCRATCH), self.loc(value));
+            self.emit_move(Loc::Reg(SCRATCH), self.loc(value));
             self.ops.push(Op::CallCore2 { dst: list, a: SCRATCH, b: list, intrinsic: CoreIntrinsic::Cons });
         }
         list
@@ -1065,16 +1067,16 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
 
     /// Emits a sequence of register/slot moves simulating parallel assignment, resolving cycles using a scratch register.
     /// Retains the allocated vector buffer for future reuse.
-    fn parallel(&mut self, mut moves: AVec<'t, (Loc, Loc)>) {
+    fn emit_parallel_moves(&mut self, mut moves: AVec<'t, (Loc, Loc)>) {
         moves.retain(|(to, from)| to != from);
         while !moves.is_empty() {
             if let Some(i) = (0..moves.len()).find(|&i| !moves.iter().any(|&(_, from)| from == moves[i].0)) {
                 let (to, from) = moves.remove(i);
-                self.mov(to, from);
+                self.emit_move(to, from);
             } else {
                 // Breaks a cyclic dependency permutation by buffering one source location through a scratch register.
                 let from = moves[0].1;
-                self.mov(Loc::Reg(SCRATCH), from);
+                self.emit_move(Loc::Reg(SCRATCH), from);
                 for entry in &mut moves {
                     if entry.1 == from {
                         entry.1 = Loc::Reg(SCRATCH);
@@ -1085,7 +1087,8 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         self.moves = moves;
     }
 
-    fn mov(&mut self, to: Loc, from: Loc) {
+    /// Emits a move from `from` to `to`, fusing adjacent independent register moves into [`Op::Move2`].
+    fn emit_move(&mut self, to: Loc, from: Loc) {
         match (to, from) {
             _ if to == from => {}
             (Loc::Reg(dst2), Loc::Reg(src2)) => match (self.ops.len() > self.fence, self.ops.last_mut()) {
@@ -1116,7 +1119,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
     }
 
     /// Moves the call result from the accumulator register into destination `dst`, if `dst` is used.
-    fn take(&mut self, dst: Val) {
+    fn load_acc(&mut self, dst: Val) {
         if self.used(dst) {
             let target = self.target(dst);
             self.ops.push(Op::LoadAcc { dst: target });

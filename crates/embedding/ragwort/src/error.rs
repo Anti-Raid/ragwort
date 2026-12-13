@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use ragwort_static_types::Value;
+use crate::static_types::Value;
 use ragwort_vm::Fault;
 
 use crate::ConversionError;
@@ -43,13 +43,13 @@ pub enum Error {
     Dropped,
 }
 
-impl From<ragwort_static_types::Error> for Error {
-    fn from(error: ragwort_static_types::Error) -> Self {
+impl From<crate::static_types::Error> for Error {
+    fn from(error: crate::static_types::Error) -> Self {
         match error {
-            ragwort_static_types::Error::OutOfMemory => Self::OutOfMemory,
-            ragwort_static_types::Error::Foreign => Self::Foreign,
-            ragwort_static_types::Error::OutOfFuel => Self::OutOfFuel,
-            ragwort_static_types::Error::Fault(fault) => Self::Fault(fault),
+            crate::static_types::Error::OutOfMemory => Self::OutOfMemory,
+            crate::static_types::Error::Foreign => Self::Foreign,
+            crate::static_types::Error::OutOfFuel => Self::OutOfFuel,
+            crate::static_types::Error::Fault(fault) => Self::Fault(fault),
         }
     }
 }

@@ -81,7 +81,7 @@ impl<'gc> Outer<'_, 'gc> {
             Kind::Abandoned => Then::Abandoned,
             Kind::Closed => {
                 let (to, renew) = (Coroutine::task_of(mc, task.resumer(mc)).ok_or(Fault::Malformed)?, task.body(mc));
-                self.end(task, coroutine::DEAD, to)?;
+                self.finish_task(task, coroutine::DEAD, to)?;
                 Self::closed(mc, task, renew)
             }
         })
@@ -224,7 +224,7 @@ impl<'gc> Outer<'_, 'gc> {
     /// Uncaught raises from `after` thunks abort that thunk and continue with remaining winders.
     pub(crate) fn abandon(&mut self) -> Step<'gc> {
         let then = self.abandon_then()?;
-        self.then(then)
+        self.trampoline(then)
     }
 
     /// Does the work of [`Outer::abandon`] and returns the action that runs the first `after` winder.
@@ -269,7 +269,7 @@ impl<'gc> Outer<'_, 'gc> {
         } else {
             coroutine::DEAD
         };
-        self.end(task, state, to)?;
+        self.finish_task(task, state, to)?;
         self.abandon_then().map(Next::Then)
     }
 

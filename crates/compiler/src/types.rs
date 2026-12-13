@@ -1,4 +1,4 @@
-//! Pass (`L2 -> L2`, after cp0): type recovery, a small form of Chez Scheme's cptypes.
+//! Optional pass (`L2 -> L2`, after `cp0` and `prune`): type recovery, a small form of Chez Scheme's cptypes.
 //!
 //! The pass walks each function once, in evaluation order, and tracks the [`Kinds`] that each variable can hold. Only variables that
 //! nothing assigns are tracked, so a fact about one holds wherever the variable is visible after the fact. Facts come from:
@@ -97,7 +97,7 @@ impl<'id> L2<'id, '_> {
 
 impl<'id> Types<'id> {
     /// Returns the kinds that `var` can hold.
-    fn of(&self, var: Var) -> Kinds {
+    fn kinds_of(&self, var: Var) -> Kinds {
         self.known.get(&var).copied().unwrap_or(Kinds::ALL)
     }
 
@@ -106,7 +106,7 @@ impl<'id> Types<'id> {
         if self.assigned.contains(&var) {
             return;
         }
-        let before = self.of(var);
+        let before = self.kinds_of(var);
         let after = before.and(kinds);
         if after != before {
             let old = self.known.insert(var, after);
@@ -161,7 +161,7 @@ impl<'id> Types<'id> {
                 let kinds = self.returned(init);
                 self.narrow(var, kinds);
             }
-            Task::Test(id) => self.test(tree, id),
+            Task::Test(id) => self.branch_on_test(tree, id),
             Task::Switch(id) => {
                 let Node::Switch(_, arms, other) = tree[id] else { return };
                 let mark = self.log.len();
@@ -184,7 +184,7 @@ impl<'id> Types<'id> {
                 if self.log.len() > mark {
                     let mut learned = Vec::with_capacity(self.log.len() - mark);
                     for &(var, _) in &self.log[mark..] {
-                        learned.push((var, self.of(var)));
+                        learned.push((var, self.kinds_of(var)));
                     }
                     self.undo(mark);
                     if let Some(gathered) = self.gathered.last_mut() {
@@ -255,7 +255,7 @@ impl<'id> Types<'id> {
     }
 
     /// Decides the `if` at `id` once its test ran, or walks both arms with what the test tells each.
-    fn test<'gc>(&mut self, tree: &mut L2<'id, 'gc>, id: Id<'id>) {
+    fn branch_on_test<'gc>(&mut self, tree: &mut L2<'id, 'gc>, id: Id<'id>) {
         let Node::If(test, then, other) = tree[id] else { return };
         let returned = self.returned(test);
         let decided = match tree[test] {
@@ -274,17 +274,17 @@ impl<'id> Types<'id> {
             self.todo.extend([Task::Done(id), Task::Expr(taken)]);
             return;
         }
-        let (passes, fails) = self.split(tree, test);
+        let (passes, fails) = self.branch_facts(tree, test);
         let mark = self.log.len();
         self.todo.extend([Task::Done(id), Task::Undo(mark), Task::Arm(other, mark, fails), Task::Arm(then, mark, passes)]);
     }
 
     /// Returns what the variable that `test` tests holds when it passes, and when it fails.
-    fn split<'gc>(&self, tree: &L2<'id, 'gc>, test: Id<'id>) -> (Fact, Fact) {
+    fn branch_facts<'gc>(&self, tree: &L2<'id, 'gc>, test: Id<'id>) -> (Fact, Fact) {
         match tree[test] {
-            Node::Ref(var) => (Some((var, self.of(var).without(NOT_TRUE))), Some((var, self.of(var).and(FALSE)))),
+            Node::Ref(var) => (Some((var, self.kinds_of(var).without(NOT_TRUE))), Some((var, self.kinds_of(var).and(FALSE)))),
             Node::Intrinsic(Prim::Core(CoreIntrinsic::Not), args) if let &[inner] = &tree[args] => {
-                let (passes, fails) = self.split(tree, inner);
+                let (passes, fails) = self.branch_facts(tree, inner);
                 (fails, passes)
             }
             Node::Intrinsic(Prim::Core(intrinsic), args) => {
@@ -300,7 +300,7 @@ impl<'id> Types<'id> {
                     }
                     _ => return (None, None),
                 };
-                let known = self.of(var);
+                let known = self.kinds_of(var);
                 (Some((var, known.and(sure.or(maybe)))), Some((var, known.without(sure))))
             }
             _ => (None, None),
@@ -311,7 +311,7 @@ impl<'id> Types<'id> {
     fn finish<'gc>(&mut self, tree: &mut L2<'id, 'gc>, id: Id<'id>) {
         let returned = match tree[id] {
             Node::Quote(value) => Kinds::of(Kind::of(value)),
-            Node::Ref(var) => self.of(var),
+            Node::Ref(var) => self.kinds_of(var),
             Node::Lambda(_) => Kinds::of(Kind::Procedure),
             Node::Seq(_, second) => self.returned(second),
             Node::Let(_, body) => self.returned(body),
@@ -327,8 +327,8 @@ impl<'id> Types<'id> {
             Node::Set(..) => Kinds::of(Kind::Void),
             Node::ApplyIntrinsic(prim, _) => prim.returns(),
             Node::Intrinsic(prim, args) => {
-                if let Some((arg, truth)) = self.decides(tree, prim, args) {
-                    self.fold(tree, id, arg, truth);
+                if let Some((arg, truth)) = self.evaluate_predicate(tree, prim, args) {
+                    self.fold_test(tree, id, arg, truth);
                     self.set_returned(id, Kinds::of(Kind::Boolean));
                     return;
                 }
@@ -357,7 +357,7 @@ impl<'id> Types<'id> {
     }
 
     /// Returns the tested argument and the result of a call of `prim` with `args`, if the kinds of the argument decide it.
-    fn decides<'gc>(&self, tree: &L2<'id, 'gc>, prim: Prim, args: Span<'id, Id<'id>>) -> Option<(Id<'id>, bool)> {
+    fn evaluate_predicate<'gc>(&self, tree: &L2<'id, 'gc>, prim: Prim, args: Span<'id, Id<'id>>) -> Option<(Id<'id>, bool)> {
         let Prim::Core(intrinsic) = prim else { return None };
         let (arg, test) = match (&tree[args], intrinsic.test()) {
             (&[arg], test) => (arg, test),
@@ -369,12 +369,12 @@ impl<'id> Types<'id> {
             }
             _ => return None,
         };
-        let truth = self.decided(tree, intrinsic, arg, test)?;
+        let truth = self.decide_core_test(tree, intrinsic, arg, test)?;
         Some((arg, truth))
     }
 
     /// Returns the result of `intrinsic`, a type test `test` or `not`, of `arg`, if the kinds of `arg` decide it.
-    fn decided<'gc>(&self, tree: &L2<'id, 'gc>, intrinsic: CoreIntrinsic, arg: Id<'id>, test: Option<Test>) -> Option<bool> {
+    fn decide_core_test<'gc>(&self, tree: &L2<'id, 'gc>, intrinsic: CoreIntrinsic, arg: Id<'id>, test: Option<Test>) -> Option<bool> {
         let kinds = self.returned(arg);
         if kinds.is_empty() {
             return None;
@@ -403,7 +403,7 @@ impl<'id> Types<'id> {
     }
 
     /// Replaces the call at `id` with `truth`, after its argument `arg`.
-    fn fold<'gc>(&mut self, tree: &mut L2<'id, 'gc>, id: Id<'id>, arg: Id<'id>, truth: bool) {
+    fn fold_test<'gc>(&mut self, tree: &mut L2<'id, 'gc>, id: Id<'id>, arg: Id<'id>, truth: bool) {
         let value = if truth {
             Value::TRUE
         } else {

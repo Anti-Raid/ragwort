@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use ragwort_types::gc::Mutation;
 use ragwort_types::string::{self as text, Host, Str, StrView, Strings};
 
-use crate::{Error, RagwortString};
+use super::{Error, RagwortString};
 
 /// The longest string that the arena packs into its own words, in bytes. A longer flat string is text outside the arena.
 pub const SHORT_TEXT: usize = text::BUILD * 8;

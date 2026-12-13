@@ -1,6 +1,6 @@
-//! Static types for the high-level embedding API.
+//! Static types for the high-level embedding API. The root of the crate re-exports them, with `Error` as [`HandleError`](crate::HandleError).
 //!
-//! A value of the arena carries the lifetime of a step, so it cannot be kept after the step ends. The types of this crate have no lifetime.
+//! A value of the arena carries the lifetime of a step, so it cannot be kept after the step ends. The types of this module have no lifetime.
 //! They can be stored in Rust data, kept between steps and passed around freely.
 //!
 //! # The types
@@ -11,27 +11,24 @@
 //!
 //! [`RagwortString::text`] reads the text of a string handle, borrowing it where the arena can lend it. See [`TextBuffer`].
 //!
-//! This crate holds data only. It runs no code of a program. Its types are made and read inside a step, with the arena's `Mutation`.
+//! This module holds data only. It runs no code of a program. Its types are made and read inside a step, with the arena's `Mutation`.
 //!
 //! # Example
 //!
 //! ```
-//! use ragwort_static_types::Value;
-//! use ragwort_types::gc::Arena;
-//! use ragwort_types::pair::Pairs;
+//! use ragwort::{FromValue, Limits, ModuleBuilder, Ragwort, SCHEME};
 //!
-//! let mut arena = Arena::new(1 << 20, 0);
-//! // Made in one step, and kept after it.
-//! let kept = arena.mutate(|mc| {
-//!     let pair = Pairs::new(mc).cons(ragwort_types::gc::Value::fixnum(1).unwrap(), ragwort_types::gc::Value::NULL).unwrap();
-//!     Value::from_gc(mc, pair.value(mc)).unwrap()
-//! });
-//! arena.collect();
-//! // Read in a later step.
-//! arena.mutate(|mc| {
-//!     let Value::Pair(pair) = &kept else { panic!("a pair") };
-//!     assert_eq!(pair.get(mc).unwrap().head(mc).as_fixnum(), Some(1));
-//! });
+//! let bundle = Ragwort::build_bundle(&[&SCHEME], 64 << 20).unwrap();
+//! let limits = Limits { heap: 16 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000, depth: Limits::DEPTH };
+//! let ragwort = Ragwort::new(bundle, limits).unwrap();
+//! // Made by one run, and kept after it.
+//! let main = ModuleBuilder::new("main").file("main.rg", "(require scheme) (string-append \"kept \" \"between runs\")");
+//! let (_, kept) = main.run(&ragwort).unwrap();
+//! assert_eq!(kept.type_name(), "string");
+//! // Another run, after which the arena can be collected.
+//! ModuleBuilder::new("other").file("other.rg", "(require scheme) (make-vector 1000 0)").run(&ragwort).unwrap();
+//! // Read after it.
+//! assert_eq!(String::from_value(kept, &ragwort).unwrap(), "kept between runs");
 //! ```
 //!
 //! # Equality

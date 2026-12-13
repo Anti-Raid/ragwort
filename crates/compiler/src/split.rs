@@ -1,4 +1,4 @@
-//! Pass 3a (`L2 -> L2`, in place): splits local multi-clause (`case-lambda`) procedures into
+//! Optional pass (`L2 -> L2`, in place, before `cp0`): splits local multi-clause (`case-lambda`) procedures into
 //! single-clause procedures when every reference is a direct call with a matching arity.
 //!
 //! Each reachable clause gets its own fresh variable, call sites are retargeted to their matching

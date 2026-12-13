@@ -8,7 +8,7 @@ use ragwort_types::syntax::SyntaxSession;
 use ragwort_vm::objects::Module;
 use ragwort_vm::{MIN_SEGMENT, Machine, Outcome};
 
-use crate::{Error, Number, Pair, Table, Value};
+use super::{Error, Number, Pair, Table, Value};
 use ragwort_vm::structs::Structs;
 
 /// Creates an arena whose root 0 holds the symbol table and whose root 1 holds a list of the modules of Scheme's libraries, which have run.
@@ -230,7 +230,7 @@ fn a_weak_handle_gives_its_typed_handle_while_the_object_lives() {
 
 #[test]
 fn a_weak_handle_is_made_of_a_value_without_a_strong_one() {
-    use crate::{Table, Weak};
+    use super::{Table, Weak};
     let mut arena = Arena::new(1 << 20, 1);
     // The pair is kept alive by root 0, not by a handle.
     let (weak, short) = arena.mutate(|mc| {
@@ -239,7 +239,7 @@ fn a_weak_handle_is_made_of_a_value_without_a_strong_one() {
         // A value of another kind gives no weak handle of this kind.
         assert!(Weak::<Table>::of(mc, pair).unwrap().is_none());
         let short = ragwort_types::string::from_str(&Strings::new(mc), "abc").unwrap().value();
-        (Weak::<Pair>::of(mc, pair).unwrap().unwrap(), crate::RagwortString::weak_of(mc, short).unwrap().unwrap())
+        (Weak::<Pair>::of(mc, pair).unwrap().unwrap(), super::RagwortString::weak_of(mc, short).unwrap().unwrap())
     });
     assert_eq!(arena.handles(), 0);
     arena.set_evacuate_all(true);
@@ -293,10 +293,10 @@ fn the_other_kinds_of_a_program_have_handle_types_too() {
         assert_eq!(ragwort_vm::objects::BoxFields::value(boxed.get(mc).unwrap(), mc).as_fixnum(), Some(1));
         // A typed handle is only made of a value of its kind.
         let pair = values[9].to_gc(mc).unwrap();
-        assert!(crate::WeakRef::of(mc, pair).unwrap().is_some());
-        assert!(crate::BoxRef::of(mc, pair).unwrap().is_none());
-        assert!(crate::PromptTag::of(mc, gc::Value::DEFAULT_TAG).unwrap().is_some());
-        assert!(crate::ErrorObject::of(mc, gc::Value::NULL).unwrap().is_none());
+        assert!(super::WeakRef::of(mc, pair).unwrap().is_some());
+        assert!(super::BoxRef::of(mc, pair).unwrap().is_none());
+        assert!(super::PromptTag::of(mc, gc::Value::DEFAULT_TAG).unwrap().is_some());
+        assert!(super::ErrorObject::of(mc, gc::Value::NULL).unwrap().is_none());
     });
     drop(values);
     assert_eq!(arena.handles(), 0);

@@ -55,7 +55,7 @@ dependencies = [
  "ragwort-front",
  "ragwort-modules-core",
  "ragwort-printer-scheme",
- "ragwort-static-types",
+ "ragwort-scheme",
  "ragwort-types",
  "ragwort-vm",
 ]
@@ -217,18 +217,6 @@ dependencies = [
  "ragwort-front",
  "ragwort-printer-scheme",
  "ragwort-reader-scheme",
- "ragwort-types",
- "ragwort-vm",
-]
-
-[[package]]
-name = "ragwort-static-types"
-version = "0.1.0"
-dependencies = [
- "ragwort-compiler",
- "ragwort-front",
- "ragwort-printer-scheme",
- "ragwort-scheme",
  "ragwort-types",
  "ragwort-vm",
 ]

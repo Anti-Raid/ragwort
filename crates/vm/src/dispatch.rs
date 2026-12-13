@@ -1,6 +1,6 @@
 //! Dispatch with one handler per instruction, for the `become` feature (nightly Rust).
 //!
-//! Each instruction kind has its own handler, an instance of [`Table::handle`]. A handler runs its instruction and then tail-calls the
+//! Each instruction kind has its own fast-path handler, an instance of [`Table::quick`], which falls back to [`Table::handle`]. A handler runs its instruction and then tail-calls the
 //! handler of the next one, so every handler ends with its own indirect jump. The program counter and the instruction slice
 //! stay in argument registers between instructions. [`Run::go`] with a `match` loop has one shared jump, and keeps them in
 //! memory.

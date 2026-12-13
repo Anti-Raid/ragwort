@@ -212,7 +212,7 @@ macro_rules! control {
         match $control {
             Control::Next => {}
             Control::Pause => return Err(Exit::Paused),
-            Control::Return => $run.ret()?,
+            Control::Return => $run.return_one()?,
             Control::Out(op) => match op {
                 Op::Call { base, args } => {
                     $run.charge()?;
@@ -556,16 +556,16 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// Returns to the caller designated by the frame's link, or exits the inner loop with
     /// `Exit::Underflow` if returning from the bottom frame.
     #[inline(always)]
-    fn ret(&mut self) -> Result<(), Exit<'gc>> {
+    fn return_one(&mut self) -> Result<(), Exit<'gc>> {
         let link = Link::of(self.cx.frame.get(self.cx.loaded.link())).ok_or(Fault::Malformed)?;
-        self.ret_to(link)
+        self.return_to_link(link)
     }
 
     /// Returns the values in the `count` registers from `src`, which are none or several.
     ///
     /// The frame starts at the register of its caller where the caller put the procedure. So the values are moved to the frame's
     /// first registers, and the caller finds them from that register on: where a `CallReceived` needs the arguments of the next
-    /// call. The accumulator holds the marker, and [`Context::values`] says where the values are. See [`placed`].
+    /// call. The accumulator holds the marker, and [`Context::values`] says where the values are. See [`Context::placed`].
     ///
     /// The values go into a list as before if the caller's frame has no room for them, or if the frame is the bottom one: what
     /// the caller is, and where its frame goes, is then decided outside the loop.
@@ -575,19 +575,19 @@ impl<'s, 'gc> Run<'s, 'gc> {
         let link = Link::of(frame.get(self.cx.loaded.link())).ok_or(Fault::Malformed)?;
         if link.base == 0 || usize::from(link.base) + usize::from(count) > WINDOW {
             self.cx.set_values(src, count, Value::NULL)?;
-            return self.ret_to(link);
+            return self.return_to_link(link);
         }
         // The values move down, so each is read before its register is written.
         for index in 0..count {
             frame.set(index, frame.get(src + index));
         }
         (self.cx.acc, self.cx.values) = (Value::VALUES, Context::place(link.base, count));
-        self.ret_to(link)
+        self.return_to_link(link)
     }
 
     /// Returns to the frame that `link` names. The link was read from the frame's link register.
     #[inline(always)]
-    fn ret_to(&mut self, link: Link) -> Result<(), Exit<'gc>> {
+    fn return_to_link(&mut self, link: Link) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
         let Link { pc, base, marks, .. } = link;
         if base == 0 {
@@ -686,7 +686,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             Reply::Value(value) => {
                 self.cx.acc = value;
                 if tail {
-                    self.ret()
+                    self.return_one()
                 } else {
                     Ok(())
                 }
@@ -783,7 +783,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 Some(value) => {
                     self.cx.acc = value;
                     return if tail {
-                        self.ret()
+                        self.return_one()
                     } else {
                         Ok(())
                     };
@@ -1016,16 +1016,16 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// Records in the hint at `slot` that the running instruction found its key at `found`, the place that the lookup returned. The new place becomes the first place of the hint.
     ///
     /// It replaces a place that is not used yet, or the place remembered for the same shape, which is now out of date. If there is neither, the oldest place is dropped.
-    fn remember(&self, hints: Slots<'gc>, slot: usize, found: Place<'gc>) {
+    fn cache_place(&self, hints: Slots<'gc>, slot: usize, found: Place<'gc>) {
         let mc = self.cx.mc;
         let shape = found.shape.map_or(Value::FALSE, |shape| shape.value(mc));
         let position = Value::fixnum(found.position as i64).unwrap_or(Value::FALSE);
-        self.note(hints, slot, shape, position);
+        self.cache_hint_entry(hints, slot, shape, position);
     }
 
-    /// Makes `shape` and `position` the first place of the hint at `slot`, as [`Run::remember`] describes. `position` is a position, or
-    /// [`absent`] for a shape that does not have the key.
-    fn note(&self, hints: Slots<'gc>, slot: usize, shape: Value<'gc>, position: Value<'gc>) {
+    /// Makes `shape` and `position` the first place of the hint at `slot`, as [`Run::cache_place`] describes. `position` is a position, or
+    /// [`Hints::absent`] for a shape that does not have the key.
+    fn cache_hint_entry(&self, hints: Slots<'gc>, slot: usize, shape: Value<'gc>, position: Value<'gc>) {
         let mc = self.cx.mc;
         // Nothing is written if the first place already holds this shape and position.
         if hints.get(slot) == shape && hints.get(slot + 1) == position {
@@ -1093,7 +1093,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             Some((found, value)) => {
                 // A place that already has this position for the table's shape is left as it is. Every place of a hint came from a lookup, so a place that is left costs at most a search later.
                 if known != Some(found.position) {
-                    self.remember(hints, slot, found);
+                    self.cache_place(hints, slot, found);
                 }
                 value
             }
@@ -1138,7 +1138,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else {
             match table.find(mc, key)? {
                 Some((found, _)) => {
-                    self.remember(hints, slot, found);
+                    self.cache_place(hints, slot, found);
                     true
                 }
                 None => {
@@ -1147,7 +1147,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
                     if let Some(shape) = table.shape(mc)
                         && shape.position(mc, key)?.is_none()
                     {
-                        self.note(hints, slot, shape.value(mc), Hints::absent());
+                        self.cache_hint_entry(hints, slot, shape.value(mc), Hints::absent());
                     }
                     false
                 }
@@ -1193,7 +1193,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         self.charge_rebuild(table)?;
         // The key of a hinted write is a constant, so it is a field name even if it is not a symbol. A table with a shape that lacks the key moves to the shape with the key added, and the hint then remembers that shape. An external table returns no position.
         if let Some(found) = table.set_field(mc, key, value)? {
-            self.remember(hints, slot, found);
+            self.cache_place(hints, slot, found);
         }
         if mc.step_due() {
             self.cx.fuel.pause();
@@ -1299,7 +1299,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
         if field >= instance.items(mc).len() {
             return Err(Fault::Malformed);
         }
-        self.note(hints, slot, shape, Value::fixnum(field as i64).ok_or(Fault::OutOfRange)?);
+        self.cache_hint_entry(hints, slot, shape, Value::fixnum(field as i64).ok_or(Fault::OutOfRange)?);
         Ok((instance, field))
     }
 

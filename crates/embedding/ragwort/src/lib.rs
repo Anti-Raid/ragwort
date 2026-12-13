@@ -60,6 +60,7 @@ mod conversion_impls;
 mod error;
 mod module;
 mod ragwort;
+pub mod static_types;
 
 #[cfg(test)]
 #[path = "tests/ragwort.rs"]
@@ -72,10 +73,10 @@ pub use ragwort::{Limits, Ragwort};
 pub use ragwort_front::bundle::Bundle;
 pub use ragwort_modules_core::bundle::{BundleError, ModuleFile, PrebuiltModule, SCHEME};
 pub use ragwort_vm::{CancelToken, Expected, Fault, Groups, IntrinsicTable, PrinterDef};
-/// The values and handles of [`ragwort_static_types`]. Its `Error` is [`HandleError`] here.
-pub use ragwort_static_types::*;
+/// The values and handles of [`static_types`]. Its `Error` is [`HandleError`] here.
+pub use static_types::*;
 /// The error of a handle: no room in the arena, or an object of another arena.
-pub use ragwort_static_types::Error as HandleError;
+pub use static_types::Error as HandleError;
 
 pub mod gc {
     pub use ragwort_types::gc::{Gc, Mutation, Value};

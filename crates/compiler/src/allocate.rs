@@ -1,4 +1,4 @@
-//! Pass 9: register allocation for an [`L6`](crate::l6) function.
+//! Pass 9 (`L6 -> Places`): register allocation for an [`L6`](crate::l6) function.
 //!
 //! Gives every value that is read a frame register or a spill slot. The result is a [`Places`], which
 //! [`emit`](crate::emit) reads. The function itself is not changed.

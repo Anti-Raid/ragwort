@@ -410,7 +410,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let wrapper = !guarded && self.passes.contains(Cp0Passes::WRAPPERS) && !self.always_abort && inline.is_wrapper();
         // Without trials, only a wrapper's shortcut applies, and it takes no budget.
         if !self.passes.contains(Cp0Passes::INLINE) {
-            if wrapper && let Some(made) = self.direct(inline, &operands) {
+            if wrapper && let Some(made) = self.inline_wrapper(inline, &operands) {
                 return self.vals.push(made);
             }
             return self.residual(function, operands, site, then);
@@ -419,14 +419,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return self.residual(function, operands, site, then);
         }
         self.budget -= 1;
-        if wrapper && let Some(made) = self.direct(inline, &operands) {
+        if wrapper && let Some(made) = self.inline_wrapper(inline, &operands) {
             return self.vals.push(made);
         }
         self.start_trial(who, function, operands.clone(), site);
         let own = matches!(source, Source::Own(_));
         let Some(clause) = self.expand(inline, &operands, origin, procedure, name, own, site) else { return self.abort(then) };
         if guarded && let Some(procedure) = procedure {
-            self.guarded(clause, function, procedure, operands, then);
+            self.inline_guarded(clause, function, procedure, operands, then);
         } else {
             let binds = self.bind_operands(clause, operands);
             self.open_let(binds, clause.body, then);
@@ -438,7 +438,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// the parameters. Returns `None` where a trial binds an operand to a variable: for a lazy operand, a lambda, an item of the rest
     /// list that is not a constant or a variable, or one that would run out of order, twice, or not at all. The bound variable matters:
     /// a lambda bound to one is a known local procedure, and a jump out of a `call/cc` can't leave an operand list.
-    fn direct(&mut self, inline: &Inline, operands: &[Arg<'s, 'd>]) -> Option<Id<'d>> {
+    fn inline_wrapper(&mut self, inline: &Inline, operands: &[Arg<'s, 'd>]) -> Option<Id<'d>> {
         let clause = *inline.clause(operands.len())?;
         let params = &inline.vars[clause.params.indices()];
         if operands.len() < params.len() || operands.len() > params.len() + MAX_REST_INLINE {
@@ -550,24 +550,24 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let operands: Vec<Arg<'s, 'd>> = args.into_iter().map(Arg::Done).collect();
         self.at(site);
         let found = self.local_funs.get(&var).copied().and_then(|fun| Some((fun, self.out.chosen(fun, count)?)));
-        let Some((fun, index)) = found else { return self.plain(function, operands, site, then) };
+        let Some((fun, index)) = found else { return self.emit_plain_call(function, operands, site, then) };
         let who = Who::Lambda(self.out[fun].id);
         if self.budget == 0 || self.trials.iter().any(|trial| trial.who == who) {
-            return self.plain(function, operands, site, then);
+            return self.emit_plain_call(function, operands, site, then);
         }
         self.budget -= 1;
         self.start_trial(who, function, operands.clone(), site);
         let clause = self.copy_clause(fun, index);
         self.inlined_src(self.out[fun].id, clause.body, site);
         self.prune(clause, &operands);
-        self.count_more(clause.body);
+        self.count_inlined_uses(clause.body);
         let binds = self.bind_operands(clause, operands);
         self.open_let(binds, clause.body, then);
         then.push(Task::TrialEnd);
     }
 
     /// Builds the call of `function` with the built `operands` as a call that is not integrated.
-    fn plain(&mut self, function: Id<'d>, operands: Vec<Arg<'s, 'd>>, site: u32, then: &mut Vec<Task<'s, 'd, 'gc>>) {
+    fn emit_plain_call(&mut self, function: Id<'d>, operands: Vec<Arg<'s, 'd>>, site: u32, then: &mut Vec<Task<'s, 'd, 'gc>>) {
         self.vals.push(function);
         let count = operands.len();
         for operand in operands {
@@ -603,7 +603,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let clause = copy.expand(inline, operands.len(), origin, procedure, placer.as_mut(), site).ok()??;
         self.at(site);
         self.prune(clause, operands);
-        self.count_more(clause.body);
+        self.count_inlined_uses(clause.body);
         Some(clause)
     }
 
@@ -724,7 +724,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// ```text
     /// (f a)   =>   (let ((g f) (x a)) (if (eq? g 'procedure) body[x] (g x)))
     /// ```
-    fn guarded(&mut self, clause: Clause<'s>, function: Id<'d>, procedure: Value<'gc>, operands: Vec<Arg<'s, 'd>>, then: &mut Vec<Task<'s, 'd, 'gc>>) {
+    fn inline_guarded(&mut self, clause: Clause<'s>, function: Id<'d>, procedure: Value<'gc>, operands: Vec<Arg<'s, 'd>>, then: &mut Vec<Task<'s, 'd, 'gc>>) {
         let callee = self.supply.fresh_var();
         let mut binds = vec![BindIn::Val(callee, Init::Done(function))];
         let mut held = Vec::with_capacity(operands.len());
@@ -769,10 +769,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let call = src.add(Node::App(reference, refs));
         let guard = src.add(Node::If(test, expansion, call));
         // The expansion is counted already.
-        self.count_more(test);
-        self.count_more(call);
+        self.count_inlined_uses(test);
+        self.count_inlined_uses(call);
         for value in values {
-            self.count_more(value);
+            self.count_inlined_uses(value);
         }
         self.open_let(binds, guard, then);
     }
@@ -791,7 +791,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     /// Adds the uses of the variables in the code at `root` in `src` to the counts.
-    fn count_more(&mut self, root: Id<'s>) {
+    fn count_inlined_uses(&mut self, root: Id<'s>) {
         let mut counts = std::mem::take(&mut self.counts);
         counts.count(self.src, root, &mut self.kept_calls);
         for (var, stats) in counts.uses.drain() {
@@ -814,7 +814,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     fn start_trial(&mut self, who: Who, function: Id<'d>, args: Vec<Arg<'s, 'd>>, site: u32) {
         if self.trials.is_empty() {
-            self.log(true);
+            self.set_logging(true);
         }
         let in_operand = self.trials.last().is_some_and(|trial| trial.open_operands > 0);
         let trial = Trial {
@@ -859,7 +859,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     outer.effort += trial.effort;
                 }
             }
-            None => self.log(false),
+            None => self.set_logging(false),
         }
     }
 
@@ -918,19 +918,19 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     outer.effort += trial.effort;
                 }
             }
-            None => self.log(false),
+            None => self.set_logging(false),
         }
         self.at(trial.site);
         // A local procedure's call is built as is: building it with `Call` would integrate it again.
         if matches!(trial.who, Who::Lambda(_)) {
-            self.plain(trial.function, trial.args, trial.site, then);
+            self.emit_plain_call(trial.function, trial.args, trial.site, then);
         } else {
             self.residual(trial.function, trial.args, trial.site, then);
         }
     }
 
     /// Starts or stops logging the changes to cp0's maps. Stopping drops the logs.
-    fn log(&mut self, on: bool) {
+    fn set_logging(&mut self, on: bool) {
         self.uses.log(on);
         self.used.log(on);
         self.assigned.log(on);

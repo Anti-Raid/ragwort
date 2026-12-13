@@ -1,4 +1,4 @@
-//! Pass 4: Assignment conversion, performed in two phases surrounding [`contify`](crate::contify).
+//! Pass 4 (`L2 -> L3`): Assignment conversion, performed in two phases surrounding [`contify`](crate::contify).
 //!
 //! [`lower`] (`L2 -> L3`) preserves `Set` expressions as [`l3::Node::Set`] so that contification
 //! can analyze loop structure accurately. Afterwards, [`convert`] wraps assigned variables in heap

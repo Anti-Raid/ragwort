@@ -1,4 +1,4 @@
-//! Loop-invariant code motion (`L5 -> L5`): moves code that gives the same value in every round of a loop to before the loop.
+//! Optional pass (`L5 -> L5`, after `merge`): loop-invariant code motion, moving code that gives the same value in every round of a loop to before the loop.
 //!
 //! A loop is found from a block that jumps back to a block that dominates it, the loop's header. The loop is the header and every block
 //! that reaches that jump without passing the header. Code moves to the end of the block before the loop: the one block outside the
