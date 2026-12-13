@@ -256,3 +256,39 @@ fn guarded_engine_rejects_unguarded_slice() {
     let err = ArenaStore::<TestHost>::new(&engine, &arena).err().expect("must reject plain slice");
     assert!(matches!(err, Error::GuardedRegionRequired));
 }
+
+#[test]
+fn start_function_calls_host_when_instantiated_inside_enter() {
+    let arena: Vec<Cell<u64>> = vec![Cell::new(0); PAGE_WORDS];
+    let engine = ArenaEngine::default_engine().expect("engine");
+    let module = wasmtime::Module::new(
+        engine.engine(),
+        r#"
+        (module
+          (import "env" "memory" (memory 1))
+          (import "env" "bump" (func $bump (param i32) (result i64)))
+          (func $start (drop (call $bump (i32.const 3))))
+          (start $start))
+        "#,
+    )
+    .expect("module");
+    let mut linker = engine.linker::<TestHost>();
+    linker
+        .func_wrap("env", "bump", |_call: HostCall<'_, '_, TestHost>, ctx: &mut TestCtx<'_>, idx: i32| {
+            ctx.calls += 1;
+            let slot = &ctx.words[idx as usize];
+            slot.set(slot.get() + 1);
+            Ok(slot.get() as i64)
+        })
+        .expect("wrap");
+
+    let mut store = ArenaStore::<TestHost>::new(&engine, &arena).expect("store");
+    linker.define_memory(&store, "env", "memory").expect("define memory");
+    assert!(linker.instantiate(&mut store, &module).is_err(), "no context outside enter");
+    assert_eq!(arena[3].get(), 0);
+
+    let mut ctx = TestCtx { words: &arena, calls: 0 };
+    store.enter(&mut ctx, |cx| linker.instantiate(cx, &module)).expect("instantiate inside enter");
+    assert_eq!(ctx.calls, 1);
+    assert_eq!(arena[3].get(), 1);
+}

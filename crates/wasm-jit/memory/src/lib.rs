@@ -224,8 +224,12 @@ impl<H: Host> ArenaLinker<H> {
 
     /// Instantiates `module` against `store`, linking all registered host functions and the arena
     /// memory.
-    pub fn instantiate(&self, store: &mut ArenaStore<'_, H>, module: &wasmtime::Module) -> Result<wasmtime::Instance, Error> {
-        Ok(self.linker.instantiate(&mut store.store, module)?)
+    ///
+    /// Pass the context given by [`ArenaStore::enter`] so a start function can call host functions.
+    /// Passing the `ArenaStore` itself works too, but host calls made during instantiation then fail.
+    /// Only an `ArenaStore` holds `StoreData<H>`, so every store accepted here is backed by an arena.
+    pub fn instantiate(&self, store: impl AsContextMut<Data = StoreData<H>>, module: &wasmtime::Module) -> Result<wasmtime::Instance, Error> {
+        Ok(self.linker.instantiate(store, module)?)
     }
 }
 
