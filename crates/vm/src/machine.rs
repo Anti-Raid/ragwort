@@ -2,26 +2,19 @@
 //!
 //! [`Machine`] owns a root task, segmented stack, fuel budget, and intrinsic dispatch table, driving
 //! the inner bytecode loop ([`run`](crate::run)) and handling stack overflows, requests, host calls,
-//! exceptions, and coroutine switches through [`Outer`].
+//! exceptions, and coroutine switches through [`Outer`](crate::outer::Outer).
 
-use ragwort_types::gc::raw::Raw;
-use ragwort_types::gc::{Gc, Mutation, Root, Segment, Slots, Stack, Value, WINDOW};
-use ragwort_types::pair::{Pair, Pairs};
+use ragwort_types::gc::{Gc, Mutation, Root, Segment, Stack, Value, WINDOW};
+use ragwort_types::pair::Pairs;
 
-use crate::requests::Execute;
-use crate::passed::{Passed, Taken};
-use crate::frame::{ARGS, CLOSURE, Link, Linkage, MAX_ARGS};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, Continuation, KeywordProcedure, Native, NativeFields, Task, TaskFields};
-use crate::run::{self, Bind, Exit, HostThen, Refused, Regs};
-use crate::segments::{Chains, Resume, Segments};
+use crate::objects::{Task, TaskFields};
+use crate::run::{self, Regs};
+use crate::outer::{Blame, Calls, Outer, Setup};
 use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
-use crate::report::{self, Failure, Origin, Reports};
 use crate::cancel::CancelToken;
 use crate::intrinsics::{Groups, OpFns};
-use crate::{Fault, Fuel, GuardRange, HostArgs, Reply, Request, coroutine};
-use crate::keyword::KeywordCalls;
+use crate::{Fault, Fuel, HostArgs, Reply, coroutine};
 use crate::coroutine::Coroutine;
-use crate::prompts::Delimited;
 
 #[cfg(test)]
 #[path = "tests/machine.rs"]
@@ -42,6 +35,50 @@ enum Waiting {
     Unwind,
     /// The host answered a host call. See [`Machine::answer`].
     Answer,
+}
+
+/// How the last run of a machine ended, and so what the host may do next.
+#[derive(Clone, Copy)]
+enum Ended {
+    /// The machine can go on with [`Machine::run`]: it has not run yet, or its last run paused. A fault or yield that leaves the
+    /// first task alive also ends here.
+    Open,
+    /// A host call waits for [`Machine::answer`]. See [`Machine::pending_call`].
+    HostCall(Called),
+    /// Nothing is left to run. `reusable` is `true` if the next host entry can reuse the root task: after a coroutine that the host
+    /// entered returned.
+    Finished { reusable: bool },
+    /// A coroutine that the host entered yielded to it. Nothing is left to run, and the next host entry reuses the root task.
+    ///
+    /// `host` is `true` for a host function's yield. See [`Machine::host_yielded`]. `in_place` is `true` while the stack is still
+    /// on the segment of the task that made the call. See [`Machine::settle_waiting`].
+    Yielded { host: bool, in_place: bool },
+    /// The run stopped with this fault, [`Fault::OutOfFuel`] or [`Fault::Cancelled`]. Its tasks are left for [`Machine::unwind`].
+    Stuck(Fault),
+}
+
+impl Ended {
+    /// Returns whether nothing is left to run, so the host may start or enter another run.
+    fn is_finished(self) -> bool {
+        !matches!(self, Ended::Open | Ended::HostCall(_))
+    }
+
+    /// Returns whether the next host entry can reuse the root task.
+    fn is_reusable(self) -> bool {
+        matches!(self, Ended::Finished { reusable: true } | Ended::Yielded { .. })
+    }
+}
+
+/// What the outer loop reports about how a run ended, besides its [`Outcome`]. [`Machine::run_slice`] turns it into an [`Ended`].
+///
+/// The outer loop could return these in its result instead. An enum that carries [`Called`] there cost 1% on a round trip through
+/// a coroutine that the host entered, and one without it still cost 0.5%.
+#[derive(Clone, Copy)]
+struct Ending {
+    /// The host call that ended the run. See [`Outer::called`].
+    called: Option<Called>,
+    /// Whether a host function's yield ended the run. See [`Outer::waited`].
+    waited: bool,
 }
 
 /// A host call that waits for the host's answer. See [`Machine::pending_call`].
@@ -72,7 +109,7 @@ pub struct PendingCall<'s, 'gc> {
 
 /// Host coroutine entry mode; arguments are passed via the root task's `values` field.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Entry {
+pub(crate) enum Entry {
     /// Resume the coroutine with the value list.
     Resume,
     /// Raise the value (stored directly in `values`) at the coroutine's yield point.
@@ -97,7 +134,8 @@ pub struct Machine {
     pc: usize,
     segment: usize,
     fuel: u64,
-    finished: bool,
+    /// How the last run ended.
+    ended: Ended,
     waiting: Waiting,
     /// Max suspended coroutines retaining their stack segments. See [`Machine::set_idle_coroutines`].
     idle: usize,
@@ -106,25 +144,14 @@ pub struct Machine {
     held: bool,
     /// `true` when running a host-entered coroutine (the root task has no frames). See [`Machine::resume_coroutine`].
     hosted: bool,
-    /// `true` if the root task can be reused for the next host coroutine entry (after yield or normal return).
-    reusable: bool,
-    /// `true` after a host function's yield in a coroutine that the host entered, while the stack is still on the segment of the
-    /// task that made the call. See [`Machine::settle_waiting`].
-    in_place: bool,
-    /// `true` if the last run ended with a host function's yield. See [`Machine::host_yielded`].
-    host_yielded: bool,
     /// Max fuel spent per `run` call. See [`Machine::set_slice`].
     slice: u64,
     /// Optional cancellation token. See [`Machine::set_cancel_token`].
     cancel: Option<CancelToken>,
-    /// Fault that stopped the last run if tasks remain eligible for [`Machine::unwind`].
-    stuck: Option<Fault>,
     /// Fault being reported once [`Machine::unwind`] finishes closing tasks.
     abandoning: Option<Fault>,
     /// Whether ending tasks from the host charges fuel for walking their winders. See [`Machine::set_charge_cleanup`].
     charge_cleanup: bool,
-    /// The host call that waits for [`Machine::answer`].
-    pending: Option<Called>,
     groups: Groups,
     /// Intrinsic dispatch table indexed by [`crate::IntrinsicRef::index`].
     intrinsics: Box<[OpFns]>,
@@ -150,7 +177,7 @@ impl Machine {
         let intrinsics = groups.calls();
         let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &intrinsics };
         Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups, hosted: false, abandoning: None, charge_cleanup: false }, calls).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: false, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, charge_cleanup: false, pending: None, groups, intrinsics };
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Open, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false, groups, intrinsics };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
@@ -163,7 +190,7 @@ impl Machine {
         let task = Coroutine::root(mc)?;
         Coroutine(task).set_state(mc, coroutine::DEAD);
         let intrinsics = groups.calls();
-        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, finished: true, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, reusable: false, in_place: false, host_yielded: false, slice: SLICE, cancel: None, stuck: None, abandoning: None, charge_cleanup: false, pending: None, groups, intrinsics })
+        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Finished { reusable: false }, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false, groups, intrinsics })
     }
 
     /// Restarts a completed machine with a new procedure call and arguments, reusing the existing stack
@@ -171,7 +198,7 @@ impl Machine {
     /// runs. Preserves remaining fuel. Returns `Err(Fault::NotPending)` if the previous task has not
     /// finished.
     pub fn restart<'gc>(&mut self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<(), Fault> {
-        if !self.finished {
+        if !self.ended.is_finished() {
             return Err(Fault::NotPending);
         }
         self.settle_waiting(mc)?;
@@ -182,8 +209,8 @@ impl Machine {
         let setup = self.setup();
         let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &self.intrinsics };
         Outer::new(mc, &mut self.stack, task, task, &mut regs, setup, calls).begin(procedure, args)?;
-        (self.task, self.finished, self.waiting, self.held) = (Root::new(mc, task)?, false, Waiting::No, false);
-        (self.hosted, self.reusable, self.stuck) = (false, false, None);
+        (self.task, self.ended, self.waiting, self.held) = (Root::new(mc, task)?, Ended::Open, Waiting::No, false);
+        self.hosted = false;
         self.save(mc, task, &regs);
         Ok(())
     }
@@ -277,7 +304,7 @@ impl Machine {
     /// Such a run ends with [`Outcome::Yielded`], as a run does whose coroutine yielded by itself with `co/yield`. This tells the
     /// two apart: only a host function's yield waits for the host's answer.
     pub fn host_yielded(&self) -> bool {
-        self.host_yielded
+        matches!(self.ended, Ended::Yielded { host: true, .. })
     }
 
     /// Returns the host call that the last run ended with, while it waits for [`Machine::answer`]. See [`Outcome::HostCall`].
@@ -285,7 +312,7 @@ impl Machine {
     /// The arguments stay in the stack segment of the task that made the call, which roots them. So a later step reads the same
     /// values, also after a collection.
     pub fn pending_call<'s, 'gc: 's>(&'s self, mc: &Mutation<'gc>) -> Option<PendingCall<'s, 'gc>> {
-        let call = self.pending?;
+        let Ended::HostCall(call) = self.ended else { return None };
         let frame = self.stack.frame(mc, call.fp)?;
         Some(PendingCall { index: call.index, args: HostArgs::registers(frame, call.base, call.len) })
     }
@@ -298,11 +325,11 @@ impl Machine {
     /// Fails with [`Fault::NotPending`] if no call waits. [`Reply::HostCall`] fails with [`Fault::WrongType`], and the call goes
     /// on waiting.
     pub fn answer<'gc>(&mut self, mc: &Mutation<'gc>, reply: Reply<'gc>) -> Result<Outcome<'gc>, Fault> {
-        let Some(call) = self.pending else { return Err(Fault::NotPending) };
+        let Ended::HostCall(call) = self.ended else { return Err(Fault::NotPending) };
         if let Reply::HostCall = reply {
             return Err(Fault::WrongType);
         }
-        (self.pending, self.waiting, self.held) = (None, Waiting::Answer, false);
+        (self.ended, self.waiting, self.held) = (Ended::Open, Waiting::Answer, false);
         self.run_slice(mc, Some((call, reply)))
     }
 
@@ -323,9 +350,7 @@ impl Machine {
     /// Returns the task that made the call that waits, if the chain of `co` waits for the host in place: `co` is the coroutine
     /// that the host entered last, and the stack has not left since. See [`Machine::settle_waiting`].
     fn waiting_in_place<'gc>(&self, mc: &Mutation<'gc>, co: Value<'gc>) -> Option<Gc<'gc, Task>> {
-        if !self.in_place {
-            return None;
-        }
+        let Ended::Yielded { in_place: true, .. } = self.ended else { return None };
         let root = self.task.get(mc).expect("a machine runs in its own arena");
         if root.resumed(mc) != co {
             return None;
@@ -336,8 +361,7 @@ impl Machine {
     /// Goes on with the task that waits in place. Its accumulator holds what the host answered with: the values of the call for
     /// [`Waiting::Yield`], and the value to raise at the call for [`Waiting::Raise`].
     fn go_on_in_place<'gc>(&mut self, mc: &Mutation<'gc>, answered: Waiting) -> Result<Outcome<'gc>, Fault> {
-        (self.finished, self.waiting, self.held, self.in_place) = (false, answered, false, false);
-        (self.reusable, self.stuck) = (false, None);
+        (self.ended, self.waiting, self.held) = (Ended::Open, answered, false);
         self.run(mc)
     }
 
@@ -349,9 +373,8 @@ impl Machine {
     ///
     /// While a coroutine waits in place, its frames are roots of the collector, and no other machine can enter it.
     fn settle_waiting<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<(), Fault> {
-        if !std::mem::take(&mut self.in_place) {
-            return Ok(());
-        }
+        let Ended::Yielded { host, in_place: true } = self.ended else { return Ok(()) };
+        self.ended = Ended::Yielded { host, in_place: false };
         let root = self.task.get(mc).expect("a machine runs in its own arena");
         let Some(head) = Coroutine::task_of(mc, root.resumed(mc)) else { return Ok(()) };
         let (from, _) = Coroutine(head).innermost(mc);
@@ -379,7 +402,7 @@ impl Machine {
 
     /// Checks that the host can enter `co` now. See [`Machine::resume_coroutine`].
     fn pending<'gc>(&self, mc: &Mutation<'gc>, co: Value<'gc>, entry: Entry) -> Result<(), Fault> {
-        if !self.finished {
+        if !self.ended.is_finished() {
             return Err(Fault::NotPending);
         }
         let task = Coroutine::task_of(mc, co).ok_or(Fault::WrongType)?;
@@ -401,7 +424,7 @@ impl Machine {
     /// Starts a run that enters `co` from a root task with no frames. `with` is what the entry needs: see [`Entry`].
     fn enter<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, with: Value<'gc>, entry: Entry) -> Result<Outcome<'gc>, Fault> {
         let last = self.task.get(mc).expect("a machine runs in its own arena");
-        let root = if self.reusable {
+        let root = if self.ended.is_reusable() {
             last
         } else {
             let root = Coroutine::root(mc)?;
@@ -414,8 +437,8 @@ impl Machine {
         root.set_acc(mc, co);
         root.set_values(mc, with);
         (self.fp, self.pc) = (0, 0);
-        (self.finished, self.waiting, self.held) = (false, Waiting::Enter(entry), false);
-        (self.hosted, self.reusable, self.stuck) = (true, false, None);
+        (self.ended, self.waiting, self.held) = (Ended::Open, Waiting::Enter(entry), false);
+        self.hosted = true;
         self.run(mc)
     }
 
@@ -429,9 +452,9 @@ impl Machine {
     /// (unless an exit thunk escapes via continuation). Continue [`Outcome::Paused`] with
     /// [`Machine::run`], or call `unwind` again if `fuel` runs out mid-cleanup.
     pub fn unwind<'gc>(&mut self, mc: &Mutation<'gc>, fuel: u64) -> Result<Outcome<'gc>, Fault> {
-        let Some(fault) = self.stuck.take() else { return Err(Fault::NotPending) };
+        let Ended::Stuck(fault) = self.ended else { return Err(Fault::NotPending) };
         self.fuel = fuel;
-        (self.finished, self.waiting, self.held, self.abandoning) = (false, Waiting::Unwind, false, Some(fault));
+        (self.ended, self.waiting, self.held, self.abandoning) = (Ended::Open, Waiting::Unwind, false, Some(fault));
         self.run(mc)
     }
 
@@ -490,8 +513,7 @@ impl Machine {
 
     /// Marks the machine cancelled while preserving active tasks for [`Machine::unwind`].
     fn cancelled<'gc>(&mut self, mc: &Mutation<'gc>) -> Fault {
-        (self.finished, self.waiting, self.held, self.pending) = (true, Waiting::No, false, None);
-        (self.reusable, self.stuck) = (false, Some(Fault::Cancelled));
+        (self.ended, self.waiting, self.held) = (Ended::Stuck(Fault::Cancelled), Waiting::No, false);
         Coroutine(self.task.get(mc).expect("a machine runs in its own arena")).set_state(mc, coroutine::FAILED);
         Fault::Cancelled
     }
@@ -506,7 +528,7 @@ impl Machine {
     ///
     /// Fails with [`Fault::NotPending`] while a host call waits for [`Machine::answer`].
     pub fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
-        if self.pending.is_some() {
+        if let Ended::HostCall(_) = self.ended {
             return Err(Fault::NotPending);
         }
         self.run_slice(mc, None)
@@ -514,7 +536,7 @@ impl Machine {
 
     /// Runs one fuel slice as [`Machine::run`] describes. `answer` is the host call that [`Machine::answer`] answers, with its reply.
     fn run_slice<'gc>(&mut self, mc: &Mutation<'gc>, answer: Option<(Called, Reply<'gc>)>) -> Result<Outcome<'gc>, Fault> {
-        if self.finished {
+        if self.ended.is_finished() {
             return Err(Fault::Finished);
         }
         // The cleanup of a machine that was cancelled runs although the flag is still set.
@@ -529,7 +551,7 @@ impl Machine {
                 return Ok(Outcome::Paused);
             }
         }
-        self.host_yielded = false;
+        let mut ending = Ending { called: None, waited: false };
         let mut task = Coroutine(self.task.get(mc).expect("a machine runs in its own arena")).current(mc);
         let mut regs = Regs { fp: self.fp, pc: self.pc, acc: task.acc(mc), values: task.values(mc), code: None };
         // The run ends when it has spent a slice. The inner loop pauses when `run` is spent.
@@ -548,7 +570,7 @@ impl Machine {
                 // String and number operations count their work against this allowance, so one of them stops when the fuel
                 // cannot pay for it. The run pays below: one unit of fuel for `PER_FUEL` units of work, as for copied text.
                 let outer = mc.begin_work(fuel.left().saturating_mul(crate::equal::PER_FUEL));
-                let outcome = self.drive(mc, &mut task, &mut regs, &mut fuel, answer);
+                let outcome = self.drive(mc, &mut task, &mut regs, &mut fuel, answer, &mut ending);
                 let worked = mc.end_work(outer).div_ceil(crate::equal::PER_FUEL);
                 if fuel.spend(worked).is_err() {
                     fuel = Fuel { run: 0, rest: 0 };
@@ -560,38 +582,45 @@ impl Machine {
             }
         };
         self.fuel = fuel.left();
-        let ended = matches!(outcome, Ok(Outcome::Done(_) | Outcome::Raised(_)) | Err(Fault::OutOfFuel));
-        // A coroutine that the host entered has yielded to it. The root task has nothing to run, so the machine is finished.
-        let handed_back = self.hosted && matches!(outcome, Ok(Outcome::Yielded(_)));
-        // A fault of a run that the host entered leaves tasks that never end. The machine starts the next one from a new root task.
-        self.finished = ended || handed_back || (self.hosted && outcome.is_err());
-        self.reusable = self.hosted && matches!(outcome, Ok(Outcome::Yielded(_) | Outcome::Done(_)));
-        self.stuck = match outcome {
-            Err(Fault::OutOfFuel) => Some(Fault::OutOfFuel),
-            _ => None,
+        let root = self.task.get(mc).expect("a machine runs in its own arena");
+        let task_ended = matches!(outcome, Ok(Outcome::Done(_) | Outcome::Raised(_)) | Err(Fault::OutOfFuel));
+        self.ended = match &outcome {
+            Ok(Outcome::Paused) => Ended::Open,
+            Ok(Outcome::HostCall) => match ending.called {
+                Some(call) => Ended::HostCall(call),
+                None => Ended::Open,
+            },
+            Ok(Outcome::Done(_)) => Ended::Finished { reusable: self.hosted },
+            Ok(Outcome::Raised(_)) => Ended::Finished { reusable: false },
+            // A coroutine that the host entered has yielded to it. The root task has nothing to run, so the machine is finished.
+            // After a host function's yield the stack is still on the segment of the task that made the call. See `Machine::settle_waiting`.
+            Ok(Outcome::Yielded(_)) if self.hosted => Ended::Yielded { host: ending.waited, in_place: task != root },
+            Ok(Outcome::Yielded(_)) => Ended::Open,
+            Err(Fault::OutOfFuel) => Ended::Stuck(Fault::OutOfFuel),
+            // A fault of a run that the host entered leaves tasks that never end. The machine starts the next one from a new root task.
+            Err(_) if self.hosted => Ended::Finished { reusable: false },
+            Err(_) => Ended::Open,
         };
-        if self.finished {
+        if self.ended.is_finished() {
             self.abandoning = None;
         }
         self.waiting = Waiting::No;
-        if ended {
+        if task_ended {
             let state = if matches!(outcome, Ok(Outcome::Done(_))) {
                 coroutine::DEAD
             } else {
                 coroutine::FAILED
             };
-            Coroutine(self.task.get(mc).expect("a machine runs in its own arena")).set_state(mc, state);
+            Coroutine(root).set_state(mc, state);
         }
-        // After a host function's yield the stack is still on the segment of the task that made the call. See `Machine::settle_waiting`.
-        self.in_place = handed_back && task != self.task.get(mc).expect("a machine runs in its own arena");
         self.save(mc, task, &regs);
         // The arguments of a host call that waits stay live: the window of their frame stays on the stack.
-        if let Some(call) = self.pending {
+        if let Ended::HostCall(call) = self.ended {
             let end = (call.fp + WINDOW).min(self.stack.segment(mc).len(mc));
             self.stack.set_top(self.stack.top().max(end));
         }
         // The root task of a coroutine that the host entered has no frames. Nothing on its stack is live once the coroutine handed control back.
-        if self.reusable && !self.in_place {
+        if matches!(self.ended, Ended::Finished { reusable: true } | Ended::Yielded { in_place: false, .. }) {
             self.stack.set_top(self.stack.base());
         }
         outcome
@@ -618,7 +647,7 @@ impl Machine {
     /// Drives the outer VM loop, dispatching inner loop execution and handling exit conditions (stack
     /// adjustments, requests, host calls, and coroutine context switches) until the task pauses or
     /// terminates.
-    fn drive<'gc>(&mut self, mc: &Mutation<'gc>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, answer: Option<(Called, Reply<'gc>)>) -> Result<Outcome<'gc>, Fault> {
+    fn drive<'gc>(&mut self, mc: &Mutation<'gc>, task: &mut Gc<'gc, Task>, regs: &mut Regs<'gc>, fuel: &mut Fuel, answer: Option<(Called, Reply<'gc>)>, ending: &mut Ending) -> Result<Outcome<'gc>, Fault> {
         let root = self.task.get(mc).expect("a machine runs in its own arena");
         let setup = self.setup();
         let waiting = std::mem::replace(&mut self.waiting, Waiting::No);
@@ -637,8 +666,7 @@ impl Machine {
             };
             // A fault here is raised in the task, as a fault of an exit is. A record on the task's chain can fail when the answer returns to it.
             let step = outer.raised(step, Blame::Nothing);
-            self.host_yielded = outer.waited;
-            self.pending = outer.called;
+            *ending = Ending { called: outer.called, waited: outer.waited };
             *task = outer.task();
             if let Some(outcome) = step? {
                 return Ok(outcome);
@@ -653,8 +681,7 @@ impl Machine {
             let exit = run::Run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &recent);
             let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });
             let step = outer.exit(exit);
-            self.host_yielded = outer.waited;
-            self.pending = outer.called;
+            *ending = Ending { called: outer.called, waited: outer.waited };
             *task = outer.task();
             if let Some(outcome) = step? {
                 return Ok(outcome);
@@ -675,54 +702,6 @@ impl Machine {
         }
         Ok(Value::object(mc, Coroutine::pending(mc, body)?))
     }
-}
-
-/// The source the outer loop blames for a fault. It determines the operation and irritants that the raised condition reports.
-enum Blame<'gc> {
-    /// The fault did not come from an identifiable operation.
-    Nothing,
-    /// The instruction the inner loop was executing when it exited: the one before the saved program counter.
-    Instruction,
-    /// The value that a call instruction tried to call.
-    Callee(Value<'gc>),
-}
-
-/// The result of an outer loop step: returns `Ok(Some(outcome))` when execution finishes or pauses,
-/// `Ok(None)` to continue running, or `Err(fault)` on error.
-pub(crate) type Step<'gc> = Result<Option<Outcome<'gc>>, Fault>;
-
-/// What follows an action of the outer loop: the result of the step, or another action.
-pub(crate) enum Next<'gc> {
-    Step(Option<Outcome<'gc>>),
-    Then(Then<'gc>),
-}
-
-/// The next execution action to perform in the outer loop after a request has processed its
-/// continuation modifications.
-pub(crate) enum Then<'gc> {
-    /// Calls the specified procedure with arguments, returning to the current continuation.
-    Call(Value<'gc>, Passed<'gc>),
-    /// Returns the given value to the current continuation.
-    Return(Value<'gc>),
-    /// Returns the values in the given proper list to the current continuation.
-    ReturnValues(Value<'gc>),
-    /// Resumes the specified coroutine by raising the given value inside it.
-    ResumeError(Value<'gc>, Value<'gc>),
-    /// Closes the specified coroutine. Then, unless the second value is `#f`, makes it pending again with that procedure as its body.
-    Close(Value<'gc>, Value<'gc>),
-    /// Raises an exception value.
-    Raise(Value<'gc>),
-    /// Yields the values in the given proper list from the running coroutine to its resumer. The continuation is on the chain.
-    Yield(Value<'gc>),
-    /// Hands the values in the given proper list to the host, for a host function. The continuation is on the chain. See [`Outer::wait`].
-    HostYield(Value<'gc>),
-    /// Ends the run for a host call. The continuation is on the chain. See [`Machine::answer`].
-    HostCall(Called),
-    /// The `after` winders of an abandoned task have run. See [`Outer::abandoned`].
-    Abandoned,
-    /// An uncaught exception value, indicating whether all `dynamic-wind` `after` thunks have already
-    /// run.
-    Uncaught(Value<'gc>, bool),
 }
 
 /// [`Runner`] implementation that reuses a single [`Machine`] across calls.
@@ -780,711 +759,5 @@ impl Runner for MachineRunner {
         if let Some(machine) = &mut self.machine {
             machine.set_fuel(fuel);
         }
-    }
-}
-
-/// Machine configuration copied into [`Outer`].
-#[derive(Clone, Copy)]
-struct Setup {
-    /// Size of newly allocated stack segments.
-    size: usize,
-    /// Max idle coroutines retaining segments. See [`Machine::set_idle_coroutines`].
-    idle: usize,
-    groups: Groups,
-    /// `true` when running a host-entered coroutine. See [`Machine::resume_coroutine`].
-    hosted: bool,
-    /// Fault being reported by [`Machine::unwind`].
-    abandoning: Option<Fault>,
-    /// See [`Machine::set_charge_cleanup`].
-    charge_cleanup: bool,
-}
-
-/// Fuel and intrinsic dispatch table needed by reply operations (see [`Outer::go_on`]).
-struct Calls<'a> {
-    fuel: &'a mut Fuel,
-    intrinsics: &'a [OpFns],
-}
-
-/// State for the outer execution loop between inner loop invocations, providing access to the stack,
-/// current task, and VM registers.
-pub(crate) struct Outer<'a, 'gc> {
-    pub(crate) segments: Segments<'a, 'gc>,
-    pub(crate) regs: &'a mut Regs<'gc>,
-    /// The root task created by the machine.
-    pub(crate) root: Gc<'gc, Task>,
-    /// The number of suspended coroutines that keep their stack segment. See [`Machine::set_idle_coroutines`].
-    pub(crate) idle: usize,
-    /// The call that argument binding refused while the current exit was handled, if any. The arity fault that follows reports it.
-    refused: Option<Refused<'gc>>,
-    /// The operation that failed after a procedure that it called had returned, if any: its index, and the values that the procedure
-    /// returned. The fault that follows reports them. See [`Outer::go_on`].
-    pub(crate) replying: Option<(u16, Value<'gc>)>,
-    /// Whether the current exit saved the frames for a call or request in tail position. A procedure that the exit starts at the
-    /// bottom of the stack then has `tail` set in its link. See [`Link`].
-    pub(crate) tailed: bool,
-    /// The intrinsic groups of the machine.
-    pub(crate) groups: Groups,
-    /// Whether the root task has no frames, because the host entered a coroutine. A yield to the root task then goes to the host.
-    pub(crate) hosted: bool,
-    /// Whether a host function's yield ended the run. See [`Machine::host_yielded`].
-    pub(crate) waited: bool,
-    /// The host call that ended the run. See [`Machine::pending_call`].
-    pub(crate) called: Option<Called>,
-    /// The fault that stopped the machine, while [`Machine::unwind`] ends its tasks.
-    pub(crate) abandoning: Option<Fault>,
-    /// Whether [`Outer::abandon`] charges fuel for its walk. See [`Machine::set_charge_cleanup`].
-    pub(crate) charge_cleanup: bool,
-    /// The fuel of the run.
-    pub(crate) fuel: &'a mut Fuel,
-    /// The functions of the operations of the machine's intrinsic groups, by index.
-    pub(crate) intrinsics: &'a [OpFns],
-}
-
-impl<'a, 'gc> Outer<'a, 'gc> {
-    fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, setup: Setup, calls: Calls<'a>) -> Self {
-        let Setup { size, idle, groups, hosted, abandoning, charge_cleanup } = setup;
-        let Calls { fuel, intrinsics } = calls;
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, replying: None, tailed: false, groups, hosted, waited: false, called: None, abandoning, charge_cleanup, fuel, intrinsics }
-    }
-
-    /// Enters the coroutine that the host asked for, from the root task. The accumulator holds the coroutine, and the list of values
-    /// holds what `entry` needs. A fault is raised in the task that runs when it happens, as a fault of an exit is.
-    fn enter_for_host(&mut self, entry: Entry) -> Step<'gc> {
-        let mc = self.mc();
-        let (co, with) = (self.regs.acc, self.regs.values);
-        (self.regs.acc, self.regs.values) = (Value::VOID, Value::NULL);
-        let waiting = Coroutine::task_of(mc, co).filter(|&task| Coroutine(task).waits(mc));
-        let step = match (waiting, entry) {
-            (Some(head), _) => self.enter_waiting(head, with, entry),
-            (None, Entry::Resume) => self.resume_coroutine(co, Passed::list(with)),
-            (None, Entry::Raise) => self.resume_error(co, with).and_then(|then| self.trampoline(then)),
-            (None, Entry::Close) => self.close_coroutine(co, Value::FALSE).and_then(|then| self.trampoline(then)),
-            (None, Entry::Kill) => self.kill(co),
-        };
-        self.raised(step, Blame::Nothing)
-    }
-
-    /// Enters the chain of tasks that waits for the host at `head`. The task that made the call that waits runs next: a resume gives
-    /// the call its values, and a raise is raised at the call.
-    ///
-    /// A close ends the tasks innermost first, as [`Outer::abandon`] does: the rest of their `dynamic-wind` exits run, and a value
-    /// that one raises is dropped. One task that waits by itself in its own code is closed as a suspended coroutine is.
-    fn enter_waiting(&mut self, head: Gc<'gc, Task>, with: Value<'gc>, entry: Entry) -> Step<'gc> {
-        let mc = self.mc();
-        if entry == Entry::Close && head.resumed(mc) == Value::FALSE && Coroutine(head).state(mc) == coroutine::RUNNING {
-            Coroutine(head).suspend_waiting(mc);
-            let then = self.close_coroutine(Value::object(mc, head), Value::FALSE)?;
-            return self.trampoline(then);
-        }
-        self.rejoin(head)?;
-        match entry {
-            Entry::Resume => {
-                let values = Passed::list(with).take(mc)?;
-                self.returned(values)
-            }
-            Entry::Raise => {
-                // The value is raised on top of the task's frames, so they are saved first.
-                self.settle()?;
-                self.trampoline(Then::Raise(with))
-            }
-            Entry::Close | Entry::Kill => self.abandon(),
-        }
-    }
-
-    /// Ends the suspended coroutine `co` for [`Machine::kill_coroutine`]: it becomes the running task, and it is abandoned.
-    fn kill(&mut self, co: Value<'gc>) -> Step<'gc> {
-        let mc = self.mc();
-        let task = Coroutine::task_of(mc, co).ok_or(Fault::WrongType)?;
-        match Coroutine(task).state(mc) {
-            coroutine::PENDING => {}
-            // The coroutine had ended before. Nothing is stopped.
-            coroutine::DEAD | coroutine::FAILED => {
-                self.regs.acc = Value::VOID;
-                return Ok(Some(Outcome::Done(Value::VOID)));
-            }
-            _ => return Err(Fault::NotPending),
-        }
-        // A coroutine that has not started has no exits. Its body is dropped.
-        self.switch_to(task, coroutine::RUNNING)?;
-        self.abandon()
-    }
-
-    pub(crate) fn mc(&self) -> &'a Mutation<'gc> {
-        self.segments.mc
-    }
-
-    pub(crate) fn task(&self) -> Gc<'gc, Task> {
-        self.segments.task
-    }
-
-    /// Processes the exit condition that paused the inner loop. Non-fatal faults are raised as
-    /// `Condition` objects, including faults that occur while invoking exception handlers.
-    fn exit(&mut self, exit: Exit<'gc>) -> Step<'gc> {
-        let mut blame = Blame::Nothing;
-        self.refused = None;
-        self.replying = None;
-        self.tailed = false;
-        let step = match exit {
-            Exit::Paused => return Ok(Some(Outcome::Paused)),
-            Exit::Fault(fault) => {
-                blame = Blame::Instruction;
-                Err(fault)
-            }
-            Exit::Refused(refused) => {
-                self.refused = Some(refused);
-                blame = Blame::Instruction;
-                Err(Fault::Arity)
-            }
-            Exit::Overflow { callee, argc, rest } => self.overflow(callee, argc, rest).map(|()| None),
-            Exit::Underflow => self.resume(),
-            Exit::Call { base, argc, rest, tail } => {
-                if let Ok(callee) = self.registers(base, 1) {
-                    blame = Blame::Callee(callee.get(0));
-                }
-                self.call(base, argc, rest, tail)
-            }
-            Exit::Request { base, args, request, spread, tail } => self.request(base, args, request, spread, tail),
-            Exit::Host { base, tail, then } => match then {
-                // A call that waits for the host parks its task, so its frames stay on the stack until the host resumes it. A raise needs them on the chain.
-                HostThen::HostYield(values) => {
-                    // A wait in a run of the machine's first task fails at the call.
-                    blame = Blame::Instruction;
-                    self.park(base, tail).and_then(|()| self.wait(values))
-                }
-                HostThen::Raise(raised) => self.keep(base, tail).and_then(|()| self.raise(raised)),
-                HostThen::Call { index, then, catch } => self.call_then(base, tail, index, then, catch),
-                // The frames stay live, as in a pause, so the arguments stay in the registers of the call.
-                HostThen::HostCall { index, args } => {
-                    blame = Blame::Instruction;
-                    self.host_call(Called { index, called: index, fp: self.regs.fp, base, len: args, tail, kept: false })
-                }
-            },
-        };
-        self.raised(step, blame)
-    }
-
-    /// Raises each fault of `step` that is not fatal as a condition in the running task, also a fault of raising one. `blame` is the
-    /// source of the first fault.
-    ///
-    /// It is inlined, because every exit from the instruction loop passes through it and a step is too large to pass in registers:
-    /// as a call it cost a host's resume of a coroutine 76 instructions.
-    #[inline(always)]
-    fn raised(&mut self, mut step: Step<'gc>, mut blame: Blame<'gc>) -> Step<'gc> {
-        while let Err(fault) = step
-            && !fault.is_fatal()
-        {
-            step = self.fault(fault, std::mem::replace(&mut blame, Blame::Nothing));
-        }
-        step
-    }
-
-    /// Identifies the operation that raised `fault` and the values it was given, according to `blame`.
-    ///
-    /// `refused` is the call that argument binding refused, if any. An arity fault then came from that call, whatever started the call: a call instruction, an `apply`, or a request that calls a procedure. The irritants are the procedure and the number of arguments.
-    fn origin(&self, fault: Fault, blame: Blame<'gc>, refused: Option<Refused<'gc>>) -> Result<Origin<'gc>, Fault> {
-        let mc = self.mc();
-        if let Some(refused) = refused.filter(|_| fault == Fault::Arity) {
-            let given = i64::try_from(refused.given).ok().and_then(Value::fixnum).unwrap_or(Value::VOID);
-            let pairs = Pairs::new(mc);
-            let irritants = pairs.cons(refused.callee, pairs.cons(given, Value::NULL)?.value(mc))?.value(mc);
-            return Ok(Origin { operation: None, irritants });
-        }
-        match blame {
-            Blame::Instruction => {
-                let (Some(code), Ok(frame)) = (self.regs.code, self.segments.frame(self.regs.fp)) else { return Ok(Origin { operation: None, irritants: Value::NULL }) };
-                // `received` is the number of values the accumulator held when the instruction failed. It held one value, or the marker and a list of values.
-                let received = if self.regs.acc == Value::VALUES {
-                    Pairs::new(mc).list_len(self.regs.values)
-                } else {
-                    Some(1)
-                };
-                let received = received.and_then(|received| i64::try_from(received).ok()).and_then(Value::fixnum).unwrap_or(Value::VOID);
-                Reports(mc).origin(frame, code, self.regs.pc, received, fault, self.groups)
-            }
-            Blame::Callee(callee) => Ok(Origin { operation: None, irritants: Pairs::new(mc).cons(callee, Value::NULL)?.value(mc) }),
-            Blame::Nothing => Ok(Origin { operation: None, irritants: Value::NULL }),
-        }
-    }
-
-    /// Creates and raises a `Condition` object for `fault`, replacing the frame where the fault
-    /// occurred. `blame` selects the operation and irritants that the condition reports.
-    fn fault(&mut self, fault: Fault, blame: Blame<'gc>) -> Step<'gc> {
-        let mc = self.mc();
-        let replying = self.replying.take();
-        // An operation that failed after its procedure returned is not at an instruction of the running frame.
-        let instruction = matches!(blame, Blame::Instruction) && replying.is_none();
-        let first = if instruction {
-            self.regs.code.map(|code| (code, self.regs.pc))
-        } else {
-            None
-        };
-        let refused = self.refused.take();
-        let origin = match replying {
-            Some((index, irritants)) => Origin { operation: self.groups.at(index).map(report::Operation::Intrinsic), irritants },
-            None => self.origin(fault, blame, refused)?,
-        };
-        let failure = Failure { fault, operation: origin.operation };
-        let (message, irritants) = if fault == Fault::NotBuilt {
-            Reports(mc).not_built(origin.operation, origin.irritants)?
-        } else {
-            (Value::VOID, origin.irritants)
-        };
-        let raised = Value::object(mc, Condition::new(mc, mc.frozen(failure)?, message, irritants, Value::FALSE)?);
-        // A request can park its task and then fail. The condition is raised on top of the task's frames, so they are saved first.
-        self.settle()?;
-        let task = self.task();
-        // A fault at an instruction that a guard of the frame's own code covers goes on at the guard's handler, in the same frame.
-        // Nothing unwinds.
-        if instruction
-            && !Coroutine(task).is_parked(mc)
-            && let Some(range) = self.guarded_here()?
-        {
-            if range.traced {
-                self.record(raised, first)?;
-            }
-            self.regs.acc = raised;
-            self.regs.pc = range.handler as usize;
-            return Ok(None);
-        }
-        if Coroutine(task).is_parked(mc) {
-            // The task stays parked. The call trace reads the parked frames through the task's `segment` and `base` fields, as it does for a suspended task.
-            task.set_segment(mc, Some(self.segments.stack.segment(mc)));
-            task.set_base(mc, u32::try_from(self.segments.stack.base()).map_err(|_| Fault::Malformed)?);
-        } else if instruction && self.covered_here()? {
-            // A guard of the frame's own code covers the instruction, but the fault does not go on at its handler here: exits of
-            // `dynamic-wind` run first. So the whole frame is saved, and the raise finds the guard in it.
-            self.segments.reify(self.regs.fp + WINDOW, Link::to(self.regs.pc, WINDOW as u8))?;
-        } else if self.regs.fp > self.segments.stack.base()
-            && let Ok(frame) = self.segments.frame(self.regs.fp)
-            && let Ok(link) = Linkage(mc).link_of(frame)
-        {
-            let _ = self.segments.reify(self.regs.fp, link);
-        }
-        let then = self.raising(raised, first)?;
-        self.trampoline(then)
-    }
-
-    /// Returns the guard of the running frame's code that covers the instruction before `pc`, if the frame is still on the stack. The
-    /// `dynamic-wind` state must be the one the guard saved. It is, unless the frame itself changed it.
-    /// Returns whether a guard of the running frame's own code covers the instruction at the saved program counter, whatever
-    /// the `dynamic-wind` state is. See [`Outer::guarded_here`].
-    fn covered_here(&self) -> Result<bool, Fault> {
-        let mc = self.mc();
-        if self.regs.fp < self.segments.stack.base() {
-            return Ok(false);
-        }
-        let Ok(frame) = self.segments.frame(self.regs.fp) else { return Ok(false) };
-        if frame.get(CLOSURE).downcast::<Closure>(mc).is_none() {
-            return Ok(false);
-        }
-        Ok(Chains(mc).covering(frame.get(CLOSURE), self.regs.pc)?.is_some())
-    }
-
-    fn guarded_here(&self) -> Result<Option<GuardRange>, Fault> {
-        let (mc, task) = (self.mc(), self.task());
-        if self.regs.fp < self.segments.stack.base() {
-            return Ok(None);
-        }
-        let Ok(frame) = self.segments.frame(self.regs.fp) else { return Ok(None) };
-        if frame.get(CLOSURE).downcast::<Closure>(mc).is_none() {
-            return Ok(None);
-        }
-        let Some(range) = Chains(mc).covering(frame.get(CLOSURE), self.regs.pc)? else { return Ok(None) };
-        if let Some(place) = range.winders
-            && Chains(mc).saved(place, frame.get(Chains::register(place)?))? != task.winders(mc)
-        {
-            return Ok(None);
-        }
-        Ok(Some(range))
-    }
-
-    /// Records the call trace in `obj` if it is a condition that has not been raised before. `first` is the function that raised a fault, as [`report::Reports::capture`] takes it.
-    pub(crate) fn record(&mut self, obj: Value<'gc>, first: Option<(Gc<'gc, Bytecode>, usize)>) -> Result<(), Fault> {
-        let mc = self.mc();
-        let Some(condition) = obj.downcast::<Condition>(mc).filter(|condition| condition.trace(mc) == Value::FALSE) else { return Ok(()) };
-        condition.set_trace(mc, Reports(mc).capture(self.task(), first)?);
-        Ok(())
-    }
-
-    /// Raises `obj`.
-    fn raise(&mut self, obj: Value<'gc>) -> Step<'gc> {
-        let then = self.raising(obj, None)?;
-        self.trampoline(then)
-    }
-
-    /// Handles an uncaught exception: runs any remaining `dynamic-wind` `after` thunks (unless already
-    /// unwound), then fails the coroutine and propagates the exception to its resumer, or terminates the
-    /// root task with [`Outcome::Raised`].
-    fn uncaught(&mut self, obj: Value<'gc>, unwound: bool) -> Result<Next<'gc>, Fault> {
-        let mc = self.mc();
-        let task = self.task();
-        if !unwound {
-            return self.unwind_all(obj).map(Next::Then);
-        }
-        // An `after` thunk of an abandoned task raised, and the rest of its winders have run. The value is dropped.
-        if Coroutine(task).is_abandoned(mc) {
-            return Ok(Next::Then(Then::Abandoned));
-        }
-        let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else { return Ok(Next::Step(Some(Outcome::Raised(obj)))) };
-        // A coroutine that fails while a reset is closing it is still reset. The value is still raised in the task that requested the reset.
-        let renew = if Coroutine(task).state(mc) == coroutine::CLOSING {
-            task.body(mc)
-        } else {
-            Value::FALSE
-        };
-        self.finish_task(task, coroutine::FAILED, to)?;
-        if renew != Value::FALSE {
-            Coroutine(task).reset(mc, renew);
-        }
-        // The value is raised on top of the resumer's frames, so they are saved first.
-        self.settle()?;
-        Ok(Next::Then(Then::Raise(obj)))
-    }
-
-    /// Executes `request` using arguments starting at register `base` (spreading the final argument as a
-    /// list if `spread` is set), while preserving registers beyond the retained continuation.
-    fn request(&mut self, base: u8, args: u8, request: Request, spread: bool, tail: bool) -> Step<'gc> {
-        let mc = self.mc();
-        let (count, rest) = match self.operands(base, args, request, spread) {
-            Ok(operands) => operands,
-            // The frame is saved before the fault is raised, so that a guard around the request in it catches the fault.
-            Err(fault) => {
-                self.keep(base, tail)?;
-                return Err(fault);
-            }
-        };
-        let args = Passed::slots(self.registers(base, count)?, rest);
-        // A switch to another coroutine, or a yield to the host, returns to this frame. So the frame is parked and not saved. The switch is made directly here, because it is the only work a coroutine does between two runs of the inner loop.
-        if matches!(request, Request::Resume | Request::Yield) {
-            self.park(base, tail)?;
-            if request == Request::Yield {
-                let next = self.yield_coroutine(args)?;
-                return self.finish_next(next);
-            }
-            return self.resume_coroutine(args.get(mc, 0)?, args.skip(mc, 1)?);
-        } else if request != Request::Abort {
-            // An abort saves the caller's frames itself, and only when it has to.
-            self.keep(base, tail)?;
-        }
-        let then = request.run(self, args, base, tail, spread)?;
-        self.trampoline(then)
-    }
-
-    /// Lays out the `args` operands of `request` in registers from `base`, and returns the number of operands in registers and the list
-    /// of the rest. If `spread` is set, the last register holds a list of the operands that follow the operands in registers.
-    fn operands(&mut self, base: u8, args: u8, request: Request, spread: bool) -> Result<(u8, Value<'gc>), Fault> {
-        let mc = self.mc();
-        if !spread {
-            return Ok((args, Value::NULL));
-        }
-        let mut count = args - 1;
-        let mut rest = self.registers(base, args)?.get(usize::from(count));
-        let listed = Pairs::new(mc).list_len(rest).ok_or(Fault::WrongType)?;
-        if !usize::try_from(listed).is_ok_and(|listed| request.takes(usize::from(count) + listed)) {
-            return Err(Fault::Arity);
-        }
-        // The request reads its own operands from registers. Any of those operands that are in the list are moved into registers.
-        let frame = self.segments.frame(self.regs.fp)?;
-        while usize::from(count) < request.fixed() {
-            let cell = Pair::of(rest).ok_or(Fault::Malformed)?;
-            if usize::from(base) + usize::from(count) >= WINDOW {
-                return Err(Fault::Malformed);
-            }
-            frame.set(base + count, cell.head(mc));
-            (count, rest) = (count + 1, cell.tail(mc));
-        }
-        Ok((count, rest))
-    }
-
-    /// Invokes a non-closure procedure located in register `base`, passing `argc` following registers
-    /// and elements of `rest` as arguments.
-    fn call(&mut self, base: u8, argc: u8, rest: Value<'gc>, tail: bool) -> Step<'gc> {
-        let slots = self.registers(base, argc + 1)?;
-        let args = Passed::slots(slots.slice(1..slots.len()).ok_or(Fault::Malformed)?, rest);
-        self.keep(base, tail)?;
-        self.trampoline(Then::Call(slots.get(0), args))
-    }
-
-    /// Returns a slice of `count` registers starting at offset `base` within the current frame window.
-    pub(crate) fn registers(&self, base: u8, count: u8) -> Result<Slots<'gc>, Fault> {
-        let (mc, at) = (self.mc(), self.regs.fp + usize::from(base));
-        if usize::from(base) + usize::from(count) > WINDOW {
-            return Err(Fault::Malformed);
-        }
-        self.segments.stack.segment(mc).slots(mc).slice(at..at + usize::from(count)).ok_or(Fault::Malformed)
-    }
-
-    /// Returns `taken` to the current continuation.
-    pub(crate) fn returned(&mut self, taken: Taken<'gc>) -> Step<'gc> {
-        match taken {
-            Taken::One(value) => self.regs.acc = value,
-            Taken::List(list) => self.regs.set_values(self.mc(), list),
-        }
-        self.resume()
-    }
-
-    /// Carries out `then` and every action that follows from it.
-    ///
-    /// It loops and never calls itself. A script decides how many actions follow one another: an uncaught raise ends every
-    /// nested coroutine in turn, so a recursion would overflow the host's stack.
-    pub(crate) fn trampoline(&mut self, mut then: Then<'gc>) -> Step<'gc> {
-        loop {
-            then = match self.step_then(then)? {
-                Next::Step(step) => return Ok(step),
-                Next::Then(next) => next,
-            };
-        }
-    }
-
-    /// Finishes the step with `next`.
-    pub(crate) fn finish_next(&mut self, next: Next<'gc>) -> Step<'gc> {
-        match next {
-            Next::Step(step) => Ok(step),
-            Next::Then(then) => self.trampoline(then),
-        }
-    }
-
-    /// Carries out `then` alone. No procedure it calls may call [`Outer::trampoline`]: see there.
-    fn step_then(&mut self, then: Then<'gc>) -> Result<Next<'gc>, Fault> {
-        match then {
-            Then::Call(procedure, args) => self.apply(procedure, args),
-            Then::Return(value) => {
-                self.regs.acc = value;
-                self.returning()
-            }
-            Then::ReturnValues(list) => {
-                self.regs.set_values(self.mc(), list);
-                self.returning()
-            }
-            Then::ResumeError(co, raised) => self.resume_error(co, raised).map(Next::Then),
-            Then::Close(co, renew) => self.close_coroutine(co, renew).map(Next::Then),
-            Then::Raise(obj) => self.raising(obj, None).map(Next::Then),
-            Then::Uncaught(obj, unwound) => self.uncaught(obj, unwound),
-            Then::Yield(values) => {
-                // As for a reply of the inner loop: the machine's first task does not yield this way.
-                if Coroutine::task_of(self.mc(), self.task().resumer(self.mc())).is_none() {
-                    return Err(Fault::NoCoroutine);
-                }
-                self.yield_coroutine(Passed::list(values))
-            }
-            Then::HostYield(values) => self.wait(values).map(Next::Step),
-            Then::HostCall(call) => self.host_call(call).map(Next::Step),
-            Then::Abandoned => self.abandoned(),
-        }
-    }
-
-    /// Ends the run for the host call `call`. See [`Machine::answer`].
-    ///
-    /// Unlike a wait, it is allowed while [`Machine::unwind`] ends tasks. The host answers before anything else runs, so the cleanup
-    /// goes on where it stopped, as after a pause.
-    fn host_call(&mut self, call: Called) -> Step<'gc> {
-        self.called = Some(call);
-        Ok(Some(Outcome::HostCall))
-    }
-
-    /// Applies `procedure` to `args`. For a closure, establishes a new bottom frame; for a continuation,
-    /// unwinds and rewinds intervening winders before resuming with the provided arguments.
-    fn apply(&mut self, procedure: Value<'gc>, args: Passed<'gc>) -> Result<Next<'gc>, Fault> {
-        if let Some(continuation) = procedure.downcast::<Continuation>(self.mc()) {
-            return self.go_to(continuation, args).map(Next::Then);
-        }
-        if let Some(callee) = procedure.downcast::<KeywordProcedure>(self.mc()) {
-            return KeywordCalls(self.mc()).positional(callee, args).map(Next::Then);
-        }
-        self.start(procedure, args)?;
-        Ok(Next::Step(None))
-    }
-
-    /// Slices and saves active stack frames below the current call or request into the continuation
-    /// chain. For tail calls, the continuation is the caller; for non-tail calls, it is the succeeding
-    /// instruction.
-    pub(crate) fn keep(&mut self, base: u8, tail: bool) -> Result<(), Fault> {
-        let (mc, fp) = (self.mc(), self.regs.fp);
-        let frame = self.segments.frame(fp)?;
-        let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-        let at = Linkage(mc).link_slot_of(closure)?;
-        let (end, link) = if tail {
-            (fp, Link::of(frame.get(at)).ok_or(Fault::Malformed)?)
-        } else if base > at {
-            (fp + usize::from(base), Link::to(self.regs.pc, base))
-        } else {
-            return Err(Fault::Malformed);
-        };
-        self.tailed = tail;
-        self.segments.reify(end, link)
-    }
-
-    /// Parks the running task at the request in register `base` instead of reifying frames via [`Outer::keep`].
-    ///
-    /// Records the resume frame and `pc` so [`Outer::resume`] continues in place; non-resume paths
-    /// call [`Outer::settle`] or [`Coroutine::unpark`] to reify lazily. Tail requests park the caller
-    /// frame (falling back to [`Outer::keep`] when [`Coroutine::place`] returns `None`). If more than
-    /// [`coroutine::PARKED`] slots lie below the parked frame, they are reified once so GC scans stay
-    /// bounded.
-    fn park(&mut self, base: u8, tail: bool) -> Result<(), Fault> {
-        let (mc, task) = (self.mc(), self.task());
-        let caller = if tail {
-            Some(Linkage(mc).link_of(self.segments.frame(self.regs.fp)?)?)
-        } else {
-            None
-        };
-        let Some((fp, parked)) = Coroutine::place(self.regs.fp, self.regs.pc, base, caller) else { return self.keep(base, tail) };
-        if fp - self.segments.stack.base() > coroutine::PARKED {
-            let link = Linkage(mc).link_of(self.segments.frame(fp)?)?;
-            self.segments.reify(fp, link)?;
-            Linkage(mc).set_link(self.segments.frame(fp)?, Link::BOTTOM)?;
-        }
-        if !Coroutine(task).park(mc, fp, parked) {
-            return self.keep(base, tail);
-        }
-        Ok(())
-    }
-
-    /// Reifies the running task's parked frames onto its continuation chain (like [`Outer::keep`]).
-    ///
-    /// Must be called before pushing a new bottom frame or inspecting the chain (e.g., on raise,
-    /// unwind, or fault). No-op for unparked tasks.
-    pub(crate) fn settle(&mut self) -> Result<(), Fault> {
-        let (mc, task) = (self.mc(), self.task());
-        let base = task.park_base(mc);
-        if base == 0 {
-            return Ok(());
-        }
-        task.set_park_base(mc, 0);
-        let (fp, pc) = (task.park_fp(mc) as usize, task.park_pc(mc) as usize);
-        // As in `keep`: the request's registers must lie past the frame's link.
-        let closure = self.segments.frame(fp)?.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
-        if base <= u32::from(Linkage(mc).link_slot_of(closure)?) {
-            return Err(Fault::Malformed);
-        }
-        self.segments.reify(fp + base as usize, Link::to(pc, base as u8))
-    }
-
-    /// Transfers an overflowing call frame and its caller's linkage onto a new stack segment.
-    fn overflow(&mut self, callee: usize, argc: u8, rest: Value<'gc>) -> Result<(), Fault> {
-        let base = callee - self.regs.fp;
-        let link = Link::to(self.regs.pc, u8::try_from(base).map_err(|_| Fault::Malformed)?);
-        let fp = self.segments.overflow(self.regs.fp, callee + 1 + usize::from(argc), base + WINDOW)?;
-        self.regs.fp = fp;
-        self.enter(fp + base, argc, rest, link)
-    }
-
-    /// Returns the accumulator value to the current continuation, popping stack records, prompts, and
-    /// native continuation frames. If no continuation frames remain, completes the task (returning to the
-    /// resumer for coroutines).
-    pub(crate) fn resume(&mut self) -> Step<'gc> {
-        let next = self.returning()?;
-        self.finish_next(next)
-    }
-
-    /// Does the work of [`Outer::resume`] up to the first record on the chain that asks for another action, and returns that
-    /// action.
-    #[inline]
-    fn returning(&mut self) -> Result<Next<'gc>, Fault> {
-        let mc = self.mc();
-        loop {
-            let task = self.task();
-            // A parked task resumes in the frame it switched away from. Its frames are above every record on its chain.
-            let park = task.park_base(mc);
-            if park != 0 {
-                task.set_park_base(mc, 0);
-                (self.regs.fp, self.regs.pc) = (task.park_fp(mc) as usize, task.park_pc(mc) as usize);
-                return Ok(Next::Step(None));
-            }
-            if let Some(native) = task.chain(mc).downcast::<Native>(mc) {
-                task.set_chain(mc, native.next(mc));
-                task.set_attachments(mc, native.attachments(mc));
-                match self.native(native)? {
-                    Then::Return(value) => self.regs.acc = value,
-                    Then::ReturnValues(list) => self.regs.set_values(mc, list),
-                    then => return Ok(Next::Then(then)),
-                }
-                continue;
-            }
-            if let Some(Resume { fp, pc }) = self.segments.underflow()? {
-                (self.regs.fp, self.regs.pc) = (fp, pc);
-                return Ok(Next::Step(None));
-            }
-            let task = self.task();
-            if Delimited(mc).pop(task)? {
-                continue;
-            }
-            let Some(to) = Coroutine::task_of(mc, task.resumer(mc)) else { return Ok(Next::Step(Some(Outcome::Done(self.regs.first(mc))))) };
-            self.finish_task(task, coroutine::DEAD, to)?;
-        }
-    }
-
-    /// Starts a machine's first call: `procedure` with `args`.
-    fn begin(&mut self, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<(), Fault> {
-        if args.contains(&Value::VALUES) {
-            return Err(Fault::WrongType);
-        }
-        let passed = if args.len() <= MAX_ARGS {
-            self.pass(args)?
-        } else {
-            Passed::list(Pairs::new(self.mc()).list(args)?)
-        };
-        self.start(procedure, passed)
-    }
-
-    /// Sets up the initial stack frame at the base of the stack and binds `args` to enter closure
-    /// `procedure`.
-    fn start(&mut self, procedure: Value<'gc>, args: Passed<'gc>) -> Result<(), Fault> {
-        let mc = self.mc();
-        let held = args.held();
-        let argc = u8::try_from(held.map_or(0, Slots::len)).ok().filter(|&count| usize::from(count) <= MAX_ARGS).ok_or(Fault::Malformed)?;
-        let fp = if args.placed {
-            self.segments.stack.base()
-        } else if self.segments.fits(0) {
-            let fp = self.segments.stack.base();
-            if let Some(slots) = held
-                && !self.segments.stack.write(mc, fp + usize::from(ARGS), slots)
-            {
-                return Err(Fault::Malformed);
-            }
-            fp
-        } else {
-            // The slots are cleared when the stack moves to a new segment, so the values are copied out first.
-            let saved: Vec<Value<'gc>> = held.map_or(Vec::new(), |slots| (0..slots.len()).map(|i| slots.get(i)).collect());
-            let fp = self.segments.bottom(0)?;
-            let frame = self.segments.frame(fp)?;
-            for (register, value) in (ARGS..).zip(saved) {
-                frame.set(register, value);
-            }
-            fp
-        };
-        self.segments.frame(fp)?.set(CLOSURE, procedure);
-        let link = Link { tail: std::mem::take(&mut self.tailed), ..Link::BOTTOM };
-        // The frames above the base are kept already or dropped, as after an abort. If the call fails, the fault must not put
-        // them back on the chain, so the frame pointer leaves them first.
-        self.regs.fp = fp;
-        self.enter(fp, argc, args.rest, link)
-    }
-
-    /// Enters a closure in the frame at `fp`, binding `argc` register arguments and subsequent `rest`
-    /// list arguments under `link`.
-    fn enter(&mut self, fp: usize, argc: u8, rest: Value<'gc>, link: Link) -> Result<(), Fault> {
-        let mc = self.mc();
-        let frame = self.segments.frame(fp)?;
-        let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::NotProcedure)?;
-        // The outer loop independently checks whether a GC step is due, so fuel tracking is omitted here.
-        let mut fuel = Fuel { run: 0, rest: 0 };
-        let code = closure.code(mc).ok_or(Fault::Malformed)?;
-        let bound = match Linkage(mc).clauses_of(code)? {
-            None => frame.bind(mc, code.arity(mc), argc, rest, &mut fuel).map(|()| 0),
-            Some(clauses) => frame.bind_clause(mc, clauses, argc, rest, &mut fuel),
-        };
-        let pc = match bound {
-            Ok(start) => start as usize,
-            Err(fault) => {
-                if fault == Fault::Arity {
-                    self.refused = Some(Refused::new(mc, frame.get(CLOSURE), argc, rest));
-                }
-                return Err(fault);
-            }
-        };
-        Linkage(mc).set_link(frame, link)?;
-        (self.regs.fp, self.regs.pc) = (fp, pc);
-        Ok(())
     }
 }

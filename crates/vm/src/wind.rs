@@ -15,7 +15,7 @@ use ragwort_types::pair::{Pair, Pairs};
 
 use crate::{Fault, Outcome, coroutine};
 use crate::passed::Passed;
-use crate::machine::{Next, Outer, Step, Then};
+use crate::outer::{Next, Outer, Step, Then};
 use crate::report::Failure;
 use crate::objects::{Condition, Bytecode, Continuation, ContinuationFields, FramesFields, Native, NativeFields, PromptFields, TaskFields, WinderFields};
 use crate::prompts::{self, Delimited, Part, Wind};

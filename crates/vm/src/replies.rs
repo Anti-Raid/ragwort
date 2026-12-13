@@ -15,7 +15,8 @@ use ragwort_types::pair::{Pair, Pairs};
 
 use crate::frame::ARGS;
 use crate::intrinsics::OpFns;
-use crate::machine::{Called, Outer, Step, Then};
+use crate::machine::Called;
+use crate::outer::{Outer, Step, Then};
 use crate::passed::Passed;
 use crate::frame::MAX_ARGS;
 use crate::wind::Kind;

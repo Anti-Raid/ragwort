@@ -41,7 +41,7 @@ use ragwort_types::symbol::Symbol;
 
 use crate::report::GAP;
 use crate::frame::{Caller, Link, Linkage, Shape};
-use crate::machine::Then;
+use crate::outer::Then;
 use crate::objects::{BytecodeFields, Closure, ClosureFields, FramesFields, KeywordProcedure, KeywordProcedureFields, PromptFields, Task, TaskFields};
 use crate::passed::Passed;
 use crate::report::{self, Entry, Reports};

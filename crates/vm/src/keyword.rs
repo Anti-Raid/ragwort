@@ -16,7 +16,7 @@ pub use ragwort_vm_core::keyword::Keywords;
 use crate::Fault;
 use crate::passed::Passed;
 use crate::frame::Shape;
-use crate::machine::Then;
+use crate::outer::Then;
 use crate::objects::{BytecodeFields, Closure, ClosureFields, Condition, KeywordProcedure, KeywordProcedureFields};
 use crate::report::Failure;
 

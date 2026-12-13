@@ -286,6 +286,12 @@ impl Compare {
             Compare::Ge | Compare::FxGe => left >= right,
         }
     }
+
+    /// Returns the result of comparing `left` and `right` if both are fixnums, and `None` otherwise.
+    #[inline(always)]
+    pub fn holds_fixnums(self, left: Value<'_>, right: Value<'_>) -> Option<bool> {
+        Some(self.holds(left.as_fixnum()?, right.as_fixnum()?))
+    }
 }
 
 /// A single `case-lambda` clause: its encoded arity (see [`Shape`]) and entry PC. See [`ClauseTable`](crate::objects::ClauseTable).

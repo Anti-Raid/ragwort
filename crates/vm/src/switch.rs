@@ -7,7 +7,7 @@ use ragwort_types::pair::Pairs;
 use crate::coroutine::*;
 use crate::passed::{Passed, Taken};
 use crate::prompts::Delimited;
-use crate::machine::{Next, Outer, Step, Then};
+use crate::outer::{Next, Outer, Step, Then};
 use crate::objects::{Task, TaskFields};
 use crate::{Fault, Outcome};
 

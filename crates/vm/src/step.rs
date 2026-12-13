@@ -19,6 +19,9 @@ use crate::structs::Structs;
 /// The parts of the loop that read and write a [`Context`].
 pub(crate) trait Helpers<'gc> {
     fn hint(&self, hint: u16) -> Option<(Slots<'gc>, usize)>;
+    fn upvalue(&self, index: u32) -> Option<Value<'gc>>;
+    fn element(&self, vector: u8, position: u8) -> Option<Value<'gc>>;
+    fn add_small(&self, register: u8, number: i64) -> Option<Value<'gc>>;
     fn read_hinted(&self, table: u8, hint: u16) -> Option<Value<'gc>>;
     fn has_hinted(&self, table: u8, hint: u16) -> Option<Value<'gc>>;
     fn read_dot(&self, object: u8, hint: u16) -> Option<Value<'gc>>;
@@ -53,6 +56,33 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         } else {
             None
         }
+    }
+
+    /// Returns upvalue `index` of the running closure, or `None` if it has no such upvalue.
+    #[inline(always)]
+    fn upvalue(&self, index: u32) -> Option<Value<'gc>> {
+        let upvalues = self.loaded.upvalues();
+        let index = index as usize;
+        if index >= upvalues.len() {
+            return None;
+        }
+        Some(upvalues.get(index))
+    }
+
+    /// Returns the element of the vector in register `vector` at the fixnum in register `position`. Returns `None` for other
+    /// operands and for an index out of range, so the caller takes the slow path.
+    #[inline(always)]
+    fn element(&self, vector: u8, position: u8) -> Option<Value<'gc>> {
+        let items = AnyVector::of(self.frame.get(vector))?;
+        let at = usize::try_from(self.frame.get(position).as_fixnum()?).ok()?;
+        items.get(self.mc, at)
+    }
+
+    /// Returns the sum of the fixnum in register `register` and `number`. Returns `None` if the register holds no fixnum or the
+    /// sum is not a fixnum.
+    #[inline(always)]
+    fn add_small(&self, register: u8, number: i64) -> Option<Value<'gc>> {
+        Value::fixnum(number).and_then(|right| self.frame.get(register).fixnum_add(right))
     }
 
     /// Way-0 inline-cache fast path for table reads; returns `None` on miss or type mismatch so
@@ -279,10 +309,12 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
     /// Adds `step` to register `counter`, and returns the sum, which is also left in the register.
     #[inline(always)]
     fn counted(&mut self, counter: u8, step: i8) -> Result<Value<'gc>, Fault> {
-        let (value, step) = (self.frame.get(counter), Value::fixnum(i64::from(step)).ok_or(Fault::Malformed)?);
-        let sum = match value.fixnum_add(step) {
+        let sum = match self.add_small(counter, i64::from(step)) {
             Some(sum) => sum,
-            None => CoreIntrinsic::Add.run(self.mc, &[value, step], &mut self.fuel)?,
+            None => {
+                let step = Value::fixnum(i64::from(step)).ok_or(Fault::Malformed)?;
+                CoreIntrinsic::Add.run(self.mc, &[self.frame.get(counter), step], &mut self.fuel)?
+            }
         };
         self.frame.set(counter, sum);
         Ok(sum)
@@ -461,10 +493,9 @@ impl Step for Op {
                 }
             }
             Op::BranchCmp { a: left, b: right, compare, branch_if, offset } => {
-                let holds = if let (Some(first), Some(second)) = (frame.get(left).as_fixnum(), frame.get(right).as_fixnum()) {
-                    compare.holds(first, second)
-                } else {
-                    compare.intrinsic().exec2(cx, left, right)?.is_true()
+                let holds = match compare.holds_fixnums(frame.get(left), frame.get(right)) {
+                    Some(holds) => holds,
+                    None => compare.intrinsic().exec2(cx, left, right)?.is_true(),
                 };
                 if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
@@ -472,10 +503,9 @@ impl Step for Op {
             }
             Op::LoopNext { a: counter, b: limit, step, compare, branch_if, offset } => {
                 let next = cx.counted(counter, step)?;
-                let holds = if let (Some(first), Some(second)) = (next.as_fixnum(), frame.get(limit).as_fixnum()) {
-                    compare.holds(first, second)
-                } else {
-                    compare.intrinsic().exec2(cx, counter, limit)?.is_true()
+                let holds = match compare.holds_fixnums(next, frame.get(limit)) {
+                    Some(holds) => holds,
+                    None => compare.intrinsic().exec2(cx, counter, limit)?.is_true(),
                 };
                 if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
@@ -557,12 +587,7 @@ impl Step for Op {
                 return Ok(Control::Return);
             }
             Op::LoadUpvalue { dst, index } => {
-                let index = index as usize;
-                let upvalues = cx.loaded.upvalues();
-                if index >= upvalues.len() {
-                    return Err(Fault::Malformed);
-                }
-                frame.set(dst, upvalues.get(index));
+                frame.set(dst, cx.upvalue(index).ok_or(Fault::Malformed)?);
             }
             Op::NewClosure { dst, count, code } => {
                 if usize::from(dst) + usize::from(count) > WINDOW {
@@ -682,21 +707,19 @@ impl Step for Op {
                 frame.set(dst, tail);
             }
             Op::VectorRef { dst, a: vector, b: position } => {
-                let found = match (AnyVector::of(frame.get(vector)), frame.get(position).as_fixnum()) {
-                    (Some(items), Some(at)) => usize::try_from(at).ok().and_then(|at| items.get(mc, at)),
-                    _ => None,
-                };
-                let element = match found {
+                let element = match cx.element(vector, position) {
                     Some(element) => element,
                     None => CoreIntrinsic::VectorRef.exec2(cx, vector, position)?,
                 };
                 frame.set(dst, element);
             }
             Op::AddImm { dst, a: operand, imm } => {
-                let (left, right) = (frame.get(operand), Value::fixnum(i64::from(imm)).ok_or(Fault::Malformed)?);
-                let sum = match left.fixnum_add(right) {
+                let sum = match cx.add_small(operand, i64::from(imm)) {
                     Some(sum) => sum,
-                    None => CoreIntrinsic::Add.run(mc, &[left, right], &mut cx.fuel)?,
+                    None => {
+                        let right = Value::fixnum(i64::from(imm)).ok_or(Fault::Malformed)?;
+                        CoreIntrinsic::Add.run(mc, &[frame.get(operand), right], &mut cx.fuel)?
+                    }
                 };
                 frame.set(dst, sum);
             }
@@ -851,8 +874,8 @@ impl Step for Op {
                 }
             }
             Op::BranchCmp { a: left, b: right, compare, branch_if, offset } => {
-                let (Some(first), Some(second)) = (frame.get(left).as_fixnum(), frame.get(right).as_fixnum()) else { return false };
-                if compare.holds(first, second) == branch_if {
+                let Some(holds) = compare.holds_fixnums(frame.get(left), frame.get(right)) else { return false };
+                if holds == branch_if {
                     return cx.quick_jump(pc, i32::from(offset));
                 }
             }
@@ -863,14 +886,14 @@ impl Step for Op {
                 }
             }
             Op::LoopNext { a: counter, b: limit, step, compare, branch_if, offset } => {
-                let Some(next) = Value::fixnum(i64::from(step)).and_then(|step| frame.get(counter).fixnum_add(step)) else { return false };
-                let (Some(number), Some(limit)) = (next.as_fixnum(), frame.get(limit).as_fixnum()) else { return false };
-                let Some(target) = cx.quick_target(*pc, compare.holds(number, limit) == branch_if, i32::from(offset)) else { return false };
+                let Some(next) = cx.add_small(counter, i64::from(step)) else { return false };
+                let Some(holds) = compare.holds_fixnums(next, frame.get(limit)) else { return false };
+                let Some(target) = cx.quick_target(*pc, holds == branch_if, i32::from(offset)) else { return false };
                 frame.set(counter, next);
                 *pc = target;
             }
             Op::LoopNextImm { a: counter, step, limit, compare, branch_if, offset } => {
-                let Some(next) = Value::fixnum(i64::from(step)).and_then(|step| frame.get(counter).fixnum_add(step)) else { return false };
+                let Some(next) = cx.add_small(counter, i64::from(step)) else { return false };
                 let Some(number) = next.as_fixnum() else { return false };
                 let Some(target) = cx.quick_target(*pc, compare.holds(number, i64::from(limit)) == branch_if, i32::from(offset)) else { return false };
                 frame.set(counter, next);
@@ -903,12 +926,8 @@ impl Step for Op {
                 frame.set(dst, cx.acc);
             }
             Op::LoadUpvalue { dst, index } => {
-                let index = index as usize;
-                let upvalues = cx.loaded.upvalues();
-                if index >= upvalues.len() {
-                    return false;
-                }
-                frame.set(dst, upvalues.get(index));
+                let Some(value) = cx.upvalue(index) else { return false };
+                frame.set(dst, value);
             }
             Op::Add { dst, a: left, b: right } => {
                 let Some(sum) = frame.get(left).fixnum_add(frame.get(right)) else { return false };
@@ -919,7 +938,7 @@ impl Step for Op {
                 frame.set(dst, difference);
             }
             Op::AddImm { dst, a: operand, imm } => {
-                let Some(sum) = Value::fixnum(i64::from(imm)).and_then(|right| frame.get(operand).fixnum_add(right)) else { return false };
+                let Some(sum) = cx.add_small(operand, i64::from(imm)) else { return false };
                 frame.set(dst, sum);
             }
             Op::Mul { dst, a: left, b: right } => {
@@ -927,8 +946,7 @@ impl Step for Op {
                 frame.set(dst, product);
             }
             Op::VectorRef { dst, a: vector, b: position } => {
-                let (Some(items), Some(at)) = (AnyVector::of(frame.get(vector)), frame.get(position).as_fixnum()) else { return false };
-                let Some(element) = usize::try_from(at).ok().and_then(|at| items.get(mc, at)) else { return false };
+                let Some(element) = cx.element(vector, position) else { return false };
                 frame.set(dst, element);
             }
             Op::StructField { dst, a: instance, k: index } => {

@@ -4,7 +4,7 @@ use ragwort_types::gc::Value;
 
 use crate::{Fault, Request};
 use crate::passed::Passed;
-use crate::machine::{Outer, Then};
+use crate::outer::{Outer, Then};
 use crate::objects::Continuation;
 use crate::prompts::{self, Delimited};
 use crate::wind::Kind;
