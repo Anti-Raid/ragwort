@@ -9,7 +9,7 @@ use ragwort_printer_scheme::render;
 use ragwort_static_types::Value;
 use ragwort_types::gc::{Arena, Handle, Mutation};
 use ragwort_vm::report::Report;
-use ragwort_vm::{Fault, Groups, MIN_SEGMENT, Machine, MachineRunner, Outcome, PER_FUEL, SLICE};
+use ragwort_vm::{CancelToken, Fault, Groups, MIN_SEGMENT, Machine, MachineRunner, Outcome, PER_FUEL, SLICE};
 
 use crate::Error;
 use crate::conversion::{ChargedComparison, Compared};
@@ -80,6 +80,8 @@ pub(crate) struct RawRagwort {
     cleanup: Cell<u64>,
     /// Set when the arena ran out of memory, a stopped run was not cleaned up, or a call panicked. Every later call fails.
     poisoned: Cell<bool>,
+    /// The token of the calls that start from now on. A call gives it to its machine.
+    token: RefCell<CancelToken>,
 }
 
 /// One call of the API, which holds a machine until it returns. A panic during the call poisons the runtime: a host function
@@ -141,7 +143,8 @@ impl Ragwort {
         });
         let Ok(Ok(machine)) = started else { return Err(Error::OutOfMemory) };
         let (arena, idle) = (RefCell::new(arena), RefCell::new(vec![machine]));
-        Ok(Self { raw: Rc::new(RawRagwort { bundle, groups, limits, arena, idle, depth: Cell::new(0), cleanup: Cell::new(0), poisoned: Cell::new(false) }) })
+        let token = RefCell::new(CancelToken::new());
+        Ok(Self { raw: Rc::new(RawRagwort { bundle, groups, limits, arena, idle, depth: Cell::new(0), cleanup: Cell::new(0), poisoned: Cell::new(false), token }) })
     }
 
     pub(crate) fn from_raw(raw: Rc<RawRagwort>) -> Self {
@@ -157,17 +160,32 @@ impl Ragwort {
         &self.raw.bundle
     }
 
+    /// Returns the token that cancels the runtime's runs. A clone shares its flag, and any thread can set it.
+    ///
+    /// A run reads the flag each time it has spent 16,384 units of fuel. If the flag is set, the run ends with
+    /// [`Error::Cancelled`], after its `dynamic-wind` exits ran with the cleanup fuel. A call that starts while the flag is set
+    /// fails with the same error and runs nothing, until [`CancelToken::reset`]. A compile is not interrupted:
+    /// [`Limits::compile_fuel`] bounds it.
+    pub fn cancel_token(&self) -> CancelToken {
+        self.raw.token.borrow().clone()
+    }
+
+    /// Replaces the runtime's cancel token, such as with a new one for each run or one that several runtimes share. A run that
+    /// has started keeps the token that it started with.
+    pub fn set_cancel_token(&self, token: CancelToken) {
+        *self.raw.token.borrow_mut() = token;
+    }
+
     /// Returns whether the two values are the same for `eqv?`. See [`Value::eqv`].
     ///
-    /// The comparison is not work of a run, unless one of the values is [`Charged`](crate::Charged).
+    /// The comparison is not work of a run, so no fuel limits it, unless one of the values is [`Charged`](crate::Charged).
     pub fn eqv(&self, first: &impl Compared, second: &impl Compared) -> Result<bool, Error> {
-        let charged = first.is_charged() || second.is_charged();
+        let fuel = ChargedComparison::fuel(first, second);
         let first = first.value();
         let second = second.value();
-        let same = if charged {
-            self.raw.step(|mc| ChargedComparison::Eqv.of(mc, first, second))?
-        } else {
-            self.raw.step(|mc| first.eqv(mc, second))?
+        let same = match fuel {
+            Some(fuel) => self.raw.step(|mc| ChargedComparison::Eqv.of(mc, fuel, first, second))?,
+            None => self.raw.step(|mc| first.eqv(mc, second))?,
         };
         Ok(same?)
     }
@@ -176,13 +194,12 @@ impl Ragwort {
     ///
     /// The comparison is not work of a run, so no fuel limits it, unless one of the values is [`Charged`](crate::Charged).
     pub fn equal(&self, first: &impl Compared, second: &impl Compared) -> Result<bool, Error> {
-        let charged = first.is_charged() || second.is_charged();
+        let fuel = ChargedComparison::fuel(first, second);
         let first = first.value();
         let second = second.value();
-        let same = if charged {
-            self.raw.step(|mc| ChargedComparison::Equal.of(mc, first, second))?
-        } else {
-            self.raw.step(|mc| first.equal(mc, second))?
+        let same = match fuel {
+            Some(fuel) => self.raw.step(|mc| ChargedComparison::Equal.of(mc, fuel, first, second))?,
+            None => self.raw.step(|mc| first.equal(mc, second))?,
         };
         Ok(same?)
     }
@@ -194,6 +211,7 @@ enum Ran {
     Done(Value),
     Raised(Error),
     OutOfFuel,
+    Cancelled,
     OutOfMemory,
     Fault(Fault),
 }
@@ -219,6 +237,7 @@ impl Ran {
             // The runtime does not answer host calls between steps yet.
             Ok(Outcome::HostCall) => Ran::Fault(Fault::NotPending),
             Err(Fault::OutOfFuel) => Ran::OutOfFuel,
+            Err(Fault::Cancelled) => Ran::Cancelled,
             Err(Fault::OutOfMemory) => Ran::OutOfMemory,
             Err(fault) => Ran::Fault(fault),
         }
@@ -230,6 +249,8 @@ enum Ended {
     Value(Value),
     /// Out of fuel. The machine waits for [`Call::clean_up`] to run its exits.
     OutOfFuel,
+    /// Cancelled. The machine waits for [`Call::clean_up`] as well.
+    Cancelled,
 }
 
 /// How a step of a cleanup ended.
@@ -240,6 +261,14 @@ enum Cleaned {
 }
 
 impl RawRagwort {
+    /// Fails with [`Error::Poisoned`] once the runtime cannot be used again.
+    pub(crate) fn usable(&self) -> Result<(), Error> {
+        if self.poisoned.get() {
+            return Err(Error::Poisoned);
+        }
+        Ok(())
+    }
+
     /// Returns the fuel of one compile. See [`Limits::compile_fuel`].
     pub(crate) fn compile_fuel(&self) -> u64 {
         self.limits.compile_fuel
@@ -251,16 +280,22 @@ impl RawRagwort {
         if self.poisoned.get() {
             return Err(Error::Poisoned);
         }
+        // A run would stop at its first step. The call fails here, so that the compile before the run is skipped too.
+        let token = self.token.borrow().clone();
+        if token.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let depth = self.depth.get();
         if depth > self.limits.depth {
             return Err(Error::TooDeep);
         }
         // A kept machine is restarted. A new one for each nested run would fill the arena: nothing is collected inside a run.
         let kept = self.idle.try_borrow_mut().map_err(|_| Error::Busy)?.pop();
-        let machine = match kept {
+        let mut machine = match kept {
             Some(machine) => machine,
             None => self.new_machine()?,
         };
+        machine.set_cancel_token(token);
         self.depth.set(depth + 1);
         Ok(Call { raw: self, machine: Some(machine), depth })
     }
@@ -386,7 +421,8 @@ impl Call<'_> {
         match last {
             Ok(Ended::Value(value)) => Ok(value),
             // The run is paid for by now, so its exits cannot draw on the same fuel again.
-            Ok(Ended::OutOfFuel) => self.clean_up(),
+            Ok(Ended::OutOfFuel) => self.clean_up(Error::OutOfFuel),
+            Ok(Ended::Cancelled) => self.clean_up(Error::Cancelled),
             Err(error) => Err(error),
         }
     }
@@ -415,6 +451,7 @@ impl Call<'_> {
                 Ran::Done(value) => return Ok(Ended::Value(value)),
                 Ran::Raised(error) => return Err(error),
                 Ran::OutOfFuel => return Ok(Ended::OutOfFuel),
+                Ran::Cancelled => return Ok(Ended::Cancelled),
                 Ran::OutOfMemory => return Err(self.raw.out_of_memory()),
                 // The machine stopped in the middle of its task, and only a run out of fuel can be unwound.
                 Ran::Fault(fault) => {
@@ -425,20 +462,20 @@ impl Call<'_> {
         }
     }
 
-    /// Ends a run that ran out of fuel. Its `dynamic-wind` exits run with what is left of the top level's cleanup fuel, which
-    /// nested runs share. So a run inside an exit that runs out of fuel has none for exits of its own.
-    fn clean_up(&mut self) -> Result<Value, Error> {
+    /// Ends a run that ran out of fuel or was cancelled. Its `dynamic-wind` exits run with what is left of the top level's
+    /// cleanup fuel, which nested runs share. So a run inside an exit that runs out of fuel has none for exits of its own.
+    /// Fails with `stopped`, the error of the run, once the exits have all run.
+    fn clean_up(&mut self, stopped: Error) -> Result<Value, Error> {
         let cleanup_fuel = self.raw.cleanup.replace(0);
-        let ended = self.unwind(cleanup_fuel);
-        if let (Err(Error::OutOfFuel), Some(machine)) = (&ended, &self.machine) {
+        self.unwind(cleanup_fuel)?;
+        if let Some(machine) = &self.machine {
             self.raw.cleanup.set(machine.fuel().min(cleanup_fuel));
         }
-        ended
+        Err(stopped)
     }
 
-    /// Runs the exits of a run that ran out of fuel, with `cleanup_fuel`. Fails with [`Error::OutOfFuel`], the error of the run,
-    /// once they have all run.
-    fn unwind(&mut self, cleanup_fuel: u64) -> Result<Value, Error> {
+    /// Runs the exits of a run that stopped, with `cleanup_fuel`.
+    fn unwind(&mut self, cleanup_fuel: u64) -> Result<(), Error> {
         let mut first = true;
         loop {
             let Call { raw, machine: Some(machine), .. } = self else { return Err(Error::Fault(Fault::NotPending)) };
@@ -458,7 +495,7 @@ impl Call<'_> {
             first = false;
             match stepped {
                 Cleaned::More => {}
-                Cleaned::Done => return Err(Error::OutOfFuel),
+                Cleaned::Done => return Ok(()),
                 Cleaned::Failed => {
                     self.raw.poisoned.set(true);
                     return Err(Error::Poisoned);

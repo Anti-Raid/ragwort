@@ -355,6 +355,28 @@ pub enum Unusable {
 }
 
 impl<'gc> Import<'gc> {
+    /// Returns what `module` exports as `name`. An export that the module passes on is the one of the module that defines it.
+    pub fn named(mc: &Mutation<'gc>, module: Gc<'gc, Module>, name: &str) -> Option<Self> {
+        let interface = interface(mc, module)?;
+        if let Some((name, export)) = interface.exports.get_key_value(name) {
+            return Some(Import { module, export, name });
+        }
+        let forward = interface.forwards.get(name)?;
+        let origin = module.items(mc).get(forward.holder as usize).downcast::<Module>(mc)?;
+        let (name, export) = self::interface(mc, origin)?.exports.get_key_value(&forward.name)?;
+        Some(Import { module: origin, export, name })
+    }
+
+    /// Returns the value of the exported variable as it is now. Returns `None` for a macro, a compile-time variable, a struct
+    /// name that is exported for `match` only, and a variable that is not defined yet.
+    pub fn value(self, mc: &Mutation<'gc>) -> Option<Value<'gc>> {
+        let export = self.export;
+        if export.transformer.is_some() || export.for_syntax || export.structure.as_deref().is_some_and(|def| def.match_only) {
+            return None;
+        }
+        self.variable(mc, export.slot)
+    }
+
     fn same(self, other: Self) -> bool {
         self.module == other.module && self.export.slot == other.export.slot && self.export.structure == other.export.structure
     }

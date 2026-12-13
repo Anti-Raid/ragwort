@@ -169,7 +169,7 @@ fn a_number_and_an_other_take_more_than_their_variant() {
     assert_eq!(converted::<Number>(&ragwort, &Value::Boolean(true)), Err("wrong type (expected a number)".to_owned()));
     // A charged number converts as a number does. A handle copies nothing, so there is nothing to pay.
     let big = made(&ragwort, u128::MAX);
-    let charged = converted::<Charged<Number>>(&ragwort, &big).expect("a number");
+    let charged = converted::<Charged<Number, 0>>(&ragwort, &big).expect("a number");
     assert_eq!((charged.0.work(), Value::Number(charged.0)), (0, big));
     let pair = value_of(&ragwort, "(require scheme) (cons 1 2)");
     for value in [Value::Integer(5), Value::Nil, pair] {
@@ -237,10 +237,11 @@ fn only_a_string_converts_to_text() {
     assert_eq!(converted::<String>(&ragwort, &Value::Integer(12)), Err("wrong type (expected a string)".to_owned()));
 }
 
-/// No conversion is work of the run it happens in, whatever it copies or computes. A `Charged` one is, in both directions.
-/// Text that the heap has no room for is out of memory, and the runtime goes on.
+/// No conversion is work of the run it happens in, whatever it copies or computes. A `Charged` one has a limit of its own, in
+/// both directions, and takes nothing from a run either. Text that the heap has no room for is out of memory, and the runtime
+/// goes on.
 #[test]
-fn only_a_charged_conversion_is_work_of_the_run() {
+fn a_charged_conversion_has_a_limit_of_its_own() {
     let ragwort = ragwort();
     let long = "ab".repeat(2000);
     let value = made(&ragwort, long.as_str());
@@ -258,11 +259,12 @@ fn only_a_charged_conversion_is_work_of_the_run() {
             assert!("cd".repeat(2000).as_str().into_gc_value(&context).is_ok());
             assert_eq!(f64::from_gc_value(&context, fraction).map_err(|error| error.to_string()), Ok(0.0));
             assert!(u128::MAX.into_gc_value(&context).is_ok());
+            // The text is 4,000 bytes. Three units of fuel pay for 3,072, and four for 4,096.
+            let from = Charged::<String, 3>::from_gc_value(&context, string).map(drop);
+            let into = Charged::<_, 3>("cd".repeat(2000)).into_gc_value(&context).map(drop);
+            assert!(Charged::<String, 4>::from_gc_value(&context, string).is_ok());
+            assert!(Charged::<_, 4>("cd".repeat(2000)).into_gc_value(&context).is_ok());
             let left = mc.work_left();
-            let from = Charged::<String>::from_gc_value(&context, string).map(drop);
-            let _ = mc.end_work(outer);
-            let outer = mc.begin_work(100);
-            let into = Charged("cd".repeat(2000)).into_gc_value(&context).map(drop);
             let _ = mc.end_work(outer);
             (left, from, into)
         })
@@ -274,15 +276,18 @@ fn only_a_charged_conversion_is_work_of_the_run() {
     assert!(matches!(huge.as_str().into_value(&ragwort), Err(Error::OutOfMemory)));
     assert!(matches!(huge.into_value(&ragwort), Err(Error::OutOfMemory)));
     assert_eq!(converted::<String>(&ragwort, &made(&ragwort, "still running")), Ok("still running".to_owned()));
-    // With fuel to pay, a charged conversion gives the same text, and refuses the same values.
-    assert_eq!(converted::<Charged<String>>(&ragwort, &value), Ok(Charged(long.clone())));
-    assert_eq!(converted::<Charged<String>>(&ragwort, &Value::Integer(1)), Err("wrong type (expected a string)".to_owned()));
-    assert_eq!(converted::<String>(&ragwort, &made(&ragwort, Charged(long.clone()))), Ok(long));
+    // The limit holds with no run in progress. Within it, a charged conversion gives the same text and refuses the same values.
+    assert_eq!(converted::<Charged<String, 3>>(&ragwort, &value), Err("out of fuel".to_owned()));
+    assert!(matches!(Charged::<_, 3>(long.clone()).into_value(&ragwort), Err(Error::OutOfFuel)));
+    assert_eq!(converted::<Charged<String, 4>>(&ragwort, &value), Ok(Charged(long.clone())));
+    assert_eq!(converted::<Charged<String, 4>>(&ragwort, &Value::Integer(1)), Err("wrong type (expected a string)".to_owned()));
+    assert_eq!(converted::<String>(&ragwort, &made(&ragwort, Charged::<_, 4>(long.clone()))), Ok(long));
 }
 
-/// A comparison is no work of the run it happens in. One of a `Charged` value is, as a method and through the runtime.
+/// A comparison is no work of the run it happens in. One of a `Charged` value has a limit of its own, as a method and through
+/// the runtime, and takes nothing from a run either.
 #[test]
-fn only_a_charged_comparison_is_work_of_the_run() {
+fn a_charged_comparison_has_a_limit_of_its_own() {
     let ragwort = ragwort();
     let text = "ab".repeat(2000);
     let first = made(&ragwort, text.as_str());
@@ -296,14 +301,11 @@ fn only_a_charged_comparison_is_work_of_the_run() {
             assert!(matches!(ragwort.equal(&first, &second), Ok(true)));
             assert!(matches!(ragwort.eqv(&big, &twin), Ok(true)));
             assert_eq!((first.equal(mc, &second), big.eqv(mc, &twin)), (Ok(true), Ok(true)));
+            let method = Charged::<_, 0>(&first).equal(mc, &second);
+            let runtime = ragwort.equal(&first, &Charged::<_, 0>(second.clone()));
+            let numbers = (Charged::<_, 0>(&big).eqv(mc, &twin), ragwort.eqv(&Charged::<_, 0>(&big), &twin));
+            assert_eq!(Charged::<_, 64>(&first).equal(mc, &second), Ok(true));
             let left = mc.work_left();
-            let method = Charged(&first).equal(mc, &second);
-            let _ = mc.end_work(outer);
-            let outer = mc.begin_work(100);
-            let runtime = ragwort.equal(&first, &Charged(second.clone()));
-            let _ = mc.end_work(outer);
-            let outer = mc.begin_work(100);
-            let numbers = (Charged(&big).eqv(mc, &twin), ragwort.eqv(&Charged(&big), &twin));
             let _ = mc.end_work(outer);
             (left, method, runtime, numbers)
         })
@@ -311,8 +313,11 @@ fn only_a_charged_comparison_is_work_of_the_run() {
     assert_eq!((left, method, numbers.0), (100, Err(HandleError::OutOfFuel), Err(HandleError::OutOfFuel)));
     assert!(matches!(runtime, Err(Error::OutOfFuel)));
     assert!(matches!(numbers.1, Err(Error::OutOfFuel)));
-    // With fuel to pay, a charged comparison gives the same answers.
-    assert!(matches!(ragwort.equal(&Charged(&first), &second), Ok(true)));
-    assert!(matches!(ragwort.eqv(&Charged(&first), &second), Ok(false)));
-    assert!(matches!(ragwort.eqv(&Charged(&big), &Charged(&twin)), Ok(true)));
+    // The limit holds with no run in progress. Within it, a charged comparison gives the same answers.
+    assert!(matches!(ragwort.equal(&Charged::<_, 0>(&first), &second), Err(Error::OutOfFuel)));
+    assert!(matches!(ragwort.equal(&Charged::<_, 64>(&first), &second), Ok(true)));
+    assert!(matches!(ragwort.eqv(&Charged::<_, 64>(&first), &second), Ok(false)));
+    assert!(matches!(ragwort.eqv(&Charged::<_, 64>(&big), &Charged::<_, 64>(&twin)), Ok(true)));
+    // The smaller limit of two counts.
+    assert!(matches!(ragwort.eqv(&Charged::<_, 64>(&big), &Charged::<_, 0>(&twin)), Err(Error::OutOfFuel)));
 }

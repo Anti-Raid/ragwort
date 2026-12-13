@@ -630,7 +630,8 @@ pub enum CompileError {
     OutOfMemory,
     /// The compile used up its work allowance. See [`Mutation::spend_work`].
     OutOfFuel,
-    /// The compiler's tables for one form do not fit in what is left of the arena's budget. See [`Mutation::fits`].
+    /// The compiler's tables for one form do not fit in what is left of the arena's budget. See [`Mutation::fits`]. Also used when
+    /// a count of the compiled code, such as its functions or instructions, does not fit in 32 bits.
     TooLarge,
 }
 
@@ -698,7 +699,7 @@ impl fmt::Display for CompileError {
             Self::Arity { prim: Prim::Slot(_, slot), expected, got } => write!(formatter, "wrong number of arguments to module variable {slot} ({expected}, got {got})"),
             Self::TooManyConstants => write!(formatter, "too many constants (exceeds 2^32)"),
             Self::UnknownSlot(slot) => write!(formatter, "module variable {slot} does not exist"),
-            Self::TooManyRegisters => write!(formatter, "too many local variables (exceeds 2^32)"),
+            Self::TooManyRegisters => write!(formatter, "too many parameters or mutually recursive procedures: they do not fit in the frame's registers"),
             Self::TooManyArguments => write!(formatter, "too many arguments for host call frame"),
             Self::Unexpanded => write!(formatter, "internal error: a back end got optional parameters, a keyword call or a case-lambda that were not expanded"),
             Self::Unverified { pc, problem, operand: Some(operand) } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem} ({operand})"),

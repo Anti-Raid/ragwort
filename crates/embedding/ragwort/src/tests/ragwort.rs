@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use ragwort_vm::Group;
 
-use crate::{Bundle, Error, Fault, Limits, ModuleBuilder, Ragwort, SCHEME, Value};
+use crate::{Bundle, CancelToken, Charged, Error, Fault, Limits, ModuleBuilder, Ragwort, SCHEME, Value};
 
 thread_local! {
     /// Scheme's prebuilt modules, built once for the tests of a thread.
@@ -219,7 +219,8 @@ thread_local! {
 }
 
 /// `(reenter mode)`. Mode 0 runs another module and returns its value. Mode 1 makes 10,000 pairs in a nested step and
-/// returns their count. Mode 2 asks for a step and returns 2 if it gets one. Mode 3 panics.
+/// returns their count. Mode 2 asks for a step and returns 2 if it gets one. Mode 3 panics. Mode 4 cancels the runtime's runs
+/// and returns 4.
 fn reenter<'s, 'gc>(_: Reenter, _: &mut ragwort_vm::HostContext<'s, 'gc>, args: ragwort_vm::HostArgs<'s, 'gc>) -> Result<ragwort_vm::Reply<'gc>, Fault> {
     let ragwort = RUNTIME.with(|runtime| runtime.borrow().clone()).expect("a runtime to reach");
     let mode = args.get(0).and_then(ragwort_types::gc::Value::as_fixnum);
@@ -236,6 +237,10 @@ fn reenter<'s, 'gc>(_: Reenter, _: &mut ragwort_vm::HostContext<'s, 'gc>, args: 
             } else {
                 0
             }
+        }
+        Some(4) => {
+            ragwort.cancel_token().cancel();
+            4
         }
         _ => panic!("a host function panics"),
     };
@@ -281,6 +286,126 @@ fn a_host_function_reaches_its_runtime() {
     assert!(panicked.is_err());
     assert!(matches!(last_value(main("1"), &ragwort), Err(Error::Poisoned)));
     RUNTIME.with(|runtime| *runtime.borrow_mut() = None);
+}
+
+/// A run that is cancelled ends at its next slice. Its `dynamic-wind` exits run, and the runtime runs code again once the token is
+/// reset.
+#[test]
+fn a_cancelled_run_ends_and_runs_its_exits() {
+    let ragwort = reentrant(LIMITS);
+    let state = ModuleBuilder::new("state").file("state.rg", "(require scheme) (provide left mark!) (define left 0) (define (mark!) (set! left 1))");
+    let (state, _) = state.run(&ragwort).unwrap();
+    assert_eq!(state.get::<i64>("left").unwrap(), 0);
+    let text = "(require scheme state) (dynamic-wind (lambda () #f) (lambda () (rg/intr reenter 4) (let loop () (loop))) (lambda () (mark!)))";
+    let spin = ModuleBuilder::new("main").file("main.rg", text).require(&state).intrinsics(&[Reenter::TABLE]);
+    assert!(matches!(spin.run(&ragwort), Err(Error::Cancelled)));
+    assert_eq!(state.get::<i64>("left").unwrap(), 1);
+    // The flag stays set, so the next call runs nothing.
+    assert!(matches!(last_value(main("1"), &ragwort), Err(Error::Cancelled)));
+    ragwort.cancel_token().reset();
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+    RUNTIME.with(|runtime| *runtime.borrow_mut() = None);
+}
+
+/// Any thread cancels a runtime through a clone of its token.
+#[test]
+fn a_cancel_token_is_set_from_another_thread() {
+    let ragwort = ragwort(LIMITS);
+    let token = ragwort.cancel_token();
+    std::thread::spawn(move || token.cancel()).join().expect("the thread ends");
+    assert!(matches!(last_value(main("1"), &ragwort), Err(Error::Cancelled)));
+    // A new token replaces the one that is set.
+    ragwort.set_cancel_token(CancelToken::new());
+    assert_eq!(last_value(main("1"), &ragwort).unwrap(), Value::Integer(1));
+}
+
+/// `Module::get` converts what a module provides, also what it passes on from another module. It reads no other definition
+/// and no macro.
+#[test]
+fn a_module_gives_what_it_provides() {
+    let ragwort = ragwort(LIMITS);
+    let text = "(require scheme) (provide count name twice) (define count 3) (define name \"bot\") (define secret 9) (define-syntax twice (syntax-rules () [(_ x) (* 2 x)]))";
+    let (inner, _) = ModuleBuilder::new("inner").file("inner.rg", text).run(&ragwort).unwrap();
+    assert_eq!(inner.get::<i64>("count").unwrap(), 3);
+    assert_eq!(inner.get::<String>("name").unwrap(), "bot");
+    assert_eq!(inner.get::<Value>("count").unwrap(), Value::Integer(3));
+    assert!(matches!(inner.get::<i64>("name"), Err(Error::Conversion(_))));
+    // A charged type limits the copy by itself, with no run in progress.
+    assert_eq!(inner.get::<Charged<String, 1>>("name").unwrap().0, "bot");
+    assert!(matches!(inner.get::<Charged<String, 0>>("name"), Err(Error::OutOfFuel)));
+    assert!(matches!(inner.get::<i64>("secret"), Err(Error::NotProvided(name)) if name == "secret"));
+    assert!(matches!(inner.get::<Value>("twice"), Err(Error::NotProvided(_))));
+    let outer = ModuleBuilder::new("outer").file("outer.rg", "(require inner) (provide count)").require(&inner);
+    let (outer, _) = outer.run(&ragwort).unwrap();
+    assert_eq!(outer.get::<i64>("count").unwrap(), 3);
+    drop(ragwort);
+    assert!(matches!(outer.get::<i64>("count"), Err(Error::Dropped)));
+}
+
+/// A pair of numbers in order, which only [`Intervals::MakeInterval`] makes.
+#[derive(crate::vm::BuiltinStruct)]
+#[builtin(crate = crate::vm, name = "interval", constructor = Intervals::MakeInterval)]
+struct Interval<'gc> {
+    low: crate::gc::Value<'gc>,
+    high: crate::gc::Value<'gc>,
+}
+
+#[derive(crate::vm::Group)]
+#[group(crate = crate::vm, name = "intervals", number = 261, calls = intervals, structs(Interval))]
+enum Intervals {
+    // It refuses some arguments, so it is not `DISCARD`.
+    #[op("make-interval", 2, builds = Interval)] MakeInterval,
+    // Breaks its `builds`: it returns its argument.
+    #[op("fake-interval", 1, builds = Interval)] FakeInterval,
+}
+
+fn intervals<'gc>(operation: Intervals, cx: &mut crate::vm::HostContext<'_, 'gc>, args: impl crate::vm::Operands<'gc>) -> Result<crate::gc::Value<'gc>, Fault> {
+    let mc = cx.mc();
+    match operation {
+        Intervals::MakeInterval => {
+            let low = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
+            let high = args.get(1).as_fixnum().ok_or(Fault::WrongType)?;
+            if low > high {
+                return Err(Fault::OutOfRange);
+            }
+            Ok(Interval { low: args.get(0), high: args.get(1) }.make(mc)?.value(mc))
+        }
+        Intervals::FakeInterval => Ok(args.get(0)),
+    }
+}
+
+/// The derives of `ragwort::vm` declare a group and its struct with this crate alone. The name of the struct calls its
+/// constructor.
+#[test]
+fn an_embedder_declares_a_struct_and_its_constructor() {
+    let groups = crate::Groups::of::<crate::vm::Standard<crate::vm::intrinsics!(Intervals)>>();
+    let bundle = Ragwort::build_bundle_with(&[&SCHEME], 64 << 20, groups).expect("the bundle builds");
+    let ragwort = Ragwort::with_groups(bundle, groups, LIMITS).expect("a runtime starts");
+    let width = "(require scheme) (rg/builtin-struct interval) (let ([made (interval 2 9)]) (- (interval-high made) (interval-low made)))";
+    let builder = ModuleBuilder::new("main").file("main.rg", width).intrinsics(&[Intervals::TABLE]);
+    assert_eq!(builder.run(&ragwort).map(|(_, value)| value).unwrap(), Value::Integer(7));
+    let refused = "(require scheme) (rg/builtin-struct interval) (interval 9 2)";
+    let builder = ModuleBuilder::new("main").file("main.rg", refused).intrinsics(&[Intervals::TABLE]);
+    assert!(builder.run(&ragwort).is_err());
+}
+
+/// An operation that returns what its `builds` does not promise fails with an error that names both structs. A guard catches it.
+#[test]
+fn a_broken_builds_names_both_structs() {
+    let groups = crate::Groups::of::<crate::vm::Standard<crate::vm::intrinsics!(Intervals)>>();
+    let bundle = Ragwort::build_bundle_with(&[&SCHEME], 64 << 20, groups).expect("the bundle builds");
+    let ragwort = Ragwort::with_groups(bundle, groups, LIMITS).expect("a runtime starts");
+    let run = |text: &'static str| ModuleBuilder::new("main").file("main.rg", text).intrinsics(&[Intervals::TABLE]).run(&ragwort).map(|(_, value)| value);
+    let message = |result: Result<Value, Error>| match result {
+        Err(Error::Raised { message, .. }) => message.lines().next().unwrap_or_default().to_owned(),
+        other => format!("{other:?}"),
+    };
+    let other = "(require scheme) (struct point (x)) (rg/intr fake-interval (point 1))";
+    assert_eq!(message(run(other)), "error: fake-interval: returned an instance of struct point but declared it would return an instance of struct interval");
+    assert_eq!(message(run("(require scheme) (rg/intr fake-interval 5)")), "error: fake-interval: returned a value that is not a struct but declared it would return an instance of struct interval: 5");
+    let caught = "(require scheme) (guard (e [(error-object? e) (symbol->string (error-object-kind e))]) (rg/intr fake-interval 5))";
+    let kind = run(caught).expect("the guard catches it");
+    assert_eq!(<String as crate::FromValue>::from_value(kind, &ragwort).expect("a string"), "not-built");
 }
 
 /// The garbage of nested steps is collected once the step of the run ends. A run whose host function makes many times the heap

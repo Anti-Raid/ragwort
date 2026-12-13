@@ -12,7 +12,7 @@ use ragwort_types::vector::{AnyVector, Vectors};
 use crate::frame::{ExpectedArity, Link, Linkage};
 pub use crate::failure::{Failure, Operation};
 pub use crate::positions::{Line, Scope, Table};
-use crate::objects::{Bytecode, BytecodeFields, HINT_KEY, HINT_SLOTS, HintsFields, Sites, SitesFields, Closure, ClosureFields, Condition, ConditionFields, FramesFields, KeywordProcedure, KeywordProcedureFields, ModuleFields, Prompt, PromptFields, StructType, StructTypeFields, Task, TaskFields};
+use crate::objects::{Bytecode, BytecodeFields, HINT_KEY, HINT_SLOTS, HintsFields, Sites, SitesFields, Closure, ClosureFields, Condition, ConditionFields, FramesFields, KeywordProcedure, KeywordProcedureFields, ModuleFields, Prompt, PromptFields, Struct, StructFields, StructType, StructTypeFields, Task, TaskFields};
 use crate::segments::Chains;
 use ragwort_vm_core::equal::STEP_WORK;
 use crate::intrinsics::Groups;
@@ -477,6 +477,40 @@ impl<'gc> Reports<'_, 'gc> {
             Fault::Error => Raised::Error { message, irritants: operands },
             fault => Raised::Other { fault, operation, operands },
         }
+    }
+
+    /// Returns the message and the irritants of the condition for [`Fault::NotBuilt`]. The message names the struct of the value
+    /// that the operation returned and the struct that the operation builds. A value that is not a struct is the irritant.
+    /// `irritants` are kept, with no message, if the operation or the value is unknown.
+    pub fn not_built(self, operation: Option<Operation>, irritants: Value<'gc>) -> Result<(Value<'gc>, Value<'gc>), Fault> {
+        let mc = self.0;
+        let held = mc.not_built();
+        mc.set_not_built(Value::NULL);
+        let declared = match operation {
+            Some(Operation::Intrinsic(intrinsic)) => intrinsic.def().builds,
+            _ => None,
+        };
+        let (Some(declared), Some(cell)) = (declared, Pair::of(held)) else { return Ok((Value::VOID, irritants)) };
+        let returned = cell.head(mc);
+        let strings = Strings::new(mc);
+        let wanted = declared.name;
+        let kind = returned.downcast::<Struct>(mc).and_then(|made| made.kind(mc));
+        let Some(kind) = kind else {
+            let text = format!("returned a value that is not a struct but declared it would return an instance of struct {wanted}");
+            let irritants = Pairs::new(mc).cons(returned, Value::NULL)?.value(mc);
+            return Ok((string::from_str(&strings, &text)?.value(), irritants));
+        };
+        let mut name = String::new();
+        if let Some(symbol) = Symbol::of(kind.name(mc)) {
+            name = string::to_string(&strings, symbol.name(mc));
+        }
+        // A subtype keeps the id of the builtin struct. It can also have the struct's name.
+        let text = if kind.builtin(mc) == declared.id() {
+            format!("returned an instance of struct {name}, a subtype of {wanted}, but declared it would return an instance of struct {wanted}")
+        } else {
+            format!("returned an instance of struct {name} but declared it would return an instance of struct {wanted}")
+        };
+        Ok((string::from_str(&strings, &text)?.value(), Value::NULL))
     }
 
     /// Returns the symbol naming the operation blamed for `condition` (or the called procedure on an

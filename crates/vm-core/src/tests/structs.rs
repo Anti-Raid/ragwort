@@ -191,6 +191,10 @@ fn a_builtin_struct_is_recognised_by_its_id() {
         assert!(Point::of(mc, extended).is_some() && Key::of(mc, extended).is_none());
         // The view reads the declared fields of an instance of a subtype.
         assert_eq!(Point::of(mc, extended).unwrap().y(mc), fixnum(2));
+        // Only an instance of the struct itself is exact. A subtype keeps the id, but it is not.
+        assert!(structs.is_exactly_builtin(point, Point::DECLARED));
+        assert!(!structs.is_exactly_builtin(extended, Point::DECLARED) && !structs.is_exactly_builtin(forged, Point::DECLARED));
+        assert!(!structs.is_exactly_builtin(point, Key::DECLARED) && !structs.is_exactly_builtin(fixnum(1), Point::DECLARED));
         // A subtype is not the arena's type of the struct.
         assert!(Point::kind(mc).unwrap() != below);
         let sealed = Value::object(mc, Key::kind(mc).unwrap());

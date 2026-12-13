@@ -1020,7 +1020,12 @@ impl<'a, 'gc> Outer<'a, 'gc> {
             None => self.origin(fault, blame, refused)?,
         };
         let failure = Failure { fault, operation: origin.operation };
-        let raised = Value::object(mc, Condition::new(mc, mc.frozen(failure)?, Value::VOID, origin.irritants, Value::FALSE)?);
+        let (message, irritants) = if fault == Fault::NotBuilt {
+            Reports(mc).not_built(origin.operation, origin.irritants)?
+        } else {
+            (Value::VOID, origin.irritants)
+        };
+        let raised = Value::object(mc, Condition::new(mc, mc.frozen(failure)?, message, irritants, Value::FALSE)?);
         // A request can park its task and then fail. The condition is raised on top of the task's frames, so they are saved first.
         self.settle()?;
         let task = self.task();

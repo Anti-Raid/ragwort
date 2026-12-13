@@ -15,7 +15,7 @@ use ragwort_types::syntax::SyntaxSpan;
 use super::*;
 use ragwort_front::{Arg, CaseLambda, Core, Formal, GlobalError, Lambda, OptionalLambda, Place, structs};
 use crate::module::{BuildError, Description, Filter, Form, Import, Imports, Item, Locals, ModuleBuilder, ModuleError, NoModules, Provide, Require, RequireSpec, Unusable};
-use ragwort_vm_core::structs::Structs;
+use ragwort_vm_core::structs::{FieldFlags, Structs};
 use ragwort_vm_core::module::Modules;
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
@@ -2724,3 +2724,75 @@ fn a_small_clause_of_an_escaping_case_procedure_is_inlined_even_if_another_claus
 
 #[path = "rules.rs"]
 mod rules;
+
+/// A local struct made from a read of another local struct's mutable field keeps the value read, after both are replaced by
+/// their fields and the field is set. cp0 binds the read to a variable first, so the case is run without it too.
+#[test]
+fn a_struct_made_from_a_field_that_is_set_later_keeps_the_value_read() {
+    let without_cp0 = Compiler { options: CompilerOptions { passes: Passes::all() - Passes::CP0, ..CompilerOptions::DEFAULT } };
+    for compiler in [Compiler::DEFAULT, without_cp0] {
+        let arena = Arena::new(1 << 24, 0);
+        arena.mutate(|mc| {
+            let pairs = Pairs::new(mc);
+            let cell_fields = pairs.list(&[symbol(mc, "v")]).unwrap();
+            let cell_flags = pairs.list(&[fix(i64::from(FieldFlags::MUTABLE.bits()))]).unwrap();
+            let cell = Structs(mc).make_type(symbol(mc, "cell"), Value::FALSE, cell_fields, cell_flags, fix(0), Value::FALSE).unwrap();
+            let duo_fields = pairs.list(&[symbol(mc, "first"), symbol(mc, "second")]).unwrap();
+            let duo_flags = pairs.list(&[fix(0), fix(0)]).unwrap();
+            let duo = Structs(mc).make_type(symbol(mc, "duo"), Value::FALSE, duo_fields, duo_flags, fix(0), Value::FALSE).unwrap();
+            let cell = Core::Quote(Value::object(mc, cell));
+            let duo = Core::Quote(Value::object(mc, duo));
+            // (let ([a (cell 1)]) (let ([b (duo a.v 2)]) (set! a.v 99) b.first))
+            let read = prim(CoreIntrinsic::StructField, vec![var(0), q(0)]);
+            let body = seq(2, prim(CoreIntrinsic::StructSet, vec![var(0), cell.clone(), q(0), q(99)]), prim(CoreIntrinsic::StructField, vec![var(1), q(0)]));
+            let inner = let_(vec![(1, prim(CoreIntrinsic::MakeStruct, vec![duo, read, q(2)]))], body);
+            let code = let_(vec![(0, prim(CoreIntrinsic::MakeStruct, vec![cell, q(1)]))], inner);
+            let thunk = compiler.compile_core(mc, Some(hosting(mc)), &code).unwrap();
+            let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<Calc0>(), MIN_SEGMENT, thunk, &[]).unwrap();
+            assert!(matches!(machine.run(mc), Ok(Outcome::Done(value)) if value == fix(1)));
+        });
+    }
+}
+
+/// A `Fix` group of as many case procedures as the emitter can make together still compiles when splitting their clauses would
+/// make the group too large.
+#[test]
+fn split_clauses_keep_a_fix_group_small_enough_to_make() {
+    const COUNT: u32 = crate::letrec::MAX_FIX_GROUP as u32;
+    let made = number(|_| {
+        let mut binds = Vec::new();
+        for index in 0..COUNT {
+            let next = var(10 + (index + 1) % COUNT);
+            let (one, count, sum) = (100 + 3 * index, 101 + 3 * index, 102 + 3 * index);
+            let first = clause(&[one], None, add(q(1), app(next.clone(), vec![var(one), q(0)])));
+            let fewer = prim(CoreIntrinsic::Sub, vec![var(count), q(1)]);
+            let second = clause(&[count, sum], None, when(eq(var(count), q(0)), var(sum), add(q(1), app(next, vec![fewer, var(sum)]))));
+            binds.push((10 + index, case(vec![first, second])));
+        }
+        letrec(binds, app(var(10), vec![q(3)]))
+    });
+    assert_eq!(made, Ok(4));
+}
+
+/// A local box whose every use is `unbox` or `set-box!` becomes a variable, also when a loop reads and writes it. A box that
+/// escapes stays.
+#[test]
+fn a_local_box_becomes_a_variable() {
+    fn ops_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Vec<Op> {
+        let arena = Arena::new(1 << 24, 0);
+        arena.mutate(|mc| all_ops(mc, Compiler::DEFAULT.compile_core(mc, Some(hosting(mc)), &build(mc)).unwrap()))
+    }
+    // (let ([b (box 0)]) (letrec ([loop (lambda (i) (if (eq? i 0) (unbox b) (begin (set-box! b (+ (unbox b) 2)) (loop (- i 1)))))]) (loop 5)))
+    fn counted<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+        let more = prim(SetBox, vec![var(0), add(prim(Unbox, vec![var(0)]), q(2))]);
+        let next = app(var(1), vec![prim(CoreIntrinsic::Sub, vec![var(2), q(1)])]);
+        let body = when(eq(var(2), q(0)), prim(Unbox, vec![var(0)]), seq(3, more, next));
+        let_(vec![(0, prim(MakeBox, vec![q(0)]))], letrec(vec![(1, lambda(&[2], None, body))], app(var(1), vec![q(5)])))
+    }
+    assert_eq!(number(counted), Ok(10));
+    let ops = ops_of(counted);
+    assert!(!has_box_op(&ops), "{ops:?}");
+    // (let ([b (box 1)]) (set-box! b 2) b)
+    let escaping = ops_of(|_| let_(vec![(0, prim(MakeBox, vec![q(1)]))], seq(1, prim(SetBox, vec![var(0), q(2)]), var(0))));
+    assert!(has_box_op(&escaping), "{escaping:?}");
+}

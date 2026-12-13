@@ -18,6 +18,7 @@ use crate::Var;
 use crate::hash::HashMap;
 use crate::ir::l2::{Bind, Fun, Function, Id, L2, Node};
 use crate::ir::{Origins, Supply};
+use crate::letrec::MAX_FIX_GROUP;
 
 /// Local multi-clause procedure and its gathered reference/call statistics.
 struct Candidate<'id> {
@@ -37,6 +38,8 @@ struct Candidate<'id> {
 struct Candidates<'id> {
     list: Vec<Candidate<'id>>,
     index_of: HashMap<Var, usize>,
+    /// The `Fix` groups that hold candidates: the number of members and the indexes of the candidates.
+    groups: Vec<(usize, Vec<usize>)>,
 }
 
 /// Recorded direct call to a [`Candidate`].
@@ -49,7 +52,7 @@ struct Call<'id> {
 impl<'id, 'gc> L2<'id, 'gc> {
     /// Splits eligible multi-clause local procedures in `root` in place (see module docs).
     pub(crate) fn split(&mut self, root: Id<'id>, supply: &mut Supply, names: &mut Origins<'gc>) {
-        // Fast path: skip the self walk when no function has multiple clauses.
+        // Fast path: skip the walk when no function has multiple clauses.
         if self.functions().iter().all(|function| self[function.clauses].len() < 2) {
             return;
         }
@@ -66,8 +69,12 @@ impl<'id, 'gc> L2<'id, 'gc> {
                         }
                     }
                     Bind::Fix(group) => {
+                        let first = candidates.list.len();
                         for &(var, fun) in &self[group] {
                             candidates.consider(self, var, fun);
+                        }
+                        if candidates.list.len() > first {
+                            candidates.groups.push((self[group].len(), (first..candidates.list.len()).collect()));
                         }
                     }
                 }
@@ -131,6 +138,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
         if !split_any {
             return;
         }
+        candidates.fit_groups();
         for call in calls {
             let candidate = &candidates.list[call.candidate];
             if candidate.parts.is_empty() {
@@ -154,6 +162,25 @@ impl<'id> Candidates<'id> {
         }
         self.index_of.insert(var, self.list.len());
         self.list.push(Candidate { fun, refs: 0, calls: 0, whole: false, used: vec![false; count], parts: Vec::new() });
+    }
+
+    /// Keeps candidates whole until each `Fix` group has at most [`MAX_FIX_GROUP`] members, which is as many closures as the
+    /// emitter can make together.
+    fn fit_groups(&mut self) {
+        for (members, indexes) in &self.groups {
+            let mut size = *members;
+            for &index in indexes {
+                size += self.list[index].parts.len().saturating_sub(1);
+            }
+            for &index in indexes {
+                if size <= MAX_FIX_GROUP {
+                    break;
+                }
+                let parts = &mut self.list[index].parts;
+                size -= parts.len().saturating_sub(1);
+                parts.clear();
+            }
+        }
     }
 
     /// Replaces each split function binding in `let` node `at` with bindings for its split clauses.

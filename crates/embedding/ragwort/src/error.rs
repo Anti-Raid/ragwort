@@ -16,12 +16,15 @@ pub enum Error {
     Raised { message: String, value: Value },
     /// The run used up its fuel. Its `dynamic-wind` exits ran with the cleanup fuel.
     OutOfFuel,
+    /// The run was cancelled through the [`CancelToken`](crate::CancelToken) of the `Ragwort`, or the call started while the
+    /// token was set. The `dynamic-wind` exits of a run ran with the cleanup fuel.
+    Cancelled,
     /// The arena has no room left. The `Ragwort` cannot be used again: later calls fail with [`Error::Poisoned`].
     OutOfMemory,
     /// The executor stopped with a fault that is not an error of the program. The `Ragwort` can still be used.
     Fault(Fault),
-    /// The `Ragwort` cannot be used again: its arena ran out of memory, the cleanup of a run that ran out of fuel did not finish,
-    /// or a call panicked.
+    /// The `Ragwort` cannot be used again: its arena ran out of memory, the cleanup of a run that ran out of fuel or was
+    /// cancelled did not finish, or a call panicked.
     Poisoned,
     /// The call was made while the collector of the `Ragwort` works.
     Busy,
@@ -33,6 +36,11 @@ pub enum Error {
     UnknownModule(String),
     /// A value did not convert to a Rust type, or a Rust value to a value.
     Conversion(ConversionError),
+    /// The module provides no value of this name. The name is not provided, or it is a macro, a compile-time variable or a
+    /// struct name that is provided for `match` only.
+    NotProvided(String),
+    /// The `Ragwort` of the module was dropped.
+    Dropped,
 }
 
 impl From<ragwort_static_types::Error> for Error {
@@ -63,6 +71,7 @@ impl fmt::Display for Error {
         match self {
             Self::Compile(message) | Self::Raised { message, .. } => formatter.write_str(message),
             Self::OutOfFuel => formatter.write_str("out of fuel"),
+            Self::Cancelled => formatter.write_str("cancelled"),
             Self::OutOfMemory => formatter.write_str("out of memory"),
             Self::Fault(fault) => {
                 let code = Fault::KINDS.get(fault.kind()).unwrap_or(&"unknown");
@@ -74,6 +83,8 @@ impl fmt::Display for Error {
             Self::Foreign => formatter.write_str("the value belongs to another runtime"),
             Self::UnknownModule(name) => write!(formatter, "unknown module `{name}`"),
             Self::Conversion(error) => write!(formatter, "{error}"),
+            Self::NotProvided(name) => write!(formatter, "the module provides no value `{name}`"),
+            Self::Dropped => formatter.write_str("the runtime was dropped"),
         }
     }
 }

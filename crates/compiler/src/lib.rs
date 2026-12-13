@@ -27,10 +27,14 @@
 //! 10. `emit`: Writes the bytecode of an allocated `L6` function (`L6 -> Closure`): staged call arguments, parallel
 //!     moves, jump offsets, constants and the position table.
 //!
-//! Four optimizations run between these passes without changing the representation: `locals` replaces local
-//! structs with their fields and `letrec::prune` removes the bindings left unused, both on `L2` after `cp0`,
-//! `merge` replaces redundant reads and calls with earlier values on `L5` before `select`, and `licm` then moves
-//! code that gives the same value in every round of a loop to before the loop.
+//! Optional optimizations run between these passes without changing the representation (see [`Passes`]), in this order:
+//! - on `L2`, before `cp0`: `split` splits local `case-lambda` procedures into one procedure per clause.
+//! - on `L2`, after `cp0`: `escapes` turns escape-only continuations into local jumps, `locals` replaces local structs
+//!   and boxes with their fields, `letrec::prune` removes the bindings left unused, and `types` removes the tests that the kinds of
+//!   values decide. `template` then makes the templates of the procedures a module stores.
+//! - on `L4`: `cases` turns a chain of tests of one variable into one jump.
+//! - on `L5`, before `select`: `merge` replaces redundant reads and calls with earlier values, and `licm` then moves code
+//!   that gives the same value in every round of a loop to before the loop.
 //!
 //! Each IR is represented as a flat arena table of nodes. Every pass processes expressions
 //! iteratively using its own explicit work stack, preventing machine call stack exhaustion regardless of expression
@@ -109,7 +113,7 @@ bitflags::bitflags! {
         const CP0 = 1;
         /// `escapes`: turns escape-only continuations into local jumps.
         const ESCAPES = 1 << 1;
-        /// `locals`: replaces local structs with their fields.
+        /// `locals`: replaces local structs and boxes with their fields.
         const LOCALS = 1 << 2;
         /// `prune`: removes bindings that nothing uses.
         const PRUNE = 1 << 3;
@@ -123,6 +127,9 @@ bitflags::bitflags! {
         const MERGE = 1 << 7;
         /// `licm`: moves code that gives the same value in every round of a loop to before the loop.
         const LICM = 1 << 8;
+        /// `split`: splits a local `case-lambda` procedure into one procedure per clause when every call picks a clause. It runs
+        /// before cp0.
+        const SPLIT = 1 << 9;
     }
 }
 
@@ -267,7 +274,9 @@ impl Compiler {
             drop(tree);
             ir::l2::scope_sized(l1.sizes(), move |mut src| {
                 let (root, mut supply) = src.fix_letrec(mc, &l1, root, supply);
-                src.split(root, &mut supply, names);
+                if self.options.passes.contains(Passes::SPLIT) {
+                    src.split(root, &mut supply, names);
+                }
                 drop(l1);
                 #[cfg(debug_assertions)]
                 src.check(root);

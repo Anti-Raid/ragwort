@@ -41,7 +41,7 @@ impl<'gc> Program<'_, 'gc> {
             }
             snapshot.inline.pool = pool.into();
         }
-        let root = u32::try_from(self.functions.len() - 1).map_err(|_| CompileError::TooManyConstants)?;
+        let root = u32::try_from(self.functions.len() - 1).map_err(|_| CompileError::TooLarge)?;
         let code = module.function(self, root, &[])?;
         // Only the top level's stores are kept. The stores of the functions inside it are recorded as they are emitted below.
         let stored = std::mem::take(&mut module.pool.stored);
@@ -76,7 +76,7 @@ impl<'a, 'gc> Module<'a, 'gc> {
         let lines_start = self.pool.line_count();
         let mut code = Emitting::default();
         for (&clause, &arity) in clauses.iter().zip(&arities) {
-            let pc = u32::try_from(code.ops.len()).map_err(|_| CompileError::TooManyConstants)?;
+            let pc = u32::try_from(code.ops.len()).map_err(|_| CompileError::TooLarge)?;
             self.clause(clause, link, &mut code)?;
             code.table.push(Clause { arity, pc });
         }
@@ -323,7 +323,7 @@ impl Function<'_, '_> {
             };
             let winders = winders.map(|loc| match loc {
                 Loc::Reg(register) => Capture::Register(register),
-                Loc::Slot(slot) => Capture::Spill { spill: places.spill.expect("a self with a spilled value has a spill array"), slot },
+                Loc::Slot(slot) => Capture::Spill { spill: places.spill.expect("a function with a spilled value has a spill array"), slot },
             });
             ranges.push(GuardRange { start, end, handler: starts[handler] as u32, winders, traced: guard.traced });
             last = Some(index);

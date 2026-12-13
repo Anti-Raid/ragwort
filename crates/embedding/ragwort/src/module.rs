@@ -5,7 +5,7 @@ use std::rc::{Rc, Weak};
 
 use ragwort_front::Callable;
 use ragwort_front::bundle::{Bundle, Requires, Shelf};
-use ragwort_front::module::Resolver;
+use ragwort_front::module::{Import, Resolver};
 use ragwort_modules_core::{Error as LoadError, Located, Source, library_of, load_located};
 use ragwort_static_types::Value;
 use ragwort_types::gc::{self, Gc, Handle, Mutation};
@@ -14,7 +14,7 @@ use ragwort_vm::objects::Module as ModuleObject;
 use ragwort_vm::{Fault, Groups, IntrinsicTable, PrinterDef};
 
 use crate::ragwort::{RawRagwort, SHELF};
-use crate::{Error, Ragwort};
+use crate::{ConversionContext, Error, FromValue, Ragwort};
 
 /// A source file of a module.
 struct File {
@@ -32,7 +32,7 @@ impl Implicit {
     /// Returns the module to import. A prebuilt one is loaded onto `shelf` on first use.
     fn load<'gc>(&self, mc: &Mutation<'gc>, bundle: &Bundle, shelf: Shelf<'gc>) -> Result<Gc<'gc, ModuleObject>, Error> {
         let name = match self {
-            Implicit::Module(module) => return module.get(mc),
+            Implicit::Module(module) => return module.object(mc),
             Implicit::Prebuilt(name) => name.as_str(),
         };
         match bundle.require(mc, shelf, name) {
@@ -152,7 +152,7 @@ impl ModuleBuilder {
         }
         // A module of another runtime is refused even if the source does not require it.
         for module in &self.requires {
-            module.get(mc)?;
+            module.object(mc)?;
         }
         let mut finder = Finder { required: &self.requires, bundle: bundle.resolver(shelf) };
         let source = Source { name: &self.name, callable: Callable::new(groups, self.intrinsics), printer: self.printer, files: &files, implicit: &implicit };
@@ -239,7 +239,38 @@ impl Module {
         self.0.ragwort.upgrade().map(Ragwort::from_raw)
     }
 
-    fn get<'gc>(&self, mc: &Mutation<'gc>) -> Result<Gc<'gc, ModuleObject>, Error> {
+    /// Returns the value that the module provides as `name`, converted to `T`.
+    ///
+    /// It reads the variable as it is now, so it shows a `set!` that ran since the top level. It charges no fuel. Fails with
+    /// [`Error::NotProvided`] if the module provides no value of that name, and with [`Error::Dropped`] if its runtime is gone.
+    ///
+    /// ```
+    /// # use ragwort::{Limits, ModuleBuilder, Ragwort, SCHEME};
+    /// # let bundle = Ragwort::build_bundle(&[&SCHEME], 64 << 20).unwrap();
+    /// # let limits = Limits { heap: 64 << 20, fuel: 1_000_000, cleanup_fuel: 10_000, compile_fuel: 10_000_000, depth: Limits::DEPTH };
+    /// # let ragwort = Ragwort::new(bundle, limits).unwrap();
+    /// let builder = ModuleBuilder::new("bot").file("bot.rg", "(provide prefix) (define prefix \"!\")");
+    /// let (bot, _) = builder.run(&ragwort).unwrap();
+    /// assert_eq!(bot.get::<String>("prefix").unwrap(), "!");
+    /// ```
+    pub fn get<T: FromValue>(&self, name: &str) -> Result<T, Error> {
+        let ragwort = self.ragwort().ok_or(Error::Dropped)?;
+        let raw = ragwort.raw();
+        raw.usable()?;
+        let read = raw.step(|mc| {
+            let module = self.object(mc)?;
+            let Some(import) = Import::named(mc, module, name) else { return Err(Error::NotProvided(name.to_string())) };
+            let Some(value) = import.value(mc) else { return Err(Error::NotProvided(name.to_string())) };
+            Ok(T::from_gc_value(&ConversionContext::new(mc, &ragwort), value)?)
+        });
+        match read {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(Error::OutOfMemory)) => Err(raw.out_of_memory()),
+            Ok(Err(error)) | Err(error) => Err(error),
+        }
+    }
+
+    fn object<'gc>(&self, mc: &Mutation<'gc>) -> Result<Gc<'gc, ModuleObject>, Error> {
         self.0.module.get(mc)?.downcast::<ModuleObject>(mc).ok_or(Error::Foreign)
     }
 }
@@ -263,7 +294,7 @@ impl<'gc> Resolver<'gc> for Finder<'_, 'gc> {
         // this runtime.
         for module in self.required.iter().rev() {
             if module.name() == name {
-                return module.get(mc).ok();
+                return module.object(mc).ok();
             }
         }
         self.bundle.resolve(mc, name, from)

@@ -12,11 +12,12 @@
 //! ops (return a [`Reply`]: value, tail/non-tail call, raise, yield, or deferral).
 
 use ragwort_types::gc::{Frame, Gc, Mutation, Value};
+use ragwort_types::pair::Pairs;
 
 use crate::objects::Task;
 use crate::kind::Kind;
 use crate::simplify::Rule;
-use crate::structs::BuiltinStruct;
+use crate::structs::{BuiltinStruct, Structs};
 use crate::{Context, Fault, Fuel};
 use crate::frame::{ExpectedArity, Shape};
 use crate::module::{HostArgs, HostContext, Modules, Reply};
@@ -36,6 +37,9 @@ bitflags::bitflags! {
         ///
         /// So the operation must not refuse its arguments. The error of a dropped call is lost, and a call that moved fails
         /// outside the `guard` that it was written in. Running out of memory is the one failure it may have.
+        ///
+        /// A call of a [stable](Traits::is_stable) operation that is also `DISCARD` can move out of a loop, even from a branch
+        /// that never runs. So such an operation must be cheap: no large allocation, and no work that grows with its arguments.
         const DISCARD = 1 << 1;
         /// Calls have no effect that another such call could see, so they can run in any order. A call may still fault.
         const REORDER = 1 << 2;
@@ -135,6 +139,32 @@ impl ValueFns {
         }
     }
 
+    /// Returns `result` if it is an error or an instance of exactly `declared`, and [`Fault::NotBuilt`] otherwise. The code of
+    /// `#[derive(Group)]` calls it for an operation with `builds`. See [`IntrinsicOp::builds`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn exact<'gc>(mc: &Mutation<'gc>, result: Result<Value<'gc>, Fault>, declared: &BuiltinStruct) -> Result<Value<'gc>, Fault> {
+        let value = result?;
+        if Structs(mc).is_exactly_builtin(value, declared) {
+            Ok(value)
+        } else {
+            Err(Self::not_built(mc, value))
+        }
+    }
+
+    /// Keeps `value`, which an operation returned against its `builds`, for the error that names its struct. See
+    /// [`Mutation::not_built`].
+    #[cold]
+    fn not_built<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Fault {
+        match Pairs::new(mc).cons(value, Value::NULL) {
+            Ok(held) => {
+                mc.set_not_built(held.value(mc));
+                Fault::NotBuilt
+            }
+            Err(_) => Fault::OutOfMemory,
+        }
+    }
+
     /// Writes `error` to `fault` and returns [`Value::VALUES`]. See [`ValueFns::returned`].
     #[doc(hidden)]
     #[cold]
@@ -228,7 +258,8 @@ pub struct IntrinsicOp {
     /// The kind of every value it returns, for an operation that makes a new object.
     pub makes: Option<Kind>,
     /// The builtin struct that every returned value is an instance of. The instance is of the struct itself, and not of a
-    /// subtype. The compiler trusts it, as it trusts the [`Traits`].
+    /// subtype. The compiler relies on it. `#[derive(Group)]` checks each result, so an operation that breaks it fails with
+    /// [`Fault::NotBuilt`], and its result is not used. A table built by hand with [`IntrinsicOp::building`] is not checked.
     pub builds: Option<&'static BuiltinStruct>,
 }
 

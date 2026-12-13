@@ -114,6 +114,7 @@ fn the_command_line_skips_passes() {
     }
     assert_eq!(parsed(&["--no-pass", "all"]), without(Passes::all()));
     assert_eq!(parsed(&["--no-pass", "licm,merge", "--no-pass", "cp0"]), without(Passes::LICM | Passes::MERGE | Passes::CP0));
-    assert_eq!(parsed(&["--no-pass", "fold"]), Err("`fold` is not an optional pass: use `cp0`, `escapes`, `locals`, `prune`, `types`, `contify`, `cases`, `merge`, `licm` or `all`".to_string()));
+    assert_eq!(parsed(&["--no-pass", "split"]), without(Passes::SPLIT));
+    assert_eq!(parsed(&["--no-pass", "fold"]), Err("`fold` is not an optional pass: use `split`, `cp0`, `escapes`, `locals`, `prune`, `types`, `contify`, `cases`, `merge`, `licm` or `all`".to_string()));
     assert_eq!(parsed(&["--no-pass"]), Err("`--no-pass` needs passes such as `licm,merge`, or `all`".to_string()));
 }

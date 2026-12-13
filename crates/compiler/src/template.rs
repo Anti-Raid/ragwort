@@ -424,7 +424,7 @@ impl<'s, 'gc> Copy<'_, 's, 'gc> {
         let mut built = Built(vec![None; inline.nodes.len()]);
         let mut placer = placer;
         let mut made = Vec::new();
-        // A node's children come after it, so the self goes backward.
+        // A node's children come after it, so the loop goes backward.
         for &(number, in_lambda) in order.iter().rev() {
             let site = match placer.as_deref_mut() {
                 Some(placer) => placer.site(mc, &mut self.names.sites, inline.line(number), in_lambda).ok_or(CompileError::OutOfMemory)?,

@@ -23,6 +23,9 @@ pub enum Rules {
     #[op("malformed", 1, rule = malformed)] Malformed,
     #[op("double", 1, FOLD | DISCARD)] Double,
     #[op("make-point", 2, DISCARD, builds = Point)] MakePoint,
+    #[op("make-size", 1, DISCARD, builds = Size)] MakeSize,
+    // Breaks its `builds`: it returns its argument.
+    #[op("fake-size", 1, builds = Size)] FakeSize,
 }
 
 /// A struct of [`Rules`]. The operations of the group write `y`, and a program cannot.
@@ -69,6 +72,10 @@ const MALFORMED: u16 = Rules::Malformed.op();
 const DOUBLE: u16 = Rules::Double.op();
 /// Makes a point of the builtin struct [`Point`].
 const MAKE_POINT: u16 = Rules::MakePoint.op();
+/// Makes a size of the builtin struct [`Size`].
+const MAKE_SIZE: u16 = Rules::MakeSize.op();
+/// Returns its argument, though it says it makes a size.
+const FAKE_SIZE: u16 = Rules::FakeSize.op();
 
 fn run<'gc>(op: Rules, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     let first = args.get(0);
@@ -83,7 +90,8 @@ fn run<'gc>(op: Rules, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) 
         }
         Rules::Seven => Ok(fix(7)),
         Rules::MakePoint => Ok(Point { x: first, y: args.get(1), z: fix(0) }.make(cx.mc())?.value(cx.mc())),
-        Rules::FirstOf | Rules::Ping | Rules::Pong | Rules::Opaque | Rules::Malformed => Ok(first),
+        Rules::MakeSize => Ok(Size { w: first }.make(cx.mc())?.value(cx.mc())),
+        Rules::FirstOf | Rules::Ping | Rules::Pong | Rules::Opaque | Rules::Malformed | Rules::FakeSize => Ok(first),
     }
 }
 
@@ -321,7 +329,19 @@ fn a_call_of_a_building_operation_is_a_known_struct() {
         // (lambda (a) (point? (make-point a 2))) and (lambda (a) (make-point a 2).y)
         assert!(!has_test(&ops(mc, lambda(&[0], None, is(mc, Point::DECLARED, rules(MAKE_POINT, vec![var(0), q(2)]))))));
         assert!(!has_dot(&ops(mc, lambda(&[0], None, dot(mc, rules(MAKE_POINT, vec![var(0), q(2)]), "y")))));
+        // A size is not sealed, but the call is of a size itself and not of a subtype. So the read by name becomes a read by
+        // position, for the call and for a variable bound to it.
+        assert!(!has_dot(&ops(mc, lambda(&[0], None, dot(mc, rules(MAKE_SIZE, vec![var(0)]), "w")))));
+        assert!(!has_dot(&ops(mc, lambda(&[0], None, let_(vec![(1, rules(MAKE_SIZE, vec![var(0)]))], dot(mc, var(1), "w"))))));
+        assert!(!has_test(&ops(mc, lambda(&[0], None, is(mc, Size::DECLARED, rules(MAKE_SIZE, vec![var(0)]))))));
     });
+    assert_eq!(number(|mc| dot(mc, rules(MAKE_SIZE, vec![q(4)]), "w")), Ok(4));
+    assert_eq!(number(|mc| let_(vec![(1, rules(MAKE_SIZE, vec![q(4)]))], dot(mc, var(1), "w"))), Ok(4));
+    // An operation that breaks its `builds` fails, so the compiler never sees a value it is wrong about. One that returns a size
+    // it was given keeps it.
+    assert_eq!(number(|mc| dot(mc, rules(FAKE_SIZE, vec![rules(MAKE_POINT, vec![q(1), q(2)])]), "x")), Err(Fault::NotBuilt));
+    assert_eq!(number(|mc| dot(mc, rules(FAKE_SIZE, vec![q(4)]), "w")), Err(Fault::NotBuilt));
+    assert_eq!(number(|mc| dot(mc, rules(FAKE_SIZE, vec![rules(MAKE_SIZE, vec![q(4)])]), "w")), Ok(4));
     assert_eq!(number(|mc| dot(mc, rules(MAKE_POINT, vec![q(1), q(2)]), "y")), Ok(2));
     assert_eq!(number(|mc| when(is(mc, Point::DECLARED, rules(MAKE_POINT, vec![q(1), q(2)])), q(1), q(2))), Ok(1));
     // A point is not a size.

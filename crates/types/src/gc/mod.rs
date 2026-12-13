@@ -2464,6 +2464,19 @@ impl<'gc> Mutation<'gc> {
         roots[roots.len() - RESERVED_ROOTS + 1].set(value.word);
     }
 
+    /// Returns what the last operation that broke its promise of the struct it builds returned, as a list of one value, or
+    /// `()`. The machine reads it to name the struct in the error. See `Fault::NotBuilt` in `ragwort-vm-core`.
+    pub fn not_built(&self) -> Value<'gc> {
+        let roots = &self.heap.m.roots;
+        Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 2].get())
+    }
+
+    /// Stores the value of [`Mutation::not_built`].
+    pub fn set_not_built(&self, value: Value<'gc>) {
+        let roots = &self.heap.m.roots;
+        roots[roots.len() - RESERVED_ROOTS + 2].set(value.word);
+    }
+
     /// Returns the root that holds the arena's intern table, once the table exists.
     pub(crate) fn interned(&self) -> &Cell<u64> {
         self.heap.m.roots.last().expect("the arena has a root for its intern table")
@@ -2617,8 +2630,9 @@ impl<'gc> Mutation<'gc> {
     }
 }
 
-/// The roots after the program's roots: the arena's printer, its builtin struct types, then its intern table.
-const RESERVED_ROOTS: usize = 3;
+/// The roots after the program's roots: the arena's printer, its builtin struct types, the value of
+/// [`Mutation::not_built`], then its intern table.
+const RESERVED_ROOTS: usize = 4;
 
 /// Maps `type_id` to a `Meta::cache` slot (reads `TypeId`'s pre-hashed bits directly without extra mixing).
 #[inline]

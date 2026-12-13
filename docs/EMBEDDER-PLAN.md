@@ -8,7 +8,7 @@ It was revised on 2026-12-06, after host functions became intrinsic groups. `Hos
 
 ## Decisions already made
 
-- **The host API is fixed.** A program's host functions are the operations of an intrinsic group. A group is declared with `group!`: plain Rust `fn`s and a static table. A `PrebuiltModule` lists the tables of its groups (`PrebuiltModule::intrinsics`). Host functions are not closures made at run time.
+- **The host API is fixed.** A program's host functions are the operations of an intrinsic group. A group is declared with `#[derive(Group)]` on an enum of its operations: plain Rust `fn`s and a static table. A `PrebuiltModule` lists the tables of its groups (`PrebuiltModule::intrinsics`). Host functions are not closures made at run time.
 - **Host functions and the standard intrinsics are one mechanism.** An embedder's group is called as a standard group is: through one table of function pointers, with the same cost and the same treatment by the compiler.
 - **State arrives as an argument.** A host function gets its state as an external reference, made with `ExternalRefs::make` and read with `ExternalRef::data::<T>`.
 - **A task is a coroutine.** A runtime has one machine. A task that waits yields, and the machine is free for the next task.
@@ -79,7 +79,7 @@ The wanted message is `double: wrong type of argument: "hi"`.
 
 **Build.**
 
-- An intrinsic operation gets a trait flag that says "this operation runs for the procedure in its first argument". `group!` sets it like any other flag.
+- An intrinsic operation gets a trait flag that says "this operation runs for the procedure in its first argument". `#[derive(Group)]` sets it like any other flag.
 - `report::Operation` gets a variant for "the operation is a procedure, and it is the first of the values". `report::origin` uses it for a flagged operation.
 - The values listed with the error are the procedure, then the arguments the call passed. A parameter that the call left out is not listed. The elements of a rest list are listed one by one.
 - `report::decode` reports a wrong number of arguments as it does for a direct call: the procedure, what it takes, and the number given.
@@ -289,7 +289,9 @@ scheduler.run().await?;
 - Root yields dropped (user, 2026-12-10), as in Lua: the machine's first task never yields. A `co/yield` there, or a host function's yield in any coroutine of a run of the first task, raises `no-coroutine` ("yield outside a coroutine") at the call, where a guard can catch it. `Machine::resume` and `Machine::raise` are gone; code that yields to the host runs in a coroutine that the host enters (`resume_coroutine`, `Machine::make_coroutine`). `Error::Waited` is gone: a top-level yield is an `Error::Raised`, and the machine stays.
 - `ModuleBuilder::require` keeps a list; a `require` scans it from the end, so a later module of a name replaces an earlier one (user). A `HashMap` built per builder was measured and dropped: ~650 instructions per given module against ~115 for the scan (`examples/require_bench`; 100 given modules add 1.4% to a small compile).
 - Macros: the transformers of one load share `MACRO_FUEL` (2^26). A transformer that loops fails with "macro transformer ran out of fuel" (`ExpandErrorKind::MacroOutOfFuel`, 1.25 s in a debug build). It is not tied to `Limits` yet.
-- Not built yet: `Module::get` (the user wants it on `Module`), calls, tasks, cancel tokens, host state.
+- Not built yet: calls, tasks, host state.
+- Built (2026-12-12): `Module::get::<T>(name)` reads what the module provides as `name`, through `FromValue`. It reads the variable as it is now. A name that is not provided, a macro, a compile-time variable and a struct name provided for `match` only fail with `Error::NotProvided`; a module whose runtime is gone fails with `Error::Dropped`.
+- Built (2026-12-12): `Ragwort::cancel_token` and `set_cancel_token`, with `CancelToken` exported. A cancelled run ends with `Error::Cancelled` after its `dynamic-wind` exits ran with the cleanup fuel, as a run out of fuel does: a machine that is dropped in the middle of a run leaves its coroutines running for good. A call that starts while the flag is set fails at once, before its compile.
 
 **Open.**
 
@@ -448,7 +450,7 @@ scheduler.run().await?;
 
 **Today.**
 
-- `group!` declares a group: an enum of its operations, each with its name, arity and trait flags, and the static table. It writes the functions that the machine calls for each operation.
+- `#[derive(Group)]` declares a group on an enum of its operations. Each variant has an `#[op(..)]` or `#[reply(..)]` attribute with its name, arity and trait flags. The derive writes the static table and the functions that the machine calls for each operation. An embedder uses `ragwort::vm::Group` and writes `crate = ragwort::vm` in `#[group(..)]`.
 - A host function reads its arguments one at a time and checks their kinds itself.
 - A library's Scheme files define a procedure around each operation with `rg/intr`, such as `(define (coroutine? x) (rg/intr coroutine? x))` in `coro.rg`. The command line's `repl` module is written this way.
 
@@ -468,7 +470,7 @@ hosts! {
 }
 ```
 
-- It expands to a `group!` declaration. The arity of each operation comes from its parameter list.
+- It expands to an enum with `#[derive(Group)]`. The arity of each operation comes from its parameter list.
 - A function is impure unless it is declared `pure fn`. A pure function gets the fold flag: the compiler runs a call with constant arguments when it compiles, and makes one call of two calls with the same arguments.
 - A pure function does not get the flag that lets the compiler drop or move a call. That flag is only for an operation that cannot fail. A typed host function can fail, on an argument of the wrong type at least. A call that is moved out of a `guard` fails where the guard does not see it: `symbol-interned?` did exactly that on 2026-12-07, with the flag set by mistake. A function that cannot fail declares so on its own, and only then gets the flag.
 - For the whole block: the `PrebuiltModule` static.
@@ -495,7 +497,7 @@ hosts! {
 **Today.**
 
 - `Reply::Call` calls a procedure in place of the host function: the procedure's results are the results of the call. The host function cannot go on after it.
-- The groups of a machine are static: `Groups` is a list of `&'static IntrinsicTable`, and `group!` makes the tables. Each operation's functions are chosen by the compiler for that operation.
+- The groups of a machine are static: `Groups` is a list of `&'static IntrinsicTable`, and `#[derive(Group)]` makes the tables. Each operation's functions are chosen by the compiler for that operation.
 
 **Build.**
 

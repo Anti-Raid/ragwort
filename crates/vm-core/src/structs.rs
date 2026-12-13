@@ -862,6 +862,16 @@ impl<'gc> Structs<'_, 'gc> {
         }
     }
 
+    /// Returns whether `value` is an instance of the builtin struct `declared` itself, and not of a subtype.
+    #[inline]
+    pub fn is_exactly_builtin(self, value: Value<'gc>, declared: &BuiltinStruct) -> bool {
+        let mc = self.0;
+        let Some(made) = value.downcast::<Struct>(mc) else { return false };
+        let Some(kind) = made.kind(mc) else { return false };
+        // A type with no supertype holds no items. A subtype keeps the id, so the id alone does not tell them apart.
+        kind.builtin(mc) == declared.id && kind.items(mc).is_empty() && made.items(mc).len() == declared.fields.len()
+    }
+
     /// Makes an instance of the builtin struct `declared` with the values of `fields`, one for each declared field.
     pub fn make_builtin(self, declared: &BuiltinStruct, fields: &[Value<'gc>]) -> Result<Gc<'gc, Struct>, Fault> {
         self.make(self.builtin(declared)?, fields.iter().copied())

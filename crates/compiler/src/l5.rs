@@ -297,7 +297,7 @@ impl<'a, 'gc> Program<'a, 'gc> {
             if let Some((fun, upvalues)) = builder.run()? {
                 let count = tree[tree[fun].clauses].len();
                 if count == 0 {
-                    let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
+                    let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooLarge)?;
                     functions.push(Function::refusing(arena, tree[fun].id));
                     builder.give(index);
                     continue;
@@ -309,7 +309,7 @@ impl<'a, 'gc> Program<'a, 'gc> {
             }
             let (builder, clauses) = stack.pop().expect("lowered");
             let mut function = builder.finish();
-            let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooManyConstants)?;
+            let index = u32::try_from(functions.len()).map_err(|_| CompileError::TooLarge)?;
             if let Some(mut clauses) = clauses {
                 if clauses.clause > 0 {
                     functions.push(function);
@@ -883,7 +883,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                             UpvalSource::SelfClosure => Captured::Val(self.this),
                         });
                     }
-                    let upvalues = u32::try_from(captures.len()).map_err(|_| CompileError::TooManyConstants)?;
+                    let upvalues = u32::try_from(captures.len()).map_err(|_| CompileError::TooLarge)?;
                     self.todo.push(Task::Closures { funs, dsts, codes, captures: Some(captures) });
                     return Ok(Some((fun, upvalues)));
                 }

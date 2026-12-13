@@ -491,6 +491,7 @@ pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
     known_made: Logged<Var, (ragwort_vm_core::simplify::Callee, Vec<Node<'d, 'gc>>)>,
     /// Unassigned variables bound to `(make-struct 'type part ...)` where each field is a constant or unassigned variable.
     /// Immutable field reads on these variables resolve directly to the corresponding field value throughout their scope.
+    /// A variable bound to a call of an operation that builds a struct has no parts: its type is exact, its fields unknown.
     known_structs: Logged<Var, (Gc<'gc, StructType>, Vec<Node<'d, 'gc>>)>,
     /// Unassigned variables bound to `(type-of x)`, mapping to unassigned variable `x` (see [`Cp0::kind_named`]).
     known_kinds: Logged<Var, Var>,
@@ -1281,11 +1282,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             };
             self.known_kinds.insert(var, named);
         }
-        if let Node::Intrinsic(maker, _) = self.out[init]
-            && let Some(declared) = maker.builds()
-            && let Ok(kind) = Structs(self.mc).builtin(declared)
-        {
+        if let Some(kind) = self.built(init) {
             self.learn(Subject::Local(var), kind, true);
+            self.known_structs.insert(var, (kind, Vec::new()));
         }
         if let Some((kind, args)) = self.out.made_struct(self.mc, init) {
             // Ensures each struct field argument is a named variable or constant so subsequent field reads resolve cleanly; complex field expressions are bound to fresh variables.
@@ -2412,6 +2411,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Returns the builtin struct that `expr` is an instance of, if `expr` is a call of an operation that builds one. See
     /// [`Prim::builds`]. [`Cp0::learn_made`] learns the same of a variable bound to such a call.
+    ///
+    /// The instance is of the struct itself, and not of a subtype. The code of `#[derive(Group)]` checks each result for it.
     fn built(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
         let Node::Intrinsic(maker, _) = self.out[expr] else { return None };
         Structs(self.mc).builtin(maker.builds()?).ok()

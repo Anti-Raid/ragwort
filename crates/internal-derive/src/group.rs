@@ -210,6 +210,10 @@ impl Operation {
             if declared.replies.is_none() {
                 return Err(Error::new_spanned(name, "the group has no `replies` function"));
             }
+            // Only the result of a value operation is checked. See `built`.
+            if let Some(built) = builds {
+                return Err(Error::new_spanned(built, "only a value operation has `builds`"));
+            }
             quote!(#core::IntrinsicOp::reply(#name, #arity, #traits, #group::reply_op::<{ #group::#variant as u16 }, { #arity }>))
         } else {
             if declared.calls.is_none() {
@@ -241,13 +245,43 @@ impl Operation {
     }
 }
 
-/// Returns the functions that the table of `group` names for its value operations. `calls` runs an operation.
-fn value_wrappers(core: &TokenStream, group: &Ident, calls: &Path) -> TokenStream {
+/// Returns the functions that the table of `group` names for its value operations. `calls` runs an operation. `makers` are
+/// the value operations with `builds`, each with the view type of its struct.
+fn value_wrappers(core: &TokenStream, group: &Ident, calls: &Path, makers: &[(&Ident, TokenStream)]) -> TokenStream {
     let fns = quote!(#core::intrinsics::ValueFns);
+    // A group with no `builds` gets the plain calls, and no `built`.
+    let mut checked = TokenStream::new();
+    if !makers.is_empty() {
+        let mut tests = Vec::new();
+        for (variant, view) in makers {
+            tests.push(quote! {
+                if OP == #group::#variant as u16 {
+                    return #fns::exact(mc, result, <#view as #core::structs::Grouped>::DECLARED);
+                }
+            });
+        }
+        checked = quote! {
+            /// Refuses a result of operation `OP` that breaks its `builds`: the compiler relies on it. `OP` is a constant, so
+            /// an operation without `builds` keeps no test.
+            #[inline(always)]
+            fn built<'gc, const OP: u16>(
+                mc: &#core::gc::Mutation<'gc>,
+                result: ::core::result::Result<#core::gc::Value<'gc>, #core::Fault>,
+            ) -> ::core::result::Result<#core::gc::Value<'gc>, #core::Fault> {
+                #(#tests)*
+                result
+            }
+        };
+    }
     let of = quote! {
         let Some(op) = #group::of(OP) else { return #fns::failed(fault, #core::Fault::Malformed) };
     };
     let context = quote!(&mut #core::HostContext { mc, fuel, task });
+    let checks = !makers.is_empty();
+    let args_called = checked_call(group, checks, quote!(#calls(op, #context, args)));
+    let one_called = checked_call(group, checks, quote!(#calls(op, #context, [first])));
+    let two_called = checked_call(group, checks, quote!(#calls(op, #context, [first, second])));
+    let three_called = checked_call(group, checks, quote!(#calls(op, #context, [first, second, third])));
     let leading = quote! {
         mc: &#core::gc::Mutation<'gc>,
         fuel: &mut #core::Fuel,
@@ -270,7 +304,7 @@ fn value_wrappers(core: &TokenStream, group: &Ident, calls: &Path) -> TokenStrea
                 };
             }
             #of
-            #fns::returned(#calls(op, #context, args), fault)
+            #fns::returned(#args_called, fault)
         }
 
         /// Runs the value operation `OP` on one argument.
@@ -280,7 +314,7 @@ fn value_wrappers(core: &TokenStream, group: &Ident, calls: &Path) -> TokenStrea
                 return #fns::failed(fault, #core::Fault::Arity);
             }
             #of
-            #fns::returned(#calls(op, #context, [first]), fault)
+            #fns::returned(#one_called, fault)
         }
 
         /// Runs the value operation `OP` on two arguments.
@@ -290,7 +324,7 @@ fn value_wrappers(core: &TokenStream, group: &Ident, calls: &Path) -> TokenStrea
                 return #fns::failed(fault, #core::Fault::Arity);
             }
             #of
-            #fns::returned(#calls(op, #context, [first, second]), fault)
+            #fns::returned(#two_called, fault)
         }
 
         /// Runs the value operation `OP` on three arguments.
@@ -305,8 +339,19 @@ fn value_wrappers(core: &TokenStream, group: &Ident, calls: &Path) -> TokenStrea
                 return #fns::failed(fault, #core::Fault::Arity);
             }
             #of
-            #fns::returned(#calls(op, #context, [first, second, third]), fault)
+            #fns::returned(#three_called, fault)
         }
+
+        #checked
+    }
+}
+
+/// Returns the expression of the result of `call`, an operation of `group`, checked by `built` if `checks`.
+fn checked_call(group: &Ident, checks: bool, call: TokenStream) -> TokenStream {
+    if checks {
+        quote!(#group::built::<OP>(mc, #call))
+    } else {
+        call
     }
 }
 
@@ -401,9 +446,17 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
         variants.push(&operation.variant);
         entries.push(operation.entry(group, &declared)?);
     }
+    let mut makers = Vec::new();
+    for operation in &operations {
+        if let Some(built) = &operation.written.builds
+            && !operation.replies
+        {
+            makers.push((&operation.variant, Declared::view(built)?));
+        }
+    }
     let mut wrappers = TokenStream::new();
     if let Some(calls) = &declared.calls {
-        wrappers.extend(value_wrappers(core, group, calls));
+        wrappers.extend(value_wrappers(core, group, calls, &makers));
     }
     if let Some(replies) = &declared.replies {
         wrappers.extend(reply_wrapper(core, group, replies));

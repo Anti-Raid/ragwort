@@ -4,7 +4,7 @@ use std::borrow::Borrow;
 use std::fmt;
 
 use ragwort_static_types::Value;
-use ragwort_vm::{Equality, Expected, Fault};
+use ragwort_vm::{Equality, Expected, Fault, PER_FUEL};
 
 use crate::gc::{self, Mutation};
 use crate::{Error, HandleError, Ragwort};
@@ -37,37 +37,50 @@ pub trait IntoValue: Sized {
 
 /// A Rust type whose conversion from a value does work that grows with the value, such as the copy of a string's text.
 ///
-/// A conversion charges no fuel by itself, in either direction. [`Charged`] charges what this trait says.
+/// A conversion charges no fuel by itself, in either direction. [`Charged`] limits one by what this trait says.
 pub trait Chargeable {
     /// Returns the work of converting `self` from or to a value, in units of work: about one for each byte that is copied.
     /// 1,024 units are one unit of fuel.
     fn work(&self) -> u64;
 }
 
-/// A `T` whose conversion from or to a value counts against the fuel of the run it happens in.
+/// A `T` whose conversion from or to a value does the work of `FUEL` units of fuel at most. The limit is part of the type.
 ///
 /// A script can pass a long string to a host function again and again. Each call copies the text, at the price of one call. A
-/// host function that takes a `Charged<String>` makes the script pay for each copy. The conversion fails with
-/// [`Error::OutOfFuel`] when the run's fuel cannot pay. A value is converted to a `T` first, so the last such conversion of a
-/// run can go over the fuel by its own work. A `T` is paid for before it is converted to a value.
+/// host function that takes a `Charged<String, 4>` copies 4,096 bytes at most. A conversion that does more work fails with
+/// [`Error::OutOfFuel`]. A value is converted to a `T` first, so its copy is made before it is refused. A `T` is refused
+/// before it is converted to a value.
 ///
-/// A comparison of a charged value counts in the same way. See [`Charged::equal`] and [`Ragwort::equal`].
+/// A comparison of a charged value has the same limit. See [`Charged::equal`] and [`Ragwort::equal`].
 ///
-/// Nothing is charged while no run is in progress.
+/// The limit is the type's own. It takes nothing from the fuel of a run, and it holds while no run is in progress.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Charged<T>(pub T);
+pub struct Charged<T, const FUEL: u64>(pub T);
 
-impl<T: Borrow<Value>> Charged<T> {
-    /// Compares as [`Value::eqv`] does, and counts the comparison as work of the run in progress. Fails with
-    /// [`HandleError::OutOfFuel`] when the run's fuel cannot pay.
+impl<T, const FUEL: u64> Charged<T, FUEL> {
+    /// The work that `FUEL` pays for, in units of work.
+    const WORK: u64 = FUEL.saturating_mul(PER_FUEL);
+
+    /// Fails with [`Fault::OutOfFuel`] if `work` is more than the type allows.
+    fn allow(work: u64) -> Result<(), Fault> {
+        if work > Self::WORK {
+            return Err(Fault::OutOfFuel);
+        }
+        Ok(())
+    }
+}
+
+impl<T: Borrow<Value>, const FUEL: u64> Charged<T, FUEL> {
+    /// Compares as [`Value::eqv`] does, with `FUEL` as the limit of the comparison's work. Fails with
+    /// [`HandleError::OutOfFuel`] past it.
     pub fn eqv(&self, mc: &Mutation<'_>, other: &Value) -> Result<bool, HandleError> {
-        ChargedComparison::Eqv.of(mc, self.0.borrow(), other)
+        ChargedComparison::Eqv.of(mc, FUEL, self.0.borrow(), other)
     }
 
-    /// Compares as [`Value::equal`] does, and counts the comparison as work of the run in progress. Fails with
-    /// [`HandleError::OutOfFuel`] when the run's fuel cannot pay.
+    /// Compares as [`Value::equal`] does, with `FUEL` as the limit of the comparison's work. Fails with
+    /// [`HandleError::OutOfFuel`] past it.
     pub fn equal(&self, mc: &Mutation<'_>, other: &Value) -> Result<bool, HandleError> {
-        ChargedComparison::Equal.of(mc, self.0.borrow(), other)
+        ChargedComparison::Equal.of(mc, FUEL, self.0.borrow(), other)
     }
 }
 
@@ -76,8 +89,8 @@ pub trait Compared {
     /// Returns the value to compare.
     fn value(&self) -> &Value;
 
-    /// Returns whether the comparison counts as work of the run in progress.
-    fn is_charged(&self) -> bool;
+    /// Returns the fuel that limits the comparison, if the value has one.
+    fn fuel(&self) -> Option<u64>;
 }
 
 impl Compared for Value {
@@ -85,22 +98,22 @@ impl Compared for Value {
         self
     }
 
-    fn is_charged(&self) -> bool {
-        false
+    fn fuel(&self) -> Option<u64> {
+        None
     }
 }
 
-impl<T: Borrow<Value>> Compared for Charged<T> {
+impl<T: Borrow<Value>, const FUEL: u64> Compared for Charged<T, FUEL> {
     fn value(&self) -> &Value {
         self.0.borrow()
     }
 
-    fn is_charged(&self) -> bool {
-        true
+    fn fuel(&self) -> Option<u64> {
+        Some(FUEL)
     }
 }
 
-/// A comparison of two values that counts as work of the run in progress.
+/// A comparison of two values that a limit of fuel bounds.
 #[derive(Clone, Copy)]
 pub(crate) enum ChargedComparison {
     Eqv,
@@ -108,14 +121,26 @@ pub(crate) enum ChargedComparison {
 }
 
 impl ChargedComparison {
-    /// Compares the two values inside a step. Fails once the work allowance of the run is spent.
-    pub(crate) fn of(self, mc: &Mutation<'_>, first: &Value, second: &Value) -> Result<bool, HandleError> {
+    /// Returns the fuel that limits a comparison of the two values: the smaller one, if both have one.
+    pub(crate) fn fuel(first: &impl Compared, second: &impl Compared) -> Option<u64> {
+        match (first.fuel(), second.fuel()) {
+            (Some(first), Some(second)) => Some(first.min(second)),
+            (Some(fuel), None) | (None, Some(fuel)) => Some(fuel),
+            (None, None) => None,
+        }
+    }
+
+    /// Compares the two values inside a step, with the work that `fuel` pays for. Fails once that work is done.
+    pub(crate) fn of(self, mc: &Mutation<'_>, fuel: u64, first: &Value, second: &Value) -> Result<bool, HandleError> {
         let first = first.to_gc(mc)?;
         let second = second.to_gc(mc)?;
+        // The comparison gets an allowance of its own. The one of a run in progress comes back as it was.
+        let outer = mc.begin_work(fuel.saturating_mul(PER_FUEL));
         let compared = match self {
             Self::Eqv => Equality(mc).eqv_charged(first, second),
             Self::Equal => Self::equal(mc, first, second),
         };
+        let _ = mc.end_work(outer);
         match compared {
             Ok(same) => Ok(same),
             Err(Fault::OutOfMemory) => Err(HandleError::OutOfMemory),
@@ -132,38 +157,28 @@ impl ChargedComparison {
     }
 }
 
-impl<T: FromValue + Chargeable> FromValue for Charged<T> {
+impl<T: FromValue + Chargeable, const FUEL: u64> FromValue for Charged<T, FUEL> {
     fn from_value(value: Value, ragwort: &Ragwort) -> Result<Self, Error> {
         let converted = T::from_value(value, ragwort)?;
-        let work = converted.work();
-        if ragwort.raw().step(|mc| mc.spend_work(work).is_err())? {
-            return Err(Error::OutOfFuel);
-        }
+        Self::allow(converted.work()).map_err(ConversionError::from)?;
         Ok(Self(converted))
     }
 
     fn from_gc_value<'gc>(context: &ConversionContext<'_, 'gc>, value: gc::Value<'gc>) -> Result<Self, ConversionError> {
         let converted = T::from_gc_value(context, value)?;
-        if context.mc().spend_work(converted.work()).is_err() {
-            return Err(Fault::OutOfFuel.into());
-        }
+        Self::allow(converted.work())?;
         Ok(Self(converted))
     }
 }
 
-impl<T: IntoValue + Chargeable> IntoValue for Charged<T> {
+impl<T: IntoValue + Chargeable, const FUEL: u64> IntoValue for Charged<T, FUEL> {
     fn into_value(self, ragwort: &Ragwort) -> Result<Value, Error> {
-        let work = self.0.work();
-        if ragwort.raw().step(|mc| mc.spend_work(work).is_err())? {
-            return Err(Error::OutOfFuel);
-        }
+        Self::allow(self.0.work()).map_err(ConversionError::from)?;
         self.0.into_value(ragwort)
     }
 
     fn into_gc_value<'gc>(self, context: &ConversionContext<'_, 'gc>) -> Result<gc::Value<'gc>, ConversionError> {
-        if context.mc().spend_work(self.0.work()).is_err() {
-            return Err(Fault::OutOfFuel.into());
-        }
+        Self::allow(self.0.work())?;
         self.0.into_gc_value(context)
     }
 }

@@ -60,7 +60,7 @@ usage:
   --no-cp0 parts  turn off parts of the first optimizer, such as `inline,fold`, or `all`
                  (parts: inline, wrappers, beta, fold, rewrite, facts, branches, propagate; the program runs the same)
   --no-pass names skip optional compiler passes, such as `licm,merge`, or `all`
-                 (passes: cp0, escapes, locals, prune, types, contify, cases, merge, licm; the program runs the same)
+                 (passes: split, cp0, escapes, locals, prune, types, contify, cases, merge, licm; the program runs the same)
   --abort-trials  abort every inlining trial (checks the compiler; same code as `--no-cp0 inline,wrappers`)
 ";
 
@@ -125,7 +125,7 @@ fn pass_names(text: &str) -> Result<Passes, String> {
     for name in text.split(',') {
         // The flags are named in capitals, and the command line spells them in lower case.
         let Some(pass) = Passes::from_name(&name.to_ascii_uppercase()).filter(|_| name == name.to_ascii_lowercase()) else {
-            return Err(format!("`{name}` is not an optional pass: use `cp0`, `escapes`, `locals`, `prune`, `types`, `contify`, `cases`, `merge`, `licm` or `all`"));
+            return Err(format!("`{name}` is not an optional pass: use `split`, `cp0`, `escapes`, `locals`, `prune`, `types`, `contify`, `cases`, `merge`, `licm` or `all`"));
         };
         passes |= pass;
     }

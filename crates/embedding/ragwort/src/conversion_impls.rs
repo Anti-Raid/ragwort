@@ -11,7 +11,7 @@
 //! - `String` and `&str`: text converts to a string, which holds a copy of it. Only a string converts to a `String`, which
 //!   is a copy of its text. No value converts to a `&str`: [`RagwortString::text`] borrows the text of a string.
 //!
-//! No conversion here counts as work of the run it happens in. [`Charged`](crate::Charged) is what charges for one.
+//! No conversion here counts as work of the run it happens in. [`Charged`](crate::Charged) is what limits one.
 
 use ragwort_static_types::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder,

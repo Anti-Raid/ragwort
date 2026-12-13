@@ -71,7 +71,7 @@ pub use module::{Module, ModuleBuilder};
 pub use ragwort::{Limits, Ragwort};
 pub use ragwort_front::bundle::Bundle;
 pub use ragwort_modules_core::bundle::{BundleError, ModuleFile, PrebuiltModule, SCHEME};
-pub use ragwort_vm::{Expected, Fault, Groups, IntrinsicTable, PrinterDef};
+pub use ragwort_vm::{CancelToken, Expected, Fault, Groups, IntrinsicTable, PrinterDef};
 /// The values and handles of [`ragwort_static_types`]. Its `Error` is [`HandleError`] here.
 pub use ragwort_static_types::*;
 /// The error of a handle: no room in the arena, or an object of another arena.
