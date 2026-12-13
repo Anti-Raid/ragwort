@@ -14,7 +14,7 @@ use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
 use crate::cancel::CancelToken;
 use crate::intrinsics::{Groups, OpFns};
 use crate::{Fault, Fuel, HostArgs, Reply, coroutine};
-use crate::coroutine::Coroutine;
+use crate::coroutine::{Coroutine, Idle};
 
 #[cfg(test)]
 #[path = "tests/machine.rs"]
@@ -123,6 +123,9 @@ pub(crate) enum Entry {
 /// The default length of a slice, in units of fuel. See [`Machine::set_slice`].
 pub const SLICE: u64 = 16_384;
 
+/// The most idle-list entries that one run examines for coroutines to compact. See [`Idle::sweep`].
+const SWEEP: usize = 32;
+
 /// An execution machine for running Scheme tasks on a segmented stack. Holds no GC lifetime
 /// parameters, allowing it to exist outside the garbage-collected arena.
 ///
@@ -137,8 +140,8 @@ pub struct Machine {
     /// How the last run ended.
     ended: Ended,
     waiting: Waiting,
-    /// Max suspended coroutines retaining their stack segments. See [`Machine::set_idle_coroutines`].
-    idle: usize,
+    /// The count of major collections at which this machine last saw the idle list swept to its end. See [`Idle::sweep`].
+    swept: u64,
     /// `true` if the previous run returned [`Outcome::Paused`] before resuming a waiting task due
     /// to a pending GC step; ensures the next run resumes even if a step is still due.
     held: bool,
@@ -176,8 +179,8 @@ impl Machine {
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
         let intrinsics = groups.calls();
         let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &intrinsics };
-        Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, idle: coroutine::IDLE, groups, hosted: false, abandoning: None, charge_cleanup: false }, calls).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Open, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false, groups, intrinsics };
+        Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, groups, hosted: false, abandoning: None, charge_cleanup: false }, calls).begin(procedure, args)?;
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Open, waiting: Waiting::No, swept: u64::MAX, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false, groups, intrinsics };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
@@ -190,7 +193,7 @@ impl Machine {
         let task = Coroutine::root(mc)?;
         Coroutine(task).set_state(mc, coroutine::DEAD);
         let intrinsics = groups.calls();
-        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Finished { reusable: false }, waiting: Waiting::No, idle: coroutine::IDLE, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false, groups, intrinsics })
+        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Finished { reusable: false }, waiting: Waiting::No, swept: u64::MAX, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false, groups, intrinsics })
     }
 
     /// Restarts a completed machine with a new procedure call and arguments, reusing the existing stack
@@ -203,8 +206,6 @@ impl Machine {
         }
         self.settle_waiting(mc)?;
         let task = Coroutine::root(mc)?;
-        let last = self.task.get(mc).expect("a machine runs in its own arena");
-        task.set_idle(mc, last.idle(mc));
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
         let setup = self.setup();
         let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &self.intrinsics };
@@ -388,7 +389,7 @@ impl Machine {
         // suspended coroutines are, and a task that waits below others costs no more than one that waits alone.
         let mut next = Some(head);
         while let Some(task) = next {
-            if let Some(evicted) = Coroutine(root).keep_idle(mc, task, self.idle)?
+            if let Some(evicted) = Coroutine(task).keep_idle(mc)?
                 && let Some(segment) = Coroutine(evicted).compact(mc)?
             {
                 Coroutine(root).give(mc, segment);
@@ -428,7 +429,6 @@ impl Machine {
             last
         } else {
             let root = Coroutine::root(mc)?;
-            root.set_idle(mc, last.idle(mc));
             self.task = Root::new(mc, root)?;
             root
         };
@@ -468,16 +468,24 @@ impl Machine {
     }
 
     fn setup(&self) -> Setup {
-        Setup { size: self.segment, idle: self.idle, groups: self.groups, hosted: self.hosted, abandoning: self.abandoning, charge_cleanup: self.charge_cleanup }
+        Setup { size: self.segment, groups: self.groups, hosted: self.hosted, abandoning: self.abandoning, charge_cleanup: self.charge_cleanup }
     }
 
-    /// Sets the maximum number of suspended coroutines that retain their stack segment (default 4).
+    /// Sets the most suspended coroutines of the arena that keep their stack segment, or no limit for `None` (the default).
     ///
-    /// Retained coroutines resume without copying (at ~1 KB extra memory each); overflow coroutines
-    /// are compacted immediately, oldest first. The idle list grows lazily up to `count`.
-    pub fn set_idle_coroutines<'gc>(&mut self, mc: &Mutation<'gc>, count: usize) -> Result<(), Fault> {
-        self.idle = count;
-        Coroutine(self.task.get(mc).expect("a machine runs in its own arena")).resize_idle(mc, count)
+    /// A coroutine that keeps its segment resumes without copying, at about 1 KB of memory. With no limit, a coroutine keeps it
+    /// until it has gone two major collections without running. With a limit, a coroutine past it is compacted at once. The limit
+    /// holds for every machine of the arena.
+    pub fn set_idle_coroutines(mc: &Mutation<'_>, limit: Option<usize>) -> Result<(), Fault> {
+        Idle(mc).set_limit(limit)
+    }
+
+    /// Compacts every suspended coroutine of the arena that keeps its stack segment, however recently it ran. Call it to shrink
+    /// memory now, for example before [`Arena::collect`](ragwort_types::gc::Arena::collect). The machine does this on its own at
+    /// the start of each run for coroutines that went two major collections without running, a few at a time.
+    pub fn compact_idle<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<(), Fault> {
+        let root = self.task.get(mc).expect("a machine runs in its own arena");
+        Idle(mc).compact_all(Coroutine(root).current(mc))
     }
 
     /// Sets the total execution fuel available to the task. Each call, jump, and intrinsic execution
@@ -560,12 +568,32 @@ impl Machine {
         // The collections since the last run did work for the task. It pays for that work as it pays for copying text.
         let collected = mc.take_collector_work(crate::equal::PER_FUEL as usize) as u64;
         // An answer costs one unit, as a call does. So a run with no fuel left takes no answer.
-        let owed = collected.saturating_add(u64::from(answer.is_some()));
-        let outcome = match fuel.spend(owed) {
-            Err(fault) => {
-                fuel = Fuel { run: 0, rest: 0 };
-                Err(fault)
+        let mut owed = collected.saturating_add(u64::from(answer.is_some()));
+        // Coroutines that went two major collections without running give back their stack segments. Each run compacts a few, so
+        // many sleeping coroutines do not stall one run. The task pays for the sweep as for collector work.
+        let mut swept = Ok(());
+        let majors = mc.majors();
+        if majors != self.swept {
+            match Idle(mc).sweep(task, SWEEP) {
+                Ok(sweep) => {
+                    if sweep.done {
+                        self.swept = majors;
+                    }
+                    owed = owed.saturating_add(sweep.work as u64);
+                }
+                Err(fault) => swept = Err(fault),
             }
+        }
+        let spent = match swept {
+            Ok(()) => fuel.spend(owed),
+            Err(fault) => Err(fault),
+        };
+        let outcome = match spent {
+            Err(Fault::OutOfFuel) => {
+                fuel = Fuel { run: 0, rest: 0 };
+                Err(Fault::OutOfFuel)
+            }
+            Err(fault) => Err(fault),
             Ok(()) => {
                 // String and number operations count their work against this allowance, so one of them stops when the fuel
                 // cannot pay for it. The run pays below: one unit of fuel for `PER_FUEL` units of work, as for copied text.
@@ -676,7 +704,7 @@ impl Machine {
                 return Ok(Outcome::Paused);
             }
         }
-        let recent = run::Recent::new(root, self.idle);
+        let recent = run::Recent::new();
         loop {
             let exit = run::Run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &recent);
             let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });

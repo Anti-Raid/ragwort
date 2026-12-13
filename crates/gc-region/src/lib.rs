@@ -4,6 +4,10 @@
 //! With the `mmap` feature on Unix, the region is an anonymous mapping, and [`Region::release`]
 //! returns pages to the system. It uses `madvise` on Linux, and maps fresh pages over the old
 //! pages elsewhere. Otherwise the region is a plain allocation, and `release` does nothing.
+//!
+//! With the `guard-pages` feature on Unix (outside Miri), [`GuardedRegion`] reserves a
+//! `PROT_NONE` virtual range of [`GUARD_RESERVATION_BYTES`] + [`GUARD_SIZE_BYTES`] bytes around
+//! its read/write prefix so a Wasm JIT can elide software bounds checks on linear memory accesses.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -12,6 +16,11 @@ use std::ops::Range;
 mod mmap;
 #[cfg(all(feature = "mmap", unix))]
 use mmap::Backing;
+
+#[cfg(all(feature = "guard-pages", unix, not(miri)))]
+mod guarded;
+#[cfg(all(feature = "guard-pages", unix, not(miri)))]
+pub use guarded::{GUARD_RESERVATION_BYTES, GUARD_SIZE_BYTES, GuardedRegion};
 
 #[cfg(not(all(feature = "mmap", unix)))]
 mod boxed;
@@ -31,9 +40,13 @@ impl<T: ?Sized> NotSync<()> for T {}
 impl<T: ?Sized + Sync> NotSync<u8> for T {}
 const _: fn() = <Backing as NotSync<_>>::check;
 const _: fn() = <Region as NotSync<_>>::check;
+#[cfg(all(feature = "guard-pages", unix, not(miri)))]
+const _: fn() = <GuardedRegion as NotSync<_>>::check;
 
 /// Fails to compile if `Region` is not `Send`.
 const _: fn() = sendable::<Region>;
+#[cfg(all(feature = "guard-pages", unix, not(miri)))]
+const _: fn() = sendable::<GuardedRegion>;
 fn sendable<T: Send>() {}
 
 impl Region {
@@ -75,3 +88,7 @@ impl Region {
 #[cfg(test)]
 #[path = "tests/region.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "guard-pages", unix, not(miri)))]
+#[path = "tests/guarded.rs"]
+mod guarded_tests;

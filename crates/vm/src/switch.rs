@@ -116,7 +116,7 @@ impl<'gc> Outer<'_, 'gc> {
     /// task's spare segment if nothing else holds the frames on it. [`compact`] makes the same check.
     fn discard(&mut self, task: Gc<'gc, Task>) -> Result<(), Fault> {
         let mc = self.mc();
-        Coroutine(self.root).unlist(mc, task);
+        Idle(mc).unlist(task);
         if let Some(segment) = task.segment(mc) {
             let base = task.base(mc) as usize;
             if Coroutine::held(mc, task.chain(mc), segment, base).is_some() {
@@ -151,7 +151,7 @@ impl<'gc> Outer<'_, 'gc> {
         let yielded = yielded.take(mc)?;
         Coroutine(from).leave(mc, self.segments.stack)?;
         Coroutine(from).mark_suspended(mc, to);
-        let evicted = Coroutine(self.root).keep_idle(mc, from, self.idle)?;
+        let evicted = Coroutine(from).keep_idle(mc)?;
         self.enter_task(to)?;
         if let Some(task) = evicted
             && let Some(segment) = Coroutine(task).compact(mc)?
@@ -238,7 +238,7 @@ impl<'gc> Outer<'_, 'gc> {
         task.set_spare(mc, None);
         // A task that has ended has no frames, so it records no segment.
         task.set_segment(mc, None);
-        Coroutine(self.root).unlist(mc, task);
+        Idle(mc).unlist(task);
         self.return_to_resumer(to)?;
         if let Some(segment) = freed {
             Coroutine(to).give(mc, segment);

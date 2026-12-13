@@ -216,7 +216,7 @@ fn main() {
     let mut machine = bench(&mut arena, &text);
     if let Some(idle) = std::env::args().nth(4) {
         let idle: usize = idle.parse().expect("a number of idle coroutines");
-        arena.mutate(|mc| machine.set_idle_coroutines(mc, idle).expect("the idle list"));
+        arena.mutate(|mc| Machine::set_idle_coroutines(mc, Some(idle)).expect("the idle list"));
     }
     if matches!(variant.as_str(), "hosted" | "restart" | "waited" | "waited-nested" | "ring" | "ring-nested") {
         host_rounds(&mut arena, &mut machine, rounds, variant == "restart");

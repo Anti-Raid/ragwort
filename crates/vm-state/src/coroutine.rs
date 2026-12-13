@@ -8,10 +8,9 @@
 //! are only reified into the continuation chain if an error or compaction needs to inspect them
 //! (see `ragwort_vm::machine::Outer::park`).
 //!
-//! Suspended coroutines do not need stack headroom beyond their live frames. Unreferenced segments
-//! are compacted into tightly-sized segments and recycled as the active task's spare segment, while
-//! a bounded idle list retains recent segments so alternating coroutines switch without copying
-//! (see [`Coroutine::keep_idle`]).
+//! Suspended coroutines do not need stack headroom beyond their live frames. A suspended coroutine keeps its segment, so
+//! coroutines that are resumed in turn switch without copying. Once it has gone two major collections without running, its
+//! frames are compacted into a tightly-sized segment and the old segment is recycled (see [`Idle`]).
 //!
 //! The machine's root task is also a task, but it never yields: a yield there raises an error in the program.
 
@@ -28,10 +27,6 @@ use crate::Fault;
 /// plus 64 slots for immediate calls. Deeper calls trigger segment overflow and allocate larger
 /// segments.
 pub const FIRST_SEGMENT: usize = WINDOW + 64;
-
-/// Default number of suspended coroutines that retain their stack segment, overridable via
-/// `ragwort_vm::Machine::set_idle_coroutines`. See [`Coroutine::keep_idle`].
-pub const IDLE: usize = 4;
 
 pub const PENDING: u32 = 0;
 pub const RUNNING: u32 = 1;
@@ -54,8 +49,21 @@ const STATE: u64 = 0x7f;
 /// that waits this way. The task keeps its state, so a coroutine that is being closed can wait too. See [`Coroutine::mark_waiting`].
 const WAITS: u64 = 0x80;
 
-/// Bit shift of the 1-based idle-list position in `state_bits` (0 means unlisted; 56 bits suffice for 32-bit arena indices).
+/// Bit shift of the 1-based idle-list position in `state_bits` (0 means unlisted).
 const POSITION: u32 = 8;
+
+/// Mask of the position after the shift. 32 bits suffice for 32-bit arena indices.
+const POSITION_MASK: u64 = 0xffff_ffff;
+
+/// Bit shift of the stamp in `state_bits`: the low bits of [`Mutation::majors`] when the coroutine last left its stack. See [`Idle`].
+const STAMP: u32 = 40;
+
+/// Mask of the stamp after the shift. The count wraps, so a coroutine that sleeps through 2^24 major collections looks recent once.
+const STAMP_MASK: u64 = 0xff_ffff;
+
+/// The number of major collections that a listed coroutine goes without leaving its stack again before a sweep compacts it.
+/// With two, at least one whole collection cycle has passed since it ran.
+const COLD: u64 = 2;
 
 /// A coroutine's [`Task`], with the operations on it. Making one only copies the pointer.
 ///
@@ -79,7 +87,7 @@ impl<'gc> Coroutine<'gc> {
 
     fn with_state(mc: &Mutation<'gc>, body: Value<'gc>, state: u32) -> Result<Gc<'gc, Task>, OutOfMemory> {
         let none = Value::FALSE;
-        Task::new(mc, Value::VOID, none, Value::NULL, Value::NULL, Value::NULL, None, 0, body, none, none, none, none, None, 0, u64::from(state), 0, 0, 0)
+        Task::new(mc, Value::VOID, none, Value::NULL, Value::NULL, Value::NULL, None, 0, body, none, none, none, None, 0, u64::from(state), 0, 0, 0)
     }
 
     /// Returns the task of `value` if it is a coroutine.
@@ -103,12 +111,24 @@ impl<'gc> Coroutine<'gc> {
     /// Returns the 1-based idle-list position, or 0 if unlisted.
     #[inline]
     fn position(self, mc: &Mutation<'gc>) -> usize {
-        usize::try_from(self.0.state_bits(mc) >> POSITION).unwrap_or(0)
+        usize::try_from((self.0.state_bits(mc) >> POSITION) & POSITION_MASK).unwrap_or(0)
     }
 
     fn set_position(self, mc: &Mutation<'gc>, position: usize) {
-        let position = u64::try_from(position).expect("an idle position fits in 56 bits");
-        self.0.set_state_bits(mc, self.0.state_bits(mc) & (STATE | WAITS) | position << POSITION);
+        let position = u64::from(u32::try_from(position).expect("an idle position fits in 32 bits"));
+        self.0.set_state_bits(mc, self.0.state_bits(mc) & !(POSITION_MASK << POSITION) | position << POSITION);
+    }
+
+    /// Returns whether the task has left its stack: it is suspended, or it waits for the host. See [`Coroutine::compact`].
+    #[inline]
+    pub fn has_left(self, mc: &Mutation<'gc>) -> bool {
+        self.state(mc) == PENDING || self.waits(mc)
+    }
+
+    /// Returns whether the task last left its stack [`COLD`] or more major collections before `now`, the stamp of the current count.
+    fn is_cold(self, mc: &Mutation<'gc>, now: u64) -> bool {
+        let stamp = (self.0.state_bits(mc) >> STAMP) & STAMP_MASK;
+        now.wrapping_sub(stamp) & STAMP_MASK >= COLD
     }
 
     /// Returns the currently active task in a machine whose root task this is, by traversing to the innermost resumed
@@ -334,107 +354,18 @@ impl<'gc> Coroutine<'gc> {
         self.set_state(mc, PENDING);
     }
 
-    /// Inserts suspending coroutine `from` into the idle list of this root task (up to `limit` entries) so it keeps its stack
-    /// segment without copying. Returns any evicted oldest coroutine for the caller to compact.
-    ///
-    /// The idle list is a ring buffer stored in the root's `idle` vector (`[oldest, count, entries...]`),
-    /// growing lazily from 4 slots up to `limit`. Each task stores its 1-based slot index in
-    /// `state_bits` for O(1) membership checks and removal ([`Coroutine::unlist`]). A coroutine belongs to at most
-    /// one machine's idle list; already-listed coroutines keep their slot.
-    pub fn keep_idle(self, mc: &Mutation<'gc>, from: Gc<'gc, Task>, limit: usize) -> Result<Option<Gc<'gc, Task>>, OutOfMemory> {
-        let root = self.0;
-        // With no room in the list, the coroutine is evicted at once.
-        if limit == 0 {
-            return Ok(Some(from));
-        }
-        if Coroutine(from).position(mc) != 0 {
+    /// Stamps coroutine `self`, which is leaving its stack, with the current count of major collections, and lists it in the
+    /// arena's idle list if it is not listed yet, so it keeps its stack segment. Returns a coroutine that left the list to make room
+    /// under the host's limit, for the caller to compact. See [`Idle`].
+    pub fn keep_idle(self, mc: &Mutation<'gc>) -> Result<Option<Gc<'gc, Task>>, OutOfMemory> {
+        let task = self.0;
+        let bits = task.state_bits(mc);
+        // The stamp is written at every yield, so a coroutine that keeps running never turns cold.
+        task.set_state_bits(mc, bits & !(STAMP_MASK << STAMP) | (mc.majors() & STAMP_MASK) << STAMP);
+        if (bits >> POSITION) & POSITION_MASK != 0 {
             return Ok(None);
         }
-        let mut list = match Vector::of(root.idle(mc)) {
-            Some(list) => IdleList(list.items(mc)),
-            None => IdleList::rebuild(mc, root, None, limit.min(FIRST_CAPACITY), 0)?,
-        };
-        let mut capacity = list.capacity();
-        let count = list.number(COUNT);
-        if count == capacity && capacity < limit {
-            capacity = limit.min(capacity.saturating_mul(2).max(FIRST_CAPACITY));
-            list = IdleList::rebuild(mc, root, Some(list), capacity, count)?;
-        }
-        let oldest = list.number(OLDEST);
-        if count < capacity {
-            list.put(mc, (oldest + count) % capacity, from);
-            list.set_number(mc, COUNT, count + 1);
-            return Ok(None);
-        }
-        // The list is full. The new entry takes the place of the oldest one.
-        let evicted = list.entry(mc, oldest);
-        if let Some(task) = evicted {
-            Coroutine(task).set_position(mc, 0);
-        }
-        list.put(mc, oldest, from);
-        list.set_number(mc, OLDEST, (oldest + 1) % capacity);
-        Ok(evicted)
-    }
-
-    /// Shrinks the idle list of this root task to at most `limit` entries and compacts any evicted oldest coroutines (see
-    /// [`Coroutine::keep_idle`]).
-    pub fn resize_idle(self, mc: &Mutation<'gc>, limit: usize) -> Result<(), Fault> {
-        let root = self.0;
-        let Some(vector) = Vector::of(root.idle(mc)) else { return Ok(()) };
-        let list = IdleList(vector.items(mc));
-        let capacity = list.capacity();
-        // A list with room for no more than `limit` entries grows only up to `limit`.
-        if capacity <= limit {
-            return Ok(());
-        }
-        let oldest = list.number(OLDEST);
-        let count = list.number(COUNT);
-        let kept = count.min(limit);
-        let dropped = count - kept;
-        if limit == 0 {
-            root.set_idle(mc, Value::FALSE);
-        } else {
-            IdleList::rebuild(mc, root, Some(list), limit.min(kept.max(FIRST_CAPACITY)), kept)?;
-        }
-        // Every dropped coroutine leaves the list before any is compacted. So a failed compaction leaves no position that refers to the old list.
-        for entry in 0..dropped {
-            if let Some(task) = list.entry(mc, (oldest + entry) % capacity) {
-                Coroutine(task).set_position(mc, 0);
-            }
-        }
-        for entry in 0..dropped {
-            // The segment of a compacted coroutine is no longer used.
-            if let Some(task) = list.entry(mc, (oldest + entry) % capacity) {
-                Coroutine(task).compact(mc)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes `task` from the idle list of this root task by swapping in the newest entry (see [`Coroutine::keep_idle`]).
-    pub fn unlist(self, mc: &Mutation<'gc>, task: Gc<'gc, Task>) {
-        let position = Coroutine(task).position(mc);
-        if position == 0 {
-            return;
-        }
-        let Some(vector) = Vector::of(self.0.idle(mc)) else { return };
-        let list = IdleList(vector.items(mc));
-        let entry = position - 1;
-        let capacity = list.capacity();
-        // The task can be in the list of another machine, which can be longer than this one. See [`Coroutine::keep_idle`].
-        if entry >= capacity || list.0.get(ENTRIES + entry) != Value::object(mc, task) {
-            return;
-        }
-        Coroutine(task).set_position(mc, 0);
-        let count = list.number(COUNT);
-        let newest = (list.number(OLDEST) + count - 1) % capacity;
-        if newest != entry
-            && let Some(moved) = list.entry(mc, newest)
-        {
-            list.put(mc, entry, moved);
-        }
-        list.0.set(mc, ENTRIES + newest, Value::FALSE);
-        list.set_number(mc, COUNT, count - 1);
+        Idle(mc).list(task)
     }
 
     /// Compacts a suspended task's frames into a tightly-sized segment if its continuation chain contains
@@ -445,7 +376,7 @@ impl<'gc> Coroutine<'gc> {
         let task = self.0;
         // A task of a chain that waits for the host has left its stack, as a suspended one has: at the call that waits, or at its
         // resume of the next task.
-        let left = self.state(mc) == PENDING || self.waits(mc);
+        let left = self.has_left(mc);
         let Some(segment) = task.segment(mc).filter(|_| left) else { return Ok(None) };
         self.unpark(mc)?;
         let (base, chain) = (task.base(mc) as usize, task.chain(mc));
@@ -480,44 +411,241 @@ impl<'gc> Coroutine<'gc> {
     }
 }
 
-/// The index of the oldest entry's offset in an idle list. See [`Coroutine::keep_idle`].
-const OLDEST: usize = 0;
-/// The index of the number of entries in an idle list.
-const COUNT: usize = 1;
-/// The index of the first entry in an idle list.
-const ENTRIES: usize = 2;
+/// The arena's idle list: the coroutines that left their stack and keep their stack segment, so a resume switches to one
+/// without copying. A sweep compacts the ones that went two major collections without leaving their stack again. The
+/// machine sweeps a few entries at the start of each run, so many sleeping coroutines do not stall one run.
+///
+/// The list is a vector in an arena root ([`Mutation::idle_coroutines`]): a header, then the entries in no order. Each listed
+/// task stores its 1-based entry in `state_bits`, so it leaves the list in O(1). There is no limit by default. With a limit set
+/// by the host, a coroutine that joins a full list takes the entry at a rotating clock position.
+#[derive(Clone, Copy)]
+pub struct Idle<'m, 'gc>(pub &'m Mutation<'gc>);
 
-/// Initial ring-buffer capacity for a newly allocated idle list (capped by the configured limit).
+impl<'m, 'gc> Idle<'m, 'gc> {
+    /// Adds unlisted `task` to the list. Returns a coroutine that left the list to make room under its limit.
+    fn list(self, task: Gc<'gc, Task>) -> Result<Option<Gc<'gc, Task>>, OutOfMemory> {
+        let mc = self.0;
+        let mut list = match IdleList::of(mc) {
+            Some(list) => list,
+            None => IdleList::rebuild(mc, None, FIRST_CAPACITY, Value::FALSE)?,
+        };
+        let count = list.number(COUNT);
+        let limit = list.limit();
+        if let Some(limit) = limit
+            && count >= limit
+        {
+            // A list with no room evicts the coroutine at once.
+            if count == 0 {
+                return Ok(Some(task));
+            }
+            let clock = list.number(CLOCK) % count;
+            let evicted = list.entry(mc, clock);
+            if let Some(evicted) = evicted {
+                Coroutine(evicted).set_position(mc, 0);
+            }
+            list.put(mc, clock, task);
+            list.set_number(mc, CLOCK, (clock + 1) % count);
+            return Ok(evicted);
+        }
+        if count == list.capacity() {
+            let mut capacity = count.saturating_mul(2).max(FIRST_CAPACITY);
+            if let Some(limit) = limit {
+                capacity = capacity.min(limit);
+            }
+            list = IdleList::rebuild(mc, Some(list), capacity, list.0.get(LIMIT))?;
+        }
+        list.put(mc, count, task);
+        list.set_number(mc, COUNT, count + 1);
+        Ok(None)
+    }
+
+    /// Removes `task` from the list by moving the last entry into its place.
+    pub fn unlist(self, task: Gc<'gc, Task>) {
+        let mc = self.0;
+        let position = Coroutine(task).position(mc);
+        if position == 0 {
+            return;
+        }
+        Coroutine(task).set_position(mc, 0);
+        let Some(list) = IdleList::of(mc) else { return };
+        let entry = position - 1;
+        let count = list.number(COUNT);
+        // A position that does not match the list leaves the list as it is.
+        if entry >= count || list.0.get(ENTRIES + entry) != Value::object(mc, task) {
+            return;
+        }
+        let last = count - 1;
+        if last != entry
+            && let Some(moved) = list.entry(mc, last)
+        {
+            list.put(mc, entry, moved);
+        }
+        list.0.set(mc, ENTRIES + last, Value::FALSE);
+        list.set_number(mc, COUNT, last);
+    }
+
+    /// Sets the most coroutines that the list holds, or no limit for `None`. Coroutines past a smaller limit leave the list and
+    /// are compacted. Their old segments are left to the collector.
+    pub fn set_limit(self, limit: Option<usize>) -> Result<(), Fault> {
+        let mc = self.0;
+        // A limit too large for a fixnum is no limit.
+        let (stored, limit) = match limit.and_then(|limit| i64::try_from(limit).ok().and_then(Value::fixnum)) {
+            Some(stored) => (stored, limit),
+            None => (Value::FALSE, None),
+        };
+        let old = IdleList::of(mc);
+        let count = old.map_or(0, |list| list.number(COUNT));
+        let mut kept = count;
+        let mut capacity = count.max(FIRST_CAPACITY);
+        if let Some(limit) = limit {
+            kept = kept.min(limit);
+            capacity = capacity.min(limit);
+        }
+        IdleList::rebuild(mc, old, capacity, stored)?;
+        let Some(old) = old else { return Ok(()) };
+        // Every dropped coroutine leaves the list before any is compacted. So a failed compaction leaves no position that refers to
+        // the old list.
+        for entry in kept..count {
+            if let Some(task) = old.entry(mc, entry) {
+                Coroutine(task).set_position(mc, 0);
+            }
+        }
+        for entry in kept..count {
+            if let Some(task) = old.entry(mc, entry) {
+                Coroutine(task).compact(mc)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compacts the listed coroutines that went two major collections without leaving their stack, examining at most `batch`
+    /// entries. The sweep starts over after each major collection and goes on where the last call stopped. A freed segment
+    /// becomes the spare segment of `to`.
+    ///
+    /// A coroutine is stamped when it joins the list or leaves its stack again, so none turns cold until the next major collection.
+    /// A caller that saw the sweep done can skip it until [`Mutation::majors`] changes.
+    pub fn sweep(self, to: Gc<'gc, Task>, batch: usize) -> Result<Swept, Fault> {
+        let mc = self.0;
+        let Some(list) = IdleList::of(mc) else { return Ok(Swept { work: 0, done: true }) };
+        let now = mc.majors() & STAMP_MASK;
+        let swept = usize::try_from(now).unwrap_or(0);
+        if list.number(SWEPT) != swept {
+            list.set_number(mc, SWEPT, swept);
+            list.set_number(mc, CURSOR, 0);
+        }
+        let mut cursor = list.number(CURSOR);
+        let (mut examined, mut compacted) = (0, 0);
+        while examined < batch && cursor < list.number(COUNT) {
+            examined += 1;
+            let Some(task) = list.entry(mc, cursor) else { break };
+            if !Coroutine(task).has_left(mc) || !Coroutine(task).is_cold(mc, now) {
+                cursor += 1;
+                continue;
+            }
+            compacted += 1;
+            let segment = Coroutine(task).compact(mc)?;
+            // The last entry moves into this one, so the cursor stays.
+            self.unlist(task);
+            if let Some(segment) = segment {
+                Coroutine(to).give(mc, segment);
+            }
+        }
+        list.set_number(mc, CURSOR, cursor);
+        Ok(Swept { work: examined + compacted, done: cursor >= list.number(COUNT) })
+    }
+
+    /// Compacts every listed coroutine that has left its stack, however recently. A freed segment becomes the spare segment of
+    /// `to`. The host calls it to shrink memory now, for example before a collection.
+    pub fn compact_all(self, to: Gc<'gc, Task>) -> Result<(), Fault> {
+        let mc = self.0;
+        let Some(list) = IdleList::of(mc) else { return Ok(()) };
+        let mut entry = 0;
+        while entry < list.number(COUNT) {
+            let Some(task) = list.entry(mc, entry) else { break };
+            if !Coroutine(task).has_left(mc) {
+                entry += 1;
+                continue;
+            }
+            let segment = Coroutine(task).compact(mc)?;
+            self.unlist(task);
+            if let Some(segment) = segment {
+                Coroutine(to).give(mc, segment);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What [`Idle::sweep`] did.
+pub struct Swept {
+    /// The entries examined plus the coroutines compacted. The caller charges it as fuel.
+    pub work: usize,
+    /// Whether the sweep reached the end of the list.
+    pub done: bool,
+}
+
+/// The index of the number of entries in an idle list. See [`Idle`].
+const COUNT: usize = 0;
+/// The index of the next entry that the current sweep examines.
+const CURSOR: usize = 1;
+/// The index of the stamp of the major collection count when the current sweep began.
+const SWEPT: usize = 2;
+/// The index of the limit: a fixnum, or `#f` for no limit.
+const LIMIT: usize = 3;
+/// The index of the next entry that a full list evicts.
+const CLOCK: usize = 4;
+/// The index of the first entry.
+const ENTRIES: usize = 5;
+
+/// Initial capacity for a newly allocated idle list (capped by the limit).
 const FIRST_CAPACITY: usize = 4;
 
-/// The slots of a root task's idle list: `[oldest, count, entries...]`. See [`Coroutine::keep_idle`].
+/// The slots of the arena's idle list. See [`Idle`].
 #[derive(Clone, Copy)]
 struct IdleList<'gc>(Slots<'gc>);
 
 impl<'gc> IdleList<'gc> {
-    /// Allocates a new idle list with room for `capacity` entries, copying the newest `kept` entries of `old` (oldest first),
-    /// and stores it in `root`.
-    fn rebuild(mc: &Mutation<'gc>, root: Gc<'gc, Task>, old: Option<IdleList<'gc>>, capacity: usize, kept: usize) -> Result<Self, OutOfMemory> {
+    /// Returns the arena's idle list, if it has one.
+    #[inline]
+    fn of(mc: &Mutation<'gc>) -> Option<Self> {
+        Some(IdleList(Vector::of(mc.idle_coroutines())?.items(mc)))
+    }
+
+    /// Allocates a new idle list with room for `capacity` entries and limit `limit`, copies the header and the first entries of
+    /// `old` that fit, and stores it in the arena root.
+    fn rebuild(mc: &Mutation<'gc>, old: Option<IdleList<'gc>>, capacity: usize, limit: Value<'gc>) -> Result<Self, OutOfMemory> {
         let vector = Vectors::new(mc).make(ENTRIES + capacity, Value::FALSE)?;
         let list = IdleList(vector.items(mc));
-        list.set_number(mc, OLDEST, 0);
-        list.set_number(mc, COUNT, kept);
+        list.0.set(mc, LIMIT, limit);
+        let mut kept = 0;
         if let Some(old) = old {
-            let old_capacity = old.capacity();
-            let first = old.number(OLDEST) + old.number(COUNT) - kept;
+            kept = old.number(COUNT).min(capacity);
+            for index in [CURSOR, SWEPT, CLOCK] {
+                list.0.set(mc, index, old.0.get(index));
+            }
             for entry in 0..kept {
-                if let Some(task) = old.entry(mc, (first + entry) % old_capacity) {
+                if let Some(task) = old.entry(mc, entry) {
                     list.put(mc, entry, task);
                 }
             }
+        } else {
+            for index in [CURSOR, SWEPT, CLOCK] {
+                list.set_number(mc, index, 0);
+            }
         }
-        root.set_idle(mc, vector.value(mc));
+        list.set_number(mc, COUNT, kept);
+        mc.set_idle_coroutines(vector.value(mc));
         Ok(list)
     }
 
     /// Returns the number of entries the list has room for.
     fn capacity(self) -> usize {
         self.0.len().saturating_sub(ENTRIES)
+    }
+
+    /// Returns the limit, or `None` for no limit.
+    fn limit(self) -> Option<usize> {
+        self.0.get(LIMIT).as_fixnum().and_then(|number| usize::try_from(number).ok())
     }
 
     /// Returns the number stored at `index`.

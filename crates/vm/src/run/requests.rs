@@ -246,7 +246,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
             None
         } else {
             Coroutine(from).mark_suspended(mc, to);
-            Coroutine(self.recent.root).keep_idle(mc, from, self.recent.idle).map_err(Fault::from)?
+            Coroutine(from).keep_idle(mc).map_err(Fault::from)?
         };
         let segment = to.segment(mc).ok_or(Fault::Malformed)?;
         let (fp, pc) = (to.park_fp(mc) as usize, to.park_pc(mc) as usize);

@@ -106,8 +106,6 @@ objects! {
     ///
     /// `body` contains the initial entry procedure before execution begins. While `co/reset` is closing the coroutine, it holds the new body instead. `resumer` points to the task that resumed this one, while `resumed` points to any task currently resumed by it. While suspended, active stack frames reside on `segment` starting at `base` (or are preserved entirely within `chain`). `state_bits` holds the coroutine's state in its low 8 bits: pending, running, dead, failed, or being closed. The bits above hold its position in the idle list. Read them with `Coroutine::state` (in `ragwort-vm-state`).
     ///
-    /// On the root task, `idle` forms a ring of suspended coroutines whose frames remain on their stack segment, or `#f` if none (see `Coroutine::keep_idle`).
-    ///
     /// `values` preserves the multi-value return list between run steps alongside `acc`.
     ///
     /// A task suspended at `co/resume` or `co/yield` is parked: its frames from `base` upward stay on `segment` rather than in `chain`. `park_fp`, `park_pc`, and `park_base` record the resuming frame, PC, and pending call/request register (`park_base == 0` when unparked; `coroutine::TRIED` is set for `co/try-resume`).
@@ -122,7 +120,6 @@ objects! {
         body: Value,
         resumer: Value,
         resumed: Value,
-        idle: Value,
         values: Value,
         segment: Member<Segment>,
         base: u32,

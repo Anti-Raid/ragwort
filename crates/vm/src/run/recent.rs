@@ -21,7 +21,7 @@ const WAYS: usize = 4;
 /// The number of codes whose parts [`Recent`] keeps.
 const CODES: usize = 4;
 
-/// Per-run inner-loop cache: the closures loaded last and coroutine idle-list parameters.
+/// Per-run inner-loop cache: the closures loaded last.
 /// The closures are in sets of [`WAYS`] entries, chosen by a hash of the closure.
 ///
 /// The context refers to the entry of the running closure. Neither a closure's code nor its upvalue slots change, so an entry stays
@@ -32,15 +32,11 @@ pub(crate) struct Recent<'gc> {
     turn: Cell<usize>,
     /// The parts of the codes that were loaded last.
     codes: [Cell<Option<Parts<'gc>>>; CODES],
-    /// Root task owning the idle coroutine list (see [`Coroutine::keep_idle`]).
-    pub(super) root: Gc<'gc, Task>,
-    /// Max idle coroutines retained.
-    pub(super) idle: usize,
 }
 
 impl<'gc> Recent<'gc> {
-    pub(crate) fn new(root: Gc<'gc, Task>, idle: usize) -> Self {
-        Recent { loaded: [const { OnceCell::new() }; LOADED], turn: Cell::new(0), codes: [const { Cell::new(None) }; CODES], root, idle }
+    pub(crate) fn new() -> Self {
+        Recent { loaded: [const { OnceCell::new() }; LOADED], turn: Cell::new(0), codes: [const { Cell::new(None) }; CODES] }
     }
 
     /// Returns the entry that holds `closure`, loading it first if needed. A load never replaces entry `keep`.

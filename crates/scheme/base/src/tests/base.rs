@@ -1920,21 +1920,47 @@ fn captured_frames_survive_collections_between_steps() {
     assert!(runs > 16, "expected the run to pause for collections, ran {runs} times");
 }
 
+/// A suspended coroutine keeps its stack segment until the host compacts it, or until it has gone two major collections without
+/// running and later runs sweep it. Either way it then keeps little memory.
 #[test]
 fn a_suspended_coroutine_keeps_little_memory() {
-    fn kept(body: &str) -> usize {
+    fn kept(body: &str, swept: bool) -> usize {
         let mut arena = arena();
         let text = format!("(define keep (let loop ((i 0) (acc '())) (if (eqv? i 200) acc (loop (+ i 1) (cons {body} acc)))))");
         eval_in(&mut arena, &text).unwrap().unwrap();
+        if swept {
+            arena.collect();
+            arena.collect();
+            // Each run sweeps a few entries of the idle list.
+            for _ in 0..10 {
+                eval_in(&mut arena, "0").unwrap().unwrap();
+            }
+        } else {
+            arena.mutate(|mc| Machine::empty(mc, ragwort_vm::STANDARD, MIN_SEGMENT).unwrap().compact_idle(mc)).unwrap();
+        }
         arena.collect();
         arena.collect();
         arena.live_bytes()
     }
-    let closures = kept("(lambda () i)");
-    let suspended = kept("(let ((c (make-coroutine (lambda () (co/yield i) i)))) (co/resume c) c)");
-    // The objects are counted, not the pages. So the count does not depend on the garbage that loading the libraries left.
-    let each = (suspended - closures) / 200;
-    assert!(each < 384, "{each} bytes per suspended coroutine");
+    let suspended = "(let ((c (make-coroutine (lambda () (co/yield i) i)))) (co/resume c) c)";
+    for swept in [false, true] {
+        let closures = kept("(lambda () i)", swept);
+        // The objects are counted, not the pages. So the count does not depend on the garbage that loading the libraries left.
+        let each = (kept(suspended, swept) - closures) / 200;
+        assert!(each < 384, "{each} bytes per suspended coroutine (swept: {swept})");
+    }
+}
+
+/// Suspended coroutines that the program keeps fit in an arena too small for their stack segments. The allocations make major
+/// collections run, and the runs between them compact the coroutines that went two of them without running.
+#[test]
+fn kept_coroutines_fit_once_they_go_cold() {
+    // 12,000 segments of about 1.2 KB each would not fit in the 16 MB arena next to the 4 MB of libraries.
+    let mut arena = arena();
+    arena.collect();
+    let text = "(let loop ((i 0) (acc '())) (if (eqv? i 12000) (length acc) (loop (+ i 1) (cons (let ((c (make-coroutine (lambda () (co/yield i) i)))) (co/resume c) c) acc))))";
+    let mut machine = machine(&mut arena, text);
+    assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 12000");
 }
 
 /// `call-with-exception-handler` calls its handler with what the thunk raised, and then raises it again. A handler that only
@@ -2884,10 +2910,10 @@ fn coroutines_run_in_turn_in_any_number() {
                                         (let ((got (co/resume (car rest))))
                                           (each (cdr rest) (+ i 1) (if (equal? got (list i round (if (eqv? round 0) (list i \"x\") (list i (number->string (- round 1)))))) bad (+ bad 1)))))))))))
                   (list (rotate 1 40) (rotate 2 40) (rotate 3 40) (rotate 4 40) (rotate 5 40) (rotate 6 40) (rotate 13 40) (rotate 2 40)))";
-    for limit in [0, 1, 4, 16] {
+    for limit in [Some(0), Some(1), Some(4), Some(16), None] {
         let mut machine = machine(&mut arena, text);
-        arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
-        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done (0 0 0 0 0 0 0 0)", "{limit} idle coroutines");
+        arena.mutate(|mc| Machine::set_idle_coroutines(mc, limit)).unwrap();
+        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done (0 0 0 0 0 0 0 0)", "{limit:?} idle coroutines");
     }
 }
 
@@ -2904,9 +2930,9 @@ fn the_number_of_idle_coroutines_can_change_between_runs() {
                     (list first second third)))";
     let mut hosted = Hosted::new(&mut arena, text);
     assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "yielded (paused)");
-    arena.mutate(|mc| hosted.machine.set_idle_coroutines(mc, 1)).unwrap();
+    arena.mutate(|mc| Machine::set_idle_coroutines(mc, Some(1))).unwrap();
     assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "yielded (again)");
-    arena.mutate(|mc| hosted.machine.set_idle_coroutines(mc, 8)).unwrap();
+    arena.mutate(|mc| Machine::set_idle_coroutines(mc, Some(8))).unwrap();
     let turns = ["((0 0) (1 0) (2 0) (3 0) (4 0) (5 0))", "((0 1) (1 1) (2 1) (3 1) (4 1) (5 1))", "((0 2) (1 2) (2 2) (3 2) (4 2) (5 2))"];
     assert_eq!(resume_to_outcome(&mut arena, &mut hosted), format!("done ({})", turns.join(" ")));
 }
@@ -2930,17 +2956,17 @@ fn coroutines_that_end_in_any_order_leave_the_idle_list_whole() {
                                       ((equal? got (list (cadr entry) (caddr entry)))
                                        (each (cdr rest) (cons (list (car entry) (cadr entry) (+ (caddr entry) 1)) kept) (+ yields 1) bad))
                                       (else (each (cdr rest) kept yields (+ bad 1))))))))))";
-    for limit in [1, 2, 3, 5, 9, 16] {
+    for limit in [Some(1), Some(2), Some(3), Some(5), Some(9), Some(16), None] {
         let mut machine = machine(&mut arena, text);
-        arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
-        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done (36 0)", "{limit} idle coroutines");
+        arena.mutate(|mc| Machine::set_idle_coroutines(mc, limit)).unwrap();
+        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done (36 0)", "{limit:?} idle coroutines");
     }
 }
 
-/// A coroutine in the idle list of one machine can end on another machine whose idle list is shorter. The position it holds is for the first
-/// list, so the second machine leaves it alone.
+/// Coroutines that one machine listed can end on another machine of the arena after it sets a smaller limit. The ones past the
+/// limit are compacted, and each still ends.
 #[test]
-fn a_coroutine_can_end_on_a_machine_with_a_shorter_idle_list() {
+fn a_coroutine_can_end_after_another_machine_lowers_the_idle_limit() {
     let mut arena = arena();
     let first = "(let ()
                    (define (make i) (make-coroutine (lambda () (co/yield i) 'end)))
@@ -2948,7 +2974,7 @@ fn a_coroutine_can_end_on_a_machine_with_a_shorter_idle_list() {
                    (for-each co/resume cos)
                    (co/yield cos))";
     let mut hosted = Hosted::new(&mut arena, first);
-    arena.mutate(|mc| hosted.machine.set_idle_coroutines(mc, 16)).unwrap();
+    arena.mutate(|mc| Machine::set_idle_coroutines(mc, Some(16))).unwrap();
     let yielded = loop {
         let step = arena.step(|mc| match hosted.go_on(mc, &[]).unwrap() {
             Outcome::Paused => None,
@@ -2968,7 +2994,7 @@ fn a_coroutine_can_end_on_a_machine_with_a_shorter_idle_list() {
         let procedure = run(mc, thunks[0]).unwrap();
         Machine::new(mc, MIN_SEGMENT, procedure, &[yielded.get(mc).unwrap()]).unwrap()
     });
-    arena.mutate(|mc| other.set_idle_coroutines(mc, 1)).unwrap();
+    arena.mutate(|mc| Machine::set_idle_coroutines(mc, Some(1))).unwrap();
     assert_eq!(run_to_outcome(&mut arena, &mut other), format!("done ({})", ["end"; 12].join(" ")));
 }
 
@@ -2981,10 +3007,10 @@ fn any_number_of_idle_coroutines_can_be_set() {
                   (define cos (let build ((i 0)) (if (eqv? i 40) '() (cons (make i) (build (+ i 1))))))
                   (let round ((n 0) (sum 0))
                     (if (eqv? n 3) sum (round (+ n 1) (let each ((rest cos) (sum sum)) (if (null? rest) sum (each (cdr rest) (+ sum (co/resume (car rest))))))))))";
-    for limit in [usize::MAX, 40, 39, 7] {
+    for limit in [Some(usize::MAX), Some(40), Some(39), Some(7), None] {
         let mut machine = machine(&mut arena, text);
-        arena.mutate(|mc| machine.set_idle_coroutines(mc, limit)).unwrap();
-        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 2460", "{limit} idle coroutines");
+        arena.mutate(|mc| Machine::set_idle_coroutines(mc, limit)).unwrap();
+        assert_eq!(run_to_outcome(&mut arena, &mut machine), "done 2460", "{limit:?} idle coroutines");
     }
 }
 

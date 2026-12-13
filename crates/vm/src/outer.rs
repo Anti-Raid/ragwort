@@ -73,8 +73,6 @@ pub(crate) enum Then<'gc> {
 pub(crate) struct Setup {
     /// Size of newly allocated stack segments.
     pub(crate) size: usize,
-    /// Max idle coroutines retaining segments. See [`Machine::set_idle_coroutines`].
-    pub(crate) idle: usize,
     pub(crate) groups: Groups,
     /// `true` when running a host-entered coroutine. See [`Machine::resume_coroutine`].
     pub(crate) hosted: bool,
@@ -97,8 +95,6 @@ pub(crate) struct Outer<'a, 'gc> {
     pub(crate) regs: &'a mut Regs<'gc>,
     /// The root task created by the machine.
     pub(crate) root: Gc<'gc, Task>,
-    /// The number of suspended coroutines that keep their stack segment. See [`Machine::set_idle_coroutines`].
-    pub(crate) idle: usize,
     /// The call that argument binding refused while the current exit was handled, if any. The arity fault that follows reports it.
     refused: Option<Refused<'gc>>,
     /// The operation that failed after a procedure that it called had returned, if any: its index, and the values that the procedure
@@ -127,9 +123,9 @@ pub(crate) struct Outer<'a, 'gc> {
 
 impl<'a, 'gc> Outer<'a, 'gc> {
     pub(crate) fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, setup: Setup, calls: Calls<'a>) -> Self {
-        let Setup { size, idle, groups, hosted, abandoning, charge_cleanup } = setup;
+        let Setup { size, groups, hosted, abandoning, charge_cleanup } = setup;
         let Calls { fuel, intrinsics } = calls;
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, idle, refused: None, replying: None, tailed: false, groups, hosted, waited: false, called: None, abandoning, charge_cleanup, fuel, intrinsics }
+        Outer { segments: Segments { mc, stack, task, size }, regs, root, refused: None, replying: None, tailed: false, groups, hosted, waited: false, called: None, abandoning, charge_cleanup, fuel, intrinsics }
     }
 
     /// Enters the coroutine that the host asked for, from the root task. The accumulator holds the coroutine, and the list of values

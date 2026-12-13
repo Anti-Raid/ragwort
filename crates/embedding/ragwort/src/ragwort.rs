@@ -176,6 +176,17 @@ impl Ragwort {
         *self.raw.token.borrow_mut() = token;
     }
 
+    /// Sets the most suspended coroutines that keep their stack segment, or no limit for `None` (the default).
+    ///
+    /// A coroutine that keeps its segment resumes without copying, at about 1 KB of memory. Without a limit, a coroutine keeps it
+    /// until it has gone two major collections without running, and then a run compacts it. Until then, a coroutine that the
+    /// program dropped stays alive, with what its frames hold. A limit bounds that memory: past it, a coroutine that suspends
+    /// pushes another out of the list, which is compacted at once and copies its frames back when it is resumed.
+    pub fn set_idle_coroutines(&self, limit: Option<usize>) -> Result<(), Error> {
+        self.raw.usable()?;
+        self.raw.step(|mc| Machine::set_idle_coroutines(mc, limit))?.map_err(Error::Fault)
+    }
+
     /// Returns whether the two values are the same for `eqv?`. See [`Value::eqv`].
     ///
     /// The comparison is not work of a run, so no fuel limits it, unless one of the values is [`Charged`](crate::Charged).

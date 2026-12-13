@@ -795,6 +795,8 @@ fn waiting_bytes(maker: &str, count: usize) -> usize {
             }
             assert!(matches!(outcome, Outcome::Yielded(_)), "coroutine {index} does not wait: {outcome:?}");
         }
+        // Otherwise the coroutines keep their stack segments until they have gone two major collections without running.
+        machine.compact_idle(mc).unwrap();
     });
     arena.collect();
     arena.collect();

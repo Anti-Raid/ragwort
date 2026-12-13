@@ -2477,6 +2477,25 @@ impl<'gc> Mutation<'gc> {
         roots[roots.len() - RESERVED_ROOTS + 2].set(value.word);
     }
 
+    /// Returns the arena's list of idle coroutines, or `()` before the VM makes one. The VM keeps one list for each arena, so a
+    /// coroutine that one machine suspended is compacted by whichever machine runs later.
+    pub fn idle_coroutines(&self) -> Value<'gc> {
+        let roots = &self.heap.m.roots;
+        Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 3].get())
+    }
+
+    /// Stores the arena's list of idle coroutines. See [`Mutation::idle_coroutines`].
+    pub fn set_idle_coroutines(&self, value: Value<'gc>) {
+        let roots = &self.heap.m.roots;
+        roots[roots.len() - RESERVED_ROOTS + 3].set(value.word);
+    }
+
+    /// Returns the number of major collections that have finished.
+    #[inline]
+    pub fn majors(&self) -> u64 {
+        self.heap.m.collections.get()
+    }
+
     /// Returns the root that holds the arena's intern table, once the table exists.
     pub(crate) fn interned(&self) -> &Cell<u64> {
         self.heap.m.roots.last().expect("the arena has a root for its intern table")
@@ -2631,8 +2650,8 @@ impl<'gc> Mutation<'gc> {
 }
 
 /// The roots after the program's roots: the arena's printer, its builtin struct types, the value of
-/// [`Mutation::not_built`], then its intern table.
-const RESERVED_ROOTS: usize = 4;
+/// [`Mutation::not_built`], its idle coroutines, then its intern table.
+const RESERVED_ROOTS: usize = 5;
 
 /// Maps `type_id` to a `Meta::cache` slot (reads `TypeId`'s pre-hashed bits directly without extra mixing).
 #[inline]

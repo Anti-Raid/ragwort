@@ -19,6 +19,7 @@ members = [
     "crates/vm-state",
     "crates/scheme/*",
     "crates/embedding/*",
+    "crates/wasm-jit/*",
 ]
 resolver = "3"
 

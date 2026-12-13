@@ -169,6 +169,7 @@ fn a_top_level_that_yields_raises_an_error() {
 #[test]
 fn a_coroutine_lives_across_runs() {
     let ragwort = ragwort(LIMITS);
+    ragwort.set_idle_coroutines(Some(2)).unwrap();
     // Six counters, so some leave the idle list and are compacted.
     let source = "(require scheme) (provide counters)
         (define (counter) (make-coroutine (lambda () (let loop ([n 1]) (co/yield n) (loop (+ n 1))))))
