@@ -259,7 +259,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
     /// Checks the tree and function bodies reachable from `root`. Each reachable node and function must
     /// have one parent; each variable must have one binding and be referenced only within its lexical
     /// scope. Unreachable nodes are ignored.
-    #[cfg(any(debug_assertions, test))]
+    #[cfg(debug_assertions)]
     pub(crate) fn verify(&self, root: Id<'id>) -> Result<(), String> {
         use crate::hash::HashSet;
 
