@@ -1,16 +1,17 @@
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::vector::Vectors;
 use ragwort_vm_core::objects::{Bytecode, BytecodeFields, GuardTable, HINT_SLOTS, Hints};
-use ragwort_vm_core::{Capture, CoreIntrinsic, GuardRange, Groups, Op, Request};
+use ragwort_vm_core::{Capture, GuardRange, MachineOp, Op, Request};
+use ragwort_wasm_intrinsics::Intrinsic;
 
 use super::{Problem, Rejected, verify};
 
 /// Makes code of `arity` from `ops` with one constant, the fixnum 1, and guard ranges `guards`, and checks it.
-fn checked(ops: &[Op], arity: i64, guards: &[GuardRange], groups: Option<Groups>) -> Result<(), Rejected> {
+fn checked(ops: &[Op], arity: i64, guards: &[GuardRange]) -> Result<(), Rejected> {
     let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
         let code = code(mc, ops, arity, guards);
-        verify(mc, code, groups)
+        verify(mc, code)
     })
 }
 
@@ -28,7 +29,7 @@ fn code<'gc>(mc: &Mutation<'gc>, ops: &[Op], arity: i64, guards: &[GuardRange]) 
 
 /// Checks code of no parameters. Its link is in register 1, so register 2 is the first that it can use.
 fn plain(ops: &[Op]) -> Result<(), Rejected> {
-    checked(ops, 0, &[], None)
+    checked(ops, 0, &[])
 }
 
 fn at(pc: usize, problem: Problem) -> Result<(), Rejected> {
@@ -41,7 +42,7 @@ const ONE: Op = Op::LoadConst { dst: 2, index: 0 };
 fn code_that_sets_what_it_reads_passes() {
     assert_eq!(plain(&[ONE, Op::Return { src: 2 }]), Ok(()));
     // The parameters and the closure are set when the code starts. With two parameters, the link is in register 3.
-    assert_eq!(checked(&[Op::Add { dst: 4, a: 1, b: 2 }, Op::Return { src: 0 }], 2, &[], None), Ok(()));
+    assert_eq!(checked(&[Op::Add { dst: 4, a: 1, b: 2 }, Op::Return { src: 0 }], 2, &[]), Ok(()));
     // A call keeps the registers below its base.
     assert_eq!(plain(&[ONE, Op::LoadConst { dst: 3, index: 0 }, Op::Call { base: 3, args: 0 }, Op::Return { src: 2 }]), Ok(()));
 }
@@ -85,7 +86,7 @@ fn returned_values_are_taken_before_their_registers_are_written() {
 #[test]
 fn calls_leave_the_link_alone() {
     // With one parameter, the link is in register 2.
-    assert_eq!(checked(&[Op::Call { base: 2, args: 0 }, Op::Return { src: 0 }], 1, &[], None), at(0, Problem::CallAtLink(2)));
+    assert_eq!(checked(&[Op::Call { base: 2, args: 0 }, Op::Return { src: 0 }], 1, &[]), at(0, Problem::CallAtLink(2)));
     assert_eq!(plain(&[Op::LoadConst { dst: 1, index: 0 }, Op::Return { src: 0 }]), at(0, Problem::WritesLink(1)));
 }
 
@@ -103,14 +104,14 @@ fn operands_name_what_exists() {
 
 #[test]
 fn operations_get_arguments_that_they_take() {
-    let cons = [ONE, Op::CallCore { base: 2, args: 1, intrinsic: CoreIntrinsic::Cons }, Op::Return { src: 2 }];
-    assert_eq!(plain(&cons), at(1, Problem::CoreCount(CoreIntrinsic::Cons)));
+    let cons = [ONE, Op::Intrinsic { base: 2, args: 1, intrinsic: Intrinsic::Cons.to_u16() }, Op::Return { src: 2 }];
+    assert_eq!(plain(&cons), at(1, Problem::IntrinsicCount(Intrinsic::Cons.to_u16())));
     let escape = [ONE, Op::LoadConst { dst: 3, index: 0 }, Op::CallRequest { base: 2, args: 2, request: Request::CallCc }, Op::Return { src: 0 }];
     assert_eq!(plain(&escape), at(2, Problem::RequestCount(2)));
-    // With the machine's groups known, an operation must exist. A machine with no groups has none.
-    let missing = [Op::Intrinsic1 { dst: 2, a: 0, index: 0 }, Op::Return { src: 2 }];
-    assert_eq!(checked(&missing, 0, &[], Some(Groups::NONE)), at(0, Problem::NoIntrinsic(0)));
-    assert_eq!(checked(&missing, 0, &[], None), Ok(()));
+    let missing = [ONE, Op::Intrinsic1 { dst: 2, a: 2, intrinsic: u16::MAX }, Op::Return { src: 2 }];
+    assert_eq!(plain(&missing), at(1, Problem::NoIntrinsic(u16::MAX)));
+    let winders = [ONE, Op::Machine1 { dst: 2, a: 2, op: MachineOp::Winders }, Op::Return { src: 2 }];
+    assert_eq!(plain(&winders), at(1, Problem::MachineCount(MachineOp::Winders)));
 }
 
 #[test]
@@ -118,15 +119,15 @@ fn a_handler_reads_only_what_is_set_wherever_its_guard_catches() {
     // A raise at the first `car` reaches the handler before register 4 is set.
     let ops = [ONE, Op::Car { dst: 3, a: 2 }, Op::LoadConst { dst: 4, index: 0 }, Op::Car { dst: 5, a: 4 }, Op::Return { src: 5 }, Op::Return { src: 4 }];
     let guard = GuardRange { start: 1, end: 4, handler: 5, winders: None, traced: true };
-    assert_eq!(checked(&ops, 0, &[guard], None), at(5, Problem::Unset(4)));
+    assert_eq!(checked(&ops, 0, &[guard]), at(5, Problem::Unset(4)));
     // Register 2 is set wherever the guard catches.
     let ops = [ONE, Op::Car { dst: 3, a: 2 }, Op::Return { src: 3 }, Op::Return { src: 2 }];
     let guard = GuardRange { start: 1, end: 2, handler: 3, winders: Some(Capture::Register(2)), traced: true };
-    assert_eq!(checked(&ops, 0, &[guard], None), Ok(()));
+    assert_eq!(checked(&ops, 0, &[guard]), Ok(()));
     let guard = GuardRange { start: 1, end: 2, handler: 3, winders: Some(Capture::Register(6)), traced: true };
-    assert_eq!(checked(&ops, 0, &[guard], None), at(3, Problem::Unset(6)));
+    assert_eq!(checked(&ops, 0, &[guard]), at(3, Problem::Unset(6)));
     let guard = GuardRange { start: 1, end: 9, handler: 3, winders: None, traced: true };
-    assert_eq!(checked(&ops, 0, &[guard], None), at(3, Problem::GuardOutside(0)));
+    assert_eq!(checked(&ops, 0, &[guard]), at(3, Problem::GuardOutside(0)));
 }
 
 #[test]
@@ -152,9 +153,9 @@ fn a_spill_buffer_is_in_its_register_on_every_path() {
 #[test]
 fn a_guard_saves_its_winders_where_the_vm_reads_them() {
     let ops = [Op::NewSpill { dst: 3, count: 1 }, ONE, Op::Car { dst: 4, a: 2 }, Op::Return { src: 4 }, Op::Return { src: 2 }];
-    assert_eq!(checked(&ops, 0, &[saved(Capture::Spill { spill: 3, slot: 0 })], None), Ok(()));
-    assert_eq!(checked(&ops, 0, &[saved(Capture::Spill { spill: 3, slot: 1 })], None), at(4, Problem::NoSpillSlot(1)));
-    assert_eq!(checked(&ops, 0, &[saved(Capture::Upvalue(0))], None), at(4, Problem::WindersInUpvalue(0)));
+    assert_eq!(checked(&ops, 0, &[saved(Capture::Spill { spill: 3, slot: 0 })]), Ok(()));
+    assert_eq!(checked(&ops, 0, &[saved(Capture::Spill { spill: 3, slot: 1 })]), at(4, Problem::NoSpillSlot(1)));
+    assert_eq!(checked(&ops, 0, &[saved(Capture::Upvalue(0))]), at(4, Problem::WindersInUpvalue(0)));
 }
 
 /// Returns a guard around instruction 2, with its handler at 4, for `a_guard_saves_its_winders_where_the_vm_reads_them`.
@@ -170,8 +171,8 @@ fn owner_tokens_follow_the_hints() {
         let code = code(mc, &ops, 0, &[]);
         // One hint and no owner token.
         code.set_hints(mc, Some(Hints::new(mc, HINT_SLOTS, Value::FALSE).unwrap()));
-        assert_eq!(verify(mc, code, None), at(0, Problem::NoOwner(0)));
+        assert_eq!(verify(mc, code), at(0, Problem::NoOwner(0)));
         code.set_hints(mc, Some(Hints::new(mc, HINT_SLOTS + 1, Value::FALSE).unwrap()));
-        assert_eq!(verify(mc, code, None), Ok(()));
+        assert_eq!(verify(mc, code), Ok(()));
     });
 }

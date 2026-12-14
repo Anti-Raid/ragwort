@@ -56,6 +56,7 @@
 //!     =>   (let ((j (lambda (x) rest'))) (guard e (if c #<void> (outside 1 (j 1))) (j h)))
 //! ```
 
+use ragwort_wasm_intrinsics::Intrinsic;
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::symbol::Keyword;
 use ragwort_types::syntax::{SyntaxSource, SyntaxSpan};
@@ -527,12 +528,8 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 all(args, then);
             }
             Core::ApplyIntrinsic(prim, args, _) => {
-                // Reply intrinsics and slot primitives cannot be applied: their arguments are laid out like a call's.
-                let fixed = match *prim {
-                    Prim::Intrinsic(intrinsic) => intrinsic.def().calls(),
-                    Prim::Slot(..) => true,
-                    Prim::Core(_) | Prim::Request(_) => false,
-                };
+                // Slot primitives cannot be applied: their arguments are laid out like a call's.
+                let fixed = matches!(*prim, Prim::Slot(..));
                 if args.is_empty() || fixed {
                     let expected = if fixed {
                         prim.expected_arity().unwrap_or(ragwort_vm_core::ExpectedArity::AtLeast(0))
@@ -825,7 +822,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
 
     /// Builds the node of a `receive` of `vars` from its lowered `producer` and `body`.
     fn received(&mut self, vars: &[Var], producer: Id<'id>, body: Id<'id>) -> Id<'id> {
-        if let Node::Intrinsic(Prim::Core(ragwort_vm_core::CoreIntrinsic::Values), values) = self.tree[producer]
+        if let Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), values) = self.tree[producer]
             && self.tree[values].len() == vars.len()
         {
             let values = self.tree[values].to_vec();
@@ -843,7 +840,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             let read = self.tree.add(Node::Ref(held));
             let index = self.tree.add(Node::Quote(Value::fixnum(index as i64).expect("a small index is a fixnum")));
             let args = self.tree.list([read, index]);
-            binds.push((var, self.tree.add(Node::Intrinsic(Prim::Core(ragwort_vm_core::CoreIntrinsic::Taken), args))));
+            binds.push((var, self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Taken), args))));
         }
         let binds = self.tree.list(binds);
         let inner = self.tree.add(Node::Let(binds, body));

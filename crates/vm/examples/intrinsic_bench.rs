@@ -10,19 +10,27 @@
 //! `wait` answers in the same step, and `wait-step` in the next step, as an async host does. `outside` and `outside-step` make each
 //! call a host call between steps ([`Reply::HostCall`]), which the host answers in the same step or the next one.
 //!
+//! The variants `value`, `reply`, `wait`, `wait-step`, `outside` and `outside-step` are disabled until host calls replace
+//! intrinsic groups.
+//!
 //! With the environment variable `SLICES` set, the run prints the number of times that it paused and the time that it took. A run
 //! pauses after each slice of fuel.
 
 use ragwort_types::gc::{Arena, Mutation, Value};
 use ragwort_types::vector::Vectors;
-use ragwort_vm::CoreIntrinsic::{Add, Eq};
+use ragwort_vm::Intrinsic::{Add, Eq};
 use ragwort_vm::objects::{Bytecode, Closure, ModuleFields};
-use ragwort_vm::{Fault, HostArgs, HostContext, Machine, Op, Operands, Outcome, Reply, SEGMENT};
+use ragwort_vm::{Machine, Op, Outcome, Reply, SEGMENT};
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
+use ragwort_vm::{Fault, HostArgs, HostContext, Operands};
 use ragwort_vm_core::module::Modules;
 
 /// The rounds of the loop.
 const ROUNDS: i64 = 10_000_000;
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// A group with two operations that are `eq?` of two values: `same?`, a value operation, and `reply-same?`, a reply operation.
 /// `wait` yields to the host and waits for it.
 #[derive(ragwort_vm::Group)]
@@ -34,10 +42,14 @@ enum Bench {
     #[reply("outside", 2)] Outside,
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn call<'gc>(_: Bench, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     Ok(same(args.get(0), args.get(1)))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
     if op == Bench::Wait {
         return Ok(Reply::HostYield(Value::NULL));
@@ -48,6 +60,8 @@ fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'g
     Ok(Reply::Value(same(args.get(0).unwrap_or(Value::VOID), args.get(1).unwrap_or(Value::VOID))))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 type Groups = ragwort_vm::intrinsics!(Bench);
 
 /// Returns `#t` if `first` and `second` are the same value, and `#f` otherwise.
@@ -64,7 +78,7 @@ fn countdown(body: &[Op]) -> Vec<Op> {
     let mut ops = vec![
         Op::LoadConst { dst: 3, index: 0 },
         Op::Move { dst: 4, src: 1 },
-        Op::CallCore { base: 3, args: 2, intrinsic: Eq },
+        Op::Intrinsic { base: 3, args: 2, intrinsic: Eq.to_u16() },
         Op::LoadAcc { dst: 5 },
         Op::JumpIfFalse { test: 5, offset: 1 },
         Op::Return { src: 3 },
@@ -73,7 +87,7 @@ fn countdown(body: &[Op]) -> Vec<Op> {
     ops.extend([
         Op::LoadConst { dst: 4, index: 1 },
         Op::Move { dst: 3, src: 1 },
-        Op::CallCore { base: 3, args: 2, intrinsic: Add },
+        Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
         Op::LoadAcc { dst: 7 },
         Op::LoadSlot { dst: 6, slot: 0 },
         Op::TailCall { base: 6, args: 1 },
@@ -94,7 +108,7 @@ fn start<'gc>(mc: &Mutation<'gc>, ops: Vec<Op>) -> Machine {
     let count = Value::object(mc, Closure::new(mc, Some(code), 0, Value::VOID).expect("alloc"));
     owner.items(mc).set(mc, 0, count);
     mc.set_root(0, ragwort_vm::Machine::make_coroutine(mc, count).expect("alloc"));
-    Machine::empty(mc, ragwort_vm::Groups::of::<Groups>(), SEGMENT).expect("machine")
+    Machine::empty(mc, SEGMENT).expect("machine")
 }
 
 /// Answers the host call that `machine` waits for with `eq?` of its two arguments.
@@ -108,15 +122,20 @@ fn main() {
     let variant = std::env::args().nth(1).unwrap_or_default();
     let body: Vec<Op> = match variant.as_str() {
         "none" => vec![],
-        "core" => vec![Op::CallCore2 { dst: 6, a: 1, b: 1, intrinsic: Eq }],
-        "type-of" => vec![Op::CallCore1 { dst: 6, a: 1, intrinsic: ragwort_vm::CoreIntrinsic::TypeOf }],
-        "void?" => vec![Op::CallCore1 { dst: 6, a: 1, intrinsic: ragwort_vm::CoreIntrinsic::IsVoid }],
+        "core" => vec![Op::Intrinsic2 { dst: 6, a: 1, b: 1, intrinsic: Eq.to_u16() }],
+        "type-of" => vec![Op::Intrinsic1 { dst: 6, a: 1, intrinsic: ragwort_vm::Intrinsic::TypeOf.to_u16() }],
+        "void?" => vec![Op::Intrinsic1 { dst: 6, a: 1, intrinsic: ragwort_vm::Intrinsic::IsVoid.to_u16() }],
+        // Disabled until host calls replace intrinsic groups.
+        #[cfg(any())]
         "value" => vec![Op::Intrinsic2 { dst: 6, a: 1, b: 1, index: 0 }],
+        #[cfg(any())]
         "reply" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 1 }, Op::LoadAcc { dst: 6 }],
+        #[cfg(any())]
         "wait" | "wait-step" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 2 }, Op::LoadAcc { dst: 6 }],
+        #[cfg(any())]
         "outside" | "outside-step" => vec![Op::Move { dst: 6, src: 1 }, Op::Move { dst: 7, src: 1 }, Op::CallIntrinsic { base: 6, args: 2, index: 3 }, Op::LoadAcc { dst: 6 }],
         _ => {
-            eprintln!("usage: intrinsic_bench none|core|type-of|void?|value|reply|wait|wait-step|outside|outside-step");
+            eprintln!("usage: intrinsic_bench none|core|type-of|void?");
             std::process::exit(2);
         }
     };

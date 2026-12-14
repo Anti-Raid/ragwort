@@ -22,14 +22,13 @@ use ragwort_types::pair::{Pair, Pairs};
 
 use crate::frame::{self, ARGS, CLOSURE, Kept, Link, Linkage, MAX_PARAMS, SAVED_MARKS, Shape};
 use crate::op::Fuel;
-#[cfg(not(feature = "become"))]
 use crate::step::Step;
 use crate::step::Helpers;
 use crate::module::{HostArgs, HostContext, Reply};
+use crate::replies::HostReplies;
 use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, Hints, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
 use crate::prompts::{self, Delimited};
 use crate::segments::{self, Chains};
-use crate::intrinsics::OpFns;
 use crate::{Clauses, Context, Control, Fault, Loaded, Op, Procedure, Request, coroutine};
 use crate::coroutine::Coroutine;
 use crate::structs::Structs;
@@ -156,8 +155,6 @@ impl<'gc> Refused<'gc> {
 #[derive(Clone, Copy)]
 pub(crate) struct Borrowed<'s> {
     pub(crate) stack: &'s Stack,
-    /// The functions of the operations of the machine's intrinsic groups, by index.
-    pub(crate) intrinsics: &'s [OpFns],
 }
 
 /// Represents an invocation of the procedure at register `base`, passing `argc` consecutive
@@ -260,14 +257,6 @@ macro_rules! control {
                 Op::TailApplyRequest { base, args, request } => {
                     $run.charge()?;
                     $run.request(base, args, request, true, true)?;
-                }
-                Op::CallIntrinsic { base, args, index } => {
-                    $run.charge()?;
-                    $run.intrinsic(base, args, index, false)?;
-                }
-                Op::TailCallIntrinsic { base, args, index } => {
-                    $run.charge()?;
-                    $run.intrinsic(base, args, index, true)?;
                 }
                 Op::TableRefHinted { dst, table, hint } => $run.table_ref(dst, table, None, hint)?,
                 Op::TableRefOrHinted { dst, table, default, hint } => $run.table_ref(dst, table, Some(default), hint)?,
@@ -411,14 +400,14 @@ impl<'s, 'gc> Run<'s, 'gc> {
     }
 
     fn new(mc: &'s Mutation<'gc>, borrowed: Borrowed<'s>, task: Gc<'gc, Task>, regs: &Regs<'gc>, fuel: Fuel, recent: &'s Recent<'gc>) -> Result<Self, Fault> {
-        let Borrowed { stack, intrinsics } = borrowed;
+        let Borrowed { stack } = borrowed;
         let frames = stack.running(mc);
         let frame = frames.frame(regs.fp).ok_or(Fault::Malformed)?;
         let closure = frame.get(CLOSURE).downcast::<Closure>(mc).ok_or(Fault::Malformed)?;
         let at = recent.find(mc, closure, LOADED)?;
         let loaded = recent.at(at)?;
         Ok(Run {
-            cx: Context { mc, task, frame, loaded, ops: loaded.ops(), acc: regs.acc, values: regs.values, fuel, intrinsics },
+            cx: Context { mc, task, frame, loaded, ops: loaded.ops(), acc: regs.acc, values: regs.values, fuel },
             stack,
             frames,
             recent,

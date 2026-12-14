@@ -2,7 +2,7 @@
 //! describes their files and compiles them: [`SchemeLoader`] is the [`Load`] that reads them.
 //!
 //! ```text
-//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
 //! let bundle = Bundle::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::MachineRunner::boxed)?;
 //! ```
@@ -108,7 +108,7 @@ pub mod scheme {
     }
 
     const fn modules() -> [PrebuiltModule; COUNT] {
-        let mut modules = [PrebuiltModule { name: "", implicit: &[], files: &[], intrinsics: &[], printer: None, requires: &[] }; COUNT];
+        let mut modules = [PrebuiltModule { name: "", implicit: &[], files: &[], printer: None, requires: &[] }; COUNT];
         let mut index = 0;
         while index < COUNT {
             modules[index].name = ragwort_scheme::MODULES[index].0;
@@ -170,7 +170,6 @@ pub static SCHEME: PrebuiltModule = PrebuiltModule {
     name: ragwort_scheme::SCHEME.0,
     implicit: &[],
     files: &[ModuleFile::scheme(ragwort_scheme::SCHEME.0, ragwort_scheme::SCHEME.1)],
-    intrinsics: &[],
     printer: None,
     requires: &scheme::ALL,
 };

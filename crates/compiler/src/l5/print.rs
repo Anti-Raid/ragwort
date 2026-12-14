@@ -57,9 +57,9 @@ pub(crate) struct PrimName(pub(crate) Prim);
 impl fmt::Display for PrimName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
-            Prim::Core(intrinsic) => formatter.write_str(intrinsic.name()),
+            Prim::Intrinsic(intrinsic) => formatter.write_str(intrinsic.name()),
             Prim::Request(request) => formatter.write_str(request.name()),
-            Prim::Intrinsic(intrinsic) => write!(formatter, "{}/{}", intrinsic.table().name, intrinsic.name()),
+            Prim::Machine(op) => formatter.write_str(op.name()),
             Prim::Slot(op, slot) => {
                 let name = match op {
                     SlotOp::Load => "load-slot",

@@ -2,12 +2,13 @@
 
 use super::*;
 
+#[expect(dead_code, reason = "Disabled until host calls replace intrinsic groups.")]
 impl<'s, 'gc> Run<'s, 'gc> {
     /// Runs the reply operation at `index` using `args` registers starting at `base`, and handles its reply.
     #[inline(never)]
     pub(super) fn intrinsic(&mut self, base: u8, args: u8, index: u16, tail: bool) -> Result<(), Exit<'gc>> {
         let mc = self.cx.mc;
-        let reply = OpFns::reply(self.cx.intrinsics, index, &mut HostContext { mc, fuel: &mut self.cx.fuel, task: Some(self.cx.task) }, HostArgs::registers(self.cx.frame, base, args))?;
+        let reply = HostReplies::run(index, &mut HostContext { mc, fuel: &mut self.cx.fuel }, HostArgs::registers(self.cx.frame, base, args))?;
         if mc.step_due() {
             self.cx.fuel.pause();
         }

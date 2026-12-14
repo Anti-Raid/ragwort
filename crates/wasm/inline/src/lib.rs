@@ -103,7 +103,7 @@ impl Import {
             Import::HeapBase | Import::RecordsBase | Import::MarkingAddr | Import::LayoutStamp => &[],
             Import::Car | Import::Cdr | Import::BoxGet | Import::VectorLen | Import::KindOf | Import::ShadowPush => &[ValType::I64],
             Import::ShadowPop => &[ValType::I32],
-            Import::Intrinsic => &[ValType::I32, ValType::I32, ValType::I32],
+            Import::Intrinsic => &[ValType::I32, ValType::I32],
             Import::VectorRef | Import::StructRef => &[ValType::I64, ValType::I32],
             Import::StructIs | Import::BoxSet => &[ValType::I64, ValType::I64],
             Import::WriteBarrier | Import::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
@@ -578,13 +578,12 @@ impl FastPaths<'_> {
         self.field(code, value, self.layout.pair.map(|pair| (pair.layout, pair.second)), Import::Cdr);
     }
 
-    /// `gc_intrinsic`: pushes the result of operation `op` of the group at position `group` on the values in locals
-    /// `args`, or the error sentinel. The positions come from the runtime's
-    /// [`IntrinsicIndex`](ragwort_vm_core::intrinsic_index::IntrinsicIndex).
+    /// `gc_intrinsic`: pushes the result of intrinsic number `op` on the values in locals `args`, or the error sentinel. The
+    /// numbers come from the runtime's [`IntrinsicIndex`](ragwort_wasm_intrinsics::IntrinsicIndex).
     ///
     /// Each argument goes onto the shadow stack, which keeps it through a collection in the call, and the call pops them.
     /// If a push fails, the ones before it are popped and the result is the sentinel, with the push's error.
-    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, group: u32, op: u32, args: &[u32]) {
+    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32]) {
         code.block(BlockType::Result(ValType::I64));
         for (pushed, arg) in (0..).zip(args) {
             code.local_get(*arg).call(self.function(Import::ShadowPush)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
@@ -594,7 +593,7 @@ impl FastPaths<'_> {
             code.i64_const(ERROR_SENTINEL).br(1).end();
         }
         let count = args.len() as i32;
-        code.i32_const(group as i32).i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic)).end();
+        code.i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic)).end();
     }
 
     /// `gc_box_get`: pushes the value in the box `value`.

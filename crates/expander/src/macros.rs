@@ -116,7 +116,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         let mc = self.mc;
         let mut runner = match self.runner.take() {
             Some(runner) => runner,
-            None => (self.make_runner)(self.module.callable().groups, MIN_SEGMENT, self.fuel),
+            None => (self.make_runner)(MIN_SEGMENT, self.fuel),
         };
         if let Err(fault) = runner.start(mc, procedure, args) {
             self.runner = Some(runner);

@@ -141,8 +141,8 @@ pub(crate) fn effect(op: Op) -> Result<Effect, Problem> {
         Op::SwitchVariant { value, count, .. } | Op::SwitchKind { value, count } => Effect::new(one(value)?, 0).flow(Flow::Table(usize::from(count) + 1)),
         Op::SwitchKeys { value, count, .. } => Effect::new(one(value)?, 0).flow(Flow::Table(usize::from(count) + 1)),
         Op::SwitchTable { value, table, .. } => Effect::new(one(value)?, 0).flow(Flow::TableIn(table)),
-        Op::BranchCore1 { a, offset, .. } | Op::BranchCmpImm { a, offset, .. } => Effect::new(one(a)?, 0).flow(Flow::Branch(i32::from(offset))),
-        Op::BranchCore2 { a, b, offset, .. } | Op::BranchCmp { a, b, offset, .. } => Effect::new(one(a)? | one(b)?, 0).flow(Flow::Branch(i32::from(offset))),
+        Op::BranchIntrinsic1 { a, offset, .. } | Op::BranchCmpImm { a, offset, .. } => Effect::new(one(a)?, 0).flow(Flow::Branch(i32::from(offset))),
+        Op::BranchIntrinsic2 { a, b, offset, .. } | Op::BranchCmp { a, b, offset, .. } => Effect::new(one(a)? | one(b)?, 0).flow(Flow::Branch(i32::from(offset))),
         Op::LoopNext { a, b, offset, .. } => Effect::new(one(a)? | one(b)?, one(a)?).flow(Flow::Branch(i32::from(offset))),
         Op::LoopNextImm { a, offset, .. } => Effect::new(one(a)?, one(a)?).flow(Flow::Branch(i32::from(offset))),
         // A call passes the procedure and its arguments, `args + 1` registers.
@@ -164,19 +164,20 @@ pub(crate) fn effect(op: Op) -> Result<Effect, Problem> {
         }
         // The registers that the closures capture are read by the caller, which knows their capture lists.
         Op::NewClosure { dst, count, .. } => Effect::new(0, span(dst, usize::from(count))?).quiet(),
-        Op::CallCore { base, args, .. } | Op::Intrinsic { base, args, .. } => Effect::new(span(base, usize::from(args))?, 0).gives(Gives::Value),
-        Op::TailCallCore { base, args, .. } | Op::TailIntrinsic { base, args, .. } => Effect::new(span(base, usize::from(args))?, 0).flow(Flow::Leaves),
-        Op::ApplyCore { base, args, .. } | Op::ApplyIntrinsic { base, args, .. } => {
+        Op::Intrinsic { base, args, .. } | Op::CallMachine { base, args, .. } => Effect::new(span(base, usize::from(args))?, 0).gives(Gives::Value),
+        Op::TailIntrinsic { base, args, .. } | Op::TailCallMachine { base, args, .. } => Effect::new(span(base, usize::from(args))?, 0).flow(Flow::Leaves),
+        Op::ApplyIntrinsic { base, args, .. } | Op::ApplyMachine { base, args, .. } => {
             if args == 0 {
                 return Err(Problem::NoList);
             }
             Effect::new(span(base, usize::from(args))?, 0).gives(Gives::Value)
         }
-        Op::CallCore1 { dst, a, .. } | Op::Car { dst, a } | Op::Cdr { dst, a } | Op::AddImm { dst, a, .. } => Effect::new(one(a)?, one(dst)?),
+        Op::Machine1 { dst, a, .. } | Op::Car { dst, a } | Op::Cdr { dst, a } | Op::AddImm { dst, a, .. } => Effect::new(one(a)?, one(dst)?),
         Op::StructField { dst, a, .. } | Op::StructRef { dst, a, .. } | Op::Intrinsic1 { dst, a, .. } => Effect::new(one(a)?, one(dst)?),
-        Op::CallCore2 { dst, a, b, .. } | Op::Add { dst, a, b } | Op::Sub { dst, a, b } | Op::Mul { dst, a, b } => Effect::new(one(a)? | one(b)?, one(dst)?),
+        Op::Machine2 { dst, a, b, .. } | Op::Add { dst, a, b } | Op::Sub { dst, a, b } | Op::Mul { dst, a, b } => Effect::new(one(a)? | one(b)?, one(dst)?),
         Op::VectorRef { dst, a, b } | Op::Intrinsic2 { dst, a, b, .. } => Effect::new(one(a)? | one(b)?, one(dst)?),
-        Op::CallCore3 { dst, a, b, c, .. } | Op::Intrinsic3 { dst, a, b, c, .. } => Effect::new(one(a)? | one(b)? | one(c)?, one(dst)?),
+        Op::Machine0 { dst, .. } => Effect::new(0, one(dst)?),
+        Op::Intrinsic3 { dst, a, b, c, .. } => Effect::new(one(a)? | one(b)? | one(c)?, one(dst)?),
         Op::TableRefHinted { dst, table, .. } | Op::TableHasHinted { dst, table, .. } => Effect::new(one(table)?, one(dst)?),
         Op::TableRefOrHinted { dst, table, default, .. } => Effect::new(one(table)? | one(default)?, one(dst)?),
         Op::TableSetHinted { dst, table, value, .. } => Effect::new(one(table)? | one(value)?, one(dst)?),
@@ -198,15 +199,6 @@ pub(crate) fn effect(op: Op) -> Result<Effect, Problem> {
             if args == 0 {
                 return Err(Problem::NoList);
             }
-            Effect::new(span(base, usize::from(args))?, 0).flow(Flow::Leaves)
-        }
-        // A reply operation is laid out as a call: it can call a procedure with its frame at `base`, even with no arguments.
-        Op::CallIntrinsic { base, args, .. } => {
-            one(base)?;
-            Effect::new(span(base, usize::from(args))?, 0).call(base)
-        }
-        Op::TailCallIntrinsic { base, args, .. } => {
-            one(base)?;
             Effect::new(span(base, usize::from(args))?, 0).flow(Flow::Leaves)
         }
         Op::LoadSpill { dst, spill, .. } => Effect { spills: one(spill)?, ..Effect::new(one(spill)?, one(dst)?).quiet() },

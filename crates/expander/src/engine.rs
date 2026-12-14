@@ -9,7 +9,8 @@ use ragwort_types::string::{Strings, chars};
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::{Abbreviation, SyntaxContext, SyntaxMeta, SyntaxScope, SyntaxSpan};
 use ragwort_types::vector::{AnyVector, Vector, Vectors};
-use ragwort_vm_core::{CoreIntrinsic, MakeRunner, Request, Runner};
+use ragwort_vm_core::{MachineOp, MakeRunner, Request, Runner};
+use ragwort_wasm_intrinsics::Intrinsic;
 use ragwort_vm_core::objects::{Module, ModuleFields};
 
 use crate::forms::CoreForm;
@@ -856,11 +857,14 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(scope)
     }
 
-    /// Resolves `id` to a core intrinsic or request, if it names one.
+    /// Resolves `id` to an intrinsic, machine operation or request, if it names one.
     pub fn primitive(&mut self, id: Stx) -> Result<Option<Prim>, ExpandError> {
         if self.prims.is_empty() {
-            for &intrinsic in CoreIntrinsic::ALL {
-                self.prims.insert(key(self.symbols.intern_str(&self.strings, intrinsic.name())?, self.mc), Prim::Core(intrinsic));
+            for intrinsic in Intrinsic::ALL {
+                self.prims.insert(key(self.symbols.intern_str(&self.strings, intrinsic.name())?, self.mc), Prim::Intrinsic(intrinsic));
+            }
+            for &op in MachineOp::ALL {
+                self.prims.insert(key(self.symbols.intern_str(&self.strings, op.name())?, self.mc), Prim::Machine(op));
             }
             for &request in Request::ALL {
                 self.prims.insert(key(self.symbols.intern_str(&self.strings, request.name())?, self.mc), Prim::Request(request));

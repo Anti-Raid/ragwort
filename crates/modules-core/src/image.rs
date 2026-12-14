@@ -11,7 +11,7 @@
 
 use ragwort_types::gc::image::SaveError;
 use ragwort_types::gc::{Mutation, Value};
-use ragwort_vm::{Groups, PrinterDef};
+use ragwort_vm::PrinterDef;
 
 pub use ragwort_front::image::{ImageError, Template};
 
@@ -28,15 +28,9 @@ pub fn stamp() -> u64 {
     ragwort_front::image::stamp(BUILD)
 }
 
-/// Serializes every object reachable from `roots` into bytes that [`load`] accepts. See [`ragwort_front::image::save`]. The code runs
-/// in machines with the standard groups.
+/// Serializes every object reachable from `roots` into bytes that [`load`] accepts. See [`ragwort_front::image::save`].
 pub fn save<'gc>(mc: &Mutation<'gc>, roots: &[Value<'gc>]) -> Result<Vec<u8>, SaveError> {
-    save_with(mc, ragwort_vm::STANDARD, roots)
-}
-
-/// Works like [`save`], for code that runs in machines with the intrinsic groups `groups`.
-pub fn save_with<'gc>(mc: &Mutation<'gc>, groups: Groups, roots: &[Value<'gc>]) -> Result<Vec<u8>, SaveError> {
-    ragwort_front::image::save(mc, BUILD, groups, roots)
+    ragwort_front::image::save(mc, BUILD, roots)
 }
 
 /// Deserializes the image in `bytes` into the arena and returns the roots that the image was saved with. See
@@ -46,15 +40,5 @@ pub fn load<'gc>(
     bytes: &[u8],
     printers: impl IntoIterator<Item = &'static PrinterDef>,
 ) -> Result<Vec<Value<'gc>>, ImageError> {
-    load_with(mc, ragwort_vm::STANDARD, bytes, printers)
-}
-
-/// Works like [`load`], for a machine with the intrinsic groups `groups`. The image must have been saved for the first of them.
-pub fn load_with<'gc>(
-    mc: &Mutation<'gc>,
-    groups: Groups,
-    bytes: &[u8],
-    printers: impl IntoIterator<Item = &'static PrinterDef>,
-) -> Result<Vec<Value<'gc>>, ImageError> {
-    ragwort_front::image::load(mc, BUILD, groups, bytes, printers)
+    ragwort_front::image::load(mc, BUILD, bytes, printers)
 }

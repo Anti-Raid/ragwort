@@ -19,7 +19,9 @@ use ragwort_types::gc::{Gc, Mutation, Value};
 use ragwort_front::emit::{Emitted, Emitting, Pending, Pool};
 use ragwort_vm_core::frame::{self, ARGS, MAX_PARAMS, Shape};
 use ragwort_vm_core::objects::{self, Bytecode, ModuleFields};
-use ragwort_vm_core::{Capture, Clause, Compare, GuardRange, CoreIntrinsic, Op, Request};
+use ragwort_vm_core::{Capture, Clause, GuardRange, Op, Request};
+use ragwort_vm_core::MachineOp;
+use ragwort_intrinsics::Intrinsic;
 
 use crate::allocate::{LIMIT, Loc, Places, SCRATCH, STAGE};
 use crate::hash::HashMap;
@@ -269,8 +271,8 @@ impl Module<'_, '_> {
     /// Returns the condition and the `i16` offset of a fused branch.
     fn near_branch(op: &mut Op) -> Option<(&mut bool, &mut i16)> {
         match op {
-            Op::BranchCore1 { branch_if, offset, .. }
-            | Op::BranchCore2 { branch_if, offset, .. }
+            Op::BranchIntrinsic1 { branch_if, offset, .. }
+            | Op::BranchIntrinsic2 { branch_if, offset, .. }
             | Op::BranchCmp { branch_if, offset, .. }
             | Op::BranchCmpImm { branch_if, offset, .. }
             | Op::LoopNext { branch_if, offset, .. }
@@ -543,8 +545,8 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             Single::Slot(op, slot) => self.slot(dst, op, slot, args)?,
             // A `values` whose result nothing reads has only run its arguments: it is a statement, or the value of a variable that
             // is never read. Emitted, it would fail unless it had one argument. A spread one still checks its list, as `void` does.
-            Single::Prim { prim: Prim::Core(CoreIntrinsic::Values), spread: false } if !self.used(dst) => {}
-            Single::Prim { prim: Prim::Core(CoreIntrinsic::Values), spread: true } if !self.used(dst) => self.prim(dst, Prim::Core(CoreIntrinsic::Void), args, true, base)?,
+            Single::Prim { prim: Prim::Intrinsic(Intrinsic::Values), spread: false } if !self.used(dst) => {}
+            Single::Prim { prim: Prim::Intrinsic(Intrinsic::Values), spread: true } if !self.used(dst) => self.prim(dst, Prim::Intrinsic(Intrinsic::Void), args, true, base)?,
             Single::Prim { prim, spread } => self.prim(dst, prim, args, spread, base)?,
             Single::Call => {
                 let callee = inst.head.expect("a call has a procedure");
@@ -573,16 +575,16 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         Ok(())
     }
 
-    /// Emits a core intrinsic, request or intrinsic call in its general form.
+    /// Emits an intrinsic, request or machine operation call in its general form.
     fn prim(&mut self, dst: Val, prim: Prim, args: &[Val], spread: bool, base: u8) -> Result<(), CompileError> {
         // `winders` has an instruction of its own, because a guard reads it.
-        if !spread && args.is_empty() && prim == Prim::Core(CoreIntrinsic::Winders) {
+        if !spread && args.is_empty() && prim == Prim::Machine(MachineOp::Winders) {
             let target = self.target(dst);
             self.ops.push(Op::LoadWinders { dst: target });
             self.store(dst);
             return Ok(());
         }
-        if !spread && let Prim::Core(intrinsic) = prim {
+        if !spread && let Prim::Intrinsic(intrinsic) = prim {
             // An intrinsic with up to three arguments reads them from any registers.
             let op = match *args {
                 [a0] => Some((self.read(a0, 0), 0, 0)),
@@ -593,30 +595,28 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             if let Some((first, second, third)) = op {
                 let target = self.target(dst);
                 self.ops.push(match args.len() {
-                    1 => Op::intrinsic1(target, first, intrinsic),
-                    2 => Op::intrinsic2(target, first, second, intrinsic),
-                    _ => Op::CallCore3 { dst: target, a: first, b: second, c: third, intrinsic },
+                    1 => intrinsic.op1(target, first),
+                    2 => intrinsic.op2(target, first, second),
+                    _ => Op::Intrinsic3 { dst: target, a: first, b: second, c: third, intrinsic: intrinsic.to_u16() },
                 });
                 self.store(dst);
                 return Ok(());
             }
         }
-        if !spread && let Prim::Intrinsic(intrinsic) = prim
-            && !intrinsic.def().calls()
-            && (1..=3).contains(&args.len())
+        if !spread && let Prim::Machine(op) = prim
+            && args.len() <= 2
         {
-            // A value intrinsic with up to three arguments reads them from any registers.
-            let index = intrinsic.index();
-            let mut registers = [0; 3];
+            // A machine operation with up to two arguments reads them from any registers.
+            let mut registers = [0; 2];
             for (position, &arg) in args.iter().enumerate() {
                 registers[position] = self.read(arg, position as u8);
             }
-            let [a, b, c] = registers;
+            let [a, b] = registers;
             let target = self.target(dst);
             self.ops.push(match args.len() {
-                1 => Op::Intrinsic1 { dst: target, a, index },
-                2 => Op::Intrinsic2 { dst: target, a, b, index },
-                _ => Op::Intrinsic3 { dst: target, a, b, c, index },
+                0 => Op::Machine0 { dst: target, op },
+                1 => Op::Machine1 { dst: target, a, op },
+                _ => Op::Machine2 { dst: target, a, b, op },
             });
             self.store(dst);
             return Ok(());
@@ -639,22 +639,16 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 self.ops.push(Op::Call { base: base + 1, args: count - 2 });
                 Op::CallReceived { base }
             }
-            (Prim::Core(intrinsic), false, Some(base)) => Op::CallCore { base, args: count, intrinsic },
-            (Prim::Core(intrinsic), true, Some(base)) => Op::ApplyCore { base, args: count, intrinsic },
-            (Prim::Core(intrinsic), _, None) => Op::ApplyCore { base: self.build_spread_list(args, spread), args: 1, intrinsic },
+            (Prim::Intrinsic(intrinsic), false, Some(base)) => Op::Intrinsic { base, args: count, intrinsic: intrinsic.to_u16() },
+            (Prim::Intrinsic(intrinsic), true, Some(base)) => Op::ApplyIntrinsic { base, args: count, intrinsic: intrinsic.to_u16() },
+            (Prim::Intrinsic(intrinsic), _, None) => Op::ApplyIntrinsic { base: self.build_spread_list(args, spread), args: 1, intrinsic: intrinsic.to_u16() },
             (Prim::Request(request), false, Some(base)) => Op::CallRequest { base, args: count, request },
             (Prim::Request(request), true, Some(base)) => Op::ApplyRequest { base, args: count, request },
             (Prim::Request(request), _, None) => Op::ApplyRequest { base: self.build_spread_list(args, spread), args: 1, request },
-            (Prim::Intrinsic(intrinsic), false, Some(base)) if intrinsic.def().calls() => Op::CallIntrinsic { base, args: count, index: intrinsic.index() },
-            (Prim::Intrinsic(intrinsic), false, Some(base)) => Op::Intrinsic { base, args: count, index: intrinsic.index() },
-            (Prim::Intrinsic(intrinsic), true, Some(base)) if !intrinsic.def().calls() => Op::ApplyIntrinsic { base, args: count, index: intrinsic.index() },
-            (Prim::Intrinsic(intrinsic), _, None) if !intrinsic.def().calls() => {
-                Op::ApplyIntrinsic { base: self.build_spread_list(args, spread), args: 1, index: intrinsic.index() }
-            }
-            (Prim::Intrinsic(_), false, None) => return Err(CompileError::TooManyArguments),
-            (Prim::Intrinsic(_) | Prim::Slot(..), true, _) | (Prim::Slot(..), false, _) => {
-                unreachable!("lowering spreads no reply intrinsic, and a slot access has its own instruction form")
-            }
+            (Prim::Machine(op), false, Some(base)) => Op::CallMachine { base, args: count, op },
+            (Prim::Machine(op), true, Some(base)) => Op::ApplyMachine { base, args: count, op },
+            (Prim::Machine(op), _, None) => Op::ApplyMachine { base: self.build_spread_list(args, spread), args: 1, op },
+            (Prim::Slot(..), _, _) => unreachable!("a slot access has its own instruction form"),
         };
         self.ops.push(op);
         self.load_acc(dst);
@@ -890,12 +884,12 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                 let alone = self.ops.len() == self.fence;
                 let op = match (args, imm) {
                     (&[a0], Some((compare, imm))) => Op::BranchCmpImm { a: self.read(a0, 0), imm, compare, branch_if, offset: 0 },
-                    (&[a0], None) => Op::BranchCore1 { a: self.read(a0, 0), intrinsic, branch_if, offset: 0 },
+                    (&[a0], None) => Op::BranchIntrinsic1 { a: self.read(a0, 0), intrinsic: intrinsic.to_u16(), branch_if, offset: 0 },
                     (&[a0, a1], _) => {
                         let (left, right) = (self.read(a0, 0), self.read(a1, 1));
-                        match Compare::of(intrinsic) {
+                        match intrinsic.compare() {
                             Some(compare) => Op::BranchCmp { a: left, b: right, compare, branch_if, offset: 0 },
-                            None => Op::BranchCore2 { a: left, b: right, intrinsic, branch_if, offset: 0 },
+                            None => Op::BranchIntrinsic2 { a: left, b: right, intrinsic: intrinsic.to_u16(), branch_if, offset: 0 },
                         }
                     }
                     _ => unreachable!("a fused test takes 1 or 2 arguments"),
@@ -932,11 +926,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
                     }
                 }
             }
-            End::TailPrim { prim: Prim::Intrinsic(intrinsic), args, .. } => {
-                let base = self.stage_args(self.places.first, None, args, false).ok_or(CompileError::TooManyArguments)?;
-                self.ops.push(Op::TailCallIntrinsic { base, args: args.len() as u8, index: intrinsic.index() });
-            }
-            End::TailPrim { .. } => unreachable!("only requests and reply intrinsics are tail ends"),
+            End::TailPrim { .. } => unreachable!("only requests are tail ends"),
         }
         Ok(())
     }
@@ -946,7 +936,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         let count = args.len() as u8;
         let first = self.places.first;
         // `values` in tail position returns its arguments as values. With one argument, this is an ordinary return.
-        if prim == Prim::Core(CoreIntrinsic::Values) {
+        if prim == Prim::Intrinsic(Intrinsic::Values) {
             let op = match (self.stage_args(first, None, args, true), spread) {
                 (Some(base), false) => Op::ReturnValues { src: base, count },
                 (Some(base), true) => Op::ReturnSpread { base, args: count },
@@ -956,11 +946,15 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
             return;
         }
         match (prim, self.stage_args(first, None, args, true)) {
-            (Prim::Core(intrinsic), Some(base)) => self.ops.push(Op::TailCallCore { base, args: count, intrinsic }),
-            (Prim::Intrinsic(intrinsic), Some(base)) => self.ops.push(Op::TailIntrinsic { base, args: count, index: intrinsic.index() }),
-            (Prim::Core(intrinsic), None) => {
+            (Prim::Intrinsic(intrinsic), Some(base)) => self.ops.push(Op::TailIntrinsic { base, args: count, intrinsic: intrinsic.to_u16() }),
+            (Prim::Machine(op), Some(base)) => self.ops.push(Op::TailCallMachine { base, args: count, op }),
+            (Prim::Intrinsic(intrinsic), None) => {
                 let base = self.build_list(args, None);
-                self.ops.extend([Op::ApplyCore { base, args: 1, intrinsic }, Op::ReturnReceived]);
+                self.ops.extend([Op::ApplyIntrinsic { base, args: 1, intrinsic: intrinsic.to_u16() }, Op::ReturnReceived]);
+            }
+            (Prim::Machine(op), None) => {
+                let base = self.build_list(args, None);
+                self.ops.extend([Op::ApplyMachine { base, args: 1, op }, Op::ReturnReceived]);
             }
             _ => unreachable!("only intrinsics return their own values"),
         }
@@ -1060,7 +1054,7 @@ impl<'m, 'a, 't, 'gc> Emitter<'m, 'a, 't, 'gc> {
         }
         for &value in vals.iter().rev() {
             self.emit_move(Loc::Reg(SCRATCH), self.loc(value));
-            self.ops.push(Op::CallCore2 { dst: list, a: SCRATCH, b: list, intrinsic: CoreIntrinsic::Cons });
+            self.ops.push(Op::Intrinsic2 { dst: list, a: SCRATCH, b: list, intrinsic: Intrinsic::Cons.to_u16() });
         }
         list
     }

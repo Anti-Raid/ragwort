@@ -86,7 +86,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             let mut list = self.src.add(Node::Quote(Value::NULL));
             for item in args.split_off(params.len()).into_iter().rev() {
                 let pair = self.src.list([item, list]);
-                list = self.src.add(Node::Intrinsic(Prim::Core(CoreIntrinsic::Cons), pair));
+                list = self.src.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Cons), pair));
             }
             (rest, list)
         });
@@ -101,7 +101,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let rest = rest.map(|rest| {
             let mut list = self.quote(Value::NULL);
             for item in args.split_off(params.len()).into_iter().rev() {
-                list = self.opt_intrinsic(Prim::Core(CoreIntrinsic::Cons), vec![item, list]);
+                list = self.opt_intrinsic(Prim::Intrinsic(Intrinsic::Cons), vec![item, list]);
             }
             (rest, list)
         });

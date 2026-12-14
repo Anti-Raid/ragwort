@@ -1,22 +1,27 @@
-//! The intrinsics of compiled Wasm, a copy of `ragwort-intrinsics` in which the core intrinsics of the VM are ordinary
-//! operations of the groups. The ones that belong to no area are in the group `base`.
-//!
-//! The VM keeps its own copy until it is dropped, so a fix to an intrinsic is made in both.
+//! The intrinsics of Ragwort: the standard operations that run within one step and call no procedure. See [`Intrinsic`]. The
+//! VM and compiled Wasm both run them. The code of each area is in its own module, and [`Intrinsic`] declares them all.
 //!
 //! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 
 mod base;
+mod builder;
 mod control;
+mod def;
 mod facts;
+mod fixnum;
+mod intrinsic;
+pub mod intrinsic_index;
 mod lists;
 mod numeric;
+mod ops;
+mod predicates;
+mod properties;
+pub mod simplify;
 mod structs;
 mod syntax;
 mod tables;
 mod text;
 mod vectors;
-mod builder;
-mod fixnum;
 mod weak;
 
 use ragwort_types::gc::{Mutation, Value};
@@ -24,30 +29,31 @@ use ragwort_types::num::{Number, Nums, Real};
 use ragwort_types::pair::Pair;
 use ragwort_types::string::{Str, Strings};
 
-use ragwort_vm_core::{IntrinsicTable, Fault, Group, Groups, equal, op, printer};
-use ragwort_vm_core::intrinsic_index::IntrinsicIndex;
+use ragwort_vm_core::{Fault, Operands, equal, objects, op, printer};
 use ragwort_vm_core::layout::{Descriptor, Key};
-use ragwort_vm_state::{coroutine, prompts, report};
-use ragwort_vm_core::objects;
-use ragwort_vm_core::core_intrinsic::Operands;
 pub use ragwort_vm_core::Procedures;
 
-pub use base::BaseGroup;
-pub use builder::BuilderGroup;
-pub use control::ControlGroup;
-pub use fixnum::FixnumGroup;
-pub use lists::ListsGroup;
-pub use numeric::NumericGroup;
-pub use structs::StructsGroup;
-pub use syntax::SyntaxGroup;
-pub use tables::TablesGroup;
-pub use text::TextGroup;
-pub use vectors::VectorsGroup;
-pub use weak::WeakGroup;
+use base::BaseArea;
+use builder::BuilderArea;
+use control::ControlArea;
+use fixnum::FixnumArea;
+use lists::ListsArea;
+use numeric::NumericArea;
+use structs::StructsArea;
+use syntax::SyntaxArea;
+use tables::TablesArea;
+use text::TextArea;
+use vectors::VectorsArea;
+use weak::WeakArea;
 
-/// Returns the index of [`TABLES`], which the runtime publishes.
+pub use def::{Def, Needs, OneFn, SliceFn, Test, ThreeFn, TwoFn, ValueFns};
+pub use intrinsic::Intrinsic;
+pub use intrinsic_index::IntrinsicIndex;
+pub use simplify::Rule;
+
+/// Returns the index of the intrinsics, which the runtime publishes.
 pub fn index() -> IntrinsicIndex {
-    IntrinsicIndex::of(TABLES)
+    IntrinsicIndex::current()
 }
 
 /// Returns the layout descriptor of the runtime: the facts of this build and the hash of [`index`].
@@ -57,32 +63,18 @@ pub fn descriptor() -> Descriptor {
     descriptor
 }
 
-/// The standard groups, in the order of the VM's, with `base` last. So a group of both has the same position in each.
-pub type Standard<Rest = ()> = (
-    ListsGroup,
-    (NumericGroup, (FixnumGroup, (TextGroup, (BuilderGroup, (VectorsGroup, (TablesGroup, (StructsGroup, (ControlGroup, (SyntaxGroup, (WeakGroup, (BaseGroup, Rest))))))))))),
-);
+/// Returns a hash of the names of the intrinsics in the order of their numbers. An instruction holds an intrinsic by its
+/// number, so an image of compiled code is only good for a build with the same hash.
+pub fn stamp() -> u64 {
+    let mut bytes = Vec::new();
+    for intrinsic in Intrinsic::ALL {
+        bytes.extend(intrinsic.name().as_bytes());
+        bytes.push(0);
+    }
+    Descriptor::hash(&bytes)
+}
 
-/// The standard groups alone.
-pub const STANDARD: Groups = Groups::of::<Standard>();
-
-/// The tables of the standard groups, in order.
-pub const TABLES: &[&IntrinsicTable] = &[
-    ListsGroup::TABLE,
-    NumericGroup::TABLE,
-    FixnumGroup::TABLE,
-    TextGroup::TABLE,
-    BuilderGroup::TABLE,
-    VectorsGroup::TABLE,
-    TablesGroup::TABLE,
-    StructsGroup::TABLE,
-    ControlGroup::TABLE,
-    SyntaxGroup::TABLE,
-    WeakGroup::TABLE,
-    BaseGroup::TABLE,
-];
-
-/// Argument checks and small results shared by the groups.
+/// Argument checks and small results shared by the areas.
 pub(crate) trait Argument<'gc>: Copy {
     /// Returns the fixnum `integer`, which the caller knows is small (a length, a count, a character code).
     fn small_fixnum(integer: i64) -> Self;

@@ -20,8 +20,8 @@
 //! Facts learned in a branch, a guard body, a lambda body or a call argument end there. Facts from all the arguments of a call hold
 //! after it: the back end may evaluate the arguments in any order.
 
-use ragwort_vm_core::CoreIntrinsic;
-use ragwort_vm_core::core_intrinsic::{Needs, Test};
+use ragwort_intrinsics::Intrinsic;
+use ragwort_intrinsics::{Needs, Test};
 use ragwort_vm_core::kind::{Kind, Kinds};
 use ragwort_types::gc::Value;
 
@@ -283,17 +283,17 @@ impl<'id> Types<'id> {
     fn branch_facts<'gc>(&self, tree: &L2<'id, 'gc>, test: Id<'id>) -> (Fact, Fact) {
         match tree[test] {
             Node::Ref(var) => (Some((var, self.kinds_of(var).without(NOT_TRUE))), Some((var, self.kinds_of(var).and(FALSE)))),
-            Node::Intrinsic(Prim::Core(CoreIntrinsic::Not), args) if let &[inner] = &tree[args] => {
+            Node::Intrinsic(Prim::Intrinsic(Intrinsic::Not), args) if let &[inner] = &tree[args] => {
                 let (passes, fails) = self.branch_facts(tree, inner);
                 (fails, passes)
             }
-            Node::Intrinsic(Prim::Core(intrinsic), args) => {
+            Node::Intrinsic(Prim::Intrinsic(intrinsic), args) => {
                 let (var, sure, maybe) = match (intrinsic.test(), &tree[args]) {
                     (Some(test), &[value]) => {
                         let Node::Ref(var) = tree[value] else { return (None, None) };
                         (var, test.sure, test.maybe)
                     }
-                    (None, &[value, set]) if intrinsic == CoreIntrinsic::IsKindIn => {
+                    (None, &[value, set]) if intrinsic == Intrinsic::IsKindIn => {
                         let (Node::Ref(var), Node::Quote(set)) = (tree[value], tree[set]) else { return (None, None) };
                         let Some(set) = set.as_fixnum().and_then(Kinds::from_bits) else { return (None, None) };
                         (var, set, Kinds::NONE)
@@ -358,11 +358,11 @@ impl<'id> Types<'id> {
 
     /// Returns the tested argument and the result of a call of `prim` with `args`, if the kinds of the argument decide it.
     fn evaluate_predicate<'gc>(&self, tree: &L2<'id, 'gc>, prim: Prim, args: Span<'id, Id<'id>>) -> Option<(Id<'id>, bool)> {
-        let Prim::Core(intrinsic) = prim else { return None };
+        let Prim::Intrinsic(intrinsic) = prim else { return None };
         let (arg, test) = match (&tree[args], intrinsic.test()) {
             (&[arg], test) => (arg, test),
             // `kind-in?` with a constant set of kinds tests the kind alone.
-            (&[arg, set], None) if intrinsic == CoreIntrinsic::IsKindIn => {
+            (&[arg, set], None) if intrinsic == Intrinsic::IsKindIn => {
                 let Node::Quote(set) = tree[set] else { return None };
                 let set = Kinds::from_bits(set.as_fixnum()?)?;
                 (arg, Some(Test { sure: set, maybe: Kinds::NONE, within: None }))
@@ -374,12 +374,12 @@ impl<'id> Types<'id> {
     }
 
     /// Returns the result of `intrinsic`, a type test `test` or `not`, of `arg`, if the kinds of `arg` decide it.
-    fn decide_core_test<'gc>(&self, tree: &L2<'id, 'gc>, intrinsic: CoreIntrinsic, arg: Id<'id>, test: Option<Test>) -> Option<bool> {
+    fn decide_core_test<'gc>(&self, tree: &L2<'id, 'gc>, intrinsic: Intrinsic, arg: Id<'id>, test: Option<Test>) -> Option<bool> {
         let kinds = self.returned(arg);
         if kinds.is_empty() {
             return None;
         }
-        if intrinsic == CoreIntrinsic::Not {
+        if intrinsic == Intrinsic::Not {
             return if kinds.and(FALSE).is_empty() {
                 Some(false)
             } else if kinds.without(NOT_TRUE).is_empty() {

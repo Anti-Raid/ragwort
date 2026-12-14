@@ -1,13 +1,13 @@
 //! Modules built ahead of time and shared between arenas.
 //!
-//! A [`PrebuiltModule`] declares a module statically: its name, source files, the prebuilt modules it requires, and its intrinsics.
+//! A [`PrebuiltModule`] declares a module statically: its name, source files, and the prebuilt modules it requires.
 //! [`Bundle::build`] compiles and runs a set of them once, and saves each as an image. Each arena then loads only the modules its code
 //! requires, when it first requires them.
 //!
 //! A [`Load`] implementation compiles the source, such as the one in `ragwort-modules-core`.
 //!
 //! ```text
-//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
+//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
 //! // Once at startup:
 //! let bundle = Bundle::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::MachineRunner::boxed)?;
@@ -40,7 +40,7 @@ use ragwort_types::gc::{Arena, Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::symbol::Symbols;
 use ragwort_types::vector::{ImmutableVector, Vector, Vectors};
 use ragwort_vm_core::objects::{Condition, ConditionFields, Module};
-use ragwort_vm_core::{IntrinsicTable, Fault, Groups, MakeRunner, Outcome, PrinterDef, SEGMENT};
+use ragwort_vm_core::{Fault, MakeRunner, Outcome, PrinterDef, SEGMENT};
 
 use crate::image::{self, ImageError, Template};
 use crate::module::{Loaded, Resolver};
@@ -51,7 +51,6 @@ use crate::Callable;
 /// - `name`: Module name used in `require` (e.g. `std/queue`).
 /// - `implicit`: Prebuilt modules imported without a `require`, in order (later exports shadow earlier ones); built as dependencies.
 /// - `files`: Source files in compilation order, sharing one top-level body.
-/// - `intrinsics`: Extra intrinsic groups accessible via `rg/intr` (must be present in the build VM).
 /// - `printer`: Value printer for interpolated strings.
 /// - `requires`: Prebuilt modules that this module's code requires; built as dependencies.
 #[derive(Debug)]
@@ -59,7 +58,6 @@ pub struct PrebuiltModule<F: 'static> {
     pub name: &'static str,
     pub implicit: &'static [&'static PrebuiltModule<F>],
     pub files: &'static [F],
-    pub intrinsics: &'static [&'static IntrinsicTable],
     pub printer: Option<&'static PrinterDef>,
     pub requires: &'static [&'static PrebuiltModule<F>],
 }
@@ -151,14 +149,8 @@ const ROOTS: usize = 4;
 
 impl Bundle {
     /// Builds `modules` and their transitive dependencies in a temporary arena of `limit` bytes
-    /// using the standard intrinsic groups and `runner`.
+    /// using `runner`.
     pub fn build<L: Load>(loader: &L, modules: &[&'static PrebuiltModule<L::File>], limit: usize, runner: MakeRunner) -> Result<Self, BundleError<L::Error>> {
-        Self::build_with(loader, modules, limit, ragwort_intrinsics::STANDARD, runner)
-    }
-
-    /// Like [`Bundle::build`], targeting VMs with intrinsic `groups` (images only load into VMs
-    /// whose leading groups match `groups`; see [`crate::image::stamp_for`]).
-    pub fn build_with<L: Load>(loader: &L, modules: &[&'static PrebuiltModule<L::File>], limit: usize, groups: Groups, runner: MakeRunner) -> Result<Self, BundleError<L::Error>> {
         let order = ordered(modules)?;
         let printers: Vec<&'static PrinterDef> = order.iter().filter_map(|prebuilt| prebuilt.printer).collect();
         let mut arena = Arena::new(limit, ROOTS);
@@ -171,10 +163,10 @@ impl Bundle {
         let mut imports: Vec<Imports> = Vec::with_capacity(order.len());
         let mut warnings = Vec::new();
         for (position, prebuilt) in order.iter().enumerate() {
-            let callable = Callable::new(groups, prebuilt.intrinsics);
+            let callable = Callable;
             let thunks = arena.mutate(|mc| compile(mc, loader, prebuilt, callable, &order[..position], &mut warnings))?;
-            run(&mut arena, thunks, prebuilt.name, groups, runner)?;
-            let (bytes, imported) = save(&mut arena, L::BUILD, groups, prebuilt.name)?;
+            run(&mut arena, thunks, prebuilt.name, runner)?;
+            let (bytes, imported) = save(&mut arena, L::BUILD, prebuilt.name)?;
             saved.push(bytes);
             imports.push(imported);
         }
@@ -183,7 +175,7 @@ impl Bundle {
             let mut exports: Vec<u32> = imports.iter().flatten().filter(|&&(image, _)| image as usize == position).map(|&(_, place)| place).collect();
             exports.sort_unstable();
             exports.dedup();
-            let image = Linked { template: Template::new(L::BUILD, groups, &saved[position], printers.iter().copied()).map_err(BundleError::Image)?, exports };
+            let image = Linked { template: Template::new(L::BUILD, &saved[position], printers.iter().copied()).map_err(BundleError::Image)?, exports };
             // Collect direct and transitive dependencies (earlier modules already have complete `needs`).
             let mut needs: Vec<usize> = imports[position].iter().map(|&(image, _)| image as usize).collect();
             for required in prebuilt.requires.iter().chain(prebuilt.implicit.iter()) {
@@ -408,8 +400,8 @@ impl<'gc, F: 'static> Resolver<'gc> for Earlier<'_, F> {
 
 /// Runs all thunks in `THUNKS` sequentially using a single runner (reusing its stack across thunks
 /// so GC pressure does not accumulate), then clears `THUNKS` and collects.
-fn run<E>(arena: &mut Arena, thunks: usize, module: &'static str, groups: Groups, make: MakeRunner) -> Result<(), BundleError<E>> {
-    let mut runner = make(groups, SEGMENT, u64::MAX);
+fn run<E>(arena: &mut Arena, thunks: usize, module: &'static str, make: MakeRunner) -> Result<(), BundleError<E>> {
+    let mut runner = make(SEGMENT, u64::MAX);
     for index in 0..thunks {
         let started = arena.mutate(|mc| {
             let thunk = Vector::of(mc.root(THUNKS)).expect("the thunks").items(mc).get(index);
@@ -442,7 +434,7 @@ fn run<E>(arena: &mut Arena, thunks: usize, module: &'static str, groups: Groups
 
 /// Saves the most recently built module as a linked image against all previously saved images,
 /// returning `(image_bytes, imports)`.
-fn save<E>(arena: &mut Arena, build: &str, groups: Groups, name: &'static str) -> Result<(Vec<u8>, Imports), BundleError<E>> {
+fn save<E>(arena: &mut Arena, build: &str, name: &'static str) -> Result<(Vec<u8>, Imports), BundleError<E>> {
     arena.mutate(|mc| {
         let (pairs, vectors) = (ragwort_types::pair::Pairs::new(mc), Vectors::new(mc));
         // `SAVED` is newest-first; image indices are oldest-first (0-based).
@@ -453,7 +445,7 @@ fn save<E>(arena: &mut Arena, build: &str, groups: Groups, name: &'static str) -
             known.add((earlier.len() - 1 - back) as u32, (0..objects.len()).map(|at| objects.get(at)));
         }
         let module = pairs.elements(mc.root(MODULES)).next().expect("the module that was built");
-        let saved = image::save_linked(mc, build, groups, &[module], &known).map_err(|error| BundleError::Save { module: name, error })?;
+        let saved = image::save_linked(mc, build, &[module], &known).map_err(|error| BundleError::Save { module: name, error })?;
         let objects = vectors.from_slice(&saved.objects)?;
         mc.set_root(SAVED, pairs.cons(objects.value(mc), mc.root(SAVED))?.value(mc));
         Ok((saved.bytes, saved.imports))

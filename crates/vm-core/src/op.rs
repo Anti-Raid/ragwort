@@ -13,7 +13,7 @@ use ragwort_types::vector::VectorError;
 
 use crate::objects::{self, Task};
 use crate::frame::Shape;
-use crate::{CoreIntrinsic, Request};
+use crate::{MachineOp, Request};
 
 named! {
     /// A virtual machine instruction. Each variant is packed into 8 bytes, comprising an opcode tag, register operands, and an optional 32-bit immediate index or jump offset.
@@ -43,9 +43,9 @@ named! {
         /// When `equal` is false, non-interned strings miss and take entry 0.
         SwitchTable { value: u8, equal: bool, table: u32 } = "switch-table",
         /// Executes unary `intrinsic` on `a`, branching by `offset` if truthiness matches `branch_if`.
-        BranchCore1 { a: u8, intrinsic: CoreIntrinsic, branch_if: bool, offset: i16 } = "branch-core1",
+        BranchIntrinsic1 { a: u8, intrinsic: u16, branch_if: bool, offset: i16 } = "branch-intrinsic1",
         /// Executes binary `intrinsic` on `(a, b)`, branching by `offset` if truthiness matches `branch_if`.
-        BranchCore2 { a: u8, b: u8, intrinsic: CoreIntrinsic, branch_if: bool, offset: i16 } = "branch-core2",
+        BranchIntrinsic2 { a: u8, b: u8, intrinsic: u16, branch_if: bool, offset: i16 } = "branch-intrinsic2",
         /// Compares `a` with immediate `imm` using `compare` and branches by `offset` if the result matches `branch_if` (fixnum fast path, generic fallback).
         BranchCmpImm { a: u8, imm: i16, compare: Compare, branch_if: bool, offset: i16 } = "branch-cmp-imm",
         /// Compares `a` and `b` using `compare` and branches by `offset` if the result matches `branch_if` (fixnum fast path, generic fallback).
@@ -83,11 +83,11 @@ named! {
         /// Creates `count` closures from the bytecode objects at constant pool indices `code..code + count`, and stores them in registers `dst..dst + count`. Then initializes each closure's upvalues according to its capture list. All closures are allocated before any upvalue is initialized. So mutually recursive procedures (such as from `letrec`) can capture each other through the registers.
         NewClosure { dst: u8, count: u8, code: u32 } = "new-closure",
         /// Invokes `intrinsic` on `args` operand registers starting at `base`, storing the result in the accumulator. Emitted by the compiler for non-rebound primitive procedures, enabling optimized execution paths such as in-place fixnum arithmetic.
-        CallCore { base: u8, args: u8, intrinsic: CoreIntrinsic } = "call-core",
+        Intrinsic { base: u8, args: u8, intrinsic: u16 } = "intrinsic",
         /// Executes unary `intrinsic` on register operand `a` and writes the result into register `dst`.
-        CallCore1 { dst: u8, a: u8, intrinsic: CoreIntrinsic } = "call-core1",
+        Intrinsic1 { dst: u8, a: u8, intrinsic: u16 } = "intrinsic1",
         /// Executes binary `intrinsic` on register operands `(a, b)` and writes the result into register `dst`.
-        CallCore2 { dst: u8, a: u8, b: u8, intrinsic: CoreIntrinsic } = "call-core2",
+        Intrinsic2 { dst: u8, a: u8, b: u8, intrinsic: u16 } = "intrinsic2",
         /// Adds registers `a` and `b` into `dst`. Two fixnums with a fixnum sum are added here. Anything else goes to the `+` intrinsic.
         Add { dst: u8, a: u8, b: u8 } = "add",
         /// Subtracts register `b` from register `a` into `dst`, as [`Op::Add`] adds.
@@ -108,7 +108,7 @@ named! {
         /// Reads field `k` from the structure in register `a` and stores it in `dst`, as `(struct-ref a type k)` does. First verifies that `a` is an instance of the struct type at constant pool index `kind`. Neither the type descriptor nor the field index occupies a register.
         StructRef { dst: u8, a: u8, k: u8, kind: u32 } = "struct-ref",
         /// Executes ternary `intrinsic` on register operands `(a, b, c)` and writes the result into register `dst`.
-        CallCore3 { dst: u8, a: u8, b: u8, c: u8, intrinsic: CoreIntrinsic } = "call-core3",
+        Intrinsic3 { dst: u8, a: u8, b: u8, c: u8, intrinsic: u16 } = "intrinsic3",
         /// Inline-cached `(table-ref table key #f)` for a constant key stored in [`crate::objects::Hints`] slot `hint`.
         TableRefHinted { dst: u8, table: u8, hint: u16 } = "table-ref-hinted",
         /// Inline-cached `(table-ref table key default)` for a constant key stored in `hint`.
@@ -126,13 +126,13 @@ named! {
         /// for the key. A meta table is frozen and set once, so an entry never goes out of date.
         StructMetaRefHinted { dst: u8, object: u8, hint: u16 } = "struct-meta-ref-hinted",
         /// Executes `intrinsic` on the argument registers and immediately returns the result to the caller. Built-in procedures referenced as first-class values compile to a closure wrapping this single instruction.
-        TailCallCore { base: u8, args: u8, intrinsic: CoreIntrinsic } = "tail-call-core",
+        TailIntrinsic { base: u8, args: u8, intrinsic: u16 } = "tail-intrinsic",
         /// Dispatches runtime control operation `request` to the execution loop with `args` argument registers starting at `base`. For requests that invoke procedures (such as `call/cc`), execution resumes after this instruction when the procedure returns. So `base` must be past the current frame's link slot.
         CallRequest { base: u8, args: u8, request: Request } = "call-request",
         /// Tail-call variant of `CallRequest`. Any procedure that the request invokes replaces the current frame and returns directly to the current frame's caller. An example is `(call/cc f)` in tail position.
         TailCallRequest { base: u8, args: u8, request: Request } = "tail-call-request",
         /// Executes `intrinsic` with its arguments spread as in `apply`. The registers before the last are passed as positional arguments. The last register holds a list of the remaining arguments.
-        ApplyCore { base: u8, args: u8, intrinsic: CoreIntrinsic } = "apply-core",
+        ApplyIntrinsic { base: u8, args: u8, intrinsic: u16 } = "apply-intrinsic",
         /// Executes runtime control operation `request` with `apply`-style argument spreading, where the final register among the `args` contains a list of trailing arguments.
         ApplyRequest { base: u8, args: u8, request: Request } = "apply-request",
         /// Tail-call variant of `ApplyRequest`, reusing the current frame so any invoked procedure returns directly to this frame's caller.
@@ -151,67 +151,24 @@ named! {
         StoreSlot { src: u8, slot: u32 } = "store-slot",
         /// Stores register `src` into top-level variable index `slot` of the enclosing [`crate::objects::Module`] (as in `set!`), raising [`Fault::Unbound`] if the variable is currently `UNDEFINED`.
         StoreSlotChecked { src: u8, slot: u32 } = "store-slot-checked",
-        /// Calls value intrinsic `index` with `args` registers starting at `base`, writing the result to the accumulator.
-        /// See [`crate::IntrinsicRef::index`] and [`crate::intrinsics`](mod@crate::intrinsics).
-        Intrinsic { base: u8, args: u8, index: u16 } = "intrinsic",
-        /// Tail-call variant of [`Op::Intrinsic`].
-        TailIntrinsic { base: u8, args: u8, index: u16 } = "tail-intrinsic",
-        /// Calls unary value intrinsic `index` on `a`, writing the result to `dst`.
-        Intrinsic1 { dst: u8, a: u8, index: u16 } = "intrinsic1",
-        /// Calls binary value intrinsic `index` on `(a, b)`, writing the result to `dst`.
-        Intrinsic2 { dst: u8, a: u8, b: u8, index: u16 } = "intrinsic2",
-        /// Calls ternary value intrinsic `index` on `(a, b, c)`, writing the result to `dst`.
-        Intrinsic3 { dst: u8, a: u8, b: u8, c: u8, index: u16 } = "intrinsic3",
-        /// Calls reply intrinsic `index` with `args` registers starting at `base` (laid out like a procedure call so [`crate::Reply::Call`] runs in place).
-        CallIntrinsic { base: u8, args: u8, index: u16 } = "call-intrinsic",
-        /// Tail-call variant of [`Op::CallIntrinsic`].
-        TailCallIntrinsic { base: u8, args: u8, index: u16 } = "tail-call-intrinsic",
-        /// Runs the value operation at `index` with its arguments spread as in `apply`, and writes the result
-        /// into the accumulator. The registers before the last of the `args` registers at `base` are passed as they are. The last
-        /// holds a list of the remaining arguments.
-        ApplyIntrinsic { base: u8, args: u8, index: u16 } = "apply-intrinsic",
+        /// Runs machine operation `op`, which takes no arguments, and writes the result into register `dst`.
+        Machine0 { dst: u8, op: MachineOp } = "machine0",
+        /// Runs machine operation `op` on register `a` and writes the result into register `dst`.
+        Machine1 { dst: u8, a: u8, op: MachineOp } = "machine1",
+        /// Runs machine operation `op` on registers `(a, b)` and writes the result into register `dst`.
+        Machine2 { dst: u8, a: u8, b: u8, op: MachineOp } = "machine2",
+        /// Runs machine operation `op` on `args` registers starting at `base`, writing the result to the accumulator.
+        CallMachine { base: u8, args: u8, op: MachineOp } = "call-machine",
+        /// Runs machine operation `op` on the argument registers and returns the result to the caller, as
+        /// [`Op::TailIntrinsic`] does for an intrinsic.
+        TailCallMachine { base: u8, args: u8, op: MachineOp } = "tail-call-machine",
+        /// Runs machine operation `op` with its arguments spread as in `apply`, and writes the result into the accumulator.
+        ApplyMachine { base: u8, args: u8, op: MachineOp } = "apply-machine",
     }
 }
 
 const _: () = assert!(size_of::<Op>() == 8);
 const _: () = assert!(size_of::<Result<Control, Fault>>() == 8);
-
-impl Op {
-    /// Returns the instruction that runs `intrinsic` on register `a` into `dst`: its own instruction if it has one.
-    pub fn intrinsic1(dst: u8, a: u8, intrinsic: CoreIntrinsic) -> Op {
-        match intrinsic {
-            CoreIntrinsic::Car => Op::Car { dst, a },
-            CoreIntrinsic::Cdr => Op::Cdr { dst, a },
-            _ => Op::CallCore1 { dst, a, intrinsic },
-        }
-    }
-
-    /// Returns the specialized binary instruction for `intrinsic` if one exists, otherwise [`Op::CallCore2`].
-    pub fn intrinsic2(dst: u8, a: u8, b: u8, intrinsic: CoreIntrinsic) -> Op {
-        match intrinsic {
-            CoreIntrinsic::Add => Op::Add { dst, a, b },
-            CoreIntrinsic::Sub => Op::Sub { dst, a, b },
-            CoreIntrinsic::Mul => Op::Mul { dst, a, b },
-            CoreIntrinsic::VectorRef => Op::VectorRef { dst, a, b },
-            _ => Op::CallCore2 { dst, a, b, intrinsic },
-        }
-    }
-
-    /// Returns the fallback [`CoreIntrinsic`] for a specialized instruction (e.g. `Add` -> `CoreIntrinsic::Add`), or `None`.
-    #[inline]
-    pub fn own_intrinsic(self) -> Option<CoreIntrinsic> {
-        Some(match self {
-            Op::Add { .. } => CoreIntrinsic::Add,
-            Op::Sub { .. } => CoreIntrinsic::Sub,
-            Op::Mul { .. } => CoreIntrinsic::Mul,
-            Op::Car { .. } => CoreIntrinsic::Car,
-            Op::Cdr { .. } => CoreIntrinsic::Cdr,
-            Op::VectorRef { .. } => CoreIntrinsic::VectorRef,
-            Op::BranchCmp { compare, .. } | Op::BranchCmpImm { compare, .. } => compare.intrinsic(),
-            _ => return None,
-        })
-    }
-}
 
 /// Specifies the source location from which a captured upvalue is loaded when creating a closure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
@@ -224,7 +181,7 @@ pub enum Capture {
     Spill { spill: u8, slot: u32 },
 }
 
-/// Comparison predicate for [`Op::BranchCmp`] and [`Op::BranchCmpImm`], matching the corresponding [`CoreIntrinsic`].
+/// Comparison predicate for [`Op::BranchCmp`] and [`Op::BranchCmpImm`], matching the corresponding intrinsic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub enum Compare {
     NumEq,
@@ -240,41 +197,6 @@ pub enum Compare {
 }
 
 impl Compare {
-    /// Maps a comparison [`CoreIntrinsic`] to its [`Compare`] variant, if any.
-    #[inline]
-    pub fn of(intrinsic: CoreIntrinsic) -> Option<Self> {
-        Some(match intrinsic {
-            CoreIntrinsic::NumEq => Compare::NumEq,
-            CoreIntrinsic::Lt => Compare::Lt,
-            CoreIntrinsic::Gt => Compare::Gt,
-            CoreIntrinsic::Le => Compare::Le,
-            CoreIntrinsic::Ge => Compare::Ge,
-            CoreIntrinsic::FxEq => Compare::FxEq,
-            CoreIntrinsic::FxLt => Compare::FxLt,
-            CoreIntrinsic::FxGt => Compare::FxGt,
-            CoreIntrinsic::FxLe => Compare::FxLe,
-            CoreIntrinsic::FxGe => Compare::FxGe,
-            _ => return None,
-        })
-    }
-
-    /// Returns the corresponding [`CoreIntrinsic`] for this comparison.
-    #[inline]
-    pub fn intrinsic(self) -> CoreIntrinsic {
-        match self {
-            Compare::NumEq => CoreIntrinsic::NumEq,
-            Compare::Lt => CoreIntrinsic::Lt,
-            Compare::Gt => CoreIntrinsic::Gt,
-            Compare::Le => CoreIntrinsic::Le,
-            Compare::Ge => CoreIntrinsic::Ge,
-            Compare::FxEq => CoreIntrinsic::FxEq,
-            Compare::FxLt => CoreIntrinsic::FxLt,
-            Compare::FxGt => CoreIntrinsic::FxGt,
-            Compare::FxLe => CoreIntrinsic::FxLe,
-            Compare::FxGe => CoreIntrinsic::FxGe,
-        }
-    }
-
     /// Returns the result of comparing two fixnums.
     #[inline(always)]
     pub fn holds(self, left: i64, right: i64) -> bool {
@@ -501,8 +423,6 @@ pub struct Context<'s, 'gc> {
     /// The list of values the last call returned, when `acc` is [`Value::VALUES`].
     pub values: Value<'gc>,
     pub fuel: Fuel,
-    /// Flat intrinsic dispatch table indexed by [`crate::IntrinsicRef::index`].
-    pub intrinsics: &'s [crate::intrinsics::OpFns],
 }
 
 impl<'gc> Context<'_, 'gc> {

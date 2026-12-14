@@ -14,7 +14,7 @@
 
 use crate::hash::{HashMap, HashSet};
 
-use ragwort_vm_core::CoreIntrinsic;
+use ragwort_intrinsics::Intrinsic;
 
 use crate::ir::l2::{self, L2};
 use crate::ir::l3::{self, Fun, Id, JoinCode, Node, Span};
@@ -623,12 +623,12 @@ impl<'id, 'gc> l3::L3<'id, 'gc> {
             match self[id] {
                 Node::Ref(var) if boxed.contains(&var) => {
                     let reference = self.add(Node::Ref(var));
-                    let node = self.boxing(CoreIntrinsic::Unbox, &[reference]);
+                    let node = self.boxing(Intrinsic::Unbox, &[reference]);
                     self.set(id, node);
                 }
                 Node::Set(var, value) if boxed.contains(&var) => {
                     let reference = self.add(Node::Ref(var));
-                    let node = self.boxing(CoreIntrinsic::SetBox, &[reference, value]);
+                    let node = self.boxing(Intrinsic::SetBox, &[reference, value]);
                     self.set(id, node);
                     then.push(Redo::Node(value));
                 }
@@ -637,7 +637,7 @@ impl<'id, 'gc> l3::L3<'id, 'gc> {
                         match self[binds][i] {
                             l3::Bind::Val(var, init) if boxed.contains(&var) => {
                                 let value = self.add(self[init]);
-                                let node = self.boxing(CoreIntrinsic::MakeBox, &[value]);
+                                let node = self.boxing(Intrinsic::MakeBox, &[value]);
                                 self.set(init, node);
                                 then.push(Redo::Node(value));
                             }
@@ -676,9 +676,9 @@ impl<'id, 'gc> l3::L3<'id, 'gc> {
     }
 
     /// Returns a call of `intrinsic` with `args`.
-    fn boxing(&mut self, intrinsic: CoreIntrinsic, args: &[Id<'id>]) -> Node<'id, 'gc> {
+    fn boxing(&mut self, intrinsic: Intrinsic, args: &[Id<'id>]) -> Node<'id, 'gc> {
         let args = self.list(args.iter().copied());
-        Node::Intrinsic(Prim::Core(intrinsic), args)
+        Node::Intrinsic(Prim::Intrinsic(intrinsic), args)
     }
 
     /// Returns the variable that takes the place of `param` in the parameter list. A boxed parameter gets a fresh variable, and `binds` gains a binding of `param` to a box that holds it.
@@ -688,7 +688,7 @@ impl<'id, 'gc> l3::L3<'id, 'gc> {
         }
         let raw = supply.fresh_var();
         let reference = self.add(Node::Ref(raw));
-        let init = self.boxing(CoreIntrinsic::MakeBox, &[reference]);
+        let init = self.boxing(Intrinsic::MakeBox, &[reference]);
         binds.push(l3::Bind::Val(param, self.add(init)));
         raw
     }

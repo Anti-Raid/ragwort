@@ -10,7 +10,7 @@ use ragwort_types::symbol::Symbols;
 use ragwort_types::vector::{ImmutableVector, Vectors};
 
 use crate::objects::{self, Vm};
-use crate::{CoreIntrinsic, Fault};
+use crate::Fault;
 
 /// Declares [`Kind`]: each kind and the name that `type-of` gives it.
 macro_rules! kinds {
@@ -89,7 +89,7 @@ kinds! {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Kinds(u64);
 
-// Passed as a fixnum in `CoreIntrinsic::IsKindIn`, so the count must fit in 60 bits.
+// Passed as a fixnum to `kind-in?`, so the count must fit in 60 bits.
 const _: () = assert!(Kind::ALL.len() <= 60);
 
 impl Kinds {
@@ -148,20 +148,6 @@ impl Kinds {
             return None;
         }
         Kind::ALL.get(self.0.trailing_zeros() as usize).copied()
-    }
-
-    /// Returns the exact [`Kinds`] accepted by `predicate`, or `None` if it inspects more than the
-    /// value's kind (e.g. `list?` or `integer?`).
-    pub const fn tested_by(predicate: CoreIntrinsic) -> Option<Kinds> {
-        match predicate.test() {
-            Some(test) if test.maybe.is_empty() => Some(test.sure),
-            _ => None,
-        }
-    }
-
-    /// Returns the single type predicate matching exactly `self`, if one exists.
-    pub fn predicate(self) -> Option<CoreIntrinsic> {
-        CoreIntrinsic::ALL.iter().copied().find(|&predicate| Kinds::tested_by(predicate) == Some(self))
     }
 }
 

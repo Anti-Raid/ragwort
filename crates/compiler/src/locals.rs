@@ -10,7 +10,7 @@
 
 use ragwort_types::gc::{Gc, Mutation};
 use ragwort_vm_core::objects::{StructType, StructTypeFields};
-use ragwort_vm_core::CoreIntrinsic;
+use ragwort_intrinsics::Intrinsic;
 
 use crate::hash::{HashMap, HashSet};
 use crate::ir::Supply;
@@ -66,7 +66,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
                         let Bind::Val(var, init) = bind else { continue };
                         let kind = if let Some((kind, _)) = self.made_struct(mc, init) {
                             Allocation::Struct(kind)
-                        } else if let Node::Intrinsic(Prim::Core(CoreIntrinsic::MakeBox), args) = self[init]
+                        } else if let Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeBox), args) = self[init]
                             && self[args].len() == 1
                         {
                             Allocation::Box
@@ -100,15 +100,15 @@ impl<'id, 'gc> L2<'id, 'gc> {
     /// Recognizes a nonfaulting field operation at `id` on a struct in `made`, returning its variable
     /// and field operation.
     fn field_use(&self, mc: &Mutation<'gc>, made: &HashMap<Var, Made<'id, 'gc>>, id: Id<'id>) -> Option<(Var, Use<'id>)> {
-        let Node::Intrinsic(Prim::Core(intrinsic), args) = self[id] else { return None };
+        let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = self[id] else { return None };
         let args = &self[args];
         let Node::Ref(var) = self[*args.first()?] else { return None };
         let field = match (made.get(&var)?.kind, intrinsic, args.len()) {
-            (Allocation::Struct(made_as), CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField, 2) => Use::Read(self.field_index(args[1]).filter(|&position| position < made_as.fields(mc) as usize)?),
-            (Allocation::Struct(made_as), CoreIntrinsic::StructRef, 3) => Use::Read(self.typed_field(mc, made_as, args[1], args[2])?),
-            (Allocation::Struct(made_as), CoreIntrinsic::StructSet, 4) => Use::Write(self.typed_field(mc, made_as, args[1], args[2]).filter(|&position| Structs(mc).is_assignable(made_as, position))?, args[3]),
-            (Allocation::Box, CoreIntrinsic::Unbox, 1) => Use::Read(0),
-            (Allocation::Box, CoreIntrinsic::SetBox, 2) => Use::Write(0, args[1]),
+            (Allocation::Struct(made_as), Intrinsic::StructField | Intrinsic::StructFixedField, 2) => Use::Read(self.field_index(args[1]).filter(|&position| position < made_as.fields(mc) as usize)?),
+            (Allocation::Struct(made_as), Intrinsic::StructRef, 3) => Use::Read(self.typed_field(mc, made_as, args[1], args[2])?),
+            (Allocation::Struct(made_as), Intrinsic::StructSet, 4) => Use::Write(self.typed_field(mc, made_as, args[1], args[2]).filter(|&position| Structs(mc).is_assignable(made_as, position))?, args[3]),
+            (Allocation::Box, Intrinsic::Unbox, 1) => Use::Read(0),
+            (Allocation::Box, Intrinsic::SetBox, 2) => Use::Write(0, args[1]),
             _ => return None,
         };
         Some((var, field))

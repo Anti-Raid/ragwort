@@ -12,7 +12,6 @@ use crate::run::{self, Regs};
 use crate::outer::{Blame, Calls, Outer, Setup};
 use ragwort_vm_core::runner::{MIN_SEGMENT, Outcome, Runner};
 use crate::cancel::CancelToken;
-use crate::intrinsics::{Groups, OpFns};
 use crate::{Fault, Fuel, HostArgs, Reply, coroutine};
 use crate::coroutine::{Coroutine, Idle};
 
@@ -101,7 +100,7 @@ pub(crate) struct Called {
 
 /// A host call that waits for the host's answer: the operation and its arguments. See [`Machine::pending_call`].
 pub struct PendingCall<'s, 'gc> {
-    /// The index of the operation in the machine's groups. See [`crate::IntrinsicRef::index`].
+    /// The index of the operation.
     pub index: u16,
     /// The arguments, read from the registers of the call.
     pub args: HostArgs<'s, 'gc>,
@@ -128,8 +127,6 @@ const SWEEP: usize = 32;
 
 /// An execution machine for running Scheme tasks on a segmented stack. Holds no GC lifetime
 /// parameters, allowing it to exist outside the garbage-collected arena.
-///
-/// The code it runs can call the operations of its intrinsic groups. See [`crate::intrinsics`](mod@crate::intrinsics).
 pub struct Machine {
     stack: Stack,
     task: Root<Task>,
@@ -155,45 +152,40 @@ pub struct Machine {
     abandoning: Option<Fault>,
     /// Whether ending tasks from the host charges fuel for walking their winders. See [`Machine::set_charge_cleanup`].
     charge_cleanup: bool,
-    groups: Groups,
-    /// Intrinsic dispatch table indexed by [`crate::IntrinsicRef::index`].
-    intrinsics: Box<[OpFns]>,
 }
 
 impl Machine {
-    /// Creates a machine with the standard groups. See [`Machine::start`].
+    /// Creates a machine. See [`Machine::start`].
     pub fn new<'gc>(mc: &Mutation<'gc>, segment: usize, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Self, Fault> {
-        Self::start(mc, ragwort_intrinsics::STANDARD, segment, procedure, args)
+        Self::start(mc, segment, procedure, args)
     }
 
     /// Creates a new machine initialized to call `procedure` with `args`, allocating stack segments of
-    /// at least `MIN_SEGMENT` slots (or `segment` if larger). The code it runs can call the operations of `groups`.
+    /// at least `MIN_SEGMENT` slots (or `segment` if larger).
     ///
     /// `procedure` runs in the machine's first task, which never yields. A `co/yield` in that task, or a host function's yield in
     /// any coroutine of the run, raises [`Fault::NoCoroutine`]. Code that yields to the host runs in a coroutine that the host
     /// enters with [`Machine::resume_coroutine`]; [`Machine::make_coroutine`] makes one.
-    pub fn start<'gc>(mc: &Mutation<'gc>, groups: Groups, segment: usize, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Self, Fault> {
+    pub fn start<'gc>(mc: &Mutation<'gc>, segment: usize, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Self, Fault> {
         let segment = segment.max(MIN_SEGMENT);
         let mut stack = mc.stack(Segment::new(mc, segment)?)?;
         let task = Coroutine::root(mc)?;
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
-        let intrinsics = groups.calls();
-        let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &intrinsics };
-        Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, groups, hosted: false, abandoning: None, charge_cleanup: false }, calls).begin(procedure, args)?;
-        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Open, waiting: Waiting::No, swept: u64::MAX, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false, groups, intrinsics };
+        let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 } };
+        Outer::new(mc, &mut stack, task, task, &mut regs, Setup { size: segment, hosted: false, abandoning: None, charge_cleanup: false }, calls).begin(procedure, args)?;
+        let mut machine = Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Open, waiting: Waiting::No, swept: u64::MAX, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false };
         machine.save(mc, task, &regs);
         Ok(machine)
     }
 
     /// Creates an idle, finished machine ready for [`Machine::resume_coroutine`] or [`Machine::restart`].
-    /// See [`Machine::start`] for `groups` and `segment`.
-    pub fn empty<'gc>(mc: &Mutation<'gc>, groups: Groups, segment: usize) -> Result<Self, Fault> {
+    /// See [`Machine::start`] for `segment`.
+    pub fn empty<'gc>(mc: &Mutation<'gc>, segment: usize) -> Result<Self, Fault> {
         let segment = segment.max(MIN_SEGMENT);
         let stack = mc.stack(Segment::new(mc, segment)?)?;
         let task = Coroutine::root(mc)?;
         Coroutine(task).set_state(mc, coroutine::DEAD);
-        let intrinsics = groups.calls();
-        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Finished { reusable: false }, waiting: Waiting::No, swept: u64::MAX, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false, groups, intrinsics })
+        Ok(Machine { stack, task: Root::new(mc, task)?, fp: 0, pc: 0, segment, fuel: u64::MAX, ended: Ended::Finished { reusable: false }, waiting: Waiting::No, swept: u64::MAX, held: false, hosted: false, slice: SLICE, cancel: None, abandoning: None, charge_cleanup: false })
     }
 
     /// Restarts a completed machine with a new procedure call and arguments, reusing the existing stack
@@ -208,7 +200,7 @@ impl Machine {
         let task = Coroutine::root(mc)?;
         let mut regs = Regs { fp: 0, pc: 0, acc: Value::VOID, values: Value::NULL, code: None };
         let setup = self.setup();
-        let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 }, intrinsics: &self.intrinsics };
+        let calls = Calls { fuel: &mut Fuel { run: 0, rest: 0 } };
         Outer::new(mc, &mut self.stack, task, task, &mut regs, setup, calls).begin(procedure, args)?;
         (self.task, self.ended, self.waiting, self.held) = (Root::new(mc, task)?, Ended::Open, Waiting::No, false);
         self.hosted = false;
@@ -468,7 +460,7 @@ impl Machine {
     }
 
     fn setup(&self) -> Setup {
-        Setup { size: self.segment, groups: self.groups, hosted: self.hosted, abandoning: self.abandoning, charge_cleanup: self.charge_cleanup }
+        Setup { size: self.segment, hosted: self.hosted, abandoning: self.abandoning, charge_cleanup: self.charge_cleanup }
     }
 
     /// Sets the most suspended coroutines of the arena that keep their stack segment, or no limit for `None` (the default).
@@ -689,7 +681,7 @@ impl Machine {
         let setup = self.setup();
         let waiting = std::mem::replace(&mut self.waiting, Waiting::No);
         if waiting != Waiting::No {
-            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });
+            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel });
             let step = match waiting {
                 // The value is raised on top of the task's frames, so a task that parked for its yield saves them first.
                 Waiting::Raise => outer.settle().and_then(|()| outer.raise(outer.regs.acc)),
@@ -715,8 +707,8 @@ impl Machine {
         }
         let recent = run::Recent::new();
         loop {
-            let exit = run::Run::exec(mc, run::Borrowed { stack: &self.stack, intrinsics: &self.intrinsics }, task, regs, fuel, &recent);
-            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel, intrinsics: &self.intrinsics });
+            let exit = run::Run::exec(mc, run::Borrowed { stack: &self.stack }, task, regs, fuel, &recent);
+            let mut outer = Outer::new(mc, &mut self.stack, root, *task, regs, setup, Calls { fuel });
             let step = outer.exit(exit);
             *ending = Ending { called: outer.called, waited: outer.waited };
             *task = outer.task();
@@ -744,29 +736,24 @@ impl Machine {
 /// [`Runner`] implementation that reuses a single [`Machine`] across calls.
 pub struct MachineRunner {
     machine: Option<Machine>,
-    groups: Groups,
     segment: usize,
     /// Initial fuel granted when lazily creating the machine.
     fuel: u64,
 }
 
 impl MachineRunner {
-    /// Creates a runner for `groups` with minimum segment size `segment` and initial `fuel`.
-    pub fn new(groups: Groups, segment: usize, fuel: u64) -> Self {
-        MachineRunner { machine: None, groups, segment, fuel }
+    /// Creates a runner with minimum segment size `segment` and initial `fuel`.
+    pub fn new(segment: usize, fuel: u64) -> Self {
+        MachineRunner { machine: None, segment, fuel }
     }
 
     /// Like [`MachineRunner::new`], boxed as a `dyn Runner`.
-    pub fn boxed(groups: Groups, segment: usize, fuel: u64) -> Box<dyn Runner> {
-        Box::new(MachineRunner::new(groups, segment, fuel))
+    pub fn boxed(segment: usize, fuel: u64) -> Box<dyn Runner> {
+        Box::new(MachineRunner::new(segment, fuel))
     }
 }
 
 impl Runner for MachineRunner {
-    fn groups(&self) -> Groups {
-        self.groups
-    }
-
     fn start<'gc>(&mut self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<(), Fault> {
         let machine = match self.machine.take() {
             Some(mut machine) => {
@@ -774,7 +761,7 @@ impl Runner for MachineRunner {
                 machine
             }
             None => {
-                let mut machine = Machine::start(mc, self.groups, self.segment, procedure, args)?;
+                let mut machine = Machine::start(mc, self.segment, procedure, args)?;
                 machine.set_fuel(self.fuel);
                 machine
             }

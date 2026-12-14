@@ -35,7 +35,8 @@ use ragwort_types::symbol::{Keyword, Symbol};
 use ragwort_types::table::{Shape, Table, Tables};
 use ragwort_vm_core::objects::{StructType, StructTypeFields};
 use ragwort_intrinsics::Run;
-use ragwort_vm_core::{Fuel, CoreIntrinsic, Request, structs};
+use ragwort_vm_core::{Fuel, Request, structs};
+use ragwort_intrinsics::Intrinsic;
 use ragwort_vm_core::equal::PER_FUEL;
 use ragwort_vm_core::kind::{Kind, Kinds};
 
@@ -411,8 +412,8 @@ enum Task<'s, 'd, 'gc> {
     VarElse { v: Var, newly: bool, other: usize, test: Id<'d> },
     VarDone { v: Var, newly: bool, test: Id<'d> },
     /// Handles the `else` branch of `(if (pred v) ...)`, assuming the predicate is false, after finishing the `then` branch where it held true.
-    PredElse { pred: CoreIntrinsic, v: Var, newly: bool, prev_subst: Option<Subst<'d, 'gc>>, prev_fact: Option<bool>, other: usize, test: Id<'d> },
-    PredDone { pred: CoreIntrinsic, v: Var, prev_fact: Option<bool>, test: Id<'d> },
+    PredElse { pred: Intrinsic, v: Var, newly: bool, prev_subst: Option<Subst<'d, 'gc>>, prev_fact: Option<bool>, other: usize, test: Id<'d> },
+    PredDone { pred: Intrinsic, v: Var, prev_fact: Option<bool>, test: Id<'d> },
     /// Handles the `else` branch of `(if (struct-derived-from? x type) ...)`, recording that `x` is not an instance of `type` and clearing any truthy fact for `truthy`.
     DerivedElse { truthy: Option<Var>, subject: Subject, kind: Gc<'gc, StructType>, other: usize, test: Id<'d> },
     /// Evaluates an `if` branch taken when `subject` is known to be an instance of the struct type (if `is` is true) or known not to be (if false).
@@ -484,7 +485,7 @@ pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
     /// Unassigned variables known to hold a false value (`#f`, `#nil` or `#none`) along the current dominating control-flow branch.
     falsy_vars: LoggedSet<Var>,
     /// Dominating type-predicate outcomes `(pred, var) -> bool` known for unassigned variables along the current branch.
-    pred_facts: Logged<(CoreIntrinsic, Var), bool>,
+    pred_facts: Logged<(Intrinsic, Var), bool>,
     /// Unassigned `Let`-bound lambdas referenced exactly once in call position, stored in unoptimized source form, and whether the
     /// lambda is a lazy operand.
     single_use: Logged<Var, (Fun<'s>, bool)>,
@@ -498,7 +499,7 @@ pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
     /// Because pairs are immutable, car and cdr accesses throughout the variable's scope resolve directly to `a` and `b`.
     known_pairs: Logged<Var, [Node<'d, 'gc>; 2]>,
     /// Unassigned variables bound to a constructing intrinsic call (see [`ragwort_vm_core::Traits::CONSTRUCTS`]) with copyable arguments, exposed to simplification rules.
-    known_made: Logged<Var, (ragwort_vm_core::simplify::Callee, Vec<Node<'d, 'gc>>)>,
+    known_made: Logged<Var, (Intrinsic, Vec<Node<'d, 'gc>>)>,
     /// Unassigned variables bound to `(make-struct 'type part ...)` where each field is a constant or unassigned variable.
     /// Immutable field reads on these variables resolve directly to the corresponding field value throughout their scope.
     /// A variable bound to a call of an operation that builds a struct has no parts: its type is exact, its fields unknown.
@@ -959,9 +960,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// Handles execution of code with arbitrary side effects (e.g. host calls or effectful primitives) by invalidating all facts about module-level variables.
     fn ran(&mut self, prim: Prim) {
         let keeps = match prim {
-            Prim::Core(_) | Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _) => true,
-            // A value intrinsic calls no procedure, so it assigns no module variable.
-            Prim::Intrinsic(intrinsic) => !intrinsic.def().calls(),
+            Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _) => true,
             Prim::Request(_) | Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, _) => false,
         };
         if !keeps {

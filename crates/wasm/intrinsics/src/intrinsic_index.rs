@@ -1,17 +1,16 @@
-//! The index of a runtime's intrinsics: each group's operations, by position, with what a compiler needs to call them.
-//! The runtime publishes it in its [`SECTION`] custom section and in its memory, as it does the layout descriptor.
+//! The index of a runtime's intrinsics: each operation, by its number, with what a compiler needs to call it. The runtime
+//! publishes it in its [`SECTION`] custom section and in its memory, as it does the layout descriptor.
 //!
-//! The bytes are little-endian: the magic `rgin`, a `u32` format, a `u32` count of groups, and then each group in order:
-//! its name and a `u32` count of operations, each with its name, an `i64` arity (as in [`IntrinsicOp::arity`]), `u16`
-//! traits, a `u8` that is 1 for a reply operation, the `i64` kinds that it returns, the `u8` number of the kind it makes
-//! or 255, its needs (a `u8` tag 0 any, 1 first, 2 all, and the `i64` kinds), and its test (a `u8` tag 0 none, 1 some,
-//! then the `i64` sure and maybe kinds and the name of the predicate it is within, empty for none). A name is a `u32`
-//! length and UTF-8 bytes.
+//! The bytes are little-endian: the magic `rgin`, a `u32` format, a `u32` count of operations, and then each operation in
+//! order: its name, an `i64` arity (as in [`Def::arity`]), `u16` traits, the `i64` kinds that it returns, the `u8` number of
+//! the kind it makes or 255, its needs (a `u8` tag 0 any, 1 first, 2 all, and the `i64` kinds), and its test (a `u8` tag 0
+//! none, 1 some, then the `i64` sure and maybe kinds, a `u8` that is 1 if it is within a predicate, and then that predicate's
+//! `u16` number). A name is a `u32` length and UTF-8 bytes.
 
-use crate::core_intrinsic::{Needs, Test};
-use crate::kind::{Kind, Kinds};
-use crate::layout::{Descriptor, append_custom_section, custom_section};
-use crate::{CoreIntrinsic, IntrinsicOp, IntrinsicTable};
+use ragwort_vm_core::kind::{Kind, Kinds};
+use ragwort_vm_core::layout::{Descriptor, append_custom_section, custom_section};
+
+use crate::{Def, Intrinsic, Needs};
 
 #[cfg(test)]
 #[path = "tests/intrinsic_index.rs"]
@@ -21,56 +20,51 @@ mod tests;
 pub const SECTION: &str = "ragwort.intrinsics";
 const MAGIC: [u8; 4] = *b"rgin";
 /// Version of the byte format.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 3;
 /// The kind number that stands for no kind.
 const NO_KIND: u8 = 255;
 
-/// The operations of a runtime's intrinsic groups. A group's number in `gc_intrinsic` is its position.
+/// The intrinsics of a runtime. An operation's number in `gc_intrinsic` is its position.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct IntrinsicIndex {
-    pub groups: Vec<IndexedGroup>,
-}
-
-/// A group of an [`IntrinsicIndex`]. An operation's number in `gc_intrinsic` is its position.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct IndexedGroup {
-    pub name: String,
     pub ops: Vec<IndexedOp>,
 }
 
-/// An operation of an [`IndexedGroup`], with the facts of its [`IntrinsicOp`].
+/// What an [`IndexedOp`] accepts, as a type predicate. See [`Test`](crate::Test).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IndexedTest {
+    pub sure: Kinds,
+    pub maybe: Kinds,
+    /// The number of the predicate that every value passing this one also passes.
+    pub within: Option<u16>,
+}
+
+/// An operation of an [`IntrinsicIndex`], with the facts of its [`Def`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct IndexedOp {
     pub name: String,
     pub arity: i64,
     pub traits: u16,
-    /// Whether it is a reply operation, which `gc_intrinsic` refuses.
-    pub replies: bool,
     pub returns: Kinds,
     pub makes: Option<Kind>,
     pub needs: Needs,
-    pub test: Option<Test>,
+    pub test: Option<IndexedTest>,
 }
 
 impl IntrinsicIndex {
-    /// Returns the index of `tables`, in order.
-    pub fn of(tables: &[&IntrinsicTable]) -> Self {
-        let mut groups = Vec::with_capacity(tables.len());
-        for table in tables {
-            let mut ops = Vec::with_capacity(table.ops.len());
-            for op in table.ops {
-                ops.push(IndexedOp::of(op));
-            }
-            groups.push(IndexedGroup { name: table.name.to_owned(), ops });
+    /// Returns the index of the intrinsics of this build, in the order of their numbers.
+    pub fn current() -> Self {
+        let mut ops = Vec::with_capacity(Intrinsic::COUNT);
+        for intrinsic in Intrinsic::ALL {
+            ops.push(IndexedOp::of(intrinsic.def()));
         }
-        Self { groups }
+        Self { ops }
     }
 
-    /// Returns the position of the group `group` and of its operation `op`.
-    pub fn find(&self, group: &str, op: &str) -> Option<(u32, u32)> {
-        let position = self.groups.iter().position(|found| found.name == group)?;
-        let index = self.groups[position].ops.iter().position(|found| found.name == op)?;
-        Some((u32::try_from(position).ok()?, u32::try_from(index).ok()?))
+    /// Returns the number of the operation named `name`.
+    pub fn find(&self, name: &str) -> Option<u16> {
+        let position = self.ops.iter().position(|found| found.name == name)?;
+        u16::try_from(position).ok()
     }
 
     /// Returns the bytes of the index. See the module docs.
@@ -78,13 +72,9 @@ impl IntrinsicIndex {
         let mut bytes = Vec::new();
         bytes.extend(MAGIC);
         bytes.extend(FORMAT.to_le_bytes());
-        bytes.extend((self.groups.len() as u32).to_le_bytes());
-        for group in &self.groups {
-            Self::write_name(&mut bytes, &group.name);
-            bytes.extend((group.ops.len() as u32).to_le_bytes());
-            for op in &group.ops {
-                op.write(&mut bytes);
-            }
+        bytes.extend((self.ops.len() as u32).to_le_bytes());
+        for op in &self.ops {
+            op.write(&mut bytes);
         }
         bytes
     }
@@ -96,23 +86,17 @@ impl IntrinsicIndex {
             return None;
         }
         let count = reader.u32()?;
-        let mut groups = Vec::new();
+        let mut ops = Vec::new();
         for _ in 0..count {
-            let name = reader.name()?;
-            let op_count = reader.u32()?;
-            let mut ops = Vec::new();
-            for _ in 0..op_count {
-                ops.push(IndexedOp::read(&mut reader)?);
-            }
-            groups.push(IndexedGroup { name, ops });
+            ops.push(IndexedOp::read(&mut reader)?);
         }
         if !reader.bytes.is_empty() {
             return None;
         }
-        Some(Self { groups })
+        Some(Self { ops })
     }
 
-    /// Returns the FNV-1a hash of the index's bytes, the value of [`Key::Intrinsics`](crate::layout::Key::Intrinsics).
+    /// Returns the FNV-1a hash of the index's bytes, the value of [`Key::Intrinsics`](ragwort_vm_core::layout::Key::Intrinsics).
     pub fn hash(&self) -> u64 {
         Descriptor::hash(&self.to_bytes())
     }
@@ -134,25 +118,19 @@ impl IntrinsicIndex {
 }
 
 impl IndexedOp {
-    /// Returns the entry of `op`.
-    fn of(op: &IntrinsicOp) -> Self {
-        Self {
-            name: op.name.to_owned(),
-            arity: op.arity,
-            traits: op.traits.bits(),
-            replies: op.calls(),
-            returns: op.returns,
-            makes: op.makes,
-            needs: op.needs,
-            test: op.test,
+    /// Returns the entry of `def`.
+    fn of(def: &Def) -> Self {
+        let mut test = None;
+        if let Some(found) = def.test {
+            test = Some(IndexedTest { sure: found.sure, maybe: found.maybe, within: found.within.map(Intrinsic::to_u16) });
         }
+        Self { name: def.name.to_owned(), arity: def.arity, traits: def.traits.bits(), returns: def.returns, makes: def.makes, needs: def.needs, test }
     }
 
     fn write(&self, bytes: &mut Vec<u8>) {
         IntrinsicIndex::write_name(bytes, &self.name);
         bytes.extend(self.arity.to_le_bytes());
         bytes.extend(self.traits.to_le_bytes());
-        bytes.push(u8::from(self.replies));
         bytes.extend(self.returns.bits().to_le_bytes());
         bytes.push(self.makes.map_or(NO_KIND, Kind::number));
         let (tag, kinds) = match self.needs {
@@ -169,18 +147,19 @@ impl IndexedOp {
         bytes.push(1);
         bytes.extend(test.sure.bits().to_le_bytes());
         bytes.extend(test.maybe.bits().to_le_bytes());
-        IntrinsicIndex::write_name(bytes, test.within.map_or("", |within| within.name()));
+        match test.within {
+            Some(within) => {
+                bytes.push(1);
+                bytes.extend(within.to_le_bytes());
+            }
+            None => bytes.push(0),
+        }
     }
 
     fn read(reader: &mut Reader<'_>) -> Option<Self> {
         let name = reader.name()?;
         let arity = reader.i64()?;
-        let traits = u16::from_le_bytes(reader.take(2)?.try_into().ok()?);
-        let replies = match reader.u8()? {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
+        let traits = reader.u16()?;
         let returns = Kinds::from_bits(reader.i64()?)?;
         let makes = match reader.u8()? {
             NO_KIND => None,
@@ -199,17 +178,16 @@ impl IndexedOp {
             1 => {
                 let sure = Kinds::from_bits(reader.i64()?)?;
                 let maybe = Kinds::from_bits(reader.i64()?)?;
-                let within_name = reader.name()?;
-                let within = if within_name.is_empty() {
-                    None
-                } else {
-                    Some(*CoreIntrinsic::ALL.iter().find(|core| core.name() == within_name)?)
+                let within = match reader.u8()? {
+                    0 => None,
+                    1 => Some(reader.u16()?),
+                    _ => return None,
                 };
-                Some(Test { sure, maybe, within })
+                Some(IndexedTest { sure, maybe, within })
             }
             _ => return None,
         };
-        Some(Self { name, arity, traits, replies, returns, makes, needs, test })
+        Some(Self { name, arity, traits, returns, makes, needs, test })
     }
 }
 
@@ -227,6 +205,10 @@ impl<'a> Reader<'a> {
 
     fn u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
     }
 
     fn u32(&mut self) -> Option<u32> {

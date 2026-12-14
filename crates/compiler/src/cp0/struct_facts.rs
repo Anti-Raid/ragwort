@@ -15,14 +15,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     pub(super) fn struct_test(&self, test: Id<'d>) -> Option<(Subject, Gc<'gc, StructType>)> {
         let Node::Intrinsic(prim, args) = self.out[test] else { return None };
         match (prim, &self.out[args]) {
-            (Prim::Core(CoreIntrinsic::IsStructDerivedFrom), &[tested, kind]) => Some((self.subject(tested)?, self.struct_type(kind)?)),
+            (Prim::Intrinsic(Intrinsic::IsStructDerivedFrom), &[tested, kind]) => Some((self.subject(tested)?, self.struct_type(kind)?)),
             _ => None,
         }
     }
 
     /// Returns the subject and the enum's variants if `index` is `(variant-index subject 'enum)`.
     pub(super) fn switched(&self, index: Id<'d>) -> Option<(Subject, Vec<Gc<'gc, StructType>>)> {
-        let Node::Intrinsic(Prim::Core(CoreIntrinsic::VariantIndex), args) = self.out[index] else { return None };
+        let Node::Intrinsic(Prim::Intrinsic(Intrinsic::VariantIndex), args) = self.out[index] else { return None };
         let [tested, kind] = self.out[args] else { return None };
         Some((self.subject(tested)?, Structs(self.mc).variants(self.struct_type(kind)?)))
     }
@@ -101,13 +101,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         })
     }
 
-    /// Returns the builtin struct that `expr` is an instance of, if `expr` is a call of an operation that builds one. See
-    /// [`Prim::builds`]. [`Cp0::learn_made`] learns the same of a variable bound to such a call.
+    /// Returns the builtin struct that `expr` is an instance of, if `expr` is a call of an operation that builds one.
+    /// [`Cp0::learn_made`] learns the same of a variable bound to such a call.
     ///
-    /// The instance is of the struct itself, and not of a subtype. The code of `#[derive(Group)]` checks each result for it.
-    pub(super) fn built(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
-        let Node::Intrinsic(maker, _) = self.out[expr] else { return None };
-        Structs(self.mc).builtin(maker.builds()?).ok()
+    /// No operation builds one until host calls replace intrinsic groups.
+    pub(super) fn built(&self, _expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
+        None
     }
 
     /// Returns the exact concrete struct type of `expr` (from a constructor call, bound constructor,
@@ -153,10 +152,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     /// Simplifies struct-related intrinsic operations on `args` (type checks or field accesses) using known struct facts and constructor arguments.
-    pub(super) fn struct_rules(&mut self, intrinsic: CoreIntrinsic, args: &[Id<'d>]) -> Option<Id<'d>> {
+    pub(super) fn struct_rules(&mut self, intrinsic: Intrinsic, args: &[Id<'d>]) -> Option<Id<'d>> {
         let mc = self.mc;
         match (intrinsic, args) {
-            (CoreIntrinsic::IsStructDerivedFrom, &[tested, kind]) => {
+            (Intrinsic::IsStructDerivedFrom, &[tested, kind]) => {
                 let kind = self.struct_type(kind)?;
                 if let Some(subject) = self.subject(tested) {
                     return self.derives(subject, kind).map(|known| self.truth(known));
@@ -172,7 +171,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             // A meta table that exists at compile time is final: frozen and set once. So `struct-meta` and `struct-meta-ref` with a
             // constant key fold on a value of known type.
-            (CoreIntrinsic::StructMeta | CoreIntrinsic::StructMetaRef, &[tested, ..]) => {
+            (Intrinsic::StructMeta | Intrinsic::StructMetaRef, &[tested, ..]) => {
                 let meta = Structs(mc).known_meta(self.meta_type(tested)?)?;
                 let folded = match args {
                     [_] => meta,
@@ -193,7 +192,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 Some(self.seq_all(self.out[made][1..].to_vec(), folded))
             }
             // Fold `variant-index` when the subject is statically known to be one variant or none of them.
-            (CoreIntrinsic::VariantIndex, &[tested, kind]) => {
+            (Intrinsic::VariantIndex, &[tested, kind]) => {
                 let variants = Structs(mc).variants(self.struct_type(kind)?);
                 if variants.is_empty() {
                     return None;
@@ -217,7 +216,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 Some(self.seq_all(self.out[made][1..].to_vec(), res))
             }
             // Fold `#:fold-const` struct constructors with all-constant arguments at compile time.
-            (CoreIntrinsic::MakeStruct, [kind, values @ ..]) => {
+            (Intrinsic::MakeStruct, [kind, values @ ..]) => {
                 let kind = self.struct_type(*kind)?;
                 if !Structs(mc).type_flags(kind).contains(structs::TypeFlags::FOLD_CONST) || values.len() != kind.fields(mc) as usize {
                     return None;
@@ -231,12 +230,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 Some(self.quote(Value::object(mc, made)))
             }
             // Lower `dot-ref`/`dot-set!` on an exact struct type to `struct-ref`/`struct-set!` (leaving missing or immutable fields to fail at runtime).
-            (CoreIntrinsic::DotRef | CoreIntrinsic::DotSet, &[read, name, owner, ..]) => {
+            (Intrinsic::DotRef | Intrinsic::DotSet, &[read, name, owner, ..]) => {
                 let exact = self.exact_type(read)?;
                 let (Node::Quote(name), Node::Quote(owner)) = (self.out[name], self.out[owner]) else { return None };
                 let field = Structs(mc).field_named(exact, name, owner)?;
                 let position = Value::fixnum(i64::try_from(field).ok()?)?;
-                let set = intrinsic == CoreIntrinsic::DotSet;
+                let set = intrinsic == Intrinsic::DotSet;
                 // A field with a predicate is assigned by its mutator only, which checks the value.
                 if set && Structs(mc).dot_assignable(exact, field).is_err() {
                     return None;
@@ -244,12 +243,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let (kind, at) = (self.quote(Value::object(mc, exact)), self.quote(position));
                 if set {
                     let value = *args.get(3)?;
-                    return Some(self.opt_intrinsic(Prim::Core(CoreIntrinsic::StructSet), vec![read, kind, at, value]));
+                    return Some(self.opt_intrinsic(Prim::Intrinsic(Intrinsic::StructSet), vec![read, kind, at, value]));
                 }
-                Some(self.opt_intrinsic(Prim::Core(CoreIntrinsic::StructRef), vec![read, kind, at]))
+                Some(self.opt_intrinsic(Prim::Intrinsic(Intrinsic::StructRef), vec![read, kind, at]))
             }
             // An immutable field read on a variable bound to a newly constructed struct resolves directly to the field value supplied at construction.
-            (CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField, &[read, at]) => {
+            (Intrinsic::StructField | Intrinsic::StructFixedField, &[read, at]) => {
                 let (Node::Ref(var), position) = (self.out[read], self.index(at)?) else { return None };
                 let (made_as, parts) = self.known_structs.get(&var)?;
                 if Structs(mc).is_mutable(*made_as, position) {
@@ -258,7 +257,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let part = *parts.get(position)?;
                 Some(self.out.add(part))
             }
-            (CoreIntrinsic::StructRef, &[read, kind, at]) => {
+            (Intrinsic::StructRef, &[read, kind, at]) => {
                 let (kind, position) = (self.struct_type(kind)?, self.index(at)?);
                 if position >= kind.fields(mc) as usize {
                     return None;
@@ -276,11 +275,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     }
                     // Because the struct type is statically verified, replace the checked accessor with an unchecked field read; immutable fields return constant values.
                     let unchecked = if Structs(mc).is_mutable(kind, position) {
-                        CoreIntrinsic::StructField
+                        Intrinsic::StructField
                     } else {
-                        CoreIntrinsic::StructFixedField
+                        Intrinsic::StructFixedField
                     };
-                    return Some(self.opt_intrinsic(Prim::Core(unchecked), vec![read, at]));
+                    return Some(self.opt_intrinsic(Prim::Intrinsic(unchecked), vec![read, at]));
                 }
                 // When an ephemeral struct is constructed solely to read a single field, extract that field directly and sequence remaining field expressions for effects.
                 let (made_as, made) = self.out.made_struct(mc, read)?;

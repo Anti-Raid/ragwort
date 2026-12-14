@@ -135,7 +135,7 @@ pub enum Key {
     CardsOffset = 132,
     CardShift = 133,
 
-    /// The FNV-1a hash of the runtime's [`IntrinsicIndex`](crate::intrinsic_index::IntrinsicIndex). Code that calls
+    /// The FNV-1a hash of the runtime's `ragwort_wasm_intrinsics::IntrinsicIndex`. Code that calls
     /// `gc_intrinsic` names operations by their numbers, so they must not move.
     Intrinsics = 160,
 }

@@ -79,14 +79,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Folds `table-ref`, `table-has?`, `table-length`, and `table-frozen?` on statically known
     /// frozen tables (see [`Cp0::frozen`]), preserving evaluation of `table-ref`'s `default` argument.
-    pub(super) fn frozen_rules(&mut self, intrinsic: CoreIntrinsic, args: &[Id<'d>]) -> Option<Id<'d>> {
-        if !matches!(intrinsic, CoreIntrinsic::TableRef | CoreIntrinsic::TableHas | CoreIntrinsic::TableLength | CoreIntrinsic::IsTableFrozen) {
+    pub(super) fn frozen_rules(&mut self, intrinsic: Intrinsic, args: &[Id<'d>]) -> Option<Id<'d>> {
+        if !matches!(intrinsic, Intrinsic::TableRef | Intrinsic::TableHas | Intrinsic::TableLength | Intrinsic::IsTableFrozen) {
             return None;
         }
         let known = self.frozen(*args.first()?)?;
         match (intrinsic, args) {
-            (CoreIntrinsic::IsTableFrozen, [_]) => Some(self.truth(true)),
-            (CoreIntrinsic::TableLength, [_]) => {
+            (Intrinsic::IsTableFrozen, [_]) => Some(self.truth(true)),
+            (Intrinsic::TableLength, [_]) => {
                 let length = match &known {
                     Frozen::Table(table) => table.len(self.mc),
                     Frozen::Made(_, parts) => parts.len(),
@@ -94,12 +94,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let length = Value::fixnum(i64::try_from(length).ok()?)?;
                 Some(self.quote(length))
             }
-            (CoreIntrinsic::TableHas, &[_, key]) => {
+            (Intrinsic::TableHas, &[_, key]) => {
                 let Node::Quote(key) = self.out[key] else { return None };
                 let found = self.entry(&known, key)?;
                 Some(self.truth(found.is_some()))
             }
-            (CoreIntrinsic::TableRef, &[_, key, default]) => {
+            (Intrinsic::TableRef, &[_, key, default]) => {
                 let Node::Quote(key) = self.out[key] else { return None };
                 match self.entry(&known, key)? {
                     Some(value) => {

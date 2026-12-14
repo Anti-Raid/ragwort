@@ -13,7 +13,7 @@
 //! The compiler simplifies the calls of a rewrite again. It stops after a few rounds, so rules that undo each other end.
 //!
 //! A rule must fault where the call faults. A rule may drop a call that faults only if the operation is
-//! [`Traits::DISCARD`](crate::Traits::DISCARD).
+//! [`Traits::DISCARD`](ragwort_vm_core::Traits::DISCARD).
 //!
 //! An example: `(cadr x)` becomes `(car (cdr x))`.
 //!
@@ -21,43 +21,20 @@
 //! fn cadr<'gc>(_: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
 //!     let mut rewrite = Rewrite::new();
 //!     let x = rewrite.arg(0);
-//!     let rest = rewrite.call(Callee::Core(CoreIntrinsic::Cdr), &[x]);
-//!     rewrite.call(Callee::Core(CoreIntrinsic::Car), &[rest]);
+//!     let rest = rewrite.call(Intrinsic::Cdr, &[x]);
+//!     rewrite.call(Intrinsic::Car, &[rest]);
 //!     Some(rewrite)
 //! }
 //! ```
 
 use ragwort_types::gc::{Mutation, Value};
 
-use crate::{IntrinsicRef, Fuel, CoreIntrinsic};
+use ragwort_vm_core::Fuel;
+
+use crate::Intrinsic;
 
 /// A rule of an operation. See the [module documentation](self).
 pub type Rule = for<'v, 'gc> fn(&mut Simplify<'v, 'gc>) -> Option<Rewrite<'gc>>;
-
-/// An operation that a rewrite or a known argument calls.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Callee {
-    Core(CoreIntrinsic),
-    Intrinsic(IntrinsicRef),
-}
-
-impl Callee {
-    /// Returns the name of the operation.
-    pub fn name(self) -> &'static str {
-        match self {
-            Callee::Core(intrinsic) => intrinsic.name(),
-            Callee::Intrinsic(intrinsic) => intrinsic.name(),
-        }
-    }
-
-    /// Returns whether the operation takes `count` arguments.
-    pub fn takes(self, count: usize) -> bool {
-        match self {
-            Callee::Core(intrinsic) => intrinsic.expected_arity().is_none_or(|expected| expected.takes(count)),
-            Callee::Intrinsic(intrinsic) => intrinsic.def().takes(count),
-        }
-    }
-}
 
 /// What the compiler knows about one argument of a call.
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +43,7 @@ pub enum Known<'v, 'gc> {
     Constant(Value<'gc>),
     /// The argument is a call of `callee`, or a variable bound to one. The call can be dropped. `parts` holds its arguments that
     /// are constants. A rewrite can use any of its arguments with [`Rewrite::part`].
-    Made { callee: Callee, parts: &'v [Option<Value<'gc>>] },
+    Made { callee: Intrinsic, parts: &'v [Option<Value<'gc>>] },
     /// Nothing is known.
     Unknown,
 }
@@ -74,14 +51,14 @@ pub enum Known<'v, 'gc> {
 /// A call as a rule sees it.
 pub struct Simplify<'v, 'gc> {
     mc: &'v Mutation<'gc>,
-    callee: Callee,
+    callee: Intrinsic,
     args: &'v [Known<'v, 'gc>],
     fuel: &'v mut Fuel,
 }
 
 impl<'v, 'gc> Simplify<'v, 'gc> {
     /// Returns the view of a call of `callee` with the arguments `args`. A rule may spend `fuel` on work such as joining strings.
-    pub fn new(mc: &'v Mutation<'gc>, callee: Callee, args: &'v [Known<'v, 'gc>], fuel: &'v mut Fuel) -> Self {
+    pub fn new(mc: &'v Mutation<'gc>, callee: Intrinsic, args: &'v [Known<'v, 'gc>], fuel: &'v mut Fuel) -> Self {
         Simplify { mc, callee, args, fuel }
     }
 
@@ -90,7 +67,7 @@ impl<'v, 'gc> Simplify<'v, 'gc> {
     }
 
     /// Returns the operation that is called.
-    pub fn callee(&self) -> Callee {
+    pub fn callee(&self) -> Intrinsic {
         self.callee
     }
 
@@ -117,12 +94,9 @@ impl<'v, 'gc> Simplify<'v, 'gc> {
         }
     }
 
-    /// Returns operation `op` of the group of the called operation.
-    pub fn sibling(&self, op: u16) -> Option<Callee> {
-        match self.callee {
-            Callee::Intrinsic(intrinsic) => intrinsic.sibling(op).map(Callee::Intrinsic),
-            Callee::Core(_) => None,
-        }
+    /// Returns whether argument `index` is a call of the operation `maker`, or a variable bound to one.
+    pub fn made_by(&self, index: usize, maker: Intrinsic) -> bool {
+        matches!(self.arg(index), Known::Made { callee, .. } if callee == maker)
     }
 
     /// Returns the fuel that the rule may spend.
@@ -140,7 +114,7 @@ pub enum Part<'gc> {
     /// Argument `index` of argument `arg`, which is [`Known::Made`].
     Part { arg: usize, index: usize },
     /// A call of `callee` with the parts `operands` of [`Rewrite::operands`].
-    Call { callee: Callee, first: usize, count: usize },
+    Call { callee: Intrinsic, first: usize, count: usize },
 }
 
 /// The expression that a rule gives for a call. It is a list of parts. A call names earlier parts as its arguments. The last part is
@@ -186,7 +160,7 @@ impl<'gc> Rewrite<'gc> {
     }
 
     /// Adds a call of `callee` with the parts `args`, and returns its part.
-    pub fn call(&mut self, callee: Callee, args: &[usize]) -> usize {
+    pub fn call(&mut self, callee: Intrinsic, args: &[usize]) -> usize {
         let first = self.operands.len();
         self.operands.extend_from_slice(args);
         self.add(Part::Call { callee, first, count: args.len() })
@@ -218,7 +192,7 @@ impl<'gc> Rewrite<'gc> {
                 Part::Constant(_) => true,
                 Part::Part { arg, index } => matches!(args.get(arg), Some(Known::Made { parts, .. }) if index < parts.len()),
                 Part::Call { callee, first, count } => {
-                    let mut fits = callee.takes(count);
+                    let mut fits = callee.def().takes(count);
                     for &operand in &self.operands[first..first + count] {
                         if operand >= index || used[operand] {
                             fits = false;

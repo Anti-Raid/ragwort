@@ -11,9 +11,10 @@ use ragwort_types::table::Table;
 use ragwort_types::vector::AnyVector;
 
 use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, Hints, HintsFields, SpillFields, StructFields, TaskFields};
-use ragwort_intrinsics::{Apply, Run};
+use ragwort_intrinsics::{Apply, Intrinsic, Run, RunMachine};
+use ragwort_vm_core::operands::Registers;
 use crate::kind::Kind;
-use crate::{Capture, Context, Control, Fault, CoreIntrinsic, Op};
+use crate::{Capture, Context, Control, Fault, Op};
 use crate::structs::Structs;
 
 /// The parts of the loop that read and write a [`Context`].
@@ -313,7 +314,7 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
             Some(sum) => sum,
             None => {
                 let step = Value::fixnum(i64::from(step)).ok_or(Fault::Malformed)?;
-                CoreIntrinsic::Add.run(self.mc, &[self.frame.get(counter), step], &mut self.fuel)?
+                Intrinsic::Add.run(self.mc, &[self.frame.get(counter), step], &mut self.fuel)?
             }
         };
         self.frame.set(counter, sum);
@@ -463,11 +464,12 @@ impl Step for Op {
                     return Ok(Control::Pause);
                 }
             }
-            Op::BranchCore1 { a: operand, intrinsic, branch_if, offset } => {
+            Op::BranchIntrinsic1 { a: operand, intrinsic, branch_if, offset } => {
+                let intrinsic = Intrinsic::from_u16(intrinsic).ok_or(Fault::Malformed)?;
                 let val = match intrinsic.small1(mc, frame.get(operand)) {
                     Some(val) => val,
                     None => {
-                        if intrinsic.arity().is_some_and(|arity| arity != 1) {
+                        if !intrinsic.def().takes(1) {
                             return Err(Fault::Malformed);
                         }
                         intrinsic.exec1(cx, operand)?
@@ -477,12 +479,13 @@ impl Step for Op {
                     return Ok(Control::Pause);
                 }
             }
-            Op::BranchCore2 { a: left, b: right, intrinsic, branch_if, offset } => {
+            Op::BranchIntrinsic2 { a: left, b: right, intrinsic, branch_if, offset } => {
+                let intrinsic = Intrinsic::from_u16(intrinsic).ok_or(Fault::Malformed)?;
                 // A test of two simple operands is done here. Everything else goes to the intrinsic.
                 let holds = match intrinsic.small_test(frame.get(left), frame.get(right)) {
                     Some(holds) => holds,
                     None => {
-                        if intrinsic.arity().is_some_and(|arity| arity != 2) {
+                        if !intrinsic.def().takes(2) {
                             return Err(Fault::Malformed);
                         }
                         intrinsic.exec2(cx, left, right)?.is_true()
@@ -495,7 +498,7 @@ impl Step for Op {
             Op::BranchCmp { a: left, b: right, compare, branch_if, offset } => {
                 let holds = match compare.holds_fixnums(frame.get(left), frame.get(right)) {
                     Some(holds) => holds,
-                    None => compare.intrinsic().exec2(cx, left, right)?.is_true(),
+                    None => Intrinsic::of_compare(compare).exec2(cx, left, right)?.is_true(),
                 };
                 if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
@@ -505,7 +508,7 @@ impl Step for Op {
                 let next = cx.counted(counter, step)?;
                 let holds = match compare.holds_fixnums(next, frame.get(limit)) {
                     Some(holds) => holds,
-                    None => compare.intrinsic().exec2(cx, counter, limit)?.is_true(),
+                    None => Intrinsic::of_compare(compare).exec2(cx, counter, limit)?.is_true(),
                 };
                 if holds == branch_if && cx.jump(pc, i32::from(offset))? {
                     return Ok(Control::Pause);
@@ -517,7 +520,7 @@ impl Step for Op {
                     Some(number) => compare.holds(number, i64::from(limit)),
                     None => {
                         let limit = Value::fixnum(i64::from(limit)).ok_or(Fault::Malformed)?;
-                        compare.intrinsic().run(mc, &[next, limit], &mut cx.fuel)?.is_true()
+                        Intrinsic::of_compare(compare).run(mc, &[next, limit], &mut cx.fuel)?.is_true()
                     }
                 };
                 if holds == branch_if && cx.jump(pc, i32::from(offset))? {
@@ -530,7 +533,7 @@ impl Step for Op {
                     Some(number) => compare.holds(number, i64::from(imm)),
                     None => {
                         let constant = Value::fixnum(i64::from(imm)).ok_or(Fault::Malformed)?;
-                        compare.intrinsic().run(mc, &[value, constant], &mut cx.fuel)?.is_true()
+                        Intrinsic::of_compare(compare).run(mc, &[value, constant], &mut cx.fuel)?.is_true()
                     }
                 };
                 if holds == branch_if && cx.jump(pc, i32::from(offset))? {
@@ -622,11 +625,12 @@ impl Step for Op {
                     }
                 }
             }
-            Op::CallCore { base, args, intrinsic } | Op::TailCallCore { base, args, intrinsic } => {
+            Op::Intrinsic { base, args, intrinsic } | Op::TailIntrinsic { base, args, intrinsic } => {
                 if usize::from(base) + usize::from(args) > WINDOW {
                     return Err(Fault::Malformed);
                 }
-                // Arithmetic and comparison of two small integers is done here, as in `Op::CallCore2`. A procedure whose body is `(+ a b)` ends with this instruction.
+                let intrinsic = Intrinsic::from_u16(intrinsic).ok_or(Fault::Malformed)?;
+                // Arithmetic and comparison of two small integers is done here, as in `Op::Intrinsic2`. A procedure whose body is `(+ a b)` ends with this instruction.
                 let small = if args == 2 {
                     intrinsic.small(frame.get(base), frame.get(base + 1))
                 } else {
@@ -635,22 +639,23 @@ impl Step for Op {
                 cx.acc = match small {
                     Some(value) => value,
                     None => {
-                        if intrinsic.arity().is_some_and(|arity| arity != args) {
+                        if !intrinsic.def().takes(usize::from(args)) {
                             return Err(Fault::Malformed);
                         }
                         intrinsic.exec(cx, base, args)?
                     }
                 };
-                if matches!(self, Op::TailCallCore { .. }) {
+                if matches!(self, Op::TailIntrinsic { .. }) {
                     return Ok(Control::Return);
                 }
             }
-            Op::CallCore1 { dst, a: operand, intrinsic } => {
+            Op::Intrinsic1 { dst, a: operand, intrinsic } => {
+                let intrinsic = Intrinsic::from_u16(intrinsic).ok_or(Fault::Malformed)?;
                 // `car`, `cdr` and a few tests are done here. Everything else goes to the intrinsic.
                 let val = match intrinsic.small1(mc, frame.get(operand)) {
                     Some(val) => val,
                     None => {
-                        if intrinsic.arity().is_some_and(|arity| arity != 1) {
+                        if !intrinsic.def().takes(1) {
                             return Err(Fault::Malformed);
                         }
                         intrinsic.exec1(cx, operand)?
@@ -658,12 +663,13 @@ impl Step for Op {
                 };
                 frame.set(dst, val);
             }
-            Op::CallCore2 { dst, a: left, b: right, intrinsic } => {
+            Op::Intrinsic2 { dst, a: left, b: right, intrinsic } => {
+                let intrinsic = Intrinsic::from_u16(intrinsic).ok_or(Fault::Malformed)?;
                 // Arithmetic of two small integers and tests of two simple operands are done here. Everything else goes to the intrinsic.
                 let val = match intrinsic.small(frame.get(left), frame.get(right)) {
                     Some(val) => val,
                     None => {
-                        if intrinsic.arity().is_some_and(|arity| arity != 2) {
+                        if !intrinsic.def().takes(2) {
                             return Err(Fault::Malformed);
                         }
                         intrinsic.exec2(cx, left, right)?
@@ -674,42 +680,42 @@ impl Step for Op {
             Op::Add { dst, a: left, b: right } => {
                 let sum = match frame.get(left).fixnum_add(frame.get(right)) {
                     Some(sum) => sum,
-                    None => CoreIntrinsic::Add.exec2(cx, left, right)?,
+                    None => Intrinsic::Add.exec2(cx, left, right)?,
                 };
                 frame.set(dst, sum);
             }
             Op::Sub { dst, a: left, b: right } => {
                 let difference = match frame.get(left).fixnum_sub(frame.get(right)) {
                     Some(difference) => difference,
-                    None => CoreIntrinsic::Sub.exec2(cx, left, right)?,
+                    None => Intrinsic::Sub.exec2(cx, left, right)?,
                 };
                 frame.set(dst, difference);
             }
             Op::Mul { dst, a: left, b: right } => {
                 let product = match frame.get(left).fixnum_mul(frame.get(right)) {
                     Some(product) => product,
-                    None => CoreIntrinsic::Mul.exec2(cx, left, right)?,
+                    None => Intrinsic::Mul.exec2(cx, left, right)?,
                 };
                 frame.set(dst, product);
             }
             Op::Car { dst, a: operand } => {
                 let head = match Pair::of(frame.get(operand)) {
                     Some(pair) => pair.head(mc),
-                    None => CoreIntrinsic::Car.exec1(cx, operand)?,
+                    None => Intrinsic::Car.exec1(cx, operand)?,
                 };
                 frame.set(dst, head);
             }
             Op::Cdr { dst, a: operand } => {
                 let tail = match Pair::of(frame.get(operand)) {
                     Some(pair) => pair.tail(mc),
-                    None => CoreIntrinsic::Cdr.exec1(cx, operand)?,
+                    None => Intrinsic::Cdr.exec1(cx, operand)?,
                 };
                 frame.set(dst, tail);
             }
             Op::VectorRef { dst, a: vector, b: position } => {
                 let element = match cx.element(vector, position) {
                     Some(element) => element,
-                    None => CoreIntrinsic::VectorRef.exec2(cx, vector, position)?,
+                    None => Intrinsic::VectorRef.exec2(cx, vector, position)?,
                 };
                 frame.set(dst, element);
             }
@@ -718,7 +724,7 @@ impl Step for Op {
                     Some(sum) => sum,
                     None => {
                         let right = Value::fixnum(i64::from(imm)).ok_or(Fault::Malformed)?;
-                        CoreIntrinsic::Add.run(mc, &[frame.get(operand), right], &mut cx.fuel)?
+                        Intrinsic::Add.run(mc, &[frame.get(operand), right], &mut cx.fuel)?
                     }
                 };
                 frame.set(dst, sum);
@@ -728,8 +734,9 @@ impl Step for Op {
                 let kind = cx.loaded.constants().get(mc, kind).ok_or(Fault::Malformed)?;
                 frame.set(dst, Structs(mc).field_of(frame.get(instance), kind, usize::from(index))?);
             }
-            Op::CallCore3 { dst, a: first, b: second, c: third, intrinsic } => {
-                if intrinsic.arity().is_some_and(|arity| arity != 3) {
+            Op::Intrinsic3 { dst, a: first, b: second, c: third, intrinsic } => {
+                let intrinsic = Intrinsic::from_u16(intrinsic).ok_or(Fault::Malformed)?;
+                if !intrinsic.def().takes(3) {
                     return Err(Fault::Malformed);
                 }
                 let val = intrinsic.exec3(cx, first, second, third)?;
@@ -774,48 +781,59 @@ impl Step for Op {
                 }
                 return Ok(Control::Out(self));
             }
-            Op::Intrinsic { base, args, index } | Op::TailIntrinsic { base, args, index } => {
-                if usize::from(base) + usize::from(args) > WINDOW {
+            Op::ApplyIntrinsic { base, args, intrinsic } => {
+                if args == 0 || usize::from(base) + usize::from(args) > WINDOW {
                     return Err(Fault::Malformed);
                 }
-                cx.acc = cx.run_value_in_registers(index, frame, base, args)?;
-                if matches!(self, Op::TailIntrinsic { .. }) {
+                let intrinsic = Intrinsic::from_u16(intrinsic).ok_or(Fault::Malformed)?;
+                let mut values: Vec<_> = (0..args - 1).map(|i| frame.get(base + i)).collect();
+                values.extend(cx.list_items(frame.get(base + args - 1))?);
+                if !intrinsic.def().takes(values.len()) {
+                    return Err(Fault::Arity);
+                }
+                cx.acc = intrinsic.apply(mc, values.as_slice(), &mut cx.fuel)?;
+            }
+            // The compiler checked the number of operands of a machine operation. Only an apply needs a check here.
+            Op::Machine0 { dst, op } => {
+                if op.arity() != 0 {
+                    return Err(Fault::Malformed);
+                }
+                let value = op.run_machine(cx, [])?;
+                frame.set(dst, value);
+            }
+            Op::Machine1 { dst, a, op } => {
+                if op.arity() != 1 {
+                    return Err(Fault::Malformed);
+                }
+                let value = op.run_machine(cx, [frame.get(a)])?;
+                frame.set(dst, value);
+            }
+            Op::Machine2 { dst, a, b, op } => {
+                if op.arity() != 2 {
+                    return Err(Fault::Malformed);
+                }
+                let value = op.run_machine(cx, [frame.get(a), frame.get(b)])?;
+                frame.set(dst, value);
+            }
+            Op::CallMachine { base, args, op } | Op::TailCallMachine { base, args, op } => {
+                if usize::from(base) + usize::from(args) > WINDOW || op.arity() != args {
+                    return Err(Fault::Malformed);
+                }
+                cx.acc = op.run_machine(cx, Registers { frame, base, count: args })?;
+                if matches!(self, Op::TailCallMachine { .. }) {
                     return Ok(Control::Return);
                 }
             }
-            Op::Intrinsic1 { dst, a, index } => {
-                let value = cx.run_value1(index, frame.get(a))?;
-                frame.set(dst, value);
-            }
-            Op::Intrinsic2 { dst, a, b, index } => {
-                let value = cx.run_value2(index, frame.get(a), frame.get(b))?;
-                frame.set(dst, value);
-            }
-            Op::Intrinsic3 { dst, a, b, c, index } => {
-                let value = cx.run_value3(index, frame.get(a), frame.get(b), frame.get(c))?;
-                frame.set(dst, value);
-            }
-            Op::CallIntrinsic { base, args, .. } | Op::TailCallIntrinsic { base, args, .. } => {
-                if usize::from(base) + usize::from(args.max(1)) > WINDOW {
-                    return Err(Fault::Malformed);
-                }
-                return Ok(Control::Out(self));
-            }
-            Op::ApplyIntrinsic { base, args, index } => {
+            Op::ApplyMachine { base, args, op } => {
                 if args == 0 || usize::from(base) + usize::from(args) > WINDOW {
                     return Err(Fault::Malformed);
                 }
                 let mut values: Vec<_> = (0..args - 1).map(|i| frame.get(base + i)).collect();
                 values.extend(cx.list_items(frame.get(base + args - 1))?);
-                cx.acc = cx.run_value(index, &values)?;
-            }
-            Op::ApplyCore { base, args, intrinsic } => {
-                if args == 0 || usize::from(base) + usize::from(args) > WINDOW {
-                    return Err(Fault::Malformed);
+                if values.len() != usize::from(op.arity()) {
+                    return Err(Fault::Arity);
                 }
-                let mut values: Vec<_> = (0..args - 1).map(|i| frame.get(base + i)).collect();
-                values.extend(cx.list_items(frame.get(base + args - 1))?);
-                cx.acc = intrinsic.run_in(mc, Some(cx.task), &values, &mut cx.fuel)?;
+                cx.acc = op.run_machine(cx, values.as_slice())?;
             }
             Op::ApplyRequest { base, args, .. } | Op::TailApplyRequest { base, args, .. } => {
                 if args == 0 || usize::from(base) + usize::from(args) > WINDOW {
@@ -899,23 +917,27 @@ impl Step for Op {
                 frame.set(counter, next);
                 *pc = target;
             }
-            Op::BranchCore1 { a: operand, intrinsic, branch_if, offset } => {
+            Op::BranchIntrinsic1 { a: operand, intrinsic, branch_if, offset } => {
+                let Some(intrinsic) = Intrinsic::from_u16(intrinsic) else { return false };
                 let Some(value) = intrinsic.small1(mc, frame.get(operand)) else { return false };
                 if value.is_true() == branch_if {
                     return cx.quick_jump(pc, i32::from(offset));
                 }
             }
-            Op::BranchCore2 { a: left, b: right, intrinsic, branch_if, offset } => {
+            Op::BranchIntrinsic2 { a: left, b: right, intrinsic, branch_if, offset } => {
+                let Some(intrinsic) = Intrinsic::from_u16(intrinsic) else { return false };
                 let Some(holds) = intrinsic.small_test(frame.get(left), frame.get(right)) else { return false };
                 if holds == branch_if {
                     return cx.quick_jump(pc, i32::from(offset));
                 }
             }
-            Op::CallCore1 { dst, a: operand, intrinsic } => {
+            Op::Intrinsic1 { dst, a: operand, intrinsic } => {
+                let Some(intrinsic) = Intrinsic::from_u16(intrinsic) else { return false };
                 let Some(value) = intrinsic.small1(mc, frame.get(operand)) else { return false };
                 frame.set(dst, value);
             }
-            Op::CallCore2 { dst, a: left, b: right, intrinsic } => {
+            Op::Intrinsic2 { dst, a: left, b: right, intrinsic } => {
+                let Some(intrinsic) = Intrinsic::from_u16(intrinsic) else { return false };
                 let Some(value) = intrinsic.small(frame.get(left), frame.get(right)) else { return false };
                 frame.set(dst, value);
             }

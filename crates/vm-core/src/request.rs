@@ -3,7 +3,7 @@
 //! frame, reifies the return continuation onto the chain, and executes, producing a `ragwort_vm::machine::Then`
 //! directive. Dynamic state queries that only inspect task state without modifying continuations (such
 //! as `mark-value`) are handled directly by the inner loop as
-//! [intrinsics](crate::CoreIntrinsic::is_dynamic).
+//! [machine operations](crate::MachineOp).
 //!
 //! Requests implement delimited control operations (prompts, marks, and continuations modeled after
 //! Racket), exception handling, `dynamic-wind` unwind/rewind trampolines, and coroutine resumption and
@@ -31,7 +31,7 @@ named! {
         /// [`Op::LoadValues`](crate::Op::LoadValues) for it, as it does for `receive`.
         Collect = "collect",
         /// `(take-values count producer arg ...)`: calls `producer` with `arg ...` and takes exactly `count` values from it. Only
-        /// the compiler makes it, as the value of a hidden variable, and `CoreIntrinsic::Taken` reads each value. It never runs
+        /// the compiler makes it, as the value of a hidden variable, and `Intrinsic::Taken` reads each value. It never runs
         /// as a request: the compiler emits a call followed by [`Op::TakeValues`](crate::Op::TakeValues).
         Take = "take-values",
         /// `(with-mark key value f arg ...)`: invokes `f` with arguments `arg ...`, attaching a continuation

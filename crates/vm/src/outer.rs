@@ -12,8 +12,7 @@ use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition
 use crate::run::{Bind, Exit, HostThen, Refused, Regs};
 use crate::segments::{Chains, Resume, Segments};
 use ragwort_vm_core::runner::Outcome;
-use crate::report::{self, Failure, Origin, Reports, VmCode, VmReports};
-use crate::intrinsics::{Groups, OpFns};
+use crate::report::{Failure, Origin, Reports, VmCode, VmReports};
 use crate::{Fault, Fuel, GuardRange, Request, coroutine};
 use crate::keyword::KeywordCalls;
 use crate::coroutine::Coroutine;
@@ -73,7 +72,6 @@ pub(crate) enum Then<'gc> {
 pub(crate) struct Setup {
     /// Size of newly allocated stack segments.
     pub(crate) size: usize,
-    pub(crate) groups: Groups,
     /// `true` when running a host-entered coroutine. See [`Machine::resume_coroutine`].
     pub(crate) hosted: bool,
     /// Fault being reported by [`Machine::unwind`].
@@ -82,10 +80,9 @@ pub(crate) struct Setup {
     pub(crate) charge_cleanup: bool,
 }
 
-/// Fuel and intrinsic dispatch table needed by reply operations (see [`Outer::go_on`]).
+/// Fuel needed by reply operations (see [`Outer::go_on`]).
 pub(crate) struct Calls<'a> {
     pub(crate) fuel: &'a mut Fuel,
-    pub(crate) intrinsics: &'a [OpFns],
 }
 
 /// State for the outer execution loop between inner loop invocations, providing access to the stack,
@@ -103,8 +100,6 @@ pub(crate) struct Outer<'a, 'gc> {
     /// Whether the current exit saved the frames for a call or request in tail position. A procedure that the exit starts at the
     /// bottom of the stack then has `tail` set in its link. See [`Link`].
     pub(crate) tailed: bool,
-    /// The intrinsic groups of the machine.
-    pub(crate) groups: Groups,
     /// Whether the root task has no frames, because the host entered a coroutine. A yield to the root task then goes to the host.
     pub(crate) hosted: bool,
     /// Whether a host function's yield ended the run. See [`Machine::host_yielded`].
@@ -117,15 +112,13 @@ pub(crate) struct Outer<'a, 'gc> {
     pub(crate) charge_cleanup: bool,
     /// The fuel of the run.
     pub(crate) fuel: &'a mut Fuel,
-    /// The functions of the operations of the machine's intrinsic groups, by index.
-    pub(crate) intrinsics: &'a [OpFns],
 }
 
 impl<'a, 'gc> Outer<'a, 'gc> {
     pub(crate) fn new(mc: &'a Mutation<'gc>, stack: &'a mut Stack, root: Gc<'gc, Task>, task: Gc<'gc, Task>, regs: &'a mut Regs<'gc>, setup: Setup, calls: Calls<'a>) -> Self {
-        let Setup { size, groups, hosted, abandoning, charge_cleanup } = setup;
-        let Calls { fuel, intrinsics } = calls;
-        Outer { segments: Segments { mc, stack, task, size }, regs, root, refused: None, replying: None, tailed: false, groups, hosted, waited: false, called: None, abandoning, charge_cleanup, fuel, intrinsics }
+        let Setup { size, hosted, abandoning, charge_cleanup } = setup;
+        let Calls { fuel } = calls;
+        Outer { segments: Segments { mc, stack, task, size }, regs, root, refused: None, replying: None, tailed: false, hosted, waited: false, called: None, abandoning, charge_cleanup, fuel }
     }
 
     /// Enters the coroutine that the host asked for, from the root task. The accumulator holds the coroutine, and the list of values
@@ -280,7 +273,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                     Some(1)
                 };
                 let received = received.and_then(|received| i64::try_from(received).ok()).and_then(Value::fixnum).unwrap_or(Value::VOID);
-                VmReports(mc).origin(frame, code, self.regs.pc, received, fault, self.groups)
+                VmReports(mc).origin(frame, code, self.regs.pc, received, fault)
             }
             Blame::Callee(callee) => Ok(Origin { operation: None, irritants: Pairs::new(mc).cons(callee, Value::NULL)?.value(mc) }),
             Blame::Nothing => Ok(Origin { operation: None, irritants: Value::NULL }),
@@ -301,7 +294,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         };
         let refused = self.refused.take();
         let origin = match replying {
-            Some((index, irritants)) => Origin { operation: self.groups.at(index).map(report::Operation::Intrinsic), irritants },
+            Some((_, irritants)) => Origin { operation: None, irritants },
             None => self.origin(fault, blame, refused)?,
         };
         let failure = Failure { fault, operation: origin.operation };

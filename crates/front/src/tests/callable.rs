@@ -30,7 +30,7 @@ fn the_wasm_copy_resolves_core_names_to_core_intrinsics_and_the_rest_to_its_grou
 
 #[test]
 fn the_vm_groups_stay_the_default() {
-    let callable = Callable::default();
+    let callable = Callable;
     let found = callable.find("string-append").expect("installed").expect("found");
     assert_eq!(found.table().name, ragwort_intrinsics::TABLES[usize::from(found.group())].name);
     assert!(ragwort_intrinsics::TABLES.iter().all(|table| table.ops.iter().all(|op| core_named(op.name).is_none())));

@@ -288,7 +288,7 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
         }
     };
     let constructor = match &options.constructor {
-        Some(operation) => quote!(::core::option::Option::Some(#structs::Constructor::of(&#operation, #operation as u16))),
+        Some(operation) => quote!(::core::option::Option::Some(#structs::Constructor::of(#operation as u16))),
         None => quote!(::core::option::Option::None),
     };
     let scheme_name = &options.name;

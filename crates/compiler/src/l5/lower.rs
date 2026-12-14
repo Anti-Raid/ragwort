@@ -431,7 +431,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                     if chain.test == Match::Kind {
                         let mut args = arena.vec();
                         args.push(index);
-                        index = self.def(|dst| Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::KindIndex), args, spread: false });
+                        index = self.def(|dst| Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::KindIndex), args, spread: false });
                     }
                     let mut arms = std::vec::Vec::with_capacity(chain.arms.len());
                     for &arm in &chain.arms {
@@ -669,8 +669,8 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 self.todo.push(Task::Expr(callee, Ctx::Value));
             }
             // Where the function's values are expected, `values` returns its arguments as those values.
-            (Node::Intrinsic(prim @ Prim::Core(CoreIntrinsic::Values), args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::TailPrim(prim, false)),
-            (Node::ApplyIntrinsic(prim @ Prim::Core(CoreIntrinsic::Values), args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::TailPrim(prim, true)),
+            (Node::Intrinsic(prim @ Prim::Intrinsic(Intrinsic::Values), args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::TailPrim(prim, false)),
+            (Node::ApplyIntrinsic(prim @ Prim::Intrinsic(Intrinsic::Values), args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::TailPrim(prim, true)),
             (Node::Intrinsic(prim, args), Ctx::Tail) if prim.calls() => self.args(args, None, Use::TailPrim(prim, false)),
             (Node::ApplyIntrinsic(prim @ Prim::Request(_), args), Ctx::Tail) => self.args(args, None, Use::TailPrim(prim, true)),
             (Node::Intrinsic(prim, args), Ctx::Returned) if prim.calls() => {
@@ -696,7 +696,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 };
                 self.args(args, None, Use::Take(count));
             }
-            (Node::Intrinsic(prim @ Prim::Core(CoreIntrinsic::Taken), args), Ctx::Value) => {
+            (Node::Intrinsic(prim @ Prim::Intrinsic(Intrinsic::Taken), args), Ctx::Value) => {
                 let found = match *self.tree[args].iter().map(|&arg| self.tree[arg]).collect::<std::vec::Vec<_>>().as_slice() {
                     [Node::Ref(VarRef::Local(take)), Node::Quote(index)] => {
                         let take = self.lookup(take)?;
@@ -711,7 +711,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 self.ret = Some(value);
             }
             // Where one value is expected, `(values x)` is `x`.
-            (Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), args), Ctx::Value) if self.tree[args].len() == 1 => {
+            (Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), args), Ctx::Value) if self.tree[args].len() == 1 => {
                 let only = self.tree[args][0];
                 self.todo.push(Task::Expr(only, Ctx::Value));
             }
@@ -750,7 +750,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         // Only a call can change the `dynamic-wind` state. The VM restores the state from this value when it catches a raise.
         let winders = if self.tree.makes_calls(body) {
             let args = arena.vec();
-            Some(self.def(|dst| Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::Winders), args, spread: false }))
+            Some(self.def(|dst| Inst::Prim { dst, prim: Prim::Machine(ragwort_vm_core::MachineOp::Winders), args, spread: false }))
         } else {
             None
         };
@@ -1100,7 +1100,7 @@ impl<'id> L4<'id, '_> {
     fn makes_calls(&self, expr: Id<'id>) -> bool {
         self.frame(expr).any(|id| match self[id] {
             Node::App(..) => true,
-            Node::Intrinsic(Prim::Core(CoreIntrinsic::Winders), _) => false,
+            Node::Intrinsic(Prim::Machine(ragwort_vm_core::MachineOp::Winders), _) => false,
             Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => prim.calls() || prim.is_dynamic(),
             _ => false,
         })
@@ -1113,7 +1113,7 @@ impl<'id> L4<'id, '_> {
             Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::If(..) | Node::Switch(..) | Node::Cases(..) | Node::Seq(..) => true,
             Node::Let(binds, _) => self[binds].iter().all(|bind| matches!(bind, Bind::Val(..))),
             Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _), _) => true,
-            Node::Intrinsic(prim @ (Prim::Core(_) | Prim::Intrinsic(_)), _) => prim.is_reorderable(),
+            Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_)), _) => prim.is_reorderable(),
             _ => false,
         })
     }

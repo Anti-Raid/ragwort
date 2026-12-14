@@ -534,7 +534,7 @@ fn index() -> &'static [u8] {
     INDEX.get_or_init(|| ragwort_wasm_intrinsics::index().to_bytes())
 }
 
-/// Returns the byte address of the index of the intrinsics ([`ragwort_vm_core::intrinsic_index::IntrinsicIndex`]).
+/// Returns the byte address of the index of the intrinsics ([`ragwort_wasm_intrinsics::IntrinsicIndex`]).
 /// Works before `gc_init`.
 pub fn intrinsic_index() -> u32 {
     index().as_ptr() as usize as u32

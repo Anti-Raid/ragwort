@@ -26,7 +26,8 @@ use ragwort_types::syntax::SyntaxSpan;
 use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::objects::{Module, ModuleFields};
 use ragwort_vm_core::structs::Structs;
-use ragwort_vm_core::{CoreIntrinsic, Groups, PrinterDef};
+use ragwort_vm_core::PrinterDef;
+use ragwort_wasm_intrinsics::Intrinsic;
 
 use crate::keyword::{self, CallShape};
 use crate::structs::{self, Call, Declared, Member};
@@ -390,7 +391,7 @@ impl<'gc> Import<'gc> {
         if self.export.mutable {
             let index = Value::fixnum(i64::from(slot)).expect("slots are fixnums");
             let read = vec![Core::Quote(Value::object(mc, self.module)), Core::Quote(index)];
-            return Ok(Core::Intrinsic(Prim::Core(CoreIntrinsic::ModuleRef), read, None));
+            return Ok(Core::Intrinsic(Prim::Intrinsic(Intrinsic::ModuleRef), read, None));
         }
         self.variable(mc, slot).map(Core::Quote).ok_or(Unusable::Uninitialized)
     }
@@ -849,11 +850,6 @@ pub struct Unit<'b, 'gc> {
 }
 
 impl<'b, 'gc> Unit<'b, 'gc> {
-    /// Returns the intrinsic groups of the machine that runs the module.
-    pub fn groups(&self) -> Groups {
-        self.builder.callable().groups
-    }
-
 
     /// Returns `(core_place, call_shape)` if `slot` is a keyword procedure of this module.
     pub(crate) fn keyword_core(&self, slot: u32) -> Option<(Place, &CallShape<'gc>)> {
@@ -988,7 +984,7 @@ struct Reached<'gc> {
 /// to publish the module's [`Interface`].
 pub struct ModuleBuilder<'b, 'gc> {
     name: Value<'gc>,
-    /// Enabled intrinsic groups (see [`ModuleBuilder::set_callable`]).
+    /// What the module's code can call besides the standard primitives (see [`ModuleBuilder::set_callable`]).
     callable: Callable,
     backend: &'b dyn Backend,
     /// Printer definition for interpolated strings, if configured.
@@ -1106,7 +1102,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     pub fn new(name: Value<'gc>, backend: &'b dyn Backend) -> Self {
         Self {
             name,
-            callable: Callable::default(),
+            callable: Callable,
             backend,
             printer: None,
             printer_object: None,
@@ -1203,7 +1199,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         self.name
     }
 
-    /// Sets the intrinsic groups visible via `rg/intr` and installed in the target VM.
+    /// Sets what the module's code can call besides the standard primitives.
     pub fn set_callable(&mut self, callable: Callable) {
         self.callable = callable;
     }

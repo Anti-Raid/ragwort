@@ -10,7 +10,7 @@ use std::fmt;
 use ragwort_front::{Core, Place, Prim, Var};
 use ragwort_types::gc::Value;
 use ragwort_types::syntax::{Syntax, SyntaxKind};
-use ragwort_vm_core::CoreIntrinsic;
+use ragwort_wasm_intrinsics::Intrinsic;
 use ragwort_vm_core::syntax_case::{Pattern, PatternShape, Repeat, SyntaxCase, Template, TemplateShape};
 
 use crate::engine::{Binding, Engine};
@@ -146,7 +146,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                 shape.depths = used.iter().map(|&(_, depth)| depth).collect();
                 let template = Core::Quote(SyntaxCase(self.mc).template(shape, &parts)?);
                 let args = std::iter::once(template).chain(used.iter().map(|&(var, _)| local(var)));
-                Core::Intrinsic(Prim::Core(CoreIntrinsic::SyntaxBuild), args.collect(), None)
+                Core::Intrinsic(Prim::Intrinsic(Intrinsic::SyntaxBuild), args.collect(), None)
             }
         })
     }

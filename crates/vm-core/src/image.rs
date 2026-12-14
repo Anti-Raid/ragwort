@@ -2,8 +2,8 @@
 //!
 //! - [`Vm::descs`]: Garbage collector descriptors for all VM object types.
 //! - [`Vm::kinds`]: Registrations for frozen value types embedded within VM objects (such as compiled instruction buffers).
-//! - [`Registry`]: the printers and intrinsic groups that code in a loaded image refers to. An image names each by its name, and
-//!   the loader finds it again in the registry.
+//! - [`Registry`]: the printers that code in a loaded image refers to. An image names each by its name, and the loader finds it
+//!   again in the registry. An instruction holds an intrinsic by its number, so the stamp of an image covers the intrinsics.
 
 use std::cell::RefCell;
 
@@ -15,13 +15,13 @@ use crate::objects::Vm;
 use crate::syntax_case::{Item, Pattern, PatternShape, Repeat, Template, TemplateShape};
 use crate::failure::Failure;
 use crate::positions::Table;
-use crate::{IntrinsicRef, Capture, Groups, Clauses, GuardRange, CoreIntrinsic, Op, PrinterDef, Request};
+use crate::{Capture, Clauses, GuardRange, MachineOp, Op, PrinterDef, Request};
 
 /// A combined hash of the serialized layout (wire shape) of all VM structures, used as a schema stamp to validate image compatibility upon loading.
 pub const SHAPE: u64 = {
     let shapes = [
         Op::SHAPE,
-        CoreIntrinsic::SHAPE,
+        MachineOp::SHAPE,
         Request::SHAPE,
         Capture::SHAPE,
         GuardRange::SHAPE,
@@ -44,19 +44,23 @@ pub const SHAPE: u64 = {
     shape
 };
 
-/// What the code of a loaded image may refer to: the printers of its interpolated strings and the intrinsic groups of the machines that
-/// run it. The image [`Reader`] resolves references by name against it.
+/// What the code of a loaded image may refer to: the printers of its interpolated strings. The image [`Reader`] resolves
+/// references by name against it.
 pub struct Registry {
     printers: Vec<&'static PrinterDef>,
-    intrinsics: Groups,
-    missing: RefCell<Option<String>>,
     missing_printer: RefCell<Option<String>>,
 }
 
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Registry {
-    /// Creates a registry of the intrinsic groups `intrinsics` and no printer.
-    pub fn new(intrinsics: Groups) -> Self {
-        Self { printers: Vec::new(), intrinsics, missing: RefCell::new(None), missing_printer: RefCell::new(None) }
+    /// Creates a registry with no printer.
+    pub fn new() -> Self {
+        Self { printers: Vec::new(), missing_printer: RefCell::new(None) }
     }
 
     /// Adds `printers` to the registry. Code in the image can use them for interpolated strings. If two have the same name, the first is used.
@@ -65,37 +69,9 @@ impl Registry {
         self
     }
 
-    /// Returns the name of the missing intrinsic operation, as `group/name`, if the image refers to one that the registry lacks.
-    pub fn missing(&self) -> Option<String> {
-        self.missing.borrow().clone()
-    }
-
     /// Returns the name of the printer that the image's code uses and the registry lacks, if there is one.
     pub fn missing_printer(&self) -> Option<String> {
         self.missing_printer.borrow().clone()
-    }
-}
-
-/// Serializes a reference to an intrinsic operation by the name of its group and its own name. When deserialized, the group must be
-/// one of the groups registered in [`Registry`], and it must have an operation of that name. The reference gets the group's number there.
-impl Wire for IntrinsicRef {
-    const SHAPE: u64 = shape_of("IntrinsicRef group name");
-
-    fn write(&self, out: &mut Writer) {
-        out.bytes(self.table().name.as_bytes());
-        out.bytes(self.name().as_bytes());
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
-        let group = std::str::from_utf8(input.bytes()?).map_err(|_| Malformed)?;
-        let name = std::str::from_utf8(input.bytes()?).map_err(|_| Malformed)?;
-        let registry = input.context::<Registry>()?;
-        let number = registry.intrinsics.number(group);
-        let found = number.and_then(|number| registry.intrinsics.op(number, registry.intrinsics.get(number)?.find(name)?));
-        if found.is_none() {
-            registry.missing.borrow_mut().get_or_insert_with(|| format!("{group}/{name}"));
-        }
-        found.ok_or(Malformed)
     }
 }
 

@@ -8,7 +8,7 @@ use ragwort_front::module::{Import, Unit, interface};
 use ragwort_front::template::{Constant, Inline, Line, MAX_STORED, NO_BODY, Placer, Range, Recorder, Stored, StoredBind, StoredClause, StoredFunction, origin_of};
 use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::vector::ImmutableVector;
-use ragwort_vm_core::CoreIntrinsic;
+use ragwort_intrinsics::Intrinsic;
 use ragwort_vm_core::objects::{BytecodeFields, Closure, ClosureFields};
 
 use crate::hash::{HashMap, HashSet};
@@ -258,7 +258,7 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
         // A guarded integration keeps only its fallback call: an integration of the template integrates the procedure again. The
         // fallback's callee reads the module variable, so the integration sees which procedure it calls.
         while let Node::If(test, _, other) = tree[id]
-            && let Node::Intrinsic(Prim::Core(CoreIntrinsic::Eq), operands) = tree[test]
+            && let Node::Intrinsic(Prim::Intrinsic(Intrinsic::Eq), operands) = tree[test]
             && let &[callee, expected] = &tree[operands]
             && let Node::Quote(procedure) = tree[expected]
             && self.unit.is_own_procedure(procedure)

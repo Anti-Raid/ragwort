@@ -1,7 +1,6 @@
 //! Printers that write values as text for interpolated strings.
 //!
-//! The VM has no printer of its own. Each language gives one as a static [`PrinterDef`], as an intrinsic group gives its operations as a static
-//! [`IntrinsicTable`](crate::IntrinsicTable). The expander puts the printer of the module's language into the code of each interpolated string, as a
+//! The VM has no printer of its own. Each language gives one as a static [`PrinterDef`]. The expander puts the printer of the module's language into the code of each interpolated string, as a
 //! [`Printer`] object. So the printer is chosen when the code is compiled. Code inlined into a module of another language keeps its own printer.
 //!
 //! - `(string-interpolate printer part ...)` joins the parts into one string. A part that is a string is used as it is. The printer writes

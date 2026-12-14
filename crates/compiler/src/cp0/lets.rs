@@ -89,7 +89,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Learns what the unassigned `var = init` builds, and returns `init`, rebuilt where the facts need its parts as variables.
     pub(super) fn learn_made(&mut self, var: Var, mut init: Id<'d>) -> Id<'d> {
-        if let Node::Intrinsic(Prim::Core(CoreIntrinsic::TypeOf), args) = self.out[init]
+        if let Node::Intrinsic(Prim::Intrinsic(Intrinsic::TypeOf), args) = self.out[init]
             && let &[subject] = &self.out[args]
         {
             // Bind the argument of `(type-of expr)` to a variable so later tests on the kind name can test the value directly.
@@ -99,7 +99,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     let part = self.supply.fresh_var();
                     self.frame().kept.push(Bind::Val(part, subject));
                     let reference = self.out.add(Node::Ref(part));
-                    init = self.make(Prim::Core(CoreIntrinsic::TypeOf), vec![reference]);
+                    init = self.make(Prim::Intrinsic(Intrinsic::TypeOf), vec![reference]);
                     part
                 }
             };
@@ -121,7 +121,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             let parts = args[1..].iter().map(|&arg| self.out[arg]).collect();
             self.known_structs.insert(var, (kind, parts));
-            init = self.make(Prim::Core(CoreIntrinsic::MakeStruct), args);
+            init = self.make(Prim::Intrinsic(Intrinsic::MakeStruct), args);
         }
         if let Some((shape, values)) = self.frozen_literal(init) {
             // Bind non-copyable table values to fresh variables (as for structs) so reads can copy them.
@@ -138,8 +138,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             let known = parts[1..].iter().map(|&part| self.out[part]).collect();
             self.known_tables.insert(var, (shape, known));
-            let made = self.make(Prim::Core(CoreIntrinsic::MakeShapedTable), parts);
-            init = self.make(Prim::Core(CoreIntrinsic::TableFreeze), vec![made]);
+            let made = self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), parts);
+            init = self.make(Prim::Intrinsic(Intrinsic::TableFreeze), vec![made]);
         }
         // Propagate frozen-table facts through module-slot loads (e.g. inlined procedure parameters).
         if let Node::Intrinsic(Prim::Slot(..), _) = self.out[init]
@@ -165,7 +165,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             match self.out[expr] {
                 Node::Seq(prefix, inner) => todo.extend([inner, prefix]),
-                Node::Intrinsic(prim @ (Prim::Core(_) | Prim::Intrinsic(_)), args) if prim.is_discardable() => todo.extend(self.out[args].iter().rev()),
+                Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_)), args) if prim.is_discardable() => todo.extend(self.out[args].iter().rev()),
                 Node::If(test, consequent, other) if self.out.is_pure(self.mc, consequent) && self.out.is_pure(self.mc, other) => todo.push(test),
                 Node::Switch(index, arms, other) if self.out[arms].iter().chain([&other]).all(|&arm| self.out.is_pure(self.mc, arm)) => todo.push(index),
                 _ => effects.push(expr),

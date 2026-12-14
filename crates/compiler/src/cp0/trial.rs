@@ -19,7 +19,8 @@ use ragwort_front::template::{Constant, Inline, Placer, Stored};
 use ragwort_types::gc::Value;
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::Symbols;
-use ragwort_vm_core::{CoreIntrinsic, Request};
+use ragwort_vm_core::Request;
+use ragwort_intrinsics::Intrinsic;
 
 use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, MAX_WALK, Source, Task, Trial, Who};
 use crate::hash::{HashMap, HashSet};
@@ -53,7 +54,7 @@ impl<'s, 'gc> L2<'s, 'gc> {
         let mut negated = false;
         let mut at = test;
         // A template holds few nodes, so a chain of `not`s is short.
-        while let Node::Intrinsic(Prim::Core(CoreIntrinsic::Not), args) = self[at]
+        while let Node::Intrinsic(Prim::Intrinsic(Intrinsic::Not), args) = self[at]
             && let &[arg] = &self[args]
         {
             negated = !negated;
@@ -64,15 +65,15 @@ impl<'s, 'gc> L2<'s, 'gc> {
                 Shape::Value(value) => !value.is_false(),
                 Shape::Pair => true,
             },
-            Node::Intrinsic(Prim::Core(intrinsic), args) => {
+            Node::Intrinsic(Prim::Intrinsic(intrinsic), args) => {
                 let &[arg] = &self[args] else { return None };
                 let Node::Ref(var) = self[arg] else { return None };
                 let shape = *known.get(&var)?;
                 match (intrinsic, shape) {
-                    (CoreIntrinsic::IsNull, Shape::Value(value)) => value == Value::NULL,
-                    (CoreIntrinsic::IsNull, Shape::Pair) => false,
-                    (CoreIntrinsic::IsPair, Shape::Pair) => true,
-                    (CoreIntrinsic::IsPair, Shape::Value(value)) if value == Value::NULL => false,
+                    (Intrinsic::IsNull, Shape::Value(value)) => value == Value::NULL,
+                    (Intrinsic::IsNull, Shape::Pair) => false,
+                    (Intrinsic::IsPair, Shape::Pair) => true,
+                    (Intrinsic::IsPair, Shape::Value(value)) if value == Value::NULL => false,
                     _ => return None,
                 }
             }
@@ -530,7 +531,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// all of it would be quadratic.
     fn flat(&self, id: Id<'d>) -> bool {
         let mut nodes = self.out.frame(id);
-        let flat = nodes.by_ref().take(MAX_WALK).all(|node| matches!(self.out[node], Node::Quote(_) | Node::Ref(_) | Node::Intrinsic(Prim::Core(_) | Prim::Intrinsic(_), _)));
+        let flat = nodes.by_ref().take(MAX_WALK).all(|node| matches!(self.out[node], Node::Quote(_) | Node::Ref(_) | Node::Intrinsic(Prim::Intrinsic(_) | Prim::Machine(_), _)));
         flat && nodes.next().is_none()
     }
 
@@ -705,7 +706,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             let mut list = self.quote(Value::NULL);
             for (index, item) in items.into_iter().enumerate().rev() {
-                let pair = self.opt_intrinsic(Prim::Core(CoreIntrinsic::Cons), vec![item, list]);
+                let pair = self.opt_intrinsic(Prim::Intrinsic(Intrinsic::Cons), vec![item, list]);
                 if index == 0 {
                     list = pair;
                 } else {
@@ -752,7 +753,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             for &var in held.iter().skip(params.len()).rev() {
                 let item = src.add(Node::Ref(var));
                 let pair = src.list([item, list]);
-                list = src.add(Node::Intrinsic(Prim::Core(CoreIntrinsic::Cons), pair));
+                list = src.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Cons), pair));
             }
             values.push(list);
             inner.push(Bind::Val(rest, list));
@@ -762,7 +763,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let reference = src.add(Node::Ref(callee));
         let expected = src.add(Node::Quote(procedure));
         let operands = src.list([reference, expected]);
-        let test = src.add(Node::Intrinsic(Prim::Core(CoreIntrinsic::Eq), operands));
+        let test = src.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Eq), operands));
         let reference = src.add(Node::Ref(callee));
         let refs: Vec<Id<'s>> = held.iter().map(|&var| src.add(Node::Ref(var))).collect();
         let refs = src.list(refs);

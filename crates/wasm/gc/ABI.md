@@ -189,14 +189,14 @@ Otherwise the call is needed: it sets the card bit and, while a major collection
 
 ### 4.8 Intrinsics
 
-The runtime runs the standard intrinsics of `ragwort-wasm-intrinsics` for compiled code. That crate is a copy of the VM's intrinsics crate in which the VM's core intrinsics are ordinary operations of the groups. Those that belong to no area form the group `base`, which comes last.
+The runtime runs the intrinsics of `ragwort-wasm-intrinsics` for compiled code. The VM runs the same intrinsics. Each has a number: its position in the `Intrinsic` enum.
 
-**Call.** Compiled code pushes the arguments onto the shadow stack in order and calls `gc_intrinsic(group, op, count)`. `group` is the group's position and `op` the operation's position in it, both from the index below. The call pops the `count` arguments whether it succeeds or fails, and the shadow stack keeps them through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
+**Call.** Compiled code pushes the arguments onto the shadow stack in order and calls `gc_intrinsic(op, count)`. `op` is the intrinsic's number, from the index below. The call pops the `count` arguments whether it succeeds or fails, and the shadow stack keeps them through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
 
 **Refusals.** Nothing runs when:
 
 - the shadow stack holds fewer than `count` slots: `ERR_OUT_OF_BOUNDS`, and nothing is popped;
-- the group or operation does not exist, or the operation is a reply operation (it calls procedures or changes the continuation, which compiled code does itself): fault `malformed`;
+- the intrinsic does not exist: fault `malformed`;
 - the arity refuses `count`: fault `arity`.
 
 **Faults.** A failed operation returns `ERROR_SENTINEL` with its status in `gc_last_error`. `gc_last_fault()` returns its fault as an index into `ragwort_vm_core::Fault::KINDS`, or `-1` when the call did not fail with a fault.
@@ -205,7 +205,7 @@ The runtime runs the standard intrinsics of `ragwort-wasm-intrinsics` for compil
 
 **Collections.** With `gc_collect_inside_steps` on, the call asks for room for a small allocation before it runs, and collects first when the arena needs it. The operation itself never asks, so one call that allocates a lot can draw on the reserve; the next call asks for what it took.
 
-**Index.** A compiler finds positions in the index of intrinsics: the `ragwort.intrinsics` custom section of the runtime module, or the same bytes at `gc_intrinsic_index()`. `ragwort_vm_core::intrinsic_index::IntrinsicIndex` reads and writes the format. It lists each group's name and operations in order, with each operation's name, encoded arity, traits, whether it is a reply operation, and the kind facts a compiler may use (`returns`, `makes`, `needs`, `test`). An arity of `Shape::EVEN` means an even count. Descriptor key `Intrinsics` (4.6) holds the index's hash.
+**Index.** A compiler finds numbers in the index of intrinsics: the `ragwort.intrinsics` custom section of the runtime module, or the same bytes at `gc_intrinsic_index()`. `ragwort_wasm_intrinsics::IntrinsicIndex` reads and writes the format (format 3). It lists the intrinsics in the order of their numbers, with each one's name, encoded arity, traits, and the kind facts a compiler may use (`returns`, `makes`, `needs`, `test`). An arity of `Shape::EVEN` means an even count. Descriptor key `Intrinsics` (4.6) holds the index's hash.
 
 ---
 
@@ -495,7 +495,7 @@ See Section 4.8.
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| `gc_intrinsic` | `(group: u32, op: u32, count: u32) -> u64` | Runs operation `op` of group `group` on the top `count` shadow-stack slots, deepest first, and pops them. |
+| `gc_intrinsic` | `(op: u32, count: u32) -> u64` | Runs intrinsic number `op` on the top `count` shadow-stack slots, deepest first, and pops them. |
 | `gc_last_fault` | `() -> i32` | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. |
 | `gc_intrinsic_index` | `() -> u32` | Returns the byte address of the index of intrinsics. Works even if uninitialized. |
 | `gc_intrinsic_index_len` | `() -> u32` | Returns the length in bytes of the index of intrinsics. |

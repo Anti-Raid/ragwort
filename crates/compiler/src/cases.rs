@@ -15,7 +15,7 @@ use ragwort_types::gc::{Mutation, Value};
 use ragwort_types::pair::Pairs;
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::{Keyword, Symbol};
-use ragwort_vm_core::CoreIntrinsic;
+use ragwort_intrinsics::Intrinsic;
 use ragwort_vm_core::kind::{Kind, Kinds};
 
 use crate::Prim;
@@ -224,23 +224,23 @@ impl<'id> L4<'id, '_> {
 
     /// Returns the reference and the kinds of one test of [`L4::kind_test`] that is no `or`.
     fn one_kind_test(&self, test: Id<'id>) -> Option<(Id<'id>, Kinds)> {
-        let Node::Intrinsic(Prim::Core(intrinsic), args) = self[test] else { return None };
+        let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = self[test] else { return None };
         match (intrinsic, &self[args]) {
-            (CoreIntrinsic::Not, &[inner]) => {
-                let Node::Intrinsic(Prim::Core(negated), _) = self[inner] else { return None };
-                if negated == CoreIntrinsic::Not {
+            (Intrinsic::Not, &[inner]) => {
+                let Node::Intrinsic(Prim::Intrinsic(negated), _) = self[inner] else { return None };
+                if negated == Intrinsic::Not {
                     return None;
                 }
                 let (reference, kinds) = self.one_kind_test(inner)?;
                 Some((reference, kinds.not()))
             }
-            (CoreIntrinsic::IsKindIn, &[value, set]) => {
+            (Intrinsic::IsKindIn, &[value, set]) => {
                 let (Node::Ref(_), Node::Quote(set)) = (self[value], self[set]) else { return None };
                 Some((value, Kinds::from_bits(set.as_fixnum()?)?))
             }
             (predicate, &[value]) => {
                 let Node::Ref(_) = self[value] else { return None };
-                Some((value, Kinds::tested_by(predicate)?))
+                Some((value, predicate.tested_by()?))
             }
             _ => None,
         }
@@ -251,19 +251,19 @@ impl<'id, 'gc> L4<'id, 'gc> {
     /// Returns the reference of `test` if it is a test of [`L4::chain`], and whether it compares strings by their characters. Pushes its
     /// constants onto `constants`.
     fn tested(&self, mc: &Mutation<'gc>, test: Id<'id>, constants: &mut Vec<Value<'gc>>) -> Option<(Id<'id>, bool)> {
-        let Node::Intrinsic(Prim::Core(intrinsic), args) = self[test] else { return None };
+        let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = self[test] else { return None };
         let &[first, second] = &self[args] else { return None };
-        let equal = matches!(intrinsic, CoreIntrinsic::Equal | CoreIntrinsic::Member);
+        let equal = matches!(intrinsic, Intrinsic::Equal | Intrinsic::Member);
         match (intrinsic, self[first], self[second]) {
-            (CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal, Node::Ref(_), Node::Quote(constant)) => {
+            (Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal, Node::Ref(_), Node::Quote(constant)) => {
                 constants.push(Chain::key(mc, constant)?);
                 Some((first, equal))
             }
-            (CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal, Node::Quote(constant), Node::Ref(_)) => {
+            (Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal, Node::Quote(constant), Node::Ref(_)) => {
                 constants.push(Chain::key(mc, constant)?);
                 Some((second, equal))
             }
-            (CoreIntrinsic::Memq | CoreIntrinsic::Memv | CoreIntrinsic::Member, Node::Ref(_), Node::Quote(list)) => {
+            (Intrinsic::Memq | Intrinsic::Memv | Intrinsic::Member, Node::Ref(_), Node::Quote(list)) => {
                 let pairs = Pairs::new(mc);
                 let length = usize::try_from(pairs.list_len(list)?).ok()?;
                 if length > MAX_LISTED {

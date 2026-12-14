@@ -33,12 +33,13 @@ use ragwort_types::symbol::Keyword;
 use ragwort_types::syntax::SyntaxSpan;
 use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::objects::{Module, ModuleFields};
-use ragwort_vm_core::{IntrinsicRef, IntrinsicTable, ExpectedArity, Groups, CoreIntrinsic, Request, Traits};
+use ragwort_vm_core::{ExpectedArity, MachineOp, Request, Traits};
+use ragwort_wasm_intrinsics::{Intrinsic, Needs};
 
-#[cfg(test)]
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 #[path = "tests/callable.rs"]
 mod tests;
-use ragwort_vm_core::simplify::Callee;
 
 /// A local variable identifier, numbered uniquely by the expander so no two bindings share the same ID.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -55,10 +56,10 @@ pub enum Place {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub enum Prim {
-    Core(CoreIntrinsic),
+    Intrinsic(Intrinsic),
     Request(Request),
-    /// An operation of an intrinsic group. See [`ragwort_vm_core::intrinsics`](mod@ragwort_vm_core::intrinsics).
-    Intrinsic(IntrinsicRef),
+    /// An operation on the running task. See [`MachineOp`].
+    Machine(MachineOp),
     /// An access to module variable slot `slot`, lowered from a [`Place::Slot`].
     Slot(SlotOp, u32),
 }
@@ -67,9 +68,9 @@ impl Prim {
     /// Returns the numbers of arguments the primitive takes. `None` means any number.
     pub fn expected_arity(self) -> Option<ExpectedArity> {
         match self {
-            Prim::Core(intrinsic) => intrinsic.expected_arity(),
+            Prim::Intrinsic(intrinsic) => Some(intrinsic.expected_arity()),
             Prim::Request(request) => Some(request.expected_arity()),
-            Prim::Intrinsic(intrinsic) => Some(intrinsic.def().expected_arity()),
+            Prim::Machine(op) => Some(op.expected_arity()),
             Prim::Slot(op, _) => Some(ExpectedArity::Exactly(op.arity() as u32)),
         }
     }
@@ -80,20 +81,16 @@ impl Prim {
     }
 
     /// Returns whether invoking this primitive can call back into a procedure (requiring a call frame
-    /// and appearing in captured continuations). True for requests and reply intrinsics.
+    /// and appearing in captured continuations). True for requests.
     pub fn calls(self) -> bool {
-        match self {
-            Prim::Request(_) => true,
-            Prim::Intrinsic(intrinsic) => intrinsic.def().calls(),
-            Prim::Core(_) | Prim::Slot(..) => false,
-        }
+        matches!(self, Prim::Request(_))
     }
 
-    /// Returns the flags that the compiler may use. A request reads or changes the running task. A reply intrinsic has no flags.
+    /// Returns the flags that the compiler may use. A request reads or changes the running task.
     pub fn traits(self) -> Traits {
         match self {
-            Prim::Core(intrinsic) => intrinsic.traits(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().flags(),
+            Prim::Intrinsic(intrinsic) => intrinsic.traits(),
+            Prim::Machine(op) => op.traits(),
             Prim::Request(_) => Traits::DYNAMIC,
             Prim::Slot(..) => Traits::empty(),
         }
@@ -102,169 +99,96 @@ impl Prim {
     /// Returns the kind of the values that a call makes, if the primitive makes a new object.
     pub fn makes(self) -> Option<ragwort_vm_core::kind::Kind> {
         match self {
-            Prim::Core(intrinsic) => intrinsic.makes(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().makes,
-            Prim::Request(_) | Prim::Slot(..) => None,
+            Prim::Intrinsic(intrinsic) => intrinsic.makes(),
+            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) => None,
         }
     }
 
-    /// Returns the builtin struct that the primitive returns instances of, if it is an operation of a group that says so.
-    pub fn builds(self) -> Option<&'static ragwort_vm_core::structs::BuiltinStruct> {
-        match self {
-            Prim::Intrinsic(intrinsic) => intrinsic.def().builds,
-            Prim::Core(_) | Prim::Request(_) | Prim::Slot(..) => None,
-        }
-    }
-
-    /// Returns the kinds of the values that a call returns. See [`CoreIntrinsic::returns`].
+    /// Returns the kinds of the values that a call returns. See [`Intrinsic::returns`].
     pub fn returns(self) -> ragwort_vm_core::kind::Kinds {
         match self {
-            Prim::Core(intrinsic) => intrinsic.returns(),
-            _ => match self.makes() {
-                Some(kind) => ragwort_vm_core::kind::Kinds::of(kind),
-                None => ragwort_vm_core::kind::Kinds::ALL,
-            },
+            Prim::Intrinsic(intrinsic) => intrinsic.returns(),
+            _ => ragwort_vm_core::kind::Kinds::ALL,
         }
     }
 
-    /// Returns the kinds that the arguments of a call have once it returns. See [`CoreIntrinsic::needs`].
-    pub fn needs(self) -> ragwort_vm_core::core_intrinsic::Needs {
+    /// Returns the kinds that the arguments of a call have once it returns. See [`Intrinsic::needs`].
+    pub fn needs(self) -> Needs {
         match self {
-            Prim::Core(intrinsic) => intrinsic.needs(),
-            _ => ragwort_vm_core::core_intrinsic::Needs::Any,
+            Prim::Intrinsic(intrinsic) => intrinsic.needs(),
+            _ => Needs::Any,
         }
     }
 
-    /// Returns whether the result of a call can be dropped with the call. See [`CoreIntrinsic::is_discardable`].
+    /// Returns whether the result of a call can be dropped with the call. See [`Intrinsic::is_discardable`].
     pub fn is_discardable(self) -> bool {
         self.traits().contains(Traits::DISCARD)
     }
 
-    /// Returns whether calls can run in another order. See [`CoreIntrinsic::is_reorderable`].
+    /// Returns whether calls can run in another order. See [`Intrinsic::is_reorderable`].
     pub fn is_reorderable(self) -> bool {
         self.traits().is_reorderable()
     }
 
-    /// Returns whether a call with constant arguments can run at compile time. See [`CoreIntrinsic::is_pure_foldable`].
+    /// Returns whether a call with constant arguments can run at compile time. See [`Intrinsic::is_pure_foldable`].
     pub fn is_pure_foldable(self) -> bool {
         self.traits().contains(Traits::FOLD)
     }
 
-    /// Returns whether a second call with the same arguments gives the same result. See [`CoreIntrinsic::is_stable`].
+    /// Returns whether a second call with the same arguments gives the same result. See [`Intrinsic::is_stable`].
     pub fn is_stable(self) -> bool {
         self.traits().is_stable()
     }
 
-    /// Returns whether a call reads or changes the state of the running task. See [`CoreIntrinsic::is_dynamic`].
+    /// Returns whether a call reads or changes the state of the running task. See [`Intrinsic::is_dynamic`].
     pub fn is_dynamic(self) -> bool {
         self.traits().contains(Traits::DYNAMIC)
     }
 
-    /// Returns whether the result is never false. See [`CoreIntrinsic::is_always_truthy`].
+    /// Returns whether the result is never false. See [`Intrinsic::is_always_truthy`].
     pub fn is_always_truthy(self) -> bool {
         self.traits().contains(Traits::TRUTHY)
     }
 
-    /// Returns whether source code may not name the primitive. See [`CoreIntrinsic::is_compiler_only`].
+    /// Returns whether source code may not name the primitive. See [`Intrinsic::is_compiler_only`].
     pub fn is_compiler_only(self) -> bool {
         match self {
-            Prim::Core(intrinsic) => intrinsic.is_compiler_only(),
-            Prim::Intrinsic(intrinsic) => intrinsic.def().is_compiler_only(),
-            Prim::Request(_) | Prim::Slot(..) => false,
+            Prim::Intrinsic(intrinsic) => intrinsic.is_compiler_only(),
+            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) => false,
         }
     }
 
-    /// Returns the primitive as the callee of a simplification rule, if it is a core intrinsic or an intrinsic.
+    /// Returns the primitive as the callee of a simplification rule, if it is an intrinsic.
     #[inline]
-    pub fn callee(self) -> Option<Callee> {
+    pub fn callee(self) -> Option<Intrinsic> {
         match self {
-            Prim::Core(intrinsic) => Some(Callee::Core(intrinsic)),
-            Prim::Intrinsic(intrinsic) => Some(Callee::Intrinsic(intrinsic)),
-            Prim::Request(_) | Prim::Slot(..) => None,
+            Prim::Intrinsic(intrinsic) => Some(intrinsic),
+            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) => None,
         }
     }
 }
 
-impl From<Callee> for Prim {
+impl From<Intrinsic> for Prim {
     #[inline]
-    fn from(callee: Callee) -> Self {
-        match callee {
-            Callee::Core(intrinsic) => Prim::Core(intrinsic),
-            Callee::Intrinsic(intrinsic) => Prim::Intrinsic(intrinsic),
-        }
+    fn from(intrinsic: Intrinsic) -> Self {
+        Prim::Intrinsic(intrinsic)
     }
 }
 
-/// Intrinsic groups available to a module via `rg/intr` and supported by the target VM.
-#[derive(Clone, Copy, Debug)]
-pub struct Callable {
-    /// Intrinsic groups installed in the target VM; operations are compiled using group indices from here.
-    pub groups: Groups,
-    /// Extra intrinsic groups searchable by `rg/intr`, checked in order before the standard groups.
-    pub visible: &'static [&'static IntrinsicTable],
-    /// The standard groups that `rg/intr` searches after `visible`: the VM's, or those of another target such as the
-    /// Wasm runtime. A name of a [`CoreIntrinsic`] resolves to it before any group, so an operation of these tables that
-    /// has such a name is never found by name.
-    pub standard: &'static [&'static IntrinsicTable],
-}
-
-/// Standard intrinsic groups only.
-impl Default for Callable {
-    fn default() -> Self {
-        Callable::new(ragwort_intrinsics::STANDARD, &[])
-    }
-}
+/// What a module's code can call besides the standard primitives, which every module can name with `rg/intr` and `rg/req`.
+/// Nothing is added until host calls replace intrinsic groups.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Callable;
 
 impl Callable {
-    /// Creates a `Callable` for VM `groups` with `visible` extra groups exposed to `rg/intr`.
-    pub const fn new(groups: Groups, visible: &'static [&'static IntrinsicTable]) -> Callable {
-        Callable { groups, visible, standard: ragwort_intrinsics::TABLES }
-    }
-
-    /// Returns the `Callable` that searches `standard` in place of the VM's standard groups. `groups` must hold them.
-    pub const fn with_standard(self, standard: &'static [&'static IntrinsicTable]) -> Callable {
-        Callable { standard, ..self }
-    }
-
-    /// Looks up `name` in `visible` groups followed by standard groups.
-    /// Returns `Err(group_name)` if the matched group is not installed in `self.groups`.
-    pub fn find(self, name: &str) -> Result<Option<IntrinsicRef>, &'static str> {
-        for table in self.visible.iter().chain(self.standard) {
-            let Some(op) = table.find(name) else { continue };
-            let Some(group) = self.groups.number(table.name) else { return Err(table.name) };
-            return Ok(self.groups.op(group, op));
-        }
-        Ok(None)
-    }
-
-    /// Looks up the builtin struct `name` in the groups that [`Callable::find`] searches.
-    /// Returns `Err(group_name)` if the group that declares it is not installed in `self.groups`.
-    pub fn builtin_struct(self, name: &str) -> Result<Option<&'static ragwort_vm_core::structs::BuiltinStruct>, &'static str> {
-        for table in self.visible.iter().chain(self.standard) {
-            let Some(declared) = table.structs.iter().find(|declared| declared.name == name) else { continue };
-            if self.groups.number(table.name).is_none() {
-                return Err(table.name);
-            }
-            return Ok(Some(declared));
-        }
-        Ok(None)
+    /// Returns the builtin struct named `name`. No struct is declared until host calls replace intrinsic groups.
+    pub fn builtin_struct(self, _name: &str) -> Option<&'static ragwort_vm_core::structs::BuiltinStruct> {
+        None
     }
 
     /// Returns the operation that a program makes instances of the builtin struct `declared` with, if the struct names one.
     /// See [`BuiltinStruct::constructor`](ragwort_vm_core::structs::BuiltinStruct::constructor).
-    pub fn constructor_of(self, declared: &ragwort_vm_core::structs::BuiltinStruct) -> Option<IntrinsicRef> {
-        let op = declared.constructor()?;
-        for table in self.visible.iter().chain(self.standard) {
-            let mut listed = false;
-            for other in table.structs {
-                if other.id() == declared.id() {
-                    listed = true;
-                }
-            }
-            if listed {
-                return self.groups.op(self.groups.number(table.name)?, op);
-            }
-        }
+    pub fn constructor_of(self, _declared: &ragwort_vm_core::structs::BuiltinStruct) -> Option<Intrinsic> {
         None
     }
 }
@@ -706,9 +630,9 @@ impl fmt::Display for CompileError {
             Self::SameKeyword => write!(formatter, "duplicate keyword argument in call"),
             Self::Jump { .. } => write!(formatter, "break or continue where a value is needed, or continue of a block"),
             Self::ContinueCount { expected, got, .. } => write!(formatter, "wrong number of values to continue (expected {expected} or none, got {got})"),
-            Self::Arity { prim: Prim::Core(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),
-            Self::Arity { prim: Prim::Request(request), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", request.name()),
             Self::Arity { prim: Prim::Intrinsic(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),
+            Self::Arity { prim: Prim::Request(request), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", request.name()),
+            Self::Arity { prim: Prim::Machine(op), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", op.name()),
             Self::Arity { prim: Prim::Slot(_, slot), expected, got } => write!(formatter, "wrong number of arguments to module variable {slot} ({expected}, got {got})"),
             Self::TooManyConstants => write!(formatter, "too many constants (exceeds 2^32)"),
             Self::UnknownSlot(slot) => write!(formatter, "module variable {slot} does not exist"),

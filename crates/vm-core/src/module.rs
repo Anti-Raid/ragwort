@@ -8,7 +8,7 @@ use std::fmt;
 use ragwort_types::gc::{Frame, Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::vector::Vectors;
 
-use crate::objects::{Module, ModuleFields, Task};
+use crate::objects::{Module, ModuleFields};
 use crate::{Fault, Fuel};
 
 /// The result returned by a host function invocation to the virtual machine.
@@ -56,8 +56,6 @@ pub enum Reply<'gc> {
 pub struct HostContext<'s, 'gc> {
     pub mc: &'s Mutation<'gc>,
     pub fuel: &'s mut Fuel,
-    /// The running task, or `None` when the compiler runs an operation to fold a call.
-    pub task: Option<Gc<'gc, Task>>,
 }
 
 impl<'s, 'gc> HostContext<'s, 'gc> {

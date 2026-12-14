@@ -33,7 +33,8 @@ use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::SyntaxSpan;
 use ragwort_vm_core::structs::{BuiltinStruct, FieldFlags, Structs, TypeFlags};
 use ragwort_vm_core::objects::Module;
-use ragwort_vm_core::{Fault, CoreIntrinsic};
+use ragwort_vm_core::Fault;
+use ragwort_wasm_intrinsics::Intrinsic;
 
 use crate::module::{Binding, Field, Import, Locals, ModuleBuilder, ModuleError, StructDef};
 use crate::template::{Inline, Operand};
@@ -50,8 +51,8 @@ pub enum Member {
     Set(u32),
     /// The one instance of a variant without fields.
     Unit,
-    /// The constructor of a builtin struct that names an operation of its group for it. See [`Builtin`].
-    Built(ragwort_vm_core::IntrinsicRef),
+    /// The constructor of a builtin struct that names an operation for it. See [`Builtin`].
+    Built(Intrinsic),
 }
 
 /// Returns the named bindings generated for struct `name`: type, constructor, predicate,
@@ -134,10 +135,10 @@ pub fn inline(member: Member, kind: u32, fields: &[Field]) -> Option<Inline> {
     Some(match member {
         // A call of this constructor is inlined from the template of its procedure.
         Member::Type | Member::Unit | Member::Built(_) => return None,
-        Member::Make => Inline::of_call(CoreIntrinsic::MakeStruct, fields, &std::iter::once(kind).chain((0..fields).map(Operand::Param)).collect::<Vec<_>>()),
-        Member::Is => Inline::of_call(CoreIntrinsic::IsStructDerivedFrom, 1, &[Operand::Param(0), kind]),
-        Member::Ref(position) => Inline::of_call(CoreIntrinsic::StructRef, 1, &[Operand::Param(0), kind, Operand::Index(position)]),
-        Member::Set(position) => Inline::of_call(CoreIntrinsic::StructSet, 2, &[Operand::Param(0), kind, Operand::Index(position), Operand::Param(1)]),
+        Member::Make => Inline::of_call(Intrinsic::MakeStruct, fields, &std::iter::once(kind).chain((0..fields).map(Operand::Param)).collect::<Vec<_>>()),
+        Member::Is => Inline::of_call(Intrinsic::IsStructDerivedFrom, 1, &[Operand::Param(0), kind]),
+        Member::Ref(position) => Inline::of_call(Intrinsic::StructRef, 1, &[Operand::Param(0), kind, Operand::Index(position)]),
+        Member::Set(position) => Inline::of_call(Intrinsic::StructSet, 2, &[Operand::Param(0), kind, Operand::Index(position), Operand::Param(1)]),
     })
 }
 
@@ -155,7 +156,7 @@ pub struct Check<'gc> {
 pub struct Checks<'gc> {
     pub fields: Vec<Option<Check<'gc>>>,
     /// `make-error`, if the machine has it. Without it, the message itself is raised.
-    pub make_error: Option<ragwort_vm_core::IntrinsicRef>,
+    pub make_error: Option<Intrinsic>,
 }
 
 impl<'gc> Checks<'gc> {
@@ -198,25 +199,25 @@ pub fn value<'gc>(member: Member, kind: Core<'gc>, unit: Option<Value<'gc>>, fie
                 }
             }
             let args = std::iter::once(kind).chain(params.iter().map(local)).collect();
-            (params, CoreIntrinsic::MakeStruct, args)
+            (params, Intrinsic::MakeStruct, args)
         }
         Member::Is => {
             let operand = fresh.fresh();
-            (vec![operand], CoreIntrinsic::IsStructDerivedFrom, vec![local(&operand), kind])
+            (vec![operand], Intrinsic::IsStructDerivedFrom, vec![local(&operand), kind])
         }
         Member::Ref(position) => {
             let instance = fresh.fresh();
-            (vec![instance], CoreIntrinsic::StructRef, vec![local(&instance), kind, index(position)])
+            (vec![instance], Intrinsic::StructRef, vec![local(&instance), kind, index(position)])
         }
         Member::Set(position) => {
             let (instance, operand) = (fresh.fresh(), fresh.fresh());
             if let Some(test) = checks.test(position as usize, local(&operand)) {
                 tests.push((fresh.fresh(), test));
             }
-            (vec![instance, operand], CoreIntrinsic::StructSet, vec![local(&instance), kind, index(position), local(&operand)])
+            (vec![instance, operand], Intrinsic::StructSet, vec![local(&instance), kind, index(position), local(&operand)])
         }
     };
-    let mut body = Box::new(Core::Intrinsic(Prim::Core(prim), args, None));
+    let mut body = Box::new(Core::Intrinsic(Prim::Intrinsic(prim), args, None));
     if !tests.is_empty() {
         body = Box::new(Core::Let(tests, body));
     }
@@ -225,7 +226,7 @@ pub fn value<'gc>(member: Member, kind: Core<'gc>, unit: Option<Value<'gc>>, fie
 
 /// Returns the procedure that calls `operation` with its arguments, for [`Member::Built`]. An operation that takes a fixed
 /// number of arguments gets that many parameters. Any other gets its required parameters and a rest list, which the call spreads.
-fn built<'gc>(operation: ragwort_vm_core::IntrinsicRef, fresh: &mut Locals<'gc>) -> Core<'gc> {
+fn built<'gc>(operation: Intrinsic, fresh: &mut Locals<'gc>) -> Core<'gc> {
     let shape = ragwort_vm_core::frame::Shape::of(operation.def().arity);
     let mut params = Vec::new();
     let mut args = Vec::new();
@@ -523,7 +524,7 @@ pub struct Builtin<'gc> {
     pub name: Value<'gc>,
     pub declared: &'static BuiltinStruct,
     /// The operation that the struct names as its constructor. See [`Callable::constructor_of`](crate::Callable::constructor_of).
-    pub constructor: Option<ragwort_vm_core::IntrinsicRef>,
+    pub constructor: Option<Intrinsic>,
 }
 
 impl<'gc> Builtin<'gc> {
@@ -655,7 +656,7 @@ impl Declared {
     /// call of the predicate in it is inlined in turn.
     pub fn define<'gc>(self, mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'_, 'gc>, mut predicates: Vec<(usize, u32, u32)>) -> Result<Core<'gc>, OutOfMemory> {
         let strings = Strings::new(mc);
-        let make_error = builder.callable().find("make-error").ok().flatten();
+        let make_error = Some(Intrinsic::MakeError);
         let mut binds = Vec::new();
         for (part_index, part) in self.parts.into_iter().enumerate() {
             let (def, kind) = builder.struct_def(part.constructor).expect("a declared type has its definition");
@@ -673,7 +674,7 @@ impl Declared {
                     Some(own) => {
                         let (_, _, holder) = predicates.swap_remove(own);
                         let read = Core::Ref(Place::Slot { slot: holder, checked: false });
-                        let kept = Core::Intrinsic(Prim::Core(CoreIntrinsic::SetStructFieldCheck), vec![Core::Quote(kind), at.clone(), read], None);
+                        let kept = Core::Intrinsic(Prim::Intrinsic(Intrinsic::SetStructFieldCheck), vec![Core::Quote(kind), at.clone(), read], None);
                         binds.push((builder.locals().fresh(), kept));
                         Some(holder)
                     }
@@ -687,7 +688,7 @@ impl Declared {
                     }
                     None => match builder.inherited_check(part.constructor, field_index) {
                         Some(code) => code,
-                        None => Core::Intrinsic(Prim::Core(CoreIntrinsic::StructFieldCheck), vec![Core::Quote(kind), at], None),
+                        None => Core::Intrinsic(Prim::Intrinsic(Intrinsic::StructFieldCheck), vec![Core::Quote(kind), at], None),
                     },
                 };
                 let message = ragwort_types::string::from_str(&strings, &refusal(&type_name, &field.name)).map_err(|_| OutOfMemory)?.value();

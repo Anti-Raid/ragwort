@@ -2,10 +2,11 @@
 //! types, `named!`, which declares enums of named built-ins, and `#[derive(Wire)]`. The code they
 //! generate is safe Rust.
 //!
-//! `#[derive(Group)]` and `#[derive(BuiltinStruct)]` are for `ragwort_vm_core`, which exports them and documents them.
+//! `#[derive(Intrinsics)]` declares the intrinsics of `ragwort_wasm_intrinsics`. `#[derive(BuiltinStruct)]` is for `ragwort_vm_core`, which
+//! exports it and documents it.
 
 mod builtin;
-mod group;
+mod intrinsics;
 mod named;
 mod objects;
 mod wire;
@@ -56,9 +57,9 @@ pub fn wire(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
 /// Implements `ragwort_vm_core::Group` for an enum of operations. See the docs of that trait for the syntax and the
 /// generated code.
-#[proc_macro_derive(Group, attributes(group, op, reply))]
-pub fn group(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    group::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
+#[proc_macro_derive(Intrinsics, attributes(area, op))]
+pub fn intrinsics(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    intrinsics::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Declares a builtin struct with the fields of a Rust struct. See the docs of `ragwort_vm_core::structs::Declaration` for

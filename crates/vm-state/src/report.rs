@@ -16,8 +16,8 @@ pub use ragwort_vm_core::report::{CodeInfo, Context, Entry, GAP, Name, Origin, R
 use crate::objects::{Bytecode, BytecodeFields, HINT_KEY, HINT_SLOTS, HintsFields, Sites, SitesFields, Closure, ClosureFields, FramesFields, ModuleFields, Prompt, PromptFields, Task, TaskFields};
 use crate::segments::Chains;
 use ragwort_vm_core::equal::STEP_WORK;
-use crate::intrinsics::Groups;
-use crate::{Fault, CoreIntrinsic, Op};
+use crate::{Fault, Op};
+use ragwort_wasm_intrinsics::Intrinsic;
 use crate::coroutine::Coroutine;
 
 /// The VM's code: bytecode closures, and the line tables of their bytecode.
@@ -39,6 +39,14 @@ impl<'gc> CodeInfo<'gc> for VmCode {
             VmReports(mc).located(code, at, entries);
         }
     }
+
+    fn intrinsic_name(self, number: u16) -> Option<&'static str> {
+        Some(Intrinsic::from_u16(number)?.name())
+    }
+
+    fn intrinsic_arity(self, number: u16) -> Option<ExpectedArity> {
+        Some(Intrinsic::from_u16(number)?.def().expected_arity())
+    }
 }
 
 /// Builds the parts of error reports that read the VM's frames and bytecode: `VmReports(mc).origin(..)`.
@@ -46,6 +54,11 @@ impl<'gc> CodeInfo<'gc> for VmCode {
 pub struct VmReports<'m, 'gc>(pub &'m Mutation<'gc>);
 
 impl<'m, 'gc> VmReports<'m, 'gc> {
+    /// Returns the operation of `intrinsic`.
+    fn operation(intrinsic: Intrinsic) -> Operation {
+        Operation::Intrinsic(intrinsic.to_u16())
+    }
+
     /// Returns the reports that do not depend on the VM, for its code.
     pub fn shared(self) -> Reports<'m, 'gc, VmCode> {
         Reports(self.0, VmCode)
@@ -54,30 +67,30 @@ impl<'m, 'gc> VmReports<'m, 'gc> {
     /// Identifies the origin of `fault` from the instruction that raised it: the instruction before `pc` in `code`, executing in `frame`.
     ///
     /// Returns an origin with no name and no irritants when the instruction does not explain the fault.
-    pub fn origin(self, frame: Frame<'_, 'gc>, code: Gc<'gc, Bytecode>, pc: usize, received: Value<'gc>, fault: Fault, groups: Groups) -> Result<Origin<'gc>, Fault> {
+    pub fn origin(self, frame: Frame<'_, 'gc>, code: Gc<'gc, Bytecode>, pc: usize, received: Value<'gc>, fault: Fault) -> Result<Origin<'gc>, Fault> {
         let mc = self.0;
         let unknown = Origin { operation: None, irritants: Value::NULL };
         let Some(&op) = pc.checked_sub(1).and_then(|at| code.ops(mc)?.get(at)) else { return Ok(unknown) };
         let (operation, irritants) = match op {
-            Op::CallCore1 { a: operand, intrinsic, .. } | Op::BranchCore1 { a: operand, intrinsic, .. } => (Some(Operation::Core(intrinsic)), self.shared().list([frame.get(operand)].into_iter())?),
-            Op::CallCore2 { a: left, b: right, intrinsic, .. } | Op::BranchCore2 { a: left, b: right, intrinsic, .. } => (Some(Operation::Core(intrinsic)), self.shared().list([frame.get(left), frame.get(right)].into_iter())?),
-            Op::CallCore3 { a: first, b: second, c: third, intrinsic, .. } => (Some(Operation::Core(intrinsic)), self.shared().list([frame.get(first), frame.get(second), frame.get(third)].into_iter())?),
-            Op::CallCore { base, args, intrinsic } | Op::TailCallCore { base, args, intrinsic } | Op::ApplyCore { base, args, intrinsic } => {
-                (Some(Operation::Core(intrinsic)), self.shared().list((0..args).map(|i| frame.get(base.wrapping_add(i))))?)
+            Op::Intrinsic1 { a: operand, intrinsic, .. } | Op::BranchIntrinsic1 { a: operand, intrinsic, .. } => (Some(Operation::Intrinsic(intrinsic)), self.shared().list([frame.get(operand)].into_iter())?),
+            Op::Intrinsic2 { a: left, b: right, intrinsic, .. } | Op::BranchIntrinsic2 { a: left, b: right, intrinsic, .. } => (Some(Operation::Intrinsic(intrinsic)), self.shared().list([frame.get(left), frame.get(right)].into_iter())?),
+            Op::Intrinsic3 { a: first, b: second, c: third, intrinsic, .. } => (Some(Operation::Intrinsic(intrinsic)), self.shared().list([frame.get(first), frame.get(second), frame.get(third)].into_iter())?),
+            Op::Intrinsic { base, args, intrinsic } | Op::TailIntrinsic { base, args, intrinsic } | Op::ApplyIntrinsic { base, args, intrinsic } => {
+                (Some(Operation::Intrinsic(intrinsic)), self.shared().list((0..args).map(|i| frame.get(base.wrapping_add(i))))?)
             }
-            Op::TableRefHinted { table, hint, .. } => (Some(Operation::Core(CoreIntrinsic::TableRef)), self.shared().list([frame.get(table), self.hint_key(code, hint), Value::FALSE].into_iter())?),
-            Op::TableRefOrHinted { table, default, hint, .. } => (Some(Operation::Core(CoreIntrinsic::TableRef)), self.shared().list([frame.get(table), self.hint_key(code, hint), frame.get(default)].into_iter())?),
-            Op::TableHasHinted { table, hint, .. } => (Some(Operation::Core(CoreIntrinsic::TableHas)), self.shared().list([frame.get(table), self.hint_key(code, hint)].into_iter())?),
-            Op::TableSetHinted { table, value, hint, .. } => (Some(Operation::Core(CoreIntrinsic::TableSet)), self.shared().list([frame.get(table), self.hint_key(code, hint), frame.get(value)].into_iter())?),
+            Op::TableRefHinted { table, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableRef.to_u16())), self.shared().list([frame.get(table), self.hint_key(code, hint), Value::FALSE].into_iter())?),
+            Op::TableRefOrHinted { table, default, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableRef.to_u16())), self.shared().list([frame.get(table), self.hint_key(code, hint), frame.get(default)].into_iter())?),
+            Op::TableHasHinted { table, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableHas.to_u16())), self.shared().list([frame.get(table), self.hint_key(code, hint)].into_iter())?),
+            Op::TableSetHinted { table, value, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::TableSet.to_u16())), self.shared().list([frame.get(table), self.hint_key(code, hint), frame.get(value)].into_iter())?),
             // A hinted dot instruction keeps the owner token in its hints, so it is not among the irritants.
-            Op::DotRefHinted { object, hint, .. } => (Some(Operation::Core(CoreIntrinsic::DotRef)), self.shared().list([frame.get(object), self.hint_key(code, hint)].into_iter())?),
-            Op::StructMetaRefHinted { object, hint, .. } => (Some(Operation::Core(CoreIntrinsic::StructMetaRef)), self.shared().list([frame.get(object), self.hint_key(code, hint)].into_iter())?),
+            Op::DotRefHinted { object, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::DotRef.to_u16())), self.shared().list([frame.get(object), self.hint_key(code, hint)].into_iter())?),
+            Op::StructMetaRefHinted { object, hint, .. } => (Some(Operation::Intrinsic(Intrinsic::StructMetaRef.to_u16())), self.shared().list([frame.get(object), self.hint_key(code, hint)].into_iter())?),
             Op::DotSetHinted { object, value, hint, .. } => {
-                (Some(Operation::Core(CoreIntrinsic::DotSet)), self.shared().list([frame.get(object), self.hint_key(code, hint), frame.get(value)].into_iter())?)
+                (Some(Operation::Intrinsic(Intrinsic::DotSet.to_u16())), self.shared().list([frame.get(object), self.hint_key(code, hint), frame.get(value)].into_iter())?)
             }
-            Op::Car { a: operand, .. } | Op::Cdr { a: operand, .. } => (op.own_intrinsic().map(Operation::Core), self.shared().list([frame.get(operand)].into_iter())?),
+            Op::Car { a: operand, .. } | Op::Cdr { a: operand, .. } => (Intrinsic::of_own_op(op).map(VmReports::operation), self.shared().list([frame.get(operand)].into_iter())?),
             Op::Add { a: left, b: right, .. } | Op::Sub { a: left, b: right, .. } | Op::Mul { a: left, b: right, .. } | Op::VectorRef { a: left, b: right, .. } | Op::BranchCmp { a: left, b: right, .. } => {
-                (op.own_intrinsic().map(Operation::Core), self.shared().list([frame.get(left), frame.get(right)].into_iter())?)
+                (Intrinsic::of_own_op(op).map(VmReports::operation), self.shared().list([frame.get(left), frame.get(right)].into_iter())?)
             }
             // The counter is added to first. If it is not a number, the addition failed. Otherwise the comparison did.
             Op::LoopNext { a: counter, step, compare, .. } | Op::LoopNextImm { a: counter, step, compare, .. } => {
@@ -88,15 +101,15 @@ impl<'m, 'gc> VmReports<'m, 'gc> {
                     _ => Value::VOID,
                 };
                 if ragwort_types::num::Nums::new(mc).number(value).is_some() {
-                    (Some(Operation::Core(compare.intrinsic())), self.shared().list([value, limit].into_iter())?)
+                    (Some(Operation::Intrinsic(Intrinsic::of_compare(compare).to_u16())), self.shared().list([value, limit].into_iter())?)
                 } else {
-                    (Some(Operation::Core(CoreIntrinsic::Add)), self.shared().list([value, Value::fixnum(i64::from(step)).unwrap_or(Value::VOID)].into_iter())?)
+                    (Some(Operation::Intrinsic(Intrinsic::Add.to_u16())), self.shared().list([value, Value::fixnum(i64::from(step)).unwrap_or(Value::VOID)].into_iter())?)
                 }
             }
             Op::BranchCmpImm { a: operand, imm, compare, .. } => {
-                (Some(Operation::Core(compare.intrinsic())), self.shared().list([frame.get(operand), Value::fixnum(i64::from(imm)).unwrap_or(Value::VOID)].into_iter())?)
+                (Some(Operation::Intrinsic(Intrinsic::of_compare(compare).to_u16())), self.shared().list([frame.get(operand), Value::fixnum(i64::from(imm)).unwrap_or(Value::VOID)].into_iter())?)
             }
-            Op::AddImm { a: operand, imm, .. } => (Some(Operation::Core(CoreIntrinsic::Add)), self.shared().list([frame.get(operand), Value::fixnum(i64::from(imm)).unwrap_or(Value::VOID)].into_iter())?),
+            Op::AddImm { a: operand, imm, .. } => (Some(Operation::Intrinsic(Intrinsic::Add.to_u16())), self.shared().list([frame.get(operand), Value::fixnum(i64::from(imm)).unwrap_or(Value::VOID)].into_iter())?),
             Op::StructField { a: instance, .. } | Op::StructRef { a: instance, .. } => (None, self.shared().list([frame.get(instance)].into_iter())?),
             // `received` is the number of values the accumulator held. A load takes exactly one value, so the irritant is that number.
             Op::LoadAcc { .. } if fault == Fault::ValueCount => (None, self.shared().list([received].into_iter())?),
@@ -105,26 +118,15 @@ impl<'m, 'gc> VmReports<'m, 'gc> {
                 let Some(name) = names.and_then(|names| names.get(mc, slot as usize)) else { return Ok(unknown) };
                 (None, self.shared().list([name].into_iter())?)
             }
-            Op::Intrinsic { base, args, index } | Op::TailIntrinsic { base, args, index } | Op::CallIntrinsic { base, args, index } | Op::TailCallIntrinsic { base, args, index } | Op::ApplyIntrinsic { base, args, index } => {
-                let Some(intrinsic) = groups.at(index) else { return Ok(unknown) };
-                (Some(Operation::Intrinsic(intrinsic)), self.shared().list((0..args).map(|i| frame.get(base.wrapping_add(i))))?)
-            }
-            Op::Intrinsic1 { a, index, .. } => {
-                let Some(intrinsic) = groups.at(index) else { return Ok(unknown) };
-                (Some(Operation::Intrinsic(intrinsic)), self.shared().list([frame.get(a)].into_iter())?)
-            }
-            Op::Intrinsic2 { a, b, index, .. } => {
-                let Some(intrinsic) = groups.at(index) else { return Ok(unknown) };
-                (Some(Operation::Intrinsic(intrinsic)), self.shared().list([frame.get(a), frame.get(b)].into_iter())?)
-            }
-            Op::Intrinsic3 { a, b, c, index, .. } => {
-                let Some(intrinsic) = groups.at(index) else { return Ok(unknown) };
-                (Some(Operation::Intrinsic(intrinsic)), self.shared().list([frame.get(a), frame.get(b), frame.get(c)].into_iter())?)
+            Op::Machine1 { a, op: machine, .. } => (Some(Operation::Machine(machine)), self.shared().list([frame.get(a)].into_iter())?),
+            Op::Machine2 { a, b, op: machine, .. } => (Some(Operation::Machine(machine)), self.shared().list([frame.get(a), frame.get(b)].into_iter())?),
+            Op::CallMachine { base, args, op: machine } | Op::TailCallMachine { base, args, op: machine } | Op::ApplyMachine { base, args, op: machine } => {
+                (Some(Operation::Machine(machine)), self.shared().list((0..args).map(|i| frame.get(base.wrapping_add(i))))?)
             }
             _ => return Ok(unknown),
         };
         // An apply passes the elements of its last operand, so they are the irritants, and their number is the number of arguments.
-        let irritants = if matches!(op, Op::ApplyIntrinsic { .. } | Op::ApplyCore { .. }) {
+        let irritants = if matches!(op, Op::ApplyIntrinsic { .. } | Op::ApplyMachine { .. }) {
             let mut values: Vec<Value<'gc>> = Pairs::new(mc).elements(irritants).collect();
             let spread = values.pop().unwrap_or(Value::NULL);
             values.extend(Pairs::new(mc).elements(spread));
@@ -133,8 +135,8 @@ impl<'m, 'gc> VmReports<'m, 'gc> {
             irritants
         };
         // Attribute `FOR_FIRST` operations to their first argument when it has a display name.
-        if let Some(Operation::Intrinsic(intrinsic)) = operation
-            && intrinsic.def().runs_for_first()
+        if let Some(Operation::Intrinsic(number)) = operation
+            && Intrinsic::from_u16(number).is_some_and(|intrinsic| intrinsic.def().runs_for_first())
         {
             if Pair::of(irritants).is_some_and(|cell| self.shared().runs_for(cell.head(mc))) {
                 return Ok(Origin { operation: Some(Operation::First), irritants });
@@ -143,7 +145,10 @@ impl<'m, 'gc> VmReports<'m, 'gc> {
         }
         // Strip the synthetic module-owner token (3rd operand) from unhinted `dot-ref`/`dot-set!` calls.
         let hinted = matches!(op, Op::DotRefHinted { .. } | Op::DotSetHinted { .. });
-        if !hinted && matches!(operation, Some(Operation::Core(CoreIntrinsic::DotRef | CoreIntrinsic::DotSet))) {
+        if !hinted
+            && let Some(Operation::Intrinsic(number)) = operation
+            && matches!(Intrinsic::from_u16(number), Some(Intrinsic::DotRef | Intrinsic::DotSet))
+        {
             let mut written = Vec::new();
             for (position, value) in Pairs::new(mc).elements(irritants).enumerate() {
                 if position != 2 {

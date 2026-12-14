@@ -1,7 +1,6 @@
-//! Kind facts that the declarations of the operations share. See [`ragwort_vm_core::IntrinsicOp::test`].
+//! Kind facts that the declarations of the operations share. See [`Def::test`](crate::Def::test).
 
-use ragwort_vm_core::CoreIntrinsic;
-use ragwort_vm_core::intrinsics::Test;
+use crate::{Intrinsic, Test};
 use ragwort_vm_core::kind::{Kind, Kinds};
 
 /// The kinds of the results of a test.
@@ -13,8 +12,7 @@ pub(crate) const fn kind(kind: Kind) -> Test {
 }
 
 /// Returns what a type predicate accepts that some values of `kind` pass. Every value that passes it passes `within`.
-// `within` names the operation as the compiler knows it, as the rules do.
-pub(crate) const fn inside(kind: Kind, within: CoreIntrinsic) -> Test {
+pub(crate) const fn inside(kind: Kind, within: Intrinsic) -> Test {
     Test { sure: Kinds::NONE, maybe: Kinds::of(kind), within: Some(within) }
 }
 

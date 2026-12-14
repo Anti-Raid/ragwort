@@ -154,7 +154,7 @@ fn time_yields(text: &str, answers: bool) -> Duration {
         let (mut arena, _, _) = prepared(text);
         let mut machine = arena.mutate(|mc| {
             mc.set_root(2, ragwort_vm::Machine::make_coroutine(mc, mc.root(2)).expect("coroutine"));
-            Machine::empty(mc, ragwort_vm::STANDARD, MIN_SEGMENT).expect("machine")
+            Machine::empty(mc, MIN_SEGMENT).expect("machine")
         });
         let start = Instant::now();
         // Whether the coroutine has started, and whether the last run paused for the collector.

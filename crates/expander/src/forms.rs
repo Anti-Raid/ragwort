@@ -9,7 +9,7 @@
 use ragwort_front::steps::Step;
 use ragwort_front::{Arg, CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var, keyword};
 use ragwort_types::gc::Value;
-use ragwort_vm_core::CoreIntrinsic;
+use ragwort_wasm_intrinsics::Intrinsic;
 use ragwort_types::symbol::Keyword;
 
 use crate::engine::Binding;
@@ -31,7 +31,7 @@ ragwort_types::named! {
         Lambda = "lambda",
         App = "app",
         /// `(rg/intr name arg ...)`: calls the intrinsic `name`, such as `car`. A request or a
-        /// [compiler-only](ragwort_vm_core::CoreIntrinsic::is_compiler_only) intrinsic is unknown to it.
+        /// [compiler-only](ragwort_wasm_intrinsics::Intrinsic::is_compiler_only) intrinsic is unknown to it.
         Intrinsic = "intrinsic",
         /// `(rg/intr/apply name arg ... list)`: as `rg/intr`, with the elements of `list` as the last arguments.
         ApplyIntrinsic = "apply-intrinsic",
@@ -123,7 +123,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 if entries.len() % 2 != 0 {
                     return Err(self.error(ExpandErrorKind::BadSyntax, stx));
                 }
-                Self::exprs(entries, move |this, entries| Ok(Step::Done(Core::Intrinsic(Prim::Core(ragwort_vm_core::CoreIntrinsic::MakeTableOf), entries, this.position(stx)))))
+                Self::exprs(entries, move |this, entries| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::MakeTableOf), entries, this.position(stx)))))
             }
             // `(interpolate (part ...))` joins the parts into a string. Each part is an expression. The printer of the module's language writes
             // a part that is not a string. The reader writes it for `#~"text {part}"`.
@@ -133,7 +133,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 let printer = self.module.printer(mc)?;
                 Self::exprs(parts, move |this, parts| {
                     let operands = std::iter::once(Core::Quote(printer)).chain(parts).collect();
-                    Ok(Step::Done(Core::Intrinsic(Prim::Core(ragwort_vm_core::CoreIntrinsic::StringInterpolate), operands, this.position(stx))))
+                    Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::StringInterpolate), operands, this.position(stx))))
                 })
             }
             (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Intrinsics),
@@ -638,7 +638,7 @@ fn field_names<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, names: &[S
 fn reads<'gc>(object: Core<'gc>, fields: &[Value<'gc>], owner: Value<'gc>, position: Option<ragwort_front::Position<'gc>>) -> Core<'gc> {
     let mut read = object;
     for &field in fields {
-        read = Core::Intrinsic(Prim::Core(ragwort_vm_core::CoreIntrinsic::DotRef), vec![read, Core::Quote(field), Core::Quote(owner)], position);
+        read = Core::Intrinsic(Prim::Intrinsic(Intrinsic::DotRef), vec![read, Core::Quote(field), Core::Quote(owner)], position);
     }
     read
 }
@@ -668,7 +668,7 @@ pub fn set_dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: St
         let [object, value] = <[Core<'gc>; 2]>::try_from(parts).expect("two parts");
         let position = this.position(stx);
         let target = reads(object, &fields, owner, position);
-        Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::DotSet), vec![target, Core::Quote(last), Core::Quote(owner), value], position)))
+        Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::DotSet), vec![target, Core::Quote(last), Core::Quote(owner), value], position)))
     })
 }
 
@@ -684,7 +684,7 @@ enum Primitives {
 impl Primitives {
     /// Returns whether a form can name `prim`.
     fn names(self, prim: Prim) -> bool {
-        matches!((self, prim), (Primitives::Intrinsics, Prim::Core(_) | Prim::Intrinsic(_)) | (Primitives::Requests, Prim::Request(_)))
+        matches!((self, prim), (Primitives::Intrinsics, Prim::Intrinsic(_) | Prim::Machine(_)) | (Primitives::Requests, Prim::Request(_)))
     }
 
     /// Returns the error for a name that a form cannot name.
@@ -701,27 +701,17 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     if !this.is_id(name) {
         return Err(this.error(ExpandErrorKind::BadSyntax, name));
     }
-    let found = match this.primitive(name)? {
-        Some(prim) => Some(prim),
-        None => group_intrinsic(this, name)?,
-    };
+    let found = this.primitive(name)?;
     let Some(prim) = found.filter(|&prim| kinds.names(prim)) else { return Err(this.error(kinds.unknown(), name)) };
     // A compiler-only intrinsic is unknown to every source. A form that needs one builds its call itself.
     let hidden = match prim {
-        Prim::Core(found) => found.is_compiler_only(),
-        Prim::Intrinsic(found) => found.def().is_compiler_only(),
+        Prim::Intrinsic(found) => found.is_compiler_only(),
         // Only the compiler makes this request. See `Request::Take`.
         Prim::Request(found) => found == ragwort_vm_core::Request::Take,
         _ => false,
     };
     if hidden {
         return Err(this.error(kinds.unknown(), name));
-    }
-    // A reply intrinsic's arguments are laid out like a call's, so they cannot be spread.
-    if spread && let Prim::Intrinsic(intrinsic) = prim
-        && intrinsic.def().calls()
-    {
-        return Err(this.error(ExpandErrorKind::BadSyntax, stx));
     }
     if spread {
         return H::exprs(args, move |this, args| Ok(Step::Done(Core::ApplyIntrinsic(prim, args, this.position(stx)))));
@@ -732,15 +722,6 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
         return Err(this.error(ExpandErrorKind::Arity { expected, got: args.len() as u32 }, stx));
     }
     H::exprs(args, move |this, args| Ok(Step::Done(Core::Intrinsic(prim, args, this.position(stx)))))
-}
-
-/// Returns the intrinsic named by identifier `name` among the groups the module's code names. See [`ragwort_front::Callable`].
-fn group_intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, name: Stx) -> Result<Option<Prim>, ExpandError> {
-    let text = this.text(name).expect("an identifier");
-    match this.module.callable().find(&text) {
-        Ok(found) => Ok(found.map(Prim::Intrinsic)),
-        Err(group) => Err(this.error(ExpandErrorKind::MissingGroup { group }, name)),
-    }
 }
 
 /// Rewrites `(syntax-rules (literal ...) ((keyword . pattern) template) ...)`, the form `stx`, to

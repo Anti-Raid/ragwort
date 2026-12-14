@@ -1,6 +1,6 @@
 use super::*;
 use ragwort_types::gc::Value;
-use ragwort_vm_core::intrinsic_index::IntrinsicIndex;
+use ragwort_wasm_intrinsics::IntrinsicIndex;
 use ragwort_vm_core::layout::{
     IMMUTABLE_VECTOR, INDEX_MASK, KIND_TYPES, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, VECTOR, kind_of_type, stamp,
 };
@@ -106,23 +106,23 @@ impl Probe {
         }
     }
 
-    /// Returns the group and name of the intrinsic that the probe calls, if it calls one.
-    fn intrinsic(self) -> Option<(&'static str, &'static str)> {
+    /// Returns the name of the intrinsic that the probe calls, if it calls one.
+    fn intrinsic(self) -> Option<&'static str> {
         match self {
-            Probe::CallCar => Some(("lists", "car")),
-            Probe::CallStringAppend => Some(("text", "string-append")),
-            Probe::CallListTail => Some(("lists", "list-tail")),
-            Probe::CallVectorSet => Some(("vectors", "vector-set!")),
-            Probe::CallFxAdd => Some(("fixnum", "fx+")),
+            Probe::CallCar => Some("car"),
+            Probe::CallStringAppend => Some("string-append"),
+            Probe::CallListTail => Some("list-tail"),
+            Probe::CallVectorSet => Some("vector-set!"),
+            Probe::CallFxAdd => Some("fx+"),
             _ => None,
         }
     }
 
     fn emit(self, paths: &FastPaths, index: &IntrinsicIndex, code: &mut InstructionSink<'_>) {
-        if let Some((group, name)) = self.intrinsic() {
-            let (group, op) = index.find(group, name).expect("the runtime has the intrinsic");
+        if let Some(name) = self.intrinsic() {
+            let op = index.find(name).expect("the runtime has the intrinsic");
             let args: Vec<u32> = (0..self.params().len() as u32).collect();
-            paths.intrinsic_call(code, group, op, &args);
+            paths.intrinsic_call(code, u32::from(op), &args);
             return;
         }
         match self {

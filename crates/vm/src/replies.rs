@@ -14,7 +14,6 @@ use ragwort_types::gc::{Gc, Value};
 use ragwort_types::pair::{Pair, Pairs};
 
 use crate::frame::ARGS;
-use crate::intrinsics::OpFns;
 use crate::machine::Called;
 use crate::outer::{Outer, Step, Then};
 use crate::passed::Passed;
@@ -73,12 +72,10 @@ impl<'gc> Outer<'_, 'gc> {
 
     /// Returns the index of operation `number` of the group that holds the operation at `index`. Fails with [`Fault::Malformed`] if
     /// the group has no such operation: the operation at `index` named it wrongly.
-    fn sibling(&self, index: u16, number: u16) -> Result<u16, Fault> {
-        let running = self.groups.at(index).ok_or(Fault::Malformed)?;
-        if usize::from(number) >= running.table().ops.len() {
-            return Err(Fault::Malformed);
-        }
-        Ok(index - running.op() + number)
+    ///
+    /// No operation has one until host calls replace intrinsic groups.
+    fn sibling(&self, _index: u16, _number: u16) -> Result<u16, Fault> {
+        Err(Fault::Malformed)
     }
 
     /// Goes on after the procedure of a [`Reply::CallThen`] returned. `record` holds two indexes, as [`indexes`] packs them. Runs
@@ -118,8 +115,7 @@ impl<'gc> Outer<'_, 'gc> {
             frame.set(ARGS + 1, self.regs.acc);
             count = 2;
         }
-        let task = self.segments.task;
-        let reply = OpFns::reply(self.intrinsics, index, &mut HostContext { mc, fuel: self.fuel, task: Some(task) }, HostArgs::registers(frame, ARGS, count as u8));
+        let reply = HostReplies::run(index, &mut HostContext { mc, fuel: self.fuel }, HostArgs::registers(frame, ARGS, count as u8));
         let reply = match reply {
             Ok(reply) => reply,
             Err(fault) => {
@@ -196,3 +192,14 @@ impl<'gc> Outer<'_, 'gc> {
     }
 }
 
+/// Runs the reply operations: the host calls that reply with a [`Reply`].
+pub(crate) struct HostReplies;
+
+impl HostReplies {
+    /// Runs the reply operation at `index` on `args`.
+    ///
+    /// Fails with [`Fault::Malformed`], because no operation replies until host calls replace intrinsic groups.
+    pub(crate) fn run<'gc>(_index: u16, _cx: &mut HostContext<'_, 'gc>, _args: HostArgs<'_, 'gc>) -> Result<Reply<'gc>, Fault> {
+        Err(Fault::Malformed)
+    }
+}

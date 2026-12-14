@@ -16,7 +16,7 @@ use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_types::string::Strings;
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_vm::objects::{Module, ModuleFields};
-use ragwort_vm::{CoreIntrinsic, MakeRunner, PrinterDef};
+use ragwort_vm::{Intrinsic, MakeRunner, PrinterDef};
 
 use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
@@ -915,7 +915,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
             (Form::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
             (Form::QuoteSyntax, &[datum]) => Ok(Step::Done(Core::Quote(self.quote(datum)?))),
-            (Form::StructRef, &[instance, kind, index]) => Self::exprs(vec![instance, kind, index], move |this, parts| Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::StructRef), parts, this.position(stx))))),
+            (Form::StructRef, &[instance, kind, index]) => Self::exprs(vec![instance, kind, index], move |this, parts| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::StructRef), parts, this.position(stx))))),
             _ => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
         }
     }
@@ -1013,7 +1013,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let place = match self.resolve(id)? {
             Binding::CompileTime(index) => {
                 let cell = self.compile_time_box(index, id)?;
-                return Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::Unbox), vec![cell], self.position(id))));
+                return Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::Unbox), vec![cell], self.position(id))));
             }
             Binding::Local(var) => Place::Local(var),
             Binding::Slot(slot) => match self.engine.module.constant(slot, self.form) {
@@ -1052,7 +1052,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             Binding::CompileTime(index) => {
                 let cell = self.compile_time_box_to_assign(index, id)?;
-                return Self::expr(value, move |this, value| Ok(Step::Done(Core::Intrinsic(Prim::Core(CoreIntrinsic::SetBox), vec![cell, value], this.position(id)))));
+                return Self::expr(value, move |this, value| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::SetBox), vec![cell, value], this.position(id)))));
             }
             Binding::Import(_) => return Err(self.error(ExpandErrorKind::Immutable, id)),
             Binding::Free => return Err(self.error(ExpandErrorKind::Unbound, id)),

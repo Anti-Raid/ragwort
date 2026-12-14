@@ -25,6 +25,10 @@ pub trait CodeInfo<'gc>: Copy {
     /// Appends the entries of a call that a trace recorded as `code` and `at`: the procedures inlined there, innermost
     /// first, then the procedure of `code`.
     fn locate(self, mc: &Mutation<'gc>, code: Value<'gc>, at: usize, entries: &mut Vec<Entry<'gc>>);
+    /// Returns the Scheme name of the intrinsic numbered `number`, or `None` if the runtime has none.
+    fn intrinsic_name(self, number: u16) -> Option<&'static str>;
+    /// Returns the numbers of arguments that the intrinsic numbered `number` takes, or `None` if the runtime has none.
+    fn intrinsic_arity(self, number: u16) -> Option<ExpectedArity>;
 }
 
 /// Builds and reads error reports and tracebacks for the runtime whose code `C` describes:
@@ -33,6 +37,24 @@ pub trait CodeInfo<'gc>: Copy {
 pub struct Reports<'m, 'gc, C>(pub &'m Mutation<'gc>, pub C);
 
 impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
+    /// Returns the Scheme name of `operation` (e.g. `car`), or `None` for [`Operation::First`].
+    pub fn operation_name(self, operation: Operation) -> Option<&'static str> {
+        match operation {
+            Operation::Intrinsic(number) => self.1.intrinsic_name(number),
+            Operation::Machine(op) => Some(op.name()),
+            Operation::First => None,
+        }
+    }
+
+    /// Returns the numbers of arguments that `operation` takes, if fixed or bounded.
+    pub fn operation_arity(self, operation: Operation) -> Option<ExpectedArity> {
+        match operation {
+            Operation::Intrinsic(number) => self.1.intrinsic_arity(number),
+            Operation::Machine(op) => Some(op.expected_arity()),
+            Operation::First => None,
+        }
+    }
+
         /// Returns the expected positional arity of `procedure`, when it is a closure, keyword procedure, or struct type constructor.
     pub fn procedure_expected_arity(self, procedure: Value<'gc>) -> Option<ExpectedArity> {
         let mc = self.0;
@@ -88,7 +110,7 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
                 let Some(cell) = Pair::of(irritants) else { return (None, irritants) };
                 (self.named(cell.head(mc)).map(Name::Symbol), cell.tail(mc))
             }
-            Some(operation) => (operation.name().map(Name::Operation), irritants),
+            Some(operation) => (self.operation_name(operation).map(Name::Operation), irritants),
             None => (None, irritants),
         }
     }
@@ -221,7 +243,7 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
             Fault::Arity if operation.is_some() => Raised::Arity {
                 operation,
                 procedure: None,
-                expected: operation.and_then(Operation::expected_arity),
+                expected: operation.and_then(|operation| self.operation_arity(operation)),
                 given: Pair::of(operands).and_then(|cell| cell.list_len(mc)).unwrap_or(0) as usize,
             },
             Fault::Arity => {
@@ -253,10 +275,9 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         let mc = self.0;
         let held = mc.not_built();
         mc.set_not_built(Value::NULL);
-        let declared = match operation {
-            Some(Operation::Intrinsic(intrinsic)) => intrinsic.def().builds,
-            _ => None,
-        };
+        // Only an operation that declares `builds` raises it. No intrinsic does; host calls will.
+        let _ = operation;
+        let declared: Option<&crate::structs::BuiltinStruct> = None;
         let (Some(declared), Some(cell)) = (declared, Pair::of(held)) else { return Ok((Value::VOID, irritants)) };
         let returned = cell.head(mc);
         let strings = Strings::new(mc);

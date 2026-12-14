@@ -1,4 +1,4 @@
-//! Optimizes intrinsic calls in cp0: folds calls with constant arguments, applies cp0's rules for core intrinsics, and joins
+//! Optimizes intrinsic calls in cp0: folds calls with constant arguments, applies cp0's rules for intrinsics, and joins
 //! the constant parts of an interpolated string.
 
 use super::*;
@@ -11,19 +11,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if prim == Prim::Request(Request::Receive) && self.passes.contains(Cp0Passes::REWRITE) {
             return self.receive(args);
         }
-        if let Prim::Intrinsic(intrinsic) = prim
-            && (intrinsic.def().rule.is_some() || intrinsic.def().is_pure_foldable())
-        {
-            // Hoist leading `Seq`/`Let` wrappers from the first argument, matching core intrinsics below.
-            let mut wraps = Vec::new();
-            if let Some(first) = args.first_mut() {
-                *first = self.peel(*first, &mut wraps);
-            }
-            let made = self.intrinsic_call(intrinsic, args);
-            let made = self.single(made);
-            return self.rewrap(wraps, made);
-        }
-        let Prim::Core(intrinsic) = prim else {
+        let Prim::Intrinsic(intrinsic) = prim else {
             return self.plain_intrinsic(prim, args);
         };
         // Hoists leading `Seq` effects and `Let` bindings out of the first argument (which evaluates first):
@@ -36,7 +24,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         let made = self.rules(prim, intrinsic, args);
         // `values` gives as many values as it has arguments. Every other intrinsic here gives one.
-        let made = if intrinsic == CoreIntrinsic::Values {
+        let made = if intrinsic == Intrinsic::Values {
             made
         } else {
             self.single(made)
@@ -64,7 +52,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return expr;
         }
         if let Node::Intrinsic(prim, _) = self.out[expr]
-            && prim != Prim::Core(CoreIntrinsic::Values)
+            && prim != Prim::Intrinsic(Intrinsic::Values)
             && !prim.calls()
         {
             return expr;
@@ -73,11 +61,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         while let Some(end) = ends.pop() {
             match self.out[end] {
                 Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::Set(..) => {}
-                Node::Intrinsic(Prim::Core(CoreIntrinsic::Values), values) if self.out[values].len() == 1 => {}
-                Node::Intrinsic(prim, _) if prim != Prim::Core(CoreIntrinsic::Values) && !prim.calls() => {}
+                Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), values) if self.out[values].len() == 1 => {}
+                Node::Intrinsic(prim, _) if prim != Prim::Intrinsic(Intrinsic::Values) && !prim.calls() => {}
                 Node::Seq(_, inner) | Node::Let(_, inner) => ends.push(inner),
                 Node::If(_, consequent, other) => ends.extend([consequent, other]),
-                _ => return self.make(Prim::Core(CoreIntrinsic::Values), vec![expr]),
+                _ => return self.make(Prim::Intrinsic(Intrinsic::Values), vec![expr]),
             }
         }
         expr
@@ -113,7 +101,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         {
             return Some(only);
         }
-        Some(self.make(Prim::Core(CoreIntrinsic::StringInterpolate), kept))
+        Some(self.make(Prim::Intrinsic(Intrinsic::StringInterpolate), kept))
     }
 
     /// Folds `run` into a single constant string and appends to `kept`, returning `true` if folded (a lone string stays unchanged).
@@ -131,7 +119,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         // A part whose text is too long to make within the fuel is left for run time.
         let mut fold = Fold::begin(self.mc);
-        let ran = CoreIntrinsic::StringInterpolate.run(self.mc, &values, &mut fold.fuel);
+        let ran = Intrinsic::StringInterpolate.run(self.mc, &values, &mut fold.fuel);
         fold.end(self.mc);
         match ran {
             Ok(joined) => {
@@ -176,18 +164,18 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.quote(boolean)
     }
 
-    pub(super) fn rules(&mut self, prim: Prim, intrinsic: CoreIntrinsic, mut args: Vec<Id<'d>>) -> Id<'d> {
+    pub(super) fn rules(&mut self, prim: Prim, intrinsic: Intrinsic, mut args: Vec<Id<'d>>) -> Id<'d> {
         // Joins the constant parts of an interpolated string at compile time.
         let (rewrites, facts) = (self.passes.contains(Cp0Passes::REWRITE), self.passes.contains(Cp0Passes::FACTS));
-        if intrinsic == CoreIntrinsic::StringInterpolate
+        if intrinsic == Intrinsic::StringInterpolate
             && self.passes.contains(Cp0Passes::FOLD)
             && let Some(joined) = self.interpolated(&args)
         {
             return joined;
         }
 
-        // Rule 1: the intrinsic's own rule (see `ragwort_vm_core::simplify`), or folding a call with constant arguments.
-        args = match self.simplified(ragwort_vm_core::simplify::Callee::Core(intrinsic), args) {
+        // Rule 1: the intrinsic's own rule (see `ragwort_intrinsics::simplify`), or folding a call with constant arguments.
+        args = match self.simplified(intrinsic, args) {
             Ok(made) => return made,
             Err(args) => args,
         };
@@ -200,11 +188,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             && let Some(&[head, tail]) = self.known_pairs.get(&var)
         {
             let parts = [self.out.add(head), self.out.add(tail)];
-            args[0] = self.make(Prim::Core(CoreIntrinsic::Cons), parts.to_vec());
+            args[0] = self.make(Prim::Intrinsic(Intrinsic::Cons), parts.to_vec());
         }
 
         // Rule 4: Simplifies `not` on statically truthy expressions or known truthy variables: `(not <truthy>) -> (seq <truthy> #f)`.
-        if intrinsic == CoreIntrinsic::Not && args.len() == 1 {
+        if intrinsic == Intrinsic::Not && args.len() == 1 {
             if facts
                 && let Node::Ref(var) = self.out[args[0]]
                 && self.truthy_vars.contains(&var)
@@ -241,7 +229,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     return self.seq(args[0], res);
                 }
                 // A lambda makes a closure: a procedure, and nothing narrower such as a continuation.
-                Node::Lambda(_) => return self.truth(CoreIntrinsic::IsProcedure.implies(intrinsic)),
+                Node::Lambda(_) => return self.truth(Intrinsic::IsProcedure.implies(intrinsic)),
                 _ => {
                     if let Some((_, made)) = self.out.made_struct(self.mc, args[0])
                         && let Some(passes) = test.decides(Kind::Struct)
@@ -256,7 +244,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         // Rule 6: `(eq? x x)` is true for a variable that nothing assigns. The rule of `eq?` turns a comparison with `'()`, `#nil`
         // or `#none` into a type test.
         if rewrites
-            && matches!(intrinsic, CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal)
+            && matches!(intrinsic, Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal)
             && args.len() == 2
             && let (Node::Ref(left), Node::Ref(right)) = (self.out[args[0]], self.out[args[1]])
             && left == right
@@ -275,7 +263,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return made;
         }
         if facts
-            && matches!(intrinsic, CoreIntrinsic::StructRef | CoreIntrinsic::StructSet)
+            && matches!(intrinsic, Intrinsic::StructRef | Intrinsic::StructSet)
             && let Some(subject) = self.subject(args[0])
             && let Some(kind) = self.struct_type(args[1])
         {
@@ -283,13 +271,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         // Rule 8: Lower constant-key table literals to `(make-shaped-table shape val ...)` (see `ragwort_types::table::Shape`).
         if rewrites
-            && intrinsic == CoreIntrinsic::MakeTableOf
+            && intrinsic == Intrinsic::MakeTableOf
             && let Some(shape) = self.shape_of(&args)
         {
             let shape = self.quote(shape);
             let mut shaped = vec![shape];
             shaped.extend(args.iter().skip(1).step_by(2));
-            return self.make(Prim::Core(CoreIntrinsic::MakeShapedTable), shaped);
+            return self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), shaped);
         }
         self.make(prim, args)
     }

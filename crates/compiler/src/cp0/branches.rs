@@ -10,19 +10,19 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// (let ((t (type-of x))) (if (eq? t 'pair) ...))            =>   (if (pair? x) ...)
     /// (let ((t (type-of x))) (if (member t '(pair null)) ...))  =>   (if (kind-in? x <pair and null>) ...)
     /// ```
-    pub(super) fn kind_named(&mut self, intrinsic: CoreIntrinsic, args: Span<'d, Id<'d>>) -> Option<Id<'d>> {
+    pub(super) fn kind_named(&mut self, intrinsic: Intrinsic, args: Span<'d, Id<'d>>) -> Option<Id<'d>> {
         let mc = self.mc;
         let &[first, second] = &self.out[args] else { return None };
         let (name, constant, listed) = match (intrinsic, self.out[first], self.out[second]) {
-            (CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal, _, Node::Quote(constant)) => (first, constant, false),
-            (CoreIntrinsic::Eq | CoreIntrinsic::Eqv | CoreIntrinsic::Equal, Node::Quote(constant), _) => (second, constant, false),
-            (CoreIntrinsic::Memq | CoreIntrinsic::Memv | CoreIntrinsic::Member, _, Node::Quote(list)) => (first, list, true),
+            (Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal, _, Node::Quote(constant)) => (first, constant, false),
+            (Intrinsic::Eq | Intrinsic::Eqv | Intrinsic::Equal, Node::Quote(constant), _) => (second, constant, false),
+            (Intrinsic::Memq | Intrinsic::Memv | Intrinsic::Member, _, Node::Quote(list)) => (first, list, true),
             _ => return None,
         };
         // The name is a variable bound to `(type-of x)`, or that call itself with a variable.
         let subject = match self.out[name] {
             Node::Ref(var) => *self.known_kinds.get(&var)?,
-            Node::Intrinsic(Prim::Core(CoreIntrinsic::TypeOf), named) => match self.out[named] {
+            Node::Intrinsic(Prim::Intrinsic(Intrinsic::TypeOf), named) => match self.out[named] {
                 [named] => match self.out[named] {
                     Node::Ref(subject) if !self.assigned.contains(&subject) => subject,
                     _ => return None,
@@ -45,11 +45,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return Some(self.truth(false));
         }
         let reference = self.out.add(Node::Ref(subject));
-        match kinds.predicate() {
-            Some(predicate) => Some(self.opt_intrinsic(Prim::Core(predicate), vec![reference])),
+        match Intrinsic::predicate_for(kinds) {
+            Some(predicate) => Some(self.opt_intrinsic(Prim::Intrinsic(predicate), vec![reference])),
             None => {
                 let set = self.quote(Value::fixnum(kinds.bits())?);
-                Some(self.make(Prim::Core(CoreIntrinsic::IsKindIn), vec![reference, set]))
+                Some(self.make(Prim::Intrinsic(Intrinsic::IsKindIn), vec![reference, set]))
             }
         }
     }
@@ -77,13 +77,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
                 _ => (at, None),
             };
-            let Node::Intrinsic(Prim::Core(intrinsic), args) = self.out[single] else { return None };
+            let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = self.out[single] else { return None };
             let (value, tested) = match (intrinsic, &self.out[args]) {
-                (CoreIntrinsic::IsKindIn, &[value, set]) => {
+                (Intrinsic::IsKindIn, &[value, set]) => {
                     let Node::Quote(set) = self.out[set] else { return None };
                     (value, Kinds::from_bits(set.as_fixnum()?)?)
                 }
-                (predicate, &[value]) => (value, Kinds::tested_by(predicate)?),
+                (predicate, &[value]) => (value, predicate.tested_by()?),
                 _ => return None,
             };
             let Node::Ref(var) = self.out[value] else { return None };
@@ -98,11 +98,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
         }
         let reference = self.out.add(Node::Ref(subject?));
-        match kinds.predicate() {
-            Some(predicate) => Some(self.opt_intrinsic(Prim::Core(predicate), vec![reference])),
+        match Intrinsic::predicate_for(kinds) {
+            Some(predicate) => Some(self.opt_intrinsic(Prim::Intrinsic(predicate), vec![reference])),
             None => {
                 let set = self.quote(Value::fixnum(kinds.bits())?);
-                Some(self.make(Prim::Core(CoreIntrinsic::IsKindIn), vec![reference, set]))
+                Some(self.make(Prim::Intrinsic(Intrinsic::IsKindIn), vec![reference, set]))
             }
         }
     }
@@ -131,7 +131,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         loop {
             let node = self.out[test];
             // Rewrite `(eq? (type-of x) 'kind)` and `(member (type-of x) '(...))` in test position to direct kind checks.
-            if let Node::Intrinsic(Prim::Core(intrinsic), args) = node
+            if let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = node
                 && let Some(kind_test) = self.kind_named(intrinsic, args)
             {
                 test = kind_test;
@@ -161,7 +161,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 // Statically known non-false expression: sequences the test for side effects and selects the `then` branch.
                 _ if self.out.is_always_truthy(test) => then.extend([Task::Arm(consequent), Task::Then(test)]),
                 // Inverts branches for logical negation: `(if (not x) then other) -> (if x other then)`.
-                Node::Intrinsic(Prim::Core(CoreIntrinsic::Not), args) if self.out[args].len() == 1 => {
+                Node::Intrinsic(Prim::Intrinsic(Intrinsic::Not), args) if self.out[args].len() == 1 => {
                     test = self.out[args][0];
                     std::mem::swap(&mut consequent, &mut other);
                     continue;
@@ -225,14 +225,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     then.extend([Task::ArmOf(consequent, subject, kind, true), Task::DerivedElse { truthy, subject, kind, other, test }]);
                 }
                 // Records dominating type-predicate outcomes: in `then`, `(pred, v)` holds true; in `other`, it holds false.
-                Node::Intrinsic(Prim::Core(pred), args)
+                Node::Intrinsic(Prim::Intrinsic(pred), args)
                     if self.out[args].len() == 1
                         && pred.is_type_predicate()
                         && matches!(self.out[self.out[args][0]], Node::Ref(var) if !self.assigned.contains(&var)) =>
                 {
                     let Node::Ref(var) = self.out[self.out[args][0]] else { unreachable!() };
                     let prev_fact = self.pred_facts.insert((pred, var), true);
-                    let newly = !matches!(pred, CoreIntrinsic::IsBoolean | CoreIntrinsic::IsNil | CoreIntrinsic::IsNone) && self.truthy_vars.insert(var);
+                    let newly = !matches!(pred, Intrinsic::IsBoolean | Intrinsic::IsNil | Intrinsic::IsNone) && self.truthy_vars.insert(var);
                     let prev_subst = match pred.sole_value() {
                         Some(value) => self.subst.insert(var, Subst::Quote(value)),
                         None => None,
@@ -247,26 +247,26 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     /// Checks whether expression `expr` satisfies type predicate `pred`, based on currently known type facts.
-    pub(super) fn of_kind(&self, pred: CoreIntrinsic, expr: Id<'d>) -> Option<bool> {
+    pub(super) fn of_kind(&self, pred: Intrinsic, expr: Id<'d>) -> Option<bool> {
         // A struct instance satisfies `struct?` and disproves all other disjoint primitive type predicates.
         if let Some(subject) = self.subject(expr)
             && self.known(subject).is_some_and(|known| !known.is.is_empty())
         {
-            return Some(pred == CoreIntrinsic::IsStruct);
+            return Some(pred == Intrinsic::IsStruct);
         }
         let Node::Ref(var) = self.out[expr] else { return None };
         if let Some(&known) = self.pred_facts.get(&(pred, var)) {
             return Some(known);
         }
         if self.known_structs.contains_key(&var) {
-            return Some(pred == CoreIntrinsic::IsStruct);
+            return Some(pred == Intrinsic::IsStruct);
         }
         // Deduces predicate outcome from known predicate facts using implications:
         // if `P` implies `Q` and `P` holds, `Q` is true; if `Q` implies `P` and `P` is false, `Q` is false; if `P` and `Q` are disjoint and `P` holds, `Q` is false.
         if self.pred_facts.iter().any(|(&(other, fact_var), &val)| fact_var == var && val && other.implies(pred)) {
             return Some(true);
         }
-        if self.pred_facts.iter().any(|(&(other, fact_var), &val)| fact_var == var && !val && pred.implies(other)) || self.pred_facts.iter().any(|(&(other, fact_var), &val)| fact_var == var && val && pred.is_disjoint_predicate(other)) {
+        if self.pred_facts.iter().any(|(&(other, fact_var), &val)| fact_var == var && !val && pred.implies(other)) || self.pred_facts.iter().any(|(&(other, fact_var), &val)| fact_var == var && val && pred.is_disjoint(other)) {
             return Some(false);
         }
         None
@@ -279,7 +279,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Node::Ref(var) if self.truthy_vars.contains(&var) => Some(true),
             Node::Ref(var) if self.falsy_vars.contains(&var) => Some(false),
             Node::Intrinsic(..) if let Some((subject, kind)) = self.struct_test(test) => self.derives(subject, kind),
-            Node::Intrinsic(Prim::Core(pred), args) if pred.is_type_predicate() && let [tested] = self.out[args] => self.of_kind(pred, tested),
+            Node::Intrinsic(Prim::Intrinsic(pred), args) if pred.is_type_predicate() && let [tested] = self.out[args] => self.of_kind(pred, tested),
             _ => None,
         }
     }

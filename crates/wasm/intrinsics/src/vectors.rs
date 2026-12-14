@@ -10,11 +10,11 @@ use ragwort_vm_core::HostContext;
 use crate::op::Fuel;
 use crate::Fault;
 
-use ragwort_vm_core::kind::{Kind, Kinds};
 
-use super::{Operands, Argument, Bounds, facts};
+use super::{Operands, Argument, Bounds};
+use crate::Intrinsic;
 
-impl VectorsGroup {
+impl VectorsArea {
     /// Implements `(vector-ref vector k)` for a `vector` that is not a vector in the arena. Returns element `k` of an external vector. The first read of an element fetches it from the host.
     #[inline(never)]
     pub(super) fn external_ref<'gc>(mc: &Mutation<'gc>, vector: Value<'gc>, k: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
@@ -61,70 +61,26 @@ impl VectorsGroup {
     }
 }
 
-/// The operations of the group `vectors`.
-#[derive(ragwort_vm_core::Group)]
-#[group(name = "vectors", number = 5, calls = VectorsGroup::dispatch)]
-pub enum VectorsGroup {
-    /// `(make-bytevector k [byte])`: allocates a mutable bytevector of length `k` initialized with
-    /// `byte` (defaulting to 0).
-    #[op("make-bytevector", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY)] MakeBytevector,
-    /// `(bytevector-length bv)`: returns the length in bytes of bytevector `bv`.
-    #[op("bytevector-length", 1, FOLD | TRUTHY)] BytevectorLength,
-    /// `(bytevector-copy bv [start [end]])`: returns a new mutable bytevector with the bytes of `bv` in range `[start, end)`.
-    /// It is the way to get bytes that can be written from a read-only bytevector, such as the result of `string->utf8` or 
-    /// an immutable external bytevector.
-    #[op("bytevector-copy", ragwort_vm_core::frame::Shape::between(1, 3), TRUTHY)] BytevectorCopy,
-    /// `(bytevector-mutable? bv)`: returns `#t` if the bytes of bytevector `bv` can be written, and `#f` if `bv` is read-only:
-    /// a literal, the result of `string->utf8`, or bytes that the host handed over as read-only.
-    #[op("bytevector-mutable?", 1, FOLD)] IsBytevectorMutable,
-    /// `(bytevector-int-ref bv k big kind)`: decodes an integer starting at byte offset `k` in
-    /// bytevector `bv`; `big` specifies endianness (`#t` for big-endian, `#f` for little-endian), and
-    /// `kind` indicates byte width (1 to 8), with negative values indicating signed integers and
-    /// positive values indicating unsigned.
-    #[op("bytevector-int-ref", 4, FOLD | TRUTHY | CHANGES)] BytevectorRef,
-    /// `(bytevector-int-set! bv k n big kind)`: encodes exact integer `n` into mutable bytevector
-    /// `bv` at byte offset `k` using the endianness `big` and byte-width/signedness format `kind`,
-    /// returning `#<void>`.
-    #[op("bytevector-int-set!", 5, TRUTHY)] BytevectorSet,
-    /// `(make-vector k [fill])`: allocates a mutable vector of length `k` with each element
-    /// initialized to `fill` (defaulting to `0`).
-    #[op("make-vector", ragwort_vm_core::frame::Shape::between(1, 2), TRUTHY)] MakeVector,
-    /// `(vector x ...)`: allocates and returns a mutable vector containing the argument elements `x ...`.
-    #[op("vector", -1, DISCARD | TRUTHY)] MakeVectorOf,
-    /// `(vector-length v)`: returns the number of elements in vector `v`.
-    #[op("vector-length", 1, FOLD | TRUTHY)] VectorLength,
-    /// `(vector-set! v k x)`: mutates index `k` of vector `v` to hold `x`, returning `#<void>`.
-    #[op("vector-set!", 3, TRUTHY)] VectorSet,
-    /// `(vector->list v)`: constructs and returns a newly allocated list containing the elements
-    /// of vector `v`.
-    #[op("vector->list", 1, TRUTHY)] VectorToList,
-    /// `(list->vector xs)`: allocates and returns a mutable vector populated with the elements of
-    /// proper list `xs`.
-    #[op("list->vector", 1, TRUTHY)] ListToVector,
-    /// `(bytevector? x)`: returns `#t` if `x` is a bytevector, and `#f` otherwise.
-    #[op("bytevector?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Bytevector))] IsBytevector,
-    /// `(vector? x)`: returns `#t` if `x` is a vector, and `#f` otherwise.
-    #[op("vector?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Vector))] IsVector,
-    /// `(vector-ref v k)`: returns the element at zero-based index `k` in vector `v`.
-    #[op("vector-ref", 2, FOLD | CHANGES, needs_first = Kinds::of(Kind::Vector).or(Kinds::of(Kind::External)))] VectorRef,
-}
+/// Runs the operations of the area `vectors`.
+pub(crate) struct VectorsArea;
 
-impl VectorsGroup {
+impl VectorsArea {
     /// Runs this operation.
     #[inline(always)]
-    fn dispatch<'gc>(self, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        match self {
-            VectorsGroup::BytevectorCopy | VectorsGroup::BytevectorLength | VectorsGroup::BytevectorRef | VectorsGroup::BytevectorSet | VectorsGroup::IsBytevectorMutable | VectorsGroup::MakeBytevector => self.run_bytevector(cx.mc, operands, &mut *cx.fuel),
-            VectorsGroup::ListToVector | VectorsGroup::MakeVector | VectorsGroup::MakeVectorOf | VectorsGroup::VectorToList => self.run_vector(cx.mc, operands, &mut *cx.fuel),
-            VectorsGroup::VectorLength | VectorsGroup::VectorSet | VectorsGroup::IsBytevector | VectorsGroup::IsVector | VectorsGroup::VectorRef => self.run_root(cx.mc, operands, &mut *cx.fuel),
+    pub(crate) fn dispatch<'gc>(op: Intrinsic, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        match op {
+            Intrinsic::BytevectorCopy | Intrinsic::BytevectorLength | Intrinsic::BytevectorRef | Intrinsic::BytevectorSet | Intrinsic::IsBytevectorMutable | Intrinsic::MakeBytevector => Self::run_bytevector(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::ListToVector | Intrinsic::MakeVector | Intrinsic::MakeVectorOf | Intrinsic::VectorToList => Self::run_vector(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::VectorLength | Intrinsic::VectorSet | Intrinsic::IsBytevector | Intrinsic::IsVector | Intrinsic::VectorRef => Self::run_root(op, cx.mc, operands, &mut *cx.fuel),
+            _ => Err(Fault::Malformed),
         }
     }
 
     /// Evaluates an intrinsic that makes or converts a vector on `operands`.
     #[inline(always)]
-    fn run_vector<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        Ok(match self {
-            VectorsGroup::MakeVector => {
+    fn run_vector<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match op {
+            Intrinsic::MakeVector => {
                 let fill = match operands.count() {
                     1 => Value::small_fixnum(0),
                     2 => operands.get(1),
@@ -135,14 +91,14 @@ impl VectorsGroup {
                 fuel.spend_work(mc, len as u64)?;
                 fuel.made(mc, Vectors::new(mc).make(len, fill)?.value(mc))
             }
-            VectorsGroup::MakeVectorOf => {
+            Intrinsic::MakeVectorOf => {
                 Fault::check_room(mc, ragwort_types::vector::Vectors::room(operands.count()))?;
                 let vector = Vectors::new(mc).make(operands.count(), Value::VOID)?;
                 let items = vector.items(mc);
                 (0..operands.count()).for_each(|i| items.set(mc, i, operands.get(i)));
                 fuel.made(mc, vector.value(mc))
             }
-            VectorsGroup::VectorToList => {
+            Intrinsic::VectorToList => {
                 let vector = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let len = vector.len(mc);
                 Fault::check_room(mc, ragwort_types::pair::Pairs::room(len))?;
@@ -154,7 +110,7 @@ impl VectorsGroup {
                 }
                 fuel.made(mc, list)
             }
-            VectorsGroup::ListToVector => {
+            Intrinsic::ListToVector => {
                 let pairs = Pairs::new(mc);
                 let len = pairs.list_len(operands.get(0)).ok_or(Fault::WrongType)?;
                 Fault::check_room(mc, ragwort_types::vector::Vectors::room(usize::try_from(len).unwrap_or(usize::MAX)))?;
@@ -170,19 +126,19 @@ impl VectorsGroup {
 
     /// Evaluates a bytevector intrinsic on `operands`.
     #[inline(always)]
-    fn run_bytevector<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        Ok(match self {
-            VectorsGroup::MakeBytevector => {
+    fn run_bytevector<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match op {
+            Intrinsic::MakeBytevector => {
                 let fill = match operands.count() {
                     1 => 0,
-                    2 => VectorsGroup::byte(mc, operands.get(1))?,
+                    2 => VectorsArea::byte(mc, operands.get(1))?,
                     _ => return Err(Fault::Arity),
                 };
                 let len = operands.get(0).as_index()?;
                 Fault::check_room(mc, ragwort_types::bytevector::Bytevectors::room(len))?;
                 fuel.made(mc, Bytevectors::new(mc).make(len, fill)?.value(mc))
             }
-            VectorsGroup::BytevectorCopy => {
+            Intrinsic::BytevectorCopy => {
                 if !(1..=3).contains(&operands.count()) {
                     return Err(Fault::Arity);
                 }
@@ -192,14 +148,14 @@ impl VectorsGroup {
                 fuel.spend_work(mc, (end - start) as u64)?;
                 fuel.made(mc, Bytevectors::new(mc).from_slice(&bytes.bytes(mc, start, end))?.value(mc))
             }
-            VectorsGroup::IsBytevectorMutable => Value::boolean(AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?.is_mutable()),
-            VectorsGroup::BytevectorLength => {
+            Intrinsic::IsBytevectorMutable => Value::boolean(AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?.is_mutable()),
+            Intrinsic::BytevectorLength => {
                 let len = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?.len(mc);
                 Value::fixnum(len as i64).expect("lengths are fixnums")
             }
-            VectorsGroup::BytevectorRef => {
+            Intrinsic::BytevectorRef => {
                 let bytes = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?;
-                let (big, (size, signed)) = (VectorsGroup::big_endian(operands.get(2))?, VectorsGroup::int_kind(operands.get(3))?);
+                let (big, (size, signed)) = (VectorsArea::big_endian(operands.get(2))?, VectorsArea::int_kind(operands.get(3))?);
                 let number = bytes.get_uint(mc, operands.get(1).as_index()?, size).ok_or(Fault::OutOfRange)?;
                 let unused = 64 - size as u32 * 8;
                 let number = if big {
@@ -221,11 +177,11 @@ impl VectorsGroup {
                     }
                 }
             }
-            VectorsGroup::BytevectorSet => {
+            Intrinsic::BytevectorSet => {
                 let bytes = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let nums = Nums::new(mc);
                 let integer = nums.integer(operands.get(2)).ok_or(Fault::WrongType)?;
-                let (big, (size, signed)) = (VectorsGroup::big_endian(operands.get(3))?, VectorsGroup::int_kind(operands.get(4))?);
+                let (big, (size, signed)) = (VectorsArea::big_endian(operands.get(3))?, VectorsArea::int_kind(operands.get(4))?);
                 let unused = 64 - size as u32 * 8;
                 let number = if signed {
                     Ints(&nums).to_i64(integer).filter(|&number| (number << unused) >> unused == number).map(|number| number as u64)
@@ -250,20 +206,20 @@ impl VectorsGroup {
 
     /// Runs the operations of the group that have no function of their own.
     #[inline(always)]
-    fn run_root<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        Ok(match self {
-            VectorsGroup::IsBytevector => Value::boolean(AnyBytevector::of(operands.get(0)).is_some()),
-            VectorsGroup::IsVector => Value::boolean(EveryVector::of(operands.get(0)).is_some()),
+    fn run_root<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match op {
+            Intrinsic::IsBytevector => Value::boolean(AnyBytevector::of(operands.get(0)).is_some()),
+            Intrinsic::IsVector => Value::boolean(EveryVector::of(operands.get(0)).is_some()),
             // A vector in the arena is read and written inline. An external vector, whose elements are owned by the host, is handled by an out-of-line function.
-            VectorsGroup::VectorRef => match AnyVector::of(operands.get(0)) {
+            Intrinsic::VectorRef => match AnyVector::of(operands.get(0)) {
                 Some(vector) => vector.get(mc, operands.get(1).as_index()?).ok_or(Fault::OutOfRange)?,
-                None => VectorsGroup::external_ref(mc, operands.get(0), operands.get(1), fuel)?,
+                None => VectorsArea::external_ref(mc, operands.get(0), operands.get(1), fuel)?,
             },
-            VectorsGroup::VectorLength => {
+            Intrinsic::VectorLength => {
                 let len = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?.len(mc);
                 Value::fixnum(len as i64).expect("lengths are fixnums")
             }
-            VectorsGroup::VectorSet => match AnyVector::of(operands.get(0)) {
+            Intrinsic::VectorSet => match AnyVector::of(operands.get(0)) {
                 Some(AnyVector::Mutable(vector)) => {
                     let (items, position) = (vector.items(mc), operands.get(1).as_index()?);
                     if position >= items.len() {
@@ -273,7 +229,7 @@ impl VectorsGroup {
                     Value::VOID
                 }
                 Some(AnyVector::Immutable(_)) => return Err(Fault::Immutable),
-                None => VectorsGroup::external_set(mc, operands.get(0), operands.get(1), operands.get(2), fuel)?,
+                None => VectorsArea::external_set(mc, operands.get(0), operands.get(1), operands.get(2), fuel)?,
             },
             _ => return Err(Fault::Malformed),
         })

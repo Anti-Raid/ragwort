@@ -104,9 +104,7 @@ pub enum ExpandErrorKind {
     UnknownIntrinsic,
     /// An `rg/req` or `rg/req/apply` names something that is not a request.
     UnknownRequest,
-    /// An `rg/intr` names an operation of an intrinsic group that the machine running the code does not have.
-    MissingGroup { group: &'static str },
-    /// An `rg/intr` has a number of arguments that the core intrinsic or intrinsic operation does not accept.
+    /// An `rg/intr` has a number of arguments that the primitive does not accept.
     Arity { expected: ragwort_vm_core::ExpectedArity, got: u32 },
     /// A `break` or `continue` names a loop that is not around it.
     Label,
@@ -179,7 +177,6 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::NotAForm => "list does not start with a form name",
             ExpandErrorKind::UnknownIntrinsic => "unknown intrinsic",
             ExpandErrorKind::UnknownRequest => "unknown request",
-            ExpandErrorKind::MissingGroup { group } => return write!(formatter, "intrinsic group {group} is not in the machine"),
             ExpandErrorKind::Arity { .. } => unreachable!(),
             ExpandErrorKind::Label => "break or continue outside enclosing loop",
             ExpandErrorKind::LabelInLambda => "break or continue inside a lambda within its loop",

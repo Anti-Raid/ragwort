@@ -5,8 +5,8 @@
 //! - **Structure.** Every jump lands inside the code, and no path runs past the last instruction. Each entry of a switch is a jump.
 //!   Every register is inside the frame window. Guard ranges and clauses lie inside the code.
 //! - **Operands.** Every index names a constant, upvalue, hint, owner token, or spill slot that exists. A closure is made from code.
-//!   A request, or a core intrinsic of fixed arity, gets a number of arguments that it takes. Other operations raise an arity error
-//!   for a wrong count, so it is not checked. A value operation is never called as a reply operation, or the other way round.
+//!   A request, an intrinsic or a machine operation gets a number of arguments that it takes. An apply form raises an arity error
+//!   for a wrong count, so it is not checked.
 //! - **Calls.** A call that returns to the frame starts its callee's frame past the return link, and no instruction writes the link.
 //! - **Registers.** Every register an instruction reads was set on every path to it. A call unsets the registers from its base. An
 //!   instruction that reads the accumulator follows one that set it, and returned values are taken once. Values that a call
@@ -33,7 +33,7 @@ use ragwort_types::constant::Constants;
 use ragwort_vm_core::frame::{ARGS, CLOSURE, Linkage, MAX_PARAMS, Shape};
 use ragwort_vm_core::gc::{Gc, Mutation};
 use ragwort_vm_core::objects::{Bytecode, BytecodeFields, GuardTableFields, HintsFields};
-use ragwort_vm_core::{Capture, CoreIntrinsic, GuardRange, Groups, Op};
+use ragwort_vm_core::{Capture, GuardRange, MachineOp, Op};
 
 use crate::effect::{Effect, Flow, Registers, one, span};
 use crate::operands::Tables;
@@ -84,12 +84,10 @@ pub enum Problem {
     NoSpill(u8),
     NoSpillSlot(u32),
     NoIntrinsic(u16),
-    /// A reply operation is called as a value operation.
-    ReplyAsValue(u16),
-    /// A value operation is called as a reply operation.
-    ValueAsReply(u16),
-    /// A core intrinsic of fixed arity gets another number of arguments.
-    CoreCount(CoreIntrinsic),
+    /// An intrinsic gets a number of arguments that it does not take.
+    IntrinsicCount(u16),
+    /// A machine operation gets a number of arguments that it does not take.
+    MachineCount(MachineOp),
     /// A request gets this number of arguments, which it does not take.
     RequestCount(u8),
     /// A call that returns to the frame starts its callee's frame at or below the return link.
@@ -129,9 +127,8 @@ impl Problem {
             Problem::NoSpill(_) => "spill register read where a path leaves no spill buffer in it",
             Problem::NoSpillSlot(_) => "spill slot does not exist",
             Problem::NoIntrinsic(_) => "intrinsic operation does not exist",
-            Problem::ReplyAsValue(_) => "reply operation called as a value operation",
-            Problem::ValueAsReply(_) => "value operation called as a reply operation",
-            Problem::CoreCount(_) => "core intrinsic gets a wrong number of arguments",
+            Problem::IntrinsicCount(_) => "intrinsic gets a wrong number of arguments",
+            Problem::MachineCount(_) => "machine operation gets a wrong number of arguments",
             Problem::RequestCount(_) => "request gets a wrong number of arguments",
             Problem::CallAtLink(_) => "call frame starts at or below the return link",
             Problem::WritesLink(_) => "instruction writes the return link",
@@ -148,7 +145,7 @@ impl Problem {
             Problem::OutsideWindow(register) | Problem::NoSpill(register) | Problem::CallAtLink(register) | Problem::WritesLink(register) | Problem::Unset(register) => Some(u32::from(register)),
             Problem::RequestCount(args) => Some(u32::from(args)),
             Problem::NoConstant(index) | Problem::NotCode(index) | Problem::NotTable(index) | Problem::NoUpvalue(index) | Problem::NoSpillSlot(index) => Some(index),
-            Problem::NoHint(index) | Problem::NoOwner(index) | Problem::NoIntrinsic(index) | Problem::ReplyAsValue(index) | Problem::ValueAsReply(index) => {
+            Problem::NoHint(index) | Problem::NoOwner(index) | Problem::NoIntrinsic(index) | Problem::IntrinsicCount(index) => {
                 Some(u32::from(index))
             }
             _ => None,
@@ -168,11 +165,10 @@ impl fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-/// Checks the bytecode of `code`. `groups` are the intrinsic groups of the machine that runs it. Without them, intrinsic
-/// operations are not checked.
+/// Checks the bytecode of `code`.
 ///
 /// Call it after the code's constant table is set.
-pub fn verify<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, groups: Option<Groups>) -> Result<(), Rejected> {
+pub fn verify<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>) -> Result<(), Rejected> {
     let ops = code.ops(mc).ok_or(Rejected { pc: 0, problem: Problem::NoCode })?;
     let link = Linkage(mc).link_slot_of_code(code).map_err(|_| Rejected { pc: 0, problem: Problem::BadClauses })?;
     let constants = Constants::of(code.constants(mc)).ok_or(Rejected { pc: 0, problem: Problem::NoConstants })?;
@@ -188,7 +184,6 @@ pub fn verify<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, groups: Option<G
         hints: code.hints(mc).map_or(0, |hints| hints.items(mc).len()),
         link,
         spills,
-        groups,
     };
     let mut effects = Vec::with_capacity(ops.len());
     for (pc, &op) in ops.iter().enumerate() {
@@ -231,9 +226,9 @@ pub fn verify<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, groups: Option<G
 }
 
 /// Checks the bytecode of each of `codes`, as [`verify`] does.
-pub fn verify_all<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, Bytecode>], groups: Option<Groups>) -> Result<(), Rejected> {
+pub fn verify_all<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, Bytecode>]) -> Result<(), Rejected> {
     for &code in codes {
-        verify(mc, code, groups)?;
+        verify(mc, code)?;
     }
     Ok(())
 }

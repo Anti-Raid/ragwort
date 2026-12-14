@@ -8,7 +8,7 @@
 //! can pass arguments to basic blocks; conditional branches target blocks without parameters.
 //!
 //! A block terminator that performs an operation capable of capturing the current continuation or modifying
-//! continuation marks (such as a function call, VM request, or reply intrinsic) remains a tail call when in tail
+//! continuation marks (such as a function call or VM request) remains a tail call when in tail
 //! position. In contrast, intrinsics and memory reads cannot capture continuations; in tail position, they
 //! are lowered into an instruction followed by an explicit [`End::Return`].
 //!
@@ -32,7 +32,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::ir::l4::{Bind, Fun, Id, JoinCode, L4, Match, Node, Span};
 use crate::ir::{UpvalSource, VarRef};
 use crate::{CompileError, Prim, SlotOp, Var};
-use ragwort_vm_core::CoreIntrinsic;
+use ragwort_intrinsics::Intrinsic;
 
 mod flow;
 mod lower;
@@ -179,7 +179,7 @@ pub(crate) enum End<'a, 'gc> {
     /// Returns every value of the call that produced the value: the call is the block's last instruction. See [`Ctx::Returned`](lower::Ctx::Returned).
     ReturnAll(Val),
     TailCall { f: Val, args: Vec<'a, Val> },
-    /// A VM request or reply intrinsic occurring in tail position.
+    /// A VM request occurring in tail position.
     TailPrim { prim: Prim, args: Vec<'a, Val>, spread: bool },
     /// Starts a guard: goes on to `body`, the first block of its body. `handler` is the guard's handler. It is a successor of
     /// this block only.

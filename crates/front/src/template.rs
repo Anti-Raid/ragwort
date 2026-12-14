@@ -14,7 +14,8 @@ use ragwort_types::gc::{Immediate, Mutation, Value};
 use ragwort_types::string::{self, Strings, chars};
 use ragwort_types::symbol::Symbol;
 use ragwort_types::syntax::SyntaxSource;
-use ragwort_vm_core::{CoreIntrinsic, Request};
+use ragwort_vm_core::Request;
+use ragwort_wasm_intrinsics::Intrinsic;
 
 use crate::hash::HashMap;
 use crate::ir::Sites;
@@ -163,11 +164,11 @@ pub enum Operand {
 
 impl Inline {
     /// Returns the template of a procedure of `params` parameters that does `intrinsic` with `operands`, such as a struct accessor.
-    pub fn of_call(intrinsic: CoreIntrinsic, params: u32, operands: &[Operand]) -> Self {
+    pub fn of_call(intrinsic: Intrinsic, params: u32, operands: &[Operand]) -> Self {
         // The operation is the body, node 0. Its operands follow it, as in every template.
         let count = operands.len() as u32;
         let mut nodes = Vec::with_capacity(operands.len() + 1);
-        nodes.push(Stored::Intrinsic(Prim::Core(intrinsic), Range { start: 0, len: count }));
+        nodes.push(Stored::Intrinsic(Prim::Intrinsic(intrinsic), Range { start: 0, len: count }));
         let mut slots = Vec::new();
         for &operand in operands {
             nodes.push(match operand {

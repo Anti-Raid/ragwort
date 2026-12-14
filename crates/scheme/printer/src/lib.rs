@@ -40,7 +40,7 @@ use ragwort_types::syntax::{Abbreviation, Syntax, SyntaxKind};
 use ragwort_types::table::Table;
 use ragwort_types::vector::{EveryVector, ExternVector, Vector};
 use ragwort_vm::{Fault, Fuel, PrinterDef};
-use ragwort_vm::report::{Failure, Name, Operation, Raised, Report, Reports, VmCode};
+use ragwort_vm::report::{Failure, Name, Raised, Report, Reports, VmCode};
 use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_vm::structs::{Structs, TypeFlags};
@@ -453,7 +453,7 @@ impl<'gc> Printer<'_, 'gc> {
             && message == Value::VOID
             && let Raised::Arity { operation, procedure, expected, given } = Reports(mc, VmCode).decode(Value::object(mc, condition))
         {
-            if let Some(name) = operation.and_then(Operation::name) {
+            if let Some(name) = operation.and_then(|operation| Reports(mc, VmCode).operation_name(operation)) {
                 self.out.push_str(name);
                 self.out.push_str(": ");
             } else if let Some(name) = procedure.and_then(|proc| Reports(mc, VmCode).named(proc)) {

@@ -3,7 +3,7 @@
 
 use ragwort_types::gc::{Mutation, Value, WINDOW};
 
-use crate::{Fault, Groups};
+use crate::Fault;
 
 /// The maximum number of stack slots copied from a multi-shot continuation record at one time. The
 /// topmost frame is always copied in full, while deep continuations are copied back incrementally in
@@ -41,9 +41,6 @@ pub enum Outcome<'gc> {
 /// Runs code on a machine that it keeps for the next call. The front end, the expander and the builds of libraries run code through
 /// one. `ragwort_vm::MachineRunner::boxed` makes one.
 pub trait Runner {
-    /// Returns the groups of the machine.
-    fn groups(&self) -> Groups;
-
     /// Prepares a call of `procedure` with `args`. A machine that finished its last call is reused for it.
     fn start<'gc>(&mut self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<(), Fault>;
 
@@ -57,6 +54,6 @@ pub trait Runner {
     fn set_fuel(&mut self, fuel: u64);
 }
 
-/// Makes a [`Runner`] for code that calls the groups `groups`. Its machines have stack segments of at least `segment` slots and
-/// start with `fuel` units of fuel. `ragwort_vm::MachineRunner::boxed` is one.
-pub type MakeRunner = fn(groups: Groups, segment: usize, fuel: u64) -> Box<dyn Runner>;
+/// Makes a [`Runner`]. Its machines have stack segments of at least `segment` slots and start with `fuel` units of fuel.
+/// `ragwort_vm::MachineRunner::boxed` is one.
+pub type MakeRunner = fn(segment: usize, fuel: u64) -> Box<dyn Runner>;

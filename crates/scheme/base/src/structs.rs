@@ -484,11 +484,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
         let (symbol, _) = self.symbol_and_span(name);
         let text: String = chars(&self.engine.strings, self.engine.tree.symbol(name).expect("an identifier").name(self.engine.mc)).collect();
-        let declared = match self.engine.module.callable().builtin_struct(&text) {
-            Ok(Some(declared)) => declared,
-            Ok(None) => return Err(self.error(ExpandErrorKind::BadSyntax, name)),
-            Err(group) => return Err(self.error(ExpandErrorKind::MissingGroup { group }, name)),
-        };
+        let Some(declared) = self.engine.module.callable().builtin_struct(&text) else { return Err(self.error(ExpandErrorKind::BadSyntax, name)) };
         let constructor = self.engine.module.callable().constructor_of(declared);
         let planned = structs::Builtin { name: symbol, declared, constructor }.plan(self.engine.mc).map_err(|error| self.module_error(error, form))?;
         let mut slots = Vec::with_capacity(planned.members.len());
@@ -662,7 +658,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Some(meta) => {
                 let expanded = self.expand_now(meta)?;
                 let (_, kind) = self.engine.module.struct_def(declared.constructor()).expect("a declared type has its definition");
-                let set = Core::Intrinsic(ragwort_front::Prim::Core(ragwort_vm::CoreIntrinsic::SetStructMeta), vec![Core::Quote(kind), expanded], None);
+                let set = Core::Intrinsic(ragwort_front::Prim::Intrinsic(ragwort_vm::Intrinsic::SetStructMeta), vec![Core::Quote(kind), expanded], None);
                 Some((self.engine.module.locals().fresh(), set))
             }
             None => None,

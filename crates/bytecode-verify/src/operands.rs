@@ -4,7 +4,8 @@ use ragwort_types::constant::Constants;
 use ragwort_types::table::Table;
 use ragwort_vm_core::gc::{Mutation, Value};
 use ragwort_vm_core::objects::{Bytecode, BytecodeFields};
-use ragwort_vm_core::{Capture, CoreIntrinsic, Groups, IntrinsicFn, Op, Request};
+use ragwort_vm_core::{Capture, MachineOp, Op, Request};
+use ragwort_wasm_intrinsics::Intrinsic;
 
 use crate::Problem;
 use crate::effect::{Registers, one, span};
@@ -20,15 +21,6 @@ pub(crate) struct Tables<'gc> {
     pub(crate) link: u8,
     /// Each register that a spill buffer is made in, with the number of its slots.
     pub(crate) spills: Vec<(u8, u32)>,
-    /// The intrinsic groups of the machine, if the compiler knows them.
-    pub(crate) groups: Option<Groups>,
-}
-
-/// The kind of intrinsic instruction.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Called {
-    Value,
-    Reply,
 }
 
 impl<'gc> Tables<'gc> {
@@ -63,22 +55,23 @@ impl<'gc> Tables<'gc> {
                 }
             }
             Op::LoadSpill { spill, slot, .. } | Op::StoreSpill { spill, slot, .. } => self.spill(spill, slot)?,
-            Op::CallCore { args, intrinsic, .. } | Op::TailCallCore { args, intrinsic, .. } => core(intrinsic, usize::from(args))?,
-            Op::CallCore1 { intrinsic, .. } | Op::BranchCore1 { intrinsic, .. } => core(intrinsic, 1)?,
-            Op::CallCore2 { intrinsic, .. } | Op::BranchCore2 { intrinsic, .. } => core(intrinsic, 2)?,
-            Op::CallCore3 { intrinsic, .. } => core(intrinsic, 3)?,
-            Op::CallRequest { args, request, .. } | Op::TailCallRequest { args, request, .. } => {
-                if !request.takes(usize::from(args)) {
-                    return Err(Problem::RequestCount(args));
-                }
+            Op::Intrinsic { args, intrinsic, .. } | Op::TailIntrinsic { args, intrinsic, .. } => Self::intrinsic(intrinsic, Some(usize::from(args)))?,
+            Op::Intrinsic1 { intrinsic, .. } | Op::BranchIntrinsic1 { intrinsic, .. } => Self::intrinsic(intrinsic, Some(1))?,
+            Op::Intrinsic2 { intrinsic, .. } | Op::BranchIntrinsic2 { intrinsic, .. } => Self::intrinsic(intrinsic, Some(2))?,
+            Op::Intrinsic3 { intrinsic, .. } => Self::intrinsic(intrinsic, Some(3))?,
+            // An apply passes the elements of a list, so the VM counts its arguments.
+            Op::ApplyIntrinsic { intrinsic, .. } => Self::intrinsic(intrinsic, None)?,
+            Op::Machine0 { op, .. } => Self::machine(op, 0)?,
+            Op::Machine1 { op, .. } => Self::machine(op, 1)?,
+            Op::Machine2 { op, .. } => Self::machine(op, 2)?,
+            Op::CallMachine { args, op, .. } | Op::TailCallMachine { args, op, .. } => Self::machine(op, args)?,
+            Op::CallRequest { args, request, .. } | Op::TailCallRequest { args, request, .. } if !request.takes(usize::from(args)) => {
+                return Err(Problem::RequestCount(args));
             }
-            Op::Intrinsic { index, .. } | Op::TailIntrinsic { index, .. } | Op::Intrinsic1 { index, .. } | Op::Intrinsic2 { index, .. } => self.intrinsic(index, Called::Value)?,
-            Op::Intrinsic3 { index, .. } | Op::ApplyIntrinsic { index, .. } => self.intrinsic(index, Called::Value)?,
-            Op::CallIntrinsic { index, .. } | Op::TailCallIntrinsic { index, .. } => self.intrinsic(index, Called::Reply)?,
             _ => {}
         }
         // A call that returns to this frame needs the frame's link below the callee's frame.
-        if let Op::Call { base, .. } | Op::CallReceived { base } | Op::CallRequest { base, .. } | Op::ApplyRequest { base, .. } | Op::CallIntrinsic { base, .. } = op
+        if let Op::Call { base, .. } | Op::CallReceived { base } | Op::CallRequest { base, .. } | Op::ApplyRequest { base, .. } = op
             && base <= self.link
         {
             return Err(Problem::CallAtLink(base));
@@ -156,32 +149,25 @@ impl<'gc> Tables<'gc> {
         }
     }
 
-    /// Checks operation `index` of the machine's groups: it exists, and it is a value or reply operation as `called` says. A wrong
-    /// number of arguments is not checked: the operation raises an arity error for it.
-    fn intrinsic(&self, index: u16, called: Called) -> Result<(), Problem> {
-        let Some(groups) = self.groups else { return Ok(()) };
-        let def = groups.at(index).ok_or(Problem::NoIntrinsic(index))?.def();
-        let kind = match def.run {
-            IntrinsicFn::Value(_) => Called::Value,
-            IntrinsicFn::Reply(_) => Called::Reply,
-        };
-        if kind != called {
-            if called == Called::Value {
-                return Err(Problem::ReplyAsValue(index));
-            }
-            return Err(Problem::ValueAsReply(index));
+    /// Checks that intrinsic `number` exists and takes `args` arguments, when that number is known. The VM refuses an instruction
+    /// that gives an intrinsic a count it does not take.
+    fn intrinsic(number: u16, args: Option<usize>) -> Result<(), Problem> {
+        let intrinsic = Intrinsic::from_u16(number).ok_or(Problem::NoIntrinsic(number))?;
+        if let Some(args) = args
+            && !intrinsic.def().takes(args)
+        {
+            return Err(Problem::IntrinsicCount(number));
         }
         Ok(())
     }
-}
 
-/// Checks that core intrinsic `intrinsic` takes `args` arguments. The VM refuses a wrong count only for an intrinsic of fixed arity.
-/// Any other intrinsic raises an arity error for it.
-fn core(intrinsic: CoreIntrinsic, args: usize) -> Result<(), Problem> {
-    if intrinsic.arity().is_some_and(|arity| usize::from(arity) != args) {
-        return Err(Problem::CoreCount(intrinsic));
+    /// Checks that machine operation `op` takes `args` arguments.
+    fn machine(op: MachineOp, args: u8) -> Result<(), Problem> {
+        if op.arity() != args {
+            return Err(Problem::MachineCount(op));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Returns whether `request` never returns to the instruction after it.

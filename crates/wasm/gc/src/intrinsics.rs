@@ -5,8 +5,8 @@ use std::cell::Cell;
 use ragwort_types::gc::{Mutation, ScratchVec, Value};
 use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::equal::PER_FUEL;
-use ragwort_vm_core::{Fault, Fuel, IntrinsicFn, ValueFns};
-use ragwort_wasm_intrinsics::TABLES;
+use ragwort_vm_core::{Fault, Fuel};
+use ragwort_wasm_intrinsics::{Intrinsic, ValueFns};
 
 use crate::{ERR_NEEDS_COLLECTION, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, ErrorCode, OK, Runtime, SMALL, note_allocated, room, set_last_error, with_arena_mut};
 
@@ -42,19 +42,18 @@ impl Failed {
     }
 }
 
-/// Runs operation `op` of the group at position `group` of the standard groups on the top `count` slots of the shadow
-/// stack, deepest first, and pops them. Returns the result, or [`ERROR_SENTINEL`] with the error in `gc_last_error`.
+/// Runs intrinsic number `op` on the top `count` slots of the shadow stack, deepest first, and pops them. Returns the result, or [`ERROR_SENTINEL`] with the error in `gc_last_error`.
 ///
 /// Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, when the shadow stack holds fewer than `count` slots. Every other
 /// failure pops the arguments too.
-pub fn intrinsic(group: u32, op: u32, count: u32) -> u64 {
+pub fn intrinsic(op: u32, count: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let count = count as usize;
         if count > rt.shadow_depth {
             Failed::Status(ERR_OUT_OF_BOUNDS).report();
             return ERROR_SENTINEL;
         }
-        let result = rt.run_intrinsic(group, op, count);
+        let result = rt.run_intrinsic(op, count);
         // The arguments go even when the allowance is spent: popping them is cleanup, which the call's pushes paid for.
         rt.clear_shadow(count);
         match result {
@@ -78,8 +77,8 @@ pub fn last_fault() -> i32 {
 
 impl Runtime {
     /// Runs one intrinsic on the top `count` slots of the shadow stack. See [`intrinsic`].
-    fn run_intrinsic(&mut self, group: u32, op: u32, count: usize) -> Result<u64, Failed> {
-        let fns = Runtime::value_fns(group, op, count).map_err(Failed::Fault)?;
+    fn run_intrinsic(&mut self, op: u32, count: usize) -> Result<u64, Failed> {
+        let fns = Runtime::value_fns(op, count).map_err(Failed::Fault)?;
         // An operation in the runtime runs in a step that it does not hold, so it never asks for a collection itself. The
         // call asks first, as for a small allocation. The arguments are on the shadow stack, which the collection keeps.
         let asked = self.arena.mutate(|mc| room(mc, SMALL));
@@ -98,18 +97,14 @@ impl Runtime {
         result.map_err(Failed::Fault)
     }
 
-    /// Returns the entry points of a value operation that takes `count` arguments.
-    fn value_fns(group: u32, op: u32, count: usize) -> Result<ValueFns, Fault> {
-        let table = TABLES.get(group as usize).ok_or(Fault::Malformed)?;
-        let operation = table.ops.get(op as usize).ok_or(Fault::Malformed)?;
-        // A reply operation calls procedures or changes the continuation, which compiled code does itself.
-        let IntrinsicFn::Value(fns) = operation.run else {
-            return Err(Fault::Malformed);
-        };
-        if !operation.takes(count) {
+    /// Returns the entry points of intrinsic number `op`, which takes `count` arguments.
+    fn value_fns(op: u32, count: usize) -> Result<ValueFns, Fault> {
+        let number = u16::try_from(op).map_err(|_| Fault::Malformed)?;
+        let def = Intrinsic::from_u16(number).ok_or(Fault::Malformed)?.def();
+        if !def.takes(count) {
             return Err(Fault::Arity);
         }
-        Ok(fns)
+        Ok(def.run)
     }
 
     /// Calls `fns` on slots `first..end` of the shadow stack in root slot `shadow`.
@@ -143,7 +138,7 @@ impl Runtime {
         let mut fault = Fault::WrongType;
         // The work that the operation counts itself may use the whole allowance. It pays for it below.
         let outer = mc.begin_work(left);
-        let value = (fns.slice)(mc, &mut fuel, None, &mut fault, args);
+        let value = (fns.slice)(mc, &mut fuel, &mut fault, args);
         let worked = mc.end_work(outer);
         let spent = (units - fuel.left()).saturating_mul(PER_FUEL).saturating_add(worked);
         let failed = value == Value::VALUES;

@@ -190,7 +190,7 @@ impl Backend for Compiler {
         l5.check();
         let emitted = l5.emit(mc, module, names, &mut snapshots)?;
         #[cfg(any(test, feature = "verify"))]
-        Self::verified(mc, &emitted.codes, unit)?;
+        Self::verified(mc, &emitted.codes)?;
         let mut templates = Vec::with_capacity(snapshots.len());
         for snapshot in snapshots {
             templates.push(Made { slot: snapshot.slot, inline: snapshot.inline, whole: snapshot.whole });
@@ -231,9 +231,8 @@ impl Compiler {
 
     /// Checks the code of every function that a compile made. A problem is a bug of the compiler. See `ragwort_bytecode_verify`.
     #[cfg(any(test, feature = "verify"))]
-    fn verified<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, ragwort_vm_core::objects::Bytecode>], unit: Option<&module::Unit<'_, 'gc>>) -> Result<(), CompileError> {
-        let groups = unit.map(module::Unit::groups);
-        ragwort_bytecode_verify::verify_all(mc, codes, groups).map_err(|rejected| CompileError::Unverified {
+    fn verified<'gc>(mc: &Mutation<'gc>, codes: &[Gc<'gc, ragwort_vm_core::objects::Bytecode>]) -> Result<(), CompileError> {
+        ragwort_bytecode_verify::verify_all(mc, codes).map_err(|rejected| CompileError::Unverified {
             pc: u32::try_from(rejected.pc).unwrap_or(u32::MAX),
             problem: rejected.problem.message(),
             operand: rejected.problem.operand(),

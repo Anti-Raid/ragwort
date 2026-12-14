@@ -5,28 +5,32 @@
 //! - A deep non-tail sum, which exercises frames, segment overflow and underflow.
 //! - A countdown that calls a closure on each iteration, compared with one that calls a reply
 //!   operation of an intrinsic group and one that yields to the host. The host resumes each call immediately.
+//!   The last two are disabled until host calls replace intrinsic groups.
 
 use std::hint::black_box;
 use std::time::Instant;
 
 use ragwort_types::gc::{Arena, Gc, Mutation, Value};
 use ragwort_types::vector::Vectors;
-use ragwort_vm::CoreIntrinsic::{Add, Eq};
+use ragwort_vm::Intrinsic::{Add, Eq};
 use ragwort_vm::objects::{Bytecode, Closure, Module, ModuleFields};
-use ragwort_vm::{Fault, HostArgs, HostContext, Machine, Op, Outcome, Reply, SEGMENT};
+use ragwort_vm::{Machine, Op, Outcome, SEGMENT};
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
+use ragwort_vm::{Fault, HostArgs, HostContext, Reply};
 use ragwort_vm_core::module::Modules;
 
 /// `(define (count n) (if (eq? 0 n) 0 (count (+ n -1))))`
 const COUNT: &[Op] = &[
     Op::LoadConst { dst: 3, index: 0 },
     Op::Move { dst: 4, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Eq },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Eq.to_u16() },
     Op::LoadAcc { dst: 5 },
     Op::JumpIfFalse { test: 5, offset: 1 },
     Op::Return { src: 3 },
     Op::LoadConst { dst: 4, index: 1 },
     Op::Move { dst: 3, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Add },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
     Op::LoadAcc { dst: 7 },
     Op::Move { dst: 6, src: 0 },
     Op::TailCall { base: 6, args: 1 },
@@ -36,18 +40,18 @@ const COUNT: &[Op] = &[
 const SUM: &[Op] = &[
     Op::LoadConst { dst: 3, index: 0 },
     Op::Move { dst: 4, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Eq },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Eq.to_u16() },
     Op::LoadAcc { dst: 5 },
     Op::JumpIfFalse { test: 5, offset: 1 },
     Op::Return { src: 3 },
     Op::LoadConst { dst: 4, index: 1 },
     Op::Move { dst: 3, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Add },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
     Op::LoadAcc { dst: 9 },
     Op::Move { dst: 8, src: 0 },
     Op::Call { base: 8, args: 1 },
     Op::LoadAcc { dst: 4 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Add },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
     Op::LoadAcc { dst: 3 },
     Op::Return { src: 3 },
 ];
@@ -56,7 +60,7 @@ const SUM: &[Op] = &[
 const CALLS: &[Op] = &[
     Op::LoadConst { dst: 3, index: 0 },
     Op::Move { dst: 4, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Eq },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Eq.to_u16() },
     Op::LoadAcc { dst: 5 },
     Op::JumpIfFalse { test: 5, offset: 1 },
     Op::Return { src: 3 },
@@ -65,17 +69,19 @@ const CALLS: &[Op] = &[
     Op::Call { base: 6, args: 1 },
     Op::LoadConst { dst: 4, index: 1 },
     Op::Move { dst: 3, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Add },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
     Op::LoadAcc { dst: 7 },
     Op::Move { dst: 6, src: 0 },
     Op::TailCall { base: 6, args: 1 },
 ];
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// The same as [`CALLS`], with a reply operation as `f`. The operation is patched in by [`reply_calls`].
 const HOST_CALLS: &[Op] = &[
     Op::LoadConst { dst: 3, index: 0 },
     Op::Move { dst: 4, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Eq },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Eq.to_u16() },
     Op::LoadAcc { dst: 5 },
     Op::JumpIfFalse { test: 5, offset: 1 },
     Op::Return { src: 3 },
@@ -83,7 +89,7 @@ const HOST_CALLS: &[Op] = &[
     Op::CallIntrinsic { base: 6, args: 1, index: 0 },
     Op::LoadConst { dst: 4, index: 1 },
     Op::Move { dst: 3, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Add },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
     Op::LoadAcc { dst: 7 },
     Op::Move { dst: 6, src: 0 },
     Op::TailCall { base: 6, args: 1 },
@@ -93,13 +99,13 @@ const HOST_CALLS: &[Op] = &[
 const SLOT_COUNT: &[Op] = &[
     Op::LoadConst { dst: 3, index: 0 },
     Op::Move { dst: 4, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Eq },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Eq.to_u16() },
     Op::LoadAcc { dst: 5 },
     Op::JumpIfFalse { test: 5, offset: 1 },
     Op::Return { src: 3 },
     Op::LoadConst { dst: 4, index: 1 },
     Op::Move { dst: 3, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Add },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
     Op::LoadAcc { dst: 7 },
     Op::LoadSlot { dst: 6, slot: 0 },
     Op::TailCall { base: 6, args: 1 },
@@ -109,13 +115,13 @@ const SLOT_COUNT: &[Op] = &[
 const CHECKED_COUNT: &[Op] = &[
     Op::LoadConst { dst: 3, index: 0 },
     Op::Move { dst: 4, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Eq },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Eq.to_u16() },
     Op::LoadAcc { dst: 5 },
     Op::JumpIfFalse { test: 5, offset: 1 },
     Op::Return { src: 3 },
     Op::LoadConst { dst: 4, index: 1 },
     Op::Move { dst: 3, src: 1 },
-    Op::CallCore { base: 3, args: 2, intrinsic: Add },
+    Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
     Op::LoadAcc { dst: 7 },
     Op::LoadSlotChecked { dst: 6, slot: 0 },
     Op::TailCall { base: 6, args: 1 },
@@ -124,6 +130,8 @@ const CHECKED_COUNT: &[Op] = &[
 /// `(lambda (x) x)`
 const IDENTITY: &[Op] = &[Op::Return { src: 1 }];
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// A group of two reply operations: `identity` returns its argument and `defer` yields to the host and waits for it.
 #[derive(ragwort_vm::Group)]
 #[group(name = "bench", number = 273, replies = reply)]
@@ -132,6 +140,8 @@ enum Bench {
     #[reply("defer", 1)] Defer,
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
     match op {
         Bench::Identity => Ok(Reply::Value(args.get(0).ok_or(Fault::Arity)?)),
@@ -139,9 +149,15 @@ fn reply<'s, 'gc>(op: Bench, _: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'g
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 const REPLY_IDENTITY: u16 = Bench::Identity.op();
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 const REPLY_DEFER: u16 = Bench::Defer.op();
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 type Groups = ragwort_vm::intrinsics!(Bench);
 
 /// The kind of procedure that [`CALLS`] or [`HOST_CALLS`] calls. `Reply` is a reply operation of [`Bench`]. `Slot` marks a
@@ -150,10 +166,14 @@ type Groups = ragwort_vm::intrinsics!(Bench);
 enum Callee {
     None,
     Closure,
+    // Disabled until host calls replace intrinsic groups.
+    #[cfg(any())]
     Reply,
     Slot,
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Returns [`HOST_CALLS`] with its call of operation 0 replaced by a call of `operation`. The machine has only the [`Bench`] group,
 /// so the index of an operation is its number.
 fn reply_calls(operation: u16) -> Vec<Op> {
@@ -187,14 +207,17 @@ fn time(name: &str, ops: &[Op], callee: Callee, n: i64, runs: usize) {
             let f = match callee {
                 Callee::None => Value::VOID,
                 Callee::Closure => closure(mc, owner, IDENTITY, empty),
-                Callee::Reply | Callee::Slot => Value::VOID,
+                // Disabled until host calls replace intrinsic groups.
+                #[cfg(any())]
+                Callee::Reply => Value::VOID,
+                Callee::Slot => Value::VOID,
             };
             let constants = Vectors::new(mc).immutable_from_slice(&[fix(0), fix(-1), f]).expect("alloc");
             let count = closure(mc, owner, ops, constants.value(mc));
             owner.items(mc).set(mc, 0, count);
             // The countdown runs in a coroutine, so that it can yield to the host.
             mc.set_root(0, ragwort_vm::Machine::make_coroutine(mc, count).expect("alloc"));
-            Machine::empty(mc, ragwort_vm::Groups::of::<Groups>(), SEGMENT).expect("machine")
+            Machine::empty(mc, SEGMENT).expect("machine")
         });
         let start = Instant::now();
         let mut entered = false;
@@ -229,6 +252,9 @@ fn main() {
     time("non-tail sum, 1e6 deep", SUM, Callee::None, 1_000_000, 5);
     time("non-tail sum, 1e3 deep", SUM, Callee::None, 1_000, 2000);
     time("countdown calling a closure", CALLS, Callee::Closure, 1_000_000, 5);
+    // Disabled until host calls replace intrinsic groups.
+    #[cfg(any())]
     time("countdown calling a reply operation", &reply_calls(REPLY_IDENTITY), Callee::Reply, 1_000_000, 5);
+    #[cfg(any())]
     time("countdown yielding to the host", &reply_calls(REPLY_DEFER), Callee::Reply, 1_000_000, 5);
 }

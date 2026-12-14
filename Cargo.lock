@@ -603,19 +603,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ragwort"
-version = "0.1.0"
-dependencies = [
- "ragwort-compiler",
- "ragwort-front",
- "ragwort-modules-core",
- "ragwort-printer-scheme",
- "ragwort-scheme",
- "ragwort-types",
- "ragwort-vm",
-]
-
-[[package]]
 name = "ragwort-alloc"
 version = "0.1.0"
 dependencies = [
@@ -628,20 +615,7 @@ version = "0.1.0"
 dependencies = [
  "ragwort-types",
  "ragwort-vm-core",
-]
-
-[[package]]
-name = "ragwort-cli"
-version = "0.1.0"
-dependencies = [
- "ragwort-compiler",
- "ragwort-front",
- "ragwort-modules-core",
- "ragwort-prebuilt-scheme",
- "ragwort-printer-scheme",
- "ragwort-reader-scheme",
- "ragwort-types",
- "ragwort-vm",
+ "ragwort-wasm-intrinsics",
 ]
 
 [[package]]
@@ -667,6 +641,7 @@ dependencies = [
  "ragwort-reader-scheme",
  "ragwort-types",
  "ragwort-vm-core",
+ "ragwort-wasm-intrinsics",
 ]
 
 [[package]]
@@ -674,17 +649,9 @@ name = "ragwort-front"
 version = "0.1.0"
 dependencies = [
  "ragwort-alloc",
- "ragwort-intrinsics",
  "ragwort-types",
  "ragwort-vm-core",
  "ragwort-wasm-intrinsics",
-]
-
-[[package]]
-name = "ragwort-fuzz"
-version = "0.1.0"
-dependencies = [
- "ragwort",
 ]
 
 [[package]]
@@ -711,6 +678,7 @@ dependencies = [
  "ragwort-types",
  "ragwort-vm-core",
  "ragwort-vm-state",
+ "ragwort-wasm-intrinsics",
 ]
 
 [[package]]
@@ -817,6 +785,7 @@ version = "0.1.0"
 dependencies = [
  "ragwort-types",
  "ragwort-vm-core",
+ "ragwort-wasm-intrinsics",
 ]
 
 [[package]]
@@ -844,9 +813,9 @@ dependencies = [
 name = "ragwort-wasm-intrinsics"
 version = "0.1.0"
 dependencies = [
+ "ragwort-internal-derive",
  "ragwort-types",
  "ragwort-vm-core",
- "ragwort-vm-state",
 ]
 
 [[package]]

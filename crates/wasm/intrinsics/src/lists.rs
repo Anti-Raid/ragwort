@@ -3,18 +3,17 @@
 use ragwort_types::gc::{Mutation, ScratchVec, Value};
 use ragwort_types::pair::{Pair, Pairs};
 use ragwort_vm_core::HostContext;
-use ragwort_vm_core::simplify::{Callee, Known, Rewrite, Simplify};
+use crate::simplify::{Rewrite, Simplify};
 
 use crate::op::Fuel;
 use crate::{Fault, equal};
 
-use ragwort_vm_core::CoreIntrinsic;
-use ragwort_vm_core::kind::{Kind, Kinds};
 
-use super::{Operands, Argument, facts};
+use super::{Operands, Argument};
 use ragwort_vm_core::equal::Equality;
+use crate::Intrinsic;
 
-impl ListsGroup {
+impl ListsArea {
     /// Implements `(reverse xs)`, constructing and returning a newly allocated proper list
     /// containing the elements of `xs` in reverse order while deducting fuel for list traversal.
     pub(super) fn reverse<'gc>(mc: &Mutation<'gc>, xs: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
@@ -44,7 +43,7 @@ pub(super) enum Same {
     Equal,
 }
 
-impl ListsGroup {
+impl ListsArea {
     /// Implements list searching intrinsics `memq`, `memv`, `member`, `assq`, `assv`, and `assoc`
     /// using the equality semantics appropriate for each variant. With `assoc`, the elements are pairs and their heads are compared.
     pub(super) fn find<'gc>(mc: &Mutation<'gc>, kind: Same, assoc: bool, target: Value<'gc>, mut xs: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
@@ -169,175 +168,112 @@ impl ListsGroup {
     }
 }
 
-/// The operations of the group `lists`.
-#[derive(ragwort_vm_core::Group)]
-#[group(name = "lists", number = 0, calls = ListsGroup::dispatch)]
-pub enum ListsGroup {
-    #[op("caar", 1, FOLD | REORDER, rule = ListsGroup::cxr)] Caar,
-    #[op("cadr", 1, FOLD | REORDER, rule = ListsGroup::cxr)] Cadr,
-    #[op("cdar", 1, FOLD | REORDER, rule = ListsGroup::cxr)] Cdar,
-    #[op("cddr", 1, FOLD | REORDER, rule = ListsGroup::cxr)] Cddr,
-    #[op("caaar", 1, FOLD, rule = ListsGroup::cxr)] Caaar,
-    #[op("caadr", 1, FOLD, rule = ListsGroup::cxr)] Caadr,
-    #[op("cadar", 1, FOLD, rule = ListsGroup::cxr)] Cadar,
-    #[op("caddr", 1, FOLD, rule = ListsGroup::cxr)] Caddr,
-    #[op("cdaar", 1, FOLD, rule = ListsGroup::cxr)] Cdaar,
-    #[op("cdadr", 1, FOLD, rule = ListsGroup::cxr)] Cdadr,
-    #[op("cddar", 1, FOLD, rule = ListsGroup::cxr)] Cddar,
-    #[op("cdddr", 1, FOLD, rule = ListsGroup::cxr)] Cdddr,
-    #[op("caaaar", 1, FOLD, rule = ListsGroup::cxr)] Caaaar,
-    #[op("caaadr", 1, FOLD, rule = ListsGroup::cxr)] Caaadr,
-    #[op("caadar", 1, FOLD, rule = ListsGroup::cxr)] Caadar,
-    #[op("caaddr", 1, FOLD, rule = ListsGroup::cxr)] Caaddr,
-    #[op("cadaar", 1, FOLD, rule = ListsGroup::cxr)] Cadaar,
-    #[op("cadadr", 1, FOLD, rule = ListsGroup::cxr)] Cadadr,
-    #[op("caddar", 1, FOLD, rule = ListsGroup::cxr)] Caddar,
-    #[op("cadddr", 1, FOLD, rule = ListsGroup::cxr)] Cadddr,
-    #[op("cdaaar", 1, FOLD, rule = ListsGroup::cxr)] Cdaaar,
-    #[op("cdaadr", 1, FOLD, rule = ListsGroup::cxr)] Cdaadr,
-    #[op("cdadar", 1, FOLD, rule = ListsGroup::cxr)] Cdadar,
-    #[op("cdaddr", 1, FOLD, rule = ListsGroup::cxr)] Cdaddr,
-    #[op("cddaar", 1, FOLD, rule = ListsGroup::cxr)] Cddaar,
-    #[op("cddadr", 1, FOLD, rule = ListsGroup::cxr)] Cddadr,
-    #[op("cdddar", 1, FOLD, rule = ListsGroup::cxr)] Cdddar,
-    #[op("cddddr", 1, FOLD, rule = ListsGroup::cxr)] Cddddr,
-    /// `(length xs)`: returns the number of elements in proper list `xs`, evaluated in $O(1)$
-    /// constant time.
-    #[op("length", 1, FOLD | TRUTHY)] Length,
-    /// `(list-tail xs k)`: returns the sublist resulting from omitting the first `k` elements of list `xs`.
-    #[op("list-tail", 2, FOLD)] ListTail,
-    /// `(list-ref xs k)`: returns the `k`th element (zero-indexed) of list `xs`.
-    #[op("list-ref", 2, FOLD)] ListRef,
-    /// `(reverse xs)`: returns a newly allocated list containing the elements of proper list `xs` in
-    /// reverse order.
-    #[op("reverse", 1, TRUTHY)] Reverse,
-    /// `(append list ... [obj])`: concatenates proper lists onto a final terminal value `obj` without
-    /// copying the final argument.
-    #[op("append", -1)] Append,
-    /// `(assq x xs)`: returns the first pair in association list `xs` whose `car` is `eq?` to `x`,
-    /// or `#f` if not found.
-    #[op("assq", 2, FOLD)] Assq,
-    /// `(assv x xs)`: returns the first pair in association list `xs` whose `car` is `eqv?` to `x`,
-    /// or `#f` if not found.
-    #[op("assv", 2, FOLD)] Assv,
-    /// `(assoc x xs)`: returns the first pair in association list `xs` whose `car` is `equal?` to `x`,
-    /// or `#f` if not found.
-    #[op("assoc", 2, FOLD | CHANGES)] Assoc,
-    /// `(cons a d)`: allocates and returns a new immutable pair with head `a` (`car`) and tail `d`
-    /// (`cdr`).
-    #[op("cons", 2, DISCARD | TRUTHY, makes = Pair)] Cons,
-    /// `(car lst)`: returns the head (first element) of pair `lst`.
-    #[op("car", 1, FOLD | REORDER | DIRECT, rule = ListsGroup::rule_car, needs_first = Kinds::of(Kind::Pair))] Car,
-    /// `(cdr lst)`: returns the tail (second element) of pair `lst`.
-    #[op("cdr", 1, FOLD | REORDER | DIRECT, rule = ListsGroup::rule_cdr, needs_first = Kinds::of(Kind::Pair))] Cdr,
-    /// `(null? x)`: returns `#t` if `x` is the empty list `'()`, and `#f` otherwise.
-    #[op("null?", 1, FOLD | DISCARD | PREDICATE | DIRECT, returns = facts::BOOLEAN, test = facts::kind(Kind::Null))] IsNull,
-    /// `(pair? x)`: returns `#t` if `x` is a pair, and `#f` otherwise.
-    #[op("pair?", 1, FOLD | DISCARD | PREDICATE | DIRECT, returns = facts::BOOLEAN, test = facts::kind(Kind::Pair))] IsPair,
-    /// `(list? x)`: returns `#t` if `x` is a proper list (either the empty list `'()` or a chain of
-    /// pairs terminating in `'()`), evaluated in $O(1)$ constant time.
-    #[op("list?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::list())] IsList,
-    /// `(memq x xs)`: returns the first sublist of `xs` whose `car` is `eq?` to `x`, or `#f` if not
-    /// found.
-    #[op("memq", 2, FOLD)] Memq,
-    /// `(memv x xs)`: returns the first sublist of `xs` whose `car` is `eqv?` to `x`, or `#f` if not
-    /// found.
-    #[op("memv", 2, FOLD)] Memv,
-    /// `(member x xs)`: returns the first sublist of `xs` whose `car` is `equal?` to `x`, or `#f` if
-    /// not found.
-    #[op("member", 2, FOLD | CHANGES)] Member,
-}
+/// Runs the operations of the area `lists`.
+pub(crate) struct ListsArea;
 
-impl ListsGroup {
+impl ListsArea {
     /// Runs this operation.
     #[inline(always)]
-    fn dispatch<'gc>(self, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        self.run_root(cx.mc, operands, &mut *cx.fuel)
+    pub(crate) fn dispatch<'gc>(op: Intrinsic, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
+        Self::run_root(op, cx.mc, operands, &mut *cx.fuel)
     }
 
     /// Runs the operations of the group that have no function of their own.
     #[inline(always)]
-    fn run_root<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        Ok(match self {
-            ListsGroup::Cons => fuel.made(mc, Pairs::new(mc).cons(operands.get(0), operands.get(1))?.value(mc)),
-            ListsGroup::Car => operands.get(0).car(mc)?,
-            ListsGroup::Cdr => operands.get(0).cdr(mc)?,
-            ListsGroup::IsNull => Value::boolean(operands.get(0) == Value::NULL),
-            ListsGroup::IsPair => Value::boolean(Pair::of(operands.get(0)).is_some()),
-            ListsGroup::IsList => Value::boolean(Pairs::new(mc).is_list(operands.get(0))),
-            ListsGroup::Memq => ListsGroup::find(mc, Same::Eq, false, operands.get(0), operands.get(1), fuel)?,
-            ListsGroup::Memv => ListsGroup::find(mc, Same::Eqv, false, operands.get(0), operands.get(1), fuel)?,
-            ListsGroup::Member => ListsGroup::find(mc, Same::Equal, false, operands.get(0), operands.get(1), fuel)?,
-            ListsGroup::Caar => operands.get(0).car(mc)?.car(mc)?,
-            ListsGroup::Cadr => operands.get(0).cdr(mc)?.car(mc)?,
-            ListsGroup::Cdar => operands.get(0).car(mc)?.cdr(mc)?,
-            ListsGroup::Cddr => operands.get(0).cdr(mc)?.cdr(mc)?,
-            ListsGroup::Caaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?,
-            ListsGroup::Caadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?,
-            ListsGroup::Cadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?,
-            ListsGroup::Caddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?,
-            ListsGroup::Cdaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?,
-            ListsGroup::Cdadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?,
-            ListsGroup::Cddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?,
-            ListsGroup::Cdddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?,
-            ListsGroup::Caaaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?.car(mc)?,
-            ListsGroup::Caaadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?.car(mc)?,
-            ListsGroup::Caadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?.car(mc)?,
-            ListsGroup::Caaddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?.car(mc)?,
-            ListsGroup::Cadaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?.car(mc)?,
-            ListsGroup::Cadadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?.car(mc)?,
-            ListsGroup::Caddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?.car(mc)?,
-            ListsGroup::Cadddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?.car(mc)?,
-            ListsGroup::Cdaaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?.cdr(mc)?,
-            ListsGroup::Cdaadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?.cdr(mc)?,
-            ListsGroup::Cdadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?.cdr(mc)?,
-            ListsGroup::Cdaddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?.cdr(mc)?,
-            ListsGroup::Cddaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?.cdr(mc)?,
-            ListsGroup::Cddadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?.cdr(mc)?,
-            ListsGroup::Cdddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?.cdr(mc)?,
-            ListsGroup::Cddddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?.cdr(mc)?,
-            ListsGroup::Length => {
+    fn run_root<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        Ok(match op {
+            Intrinsic::Cons => fuel.made(mc, Pairs::new(mc).cons(operands.get(0), operands.get(1))?.value(mc)),
+            Intrinsic::Car => operands.get(0).car(mc)?,
+            Intrinsic::Cdr => operands.get(0).cdr(mc)?,
+            Intrinsic::IsNull => Value::boolean(operands.get(0) == Value::NULL),
+            Intrinsic::IsPair => Value::boolean(Pair::of(operands.get(0)).is_some()),
+            Intrinsic::IsList => Value::boolean(Pairs::new(mc).is_list(operands.get(0))),
+            Intrinsic::Memq => ListsArea::find(mc, Same::Eq, false, operands.get(0), operands.get(1), fuel)?,
+            Intrinsic::Memv => ListsArea::find(mc, Same::Eqv, false, operands.get(0), operands.get(1), fuel)?,
+            Intrinsic::Member => ListsArea::find(mc, Same::Equal, false, operands.get(0), operands.get(1), fuel)?,
+            Intrinsic::Caar => operands.get(0).car(mc)?.car(mc)?,
+            Intrinsic::Cadr => operands.get(0).cdr(mc)?.car(mc)?,
+            Intrinsic::Cdar => operands.get(0).car(mc)?.cdr(mc)?,
+            Intrinsic::Cddr => operands.get(0).cdr(mc)?.cdr(mc)?,
+            Intrinsic::Caaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?,
+            Intrinsic::Caadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?,
+            Intrinsic::Cadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?,
+            Intrinsic::Caddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?,
+            Intrinsic::Cdaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?,
+            Intrinsic::Cdadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?,
+            Intrinsic::Cddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?,
+            Intrinsic::Cdddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?,
+            Intrinsic::Caaaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?.car(mc)?,
+            Intrinsic::Caaadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?.car(mc)?,
+            Intrinsic::Caadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?.car(mc)?,
+            Intrinsic::Caaddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?.car(mc)?,
+            Intrinsic::Cadaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?.car(mc)?,
+            Intrinsic::Cadadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?.car(mc)?,
+            Intrinsic::Caddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?.car(mc)?,
+            Intrinsic::Cadddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?.car(mc)?,
+            Intrinsic::Cdaaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?.cdr(mc)?,
+            Intrinsic::Cdaadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?.cdr(mc)?,
+            Intrinsic::Cdadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?.cdr(mc)?,
+            Intrinsic::Cdaddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?.cdr(mc)?,
+            Intrinsic::Cddaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?.cdr(mc)?,
+            Intrinsic::Cddadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?.cdr(mc)?,
+            Intrinsic::Cdddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?.cdr(mc)?,
+            Intrinsic::Cddddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?.cdr(mc)?,
+            Intrinsic::Length => {
                 let len = Pairs::new(mc).list_len(operands.get(0)).ok_or(Fault::WrongType)?;
                 i64::try_from(len).ok().and_then(Value::fixnum).ok_or(Fault::OutOfRange)?
             }
-            ListsGroup::ListTail => ListsGroup::list_tail(mc, operands.get(0), operands.get(1).as_index()?, false, fuel)?,
-            ListsGroup::ListRef => {
-                let tail = ListsGroup::list_tail(mc, operands.get(0), operands.get(1).as_index()?, true, fuel)?;
+            Intrinsic::ListTail => ListsArea::list_tail(mc, operands.get(0), operands.get(1).as_index()?, false, fuel)?,
+            Intrinsic::ListRef => {
+                let tail = ListsArea::list_tail(mc, operands.get(0), operands.get(1).as_index()?, true, fuel)?;
                 Pair::of(tail).ok_or(Fault::WrongType)?.head(mc)
             }
-            ListsGroup::Reverse => ListsGroup::reverse(mc, operands.get(0), fuel)?,
-            ListsGroup::Append => ListsGroup::append(mc, operands.from(0), fuel)?,
-            ListsGroup::Assq => ListsGroup::find(mc, Same::Eq, true, operands.get(0), operands.get(1), fuel)?,
-            ListsGroup::Assv => ListsGroup::find(mc, Same::Eqv, true, operands.get(0), operands.get(1), fuel)?,
-            ListsGroup::Assoc => ListsGroup::find(mc, Same::Equal, true, operands.get(0), operands.get(1), fuel)?,
+            Intrinsic::Reverse => ListsArea::reverse(mc, operands.get(0), fuel)?,
+            Intrinsic::Append => ListsArea::append(mc, operands.from(0), fuel)?,
+            Intrinsic::Assq => ListsArea::find(mc, Same::Eq, true, operands.get(0), operands.get(1), fuel)?,
+            Intrinsic::Assv => ListsArea::find(mc, Same::Eqv, true, operands.get(0), operands.get(1), fuel)?,
+            Intrinsic::Assoc => ListsArea::find(mc, Same::Equal, true, operands.get(0), operands.get(1), fuel)?,
+            _ => return Err(Fault::Malformed),
         })
     }
 
     /// Splits a composite accessor such as `cadr` whose argument is a new pair into calls of `car` and `cdr`: `(cadr x)` is
     /// `(car (cdr x))`. The compiler then takes the parts of the pair.
-    fn cxr<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
-        let Known::Made { callee: Callee::Core(CoreIntrinsic::Cons), .. } = call.arg(0) else { return None };
+    pub(crate) fn cxr<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
+        if !call.made_by(0, Intrinsic::Cons) {
+            return None;
+        }
         let path = call.callee().name().strip_prefix('c')?.strip_suffix('r')?;
         let mut rewrite = Rewrite::new();
         let mut part = rewrite.arg(0);
         for letter in path.bytes().rev() {
             let step = if letter == b'a' {
-                CoreIntrinsic::Car
+                Intrinsic::Car
             } else {
-                CoreIntrinsic::Cdr
+                Intrinsic::Cdr
             };
-            part = rewrite.call(Callee::Core(step), &[part]);
+            part = rewrite.call(step, &[part]);
         }
         Some(rewrite)
     }
 
-    /// The rule of `car`, which the VM's core intrinsic declares.
-    fn rule_car<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
-        CoreIntrinsic::Car.rule().and_then(|rule| rule(call))
+    /// `(car (cons x y))` is `x`.
+    pub(crate) fn rule_car<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
+        if !call.made_by(0, Intrinsic::Cons) {
+            return None;
+        }
+        let mut rewrite = Rewrite::new();
+        rewrite.part(0, 0);
+        Some(rewrite)
     }
 
-    /// The rule of `cdr`, which the VM's core intrinsic declares.
-    fn rule_cdr<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
-        CoreIntrinsic::Cdr.rule().and_then(|rule| rule(call))
+    /// `(cdr (cons x y))` is `y`.
+    pub(crate) fn rule_cdr<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
+        if !call.made_by(0, Intrinsic::Cons) {
+            return None;
+        }
+        let mut rewrite = Rewrite::new();
+        rewrite.part(0, 1);
+        Some(rewrite)
     }
 }

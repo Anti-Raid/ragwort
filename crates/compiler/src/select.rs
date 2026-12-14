@@ -27,7 +27,8 @@ mod tests;
 
 use ragwort_alloc::{Arena, CollectIn, Vec as AVec};
 use ragwort_types::gc::Value;
-use ragwort_vm_core::{Compare, CoreIntrinsic};
+use ragwort_vm_core::Compare;
+use ragwort_intrinsics::Intrinsic;
 use ragwort_vm_core::frame::MAX_PARAMS;
 
 use crate::l5::{self, Block, Val};
@@ -127,7 +128,7 @@ impl<'t, 'gc> l5::Function<'t, 'gc> {
                     End::LoopNext { to: *to, args, at: next.at, counter: next.counter, step: next.step, compare: next.compare, limit: next.limit, body: next.body, exit: next.exit, branch_if: next.branch_if }
                 }
                 (Some(l5::Inst::Prim { prim, args, spread, .. }), l5::End::Return(_)) if returned[index] => End::ReturnPrim { prim: *prim, args, spread: *spread },
-                (Some(l5::Inst::Prim { prim: Prim::Core(intrinsic), args, .. }), l5::End::Branch { then, other, .. }) if fusable[index] => {
+                (Some(l5::Inst::Prim { prim: Prim::Intrinsic(intrinsic), args, .. }), l5::End::Branch { then, other, .. }) if fusable[index] => {
                     let imm = compared[index];
                     let args = if imm.is_some() {
                         &args[..1]
@@ -152,7 +153,7 @@ impl<'t, 'gc> l5::Function<'t, 'gc> {
                 (_, l5::End::ReturnAll(value)) => End::ReturnAll(*value),
                 (_, l5::End::TailCall { f: callee, args }) => End::TailCall { f: *callee, args },
                 // `values` in tail position returns its arguments.
-                (_, l5::End::TailPrim { prim: prim @ Prim::Core(CoreIntrinsic::Values), args, spread }) => End::ReturnPrim { prim: *prim, args, spread: *spread },
+                (_, l5::End::TailPrim { prim: prim @ Prim::Intrinsic(Intrinsic::Values), args, spread }) => End::ReturnPrim { prim: *prim, args, spread: *spread },
                 (_, l5::End::TailPrim { prim, args, spread }) => End::TailPrim { prim: *prim, args, spread: *spread },
                 // The VM finds the handler in the guard table. The block only goes on to the body.
                 (_, l5::End::Guard { body, .. }) => End::Jump(*body, &[]),
@@ -192,7 +193,7 @@ impl Counted {
             return None;
         }
         let body = bodies[to.0 as usize]?;
-        let (Some((l5::Inst::Prim { prim: Prim::Core(intrinsic), args: tested, .. }, before)), l5::End::Branch { then, other, .. }) = (header.insts.split_last(), &header.end) else { return None };
+        let (Some((l5::Inst::Prim { prim: Prim::Intrinsic(intrinsic), args: tested, .. }, before)), l5::End::Branch { then, other, .. }) = (header.insts.split_last(), &header.end) else { return None };
         for inst in before {
             let l5::Inst::Const(dst, _) = inst else { return None };
             if uses[dst.0 as usize] != 0 {
@@ -205,8 +206,8 @@ impl Counted {
             None => {
                 let limit = *tested.get(1)?;
                 match header.params.iter().position(|&param| param == limit) {
-                    Some(position) => (Compare::of(*intrinsic)?, l6::Limit::Param(position)),
-                    None => (Compare::of(*intrinsic)?, l6::Limit::Val(limit)),
+                    Some(position) => (intrinsic.compare()?, l6::Limit::Param(position)),
+                    None => (intrinsic.compare()?, l6::Limit::Val(limit)),
                 }
             }
         };
@@ -248,11 +249,11 @@ impl<'t, 'gc> l5::Inst<'t, 'gc> {
                         None => &[][..],
                     };
                     let kind = match prim {
-                        Prim::Core(CoreIntrinsic::TableRef) => Kind::Single(Single::TableRef(hint)),
-                        Prim::Core(CoreIntrinsic::TableHas) => Kind::Single(Single::TableHas(hint)),
-                        Prim::Core(CoreIntrinsic::StructMetaRef) => Kind::Single(Single::MetaRef(hint)),
-                        Prim::Core(CoreIntrinsic::DotRef) => Kind::Single(Single::DotRef(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner"))),
-                        Prim::Core(CoreIntrinsic::DotSet) => Kind::Single(Single::DotSet(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner"))),
+                        Prim::Intrinsic(Intrinsic::TableRef) => Kind::Single(Single::TableRef(hint)),
+                        Prim::Intrinsic(Intrinsic::TableHas) => Kind::Single(Single::TableHas(hint)),
+                        Prim::Intrinsic(Intrinsic::StructMetaRef) => Kind::Single(Single::MetaRef(hint)),
+                        Prim::Intrinsic(Intrinsic::DotRef) => Kind::Single(Single::DotRef(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner"))),
+                        Prim::Intrinsic(Intrinsic::DotSet) => Kind::Single(Single::DotSet(hint, owner_of[dst.0 as usize].expect("a dot instruction has an owner"))),
                         _ => Kind::Single(Single::TableSet(hint)),
                     };
                     (kind, Some(args[0]), extra)
@@ -302,11 +303,11 @@ impl<'gc> Imm<'gc> {
     /// Returns the immediate form of `(+ left right)` or `(- left right)`, given the fixnums among the arguments.
     ///
     /// `(- a 0)` keeps its own instruction: it is `0.0` for `-0.0`, and `(+ a 0)` is not.
-    fn add_immediate(intrinsic: CoreIntrinsic, left: Option<i64>, right: Option<i64>) -> Option<Imm<'gc>> {
+    fn add_immediate(intrinsic: Intrinsic, left: Option<i64>, right: Option<i64>) -> Option<Imm<'gc>> {
         let (addend, operand) = match (intrinsic, left, right) {
-            (CoreIntrinsic::Add, _, Some(addend)) => (addend, 0),
-            (CoreIntrinsic::Add, Some(addend), None) => (addend, 1),
-            (CoreIntrinsic::Sub, _, Some(subtrahend)) if subtrahend != 0 => (subtrahend.checked_neg()?, 0),
+            (Intrinsic::Add, _, Some(addend)) => (addend, 0),
+            (Intrinsic::Add, Some(addend), None) => (addend, 1),
+            (Intrinsic::Sub, _, Some(subtrahend)) if subtrahend != 0 => (subtrahend.checked_neg()?, 0),
             _ => return None,
         };
         Some(Imm::Add(i16::try_from(addend).ok()?, operand))
@@ -345,19 +346,19 @@ impl<'t, 'gc: 't> Operands<'t, 'gc> {
         for inst in function.blocks.iter().flat_map(|block| &block.insts) {
             match inst {
                 l5::Inst::Const(dst, value) => constants[dst.0 as usize] = Some(*value),
-                l5::Inst::Prim { dst, prim: Prim::Core(intrinsic), args, spread: false } => {
+                l5::Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, spread: false } => {
                     imms[dst.0 as usize] = match (intrinsic, args.as_slice()) {
-                        (CoreIntrinsic::Add | CoreIntrinsic::Sub, [left, right]) => Imm::add_immediate(*intrinsic, left.fixnum_in(&constants), right.fixnum_in(&constants)),
-                        (CoreIntrinsic::StructField | CoreIntrinsic::StructFixedField, [_, field]) => field.fixnum_in(&constants).and_then(|number| u16::try_from(number).ok()).map(Imm::Field),
-                        (CoreIntrinsic::StructRef, [_, kind, field]) => constants[kind.0 as usize].zip(field.fixnum_in(&constants).and_then(|number| u8::try_from(number).ok())).map(|(kind, field)| Imm::FieldOf(kind, field)),
+                        (Intrinsic::Add | Intrinsic::Sub, [left, right]) => Imm::add_immediate(*intrinsic, left.fixnum_in(&constants), right.fixnum_in(&constants)),
+                        (Intrinsic::StructField | Intrinsic::StructFixedField, [_, field]) => field.fixnum_in(&constants).and_then(|number| u16::try_from(number).ok()).map(Imm::Field),
+                        (Intrinsic::StructRef, [_, kind, field]) => constants[kind.0 as usize].zip(field.fixnum_in(&constants).and_then(|number| u8::try_from(number).ok())).map(|(kind, field)| Imm::FieldOf(kind, field)),
                         _ => None,
                     };
-                    if let (CoreIntrinsic::TableRef | CoreIntrinsic::TableSet, [_, key, last]) = (intrinsic, args.as_slice())
+                    if let (Intrinsic::TableRef | Intrinsic::TableSet, [_, key, last]) = (intrinsic, args.as_slice())
                         && let Some(key) = constants[key.0 as usize]
                         && hints < u16::MAX
                     {
                         // The default has to be `#f` itself. Another false value, such as `#nil`, is a default like any other.
-                        let plain = *intrinsic == CoreIntrinsic::TableRef && constants[last.0 as usize] == Some(Value::FALSE);
+                        let plain = *intrinsic == Intrinsic::TableRef && constants[last.0 as usize] == Some(Value::FALSE);
                         let extra = if plain {
                             None
                         } else {
@@ -366,7 +367,7 @@ impl<'t, 'gc: 't> Operands<'t, 'gc> {
                         hinted[dst.0 as usize] = Some(Hinted { key, extra, owner: None });
                         hints += 1;
                     }
-                    if let (CoreIntrinsic::TableHas | CoreIntrinsic::StructMetaRef, [_, key]) = (intrinsic, args.as_slice())
+                    if let (Intrinsic::TableHas | Intrinsic::StructMetaRef, [_, key]) = (intrinsic, args.as_slice())
                         && let Some(key) = constants[key.0 as usize]
                         && hints < u16::MAX
                     {
@@ -374,12 +375,12 @@ impl<'t, 'gc: 't> Operands<'t, 'gc> {
                         hints += 1;
                     }
                     // `(dot-ref object name owner)` and `(dot-set! object name owner value)`. A write reads its value.
-                    if let (CoreIntrinsic::DotRef | CoreIntrinsic::DotSet, [_, key, owner, ..]) = (intrinsic, args.as_slice())
+                    if let (Intrinsic::DotRef | Intrinsic::DotSet, [_, key, owner, ..]) = (intrinsic, args.as_slice())
                         && let Some(key) = constants[key.0 as usize]
                         && let Some(owner) = constants[owner.0 as usize]
                         && hints < u16::MAX
                     {
-                        let extra = if *intrinsic == CoreIntrinsic::DotSet {
+                        let extra = if *intrinsic == Intrinsic::DotSet {
                             Some(3)
                         } else {
                             None
@@ -465,11 +466,11 @@ impl l5::BlockData<'_, '_> {
         }
         let tail = match prim {
             // Bound to a value, `values` gives one value, and fails with any other number of arguments. In tail position it is a tail end of its own.
-            Prim::Core(CoreIntrinsic::Values) => false,
+            Prim::Intrinsic(Intrinsic::Values) => false,
             // An instruction with an immediate operand or a table hint has no tail-return form. It is emitted as it is and followed by a return.
-            Prim::Core(_) => !spread && imms[dst.0 as usize].is_none() && hinted[dst.0 as usize].is_none(),
-            // A value intrinsic returns its result with `Op::TailIntrinsic`, if its arguments fit in a row of registers.
-            Prim::Intrinsic(intrinsic) => !spread && !intrinsic.def().calls() && args.len() <= crate::allocate::STAGE,
+            Prim::Intrinsic(_) => !spread && imms[dst.0 as usize].is_none() && hinted[dst.0 as usize].is_none(),
+            // A machine operation returns its result with `Op::TailCallMachine`, if its arguments fit in a row of registers.
+            Prim::Machine(_) => !spread && args.len() <= crate::allocate::STAGE,
             Prim::Request(_) | Prim::Slot(..) => false,
         };
         tail && dst == returned && uses[dst.0 as usize] == 1
@@ -479,7 +480,7 @@ impl l5::BlockData<'_, '_> {
     ///
     /// A test with a table hint is not fused: the branch form of an intrinsic has no hint, and would search the table each time.
     fn fused_test(&self, uses: &[u32], imms: &[Option<Imm<'_>>], hinted: &[Option<Hinted<'_>>]) -> bool {
-        let (Some(l5::Inst::Prim { dst, prim: Prim::Core(_), args, spread: false }), l5::End::Branch { test, .. }) = (self.insts.last(), &self.end) else {
+        let (Some(l5::Inst::Prim { dst, prim: Prim::Intrinsic(_), args, spread: false }), l5::End::Branch { test, .. }) = (self.insts.last(), &self.end) else {
             return false;
         };
         dst == test && uses[dst.0 as usize] == 1 && (1..=2).contains(&args.len()) && imms[dst.0 as usize].is_none() && hinted[dst.0 as usize].is_none()
@@ -488,9 +489,9 @@ impl l5::BlockData<'_, '_> {
     /// Returns the comparison and the constant if the fused test of `block` compares a value with a fixnum constant that fits in 16
     /// bits, such as `(< i 100)`. The constant must be the second operand.
     fn compared_with_constant(&self, constants: &[Option<Value<'_>>]) -> Option<(Compare, i16)> {
-        let Some(l5::Inst::Prim { prim: Prim::Core(intrinsic), args, spread: false, .. }) = self.insts.last() else { return None };
+        let Some(l5::Inst::Prim { prim: Prim::Intrinsic(intrinsic), args, spread: false, .. }) = self.insts.last() else { return None };
         let &[_, constant] = args.as_slice() else { return None };
-        let compare = Compare::of(*intrinsic)?;
+        let compare = intrinsic.compare()?;
         let number = constants[constant.0 as usize]?.as_fixnum()?;
         Some((compare, i16::try_from(number).ok()?))
     }
@@ -500,7 +501,7 @@ impl<'gc> l5::BlockData<'_, 'gc> {
     /// Returns the enum's type if `block` ends by switching on `(variant-index value type)` with a constant type, and nothing else reads the
     /// result. The switch must start its table at 0, and have fewer than 2^16 targets.
     fn fused_switch(&self, uses: &[u32], constants: &[Option<Value<'gc>>]) -> Option<Value<'gc>> {
-        let (Some(l5::Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::VariantIndex), args, spread: false }), l5::End::Switch { index, keys: l5::Keys::From(0), targets, .. }) = (self.insts.last(), &self.end) else {
+        let (Some(l5::Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::VariantIndex), args, spread: false }), l5::End::Switch { index, keys: l5::Keys::From(0), targets, .. }) = (self.insts.last(), &self.end) else {
             return None;
         };
         let &[_, kind] = args.as_slice() else { return None };
@@ -515,7 +516,7 @@ impl l5::BlockData<'_, '_> {
     /// Returns whether `block` ends by switching on `(kind-index value)`, and nothing else reads the result. The switch must start
     /// its table at 0, and have fewer than 2^16 targets.
     fn fused_kind_switch(&self, uses: &[u32]) -> bool {
-        let (Some(l5::Inst::Prim { dst, prim: Prim::Core(CoreIntrinsic::KindIndex), spread: false, .. }), l5::End::Switch { index, keys: l5::Keys::From(0), targets, .. }) = (self.insts.last(), &self.end) else {
+        let (Some(l5::Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::KindIndex), spread: false, .. }), l5::End::Switch { index, keys: l5::Keys::From(0), targets, .. }) = (self.insts.last(), &self.end) else {
             return false;
         };
         dst == index && uses[dst.0 as usize] == 1 && u16::try_from(targets.len()).is_ok()

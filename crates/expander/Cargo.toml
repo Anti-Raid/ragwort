@@ -7,6 +7,7 @@ edition = "2024"
 ragwort-types = { path = "../types", default-features = false }
 ragwort-reader-scheme = { path = "../scheme/reader", default-features = false }
 ragwort-vm-core = { path = "../vm-core" }
+ragwort-wasm-intrinsics = { path = "../wasm/intrinsics" }
 ragwort-compiler = { path = "../compiler", default-features = false }
 ragwort-front = { path = "../front", default-features = false }
 

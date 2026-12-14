@@ -6,7 +6,7 @@
 
 use std::process::ExitCode;
 
-use ragwort_vm_core::intrinsic_index::{self, IntrinsicIndex};
+use ragwort_wasm_intrinsics::intrinsic_index::{self, IntrinsicIndex};
 use ragwort_vm_core::layout::{Descriptor, SECTION};
 
 fn main() -> ExitCode {

@@ -1,4 +1,4 @@
-//! Applies intrinsic simplification rules during `cp0` (see [`ragwort_vm_core::simplify`]).
+//! Applies intrinsic simplification rules during `cp0` (see [`ragwort_intrinsics::simplify`]).
 //!
 //! Each argument (or sub-argument of an unpacked constructor call) becomes an ordered slot placed
 //! in one of three ways while preserving evaluation order (pure slots may still read mutable
@@ -8,8 +8,8 @@
 //! - Single-use slots are inlined at their use site if evaluation order is preserved.
 //! - All other slots (including unused effectful slots) are bound to fresh `let` temporaries upfront.
 
-use ragwort_vm_core::{IntrinsicRef, Traits};
-use ragwort_vm_core::simplify::{self, Callee, Part, Rewrite, Simplify};
+use ragwort_vm_core::Traits;
+use ragwort_intrinsics::simplify::{self, Part, Rewrite, Simplify};
 
 use ragwort_types::bytevector::AnyBytevector;
 use ragwort_types::pair::Pair;
@@ -27,9 +27,9 @@ enum Source<'d, 'gc> {
     Plain,
     Constant(Value<'gc>),
     /// Discardable call expression with its arguments.
-    Call(Callee, Vec<Id<'d>>),
+    Call(Intrinsic, Vec<Id<'d>>),
     /// Variable bound to a constructing call whose arguments are copyable.
-    Bound(Callee, Vec<Node<'d, 'gc>>),
+    Bound(Intrinsic, Vec<Node<'d, 'gc>>),
 }
 
 /// How a rewrite accesses sub-arguments of an unpacked argument.
@@ -37,7 +37,7 @@ enum Opened<'d, 'gc> {
     /// Argument is not unpacked.
     No,
     /// Inline call unpacked into individual slots (eliding the original call; whole-argument uses reconstruct it).
-    Split(Callee, usize),
+    Split(Intrinsic, usize),
     /// Variable bound to a known call; sub-argument uses copy directly from its recorded nodes.
     Known(Vec<Node<'d, 'gc>>),
 }
@@ -65,24 +65,10 @@ enum Event {
 }
 
 impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
-    /// Simplifies a call to `intrinsic` with optimized `args` via its rule or [`Traits::FOLD`](ragwort_vm_core::Traits::FOLD) constant folding.
-    pub(super) fn intrinsic_call(&mut self, intrinsic: IntrinsicRef, args: Vec<Id<'d>>) -> Id<'d> {
-        match self.simplified(Callee::Intrinsic(intrinsic), args) {
-            Ok(made) => made,
-            Err(args) => {
-                self.ran(Prim::Intrinsic(intrinsic));
-                self.make(Prim::Intrinsic(intrinsic), args)
-            }
-        }
-    }
-
     /// Simplifies a call of `callee` with optimized `args` by its rule, or folds it if its arguments are constants. Returns the
     /// arguments if neither applies.
-    pub(super) fn simplified(&mut self, callee: Callee, args: Vec<Id<'d>>) -> Result<Id<'d>, Vec<Id<'d>>> {
-        let (rule, traits) = match callee {
-            Callee::Core(intrinsic) => (intrinsic.rule(), intrinsic.traits()),
-            Callee::Intrinsic(intrinsic) => (intrinsic.def().rule, intrinsic.def().flags()),
-        };
+    pub(super) fn simplified(&mut self, callee: Intrinsic, args: Vec<Id<'d>>) -> Result<Id<'d>, Vec<Id<'d>>> {
+        let (rule, traits) = (callee.rule(), callee.traits());
         if self.passes.contains(Cp0Passes::REWRITE)
             && let Some(rule) = rule
             && self.rule_depth < MAX_RULE_DEPTH
@@ -119,10 +105,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         {
             // Leave faulting or out-of-fuel calls to run at runtime.
             let mut fold = Fold::begin(self.mc);
-            let ran = match callee {
-                Callee::Core(intrinsic) => intrinsic.run(self.mc, &values, &mut fold.fuel),
-                Callee::Intrinsic(intrinsic) => intrinsic.run(self.mc, &values, &mut fold.fuel),
-            };
+            let ran = callee.run(self.mc, &values, &mut fold.fuel);
             fold.end(self.mc);
             if let Ok(value) = ran {
                 return Ok(self.quote(value));
@@ -153,7 +136,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return Source::Plain;
         }
         if let Some(&[head, tail]) = self.known_pairs.get(&var) {
-            return Source::Bound(Callee::Core(CoreIntrinsic::Cons), vec![head, tail]);
+            return Source::Bound(Intrinsic::Cons, vec![head, tail]);
         }
         match self.known_made.get(&var) {
             Some((callee, parts)) => Source::Bound(*callee, parts.clone()),
@@ -196,7 +179,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return;
         }
         match (prim, &self.out[parts]) {
-            (Prim::Core(CoreIntrinsic::Cons), &[head, tail]) => {
+            (Prim::Intrinsic(Intrinsic::Cons), &[head, tail]) => {
                 self.known_pairs.insert(var, [self.out[head], self.out[tail]]);
             }
             (Prim::Intrinsic(intrinsic), parts) if intrinsic.def().constructs() => {
@@ -204,7 +187,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 for &part in parts {
                     nodes.push(self.out[part]);
                 }
-                self.known_made.insert(var, (Callee::Intrinsic(intrinsic), nodes));
+                self.known_made.insert(var, (intrinsic, nodes));
             }
             _ => {}
         }

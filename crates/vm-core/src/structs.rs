@@ -27,7 +27,7 @@
 //!
 //! Struct construction, field reads, and field writes are normally performed through procedures generated
 //! by a `struct` definition. The underlying primitive intrinsics are
-//! [compiler-only](crate::CoreIntrinsic::is_compiler_only).
+//! compiler-only (see `Intrinsic::is_compiler_only` in `ragwort_wasm_intrinsics`).
 //!
 //! - A field read via `struct-ref` verifies that the target value is an instance of the expected struct type.
 //! - If the compiler has already verified the type statically or dynamically (e.g., following `(point? p)`),
@@ -47,6 +47,8 @@
 //!
 //! A group of intrinsics can declare struct types of its own. Each is a Rust struct with `#[derive(BuiltinStruct)]`, which
 //! the group lists. See [`Declaration`]. Its operations are written in Rust and read the fields of an instance by name.
+//! Intrinsic groups are deleted, so nothing declares a builtin struct until host calls replace them. This section describes
+//! the design under groups.
 //!
 //! - A [`BuiltinStruct`] is the declaration: a name, the fields with their [`FieldFlags`], and the [`TypeFlags`].
 //! - The id of a struct is the number of its group and its position in the group's list. No two groups of a set have the
@@ -61,7 +63,7 @@
 //!   write, is always so.
 //! - Such a struct can name one operation as its constructor. A program then calls it by the name of the struct. See
 //!   [`BuiltinStruct::constructor`].
-//! - An operation can tell the compiler that it returns instances of a struct. See [`IntrinsicOp::builds`](crate::IntrinsicOp::builds).
+//! - An operation can tell the compiler that it returns instances of a struct. See `IntrinsicOp::builds`.
 //! - A program names a struct through the bindings that a front end declares for it: the type, the test, and an accessor or
 //!   mutator for each field it may read or assign. They are the bindings of a `struct` form.
 //!
@@ -85,7 +87,8 @@ use ragwort_types::vector::{AnyVector, Vector, Vectors};
 use crate::Fault;
 use crate::objects::{Struct, StructFields, StructType, StructTypeFields};
 
-#[cfg(test)]
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 #[path = "tests/structs.rs"]
 mod tests;
 
@@ -142,8 +145,9 @@ bitflags::bitflags! {
 /// assert!(Span::of(mc, span.value(mc)).is_some());
 /// ```
 ///
-/// The group of the struct lists it, as `structs(Span)` in its `#[group(..)]`. See [`Group`](crate::Group). A struct is in
-/// one group, and a struct in no group does not compile.
+/// The group of the struct lists it, as `structs(Span)` in its `#[group(..)]`. See `Group`. A struct is in
+/// one group, and a struct in no group does not compile. Groups are deleted until host calls replace them, so no struct
+/// is declared now.
 ///
 /// # The struct
 ///
@@ -158,7 +162,7 @@ bitflags::bitflags! {
 ///   the name of the struct calls it. The operation is declared with `builds = Struct`. The struct is
 ///   [`TypeFlags::OMIT_CONSTRUCTOR`] too, so no program stores the fields itself. See [`BuiltinStruct::constructor`].
 ///   An operation that refuses some arguments must not be [`Traits::DISCARD`](crate::Traits::DISCARD).
-/// - `crate = path` names this crate, as for a group. See [`Group`](crate::Group).
+/// - `crate = path` names this crate, as for a group. See `Group`.
 ///
 /// # A field
 ///
@@ -186,22 +190,20 @@ pub trait Declaration {
     const CONSTRUCTOR: Option<Constructor>;
 }
 
-/// The operation that makes the instances of a builtin struct for a program: the number of its group and its index in the
-/// group. `#[builtin(constructor = Group::Operation)]` names it.
+/// The operation that makes the instances of a builtin struct for a program, by its number. `#[builtin(constructor = ..)]`
+/// names it.
 #[derive(Clone, Copy, Debug)]
 pub struct Constructor {
-    group: u16,
     op: u16,
 }
 
 impl Constructor {
-    /// Returns the operation `op` of the group of `operation`.
-    pub const fn of<G: crate::Group>(operation: &G, op: u16) -> Self {
-        let _ = operation;
-        Constructor { group: G::NUMBER, op }
+    /// Returns the operation numbered `op`.
+    pub const fn of(op: u16) -> Self {
+        Constructor { op }
     }
 
-    /// Returns the index of the operation in its group.
+    /// Returns the number of the operation.
     #[inline]
     pub const fn op(&self) -> u16 {
         self.op
@@ -261,13 +263,10 @@ impl BuiltinStruct {
 
     /// Returns the declaration with the operation that a program makes instances with, if `constructor` names one.
     ///
-    /// Panics if the operation is of another group, or if the struct is not [`TypeFlags::OMIT_CONSTRUCTOR`]: a program must
+    /// Panics if the struct is not [`TypeFlags::OMIT_CONSTRUCTOR`]: a program must
     /// not also store the fields itself, past the operation.
     pub const fn constructed_by(self, constructor: Option<Constructor>) -> Self {
         let Some(constructor) = constructor else { return self };
-        if constructor.group != self.group() {
-            panic!("the constructor of a struct is an operation of the struct's group");
-        }
         if self.flags.bits() & TypeFlags::OMIT_CONSTRUCTOR.bits() == 0 {
             panic!("a struct with a constructor operation must be OMIT_CONSTRUCTOR");
         }

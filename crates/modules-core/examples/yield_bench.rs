@@ -26,18 +26,38 @@
 //! A second argument sets the number of rounds. The cost of a round is the difference between two runs, divided by the difference of
 //! their rounds: that leaves out the time to compile the libraries.
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_front::Callable;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_modules_core::{Source, load, scheme};
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::gc::{Arena, Mutation, Value};
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::pair::Pairs;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::symbol::Symbols;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::syntax::SyntaxSession;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::vector::Vector;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_vm::{Fault, Group, Groups, HostArgs, HostContext, MIN_SEGMENT, Machine, Operands, Outcome, Reply};
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// The rounds of the loop, unless the second argument gives another number.
 const ROUNDS: usize = 1_000_000;
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// The operations of the benchmark: `zero` returns 0, `host-yield` yields its argument and `host-value` returns it.
 /// `host-wait` yields its argument to the host.
 /// `(host-each f n)` calls `f` with each number from `n` down to 1, and goes on in `host-each-next` after each call.
@@ -52,10 +72,14 @@ enum Yields {
     #[reply("host-wait", 1)] HostWait,
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn call<'gc>(_: Yields, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     Ok(Value::fixnum(0).expect("a small number"))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn reply<'s, 'gc>(op: Yields, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
     let value = args.get(0).unwrap_or(Value::VOID);
     match op {
@@ -71,6 +95,8 @@ fn reply<'s, 'gc>(op: Yields, cx: &mut HostContext<'s, 'gc>, args: HostArgs<'s, 
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Calls `procedure` with `left` and goes on in `host-each-next`, or replies with 0 when no call is left.
 fn each<'gc>(cx: &mut HostContext<'_, 'gc>, procedure: Value<'gc>, left: i64) -> Result<Reply<'gc>, Fault> {
     let pairs = Pairs::new(cx.mc());
@@ -82,9 +108,13 @@ fn each<'gc>(cx: &mut HostContext<'_, 'gc>, procedure: Value<'gc>, left: i64) ->
     Ok(Reply::CallThen { procedure, args: pairs.list(&[number])?, then: Yields::HostEachNext as u16, state })
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// The groups of the machines that run the benchmark.
 type BenchGroups = ragwort_vm::Standard<ragwort_vm::intrinsics!(Yields)>;
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Runs `thunk` to its end inside one step.
 fn run_now<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) {
     let mut machine = Machine::start(mc, Groups::of::<BenchGroups>(), MIN_SEGMENT, thunk, &[]).expect("machine");
@@ -97,6 +127,8 @@ fn run_now<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) {
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Loads Scheme's libraries and runs them, then loads `text` and runs its forms. The last form runs one collector step after another,
 /// and its value is stored in root 0. Returns the machine that ran it.
 fn bench(arena: &mut Arena, text: &str) -> Machine {
@@ -131,6 +163,8 @@ fn bench(arena: &mut Arena, text: &str) -> Machine {
     machine
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Enters the coroutine or the procedure in root 0 from the host, `rounds` times. A vector in root 0 holds coroutines, which are
 /// resumed in turn. With `restart`, root 0 holds a procedure, and the
 /// machine restarts on it for each round. Otherwise it holds a coroutine, which the machine resumes.
@@ -172,6 +206,8 @@ fn host_rounds(arena: &mut Arena, machine: &mut Machine, rounds: usize, restart:
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn main() {
     let variant = std::env::args().nth(1).unwrap_or_default();
     let rounds = match std::env::args().nth(2) {
@@ -222,3 +258,6 @@ fn main() {
         host_rounds(&mut arena, &mut machine, rounds, variant == "restart");
     }
 }
+
+// Disabled until host calls replace intrinsic groups.
+fn main() {}

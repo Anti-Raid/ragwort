@@ -17,38 +17,78 @@
 //!
 //! An argument limits the run to the lines whose name contains it: `table_bench "by position"`.
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use std::hint::black_box;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use std::time::{Duration, Instant};
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_front::module::Resolver;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_modules_core::{Source, load, scheme};
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::Error;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::gc::{Arena, Gc, Mutation, Value};
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::pair::{Pair, Pairs};
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::string::Strings;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::symbol::Symbols;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::syntax::SyntaxSession;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_types::table::{ExternalTable, Key, Shape, Tables};
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_vm::objects::Module;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_front::Callable;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 use ragwort_vm::{Fault, Group, Groups, HostContext, MIN_SEGMENT, Machine, Operands, Outcome};
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// The number of loop iterations that each timed line runs.
 const N: usize = 1_000_000;
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// The number of tables that a size measurement holds.
 const HELD: usize = 10_000;
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 const FIELDS: [&str; 6] = ["id", "content", "author-id", "channel-id", "guild-id", "pinned"];
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// An event with six fields. Every field is a small number, so that the timings show the cost of the table and not the cost of making the values.
 struct Message;
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 impl Message {
     fn field(name: &str) -> Option<i64> {
         FIELDS.iter().position(|&field| field == name).map(|position| position as i64 + 1)
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 impl ExternalTable for Message {
     fn len(&self) -> usize {
         FIELDS.len()
@@ -68,11 +108,15 @@ impl ExternalTable for Message {
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// A [`Message`] that also looks its fields up by their position in the shape. If `reversed`, its shape has the fields in the opposite order.
 struct Positional {
     reversed: bool,
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 impl ExternalTable for Positional {
     fn len(&self) -> usize {
         FIELDS.len()
@@ -100,6 +144,8 @@ impl ExternalTable for Positional {
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Returns the shape of a [`Message`], or the shape with the same fields in the opposite order if `reversed`. Each is made on the first call and kept in a root.
 fn shape<'gc>(mc: &Mutation<'gc>, reversed: bool) -> Result<Shape<'gc>, Fault> {
     let root = if reversed {
@@ -123,14 +169,20 @@ fn shape<'gc>(mc: &Mutation<'gc>, reversed: bool) -> Result<Shape<'gc>, Fault> {
     Ok(shape)
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn zero<'gc>(_: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     Ok(Value::fixnum(0).expect("a small number"))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     Ok(Tables::new(cx.mc()).external(Message, 0)?.value(cx.mc()))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Makes a table in the arena with the fields of a [`Message`].
 fn record<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
@@ -144,27 +196,37 @@ fn record<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     Ok(table.value(mc))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Makes the same table as [`record`] from the shape of a [`Message`].
 fn shaped_record<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
     Ok(Tables::new(mc).shaped(shape(mc, false)?, (1..=FIELDS.len() as i64).map(Value::fixnum))?.value(mc))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn shaped_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
     Ok(Tables::new(mc).external_shaped(shape(mc, false)?, Message, 0)?.value(mc))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn positional_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
     Ok(Tables::new(mc).external_shaped(shape(mc, false)?, Positional { reversed: false }, 0)?.value(mc))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn reversed_message<'gc>(cx: &mut HostContext<'_, 'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
     Ok(Tables::new(mc).external_shaped(shape(mc, true)?, Positional { reversed: true }, 0)?.value(mc))
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// The group of the operations that make the tables.
 #[derive(ragwort_vm::Group)]
 #[group(crate = ragwort_vm, name = "events", number = 261, calls = make)]
@@ -178,6 +240,8 @@ enum Events {
     #[op("reversed-message", 0)] ReversedMessage,
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn make<'gc>(op: Events, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     match op {
         Events::Zero => zero(cx),
@@ -190,17 +254,25 @@ fn make<'gc>(op: Events, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// The groups of the machines that run the benchmark.
 type BenchGroups = ragwort_vm::Standard<ragwort_vm::intrinsics!(Events)>;
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 const BINDINGS: &str = "(define (zero) (rg/intr zero)) (define (message) (rg/intr message)) (define (record) (rg/intr record)) \
                         (define (shaped-record) (rg/intr shaped-record)) (define (shaped-message) (rg/intr shaped-message)) \
                         (define (positional-message) (rg/intr positional-message)) (define (reversed-message) (rg/intr reversed-message)) \
                         (provide (all-defined-out))";
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// A [`Resolver`] that finds the modules registered in root 2, a list of `(name . module)` pairs.
 struct Registry;
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 impl<'gc> Resolver<'gc> for Registry {
     fn resolve(&mut self, mc: &Mutation<'gc>, name: &str, _: Value<'gc>) -> Option<Gc<'gc, Module>> {
         let name = Symbols::of(mc.root(0))?.intern_str(&Strings::new(mc), name).ok()?.value(mc);
@@ -209,6 +281,8 @@ impl<'gc> Resolver<'gc> for Registry {
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) {
     let mut machine = Machine::start(mc, ragwort_vm::Groups::of::<BenchGroups>(), MIN_SEGMENT, thunk, &[]).expect("machine");
     loop {
@@ -220,6 +294,8 @@ fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) {
     }
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Loads module `name` from `text` into `arena` and registers it. Runs every form but the last, and returns a machine that runs the last form.
 fn loaded(arena: &mut Arena, name: &str, text: &str) -> Machine {
     arena.mutate(|mc| {
@@ -239,6 +315,8 @@ fn loaded(arena: &mut Arena, name: &str, text: &str) -> Machine {
     })
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Makes an arena that holds Scheme's libraries and the `events` module, whose procedures call the operations of [`Events`]. Root 1 holds the `scheme` module, which every module here requires implicitly.
 fn arena() -> Arena {
     let mut arena = Arena::new(256 << 20, 5);
@@ -257,11 +335,15 @@ fn arena() -> Arena {
     arena
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Runs `machine` to its end, one collector step after another.
 fn finish(arena: &mut Arena, machine: &mut Machine) {
     while !arena.step(|mc| matches!(black_box(machine.run(mc).expect("run")), Outcome::Done(_))).expect("room") {}
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Returns the best time, over a few runs, of a loop of [`N`] iterations that adds up `body`. `setup` is a sequence of definitions that run before the loop.
 fn time(setup: &str, body: &str) -> Duration {
     let text = format!("(require \"events\") {setup} (define (run n) (let loop ((i 0) (sum 0)) (if (< i n) (loop (+ i 1) (+ sum {body})) sum))) (run {N})");
@@ -276,6 +358,8 @@ fn time(setup: &str, body: &str) -> Duration {
     best
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Returns the bytes of the pages that hold objects in an arena that holds `count` values, after a collection, and the number of live objects. `make` is an expression that makes a value, such as a table, and uses it as the program would. It can refer to `i`, the number of the value. `setup` is a sequence of definitions that run first.
 fn held(setup: &str, make: &str, count: usize) -> (usize, usize) {
     let mut arena = arena();
@@ -287,12 +371,16 @@ fn held(setup: &str, make: &str, count: usize) -> (usize, usize) {
     (arena.occupied_bytes(), arena.objects())
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 /// Returns the number of bytes that one table takes while a program holds it. The arena charges whole pages, so the size is the difference between holding four times [`HELD`] tables and holding eight times as many.
 fn size(setup: &str, make: &str) -> (f64, f64) {
     let (more, less) = (held(setup, make, 8 * HELD), held(setup, make, 4 * HELD));
     ((more.0 - less.0) as f64 / (4 * HELD) as f64, (more.1 - less.1) as f64 / (4 * HELD) as f64)
 }
 
+// Disabled until host calls replace intrinsic groups.
+#[cfg(any())]
 fn main() {
     let read3 = "(+ (table-ref t 'id) (table-ref t 'author-id) (table-ref t 'channel-id))";
     let literal = "(table 'id 1 'content 2 'author-id 3 'channel-id 4 'guild-id 5 'pinned 6)";
@@ -396,3 +484,6 @@ fn main() {
         println!("{name:<42} {bytes:6.0} bytes per string, in {objects:.1} objects");
     }
 }
+
+// Disabled until host calls replace intrinsic groups.
+fn main() {}

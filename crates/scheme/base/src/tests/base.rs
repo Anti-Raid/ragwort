@@ -1770,7 +1770,7 @@ impl Hosted {
     /// Makes the coroutine from `procedure`.
     fn of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Self {
         let co = Handle::new(mc, ragwort_vm::Machine::make_coroutine(mc, procedure).unwrap()).unwrap();
-        Hosted { machine: Machine::empty(mc, ragwort_vm::STANDARD, MIN_SEGMENT).unwrap(), co, paused: false }
+        Hosted { machine: Machine::empty(mc, MIN_SEGMENT).unwrap(), co, paused: false }
     }
 
     /// Goes on with the run that paused for the collector, or else resumes the coroutine with `args`.
@@ -1936,7 +1936,7 @@ fn a_suspended_coroutine_keeps_little_memory() {
                 eval_in(&mut arena, "0").unwrap().unwrap();
             }
         } else {
-            arena.mutate(|mc| Machine::empty(mc, ragwort_vm::STANDARD, MIN_SEGMENT).unwrap().compact_idle(mc)).unwrap();
+            arena.mutate(|mc| Machine::empty(mc, MIN_SEGMENT).unwrap().compact_idle(mc)).unwrap();
         }
         arena.collect();
         arena.collect();
@@ -4115,11 +4115,11 @@ fn a_host_matches_on_what_was_raised() {
 
     reported("(car 5)", |mc, report| {
         let Raised::WrongType { operation: Some(operation), operands, .. } = report.error else { panic!("{:?}", report.error) };
-        assert_eq!((operation.name(), show(mc, operands)), (Some("car"), "(5)".to_string()));
+        assert_eq!((Reports(mc, VmCode).operation_name(operation), show(mc, operands)), (Some("car"), "(5)".to_string()));
     });
     reported("(vector-ref (vector 1) 9)", |mc, report| {
         let Raised::OutOfRange { operation: Some(operation), operands, .. } = report.error else { panic!("{:?}", report.error) };
-        assert_eq!((operation.name(), show(mc, operands)), (Some("vector-ref"), "(#(1) 9)".to_string()));
+        assert_eq!((Reports(mc, VmCode).operation_name(operation), show(mc, operands)), (Some("vector-ref"), "(#(1) 9)".to_string()));
     });
     reported("(/ 1 0)", |_, report| assert!(matches!(report.error, Raised::Number { error: NumError::DivideByZero, operation: Some(_), .. })));
     reported("(define (f a) a) (+ 1 (f 1 2))", |mc, report| {
