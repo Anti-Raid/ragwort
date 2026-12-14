@@ -13,9 +13,12 @@ The module is a standalone, single-threaded WebAssembly GC and runtime core. Com
 | `memory` | `Memory` | Shared linear memory containing the GC arena, scratch buffer, work counter, and coroutine stack `Window`. Its maximum is twice the region size (`RAGWORT_REGION_MB`, 64 by default) plus 5% for page records, plus `RAGWORT_WASM_HEAP_MB` (64 by default) of Rust heap: 199 MiB by default. A Rust allocation past it traps; an arena that does not fit fails with `ERR_OUT_OF_MEMORY`. |
 | `gc_*` | `Func` | Runtime ABI functions documented in [Section 5](#5-exported-function-reference). |
 
-- **Single-threaded per instance:** All state lives in module-local statics/thread-locals (`wasm32-unknown-unknown`). Call `gc_init` before any other operation (except `gc_last_error`, `gc_object_tag`, `gc_reset`, `gc_work_addr`, `gc_stack_window`).
+- **Single-threaded per instance:** All state lives in module-local statics/thread-locals (`wasm32-unknown-unknown`). Call `gc_init` before any other operation (except `gc_last_error`, `gc_object_tag`, `gc_reset`, `gc_work_addr`, `gc_stack_window`, `gc_layout_stamp`).
 - **Shared memory addresses:**
   - `gc_heap_base() -> u32`: Byte offset of word `0` of the GC arena in `memory`. Word index `w` lives at `heap_base + w * 8`. Stable for the lifetime of an initialized arena until `gc_init` or `gc_reset`.
+  - `gc_records_base() -> u32`: Byte offset of the page records, whose mark bits tell compiled code when a store needs `gc_write_barrier` (`ragwort_types::layout::{PAGE, RECORD_WORDS, MARKS_OFFSET}`). Stable until `gc_init` or `gc_reset`. See 4.6.
+  - `gc_marking_addr() -> u32`: Byte address of a `u64` that is 1 while a major collection marks, else 0. While it is 0, a store into a marked object whose card is already dirty needs no `gc_write_barrier`. Stable until `gc_init` or `gc_reset`. See 4.6.
+  - `gc_layout_stamp() -> u64`: Stamp of the value encoding and the object layouts that compiled code reads without calling the runtime (`ragwort_vm_core::layout`). Code built against another stamp must not read objects directly. It does not depend on `gc_init`.
   - `gc_work_addr() -> u32`: Fixed byte address of the shared `u64` work-left counter (little-endian). Compiled code decrements this directly to share the allowance with runtime operations.
   - `gc_stack_window() -> u32`: Fixed byte address of the 16-byte `#[repr(C)]` coroutine stack `Window` (see [Section 4.4](#44-coroutine-segmented-stacks)).
   - `gc_scratch_reserve(len) -> u32`: Byte address of a reusable host/Wasm scratch buffer for passing raw UTF-8 bytes into `gc_string_from_scratch` / `gc_intern_from_scratch`. Pointer may move on subsequent `gc_scratch_reserve` calls that grow the buffer.
@@ -138,6 +141,24 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 - When the GC collects an unreachable external, its `handle` is pushed onto an internal FIFO queue. The host drains it after collections by calling `gc_dead_handle()` until it returns `0`.
 - `gc_reset()` clears the dead-handle queue.
 
+### 4.6 Inline write barrier
+
+After compiled code writes a value into a slot of an object, it either calls `gc_write_barrier(owner, slot_offset, value)` or skips the call by the rules below. Skipping gives the same result as the call. The constants come from `ragwort_types::layout`, and `gc_layout_stamp` changes if any of them change. All words are little-endian `u64`.
+
+- `index = (owner >> 32) & INDEX_MASK` is the owner's header word. The slot is word `index + slot_offset`: a field `f` is at `1 + f`, and item `i` of an object with `n` fields is at `1 + n + i`.
+- Each page of `PAGE` words (512, or 2048 with the `pages-16k` feature) has a record of `RECORD_WORDS` words (`2 * PAGE / 64 + 7`) at `gc_records_base()`. The record of page `p` starts at byte `records_base + p * RECORD_WORDS * 8`.
+- **Mark bit** of the owner: bit `index % 64` of record word `MARKS_OFFSET + (index % PAGE) / 64`, on page `index / PAGE`. `MARKS_OFFSET` is `PAGE / 64`.
+- **Card bit** of the slot: bit `(slot % PAGE) / CARD` of record word `CARDS_OFFSET`, on page `slot / PAGE`. `CARD` is 64 words. `CARDS_OFFSET` is `2 * PAGE / 64`.
+- **Marking flag:** the `u64` at `gc_marking_addr()` is 1 while a major collection marks and 0 otherwise.
+
+The call may be skipped when:
+
+1. the value is not an object (`value & TAG_MASK != OBJECT_TAG`);
+2. the owner's mark bit is 0, because an unmarked owner is young and a collection traces it anyway; or
+3. the marking flag is 0 and the slot's card bit is already 1.
+
+Otherwise the call is needed: it sets the card bit and, while a major collection marks, marks the value. Compiled code only reads the records and the flag; it never writes them. Their addresses stay the same until `gc_init` or `gc_reset`, so code loads them once after either. `ragwort-wasm-inline` emits this sequence (`FastPaths::write_barrier`).
+
 ---
 
 ## 5. Exported Function Reference
@@ -148,6 +169,9 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 | --- | --- | --- |
 | `gc_init` | `(limit_bytes: u32, roots: u32) -> i32` | Initializes (or re-initializes, dropping the old arena first) the arena with `limit_bytes` memory budget and `roots` user root slots (plus 3 internal roots for shadow stack & coroutines). Disables collection requests. Returns `OK`, `-ERR_INVALID_ARG`, or `-ERR_OUT_OF_MEMORY`. |
 | `gc_heap_base` | `() -> u32` | Returns byte address of arena word `0` in `memory` (`0` if uninitialized). |
+| `gc_records_base` | `() -> u32` | Returns the byte address of the page records in `memory` (`0` if uninitialized). |
+| `gc_marking_addr` | `() -> u32` | Returns the byte address of the marking flag (`0` if uninitialized). |
+| `gc_layout_stamp` | `() -> u64` | Stamp of the layouts that compiled code reads directly (Section 1). |
 | `gc_reset` | `()` | Drops the arena, clears scratch/dead-handle queue, and resets error and collection-request flags. |
 | `gc_last_error` | `() -> u32` | Returns the status code (`0..=9`) of the most recent ABI call. |
 | `gc_used_bytes` | `() -> u32` | Approximate bytes currently occupied in the arena (`0` if uninitialized). |
@@ -194,7 +218,7 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| `gc_write_barrier` | `(owner: u64, slot_offset: u32, value: u64) -> i32` | Applies the GC write barrier after compiled Wasm directly writes `value` to word `owner_index + slot_offset` in `owner`. |
+| `gc_write_barrier` | `(owner: u64, slot_offset: u32, value: u64) -> i32` | Applies the GC write barrier after compiled Wasm directly writes `value` to word `owner_index + slot_offset` in `owner`. Section 4.6 says when the call can be skipped. |
 | `gc_object_tag` | `(bits: u64) -> i32` | Extracts the 16-bit type tag (`0..=65535`) from `bits`, or `-1` if `bits` is not an object reference. Works even if uninitialized. |
 | `gc_tag_box` | `() -> i32` | Dynamic arena type tag for boxes (`objects::Box`), or `-1` if none allocated yet. |
 | `gc_tag_closure` | `() -> i32` | Dynamic arena type tag for `WasmClosure`, or `-1`. |

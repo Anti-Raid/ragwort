@@ -260,7 +260,7 @@ const fn region() -> usize {
 }
 
 /// Region size in `u64` words (`2 * REGION` bytes so evacuation always has spare pages).
-const WORDS: usize = 2 * REGION / 8;
+pub(crate) const WORDS: usize = 2 * REGION / 8;
 /// Object storage array plus `SLACK` trailing words so constant field offsets skip bounds checks.
 type RegionWords = [Cell<u64>; WORDS + SLACK];
 /// Page metadata array, kept in its own region separate from object words.
@@ -268,11 +268,11 @@ type RecordWords = [Cell<u64>; RECORDS];
 /// Page size in words: 4 KiB by default (matching typical OS pages to minimize RSS for small arenas),
 /// or 16 KiB with the `pages-16k` feature.
 #[cfg(not(feature = "pages-16k"))]
-const PAGE: usize = 512;
+pub(crate) const PAGE: usize = 512;
 #[cfg(feature = "pages-16k")]
-const PAGE: usize = 2048;
+pub(crate) const PAGE: usize = 2048;
 const LINE: usize = 16;
-const CARD: usize = 64;
+pub(crate) const CARD: usize = 64;
 const PAGES: usize = WORDS / PAGE;
 /// Guard words past `WORDS` so `mask(index) + 1 + field` needs no bounds check for constant `field`.
 const SLACK: usize = 128;
@@ -281,9 +281,14 @@ const LINES: usize = PAGE / LINE;
 const FULL: u128 = u128::MAX >> (128 - LINES);
 const _: () = assert!(LINES <= 128 && PAGE.is_multiple_of(64) && PAGE.is_multiple_of(CARD));
 /// Words per [`Page`] metadata record.
-const PAGE_WORDS: usize = 2 * (PAGE / 64) + 7;
+pub(crate) const PAGE_WORDS: usize = 2 * (PAGE / 64) + 7;
 /// Total words for all page records, stored in the mmap region so unused pages stay uncommitted.
 const RECORDS: usize = PAGES * PAGE_WORDS;
+
+/// Word offset of the mark bitmap in a page record.
+pub(crate) const MARKS_OFFSET: usize = Bits::Marks as usize;
+/// Word offset of the dirty-card bits in a page record: one bit per card of `CARD` words.
+pub(crate) const CARDS_OFFSET: usize = 2 * (PAGE / 64);
 
 /// Page bitmap selector; discriminant is the word offset within a [`Page`] record.
 #[derive(Clone, Copy)]
@@ -300,17 +305,17 @@ const _: () = assert!(WINDOW.is_power_of_two() && WINDOW >= 32 && WINDOW <= 256)
 
 pub(crate) const TAG: u64 = 0b1111;
 pub(crate) const OBJECT: u64 = 0b0001;
-const CONSTANT: u64 = 0b1101;
+pub(crate) const CONSTANT: u64 = 0b1101;
 /// Constant-ID bitmask where the false constants differ (see [`Value::is_false`]).
-const FALSE_IDS: u64 = (8 | 16) << 32;
+pub(crate) const FALSE_IDS: u64 = (8 | 16) << 32;
 /// Constant-ID bit marking a `char` immediate.
-const CHAR: u64 = 1 << 31;
+pub(crate) const CHAR: u64 = 1 << 31;
 /// Tag for inline UTF-8 strings (up to [`crate::string::INLINE_BYTES`] bytes; next 4 bits hold byte length, followed by bytes little-endian).
 pub(crate) const INLINE_STRING: u64 = 0b0101;
 /// Tag for string cursors: byte offset in bits 4..32, string text hash in bits 32..64.
-const CURSOR: u64 = 0b1001;
+pub(crate) const CURSOR: u64 = 0b1001;
 /// Low 2-bit tag for inline flonums (IEEE-754 `f64` with two redundant exponent bits elided).
-const FLONUM: u64 = 0b11;
+pub(crate) const FLONUM: u64 = 0b11;
 /// Special `f64` bit patterns (`±0`, `±inf`, default ARM/x86 NaNs) mapped onto the six smallest inline flonum encodings (those six doubles are boxed instead).
 const SPECIALS: [u64; 6] = [0, 1 << 63, 0x7FF0 << 48, 0xFFF0 << 48, 0x7FF8 << 48, 0xFFF8 << 48];
 /// Encoded word of `SPECIALS[0]`; subsequent entries step by `+4`.
@@ -356,7 +361,7 @@ impl Object for Boxed {
 #[doc(hidden)]
 pub const FIRST_TYPE: u16 = crate::objects::Data::END;
 /// Header layout: low 16 bits = type ID, bit 16 = `FORWARDED`, upper 32 bits = item count (or forwarding index when `FORWARDED`).
-const TYPE_BITS: u64 = 0xFFFF;
+pub(crate) const TYPE_BITS: u64 = 0xFFFF;
 const FORWARDED: u64 = 1 << 16;
 const TYPES: usize = 1 << 16;
 static NEXT_ARENA: AtomicU64 = AtomicU64::new(0);
@@ -1489,7 +1494,7 @@ impl<'a> Page<'a> {
 
     #[inline]
     fn cards(self) -> &'a Cell<u64> {
-        &self.0[2 * (PAGE / 64)]
+        &self.0[CARDS_OFFSET]
     }
 
     #[inline]
@@ -1849,6 +1854,8 @@ struct Meta {
     /// The work left of the current allowance, and the allowance. See [`Mutation::spend_work`]. The work left is boxed so
     /// that compiled code can count down at a fixed address while the arena moves. See [`Arena::work_addr`].
     work_left: Box<Cell<u64>>,
+    /// 1 while [`Phase::Marking`], else 0. Boxed, like `work_left`, so compiled code can read it at a fixed address.
+    marking: Box<Cell<u64>>,
     work_limit: Cell<u64>,
     collections: Cell<u64>,
     minors: Cell<u64>,
@@ -1878,6 +1885,11 @@ const MIN_THRESHOLD: usize = 64 << 10;
 const MIN_NURSERY: usize = 256 << 10;
 
 impl Meta {
+    fn set_phase(&self, phase: Phase) {
+        self.phase.set(phase);
+        self.marking.set(u64::from(phase == Phase::Marking));
+    }
+
     /// Returns the heap size tracked for GC pacing: occupied pages plus live host and old frozen bytes
     /// (since only major collections reclaim host and old frozen values).
     fn paced_bytes(&self) -> usize {
@@ -2148,6 +2160,7 @@ impl Arena {
             step_start: Cell::new(0),
             unpaid: Cell::new(0),
             work_left: Box::new(Cell::new(u64::MAX)),
+            marking: Box::new(Cell::new(0)),
             work_limit: Cell::new(u64::MAX),
             collections: Cell::new(0),
             minors: Cell::new(0),
@@ -2512,6 +2525,18 @@ impl Arena {
         self.memory.words().as_ptr() as usize
     }
 
+    /// Returns the base address of the page records (see [`crate::layout::RECORD_WORDS`]). Compiled code reads the mark
+    /// bits there to skip the write barrier for young objects.
+    pub fn records_addr(&self) -> usize {
+        self.records.words().as_ptr() as usize
+    }
+
+    /// Returns the address of a `u64` that is 1 while a major collection marks and 0 otherwise. Compiled code reads it to
+    /// skip the write barrier when the card is already dirty. The address stays the same for the arena's life.
+    pub fn marking_addr(&self) -> usize {
+        self.meta.marking.as_ptr() as usize
+    }
+
     /// Returns the address of the `u64` that holds the work left of the allowance. Compiled code counts its own work down
     /// there, so it and [`Mutation::spend_work`] share one allowance. The address stays the same for the arena's life.
     pub fn work_addr(&self) -> usize {
@@ -2652,6 +2677,12 @@ impl<'gc> Mutation<'gc> {
         if let Some((_, owner_idx)) = owner.object_parts() {
             self.heap.barrier((owner_idx as usize).saturating_add(slot_offset), owner_idx, value.word);
         }
+    }
+
+    /// Returns word `index` of the region, for tests of the layout facts.
+    #[cfg(test)]
+    pub(crate) fn region_word(&self, index: usize) -> u64 {
+        self.heap.words()[mask(index)].get()
     }
 
     pub fn root(&self, index: usize) -> Value<'gc> {
@@ -3695,7 +3726,7 @@ impl<'a> Heap<'a> {
         meta.to_cursor.set(0);
         meta.to_end.set(0);
         meta.to_failed.set(false);
-        meta.phase.set(Phase::Marking);
+        meta.set_phase(Phase::Marking);
         meta.cycle_work.set(0);
         let mut work = std::mem::take(&mut *meta.work.borrow_mut());
         work.fixups.clear();
@@ -3788,7 +3819,7 @@ impl<'a> Heap<'a> {
         self.reset_allocator(LINES);
         meta.evacuating.set(false);
         meta.sweep_cursor.set(0);
-        meta.phase.set(Phase::Sweeping);
+        meta.set_phase(Phase::Sweeping);
         work.fixups.clear();
         work.holders.clear();
         work.weak_runs.clear();
@@ -3845,7 +3876,7 @@ impl<'a> Heap<'a> {
             0
         };
         meta.cramped.set(cramped);
-        meta.phase.set(Phase::Idle);
+        meta.set_phase(Phase::Idle);
         meta.settle.set(true);
         meta.collections.set(meta.collections.get() + 1);
     }

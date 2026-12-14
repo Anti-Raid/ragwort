@@ -1,0 +1,17 @@
+[package]
+name = "ragwort-wasm-inline"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ragwort-vm-core = { path = "../../vm-core" }
+wasm-encoder = { version = "0.264", default-features = false }
+
+# The tests run the fast paths in wasmtime against the runtime asset (`assets/ragwort_wasm_gc.wasm`).
+[dev-dependencies]
+ragwort-types = { path = "../../types", default-features = false }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
+
+[lints]
+workspace = true

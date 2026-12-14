@@ -19,6 +19,7 @@ pub mod equal;
 pub mod external;
 pub mod gc;
 pub mod kind;
+pub mod layout;
 pub mod num;
 mod objects;
 pub mod pair;

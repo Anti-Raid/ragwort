@@ -474,6 +474,24 @@ pub fn heap_base() -> u32 {
     with_arena_mut(0, |rt| rt.arena.words_addr() as u32)
 }
 
+/// Returns the byte offset of the arena's page records in linear memory (`0` if uninitialized). Compiled code reads the
+/// mark bits there to skip the write barrier for young objects. It moves only with `gc_init` and `gc_reset`.
+pub fn records_base() -> u32 {
+    with_arena_mut(0, |rt| rt.arena.records_addr() as u32)
+}
+
+/// Returns the byte address of a `u64` that is 1 while a major collection marks, else 0 (`0` if uninitialized).
+/// Compiled code skips `gc_write_barrier` when it is 0 and the card is already dirty. Stable until `gc_init` or `gc_reset`.
+pub fn marking_addr() -> u32 {
+    with_arena_mut(0, |rt| rt.arena.marking_addr() as u32)
+}
+
+/// Returns the stamp of the layouts that compiled code reads directly ([`ragwort_vm_core::layout::stamp`]). A compiled
+/// module compares it with the stamp it was built against before it reads any object.
+pub fn layout_stamp() -> u64 {
+    ragwort_vm_core::layout::stamp()
+}
+
 /// Drops the current GC arena, releasing its backing memory.
 pub fn reset() {
     ASK.set(None);
