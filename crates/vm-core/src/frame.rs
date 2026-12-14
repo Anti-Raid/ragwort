@@ -313,6 +313,10 @@ impl Shape {
     /// Sentinel encoded arity for a zero-clause `case-lambda` that accepts no argument count.
     pub const NONE: i64 = i64::MIN;
 
+    /// Encoded arity of an intrinsic that takes an even number of arguments. Only intrinsic tables use it. [`Shape::of`]
+    /// reads it as any number of arguments, so code that does not check for it accepts more counts, never fewer.
+    pub const EVEN: i64 = OPTIONAL | 1 << 32 | 1 << 33;
+
     /// Calculates the count of required parameters and the total number of fixed register parameters
     /// before the rest argument list.
     #[inline]

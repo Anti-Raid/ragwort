@@ -130,6 +130,10 @@ struct Written {
     rule: Option<Path>,
     makes: Option<Ident>,
     builds: Option<Path>,
+    returns: Option<Expr>,
+    needs_all: Option<Expr>,
+    needs_first: Option<Expr>,
+    test: Option<Expr>,
 }
 
 impl Parse for Written {
@@ -137,7 +141,7 @@ impl Parse for Written {
         let name: LitStr = input.parse()?;
         input.parse::<Token![,]>()?;
         let arity: Expr = input.parse()?;
-        let mut written = Written { name, arity, flags: Vec::new(), rule: None, makes: None, builds: None };
+        let mut written = Written { name, arity, flags: Vec::new(), rule: None, makes: None, builds: None, returns: None, needs_all: None, needs_first: None, test: None };
         while !input.is_empty() {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
@@ -158,9 +162,20 @@ impl Parse for Written {
                 Declared::once(&key, &mut written.makes, input.parse()?)?;
             } else if key == "builds" {
                 Declared::once(&key, &mut written.builds, input.parse()?)?;
+            } else if key == "returns" {
+                Declared::once(&key, &mut written.returns, input.parse()?)?;
+            } else if key == "needs_all" {
+                Declared::once(&key, &mut written.needs_all, input.parse()?)?;
+            } else if key == "needs_first" {
+                Declared::once(&key, &mut written.needs_first, input.parse()?)?;
+            } else if key == "test" {
+                Declared::once(&key, &mut written.test, input.parse()?)?;
             } else {
-                return Err(Error::new(key.span(), "an operation has `rule`, `makes` and `builds`"));
+                return Err(Error::new(key.span(), "an operation has `rule`, `makes`, `builds`, `returns`, `needs_all`, `needs_first` and `test`"));
             }
+        }
+        if let (Some(_), Some(first)) = (&written.needs_all, &written.needs_first) {
+            return Err(Error::new_spanned(first, "an operation has `needs_all` or `needs_first`, not both"));
         }
         Ok(written)
     }
@@ -203,7 +218,7 @@ impl Operation {
     /// Returns the expression of the operation's entry in the table of the group `group`.
     fn entry(&self, group: &Ident, declared: &Declared) -> syn::Result<TokenStream> {
         let core = &declared.core;
-        let Written { name, arity, flags, rule, makes, builds } = &self.written;
+        let Written { name, arity, flags, rule, makes, builds, returns, needs_all, needs_first, test } = &self.written;
         let variant = &self.variant;
         let traits = quote!(#core::Traits::from_bits_truncate(0 #(| #core::Traits::#flags.bits())*));
         let mut entry = if self.replies {
@@ -240,6 +255,18 @@ impl Operation {
             }
             let view = Declared::view(built)?;
             entry = quote!(#entry.building(<#view as #core::structs::Grouped>::DECLARED));
+        }
+        if let Some(kinds) = returns {
+            entry = quote!(#entry.with_returns(#kinds));
+        }
+        if let Some(kinds) = needs_all {
+            entry = quote!(#entry.with_needs(#core::intrinsics::Needs::All(#kinds)));
+        }
+        if let Some(kinds) = needs_first {
+            entry = quote!(#entry.with_needs(#core::intrinsics::Needs::First(#kinds)));
+        }
+        if let Some(test) = test {
+            entry = quote!(#entry.with_test(#test));
         }
         Ok(entry)
     }

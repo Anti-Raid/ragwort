@@ -13,7 +13,7 @@ The module is a standalone, single-threaded WebAssembly GC and runtime core. Com
 | `memory` | `Memory` | Shared linear memory containing the GC arena, scratch buffer, work counter, and coroutine stack `Window`. Its maximum is twice the region size (`RAGWORT_REGION_MB`, 64 by default) plus 5% for page records, plus `RAGWORT_WASM_HEAP_MB` (64 by default) of Rust heap: 199 MiB by default. A Rust allocation past it traps; an arena that does not fit fails with `ERR_OUT_OF_MEMORY`. |
 | `gc_*` | `Func` | Runtime ABI functions documented in [Section 5](#5-exported-function-reference). |
 
-- **Single-threaded per instance:** All state lives in module-local statics/thread-locals (`wasm32-unknown-unknown`). Call `gc_init` before any other operation (except `gc_last_error`, `gc_object_tag`, `gc_kind_of`, `gc_reset`, `gc_work_addr`, `gc_stack_window`, `gc_layout_stamp`, `gc_layout_descriptor`, `gc_layout_descriptor_len`).
+- **Single-threaded per instance:** All state lives in module-local statics/thread-locals (`wasm32-unknown-unknown`). Call `gc_init` before any other operation (except `gc_last_error`, `gc_object_tag`, `gc_kind_of`, `gc_reset`, `gc_work_addr`, `gc_stack_window`, `gc_layout_stamp`, `gc_layout_descriptor`, `gc_layout_descriptor_len`, `gc_intrinsic_index`, `gc_intrinsic_index_len`).
 - **Shared memory addresses:**
   - `gc_heap_base() -> u32`: Byte offset of word `0` of the GC arena in `memory`. Word index `w` lives at `heap_base + w * 8`. Stable for the lifetime of an initialized arena until `gc_init` or `gc_reset`.
   - `gc_records_base() -> u32`: Byte offset of the page records, whose mark bits and cards tell compiled code when a store needs `gc_write_barrier`. Stable until `gc_init` or `gc_reset`. See 4.7.
@@ -167,6 +167,7 @@ A compiled module embeds the stamp of the descriptor it was built from and compa
 | 64-69 | Object layouts of pairs, vectors, immutable vectors, boxes, struct instances and struct types: `number \| fields << 16 \| items << 32 \| first << 40 \| second << 48`, where `first` and `second` are the field numbers the key names (a pair's head and tail, a box's value, an instance's type). |
 | 96-98 | Kind map, repeated entries: `class << 8 \| kind` for each immediate class, then runs `first << 8 \| kind` of type numbers and of constant ids. A run lasts until the next one starts. |
 | 128-133 | `Barrier` (kind `1`, see 4.7), `PageShift`, `RecordWords`, `MarksOffset`, `CardsOffset`, `CardShift`. |
+| 160 | `Intrinsics`: FNV-1a hash of the index of intrinsics (4.8), so the stamp changes when an operation is added, removed or moved. |
 
 ### 4.7 Inline write barrier
 
@@ -185,6 +186,26 @@ The call may be skipped when:
 3. the marking flag is 0 and the slot's card bit is already 1.
 
 Otherwise the call is needed: it sets the card bit and, while a major collection marks, marks the value. Compiled code only reads the records and the flag; it never writes them. Their addresses stay the same until `gc_init` or `gc_reset`, so code loads them once after either. `ragwort-wasm-inline` emits this sequence (`FastPaths::write_barrier`).
+
+### 4.8 Intrinsics
+
+The runtime runs the standard intrinsics of `ragwort-wasm-intrinsics` for compiled code. That crate is a copy of the VM's intrinsics crate in which the VM's core intrinsics are ordinary operations of the groups. Those that belong to no area form the group `base`, which comes last.
+
+**Call.** Compiled code pushes the arguments onto the shadow stack in order and calls `gc_intrinsic(group, op, count)`. `group` is the group's position and `op` the operation's position in it, both from the index below. The call pops the `count` arguments whether it succeeds or fails, and the shadow stack keeps them through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
+
+**Refusals.** Nothing runs when:
+
+- the shadow stack holds fewer than `count` slots: `ERR_OUT_OF_BOUNDS`, and nothing is popped;
+- the group or operation does not exist, or the operation is a reply operation (it calls procedures or changes the continuation, which compiled code does itself): fault `malformed`;
+- the arity refuses `count`: fault `arity`.
+
+**Faults.** A failed operation returns `ERROR_SENTINEL` with its status in `gc_last_error`. `gc_last_fault()` returns its fault as an index into `ragwort_vm_core::Fault::KINDS`, or `-1` when the call did not fail with a fault.
+
+**Work.** The operation pays from the shared allowance (4.3): whole units of `PER_FUEL` as fuel, and the rest as work, as in a run of the VM. If the operation spends more than is left, its result stands and the allowance becomes `0`. An operation that runs out fails with `ERR_OUT_OF_WORK`.
+
+**Collections.** With `gc_collect_inside_steps` on, the call asks for room for a small allocation before it runs, and collects first when the arena needs it. The operation itself never asks, so one call that allocates a lot can draw on the reserve; the next call asks for what it took.
+
+**Index.** A compiler finds positions in the index of intrinsics: the `ragwort.intrinsics` custom section of the runtime module, or the same bytes at `gc_intrinsic_index()`. `ragwort_vm_core::intrinsic_index::IntrinsicIndex` reads and writes the format. It lists each group's name and operations in order, with each operation's name, encoded arity, traits, whether it is a reply operation, and the kind facts a compiler may use (`returns`, `makes`, `needs`, `test`). An arity of `Shape::EVEN` means an even count. Descriptor key `Intrinsics` (4.6) holds the index's hash.
 
 ---
 
@@ -467,3 +488,14 @@ A builder's caller carries a length: the number of the builder's bytes that belo
 | `gc_string_buffer_add` | `(buffer: u64, added: u64) -> i32` | Appends character or string `added` in place. |
 | `gc_string_buffer_len` | `(buffer: u64) -> i32` | Number of characters in the buffer. |
 | `gc_string_buffer_to_string` | `(buffer: u64) -> u64` | Returns the string of the buffer's characters. Later appends do not change it. Spends work for every byte. |
+
+### 5.20 Intrinsics
+
+See Section 4.8.
+
+| Function | Signature | Description |
+| --- | --- | --- |
+| `gc_intrinsic` | `(group: u32, op: u32, count: u32) -> u64` | Runs operation `op` of group `group` on the top `count` shadow-stack slots, deepest first, and pops them. |
+| `gc_last_fault` | `() -> i32` | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. |
+| `gc_intrinsic_index` | `() -> u32` | Returns the byte address of the index of intrinsics. Works even if uninitialized. |
+| `gc_intrinsic_index_len` | `() -> u32` | Returns the length in bytes of the index of intrinsics. |

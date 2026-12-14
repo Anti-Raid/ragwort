@@ -1,5 +1,6 @@
 use super::*;
 use ragwort_types::gc::Value;
+use ragwort_vm_core::intrinsic_index::IntrinsicIndex;
 use ragwort_vm_core::layout::{
     IMMUTABLE_VECTOR, INDEX_MASK, KIND_TYPES, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, VECTOR, kind_of_type, stamp,
 };
@@ -27,10 +28,16 @@ enum Probe {
     StructIs,
     BoxSet,
     VectorSet,
+    /// Calls of standard intrinsics through `gc_intrinsic`.
+    CallCar,
+    CallStringAppend,
+    CallListTail,
+    CallVectorSet,
+    CallFxAdd,
 }
 
 impl Probe {
-    const ALL: [Probe; 12] = [
+    const ALL: [Probe; 17] = [
         Probe::Car,
         Probe::Cdr,
         Probe::BoxGet,
@@ -43,6 +50,11 @@ impl Probe {
         Probe::StructIs,
         Probe::BoxSet,
         Probe::VectorSet,
+        Probe::CallCar,
+        Probe::CallStringAppend,
+        Probe::CallListTail,
+        Probe::CallVectorSet,
+        Probe::CallFxAdd,
     ];
 
     fn name(self) -> &'static str {
@@ -59,13 +71,23 @@ impl Probe {
             Probe::StructIs => "struct_is",
             Probe::BoxSet => "box_set",
             Probe::VectorSet => "vector_set",
+            Probe::CallCar => "call_car",
+            Probe::CallStringAppend => "call_string_append",
+            Probe::CallListTail => "call_list_tail",
+            Probe::CallVectorSet => "call_vector_set",
+            Probe::CallFxAdd => "call_fx_add",
         }
     }
 
     fn params(self) -> &'static [ValType] {
         match self {
             Probe::VectorRef | Probe::StructRef => &[ValType::I64, ValType::I32],
-            Probe::StructIs | Probe::BoxSet => &[ValType::I64, ValType::I64],
+            Probe::StructIs
+            | Probe::BoxSet
+            | Probe::CallStringAppend
+            | Probe::CallListTail
+            | Probe::CallFxAdd => &[ValType::I64, ValType::I64],
+            Probe::CallVectorSet => &[ValType::I64, ValType::I64, ValType::I64],
             Probe::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
             _ => &[ValType::I64],
         }
@@ -84,7 +106,25 @@ impl Probe {
         }
     }
 
-    fn emit(self, paths: &FastPaths, code: &mut InstructionSink<'_>) {
+    /// Returns the group and name of the intrinsic that the probe calls, if it calls one.
+    fn intrinsic(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Probe::CallCar => Some(("lists", "car")),
+            Probe::CallStringAppend => Some(("text", "string-append")),
+            Probe::CallListTail => Some(("lists", "list-tail")),
+            Probe::CallVectorSet => Some(("vectors", "vector-set!")),
+            Probe::CallFxAdd => Some(("fixnum", "fx+")),
+            _ => None,
+        }
+    }
+
+    fn emit(self, paths: &FastPaths, index: &IntrinsicIndex, code: &mut InstructionSink<'_>) {
+        if let Some((group, name)) = self.intrinsic() {
+            let (group, op) = index.find(group, name).expect("the runtime has the intrinsic");
+            let args: Vec<u32> = (0..self.params().len() as u32).collect();
+            paths.intrinsic_call(code, group, op, &args);
+            return;
+        }
         match self {
             Probe::Car => paths.car(code, 0),
             Probe::Cdr => paths.cdr(code, 0),
@@ -98,6 +138,7 @@ impl Probe {
             Probe::StructIs => paths.struct_is(code, 0, 1),
             Probe::BoxSet => paths.box_set(code, 0, 1),
             Probe::VectorSet => paths.vector_set(code, 0, 1, 2),
+            _ => {}
         }
     }
 }
@@ -105,6 +146,11 @@ impl Probe {
 /// Returns the runtime asset's bytes.
 fn runtime_bytes() -> Vec<u8> {
     std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh")
+}
+
+/// Returns the index of intrinsics in the runtime asset's custom section.
+fn runtime_index() -> IntrinsicIndex {
+    IntrinsicIndex::from_module(&runtime_bytes()).expect("the runtime asset has an intrinsics section")
 }
 
 /// Returns the descriptor in the runtime asset's custom section.
@@ -126,6 +172,7 @@ fn probe_module(layout: &RuntimeLayout) -> Vec<u8> {
     let mut declared = FunctionSection::new();
     let mut code = CodeSection::new();
     let mut exports = ExportSection::new();
+    let index = runtime_index();
     let first_type = Import::COUNT as u32;
     let first_function = Import::COUNT as u32;
 
@@ -144,7 +191,7 @@ fn probe_module(layout: &RuntimeLayout) -> Vec<u8> {
         declared.function(first_type + position);
         let paths = FastPaths { scratch: probe.params().len() as u32, ..paths };
         let mut function = Function::new([(1, ValType::I32)]);
-        probe.emit(&paths, &mut function.instructions());
+        probe.emit(&paths, &index, &mut function.instructions());
         function.instructions().end();
         code.function(&function);
         exports.export(probe.name(), ExportKind::Func, first_function + position);
@@ -304,9 +351,10 @@ fn the_runtime_publishes_one_descriptor_in_its_section_and_its_memory() {
     linked.memory.read(&linked.store, address, &mut bytes).expect("the descriptor");
     let exported = Descriptor::parse(&bytes).expect("the exported descriptor parses");
     assert_eq!(exported, runtime_descriptor());
-    assert_eq!(exported, Descriptor::current(), "the asset was built from other sources: rebuild it");
+    assert_eq!(exported, ragwort_wasm_intrinsics::descriptor(), "the asset was built from other sources: rebuild it");
     assert_eq!(linked.runtime_call::<(), i64>("gc_layout_stamp", ()) as u64, exported.stamp());
-    assert_eq!(exported.stamp(), stamp());
+    assert_ne!(exported.stamp(), stamp(), "the stamp covers the intrinsics");
+    assert_eq!(exported.get(Key::Intrinsics), Some(runtime_index().hash()));
     assert_eq!(RuntimeLayout::new(&exported).map(|layout| layout.disabled()), Ok(Vec::new()));
 }
 
@@ -927,4 +975,77 @@ fn a_store_into_a_dirty_card_skips_the_barrier_and_its_object_survives() {
         assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (vector as i64, at)) as u64, pair);
         assert_eq!(linked.runtime_call::<i64, i64>("gc_car", pair as i64) as u64, fixnum(i64::from(at)));
     }
+}
+
+#[test]
+fn the_runtime_publishes_one_index_of_intrinsics_in_its_section_and_its_memory() {
+    let mut linked = Linked::new();
+    let address = linked.runtime_call::<(), i32>("gc_intrinsic_index", ()) as usize;
+    let length = linked.runtime_call::<(), i32>("gc_intrinsic_index_len", ()) as usize;
+    let mut bytes = vec![0; length];
+    linked.memory.read(&linked.store, address, &mut bytes).expect("the index");
+    let exported = IntrinsicIndex::parse(&bytes).expect("the exported index parses");
+    assert_eq!(exported, runtime_index());
+    assert_eq!(exported, ragwort_wasm_intrinsics::index(), "the asset was built from other sources: rebuild it");
+}
+
+impl Linked {
+    fn shadow_depth(&mut self) -> i32 {
+        self.runtime_call::<(), i32>("gc_shadow_depth", ())
+    }
+
+    fn string(&mut self, text: &str) -> u64 {
+        let address = self.runtime_call::<i32, i32>("gc_scratch_reserve", text.len() as i32);
+        self.memory.write(&mut self.store, address as usize, text.as_bytes()).expect("scratch");
+        self.runtime_call::<i32, i64>("gc_string_from_scratch", text.len() as i32) as u64
+    }
+}
+
+#[test]
+fn intrinsic_calls_return_what_the_intrinsics_return() {
+    let mut linked = Linked::new();
+    let pair = linked.cons(fixnum(1), fixnum(2));
+    assert_eq!(linked.probe_call::<i64, i64>("call_car", pair as i64) as u64, fixnum(1));
+    assert_eq!(linked.probe_call::<i64, i64>("call_car", fixnum(1) as i64) as u64, ERROR_SENTINEL);
+    assert_ne!(linked.last_error(), 0);
+    assert_eq!(linked.shadow_depth(), 0);
+
+    let list = linked.list(&[fixnum(1), fixnum(2), fixnum(3)]);
+    let tail = linked.probe_call::<(i64, i64), i64>("call_list_tail", (list as i64, fixnum(1) as i64)) as u64;
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_car", tail as i64) as u64, fixnum(2));
+
+    assert_eq!(linked.probe_call::<(i64, i64), i64>("call_fx_add", (fixnum(2) as i64, fixnum(3) as i64)) as u64, fixnum(5));
+    // Two fixnums whose sum is not one, and the first argument must be the first operand.
+    let mut largest = i64::MAX;
+    while Value::fixnum(largest).is_none() {
+        largest >>= 1;
+    }
+    let big = fixnum(largest);
+    assert_eq!(linked.probe_call::<(i64, i64), i64>("call_fx_add", (big as i64, big as i64)) as u64, ERROR_SENTINEL);
+
+    let vector = linked.runtime_call::<(i32, i64), i64>("gc_make_vector", (3, fixnum(0) as i64)) as u64;
+    let stored = linked.probe_call::<(i64, i64, i64), i64>("call_vector_set", (vector as i64, fixnum(2) as i64, fixnum(9) as i64));
+    assert_ne!(stored as u64, ERROR_SENTINEL);
+    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (vector as i64, 2)) as u64, fixnum(9));
+    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (vector as i64, 1)) as u64, fixnum(0));
+
+    let left = linked.string("ab");
+    let right = linked.string("cd");
+    let joined = linked.probe_call::<(i64, i64), i64>("call_string_append", (left as i64, right as i64)) as u64;
+    let expected = linked.string("abcd");
+    assert_eq!(linked.runtime_call::<(i64, i64), i32>("gc_equal", (joined as i64, expected as i64)), 1);
+    let reversed = linked.string("cdab");
+    assert_eq!(linked.runtime_call::<(i64, i64), i32>("gc_equal", (joined as i64, reversed as i64)), 0);
+    assert_eq!(linked.shadow_depth(), 0);
+}
+
+#[test]
+fn the_first_kind_entry_of_a_class_counts() {
+    let mut descriptor = Descriptor::current();
+    let first = descriptor.all(Key::KindOfClass)[0];
+    // A later entry for the same class with another kind.
+    descriptor.push(Key::KindOfClass as u32, (first & !0xFF) | ((first + 1) & 0xFF));
+    let read = RuntimeLayout::new(&descriptor).expect("encoding");
+    let expected = RuntimeLayout::new(&Descriptor::current()).expect("encoding");
+    assert_eq!(read.kinds, expected.kinds);
 }

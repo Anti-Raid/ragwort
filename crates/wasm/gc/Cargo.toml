@@ -10,6 +10,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ragwort-types = { path = "../../types", default-features = false }
 ragwort-vm-core = { path = "../../vm-core" }
+ragwort-wasm-intrinsics = { path = "../intrinsics" }
+
+[dev-dependencies]
+ragwort-intrinsics = { path = "../../intrinsics" }
 
 # Like `ragwort-gc-region`, unsafe code is denied everywhere except `src/abi.rs`, which only uses
 # edition-2024 `#[unsafe(no_mangle)]` attributes on the exported `extern "C"` shims (no `unsafe` blocks).

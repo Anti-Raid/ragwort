@@ -677,6 +677,7 @@ dependencies = [
  "ragwort-intrinsics",
  "ragwort-types",
  "ragwort-vm-core",
+ "ragwort-wasm-intrinsics",
 ]
 
 [[package]]
@@ -822,8 +823,10 @@ dependencies = [
 name = "ragwort-wasm-gc"
 version = "0.1.0"
 dependencies = [
+ "ragwort-intrinsics",
  "ragwort-types",
  "ragwort-vm-core",
+ "ragwort-wasm-intrinsics",
 ]
 
 [[package]]
@@ -832,8 +835,18 @@ version = "0.1.0"
 dependencies = [
  "ragwort-types",
  "ragwort-vm-core",
+ "ragwort-wasm-intrinsics",
  "wasm-encoder 0.264.0",
  "wasmtime",
+]
+
+[[package]]
+name = "ragwort-wasm-intrinsics"
+version = "0.1.0"
+dependencies = [
+ "ragwort-types",
+ "ragwort-vm-core",
+ "ragwort-vm-state",
 ]
 
 [[package]]

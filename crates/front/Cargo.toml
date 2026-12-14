@@ -9,6 +9,10 @@ ragwort-types = { path = "../types", default-features = false }
 ragwort-vm-core = { path = "../vm-core" }
 ragwort-intrinsics = { path = "../intrinsics" }
 
+# The tests resolve names against the Wasm runtime's copy of the standard groups.
+[dev-dependencies]
+ragwort-wasm-intrinsics = { path = "../wasm/intrinsics" }
+
 [features]
 default = ["mmap", "arena"]
 mmap = ["ragwort-types/mmap"]

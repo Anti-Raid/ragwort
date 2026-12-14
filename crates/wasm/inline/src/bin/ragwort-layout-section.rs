@@ -1,10 +1,12 @@
-//! Appends this build's layout descriptor to the runtime module as its `ragwort.layout` custom section, so an offline
-//! compiler can read the descriptor without running the runtime. `scripts/build-wasm-gc.sh` runs it on the asset.
+//! Appends this build's layout descriptor and index of intrinsics to the runtime module as its `ragwort.layout` and
+//! `ragwort.intrinsics` custom sections, so an offline compiler can read them without running the runtime.
+//! `scripts/build-wasm-gc.sh` runs it on the asset.
 //!
 //! Usage: `ragwort-layout-section <in.wasm> <out.wasm>`.
 
 use std::process::ExitCode;
 
+use ragwort_vm_core::intrinsic_index::{self, IntrinsicIndex};
 use ragwort_vm_core::layout::{Descriptor, SECTION};
 
 fn main() -> ExitCode {
@@ -24,7 +26,12 @@ fn main() -> ExitCode {
         eprintln!("{input}: already has a {SECTION} section");
         return ExitCode::FAILURE;
     }
-    Descriptor::current().append_to(&mut module);
+    if IntrinsicIndex::from_module(&module).is_some() {
+        eprintln!("{input}: already has a {} section", intrinsic_index::SECTION);
+        return ExitCode::FAILURE;
+    }
+    ragwort_wasm_intrinsics::descriptor().append_to(&mut module);
+    ragwort_wasm_intrinsics::index().append_to(&mut module);
     if let Err(error) = std::fs::write(output, module) {
         eprintln!("{output}: {error}");
         return ExitCode::FAILURE;

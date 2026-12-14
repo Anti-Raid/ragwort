@@ -22,6 +22,7 @@ fi
 
 # The descriptor comes from a host build of the same sources and settings (RAGWORT_REGION_MB) as the runtime. The tests
 # of ragwort-wasm-inline check that it equals the one the runtime exports.
+# The same tool appends the index of intrinsics (ragwort.intrinsics), from the same host build.
 SECTIONED="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.layout.wasm"
 cargo run -q \
     --manifest-path "$ROOT/Cargo.toml" \

@@ -61,3 +61,25 @@ fn a_kind_run_starts_wherever_the_kind_changes() {
         assert_eq!(kind, Some(kind_of_type(number).number()), "type {number}");
     }
 }
+
+#[test]
+fn a_fifth_leb_byte_must_fit_in_four_bits() {
+    assert_eq!(read_leb(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]), Some((u32::MAX, &[][..])));
+    assert_eq!(read_leb(&[0xFF, 0xFF, 0xFF, 0xFF, 0x1F]), None);
+    assert_eq!(read_leb(&[0x80, 0x80, 0x80, 0x80, 0x70]), None);
+}
+
+#[test]
+fn every_object_entry_fits_its_packed_fields() {
+    let descriptor = Descriptor::current();
+    for (key, entry) in [
+        (Key::Pair, ObjectEntry { layout: PAIR, first: PAIR_HEAD, second: PAIR_TAIL }),
+        (Key::Vector, ObjectEntry { layout: VECTOR, first: 0, second: 0 }),
+        (Key::ImmutableVector, ObjectEntry { layout: IMMUTABLE_VECTOR, first: 0, second: 0 }),
+        (Key::Box, ObjectEntry { layout: BOX, first: BOX_VALUE, second: 0 }),
+        (Key::Struct, ObjectEntry { layout: STRUCT, first: STRUCT_KIND, second: 0 }),
+        (Key::StructType, ObjectEntry { layout: STRUCT_TYPE, first: 0, second: 0 }),
+    ] {
+        assert_eq!(descriptor.get(key).map(ObjectEntry::unpack), Some(entry), "{key:?}");
+    }
+}

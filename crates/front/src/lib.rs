@@ -34,6 +34,10 @@ use ragwort_types::syntax::SyntaxSpan;
 use ragwort_types::vector::AnyVector;
 use ragwort_vm_core::objects::{Module, ModuleFields};
 use ragwort_vm_core::{IntrinsicRef, IntrinsicTable, ExpectedArity, Groups, CoreIntrinsic, Request, Traits};
+
+#[cfg(test)]
+#[path = "tests/callable.rs"]
+mod tests;
 use ragwort_vm_core::simplify::Callee;
 
 /// A local variable identifier, numbered uniquely by the expander so no two bindings share the same ID.
@@ -198,6 +202,10 @@ pub struct Callable {
     pub groups: Groups,
     /// Extra intrinsic groups searchable by `rg/intr`, checked in order before the standard groups.
     pub visible: &'static [&'static IntrinsicTable],
+    /// The standard groups that `rg/intr` searches after `visible`: the VM's, or those of another target such as the
+    /// Wasm runtime. A name of a [`CoreIntrinsic`] resolves to it before any group, so an operation of these tables that
+    /// has such a name is never found by name.
+    pub standard: &'static [&'static IntrinsicTable],
 }
 
 /// Standard intrinsic groups only.
@@ -210,13 +218,18 @@ impl Default for Callable {
 impl Callable {
     /// Creates a `Callable` for VM `groups` with `visible` extra groups exposed to `rg/intr`.
     pub const fn new(groups: Groups, visible: &'static [&'static IntrinsicTable]) -> Callable {
-        Callable { groups, visible }
+        Callable { groups, visible, standard: ragwort_intrinsics::TABLES }
+    }
+
+    /// Returns the `Callable` that searches `standard` in place of the VM's standard groups. `groups` must hold them.
+    pub const fn with_standard(self, standard: &'static [&'static IntrinsicTable]) -> Callable {
+        Callable { standard, ..self }
     }
 
     /// Looks up `name` in `visible` groups followed by standard groups.
     /// Returns `Err(group_name)` if the matched group is not installed in `self.groups`.
     pub fn find(self, name: &str) -> Result<Option<IntrinsicRef>, &'static str> {
-        for table in self.visible.iter().chain(ragwort_intrinsics::TABLES) {
+        for table in self.visible.iter().chain(self.standard) {
             let Some(op) = table.find(name) else { continue };
             let Some(group) = self.groups.number(table.name) else { return Err(table.name) };
             return Ok(self.groups.op(group, op));
@@ -227,7 +240,7 @@ impl Callable {
     /// Looks up the builtin struct `name` in the groups that [`Callable::find`] searches.
     /// Returns `Err(group_name)` if the group that declares it is not installed in `self.groups`.
     pub fn builtin_struct(self, name: &str) -> Result<Option<&'static ragwort_vm_core::structs::BuiltinStruct>, &'static str> {
-        for table in self.visible.iter().chain(ragwort_intrinsics::TABLES) {
+        for table in self.visible.iter().chain(self.standard) {
             let Some(declared) = table.structs.iter().find(|declared| declared.name == name) else { continue };
             if self.groups.number(table.name).is_none() {
                 return Err(table.name);
@@ -241,7 +254,7 @@ impl Callable {
     /// See [`BuiltinStruct::constructor`](ragwort_vm_core::structs::BuiltinStruct::constructor).
     pub fn constructor_of(self, declared: &ragwort_vm_core::structs::BuiltinStruct) -> Option<IntrinsicRef> {
         let op = declared.constructor()?;
-        for table in self.visible.iter().chain(ragwort_intrinsics::TABLES) {
+        for table in self.visible.iter().chain(self.standard) {
             let mut listed = false;
             for other in table.structs {
                 if other.id() == declared.id() {

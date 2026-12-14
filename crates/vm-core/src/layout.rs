@@ -134,6 +134,10 @@ pub enum Key {
     MarksOffset = 131,
     CardsOffset = 132,
     CardShift = 133,
+
+    /// The FNV-1a hash of the runtime's [`IntrinsicIndex`](crate::intrinsic_index::IntrinsicIndex). Code that calls
+    /// `gc_intrinsic` names operations by their numbers, so they must not move.
+    Intrinsics = 160,
 }
 
 /// An object layout with up to two field numbers, as a descriptor entry holds it.
@@ -314,33 +318,44 @@ impl Descriptor {
     /// Reads the descriptor from the [`SECTION`] custom section of a Wasm module. Returns `None` if the module is
     /// malformed, has no such section, or the section does not parse.
     pub fn from_module(module: &[u8]) -> Option<Self> {
-        let mut rest = module.strip_prefix(b"\0asm\x01\0\0\0")?;
-        while let Some((&id, after)) = rest.split_first() {
-            let (size, after) = read_leb(after)?;
-            let (payload, after) = after.split_at_checked(size as usize)?;
-            rest = after;
-            if id != 0 {
-                continue;
-            }
-            let (length, named) = read_leb(payload)?;
-            let (name, content) = named.split_at_checked(length as usize)?;
-            if name == SECTION.as_bytes() {
-                return Self::parse(content);
-            }
-        }
-        None
+        Self::parse(custom_section(module, SECTION)?)
     }
 
     /// Appends the descriptor to a Wasm module as its [`SECTION`] custom section.
     pub fn append_to(&self, module: &mut Vec<u8>) {
-        let mut content = Vec::new();
-        write_leb(&mut content, SECTION.len() as u32);
-        content.extend(SECTION.as_bytes());
-        content.extend(self.to_bytes());
-        module.push(0);
-        write_leb(module, content.len() as u32);
-        module.extend(content);
+        append_custom_section(module, SECTION, &self.to_bytes());
     }
+}
+
+/// Returns the content of the first custom section named `name` of a Wasm module, or `None` if the module is malformed
+/// or has none.
+pub fn custom_section<'a>(module: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let mut rest = module.strip_prefix(b"\0asm\x01\0\0\0")?;
+    while let Some((&id, after)) = rest.split_first() {
+        let (size, after) = read_leb(after)?;
+        let (payload, after) = after.split_at_checked(size as usize)?;
+        rest = after;
+        if id != 0 {
+            continue;
+        }
+        let (length, named) = read_leb(payload)?;
+        let (found, content) = named.split_at_checked(length as usize)?;
+        if found == name.as_bytes() {
+            return Some(content);
+        }
+    }
+    None
+}
+
+/// Appends `content` to a Wasm module as a custom section named `name`.
+pub fn append_custom_section(module: &mut Vec<u8>, name: &str, content: &[u8]) {
+    let mut section = Vec::new();
+    write_leb(&mut section, name.len() as u32);
+    section.extend(name.as_bytes());
+    section.extend(content);
+    module.push(0);
+    write_leb(module, section.len() as u32);
+    module.extend(section);
 }
 
 fn read_u32(bytes: &[u8]) -> Option<u32> {
@@ -351,6 +366,10 @@ fn read_u32(bytes: &[u8]) -> Option<u32> {
 fn read_leb(bytes: &[u8]) -> Option<(u32, &[u8])> {
     let mut value = 0_u32;
     for (position, &byte) in bytes.iter().enumerate().take(5) {
+        // The fifth byte holds bits 28 to 31, so a larger one does not fit in a `u32`.
+        if position == 4 && byte > 0x0F {
+            return None;
+        }
         value |= u32::from(byte & 0x7F) << (7 * position);
         if byte & 0x80 == 0 {
             return Some((value, &bytes[position + 1..]));

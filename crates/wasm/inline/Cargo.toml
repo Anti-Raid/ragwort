@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 ragwort-vm-core = { path = "../../vm-core" }
+# Only the section tool uses it, to publish the runtime's index of intrinsics.
+ragwort-wasm-intrinsics = { path = "../intrinsics" }
 wasm-encoder = { version = "0.264", default-features = false }
 
 # The tests run the fast paths in wasmtime against the runtime asset (`assets/ragwort_wasm_gc.wasm`).

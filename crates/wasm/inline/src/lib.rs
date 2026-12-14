@@ -21,6 +21,9 @@ use ragwort_vm_core::layout::{
 };
 use wasm_encoder::{BlockType, EntityType, ImportSection, InstructionSink, MemArg, MemArgTarget, TypeSection, ValType};
 
+/// The result of a runtime call that failed: an impossible value, since object index 0 is never used. See ABI.md §2.
+const ERROR_SENTINEL: i64 = 1;
+
 #[cfg(test)]
 #[path = "tests/fast_paths.rs"]
 mod tests;
@@ -43,10 +46,13 @@ pub enum Import {
     VectorSet,
     BoxSet,
     KindOf,
+    ShadowPush,
+    ShadowPop,
+    Intrinsic,
 }
 
 impl Import {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 18;
     pub const ALL: [Import; Import::COUNT] = [
         Import::HeapBase,
         Import::RecordsBase,
@@ -63,6 +69,9 @@ impl Import {
         Import::VectorSet,
         Import::BoxSet,
         Import::KindOf,
+        Import::ShadowPush,
+        Import::ShadowPop,
+        Import::Intrinsic,
     ];
 
     /// The export's name in the runtime module.
@@ -83,13 +92,18 @@ impl Import {
             Import::VectorSet => "gc_vector_set",
             Import::BoxSet => "gc_box_set",
             Import::KindOf => "gc_kind_of",
+            Import::ShadowPush => "gc_shadow_push",
+            Import::ShadowPop => "gc_shadow_pop",
+            Import::Intrinsic => "gc_intrinsic",
         }
     }
 
     pub const fn params(self) -> &'static [ValType] {
         match self {
             Import::HeapBase | Import::RecordsBase | Import::MarkingAddr | Import::LayoutStamp => &[],
-            Import::Car | Import::Cdr | Import::BoxGet | Import::VectorLen | Import::KindOf => &[ValType::I64],
+            Import::Car | Import::Cdr | Import::BoxGet | Import::VectorLen | Import::KindOf | Import::ShadowPush => &[ValType::I64],
+            Import::ShadowPop => &[ValType::I32],
+            Import::Intrinsic => &[ValType::I32, ValType::I32, ValType::I32],
             Import::VectorRef | Import::StructRef => &[ValType::I64, ValType::I32],
             Import::StructIs | Import::BoxSet => &[ValType::I64, ValType::I64],
             Import::WriteBarrier | Import::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
@@ -106,10 +120,16 @@ impl Import {
             | Import::WriteBarrier
             | Import::VectorSet
             | Import::BoxSet
-            | Import::KindOf => &[ValType::I32],
-            Import::LayoutStamp | Import::Car | Import::Cdr | Import::BoxGet | Import::VectorRef | Import::StructRef => {
-                &[ValType::I64]
-            }
+            | Import::KindOf
+            | Import::ShadowPush
+            | Import::ShadowPop => &[ValType::I32],
+            Import::LayoutStamp
+            | Import::Car
+            | Import::Cdr
+            | Import::BoxGet
+            | Import::VectorRef
+            | Import::StructRef
+            | Import::Intrinsic => &[ValType::I64],
         }
     }
 
@@ -220,8 +240,10 @@ impl KindMap {
         for class in Class::ALL {
             let mut found = None;
             for &entry in &entries {
+                // As in `Descriptor::get`, the first entry for a class counts.
                 if entry >> 8 == class as u64 {
                     found = Some(Self::kind(entry)?);
+                    break;
                 }
             }
             classes.push((class, found?));
@@ -556,6 +578,25 @@ impl FastPaths<'_> {
         self.field(code, value, self.layout.pair.map(|pair| (pair.layout, pair.second)), Import::Cdr);
     }
 
+    /// `gc_intrinsic`: pushes the result of operation `op` of the group at position `group` on the values in locals
+    /// `args`, or the error sentinel. The positions come from the runtime's
+    /// [`IntrinsicIndex`](ragwort_vm_core::intrinsic_index::IntrinsicIndex).
+    ///
+    /// Each argument goes onto the shadow stack, which keeps it through a collection in the call, and the call pops them.
+    /// If a push fails, the ones before it are popped and the result is the sentinel, with the push's error.
+    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, group: u32, op: u32, args: &[u32]) {
+        code.block(BlockType::Result(ValType::I64));
+        for (pushed, arg) in (0..).zip(args) {
+            code.local_get(*arg).call(self.function(Import::ShadowPush)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+            if pushed > 0 {
+                code.i32_const(pushed).call(self.function(Import::ShadowPop)).drop();
+            }
+            code.i64_const(ERROR_SENTINEL).br(1).end();
+        }
+        let count = args.len() as i32;
+        code.i32_const(group as i32).i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic)).end();
+    }
+
     /// `gc_box_get`: pushes the value in the box `value`.
     pub fn box_get(&self, code: &mut InstructionSink<'_>, value: u32) {
         self.field(code, value, self.layout.boxes.map(|cell| (cell.layout, cell.first)), Import::BoxGet);
@@ -686,6 +727,8 @@ impl FastPaths<'_> {
     /// traces it anyway. For a marked owner, `gc_write_barrier` marks the slot's card dirty and, while a major
     /// collection marks, marks the stored object. So the call is skipped too when no major collection marks and the
     /// card is already dirty. Without the barrier facts, every store calls `gc_write_barrier`.
+    ///
+    /// The slot must be inside `owner`, as after a checked store: the code reads the card of the slot's address.
     pub fn write_barrier(&self, code: &mut InstructionSink<'_>, owner: u32, slot: Slot, value: u32) {
         let (Some(objects), Some(barrier)) = (self.layout.objects, self.layout.barrier) else {
             code.local_get(owner);

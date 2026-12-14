@@ -12,6 +12,7 @@ pub mod builders;
 pub mod collections;
 pub mod control;
 pub mod coroutines;
+pub mod intrinsics;
 pub mod nums;
 pub mod weak;
 
@@ -175,6 +176,32 @@ impl Runtime {
         })
     }
 
+    /// Pops `count` slots from the shadow stack, clearing them to `NULL` so dead values can be collected.
+    pub(crate) fn pop_shadow(&mut self, count: usize) -> Result<(), i32> {
+        if count > self.shadow_depth {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        self.arena.mutate(|mc| mc.spend_work(count as u64)).map_err(code::<OutOfWork>)?;
+        self.clear_shadow(count);
+        Ok(())
+    }
+
+    /// Pops the top `count` slots of the shadow stack without charging for it, as cleanup. The caller checked `count`.
+    pub(crate) fn clear_shadow(&mut self, count: usize) {
+        let new_depth = self.shadow_depth - count;
+        let shadow_root = self.roots;
+        let old_depth = self.shadow_depth;
+        self.arena.mutate(|mc| {
+            if let Some(AnyVector::Mutable(vec)) = AnyVector::of(mc.root(shadow_root)) {
+                let items = vec.items(mc);
+                for i in new_depth..old_depth {
+                    items.set(mc, i, Value::NULL);
+                }
+            }
+        });
+        self.shadow_depth = new_depth;
+    }
+
     /// Charges for decoding `len` bytes of the scratch buffer into a string.
     fn ready_scratch(&self, len: usize) -> Result<(), i32> {
         self.arena.mutate(|mc| {
@@ -316,6 +343,14 @@ pub(crate) fn room(mc: &Mutation<'_>, bytes: usize) -> Result<(), i32> {
         return Ok(());
     }
     Err(ERR_NEEDS_COLLECTION)
+}
+
+/// Records `bytes` that an operation allocated without asking [`room`], so that a later call asks for a collection in
+/// time.
+pub(crate) fn note_allocated(bytes: usize) {
+    if let Some(since) = ASK.get() {
+        ASK.set(Some(since.saturating_add(bytes)));
+    }
 }
 
 /// Records that a collection may have run, for [`room`].
@@ -490,7 +525,24 @@ pub fn marking_addr() -> u32 {
 static DESCRIPTOR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 fn descriptor() -> &'static [u8] {
-    DESCRIPTOR.get_or_init(|| ragwort_vm_core::layout::Descriptor::current().to_bytes())
+    DESCRIPTOR.get_or_init(|| ragwort_wasm_intrinsics::descriptor().to_bytes())
+}
+
+static INDEX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+fn index() -> &'static [u8] {
+    INDEX.get_or_init(|| ragwort_wasm_intrinsics::index().to_bytes())
+}
+
+/// Returns the byte address of the index of the intrinsics ([`ragwort_vm_core::intrinsic_index::IntrinsicIndex`]).
+/// Works before `gc_init`.
+pub fn intrinsic_index() -> u32 {
+    index().as_ptr() as usize as u32
+}
+
+/// Returns the length in bytes of the index of the intrinsics.
+pub fn intrinsic_index_len() -> u32 {
+    index().len() as u32
 }
 
 /// Returns the byte address of the layout descriptor ([`ragwort_vm_core::layout::Descriptor`]). Works before `gc_init`.
@@ -713,33 +765,15 @@ pub fn shadow_push(bits: u64) -> i32 {
 /// Pops `count` slots from the shadow stack, clearing them to `NULL` so dead values can be
 /// collected.
 pub fn shadow_pop(count: u32) -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let count = count as usize;
-        if count > rt.shadow_depth {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return -ERR_OUT_OF_BOUNDS;
+    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| match rt.pop_shadow(count as usize) {
+        Ok(()) => {
+            set_last_error(OK);
+            OK
         }
-        let new_depth = rt.shadow_depth - count;
-        let shadow_root = rt.roots;
-        let old_depth = rt.shadow_depth;
-        let cleared = rt.arena.mutate(|mc| {
-            mc.spend_work(count as u64)?;
-            if let Some(AnyVector::Mutable(vec)) = AnyVector::of(mc.root(shadow_root)) {
-                let items = vec.items(mc);
-                for i in new_depth..old_depth {
-                    items.set(mc, i, Value::NULL);
-                }
-            }
-            Ok(())
-        });
-        if let Err(error) = cleared {
-            let status = code::<OutOfWork>(error);
+        Err(status) => {
             set_last_error(status);
-            return -status;
+            -status
         }
-        rt.shadow_depth = new_depth;
-        set_last_error(OK);
-        OK
     })
 }
 

@@ -15,7 +15,8 @@ use ragwort_types::gc::{Frame, Gc, Mutation, Value};
 use ragwort_types::pair::Pairs;
 
 use crate::objects::Task;
-use crate::kind::Kind;
+pub use crate::core_intrinsic::{Needs, Test};
+use crate::kind::{Kind, Kinds};
 use crate::simplify::Rule;
 use crate::structs::{BuiltinStruct, Structs};
 use crate::{Context, Fault, Fuel};
@@ -186,6 +187,9 @@ impl ValueFns {
     #[doc(hidden)]
     #[inline(always)]
     pub const fn accepts(arity: i64, count: u64) -> bool {
+        if arity == Shape::EVEN {
+            return count.is_multiple_of(2);
+        }
         Shape::of(arity).takes(count)
     }
 
@@ -261,19 +265,25 @@ pub struct IntrinsicOp {
     /// subtype. The compiler relies on it. `#[derive(Group)]` checks each result, so an operation that breaks it fails with
     /// [`Fault::NotBuilt`], and its result is not used. A table built by hand with [`IntrinsicOp::building`] is not checked.
     pub builds: Option<&'static BuiltinStruct>,
+    /// The kinds of the values it returns, or [`Kinds::ALL`] if unknown. See [`IntrinsicOp::returns`].
+    pub returns: Kinds,
+    /// The kinds that its arguments have once a call returns. See [`crate::CoreIntrinsic::needs`].
+    pub needs: Needs,
+    /// What it accepts, for a type predicate. See [`crate::CoreIntrinsic::test`].
+    pub test: Option<Test>,
 }
 
 impl IntrinsicOp {
     /// Returns an operation that returns a value. `run` runs it, and checks the number of arguments against `arity`.
     #[inline]
     pub const fn value(name: &'static str, arity: i64, traits: Traits, run: ValueFns) -> Self {
-        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Value(run), rule: None, makes: None, builds: None }
+        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Value(run), rule: None, makes: None, builds: None, returns: Kinds::ALL, needs: Needs::Any, test: None }
     }
 
     /// Returns an operation that returns a [`Reply`]. `run` runs it, and checks the number of arguments against `arity`.
     #[inline]
     pub const fn reply(name: &'static str, arity: i64, traits: Traits, run: ReplyFn) -> Self {
-        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Reply(run), rule: None, makes: None, builds: None }
+        IntrinsicOp { name, arity, traits, run: IntrinsicFn::Reply(run), rule: None, makes: None, builds: None, returns: Kinds::ALL, needs: Needs::Any, test: None }
     }
 
     /// Returns the operation with the rule `rule`.
@@ -291,14 +301,44 @@ impl IntrinsicOp {
         IntrinsicOp { makes: Some(Kind::Struct), builds: Some(built), ..self }
     }
 
+    /// Returns the operation whose calls return values of `kinds`.
+    pub const fn with_returns(self, kinds: Kinds) -> Self {
+        IntrinsicOp { returns: kinds, ..self }
+    }
+
+    /// Returns the operation whose arguments have the kinds `needs` once a call returns.
+    pub const fn with_needs(self, needs: Needs) -> Self {
+        IntrinsicOp { needs, ..self }
+    }
+
+    /// Returns the operation as a type predicate that accepts what `test` says.
+    pub const fn with_test(self, test: Test) -> Self {
+        IntrinsicOp { test: Some(test), ..self }
+    }
+
+    /// Returns the kinds of the values that a call returns, or [`Kinds::ALL`] if unknown. An operation that makes a new
+    /// object returns its kind.
+    pub const fn returns(&self) -> Kinds {
+        match self.makes {
+            Some(kind) => Kinds::of(kind),
+            None => self.returns,
+        }
+    }
+
     /// Returns whether the operation takes `count` arguments.
     #[inline]
     pub fn takes(&self, count: usize) -> bool {
+        if self.arity == Shape::EVEN {
+            return count.is_multiple_of(2);
+        }
         Modules::takes(self.arity, count)
     }
 
     /// Returns the numbers of arguments the operation takes.
     pub fn expected_arity(&self) -> ExpectedArity {
+        if self.arity == Shape::EVEN {
+            return ExpectedArity::Even;
+        }
         ExpectedArity::from(Shape::of(self.arity))
     }
 
@@ -507,6 +547,12 @@ impl Eq for IntrinsicRef {}
 /// - `rule = function` gives the operation a [`Rule`].
 /// - `makes = Kind` says that the operation returns a new object of this [`Kind`].
 /// - `builds = Struct` says that the operation returns instances of a struct of the group. See [`IntrinsicOp::builds`].
+/// - `returns = kinds` gives the [`Kinds`] of the values a call returns. See [`IntrinsicOp::returns`].
+/// - `needs_all = kinds` or `needs_first = kinds` gives the kinds that every argument, or the first, has once a call
+///   returns. See [`IntrinsicOp::needs`].
+/// - `test = test` says what a type predicate accepts. See [`IntrinsicOp::test`].
+///
+/// The arity is encoded as in [`crate::objects::Bytecode`], or is [`Shape::EVEN`] for an even number of arguments.
 ///
 /// An operation that refuses some arguments is not [`Traits::DISCARD`]. This is easy to get wrong for the constructor of a
 /// struct, which often checks what it is given.
