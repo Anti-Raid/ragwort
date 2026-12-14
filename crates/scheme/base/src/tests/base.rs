@@ -4045,7 +4045,7 @@ fn a_host_reads_the_trace_of_a_raised_condition() {
             for &thunk in &load_text(mc, text).unwrap() {
                 raised = run_raising(mc, thunk).err();
             }
-            ragwort_vm::report::Reports(mc).trace(raised.expect("raised"))
+            ragwort_vm::report::Reports(mc, ragwort_vm::report::VmCode).trace(raised.expect("raised"))
         })
     }
     let trace = trace_of("(define (f x) (+ 1 (car x))) (+ 1 (f 1))");
@@ -4087,7 +4087,7 @@ fn reported(text: &str, check: impl for<'gc> FnOnce(&Mutation<'gc>, ragwort_vm::
                 break;
             }
         }
-        check(mc, ragwort_vm::report::Report::of(mc, raised.expect("raised")));
+        check(mc, ragwort_vm::report::Report::of(mc, ragwort_vm::report::VmCode, raised.expect("raised")));
     });
 }
 
@@ -4111,7 +4111,7 @@ fn traces_mark_the_frames_that_tail_calls_replaced() {
 #[test]
 fn a_host_matches_on_what_was_raised() {
     use ragwort_types::num::NumError;
-    use ragwort_vm::report::{Raised, Reports};
+    use ragwort_vm::report::{Raised, Reports, VmCode};
 
     reported("(car 5)", |mc, report| {
         let Raised::WrongType { operation: Some(operation), operands, .. } = report.error else { panic!("{:?}", report.error) };
@@ -4124,7 +4124,7 @@ fn a_host_matches_on_what_was_raised() {
     reported("(/ 1 0)", |_, report| assert!(matches!(report.error, Raised::Number { error: NumError::DivideByZero, operation: Some(_), .. })));
     reported("(define (f a) a) (+ 1 (f 1 2))", |mc, report| {
         let Raised::Arity { operation: None, procedure: Some(procedure), expected: Some(ragwort_vm::ExpectedArity::Exactly(1)), given: 2 } = report.error else { panic!("{:?}", report.error) };
-        assert_eq!(Reports(mc).procedure_name(procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
+        assert_eq!(Reports(mc, VmCode).procedure_name(procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: f: wrong number of arguments (expected 1, got 2)");
     });
     reported("(car)", |mc, report| {
@@ -4146,7 +4146,7 @@ fn a_host_matches_on_what_was_raised() {
     // A receiving call reports how many values it passed to its consumer.
     reported("(define three (car (list (lambda () (values 1 2 3))))) (define (f a b) a) (+ 1 (call-with-values three f))", |mc, report| {
         let Raised::Arity { operation: None, procedure: Some(procedure), expected: Some(ragwort_vm::ExpectedArity::Exactly(2)), given: 3 } = report.error else { panic!("{:?}", report.error) };
-        assert_eq!(Reports(mc).procedure_name(procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
+        assert_eq!(Reports(mc, VmCode).procedure_name(procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
     });
     reported("(define one (car (list (lambda () 1)))) (define (f a b) a) (call-with-values one f)", |_, report| {
         assert!(matches!(report.error, Raised::Arity { procedure: Some(_), expected: Some(ragwort_vm::ExpectedArity::Exactly(2)), given: 1, .. }), "{:?}", report.error);

@@ -40,7 +40,7 @@ use ragwort_types::syntax::{Abbreviation, Syntax, SyntaxKind};
 use ragwort_types::table::Table;
 use ragwort_types::vector::{EveryVector, ExternVector, Vector};
 use ragwort_vm::{Fault, Fuel, PrinterDef};
-use ragwort_vm::report::{Failure, Name, Operation, Raised, Report, Reports};
+use ragwort_vm::report::{Failure, Name, Operation, Raised, Report, Reports, VmCode};
 use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
 use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_vm::structs::{Structs, TypeFlags};
@@ -446,17 +446,17 @@ impl<'gc> Printer<'_, 'gc> {
             return Ok(());
         };
         // An operation that ran for its first value is called by that value's name, and the value is not listed.
-        let (name, irritants) = Reports(mc).subject(operation, condition.irritants(mc));
+        let (name, irritants) = Reports(mc, VmCode).subject(operation, condition.irritants(mc));
         let message = condition.message(mc);
         if self.mode == Mode::Display
             && fault == Fault::Arity
             && message == Value::VOID
-            && let Raised::Arity { operation, procedure, expected, given } = Reports(mc).decode(Value::object(mc, condition))
+            && let Raised::Arity { operation, procedure, expected, given } = Reports(mc, VmCode).decode(Value::object(mc, condition))
         {
             if let Some(name) = operation.and_then(Operation::name) {
                 self.out.push_str(name);
                 self.out.push_str(": ");
-            } else if let Some(name) = procedure.and_then(|proc| Reports(mc).named(proc)) {
+            } else if let Some(name) = procedure.and_then(|proc| Reports(mc, VmCode).named(proc)) {
                 self.symbol(name, false)?;
                 self.out.push_str(": ");
             }
@@ -551,7 +551,7 @@ impl<'gc> Printer<'_, 'gc> {
         } else if let Some(external) = ExternalRef::of(value) {
             // An external reference is written as the name of its kind, which the host chose.
             write!(self.out, "#<{}>", external.name(mc))?;
-        } else if let Some(name) = Reports(mc).procedure_name(value) {
+        } else if let Some(name) = Reports(mc, VmCode).procedure_name(value) {
             self.out.push_str("#<procedure ");
             self.symbol(name, false)?;
             self.out.push('>');

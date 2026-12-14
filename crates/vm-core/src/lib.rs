@@ -13,6 +13,7 @@ pub mod core_intrinsic;
 pub mod keyword;
 pub mod kind;
 pub mod layout;
+pub mod report;
 pub mod intrinsic_index;
 pub mod module;
 pub mod objects;

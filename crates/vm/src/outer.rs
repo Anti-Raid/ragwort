@@ -12,7 +12,7 @@ use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition
 use crate::run::{Bind, Exit, HostThen, Refused, Regs};
 use crate::segments::{Chains, Resume, Segments};
 use ragwort_vm_core::runner::Outcome;
-use crate::report::{self, Failure, Origin, Reports};
+use crate::report::{self, Failure, Origin, Reports, VmCode, VmReports};
 use crate::intrinsics::{Groups, OpFns};
 use crate::{Fault, Fuel, GuardRange, Request, coroutine};
 use crate::keyword::KeywordCalls;
@@ -280,7 +280,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                     Some(1)
                 };
                 let received = received.and_then(|received| i64::try_from(received).ok()).and_then(Value::fixnum).unwrap_or(Value::VOID);
-                Reports(mc).origin(frame, code, self.regs.pc, received, fault, self.groups)
+                VmReports(mc).origin(frame, code, self.regs.pc, received, fault, self.groups)
             }
             Blame::Callee(callee) => Ok(Origin { operation: None, irritants: Pairs::new(mc).cons(callee, Value::NULL)?.value(mc) }),
             Blame::Nothing => Ok(Origin { operation: None, irritants: Value::NULL }),
@@ -306,7 +306,7 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         };
         let failure = Failure { fault, operation: origin.operation };
         let (message, irritants) = if fault == Fault::NotBuilt {
-            Reports(mc).not_built(origin.operation, origin.irritants)?
+            Reports(mc, VmCode).not_built(origin.operation, origin.irritants)?
         } else {
             (Value::VOID, origin.irritants)
         };
@@ -379,11 +379,11 @@ impl<'a, 'gc> Outer<'a, 'gc> {
         Ok(Some(range))
     }
 
-    /// Records the call trace in `obj` if it is a condition that has not been raised before. `first` is the function that raised a fault, as [`report::Reports::capture`] takes it.
+    /// Records the call trace in `obj` if it is a condition that has not been raised before. `first` is the function that raised a fault, as [`report::VmReports::capture`] takes it.
     pub(crate) fn record(&mut self, obj: Value<'gc>, first: Option<(Gc<'gc, Bytecode>, usize)>) -> Result<(), Fault> {
         let mc = self.mc();
         let Some(condition) = obj.downcast::<Condition>(mc).filter(|condition| condition.trace(mc) == Value::FALSE) else { return Ok(()) };
-        condition.set_trace(mc, Reports(mc).capture(self.task(), first)?);
+        condition.set_trace(mc, VmReports(mc).capture(self.task(), first)?);
         Ok(())
     }
 

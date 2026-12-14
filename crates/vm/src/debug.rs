@@ -44,7 +44,7 @@ use crate::frame::{Caller, Link, Linkage, Shape};
 use crate::outer::Then;
 use crate::objects::{BytecodeFields, Closure, ClosureFields, FramesFields, KeywordProcedure, KeywordProcedureFields, PromptFields, Task, TaskFields};
 use crate::passed::Passed;
-use crate::report::{self, Entry, Reports};
+use crate::report::{self, Entry, Reports, VmCode, VmReports};
 use crate::segments::Chains;
 use crate::{ExpectedArity, Fault};
 use crate::equal::STEP_WORK;
@@ -98,7 +98,7 @@ impl<'gc> Walk<'gc> {
     fn frame(&mut self, mc: &Mutation<'gc>, closure: Value<'gc>, pc: usize, tail: bool) -> bool {
         let Some(code) = closure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc)) else { return true };
         let mut entries = Vec::new();
-        Reports(mc).located(code, pc, &mut entries);
+        VmReports(mc).located(code, pc, &mut entries);
         for entry in entries {
             let closure = if entry.inlined {
                 Value::NIL
@@ -252,7 +252,7 @@ impl<'gc> Inspect<'_, 'gc> {
                 }
                 Level::Code { entry, .. } => entry,
             };
-            let (file, line) = Reports(mc).place(entry.source, entry.offset);
+            let (file, line) = Reports(mc, VmCode).place(entry.source, entry.offset);
             let mut head = file.unwrap_or_else(|| "?".to_string());
             if line > 0 {
                 head.push(':');
@@ -313,8 +313,8 @@ impl<'gc> Inspect<'_, 'gc> {
                 (Some(Level::Request(name)), b'n') => values.push(string::from_str(&strings, name)?.value()),
                 (Some(Level::Request(_)), b'a') => values.extend([Self::number(0), Value::TRUE]),
                 (Some(Level::Request(_)), _) => values.push(Value::NIL),
-                (Some(Level::Code { entry, .. }), b's') => values.push(self.file(Reports(mc).place(entry.source, entry.offset).0)?),
-                (Some(Level::Code { entry, .. }), b'l') => values.push(Self::line(Reports(mc).place(entry.source, entry.offset).1)),
+                (Some(Level::Code { entry, .. }), b's') => values.push(self.file(Reports(mc, VmCode).place(entry.source, entry.offset).0)?),
+                (Some(Level::Code { entry, .. }), b'l') => values.push(Self::line(Reports(mc, VmCode).place(entry.source, entry.offset).1)),
                 (Some(Level::Code { entry, .. }), b'n') => values.push(self.name(entry.name)),
                 (Some(Level::Code { closure, .. }), b'a') => self.arity(*closure, values),
                 (Some(Level::Code { .. }), _) => values.push(Value::NIL),
@@ -334,13 +334,13 @@ impl<'gc> Inspect<'_, 'gc> {
         let code = plain.downcast::<Closure>(mc).and_then(|closure| closure.code(mc));
         for &option in options {
             match (code, option) {
-                (Some(code), b's') => values.push(self.file(Reports(mc).place(code.source(mc), code.start(mc)).0)?),
-                (Some(code), b'l') => values.push(Self::line(Reports(mc).place(code.source(mc), code.start(mc)).1)),
+                (Some(code), b's') => values.push(self.file(Reports(mc, VmCode).place(code.source(mc), code.start(mc)).0)?),
+                (Some(code), b'l') => values.push(Self::line(Reports(mc, VmCode).place(code.source(mc), code.start(mc)).1)),
                 (Some(code), b'n') => values.push(self.name(code.name(mc))),
                 (None, b's') => values.push(string::from_str(&strings, "[native]")?.value()),
                 (None, b'l') => values.push(Self::number(-1)),
                 (None, b'n') => {
-                    let symbol = Reports(mc).procedure_name(procedure).map_or(Value::NIL, |symbol| symbol.value(mc));
+                    let symbol = Reports(mc, VmCode).procedure_name(procedure).map_or(Value::NIL, |symbol| symbol.value(mc));
                     values.push(self.name(symbol));
                 }
                 (_, b'a') => self.arity(procedure, values),
@@ -360,7 +360,7 @@ impl<'gc> Inspect<'_, 'gc> {
                 let shape = Shape::of(code.arity(mc));
                 (shape.required + shape.optional, shape.rest)
             }
-            None => match Reports(mc).procedure_expected_arity(procedure) {
+            None => match Reports(mc, VmCode).procedure_expected_arity(procedure) {
                 Some(ExpectedArity::Exactly(count)) => (u64::from(count), false),
                 Some(ExpectedArity::Range { max, .. }) => (u64::from(max), false),
                 Some(ExpectedArity::AtLeast(count)) => (u64::from(count), true),

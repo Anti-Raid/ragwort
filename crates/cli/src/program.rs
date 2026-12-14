@@ -48,7 +48,7 @@ use ragwort_types::string::{Strings, chars, from_str};
 use ragwort_types::symbol::{Symbol, Symbols};
 use ragwort_types::syntax::{Syntax, SyntaxKind, SyntaxSession};
 use ragwort_vm::objects::Module;
-use ragwort_vm::report::Report;
+use ragwort_vm::report::{Report, VmCode};
 use ragwort_vm::{IntrinsicTable, Fault, MIN_SEGMENT, Machine, Outcome};
 
 use crate::args::{ModuleDir, is_source};
@@ -260,7 +260,7 @@ fn ran<'gc>(mc: &Mutation<'gc>, outcome: Result<Outcome<'gc>, Fault>) -> Ran<'gc
     match outcome {
         Ok(Outcome::Paused) => Ran::More,
         Ok(Outcome::Done(value)) => Ran::Done(value),
-        Ok(Outcome::Raised(raised)) => Ran::Failed(render(mc, &Report::of(mc, raised), SHOWN)),
+        Ok(Outcome::Raised(raised)) => Ran::Failed(render(mc, &Report::of(mc, VmCode, raised), SHOWN)),
         Ok(Outcome::Yielded(_)) => Ran::Failed("error: a yield with nothing to resume it".to_string()),
         Ok(Outcome::HostCall) => Ran::Failed("error: a host call with nothing to answer it".to_string()),
         Err(error) => Ran::Failed(fault(error)),

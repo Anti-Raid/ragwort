@@ -8,7 +8,7 @@ use ragwort_modules_core::bundle::{BundleError, PrebuiltModule, SchemeLoader};
 use ragwort_printer_scheme::render;
 use crate::static_types::Value;
 use ragwort_types::gc::{Arena, Handle, Mutation};
-use ragwort_vm::report::Report;
+use ragwort_vm::report::{Report, VmCode};
 use ragwort_vm::{CancelToken, Fault, Groups, MIN_SEGMENT, Machine, MachineRunner, Outcome, PER_FUEL, SLICE};
 
 use crate::Error;
@@ -237,7 +237,7 @@ impl Ran {
                 Err(_) => Ran::OutOfMemory,
             },
             Ok(Outcome::Raised(raised)) => {
-                let message = render(mc, &Report::of(mc, raised), REPORT);
+                let message = render(mc, &Report::of(mc, VmCode, raised), REPORT);
                 match Value::from_gc(mc, raised) {
                     Ok(value) => Ran::Raised(Error::Raised { message, value }),
                     Err(_) => Ran::OutOfMemory,

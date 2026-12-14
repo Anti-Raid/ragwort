@@ -11,7 +11,7 @@ use crate::objects::{Bytecode, BytecodeFields, ClauseTable, Closure, ClosureFiel
 use crate::objects::Module;
 use crate::{Intrinsics, Capture, Clause, Fault, GuardRange, HostArgs, HostContext, Op, Reply, Request, Run};
 use ragwort_vm_core::module::Modules;
-use crate::report::Reports;
+use crate::report::{Reports, VmCode};
 
 fn fix<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).unwrap()
@@ -1587,7 +1587,7 @@ fn a_case_procedure_runs_the_first_clause_that_takes_the_arguments() {
         assert_eq!(run(mc, codes[5], &[procedure, fix(7), Value::NULL]), Ok(vec![7]));
         assert_eq!(run(mc, codes[5], &[procedure, fix(1), list(mc, &[2, 3, 4, 5])]), Ok(vec![45]));
         assert_eq!(run(mc, codes[5], &[procedure, fix(1), fix(2)]), Err(Fault::WrongType));
-        assert_eq!(Reports(mc).procedure_expected_arity(procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(1) }));
+        assert_eq!(Reports(mc, VmCode).procedure_expected_arity(procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(1) }));
     });
 }
 
@@ -1605,7 +1605,7 @@ fn a_wide_first_clause_leaves_the_arguments_for_the_next_clause() {
         let procedure = closure(mc, codes[0]);
         assert_eq!(run(mc, codes[0], &[fix(1), fix(2), fix(3)]), Ok(vec![123]));
         assert_eq!(run(mc, codes[1], &[procedure, fix(1), list(mc, &[2, 3])]), Ok(vec![123]));
-        assert_eq!(Reports(mc).procedure_expected_arity(procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(0) }));
+        assert_eq!(Reports(mc, VmCode).procedure_expected_arity(procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(0) }));
     });
 }
 
@@ -1618,7 +1618,7 @@ fn a_procedure_without_clauses_refuses_every_call() {
         assert_eq!(run(mc, codes[0], &[]), Err(Fault::Arity));
         assert_eq!(run(mc, codes[0], &[fix(1)]), Err(Fault::Arity));
         assert_eq!(run(mc, codes[1], &[]), Err(Fault::Arity));
-        let expected = Reports(mc).procedure_expected_arity(closure(mc, codes[0]));
+        let expected = Reports(mc, VmCode).procedure_expected_arity(closure(mc, codes[0]));
         assert_eq!(expected, Some(ExpectedArity::OneOf { counts: 0, at_least: None }));
         assert_eq!(expected.map(|expected| expected.to_string()).as_deref(), Some("takes no number of arguments"));
     });

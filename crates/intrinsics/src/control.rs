@@ -8,7 +8,7 @@ use ragwort_types::symbol::Symbols;
 use ragwort_vm_core::HostContext;
 
 use crate::op::Fuel;
-use crate::report::{Failure, Reports};
+use crate::report::{Failure, Reports, VmCode};
 use crate::Fault;
 use crate::prompts::Delimited;
 use crate::objects::{self, Condition, ConditionFields, KeywordProcedureFields, Tag, Task, TaskFields};
@@ -255,14 +255,14 @@ impl ControlGroup {
                     message => message,
                 }
             }
-            ControlGroup::ErrorObjectIrritants => Reports(mc).irritants(operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?),
+            ControlGroup::ErrorObjectIrritants => Reports(mc, VmCode).irritants(operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?),
             ControlGroup::ErrorObjectWho => {
                 let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
-                fuel.made(mc, Reports(mc).who(condition)?)
+                fuel.made(mc, Reports(mc, VmCode).who(condition)?)
             }
             ControlGroup::ErrorObjectTraceback => {
                 let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
-                fuel.made(mc, Reports(mc).traceback(condition)?)
+                fuel.made(mc, Reports(mc, VmCode).traceback(condition)?)
             }
             ControlGroup::ErrorObjectKind => {
                 let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
