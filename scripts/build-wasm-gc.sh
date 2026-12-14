@@ -20,6 +20,16 @@ if command -v wasm-opt >/dev/null 2>&1; then
         "$BUILT" -o "$TMP"
 fi
 
+# The descriptor comes from a host build of the same sources and settings (RAGWORT_REGION_MB) as the runtime. The tests
+# of ragwort-wasm-inline check that it equals the one the runtime exports.
+SECTIONED="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.layout.wasm"
+cargo run -q \
+    --manifest-path "$ROOT/Cargo.toml" \
+    -p ragwort-wasm-inline \
+    --bin ragwort-layout-section \
+    -- "$TMP" "$SECTIONED"
+TMP="$SECTIONED"
+
 if [[ "${1:-}" == "--check" ]]; then
     if ! cmp -s "$TMP" "$OUT_FILE"; then
         echo "error: $OUT_FILE is out of date; run scripts/build-wasm-gc.sh" >&2

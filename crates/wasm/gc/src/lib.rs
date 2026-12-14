@@ -486,10 +486,33 @@ pub fn marking_addr() -> u32 {
     with_arena_mut(0, |rt| rt.arena.marking_addr() as u32)
 }
 
-/// Returns the stamp of the layouts that compiled code reads directly ([`ragwort_vm_core::layout::stamp`]). A compiled
-/// module compares it with the stamp it was built against before it reads any object.
+/// The bytes of this build's layout descriptor, made on first use. They stay at one address for the instance's life.
+static DESCRIPTOR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+fn descriptor() -> &'static [u8] {
+    DESCRIPTOR.get_or_init(|| ragwort_vm_core::layout::Descriptor::current().to_bytes())
+}
+
+/// Returns the byte address of the layout descriptor ([`ragwort_vm_core::layout::Descriptor`]). Works before `gc_init`.
+pub fn layout_descriptor() -> u32 {
+    descriptor().as_ptr() as usize as u32
+}
+
+/// Returns the length in bytes of the layout descriptor.
+pub fn layout_descriptor_len() -> u32 {
+    descriptor().len() as u32
+}
+
+/// Returns the stamp of the layout descriptor. A compiled module compares it with the stamp of the descriptor it was
+/// built from before it reads any object.
 pub fn layout_stamp() -> u64 {
-    ragwort_vm_core::layout::stamp()
+    ragwort_vm_core::layout::Descriptor::hash(descriptor())
+}
+
+/// Returns the number of the kind of `bits` ([`ragwort_vm_core::kind::Kind::of`]). Reads only the bits, so it works
+/// before `gc_init` and leaves `gc_last_error` alone. Compiled code calls it when the descriptor lacks the kind map.
+pub fn kind_of(bits: u64) -> i32 {
+    i32::from(ragwort_vm_core::kind::Kind::of(Value::from_bits(bits)).number())
 }
 
 /// Drops the current GC arena, releasing its backing memory.

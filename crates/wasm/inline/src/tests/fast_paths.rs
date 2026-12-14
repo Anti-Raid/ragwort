@@ -1,6 +1,8 @@
 use super::*;
 use ragwort_types::gc::Value;
-use ragwort_vm_core::kind::Kind;
+use ragwort_vm_core::layout::{
+    IMMUTABLE_VECTOR, INDEX_MASK, KIND_TYPES, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, VECTOR, kind_of_type, stamp,
+};
 use wasm_encoder::{
     CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, MemorySection,
     MemoryType, Module,
@@ -100,9 +102,19 @@ impl Probe {
     }
 }
 
-/// Builds a module that imports the runtime as `gc`, exports `init` (loads the heap base, returns whether the stamps
-/// match) and one function per probe.
-fn probe_module() -> Vec<u8> {
+/// Returns the runtime asset's bytes.
+fn runtime_bytes() -> Vec<u8> {
+    std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh")
+}
+
+/// Returns the descriptor in the runtime asset's custom section.
+fn runtime_descriptor() -> Descriptor {
+    Descriptor::from_module(&runtime_bytes()).expect("the runtime asset has a layout section")
+}
+
+/// Builds a module that imports the runtime as `gc`, exports `init` (loads the bases, returns whether the stamps match)
+/// and one function per probe, built for `layout`.
+fn probe_module(layout: &RuntimeLayout) -> Vec<u8> {
     let mut types = TypeSection::new();
     let mut imports = ImportSection::new();
     imports.import("gc", "memory", MemoryType { minimum: 0, maximum: None, memory64: false, shared: false, page_size_log2: None });
@@ -119,7 +131,7 @@ fn probe_module() -> Vec<u8> {
 
     types.ty().function([], [ValType::I32]);
     declared.function(first_type);
-    let paths = FastPaths { memory: 0, heap_base: 0, records_base: 1, marking: 2, scratch: 0, imports: functions };
+    let paths = FastPaths { layout, memory: 0, heap_base: 0, records_base: 1, marking: 2, scratch: 0, imports: functions };
     let mut init = Function::new([]);
     paths.load_bases(&mut init.instructions());
     paths.stamp_matches(&mut init.instructions());
@@ -149,21 +161,29 @@ struct Linked {
     runtime: Instance,
     probes: Instance,
     memory: Memory,
+    /// Whether the probes were built from the runtime's own descriptor. Probes built from an edited one stand for a
+    /// compiler that knows less, and their stamp differs.
+    built_for_runtime: bool,
 }
 
 impl Linked {
     fn new() -> Self {
+        Self::with(&runtime_descriptor())
+    }
+
+    /// Links probes built from `descriptor`, which must have the runtime's encoding, to the runtime.
+    fn with(descriptor: &Descriptor) -> Self {
+        let layout = RuntimeLayout::new(descriptor).expect("the descriptor has this crate's encoding");
         let engine = Engine::default();
-        let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
-        let runtime_module = wasmtime::Module::new(&engine, bytes).expect("the runtime compiles");
-        let probe_module = wasmtime::Module::new(&engine, probe_module()).expect("the probe module is valid");
+        let runtime_module = wasmtime::Module::new(&engine, runtime_bytes()).expect("the runtime compiles");
+        let probe_module = wasmtime::Module::new(&engine, probe_module(&layout)).expect("the probe module is valid");
         let mut store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, "gc", runtime).expect("the runtime links");
         let probes = linker.instantiate(&mut store, &probe_module).expect("the probes link to the runtime");
         let memory = runtime.get_memory(&mut store, "memory").expect("the runtime's memory");
-        let mut linked = Self { store, runtime, probes, memory };
+        let mut linked = Self { store, runtime, probes, memory, built_for_runtime: *descriptor == runtime_descriptor() };
         linked.start();
         linked
     }
@@ -172,7 +192,8 @@ impl Linked {
     fn start(&mut self) {
         assert_eq!(self.runtime_call::<(i32, i32), i32>("gc_init", (8 << 20, 4)), 0);
         assert_eq!(self.runtime_call::<(), i32>("gc_begin_step", ()), 0);
-        assert_eq!(self.probe_call::<(), i32>("init", ()), 1, "the stamps differ: rebuild the runtime asset");
+        let matches = self.probe_call::<(), i32>("init", ()) == 1;
+        assert_eq!(matches, self.built_for_runtime, "the stamps differ: rebuild the runtime asset");
     }
 
     fn runtime_call<P: WasmParams, R: WasmResults>(&mut self, name: &str, args: P) -> R {
@@ -275,9 +296,163 @@ fn fixnum(number: i64) -> u64 {
 }
 
 #[test]
-fn the_runtime_exports_the_stamp_the_fast_paths_were_built_against() {
+fn the_runtime_publishes_one_descriptor_in_its_section_and_its_memory() {
     let mut linked = Linked::new();
-    assert_eq!(linked.runtime_call::<(), i64>("gc_layout_stamp", ()) as u64, stamp());
+    let address = linked.runtime_call::<(), i32>("gc_layout_descriptor", ()) as usize;
+    let length = linked.runtime_call::<(), i32>("gc_layout_descriptor_len", ()) as usize;
+    let mut bytes = vec![0; length];
+    linked.memory.read(&linked.store, address, &mut bytes).expect("the descriptor");
+    let exported = Descriptor::parse(&bytes).expect("the exported descriptor parses");
+    assert_eq!(exported, runtime_descriptor());
+    assert_eq!(exported, Descriptor::current(), "the asset was built from other sources: rebuild it");
+    assert_eq!(linked.runtime_call::<(), i64>("gc_layout_stamp", ()) as u64, exported.stamp());
+    assert_eq!(exported.stamp(), stamp());
+    assert_eq!(RuntimeLayout::new(&exported).map(|layout| layout.disabled()), Ok(Vec::new()));
+}
+
+/// Every key that the fast paths can do without.
+const OPTIONAL: [Key; 18] = [
+    Key::Objects,
+    Key::IndexMask,
+    Key::LengthShift,
+    Key::Pair,
+    Key::Vector,
+    Key::ImmutableVector,
+    Key::Box,
+    Key::Struct,
+    Key::StructType,
+    Key::KindOfClass,
+    Key::KindOfTypes,
+    Key::KindOfConstants,
+    Key::Barrier,
+    Key::PageShift,
+    Key::RecordWords,
+    Key::MarksOffset,
+    Key::CardsOffset,
+    Key::CardShift,
+];
+
+/// Returns the runtime's descriptor with `value` in place of the value of `key`.
+fn changed(key: Key, value: u64) -> Descriptor {
+    let mut descriptor = runtime_descriptor();
+    descriptor.remove(key);
+    descriptor.push(key as u32, value);
+    descriptor
+}
+
+fn disabled(descriptor: &Descriptor) -> Vec<&'static str> {
+    RuntimeLayout::new(descriptor).expect("the runtime's encoding").disabled()
+}
+
+#[test]
+fn a_descriptor_without_optional_facts_gives_calls_that_answer_the_same() {
+    let mut descriptor = runtime_descriptor();
+    for key in OPTIONAL {
+        descriptor.remove(key);
+    }
+    assert_eq!(disabled(&descriptor), ["objects", "pair", "vectors", "box", "structs", "kinds", "barrier"]);
+    let mut linked = Linked::with(&descriptor);
+    let mut values = linked.samples();
+    let ty = linked.struct_type("pt", Value::FALSE.to_bits(), &["x"]);
+    values.push(linked.instance_of(ty, 1));
+    for value in values {
+        for (probe, export) in [("car", "gc_car"), ("cdr", "gc_cdr"), ("box_get", "gc_box_get")] {
+            let expected = linked.runtime_call::<i64, i64>(export, value as i64);
+            linked.fail();
+            assert_eq!(linked.probe_call::<i64, i64>(probe, value as i64), expected, "{probe} of {value:#x}");
+            if expected as u64 != ERROR_SENTINEL {
+                assert_eq!(linked.last_error(), 0, "{probe} of {value:#x} did not call the runtime");
+            }
+        }
+        for (probe, export) in [("vector_ref", "gc_vector_ref"), ("struct_ref", "gc_struct_ref")] {
+            let expected = linked.runtime_call::<(i64, i32), i64>(export, (value as i64, 0));
+            linked.fail();
+            assert_eq!(linked.probe_call::<(i64, i32), i64>(probe, (value as i64, 0)), expected, "{probe} of {value:#x}");
+            if expected as u64 != ERROR_SENTINEL {
+                assert_eq!(linked.last_error(), 0, "{probe} of {value:#x} did not call the runtime");
+            }
+        }
+        let expected = linked.runtime_call::<i64, i32>("gc_vector_len", value as i64);
+        assert_eq!(linked.probe_call::<i64, i32>("vector_len", value as i64), expected, "vector_len of {value:#x}");
+        let kind = Kind::of(Value::from_bits(value));
+        assert_eq!(linked.probe_call::<i64, i32>("is_pair", value as i64), i32::from(kind == Kind::Pair));
+        assert_eq!(linked.probe_call::<i64, i32>("is_vector", value as i64), i32::from(kind == Kind::Vector));
+        let expected = linked.runtime_call::<(i64, i64), i32>("gc_struct_is", (value as i64, ty as i64));
+        assert_eq!(linked.probe_call::<(i64, i64), i32>("struct_is", (value as i64, ty as i64)), expected);
+    }
+    let vector = linked.old_vector();
+    let pair = linked.cons(fixnum(7), fixnum(8));
+    assert_eq!(linked.probe_call::<(i64, i32, i64), i32>("vector_set", (vector as i64, 1, pair as i64)), 0);
+    linked.collect("gc_collect_minor", None);
+    let vector = linked.root(0);
+    let pair = linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (vector as i64, 1)) as u64;
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_car", pair as i64) as u64, fixnum(7));
+}
+
+#[test]
+fn an_unknown_key_changes_only_the_stamp() {
+    let mut descriptor = runtime_descriptor();
+    descriptor.push(0xFFFF, 1);
+    let known = RuntimeLayout::new(&runtime_descriptor()).expect("the runtime's encoding");
+    let extended = RuntimeLayout::new(&descriptor).expect("the runtime's encoding");
+    assert_ne!(extended.stamp, known.stamp);
+    assert_eq!(RuntimeLayout { stamp: known.stamp, ..extended }, known);
+    // A runtime without the key is noticed when the module is loaded.
+    let mut linked = Linked::new();
+    let module = wasmtime::Module::new(linked.store.engine(), probe_module(&RuntimeLayout::new(&descriptor).expect("encoding")));
+    let mut linker = Linker::new(linked.store.engine());
+    linker.instance(&mut linked.store, "gc", linked.runtime).expect("the runtime links");
+    let probes = linker.instantiate(&mut linked.store, &module.expect("valid")).expect("the probes link");
+    let init: TypedFunc<(), i32> = probes.get_typed_func(&mut linked.store, "init").expect("init");
+    assert_eq!(init.call(&mut linked.store, ()).expect("init"), 0);
+}
+
+#[test]
+fn an_unknown_barrier_kind_makes_every_store_call_the_barrier() {
+    let descriptor = changed(Key::Barrier, 2);
+    assert_eq!(disabled(&descriptor), ["barrier"]);
+    let mut linked = Linked::with(&descriptor);
+    // A fixnum stored into a young vector needs no barrier, but without the barrier's facts the call happens.
+    let vector = linked.vector(4);
+    linked.fail();
+    assert_eq!(linked.probe_call::<(i64, i32, i64), i32>("vector_set", (vector as i64, 1, fixnum(3) as i64)), 0);
+    assert_eq!(linked.last_error(), 0, "the store skipped the barrier");
+    let vector = linked.old_vector();
+    let pair = linked.cons(fixnum(7), fixnum(8));
+    assert_eq!(linked.probe_call::<(i64, i32, i64), i32>("vector_set", (vector as i64, 2, pair as i64)), 0);
+    linked.collect("gc_collect_minor", None);
+    let vector = linked.root(0);
+    let pair = linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (vector as i64, 2)) as u64;
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_car", pair as i64) as u64, fixnum(7));
+}
+
+#[test]
+fn another_encoding_or_kind_numbering_is_refused() {
+    assert_eq!(RuntimeLayout::new(&changed(Key::TagMask, 7)), Err(Mismatch(Key::TagMask)));
+    assert_eq!(RuntimeLayout::new(&changed(Key::KindNames, 1)), Err(Mismatch(Key::KindNames)));
+    let mut descriptor = runtime_descriptor();
+    descriptor.remove(Key::False);
+    assert_eq!(RuntimeLayout::new(&descriptor), Err(Mismatch(Key::False)));
+}
+
+#[test]
+fn values_the_emitted_code_cannot_use_disable_their_group() {
+    let everything = ["objects", "pair", "vectors", "box", "structs", "barrier"];
+    assert_eq!(disabled(&changed(Key::IndexMask, u64::from(u32::MAX))), everything);
+    assert_eq!(disabled(&changed(Key::Objects, 2)), everything);
+    assert_eq!(disabled(&changed(Key::PageShift, 40)), ["barrier"]);
+    assert_eq!(disabled(&changed(Key::CardShift, 0)), ["barrier"]);
+    assert_eq!(disabled(&changed(Key::MarksOffset, 1 << 20)), ["barrier"]);
+    // The pair's tail field past its last field.
+    let pair = ObjectEntry { layout: PAIR, first: 0, second: PAIR.fields as usize };
+    assert_eq!(disabled(&changed(Key::Pair, pair.pack())), ["pair"]);
+    let immutable = ObjectEntry { layout: ObjectLayout { fields: 1, ..IMMUTABLE_VECTOR }, first: 0, second: 0 };
+    assert_eq!(disabled(&changed(Key::ImmutableVector, immutable.pack())), ["vectors"]);
+    let mut descriptor = runtime_descriptor();
+    descriptor.remove(Key::KindOfTypes);
+    descriptor.push(Key::KindOfTypes as u32, 5 << 8);
+    assert_eq!(disabled(&descriptor), ["kinds"]);
+    assert_eq!(disabled(&changed(Key::KindOfClass, 0)), ["kinds"]);
 }
 
 #[test]
@@ -317,13 +492,24 @@ fn item_reads_check_the_index_as_the_exports_do() {
 }
 
 #[test]
-fn type_tests_agree_with_the_runtime_tags() {
+fn type_tests_agree_with_the_runtime_kinds() {
     let mut linked = Linked::new();
-    for value in linked.samples() {
-        let tag = linked.runtime_call::<i64, i32>("gc_object_tag", value as i64);
-        let is_vector = tag == i32::from(VECTOR.number) || tag == i32::from(IMMUTABLE_VECTOR.number);
-        assert_eq!(linked.probe_call::<i64, i32>("is_pair", value as i64), i32::from(tag == i32::from(PAIR.number)));
-        assert_eq!(linked.probe_call::<i64, i32>("is_vector", value as i64), i32::from(is_vector), "{value:#x}");
+    // References to the other vector types, such as external vectors: `vector?` is true for them, though no item read
+    // reads them inline. Only the bits are tested, so no such object is needed.
+    let mut values = linked.samples();
+    for number in 0..KIND_TYPES {
+        if kind_of_type(number) == Kind::Vector && number != VECTOR.number && number != IMMUTABLE_VECTOR.number {
+            values.push(1 << INDEX_SHIFT | u64::from(number) << TYPE_SHIFT | OBJECT_TAG);
+        }
+    }
+    assert!(values.len() > linked.samples().len(), "no other vector type: the test needs another sample");
+    for value in values {
+        let kind = linked.runtime_call::<i64, i32>("gc_kind_of", value as i64);
+        assert_eq!(kind, i32::from(Kind::of(Value::from_bits(value)).number()));
+        let is_pair = i32::from(kind == i32::from(Kind::Pair.number()));
+        let is_vector = i32::from(kind == i32::from(Kind::Vector.number()));
+        assert_eq!(linked.probe_call::<i64, i32>("is_pair", value as i64), is_pair, "{value:#x}");
+        assert_eq!(linked.probe_call::<i64, i32>("is_vector", value as i64), is_vector, "{value:#x}");
         assert_eq!(linked.probe_call::<i64, i32>("is_fixnum", value as i64), i32::from(value & 1 == 0));
     }
 }
@@ -370,7 +556,7 @@ const MOST_SAMPLES: usize = (RESULTS / 8) as usize;
 
 /// Builds a module with its own memory that exports `memory` and, for each set in `sets`, `kinds<i>(n)`: for each of the
 /// `n` words at address 0, it stores at `RESULTS` one byte, `is_kind` of the word. `kinds<sets.len()>` stores `is_false`.
-fn kind_module(sets: &[Kinds]) -> Vec<u8> {
+fn kind_module(sets: &[Kinds], layout: &RuntimeLayout) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32], []);
     let mut memories = MemorySection::new();
@@ -379,7 +565,7 @@ fn kind_module(sets: &[Kinds]) -> Vec<u8> {
     let mut code = CodeSection::new();
     let mut exports = ExportSection::new();
     exports.export("memory", ExportKind::Memory, 0);
-    let paths = FastPaths { memory: 0, heap_base: 0, records_base: 0, marking: 0, scratch: 0, imports: [0; Import::COUNT] };
+    let paths = FastPaths { layout, memory: 0, heap_base: 0, records_base: 0, marking: 0, scratch: 0, imports: [0; Import::COUNT] };
     for position in 0..=sets.len() {
         // Locals: 0 = sample count, 1 = sample number, 2 = sample word.
         let mut function = Function::new([(1, ValType::I32), (1, ValType::I64)]);
@@ -433,8 +619,9 @@ fn kind_samples() -> Vec<u64> {
 
 /// Runs each set's checks over every sample and compares them with `expected`.
 fn check_kinds(sets: &[Kinds], expected: fn(Kinds, u64) -> bool, expected_false: fn(u64) -> bool) {
+    let layout = RuntimeLayout::new(&runtime_descriptor()).expect("the runtime's encoding");
     let engine = Engine::default();
-    let module = wasmtime::Module::new(&engine, kind_module(sets)).expect("the kind module is valid");
+    let module = wasmtime::Module::new(&engine, kind_module(sets, &layout)).expect("the kind module is valid");
     let mut store = Store::new(&engine, ());
     let instance = Instance::new(&mut store, &module, &[]).expect("the kind module instantiates");
     let memory = instance.get_memory(&mut store, "memory").expect("memory");

@@ -50,6 +50,8 @@ exports! {
     fn gc_records_base() -> u32 = crate::records_base;
     fn gc_marking_addr() -> u32 = crate::marking_addr;
     fn gc_layout_stamp() -> u64 = crate::layout_stamp;
+    fn gc_layout_descriptor() -> u32 = crate::layout_descriptor;
+    fn gc_layout_descriptor_len() -> u32 = crate::layout_descriptor_len;
     fn gc_reset() = crate::reset;
     fn gc_last_error() -> u32 = crate::last_error;
     fn gc_used_bytes() -> u32 = crate::used_bytes;
@@ -78,6 +80,7 @@ exports! {
     fn gc_intern_from_scratch(len: u32) -> u64 = crate::intern_from_scratch;
     fn gc_write_barrier(owner: value, slot_offset: u32, value: value) -> i32 = crate::write_barrier;
     fn gc_object_tag(bits: value) -> i32 = crate::object_tag;
+    fn gc_kind_of(bits: u64) -> i32 = crate::kind_of;
     fn gc_tag_box() -> i32 = crate::control::tag_box;
     fn gc_tag_closure() -> i32 = crate::control::tag_closure;
     fn gc_tag_struct() -> i32 = crate::control::tag_struct;

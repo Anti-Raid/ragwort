@@ -1,32 +1,29 @@
 //! Inline fast paths: Wasm instruction sequences that read objects without a call into the runtime.
 //!
-//! Each fast path reads arena memory as [`ragwort_vm_core::layout`] describes it. When the value has another type or
-//! an index is out of range, it calls the runtime export it stands for, so it returns what that export returns. The one
-//! difference is that a success leaves `gc_last_error` as it was.
+//! The fast paths read arena memory as the runtime's layout descriptor ([`Descriptor`]) describes it, never as this
+//! crate's own constants do. A fast path whose facts the descriptor lacks, or describes with a kind this crate does not
+//! know, is emitted as a call to the runtime export it stands for; [`RuntimeLayout::disabled`] names those. When the
+//! value has another type or an index is out of range, a fast path calls that export too, so it returns what the export
+//! returns. The one difference is that a success leaves `gc_last_error` as it was.
 //!
-//! The module that uses them imports the runtime's memory and the exports in [`Import`], keeps the addresses that
-//! [`FastPaths::load_bases`] loads in globals, and checks [`FastPaths::stamp_matches`] before its first read. `gc_init`
-//! and `gc_reset` move the heap, so the module loads the globals again after either.
+//! The value encoding and the kind numbers are not optional: [`RuntimeLayout::new`] refuses a descriptor whose values
+//! differ from this crate's, because compiled code depends on them everywhere.
+//!
+//! The module that uses the fast paths imports the runtime's memory and the exports in [`Import`], keeps the addresses
+//! that [`FastPaths::load_bases`] loads in globals, and checks [`FastPaths::stamp_matches`] before its first read.
+//! `gc_init` and `gc_reset` move the heap, so the module loads the globals again after either.
 
-use ragwort_vm_core::kind::Kinds;
+use ragwort_vm_core::kind::{Kind, Kinds};
 use ragwort_vm_core::layout::{
-    BOX, BOX_VALUE, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG, CURSOR_TAG, Class, FALSE, FALSE_IDS, FIXNUM_MASK, FLONUM_MASK,
-    IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_STRING_TAG, KIND_CONSTANTS, KIND_TYPES, LENGTH_SHIFT, MARKS_OFFSET,
-    OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL, RECORD_WORDS, STRUCT, STRUCT_KIND, STRUCT_TYPE, TAG_MASK,
-    TYPE_MASK, TYPE_SHIFT, VECTOR, kind_of_constant, kind_of_type, stamp,
+    CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG, CURSOR_TAG, Class, Descriptor, FALSE, FALSE_IDS, FIXNUM_MASK, FLONUM_MASK,
+    INDEX_SHIFT, INLINE_STRING_TAG, Key, OBJECT_TAG, ObjectEntry, ObjectLayout, TAG_MASK, TYPE_MASK, TYPE_SHIFT,
+    kind_names,
 };
 use wasm_encoder::{BlockType, EntityType, ImportSection, InstructionSink, MemArg, MemArgTarget, TypeSection, ValType};
 
 #[cfg(test)]
 #[path = "tests/fast_paths.rs"]
 mod tests;
-
-// The byte address of a header is computed in `i32`, and item counts are returned as `i32`.
-const _: () = assert!(INDEX_MASK << 3 <= i32::MAX as u64);
-// The barrier finds a page's record by shifting, and the bitmap word of a header by masking.
-const _: () = assert!(PAGE.is_power_of_two() && PAGE >= 64 && CARD.is_power_of_two() && PAGE / CARD <= 64);
-// `is_vector` tests both vector types with one range check.
-const _: () = assert!(IMMUTABLE_VECTOR.number == VECTOR.number + 1 && IMMUTABLE_VECTOR.fields == VECTOR.fields);
 
 /// A runtime export that the fast paths call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,10 +42,11 @@ pub enum Import {
     WriteBarrier,
     VectorSet,
     BoxSet,
+    KindOf,
 }
 
 impl Import {
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 15;
     pub const ALL: [Import; Import::COUNT] = [
         Import::HeapBase,
         Import::RecordsBase,
@@ -64,6 +62,7 @@ impl Import {
         Import::WriteBarrier,
         Import::VectorSet,
         Import::BoxSet,
+        Import::KindOf,
     ];
 
     /// The export's name in the runtime module.
@@ -83,13 +82,14 @@ impl Import {
             Import::WriteBarrier => "gc_write_barrier",
             Import::VectorSet => "gc_vector_set",
             Import::BoxSet => "gc_box_set",
+            Import::KindOf => "gc_kind_of",
         }
     }
 
     pub const fn params(self) -> &'static [ValType] {
         match self {
             Import::HeapBase | Import::RecordsBase | Import::MarkingAddr | Import::LayoutStamp => &[],
-            Import::Car | Import::Cdr | Import::BoxGet | Import::VectorLen => &[ValType::I64],
+            Import::Car | Import::Cdr | Import::BoxGet | Import::VectorLen | Import::KindOf => &[ValType::I64],
             Import::VectorRef | Import::StructRef => &[ValType::I64, ValType::I32],
             Import::StructIs | Import::BoxSet => &[ValType::I64, ValType::I64],
             Import::WriteBarrier | Import::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
@@ -105,7 +105,8 @@ impl Import {
             | Import::StructIs
             | Import::WriteBarrier
             | Import::VectorSet
-            | Import::BoxSet => &[ValType::I32],
+            | Import::BoxSet
+            | Import::KindOf => &[ValType::I32],
             Import::LayoutStamp | Import::Car | Import::Cdr | Import::BoxGet | Import::VectorRef | Import::StructRef => {
                 &[ValType::I64]
             }
@@ -131,6 +132,238 @@ impl Import {
     }
 }
 
+/// A required fact that a descriptor lacks or gives another value than this crate's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mismatch(pub Key);
+
+/// The header format and the region size ([`Key::Objects`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Objects {
+    index_mask: u64,
+    length_shift: u32,
+}
+
+impl Objects {
+    fn read(descriptor: &Descriptor) -> Option<Self> {
+        if descriptor.get(Key::Objects)? != 1 {
+            return None;
+        }
+        let index_mask = descriptor.get(Key::IndexMask)?;
+        let length_shift = u32::try_from(descriptor.get(Key::LengthShift)?).ok()?;
+        // The byte address of a header is computed in `i32`, and item counts are `i32`s.
+        if index_mask > (i32::MAX >> 3) as u64 || !(32..64).contains(&length_shift) {
+            return None;
+        }
+        Some(Self { index_mask, length_shift })
+    }
+}
+
+/// Where the page records keep the mark bits and the cards ([`Key::Barrier`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Barrier {
+    page_shift: u32,
+    record_words: u32,
+    marks_offset: u32,
+    cards_offset: u32,
+    card_shift: u32,
+}
+
+impl Barrier {
+    fn read(descriptor: &Descriptor, objects: Objects) -> Option<Self> {
+        if descriptor.get(Key::Barrier)? != 1 {
+            return None;
+        }
+        let barrier = Self {
+            page_shift: Self::small(descriptor, Key::PageShift)?,
+            record_words: Self::small(descriptor, Key::RecordWords)?,
+            marks_offset: Self::small(descriptor, Key::MarksOffset)?,
+            cards_offset: Self::small(descriptor, Key::CardsOffset)?,
+            card_shift: Self::small(descriptor, Key::CardShift)?,
+        };
+        // A page has at least one bitmap word and at most 64 cards, and both fit in its record.
+        let page = 1_u64 << barrier.page_shift.min(63);
+        let bitmap_fits = u64::from(barrier.marks_offset) + page / 64 <= u64::from(barrier.record_words);
+        let cards = barrier.page_shift >= barrier.card_shift && barrier.page_shift - barrier.card_shift <= 6;
+        // Record byte offsets are computed in `i32`.
+        let records = ((objects.index_mask >> barrier.page_shift.min(63)) + 1) * u64::from(barrier.record_words) * 8;
+        let valid = (6..=30).contains(&barrier.page_shift)
+            && bitmap_fits
+            && cards
+            && barrier.cards_offset < barrier.record_words
+            && records <= i32::MAX as u64;
+        if valid {
+            Some(barrier)
+        } else {
+            None
+        }
+    }
+
+    fn small(descriptor: &Descriptor, key: Key) -> Option<u32> {
+        u32::try_from(descriptor.get(key)?).ok()
+    }
+}
+
+/// The kind of every immediate class, run of type numbers and run of constant ids.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct KindMap {
+    classes: Vec<(Class, Kind)>,
+    /// First type number of each run, and its kind. The last run ends past `TYPE_MASK`.
+    types: Vec<(u64, Kind)>,
+    /// First constant id of each run, and its kind. The last run ends at the character bit.
+    constants: Vec<(u64, Kind)>,
+}
+
+impl KindMap {
+    fn read(descriptor: &Descriptor) -> Option<Self> {
+        let entries = descriptor.all(Key::KindOfClass);
+        let mut classes = Vec::new();
+        for class in Class::ALL {
+            let mut found = None;
+            for &entry in &entries {
+                if entry >> 8 == class as u64 {
+                    found = Some(Self::kind(entry)?);
+                }
+            }
+            classes.push((class, found?));
+        }
+        let types = Self::runs(&descriptor.all(Key::KindOfTypes), TYPE_MASK + 1)?;
+        let constants = Self::runs(&descriptor.all(Key::KindOfConstants), CHAR_BIT >> CONSTANT_SHIFT)?;
+        Some(Self { classes, types, constants })
+    }
+
+    fn kind(entry: u64) -> Option<Kind> {
+        Kind::ALL.get((entry & 0xFF) as usize).copied()
+    }
+
+    /// Reads runs that start at 0, increase, and start below `end`.
+    fn runs(entries: &[u64], end: u64) -> Option<Vec<(u64, Kind)>> {
+        let mut runs: Vec<(u64, Kind)> = Vec::new();
+        for &entry in entries {
+            let first = entry >> 8;
+            let increases = match runs.last() {
+                Some(last) => last.0 < first,
+                None => first == 0,
+            };
+            if !increases || first >= end {
+                return None;
+            }
+            runs.push((first, Self::kind(entry)?));
+        }
+        if runs.is_empty() {
+            return None;
+        }
+        Some(runs)
+    }
+}
+
+/// What the fast paths know of a runtime, read from its descriptor. Each group is `None` when the descriptor lacks it,
+/// gives it a kind this crate does not know, or gives values the emitted code cannot use.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RuntimeLayout {
+    stamp: u64,
+    objects: Option<Objects>,
+    pair: Option<ObjectEntry>,
+    /// The mutable and the immutable vector, which have the same fields.
+    vectors: Option<(ObjectLayout, ObjectLayout)>,
+    boxes: Option<ObjectEntry>,
+    /// A struct instance and a struct type.
+    structs: Option<(ObjectEntry, ObjectLayout)>,
+    kinds: Option<KindMap>,
+    barrier: Option<Barrier>,
+}
+
+impl RuntimeLayout {
+    /// Reads the layout from a runtime's descriptor. Fails if the value encoding or the kind numbers differ from this
+    /// crate's, or are missing.
+    pub fn new(descriptor: &Descriptor) -> Result<Self, Mismatch> {
+        for (key, value) in [
+            (Key::TagMask, TAG_MASK),
+            (Key::ObjectTag, OBJECT_TAG),
+            (Key::TypeShift, u64::from(TYPE_SHIFT)),
+            (Key::TypeMask, TYPE_MASK),
+            (Key::IndexShift, u64::from(INDEX_SHIFT)),
+            (Key::FixnumMask, FIXNUM_MASK),
+            (Key::FlonumMask, FLONUM_MASK),
+            (Key::InlineStringTag, INLINE_STRING_TAG),
+            (Key::CursorTag, CURSOR_TAG),
+            (Key::ConstantTag, CONSTANT_TAG),
+            (Key::ConstantShift, u64::from(CONSTANT_SHIFT)),
+            (Key::CharBit, CHAR_BIT),
+            (Key::False, FALSE),
+            (Key::FalseIds, FALSE_IDS),
+            (Key::KindNames, kind_names()),
+        ] {
+            if descriptor.get(key) != Some(value) {
+                return Err(Mismatch(key));
+            }
+        }
+        let objects = Objects::read(descriptor);
+        let pair = Self::entry(descriptor, Key::Pair, objects)
+            .filter(|pair| pair.first < pair.layout.fields as usize && pair.second < pair.layout.fields as usize);
+        let vectors = match (Self::entry(descriptor, Key::Vector, objects), Self::entry(descriptor, Key::ImmutableVector, objects)) {
+            (Some(mutable), Some(immutable))
+                if mutable.layout.items && immutable.layout.items && mutable.layout.fields == immutable.layout.fields =>
+            {
+                Some((mutable.layout, immutable.layout))
+            }
+            _ => None,
+        };
+        let boxes = Self::entry(descriptor, Key::Box, objects).filter(|cell| cell.first < cell.layout.fields as usize);
+        let structs = match (Self::entry(descriptor, Key::Struct, objects), Self::entry(descriptor, Key::StructType, objects)) {
+            (Some(instance), Some(ty)) if instance.layout.items && instance.first < instance.layout.fields as usize => {
+                Some((instance, ty.layout))
+            }
+            _ => None,
+        };
+        let barrier = objects.and_then(|objects| Barrier::read(descriptor, objects));
+        let kinds = KindMap::read(descriptor);
+        Ok(Self { stamp: descriptor.stamp(), objects, pair, vectors, boxes, structs, kinds, barrier })
+    }
+
+    /// Reads an object layout. A layout is no use without the header format.
+    fn entry(descriptor: &Descriptor, key: Key, objects: Option<Objects>) -> Option<ObjectEntry> {
+        objects?;
+        Some(ObjectEntry::unpack(descriptor.get(key)?))
+    }
+
+    /// The stamp of the descriptor, which [`FastPaths::stamp_matches`] compares with the runtime's.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// Returns the layout of the object type that `key` names, if the fast paths read it.
+    pub fn object(&self, key: Key) -> Option<ObjectLayout> {
+        match key {
+            Key::Pair => self.pair.map(|pair| pair.layout),
+            Key::Vector => self.vectors.map(|vectors| vectors.0),
+            Key::ImmutableVector => self.vectors.map(|vectors| vectors.1),
+            Key::Box => self.boxes.map(|cell| cell.layout),
+            Key::Struct => self.structs.map(|structs| structs.0.layout),
+            Key::StructType => self.structs.map(|structs| structs.1),
+            _ => None,
+        }
+    }
+
+    /// Names the groups of facts the descriptor lacks. Their fast paths are runtime calls.
+    pub fn disabled(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for (name, present) in [
+            ("objects", self.objects.is_some()),
+            ("pair", self.pair.is_some()),
+            ("vectors", self.vectors.is_some()),
+            ("box", self.boxes.is_some()),
+            ("structs", self.structs.is_some()),
+            ("kinds", self.kinds.is_some()),
+            ("barrier", self.barrier.is_some()),
+        ] {
+            if !present {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
 /// The word of an object that a store wrote.
 #[derive(Clone, Copy, Debug)]
 pub enum Slot {
@@ -140,8 +373,26 @@ pub enum Slot {
     Item(ObjectLayout, u32),
 }
 
+/// The type test of an item read: one type, or either vector type.
+#[derive(Clone, Copy)]
+enum Owner {
+    One(ObjectLayout),
+    Vectors(ObjectLayout, ObjectLayout),
+}
+
+impl Owner {
+    fn layout(self) -> ObjectLayout {
+        match self {
+            Owner::One(layout) | Owner::Vectors(layout, _) => layout,
+        }
+    }
+}
+
 /// Emits the fast paths for one module. Value arguments are `i64` locals, and indexes are `i32` locals.
-pub struct FastPaths {
+#[derive(Clone, Copy)]
+pub struct FastPaths<'a> {
+    /// The runtime's layout, which the emitted code reads memory by.
+    pub layout: &'a RuntimeLayout,
     /// Index of the runtime's memory in the module.
     pub memory: u32,
     /// Global that holds `gc_heap_base()`.
@@ -156,7 +407,7 @@ pub struct FastPaths {
     pub imports: [u32; Import::COUNT],
 }
 
-impl FastPaths {
+impl FastPaths<'_> {
     fn function(&self, import: Import) -> u32 {
         self.imports[import as usize]
     }
@@ -172,9 +423,9 @@ impl FastPaths {
         code.call(self.function(Import::MarkingAddr)).global_set(self.marking);
     }
 
-    /// Pushes 1 if the runtime's layouts are the ones these fast paths read, else 0.
+    /// Pushes 1 if the runtime's descriptor is the one these fast paths were built from, else 0.
     pub fn stamp_matches(&self, code: &mut InstructionSink<'_>) {
-        code.call(self.function(Import::LayoutStamp)).i64_const(stamp() as i64).i64_eq();
+        code.call(self.function(Import::LayoutStamp)).i64_const(self.layout.stamp as i64).i64_eq();
     }
 
     /// Pushes 1 if `value` is a fixnum, else 0.
@@ -191,18 +442,35 @@ impl FastPaths {
             .i64_eq();
     }
 
+    /// Pushes 1 if the kind of `value` is pair, else 0.
     pub fn is_pair(&self, code: &mut InstructionSink<'_>, value: u32) {
-        self.is_object(code, value, PAIR);
+        self.is_kind(code, value, Kinds::of(Kind::Pair));
     }
 
-    /// Pushes 1 if `value` is a mutable or an immutable vector, else 0.
+    /// Pushes 1 if the kind of `value` is vector, mutable or not, else 0.
     pub fn is_vector(&self, code: &mut InstructionSink<'_>, value: u32) {
+        self.is_kind(code, value, Kinds::of(Kind::Vector));
+    }
+
+    /// Pushes 1 if `value` refers to an object of either type, which have the same fields, else 0.
+    fn is_either(&self, code: &mut InstructionSink<'_>, value: u32, one: ObjectLayout, other: ObjectLayout) {
+        let (low, high) = if one.number < other.number {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        if high.number != low.number + 1 {
+            self.is_object(code, value, low);
+            self.is_object(code, value, high);
+            code.i32_or();
+            return;
+        }
         // After the subtraction, a reference of either type is its type offset (0 or 1) times `1 << TYPE_SHIFT`, with
         // zero low bits. Any other tag leaves low bits set, which the rotation moves to the top, so the result is large.
         code.local_get(value)
             .i64_const((TAG_MASK | TYPE_MASK << TYPE_SHIFT) as i64)
             .i64_and()
-            .i64_const(VECTOR.reference_bits() as i64)
+            .i64_const(low.reference_bits() as i64)
             .i64_sub()
             .i64_const(i64::from(TYPE_SHIFT))
             .i64_rotr()
@@ -210,87 +478,113 @@ impl FastPaths {
             .i64_lt_u();
     }
 
+    /// Pushes the test of an item read's owner type.
+    fn is_owner(&self, code: &mut InstructionSink<'_>, value: u32, owner: Owner) {
+        match owner {
+            Owner::One(layout) => self.is_object(code, value, layout),
+            Owner::Vectors(mutable, immutable) => self.is_either(code, value, mutable, immutable),
+        }
+    }
+
     /// Pushes the byte address of the header of the object `value` refers to, masked as the collector masks it.
-    fn header(&self, code: &mut InstructionSink<'_>, value: u32) {
+    fn header(&self, code: &mut InstructionSink<'_>, value: u32, objects: Objects) {
         // Shifting by three less than the index position leaves the index times 8; the mask clears the type bits below.
         code.local_get(value)
             .i64_const(i64::from(INDEX_SHIFT - 3))
             .i64_shr_u()
             .i32_wrap_i64()
-            .i32_const((INDEX_MASK << 3) as i32)
+            .i32_const((objects.index_mask << 3) as i32)
             .i32_and()
             .global_get(self.heap_base)
             .i32_add();
     }
 
-    /// Reads field `field` of a `layout` object, or calls `fallback` with `value`.
-    fn field(&self, code: &mut InstructionSink<'_>, value: u32, layout: ObjectLayout, field: usize, fallback: Import) {
+    /// Reads field `.1` of an object of layout `.0`, or calls `fallback` with `value`.
+    fn field(&self, code: &mut InstructionSink<'_>, value: u32, field: Option<(ObjectLayout, usize)>, fallback: Import) {
+        let (Some(objects), Some((layout, number))) = (self.layout.objects, field) else {
+            code.local_get(value).call(self.function(fallback));
+            return;
+        };
         code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
         self.is_object(code, value, layout);
         code.i32_eqz().br_if(0);
-        self.header(code, value);
-        code.i64_load(self.memarg(layout.field_offset(field))).br(1).end();
+        self.header(code, value, objects);
+        code.i64_load(self.memarg(layout.field_offset(number))).br(1).end();
         code.local_get(value).call(self.function(fallback)).end();
     }
 
-    /// Reads item `index` of an object whose type `is_type` tests, or calls `fallback` with `value` and `index`.
-    fn item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, layout: ObjectLayout, fallback: Import) {
+    /// Reads item `index` of an object of type `owner`, or calls `fallback` with `value` and `index`.
+    fn item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, owner: Option<Owner>, fallback: Import) {
+        let (Some(objects), Some(owner)) = (self.layout.objects, owner) else {
+            code.local_get(value).local_get(index).call(self.function(fallback));
+            return;
+        };
         code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
-        if fallback == Import::VectorRef {
-            self.is_vector(code, value);
-        } else {
-            self.is_object(code, value, layout);
-        }
+        self.is_owner(code, value, owner);
         code.i32_eqz().br_if(0);
-        self.header(code, value);
+        self.header(code, value, objects);
         code.local_tee(self.scratch);
-        self.item_count(code);
+        self.item_count(code, objects);
         code.local_get(index).i32_le_u().br_if(0);
         code.local_get(self.scratch)
             .local_get(index)
             .i32_const(3)
             .i32_shl()
             .i32_add()
-            .i64_load(self.memarg(layout.items_offset()))
+            .i64_load(self.memarg(owner.layout().items_offset()))
             .br(1)
             .end();
         code.local_get(value).local_get(index).call(self.function(fallback)).end();
     }
 
     /// Replaces the header address on the stack with the object's item count.
-    fn item_count(&self, code: &mut InstructionSink<'_>) {
-        code.i64_load(self.memarg(0)).i64_const(i64::from(LENGTH_SHIFT)).i64_shr_u().i32_wrap_i64();
+    fn item_count(&self, code: &mut InstructionSink<'_>, objects: Objects) {
+        code.i64_load(self.memarg(0)).i64_const(i64::from(objects.length_shift)).i64_shr_u().i32_wrap_i64();
+    }
+
+    fn vectors(&self) -> Option<Owner> {
+        self.layout.vectors.map(|(mutable, immutable)| Owner::Vectors(mutable, immutable))
     }
 
     /// `gc_car`: pushes the head of the pair `value`.
     pub fn car(&self, code: &mut InstructionSink<'_>, value: u32) {
-        self.field(code, value, PAIR, PAIR_HEAD, Import::Car);
+        self.field(code, value, self.layout.pair.map(|pair| (pair.layout, pair.first)), Import::Car);
     }
 
     /// `gc_cdr`: pushes the tail of the pair `value`.
     pub fn cdr(&self, code: &mut InstructionSink<'_>, value: u32) {
-        self.field(code, value, PAIR, PAIR_TAIL, Import::Cdr);
+        self.field(code, value, self.layout.pair.map(|pair| (pair.layout, pair.second)), Import::Cdr);
     }
 
     /// `gc_box_get`: pushes the value in the box `value`.
     pub fn box_get(&self, code: &mut InstructionSink<'_>, value: u32) {
-        self.field(code, value, BOX, BOX_VALUE, Import::BoxGet);
+        self.field(code, value, self.layout.boxes.map(|cell| (cell.layout, cell.first)), Import::BoxGet);
     }
 
     /// `gc_vector_len`: pushes the length of the vector `value` as an `i32`.
     pub fn vector_len(&self, code: &mut InstructionSink<'_>, value: u32) {
+        let (Some(objects), Some(owner)) = (self.layout.objects, self.vectors()) else {
+            code.local_get(value).call(self.function(Import::VectorLen));
+            return;
+        };
         code.block(BlockType::Result(ValType::I32)).block(BlockType::Empty);
-        self.is_vector(code, value);
+        self.is_owner(code, value, owner);
         code.i32_eqz().br_if(0);
-        self.header(code, value);
-        self.item_count(code);
+        self.header(code, value, objects);
+        self.item_count(code, objects);
         code.br(1).end();
         code.local_get(value).call(self.function(Import::VectorLen)).end();
     }
 
     /// `gc_vector_ref`: pushes item `index` of the vector `value`.
     pub fn vector_ref(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
-        self.item(code, value, index, VECTOR, Import::VectorRef);
+        self.item(code, value, index, self.vectors(), Import::VectorRef);
+    }
+
+    /// `gc_struct_ref`: pushes field `index` of the struct instance `value`.
+    pub fn struct_ref(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
+        let owner = self.layout.structs.map(|structs| Owner::One(structs.0.layout));
+        self.item(code, value, index, owner, Import::StructRef);
     }
 
     /// Pushes 1 if `value` is `#f`, `#nil` or `#none`, which a conditional treats as false, else 0.
@@ -300,11 +594,18 @@ impl FastPaths {
 
     /// Pushes 1 if the kind of `value` ([`ragwort_vm_core::kind::Kind::of`]) is in `kinds`, else 0. Reads no memory.
     ///
-    /// The tests come from `Kind::of` itself: whole classes of immediates, then runs of type numbers and of constant ids,
-    /// each run one range check. When the other kinds need fewer tests, it tests those and negates the result.
+    /// The tests come from the descriptor's kind map: whole classes of immediates, then runs of type numbers and of
+    /// constant ids, each run one range check. When the other kinds need fewer tests, it tests those and negates the
+    /// result. Without the kind map it calls `gc_kind_of`.
     pub fn is_kind(&self, code: &mut InstructionSink<'_>, value: u32, kinds: Kinds) {
-        let tests = KindTests::of(kinds);
-        let others = KindTests::of(kinds.not());
+        let Some(map) = &self.layout.kinds else {
+            // Shifts the set right by the kind's number and keeps the low bit.
+            code.i64_const(kinds.bits()).local_get(value).call(self.function(Import::KindOf));
+            code.i64_extend_i32_u().i64_shr_u().i32_wrap_i64().i32_const(1).i32_and();
+            return;
+        };
+        let tests = KindTests::of(kinds, map);
+        let others = KindTests::of(kinds.not(), map);
         if others.count() < tests.count() {
             others.emit(code, value);
             code.i32_eqz();
@@ -316,15 +617,19 @@ impl FastPaths {
     /// `gc_struct_is`: pushes 1 if `value` is an instance of the struct type `ty` or of a subtype. An instance of `ty`
     /// itself needs no call. Any other case calls the runtime, which walks the parent types.
     pub fn struct_is(&self, code: &mut InstructionSink<'_>, value: u32, ty: u32) {
+        let (Some(objects), Some((instance, struct_type))) = (self.layout.objects, self.layout.structs) else {
+            code.local_get(value).local_get(ty).call(self.function(Import::StructIs));
+            return;
+        };
         code.block(BlockType::Result(ValType::I32)).block(BlockType::Empty);
-        self.is_object(code, value, STRUCT);
+        self.is_object(code, value, instance.layout);
         code.i32_eqz().br_if(0);
-        self.is_object(code, ty, STRUCT_TYPE);
+        self.is_object(code, ty, struct_type);
         code.i32_eqz().br_if(0);
-        self.header(code, value);
+        self.header(code, value, objects);
         // The type field holds the type's word index in its low 32 bits.
         code.i32_load(MemArg {
-            offset: u64::from(STRUCT.field_offset(STRUCT_KIND)),
+            offset: u64::from(instance.layout.field_offset(instance.first)),
             align: 2,
             target: MemArgTarget::Memory(self.memory),
             ordering: None,
@@ -336,24 +641,32 @@ impl FastPaths {
 
     /// `gc_box_set`: stores `new` in the box `value` and pushes 0, the status of a success.
     pub fn box_set(&self, code: &mut InstructionSink<'_>, value: u32, new: u32) {
+        let (Some(objects), Some(cell)) = (self.layout.objects, self.layout.boxes) else {
+            code.local_get(value).local_get(new).call(self.function(Import::BoxSet));
+            return;
+        };
         code.block(BlockType::Result(ValType::I32)).block(BlockType::Empty);
-        self.is_object(code, value, BOX);
+        self.is_object(code, value, cell.layout);
         code.i32_eqz().br_if(0);
-        self.header(code, value);
-        code.local_get(new).i64_store(self.memarg(BOX.field_offset(BOX_VALUE)));
-        self.write_barrier(code, value, Slot::Field(BOX, BOX_VALUE), new);
+        self.header(code, value, objects);
+        code.local_get(new).i64_store(self.memarg(cell.layout.field_offset(cell.first)));
+        self.write_barrier(code, value, Slot::Field(cell.layout, cell.first), new);
         code.i32_const(0).br(1).end();
         code.local_get(value).local_get(new).call(self.function(Import::BoxSet)).end();
     }
 
     /// `gc_vector_set`: stores `new` as item `index` of the mutable vector `value` and pushes 0.
     pub fn vector_set(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32) {
+        let (Some(objects), Some((vector, _))) = (self.layout.objects, self.layout.vectors) else {
+            code.local_get(value).local_get(index).local_get(new).call(self.function(Import::VectorSet));
+            return;
+        };
         code.block(BlockType::Result(ValType::I32)).block(BlockType::Empty);
-        self.is_object(code, value, VECTOR);
+        self.is_object(code, value, vector);
         code.i32_eqz().br_if(0);
-        self.header(code, value);
+        self.header(code, value, objects);
         code.local_tee(self.scratch);
-        self.item_count(code);
+        self.item_count(code, objects);
         code.local_get(index).i32_le_u().br_if(0);
         code.local_get(self.scratch)
             .local_get(index)
@@ -361,8 +674,8 @@ impl FastPaths {
             .i32_shl()
             .i32_add()
             .local_get(new)
-            .i64_store(self.memarg(VECTOR.items_offset()));
-        self.write_barrier(code, value, Slot::Item(VECTOR, index), new);
+            .i64_store(self.memarg(vector.items_offset()));
+        self.write_barrier(code, value, Slot::Item(vector, index), new);
         code.i32_const(0).br(1).end();
         code.local_get(value).local_get(index).local_get(new).call(self.function(Import::VectorSet)).end();
     }
@@ -372,12 +685,18 @@ impl FastPaths {
     /// Only a store of an object into a marked owner needs the collector. An unmarked owner is young, and a collection
     /// traces it anyway. For a marked owner, `gc_write_barrier` marks the slot's card dirty and, while a major
     /// collection marks, marks the stored object. So the call is skipped too when no major collection marks and the
-    /// card is already dirty.
+    /// card is already dirty. Without the barrier facts, every store calls `gc_write_barrier`.
     pub fn write_barrier(&self, code: &mut InstructionSink<'_>, owner: u32, slot: Slot, value: u32) {
+        let (Some(objects), Some(barrier)) = (self.layout.objects, self.layout.barrier) else {
+            code.local_get(owner);
+            Self::slot_offset(code, slot);
+            code.local_get(value).call(self.function(Import::WriteBarrier)).drop();
+            return;
+        };
         code.block(BlockType::Empty);
         code.local_get(value).i32_wrap_i64().i32_const(TAG_MASK as i32).i32_and().i32_const(OBJECT_TAG as i32).i32_ne();
         code.br_if(0);
-        self.mark_word(code, owner);
+        self.mark_word(code, owner, objects, barrier);
         // A 64-bit shift uses only the low six bits of the index: the header's bit in its bitmap word.
         code.local_get(owner).i64_const(i64::from(INDEX_SHIFT)).i64_shr_u().i64_shr_u().i64_const(1).i64_and().i64_eqz();
         code.br_if(0);
@@ -389,22 +708,22 @@ impl FastPaths {
             ordering: None,
         });
         code.br_if(0);
-        self.word_index(code, owner);
+        self.word_index(code, owner, objects);
         Self::slot_offset(code, slot);
         code.i32_add().local_tee(self.scratch);
-        code.i32_const(PAGE.trailing_zeros() as i32)
+        code.i32_const(barrier.page_shift as i32)
             .i32_shr_u()
-            .i32_const(RECORD_WORDS as i32)
+            .i32_const(barrier.record_words as i32)
             .i32_mul()
             .i32_const(3)
             .i32_shl()
             .global_get(self.records_base)
             .i32_add()
-            .i64_load(self.memarg(CARDS_OFFSET as u32 * 8));
+            .i64_load(self.memarg(barrier.cards_offset * 8));
         code.local_get(self.scratch)
-            .i32_const((PAGE - 1) as i32)
+            .i32_const(((1_u32 << barrier.page_shift) - 1) as i32)
             .i32_and()
-            .i32_const(CARD.trailing_zeros() as i32)
+            .i32_const(barrier.card_shift as i32)
             .i32_shr_u()
             .i64_extend_i32_u()
             .i64_shr_u()
@@ -431,28 +750,24 @@ impl FastPaths {
     }
 
     /// Pushes the mark bitmap word that holds the bit of the header of `owner`.
-    fn mark_word(&self, code: &mut InstructionSink<'_>, owner: u32) {
-        self.word_index(code, owner);
-        code.i32_const(PAGE.trailing_zeros() as i32).i32_shr_u().i32_const(RECORD_WORDS as i32).i32_mul();
-        self.word_index(code, owner);
-        code.i32_const(6).i32_shr_u().i32_const((PAGE / 64 - 1) as i32).i32_and().i32_add();
+    fn mark_word(&self, code: &mut InstructionSink<'_>, owner: u32, objects: Objects, barrier: Barrier) {
+        self.word_index(code, owner, objects);
+        code.i32_const(barrier.page_shift as i32).i32_shr_u().i32_const(barrier.record_words as i32).i32_mul();
+        self.word_index(code, owner, objects);
+        let bitmap_words = (1_u32 << barrier.page_shift) / 64;
+        code.i32_const(6).i32_shr_u().i32_const((bitmap_words - 1) as i32).i32_and().i32_add();
         code.i32_const(3).i32_shl().global_get(self.records_base).i32_add();
-        code.i64_load(self.memarg(MARKS_OFFSET as u32 * 8));
+        code.i64_load(self.memarg(barrier.marks_offset * 8));
     }
 
     /// Pushes the word index of the header of `owner`, masked as the collector masks it.
-    fn word_index(&self, code: &mut InstructionSink<'_>, owner: u32) {
+    fn word_index(&self, code: &mut InstructionSink<'_>, owner: u32, objects: Objects) {
         code.local_get(owner)
             .i64_const(i64::from(INDEX_SHIFT))
             .i64_shr_u()
             .i32_wrap_i64()
-            .i32_const(INDEX_MASK as i32)
+            .i32_const(objects.index_mask as i32)
             .i32_and();
-    }
-
-    /// `gc_struct_ref`: pushes field `index` of the struct instance `value`.
-    pub fn struct_ref(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
-        self.item(code, value, index, STRUCT, Import::StructRef);
     }
 }
 
@@ -466,37 +781,28 @@ struct KindTests {
 }
 
 impl KindTests {
-    fn of(kinds: Kinds) -> Self {
+    fn of(kinds: Kinds, map: &KindMap) -> Self {
         let mut classes = Vec::new();
-        for class in Class::ALL {
-            if kinds.has(class.kind()) {
+        for &(class, kind) in &map.classes {
+            if kinds.has(kind) {
                 classes.push(class);
             }
         }
-        // The last number scanned stands for every number above it.
-        let mut types = Vec::new();
-        for number in 0..=KIND_TYPES {
-            if kinds.has(kind_of_type(number)) {
-                let end = if number == KIND_TYPES {
-                    TYPE_MASK + 1
-                } else {
-                    u64::from(number) + 1
-                };
-                Self::extend(&mut types, u64::from(number), end);
-            }
-        }
-        let mut constants = Vec::new();
-        for id in 0..=KIND_CONSTANTS {
-            if kinds.has(kind_of_constant(id)) {
-                let end = if id == KIND_CONSTANTS {
-                    CHAR_BIT >> CONSTANT_SHIFT
-                } else {
-                    u64::from(id) + 1
-                };
-                Self::extend(&mut constants, u64::from(id), end);
-            }
-        }
+        let types = Self::runs(kinds, &map.types, TYPE_MASK + 1);
+        let constants = Self::runs(kinds, &map.constants, CHAR_BIT >> CONSTANT_SHIFT);
         Self { classes, types, constants }
+    }
+
+    /// Returns the runs of `map` whose kind is in `kinds`, joined where they touch. The last run ends at `end`.
+    fn runs(kinds: Kinds, map: &[(u64, Kind)], end: u64) -> Vec<(u64, u64)> {
+        let mut runs = Vec::new();
+        for (position, &(first, kind)) in map.iter().enumerate() {
+            if kinds.has(kind) {
+                let next = map.get(position + 1).map_or(end, |run| run.0);
+                Self::extend(&mut runs, first, next);
+            }
+        }
+        runs
     }
 
     /// Adds `start..end` to `runs`, joining it to the last run if they touch.

@@ -65,6 +65,9 @@ pub mod static_types;
 #[cfg(test)]
 #[path = "tests/ragwort.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tests/probe_calls.rs"]
+mod probe_calls;
 
 pub use conversion::{Chargeable, Charged, Compared, ConversionContext, ConversionError, FromValue, IntoValue};
 pub use error::Error;

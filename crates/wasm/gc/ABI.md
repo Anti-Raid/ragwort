@@ -13,12 +13,13 @@ The module is a standalone, single-threaded WebAssembly GC and runtime core. Com
 | `memory` | `Memory` | Shared linear memory containing the GC arena, scratch buffer, work counter, and coroutine stack `Window`. Its maximum is twice the region size (`RAGWORT_REGION_MB`, 64 by default) plus 5% for page records, plus `RAGWORT_WASM_HEAP_MB` (64 by default) of Rust heap: 199 MiB by default. A Rust allocation past it traps; an arena that does not fit fails with `ERR_OUT_OF_MEMORY`. |
 | `gc_*` | `Func` | Runtime ABI functions documented in [Section 5](#5-exported-function-reference). |
 
-- **Single-threaded per instance:** All state lives in module-local statics/thread-locals (`wasm32-unknown-unknown`). Call `gc_init` before any other operation (except `gc_last_error`, `gc_object_tag`, `gc_reset`, `gc_work_addr`, `gc_stack_window`, `gc_layout_stamp`).
+- **Single-threaded per instance:** All state lives in module-local statics/thread-locals (`wasm32-unknown-unknown`). Call `gc_init` before any other operation (except `gc_last_error`, `gc_object_tag`, `gc_kind_of`, `gc_reset`, `gc_work_addr`, `gc_stack_window`, `gc_layout_stamp`, `gc_layout_descriptor`, `gc_layout_descriptor_len`).
 - **Shared memory addresses:**
   - `gc_heap_base() -> u32`: Byte offset of word `0` of the GC arena in `memory`. Word index `w` lives at `heap_base + w * 8`. Stable for the lifetime of an initialized arena until `gc_init` or `gc_reset`.
-  - `gc_records_base() -> u32`: Byte offset of the page records, whose mark bits tell compiled code when a store needs `gc_write_barrier` (`ragwort_types::layout::{PAGE, RECORD_WORDS, MARKS_OFFSET}`). Stable until `gc_init` or `gc_reset`. See 4.6.
-  - `gc_marking_addr() -> u32`: Byte address of a `u64` that is 1 while a major collection marks, else 0. While it is 0, a store into a marked object whose card is already dirty needs no `gc_write_barrier`. Stable until `gc_init` or `gc_reset`. See 4.6.
-  - `gc_layout_stamp() -> u64`: Stamp of the value encoding and the object layouts that compiled code reads without calling the runtime (`ragwort_vm_core::layout`). Code built against another stamp must not read objects directly. It does not depend on `gc_init`.
+  - `gc_records_base() -> u32`: Byte offset of the page records, whose mark bits and cards tell compiled code when a store needs `gc_write_barrier`. Stable until `gc_init` or `gc_reset`. See 4.7.
+  - `gc_marking_addr() -> u32`: Byte address of a `u64` that is 1 while a major collection marks, else 0. While it is 0, a store into a marked object whose card is already dirty needs no `gc_write_barrier`. Stable until `gc_init` or `gc_reset`. See 4.7.
+  - `gc_layout_descriptor() -> u32`, `gc_layout_descriptor_len() -> u32`: Address and length of the layout descriptor, the facts compiled code reads memory by (see 4.6). The module also carries it as its `ragwort.layout` custom section. It does not depend on `gc_init`.
+  - `gc_layout_stamp() -> u64`: FNV-1a hash of the descriptor's bytes. A compiled module built from another descriptor must not read objects directly. It does not depend on `gc_init`.
   - `gc_work_addr() -> u32`: Fixed byte address of the shared `u64` work-left counter (little-endian). Compiled code decrements this directly to share the allowance with runtime operations.
   - `gc_stack_window() -> u32`: Fixed byte address of the 16-byte `#[repr(C)]` coroutine stack `Window` (see [Section 4.4](#44-coroutine-segmented-stacks)).
   - `gc_scratch_reserve(len) -> u32`: Byte address of a reusable host/Wasm scratch buffer for passing raw UTF-8 bytes into `gc_string_from_scratch` / `gc_intern_from_scratch`. Pointer may move on subsequent `gc_scratch_reserve` calls that grow the buffer.
@@ -141,14 +142,40 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 - When the GC collects an unreachable external, its `handle` is pushed onto an internal FIFO queue. The host drains it after collections by calling `gc_dead_handle()` until it returns `0`.
 - `gc_reset()` clears the dead-handle queue.
 
-### 4.6 Inline write barrier
+### 4.6 Layout descriptor
 
-After compiled code writes a value into a slot of an object, it either calls `gc_write_barrier(owner, slot_offset, value)` or skips the call by the rules below. Skipping gives the same result as the call. The constants come from `ragwort_types::layout`, and `gc_layout_stamp` changes if any of them change. All words are little-endian `u64`.
+Compiled code that reads objects without calling the runtime does so by the facts in the runtime's layout descriptor, not by constants of its own. A compiler reads the descriptor from the `ragwort.layout` custom section of the runtime module, or from memory at `gc_layout_descriptor()`; both hold the same bytes. It emits the facts as constants, so reading them costs nothing at run time. `ragwort_vm_core::layout::Descriptor` reads and writes the format, and `ragwort-wasm-inline` builds fast paths from it.
 
-- `index = (owner >> 32) & INDEX_MASK` is the owner's header word. The slot is word `index + slot_offset`: a field `f` is at `1 + f`, and item `i` of an object with `n` fields is at `1 + n + i`.
-- Each page of `PAGE` words (512, or 2048 with the `pages-16k` feature) has a record of `RECORD_WORDS` words (`2 * PAGE / 64 + 7`) at `gc_records_base()`. The record of page `p` starts at byte `records_base + p * RECORD_WORDS * 8`.
-- **Mark bit** of the owner: bit `index % 64` of record word `MARKS_OFFSET + (index % PAGE) / 64`, on page `index / PAGE`. `MARKS_OFFSET` is `PAGE / 64`.
-- **Card bit** of the slot: bit `(slot % PAGE) / CARD` of record word `CARDS_OFFSET`, on page `slot / PAGE`. `CARD` is 64 words. `CARDS_OFFSET` is `2 * PAGE / 64`.
+**Format.** The magic `rgly`, then the format (`1`) and the entry count as little-endian `u32`s, then each entry as a little-endian `u32` key and `u64` value. Some keys repeat.
+
+**Rules.**
+
+1. A key's meaning never changes, and a retired key's number is never reused. A new meaning gets a new key, or a new value of a `kind` key (such as `Barrier`).
+2. A compiler ignores keys it does not know.
+3. A fast path is emitted only if every key it reads is present, valid, and of a kind the compiler knows. Otherwise the compiler emits the runtime call the fast path stands for, which gives the same result.
+4. The value encoding and the kind numbers (keys 1 to 15) are not optional. A compiler refuses a runtime whose values for them differ from its own.
+
+A compiled module embeds the stamp of the descriptor it was built from and compares it with `gc_layout_stamp()` before its first direct read. On a mismatch the module must be rebuilt from the new descriptor.
+
+**Keys.** `ragwort_vm_core::layout::Key` documents each one.
+
+| Keys | Facts |
+| --- | --- |
+| 1-14 | Value encoding: tag mask, object tag, type shift and mask, index shift, fixnum and flonum masks, inline string and cursor tags, constant tag and shift, character bit, `#f`, and the bits in which the false values differ. |
+| 15 | FNV-1a hash of the kind names in number order, each followed by a zero byte. Kind numbers are what `gc_kind_of` returns. |
+| 32-34 | `Objects` (kind `1`: a header has its type in the low 16 bits and its item count from bit `LengthShift`; fields follow the header and items the fields), `IndexMask`, `LengthShift`. A reference's word index is `(value >> 32) & IndexMask`. |
+| 64-69 | Object layouts of pairs, vectors, immutable vectors, boxes, struct instances and struct types: `number \| fields << 16 \| items << 32 \| first << 40 \| second << 48`, where `first` and `second` are the field numbers the key names (a pair's head and tail, a box's value, an instance's type). |
+| 96-98 | Kind map, repeated entries: `class << 8 \| kind` for each immediate class, then runs `first << 8 \| kind` of type numbers and of constant ids. A run lasts until the next one starts. |
+| 128-133 | `Barrier` (kind `1`, see 4.7), `PageShift`, `RecordWords`, `MarksOffset`, `CardsOffset`, `CardShift`. |
+
+### 4.7 Inline write barrier
+
+After compiled code writes a value into a slot of an object, it either calls `gc_write_barrier(owner, slot_offset, value)` or skips the call by the rules below. Skipping gives the same result as the call. The names are descriptor keys (4.6) of `Barrier` kind `1`; without them, every store calls `gc_write_barrier`. All words are little-endian `u64`, and `PAGE = 1 << PageShift`.
+
+- `index = (owner >> 32) & IndexMask` is the owner's header word. The slot is word `index + slot_offset`: a field `f` is at `1 + f`, and item `i` of an object with `n` fields is at `1 + n + i`.
+- Each page of `PAGE` words has a record of `RecordWords` words at `gc_records_base()`. The record of page `p` starts at byte `records_base + p * RecordWords * 8`.
+- **Mark bit** of the owner: bit `index % 64` of record word `MarksOffset + (index % PAGE) / 64`, on page `index / PAGE`.
+- **Card bit** of the slot: bit `(slot % PAGE) >> CardShift` of record word `CardsOffset`, on page `slot / PAGE`.
 - **Marking flag:** the `u64` at `gc_marking_addr()` is 1 while a major collection marks and 0 otherwise.
 
 The call may be skipped when:
@@ -171,7 +198,9 @@ Otherwise the call is needed: it sets the card bit and, while a major collection
 | `gc_heap_base` | `() -> u32` | Returns byte address of arena word `0` in `memory` (`0` if uninitialized). |
 | `gc_records_base` | `() -> u32` | Returns the byte address of the page records in `memory` (`0` if uninitialized). |
 | `gc_marking_addr` | `() -> u32` | Returns the byte address of the marking flag (`0` if uninitialized). |
-| `gc_layout_stamp` | `() -> u64` | Stamp of the layouts that compiled code reads directly (Section 1). |
+| `gc_layout_descriptor` | `() -> u32` | Returns the byte address of the layout descriptor (Section 4.6). Works even if uninitialized. |
+| `gc_layout_descriptor_len` | `() -> u32` | Returns the length in bytes of the layout descriptor. |
+| `gc_layout_stamp` | `() -> u64` | Returns the FNV-1a hash of the layout descriptor's bytes (Section 4.6). |
 | `gc_reset` | `()` | Drops the arena, clears scratch/dead-handle queue, and resets error and collection-request flags. |
 | `gc_last_error` | `() -> u32` | Returns the status code (`0..=9`) of the most recent ABI call. |
 | `gc_used_bytes` | `() -> u32` | Approximate bytes currently occupied in the arena (`0` if uninitialized). |
@@ -218,8 +247,9 @@ Otherwise the call is needed: it sets the card bit and, while a major collection
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| `gc_write_barrier` | `(owner: u64, slot_offset: u32, value: u64) -> i32` | Applies the GC write barrier after compiled Wasm directly writes `value` to word `owner_index + slot_offset` in `owner`. Section 4.6 says when the call can be skipped. |
+| `gc_write_barrier` | `(owner: u64, slot_offset: u32, value: u64) -> i32` | Applies the GC write barrier after compiled Wasm directly writes `value` to word `owner_index + slot_offset` in `owner`. Section 4.7 says when the call can be skipped. |
 | `gc_object_tag` | `(bits: u64) -> i32` | Extracts the 16-bit type tag (`0..=65535`) from `bits`, or `-1` if `bits` is not an object reference. Works even if uninitialized. |
+| `gc_kind_of` | `(bits: u64) -> i32` | Returns the number of the kind of `bits` (`type-of`). Reads only the bits, works even if uninitialized, and leaves `gc_last_error` alone. Compiled code calls it for a type test when the descriptor has no kind map. |
 | `gc_tag_box` | `() -> i32` | Dynamic arena type tag for boxes (`objects::Box`), or `-1` if none allocated yet. |
 | `gc_tag_closure` | `() -> i32` | Dynamic arena type tag for `WasmClosure`, or `-1`. |
 | `gc_tag_struct` | `() -> i32` | Dynamic arena type tag for struct instances (`objects::Struct`), or `-1`. |
