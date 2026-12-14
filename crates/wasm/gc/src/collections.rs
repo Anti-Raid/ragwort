@@ -11,9 +11,8 @@ use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::table::{Shape, ShapeError, Table, Tables};
-use ragwort_common_types::vector::{AnyVector, Vectors};
+use ragwort_common_types::vector::{AnyVector, EveryVector, VectorError, Vectors};
 
-use crate::hosted::{self, HOST_TABLE_KIND, HOST_VECTOR_KIND};
 use crate::{
     ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_WORK, ERR_TYPE, OK, SMALL, clear_error, room,
     code, with_mutation_i32, with_mutation_u64,
@@ -63,40 +62,39 @@ pub fn make_vector(len: u32, fill: u64) -> u64 {
 }
 
 pub fn vector_len(vec: u64) -> i32 {
-    if let Some(handle) = hosted::handle_of(vec, HOST_VECTOR_KIND) {
-        return hosted::vector_len(handle);
-    }
     with_mutation_i32(|mc| {
-        let vec = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
+        let vec = EveryVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
         i32::try_from(vec.len(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
     })
 }
 
+/// Returns item `index` of `vec`. A vector that the host keeps reads an item from the host the first time and caches it.
 pub fn vector_ref(vec: u64, index: u32) -> u64 {
-    if let Some(handle) = hosted::handle_of(vec, HOST_VECTOR_KIND) {
-        return hosted::vector_ref(handle, index);
-    }
     with_mutation_u64(|mc| {
-        let vec = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
-        vec.get(mc, index as usize).ok_or(ERR_OUT_OF_BOUNDS)
+        let vec = EveryVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
+        if let EveryVector::Arena(arena) = vec {
+            return arena.get(mc, index as usize).ok_or(ERR_OUT_OF_BOUNDS);
+        }
+        // The cache may grow, and the host is asked only after the room is there.
+        room(mc, SMALL)?;
+        vec.get(mc, index as usize).map_err(code)?.ok_or(ERR_OUT_OF_BOUNDS)
     })
 }
 
 pub fn vector_set(vec: u64, index: u32, val: u64) -> i32 {
-    if let Some(handle) = hosted::handle_of(vec, HOST_VECTOR_KIND) {
-        return hosted::vector_set(handle, index, val);
-    }
     with_mutation_i32(|mc| {
-        let any = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
-        let AnyVector::Mutable(mutable) = any else {
-            return Err(ERR_IMMUTABLE);
-        };
-        let items = mutable.items(mc);
-        if index as usize >= items.len() {
-            return Err(ERR_OUT_OF_BOUNDS);
+        let vec = EveryVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
+        if let EveryVector::External(_) = vec {
+            room(mc, SMALL)?;
         }
-        items.set(mc, index as usize, Value::from_bits(val));
-        Ok(OK)
+        match vec.set(mc, index as usize, Value::from_bits(val)) {
+            Ok(()) => Ok(OK),
+            Err(VectorError::Immutable) => Err(ERR_IMMUTABLE),
+            Err(VectorError::OutOfRange) => Err(ERR_OUT_OF_BOUNDS),
+            // The VM refuses a value that the host cannot keep as a wrong type.
+            Err(VectorError::Refused) => Err(ERR_TYPE),
+            Err(VectorError::Arena(error)) => Err(code(error)),
+        }
     })
 }
 
@@ -166,21 +164,20 @@ pub fn make_table() -> u64 {
 }
 
 pub fn table_len(table: u64) -> i32 {
-    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
-        return hosted::table_len(handle);
-    }
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         i32::try_from(table.len(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
     })
 }
 
+/// Returns the value of `key` in `table`. A table that the host keeps reads a key from the host the first time and caches it.
 pub fn table_get(table: u64, key: u64) -> u64 {
-    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
-        return hosted::table_get(handle, key);
-    }
     with_mutation_u64(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
+        if table.is_external() {
+            // The cache may grow, and the host is asked only after the room is there.
+            room(mc, SMALL)?;
+        }
         match table.get(mc, Value::from_bits(key)) {
             Ok(Some(val)) => Ok(val),
             Ok(None) => Err(ERR_NOT_FOUND),
@@ -190,9 +187,6 @@ pub fn table_get(table: u64, key: u64) -> u64 {
 }
 
 pub fn table_has(table: u64, key: u64) -> i32 {
-    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
-        return hosted::table_has(handle, key);
-    }
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         let present = table.has(mc, Value::from_bits(key)).map_err(code)?;
@@ -201,13 +195,15 @@ pub fn table_has(table: u64, key: u64) -> i32 {
 }
 
 pub fn table_set(table: u64, key: u64, val: u64) -> i32 {
-    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
-        return hosted::table_set(handle, key, val);
-    }
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
-        // Growing may copy every entry into a table twice the size.
-        room(mc, table.len(mc).saturating_mul(32) + SMALL)?;
+        if table.is_external() {
+            // Only the cache grows. Its length would be a question to the host, asked again if a collection runs first.
+            room(mc, SMALL)?;
+        } else {
+            // Growing may copy every entry into a table twice the size.
+            room(mc, table.len(mc).saturating_mul(32) + SMALL)?;
+        }
         match table.set(mc, Value::from_bits(key), Value::from_bits(val)) {
             Ok(()) => Ok(OK),
             Err(error) => Err(code(error)),
@@ -216,9 +212,6 @@ pub fn table_set(table: u64, key: u64, val: u64) -> i32 {
 }
 
 pub fn table_delete(table: u64, key: u64) -> i32 {
-    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
-        return hosted::table_delete(handle, key);
-    }
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         match table.delete(mc, Value::from_bits(key)) {
@@ -239,15 +232,14 @@ pub fn table_freeze(table: u64) -> i32 {
 
 /// Returns a newly allocated vector of all keys in `table` in insertion order.
 pub fn table_keys(table: u64) -> u64 {
-    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
-        return hosted::table_keys(handle);
-    }
     with_mutation_u64(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
-        room(mc, table.len(mc).saturating_mul(8) + SMALL)?;
-        mc.spend_work(table.len(mc) as u64).map_err(code)?;
+        // The length of a table that the host keeps is a question to the host, so it is asked once.
+        let len = table.len(mc);
+        room(mc, len.saturating_mul(8) + SMALL)?;
+        mc.spend_work(len as u64).map_err(code)?;
         let entries = table.entries(mc).map_err(code)?;
-        let mut keys = Vec::with_capacity(table.len(mc));
+        let mut keys = Vec::with_capacity(len);
         for (k, _v) in entries {
             keys.push(k);
         }

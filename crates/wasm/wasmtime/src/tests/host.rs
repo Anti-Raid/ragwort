@@ -123,21 +123,30 @@ impl Hosted {
         Self { runtime, go }
     }
 
-    /// Pushes `args`, calls host call `index` through the import, and returns its status and the shadow stack from the base up.
+    /// Stores `args` at `sp` of the running segment and raises `sp` past them, as compiled code does, calls host call `index`
+    /// through the import, and returns its status and the slots from the base up to `sp`. Then lowers `sp` to where it was.
     fn call(&mut self, index: i32, args: &[WasmValue]) -> (i32, Vec<WasmValue>) {
         let instance = self.runtime.instance();
-        let base = shadow(instance, Export::ShadowDepth, &[]) as i32;
+        let window = export(instance, Export::StackWindow, &[]) as u32;
+        let (base, end, sp) = stack_window(instance, window);
+        let slot = (sp - base) / 8;
+        assert!(sp + 8 * args.len() as u32 <= end, "the test's arguments fit the segment");
+        let mut stored = Vec::new();
         for arg in args {
-            // A push returns the slot that it filled.
-            assert!((shadow(instance, Export::ShadowPush, &[arg.0]) as i64) >= 0);
+            stored.extend(arg.0.to_le_bytes());
         }
-        let status = self.go.call(&mut instance.store, (index, base, args.len() as i32)).expect("the call returns");
-        let depth = shadow(instance, Export::ShadowDepth, &[]) as i32;
+        instance.write(sp, &stored).expect("the arguments are stored");
+        instance.write(window + 8, &(sp + stored.len() as u32).to_le_bytes()).expect("sp is set");
+        let status = self.go.call(&mut instance.store, (index, slot as i32, args.len() as i32)).expect("the call returns");
+        // The call may have moved the segment, but slot offsets stay.
+        let (base, _, top) = stack_window(instance, window);
         let mut left = Vec::new();
-        for slot in base..depth {
-            left.push(WasmValue(shadow(instance, Export::ShadowGet, &[slot as u64])));
+        for address in (base + slot * 8..top).step_by(8) {
+            let mut word = [0; 8];
+            instance.read(address, &mut word).expect("a slot");
+            left.push(WasmValue(u64::from_le_bytes(word)));
         }
-        shadow(instance, Export::ShadowPop, &[(depth - base) as u64]);
+        instance.write(window + 8, &(base + slot * 8).to_le_bytes()).expect("sp is set");
         (status, left)
     }
 
@@ -148,10 +157,18 @@ impl Hosted {
 }
 
 /// Calls `export` of the runtime and returns its result.
-fn shadow(instance: &mut WasmtimeInstance, export: Export, args: &[u64]) -> u64 {
+fn export(instance: &mut WasmtimeInstance, export: Export, args: &[u64]) -> u64 {
     let mut results = [0];
     instance.call(export, args, &mut results).expect("the export returns");
     results[0]
+}
+
+/// Reads `base`, `end` and `sp` of the stack window at `window`.
+fn stack_window(instance: &mut WasmtimeInstance, window: u32) -> (u32, u32, u32) {
+    let mut fields = [0; 12];
+    instance.read(window, &mut fields).expect("the stack window");
+    let (halves, _) = fields.as_chunks::<4>();
+    (u32::from_le_bytes(halves[0]), u32::from_le_bytes(halves[1]), u32::from_le_bytes(halves[2]))
 }
 
 /// Makes the string `text` in a step of `hosted`.
@@ -208,6 +225,8 @@ fn immediates_and_boxed_numbers_go_both_ways() {
     };
     let (status, reply) = hosted.call(5, &args);
     assert_eq!(status, HOST_VALUE);
+    // Four arguments in, one value out: `sp` is just past the reply.
+    assert_eq!(reply.len(), 1);
     let mut session = hosted.runtime.begin_step().expect("a step");
     let items = session
         .with_cx(|cx| {
@@ -273,6 +292,76 @@ fn handles_and_externals_outlive_a_collection() {
     drop(kept);
     hosted.runtime.collect().expect("a collection");
     assert_eq!(hosted.runtime.state().borrow().externals(), 0);
+}
+
+/// Returns the address and the slot count of the root table, from the root window.
+fn root_table(hosted: &mut Hosted) -> (u32, u32) {
+    let instance = hosted.runtime.instance();
+    let window = export(instance, Export::RootWindow, &[]) as u32;
+    let mut fields = [0; 8];
+    instance.read(window, &mut fields).expect("the root window");
+    let (halves, _) = fields.as_chunks::<4>();
+    (u32::from_le_bytes(halves[0]), u32::from_le_bytes(halves[1]))
+}
+
+#[test]
+fn handles_grow_the_root_table_and_reuse_freed_slots() {
+    let mut hosted = Hosted::new();
+    let (first_table, first_len) = root_table(&mut hosted);
+    let count = first_len as usize * 3;
+    let mut handles = Vec::new();
+    for number in 0..count {
+        let text = string(&mut hosted, &format!("handle number {number}"));
+        let mut session = hosted.runtime.begin_step().expect("a step");
+        handles.push(Wasm::<Wasmtime>::handle(&mut session, text).expect("a root slot"));
+    }
+    let (table, len) = root_table(&mut hosted);
+    assert!(len as usize >= count && table != first_table, "the table grew");
+    hosted.runtime.collect().expect("a collection");
+    for (number, handle) in handles.iter().enumerate() {
+        let text = {
+            let mut session = hosted.runtime.begin_step().expect("a step");
+            Wasm::<Wasmtime>::value(&mut session, handle).expect("the kept string")
+        };
+        assert_eq!(read_string(&mut hosted, text), Some(format!("handle number {number}")));
+    }
+
+    // Freed slots are taken again before the table grows.
+    handles.truncate(count / 2);
+    for _ in count / 2..count {
+        let mut session = hosted.runtime.begin_step().expect("a step");
+        handles.push(Wasm::<Wasmtime>::handle(&mut session, fixnum(5)).expect("a root slot"));
+    }
+    assert_eq!(root_table(&mut hosted), (table, len));
+}
+
+#[test]
+fn a_reply_that_does_not_fit_grows_the_segment() {
+    let mut hosted = Hosted::new();
+    let instance = hosted.runtime.instance();
+    let window = export(instance, Export::StackWindow, &[]) as u32;
+    let (base, end, sp) = stack_window(instance, window);
+    let start = (sp - base) / 8;
+    // Fill the segment but for one slot: the argument fits, and a reply of two would not.
+    let filler = ((end - sp) / 8 - 1) as usize;
+    let mut stored = Vec::new();
+    for number in 0..filler {
+        stored.extend(fixnum(number as i64).0.to_le_bytes());
+    }
+    instance.write(sp, &stored).expect("the filler is stored");
+    instance.write(window + 8, &(sp + stored.len() as u32).to_le_bytes()).expect("sp is set");
+
+    assert_eq!(hosted.call(6, &[fixnum(11)]).0, HOST_VALUE);
+    let instance = hosted.runtime.instance();
+    let (base, end, top) = stack_window(instance, window);
+    assert!(end - base > (filler as u32 + start + 1) * 8, "the segment grew");
+    for number in 0..filler {
+        let mut word = [0; 8];
+        instance.read(base + (start + number as u32) * 8, &mut word).expect("a slot");
+        assert_eq!(WasmValue(u64::from_le_bytes(word)), fixnum(number as i64), "the growth kept slot {number}");
+    }
+    assert_eq!(top, base + (start + filler as u32) * 8);
+    instance.write(window + 8, &(base + start * 8).to_le_bytes()).expect("sp is set");
 }
 
 /// Finds no module.

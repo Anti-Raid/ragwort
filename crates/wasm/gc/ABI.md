@@ -14,6 +14,10 @@ The module is a standalone, single-threaded WebAssembly GC and runtime core. Com
 | `gc_*` | `Func` | Runtime ABI functions documented in [Section 5](#5-exported-function-reference). |
 
 - **Imports:** The runtime module imports one function, `ragwort.host_object` (4.10). A host must define it even if it keeps no tables or vectors, or the module does not instantiate. Compiled code imports `ragwort.host_call` (4.9).
+- **Wasm baseline:**
+  - Compiled code and hosts may rely on multi-value and tail calls (`return_call`, `return_call_indirect`) in every engine. Tail calls are required: there is no trampoline fallback. On wasmtime 51.0.1, Cranelift and Winch both pass a check of 10M mutual tail calls plus multi-value returns, on arm64 and x86-64.
+  - The runtime module itself uses bulk memory, sign extension and non-trapping float-to-int conversions, beyond the MVP. It uses no reference types, multi-value, tail calls, SIMD or mutable-global imports (checked with `wasm-tools validate`).
+  - An engine without all of these is not supported. Like the rest of this ABI, the baseline is unstable.
 - **Single-threaded per instance:** All state lives in module-local statics/thread-locals (`wasm32-unknown-unknown`). Call `gc_init` before any other operation (except `gc_last_error`, `gc_object_tag`, `gc_kind_of`, `gc_reset`, `gc_work_addr`, `gc_stack_window`, `gc_layout_stamp`, `gc_layout_descriptor`, `gc_layout_descriptor_len`, `gc_intrinsic_index`, `gc_intrinsic_index_len`).
 - **Shared memory addresses:**
   - `gc_heap_base() -> u32`: Byte offset of word `0` of the GC arena in `memory`. Word index `w` lives at `heap_base + w * 8`. Stable for the lifetime of an initialized arena until `gc_init` or `gc_reset`.
@@ -23,6 +27,7 @@ The module is a standalone, single-threaded WebAssembly GC and runtime core. Com
   - `gc_layout_stamp() -> u64`: FNV-1a hash of the descriptor's bytes. A compiled module built from another descriptor must not read objects directly. It does not depend on `gc_init`.
   - `gc_work_addr() -> u32`: Fixed byte address of the shared `u64` work-left counter (little-endian). Compiled code decrements this directly to share the allowance with runtime operations.
   - `gc_stack_window() -> u32`: Fixed byte address of the 16-byte `#[repr(C)]` coroutine stack `Window` (see [Section 4.4](#44-coroutine-segmented-stacks)).
+  - `gc_root_window() -> u32`: Fixed byte address of the 8-byte `RootWindow`, which shows where the host root slots are (see [Section 4.11](#411-host-root-slots)). Stable until `gc_init` or `gc_reset`.
   - `gc_scratch_reserve(len) -> u32`: Byte address of a reusable host/Wasm scratch buffer for passing raw UTF-8 bytes into `gc_string_from_scratch` / `gc_intern_from_scratch`. Pointer may move on subsequent `gc_scratch_reserve` calls that grow the buffer.
 
 ---
@@ -37,7 +42,7 @@ All Ragwort values cross the ABI as raw 64-bit `Value` bit patterns (`u64` / Was
 - Object references have low tag `0b0001`, a 16-bit type tag, and a non-zero word index into the arena.
 - **`ERROR_SENTINEL = 1` (`0x0000_0000_0000_0001`)**: Impossible `Value` bit pattern (object tag with word index `0`). Returned by `-> u64` functions on error.
 
-In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `limit` and `gc_make_external`'s `handle`, which are plain numbers. `src/abi.rs` declares each export once, and a value parameter there has the kind `value`: a collection inside the call (4.2) keeps it alive.
+In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `limit` and the `handle` of `gc_make_external`, `gc_make_host_table` and `gc_make_host_vector`, which are plain numbers. `src/abi.rs` declares each export once, and a value parameter there has the kind `value`: a collection inside the call (4.2) keeps it alive.
 
 ### Return conventions
 
@@ -84,11 +89,10 @@ The GC is a **moving** collector (nursery + old generation). Any collection (`gc
 1. Call `gc_begin_step()` before running compiled Wasm.
 2. While inside a step, raw `Value` bits remain valid because objects only move outside a step (`gc_collect*` and `gc_trim` return `-ERR_INVALID_ARG` if a step is active). With collections inside steps on (4.2), a step can free objects, but it never moves them.
 3. Save any live `Value`s across a step boundary in:
-   - numbered root slots (`gc_set_root` / `gc_get_root`),
-   - the shadow stack (`gc_shadow_push` / `gc_shadow_get` / `gc_shadow_set` / `gc_shadow_pop`), or
+   - host root slots (4.11), or
    - the active coroutine's segmented stack below `Window.sp`.
 4. Call `gc_end_step()`, then optionally `gc_collect()` / `gc_collect_minor()` / `gc_collect_slice(work)` / `gc_trim()`.
-5. Call `gc_begin_step()` again and **re-read** roots, shadow stack slots, and `Window` (because moving GC may have relocated segments and objects).
+5. Call `gc_begin_step()` again and **re-read** roots and `Window` (because moving GC may have relocated segments and objects).
 
 ### 4.2 Collections inside a step (`gc_collect_inside_steps`)
 
@@ -96,13 +100,13 @@ Call `gc_collect_inside_steps(1)` to let a long step free its garbage (`gc_init`
 
 When on, an allocating call checks whether the arena has allocated at least `1/8` of its limit since the last collection and whether the requested size would draw on the collector's reserve. If so, it runs a full collection that **moves nothing** before it allocates, then goes on. It keeps its own value arguments alive. Calls that only read never collect.
 
-The caller promises that, at every allocating call, each value it still needs is in a root slot, on the shadow stack, in the active segment below `Window.sp`, or in an object that one of those reaches. A value held only in a Wasm local or global is freed, and its memory is reused. Compiled code therefore stores the live values of a frame into its slots and writes `Window.sp` before each call that may allocate. Raw bits stay valid after the call, because nothing moved.
+The caller promises that, at every allocating call, each value it still needs is in a root slot, in the active segment below `Window.sp`, or in an object that one of those reaches. A value held only in a Wasm local or global is freed, and its memory is reused. Compiled code therefore stores the live values of a frame into its slots and writes `Window.sp` before each call that may allocate. Raw bits stay valid after the call, because nothing moved.
 
 ### 4.3 Work / fuel metering (`ERR_OUT_OF_WORK`)
 
 `gc_set_work(limit)` sets the shared `u64` work allowance (also readable via `gc_work_left()` and directly in linear memory at `gc_work_addr()`).
 
-- Runtime operations whose cost scales with input size (vector/bytevector allocation & freeze, `gc_table_keys`, `gc_shadow_pop`, `gc_string_from_scratch`, `gc_intern_from_scratch`, `gc_eqv`, `gc_equal`, numeric tower & string/table ops) charge the same counter.
+- Runtime operations whose cost scales with input size (vector/bytevector allocation & freeze, `gc_table_keys`, `gc_grow_roots`, `gc_string_from_scratch`, `gc_intern_from_scratch`, `gc_eqv`, `gc_equal`, numeric tower & string/table ops) charge the same counter.
 - When the counter runs out, the call returns `ERR_OUT_OF_WORK` (leaving the counter at `0`).
 - `gc_set_work(limit)` resets the counter for the next slice; if `gc_set_work` is never called, the arena starts with its default unlimited/initial allowance.
 
@@ -133,6 +137,7 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 - Before calling `gc_stack_grow`, `gc_coroutine_suspend`, `gc_coroutine_finish`, or `gc_end_step`, unwind Wasm frames and write the current top into `Window.sp`.
 - With collections inside steps on, before any call that may allocate, store the frame's live values below `sp` and write `Window.sp` (see 4.2).
 - After `gc_begin_step`, `gc_stack_grow`, `gc_coroutine_resume`, `gc_coroutine_suspend`, or `gc_coroutine_finish`, re-read `Window` because `base`/`end`/`sp`/`frame` may have changed.
+- `gc_intrinsic` (4.8) and `ragwort.host_call` (4.9) take their arguments from the top of the segment and leave their results there. Both may grow the segment, so re-read `Window` after them too. Offsets from `base` stay valid.
 - Main program starts with a 2048-slot segment. New coroutines default to 128 slots (`slots == 0`, minimum 8 slots).
 
 ### 4.5 Host external handles
@@ -140,7 +145,7 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 `gc_make_external(kind_id, handle)` wraps a `(kind_id: u32, handle: u64)` pair in an `ExternalRef` with by-value equality (two externals with the same `kind_id` and `handle` are `equal?` and hash identically as table keys).
 
 - **Do not use `0` as a handle**: `gc_dead_handle()` returns `0` to mean "queue empty".
-- When the GC collects an unreachable external, its `handle` is pushed onto an internal FIFO queue. The host drains it after collections by calling `gc_dead_handle()` until it returns `0`.
+- When the GC collects an unreachable external, its `handle` is pushed onto an internal FIFO queue. The host drains it after collections by calling `gc_dead_handle()` until it returns `0`. The handles of host tables and vectors (4.10) go on the same queue, so the host numbers them apart from these.
 - `gc_reset()` clears the dead-handle queue.
 
 ### 4.6 Layout descriptor
@@ -166,6 +171,7 @@ A compiled module embeds the stamp of the descriptor it was built from and compa
 | 15 | FNV-1a hash of the kind names in number order, each followed by a zero byte. Kind numbers are what `gc_kind_of` returns. |
 | 32-34 | `Objects` (kind `1`: a header has its type in the low 16 bits and its item count from bit `LengthShift`; fields follow the header and items the fields), `IndexMask`, `LengthShift`. A reference's word index is `(value >> 32) & IndexMask`. |
 | 64-69 | Object layouts of pairs, vectors, immutable vectors, boxes, struct instances and struct types: `number \| fields << 16 \| items << 32 \| first << 40 \| second << 48`, where `first` and `second` are the field numbers the key names (a pair's head and tail, a box's value, an instance's type). |
+| 70-71 | Wasm runtime only. `FlatString`: the layout of a flat string, packed as above, whose `first` field packs its counts; its UTF-8 bytes are its items, packed little-endian. `FlatStringCounts`: `chars_bits \| unused_shift << 8`; the character count is the low `chars_bits` bits of the counts field, and the count of unused bytes in the last item is the 3 bits from `unused_shift`. The host reads strings in place by them (4.9). |
 | 96-98 | Kind map, repeated entries: `class << 8 \| kind` for each immediate class, then runs `first << 8 \| kind` of type numbers and of constant ids. A run lasts until the next one starts. |
 | 128-133 | `Barrier` (kind `1`, see 4.7), `PageShift`, `RecordWords`, `MarksOffset`, `CardsOffset`, `CardShift`. |
 | 160 | `Intrinsics`: FNV-1a hash of the index of intrinsics (4.8), so the stamp changes when an operation is added, removed or moved. |
@@ -192,11 +198,11 @@ Otherwise the call is needed: it sets the card bit and, while a major collection
 
 The runtime runs the intrinsics of `ragwort-common-intrinsics` for compiled code. The VM runs the same intrinsics. Each has a number: its position in the `Intrinsic` enum.
 
-**Call.** Compiled code pushes the arguments onto the shadow stack in order and calls `gc_intrinsic(op, count)`. `op` is the intrinsic's number, from the index below. The call pops the `count` arguments whether it succeeds or fails, and the shadow stack keeps them through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
+**Call.** Compiled code stores the arguments in order at `Window.sp` (4.4), raises `sp` past them, and calls `gc_intrinsic(op, count)`, with no call for the stores. If `sp + count * 8 > end`, it calls `gc_stack_grow(count)` first and reads `Window` again. `op` is the intrinsic's number, from the index below. The call lowers `sp` by `count` whether it succeeds or fails, and the segment keeps the arguments through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
 
 **Refusals.** Nothing runs when:
 
-- the shadow stack holds fewer than `count` slots: `ERR_OUT_OF_BOUNDS`, and nothing is popped;
+- fewer than `count` slots are in use below `sp`: `ERR_OUT_OF_BOUNDS`, and `sp` stays;
 - the intrinsic does not exist: fault `malformed`;
 - the arity refuses `count`: fault `arity`.
 
@@ -214,28 +220,30 @@ Compiled code calls a host call through one import, which the host defines (`rag
 
 | Import | Signature | Description |
 | --- | --- | --- |
-| `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | Runs host call `index` on the `count` arguments in shadow stack slots `base..base + count`, which must be the top of the stack. Returns a status. |
+| `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | Runs host call `index` on the `count` arguments in slots `base..base + count` of the running segment, where slot `n` is at `Window.base + n * 8`. They must be the top slots: `base + count` slots are in use below `Window.sp`. Returns a status. |
 
-Host calls are numbered across the host's libraries in order, as the compiler numbers them (`ragwort_common_front::Callable`). On success the call pops its arguments and pushes its reply from `base` up:
+Compiled code stores the arguments and raises `Window.sp` as for an intrinsic (4.8). The host reads them in memory and writes the reply there, with no export call: on success it writes its reply from slot `base` up and sets `Window.sp` past it. A reply takes up to two slots. If `base + 2` slots do not fit the segment, the host calls `gc_stack_grow` before the call runs, while the arguments are below `sp`, since growing may collect. So compiled code reads `Window` again after the call. Host calls are numbered across the host's libraries in order, as the compiler numbers them (`ragwort_common_front::Callable`):
 
-| Status | Name | Shadow stack from `base` |
+| Status | Name | Slots from `base` |
 | --- | --- | --- |
 | `0` | `HOST_VALUE` | The value of the call. |
 | `1` | `HOST_RAISE` | A value to raise at the call. |
 | `2` | `HOST_CALL` | A procedure, then the list of its arguments: a tail call that replaces the host call. |
-| `-1` | `HOST_FAULT` | Unchanged. The host keeps the fault. |
+| `-1` | `HOST_FAULT` | Unchanged, and `sp` too. The host keeps the fault. |
 
-A host call reads its arguments and makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. Nothing collects during the call, so the values it is given stay valid until it returns. A host yield fails with a fault: a coroutine switch unwinds the frames of compiled code (4.4), so it needs code that returns to the resume loop.
+A host call reads immediates from their bits, and flat strings, pairs and vectors in memory by the layout descriptor (4.6); without a layout key it calls the export instead. It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. Nothing collects during the call, so the values it is given stay valid until it returns. A host yield fails with a fault: a coroutine switch unwinds the frames of compiled code (4.4), so it needs code that returns to the resume loop.
 
 ### 4.10 Host objects
 
-A table or vector that the host keeps is an external reference (4.5) of kind `2` (table) or `3` (vector) whose handle is the host's. The runtime holds only the handle: nothing of the host's data is copied into linear memory. The table and vector exports (`gc_table_len`, `gc_table_get`, `gc_table_has`, `gc_table_set`, `gc_table_delete`, `gc_table_keys`, `gc_vector_len`, `gc_vector_ref`, `gc_vector_set`) ask the host on every access through one import:
+A table or vector that the host keeps is an external table or vector of the arena, made by `gc_make_host_table(handle, shape, writable, bytes)` or `gc_make_host_vector(handle, len, writable, bytes)`. `handle` is the host's number for the object, `shape` a shape for position reads or `#f`, `writable` whether programs may change it, `len` the vector's length, which is read once, and `bytes` what the arena counts for it. The runtime takes the handle: it reports it through `gc_dead_handle` when the table or vector is collected, or at once if making it fails, so the host never frees it itself.
+
+The table and vector exports (`gc_table_len`, `gc_table_get`, `gc_table_has`, `gc_table_set`, `gc_table_delete`, `gc_table_keys`, `gc_vector_len`, `gc_vector_ref`, `gc_vector_set`) and the intrinsics work on them as on the VM's external tables. Nothing is copied when the object is made. The runtime caches each value it reads: the host sees a key, position or index once, until a program writes it. A miss is not cached. `has` and `len` ask the host each time. The key listing is cached until the next write. A set stores the written value in the cache, a delete drops it, and a clear drops everything. A nested table or vector is cached like any value, so later reads give the same object. A miss asks the host through one import:
 
 | Import | Signature | Description |
 | --- | --- | --- |
 | `ragwort.host_object` | `(op: i32, handle: i64, exchange: i32) -> i64` | Runs operation `op` of the host object `handle`, with the exchange record at address `exchange`. Returns the answer, or a status code negated. |
 
-The exchange record is 14 little-endian `u64` words. Words `0..4` are the key item, `4..8` the value item and `8..12` the result item. Each item is `[tag, bits, text address, text length]`. Words `12` and `13` are the address and capacity of the buffer that the host writes the result's text to.
+The exchange record is 14 little-endian `u64` words. Words `0..4` are the key item, `4..8` the value item and `8..12` the result item. A key or value item is `[tag, bits, text address, text length]`; its text stays where the runtime keeps it, and the host reads it there. Words `12` and `13` are the address and capacity of the buffer that the host writes the result's text to. A result item is `[tag, bits, extra, text length]`.
 
 | Tag | Kind | Bits |
 | --- | --- | --- |
@@ -247,26 +255,39 @@ The exchange record is 14 little-endian `u64` words. Words `0..4` are the key it
 | `5` | real | `f64` bits |
 | `6` | string | — (text) |
 | `7` | symbol | — (name in text) |
-| `8` | host table | the host's handle of a new table (result only) |
-| `9` | host vector | the host's handle of a new vector (result only) |
+| `8` | host table | the host's handle of a new table. `extra` is `bytes << 1 \| writable`. Result only. |
+| `9` | host vector | as for a table, with the length in word 3. Result only. |
 
 | `op` | Name | Items read | Answer |
 | --- | --- | --- | --- |
 | `0` | `TABLE_LEN` | — | Number of entries. |
 | `1` | `TABLE_HAS` | key | `1` or `0`. |
 | `2` | `TABLE_GET` | key | `1` with the result item, or `0` if absent. |
-| `3` | `TABLE_SET` | key, value | `0`. `-ERR_IMMUTABLE` for a read-only table, `-ERR_INVALID_ARG` if the host refuses. |
+| `3` | `TABLE_SET` | key, value | `0`, or `1` if the host refuses the value. `-ERR_IMMUTABLE` for a read-only table. |
 | `4` | `TABLE_DELETE` | key | `1` if removed, `0` if absent. `-ERR_IMMUTABLE` for a read-only table. |
-| `5` | `TABLE_KEYS` | — | The number of keys. The host keeps them for `TABLE_KEY`. |
-| `6` | `TABLE_KEY` | key (bits: index) | `1` with key `index` of the last `TABLE_KEYS` as the result item. |
-| `7` | `VECTOR_LEN` | — | Length. |
+| `5` | `TABLE_KEYS` | — | The number of keys. The result's text lists them, each as `tag`, `bits` and text length as words, then its text padded to a word. |
+| `6` | `TABLE_GET_AT` | key (bits: position) | As `TABLE_GET` for position `position` of the table's shape, or `2` if the host reads by key only. |
+| `7` | `TABLE_CLEAR` | — | `0`. `-ERR_IMMUTABLE` for a read-only table. |
 | `8` | `VECTOR_GET` | key (bits: index) | `1` with the result item. `-ERR_OUT_OF_BOUNDS` past the end. |
-| `9` | `VECTOR_SET` | key (bits: index), value | `0`. `-ERR_IMMUTABLE` for a read-only vector. |
+| `9` | `VECTOR_SET` | key (bits: index), value | `0`, or `1` if the host refuses the value. `-ERR_IMMUTABLE` for a read-only vector. |
 | `10` | `TAKE_TEXT` | — | Writes the text of the last result to the buffer, which the runtime grew to its length. |
 
-The result buffer holds 256 bytes. When the result's text is longer, the host keeps it, and the runtime grows the buffer and asks again with `TAKE_TEXT`. An unknown handle, or one of the other kind, answers `-ERR_TYPE`. A key or value that is not void, none, a boolean, a char, an integer, a real, a string or a symbol never reaches the host: a read answers absent and a write `ERR_INVALID_ARG`.
+The result buffer holds 256 bytes. When the result's text is longer, the host keeps it, and the runtime grows the buffer and asks again with `TAKE_TEXT`. An unknown handle answers `-ERR_TYPE`. A key or value that is not void, none, a boolean, a char, an integer, a real, a string or a symbol never reaches the host: a read answers absent and a write fails with `ERR_TYPE`, as does a value the host refuses.
 
-Each access runs in three parts: a mutation reads the arguments and spends a unit of work plus the length of their text; the import runs outside any mutation; a last mutation makes the answer, spending the length of its text. A collection can run the last part again, but never repeats a question to the host. A nested table or vector in a result becomes a new reference to its handle on every read. The host must answer without calling back into the runtime.
+The import runs inside the export's mutation. The export asks for room (4.2) before the access and never after it, so a collection never repeats a question to the host. Making a result spends the length of its text in work, and the arena counts the cache. A failed question fails the export with its status. The host must answer without calling back into the runtime.
+
+### 4.11 Host root slots
+
+The host keeps values across steps in root slots: a table of `u64` values outside the arena that the host reads and writes in memory, with no export call. `gc_root_window()` gives the address of a `RootWindow`:
+
+| Byte offset | Field | Wasm type | Meaning |
+| --- | --- | --- | --- |
+| `+0` | `base` | `u32` | Byte address of slot `0`. Slot `n` is the little-endian `u64` at `base + n * 8`. |
+| `+4` | `len` | `u32` | Number of slots. |
+
+`gc_init(limit, roots)` starts with `roots` slots. `gc_grow_roots(len)` grows them to at least `len`, and at least twice as many as before; the new slots hold `()`. It moves the slots, so read `base` and `len` again after it. The window's own address stays until `gc_init` or `gc_reset`. The slots cost 8 bytes each of the arena's budget, so growing fails cleanly with `-ERR_OUT_OF_MEMORY`. It spends one unit of work per old slot.
+
+A store into a slot needs no write barrier: every collection scans every slot, minor collections and the atomic phase of a major one alike, and an evacuation fixes them to where their values moved. So a value stored in a slot, at any time between export calls, lives until it is overwritten, and a slot read after a collection holds the value's new bits. `gc_get_root` and `gc_set_root` do the same reads and writes as exports.
 
 ---
 
@@ -276,7 +297,7 @@ Each access runs in three parts: a mutation reads the arguments and spends a uni
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| `gc_init` | `(limit_bytes: u32, roots: u32) -> i32` | Initializes (or re-initializes, dropping the old arena first) the arena with `limit_bytes` memory budget and `roots` user root slots (plus 3 internal roots for shadow stack & coroutines). Disables collection requests. Returns `OK`, `-ERR_INVALID_ARG`, or `-ERR_OUT_OF_MEMORY`. |
+| `gc_init` | `(limit_bytes: u32, roots: u32) -> i32` | Initializes (or re-initializes, dropping the old arena first) the arena with `limit_bytes` memory budget and `roots` host root slots, which grow (4.11). Disables collection requests. Returns `OK`, `-ERR_INVALID_ARG`, or `-ERR_OUT_OF_MEMORY`. |
 | `gc_heap_base` | `() -> u32` | Returns byte address of arena word `0` in `memory` (`0` if uninitialized). |
 | `gc_records_base` | `() -> u32` | Returns the byte address of the page records in `memory` (`0` if uninitialized). |
 | `gc_marking_addr` | `() -> u32` | Returns the byte address of the marking flag (`0` if uninitialized). |
@@ -305,17 +326,16 @@ Each access runs in three parts: a mutation reads the arguments and spends a uni
 | `gc_work_addr` | `() -> u32` | Fixed byte address of the `u64` work-left counter in linear memory. |
 | `gc_work_left` | `() -> u64` | Reads remaining work units (`0` if uninitialized). |
 
-### 5.3 Roots & Shadow Stack
+### 5.3 Roots
+
+See Section 4.11. The vector shadow stack is gone: values live in root slots or on the running segment (4.4).
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| `gc_get_root` | `(index: u32) -> u64` | Reads user root slot `index` (`0..roots`). Returns `ERROR_SENTINEL` with `ERR_OUT_OF_BOUNDS` if out of range. |
-| `gc_set_root` | `(index: u32, bits: u64) -> i32` | Writes `bits` to user root slot `index`. |
-| `gc_shadow_push` | `(bits: u64) -> i32` | Pushes `bits` onto the GC-traced shadow stack (grows backing vector as needed; may return `-ERR_OUT_OF_MEMORY`). |
-| `gc_shadow_pop` | `(count: u32) -> i32` | Pops and clears `count` slots from the shadow stack. Spends `count` work units. |
-| `gc_shadow_get` | `(index: u32) -> u64` | Reads shadow stack slot `index` (`0..depth`). |
-| `gc_shadow_set` | `(index: u32, bits: u64) -> i32` | Overwrites shadow stack slot `index`. |
-| `gc_shadow_depth` | `() -> u32` | Current number of pushed shadow stack slots (`0` if uninitialized). |
+| `gc_get_root` | `(index: u32) -> u64` | Reads host root slot `index` (`0..len`). Returns `ERROR_SENTINEL` with `ERR_OUT_OF_BOUNDS` if out of range. |
+| `gc_set_root` | `(index: u32, bits: u64) -> i32` | Writes `bits` to host root slot `index`. |
+| `gc_root_window` | `() -> u32` | Fixed byte address of the `RootWindow` (`0` if uninitialized). |
+| `gc_grow_roots` | `(len: u32) -> i32` | Grows the root slots to at least `len` and at least twice as many, and updates the `RootWindow`. Returns `OK`, `-ERR_OUT_OF_MEMORY` or `-ERR_OUT_OF_WORK`. |
 
 ### 5.4 Scratch Buffer
 
@@ -521,6 +541,8 @@ Backed by `ragwort_common_core::objects::Condition`.
 | `gc_external_kind` | `(ext: u64) -> i32` | Returns `kind_id` as `i32` (or negative error). |
 | `gc_external_handle` | `(ext: u64) -> u64` | Returns the `u64` handle (or `ERROR_SENTINEL`). |
 | `gc_dead_handle` | `() -> u64` | Pops and returns the oldest finalized `handle` collected by GC, or `0` if the queue is empty. |
+| `gc_make_host_table` | `(handle: u64, shape: u64, writable: u32, bytes: u32) -> u64` | Makes an external table of the host's table `handle` (4.10), with `shape` or `#f`. Takes the handle. |
+| `gc_make_host_vector` | `(handle: u64, len: u32, writable: u32, bytes: u32) -> u64` | Makes an external vector of `len` items of the host's vector `handle` (4.10). Takes the handle. |
 
 ### 5.18 Weak References & Ephemeron Tables
 
@@ -561,7 +583,7 @@ See Section 4.8.
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| `gc_intrinsic` | `(op: u32, count: u32) -> u64` | Runs intrinsic number `op` on the top `count` shadow-stack slots, deepest first, and pops them. |
+| `gc_intrinsic` | `(op: u32, count: u32) -> u64` | Runs intrinsic number `op` on the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them. |
 | `gc_last_fault` | `() -> i32` | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. |
 | `gc_intrinsic_index` | `() -> u32` | Returns the byte address of the index of intrinsics. Works even if uninitialized. |
 | `gc_intrinsic_index_len` | `() -> u32` | Returns the length in bytes of the index of intrinsics. |

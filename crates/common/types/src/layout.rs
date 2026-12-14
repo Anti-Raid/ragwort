@@ -95,6 +95,16 @@ impl ObjectLayout {
     }
 }
 
+/// A flat string: its UTF-8 bytes packed little-endian, 8 to an item, after one field that packs its character count and the
+/// count of unused bytes in its last item.
+pub const FLAT_STRING: ObjectLayout = ObjectLayout::of::<crate::string::Flat>();
+/// The field of a flat string that packs its counts.
+pub const FLAT_STRING_CHARS: usize = crate::string::Flat::CHARS.index();
+/// Bits of the character count, at the bottom of the counts field.
+pub const FLAT_CHARS_BITS: u32 = crate::string::COUNT.count_ones();
+/// Bit shift of the 3-bit count of unused bytes in the last item.
+pub const FLAT_UNUSED_SHIFT: u32 = crate::string::UNUSED_SHIFT;
+
 pub const PAIR: ObjectLayout = ObjectLayout::of::<objects::Pair>();
 pub const PAIR_HEAD: usize = objects::Pair::HEAD.index();
 pub const PAIR_TAIL: usize = objects::Pair::TAIL.index();

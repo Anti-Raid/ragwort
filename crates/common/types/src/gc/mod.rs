@@ -1793,6 +1793,10 @@ struct Meta {
     /// Direct-mapped cache for dynamic `TypeId -> u16` lookups (indexed via [`cache_slot`]).
     cache: [Cell<Option<(TypeId, u16)>>; 64],
     roots: Box<[Cell<u64>]>,
+    /// Root slots that a host outside the arena reads and writes in place, such as the wasm host through the runtime's
+    /// memory. Each collection scans them all and fixes them when objects move, as for `roots`, so a write needs no barrier.
+    /// [`Mutation::grow_host_roots`] replaces the table, which moves it.
+    host_roots: RefCell<Box<[Cell<u64>]>>,
     stacks: RefCell<Vec<Rc<StackRecord>>>,
     /// The segments that stacks have left since the collector ran last, for [`Heap::settle_stacks`].
     lingering: RefCell<Vec<u32>>,
@@ -2125,6 +2129,7 @@ impl Arena {
             cache: [const { Cell::new(None) }; 64],
             // Three more roots, after the program's roots, hold the arena's printer, its builtin struct types and its intern table.
             roots: vec![Cell::new(Value::NULL.word); roots + RESERVED_ROOTS].into_boxed_slice(),
+            host_roots: RefCell::new(Box::new([])),
             stacks: RefCell::new(Vec::new()),
             lingering: RefCell::new(Vec::new()),
             handles: RefCell::new(Vec::new()),
@@ -2537,6 +2542,13 @@ impl Arena {
         self.meta.marking.as_ptr() as usize
     }
 
+    /// Returns the address and the number of the host root slots (see [`Mutation::grow_host_roots`]). Slot `index` is the
+    /// `u64` at `address + index * 8`. They stay where they are until the table grows.
+    pub fn host_roots(&self) -> (usize, usize) {
+        let table = self.meta.host_roots.borrow();
+        (table.as_ptr() as usize, table.len())
+    }
+
     /// Returns the address of the `u64` that holds the work left of the allowance. Compiled code counts its own work down
     /// there, so it and [`Mutation::spend_work`] share one allowance. The address stays the same for the arena's life.
     pub fn work_addr(&self) -> usize {
@@ -2780,6 +2792,44 @@ impl<'gc> Mutation<'gc> {
         self.heap.m.step_collections.get()
     }
 
+    /// Returns host root slot `index`, or `None` past the last slot.
+    pub fn host_root(&self, index: usize) -> Option<Value<'gc>> {
+        Some(Value::from_bits(self.heap.m.host_roots.borrow().get(index)?.get()))
+    }
+
+    /// Writes host root slot `index`. Returns `false` past the last slot.
+    pub fn set_host_root(&self, index: usize, value: Value<'gc>) -> bool {
+        let table = self.heap.m.host_roots.borrow();
+        let Some(slot) = table.get(index) else { return false };
+        slot.set(value.word);
+        true
+    }
+
+    /// Grows the host root slots to at least `len`, each new one `()`. The table moves to a new place, and the budget pays
+    /// for the new table. See [`Arena::host_roots`].
+    pub fn grow_host_roots(&self, len: usize) -> Result<(), OutOfMemory> {
+        let meta = self.heap.m;
+        let old = meta.host_roots.borrow().len();
+        if len <= old {
+            return Ok(());
+        }
+        let bytes = len.checked_mul(8).ok_or(OutOfMemory)?;
+        meta.budget.charge(bytes)?;
+        let mut grown = Vec::new();
+        if grown.try_reserve_exact(len).is_err() {
+            meta.budget.refund(bytes);
+            return Err(OutOfMemory);
+        }
+        let mut table = meta.host_roots.borrow_mut();
+        for slot in table.iter() {
+            grown.push(Cell::new(slot.get()));
+        }
+        grown.resize_with(len, null_root);
+        *table = grown.into_boxed_slice();
+        meta.budget.refund(old * 8);
+        Ok(())
+    }
+
     /// Returns the arena's default printer value set by [`Mutation::set_printer`], or `()` if unset.
     pub fn printer(&self) -> Value<'gc> {
         let roots = &self.heap.m.roots;
@@ -2998,6 +3048,11 @@ impl<'gc> Mutation<'gc> {
     pub fn fits_before_reserve(&self, bytes: usize) -> bool {
         self.heap.m.budget.fits_before_reserve(bytes)
     }
+}
+
+/// Returns a root slot that holds `()`.
+fn null_root() -> Cell<u64> {
+    Cell::new(Value::NULL.word)
 }
 
 /// The roots after the program's roots: the arena's printer, its builtin struct types, the value of
@@ -3886,6 +3941,9 @@ impl<'a> Heap<'a> {
         for root in &self.m.roots {
             self.visit(root, work);
         }
+        for root in self.m.host_roots.borrow().iter() {
+            self.visit(root, work);
+        }
         let mut stacks = self.m.stacks.borrow_mut();
         for stack in stacks.iter() {
             stack.trace(self, work, Rc::strong_count(stack) == 1);
@@ -4245,6 +4303,9 @@ impl<'a> Heap<'a> {
             }
         }
         for root in &self.m.roots {
+            self.fix_value(root);
+        }
+        for root in self.m.host_roots.borrow().iter() {
             self.fix_value(root);
         }
         for stack in self.m.stacks.borrow().iter() {

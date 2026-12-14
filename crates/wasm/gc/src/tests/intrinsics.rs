@@ -28,11 +28,11 @@ fn find(name: &str) -> u32 {
     u32::from(Intrinsic::find(name).expect("operation").to_u16())
 }
 
-/// Calls the intrinsic `name` on `args` through the shadow stack.
+/// Calls the intrinsic `name` on `args` through the running segment.
 fn call(name: &str, args: &[u64]) -> u64 {
     let number = find(name);
     for arg in args {
-        assert!(gc_shadow_push(*arg) >= 0);
+        assert!(crate::coroutines::push(*arg) >= 0);
     }
     gc_intrinsic(number, args.len() as u32)
 }
@@ -153,7 +153,7 @@ fn foldable_operations_give_what_the_vm_gives() {
                 let got = call(op.name, &args);
                 let fault = last_fault();
                 let expected = run_vm(intrinsic, &args);
-                assert_eq!(gc_shadow_depth(), 0);
+                assert_eq!(crate::coroutines::depth(), 0);
                 match expected {
                     Ok(bits) => {
                         assert_ne!(got, ERROR_SENTINEL, "{} {args:x?} failed with {fault:?}", op.name);
@@ -183,19 +183,19 @@ fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
     assert_eq!(gc_last_error(), ERR_OUT_OF_BOUNDS as u32);
     assert_eq!(last_fault(), None);
     // No such operation.
-    assert!(gc_shadow_push(fix(1)) >= 0);
+    assert!(crate::coroutines::push(fix(1)) >= 0);
     assert_eq!(gc_intrinsic(Intrinsic::COUNT as u32, 1), ERROR_SENTINEL);
     assert_eq!(gc_last_error(), ERR_INVALID_ARG as u32);
     assert_eq!(last_fault(), Some("malformed"));
-    assert_eq!(gc_shadow_depth(), 0);
-    assert!(gc_shadow_push(fix(1)) >= 0);
+    assert_eq!(crate::coroutines::depth(), 0);
+    assert!(crate::coroutines::push(fix(1)) >= 0);
     assert_eq!(gc_intrinsic(u32::from(u16::MAX) + 1, 1), ERROR_SENTINEL);
     assert_eq!(last_fault(), Some("malformed"));
-    assert_eq!(gc_shadow_depth(), 0);
+    assert_eq!(crate::coroutines::depth(), 0);
     // A count that the arity refuses, including an odd count for `table`.
     assert_eq!(call("car", &[fix(1), fix(2)]), ERROR_SENTINEL);
     assert_eq!(last_fault(), Some(kind_name(Fault::Arity)));
-    assert_eq!(gc_shadow_depth(), 0);
+    assert_eq!(crate::coroutines::depth(), 0);
     assert_eq!(call("table", &[fix(1), fix(2), fix(3)]), ERROR_SENTINEL);
     assert_eq!(last_fault(), Some(kind_name(Fault::Arity)));
     let table = call("table", &[fix(1), fix(2)]);
@@ -204,7 +204,7 @@ fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
     assert_eq!(call("car", &[fix(1)]), ERROR_SENTINEL);
     assert_eq!(gc_last_error(), ERR_TYPE as u32);
     assert_eq!(last_fault(), Some(kind_name(Fault::WrongType)));
-    assert_eq!(gc_shadow_depth(), 0);
+    assert_eq!(crate::coroutines::depth(), 0);
     let pair = call("cons", &[fix(1), fix(2)]);
     assert_eq!(call("car", &[pair]), fix(1));
     assert_eq!(last_fault(), None);
@@ -230,13 +230,13 @@ fn operations_spend_the_shared_allowance() {
     assert_eq!(call("string-upcase", &[text]), ERROR_SENTINEL);
     assert_eq!(gc_last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(gc_work_left(), 0);
-    assert_eq!(gc_shadow_depth(), 0);
+    assert_eq!(crate::coroutines::depth(), 0);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
-fn collections_between_calls_keep_the_shadow_stack() {
+fn collections_between_calls_keep_the_stack() {
     assert_eq!(gc_init(1 << 20, 1), OK);
     assert_eq!(gc_collect_inside_steps(1), OK);
     assert_eq!(gc_begin_step(), OK);
@@ -246,7 +246,7 @@ fn collections_between_calls_keep_the_shadow_stack() {
     for item in 0..200 {
         list = call("cons", &[fix(item), list]);
         assert_ne!(list, ERROR_SENTINEL);
-        assert_eq!(gc_shadow_depth(), 0);
+        assert_eq!(crate::coroutines::depth(), 0);
         // Between calls the list lives only in a root.
         assert_eq!(gc_set_root(0, list), OK);
     }
@@ -326,7 +326,7 @@ fn changing_operations_do_what_the_vm_does() {
                 compared += 1;
             }
         }
-        assert_eq!(gc_shadow_depth(), 0);
+        assert_eq!(crate::coroutines::depth(), 0);
         assert_eq!(gc_end_step(), OK, "{}", op.name);
     }
     assert!(mismatches.is_empty(), "{} of {compared} differ:\n{}", mismatches.len(), mismatches.join("\n"));

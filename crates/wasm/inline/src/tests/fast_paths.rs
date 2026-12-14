@@ -167,7 +167,7 @@ fn probe_module(layout: &RuntimeLayout) -> Vec<u8> {
     imports.import("gc", "memory", MemoryType { minimum: 0, maximum: None, memory64: false, shared: false, page_size_log2: None });
     let functions = Import::declare(&mut types, &mut imports, "gc", 0, 0);
     let mut globals = GlobalSection::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         globals.global(GlobalType { val_type: ValType::I32, mutable: true, shared: false }, &ConstExpr::i32_const(0));
     }
     let mut declared = FunctionSection::new();
@@ -179,7 +179,7 @@ fn probe_module(layout: &RuntimeLayout) -> Vec<u8> {
 
     types.ty().function([], [ValType::I32]);
     declared.function(first_type);
-    let paths = FastPaths { layout, memory: 0, heap_base: 0, records_base: 1, marking: 2, scratch: 0, imports: functions };
+    let paths = FastPaths { layout, memory: 0, heap_base: 0, records_base: 1, marking: 2, window: 3, scratch: 0, imports: functions };
     let mut init = Function::new([]);
     paths.load_bases(&mut init.instructions());
     paths.stamp_matches(&mut init.instructions());
@@ -616,7 +616,7 @@ fn kind_module(sets: &[Kinds], layout: &RuntimeLayout) -> Vec<u8> {
     let mut code = CodeSection::new();
     let mut exports = ExportSection::new();
     exports.export("memory", ExportKind::Memory, 0);
-    let paths = FastPaths { layout, memory: 0, heap_base: 0, records_base: 0, marking: 0, scratch: 0, imports: [0; Import::COUNT] };
+    let paths = FastPaths { layout, memory: 0, heap_base: 0, records_base: 0, marking: 0, window: 0, scratch: 0, imports: [0; Import::COUNT] };
     for position in 0..=sets.len() {
         // Locals: 0 = sample count, 1 = sample number, 2 = sample word.
         let mut function = Function::new([(1, ValType::I32), (1, ValType::I64)]);
@@ -993,8 +993,14 @@ fn the_runtime_publishes_one_index_of_intrinsics_in_its_section_and_its_memory()
 }
 
 impl Linked {
-    fn shadow_depth(&mut self) -> i32 {
-        self.runtime_call::<(), i32>("gc_shadow_depth", ())
+    /// Returns the slots in use below `sp` of the running segment, from the stack window.
+    fn stack_depth(&mut self) -> i32 {
+        let window = self.runtime_call::<(), i32>("gc_stack_window", ()) as usize;
+        let mut fields = [0; 12];
+        self.memory.read(&self.store, window, &mut fields).expect("the window");
+        let base = u32::from_le_bytes([fields[0], fields[1], fields[2], fields[3]]);
+        let sp = u32::from_le_bytes([fields[8], fields[9], fields[10], fields[11]]);
+        ((sp - base) / 8) as i32
     }
 
     fn string(&mut self, text: &str) -> u64 {
@@ -1011,7 +1017,7 @@ fn intrinsic_calls_return_what_the_intrinsics_return() {
     assert_eq!(linked.probe_call::<i64, i64>("call_car", pair as i64) as u64, fixnum(1));
     assert_eq!(linked.probe_call::<i64, i64>("call_car", fixnum(1) as i64) as u64, ERROR_SENTINEL);
     assert_ne!(linked.last_error(), 0);
-    assert_eq!(linked.shadow_depth(), 0);
+    assert_eq!(linked.stack_depth(), 0);
 
     let list = linked.list(&[fixnum(1), fixnum(2), fixnum(3)]);
     let tail = linked.probe_call::<(i64, i64), i64>("call_list_tail", (list as i64, fixnum(1) as i64)) as u64;
@@ -1039,7 +1045,7 @@ fn intrinsic_calls_return_what_the_intrinsics_return() {
     assert_eq!(linked.runtime_call::<(i64, i64), i32>("gc_equal", (joined as i64, expected as i64)), 1);
     let reversed = linked.string("cdab");
     assert_eq!(linked.runtime_call::<(i64, i64), i32>("gc_equal", (joined as i64, reversed as i64)), 0);
-    assert_eq!(linked.shadow_depth(), 0);
+    assert_eq!(linked.stack_depth(), 0);
 }
 
 #[test]

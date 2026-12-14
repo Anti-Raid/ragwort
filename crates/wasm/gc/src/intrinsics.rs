@@ -2,8 +2,8 @@
 
 use std::cell::Cell;
 
-use ragwort_common_types::gc::{Mutation, ScratchVec, Value};
-use ragwort_common_types::vector::AnyVector;
+use ragwort_common_types::gc::raw::Raw;
+use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::{Fault, Fuel};
 use ragwort_common_intrinsics::{Intrinsic, ValueFns};
@@ -42,20 +42,26 @@ impl Failed {
     }
 }
 
-/// Runs intrinsic number `op` on the top `count` slots of the shadow stack, deepest first, and pops them. Returns the result, or [`ERROR_SENTINEL`] with the error in `gc_last_error`.
+/// Runs intrinsic number `op` on the top `count` slots below `sp` of the running segment, deepest first, and pops them by
+/// lowering `sp`. Compiled code stores the arguments there and raises `sp` itself, with no call. Returns the result, or
+/// [`ERROR_SENTINEL`] with the error in `gc_last_error`.
 ///
-/// Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, when the shadow stack holds fewer than `count` slots. Every other
-/// failure pops the arguments too.
+/// Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, when fewer than `count` slots are in use. Every other failure pops the
+/// arguments too.
 pub fn intrinsic(op: u32, count: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let count = count as usize;
-        if count > rt.shadow_depth {
+        let in_use = rt.stacks.used().unwrap_or(0);
+        if count > in_use {
             Failed::Status(ERR_OUT_OF_BOUNDS).report();
             return ERROR_SENTINEL;
         }
-        let result = rt.run_intrinsic(op, count);
-        // The arguments go even when the allowance is spent: popping them is cleanup, which the call's pushes paid for.
-        rt.clear_shadow(count);
+        let mut result = rt.run_intrinsic(op, count);
+        if let Some(status) = crate::hosted::failure() {
+            result = Err(Failed::Status(status));
+        }
+        // The arguments go even when the allowance is spent: popping them is cleanup.
+        rt.stacks.pop(count);
         match result {
             Ok(bits) => {
                 LAST_FAULT.set(-1);
@@ -76,20 +82,22 @@ pub fn last_fault() -> i32 {
 }
 
 impl Runtime {
-    /// Runs one intrinsic on the top `count` slots of the shadow stack. See [`intrinsic`].
+    /// Runs one intrinsic on the top `count` slots below `sp`. See [`intrinsic`].
     fn run_intrinsic(&mut self, op: u32, count: usize) -> Result<u64, Failed> {
         let fns = Runtime::value_fns(op, count).map_err(Failed::Fault)?;
         // An operation in the runtime runs in a step that it does not hold, so it never asks for a collection itself. The
-        // call asks first, as for a small allocation. The arguments are on the shadow stack, which the collection keeps.
+        // call asks first, as for a small allocation. The arguments are below `sp`, which the collection keeps.
         let asked = self.arena.mutate(|mc| room(mc, SMALL));
         if asked == Err(ERR_NEEDS_COLLECTION) {
             self.collect_for_call().map_err(Failed::Status)?;
         }
-        let shadow = self.roots;
-        let depth = self.shadow_depth;
-        let (result, allocated) = self.arena.mutate(|mc| {
+        let Runtime { arena, stacks, .. } = self;
+        let (result, allocated) = arena.mutate(|mc| {
             let before = mc.used();
-            let result = Runtime::call_value(mc, fns, shadow, depth - count, depth);
+            let result = match stacks.arguments(mc, count) {
+                Ok((segment, first)) => Runtime::call_value(mc, fns, segment, first, count),
+                Err(_) => Err(Fault::Malformed),
+            };
             (result, mc.used().saturating_sub(before))
         });
         // The operation did not ask before it allocated, so the next call asks for what it took.
@@ -107,24 +115,21 @@ impl Runtime {
         Ok(def.run)
     }
 
-    /// Calls `fns` on slots `first..end` of the shadow stack in root slot `shadow`.
-    fn call_value<'gc>(mc: &Mutation<'gc>, fns: ValueFns, shadow: usize, first: usize, end: usize) -> Result<u64, Fault> {
-        let Some(AnyVector::Mutable(stack)) = AnyVector::of(mc.root(shadow)) else {
-            return Err(Fault::Malformed);
-        };
-        let items = stack.items(mc);
-        let count = end - first;
+    /// Calls `fns` on the `count` slots of `segment` from `first` up.
+    fn call_value<'gc>(mc: &Mutation<'gc>, fns: ValueFns, segment: Gc<'gc, Segment>, first: usize, count: usize) -> Result<u64, Fault> {
+        let words = segment.item_slots::<slot::u64>(mc).words();
+        let slots = words.get(first..first + count).ok_or(Fault::Malformed)?;
         if count <= ON_STACK {
             let mut args = [Value::NULL; ON_STACK];
-            for (index, slot) in args.iter_mut().take(count).enumerate() {
-                *slot = items.get(first + index);
+            for (arg, word) in args.iter_mut().zip(slots) {
+                *arg = Value::from_bits(word.get());
             }
             return Runtime::metered(mc, fns, &args[..count]);
         }
         let mut args = ScratchVec::new(mc);
         args.reserve(count).map_err(|_| Fault::OutOfMemory)?;
-        for index in first..end {
-            args.push(items.get(index)).map_err(|_| Fault::OutOfMemory)?;
+        for word in slots {
+            args.push(Value::from_bits(word.get())).map_err(|_| Fault::OutOfMemory)?;
         }
         Runtime::metered(mc, fns, &args)
     }

@@ -11,14 +11,15 @@
 
 mod backend;
 mod cx;
+mod direct;
 mod dispatch;
 mod engine;
 mod hosted;
 mod state;
 
-pub use backend::{ROOT_SLOTS, Wasm, WasmRuntime, WasmSession};
+pub use backend::{Wasm, WasmRuntime, WasmSession};
 pub use cx::{WasmCx, WasmShape, WasmStr, WasmSymbol, WasmTable, WasmValue, WasmVector};
 pub use dispatch::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HostDispatch, WasmHostLib};
-pub use hosted::host_object;
+pub use hosted::{HostObjects, host_object};
 pub use engine::{Access, Engine, EngineError, Export, Trap, Ty};
-pub use state::{HOST_EXTERNAL_KIND, HOST_TABLE_KIND, HOST_VECTOR_KIND, HostState, WasmHandle};
+pub use state::{HOST_EXTERNAL_KIND, HostState, WasmHandle};

@@ -60,7 +60,7 @@ pub(crate) fn host_object(_op: u32, _handle: u64, _exchange: u32) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle, steps, roots, shadow stack, scratch, write barrier, tags
+// Lifecycle, steps, roots, scratch, write barrier, tags
 // ---------------------------------------------------------------------------
 
 exports! {
@@ -91,11 +91,8 @@ exports! {
     fn gc_trim() -> i32 = crate::trim;
     fn gc_get_root(index: u32) -> u64 = crate::get_root;
     fn gc_set_root(index: u32, bits: value) -> i32 = crate::set_root;
-    fn gc_shadow_push(bits: value) -> i32 = crate::shadow_push;
-    fn gc_shadow_pop(count: u32) -> i32 = crate::shadow_pop;
-    fn gc_shadow_get(index: u32) -> u64 = crate::shadow_get;
-    fn gc_shadow_set(index: u32, bits: value) -> i32 = crate::shadow_set;
-    fn gc_shadow_depth() -> u32 = crate::shadow_depth;
+    fn gc_root_window() -> u32 = crate::root_window;
+    fn gc_grow_roots(len: u32) -> i32 = crate::grow_roots;
     fn gc_scratch_reserve(len: u32) -> u32 = crate::scratch_reserve;
     fn gc_string_from_scratch(len: u32) -> u64 = crate::string_from_scratch;
     fn gc_string_to_scratch(s: value) -> i32 = crate::string_to_scratch;
@@ -242,6 +239,8 @@ exports! {
     fn gc_external_kind(ext: value) -> i32 = crate::control::external_kind;
     fn gc_external_handle(ext: value) -> u64 = crate::control::external_handle;
     fn gc_dead_handle() -> u64 = crate::control::dead_handle;
+    fn gc_make_host_table(handle: u64, shape: value, writable: u32, bytes: u32) -> u64 = crate::hosted::make_host_table;
+    fn gc_make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32) -> u64 = crate::hosted::make_host_vector;
     fn gc_tag_weak() -> i32 = crate::weak::tag_weak;
     fn gc_tag_ephemeron_table() -> i32 = crate::weak::tag_ephemeron_table;
     fn gc_make_weak(target: value) -> u64 = crate::weak::make_weak;

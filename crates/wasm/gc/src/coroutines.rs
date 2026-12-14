@@ -133,13 +133,27 @@ impl Stacks {
     }
 
     /// Returns the slots below `sp`. Fails with [`ERR_OUT_OF_BOUNDS`] if `sp` is outside the segment or between two slots.
-    fn used(&self) -> Result<usize, i32> {
+    pub(crate) fn used(&self) -> Result<usize, i32> {
         let window = &*self.window;
         let used = window.sp.get().checked_sub(window.base.get()).ok_or(ERR_OUT_OF_BOUNDS)?;
         if !used.is_multiple_of(SLOT) || window.sp.get() > window.end.get() {
             return Err(ERR_OUT_OF_BOUNDS);
         }
         Ok(used / SLOT)
+    }
+
+    /// Returns the running segment and the first of its top `count` slots below `sp`, which hold the arguments of a call.
+    /// Fails with [`ERR_OUT_OF_BOUNDS`] if fewer slots are in use.
+    pub(crate) fn arguments<'gc>(&self, mc: &Mutation<'gc>, count: usize) -> Result<(Gc<'gc, Segment>, usize), i32> {
+        let first = self.used()?.checked_sub(count).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
+        Ok((segment, first))
+    }
+
+    /// Lowers `sp` by `count` slots, which the caller checked are in use. The collector voids the slots above `sp`.
+    pub(crate) fn pop(&self, count: usize) {
+        let window = &*self.window;
+        window.sp.set(window.sp.get() - count * SLOT);
     }
 
     /// Points the window at `segment`, whose live frames end at slot `top`.
@@ -262,6 +276,60 @@ impl Runtime {
             }
         }
     }
+}
+
+/// Pushes `bits` at `sp` of the running segment, as compiled code does, growing it when full. Returns the slot, or a negative
+/// status. Tests use it in place of compiled code.
+#[cfg(test)]
+pub(crate) fn push(bits: u64) -> i32 {
+    let full = with_arena_mut(true, |rt| rt.stacks.window.sp.get() + SLOT > rt.stacks.window.end.get());
+    if full {
+        // Growing may collect. The value is in no slot yet, so the call keeps it as an export keeps its arguments.
+        crate::start_call();
+        crate::hold_argument(bits);
+        let grown = grow(1);
+        if grown < 0 {
+            return grown;
+        }
+    }
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let Ok(top) = stacks.used() else { return -ERR_OUT_OF_BOUNDS };
+        let stored = arena.mutate(|mc| {
+            let (segment, _) = stacks.arguments(mc, 0)?;
+            segment.item_slots::<slot::u64>(mc).words().get(top).ok_or(ERR_OUT_OF_BOUNDS)?.set(bits);
+            Ok::<(), i32>(())
+        });
+        if let Err(status) = stored {
+            return -status;
+        }
+        stacks.window.sp.set(stacks.window.sp.get() + SLOT);
+        top as i32
+    })
+}
+
+/// Reads slot `index` of the running segment.
+#[cfg(test)]
+pub(crate) fn slot(index: usize) -> u64 {
+    with_arena_mut(crate::ERROR_SENTINEL, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        arena.mutate(|mc| {
+            let Ok((segment, _)) = stacks.arguments(mc, 0) else { return crate::ERROR_SENTINEL };
+            segment.item_slots::<slot::u64>(mc).words().get(index).map_or(crate::ERROR_SENTINEL, Cell::get)
+        })
+    })
+}
+
+/// Lowers `sp` of the running segment by `count` slots.
+#[cfg(test)]
+pub(crate) fn pop(count: usize) {
+    with_arena_mut((), |rt| rt.stacks.pop(count));
+}
+
+/// Returns the slots in use below `sp` of the running segment. Tests use it to check that calls pop their arguments.
+#[cfg(test)]
+pub(crate) fn depth() -> usize {
+    with_arena_mut(0, |rt| rt.stacks.used().unwrap_or(usize::MAX))
 }
 
 /// Returns the address of the [`Window`] (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`.

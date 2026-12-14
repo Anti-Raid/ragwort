@@ -8,8 +8,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ragwort_wasm_host::{Access, Engine, EngineError, Export, HostDispatch, HostState, Trap, Ty};
-use wasmtime::{AsContextMut, Caller, Config, Func, Inlining, Linker, Memory, Module, Store, Val};
+use ragwort_wasm_host::{Access, Engine, EngineError, Export, HostDispatch, HostObjects, HostState, Trap, Ty};
+use wasmtime::{AsContext, AsContextMut, Caller, Config, Func, Inlining, Linker, Memory, Module, Store, TypedFunc, Val};
 
 #[cfg(test)]
 #[path = "tests/host.rs"]
@@ -36,15 +36,130 @@ impl Wasmtime {
 /// What the store of an instance holds.
 pub struct Data {
     state: Rc<RefCell<HostState>>,
+    /// The host's tables and vectors, which the import `ragwort.host_object` reads.
+    objects: Rc<RefCell<HostObjects>>,
     hosts: HostDispatch,
-    /// The runtime's memory and exports, by [`Export`] number. Set once the runtime is instantiated.
-    runtime: Option<Runtime>,
+    /// The runtime's memory and exports, by [`Export`] number. Set once the runtime is instantiated. It is shared, so a call
+    /// takes it without copying the exports.
+    runtime: Option<Rc<Runtime>>,
 }
 
-#[derive(Clone)]
 struct Runtime {
     memory: Memory,
-    funcs: Vec<Func>,
+    funcs: Vec<Exported>,
+}
+
+/// An export of the runtime, typed by its signature so that a call checks no types and allocates nothing. A signature that
+/// no variant has is called untyped.
+enum Exported {
+    UnitToI32(TypedFunc<(), i32>),
+    UnitToI64(TypedFunc<(), i64>),
+    I32ToI32(TypedFunc<i32, i32>),
+    I32ToI64(TypedFunc<i32, i64>),
+    I64ToI32(TypedFunc<i64, i32>),
+    I64ToI64(TypedFunc<i64, i64>),
+    I64ToF64(TypedFunc<i64, f64>),
+    F64ToI64(TypedFunc<f64, i64>),
+    I32I32ToI32(TypedFunc<(i32, i32), i32>),
+    I32I64ToI32(TypedFunc<(i32, i64), i32>),
+    I32I64ToI64(TypedFunc<(i32, i64), i64>),
+    I64I32ToI64(TypedFunc<(i64, i32), i64>),
+    I64I64ToI32(TypedFunc<(i64, i64), i32>),
+    I64I64ToI64(TypedFunc<(i64, i64), i64>),
+    I64I32I64ToI32(TypedFunc<(i64, i32, i64), i32>),
+    I64I64I64ToI32(TypedFunc<(i64, i64, i64), i32>),
+    Untyped(Func),
+}
+
+impl Exported {
+    /// Types `func`, the runtime's `export`.
+    fn of(store: impl AsContext, export: Export, func: Func) -> Result<Self, EngineError> {
+        let store = store.as_context();
+        let typed = match (export.params(), export.result()) {
+            ([], Some(Ty::I32)) => Self::UnitToI32(typed(&store, export, func)?),
+            ([], Some(Ty::I64)) => Self::UnitToI64(typed(&store, export, func)?),
+            ([Ty::I32], Some(Ty::I32)) => Self::I32ToI32(typed(&store, export, func)?),
+            ([Ty::I32], Some(Ty::I64)) => Self::I32ToI64(typed(&store, export, func)?),
+            ([Ty::I64], Some(Ty::I32)) => Self::I64ToI32(typed(&store, export, func)?),
+            ([Ty::I64], Some(Ty::I64)) => Self::I64ToI64(typed(&store, export, func)?),
+            ([Ty::I64], Some(Ty::F64)) => Self::I64ToF64(typed(&store, export, func)?),
+            ([Ty::F64], Some(Ty::I64)) => Self::F64ToI64(typed(&store, export, func)?),
+            ([Ty::I32, Ty::I32], Some(Ty::I32)) => Self::I32I32ToI32(typed(&store, export, func)?),
+            ([Ty::I32, Ty::I64], Some(Ty::I32)) => Self::I32I64ToI32(typed(&store, export, func)?),
+            ([Ty::I32, Ty::I64], Some(Ty::I64)) => Self::I32I64ToI64(typed(&store, export, func)?),
+            ([Ty::I64, Ty::I32], Some(Ty::I64)) => Self::I64I32ToI64(typed(&store, export, func)?),
+            ([Ty::I64, Ty::I64], Some(Ty::I32)) => Self::I64I64ToI32(typed(&store, export, func)?),
+            ([Ty::I64, Ty::I64], Some(Ty::I64)) => Self::I64I64ToI64(typed(&store, export, func)?),
+            ([Ty::I64, Ty::I32, Ty::I64], Some(Ty::I32)) => Self::I64I32I64ToI32(typed(&store, export, func)?),
+            ([Ty::I64, Ty::I64, Ty::I64], Some(Ty::I32)) => Self::I64I64I64ToI32(typed(&store, export, func)?),
+            _ => Self::Untyped(func),
+        };
+        Ok(typed)
+    }
+
+    /// Calls the export with `args`, as [`Access::call`] passes them, and returns its result as [`Access::call`] does.
+    fn call(&self, mut store: impl AsContextMut, export: Export, args: &[u64]) -> Result<u64, wasmtime::Error> {
+        let result = match self {
+            Self::UnitToI32(func) => i64::from(func.call(&mut store, ())?) as u64,
+            Self::UnitToI64(func) => func.call(&mut store, ())? as u64,
+            Self::I32ToI32(func) => i64::from(func.call(&mut store, int(args, 0))?) as u64,
+            Self::I32ToI64(func) => func.call(&mut store, int(args, 0))? as u64,
+            Self::I64ToI32(func) => i64::from(func.call(&mut store, long(args, 0))?) as u64,
+            Self::I64ToI64(func) => func.call(&mut store, long(args, 0))? as u64,
+            Self::I64ToF64(func) => func.call(&mut store, long(args, 0))?.to_bits(),
+            Self::F64ToI64(func) => func.call(&mut store, f64::from_bits(long(args, 0) as u64))? as u64,
+            Self::I32I32ToI32(func) => i64::from(func.call(&mut store, (int(args, 0), int(args, 1)))?) as u64,
+            Self::I32I64ToI32(func) => i64::from(func.call(&mut store, (int(args, 0), long(args, 1)))?) as u64,
+            Self::I32I64ToI64(func) => func.call(&mut store, (int(args, 0), long(args, 1)))? as u64,
+            Self::I64I32ToI64(func) => func.call(&mut store, (long(args, 0), int(args, 1)))? as u64,
+            Self::I64I64ToI32(func) => i64::from(func.call(&mut store, (long(args, 0), long(args, 1)))?) as u64,
+            Self::I64I64ToI64(func) => func.call(&mut store, (long(args, 0), long(args, 1)))? as u64,
+            Self::I64I32I64ToI32(func) => i64::from(func.call(&mut store, (long(args, 0), int(args, 1), long(args, 2)))?) as u64,
+            Self::I64I64I64ToI32(func) => i64::from(func.call(&mut store, (long(args, 0), long(args, 1), long(args, 2)))?) as u64,
+            Self::Untyped(func) => return untyped(func, store, export, args),
+        };
+        Ok(result)
+    }
+}
+
+/// Types `func`, the runtime's `export`, as `P -> R`.
+fn typed<P: wasmtime::WasmParams, R: wasmtime::WasmResults>(store: &wasmtime::StoreContext<'_, impl Sized>, export: Export, func: Func) -> Result<TypedFunc<P, R>, EngineError> {
+    func.typed(store).map_err(|error| EngineError::Module(format!("{}: {error}", export.name())))
+}
+
+/// Returns argument `index` as an `i32`: the low 32 bits of its `u64`.
+fn int(args: &[u64], index: usize) -> i32 {
+    args.get(index).copied().unwrap_or(0) as u32 as i32
+}
+
+/// Returns argument `index` as an `i64`.
+fn long(args: &[u64], index: usize) -> i64 {
+    args.get(index).copied().unwrap_or(0) as i64
+}
+
+/// Calls `func`, the runtime's `export`, with values checked by the engine. No export of the runtime takes more than four.
+fn untyped(func: &Func, mut store: impl AsContextMut, export: Export, args: &[u64]) -> Result<u64, wasmtime::Error> {
+    let mut params = [Val::I32(0), Val::I32(0), Val::I32(0), Val::I32(0)];
+    let count = export.params().len().min(params.len()).min(args.len());
+    for (index, ty) in export.params().iter().take(count).enumerate() {
+        params[index] = match ty {
+            Ty::I32 => Val::I32(args[index] as u32 as i32),
+            Ty::I64 => Val::I64(args[index] as i64),
+            Ty::F64 => Val::F64(args[index]),
+        };
+    }
+    let mut returned = [Val::I32(0)];
+    let results = usize::from(export.result().is_some());
+    func.call(&mut store, &params[..count], &mut returned[..results])?;
+    if results == 0 {
+        return Ok(0);
+    }
+    match returned[0] {
+        Val::I32(value) => Ok(i64::from(value) as u64),
+        Val::I64(value) => Ok(value as u64),
+        Val::F64(bits) => Ok(bits),
+        _ => Err(wasmtime::Error::msg(format!("{} returned an unexpected type", export.name()))),
+    }
 }
 
 /// An instance of the runtime, with the linker that links later modules to it.
@@ -63,7 +178,8 @@ impl Engine for Wasmtime {
 
     fn instantiate(&self, runtime: &Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>) -> Result<WasmtimeInstance, EngineError> {
         let refused = |error: wasmtime::Error| EngineError::Module(error.to_string());
-        let mut store = Store::new(&self.engine, Data { state, hosts, runtime: None });
+        let objects = state.borrow().objects();
+        let mut store = Store::new(&self.engine, Data { state, objects, hosts, runtime: None });
         let mut linker = Linker::new(&self.engine);
         linker.func_wrap("ragwort", "host_call", host_call).map_err(refused)?;
         linker.func_wrap("ragwort", "host_object", host_object).map_err(refused)?;
@@ -72,9 +188,10 @@ impl Engine for Wasmtime {
         let memory = instance.get_memory(&mut store, "memory").ok_or(EngineError::Missing("memory"))?;
         let mut funcs = Vec::with_capacity(Export::ALL.len());
         for export in Export::ALL {
-            funcs.push(instance.get_func(&mut store, export.name()).ok_or(EngineError::Missing(export.name()))?);
+            let func = instance.get_func(&mut store, export.name()).ok_or(EngineError::Missing(export.name()))?;
+            funcs.push(Exported::of(&store, *export, func)?);
         }
-        store.data_mut().runtime = Some(Runtime { memory, funcs });
+        store.data_mut().runtime = Some(Rc::new(Runtime { memory, funcs }));
         Ok(WasmtimeInstance { store, linker })
     }
 }
@@ -90,79 +207,57 @@ fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) ->
 
 /// The import `ragwort.host_object(op, handle, exchange) -> answer`. See `ABI.md`, section 4.10.
 fn host_object(mut caller: Caller<'_, Data>, op: i32, handle: i64, exchange: i32) -> i64 {
-    let state = Rc::clone(&caller.data().state);
-    // A host call holds the state, and it reaches the host's objects without the runtime. Anything else that asks then is
-    // refused as a wrong type.
-    let Ok(mut held) = state.try_borrow_mut() else { return -3 };
-    ragwort_wasm_host::host_object(&mut Context(&mut caller), &mut held, op, handle, exchange)
+    let Some(memory) = caller.data().runtime.as_ref().map(|runtime| runtime.memory) else { return -3 };
+    let (memory, data) = memory.data_and_store_mut(&mut caller);
+    // The objects are apart from the state, which a host call that reads a host table holds. A host object never asks the
+    // runtime, so nothing else holds them; a question that finds them held is refused as a wrong type.
+    let Ok(mut objects) = data.objects.try_borrow_mut() else { return -3 };
+    ragwort_wasm_host::host_object(memory, &mut objects, op, handle, exchange)
 }
 
 /// The runtime of a store or of a call into the host.
 struct Context<C>(C);
 
-impl<C: AsContextMut<Data = Data>> Context<C> {
-    fn runtime(&self) -> Result<Runtime, Trap> {
-        self.0.as_context().data().runtime.clone().ok_or_else(|| Trap("the runtime is not instantiated".to_string()))
-    }
+/// The trap of a use of the runtime before it is instantiated.
+fn not_instantiated() -> Trap {
+    Trap("the runtime is not instantiated".to_string())
+}
+
+/// Returns the runtime's memory in `store`.
+fn memory_of(store: &impl AsContext<Data = Data>) -> Result<Memory, Trap> {
+    Ok(store.as_context().data().runtime.as_ref().ok_or_else(not_instantiated)?.memory)
 }
 
 impl<C: AsContextMut<Data = Data>> Access for Context<C> {
-    fn read(&self, address: u32, bytes: &mut [u8]) -> Result<(), Trap> {
-        let runtime = self.runtime()?;
-        runtime.memory.read(&self.0, address as usize, bytes).map_err(|error| Trap(error.to_string()))
+    fn memory(&self) -> Result<&[u8], Trap> {
+        Ok(memory_of(&self.0)?.data(&self.0))
     }
 
-    fn write(&mut self, address: u32, bytes: &[u8]) -> Result<(), Trap> {
-        let runtime = self.runtime()?;
-        runtime.memory.write(&mut self.0, address as usize, bytes).map_err(|error| Trap(error.to_string()))
+    fn memory_mut(&mut self) -> Result<&mut [u8], Trap> {
+        Ok(memory_of(&self.0)?.data_mut(&mut self.0))
     }
 
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
-        let runtime = self.runtime()?;
-        let func = runtime.funcs[export as usize];
-        let mut params = Vec::with_capacity(args.len());
-        for (ty, arg) in export.params().iter().zip(args) {
-            params.push(match ty {
-                Ty::I32 => Val::I32(*arg as u32 as i32),
-                Ty::I64 => Val::I64(*arg as i64),
-                Ty::F64 => Val::F64(*arg),
-            });
-        }
-        let mut returned = [Val::I32(0)];
-        let count = usize::from(export.result().is_some());
-        func.call(&mut self.0, &params, &mut returned[..count]).map_err(|error| Trap(error.to_string()))?;
-        if count == 1
-            && let Some(result) = results.first_mut()
-        {
-            *result = match returned[0] {
-                Val::I32(value) => i64::from(value) as u64,
-                Val::I64(value) => value as u64,
-                Val::F64(bits) => bits,
-                _ => return Err(Trap(format!("{} returned an unexpected type", export.name()))),
-            };
+        let runtime = Rc::clone(self.0.as_context().data().runtime.as_ref().ok_or_else(not_instantiated)?);
+        let func = runtime.funcs.get(export as usize).ok_or_else(not_instantiated)?;
+        let result = func.call(&mut self.0, export, args).map_err(|error| Trap(error.to_string()))?;
+        if let Some(first) = results.first_mut() {
+            *first = result;
         }
         Ok(())
     }
 }
 
 impl Access for WasmtimeInstance {
-    fn read(&self, address: u32, bytes: &mut [u8]) -> Result<(), Trap> {
-        Context(&self.store).read_only(address, bytes)
+    fn memory(&self) -> Result<&[u8], Trap> {
+        Ok(memory_of(&self.store)?.data(&self.store))
     }
 
-    fn write(&mut self, address: u32, bytes: &[u8]) -> Result<(), Trap> {
-        Context(&mut self.store).write(address, bytes)
+    fn memory_mut(&mut self) -> Result<&mut [u8], Trap> {
+        Ok(memory_of(&self.store)?.data_mut(&mut self.store))
     }
 
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
         Context(&mut self.store).call(export, args, results)
-    }
-}
-
-impl Context<&Store<Data>> {
-    /// Reads memory through a shared borrow of the store.
-    fn read_only(&self, address: u32, bytes: &mut [u8]) -> Result<(), Trap> {
-        let runtime = self.0.data().runtime.clone().ok_or_else(|| Trap("the runtime is not instantiated".to_string()))?;
-        runtime.memory.read(self.0, address as usize, bytes).map_err(|error| Trap(error.to_string()))
     }
 }

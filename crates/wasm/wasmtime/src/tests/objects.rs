@@ -1,7 +1,8 @@
 //! The typed values of `WasmCx`, and the tables and vectors that the host keeps, on the wasm runtime under wasmtime. A program
-//! reaches a host object through the runtime's exports, and the runtime asks the host on every access: the counts show it.
+//! reaches a host object through the runtime's exports, and the runtime caches what it reads, as the VM does: the counts show
+//! it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ragwort_common_core::Fault;
@@ -42,9 +43,20 @@ struct Counts {
     reads: Cell<usize>,
     writes: Cell<usize>,
     listings: Cell<usize>,
+    /// The keys that reads asked for, in order.
+    asked: RefCell<Vec<String>>,
 }
 
-/// A profile: numbers under symbol keys, a long `bio`, and a nested `author` table. Programs can set its numbers.
+impl Counts {
+    fn read(&self, key: Key<'_>) {
+        self.reads.set(self.reads.get() + 1);
+        if let Key::Symbol(name) = key {
+            self.asked.borrow_mut().push(name.to_string());
+        }
+    }
+}
+
+/// A profile: numbers under symbol keys, a long `bio`, and a nested `author` table. Programs can set and delete its numbers.
 struct Profile {
     counts: Rc<Counts>,
     fields: Vec<(String, i64)>,
@@ -76,7 +88,7 @@ impl HostTable for Profile {
     }
 
     fn get(&self, key: Key<'_>, out: &mut dyn HostOut) -> bool {
-        self.counts.reads.set(self.counts.reads.get() + 1);
+        self.counts.read(key);
         match key {
             Key::Symbol("bio") => out.string(&bio()),
             Key::Symbol("author") => out.table(Box::new(Author), 0),
@@ -107,6 +119,13 @@ impl HostTable for Profile {
             None => self.fields.push((name.to_string(), number)),
         }
         Ok(())
+    }
+
+    fn delete(&mut self, key: Key<'_>) -> bool {
+        self.counts.writes.set(self.counts.writes.get() + 1);
+        let before = self.fields.len();
+        self.fields.retain(|(field, _)| Key::Symbol(field) != key);
+        self.fields.len() < before
     }
 }
 
@@ -170,10 +189,10 @@ fn symbol(cx: &mut WasmCx<'_>, name: &str) -> Result<u64, Fault> {
     Ok(cx.symbol_value(made).0)
 }
 
-/// A program reads, lists and sets a host table through the runtime's exports. The runtime keeps only the handle: every read
-/// reaches the host, and the second read of a key is not served from a copy.
+/// A program reads a host table through the runtime's exports. The runtime caches each value it reads, as the VM does, so the
+/// host sees each key once; a key that is never read is never asked, and nothing is copied when the table is made.
 #[test]
-fn the_runtime_asks_the_host_on_every_access_to_its_table() {
+fn the_runtime_caches_what_it_reads_of_a_host_table() {
     let mut runtime = runtime();
     let counts = Rc::new(Counts::default());
     let profile = Profile { counts: Rc::clone(&counts), fields: vec![("age".to_string(), 30), ("posts".to_string(), 7)] };
@@ -182,46 +201,77 @@ fn the_runtime_asks_the_host_on_every_access_to_its_table() {
         let keys = (symbol(cx, "age")?, symbol(cx, "posts")?, symbol(cx, "missing")?, symbol(cx, "bio")?, symbol(cx, "author")?, symbol(cx, "name")?);
         Ok((cx.table_value(table).0, keys.0, keys.1, keys.2, keys.3, keys.4, keys.5))
     });
+    assert_eq!(counts.reads.get(), 0);
 
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, age]), fixnum(30));
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, age]), fixnum(30));
-    assert_eq!(counts.reads.get(), 2);
+    assert_eq!(*counts.asked.borrow(), ["age"]);
     assert_eq!(export(&mut runtime, Export::TableLen, &[table]), 4);
+    // `has` asks whether the key is there, and reads no value.
     assert_eq!(export(&mut runtime, Export::TableHas, &[table, posts]), 1);
+    // A miss is not cached: the host is asked each time.
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, missing]), 1);
     assert_eq!(export(&mut runtime, Export::LastError, &[]), ERR_NOT_FOUND);
+    assert_eq!(export(&mut runtime, Export::TableGet, &[table, missing]), 1);
+    assert_eq!(*counts.asked.borrow(), ["age", "missing", "missing"]);
 
+    let bio = export(&mut runtime, Export::TableGet, &[table, bio_key]);
+    let author = export(&mut runtime, Export::TableGet, &[table, author_key]);
+    // A nested table is cached too, so a second read gives the same table.
+    assert_eq!(export(&mut runtime, Export::TableGet, &[table, author_key]), author);
+    let author_name = export(&mut runtime, Export::TableGet, &[author, name]);
+    let (bio, author_name) = in_step(&mut runtime, |cx| {
+        let bio = cx.as_str(WasmValue(bio)).ok_or(Fault::WrongType)?;
+        let author_name = cx.as_str(WasmValue(author_name)).ok_or(Fault::WrongType)?;
+        Ok((cx.str_text(bio)?, cx.str_text(author_name)?))
+    });
+    assert_eq!(bio, self::bio());
+    assert_eq!(author_name, "cy");
+    assert_eq!(*counts.asked.borrow(), ["age", "missing", "missing", "bio", "author"]);
+    assert_eq!(runtime.state().borrow().externals(), 2);
+    runtime.collect().expect("a collection");
+    assert_eq!(runtime.state().borrow().externals(), 0);
+}
+
+/// Writes through the runtime reach the host, and later reads see them: a set caches the written value, and a delete drops the
+/// cached one. The keys are listed once until a write.
+#[test]
+fn writes_to_a_host_table_reach_the_host() {
+    let mut runtime = runtime();
+    let counts = Rc::new(Counts::default());
+    let profile = Profile { counts: Rc::clone(&counts), fields: vec![("age".to_string(), 30)] };
+    let (table, age, text) = in_step(&mut runtime, |cx| {
+        let table = cx.external_table(profile, None, 0)?;
+        let text = cx.string("thirty")?;
+        Ok((cx.table_value(table).0, symbol(cx, "age")?, cx.str_value(text).0))
+    });
+    assert_eq!(export(&mut runtime, Export::TableGet, &[table, age]), fixnum(30));
     assert_eq!(export(&mut runtime, Export::TableSet, &[table, age, fixnum(31)]), 0);
     assert_eq!(counts.writes.get(), 1);
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, age]), fixnum(31));
-    // A value that a key cannot say is refused before the host sees it.
-    assert_eq!(export(&mut runtime, Export::TableSet, &[table, age, Value::NULL.to_bits()]) as i64, -6);
+    assert_eq!(counts.reads.get(), 1);
+    // A value that a key cannot say is refused before the host sees it, and one the host refuses is refused after: both as a
+    // wrong type, as on the VM.
+    assert_eq!(export(&mut runtime, Export::TableSet, &[table, age, Value::NULL.to_bits()]) as i64, -3);
     assert_eq!(counts.writes.get(), 1);
+    assert_eq!(export(&mut runtime, Export::TableSet, &[table, age, text]) as i64, -3);
+    assert_eq!(counts.writes.get(), 2);
+    assert_eq!(export(&mut runtime, Export::TableGet, &[table, age]), fixnum(31));
 
-    let keys = export(&mut runtime, Export::TableKeys, &[table]);
+    export(&mut runtime, Export::TableKeys, &[table]);
+    export(&mut runtime, Export::TableKeys, &[table]);
     assert_eq!(counts.listings.get(), 1);
-    let bio = export(&mut runtime, Export::TableGet, &[table, bio_key]);
-    let author = export(&mut runtime, Export::TableGet, &[table, author_key]);
-    let author_name = export(&mut runtime, Export::TableGet, &[author, name]);
-    let (listed, bio, author_name) = in_step(&mut runtime, |cx| {
-        let keys = cx.as_vector(WasmValue(keys)).ok_or(Fault::WrongType)?;
-        let mut listed = Vec::new();
-        for key in cx.vector_items(keys)? {
-            let key = cx.as_symbol(key).ok_or(Fault::WrongType)?;
-            listed.push(cx.symbol_text(key)?);
-        }
-        let bio = cx.as_str(WasmValue(bio)).ok_or(Fault::WrongType)?;
-        let author_name = cx.as_str(WasmValue(author_name)).ok_or(Fault::WrongType)?;
-        Ok((listed, cx.str_text(bio)?, cx.str_text(author_name)?))
-    });
-    assert_eq!(listed, ["age", "posts", "bio", "author"]);
-    assert_eq!(bio, self::bio());
-    assert_eq!(author_name, "cy");
+    assert_eq!(export(&mut runtime, Export::TableDelete, &[table, age]), 1);
+    assert_eq!(counts.writes.get(), 3);
+    assert_eq!(export(&mut runtime, Export::TableGet, &[table, age]), 1);
+    assert_eq!(export(&mut runtime, Export::LastError, &[]), ERR_NOT_FOUND);
+    export(&mut runtime, Export::TableKeys, &[table]);
+    assert_eq!(counts.listings.get(), 2);
 }
 
-/// A program reads and sets a host vector through the runtime's exports, and every read reaches the host.
+/// A program reads and sets a host vector through the runtime's exports. Each item is read from the host once.
 #[test]
-fn the_runtime_asks_the_host_on_every_access_to_its_vector() {
+fn the_runtime_caches_what_it_reads_of_a_host_vector() {
     let mut runtime = runtime();
     let counts = Rc::new(Counts::default());
     let scores = Scores { counts: Rc::clone(&counts), items: vec![3, 5] };
@@ -232,22 +282,22 @@ fn the_runtime_asks_the_host_on_every_access_to_its_vector() {
     assert_eq!(export(&mut runtime, Export::VectorLen, &[vector]), 2);
     assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, 1]), fixnum(5));
     assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, 1]), fixnum(5));
-    assert_eq!(counts.reads.get(), 2);
+    assert_eq!(counts.reads.get(), 1);
     assert_eq!(export(&mut runtime, Export::VectorSet, &[vector, 0, fixnum(9)]), 0);
     assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, 0]), fixnum(9));
-    assert_eq!(counts.writes.get(), 1);
+    assert_eq!((counts.reads.get(), counts.writes.get()), (1, 1));
     assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, 2]), 1);
     assert_eq!(export(&mut runtime, Export::LastError, &[]), 4);
 }
 
-/// A host call reaches the host's objects itself, as the runtime would ask them, and the host sees each access.
+/// A host call reads the host's objects through the runtime too, so it shares the cache that programs fill.
 #[test]
-fn a_host_call_reads_host_objects_in_place() {
+fn a_host_call_reads_host_objects_through_the_cache() {
     let mut runtime = runtime();
     let counts = Rc::new(Counts::default());
     let profile = Profile { counts: Rc::clone(&counts), fields: vec![("age".to_string(), 30)] };
     let scores = Scores { counts: Rc::clone(&counts), items: vec![3, 5] };
-    let (age, set, keys, score) = in_step(&mut runtime, |cx| {
+    let (age, set, keys, score, again) = in_step(&mut runtime, |cx| {
         let table = cx.external_table(profile, None, 0)?;
         let vector = cx.external_vector(scores, 0)?;
         // Read back from its value, as a host call reads an argument.
@@ -259,10 +309,12 @@ fn a_host_call_reads_host_objects_in_place() {
         let set = cx.table_get(table, WasmValue(key))?.and_then(|value| cx.as_integer(value));
         let keys = cx.table_keys(table)?.len();
         let score = cx.vector_ref(vector, 1)?;
-        Ok((age, set, keys, cx.as_integer(score)))
+        let again = cx.vector_ref(vector, 1)?;
+        Ok((age, set, keys, cx.as_integer(score), cx.as_integer(again)))
     });
-    assert_eq!((age, set, keys, score), (Some(30), Some(31), 3, Some(5)));
-    assert_eq!((counts.reads.get(), counts.writes.get(), counts.listings.get()), (3, 1, 1));
+    assert_eq!((age, set, keys, score, again), (Some(30), Some(31), 3, Some(5), Some(5)));
+    // The reads: `age` once, `bio` and `author` when the keys are listed with their values, and item 1 once.
+    assert_eq!((counts.reads.get(), counts.writes.get(), counts.listings.get()), (4, 1, 1));
 }
 
 /// The typed values of the wasm context: each operation, and the checks that tell the types apart.

@@ -19,19 +19,45 @@ pub trait Engine: 'static {
     /// Instantiates the runtime module. Modules linked to it later import `ragwort.host_call`, which runs [`HostDispatch::run`]
     /// with `hosts` and `state`. See `ABI.md`, section 4.9.
     ///
-    /// The runtime imports `ragwort.host_object`, which runs [`host_object`](crate::host_object) with `state`. See section 4.10.
+    /// The runtime imports `ragwort.host_object`, which runs [`host_object`](crate::host_object) with the objects of `state`
+    /// ([`HostState::objects`]). See section 4.10.
     fn instantiate(&self, runtime: &Self::Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>) -> Result<Self::Instance, EngineError>;
 }
 
 /// The memory and exports of an instance of the runtime. It is `dyn`, so a host call compiles once for every engine.
+///
+/// The host reads and writes most values in the runtime's memory directly, so an engine gives it a view of the whole memory.
+/// A view is valid until the next export call, which may grow the memory.
 pub trait Access {
+    /// Returns the runtime's memory.
+    fn memory(&self) -> Result<&[u8], Trap>;
+    /// Returns the runtime's memory to change.
+    fn memory_mut(&mut self) -> Result<&mut [u8], Trap>;
+
     /// Reads `bytes.len()` bytes of the runtime's memory at `address`.
-    fn read(&self, address: u32, bytes: &mut [u8]) -> Result<(), Trap>;
+    fn read(&self, address: u32, bytes: &mut [u8]) -> Result<(), Trap> {
+        let start = address as usize;
+        let source = self.memory()?.get(start..start + bytes.len()).ok_or_else(out_of_bounds)?;
+        bytes.copy_from_slice(source);
+        Ok(())
+    }
+
     /// Writes `bytes` to the runtime's memory at `address`.
-    fn write(&mut self, address: u32, bytes: &[u8]) -> Result<(), Trap>;
+    fn write(&mut self, address: u32, bytes: &[u8]) -> Result<(), Trap> {
+        let start = address as usize;
+        let target = self.memory_mut()?.get_mut(start..start + bytes.len()).ok_or_else(out_of_bounds)?;
+        target.copy_from_slice(bytes);
+        Ok(())
+    }
+
     /// Calls `export` with `args`, one per parameter as [`Export::params`] gives them. Writes its result to `results[0]`, if it
     /// has one. An `i32` is passed in the low 32 bits and returned sign-extended, and an `f64` as its bits.
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap>;
+}
+
+/// The trap of an access past the end of the runtime's memory.
+fn out_of_bounds() -> Trap {
+    Trap("an access past the end of the runtime's memory".to_string())
 }
 
 /// A value type of the runtime's exports.
@@ -93,10 +119,11 @@ exports! {
     LayoutDescriptorLen = "gc_layout_descriptor_len" () -> I32;
     GetRoot = "gc_get_root" (I32) -> I64;
     SetRoot = "gc_set_root" (I32, I64) -> I32;
-    ShadowPush = "gc_shadow_push" (I64) -> I32;
-    ShadowPop = "gc_shadow_pop" (I32) -> I32;
-    ShadowGet = "gc_shadow_get" (I32) -> I64;
-    ShadowDepth = "gc_shadow_depth" () -> I32;
+    RootWindow = "gc_root_window" () -> I32;
+    GrowRoots = "gc_grow_roots" (I32) -> I32;
+    StackWindow = "gc_stack_window" () -> I32;
+    StackGrow = "gc_stack_grow" (I32) -> I32;
+    HeapBase = "gc_heap_base" () -> I32;
     ScratchReserve = "gc_scratch_reserve" (I32) -> I32;
     StringFromScratch = "gc_string_from_scratch" (I32) -> I64;
     StringToScratch = "gc_string_to_scratch" (I64) -> I32;
@@ -114,12 +141,15 @@ exports! {
     ExternalKind = "gc_external_kind" (I64) -> I32;
     ExternalHandle = "gc_external_handle" (I64) -> I64;
     DeadHandle = "gc_dead_handle" () -> I64;
+    MakeHostTable = "gc_make_host_table" (I64, I64, I32, I32) -> I64;
+    MakeHostVector = "gc_make_host_vector" (I64, I32, I32, I32) -> I64;
     MakeCoroutine = "gc_make_coroutine" (I64, I32) -> I64;
     MakeTable = "gc_make_table" () -> I64;
     TableLen = "gc_table_len" (I64) -> I32;
     TableGet = "gc_table_get" (I64, I64) -> I64;
     TableHas = "gc_table_has" (I64, I64) -> I32;
     TableSet = "gc_table_set" (I64, I64, I64) -> I32;
+    TableDelete = "gc_table_delete" (I64, I64) -> I32;
     TableKeys = "gc_table_keys" (I64) -> I64;
     MakeShape = "gc_make_shape" (I64) -> I64;
     IsShape = "gc_is_shape" (I64) -> I32;

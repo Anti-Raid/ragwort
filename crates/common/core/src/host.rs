@@ -452,8 +452,8 @@ pub trait HostOut {
 /// It is object safe, so each back end stores a `Box<dyn HostTable>` and needs no copy of the code for each type. Values go out
 /// through a [`HostOut`] and come in as a [`Key`], which are the same on every back end.
 ///
-/// The VM caches the values it reads, as for an [`ExternalTable`](ragwort_common_types::table::ExternalTable). Wasm asks the
-/// host on every access. The invariants of `ExternalTable` hold here too: `has` agrees with `get`, and `keys` lists each key of
+/// The VM caches the values it reads, as for an [`ExternalTable`](ragwort_common_types::table::ExternalTable). Wasm caches
+/// them the same way. The invariants of `ExternalTable` hold here too: `has` agrees with `get`, and `keys` lists each key of
 /// `len` once, in a stable order while the table is unchanged.
 pub trait HostTable: 'static {
     /// Returns whether programs can modify the table. It is read once, when the table is made.

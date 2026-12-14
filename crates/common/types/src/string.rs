@@ -107,13 +107,13 @@ crate::gc::objects! {
 pub const FLAT_MAX: usize = STORE_MAX;
 
 /// Mask for the character count in `Flat`'s `chars` word.
-const COUNT: u64 = (1 << 28) - 1;
+pub(crate) const COUNT: u64 = (1 << 28) - 1;
 /// Mask for `chars + 1` in `Extern`'s `hash` word (`0` means uncounted).
 const COUNTED: u64 = (1 << 31) - 1;
 /// Low 32-bit mask (everything except the cached hash).
 const LOW: u64 = (1 << 32) - 1;
 /// Bit shift for the 3-bit trailing unused-byte count in `Flat`'s `chars` word.
-const UNUSED_SHIFT: u32 = 28;
+pub(crate) const UNUSED_SHIFT: u32 = 28;
 /// Mask for char count and unused-byte count in `Flat`'s `chars` word.
 const SHAPE: u64 = (1 << 31) - 1;
 /// Mask for the indexed read count in `Rope`'s `reads` word.

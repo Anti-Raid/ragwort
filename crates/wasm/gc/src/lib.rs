@@ -28,7 +28,6 @@ use ragwort_common_core::layout::Descriptor;
 use ragwort_common_core::objects::Common;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::{Symbol, Symbols};
-use ragwort_common_types::vector::{AnyVector, Vectors};
 
 /// Success status code returned by `i32`-returning ABI functions.
 pub const OK: i32 = 0;
@@ -68,9 +67,6 @@ pub const CORO_NEW: u32 = 0;
 pub const CORO_RUNNING: u32 = 1;
 pub const CORO_SUSPENDED: u32 = 2;
 pub const CORO_DEAD: u32 = 3;
-
-/// Initial capacity of the GC-rooted shadow stack vector.
-const INITIAL_SHADOW_CAP: usize = 64;
 
 #[allow(clippy::enum_variant_names)]
 mod objs {
@@ -142,22 +138,37 @@ const fn wasm_kinds<const N: usize>() -> [Kind; N] {
     table
 }
 
-/// Returns the layout descriptor of the runtime: [`ragwort_common_intrinsics::descriptor`] with the runtime's [`KINDS`].
+/// Returns the layout descriptor of the runtime: [`ragwort_common_intrinsics::descriptor`] with the runtime's [`KINDS`], and the
+/// layout of flat strings, which the host reads in place.
 pub fn layout() -> Descriptor {
-    ragwort_common_intrinsics::descriptor(&KINDS)
+    use ragwort_common_core::layout::{Key, ObjectEntry};
+    use ragwort_common_types::layout::{FLAT_CHARS_BITS, FLAT_STRING, FLAT_STRING_CHARS, FLAT_UNUSED_SHIFT};
+    let mut descriptor = ragwort_common_intrinsics::descriptor(&KINDS);
+    let flat = ObjectEntry { layout: FLAT_STRING, first: FLAT_STRING_CHARS, second: 0 };
+    descriptor.push(Key::FlatString as u32, flat.pack());
+    descriptor.push(Key::FlatStringCounts as u32, u64::from(FLAT_CHARS_BITS) | u64::from(FLAT_UNUSED_SHIFT) << 8);
+    descriptor
 }
 
 pub(crate) struct Runtime {
     pub(crate) arena: Arena,
-    /// Number of user-visible root slots (`0..roots`); slot `roots` is reserved for the shadow stack.
-    pub(crate) roots: usize,
-    pub(crate) shadow_depth: usize,
+    /// Where the host finds the root slots. Boxed so that its address stays the same while the runtime moves.
+    pub(crate) root_window: Box<RootWindow>,
     pub(crate) stacks: coroutines::Stacks,
     /// True between `gc_begin_step` and `gc_end_step`, while the arena holds the step open. Every call in it then skips
     /// the setup of a step.
     pub(crate) in_step: bool,
     /// Reusable byte buffer for zero-unsafe string/symbol literal loading from Wasm data segments.
     pub(crate) scratch: Vec<u8>,
+}
+
+/// Where the host finds the root slots: in wasm32 two `u32`s, `base` at 0 and `len` at 4. Slot `index` is the value at
+/// `base + index * 8`. The host reads and writes the slots in place, with no call and no write barrier: every collection
+/// scans them all and fixes them when objects move. Only [`grow_roots`], `gc_init` and `gc_reset` move them.
+#[repr(C)]
+pub(crate) struct RootWindow {
+    base: Cell<usize>,
+    len: Cell<usize>,
 }
 
 impl Runtime {
@@ -168,59 +179,11 @@ impl Runtime {
         }
     }
 
-    /// Stores `bits` on the shadow stack, growing it when full. It does not change the depth.
-    fn push_shadow(&self, bits: u64) -> Result<(), i32> {
-        let shadow_root = self.roots;
-        let depth = self.shadow_depth;
-        self.arena.mutate(|mc| {
-            let root_val = mc.root(shadow_root);
-            let Some(AnyVector::Mutable(vec)) = AnyVector::of(root_val) else {
-                return Err(ERR_TYPE);
-            };
-            let items = vec.items(mc);
-            if depth < items.len() {
-                items.set(mc, depth, Value::from_bits(bits));
-                return Ok(());
-            }
-            let new_cap = items.len().checked_mul(2).ok_or(ERR_OUT_OF_MEMORY)?;
-            room(mc, new_cap * 8 + SMALL)?;
-            // Growing copies every slot.
-            mc.spend_work(depth as u64).map_err(code)?;
-            let grown = Vectors::new(mc).make(new_cap, Value::NULL).map_err(|_| ERR_OUT_OF_MEMORY)?;
-            let new_items = grown.items(mc);
-            for i in 0..depth {
-                new_items.set(mc, i, items.get(i));
-            }
-            new_items.set(mc, depth, Value::from_bits(bits));
-            mc.set_root(shadow_root, grown.value(mc));
-            Ok(())
-        })
-    }
-
-    /// Pops `count` slots from the shadow stack, clearing them to `NULL` so dead values can be collected.
-    pub(crate) fn pop_shadow(&mut self, count: usize) -> Result<(), i32> {
-        if count > self.shadow_depth {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        self.arena.mutate(|mc| mc.spend_work(count as u64)).map_err(code::<OutOfWork>)?;
-        self.clear_shadow(count);
-        Ok(())
-    }
-
-    /// Pops the top `count` slots of the shadow stack without charging for it, as cleanup. The caller checked `count`.
-    pub(crate) fn clear_shadow(&mut self, count: usize) {
-        let new_depth = self.shadow_depth - count;
-        let shadow_root = self.roots;
-        let old_depth = self.shadow_depth;
-        self.arena.mutate(|mc| {
-            if let Some(AnyVector::Mutable(vec)) = AnyVector::of(mc.root(shadow_root)) {
-                let items = vec.items(mc);
-                for i in new_depth..old_depth {
-                    items.set(mc, i, Value::NULL);
-                }
-            }
-        });
-        self.shadow_depth = new_depth;
+    /// Points the root window at the arena's host root slots, which move when they grow.
+    pub(crate) fn show_roots(&self) {
+        let (base, len) = self.arena.host_roots();
+        self.root_window.base.set(base);
+        self.root_window.len.set(len);
     }
 
     /// Charges for decoding `len` bytes of the scratch buffer into a string.
@@ -275,6 +238,7 @@ thread_local! {
 #[inline]
 pub(crate) fn start_call() {
     HELD_COUNT.set(0);
+    hosted::begin();
 }
 
 /// Records `bits`, a value argument of the running export, so that a collection inside the call keeps it. The shims
@@ -337,7 +301,8 @@ impl ErrorCode for TableError {
     fn code(self) -> i32 {
         match self {
             TableError::Immutable => ERR_IMMUTABLE,
-            TableError::Refused => ERR_INVALID_ARG,
+            // The VM refuses a value that the host cannot keep as a wrong type.
+            TableError::Refused => ERR_TYPE,
             TableError::Arena(error) => error.code(),
         }
     }
@@ -440,6 +405,8 @@ pub(crate) fn with_mutation_u64(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<Va
 
 /// Records the error of `res`, if any, and returns its value or [`ERROR_SENTINEL`].
 fn report_u64(res: Result<u64, i32>) -> u64 {
+    // A question to the host that failed fails the export, whatever the operation made of the answer.
+    let res = hosted::failure().map_or(res, Err);
     match res {
         Ok(bits) => {
             set_last_error(OK);
@@ -465,6 +432,7 @@ pub(crate) fn with_mutation_i32(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<i3
 
 /// Records the error of `res`, if any, and returns its value or the negated error.
 fn report_i32(res: Result<i32, i32>) -> i32 {
+    let res = hosted::failure().map_or(res, Err);
     match res {
         Ok(val) => {
             set_last_error(OK);
@@ -477,42 +445,28 @@ fn report_i32(res: Result<i32, i32>) -> i32 {
     }
 }
 
-/// Initializes (or re-initializes) the Wasm GC arena with a `limit_bytes` budget and `roots`
-/// root slots (plus one internal root slot for the shadow stack). Returns [`OK`] on success or a
-/// negative error code on failure.
+/// Initializes (or re-initializes) the Wasm GC arena with a `limit_bytes` budget and `roots` root slots to start with. The
+/// root slots grow on demand with [`grow_roots`]. Returns [`OK`] on success or a negative error code on failure.
 pub fn init(limit_bytes: u32, roots: u32) -> i32 {
     ASK.set(None);
-    let user_roots = roots as usize;
-    // The shadow stack, the main program's segment and the running coroutine follow the user's roots.
-    let total_roots = match user_roots.checked_add(3) {
-        Some(n) => n,
-        None => {
-            set_error(ERR_INVALID_ARG);
-            return -ERR_INVALID_ARG;
-        }
-    };
     // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
     RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
-    match Arena::try_new(limit_bytes as usize, total_roots) {
+    // The arena's own two roots hold the main program's segment and the running coroutine.
+    match Arena::try_new(limit_bytes as usize, 2) {
         Ok(arena) => {
             let made = arena.mutate(|mc| {
-                let vec = Vectors::new(mc).make(INITIAL_SHADOW_CAP, Value::NULL)?;
-                mc.set_root(user_roots, vec.value(mc));
-                coroutines::Stacks::new(mc, user_roots + 1, user_roots + 2)
+                mc.grow_host_roots(roots as usize)?;
+                coroutines::Stacks::new(mc, 0, 1)
             });
             let Ok(stacks) = made else {
                 set_error(ERR_OUT_OF_MEMORY);
                 return -ERR_OUT_OF_MEMORY;
             };
+            let root_window = Box::new(RootWindow { base: Cell::new(0), len: Cell::new(0) });
+            let runtime = Runtime { arena, root_window, stacks, in_step: false, scratch: Vec::new() };
+            runtime.show_roots();
             RUNTIME.with(|cell| {
-                *cell.borrow_mut() = Some(Runtime {
-                    arena,
-                    roots: user_roots,
-                    shadow_depth: 0,
-                    stacks,
-                    in_step: false,
-                    scratch: Vec::new(),
-                });
+                *cell.borrow_mut() = Some(runtime);
             });
             clear_error();
             OK
@@ -734,112 +688,53 @@ pub fn trim() -> i32 {
     })
 }
 
-/// Reads root slot `index`. Returns [`ERROR_SENTINEL`] if uninitialized or out of bounds.
+/// Reads root slot `index`. Returns [`ERROR_SENTINEL`] if uninitialized or out of bounds. The host reads the slots in
+/// place through [`root_window`]; this call is for code that has no view of the memory.
 pub fn get_root(index: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
-        let idx = index as usize;
-        if idx >= rt.roots {
+        let found = rt.arena.mutate(|mc| mc.host_root(index as usize).map(Value::to_bits));
+        let Some(bits) = found else {
             set_last_error(ERR_OUT_OF_BOUNDS);
             return ERROR_SENTINEL;
-        }
+        };
         set_last_error(OK);
-        rt.arena.mutate(|mc| mc.root(idx).to_bits())
+        bits
     })
 }
 
 /// Writes `bits` into root slot `index`.
 pub fn set_root(index: u32, bits: u64) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let idx = index as usize;
-        if idx >= rt.roots {
+        if !rt.arena.mutate(|mc| mc.set_host_root(index as usize, Value::from_bits(bits))) {
             set_last_error(ERR_OUT_OF_BOUNDS);
             return -ERR_OUT_OF_BOUNDS;
         }
-        rt.arena.mutate(|mc| mc.set_root(idx, Value::from_bits(bits)));
         set_last_error(OK);
         OK
     })
 }
 
-/// Pushes `bits` onto the GC-rooted shadow stack, returning its slot index (`>= 0`) or a negative
-/// error code.
-pub fn shadow_push(bits: u64) -> i32 {
+/// Returns the address of the [`RootWindow`] (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`; the
+/// slots it shows move when they grow.
+pub fn root_window() -> u32 {
+    // `base` is the window's first field, so its address is the window's.
+    with_arena_mut(0, |rt| rt.root_window.base.as_ptr() as usize as u32)
+}
+
+/// Grows the root slots to at least `len`, and to twice as many as before, so a host that takes one slot at a time grows
+/// them rarely. The new slots hold `()`. The slots move, and the [`RootWindow`] shows where to.
+pub fn grow_roots(len: u32) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let depth = rt.shadow_depth;
-        let mut res = rt.push_shadow(bits);
-        if res == Err(ERR_NEEDS_COLLECTION) {
-            res = rt.collect_for_call().and_then(|()| rt.push_shadow(bits));
-        }
-        match res {
-            Ok(()) => {
-                rt.shadow_depth = depth + 1;
-                set_last_error(OK);
-                depth as i32
-            }
-            Err(code) => {
-                set_last_error(code);
-                -code
-            }
-        }
-    })
-}
-
-/// Pops `count` slots from the shadow stack, clearing them to `NULL` so dead values can be
-/// collected.
-pub fn shadow_pop(count: u32) -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| match rt.pop_shadow(count as usize) {
-        Ok(()) => {
-            set_last_error(OK);
-            OK
-        }
-        Err(status) => {
-            set_last_error(status);
-            -status
-        }
-    })
-}
-
-/// Reads shadow-stack slot `index` (returns the updated bit pattern after any moving GC).
-pub fn shadow_get(index: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let idx = index as usize;
-        if idx >= rt.shadow_depth {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        }
-        let shadow_root = rt.roots;
-        set_last_error(OK);
-        rt.arena.mutate(|mc| {
-            let Some(AnyVector::Mutable(vec)) = AnyVector::of(mc.root(shadow_root)) else {
-                return ERROR_SENTINEL;
-            };
-            vec.items(mc).get(idx).to_bits()
-        })
-    })
-}
-
-/// Overwrites shadow-stack slot `index` with `bits`.
-pub fn shadow_set(index: u32, bits: u64) -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let idx = index as usize;
-        if idx >= rt.shadow_depth {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return -ERR_OUT_OF_BOUNDS;
-        }
-        let shadow_root = rt.roots;
-        rt.arena.mutate(|mc| {
-            if let Some(AnyVector::Mutable(vec)) = AnyVector::of(mc.root(shadow_root)) {
-                vec.items(mc).set(mc, idx, Value::from_bits(bits));
-            }
+        let (_, old) = rt.arena.host_roots();
+        let wanted = (len as usize).max(old.saturating_mul(2)).max(16);
+        // Growing copies every slot.
+        let grown = rt.arena.mutate(|mc| {
+            mc.spend_work(old as u64).map_err(code)?;
+            mc.grow_host_roots(wanted).map_err(code)
         });
-        set_last_error(OK);
-        OK
+        rt.show_roots();
+        report_i32(grown.map(|()| OK))
     })
-}
-
-/// Returns the current number of active slots on the shadow stack.
-pub fn shadow_depth() -> u32 {
-    with_arena_mut(0, |rt| rt.shadow_depth as u32)
 }
 
 /// Ensures the scratch buffer has at least `len` bytes and returns its byte address in Wasm

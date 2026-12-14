@@ -24,6 +24,11 @@ use wasm_encoder::{BlockType, EntityType, ImportSection, InstructionSink, MemArg
 /// The result of a runtime call that failed: an impossible value, since object index 0 is never used. See ABI.md §2.
 const ERROR_SENTINEL: i64 = 1;
 
+/// Byte offset of `end` in the stack window, the address past the running segment's last slot. See ABI.md §4.4.
+const WINDOW_END: u32 = 4;
+/// Byte offset of `sp` in the stack window, the address of the first free slot.
+const WINDOW_SP: u32 = 8;
+
 #[cfg(test)]
 #[path = "tests/fast_paths.rs"]
 mod tests;
@@ -46,8 +51,8 @@ pub enum Import {
     VectorSet,
     BoxSet,
     KindOf,
-    ShadowPush,
-    ShadowPop,
+    StackWindow,
+    StackGrow,
     Intrinsic,
 }
 
@@ -69,8 +74,8 @@ impl Import {
         Import::VectorSet,
         Import::BoxSet,
         Import::KindOf,
-        Import::ShadowPush,
-        Import::ShadowPop,
+        Import::StackWindow,
+        Import::StackGrow,
         Import::Intrinsic,
     ];
 
@@ -92,17 +97,17 @@ impl Import {
             Import::VectorSet => "gc_vector_set",
             Import::BoxSet => "gc_box_set",
             Import::KindOf => "gc_kind_of",
-            Import::ShadowPush => "gc_shadow_push",
-            Import::ShadowPop => "gc_shadow_pop",
+            Import::StackWindow => "gc_stack_window",
+            Import::StackGrow => "gc_stack_grow",
             Import::Intrinsic => "gc_intrinsic",
         }
     }
 
     pub const fn params(self) -> &'static [ValType] {
         match self {
-            Import::HeapBase | Import::RecordsBase | Import::MarkingAddr | Import::LayoutStamp => &[],
-            Import::Car | Import::Cdr | Import::BoxGet | Import::VectorLen | Import::KindOf | Import::ShadowPush => &[ValType::I64],
-            Import::ShadowPop => &[ValType::I32],
+            Import::HeapBase | Import::RecordsBase | Import::MarkingAddr | Import::LayoutStamp | Import::StackWindow => &[],
+            Import::Car | Import::Cdr | Import::BoxGet | Import::VectorLen | Import::KindOf => &[ValType::I64],
+            Import::StackGrow => &[ValType::I32],
             Import::Intrinsic => &[ValType::I32, ValType::I32],
             Import::VectorRef | Import::StructRef => &[ValType::I64, ValType::I32],
             Import::StructIs | Import::BoxSet => &[ValType::I64, ValType::I64],
@@ -121,8 +126,8 @@ impl Import {
             | Import::VectorSet
             | Import::BoxSet
             | Import::KindOf
-            | Import::ShadowPush
-            | Import::ShadowPop => &[ValType::I32],
+            | Import::StackWindow
+            | Import::StackGrow => &[ValType::I32],
             Import::LayoutStamp
             | Import::Car
             | Import::Cdr
@@ -423,6 +428,8 @@ pub struct FastPaths<'a> {
     pub records_base: u32,
     /// Global that holds `gc_marking_addr()`.
     pub marking: u32,
+    /// Global that holds `gc_stack_window()`, the address of the window onto the running segment.
+    pub window: u32,
     /// An `i32` local that a fast path may overwrite.
     pub scratch: u32,
     /// Function index of each import, in [`Import::ALL`] order.
@@ -438,11 +445,17 @@ impl FastPaths<'_> {
         MemArg { offset: u64::from(offset), align: 3, target: MemArgTarget::Memory(self.memory), ordering: None }
     }
 
-    /// Stores `gc_heap_base()`, `gc_records_base()` and `gc_marking_addr()` in their globals.
+    /// Stores `gc_heap_base()`, `gc_records_base()`, `gc_marking_addr()` and `gc_stack_window()` in their globals.
     pub fn load_bases(&self, code: &mut InstructionSink<'_>) {
         code.call(self.function(Import::HeapBase)).global_set(self.heap_base);
         code.call(self.function(Import::RecordsBase)).global_set(self.records_base);
         code.call(self.function(Import::MarkingAddr)).global_set(self.marking);
+        code.call(self.function(Import::StackWindow)).global_set(self.window);
+    }
+
+    /// Returns the `MemArg` of the `u32` field of the stack window at byte `offset`.
+    fn window_field(&self, offset: u32) -> MemArg {
+        MemArg { offset: u64::from(offset), align: 2, target: MemArgTarget::Memory(self.memory), ordering: None }
     }
 
     /// Pushes 1 if the runtime's descriptor is the one these fast paths were built from, else 0.
@@ -581,17 +594,24 @@ impl FastPaths<'_> {
     /// `gc_intrinsic`: pushes the result of intrinsic number `op` on the values in locals `args`, or the error sentinel. The
     /// numbers come from the runtime's [`IntrinsicIndex`](ragwort_common_intrinsics::IntrinsicIndex).
     ///
-    /// Each argument goes onto the shadow stack, which keeps it through a collection in the call, and the call pops them.
-    /// If a push fails, the ones before it are popped and the result is the sentinel, with the push's error.
+    /// The arguments go at `sp` of the running segment, which keeps them through a collection in the call, and `sp` rises
+    /// past them, with no call. The call lowers `sp` again. If the segment has no room, `gc_stack_grow` moves it first; if
+    /// that fails, the result is the sentinel, with its error.
     pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32]) {
+        let bytes = (args.len() * 8) as i32;
         code.block(BlockType::Result(ValType::I64));
-        for (pushed, arg) in (0..).zip(args) {
-            code.local_get(*arg).call(self.function(Import::ShadowPush)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
-            if pushed > 0 {
-                code.i32_const(pushed).call(self.function(Import::ShadowPop)).drop();
-            }
-            code.i64_const(ERROR_SENTINEL).br(1).end();
+        // `scratch` holds `sp`, read again after a growth moved the segment.
+        code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
+        code.local_get(self.scratch).i32_const(bytes).i32_add().global_get(self.window).i32_load(self.window_field(WINDOW_END)).i32_gt_u();
+        code.if_(BlockType::Empty);
+        code.i32_const(args.len() as i32).call(self.function(Import::StackGrow)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        code.i64_const(ERROR_SENTINEL).br(2).end();
+        code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
+        code.end();
+        for (position, arg) in (0..).zip(args) {
+            code.local_get(self.scratch).local_get(*arg).i64_store(self.memarg(position * 8));
         }
+        code.global_get(self.window).local_get(self.scratch).i32_const(bytes).i32_add().i32_store(self.window_field(WINDOW_SP));
         let count = args.len() as i32;
         code.i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic)).end();
     }

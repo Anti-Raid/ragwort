@@ -13,12 +13,13 @@ use ragwort_common_core::runner::Outcome;
 use ragwort_common_core::{Fault, Runner};
 
 use crate::cx::{Calls, WasmCx, WasmValue};
+use crate::direct::Layouts;
 use crate::dispatch::HostDispatch;
 use crate::engine::{Access, Engine, EngineError, Export};
 use crate::state::{HostState, WasmHandle};
 
-/// The root slots that a runtime starts with. Each handle holds one.
-pub const ROOT_SLOTS: u32 = 4096;
+/// The root slots that a runtime starts with. Each handle holds one, and the table grows when they are all held.
+const INITIAL_ROOTS: u32 = 64;
 
 /// The layout keys of the value encoding and kind numbers. The host decodes immediates with this build's encoding, so the
 /// runtime must have the same values. See `ABI.md`, section 4.6.
@@ -70,17 +71,23 @@ impl<E: Engine> WasmRuntime<E> {
     /// Fails with [`EngineError::Encoding`] if the runtime encodes values differently from this build.
     pub fn new(engine: &E, runtime: &[u8], heap: u32, hosts: HostDispatch) -> Result<Self, EngineError> {
         let module = engine.load(runtime)?;
-        let state = Rc::new(RefCell::new(HostState::new(ROOT_SLOTS)));
+        let state = Rc::new(RefCell::new(HostState::new()));
         let mut instance = engine.instantiate(&module, hosts, Rc::clone(&state))?;
-        check_encoding(&mut instance)?;
+        let descriptor = check_encoding(&mut instance)?;
         let mut results = [0];
-        instance.call(Export::Init, &[u64::from(heap), u64::from(ROOT_SLOTS)], &mut results)?;
+        instance.call(Export::Init, &[u64::from(heap), u64::from(INITIAL_ROOTS)], &mut results)?;
         if results[0] as i64 != 0 {
             return Err(EngineError::Start(results[0] as i64 as i32));
         }
         let mut runtime = Self { instance, state };
-        let work_address = Calls { access: &mut runtime.instance }.work_address(&mut runtime.state.borrow_mut());
-        work_address.map_err(|_| EngineError::Start(-1))?;
+        {
+            let mut state = runtime.state.borrow_mut();
+            let mut calls = Calls { access: &mut runtime.instance };
+            calls.work_address(&mut state).map_err(|_| EngineError::Start(-1))?;
+            calls.stack_window(&mut state).map_err(|_| EngineError::Start(-1))?;
+            let heap_base = calls.raw(Export::HeapBase, &[]).map_err(|_| EngineError::Start(-1))? as u32;
+            state.layouts = Layouts::of(&descriptor, heap_base);
+        }
         Ok(runtime)
     }
 
@@ -95,16 +102,14 @@ impl<E: Engine> WasmRuntime<E> {
     pub fn collect(&mut self) -> Result<(), Fault> {
         let mut calls = Calls { access: &mut self.instance };
         let mut state = self.state.borrow_mut();
-        for slot in state.roots.freed() {
-            calls.set_root(slot, WasmValue::from(Value::FALSE))?;
-        }
+        calls.clear_freed_roots(&mut state)?;
         calls.status(Export::Collect, &[])?;
         loop {
             let handle = calls.raw(Export::DeadHandle, &[])?;
             if handle == 0 {
                 return Ok(());
             }
-            state.externals.drop_handle(handle);
+            state.drop_handle(handle);
         }
     }
 
@@ -119,8 +124,8 @@ impl<E: Engine> WasmRuntime<E> {
     }
 }
 
-/// Checks that the runtime's descriptor has this build's value encoding.
-fn check_encoding(instance: &mut dyn Access) -> Result<(), EngineError> {
+/// Checks that the runtime's descriptor has this build's value encoding, and returns the descriptor.
+fn check_encoding(instance: &mut dyn Access) -> Result<Descriptor, EngineError> {
     let mut calls = Calls { access: instance };
     let address = calls.raw(Export::LayoutDescriptor, &[]).map_err(|_| EngineError::Encoding)? as u32;
     let len = calls.raw(Export::LayoutDescriptorLen, &[]).map_err(|_| EngineError::Encoding)? as u32;
@@ -134,7 +139,7 @@ fn check_encoding(instance: &mut dyn Access) -> Result<(), EngineError> {
             return Err(EngineError::Encoding);
         }
     }
-    Ok(())
+    Ok(runtime)
 }
 
 /// A step of a [`WasmRuntime`]: what the host holds while it drives the runtime. Dropping it ends the step.
@@ -154,7 +159,7 @@ impl<E: Engine> WasmSession<'_, '_, E> {
     /// Returns a context for host-call-style work outside a call, such as making the values that a host passes in.
     pub fn with_cx<R>(&mut self, body: impl FnOnce(&mut WasmCx<'_>) -> R) -> R {
         let mut state = self.state.borrow_mut();
-        body(&mut WasmCx::new(&mut *self.instance, &mut state, Vec::new()))
+        body(&mut WasmCx::new(&mut *self.instance, &mut state, 0, 0))
     }
 }
 
@@ -238,15 +243,13 @@ impl<E: Engine> Backend for Wasm<E> {
         'gc: 's;
 
     fn handle<'gc>(session: &mut Self::Session<'_, 'gc>, value: Self::Value<'gc>) -> Result<WasmHandle, Fault> {
-        let handle = session.state.borrow_mut().roots.take()?;
-        let slot = session.state.borrow().roots.slot(&handle)?;
-        session.calls().set_root(slot, value)?;
-        Ok(handle)
+        let mut state = session.state.borrow_mut();
+        Calls { access: &mut *session.instance }.root(&mut state, value)
     }
 
     fn value<'gc>(session: &mut Self::Session<'_, 'gc>, handle: &WasmHandle) -> Result<Self::Value<'gc>, Fault> {
-        let slot = session.state.borrow().roots.slot(handle)?;
-        Ok(WasmValue(session.calls().value(Export::GetRoot, &[u64::from(slot)])?))
+        let mut state = session.state.borrow_mut();
+        Calls { access: &mut *session.instance }.root_value(&mut state, handle)
     }
 
     fn make_coroutine<'gc>(session: &mut Self::Session<'_, 'gc>, body: Self::Value<'gc>) -> Result<Self::Value<'gc>, Fault> {

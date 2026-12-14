@@ -6,7 +6,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ragwort_common_core::Fault;
-use ragwort_common_core::host::{HostTable, HostVector};
+use crate::direct::Layouts;
+use crate::hosted::{HostObjects, OBJECT_BIT, SharedObjects};
 
 /// Numbers each [`HostState`], so a handle of another runtime is noticed.
 static RUNTIMES: AtomicU64 = AtomicU64::new(1);
@@ -14,10 +15,6 @@ static RUNTIMES: AtomicU64 = AtomicU64::new(1);
 /// The kind id of every external reference that the host makes. The runtime compares two of them by their handle only, so a
 /// reference is equal to itself and nothing else.
 pub const HOST_EXTERNAL_KIND: u32 = 1;
-/// The kind id of a table that the host keeps. The runtime asks the host on every access. See `ABI.md`, section 4.10.
-pub const HOST_TABLE_KIND: u32 = 2;
-/// The kind id of a vector that the host keeps.
-pub const HOST_VECTOR_KIND: u32 = 3;
 
 /// The host's side of an instance of the runtime.
 #[derive(Debug)]
@@ -26,26 +23,32 @@ pub struct HostState {
     pub(crate) externals: Externals,
     /// The address of the runtime's work counter, once read.
     pub(crate) work_address: Option<u32>,
+    /// The address of the stack window, once read. It never moves.
+    pub(crate) stack_window: Option<u32>,
+    /// The address of the root window, once read. It never moves; the table it shows moves when it grows.
+    pub(crate) root_window: Option<u32>,
+    /// The object layouts that the host reads in place. Without them every read is an export call.
+    pub(crate) layouts: Layouts,
     /// The fault of the last host call that failed. See [`HostDispatch::run`](crate::HostDispatch::run).
     pub(crate) fault: Option<Fault>,
-    /// What an access to a host object left for the runtime to take. See [`crate::hosted`].
-    pub(crate) pending: Pending,
-}
-
-/// What an access to a host object left for the runtime to take next.
-#[derive(Default, Debug)]
-pub(crate) struct Pending {
-    /// The text of a result longer than the runtime's buffer.
-    pub(crate) text: Vec<u8>,
-    /// The keys that the last listing of a table's keys found, which the runtime takes one at a time.
-    pub(crate) keys: Vec<crate::hosted::Owned>,
+    /// The tables and vectors that the host keeps, shared with the runtime's import. See [`crate::hosted`].
+    pub(crate) objects: SharedObjects,
 }
 
 impl HostState {
-    /// A state for a runtime started with `root_slots` root slots.
-    pub fn new(root_slots: u32) -> Self {
-        let roots = Roots { runtime: RUNTIMES.fetch_add(1, Ordering::Relaxed), next: 0, capacity: root_slots, freed: Rc::default() };
-        Self { roots, externals: Externals::default(), work_address: None, fault: None, pending: Pending::default() }
+    /// A state for a new instance of the runtime.
+    pub fn new() -> Self {
+        let roots = Roots { runtime: RUNTIMES.fetch_add(1, Ordering::Relaxed), next: 0, freed: Rc::default() };
+        Self {
+            roots,
+            externals: Externals::default(),
+            work_address: None,
+            stack_window: None,
+            root_window: None,
+            layouts: Layouts::default(),
+            fault: None,
+            objects: SharedObjects::default(),
+        }
     }
 
     /// Takes the fault of the last host call that failed, if it was not taken yet.
@@ -53,9 +56,29 @@ impl HostState {
         self.fault.take()
     }
 
-    /// Returns the number of external references whose data the host still keeps.
+    /// Returns the number of external references whose data the host still keeps, tables and vectors included.
     pub fn externals(&self) -> usize {
-        self.externals.live
+        self.externals.live + self.objects.borrow().live()
+    }
+
+    /// Returns the tables and vectors that the host keeps, for an engine's import `ragwort.host_object`.
+    pub fn objects(&self) -> Rc<RefCell<HostObjects>> {
+        Rc::clone(&self.objects)
+    }
+
+    /// Drops the data of `handle`, which the runtime reported dead.
+    pub(crate) fn drop_handle(&mut self, handle: u64) {
+        if handle & OBJECT_BIT != 0 {
+            self.objects.borrow_mut().drop_handle(handle);
+        } else {
+            self.externals.drop_handle(handle);
+        }
+    }
+}
+
+impl Default for HostState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -64,23 +87,28 @@ impl HostState {
 pub(crate) struct Roots {
     runtime: u64,
     next: u32,
-    capacity: u32,
     freed: Rc<RefCell<Vec<u32>>>,
 }
 
 impl Roots {
-    /// Takes a free slot for a new handle. The caller writes the value. Fails with [`Fault::OutOfMemory`] if every slot is held.
-    pub(crate) fn take(&mut self) -> Result<WasmHandle, Fault> {
+    /// Takes a free slot of a table of `len` slots for a new handle. The caller writes the value. Returns `None` if every
+    /// slot is held: the caller grows the table to more than [`Roots::next`] slots and asks again.
+    pub(crate) fn take(&mut self, len: u32) -> Option<WasmHandle> {
         let reused = self.freed.borrow_mut().pop();
         let index = match reused {
             Some(index) => index,
-            None if self.next < self.capacity => {
+            None if self.next < len => {
                 self.next += 1;
                 self.next - 1
             }
-            None => return Err(Fault::OutOfMemory),
+            None => return None,
         };
-        Ok(WasmHandle(Rc::new(Slot { runtime: self.runtime, index, freed: Rc::clone(&self.freed) })))
+        Some(WasmHandle(Rc::new(Slot { runtime: self.runtime, index, freed: Rc::clone(&self.freed) })))
+    }
+
+    /// Returns the number of slots that handles have taken so far, held or freed.
+    pub(crate) fn next(&self) -> u32 {
+        self.next
     }
 
     /// Returns the slots that no handle holds and that may still hold a value.
@@ -130,19 +158,6 @@ pub(crate) struct Externals {
 /// The data of one external reference.
 struct Data(Box<dyn Any>);
 
-/// A table that the host keeps, as [`Externals`] holds it, with whether it was writable when it was made.
-pub(crate) struct KeptTable {
-    pub(crate) table: Box<dyn HostTable>,
-    pub(crate) writable: bool,
-}
-
-/// A vector that the host keeps, as [`Externals`] holds it, with whether it was writable and its length when it was made.
-pub(crate) struct KeptVector {
-    pub(crate) vector: Box<dyn HostVector>,
-    pub(crate) writable: bool,
-    pub(crate) len: usize,
-}
-
 impl std::fmt::Debug for Data {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("Data")
@@ -170,12 +185,6 @@ impl Externals {
     pub(crate) fn get(&self, handle: u64) -> Option<&dyn Any> {
         let index = usize::try_from(handle.checked_sub(1)?).ok()?;
         Some(&*self.slots.get(index)?.as_ref()?.0)
-    }
-
-    /// Returns the data of handle `handle` to change, or `None` if it is no handle of a kept reference.
-    pub(crate) fn get_mut(&mut self, handle: u64) -> Option<&mut dyn Any> {
-        let index = usize::try_from(handle.checked_sub(1)?).ok()?;
-        Some(&mut *self.slots.get_mut(index)?.as_mut()?.0)
     }
 
     /// Drops the data of handle `handle`, whose reference the runtime collected.

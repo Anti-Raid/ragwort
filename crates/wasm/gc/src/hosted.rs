@@ -1,27 +1,23 @@
-//! Tables and vectors that the host keeps. The runtime holds only the host's handle, in an external reference of kind
-//! [`HOST_TABLE_KIND`] or [`HOST_VECTOR_KIND`], and asks the host on every access through the import
-//! `ragwort.host_object`. Nothing of the host's data is copied into the arena but the values that an access returns. See
-//! `ABI.md`, section 4.10.
+//! Tables and vectors that the host keeps. Each one is an external table or vector of the arena, as on the VM, whose host is a
+//! [`Remote`] that asks the real host through the import `ragwort.host_object`. The arena caches what it reads, as for the VM's
+//! external tables, so the host sees a key once until a program writes it. Nothing of the host's data is copied up front.
+//! See `ABI.md`, section 4.10.
 //!
-//! An access runs in three parts, so that a collection never repeats a question to the host: a mutation reads the arguments,
-//! the import runs outside any mutation, and a last mutation makes the answer, which it can run again after a collection.
+//! The import runs inside the mutation of the export that reads the table. Each such export asks [`room`](crate::room)
+//! before the access and nothing after it, so a collection never repeats a question to the host.
 
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 
-use ragwort_common_core::kind::Kind;
+use ragwort_common_types::Error;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::num::{Ints, Nums};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbols;
-use ragwort_common_types::table::{Key, KeyCopy};
-use ragwort_common_types::vector::Vectors;
+use ragwort_common_types::table::{ExternalTable, Key, KeyCopy, Refused, Shape, Table, Tables};
+use ragwort_common_types::vector::{ExternVector, ExternalVector, Vectors};
 
-use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, OK, SMALL, code, room, with_arena_mut, with_mutation_u64};
-
-/// The external kind of a table that the host keeps.
-pub const HOST_TABLE_KIND: u32 = 2;
-/// The external kind of a vector that the host keeps.
-pub const HOST_VECTOR_KIND: u32 = 3;
+use crate::control::queue_dead;
+use crate::{ERR_INVALID_ARG, ERR_TYPE, SMALL, code, room, with_mutation_u64};
 
 // The operations of `ragwort.host_object`.
 const TABLE_LEN: u32 = 0;
@@ -30,8 +26,8 @@ const TABLE_GET: u32 = 2;
 const TABLE_SET: u32 = 3;
 const TABLE_DELETE: u32 = 4;
 const TABLE_KEYS: u32 = 5;
-const TABLE_KEY: u32 = 6;
-const VECTOR_LEN: u32 = 7;
+const TABLE_GET_AT: u32 = 6;
+const TABLE_CLEAR: u32 = 7;
 const VECTOR_GET: u32 = 8;
 const VECTOR_SET: u32 = 9;
 const TAKE_TEXT: u32 = 10;
@@ -47,8 +43,10 @@ const TAG_STRING: u64 = 6;
 const TAG_SYMBOL: u64 = 7;
 const TAG_TABLE: u64 = 8;
 const TAG_VECTOR: u64 = 9;
+/// Written to the result before each question, so a result the host did not write is noticed.
+const TAG_UNSET: u64 = 0xFF;
 
-/// The words of an item: its tag, its bits, and the address and length of its text.
+/// The words of an item: its tag, its bits, and two more. A key or value has the address and length of its text there.
 const ITEM_WORDS: usize = 4;
 /// The first word of each item, and of the result buffer's address and capacity.
 const KEY: usize = 0;
@@ -59,294 +57,415 @@ const EXCHANGE_WORDS: usize = BUFFER + 2;
 /// The bytes of result text that the buffer holds before the host has to keep the text for [`TAKE_TEXT`].
 const BUFFER_BYTES: usize = 256;
 
-/// The record that the runtime and the host exchange items in, with the text of each item.
-struct Exchange {
-    words: Vec<u64>,
-    key_text: Vec<u8>,
-    value_text: Vec<u8>,
-    result_text: Vec<u8>,
-}
+/// The answer of [`TABLE_SET`] or [`VECTOR_SET`] when the host stored the value. It answers `1` when it refused it.
+const STORED: i64 = 0;
+/// The answer of [`TABLE_GET_AT`] for a host table that reads by key only.
+const NO_POSITIONS: i64 = 2;
 
 thread_local! {
-    static EXCHANGE: RefCell<Exchange> = RefCell::new(Exchange {
-        words: vec![0; EXCHANGE_WORDS],
-        key_text: Vec::new(),
-        value_text: Vec::new(),
-        result_text: vec![0; BUFFER_BYTES],
+    /// The record that the runtime and the host exchange items in. Its address never changes.
+    static WORDS: [Cell<u64>; EXCHANGE_WORDS] = const { [const { Cell::new(0) }; EXCHANGE_WORDS] };
+    /// The buffer that the host writes result text to.
+    static BUFFER_TEXT: RefCell<Vec<u8>> = RefCell::new(vec![0; BUFFER_BYTES]);
+    /// The status of the first question to the host that failed in the running export, which the export reports.
+    static FAILED: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+fn set_word(at: usize, word: u64) {
+    WORDS.with(|words| words[at].set(word));
+}
+
+fn word(at: usize) -> u64 {
+    WORDS.with(|words| words[at].get())
+}
+
+/// Writes `key` as the item at word `at`. Its text stays where it is: the host reads it there during the question.
+fn put_key(at: usize, key: Key<'_>) {
+    let (tag, bits, text) = match key {
+        Key::String(text) => (TAG_STRING, 0, text.as_bytes()),
+        Key::Symbol(name) => (TAG_SYMBOL, 0, name.as_bytes()),
+        Key::Integer(integer) => (TAG_INTEGER, integer as u64, &[][..]),
+        Key::Float(real) => (TAG_REAL, real.to_bits(), &[][..]),
+        Key::Char(character) => (TAG_CHAR, u64::from(character), &[][..]),
+        Key::Boolean(boolean) => (TAG_BOOLEAN, u64::from(boolean), &[][..]),
+    };
+    set_word(at, tag);
+    set_word(at + 1, bits);
+    set_word(at + 2, text.as_ptr() as usize as u64);
+    set_word(at + 3, text.len() as u64);
+}
+
+/// Forgets the failure of a question of an earlier export. Every export calls it first.
+pub(crate) fn begin() {
+    FAILED.set(None);
+}
+
+/// Takes the status of a question to the host that failed in the running export.
+pub(crate) fn failure() -> Option<i32> {
+    FAILED.take()
+}
+
+/// Asks the host operation `op` of the object `handle`, with the items already written. Returns the host's answer. A failure
+/// is kept for the export to report, and returns `None`.
+fn ask(op: u32, handle: u64) -> Option<i64> {
+    let address = BUFFER_TEXT.with(|buffer| {
+        let buffer = buffer.borrow();
+        set_word(BUFFER, buffer.as_ptr() as usize as u64);
+        set_word(BUFFER + 1, buffer.len() as u64);
+        WORDS.with(|words| words.as_ptr() as usize as u32)
     });
-}
-
-/// A value as the host reads it: a tag, bits, and the text of a string or symbol.
-struct Item {
-    tag: u64,
-    bits: u64,
-    text: Vec<u8>,
-}
-
-impl Item {
-    /// Returns `key` as an item.
-    fn of_key(key: Key<'_>) -> Self {
-        let (tag, bits, text) = match key {
-            Key::String(text) => (TAG_STRING, 0, text.as_bytes().to_vec()),
-            Key::Symbol(name) => (TAG_SYMBOL, 0, name.as_bytes().to_vec()),
-            Key::Integer(integer) => (TAG_INTEGER, integer as u64, Vec::new()),
-            Key::Float(real) => (TAG_REAL, real.to_bits(), Vec::new()),
-            Key::Char(character) => (TAG_CHAR, u64::from(character), Vec::new()),
-            Key::Boolean(boolean) => (TAG_BOOLEAN, u64::from(boolean), Vec::new()),
-        };
-        Self { tag, bits, text }
-    }
-
-    /// Returns the index `index` as an item.
-    fn of_index(index: u32) -> Self {
-        Self { tag: TAG_INTEGER, bits: u64::from(index), text: Vec::new() }
-    }
-
-    /// Returns `value` as an item, or `None` if a [`Key`] cannot say it. It spends work by the length of its text.
-    fn of_value<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Option<Self>, i32> {
-        let Some(copy) = KeyCopy::of(mc, value) else { return Ok(None) };
-        let item = Self::of_key(copy.key());
-        mc.spend_work(item.text.len() as u64).map_err(code)?;
-        Ok(Some(item))
-    }
-
-    /// Makes the value that the item says. Tables and vectors become references to the host's handle.
-    fn make<'gc>(&self, mc: &Mutation<'gc>) -> Result<Value<'gc>, i32> {
-        let text = std::str::from_utf8(&self.text).map_err(|_| ERR_INVALID_ARG);
-        match self.tag {
-            TAG_VOID => Ok(Value::VOID),
-            TAG_NONE => Ok(Value::NONE),
-            TAG_BOOLEAN => Ok(Value::boolean(self.bits != 0)),
-            TAG_CHAR => u32::try_from(self.bits).ok().and_then(char::from_u32).map(Value::char).ok_or(ERR_INVALID_ARG),
-            TAG_INTEGER => {
-                room(mc, SMALL)?;
-                let nums = Nums::new(mc);
-                Ok(Ints(&nums).from_i64(self.bits as i64).map_err(code)?.value())
-            }
-            TAG_REAL => {
-                room(mc, SMALL)?;
-                Value::flonum(mc, f64::from_bits(self.bits)).map_err(code)
-            }
-            TAG_STRING => {
-                room(mc, self.text.len() + SMALL)?;
-                mc.spend_work(self.text.len() as u64).map_err(code)?;
-                Ok(string::from_str(&Strings::new(mc), text?).map_err(code)?.value())
-            }
-            TAG_SYMBOL => {
-                room(mc, self.text.len() + SMALL)?;
-                mc.spend_work(self.text.len() as u64).map_err(code)?;
-                let symbols = Symbols::of_arena(mc).map_err(code)?;
-                Ok(symbols.intern_str(&Strings::new(mc), text?).map_err(code)?.value(mc))
-            }
-            TAG_TABLE => crate::control::host_reference(mc, HOST_TABLE_KIND, self.bits),
-            TAG_VECTOR => crate::control::host_reference(mc, HOST_VECTOR_KIND, self.bits),
-            _ => Err(ERR_INVALID_ARG),
-        }
-    }
-}
-
-/// Returns the host's handle of `bits` if it is a reference to a host object of kind `kind_id`.
-pub(crate) fn handle_of(bits: u64, kind_id: u32) -> Option<u64> {
-    // Only an external reference can be one, and the check needs no step.
-    if Kind::of_in(Value::from_bits(bits), &[]) != Kind::External {
-        return None;
-    }
-    with_arena_mut(None, |rt| rt.arena.mutate(|mc| crate::control::host_handle(mc, Value::from_bits(bits), kind_id)))
-}
-
-/// Reads `value` as an item in a mutation, and spends a unit of work for the access.
-fn read_item(value: u64) -> Result<Option<Item>, i32> {
-    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
-        rt.arena.mutate(|mc| {
-            mc.spend_work(1).map_err(code)?;
-            Item::of_value(mc, Value::from_bits(value))
-        })
-    })
-}
-
-/// Spends a unit of work for an access that reads no value.
-fn spend_access() -> Result<(), i32> {
-    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| rt.arena.mutate(|mc| mc.spend_work(1).map_err(code)))
-}
-
-/// Writes `item` at word `at` of the exchange, with its text in `text`.
-fn write_item(words: &mut [u64], at: usize, item: &Item, text: &mut Vec<u8>) {
-    text.clear();
-    text.extend_from_slice(&item.text);
-    words[at] = item.tag;
-    words[at + 1] = item.bits;
-    words[at + 2] = text.as_ptr() as usize as u64;
-    words[at + 3] = text.len() as u64;
-}
-
-/// Asks the host operation `op` of the object `handle`, with the items `key` and `value`. Returns the host's answer, or its
-/// status as an error.
-fn ask(op: u32, handle: u64, key: Option<&Item>, value: Option<&Item>) -> Result<i64, i32> {
-    let address = EXCHANGE.with(|exchange| {
-        let mut exchange = exchange.borrow_mut();
-        let Exchange { words, key_text, value_text, result_text } = &mut *exchange;
-        if let Some(key) = key {
-            write_item(words, KEY, key, key_text);
-        }
-        if let Some(value) = value {
-            write_item(words, VALUE, value, value_text);
-        }
-        words[BUFFER] = result_text.as_ptr() as usize as u64;
-        words[BUFFER + 1] = result_text.len() as u64;
-        words.as_ptr() as usize as u32
-    });
-    // No borrow of the exchange is held while the host writes to it.
+    set_word(RESULT, TAG_UNSET);
+    // No borrow of the buffer is held while the host writes to it.
     let answer = crate::abi::host_object(op, handle, address);
     if answer < 0 {
-        return Err(i32::try_from(-answer).unwrap_or(ERR_INVALID_ARG));
+        let status = answer.checked_neg().and_then(|status| i32::try_from(status).ok());
+        fail(status.unwrap_or(ERR_INVALID_ARG));
+        return None;
     }
-    Ok(answer)
+    Some(answer)
 }
 
-/// Returns the result item that the host wrote. Text longer than the buffer is taken with [`TAKE_TEXT`].
-fn result(handle: u64) -> Result<Item, i32> {
-    let (tag, bits, len) = EXCHANGE.with(|exchange| {
-        let words = &exchange.borrow().words;
-        (words[RESULT], words[RESULT + 1], words[RESULT + 3] as usize)
-    });
-    let fits = EXCHANGE.with(|exchange| len <= exchange.borrow().result_text.len());
-    if !fits {
-        EXCHANGE.with(|exchange| exchange.borrow_mut().result_text.resize(len, 0));
-        ask(TAKE_TEXT, handle, None, None)?;
-    }
-    let text = EXCHANGE.with(|exchange| exchange.borrow().result_text[..len].to_vec());
-    Ok(Item { tag, bits, text })
-}
-
-/// Makes the value of `item` in a mutation, collecting first if [`room`] asks for it.
-fn make(item: &Item) -> u64 {
-    with_mutation_u64(|mc| item.make(mc))
-}
-
-/// Records `status` as the last error and returns it negated, as an export that returns a status does.
-fn failed_i32(status: i32) -> i32 {
-    crate::set_last_error(status);
-    -status
-}
-
-/// Records `status` as the last error and returns [`crate::ERROR_SENTINEL`].
-fn failed_u64(status: i32) -> u64 {
-    crate::set_last_error(status);
-    crate::ERROR_SENTINEL
-}
-
-/// Returns `answer` as a status of an export, which fits an `i32`.
-fn status(answer: i64) -> i32 {
-    crate::set_last_error(OK);
-    i32::try_from(answer).unwrap_or(i32::MAX)
-}
-
-pub(crate) fn table_len(handle: u64) -> i32 {
-    match spend_access().and_then(|()| ask(TABLE_LEN, handle, None, None)) {
-        Ok(answer) => status(answer),
-        Err(error) => failed_i32(error),
+/// Keeps `status` as the failure of the running export, unless an earlier one is kept.
+fn fail(status: i32) {
+    if FAILED.get().is_none() {
+        FAILED.set(Some(status));
     }
 }
 
-pub(crate) fn table_has(handle: u64, key: u64) -> i32 {
-    let asked = read_item(key).and_then(|item| match item {
-        Some(item) => ask(TABLE_HAS, handle, Some(&item), None),
-        // A value that a key cannot say is never a key of a host table.
-        None => Ok(0),
-    });
-    match asked {
-        Ok(answer) => status(answer),
-        Err(error) => failed_i32(error),
-    }
-}
-
-pub(crate) fn table_get(handle: u64, key: u64) -> u64 {
-    let Ok(Some(item)) = read_item(key) else { return failed_u64(ERR_NOT_FOUND) };
-    match ask(TABLE_GET, handle, Some(&item), None) {
-        Ok(0) => failed_u64(ERR_NOT_FOUND),
-        Ok(_) => match result(handle) {
-            Ok(found) => make(&found),
-            Err(error) => failed_u64(error),
-        },
-        Err(error) => failed_u64(error),
-    }
-}
-
-pub(crate) fn table_set(handle: u64, key: u64, value: u64) -> i32 {
-    let items = read_item(key).and_then(|key| Ok((key, read_item(value)?)));
-    let asked = match items {
-        Ok((Some(key), Some(value))) => ask(TABLE_SET, handle, Some(&key), Some(&value)),
-        // The host refuses what a key cannot say.
-        Ok(_) => Err(ERR_INVALID_ARG),
-        Err(error) => Err(error),
-    };
-    match asked {
-        Ok(_) => status(i64::from(OK)),
-        Err(error) => failed_i32(error),
-    }
-}
-
-pub(crate) fn table_delete(handle: u64, key: u64) -> i32 {
-    let asked = read_item(key).and_then(|item| match item {
-        Some(item) => ask(TABLE_DELETE, handle, Some(&item), None),
-        None => Ok(0),
-    });
-    match asked {
-        Ok(answer) => status(answer),
-        Err(error) => failed_i32(error),
-    }
-}
-
-/// Returns a new vector of the keys of the host's table, in its order.
-pub(crate) fn table_keys(handle: u64) -> u64 {
-    let count = match spend_access().and_then(|()| ask(TABLE_KEYS, handle, None, None)) {
-        Ok(count) => count,
-        Err(error) => return failed_u64(error),
-    };
-    let Ok(count) = u32::try_from(count) else { return failed_u64(ERR_OUT_OF_BOUNDS) };
-    let mut keys = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let asked = ask(TABLE_KEY, handle, Some(&Item::of_index(index)), None).and_then(|_| result(handle));
-        match asked {
-            Ok(key) => keys.push(key),
-            Err(error) => return failed_u64(error),
+/// Makes the value of the result that the host wrote, in `mc`.
+fn result<'gc>(mc: &Mutation<'gc>, handle: u64) -> Result<Option<Value<'gc>>, Error> {
+    let (tag, bits, extra, len) = (word(RESULT), word(RESULT + 1), word(RESULT + 2), word(RESULT + 3));
+    match tag {
+        TAG_VOID => return Ok(Some(Value::VOID)),
+        TAG_NONE => return Ok(Some(Value::NONE)),
+        TAG_BOOLEAN => return Ok(Some(Value::boolean(bits != 0))),
+        TAG_CHAR => {
+            let Some(character) = u32::try_from(bits).ok().and_then(char::from_u32) else {
+                fail(ERR_INVALID_ARG);
+                return Ok(None);
+            };
+            return Ok(Some(Value::char(character)));
+        }
+        TAG_INTEGER => {
+            if let Some(fixnum) = Value::fixnum(bits as i64) {
+                return Ok(Some(fixnum));
+            }
+            let nums = Nums::new(mc);
+            return Ok(Some(Ints(&nums).from_i64(bits as i64)?.value()));
+        }
+        TAG_REAL => return Ok(Some(Value::flonum(mc, f64::from_bits(bits))?)),
+        // The handle is given to a `Handle` at once, which gives it back to the host if making the table fails.
+        TAG_TABLE => {
+            let table = remote_table(mc, Handle(bits), None, extra & 1 != 0, (extra >> 1) as usize)?;
+            return Ok(Some(table.value(mc)));
+        }
+        TAG_VECTOR => {
+            let vector = remote_vector(mc, Handle(bits), len as usize, extra & 1 != 0, (extra >> 1) as usize)?;
+            return Ok(Some(vector.value(mc)));
+        }
+        TAG_STRING | TAG_SYMBOL => {}
+        _ => {
+            fail(ERR_INVALID_ARG);
+            return Ok(None);
         }
     }
-    let text: usize = keys.iter().map(|key| key.text.len()).sum();
+    let Some(len) = text_len(len) else { return Ok(None) };
+    mc.spend_work(len as u64)?;
+    if !take_text(handle, len) {
+        return Ok(None);
+    }
+    let made = BUFFER_TEXT.with(|buffer| {
+        let buffer = buffer.borrow();
+        let Ok(text) = std::str::from_utf8(&buffer[..len]) else {
+            fail(ERR_INVALID_ARG);
+            return Ok(None);
+        };
+        let strings = Strings::new(mc);
+        if tag == TAG_STRING {
+            return Ok(Some(string::from_str(&strings, text)?.value()));
+        }
+        Ok(Some(Symbols::of_arena(mc)?.intern_str(&strings, text)?.value(mc)))
+    });
+    release_buffer();
+    made
+}
+
+/// The longest result text that the runtime takes.
+const MAX_TEXT: usize = 1 << 30;
+
+/// Returns the length of a result's text, or `None`, with the failure kept, if the runtime does not take that much.
+fn text_len(len: u64) -> Option<usize> {
+    let len = usize::try_from(len).ok().filter(|len| *len <= MAX_TEXT);
+    if len.is_none() {
+        fail(ERR_INVALID_ARG);
+    }
+    len
+}
+
+/// Makes sure the buffer holds the result's `len` bytes of text, taking them from the host if they did not fit. Returns
+/// `false` if the host failed.
+fn take_text(handle: u64, len: usize) -> bool {
+    let fits = BUFFER_TEXT.with(|buffer| len <= buffer.borrow().len());
+    if fits {
+        return true;
+    }
+    BUFFER_TEXT.with(|buffer| buffer.borrow_mut().resize(len, 0));
+    ask(TAKE_TEXT, handle).is_some()
+}
+
+/// Gives back what a long text grew the buffer by.
+fn release_buffer() {
+    BUFFER_TEXT.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        if buffer.len() > BUFFER_BYTES {
+            buffer.truncate(BUFFER_BYTES);
+            buffer.shrink_to_fit();
+        }
+    });
+}
+
+/// Reads the keys that [`TABLE_KEYS`] listed in the result text: for each key its tag, bits and text length as words, then
+/// its text, padded to a word.
+fn listed_keys(handle: u64, count: usize) -> Vec<Listed> {
+    let Some(len) = text_len(word(RESULT + 3)) else { return Vec::new() };
+    if !take_text(handle, len) {
+        return Vec::new();
+    }
+    let keys = BUFFER_TEXT.with(|buffer| {
+        let buffer = buffer.borrow();
+        // Each key takes at least three words, which bounds a count that the host got wrong.
+        let mut keys = Vec::with_capacity(count.min(len / 24));
+        let mut at = 0;
+        for _ in 0..count {
+            let Some(key) = Listed::read(&buffer[..len], &mut at) else {
+                fail(ERR_INVALID_ARG);
+                return Vec::new();
+            };
+            keys.push(key);
+        }
+        keys
+    });
+    release_buffer();
+    keys
+}
+
+/// A key that the host listed, copied out of the result text.
+enum Listed {
+    String(Box<str>),
+    Symbol(Box<str>),
+    Integer(i64),
+    Float(f64),
+    Char(char),
+    Boolean(bool),
+}
+
+impl Listed {
+    /// Reads the key at byte `at` of `text`, and moves `at` past it.
+    fn read(text: &[u8], at: &mut usize) -> Option<Self> {
+        let tag = read_word(text, *at)?;
+        let bits = read_word(text, *at + 8)?;
+        let len = usize::try_from(read_word(text, *at + 16)?).ok()?;
+        let start = *at + 24;
+        let end = start.checked_add(len)?;
+        let name = text.get(start..end)?;
+        *at = end.checked_next_multiple_of(8)?;
+        Some(match tag {
+            TAG_STRING => Self::String(std::str::from_utf8(name).ok()?.into()),
+            TAG_SYMBOL => Self::Symbol(std::str::from_utf8(name).ok()?.into()),
+            TAG_INTEGER => Self::Integer(bits as i64),
+            TAG_REAL => Self::Float(f64::from_bits(bits)),
+            TAG_CHAR => Self::Char(u32::try_from(bits).ok().and_then(char::from_u32)?),
+            TAG_BOOLEAN => Self::Boolean(bits != 0),
+            _ => return None,
+        })
+    }
+
+    fn key(&self) -> Key<'_> {
+        match self {
+            Self::String(text) => Key::String(text),
+            Self::Symbol(name) => Key::Symbol(name),
+            Self::Integer(integer) => Key::Integer(*integer),
+            Self::Float(real) => Key::Float(*real),
+            Self::Char(character) => Key::Char(*character),
+            Self::Boolean(boolean) => Key::Boolean(*boolean),
+        }
+    }
+}
+
+/// Returns the little-endian word at byte `at` of `text`.
+fn read_word(text: &[u8], at: usize) -> Option<u64> {
+    let bytes = text.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// Gives `handle` back to the host once the arena drops the table or vector that holds it.
+struct Handle(u64);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        queue_dead(self.0);
+    }
+}
+
+/// The host of an external table whose entries the real host keeps. `WRITABLE` is whether the host's table was writable when
+/// it was made.
+struct Remote<const WRITABLE: bool> {
+    handle: Handle,
+    /// The keys of the last listing, until a program writes the table.
+    keys: OnceCell<Vec<Listed>>,
+}
+
+impl<const WRITABLE: bool> Remote<WRITABLE> {
+    fn new(handle: Handle) -> Self {
+        Self { handle, keys: OnceCell::new() }
+    }
+}
+
+impl<const WRITABLE: bool> ExternalTable for Remote<WRITABLE> {
+    const WRITABLE: bool = WRITABLE;
+
+    fn len(&self) -> usize {
+        ask(TABLE_LEN, self.handle.0).map_or(0, |len| len as usize)
+    }
+
+    fn has(&self, key: Key<'_>) -> bool {
+        put_key(KEY, key);
+        ask(TABLE_HAS, self.handle.0) == Some(1)
+    }
+
+    fn get<'gc>(&self, mc: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
+        put_key(KEY, key);
+        if ask(TABLE_GET, self.handle.0) != Some(1) {
+            return Ok(None);
+        }
+        result(mc, self.handle.0)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = Key<'_>> {
+        if self.keys.get().is_none() {
+            let count = ask(TABLE_KEYS, self.handle.0).map_or(0, |count| count as usize);
+            let listed = listed_keys(self.handle.0, count);
+            // A failed listing is not kept: the export fails, and the next one asks again.
+            if FAILED.get().is_none() {
+                let _filled = self.keys.set(listed);
+            }
+        }
+        self.keys.get().map_or(&[][..], Vec::as_slice).iter().map(Listed::key)
+    }
+
+    fn get_at<'gc>(&self, mc: &Mutation<'gc>, position: usize) -> Option<Result<Option<Value<'gc>>, Error>> {
+        set_word(KEY + 1, position as u64);
+        match ask(TABLE_GET_AT, self.handle.0) {
+            Some(1) => Some(result(mc, self.handle.0)),
+            Some(NO_POSITIONS) => None,
+            _ => Some(Ok(None)),
+        }
+    }
+
+    fn set<'gc>(&mut self, mc: &Mutation<'gc>, key: Key<'_>, value: Value<'gc>) -> Result<(), Refused> {
+        let copy = KeyCopy::of(mc, value).ok_or(Refused)?;
+        put_key(KEY, key);
+        put_key(VALUE, copy.key());
+        self.keys = OnceCell::new();
+        if ask(TABLE_SET, self.handle.0) == Some(STORED) {
+            return Ok(());
+        }
+        Err(Refused)
+    }
+
+    fn delete(&mut self, key: Key<'_>) -> bool {
+        put_key(KEY, key);
+        self.keys = OnceCell::new();
+        ask(TABLE_DELETE, self.handle.0) == Some(1)
+    }
+
+    fn clear(&mut self) {
+        self.keys = OnceCell::new();
+        ask(TABLE_CLEAR, self.handle.0);
+    }
+}
+
+/// The host of an external vector whose items the real host keeps.
+struct RemoteVector<const WRITABLE: bool> {
+    handle: Handle,
+    len: usize,
+}
+
+impl<const WRITABLE: bool> ExternalVector for RemoteVector<WRITABLE> {
+    const WRITABLE: bool = WRITABLE;
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get<'gc>(&self, mc: &Mutation<'gc>, index: usize) -> Result<Value<'gc>, Error> {
+        set_word(KEY + 1, index as u64);
+        if ask(VECTOR_GET, self.handle.0).is_some()
+            && let Some(value) = result(mc, self.handle.0)?
+        {
+            return Ok(value);
+        }
+        // The host's failure is kept, and the export reports it in place of this error. An error leaves nothing cached.
+        Err(Error::OutOfMemory)
+    }
+
+    fn set<'gc>(&mut self, mc: &Mutation<'gc>, index: usize, value: Value<'gc>) -> Result<(), Refused> {
+        let copy = KeyCopy::of(mc, value).ok_or(Refused)?;
+        set_word(KEY + 1, index as u64);
+        put_key(VALUE, copy.key());
+        if ask(VECTOR_SET, self.handle.0) == Some(STORED) {
+            return Ok(());
+        }
+        Err(Refused)
+    }
+}
+
+/// Makes an external table of the host's table `handle`. The arena counts `bytes` for it. The handle goes back to the host
+/// when the table is collected, or at once if making it fails.
+fn remote_table<'gc>(mc: &Mutation<'gc>, handle: Handle, shape: Option<Shape<'gc>>, writable: bool, bytes: usize) -> Result<Table<'gc>, Error> {
+    let tables = Tables::new(mc);
+    match (shape, writable) {
+        (Some(shape), true) => tables.external_shaped(shape, Remote::<true>::new(handle), bytes),
+        (Some(shape), false) => tables.external_shaped(shape, Remote::<false>::new(handle), bytes),
+        (None, true) => tables.external(Remote::<true>::new(handle), bytes),
+        (None, false) => tables.external(Remote::<false>::new(handle), bytes),
+    }
+}
+
+/// Makes an external vector of `len` items of the host's vector `handle`, as [`remote_table`] does.
+fn remote_vector<'gc>(mc: &Mutation<'gc>, handle: Handle, len: usize, writable: bool, bytes: usize) -> Result<ExternVector<'gc>, Error> {
+    let vectors = Vectors::new(mc);
+    if writable {
+        return Ok(vectors.external(RemoteVector::<true> { handle, len }, bytes)?);
+    }
+    Ok(vectors.external(RemoteVector::<false> { handle, len }, bytes)?)
+}
+
+/// Makes an external table of the host's table `handle`, with the shape `shape`, or with none if `shape` is `#f`. The runtime
+/// takes the handle: it puts it on the dead list when the table is collected, or at once if making the table fails.
+pub fn make_host_table(handle: u64, shape: u64, writable: u32, bytes: u32) -> u64 {
+    // The handle goes back to the host when this returns, unless a table took it.
+    let unused = Cell::new(Some(Handle(handle)));
     with_mutation_u64(|mc| {
-        // The room covers every key, so nothing collects while the keys are made.
-        room(mc, text + keys.len() * (SMALL + 8) + SMALL)?;
-        mc.spend_work(keys.len() as u64).map_err(code)?;
-        let mut made = Vec::with_capacity(keys.len());
-        for key in &keys {
-            made.push(key.make(mc)?);
-        }
-        Ok(Vectors::new(mc).from_slice(&made).map_err(code)?.value(mc))
+        room(mc, SMALL + bytes as usize)?;
+        let shape = Value::from_bits(shape);
+        let shape = if shape == Value::FALSE {
+            None
+        } else {
+            Some(Shape::of(shape).ok_or(ERR_TYPE)?)
+        };
+        let handle = unused.take().ok_or(ERR_INVALID_ARG)?;
+        Ok(remote_table(mc, handle, shape, writable != 0, bytes as usize).map_err(code)?.value(mc))
     })
 }
 
-pub(crate) fn vector_len(handle: u64) -> i32 {
-    match spend_access().and_then(|()| ask(VECTOR_LEN, handle, None, None)) {
-        Ok(answer) => status(answer),
-        Err(error) => failed_i32(error),
-    }
-}
-
-pub(crate) fn vector_ref(handle: u64, index: u32) -> u64 {
-    let asked = spend_access().and_then(|()| ask(VECTOR_GET, handle, Some(&Item::of_index(index)), None));
-    match asked.and_then(|_| result(handle)) {
-        Ok(item) => make(&item),
-        Err(error) => failed_u64(error),
-    }
-}
-
-pub(crate) fn vector_set(handle: u64, index: u32, value: u64) -> i32 {
-    let asked = read_item(value).and_then(|item| match item {
-        Some(item) => ask(VECTOR_SET, handle, Some(&Item::of_index(index)), Some(&item)),
-        None => Err(ERR_INVALID_ARG),
-    });
-    match asked {
-        Ok(_) => status(i64::from(OK)),
-        Err(error) => failed_i32(error),
-    }
+/// Makes an external vector of `len` items of the host's vector `handle`. The runtime takes the handle, as for
+/// [`make_host_table`].
+pub fn make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32) -> u64 {
+    let unused = Cell::new(Some(Handle(handle)));
+    with_mutation_u64(|mc| {
+        room(mc, SMALL + bytes as usize)?;
+        let handle = unused.take().ok_or(ERR_INVALID_ARG)?;
+        Ok(remote_vector(mc, handle, len as usize, writable != 0, bytes as usize).map_err(code)?.value(mc))
+    })
 }

@@ -137,26 +137,27 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
 }
 
 #[test]
-fn heap_base_shadow_stack_tables_strings_and_nums() {
+fn heap_base_stack_tables_strings_and_nums() {
     assert_eq!(gc_init(4 << 20, 2), OK);
     assert_ne!(gc_heap_base(), 0);
     assert_eq!(gc_begin_step(), OK);
 
-    // Shadow stack: push > 64 items to exercise growth, collect, and verify survival.
-    for i in 0..80i64 {
+    // The stack: push more items than the main segment holds to exercise growth, collect, and verify survival.
+    let count = crate::coroutines::MAIN_SLOTS as i64 + 80;
+    for i in 0..count {
         let p = gc_cons(fix(i), fix(i * 2));
-        assert_eq!(gc_shadow_push(p), i as i32);
+        assert_eq!(crate::coroutines::push(p), i as i32);
     }
-    assert_eq!(gc_shadow_depth(), 80);
+    assert_eq!(crate::coroutines::depth(), count as usize);
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_begin_step(), OK);
 
-    let p79 = gc_shadow_get(79);
-    assert_eq!(gc_car(p79), fix(79));
-    assert_eq!(gc_cdr(p79), fix(158));
-    assert_eq!(gc_shadow_pop(80), OK);
-    assert_eq!(gc_shadow_depth(), 0);
+    let last = crate::coroutines::slot(count as usize - 1);
+    assert_eq!(gc_car(last), fix(count - 1));
+    assert_eq!(gc_cdr(last), fix((count - 1) * 2));
+    crate::coroutines::pop(count as usize);
+    assert_eq!(crate::coroutines::depth(), 0);
 
     // Strings & symbols
     let bv = gc_make_bytevector(5, 0);
@@ -574,7 +575,7 @@ fn watch(arguments: &[u64]) {
                     Some(_) => Value::object(mc, WeakRef::new(mc, (Some(value), HELD), Value::FALSE).expect("room for a weak reference")),
                     None => Value::NULL,
                 };
-                mc.set_root(index + 9, watcher);
+                assert!(mc.set_host_root(index + 9, watcher));
             });
         });
     }
@@ -584,7 +585,7 @@ fn watch(arguments: &[u64]) {
 fn survived(name: &str) {
     for index in 9..16 {
         let alive = with_arena_mut(false, |rt| {
-            rt.arena.mutate(|mc| match mc.root(index).downcast::<WeakRef>(mc) {
+            rt.arena.mutate(|mc| match mc.host_root(index).and_then(|watcher| watcher.downcast::<WeakRef>(mc)) {
                 Some(weak) => weak.target(mc).0.is_some(),
                 None => true,
             })
@@ -903,18 +904,20 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     churn(made);
     assert_eq!(gc_as_flonum(made), i64::MAX as f64, "num_inexact");
 
-    // The shadow stack grows while it holds values that nothing else reaches.
-    for index in 0..200 {
-        let held = hold(1, numbered(index));
+    // The stack grows while it holds values that nothing else reaches.
+    let count = crate::coroutines::MAIN_SLOTS + 8;
+    for index in 0..count {
+        let held = hold(1, numbered(index as i64));
         let_go();
         watch(&[held]);
-        assert_eq!(gc_shadow_push(held), index as i32, "shadow_push");
-        survived("shadow_push");
+        assert_eq!(crate::coroutines::push(held), index as i32, "stack push");
+        survived("stack push");
     }
     churn(Value::NULL.to_bits());
-    for index in 0..200 {
-        assert!(is_numbered(gc_shadow_get(index as u32), index), "shadow_push");
+    for index in 0..count {
+        assert!(is_numbered(crate::coroutines::slot(index), index as i64), "stack push");
     }
+    crate::coroutines::pop(count);
 
     assert!(gc_majors() > majors + 100, "the calls did not collect");
     crate::stress_collections(false);
@@ -1013,6 +1016,78 @@ fn string_builders_keep_their_first_bytes_and_buffers_append_in_place() {
     // Adding to the buffer did not change the string made before.
     assert_eq!((gc_string_len(made), gc_string_buffer_len(buffer)), (4, 5));
     assert_eq!(gc_string_buffer_len(builder), -ERR_TYPE);
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+/// Stores `bits` in host root slot `index` as the host does: a plain store into the table, with no barrier.
+fn store_root_directly(index: usize, bits: u64) {
+    let stored = with_arena_mut(false, |rt| rt.arena.mutate(|mc| mc.set_host_root(index, Value::from_bits(bits))));
+    assert!(stored, "slot {index} is in the table");
+}
+
+/// The host stores young values into a root table that is older than they are, with no barrier: during a step, while a
+/// major collection marks, and before an evacuation. The collector scans and fixes the table every time, so each value
+/// survives, and the slot follows it when it moves.
+#[test]
+fn values_stored_directly_in_the_root_table_survive_minors_majors_and_evacuation() {
+    // Room for a copy of every page, which evacuating them all needs.
+    assert_eq!(gc_init(8 << 20, 2), OK);
+    assert_eq!(gc_grow_roots(40), OK);
+    // The table is now older than anything made below.
+    assert_eq!(gc_collect(), OK);
+    let slot = 32;
+
+    // A young value, then a minor collection.
+    assert_eq!(gc_begin_step(), OK);
+    let young = numbered(1);
+    store_root_directly(slot, young);
+    watch(&[young]);
+    assert_eq!(gc_end_step(), OK);
+    let minors = gc_minors();
+    assert_eq!(gc_collect_minor(), OK);
+    assert!(gc_minors() > minors, "no minor collection ran");
+    assert_eq!(gc_begin_step(), OK);
+    survived("minor");
+    churn(Value::NULL.to_bits());
+    assert!(is_numbered(gc_get_root(slot as u32), 1), "minor");
+    assert_eq!(gc_end_step(), OK);
+
+    // A value stored while a major collection marks, after the table was scanned once.
+    let majors = gc_majors();
+    assert_eq!(gc_collect_slice(64), OK);
+    assert!(with_arena_mut(false, |rt| rt.arena.phase() != ragwort_common_types::gc::Phase::Idle), "no major is marking");
+    assert_eq!(gc_begin_step(), OK);
+    let marked = numbered(2);
+    store_root_directly(slot, marked);
+    watch(&[marked]);
+    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect(), OK);
+    assert!(gc_majors() > majors, "no major collection ran");
+    assert_eq!(gc_begin_step(), OK);
+    survived("major");
+    churn(Value::NULL.to_bits());
+    assert!(is_numbered(gc_get_root(slot as u32), 2), "major");
+    assert_eq!(gc_end_step(), OK);
+
+    // An evacuation moves the value, and the slot follows it.
+    assert_eq!(gc_begin_step(), OK);
+    // Garbage first, so the value lands on lines claimed since the last sweep, which an evacuation takes.
+    for _ in 0..4096 {
+        assert_ne!(gc_cons(fix(0), fix(0)), ERROR_SENTINEL);
+    }
+    let moved = numbered(3);
+    store_root_directly(slot, moved);
+    assert_eq!(gc_end_step(), OK);
+    let before = gc_get_root(slot as u32);
+    with_arena_mut((), |rt| rt.arena.set_evacuate_all(true));
+    assert_eq!(gc_collect(), OK);
+    with_arena_mut((), |rt| rt.arena.set_evacuate_all(false));
+    assert_eq!(gc_begin_step(), OK);
+    churn(Value::NULL.to_bits());
+    let after = gc_get_root(slot as u32);
+    assert_ne!(after, before, "the evacuation moved nothing");
+    assert!(is_numbered(after, 3), "evacuation");
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }

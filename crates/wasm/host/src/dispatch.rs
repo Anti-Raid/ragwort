@@ -1,21 +1,28 @@
 //! The import `ragwort.host_call`, which compiled code calls for a host call. See `ABI.md`, section 4.9.
+//!
+//! The arguments and the reply are slots of the running segment, which the host reads and writes in place: a call makes no
+//! export call unless the segment has no room for the reply.
 
 use ragwort_common_core::Fault;
 use ragwort_common_core::host::{HostDef, HostLibrary, Reply};
 
 use crate::cx::{Calls, WasmCx, WasmValue};
+use crate::direct::{self, Stack};
 use crate::engine::{Access, Export};
 use crate::state::HostState;
 
-/// The status of a host call that returned a value. The value is in shadow slot `base`.
+/// The status of a host call that returned a value. The value is in slot `base`.
 pub const HOST_VALUE: i32 = 0;
-/// The status of a host call that raises. The raised value is in shadow slot `base`.
+/// The status of a host call that raises. The raised value is in slot `base`.
 pub const HOST_RAISE: i32 = 1;
-/// The status of a host call that tail-calls a procedure. The procedure is in shadow slot `base`, and the list of its arguments in
+/// The status of a host call that tail-calls a procedure. The procedure is in slot `base`, and the list of its arguments in
 /// slot `base + 1`.
 pub const HOST_CALL: i32 = 2;
 /// The status of a host call that failed. [`HostState::take_fault`] gives the fault.
 pub const HOST_FAULT: i32 = -1;
+
+/// The most slots that a reply fills.
+const REPLY_SLOTS: u32 = 2;
 
 /// The function that runs an entry of a library on the runtime.
 type RunEntry = for<'a, 'c> fn(u16, &'a mut WasmCx<'c>) -> Result<Reply<WasmValue>, Fault>;
@@ -56,9 +63,11 @@ impl HostDispatch {
     /// No host calls.
     pub const NONE: HostDispatch = HostDispatch { libs: &[] };
 
-    /// Runs host call `index` on the `count` arguments in shadow slots `base` up. It pops them and pushes its reply, and
-    /// returns its status: [`HOST_VALUE`], [`HOST_RAISE`] or [`HOST_CALL`]. A fault returns [`HOST_FAULT`], keeps the fault
-    /// in `state`, and leaves the shadow stack as it was.
+    /// Runs host call `index` on the `count` arguments in slots `base` up of the running segment, which must be the top
+    /// slots below `sp`. It writes its reply from slot `base`, sets `sp` past it, and returns its status: [`HOST_VALUE`],
+    /// [`HOST_RAISE`] or [`HOST_CALL`]. A fault returns [`HOST_FAULT`], keeps the fault in `state`, and leaves `sp` as it was.
+    ///
+    /// The segment moves if it has no room for the reply, so compiled code reads the stack window again after the call.
     ///
     /// A host yield fails with [`Fault::NoCoroutine`]. Wasm coroutines unwind their frames when they switch, so a yield
     /// needs compiled code that returns to the resume loop, and there is no wasm compiler yet.
@@ -80,18 +89,21 @@ impl HostDispatch {
         let (library, entry) = self.locate(index).ok_or(Fault::Malformed)?;
         let def = library.defs.get(usize::from(entry)).ok_or(Fault::Malformed)?;
         let mut calls = Calls { access };
-        let depth = calls.status(Export::ShadowDepth, &[])?;
-        if base.checked_add(count) != Some(depth) {
+        let window = calls.stack_window(state)?;
+        let stack = Stack::read(calls.memory()?, window)?;
+        if base.checked_add(count) != Some(stack.used()) {
             return Err(Fault::Malformed);
         }
         if !def.arity.takes(count as usize) {
             return Err(Fault::Arity);
         }
-        let mut args = Vec::with_capacity(count as usize);
-        for slot in base..depth {
-            args.push(WasmValue(calls.value(Export::ShadowGet, &[u64::from(slot)])?));
+        // Growing may collect, which would free a reply that only the host holds. So the room comes first, while the
+        // arguments are still below `sp`.
+        let reply_end = base.checked_add(REPLY_SLOTS).ok_or(Fault::Malformed)?;
+        if reply_end > stack.capacity() {
+            calls.status(Export::StackGrow, &[u64::from(reply_end - stack.used())])?;
         }
-        let reply = (library.run)(entry, &mut WasmCx::new(calls.access, state, args))?;
+        let reply = (library.run)(entry, &mut WasmCx::new(calls.access, state, base, count))?;
         let (status, first, second) = match reply {
             Reply::Value(value) => (HOST_VALUE, value, None),
             Reply::Raise(raised) => (HOST_RAISE, raised, None),
@@ -99,11 +111,18 @@ impl HostDispatch {
             Reply::HostYield(_) | Reply::Yield(_) => return Err(Fault::NoCoroutine),
         };
         let mut calls = Calls { access };
-        calls.status(Export::ShadowPop, &[u64::from(count)])?;
-        calls.status(Export::ShadowPush, &[first.0])?;
-        if let Some(second) = second {
-            calls.status(Export::ShadowPush, &[second.0])?;
+        let memory = calls.memory_mut()?;
+        let stack = Stack::read(memory, window)?;
+        if reply_end > stack.capacity() {
+            return Err(Fault::Malformed);
         }
+        direct::set_word(memory, stack.slot(base), first.0)?;
+        let mut top = base + 1;
+        if let Some(second) = second {
+            direct::set_word(memory, stack.slot(top), second.0)?;
+            top += 1;
+        }
+        stack.set_top(memory, window, top)?;
         Ok(status)
     }
 

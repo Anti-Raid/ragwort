@@ -122,6 +122,11 @@ pub enum Key {
     /// First: the field that holds the word index of the instance's type.
     Struct = 68,
     StructType = 69,
+    /// First: the field that packs the character count and the unused bytes of the last item. The bytes are the items.
+    FlatString = 70,
+    /// `chars_bits | unused_shift << 8`: the character count is the low `chars_bits` bits of the field, and the count of
+    /// unused bytes in the last item is the 3 bits from `unused_shift`.
+    FlatStringCounts = 71,
 
     /// Repeated, once per class: `class << 8 | kind`.
     KindOfClass = 96,
