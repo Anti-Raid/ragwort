@@ -1,10 +1,10 @@
-//! Prebuilt modules written in Scheme. [`ragwort_front::bundle`] builds them into a bundle and shares them between arenas. This module
+//! Prebuilt modules written in Scheme. [`ragwort_common_front::bundle`] builds them into a bundle and shares them between arenas. This module
 //! describes their files and compiles them: [`SchemeLoader`] is the [`Load`] that reads them.
 //!
 //! ```text
 //! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
 //!
-//! let bundle = Bundle::build(&SchemeLoader, &[&QUEUE], 64 << 20, ragwort_vm::MachineRunner::boxed)?;
+//! let bundle = Bundle::build(&SchemeLoader, &[&QUEUE], 64 << 20, &ragwort_bytecode_compiler::Compiler::DEFAULT, Callable::NONE)?;
 //! ```
 //!
 //! # Scheme's prebuilt modules
@@ -15,16 +15,16 @@
 //! only the parts of the language that its code uses.
 //!
 //! A prebuilt module's own code can use other prebuilt modules without requiring them: it names them in
-//! [`PrebuiltModule::implicit`](ragwort_front::bundle::PrebuiltModule::implicit). The `QUEUE` above is written against all of Scheme
+//! [`PrebuiltModule::implicit`](ragwort_common_front::bundle::PrebuiltModule::implicit). The `QUEUE` above is written against all of Scheme
 //! in this way. An embedder gives a program the same convenience with [`Source::implicit`](crate::Source::implicit).
 
-use ragwort_front::Callable;
-use ragwort_front::bundle::{self, Load};
-use ragwort_front::module::{Loaded, Resolver};
-use ragwort_types::gc::{Gc, Mutation};
-use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::objects::Module;
+use ragwort_common_front::Callable;
+use ragwort_common_front::bundle::{self, Load};
+use ragwort_common_front::module::{Loaded, Resolver};
+use ragwort_common_types::gc::{Gc, Mutation};
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_bytecode_vm::objects::Module;
 
 use crate::{Located, Source, load_located};
 

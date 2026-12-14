@@ -1,8 +1,8 @@
 //! `let-syntax` and `letrec-syntax`, which bind macros around a body. The shared expander creates and runs the transformers. See
-//! [`ragwort_expander`].
+//! [`ragwort_common_expander`].
 
-use ragwort_front::steps::Step;
-use ragwort_expander::Expand;
+use ragwort_common_front::steps::Step;
+use ragwort_common_expander::Expand;
 
 use crate::expand::{Binding, Call, Ex, Expander};
 use crate::scope::{Op, Scope};

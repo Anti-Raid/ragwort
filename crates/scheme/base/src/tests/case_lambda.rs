@@ -150,7 +150,7 @@ fn local_case_procedures_run_the_clause_of_each_call() {
 
 #[test]
 fn each_later_clause_starts_a_row_of_the_line_table() {
-    use ragwort_vm::objects::{BytecodeFields, ClauseTableFields, Closure, ClosureFields, Sites, SitesFields};
+    use ragwort_bytecode_vm::objects::{BytecodeFields, ClauseTableFields, Closure, ClosureFields, Sites, SitesFields};
     // Rows map each instruction to the row at or before it. A clause whose first instructions have no position of their own must not
     // take the last row of the clause before it.
     let text = "(define f (case-lambda [(a) (car a)] [(a b) (let ([v (make-vector 3 a)]) (vector-ref v b))] [(a b c) (list 'x a b c)])) f";

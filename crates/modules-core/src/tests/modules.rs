@@ -1,17 +1,18 @@
-use ragwort_types::gc::{Arena, Value};
-use ragwort_types::pair::{Pair, Pairs};
-use ragwort_types::string::Strings;
-use ragwort_vm::objects::{Condition, ConditionFields};
-use ragwort_vm::{Fault, Intrinsic, MIN_SEGMENT, Machine, Op, Outcome};
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-use ragwort_vm::{IntrinsicTable, Group, Groups, HostContext, Operands};
-use ragwort_front::Callable;
+use ragwort_common_types::gc::{Arena, Value};
+use ragwort_common_types::pair::{Pair, Pairs};
+use ragwort_common_types::string::Strings;
+use ragwort_bytecode_vm::objects::{Condition, ConditionFields};
+use ragwort_bytecode_vm::{Fault, Intrinsic, MIN_SEGMENT, Machine, Op, Outcome};
+use ragwort_bytecode_vm::HostLib;
+use ragwort_bytecode_vm::host::{HostLibrary, host_call};
+use ragwort_common_front::Callable;
 
 use super::*;
 
 #[path = "macros.rs"]
 mod macros;
+#[path = "hosts.rs"]
+mod hosts;
 
 /// Creates an arena for a test. Root 0 holds the symbol table. Root 1 holds the `scheme` module, which every test module requires implicitly. Root 2 holds the
 /// modules that other modules can require, as a list of `(name . module)` pairs. It starts with Scheme's libraries, which have already run.
@@ -67,7 +68,7 @@ fn module_in(arena: &mut Arena, name: &str, files: &[&str]) -> Result<Result<Str
         let prelude = mc.root(1).downcast::<Module>(mc).unwrap();
         let sessions: Vec<SyntaxSession> = files.iter().map(|text| SyntaxSession::new(mc, text).unwrap()).collect();
         let files: Vec<&SyntaxSession> = sessions.iter().collect();
-        let loaded = load(mc, symbols, &Source { name, callable: Callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry)?;
+        let loaded = load(mc, symbols, &Source { name, callable: Callable::NONE, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry)?;
         let mut last = Value::VOID;
         for thunk in loaded.thunks {
             match run(mc, thunk) {
@@ -82,20 +83,17 @@ fn module_in(arena: &mut Arena, name: &str, files: &[&str]) -> Result<Result<Str
     })
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-/// Works like [`module_in`], for a module whose files name the operations of the groups `visible` with `rg/intr`.
-fn module_calling(arena: &mut Arena, name: &str, visible: &'static [&'static IntrinsicTable], files: &[&str]) -> Result<Result<String, Fault>, Error> {
+/// Works like [`module_in`], for a module whose files name the host calls of [`HOSTS`] with `rg/intr`.
+fn module_calling(arena: &mut Arena, name: &str, files: &[&str]) -> Result<Result<String, Fault>, Error> {
     arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).unwrap();
         let prelude = mc.root(1).downcast::<Module>(mc).unwrap();
         let sessions: Vec<SyntaxSession> = files.iter().map(|text| SyntaxSession::new(mc, text).unwrap()).collect();
         let files: Vec<&SyntaxSession> = sessions.iter().collect();
-        let callable = Callable::new(GROUPS, visible);
-        let loaded = load(mc, symbols, &Source { name, callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry)?;
+        let loaded = load(mc, symbols, &Source { name, callable: HOSTED, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry)?;
         let mut last = Value::VOID;
         for thunk in loaded.thunks {
-            match run(mc, thunk) {
+            match run_hosted(mc, thunk) {
                 Ok(value) => last = value,
                 Err(fault) => return Ok(Err(fault)),
             }
@@ -107,46 +105,43 @@ fn module_calling(arena: &mut Arena, name: &str, visible: &'static [&'static Int
     })
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-/// A group with one operation: `add` adds two fixnums.
-#[derive(ragwort_vm::Group)]
-#[group(crate = ragwort_vm, name = "calc", number = 271, calls = add)]
+/// A library with one host call: `add` adds two fixnums.
+#[derive(HostLibrary)]
+#[host_library(crate = ragwort_bytecode_vm::host)]
 enum Calc {
-    #[op("add", 2)] Add,
+    Add,
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-fn add<'gc>(_: Calc, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-    sum(args)
+#[host_call(crate = ragwort_bytecode_vm::host, name = "add")]
+fn add(first: i64, second: i64) -> Result<i64, Fault> {
+    first.checked_add(second).ok_or(Fault::OutOfRange)
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-/// Returns the sum of the fixnums `args`.
-fn sum<'gc>(args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-    let mut sum = 0;
-    for value in args.from(0) {
-        sum += value.as_fixnum().ok_or(Fault::WrongType)?;
+/// The libraries of the machines that run the tests' code.
+static HOSTS: [HostLib; 5] = [
+    HostLib::of::<Calc>(),
+    HostLib::of::<sums::Sums>(),
+    HostLib::of::<products::Products>(),
+    HostLib::of::<events::Events>(),
+    HostLib::of::<shaped::Shaped>(),
+];
+
+/// The host calls of [`HOSTS`], for compiling and saving.
+const HOSTED: Callable = Callable::new(&[Calc::DEFS, sums::Sums::DEFS, products::Products::DEFS, events::Events::DEFS, shaped::Shaped::DEFS]);
+
+/// Works like [`run`], in a machine with [`HOSTS`].
+fn run_hosted<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+    machine.set_hosts(&HOSTS);
+    loop {
+        match machine.run(mc).unwrap() {
+            Outcome::Paused => {}
+            Outcome::Done(value) => return Ok(value),
+            Outcome::Raised(raised) => return Err(raised.downcast::<Condition>(mc).expect("a condition").failure(mc).unwrap().fault),
+            _ => panic!("yielded"),
+        }
     }
-    Value::fixnum(sum).ok_or(Fault::OutOfRange)
 }
-
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-/// The groups of the machines that run the tests' code.
-type TestGroups = ragwort_vm::Standard<ragwort_vm::intrinsics!(Calc, events::Events, sums::Sums, products::Products, shaped::Shaped)>;
-
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-/// The groups of [`TestGroups`], for compiling and saving.
-const GROUPS: Groups = Groups::of::<TestGroups>();
-
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-/// The groups that a module which calls `add` names.
-static CALC: [&IntrinsicTable; 1] = [Calc::TABLE];
 
 #[test]
 fn scheme_calls_intrinsics_with_rg_intr() {
@@ -211,14 +206,14 @@ fn keyword_procedures_are_called_across_modules_and_files() {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
         let sessions = [SyntaxSession::new(mc, first).unwrap(), SyntaxSession::new(mc, second).unwrap()];
         let files = [&sessions[0], &sessions[1]];
-        let loaded = load(mc, symbols, &Source { name: "main", callable: Callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
+        let loaded = load(mc, symbols, &Source { name: "main", callable: Callable::NONE, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
         }
-        let items = ragwort_vm::objects::ModuleFields::items(loaded.module, mc);
-        let closures = (0..items.len()).filter_map(|i| items.get(i).downcast::<ragwort_vm::objects::Closure>(mc));
-        let code = closures.map(|f| ragwort_vm::objects::ClosureFields::code(f, mc).unwrap());
-        code.map(|code| listing(ragwort_vm::objects::BytecodeFields::ops(code, mc).unwrap())).collect::<Vec<_>>().join("\n")
+        let items = ragwort_bytecode_vm::objects::ModuleFields::items(loaded.module, mc);
+        let closures = (0..items.len()).filter_map(|i| items.get(i).downcast::<ragwort_bytecode_vm::objects::Closure>(mc));
+        let code = closures.map(|f| ragwort_bytecode_vm::objects::ClosureFields::code(f, mc).unwrap());
+        code.map(|code| listing(ragwort_bytecode_vm::objects::BytecodeFields::ops(code, mc).unwrap())).collect::<Vec<_>>().join("\n")
     });
     assert!(ops.contains("Call") && !ops.contains("KeywordApply"), "{ops}");
     // Only the compiler makes a keyword procedure. A core made by hand could see the value that stands for an omitted keyword.
@@ -233,14 +228,14 @@ fn closure_ops(arena: &mut Arena, name: &str, text: &str) -> String {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [&session];
-        let loaded = load(mc, symbols, &Source { name, callable: Callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
+        let loaded = load(mc, symbols, &Source { name, callable: Callable::NONE, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[prelude] }, &mut Registry).unwrap();
         for thunk in loaded.thunks {
             run(mc, thunk).unwrap();
         }
-        let items = ragwort_vm::objects::ModuleFields::items(loaded.module, mc);
-        let closures = (0..items.len()).filter_map(|i| items.get(i).downcast::<ragwort_vm::objects::Closure>(mc));
-        let code = closures.map(|f| ragwort_vm::objects::ClosureFields::code(f, mc).unwrap());
-        code.map(|code| listing(ragwort_vm::objects::BytecodeFields::ops(code, mc).unwrap())).collect::<Vec<_>>().join("\n")
+        let items = ragwort_bytecode_vm::objects::ModuleFields::items(loaded.module, mc);
+        let closures = (0..items.len()).filter_map(|i| items.get(i).downcast::<ragwort_bytecode_vm::objects::Closure>(mc));
+        let code = closures.map(|f| ragwort_bytecode_vm::objects::ClosureFields::code(f, mc).unwrap());
+        code.map(|code| listing(ragwort_bytecode_vm::objects::BytecodeFields::ops(code, mc).unwrap())).collect::<Vec<_>>().join("\n")
     })
 }
 
@@ -611,14 +606,14 @@ fn an_image_holds_modules_for_another_arena() {
     let mut arena = arena();
     assert_eq!(module_in(&mut arena, "library", &[library, hosted]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| image::save(mc, Callable::NONE, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     // The arena that saved the image keeps working as before.
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
 
     fn restored(bytes: &[u8]) -> Arena {
         let arena = Arena::new(1 << 24, 3);
         arena.mutate(|mc| {
-            let roots = image::load(mc, bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
+            let roots = image::load(mc, Callable::NONE, bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             assert_eq!(roots.len(), 3);
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
@@ -636,14 +631,14 @@ fn an_image_holds_modules_for_another_arena() {
     assert!(matches!(&wrong, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::NoConstructor), "{wrong:?}");
     // An arena that loaded an image can save an image in turn. The new image includes the modules that were loaded after the first image.
     other.collect();
-    let more = other.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let more = other.mutate(|mc| image::save(mc, Callable::NONE, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     let mut third = restored(&more);
     assert_eq!(module_in(&mut third, "last", &["(require library again) (next!)"]), Ok(Ok("5".into())));
 
     let mut cut = bytes.clone();
     cut.truncate(bytes.len() / 2);
-    let cut = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, &cut, [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()));
-    assert_eq!(cut, Err(image::ImageError::Load(ragwort_types::gc::image::LoadError::Malformed)));
+    let cut = Arena::new(1 << 24, 3).mutate(|mc| image::load(mc, Callable::NONE, &cut, [&ragwort_printer_scheme::PRINTER]).map(|roots| roots.len()));
+    assert_eq!(cut, Err(image::ImageError::Load(ragwort_common_types::gc::image::LoadError::Malformed)));
 }
 
 /// A table saved in an image is complete in the arena that loads it. Its entries keep their order, and each key still finds its entry. A list used as a key is a key by identity, and a lookup still finds it although the list is at a different place in the new arena.
@@ -666,12 +661,12 @@ fn an_image_keeps_tables_and_their_keys() {
     let mut arena = arena();
     assert_eq!(module_in(&mut arena, "library", &[library]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| image::save(mc, Callable::NONE, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
+            let roots = image::load(mc, Callable::NONE, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();
@@ -693,7 +688,7 @@ fn a_test_of_a_variable_known_to_be_false_is_compiled_away() {
     assert_eq!((count(&ops, "JumpIfFalse"), count(&ops, "BranchIntrinsic1")), (1, 1), "{ops}");
 }
 
-/// A type test that the kinds of its argument decide is compiled away. See `types.rs` in `ragwort-compiler`.
+/// A type test that the kinds of its argument decide is compiled away. See `types.rs` in `ragwort-common-compiler`.
 #[test]
 fn a_type_test_that_the_kinds_decide_is_compiled_away() {
     let mut arena = arena();
@@ -925,15 +920,9 @@ fn reads_of_frozen_tables_of_constants_are_folded() {
     assert_eq!(module_in(&mut arena, "mixed", &[first, "(set! colors (other)) (red)"]), Ok(Ok("2".into())));
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
 /// Host-owned data exposed as external tables: an event that the host received, which programs read, and a set of counters, which programs also modify.
 mod events {
-    use ragwort_types::Error;
-    use ragwort_types::gc::Mutation;
-    use ragwort_types::string::from_str;
-    use ragwort_types::table::{ExternalTable, Key, Refused, Tables};
-    use ragwort_types::vector::{ExternalVector, Vectors};
+    use ragwort_bytecode_vm::host::{HostCx, HostOut, HostTable, HostVector, Key, Refused};
 
     use super::*;
 
@@ -950,36 +939,39 @@ mod events {
     /// A vector of numbers that programs can modify.
     struct Numbers(Vec<i64>);
 
-    impl ExternalVector for Mentions {
+    impl HostVector for Mentions {
         fn len(&self) -> usize {
             2
         }
 
-        fn get<'gc>(&self, mc: &Mutation<'gc>, index: usize) -> Result<Value<'gc>, Error> {
-            Ok(from_str(&Strings::new(mc), ["ann", "bo"][index])?.value())
+        fn get(&self, index: usize, out: &mut dyn HostOut) {
+            out.string(["ann", "bo"][index]);
         }
     }
 
-    impl ExternalVector for Numbers {
-        const WRITABLE: bool = true;
+    impl HostVector for Numbers {
+        fn writable(&self) -> bool {
+            true
+        }
 
         fn len(&self) -> usize {
             self.0.len()
         }
 
-        fn get<'gc>(&self, _: &Mutation<'gc>, index: usize) -> Result<Value<'gc>, Error> {
-            Ok(Value::fixnum(self.0[index]).expect("a small number"))
+        fn get(&self, index: usize, out: &mut dyn HostOut) {
+            out.integer(self.0[index]);
         }
 
-        fn set<'gc>(&mut self, _: &Mutation<'gc>, index: usize, value: Value<'gc>) -> Result<(), Refused> {
-            self.0[index] = value.as_fixnum().ok_or(Refused)?;
+        fn set(&mut self, index: usize, value: Key<'_>) -> Result<(), Refused> {
+            let Key::Integer(number) = value else { return Err(Refused) };
+            self.0[index] = number;
             Ok(())
         }
     }
 
     const FIELDS: [&str; 6] = ["id", "content", "author", "mentions", "pinned", "edited"];
 
-    impl ExternalTable for Message {
+    impl HostTable for Message {
         fn len(&self) -> usize {
             FIELDS.len()
         }
@@ -988,24 +980,25 @@ mod events {
             matches!(key, Key::Symbol(name) if FIELDS.contains(&name))
         }
 
-        fn get<'gc>(&self, mc: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
-            Ok(Some(match key {
-                Key::Symbol("id") => Value::fixnum(7).expect("a small number"),
-                Key::Symbol("content") => from_str(&Strings::new(mc), "hello from the host").map(|text| text.value())?,
-                Key::Symbol("author") => Tables::new(mc).external(Author, 0)?.value(mc),
-                Key::Symbol("mentions") => Vectors::new(mc).external(Mentions, 0)?.value(mc),
-                Key::Symbol("pinned") => Value::FALSE,
-                Key::Symbol("edited") => Value::NONE,
-                _ => return Ok(None),
-            }))
+        fn get(&self, key: Key<'_>, out: &mut dyn HostOut) -> bool {
+            match key {
+                Key::Symbol("id") => out.integer(7),
+                Key::Symbol("content") => out.string("hello from the host"),
+                Key::Symbol("author") => out.table(Box::new(Author), 0),
+                Key::Symbol("mentions") => out.vector(Box::new(Mentions), 0),
+                Key::Symbol("pinned") => out.boolean(false),
+                Key::Symbol("edited") => out.none(),
+                _ => return false,
+            }
+            true
         }
 
-        fn keys(&self) -> impl Iterator<Item = Key<'_>> {
-            FIELDS.into_iter().map(Key::Symbol)
+        fn keys(&self) -> Vec<Key<'_>> {
+            FIELDS.into_iter().map(Key::Symbol).collect()
         }
     }
 
-    impl ExternalTable for Author {
+    impl HostTable for Author {
         fn len(&self) -> usize {
             1
         }
@@ -1014,22 +1007,23 @@ mod events {
             key == Key::Symbol("name")
         }
 
-        fn get<'gc>(&self, mc: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
-            let found = if self.has(key) {
-                Some(from_str(&Strings::new(mc), "cy")?.value())
-            } else {
-                None
-            };
-            Ok(found)
+        fn get(&self, key: Key<'_>, out: &mut dyn HostOut) -> bool {
+            if !self.has(key) {
+                return false;
+            }
+            out.string("cy");
+            true
         }
 
-        fn keys(&self) -> impl Iterator<Item = Key<'_>> {
-            std::iter::once(Key::Symbol("name"))
+        fn keys(&self) -> Vec<Key<'_>> {
+            vec![Key::Symbol("name")]
         }
     }
 
-    impl ExternalTable for Counters {
-        const WRITABLE: bool = true;
+    impl HostTable for Counters {
+        fn writable(&self) -> bool {
+            true
+        }
 
         fn len(&self) -> usize {
             self.0.len()
@@ -1039,17 +1033,19 @@ mod events {
             matches!(key, Key::String(name) if self.0.iter().any(|(held, _)| held == name))
         }
 
-        fn get<'gc>(&self, _: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
-            let Key::String(name) = key else { return Ok(None) };
-            Ok(self.0.iter().find(|(held, _)| held == name).and_then(|&(_, count)| Value::fixnum(count)))
+        fn get(&self, key: Key<'_>, out: &mut dyn HostOut) -> bool {
+            let Key::String(name) = key else { return false };
+            let Some(&(_, count)) = self.0.iter().find(|(held, _)| held == name) else { return false };
+            out.integer(count);
+            true
         }
 
-        fn keys(&self) -> impl Iterator<Item = Key<'_>> {
-            self.0.iter().map(|(name, _)| Key::String(name))
+        fn keys(&self) -> Vec<Key<'_>> {
+            self.0.iter().map(|(name, _)| Key::String(name)).collect()
         }
 
-        fn set<'gc>(&mut self, _: &Mutation<'gc>, key: Key<'_>, value: Value<'gc>) -> Result<(), Refused> {
-            let (Key::String(name), Some(count)) = (key, value.as_fixnum()) else { return Err(Refused) };
+        fn set(&mut self, key: Key<'_>, value: Key<'_>) -> Result<(), Refused> {
+            let (Key::String(name), Key::Integer(count)) = (key, value) else { return Err(Refused) };
             match self.0.iter_mut().find(|(held, _)| held == name) {
                 Some(entry) => entry.1 = count,
                 None => self.0.push((name.to_string(), count)),
@@ -1068,46 +1064,48 @@ mod events {
         }
     }
 
-    /// The group whose operations make the host's tables.
-    #[derive(ragwort_vm::Group)]
-    #[group(crate = ragwort_vm, name = "events", number = 267, calls = make)]
+    /// The host calls that make the host's tables. They run on every back end.
+    #[derive(HostLibrary)]
+    #[host_library(crate = ragwort_bytecode_vm::host)]
     pub enum Events {
-        #[op("message", 0)] Message,
-        #[op("counters", 0)] Counters,
-        #[op("numbers", 0)] Numbers,
+        #[host(MakeMessage)] Message,
+        #[host(MakeCounters)] Counters,
+        #[host(MakeNumbers)] Numbers,
     }
 
-    fn make<'gc>(op: Events, cx: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        let mc = cx.mc();
-        Ok(match op {
-            Events::Message => Tables::new(mc).external(Message, 0)?.value(mc),
-            Events::Counters => Tables::new(mc).external(Counters::default(), 0)?.value(mc),
-            Events::Numbers => Vectors::new(mc).external(Numbers(vec![1, 2, 3]), 24)?.value(mc),
-        })
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "message")]
+    fn make_message<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<C::Table, Fault> {
+        cx.external_table(Message, None, 0)
     }
 
-    pub static VISIBLE: [&IntrinsicTable; 1] = [Events::TABLE];
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "counters")]
+    fn make_counters<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<C::Table, Fault> {
+        cx.external_table(Counters::default(), None, 0)
+    }
+
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "numbers")]
+    fn make_numbers<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<C::Vector, Fault> {
+        cx.external_vector(Numbers(vec![1, 2, 3]), 24)
+    }
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
 /// A program uses a host-owned table as it uses a table of its own: it can read it, iterate over it, compare it and print it. It can modify the table only if the host's type is writable.
 #[test]
 fn programs_use_tables_the_host_holds() {
     let mut arena = arena();
     let bindings = "(define (message) (rg/intr message)) (define (counters) (rg/intr counters)) (define (numbers) (rg/intr numbers)) (provide (all-defined-out))";
-    assert_eq!(module_calling(&mut arena, "events", &events::VISIBLE, &[bindings]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_calling(&mut arena, "events", &[bindings]), Ok(Ok("#<void>".into())));
     let reading = "(require \"events\")
                    (define msg (message))
                    (list (table? msg) (table-length msg) (table-ref msg 'id) (table-ref msg 'content) (table-ref (table-ref msg 'author) 'name) (vector-ref (table-ref msg 'mentions) 1)
                          (eq? (table-ref msg 'author) (table-ref msg 'author)) (eq? (table-ref msg 'content) (table-ref msg 'content))
                          (table-ref msg 'missing) (table-ref msg 'missing 'none) (table-ref msg \"id\") (table-has? msg 'missing) (table-ref msg (list 'id)))";
-    assert_eq!(module_in(&mut arena, "reading", &[reading]), Ok(Ok("(#t 6 7 \"hello from the host\" \"cy\" \"bo\" #t #t #f none #f #f #f)".into())));
+    assert_eq!(module_calling(&mut arena, "reading", &[reading]), Ok(Ok("(#t 6 7 \"hello from the host\" \"cy\" \"bo\" #t #t #f none #f #f #f)".into())));
     // `false`, `null` and a missing key are three distinct cases.
     let nothing = "(require \"events\")
                    (define msg (message))
                    (map (lambda (key) (list (table-has? msg key) (table-ref msg key 'absent) (if (table-ref msg key) 'true 'false))) '(pinned edited deleted))";
-    assert_eq!(module_in(&mut arena, "nothing", &[nothing]), Ok(Ok("((#t #f false) (#t #none false) (#f absent false))".into())));
+    assert_eq!(module_calling(&mut arena, "nothing", &[nothing]), Ok(Ok("((#t #f false) (#t #none false) (#f absent false))".into())));
     let walking = "(require \"events\")
                    (define msg (message))
                    (define seen '())
@@ -1117,22 +1115,22 @@ fn programs_use_tables_the_host_holds() {
                          msg)";
     let written = "((id content author mentions pinned edited) (id content author mentions pinned edited) 6 ((name . \"cy\")) #t #t #t #f \
                    #table((id . 7) (content . \"hello from the host\") (author . #table((name . \"cy\"))) (mentions . #(\"ann\" \"bo\")) (pinned . #f) (edited . #none)))";
-    assert_eq!(module_in(&mut arena, "walking", &[walking]), Ok(Ok(written.into())));
+    assert_eq!(module_calling(&mut arena, "walking", &[walking]), Ok(Ok(written.into())));
     let refused = "(require \"events\")
                    (define msg (message))
                    (define (kind thunk) (guard (e (#t (list (error-object-kind e) (error-object-who e)))) (thunk)))
                    (list (kind (lambda () (table-set! msg 'id 8))) (kind (lambda () (table-delete! msg 'id))) (kind (lambda () (table-clear! msg))) (kind (lambda () (table-update! msg 'id (lambda (id) (+ id 1)))))
                          (table-ref msg 'id) (table-length msg))";
-    assert_eq!(module_in(&mut arena, "refused", &[refused]), Ok(Ok("((immutable table-set!) (immutable table-delete!) (immutable table-clear!) (immutable table-set!) 7 6)".into())));
+    assert_eq!(module_calling(&mut arena, "refused", &[refused]), Ok(Ok("((immutable table-set!) (immutable table-delete!) (immutable table-clear!) (immutable table-set!) 7 6)".into())));
     // A table that programs cannot modify is frozen, and its host promises that it never changes. A module that imports one reads it when it
     // is compiled. A writable table is read when the code runs.
     let exported = "(require \"events\") (provide msg counted) (define msg (message)) (define counted (counters))";
-    assert_eq!(module_in(&mut arena, "event-data", &[exported]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_calling(&mut arena, "event-data", &[exported]), Ok(Ok("#<void>".into())));
     let folded = "(require \"event-data\") (provide f) (define (f) (list (table-ref msg 'id) (table-has? msg 'missing) (table-length msg) (table-frozen? msg) (table-ref msg 'author)))";
     let ops = closure_ops(&mut arena, "folded", folded);
     assert_eq!((count(&ops, "TableRefHinted"), count(&ops, "TableHasHinted"), count(&ops, "TableLength"), count(&ops, "IsTableFrozen")), (0, 0, 0, 0), "{ops}");
     let same = "(require \"event-data\") (define (f) (list (table-ref msg 'id) (table-has? msg 'missing) (table-length msg) (table-frozen? msg) (eq? (table-ref msg 'author) (car (list (table-ref msg 'author))))))";
-    assert_eq!(module_in(&mut arena, "same", &[&format!("{same} (f)")]), Ok(Ok("(7 #f 6 #t #t)".into())));
+    assert_eq!(module_calling(&mut arena, "same", &[&format!("{same} (f)")]), Ok(Ok("(7 #f 6 #t #t)".into())));
     let ops = closure_ops(&mut arena, "writable", "(require \"event-data\") (provide f) (define (f) (table-ref counted 'x))");
     assert_eq!(count(&ops, "TableRefHinted"), 1, "{ops}");
     // An array of the payload is a host-owned vector. A vector that the program can modify is host-owned too.
@@ -1148,7 +1146,7 @@ fn programs_use_tables_the_host_holds() {
                         (vector-map string-length names) (vector-map (lambda (name n) (list name n)) names nums) (let ((sum 0)) (vector-for-each (lambda (n) (set! sum (+ sum n))) nums) sum))";
     let read = "(#t 2 \"ann\" (\"ann\" \"bo\") #t #t #f #t #(\"ann\" \"bo\") (immutable vector-set!) (out-of-range vector-ref) (out-of-range vector-ref) \
                 (1 20 3) (wrong-type vector-set!) (out-of-range vector-set!) 20 #(1 20 3) #(3 2) #((\"ann\" 1) (\"bo\" 20)) 24)";
-    assert_eq!(module_in(&mut arena, "arrays", &[arrays]), Ok(Ok(read.into())));
+    assert_eq!(module_calling(&mut arena, "arrays", &[arrays]), Ok(Ok(read.into())));
     let counting = "(require \"events\")
                     (define counts (counters))
                     (table-set! counts \"hits\" 1)
@@ -1157,70 +1155,59 @@ fn programs_use_tables_the_host_holds() {
                     (define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
                     (list (table->list counts) (table-length counts) (kind (lambda () (table-set! counts \"hits\" \"many\"))) (kind (lambda () (table-set! counts 'hits 1))) (table-ref counts \"hits\")
                           (table-delete! counts \"hits\") (table-delete! counts \"hits\") (table-keys counts) (table->list counts) (begin (table-clear! counts) (list (table-length counts) counts)))";
-    assert_eq!(module_in(&mut arena, "counting", &[counting]), Ok(Ok("(((\"hits\" . 2) (\"misses\" . 1)) 2 wrong-type wrong-type 2 #t #f (\"misses\") ((\"misses\" . 1)) (0 #table()))".into())));
+    assert_eq!(module_calling(&mut arena, "counting", &[counting]), Ok(Ok("(((\"hits\" . 2) (\"misses\" . 1)) 2 wrong-type wrong-type 2 #t #f (\"misses\") ((\"misses\" . 1)) (0 #table()))".into())));
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
-/// The groups `sums` and `products` each have an operation named `combine`. The two operations do different things, and each module
-/// names one of the groups.
+/// The libraries `sums` and `products` each have a host call that combines two fixnums. The two host calls do different things, and each module
+/// calls one of them.
 mod sums {
     use super::*;
 
-    #[derive(ragwort_vm::Group)]
-    #[group(crate = ragwort_vm, name = "sums", number = 268, calls = combine)]
+    #[derive(HostLibrary)]
+    #[host_library(crate = ragwort_bytecode_vm::host)]
     pub enum Sums {
-        #[op("combine", 2)] Combine,
+        CombineSum,
     }
 
-    fn combine<'gc>(_: Sums, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        sum(args)
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "combine-sum")]
+    fn combine_sum(first: i64, second: i64) -> Result<i64, Fault> {
+        first.checked_add(second).ok_or(Fault::OutOfRange)
     }
-
-    pub static VISIBLE: [&IntrinsicTable; 1] = [Sums::TABLE];
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
 mod products {
     use super::*;
 
-    #[derive(ragwort_vm::Group)]
-    #[group(crate = ragwort_vm, name = "products", number = 269, calls = combine)]
+    #[derive(HostLibrary)]
+    #[host_library(crate = ragwort_bytecode_vm::host)]
     pub enum Products {
-        #[op("combine", 2)] Combine,
+        CombineProduct,
     }
 
-    fn combine<'gc>(_: Products, _: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        let mut product = 1;
-        for value in args.from(0) {
-            product *= value.as_fixnum().ok_or(Fault::WrongType)?;
-        }
-        Value::fixnum(product).ok_or(Fault::OutOfRange)
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "combine-product")]
+    fn combine_product(first: i64, second: i64) -> Result<i64, Fault> {
+        first.checked_mul(second).ok_or(Fault::OutOfRange)
     }
-
-    pub static VISIBLE: [&IntrinsicTable; 1] = [Products::TABLE];
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
 #[test]
 fn an_image_names_each_intrinsic_by_its_group() {
-    let wrapper = "(provide combine) (define (combine a b) (rg/intr combine a b))";
     let user = "(require (prefix-in s: sums) (prefix-in p: products)) (list (s:combine 3 4) (p:combine 3 4) (map s:combine '(1 2) '(3 4)) (map p:combine '(1 2) '(3 4)))";
     let mut arena = arena();
-    module_calling(&mut arena, "sums", &sums::VISIBLE, &[wrapper]).unwrap().unwrap();
-    module_calling(&mut arena, "products", &products::VISIBLE, &[wrapper]).unwrap().unwrap();
-    assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
+    module_calling(&mut arena, "sums", &["(provide combine) (define (combine a b) (rg/intr combine-sum a b))"]).unwrap().unwrap();
+    module_calling(&mut arena, "products", &["(provide combine) (define (combine a b) (rg/intr combine-product a b))"]).unwrap().unwrap();
+    assert_eq!(module_calling(&mut arena, "user", &[user]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| ragwort_common_front::image::save(mc, &ragwort_bytecode_compiler::Compiler::image_types(), image::BUILD, HOSTED, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     // Each module calls the operation of its own group.
     let mut other = Arena::new(1 << 24, 3);
     other.mutate(|mc| {
-        let roots = image::load(mc, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
+        let roots = ragwort_common_front::image::load(mc, &ragwort_bytecode_compiler::Compiler::image_types(), image::BUILD, HOSTED, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
         roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
     });
-    assert_eq!(module_in(&mut other, "after", &[user]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
+    assert_eq!(module_calling(&mut other, "after", &[user]), Ok(Ok("(7 12 (4 6) (3 8))".into())));
+    // Code that calls host calls loads only with the host calls it was saved with.
+    other.mutate(|mc| assert!(image::load(mc, Callable::NONE, &bytes, [&ragwort_printer_scheme::PRINTER]).is_err()));
 }
 
 #[test]
@@ -1657,12 +1644,12 @@ fn an_image_keeps_frozen_tables_frozen() {
     let mut arena = arena();
     assert_eq!(module_in(&mut arena, "library", &[library]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| image::save(mc, Callable::NONE, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
+            let roots = image::load(mc, Callable::NONE, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();
@@ -1683,12 +1670,12 @@ fn an_image_keeps_the_shapes_of_table_calls() {
     let mut arena = arena();
     assert_eq!(module_in(&mut arena, "library", &[library]).map(|ran| ran.is_ok()), Ok(true));
     arena.collect();
-    let bytes = arena.mutate(|mc| image::save(mc, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
+    let bytes = arena.mutate(|mc| image::save(mc, Callable::NONE, &[mc.root(0), mc.root(1), mc.root(2)])).unwrap();
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
     for _ in 0..2 {
         let mut other = Arena::new(1 << 24, 3);
         other.mutate(|mc| {
-            let roots = image::load(mc, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
+            let roots = image::load(mc, Callable::NONE, &bytes, [&ragwort_printer_scheme::PRINTER]).unwrap();
             roots.iter().enumerate().for_each(|(i, &root)| mc.set_root(i, root));
         });
         other.collect();
@@ -1696,14 +1683,10 @@ fn an_image_keeps_the_shapes_of_table_calls() {
     }
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
 mod shaped {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ragwort_types::Error;
-    use ragwort_types::gc::Mutation;
-    use ragwort_types::table::{ExternalTable, Key, Shape, Tables};
+    use ragwort_bytecode_vm::host::{HostCx, HostOut, HostTable, Key};
 
     use super::*;
 
@@ -1717,7 +1700,7 @@ mod shaped {
     /// An event whose fields are in the order of its shape. Field `position` of event `number` is `10 * number + position`. The second field is the list of its field names.
     struct Event(i64, &'static [&'static str; 3]);
 
-    impl ExternalTable for Event {
+    impl HostTable for Event {
         fn len(&self) -> usize {
             FIELDS.len()
         }
@@ -1726,67 +1709,63 @@ mod shaped {
             matches!(key, Key::Symbol(name) if self.1.contains(&name))
         }
 
-        fn get<'gc>(&self, _: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
+        fn get(&self, key: Key<'_>, out: &mut dyn HostOut) -> bool {
             BY_KEY.fetch_add(1, Ordering::Relaxed);
-            let Key::Symbol(name) = key else { return Ok(None) };
-            Ok(self.1.iter().position(|&field| field == name).and_then(|position| Value::fixnum(10 * self.0 + position as i64)))
+            let Key::Symbol(name) = key else { return false };
+            let Some(position) = self.1.iter().position(|&field| field == name) else { return false };
+            out.integer(10 * self.0 + position as i64);
+            true
         }
 
-        fn keys(&self) -> impl Iterator<Item = Key<'_>> {
-            self.1.iter().copied().map(Key::Symbol)
+        fn keys(&self) -> Vec<Key<'_>> {
+            self.1.iter().copied().map(Key::Symbol).collect()
         }
 
-        fn get_at<'gc>(&self, _: &Mutation<'gc>, position: usize) -> Option<Result<Option<Value<'gc>>, Error>> {
+        fn get_at(&self, position: usize, out: &mut dyn HostOut) -> Option<bool> {
             BY_POSITION.fetch_add(1, Ordering::Relaxed);
-            let field = if position < FIELDS.len() {
-                Value::fixnum(10 * self.0 + position as i64)
-            } else {
-                None
-            };
-            Some(Ok(field))
+            if position >= FIELDS.len() {
+                return Some(false);
+            }
+            out.integer(10 * self.0 + position as i64);
+            Some(true)
         }
     }
 
     /// Returns the field names of an event of kind `kind`: 0 for a message and anything else for a reaction.
-    fn fields(kind: Option<i64>) -> Result<&'static [&'static str; 3], Fault> {
-        match kind {
-            Some(0) => Ok(&FIELDS),
-            Some(_) => Ok(&REACTION),
-            None => Err(Fault::WrongType),
+    fn fields(kind: i64) -> &'static [&'static str; 3] {
+        if kind == 0 {
+            &FIELDS
+        } else {
+            &REACTION
         }
     }
 
-    /// The group of the shaped events. `event-shape` makes the shape of the events of the kind that the caller passes. The module
-    /// that names the group calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind
+    /// The host calls of the shaped events. `event-shape` makes the shape of the events of the kind that the caller passes. The
+    /// module that names them calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind
     /// `kind` with the shape that the caller passes.
-    #[derive(ragwort_vm::Group)]
-    #[group(crate = ragwort_vm, name = "shaped", number = 270, calls = make)]
+    #[derive(HostLibrary)]
+    #[host_library(crate = ragwort_bytecode_vm::host)]
     pub enum Shaped {
-        #[op("event-shape", 1)] EventShape,
-        #[op("event", 3)] Event,
+        EventShape,
+        #[host(MakeEvent)] Event,
     }
 
-    fn make<'gc>(op: Shaped, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        let mc = cx.mc();
-        if op == Shaped::EventShape {
-            let symbols = Symbols::of_arena(mc)?;
-            let mut keys = Vec::new();
-            for name in fields(args.get(0).as_fixnum())? {
-                keys.push(symbols.intern_str(&Strings::new(mc), name)?.value(mc));
-            }
-            return Ok(Tables::new(mc).shape(&keys).map_err(|_| Fault::OutOfMemory)?.value(mc));
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "event-shape")]
+    fn event_shape<'gc, C: HostCx<'gc>>(cx: &mut C, kind: i64) -> Result<C::Shape, Fault> {
+        let mut keys = Vec::new();
+        for name in fields(kind) {
+            let symbol = cx.symbol(name)?;
+            keys.push(cx.symbol_value(symbol));
         }
-        let shape = Shape::of(args.get(0)).ok_or(Fault::WrongType)?;
-        let names = fields(args.get(1).as_fixnum())?;
-        let number = args.get(2).as_fixnum().ok_or(Fault::WrongType)?;
-        Ok(Tables::new(mc).external_shaped(shape, Event(number, names), 0)?.value(mc))
+        cx.shape(&keys)
     }
 
-    pub static VISIBLE: [&IntrinsicTable; 1] = [Shaped::TABLE];
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "event")]
+    fn make_event<'gc, C: HostCx<'gc>>(cx: &mut C, shape: C::Shape, kind: i64, number: i64) -> Result<C::Table, Fault> {
+        cx.external_table(Event(number, fields(kind)), Some(shape), 0)
+    }
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
 /// A program reads a new external table of a shape for each event. An instruction with a constant key remembers the position of its key from the first event, and from then on asks the host by position.
 #[test]
 fn programs_read_the_events_of_a_shape_by_position() {
@@ -1796,13 +1775,13 @@ fn programs_read_the_events_of_a_shape_by_position() {
                     (define (event number) (rg/intr event message-shape 0 number))
                     (define (reaction number) (rg/intr event reaction-shape 1 number))
                     (provide event reaction)";
-    assert_eq!(module_calling(&mut arena, "shaped", &shaped::VISIBLE, &[bindings]), Ok(Ok("#<void>".into())));
+    assert_eq!(module_calling(&mut arena, "shaped", &[bindings]), Ok(Ok("#<void>".into())));
     let reading = "(require \"shaped\")
                    (define (sum number) (let ((e (event number))) (+ (table-ref e 'id) (table-ref e 'pinned) (table-ref e 'pinned) (table-ref e 'missing 1000))))
                    (define (by-name number key) (table-ref (event number) key))
                    (list (map sum '(1 2 3 4)) (by-name 5 'channel) (table->list (event 6)) (table-length (event 7)) (equal? (event 8) (event 8)) (table? (event 9)))";
     let (key_before, position_before) = (shaped::BY_KEY.load(Ordering::Relaxed), shaped::BY_POSITION.load(Ordering::Relaxed));
-    assert_eq!(module_in(&mut arena, "reading", &[reading]), Ok(Ok("((1034 1064 1094 1124) 51 ((id . 60) (channel . 61) (pinned . 62)) 3 #t #t)".into())));
+    assert_eq!(module_calling(&mut arena, "reading", &[reading]), Ok(Ok("((1034 1064 1094 1124) 51 ((id . 60) (channel . 61) (pinned . 62)) 3 #t #t)".into())));
     let (by_key, by_position) = (shaped::BY_KEY.load(Ordering::Relaxed) - key_before, shaped::BY_POSITION.load(Ordering::Relaxed) - position_before);
     // The key `missing` is asked for by key, once for each of the four events. The two reads of `id` and `pinned` in the first event may ask by key before their positions are known. Every later read of them asks by position.
     assert!(by_position >= 6, "{by_position} reads by position, {by_key} by key");
@@ -1813,7 +1792,7 @@ fn programs_read_the_events_of_a_shape_by_position() {
                  (let loop ((n 0) (ids '()))
                    (if (eqv? n 10) (reverse ids) (loop (+ n 1) (cons (id-of (if (even? n) (event n) (reaction n))) ids))))";
     let (key_before, position_before) = (shaped::BY_KEY.load(Ordering::Relaxed), shaped::BY_POSITION.load(Ordering::Relaxed));
-    assert_eq!(module_in(&mut arena, "turns", &[turns]), Ok(Ok("(0 12 20 32 40 52 60 72 80 92)".into())));
+    assert_eq!(module_calling(&mut arena, "turns", &[turns]), Ok(Ok("(0 12 20 32 40 52 60 72 80 92)".into())));
     let (by_key, by_position) = (shaped::BY_KEY.load(Ordering::Relaxed) - key_before, shaped::BY_POSITION.load(Ordering::Relaxed) - position_before);
     assert!(by_key <= 2 && by_position >= 8, "{by_position} reads by position, {by_key} by key");
 }

@@ -1,7 +1,7 @@
 //! Tests that act as compiled code: they write frames into the window's segment and move `sp`.
 
-use ragwort_types::gc::Value;
-use ragwort_types::gc::raw::Raw;
+use ragwort_common_types::gc::Value;
+use ragwort_common_types::gc::raw::Raw;
 
 use crate::abi::*;
 use crate::{CORO_DEAD, CORO_NEW, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, with_arena_mut};

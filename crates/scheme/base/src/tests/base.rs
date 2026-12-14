@@ -1,12 +1,12 @@
-use ragwort_front::module::{self, NoModules};
-use ragwort_types::gc::{Arena, Handle, Value};
-use ragwort_types::pair::Pairs;
-use ragwort_vm::objects::{Condition, ConditionFields};
-use ragwort_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
+use ragwort_common_front::module::{self, NoModules};
+use ragwort_common_types::gc::{Arena, Handle, Value};
+use ragwort_common_types::pair::Pairs;
+use ragwort_bytecode_vm::objects::{Condition, ConditionFields};
+use ragwort_bytecode_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
 
 use super::*;
 use crate::ExpandErrorKind::*;
-use ragwort_vm::printer::Printers;
+use ragwort_bytecode_vm::printer::Printers;
 
 /// Creates the arena for the tests. Root 0 holds the symbol table. Root 1 holds a list of the loaded modules, newest first. Root 2 holds the
 /// prelude's module, which has run. Root 3 holds the modules that other modules can require, as a list
@@ -64,7 +64,7 @@ fn run_raising<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Result<Value<'gc>,
     loop {
         match machine.run(mc).unwrap() {
             Outcome::Paused => {}
-            Outcome::Yielded(_) | Outcome::HostCall => panic!("yielded"),
+            Outcome::Yielded(_) => panic!("yielded"),
             Outcome::Done(value) => return Ok(value),
             Outcome::Raised(raised) => return Err(raised),
         }
@@ -851,7 +851,7 @@ fn arithmetic() {
     assert_eq!(eval("(define big (* 4611686018427387903 4611686018427387903)) (list (eqv? (/ big 4611686018427387903) 4611686018427387903) (- big big))"), "(#t 0)");
     assert_eq!(eval("(list (eqv? (- -4611686018427387904) 4611686018427387904) (eqv? (/ -4611686018427387904 -1) 4611686018427387904))"), "(#t #t)");
     assert_eq!(eval("(eqv? (* 1+2i 1-2i) 5)"), "#t");
-    assert_eq!(eval_in(&mut arena(), "(/ 1 0)"), Ok(Err(Fault::Num(ragwort_types::num::NumError::DivideByZero))));
+    assert_eq!(eval_in(&mut arena(), "(/ 1 0)"), Ok(Err(Fault::Num(ragwort_common_types::num::NumError::DivideByZero))));
     assert_eq!(eval_in(&mut arena(), "(-)"), Ok(Err(Fault::Arity)));
     assert_eq!(eval_in(&mut arena(), "(/)"), Ok(Err(Fault::Arity)));
     assert_eq!(eval_in(&mut arena(), "(* 2 'x)"), Ok(Err(Fault::WrongType)));
@@ -870,7 +870,7 @@ fn number_predicates() {
     let signs = "(list (zero? 0) (zero? 0.0) (zero? -0.0) (zero? 1/2) (zero? +i) (positive? 1/2) (positive? -0.0) (negative? -0.0)
                        (negative? -1.5) (positive? +nan.0) (odd? 3) (odd? -3) (even? 0) (even? 4.0) (odd? (expt 2 100)) (even? (+ 1 (expt 2 100))))";
     assert_eq!(eval(signs), "(#t #t #t #f #f #t #f #f #t #f #t #t #t #t #f #f)");
-    let not_integer = Ok(Err(Fault::Num(ragwort_types::num::NumError::NotInteger)));
+    let not_integer = Ok(Err(Fault::Num(ragwort_common_types::num::NumError::NotInteger)));
     assert_eq!(eval_in(&mut arena(), "(odd? 1.5)"), not_integer);
     assert_eq!(eval_in(&mut arena(), "(even? 1/2)"), not_integer);
     for wrong in ["(odd? 'x)", "(zero? 'a)", "(positive? +i)", "(exact? \"1\")", "(nan? '())"] {
@@ -915,7 +915,7 @@ fn numbers_past_arithmetic() {
     assert_eq!(eval_in(&mut arena(), "(log 1 2 3)"), Ok(Err(Fault::Arity)));
     assert_eq!(eval_in(&mut arena(), "(integer-sqrt -1)"), Ok(Err(Fault::OutOfRange)));
     assert_eq!(eval_in(&mut arena(), "(string->number \"1\" 3)"), Ok(Err(Fault::OutOfRange)));
-    assert_eq!(eval_in(&mut arena(), "(floor-quotient 1 0)"), Ok(Err(Fault::Num(ragwort_types::num::NumError::DivideByZero))));
+    assert_eq!(eval_in(&mut arena(), "(floor-quotient 1 0)"), Ok(Err(Fault::Num(ragwort_common_types::num::NumError::DivideByZero))));
     for wrong in ["(max 1 'a)", "(abs +i)", "(gcd 1 'a)", "(floor \"1\")", "(string->number 'a)", "(make-rectangular 1 +i)", "(integer-sqrt 4.0)"] {
         assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
     }
@@ -1341,7 +1341,7 @@ fn strings_past_the_basics() {
                   (list (string->utf8 s 1 3) (string->utf8 s 3) (string->utf8 s 5) (utf8->string (string->utf8 s) 1 6) (utf8->string (string->utf8 s) 6)
                         (string-byte-length (utf8->string (string->utf8 (make-string 300 #\\é)))))";
     assert_eq!(eval(ranges), r#"(#u8(195 169 230 151 165) #u8(240 159 152 128 122) #u8() "é日" "😀z" 600)"#);
-    assert_eq!(eval_in(&mut arena(), "(utf8->string (string->utf8 \"aé\") 0 2)"), Ok(Err(Fault::Str(ragwort_types::string::StrError::NotUtf8))));
+    assert_eq!(eval_in(&mut arena(), "(utf8->string (string->utf8 \"aé\") 0 2)"), Ok(Err(Fault::Str(ragwort_common_types::string::StrError::NotUtf8))));
     // The bytes of a string are read-only, whatever its length. A copy of them can be written, and a copy takes a range of bytes.
     let copies = "(define short (string->utf8 \"aé\")) (define long (string->utf8 (make-string 700 #\\x)))
                   (define copy (bytevector-copy short)) (bytevector-u8-set! copy 0 98)
@@ -1366,7 +1366,7 @@ fn strings_past_the_basics() {
     let places = "(list (string-find \"hello\" \"l\") (string-find \"hello\" \"l\" 3) (string-find \"hello\" \"l\" 4) (string-find \"hello\" \"\")
                         (string-find-last \"hello\" \"l\") (string-find-last \"hello\" \"l\" 3) (string-find-last \"hello\" \"z\") (string-find \"λxλ\" \"λ\" 1))";
     assert_eq!(eval(places), "(2 3 #f 0 3 2 #f 2)");
-    assert_eq!(eval_in(&mut arena(), "(string-find \"abc\" \"a\" 9)"), Ok(Err(Fault::Str(ragwort_types::string::StrError::OutOfRange))));
+    assert_eq!(eval_in(&mut arena(), "(string-find \"abc\" \"a\" 9)"), Ok(Err(Fault::Str(ragwort_common_types::string::StrError::OutOfRange))));
     let split = "(list (string-split \"  a b  c \") (string-split \"\") (string-split \"a,b,,c\" \",\") (string-split \",a,\" \",\")
                        (string-split \"a,,b\" \",\" #:repeat? #t) (string-split \" a b \" #:trim? #f) (string-split \",a,\" \",\" #:trim? #f) (string-split \"a\" \",\"))";
     assert_eq!(eval(split), r#"(("a" "b" "c") () ("a" "b" "" "c") ("a") ("a" "b") ("" "a" "b" "") ("" "a" "") ("a"))"#);
@@ -1378,7 +1378,7 @@ fn strings_past_the_basics() {
     assert_eq!(eval(replaced), r#"("a+b+c" "a+b-c" "-a-b-c-" "abc" "ba")"#);
     assert_eq!(eval_in(&mut arena(), "(string->vector \"abc\" 2 1)"), Ok(Err(Fault::OutOfRange)));
     assert_eq!(eval_in(&mut arena(), "(make-string -1)"), Ok(Err(Fault::OutOfRange)));
-    assert_eq!(eval_in(&mut arena(), "(utf8->string #u8(104 255))"), Ok(Err(Fault::Str(ragwort_types::string::StrError::NotUtf8))));
+    assert_eq!(eval_in(&mut arena(), "(utf8->string #u8(104 255))"), Ok(Err(Fault::Str(ragwort_common_types::string::StrError::NotUtf8))));
     assert_eq!(eval_in(&mut arena(), "(string-trim \"a\" #:bogus 1)"), Ok(Err(Fault::Keyword)));
     for wrong in ["(list->string '(1))", "(string-split \"a\" 'x)", "(string-upcase 1)", "(vector->string #(1))", "(string-prefix? \"a\" 1)"] {
         assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
@@ -1769,7 +1769,7 @@ impl Hosted {
 
     /// Makes the coroutine from `procedure`.
     fn of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Self {
-        let co = Handle::new(mc, ragwort_vm::Machine::make_coroutine(mc, procedure).unwrap()).unwrap();
+        let co = Handle::new(mc, ragwort_bytecode_vm::Machine::make_coroutine(mc, procedure).unwrap()).unwrap();
         Hosted { machine: Machine::empty(mc, MIN_SEGMENT).unwrap(), co, paused: false }
     }
 
@@ -4039,13 +4039,13 @@ fn errors_record_the_calls_in_progress() {
 
 #[test]
 fn a_host_reads_the_trace_of_a_raised_condition() {
-    fn trace_of(text: &str) -> ragwort_vm::report::Trace {
+    fn trace_of(text: &str) -> ragwort_bytecode_vm::report::Trace {
         arena().mutate(|mc| {
             let mut raised = None;
             for &thunk in &load_text(mc, text).unwrap() {
                 raised = run_raising(mc, thunk).err();
             }
-            ragwort_vm::report::Reports(mc, ragwort_vm::report::VmCode).trace(raised.expect("raised"))
+            ragwort_bytecode_vm::report::Reports(mc, ragwort_bytecode_vm::report::VmCode).trace(raised.expect("raised"))
         })
     }
     let trace = trace_of("(define (f x) (+ 1 (car x))) (+ 1 (f 1))");
@@ -4058,7 +4058,7 @@ fn a_host_reads_the_trace_of_a_raised_condition() {
     assert_eq!(deep.contexts.len(), 64);
     assert!(deep.contexts.iter().all(|context| context.procedure.as_deref() == Some("deep")));
     // A value that is not a condition has no trace.
-    assert_eq!(trace_of("(raise 'plain)"), ragwort_vm::report::Trace::default());
+    assert_eq!(trace_of("(raise 'plain)"), ragwort_bytecode_vm::report::Trace::default());
 }
 
 #[test]
@@ -4078,7 +4078,7 @@ fn a_guard_can_opt_out_of_call_traces() {
 }
 
 /// Runs the forms of `text` until one raises, and passes the report of what it raised to `check`.
-fn reported(text: &str, check: impl for<'gc> FnOnce(&Mutation<'gc>, ragwort_vm::report::Report<'gc>)) {
+fn reported(text: &str, check: impl for<'gc> FnOnce(&Mutation<'gc>, ragwort_bytecode_vm::report::Report<'gc>)) {
     arena().mutate(|mc| {
         let mut raised = None;
         for &thunk in &load_text(mc, text).unwrap() {
@@ -4087,7 +4087,7 @@ fn reported(text: &str, check: impl for<'gc> FnOnce(&Mutation<'gc>, ragwort_vm::
                 break;
             }
         }
-        check(mc, ragwort_vm::report::Report::of(mc, ragwort_vm::report::VmCode, raised.expect("raised")));
+        check(mc, ragwort_bytecode_vm::report::Report::of(mc, ragwort_bytecode_vm::report::VmCode, raised.expect("raised")));
     });
 }
 
@@ -4110,8 +4110,8 @@ fn traces_mark_the_frames_that_tail_calls_replaced() {
 
 #[test]
 fn a_host_matches_on_what_was_raised() {
-    use ragwort_types::num::NumError;
-    use ragwort_vm::report::{Raised, Reports, VmCode};
+    use ragwort_common_types::num::NumError;
+    use ragwort_bytecode_vm::report::{Raised, Reports, VmCode};
 
     reported("(car 5)", |mc, report| {
         let Raised::WrongType { operation: Some(operation), operands, .. } = report.error else { panic!("{:?}", report.error) };
@@ -4123,12 +4123,12 @@ fn a_host_matches_on_what_was_raised() {
     });
     reported("(/ 1 0)", |_, report| assert!(matches!(report.error, Raised::Number { error: NumError::DivideByZero, operation: Some(_), .. })));
     reported("(define (f a) a) (+ 1 (f 1 2))", |mc, report| {
-        let Raised::Arity { operation: None, procedure: Some(procedure), expected: Some(ragwort_vm::ExpectedArity::Exactly(1)), given: 2 } = report.error else { panic!("{:?}", report.error) };
+        let Raised::Arity { operation: None, procedure: Some(procedure), expected: Some(ragwort_bytecode_vm::ExpectedArity::Exactly(1)), given: 2 } = report.error else { panic!("{:?}", report.error) };
         assert_eq!(Reports(mc, VmCode).procedure_name(procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: f: wrong number of arguments (expected 1, got 2)");
     });
     reported("(car)", |mc, report| {
-        assert!(matches!(report.error, Raised::Arity { procedure: Some(_), expected: Some(ragwort_vm::ExpectedArity::Exactly(1)), given: 0, .. }), "{:?}", report.error);
+        assert!(matches!(report.error, Raised::Arity { procedure: Some(_), expected: Some(ragwort_bytecode_vm::ExpectedArity::Exactly(1)), given: 0, .. }), "{:?}", report.error);
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: car: wrong number of arguments (expected 1, got 0)");
     });
     reported("(define (g a [b 1]) (+ a b)) (g 1 2 3)", |mc, report| {
@@ -4145,11 +4145,11 @@ fn a_host_matches_on_what_was_raised() {
     });
     // A receiving call reports how many values it passed to its consumer.
     reported("(define three (car (list (lambda () (values 1 2 3))))) (define (f a b) a) (+ 1 (call-with-values three f))", |mc, report| {
-        let Raised::Arity { operation: None, procedure: Some(procedure), expected: Some(ragwort_vm::ExpectedArity::Exactly(2)), given: 3 } = report.error else { panic!("{:?}", report.error) };
+        let Raised::Arity { operation: None, procedure: Some(procedure), expected: Some(ragwort_bytecode_vm::ExpectedArity::Exactly(2)), given: 3 } = report.error else { panic!("{:?}", report.error) };
         assert_eq!(Reports(mc, VmCode).procedure_name(procedure).map(|name| show(mc, name.value(mc))), Some("f".to_string()));
     });
     reported("(define one (car (list (lambda () 1)))) (define (f a b) a) (call-with-values one f)", |_, report| {
-        assert!(matches!(report.error, Raised::Arity { procedure: Some(_), expected: Some(ragwort_vm::ExpectedArity::Exactly(2)), given: 1, .. }), "{:?}", report.error);
+        assert!(matches!(report.error, Raised::Arity { procedure: Some(_), expected: Some(ragwort_bytecode_vm::ExpectedArity::Exactly(2)), given: 1, .. }), "{:?}", report.error);
     });
     reported("(define two (car (list (lambda () (values 1 2))))) (+ 1 (two))", |mc, report| {
         assert_eq!(report.error, Raised::ValueCount { received: Some(2) });
@@ -4387,8 +4387,8 @@ fn one_read_serves_tables_of_many_shapes() {
 /// Tables that get the same field names in the same order have one shape, whichever way a program builds them. A table that is used as a map has none.
 #[test]
 fn tables_built_in_different_ways_share_a_shape() {
-    use ragwort_types::pair::Pairs;
-    use ragwort_types::table::Table;
+    use ragwort_common_types::pair::Pairs;
+    use ragwort_common_types::table::Table;
     let text = "(define (literal n) (table 'id n 'name \"x\"))
                 (define (stepwise n) (let ((t (make-table))) (table-set! t 'id n) (table-set! t 'name \"x\") t))
                 (define keys (list 'id 'name))
@@ -4469,7 +4469,7 @@ fn string_cursors() {
     assert_eq!(eval(found), r#"(0 12 8 8 8 12 0 0 #f #f "né")"#);
     assert_eq!(eval("(list (string-cursor-start \"\") (string-cursor-end \"héllo\"))"), "(#<string-cursor 0> #<string-cursor 6>)");
     // A cursor into the middle of a character, or past the end, is refused by every procedure. So is stepping off either end.
-    let range = Ok(Err(Fault::Str(ragwort_types::string::StrError::OutOfRange)));
+    let range = Ok(Err(Fault::Str(ragwort_common_types::string::StrError::OutOfRange)));
     for wrong in [
         "(string-ref \"é\" (string-offset->cursor \"ab\" 1))",
         "(substring \"é\" (string-offset->cursor \"ab\" 1))",

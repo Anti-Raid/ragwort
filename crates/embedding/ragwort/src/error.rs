@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::static_types::Value;
-use ragwort_vm::Fault;
+use ragwort_bytecode_vm::Fault;
 
 use crate::ConversionError;
 
@@ -41,6 +41,8 @@ pub enum Error {
     NotProvided(String),
     /// The `Ragwort` of the module was dropped.
     Dropped,
+    /// The host libraries of a runtime were refused. See [`Ragwort::with_hosts`](crate::Ragwort::with_hosts).
+    Hosts(String),
 }
 
 impl From<crate::static_types::Error> for Error {
@@ -54,14 +56,14 @@ impl From<crate::static_types::Error> for Error {
     }
 }
 
-impl From<ragwort_types::gc::OutOfMemory> for Error {
-    fn from(_: ragwort_types::gc::OutOfMemory) -> Self {
+impl From<ragwort_common_types::gc::OutOfMemory> for Error {
+    fn from(_: ragwort_common_types::gc::OutOfMemory) -> Self {
         Self::OutOfMemory
     }
 }
 
-impl From<ragwort_types::gc::ForeignRoot> for Error {
-    fn from(_: ragwort_types::gc::ForeignRoot) -> Self {
+impl From<ragwort_common_types::gc::ForeignRoot> for Error {
+    fn from(_: ragwort_common_types::gc::ForeignRoot) -> Self {
         Self::Foreign
     }
 }
@@ -85,6 +87,7 @@ impl fmt::Display for Error {
             Self::Conversion(error) => write!(formatter, "{error}"),
             Self::NotProvided(name) => write!(formatter, "the module provides no value `{name}`"),
             Self::Dropped => formatter.write_str("the runtime was dropped"),
+            Self::Hosts(problem) => write!(formatter, "host libraries refused: {problem}"),
         }
     }
 }

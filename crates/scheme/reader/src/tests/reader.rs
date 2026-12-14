@@ -1,6 +1,6 @@
-use ragwort_types::gc::Arena;
-use ragwort_types::bytevector::Bytevectors;
-use ragwort_types::syntax::SyntaxLocation;
+use ragwort_common_types::gc::Arena;
+use ragwort_common_types::bytevector::Bytevectors;
+use ragwort_common_types::syntax::SyntaxLocation;
 
 use super::*;
 

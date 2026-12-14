@@ -6,7 +6,7 @@
 //! # The types
 //!
 //! - [`Value`] is any value. A value that is not an object is held as plain Rust data, such as [`Value::Integer`]. An object is held as a handle of its kind.
-//! - A handle, such as [`RagwortString`] or [`Table`], keeps one object alive. It is a [`Handle`](ragwort_types::gc::Handle) that is known to hold a value of one kind.
+//! - A handle, such as [`RagwortString`] or [`Table`], keeps one object alive. It is a [`Handle`](ragwort_common_types::gc::Handle) that is known to hold a value of one kind.
 //! - [`Weak`] is a handle that does not keep its object alive.
 //!
 //! [`RagwortString::text`] reads the text of a string handle, borrowing it where the arena can lend it. See [`TextBuffer`].
@@ -40,7 +40,7 @@
 //! # Handles and cycles
 //!
 //! A handle keeps its object alive whatever else happens in the arena. Rust data that an arena object owns should hold a [`Weak`] instead.
-//! See [`WeakHandle`](ragwort_types::gc::WeakHandle) for the reason.
+//! See [`WeakHandle`](ragwort_common_types::gc::WeakHandle) for the reason.
 
 mod handle;
 mod text;

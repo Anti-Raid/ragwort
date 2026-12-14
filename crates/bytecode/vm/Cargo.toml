@@ -1,0 +1,21 @@
+[package]
+name = "ragwort-bytecode-vm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bitflags = "2"
+ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-common-core = { path = "../../common/core" }
+ragwort-bytecode-core = { path = "../core" }
+ragwort-bytecode-state = { path = "../state" }
+ragwort-bytecode-intrinsics = { path = "../intrinsics" }
+
+[features]
+default = ["mmap"]
+mmap = ["ragwort-common-types/mmap"]
+# Dispatches with one handler per instruction, tail-called with `become`. Needs nightly Rust.
+become = []
+
+[lints]
+workspace = true

@@ -1,8 +1,8 @@
 use std::fmt;
 
-use ragwort_types::Error;
-use ragwort_types::gc::{Mutation, OutOfMemory};
-use ragwort_types::syntax::{SyntaxLocation, SyntaxSource};
+use ragwort_common_types::Error;
+use ragwort_common_types::gc::{Mutation, OutOfMemory};
+use ragwort_common_types::syntax::{SyntaxLocation, SyntaxSource};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {

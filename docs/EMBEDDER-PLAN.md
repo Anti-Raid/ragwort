@@ -6,10 +6,12 @@ The plan was agreed on 2026-11-28. It merges the embedding work with the five po
 
 It was revised on 2026-12-06, after host functions became intrinsic groups. `HostDef`, `host!`, `rg/host` and the host tables of modules are gone. The changes to the VM come first now: see "Order of work".
 
+It was revised again on 2026-12-14, when host calls replaced intrinsic groups. Intrinsic groups, `derive(Group)` and embedder intrinsics are gone. An embedder declares host calls with `#[host_call]` and groups them with `#[derive(HostLibrary)]`. A host call is generic over its context, so it runs on the bytecode VM and on wasm. The `ragwort` crate takes them with `hosts!` and `Ragwort::with_hosts`. Call-then replies are dropped: `Reply::CallThen`, `Reply::TryCallThen`, `Machine::pending_call` and `Machine::answer` no longer exist, so step 5a and item 2 of step 4c describe removed code. The crate names in the tables below are the names from before the crates moved to `crates/common`, `crates/bytecode` and `crates/wasm`.
+
 ## Decisions already made
 
-- **The host API is fixed.** A program's host functions are the operations of an intrinsic group. A group is declared with `#[derive(Group)]` on an enum of its operations: plain Rust `fn`s and a static table. A `PrebuiltModule` lists the tables of its groups (`PrebuiltModule::intrinsics`). Host functions are not closures made at run time.
-- **Host functions and the standard intrinsics are one mechanism.** An embedder's group is called as a standard group is: through one table of function pointers, with the same cost and the same treatment by the compiler.
+- (Replaced on 2026-12-14 by host calls.) **The host API is fixed.** A program's host functions are the operations of an intrinsic group. A group is declared with `#[derive(Group)]` on an enum of its operations: plain Rust `fn`s and a static table. A `PrebuiltModule` lists the tables of its groups (`PrebuiltModule::intrinsics`). Host functions are not closures made at run time.
+- (Replaced on 2026-12-14 by host calls.) **Host functions and the standard intrinsics are one mechanism.** An embedder's group is called as a standard group is: through one table of function pointers, with the same cost and the same treatment by the compiler.
 - **State arrives as an argument.** A host function gets its state as an external reference, made with `ExternalRefs::make` and read with `ExternalRef::data::<T>`.
 - **A task is a coroutine.** A runtime has one machine. A task that waits yields, and the machine is free for the next task.
 - **Waiting inside a script's own coroutine behaves as in Roblox.** The wait suspends that coroutine. Its resumer gets control back at once, and the scheduler resumes the coroutine later.
@@ -61,7 +63,7 @@ The steps that change the VM come first. The `ragwort` crate's API is built on t
 2. **The API.** Steps 3, 4, 4b, 4c, 5 and 6. They build on each other. A first version of steps 3 and 5 was built and dropped on 2026-12-10; each step lists what was decided for the next one.
 3. **Hot reload.** Step 8, when it is needed.
 
-Step 1 can be built at any point. Until it exists, a step measures with the examples of the crates it touches, such as `intrinsic_bench` of `ragwort-vm`.
+Step 1 can be built at any point. Until it exists, a step measures with the examples of the crates it touches, such as `intrinsic_bench` of `ragwort-bytecode-vm`.
 
 ---
 
@@ -359,7 +361,7 @@ scheduler.run().await?;
 - `ragwort_prebuilt_scheme::load` loads the whole image of Scheme's libraries into an arena. The command line uses it (`cli/src/program.rs`).
 - That copies the code of the libraries into each arena, outside the collector's pages. It costs about 414 KB of malloc memory for each arena. Such an arena holds 651 KB in all, with 16 KB pages.
 - An arena that starts from a `Bundle` and a shelf shares the code. It holds 360 KB with 16 KB pages. It holds 289 KB with 4 KB pages, which are now the default.
-- Two fixes for Linux are in already. The region asks for no transparent huge pages: without that, the same arena held 909 KB. The collector's pages are 4 KB, and the `pages-16k` feature of `ragwort-types` makes them 16 KB.
+- Two fixes for Linux are in already. The region asks for no transparent huge pages: without that, the same arena held 909 KB. The collector's pages are 4 KB, and the `pages-16k` feature of `ragwort-common-types` makes them 16 KB.
 - About 204 KB of the 289 KB is live. That is the objects of the libraries that the bot loaded, its module, and its data.
 
 **Build.**

@@ -13,6 +13,7 @@ The module is a standalone, single-threaded WebAssembly GC and runtime core. Com
 | `memory` | `Memory` | Shared linear memory containing the GC arena, scratch buffer, work counter, and coroutine stack `Window`. Its maximum is twice the region size (`RAGWORT_REGION_MB`, 64 by default) plus 5% for page records, plus `RAGWORT_WASM_HEAP_MB` (64 by default) of Rust heap: 199 MiB by default. A Rust allocation past it traps; an arena that does not fit fails with `ERR_OUT_OF_MEMORY`. |
 | `gc_*` | `Func` | Runtime ABI functions documented in [Section 5](#5-exported-function-reference). |
 
+- **Imports:** The runtime module imports one function, `ragwort.host_object` (4.10). A host must define it even if it keeps no tables or vectors, or the module does not instantiate. Compiled code imports `ragwort.host_call` (4.9).
 - **Single-threaded per instance:** All state lives in module-local statics/thread-locals (`wasm32-unknown-unknown`). Call `gc_init` before any other operation (except `gc_last_error`, `gc_object_tag`, `gc_kind_of`, `gc_reset`, `gc_work_addr`, `gc_stack_window`, `gc_layout_stamp`, `gc_layout_descriptor`, `gc_layout_descriptor_len`, `gc_intrinsic_index`, `gc_intrinsic_index_len`).
 - **Shared memory addresses:**
   - `gc_heap_base() -> u32`: Byte offset of word `0` of the GC arena in `memory`. Word index `w` lives at `heap_base + w * 8`. Stable for the lifetime of an initialized arena until `gc_init` or `gc_reset`.
@@ -68,9 +69,9 @@ In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `l
 
 ## 3. Object Identity & VM Compatibility
 
-Boxes (`gc_make_box`), structs (`gc_make_struct_type`, `gc_make_struct`), and error conditions (`gc_make_error`) are the same `ragwort-vm-core` object types used by the bytecode VM (`objects::Box`, `objects::Struct`, `objects::StructType`, `objects::Condition`). `gc_equal` uses `VmContent`, so structural equality matches the bytecode VM.
+Boxes (`gc_make_box`), structs (`gc_make_struct_type`, `gc_make_struct`), and error conditions (`gc_make_error`) are the same `ragwort-common-core` object types used by the bytecode VM (`objects::Box`, `objects::Struct`, `objects::StructType`, `objects::Condition`). `gc_equal` uses `VmContent`, so structural equality matches the bytecode VM.
 
-Wasm-specific runtime objects (`WasmClosure`, `WasmFrame`, `WasmWinder`, `WasmContinuation`, `WasmCoroutine`) are assigned type tags immediately after `ragwort_vm_core::objects::Vm`.
+Wasm-specific runtime objects (`WasmClosure`, `WasmFrame`, `WasmWinder`, `WasmContinuation`, `WasmCoroutine`) are assigned type tags immediately after `ragwort_bytecode_core::objects::Vm`.
 
 ---
 
@@ -144,7 +145,7 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 
 ### 4.6 Layout descriptor
 
-Compiled code that reads objects without calling the runtime does so by the facts in the runtime's layout descriptor, not by constants of its own. A compiler reads the descriptor from the `ragwort.layout` custom section of the runtime module, or from memory at `gc_layout_descriptor()`; both hold the same bytes. It emits the facts as constants, so reading them costs nothing at run time. `ragwort_vm_core::layout::Descriptor` reads and writes the format, and `ragwort-wasm-inline` builds fast paths from it.
+Compiled code that reads objects without calling the runtime does so by the facts in the runtime's layout descriptor, not by constants of its own. A compiler reads the descriptor from the `ragwort.layout` custom section of the runtime module, or from memory at `gc_layout_descriptor()`; both hold the same bytes. It emits the facts as constants, so reading them costs nothing at run time. `ragwort_common_core::layout::Descriptor` reads and writes the format, and `ragwort-wasm-inline` builds fast paths from it.
 
 **Format.** The magic `rgly`, then the format (`1`) and the entry count as little-endian `u32`s, then each entry as a little-endian `u32` key and `u64` value. Some keys repeat.
 
@@ -157,7 +158,7 @@ Compiled code that reads objects without calling the runtime does so by the fact
 
 A compiled module embeds the stamp of the descriptor it was built from and compares it with `gc_layout_stamp()` before its first direct read. On a mismatch the module must be rebuilt from the new descriptor.
 
-**Keys.** `ragwort_vm_core::layout::Key` documents each one.
+**Keys.** `ragwort_common_core::layout::Key` documents each one.
 
 | Keys | Facts |
 | --- | --- |
@@ -189,7 +190,7 @@ Otherwise the call is needed: it sets the card bit and, while a major collection
 
 ### 4.8 Intrinsics
 
-The runtime runs the intrinsics of `ragwort-wasm-intrinsics` for compiled code. The VM runs the same intrinsics. Each has a number: its position in the `Intrinsic` enum.
+The runtime runs the intrinsics of `ragwort-common-intrinsics` for compiled code. The VM runs the same intrinsics. Each has a number: its position in the `Intrinsic` enum.
 
 **Call.** Compiled code pushes the arguments onto the shadow stack in order and calls `gc_intrinsic(op, count)`. `op` is the intrinsic's number, from the index below. The call pops the `count` arguments whether it succeeds or fails, and the shadow stack keeps them through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
 
@@ -199,13 +200,73 @@ The runtime runs the intrinsics of `ragwort-wasm-intrinsics` for compiled code. 
 - the intrinsic does not exist: fault `malformed`;
 - the arity refuses `count`: fault `arity`.
 
-**Faults.** A failed operation returns `ERROR_SENTINEL` with its status in `gc_last_error`. `gc_last_fault()` returns its fault as an index into `ragwort_vm_core::Fault::KINDS`, or `-1` when the call did not fail with a fault.
+**Faults.** A failed operation returns `ERROR_SENTINEL` with its status in `gc_last_error`. `gc_last_fault()` returns its fault as an index into `ragwort_common_core::Fault::KINDS`, or `-1` when the call did not fail with a fault.
 
 **Work.** The operation pays from the shared allowance (4.3): whole units of `PER_FUEL` as fuel, and the rest as work, as in a run of the VM. If the operation spends more than is left, its result stands and the allowance becomes `0`. An operation that runs out fails with `ERR_OUT_OF_WORK`.
 
 **Collections.** With `gc_collect_inside_steps` on, the call asks for room for a small allocation before it runs, and collects first when the arena needs it. The operation itself never asks, so one call that allocates a lot can draw on the reserve; the next call asks for what it took.
 
-**Index.** A compiler finds numbers in the index of intrinsics: the `ragwort.intrinsics` custom section of the runtime module, or the same bytes at `gc_intrinsic_index()`. `ragwort_wasm_intrinsics::IntrinsicIndex` reads and writes the format (format 3). It lists the intrinsics in the order of their numbers, with each one's name, encoded arity, traits, and the kind facts a compiler may use (`returns`, `makes`, `needs`, `test`). An arity of `Shape::EVEN` means an even count. Descriptor key `Intrinsics` (4.6) holds the index's hash.
+**Index.** A compiler finds numbers in the index of intrinsics: the `ragwort.intrinsics` custom section of the runtime module, or the same bytes at `gc_intrinsic_index()`. `ragwort_common_intrinsics::IntrinsicIndex` reads and writes the format (format 3). It lists the intrinsics in the order of their numbers, with each one's name, encoded arity, traits, and the kind facts a compiler may use (`returns`, `makes`, `needs`, `test`). An arity of `Shape::EVEN` means an even count. Descriptor key `Intrinsics` (4.6) holds the index's hash.
+
+### 4.9 Host calls
+
+Compiled code calls a host call through one import, which the host defines (`ragwort-wasm-host`'s `HostDispatch`):
+
+| Import | Signature | Description |
+| --- | --- | --- |
+| `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | Runs host call `index` on the `count` arguments in shadow stack slots `base..base + count`, which must be the top of the stack. Returns a status. |
+
+Host calls are numbered across the host's libraries in order, as the compiler numbers them (`ragwort_common_front::Callable`). On success the call pops its arguments and pushes its reply from `base` up:
+
+| Status | Name | Shadow stack from `base` |
+| --- | --- | --- |
+| `0` | `HOST_VALUE` | The value of the call. |
+| `1` | `HOST_RAISE` | A value to raise at the call. |
+| `2` | `HOST_CALL` | A procedure, then the list of its arguments: a tail call that replaces the host call. |
+| `-1` | `HOST_FAULT` | Unchanged. The host keeps the fault. |
+
+A host call reads its arguments and makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. Nothing collects during the call, so the values it is given stay valid until it returns. A host yield fails with a fault: a coroutine switch unwinds the frames of compiled code (4.4), so it needs code that returns to the resume loop.
+
+### 4.10 Host objects
+
+A table or vector that the host keeps is an external reference (4.5) of kind `2` (table) or `3` (vector) whose handle is the host's. The runtime holds only the handle: nothing of the host's data is copied into linear memory. The table and vector exports (`gc_table_len`, `gc_table_get`, `gc_table_has`, `gc_table_set`, `gc_table_delete`, `gc_table_keys`, `gc_vector_len`, `gc_vector_ref`, `gc_vector_set`) ask the host on every access through one import:
+
+| Import | Signature | Description |
+| --- | --- | --- |
+| `ragwort.host_object` | `(op: i32, handle: i64, exchange: i32) -> i64` | Runs operation `op` of the host object `handle`, with the exchange record at address `exchange`. Returns the answer, or a status code negated. |
+
+The exchange record is 14 little-endian `u64` words. Words `0..4` are the key item, `4..8` the value item and `8..12` the result item. Each item is `[tag, bits, text address, text length]`. Words `12` and `13` are the address and capacity of the buffer that the host writes the result's text to.
+
+| Tag | Kind | Bits |
+| --- | --- | --- |
+| `0` | void | — |
+| `1` | none | — |
+| `2` | boolean | `0` or `1` |
+| `3` | char | Unicode scalar value |
+| `4` | integer | `i64` |
+| `5` | real | `f64` bits |
+| `6` | string | — (text) |
+| `7` | symbol | — (name in text) |
+| `8` | host table | the host's handle of a new table (result only) |
+| `9` | host vector | the host's handle of a new vector (result only) |
+
+| `op` | Name | Items read | Answer |
+| --- | --- | --- | --- |
+| `0` | `TABLE_LEN` | — | Number of entries. |
+| `1` | `TABLE_HAS` | key | `1` or `0`. |
+| `2` | `TABLE_GET` | key | `1` with the result item, or `0` if absent. |
+| `3` | `TABLE_SET` | key, value | `0`. `-ERR_IMMUTABLE` for a read-only table, `-ERR_INVALID_ARG` if the host refuses. |
+| `4` | `TABLE_DELETE` | key | `1` if removed, `0` if absent. `-ERR_IMMUTABLE` for a read-only table. |
+| `5` | `TABLE_KEYS` | — | The number of keys. The host keeps them for `TABLE_KEY`. |
+| `6` | `TABLE_KEY` | key (bits: index) | `1` with key `index` of the last `TABLE_KEYS` as the result item. |
+| `7` | `VECTOR_LEN` | — | Length. |
+| `8` | `VECTOR_GET` | key (bits: index) | `1` with the result item. `-ERR_OUT_OF_BOUNDS` past the end. |
+| `9` | `VECTOR_SET` | key (bits: index), value | `0`. `-ERR_IMMUTABLE` for a read-only vector. |
+| `10` | `TAKE_TEXT` | — | Writes the text of the last result to the buffer, which the runtime grew to its length. |
+
+The result buffer holds 256 bytes. When the result's text is longer, the host keeps it, and the runtime grows the buffer and asks again with `TAKE_TEXT`. An unknown handle, or one of the other kind, answers `-ERR_TYPE`. A key or value that is not void, none, a boolean, a char, an integer, a real, a string or a symbol never reaches the host: a read answers absent and a write `ERR_INVALID_ARG`.
+
+Each access runs in three parts: a mutation reads the arguments and spends a unit of work plus the length of their text; the import runs outside any mutation; a last mutation makes the answer, spending the length of its text. A collection can run the last part again, but never repeats a question to the host. A nested table or vector in a result becomes a new reference to its handle on every read. The host must answer without calling back into the runtime.
 
 ---
 
@@ -262,7 +323,9 @@ The runtime runs the intrinsics of `ragwort-wasm-intrinsics` for compiled code. 
 | --- | --- | --- |
 | `gc_scratch_reserve` | `(len: u32) -> u32` | Ensures the scratch buffer has at least `len` bytes and returns its linear-memory byte address (`0` if uninitialized). |
 | `gc_string_from_scratch` | `(len: u32) -> u64` | Decodes `scratch[..len]` as UTF-8 into a Ragwort string. Spends `len` work units; fails with `ERR_INVALID_ARG` on invalid UTF-8 or `ERR_OUT_OF_BOUNDS` if `len` exceeds buffer size. |
+| `gc_string_to_scratch` | `(s: u64) -> i32` | Copies the UTF-8 bytes of string `s` to `scratch[..len]` and returns `len`, growing the buffer if needed: `gc_scratch_reserve(0)` gives its address after. Spends `len` work units before it copies (`ERR_TYPE` if `s` is not a string). |
 | `gc_intern_from_scratch` | `(len: u32) -> u64` | Decodes `scratch[..len]` as UTF-8 and interns it as a Ragwort symbol. Spends `len` work units. |
+| `gc_symbol_to_scratch` | `(sym: u64) -> i32` | Copies the UTF-8 bytes of the name of symbol `sym` to `scratch[..len]` and returns `len`, as `gc_string_to_scratch` does. Spends `len` work units (`ERR_TYPE` if `sym` is not a symbol). |
 
 ### 5.5 Write Barrier & Type Tags
 
@@ -322,6 +385,9 @@ The runtime runs the intrinsics of `ragwort-wasm-intrinsics` for compiled code. 
 | `gc_table_delete` | `(table: u64, key: u64) -> i32` | Removes `key`. Returns `1` if removed, `0` if absent, or negative error (`-ERR_IMMUTABLE` if frozen). |
 | `gc_table_freeze` | `(table: u64) -> i32` | Freezes `table` in place so future mutations fail with `-ERR_IMMUTABLE`. |
 | `gc_table_keys` | `(table: u64) -> u64` | Returns a newly allocated vector of all keys in insertion order. Spends `len` work units. |
+| `gc_make_shape` | `(keys: u64) -> u64` | Returns the shape of tables whose keys are the items of vector `keys`, in order. Spends `len` work units. A duplicate key or one without a stable identity fails with `ERR_INVALID_ARG`, too many keys with `ERR_OUT_OF_BOUNDS`. |
+| `gc_is_shape` | `(value: u64) -> i32` | Returns `1` if `value` is a shape, `0` otherwise. |
+| `gc_make_shaped_table` | `(shape: u64, values: u64) -> u64` | Returns a table of `shape` whose values are the items of vector `values`, in the order of its keys. Spends `len` work units. |
 
 ### 5.10 Strings, Symbols & Equality
 
@@ -382,7 +448,7 @@ All arithmetic functions accept any Ragwort number (fixnum, bignum, rational, fl
 
 ### 5.13 Structs & Subtypes
 
-Backed by `ragwort_vm_core::structs::Structs`.
+Backed by `ragwort_common_core::structs::Structs`.
 
 | Function | Signature | Description |
 | --- | --- | --- |
@@ -436,7 +502,7 @@ See [Section 4.4](#44-coroutine-segmented-stacks) for `Window` layout and invari
 
 ### 5.16 Error Objects
 
-Backed by `ragwort_vm_core::objects::Condition`.
+Backed by `ragwort_common_core::objects::Condition`.
 
 | Function | Signature | Description |
 | --- | --- | --- |
@@ -474,7 +540,7 @@ These are the VM's `scheme/weak` objects (`objects::WeakRef`, `objects::Ephemero
 
 ### 5.19 String Builders & String Buffers
 
-These are the VM's string builder objects (`objects::StringBuilder`, `objects::StringBuffer`), with the same operations (`ragwort_vm_core::builder`). Characters are values: append one with its character `Value`.
+These are the VM's string builder objects (`objects::StringBuilder`, `objects::StringBuffer`), with the same operations (`ragwort_common_core::builder`). Characters are values: append one with its character `Value`.
 
 A builder's caller carries a length: the number of the builder's bytes that belong to its string. Appending at the end of what the builder holds writes in place. Appending at any other length copies the first `length` bytes to a new builder first, so the first `length` bytes of a builder never change. A buffer keeps its length itself and always appends in place.
 

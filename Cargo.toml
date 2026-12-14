@@ -1,25 +1,13 @@
 [workspace]
 members = [
-    "crates/alloc",
-    "crates/bytecode-verify",
-    "crates/compiler",
-    "crates/internal-derive",
-    "crates/expander",
-    "crates/intrinsics",
-    "crates/front",
-    "crates/gc-region",
-    "crates/num",
-    "crates/modules-core",
-    "crates/string",
-    "crates/types",
-    "crates/vm",
-    "crates/vm-core",
-    "crates/vm-state",
-    "crates/scheme/*",
+    "crates/common/*",
+    "crates/bytecode/*",
     "crates/wasm/*",
+    "crates/scheme/*",
+    "crates/modules-core",
+    "crates/embedding/ragwort",
+    "crates/fuzz",
 ]
-# Disabled until host calls replace intrinsic groups.
-exclude = ["crates/embedding/ragwort", "crates/fuzz"]
 resolver = "3"
 
 # Every crate but gc-region opts in. gc-region allows unsafe code in one file, for mapping memory

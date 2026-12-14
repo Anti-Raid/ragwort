@@ -10,7 +10,7 @@
 //! # Example
 //!
 //! ```
-//! use ragwort_types::gc::Arena;
+//! use ragwort_common_types::gc::Arena;
 //!
 //! let mut arena = Arena::new(1 << 24, 0);
 //! let libraries = arena.mutate(|mc| {
@@ -32,10 +32,10 @@ mod tests;
 
 use ragwort_modules_core::image::{self, ImageError};
 use ragwort_modules_core::Scheme;
-use ragwort_types::gc::Mutation;
-use ragwort_types::gc::image::LoadError;
-use ragwort_types::symbol::Symbols;
-use ragwort_vm::objects::Module;
+use ragwort_common_types::gc::Mutation;
+use ragwort_common_types::gc::image::LoadError;
+use ragwort_common_types::symbol::Symbols;
+use ragwort_bytecode_vm::objects::Module;
 
 /// The image of the libraries, which the build script made.
 pub static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scheme.img"));
@@ -51,7 +51,7 @@ pub fn load<'gc>(mc: &Mutation<'gc>) -> Result<(Symbols<'gc>, Scheme<'gc>), Imag
 /// Puts the libraries of the image `bytes` into the arena, as [`load`] does for [`IMAGE`]. The image holds the symbol table, then each module in the order of [`Scheme::modules`].
 fn read<'gc>(mc: &Mutation<'gc>, bytes: &[u8]) -> Result<(Symbols<'gc>, Scheme<'gc>), ImageError> {
     let printers = ragwort_modules_core::bundle::scheme::MODULES.iter().filter_map(|library| library.printer);
-    let roots = image::load(mc, bytes, printers)?;
+    let roots = image::load(mc, image::Callable::NONE, bytes, printers)?;
     let names: Vec<&'static str> = ragwort_modules_core::bundle::scheme::MODULES.iter().map(|library| library.name).chain(["scheme"]).collect();
     let [symbols, saved @ ..] = roots.as_slice() else { return Err(ImageError::Load(LoadError::Malformed)) };
     let symbols = Symbols::of(*symbols).ok_or(ImageError::Load(LoadError::Malformed))?;

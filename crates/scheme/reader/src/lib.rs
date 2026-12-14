@@ -43,14 +43,14 @@ use ragwort_parser_scheme::{Bracket, LexError, Lexer, PieceEnd, Prefix, Token};
 /// The name of the form that the reader writes for a dotted name: `a.b.c` reads as `(rg/dot a b c)`.
 pub const DOT: &str = "rg/dot";
 
-use ragwort_types::bytevector::Bytevectors;
-use ragwort_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
-use ragwort_types::num::{Complexes, Nums};
-use ragwort_types::pair::Pairs;
-use ragwort_types::string::{self, Strings};
-use ragwort_types::symbol::{Symbol, Symbols};
-use ragwort_types::syntax::{Abbreviation, Syntax, SyntaxKind, SyntaxMeta, SyntaxSession, SyntaxSource, SyntaxSpan};
-use ragwort_types::vector::Vectors;
+use ragwort_common_types::bytevector::Bytevectors;
+use ragwort_common_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
+use ragwort_common_types::num::{Complexes, Nums};
+use ragwort_common_types::pair::Pairs;
+use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::symbol::{Symbol, Symbols};
+use ragwort_common_types::syntax::{Abbreviation, Syntax, SyntaxKind, SyntaxMeta, SyntaxSession, SyntaxSource, SyntaxSpan};
+use ragwort_common_types::vector::Vectors;
 
 /// Builds the nodes of the data that a [`Reading`] reads. The reading builds the items of a list before the list.
 pub trait Build<'gc> {

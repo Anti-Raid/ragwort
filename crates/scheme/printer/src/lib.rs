@@ -28,22 +28,22 @@ use std::fmt::{self, Write as _};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use ragwort_parser_scheme::{ends_name, is_dotted, might_be_number, starts_numeric};
-use ragwort_types::Error;
-use ragwort_types::bytevector::Bytevectors;
-use ragwort_types::external::ExternalRef;
-use ragwort_types::gc::{Gc, Mutation, Value};
-use ragwort_types::num::{Complexes, Nums};
-use ragwort_types::pair::Pair;
-use ragwort_types::string::{self, StrError, Strings};
-use ragwort_types::symbol::{Keyword, Symbol};
-use ragwort_types::syntax::{Abbreviation, Syntax, SyntaxKind};
-use ragwort_types::table::Table;
-use ragwort_types::vector::{EveryVector, ExternVector, Vector};
-use ragwort_vm::{Fault, Fuel, PrinterDef};
-use ragwort_vm::report::{Failure, Name, Raised, Report, Reports, VmCode};
-use ragwort_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
-use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_vm::structs::{Structs, TypeFlags};
+use ragwort_common_types::Error;
+use ragwort_common_types::bytevector::Bytevectors;
+use ragwort_common_types::external::ExternalRef;
+use ragwort_common_types::gc::{Gc, Mutation, Value};
+use ragwort_common_types::num::{Complexes, Nums};
+use ragwort_common_types::pair::Pair;
+use ragwort_common_types::string::{self, StrError, Strings};
+use ragwort_common_types::symbol::{Keyword, Symbol};
+use ragwort_common_types::syntax::{Abbreviation, Syntax, SyntaxKind};
+use ragwort_common_types::table::Table;
+use ragwort_common_types::vector::{EveryVector, ExternVector, Vector};
+use ragwort_bytecode_vm::{Fault, Fuel, PrinterDef};
+use ragwort_bytecode_vm::report::{Failure, Name, Raised, Report, Reports, VmCode};
+use ragwort_bytecode_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
+use ragwort_bytecode_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
+use ragwort_bytecode_vm::structs::{Structs, TypeFlags};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -130,7 +130,7 @@ pub fn render<'gc>(mc: &Mutation<'gc>, report: &Report<'gc>, limit: usize) -> St
     text
 }
 
-/// The printer of Scheme, for interpolated strings. It writes a value as `display` does. See [`ragwort_vm::printer`].
+/// The printer of Scheme, for interpolated strings. It writes a value as `display` does. See [`ragwort_bytecode_vm::printer`].
 pub static PRINTER: PrinterDef = PrinterDef { name: "scheme", display: display_part };
 
 fn display_part<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, limit: usize, _: &mut Fuel, out: &mut String) -> Result<(), Fault> {
@@ -581,7 +581,7 @@ impl<'gc> Printer<'_, 'gc> {
         Ok(())
     }
 
-    fn number(&mut self, number: ragwort_types::num::Number<'gc>) -> Result<(), PrintError> {
+    fn number(&mut self, number: ragwort_common_types::num::Number<'gc>) -> Result<(), PrintError> {
         // The conversion of a bignum is quadratic, so one that cannot fit is refused before it is converted. Each digit
         // below the first is at least 19 characters.
         let least = self.nums.digits(number).saturating_sub(1).saturating_mul(19);
@@ -614,7 +614,7 @@ impl<'gc> Printer<'_, 'gc> {
             || might_be_number(name) && Complexes(&self.nums).parse(name).map_or(true, |parsed| parsed.is_some())
     }
 
-    fn write_string(&mut self, text: ragwort_types::string::Str<'gc>, quote: char) {
+    fn write_string(&mut self, text: ragwort_common_types::string::Str<'gc>, quote: char) {
         // Each character takes at least one byte of output. Take only as many characters as could still fit.
         let strings = self.strings;
         let most = self.room().saturating_add(1);

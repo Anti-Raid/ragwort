@@ -2,17 +2,18 @@
 
 use std::cmp::Ordering;
 
-use ragwort_types::bytevector::{AnyBytevector, Bytevectors};
-use ragwort_types::Error;
-use ragwort_types::equal::Equality;
-use ragwort_types::gc::Value;
-use ragwort_vm_core::equal::VmContent;
-use ragwort_types::pair::{Pair, Pairs};
-use ragwort_types::string::{self, Strings};
-use ragwort_types::symbol::Symbols;
-use ragwort_types::table::{Table, Tables};
-use ragwort_types::vector::{AnyVector, Vectors};
+use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};
+use ragwort_common_types::Error;
+use ragwort_common_types::equal::Equality;
+use ragwort_common_types::gc::Value;
+use ragwort_common_core::equal::VmContent;
+use ragwort_common_types::pair::{Pair, Pairs};
+use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::table::{Shape, ShapeError, Table, Tables};
+use ragwort_common_types::vector::{AnyVector, Vectors};
 
+use crate::hosted::{self, HOST_TABLE_KIND, HOST_VECTOR_KIND};
 use crate::{
     ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_WORK, ERR_TYPE, OK, SMALL, clear_error, room,
     code, with_mutation_i32, with_mutation_u64,
@@ -62,6 +63,9 @@ pub fn make_vector(len: u32, fill: u64) -> u64 {
 }
 
 pub fn vector_len(vec: u64) -> i32 {
+    if let Some(handle) = hosted::handle_of(vec, HOST_VECTOR_KIND) {
+        return hosted::vector_len(handle);
+    }
     with_mutation_i32(|mc| {
         let vec = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
         i32::try_from(vec.len(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
@@ -69,6 +73,9 @@ pub fn vector_len(vec: u64) -> i32 {
 }
 
 pub fn vector_ref(vec: u64, index: u32) -> u64 {
+    if let Some(handle) = hosted::handle_of(vec, HOST_VECTOR_KIND) {
+        return hosted::vector_ref(handle, index);
+    }
     with_mutation_u64(|mc| {
         let vec = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
         vec.get(mc, index as usize).ok_or(ERR_OUT_OF_BOUNDS)
@@ -76,6 +83,9 @@ pub fn vector_ref(vec: u64, index: u32) -> u64 {
 }
 
 pub fn vector_set(vec: u64, index: u32, val: u64) -> i32 {
+    if let Some(handle) = hosted::handle_of(vec, HOST_VECTOR_KIND) {
+        return hosted::vector_set(handle, index, val);
+    }
     with_mutation_i32(|mc| {
         let any = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
         let AnyVector::Mutable(mutable) = any else {
@@ -156,6 +166,9 @@ pub fn make_table() -> u64 {
 }
 
 pub fn table_len(table: u64) -> i32 {
+    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
+        return hosted::table_len(handle);
+    }
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         i32::try_from(table.len(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
@@ -163,6 +176,9 @@ pub fn table_len(table: u64) -> i32 {
 }
 
 pub fn table_get(table: u64, key: u64) -> u64 {
+    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
+        return hosted::table_get(handle, key);
+    }
     with_mutation_u64(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         match table.get(mc, Value::from_bits(key)) {
@@ -174,6 +190,9 @@ pub fn table_get(table: u64, key: u64) -> u64 {
 }
 
 pub fn table_has(table: u64, key: u64) -> i32 {
+    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
+        return hosted::table_has(handle, key);
+    }
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         let present = table.has(mc, Value::from_bits(key)).map_err(code)?;
@@ -182,6 +201,9 @@ pub fn table_has(table: u64, key: u64) -> i32 {
 }
 
 pub fn table_set(table: u64, key: u64, val: u64) -> i32 {
+    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
+        return hosted::table_set(handle, key, val);
+    }
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         // Growing may copy every entry into a table twice the size.
@@ -194,6 +216,9 @@ pub fn table_set(table: u64, key: u64, val: u64) -> i32 {
 }
 
 pub fn table_delete(table: u64, key: u64) -> i32 {
+    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
+        return hosted::table_delete(handle, key);
+    }
     with_mutation_i32(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         match table.delete(mc, Value::from_bits(key)) {
@@ -214,6 +239,9 @@ pub fn table_freeze(table: u64) -> i32 {
 
 /// Returns a newly allocated vector of all keys in `table` in insertion order.
 pub fn table_keys(table: u64) -> u64 {
+    if let Some(handle) = hosted::handle_of(table, HOST_TABLE_KIND) {
+        return hosted::table_keys(handle);
+    }
     with_mutation_u64(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         room(mc, table.len(mc).saturating_mul(8) + SMALL)?;
@@ -225,6 +253,48 @@ pub fn table_keys(table: u64) -> u64 {
         }
         let vec = Vectors::new(mc).from_slice(&keys).map_err(code)?;
         Ok(vec.value(mc))
+    })
+}
+
+/// Returns the shape of the tables whose keys are the items of the vector `keys`, in order. It spends a unit of work for each.
+pub fn make_shape(keys: u64) -> u64 {
+    with_mutation_u64(|mc| {
+        let keys = AnyVector::of(Value::from_bits(keys)).ok_or(ERR_TYPE)?;
+        let len = keys.len(mc);
+        room(mc, len.saturating_mul(64) + SMALL)?;
+        mc.spend_work(len as u64).map_err(code)?;
+        let mut listed = Vec::with_capacity(len);
+        for index in 0..len {
+            listed.push(keys.get(mc, index).ok_or(ERR_OUT_OF_BOUNDS)?);
+        }
+        match Tables::new(mc).shape(&listed) {
+            Ok(shape) => Ok(shape.value(mc)),
+            Err(ShapeError::Duplicate(_) | ShapeError::Identity(_)) => Err(ERR_INVALID_ARG),
+            Err(ShapeError::TooMany(_)) => Err(ERR_OUT_OF_BOUNDS),
+            Err(ShapeError::Arena(error)) => Err(code(error)),
+        }
+    })
+}
+
+/// Returns whether `value` is a shape: `1` or `0`.
+pub fn is_shape(value: u64) -> i32 {
+    with_mutation_i32(|_| Ok(i32::from(Shape::of(Value::from_bits(value)).is_some())))
+}
+
+/// Returns a table of `shape` whose values are the items of the vector `values`, in the order of its keys. It spends a unit of
+/// work for each.
+pub fn make_shaped_table(shape: u64, values: u64) -> u64 {
+    with_mutation_u64(|mc| {
+        let shape = Shape::of(Value::from_bits(shape)).ok_or(ERR_TYPE)?;
+        let values = AnyVector::of(Value::from_bits(values)).ok_or(ERR_TYPE)?;
+        let len = values.len(mc);
+        room(mc, len.saturating_mul(8) + SMALL)?;
+        mc.spend_work(len as u64).map_err(code)?;
+        let mut listed = Vec::with_capacity(len);
+        for index in 0..len {
+            listed.push(values.get(mc, index));
+        }
+        Ok(Tables::new(mc).shaped(shape, listed.into_iter()).map_err(code)?.value(mc))
     })
 }
 

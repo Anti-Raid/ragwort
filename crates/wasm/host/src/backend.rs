@@ -1,0 +1,290 @@
+//! [`Wasm`], the wasm back end as a [`Backend`], and [`WasmRuntime`], an instance of the runtime that hosts drive.
+
+use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::rc::Rc;
+
+use ragwort_common_front::{Backend, BackendCompile, CompileError, Compiled, Lowered, Ran, ir, module};
+use ragwort_common_types::gc::{Gc, Mutation, Value};
+use ragwort_common_core::equal::PER_FUEL;
+use ragwort_common_core::layout::{Descriptor, Key};
+use ragwort_common_core::objects::Module;
+use ragwort_common_core::runner::Outcome;
+use ragwort_common_core::{Fault, Runner};
+
+use crate::cx::{Calls, WasmCx, WasmValue};
+use crate::dispatch::HostDispatch;
+use crate::engine::{Access, Engine, EngineError, Export};
+use crate::state::{HostState, WasmHandle};
+
+/// The root slots that a runtime starts with. Each handle holds one.
+pub const ROOT_SLOTS: u32 = 4096;
+
+/// The layout keys of the value encoding and kind numbers. The host decodes immediates with this build's encoding, so the
+/// runtime must have the same values. See `ABI.md`, section 4.6.
+const ENCODING: [Key; 15] = [
+    Key::TagMask,
+    Key::ObjectTag,
+    Key::TypeShift,
+    Key::TypeMask,
+    Key::IndexShift,
+    Key::FixnumMask,
+    Key::FlonumMask,
+    Key::InlineStringTag,
+    Key::CursorTag,
+    Key::ConstantTag,
+    Key::ConstantShift,
+    Key::CharBit,
+    Key::False,
+    Key::FalseIds,
+    Key::KindNames,
+];
+
+/// The wasm back end on the engine `E`. It is a type, not a value of use: its methods are the [`Backend`] functions.
+pub struct Wasm<E> {
+    engine: PhantomData<fn() -> E>,
+}
+
+impl<E> Wasm<E> {
+    pub const fn new() -> Self {
+        Self { engine: PhantomData }
+    }
+}
+
+impl<E> Default for Wasm<E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// An instance of the runtime on the engine `E`, with its host calls.
+pub struct WasmRuntime<E: Engine> {
+    instance: E::Instance,
+    state: Rc<RefCell<HostState>>,
+}
+
+impl<E: Engine> WasmRuntime<E> {
+    /// Loads the runtime module `runtime` (`ragwort_wasm_gc.wasm`) and starts an arena of `heap` bytes in it. Host calls run
+    /// from `hosts`.
+    ///
+    /// Fails with [`EngineError::Encoding`] if the runtime encodes values differently from this build.
+    pub fn new(engine: &E, runtime: &[u8], heap: u32, hosts: HostDispatch) -> Result<Self, EngineError> {
+        let module = engine.load(runtime)?;
+        let state = Rc::new(RefCell::new(HostState::new(ROOT_SLOTS)));
+        let mut instance = engine.instantiate(&module, hosts, Rc::clone(&state))?;
+        check_encoding(&mut instance)?;
+        let mut results = [0];
+        instance.call(Export::Init, &[u64::from(heap), u64::from(ROOT_SLOTS)], &mut results)?;
+        if results[0] as i64 != 0 {
+            return Err(EngineError::Start(results[0] as i64 as i32));
+        }
+        let mut runtime = Self { instance, state };
+        let work_address = Calls { access: &mut runtime.instance }.work_address(&mut runtime.state.borrow_mut());
+        work_address.map_err(|_| EngineError::Start(-1))?;
+        Ok(runtime)
+    }
+
+    /// Starts a step, in which values do not move. See `ABI.md`, section 4.1.
+    pub fn begin_step(&mut self) -> Result<WasmSession<'_, 'static, E>, Fault> {
+        Calls { access: &mut self.instance }.status(Export::BeginStep, &[])?;
+        Ok(WasmSession { instance: &mut self.instance, state: &self.state, step: PhantomData })
+    }
+
+    /// Runs a full collection, between steps, and drops the data of the external references that it freed. The root slots of
+    /// dropped handles are cleared first, so their values can go.
+    pub fn collect(&mut self) -> Result<(), Fault> {
+        let mut calls = Calls { access: &mut self.instance };
+        let mut state = self.state.borrow_mut();
+        for slot in state.roots.freed() {
+            calls.set_root(slot, WasmValue::from(Value::FALSE))?;
+        }
+        calls.status(Export::Collect, &[])?;
+        loop {
+            let handle = calls.raw(Export::DeadHandle, &[])?;
+            if handle == 0 {
+                return Ok(());
+            }
+            state.externals.drop_handle(handle);
+        }
+    }
+
+    /// Returns the host's state of the runtime, such as the fault of the last host call that failed.
+    pub fn state(&self) -> &Rc<RefCell<HostState>> {
+        &self.state
+    }
+
+    /// Returns the engine's instance of the runtime.
+    pub fn instance(&mut self) -> &mut E::Instance {
+        &mut self.instance
+    }
+}
+
+/// Checks that the runtime's descriptor has this build's value encoding.
+fn check_encoding(instance: &mut dyn Access) -> Result<(), EngineError> {
+    let mut calls = Calls { access: instance };
+    let address = calls.raw(Export::LayoutDescriptor, &[]).map_err(|_| EngineError::Encoding)? as u32;
+    let len = calls.raw(Export::LayoutDescriptorLen, &[]).map_err(|_| EngineError::Encoding)? as u32;
+    let mut bytes = vec![0; len as usize];
+    instance.read(address, &mut bytes)?;
+    let runtime = Descriptor::parse(&bytes).ok_or(EngineError::Encoding)?;
+    // Only the keys of the encoding are compared, so no object kinds are needed.
+    let own = Descriptor::with_kinds(&[]);
+    for key in ENCODING {
+        if runtime.get(key) != own.get(key) {
+            return Err(EngineError::Encoding);
+        }
+    }
+    Ok(())
+}
+
+/// A step of a [`WasmRuntime`]: what the host holds while it drives the runtime. Dropping it ends the step.
+///
+/// `'gc` is the step's, as for [`Backend::Session`]. Values of the runtime do not borrow it.
+pub struct WasmSession<'s, 'gc, E: Engine> {
+    instance: &'s mut E::Instance,
+    state: &'s Rc<RefCell<HostState>>,
+    step: PhantomData<&'s &'gc ()>,
+}
+
+impl<E: Engine> WasmSession<'_, '_, E> {
+    fn calls(&mut self) -> Calls<'_> {
+        Calls { access: &mut *self.instance }
+    }
+
+    /// Returns a context for host-call-style work outside a call, such as making the values that a host passes in.
+    pub fn with_cx<R>(&mut self, body: impl FnOnce(&mut WasmCx<'_>) -> R) -> R {
+        let mut state = self.state.borrow_mut();
+        body(&mut WasmCx::new(&mut *self.instance, &mut state, Vec::new()))
+    }
+}
+
+impl<E: Engine> Drop for WasmSession<'_, '_, E> {
+    fn drop(&mut self) {
+        let _ended = self.calls().status(Export::EndStep, &[]);
+    }
+}
+
+/// Fails with [`CompileError::NoCompiler`] until the wasm compiler exists.
+impl<E: Engine> BackendCompile for Wasm<E> {
+    fn compile<'id, 'gc>(
+        &self,
+        _mc: &Mutation<'gc>,
+        _module: Option<Gc<'gc, Module>>,
+        _form: Lowered<'id, 'gc>,
+        _names: &mut ir::Origins<'gc>,
+        _unit: Option<&module::Unit<'_, 'gc>>,
+    ) -> Result<Compiled<'gc>, CompileError> {
+        Err(CompileError::NoCompiler)
+    }
+
+    fn runner(&self, _segment: usize, fuel: u64) -> Box<dyn Runner> {
+        Box::new(NoRunner { fuel })
+    }
+
+    /// This back end runs no code at compile time, so nothing is a transformer.
+    fn is_transformer<'gc>(&self, _mc: &Mutation<'gc>, _value: Value<'gc>) -> bool {
+        false
+    }
+
+    /// This back end compiles no procedures, so none has a pool.
+    fn template_pool<'gc>(&self, _mc: &Mutation<'gc>, _procedure: Value<'gc>) -> Option<Value<'gc>> {
+        None
+    }
+
+    /// The runtime's objects live in its own memory, so the host's images hold only the shared types.
+    fn image_types(&self) -> ragwort_common_front::image::Types {
+        ragwort_common_front::image::Types::default()
+    }
+}
+
+/// The compile-time runner of a back end that cannot compile: there is no code to run. Every run fails with
+/// [`Fault::NotPending`].
+struct NoRunner {
+    fuel: u64,
+}
+
+impl Runner for NoRunner {
+    fn start<'gc>(&mut self, _mc: &Mutation<'gc>, _procedure: Value<'gc>, _args: &[Value<'gc>]) -> Result<(), Fault> {
+        Err(Fault::NotPending)
+    }
+
+    fn run<'gc>(&mut self, _mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
+        Err(Fault::NotPending)
+    }
+
+    fn fuel(&self) -> u64 {
+        self.fuel
+    }
+
+    fn set_fuel(&mut self, fuel: u64) {
+        self.fuel = fuel;
+    }
+}
+
+/// Values, handles and coroutines go through the runtime's exports. Running a coroutine needs compiled code: until the wasm
+/// compiler exists, [`Backend::resume`], [`Backend::raise_in`], [`Backend::run`], [`Backend::close`] and [`Backend::kill`] fail
+/// with [`Fault::NotPending`]. The runtime's side of a switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames unwind
+/// when a coroutine switches, and only the top frame is entered again.
+impl<E: Engine> Backend for Wasm<E> {
+    type Value<'gc> = WasmValue;
+    type Handle = WasmHandle;
+    type Session<'s, 'gc>
+        = WasmSession<'s, 'gc, E>
+    where
+        'gc: 's;
+    type Cx<'s, 'gc>
+        = WasmCx<'s>
+    where
+        'gc: 's;
+
+    fn handle<'gc>(session: &mut Self::Session<'_, 'gc>, value: Self::Value<'gc>) -> Result<WasmHandle, Fault> {
+        let handle = session.state.borrow_mut().roots.take()?;
+        let slot = session.state.borrow().roots.slot(&handle)?;
+        session.calls().set_root(slot, value)?;
+        Ok(handle)
+    }
+
+    fn value<'gc>(session: &mut Self::Session<'_, 'gc>, handle: &WasmHandle) -> Result<Self::Value<'gc>, Fault> {
+        let slot = session.state.borrow().roots.slot(handle)?;
+        Ok(WasmValue(session.calls().value(Export::GetRoot, &[u64::from(slot)])?))
+    }
+
+    fn make_coroutine<'gc>(session: &mut Self::Session<'_, 'gc>, body: Self::Value<'gc>) -> Result<Self::Value<'gc>, Fault> {
+        // A segment of 0 slots is the runtime's default.
+        Ok(WasmValue(session.calls().value(Export::MakeCoroutine, &[body.0, 0])?))
+    }
+
+    fn resume<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>, _values: &[Self::Value<'gc>]) -> Result<Ran<'gc, Self>, Fault> {
+        Err(Fault::NotPending)
+    }
+
+    fn raise_in<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>, _raised: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {
+        Err(Fault::NotPending)
+    }
+
+    fn run<'gc>(_session: &mut Self::Session<'_, 'gc>) -> Result<Ran<'gc, Self>, Fault> {
+        Err(Fault::NotPending)
+    }
+
+    fn close<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {
+        Err(Fault::NotPending)
+    }
+
+    fn kill<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>, _fuel: u64) -> Result<Ran<'gc, Self>, Fault> {
+        Err(Fault::NotPending)
+    }
+
+    /// The runtime counts work, and a unit of fuel is [`PER_FUEL`] units of work.
+    fn fuel(session: &Self::Session<'_, '_>) -> u64 {
+        let Some(address) = session.state.borrow().work_address else { return 0 };
+        let mut bytes = [0; 8];
+        if session.instance.read(address, &mut bytes).is_err() {
+            return 0;
+        }
+        u64::from_le_bytes(bytes) / PER_FUEL
+    }
+
+    fn set_fuel(session: &mut Self::Session<'_, '_>, fuel: u64) {
+        let _set = session.calls().status(Export::SetWork, &[fuel.saturating_mul(PER_FUEL)]);
+    }
+}

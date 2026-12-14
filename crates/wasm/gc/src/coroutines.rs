@@ -31,8 +31,8 @@
 
 use std::cell::Cell;
 
-use ragwort_types::gc::raw::Raw;
-use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Segment, Stack, Value, slot};
+use ragwort_common_types::gc::raw::Raw;
+use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Segment, Stack, Value, slot};
 
 use crate::{
     CORO_DEAD, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime,

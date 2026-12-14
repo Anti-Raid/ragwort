@@ -18,13 +18,13 @@
 use std::process::Command;
 use std::time::Instant;
 
-use ragwort_front::bundle::Bundle;
-use ragwort_front::module::NoModules;
+use ragwort_common_front::bundle::Bundle;
+use ragwort_common_front::module::NoModules;
 use ragwort_modules_core::bundle::{SchemeLoader, SCHEME};
 use ragwort_modules_core::{Source, load};
-use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::{MIN_SEGMENT, Machine, Outcome};
+use ragwort_common_types::gc::{Arena, Mutation, Value};
+use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
 
 /// The module that each arena loads. Its last form handles the events.
 const BOT: &str = include_str!("tenant_bot.rg");
@@ -146,7 +146,7 @@ fn main() {
     let shared = args.iter().any(|arg| arg == "--shared");
     let count: usize = args.iter().find(|arg| *arg != "--shared").map_or(200, |arg| arg.parse().expect("a number of arenas"));
     let libraries = if shared {
-        Some(Bundle::build(&SchemeLoader, &[&SCHEME], 64 << 20, ragwort_vm::MachineRunner::boxed).expect("the libraries of Scheme"))
+        Some(Bundle::build(&SchemeLoader, &[&SCHEME], 64 << 20, &ragwort_bytecode_compiler::Compiler::DEFAULT, ragwort_common_front::Callable::NONE).expect("the libraries of Scheme"))
     } else {
         None
     };

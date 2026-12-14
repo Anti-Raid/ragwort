@@ -12,17 +12,17 @@ pub mod bundle;
 #[path = "tests/modules.rs"]
 mod tests;
 
-use ragwort_front::{Backend, Callable, CompileError};
-use ragwort_front::module::{Loaded, NoModules, Resolver};
-use ragwort_types::gc::Value;
+use ragwort_common_front::{BackendCompile, Callable, CompileError};
+use ragwort_common_front::module::{Loaded, NoModules, Resolver};
+use ragwort_common_types::gc::Value;
 use ragwort_reader_scheme::{ReadError, Reading};
 pub use ragwort_scheme::library_of;
 use ragwort_scheme::{ExpandError, Expander, Top};
-use ragwort_types::gc::{Gc, Mutation, OutOfMemory};
-use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::PrinterDef;
-use ragwort_vm::objects::Module;
+use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory};
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_bytecode_vm::PrinterDef;
+use ragwort_bytecode_vm::objects::Module;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -121,7 +121,7 @@ pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'
 /// Configuration for building a module.
 ///
 /// - `name`: Module name.
-/// - `callable`: Intrinsic groups accessible via `rg/intr` and provided by the target VM.
+/// - `callable`: Host calls accessible via `rg/intr` and provided by the target VM.
 /// - `printer`: Value printer for interpolated strings (e.g. `ragwort_printer_scheme::PRINTER`); `None` requires all interpolated values to be strings.
 /// - `files`: Source files in compilation order.
 /// - `implicit`: Pre-initialized modules imported implicitly. Later modules shadow earlier ones; the module's own definitions and explicit requires shadow all of them.
@@ -158,7 +158,7 @@ pub fn load_located<'gc>(
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Located> {
     let mut file = None;
-    load_from(mc, symbols, source, resolver, &ragwort_compiler::Compiler::DEFAULT, &mut file).map_err(|error| Located { error, file })
+    load_from(mc, symbols, source, resolver, &ragwort_bytecode_compiler::Compiler::DEFAULT, &mut file).map_err(|error| Located { error, file })
 }
 
 /// Like [`load_located`], using `backend` instead of the default compiler.
@@ -167,7 +167,7 @@ pub fn load_with<'gc>(
     symbols: Symbols<'gc>,
     source: &Source<'_, 'gc>,
     resolver: &mut dyn Resolver<'gc>,
-    backend: &dyn Backend,
+    backend: &dyn BackendCompile,
 ) -> Result<Loaded<'gc>, Located> {
     let mut file = None;
     load_from(mc, symbols, source, resolver, backend, &mut file).map_err(|error| Located { error, file })
@@ -179,10 +179,13 @@ fn load_from<'gc>(
     symbols: Symbols<'gc>,
     source: &Source<'_, 'gc>,
     resolver: &mut dyn Resolver<'gc>,
-    backend: &dyn Backend,
+    backend: &dyn BackendCompile,
     at: &mut Option<usize>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, backend, ragwort_vm::MachineRunner::boxed)?;
+    if let Some(name) = source.callable.clash() {
+        return Err(Error::Compile(CompileError::HostName(name)));
+    }
+    let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, backend)?;
     expander.builder().set_callable(source.callable);
     let mut forms: Vec<(usize, Top)> = Vec::new();
     let mut tops = Vec::new();

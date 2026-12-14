@@ -17,8 +17,8 @@
 
 use std::borrow::Cow;
 
-use ragwort_types::gc::Mutation;
-use ragwort_types::string::{self as text, Host, Str, StrView, Strings};
+use ragwort_common_types::gc::Mutation;
+use ragwort_common_types::string::{self as text, Host, Str, StrView, Strings};
 
 use super::{Error, RagwortString};
 

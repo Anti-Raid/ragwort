@@ -1,5 +1,7 @@
-use ragwort_types::gc::Value;
-use ragwort_vm_core::objects::{HELD, WeakRef, WeakRefFields};
+use ragwort_common_types::gc::{Object, Value};
+use ragwort_common_core::kind::Kind;
+use ragwort_common_core::layout::{INDEX_SHIFT, OBJECT_TAG, TYPE_SHIFT};
+use ragwort_common_core::objects::{self, HELD, WeakRef, WeakRefFields};
 
 use crate::abi::*;
 use crate::{
@@ -27,6 +29,27 @@ fn list(items: &[u64]) -> u64 {
         made = gc_cons(*item, made);
     }
     made
+}
+
+/// Returns whether `gc_kind_of` gives an object of type `T` the kind `kind`.
+fn has_kind<T: Object>(kind: Kind) -> bool {
+    let Some(number) = T::DESC.number else { return false };
+    let bits = 1 << INDEX_SHIFT | u64::from(number) << TYPE_SHIFT | OBJECT_TAG;
+    gc_kind_of(bits) == i32::from(kind.number())
+}
+
+#[test]
+fn the_runtime_objects_have_their_kinds() {
+    assert!(has_kind::<crate::WasmClosure>(Kind::Procedure));
+    assert!(has_kind::<crate::WasmContinuation>(Kind::Procedure));
+    assert!(has_kind::<crate::WasmCoroutine>(Kind::Coroutine));
+    assert!(has_kind::<crate::WasmFrame>(Kind::Object));
+    assert!(has_kind::<crate::WasmWinder>(Kind::Object));
+    // The common objects have the kinds that they have in the bytecode back end.
+    assert!(has_kind::<objects::Box>(Kind::Box));
+    assert!(has_kind::<objects::KeywordProcedure>(Kind::Procedure));
+    // The bytecode back end's own objects mean nothing here.
+    assert!(has_kind::<ragwort_bytecode_core::objects::Closure>(Kind::Object));
 }
 
 #[test]

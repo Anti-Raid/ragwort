@@ -1,7 +1,8 @@
 //! Exported `extern "C"` Wasm ABI shims for `ragwort_wasm_gc.wasm`.
 //!
 //! Contains no `unsafe` blocks — `#![allow(unsafe_code)]` is only needed for Rust 2024's
-//! `#[unsafe(no_mangle)]` export attribute.
+//! `#[unsafe(no_mangle)]` export attribute and the `unsafe extern "C"` block of the host's import, whose functions are declared
+//! `safe`: the engine sandboxes the host's access to the module's memory.
 
 #![allow(unsafe_code)]
 
@@ -38,6 +39,24 @@ macro_rules! hold {
         crate::hold_argument($param)
     };
     ($param:ident, $kind:ident) => {};
+}
+
+// ---------------------------------------------------------------------------
+// Imports
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "ragwort")]
+unsafe extern "C" {
+    /// Runs operation `op` of the host's table or vector `handle`, with the exchange record at `exchange`. See `ABI.md`,
+    /// section 4.10, and [`crate::hosted`].
+    pub(crate) safe fn host_object(op: u32, handle: u64, exchange: u32) -> i64;
+}
+
+/// A native build has no host: every host object is unknown to it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_object(_op: u32, _handle: u64, _exchange: u32) -> i64 {
+    -i64::from(crate::ERR_TYPE)
 }
 
 // ---------------------------------------------------------------------------
@@ -79,7 +98,9 @@ exports! {
     fn gc_shadow_depth() -> u32 = crate::shadow_depth;
     fn gc_scratch_reserve(len: u32) -> u32 = crate::scratch_reserve;
     fn gc_string_from_scratch(len: u32) -> u64 = crate::string_from_scratch;
+    fn gc_string_to_scratch(s: value) -> i32 = crate::string_to_scratch;
     fn gc_intern_from_scratch(len: u32) -> u64 = crate::intern_from_scratch;
+    fn gc_symbol_to_scratch(sym: value) -> i32 = crate::symbol_to_scratch;
     fn gc_write_barrier(owner: value, slot_offset: u32, value: value) -> i32 = crate::write_barrier;
     fn gc_object_tag(bits: value) -> i32 = crate::object_tag;
     fn gc_kind_of(bits: u64) -> i32 = crate::kind_of;
@@ -119,6 +140,9 @@ exports! {
     fn gc_table_delete(table: value, key: value) -> i32 = crate::collections::table_delete;
     fn gc_table_freeze(table: value) -> i32 = crate::collections::table_freeze;
     fn gc_table_keys(table: value) -> u64 = crate::collections::table_keys;
+    fn gc_make_shape(keys: value) -> u64 = crate::collections::make_shape;
+    fn gc_is_shape(value: value) -> i32 = crate::collections::is_shape;
+    fn gc_make_shaped_table(shape: value, values: value) -> u64 = crate::collections::make_shaped_table;
     fn gc_string_from_bv(bv: value, start: u32, end: u32) -> u64 = crate::collections::string_from_bv;
     fn gc_string_len(s: value) -> i32 = crate::collections::string_len;
     fn gc_string_byte_len(s: value) -> i32 = crate::collections::string_byte_len;

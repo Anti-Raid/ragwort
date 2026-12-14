@@ -1,9 +1,9 @@
 //! Weak references and ephemeron tables, as in the VM's `scheme/weak` library.
 
-use ragwort_types::gc::table::{Ephemerons, Table};
-use ragwort_types::gc::{Mutation, Value};
-use ragwort_types::vector::Vectors;
-use ragwort_vm_core::objects::{self, EphemeronTableFields, WeakRefFields};
+use ragwort_common_types::gc::table::{Ephemerons, Table};
+use ragwort_common_types::gc::{Mutation, Value};
+use ragwort_common_types::vector::Vectors;
+use ragwort_common_core::objects::{self, EphemeronTableFields, WeakRefFields};
 
 use crate::control::type_tag_of;
 use crate::{

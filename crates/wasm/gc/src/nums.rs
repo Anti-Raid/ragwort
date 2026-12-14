@@ -1,10 +1,10 @@
-//! Flonums and full numeric tower operations (`ragwort-num` in the arena).
+//! Flonums and full numeric tower operations (`ragwort-common-num` in the arena).
 
 use std::cmp::Ordering;
 
-use ragwort_types::gc::Value;
-use ragwort_types::num::rational::Round;
-use ragwort_types::num::{Complexes, Ints, Nums, Reals};
+use ragwort_common_types::gc::Value;
+use ragwort_common_types::num::rational::Round;
+use ragwort_common_types::num::{Complexes, Ints, Nums, Reals};
 
 use crate::{ERR_TYPE, OK, SMALL, code, room, set_last_error, with_arena_mut, with_mutation_i32, with_mutation_u64};
 

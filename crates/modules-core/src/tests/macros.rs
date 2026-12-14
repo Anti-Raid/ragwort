@@ -1,5 +1,5 @@
 use ragwort_scheme::ExpandErrorKind;
-use ragwort_vm::objects::ModuleFields;
+use ragwort_bytecode_vm::objects::ModuleFields;
 
 use super::*;
 
@@ -205,7 +205,7 @@ fn exported_macros_refer_to_what_other_macros_defined() {
 fn held(arena: &mut Arena, name: &str, names: &[&str]) -> Vec<String> {
     arena.mutate(|mc| {
         let module = Registry.resolve(mc, name, Value::FALSE).unwrap();
-        let slots = ragwort_types::vector::AnyVector::of(module.names(mc)).unwrap();
+        let slots = ragwort_common_types::vector::AnyVector::of(module.names(mc)).unwrap();
         let mut found = Vec::new();
         for slot in 0..slots.len(mc) {
             let text = ragwort_printer_scheme::to_string(mc, slots.get(mc, slot).unwrap(), ragwort_printer_scheme::Mode::Write, usize::MAX).unwrap();
@@ -381,7 +381,7 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
         let mut total = 0;
         for (library, _) in ragwort_scheme::MODULES {
             let module = Registry.resolve(mc, library, Value::FALSE).unwrap();
-            let mut exported: Vec<String> = ragwort_front::module::Imports::all(mc, module).unwrap().0.into_iter().map(|(name, _)| name).collect();
+            let mut exported: Vec<String> = ragwort_common_front::module::Imports::all(mc, module).unwrap().0.into_iter().map(|(name, _)| name).collect();
             exported.sort();
             let mut listed: Vec<String> = ragwort_scheme::PROVIDED.iter().filter(|&&(_, provider)| provider == library).map(|&(name, _)| name.to_string()).collect();
             listed.sort();
@@ -391,7 +391,7 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
         }
         // No two libraries provide the same name, and `scheme` passes on every one.
         let all = Registry.resolve(mc, ragwort_scheme::SCHEME.0, Value::FALSE).unwrap();
-        assert_eq!(ragwort_front::module::Imports::all(mc, all).unwrap().0.len(), total);
+        assert_eq!(ragwort_common_front::module::Imports::all(mc, all).unwrap().0.len(), total);
         assert_eq!(total, ragwort_scheme::PROVIDED.len());
         assert_eq!(library_of("no-such-procedure"), None);
     });

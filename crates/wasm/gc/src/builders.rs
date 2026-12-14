@@ -1,9 +1,9 @@
 //! String builders and string buffers, as in the VM. The operations are vm-core's [`Builders`].
 
-use ragwort_types::gc::{Mutation, Value};
-use ragwort_vm_core::builder::{Builders, Meter};
-use ragwort_vm_core::objects::{self, StringBufferFields, StringBuilderFields};
-use ragwort_vm_core::op::Fault;
+use ragwort_common_types::gc::{Mutation, Value};
+use ragwort_common_core::builder::{Builders, Meter};
+use ragwort_common_core::objects::{self, StringBufferFields, StringBuilderFields};
+use ragwort_common_core::Fault;
 
 use crate::control::type_tag_of;
 use crate::{ERR_OUT_OF_BOUNDS, OK, SMALL, code, room, with_mutation_i32, with_mutation_u64};

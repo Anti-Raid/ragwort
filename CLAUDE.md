@@ -7,8 +7,8 @@
 - Prefer one short sentence over a multi-sentence paragraph whenever possible.
 
 ## Codebase Invariants
-- Keep `unsafe_code = "forbid"` everywhere outside `crates/gc-region` (`src/mmap.rs`, `src/wasm.rs`, and the cast in `src/boxed.rs`) and `crates/wasm/gc` (`src/abi.rs`, edition-2024 `#[unsafe(no_mangle)]` export shims only, no `unsafe` blocks).
-- Keep `size_of::<Op>() == 8` in `crates/vm-core/src/op.rs`.
+- Keep `unsafe_code = "forbid"` everywhere outside `crates/common/gc-region` (`src/mmap.rs`, `src/wasm.rs`, and the cast in `src/boxed.rs`) and `crates/wasm/gc` (`src/abi.rs`, edition-2024 `#[unsafe(no_mangle)]` export shims and `unsafe extern "C"` import blocks of `safe fn` declarations only, no `unsafe` blocks).
+- Keep `size_of::<Op>() == 8` in `crates/bytecode/core/src/op.rs`.
 - Avoid `unwrap()` (forbidden by workspace clippy lints).
 
 ## Reader & Sandboxing

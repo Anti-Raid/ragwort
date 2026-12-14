@@ -6,8 +6,8 @@
 
 use std::process::ExitCode;
 
-use ragwort_wasm_intrinsics::intrinsic_index::{self, IntrinsicIndex};
-use ragwort_vm_core::layout::{Descriptor, SECTION};
+use ragwort_common_intrinsics::intrinsic_index::{self, IntrinsicIndex};
+use ragwort_common_core::layout::{Descriptor, SECTION};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().collect();
@@ -30,8 +30,8 @@ fn main() -> ExitCode {
         eprintln!("{input}: already has a {} section", intrinsic_index::SECTION);
         return ExitCode::FAILURE;
     }
-    ragwort_wasm_intrinsics::descriptor().append_to(&mut module);
-    ragwort_wasm_intrinsics::index().append_to(&mut module);
+    ragwort_wasm_gc::layout().append_to(&mut module);
+    ragwort_common_intrinsics::index().append_to(&mut module);
     if let Err(error) = std::fs::write(output, module) {
         eprintln!("{output}: {error}");
         return ExitCode::FAILURE;

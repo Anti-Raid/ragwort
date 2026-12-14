@@ -1,6 +1,6 @@
-use ragwort_front::module::Resolver;
-use ragwort_types::pair::Pair;
-use ragwort_types::string::Strings;
+use ragwort_common_front::module::Resolver;
+use ragwort_common_types::pair::Pair;
+use ragwort_common_types::string::Strings;
 
 use super::*;
 
@@ -28,7 +28,7 @@ pub(super) fn module_in(arena: &mut Arena, name: &str, text: &str) -> Result<Res
 }
 
 /// Runs the forms of `loaded`, and registers its module as `name`.
-fn run_and_register<'gc>(mc: &Mutation<'gc>, name: &str, loaded: ragwort_front::module::Loaded<'gc>) -> Result<String, Fault> {
+fn run_and_register<'gc>(mc: &Mutation<'gc>, name: &str, loaded: ragwort_common_front::module::Loaded<'gc>) -> Result<String, Fault> {
     let symbols = Symbols::of(mc.root(0)).unwrap();
     let mut last = Value::VOID;
     for thunk in loaded.thunks {

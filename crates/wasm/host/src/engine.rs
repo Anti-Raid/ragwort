@@ -1,0 +1,174 @@
+//! What the host needs of a wasm engine: load the runtime, instantiate it with the host-call import, read and write its
+//! memory, and call its exports.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+
+use crate::dispatch::HostDispatch;
+use crate::state::HostState;
+
+/// A wasm engine that runs the runtime module (`ragwort_wasm_gc.wasm`).
+pub trait Engine: 'static {
+    type Module;
+    type Instance: Access;
+
+    /// Compiles a module.
+    fn load(&self, bytes: &[u8]) -> Result<Self::Module, EngineError>;
+
+    /// Instantiates the runtime module. Modules linked to it later import `ragwort.host_call`, which runs [`HostDispatch::run`]
+    /// with `hosts` and `state`. See `ABI.md`, section 4.9.
+    ///
+    /// The runtime imports `ragwort.host_object`, which runs [`host_object`](crate::host_object) with `state`. See section 4.10.
+    fn instantiate(&self, runtime: &Self::Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>) -> Result<Self::Instance, EngineError>;
+}
+
+/// The memory and exports of an instance of the runtime. It is `dyn`, so a host call compiles once for every engine.
+pub trait Access {
+    /// Reads `bytes.len()` bytes of the runtime's memory at `address`.
+    fn read(&self, address: u32, bytes: &mut [u8]) -> Result<(), Trap>;
+    /// Writes `bytes` to the runtime's memory at `address`.
+    fn write(&mut self, address: u32, bytes: &[u8]) -> Result<(), Trap>;
+    /// Calls `export` with `args`, one per parameter as [`Export::params`] gives them. Writes its result to `results[0]`, if it
+    /// has one. An `i32` is passed in the low 32 bits and returned sign-extended, and an `f64` as its bits.
+    fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap>;
+}
+
+/// A value type of the runtime's exports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ty {
+    I32,
+    I64,
+    F64,
+}
+
+/// Declares the exports that the host calls, one per line: `Variant = "name" (params) -> result;`.
+macro_rules! exports {
+    ($($variant:ident = $name:literal ($($param:ident),*) $(-> $result:ident)?;)*) => {
+        /// An export of the runtime that the host calls. `ABI.md` documents each one.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Export {
+            $($variant),*
+        }
+
+        impl Export {
+            pub const ALL: &'static [Export] = &[$(Export::$variant),*];
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Export::$variant => $name),*
+                }
+            }
+
+            pub const fn params(self) -> &'static [Ty] {
+                match self {
+                    $(Export::$variant => &[$(Ty::$param),*]),*
+                }
+            }
+
+            pub const fn result(self) -> Option<Ty> {
+                match self {
+                    $(Export::$variant => exports!(@result $($result)?)),*
+                }
+            }
+        }
+    };
+    (@result) => {
+        None
+    };
+    (@result $result:ident) => {
+        Some(Ty::$result)
+    };
+}
+
+exports! {
+    Init = "gc_init" (I32, I32) -> I32;
+    BeginStep = "gc_begin_step" () -> I32;
+    EndStep = "gc_end_step" () -> I32;
+    Collect = "gc_collect" () -> I32;
+    LastError = "gc_last_error" () -> I32;
+    SetWork = "gc_set_work" (I64) -> I32;
+    WorkAddr = "gc_work_addr" () -> I32;
+    LayoutDescriptor = "gc_layout_descriptor" () -> I32;
+    LayoutDescriptorLen = "gc_layout_descriptor_len" () -> I32;
+    GetRoot = "gc_get_root" (I32) -> I64;
+    SetRoot = "gc_set_root" (I32, I64) -> I32;
+    ShadowPush = "gc_shadow_push" (I64) -> I32;
+    ShadowPop = "gc_shadow_pop" (I32) -> I32;
+    ShadowGet = "gc_shadow_get" (I32) -> I64;
+    ShadowDepth = "gc_shadow_depth" () -> I32;
+    ScratchReserve = "gc_scratch_reserve" (I32) -> I32;
+    StringFromScratch = "gc_string_from_scratch" (I32) -> I64;
+    StringToScratch = "gc_string_to_scratch" (I64) -> I32;
+    Cons = "gc_cons" (I64, I64) -> I64;
+    Car = "gc_car" (I64) -> I64;
+    Cdr = "gc_cdr" (I64) -> I64;
+    MakeVector = "gc_make_vector" (I32, I64) -> I64;
+    VectorLen = "gc_vector_len" (I64) -> I32;
+    VectorRef = "gc_vector_ref" (I64, I32) -> I64;
+    VectorSet = "gc_vector_set" (I64, I32, I64) -> I32;
+    Flonum = "gc_flonum" (F64) -> I64;
+    AsFlonum = "gc_as_flonum" (I64) -> F64;
+    NumFromI64 = "gc_num_from_i64" (I64) -> I64;
+    MakeExternal = "gc_make_external" (I32, I64) -> I64;
+    ExternalKind = "gc_external_kind" (I64) -> I32;
+    ExternalHandle = "gc_external_handle" (I64) -> I64;
+    DeadHandle = "gc_dead_handle" () -> I64;
+    MakeCoroutine = "gc_make_coroutine" (I64, I32) -> I64;
+    MakeTable = "gc_make_table" () -> I64;
+    TableLen = "gc_table_len" (I64) -> I32;
+    TableGet = "gc_table_get" (I64, I64) -> I64;
+    TableHas = "gc_table_has" (I64, I64) -> I32;
+    TableSet = "gc_table_set" (I64, I64, I64) -> I32;
+    TableKeys = "gc_table_keys" (I64) -> I64;
+    MakeShape = "gc_make_shape" (I64) -> I64;
+    IsShape = "gc_is_shape" (I64) -> I32;
+    MakeShapedTable = "gc_make_shaped_table" (I64, I64) -> I64;
+    InternFromScratch = "gc_intern_from_scratch" (I32) -> I64;
+    SymbolToScratch = "gc_symbol_to_scratch" (I64) -> I32;
+    StringLen = "gc_string_len" (I64) -> I32;
+    StringByteLen = "gc_string_byte_len" (I64) -> I32;
+}
+
+/// An engine could not load or instantiate a module.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EngineError {
+    /// The engine refused the module. The text is the engine's.
+    Module(String),
+    /// The runtime module lacks this export.
+    Missing(&'static str),
+    /// The runtime encodes values differently from this build: the asset is of another version.
+    Encoding,
+    /// The runtime failed to start, with this status code.
+    Start(i32),
+    /// The engine trapped.
+    Trap(Trap),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Module(message) => write!(formatter, "module refused: {message}"),
+            Self::Missing(name) => write!(formatter, "the runtime does not export {name}"),
+            Self::Encoding => formatter.write_str("the runtime encodes values differently: rebuild it from this source"),
+            Self::Start(status) => write!(formatter, "the runtime did not start: status {status}"),
+            Self::Trap(trap) => write!(formatter, "{trap}"),
+        }
+    }
+}
+
+impl From<Trap> for EngineError {
+    fn from(trap: Trap) -> Self {
+        Self::Trap(trap)
+    }
+}
+
+/// A trap or failed call in the engine. The text is the engine's.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Trap(pub String);
+
+impl fmt::Display for Trap {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "trap: {}", self.0)
+    }
+}

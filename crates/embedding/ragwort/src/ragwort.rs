@@ -3,13 +3,15 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ragwort_front::bundle::Bundle;
+use ragwort_common_front::bundle::Bundle;
 use ragwort_modules_core::bundle::{BundleError, PrebuiltModule, SchemeLoader};
 use ragwort_printer_scheme::render;
 use crate::static_types::Value;
-use ragwort_types::gc::{Arena, Handle, Mutation};
-use ragwort_vm::report::{Report, VmCode};
-use ragwort_vm::{CancelToken, Fault, Groups, MIN_SEGMENT, Machine, MachineRunner, Outcome, PER_FUEL, SLICE};
+use ragwort_common_types::gc::{Arena, Handle, Mutation};
+use ragwort_bytecode_vm::report::{Report, VmCode};
+use ragwort_common_front::Callable;
+use ragwort_bytecode_vm::host::{HostDef, HostLib};
+use ragwort_bytecode_vm::{CancelToken, Fault, MIN_SEGMENT, Machine, Outcome, PER_FUEL, SLICE};
 
 use crate::Error;
 use crate::conversion::{ChargedComparison, Compared};
@@ -53,6 +55,41 @@ impl Limits {
     };
 }
 
+/// The host libraries of a runtime: what its machines run host calls from, and the declarations that its modules compile
+/// against, in the same order. [`hosts!`](crate::hosts) makes one from the library types.
+#[derive(Clone, Copy, Debug)]
+pub struct Hosts {
+    pub libs: &'static [HostLib],
+    pub defs: &'static [&'static [HostDef]],
+}
+
+impl Hosts {
+    /// No host calls.
+    pub const NONE: Hosts = Hosts { libs: &[], defs: &[] };
+
+    /// Returns what the compiler resolves host call names with.
+    pub(crate) fn callable(self) -> Callable {
+        Callable::new(self.defs)
+    }
+
+    /// Checks that the declarations are those of the libraries, and that no host call hides a standard primitive or another call.
+    fn check(self) -> Result<(), Error> {
+        let mut same = self.libs.len() == self.defs.len();
+        for (library, defs) in self.libs.iter().zip(self.defs) {
+            if library.defs != *defs {
+                same = false;
+            }
+        }
+        if !same {
+            return Err(Error::Hosts("the declarations are not those of the host libraries".to_string()));
+        }
+        if let Some(name) = self.callable().clash() {
+            return Err(Error::Hosts(format!("host call `{name}` has the name of a standard primitive or another host call")));
+        }
+        Ok(())
+    }
+}
+
 /// A runtime: one arena, the prebuilt modules its code can require, and the machine that runs the code.
 ///
 /// It is a reference-counted handle. A clone refers to the same runtime.
@@ -68,7 +105,7 @@ pub struct Ragwort {
 /// [`RawRagwort::call`].
 pub(crate) struct RawRagwort {
     pub(crate) bundle: Rc<Bundle>,
-    pub(crate) groups: Groups,
+    pub(crate) hosts: Hosts,
     limits: Limits,
     arena: RefCell<Arena>,
     /// The machines that no call uses. Each has finished its run, so the next call restarts it.
@@ -119,32 +156,50 @@ impl Ragwort {
     /// Bundles are compiled in a temporary arena with a heap limit of `heap`. Once compiled, bundles
     /// can be shared across instances
     pub fn build_bundle(modules: &[&'static PrebuiltModule], heap: usize) -> Result<Bundle, BundleError> {
-        Bundle::build(&SchemeLoader, modules, heap, MachineRunner::boxed)
+        Bundle::build(&SchemeLoader, modules, heap, &ragwort_bytecode_compiler::Compiler::DEFAULT, Callable::NONE)
     }
 
-    /// Like [`Ragwort::build_bundle`], for runtimes with the intrinsic groups `groups`. See [`Ragwort::with_groups`].
-    pub fn build_bundle_with(modules: &[&'static PrebuiltModule], heap: usize, groups: Groups) -> Result<Bundle, BundleError> {
-        Bundle::build_with(&SchemeLoader, modules, heap, groups, MachineRunner::boxed)
+    /// Like [`Ragwort::build_bundle`], for modules that call the host calls of `hosts` with `rg/intr`. Their top levels run with
+    /// them. A runtime that loads the bundle must have host calls that start with those of `hosts`, in the same order.
+    ///
+    /// Fails with [`BundleError::Image`] of [`ImageError::Hosts`](crate::ImageError::Hosts) if [`Ragwort::with_hosts`] would
+    /// refuse `hosts`.
+    pub fn build_bundle_with_hosts(modules: &[&'static PrebuiltModule], heap: usize, hosts: Hosts) -> Result<Bundle, BundleError> {
+        if hosts.check().is_err() {
+            return Err(BundleError::Image(crate::ImageError::Hosts));
+        }
+        let compiler = ragwort_bytecode_compiler::Compiler::DEFAULT.with_hosts(hosts.libs);
+        Bundle::build(&SchemeLoader, modules, heap, &compiler, hosts.callable())
     }
 
-    /// Creates a runtime whose code can require the prebuilt modules of `bundle`. It runs with the standard intrinsic groups.
+    /// Creates a runtime whose code can require the prebuilt modules of `bundle`. Its code calls no host calls.
     pub fn new(bundle: impl Into<Rc<Bundle>>, limits: Limits) -> Result<Self, Error> {
-        Self::with_groups(bundle, ragwort_vm::STANDARD, limits)
+        Self::with_hosts(bundle, Hosts::NONE, limits)
     }
 
-    /// Like [`Ragwort::new`], with the intrinsic groups `groups`. The bundle must have been built for the same groups.
-    pub fn with_groups(bundle: impl Into<Rc<Bundle>>, groups: Groups, limits: Limits) -> Result<Self, Error> {
+    /// Like [`Ragwort::new`], for code that calls the host calls of `hosts` with `rg/intr`. Every module of the runtime can call
+    /// them. Prebuilt modules call those that the bundle was built with. See [`Ragwort::build_bundle_with_hosts`].
+    ///
+    /// Fails with [`Error::Hosts`] if a host call has the name of a standard primitive or of an earlier host call, or if the
+    /// declarations of `hosts` are not those of its libraries. See [`hosts!`](crate::hosts). It also fails if the host calls of
+    /// `hosts` do not start with those of the bundle.
+    pub fn with_hosts(bundle: impl Into<Rc<Bundle>>, hosts: Hosts, limits: Limits) -> Result<Self, Error> {
+        hosts.check()?;
         let bundle = bundle.into();
+        if !hosts.callable().starts_with(&bundle.callable().names()) {
+            return Err(Error::Hosts("the bundle's host calls are not the first host calls of the runtime".to_string()));
+        }
         let mut arena = Arena::new(limits.heap, ROOTS);
         let started = arena.step(|mc| {
             let shelf = bundle.start(mc).map_err(|_| Fault::OutOfMemory)?;
             mc.set_root(SHELF, shelf.value(mc));
-            Machine::empty(mc, groups, MIN_SEGMENT)
+            Machine::empty(mc, MIN_SEGMENT)
         });
-        let Ok(Ok(machine)) = started else { return Err(Error::OutOfMemory) };
+        let Ok(Ok(mut machine)) = started else { return Err(Error::OutOfMemory) };
+        machine.set_hosts(hosts.libs);
         let (arena, idle) = (RefCell::new(arena), RefCell::new(vec![machine]));
         let token = RefCell::new(CancelToken::new());
-        Ok(Self { raw: Rc::new(RawRagwort { bundle, groups, limits, arena, idle, depth: Cell::new(0), cleanup: Cell::new(0), poisoned: Cell::new(false), token }) })
+        Ok(Self { raw: Rc::new(RawRagwort { bundle, hosts, limits, arena, idle, depth: Cell::new(0), cleanup: Cell::new(0), poisoned: Cell::new(false), token }) })
     }
 
     pub(crate) fn from_raw(raw: Rc<RawRagwort>) -> Self {
@@ -245,8 +300,6 @@ impl Ran {
             }
             // The machine's first task never yields: a yield there raises an error in the program.
             Ok(Outcome::Yielded(_)) => Ran::Fault(Fault::NoCoroutine),
-            // The runtime does not answer host calls between steps yet.
-            Ok(Outcome::HostCall) => Ran::Fault(Fault::NotPending),
             Err(Fault::OutOfFuel) => Ran::OutOfFuel,
             Err(Fault::Cancelled) => Ran::Cancelled,
             Err(Fault::OutOfMemory) => Ran::OutOfMemory,
@@ -313,9 +366,11 @@ impl RawRagwort {
 
     /// Makes a machine with no run. An arena with no room for it poisons the runtime.
     fn new_machine(&self) -> Result<Machine, Error> {
-        let groups = self.groups;
-        match self.step(|mc| Machine::empty(mc, groups, MIN_SEGMENT))? {
-            Ok(machine) => Ok(machine),
+        match self.step(|mc| Machine::empty(mc, MIN_SEGMENT))? {
+            Ok(mut machine) => {
+                machine.set_hosts(self.hosts.libs);
+                Ok(machine)
+            }
             Err(Fault::OutOfMemory) => Err(self.out_of_memory()),
             Err(fault) => Err(Error::Fault(fault)),
         }

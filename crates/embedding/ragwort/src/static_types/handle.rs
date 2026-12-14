@@ -3,18 +3,18 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use ragwort_types::bytevector::AnyBytevector;
-use ragwort_types::external::ExternalRef;
-use ragwort_types::gc::{self, ForeignRoot, Gc, Handle, Mutation, OutOfMemory, WeakHandle};
-use ragwort_types::num::Nums;
-use ragwort_types::string::{Str, Strings};
-use ragwort_types::table;
-use ragwort_types::vector::EveryVector;
-use ragwort_types::{pair, symbol, syntax};
-use ragwort_vm::objects;
+use ragwort_common_types::bytevector::AnyBytevector;
+use ragwort_common_types::external::ExternalRef;
+use ragwort_common_types::gc::{self, ForeignRoot, Gc, Handle, Mutation, OutOfMemory, WeakHandle};
+use ragwort_common_types::num::Nums;
+use ragwort_common_types::string::{Str, Strings};
+use ragwort_common_types::table;
+use ragwort_common_types::vector::EveryVector;
+use ragwort_common_types::{pair, symbol, syntax};
+use ragwort_bytecode_vm::objects;
 
 mod sealed {
-    use ragwort_types::gc::{Handle, Mutation, OutOfMemory, Value};
+    use ragwort_common_types::gc::{Handle, Mutation, OutOfMemory, Value};
 
     /// Makes a handle type of a handle that is known to hold a value of the type's kind.
     pub trait Wrap: Sized {
@@ -112,7 +112,7 @@ handles! {
     Keyword: symbol::Keyword<'gc>, "keyword", (_mc, value) { symbol::Keyword::of(value) }
 
     /// A handle of a number of any kind: an integer of any size, a ratio, a flonum or a complex number.
-    Number: ragwort_types::num::Number<'gc>, "number", (mc, value) { Nums::new(mc).number(value) }
+    Number: ragwort_common_types::num::Number<'gc>, "number", (mc, value) { Nums::new(mc).number(value) }
 
     /// A handle of a bytevector: mutable, read-only, or over bytes that the host owns.
     Bytevector: AnyBytevector<'gc>, "bytevector", (_mc, value) { AnyBytevector::of(value) }
@@ -130,7 +130,7 @@ handles! {
     Struct: Gc<'gc, objects::Struct>, "struct", (mc, value) { value.downcast::<objects::Struct>(mc) }
 
     /// A handle of a procedure: a closure, a continuation or a keyword procedure.
-    Procedure: gc::Value<'gc>, "procedure", (mc, value) { if ragwort_vm::Procedures(mc).is_procedure(value) {
+    Procedure: gc::Value<'gc>, "procedure", (mc, value) { if ragwort_bytecode_vm::Procedures(mc).is_procedure(value) {
         Some(value)
     } else {
         None

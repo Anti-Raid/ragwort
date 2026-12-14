@@ -60,7 +60,7 @@
 //! [`load`] loads code as a module. The files of a module form one body. All top-level
 //! definitions are bound before any expression is expanded, so definitions can refer to each
 //! other in any order and across files. An [`Expander`] expands a module's Scheme files into a
-//! [`ModuleBuilder`](ragwort_front::module::ModuleBuilder). Other front ends can add to the
+//! [`ModuleBuilder`](ragwort_common_front::module::ModuleBuilder). Other front ends can add to the
 //! same builder, so a module can have files in more than one
 //! language. A name that is not a local variable, a definition or an import is an error. `(require spec ...)` and `(provide spec ...)` are allowed only at the top level.
 //!
@@ -100,17 +100,17 @@ mod transformer;
 #[path = "tests/base.rs"]
 mod tests;
 
-use ragwort_front::CompileError;
-use ragwort_front::module::{Loaded, Resolver};
+use ragwort_common_front::CompileError;
+use ragwort_common_front::module::{Loaded, Resolver};
 use ragwort_reader_scheme::{ReadError, Reading};
-use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
-use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::PrinterDef;
-use ragwort_vm::objects::Module;
+use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_bytecode_vm::PrinterDef;
+use ragwort_bytecode_vm::objects::Module;
 
-pub use ragwort_expander::{ExpandError, ExpandErrorKind};
-pub(crate) use ragwort_expander::{scope, tree};
+pub use ragwort_common_expander::{ExpandError, ExpandErrorKind};
+pub(crate) use ragwort_common_expander::{scope, tree};
 
 pub use crate::expand::{Expander, Top};
 
@@ -168,7 +168,7 @@ pub fn load<'gc>(
     implicit: &[Gc<'gc, Module>],
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, name, printer, implicit, &ragwort_compiler::Compiler::DEFAULT, ragwort_vm::MachineRunner::boxed)?;
+    let mut expander = Expander::new(mc, symbols, name, printer, implicit, &ragwort_bytecode_compiler::Compiler::DEFAULT)?;
     let mut tops = Vec::new();
     let mut declared = Vec::new();
     for session in files {

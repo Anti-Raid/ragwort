@@ -1,12 +1,12 @@
-//! Runs the intrinsics of `ragwort-wasm-intrinsics` for compiled code. See ABI.md §4.8.
+//! Runs the intrinsics of `ragwort-common-intrinsics` for compiled code. See ABI.md §4.8.
 
 use std::cell::Cell;
 
-use ragwort_types::gc::{Mutation, ScratchVec, Value};
-use ragwort_types::vector::AnyVector;
-use ragwort_vm_core::equal::PER_FUEL;
-use ragwort_vm_core::{Fault, Fuel};
-use ragwort_wasm_intrinsics::{Intrinsic, ValueFns};
+use ragwort_common_types::gc::{Mutation, ScratchVec, Value};
+use ragwort_common_types::vector::AnyVector;
+use ragwort_common_core::equal::PER_FUEL;
+use ragwort_common_core::{Fault, Fuel};
+use ragwort_common_intrinsics::{Intrinsic, ValueFns};
 
 use crate::{ERR_NEEDS_COLLECTION, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, ErrorCode, OK, Runtime, SMALL, note_allocated, room, set_last_error, with_arena_mut};
 

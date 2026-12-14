@@ -4,21 +4,23 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-types = { path = "../../types", default-features = false }
-ragwort-vm = { path = "../../vm", default-features = false }
-ragwort-front = { path = "../../front", default-features = false }
+ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
+ragwort-common-front = { path = "../../common/front", default-features = false }
 ragwort-modules-core = { path = "../../modules-core", default-features = false }
 ragwort-printer-scheme = { path = "../../scheme/printer", default-features = false }
+# The bytecode back end that compiles the runtime's modules.
+ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false }
 
 [dev-dependencies]
 # The tests check the bytecode of every compile.
-ragwort-compiler = { path = "../../compiler", default-features = false, features = ["verify"] }
+ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false, features = ["verify"] }
 ragwort-scheme = { path = "../../scheme/base", default-features = false }
 
 [features]
 default = ["mmap", "arena"]
-mmap = ["ragwort-types/mmap", "ragwort-vm/mmap", "ragwort-front/mmap", "ragwort-modules-core/mmap", "ragwort-printer-scheme/mmap"]
-arena = ["ragwort-front/arena", "ragwort-modules-core/arena"]
+mmap = ["ragwort-common-types/mmap", "ragwort-bytecode-vm/mmap", "ragwort-common-front/mmap", "ragwort-modules-core/mmap", "ragwort-printer-scheme/mmap", "ragwort-bytecode-compiler/mmap"]
+arena = ["ragwort-common-front/arena", "ragwort-modules-core/arena", "ragwort-bytecode-compiler/arena"]
 
 [lints]
 workspace = true

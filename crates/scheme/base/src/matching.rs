@@ -11,14 +11,14 @@
 
 use std::collections::HashMap;
 
-use ragwort_front::module::WarningKind;
-use ragwort_types::gc::Gc;
-use ragwort_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_vm::structs::Structs;
-use ragwort_front::steps::{self, Step as Next};
-use ragwort_types::gc::Value;
-use ragwort_types::string::{self, Strings};
-use ragwort_types::symbol::Symbol;
+use ragwort_common_front::module::WarningKind;
+use ragwort_common_types::gc::Gc;
+use ragwort_bytecode_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
+use ragwort_bytecode_vm::structs::Structs;
+use ragwort_common_front::steps::{self, Step as Next};
+use ragwort_common_types::gc::Value;
+use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::symbol::Symbol;
 
 use crate::expand::{Aux, Expander};
 use crate::scope::Set;

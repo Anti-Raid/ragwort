@@ -1,38 +1,38 @@
-use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
-// Disabled until host calls replace intrinsic groups.
+use ragwort_common_types::gc::{Arena, Mutation, Value};
+use ragwort_bytecode_vm::{Fault, MIN_SEGMENT, Machine, Outcome};
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
-use ragwort_vm::{Group, Groups, HostContext, Operands};
-use ragwort_front::Callable;
-use ragwort_front::bundle::BundleError;
+use ragwort_bytecode_vm::{Group, Groups, HostContext, Operands};
+use ragwort_common_front::Callable;
+use ragwort_common_front::bundle::BundleError;
 
 use super::*;
-use ragwort_front::bundle::{Bundle, Shelf};
+use ragwort_common_front::bundle::{Bundle, Shelf};
 use crate::{Error, load};
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// A group with one operation: `twice` doubles a fixnum.
 ///
 /// It also has structs. `make-span` makes a span, and `span-widen!` adds one to its `high`. `make-counter` and `make-doubled` are
 /// the constructors of their structs.
 #[allow(clippy::enum_variant_names)]
-#[derive(ragwort_vm::Group)]
-#[group(crate = ragwort_vm, name = "twice", number = 263, calls = twice, structs(Span, Size, Counter, Doubled))]
+#[derive(ragwort_bytecode_vm::Group)]
+#[group(crate = ragwort_bytecode_vm, name = "twice", number = 263, calls = twice, structs(Span, Size, Counter, Doubled))]
 enum Twice {
     #[op("twice", 1)] Twice,
     #[op("make-span", 2, DISCARD, builds = Span)] MakeSpan,
     #[op("span-widen!", 1)] Widen,
     // These two can fail, so they are not `DISCARD`.
-    #[op("make-counter", ragwort_vm::frame::Shape::between(0, 1), builds = Counter)] MakeCounter,
+    #[op("make-counter", ragwort_bytecode_vm::frame::Shape::between(0, 1), builds = Counter)] MakeCounter,
     #[op("make-doubled", 1, builds = Doubled)] MakeDoubled,
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// The struct of [`Twice`]. Only `span-widen!` writes `high`, and no program sees `secret`.
-#[derive(ragwort_vm::BuiltinStruct)]
-#[builtin(crate = ragwort_vm, name = "span")]
+#[derive(ragwort_bytecode_vm::BuiltinStruct)]
+#[builtin(crate = ragwort_bytecode_vm, name = "span")]
 struct Span<'gc> {
     low: Value<'gc>,
     #[host_written]
@@ -41,39 +41,39 @@ struct Span<'gc> {
     secret: Value<'gc>,
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// A struct that a program makes instances and subtypes of.
-#[derive(ragwort_vm::BuiltinStruct)]
-#[builtin(crate = ragwort_vm, name = "size")]
+#[derive(ragwort_bytecode_vm::BuiltinStruct)]
+#[builtin(crate = ragwort_bytecode_vm, name = "size")]
 struct Size<'gc> {
     w: Value<'gc>,
     #[mutable]
     h: Value<'gc>,
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// A struct that a program makes with `make-counter`, which takes the count or starts at zero.
-#[derive(ragwort_vm::BuiltinStruct)]
-#[builtin(crate = ragwort_vm, name = "counter", constructor = Twice::MakeCounter)]
+#[derive(ragwort_bytecode_vm::BuiltinStruct)]
+#[builtin(crate = ragwort_bytecode_vm, name = "counter", constructor = Twice::MakeCounter)]
 struct Counter<'gc> {
     #[host_written]
     count: Value<'gc>,
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// A struct that a program makes with `make-doubled`, which refuses an odd number. No program sees `half`.
-#[derive(ragwort_vm::BuiltinStruct)]
-#[builtin(crate = ragwort_vm, name = "doubled", constructor = Twice::MakeDoubled)]
+#[derive(ragwort_bytecode_vm::BuiltinStruct)]
+#[builtin(crate = ragwort_bytecode_vm, name = "doubled", constructor = Twice::MakeDoubled)]
 struct Doubled<'gc> {
     n: Value<'gc>,
     #[private]
     half: Value<'gc>,
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 fn twice<'gc>(op: Twice, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     let mc = cx.mc();
@@ -110,14 +110,14 @@ fn twice<'gc>(op: Twice, cx: &mut HostContext<'_, 'gc>, args: impl Operands<'gc>
     }
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// The groups of the machines that run the libraries of the tests.
-type TwiceOnly = ragwort_vm::Standard<ragwort_vm::intrinsics!(Twice)>;
+type TwiceOnly = ragwort_bytecode_vm::Standard<ragwort_bytecode_vm::intrinsics!(Twice)>;
 
 /// Builds `libraries`.
 fn build(libraries: &[&'static PrebuiltModule]) -> Result<Bundle, BundleError<Located>> {
-    Bundle::build(&SchemeLoader, libraries, 64 << 20, ragwort_vm::MachineRunner::boxed)
+    Bundle::build(&SchemeLoader, libraries, 64 << 20, &ragwort_bytecode_compiler::Compiler::DEFAULT, Callable::NONE)
 }
 
 /// A library with state: each arena counts the counters that it made. It requires the two libraries of Scheme that its code uses.
@@ -186,7 +186,7 @@ static ORIGIN: PrebuiltModule = PrebuiltModule {
     requires: &[&POINTS, scheme::module("scheme/table")],
 };
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// A library over the structs of [`Twice`]. It declares their bindings, as a `struct` form declares the bindings of its struct.
 /// `unit` and `origin` are instances that the library's image holds.
@@ -211,7 +211,7 @@ static SPAN: PrebuiltModule = PrebuiltModule {
     requires: &[scheme::module("scheme/number")],
 };
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// The operations of a group accept the instances of its struct that an arena makes, and the ones that a library's image holds.
 /// Both have the arena's one type object: an image holds the type as its id.
@@ -232,14 +232,14 @@ fn a_library_uses_the_struct_of_its_group() {
     let mut arena = started(&libraries);
     assert_eq!(program(&mut arena, &libraries, text).unwrap(), "(#t #t #f 4 2 #f 6 0 immutable wrong-type #t 2 (2 0) wrong-type #t)");
     // The arena has one type object for each struct. The load of the library made them, before the program made a span.
-    arena.mutate(|mc| assert_eq!(ragwort_types::vector::Vector::of(mc.builtin_structs()).unwrap().items(mc).len(), 8));
+    arena.mutate(|mc| assert_eq!(ragwort_common_types::vector::Vector::of(mc.builtin_structs()).unwrap().items(mc).len(), 8));
     // An image is for the structs it was compiled with: compiled code holds the positions of the fields.
-    let stamp = ragwort_front::image::stamp_for("build", Groups::of::<TwiceOnly>());
-    assert_eq!(stamp, ragwort_front::image::stamp_for("build", Groups::of::<TwiceOnly>()));
-    assert_ne!(stamp, ragwort_front::image::stamp_for("build", Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Wider)>>()));
+    let stamp = ragwort_common_front::image::stamp_for("build", Groups::of::<TwiceOnly>());
+    assert_eq!(stamp, ragwort_common_front::image::stamp_for("build", Groups::of::<TwiceOnly>()));
+    assert_ne!(stamp, ragwort_common_front::image::stamp_for("build", Groups::of::<ragwort_bytecode_vm::Standard<ragwort_bytecode_vm::intrinsics!(Wider)>>()));
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// A program uses a builtin struct through its bindings as it uses any struct: accessors, `match`, `struct-copy`, and a subtype
 /// of one that has a constructor. It gets no accessor of a private field, no mutator of a field that the host writes, and no
@@ -278,7 +278,7 @@ fn a_builtin_struct_has_the_bindings_of_a_struct() {
     }
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// The name of a builtin struct calls the operation that the struct names as its constructor, with the arguments that the
 /// operation takes. The struct is sealed, and `struct-copy` refuses it: both would store the fields past the operation.
@@ -314,7 +314,7 @@ fn a_builtin_struct_names_its_constructor() {
     }
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// The reflection operations treat an instance of a group's struct as any struct. They leave its private field out.
 #[test]
@@ -339,15 +339,15 @@ fn reflection_sees_the_struct_of_a_group_as_any_struct() {
     assert_eq!(program(&mut arena, &libraries, text).unwrap(), seen);
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// An image is checked before the arena gets the types of the builtin structs that it names. An image that is refused leaves
 /// the arena as it was, and fails with the error of the check.
 #[test]
 fn a_refused_image_declares_no_builtin_struct() {
-    use ragwort_front::image::{self, ImageError};
-    use ragwort_types::gc::image::LoadError;
-    use ragwort_types::vector::Vector;
+    use ragwort_common_front::image::{self, ImageError};
+    use ragwort_common_types::gc::image::LoadError;
+    use ragwort_common_types::vector::Vector;
     let groups = Groups::of::<TwiceOnly>();
     let saved = Arena::new(1 << 22, 1).mutate(|mc| {
         let span = Span { low: Value::fixnum(1).unwrap(), high: Value::fixnum(2).unwrap(), secret: Value::fixnum(3).unwrap() }.make(mc).unwrap();
@@ -361,7 +361,7 @@ fn a_refused_image_declares_no_builtin_struct() {
         // Another build, then damaged bytes, then the groups of another machine.
         assert!(matches!(image::load(mc, "other", groups, &saved, []), Err(ImageError::Load(LoadError::Stamp))));
         assert!(matches!(image::load(mc, "build", groups, &damaged, []), Err(ImageError::Load(LoadError::Malformed))));
-        let wider = Groups::of::<ragwort_vm::Standard<ragwort_vm::intrinsics!(Wider)>>();
+        let wider = Groups::of::<ragwort_bytecode_vm::Standard<ragwort_bytecode_vm::intrinsics!(Wider)>>();
         assert!(matches!(image::load(mc, "build", wider, &saved, []), Err(ImageError::Load(LoadError::Stamp))));
         assert!(matches!(image::Template::new("other", groups, &saved, []), Err(ImageError::Load(LoadError::Stamp))));
         assert!(Vector::of(mc.builtin_structs()).is_none());
@@ -371,22 +371,22 @@ fn a_refused_image_declares_no_builtin_struct() {
     });
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// [`Twice`] with one more field in its struct.
-#[derive(ragwort_vm::Group)]
-#[group(crate = ragwort_vm, name = "twice", number = 275, calls = wider, structs(WiderSpan))]
+#[derive(ragwort_bytecode_vm::Group)]
+#[group(crate = ragwort_bytecode_vm, name = "twice", number = 275, calls = wider, structs(WiderSpan))]
 enum Wider {
     #[op("twice", 1)] Twice,
     #[op("make-span", 2, DISCARD, builds = WiderSpan)] MakeSpan,
     #[op("span-widen!", 1)] Widen,
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// [`Span`] with one more field.
-#[derive(ragwort_vm::BuiltinStruct)]
-#[builtin(crate = ragwort_vm, name = "span")]
+#[derive(ragwort_bytecode_vm::BuiltinStruct)]
+#[builtin(crate = ragwort_bytecode_vm, name = "span")]
 struct WiderSpan<'gc> {
     low: Value<'gc>,
     #[host_written]
@@ -396,7 +396,7 @@ struct WiderSpan<'gc> {
     step: Value<'gc>,
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 fn wider<'gc>(_: Wider, _: &mut HostContext<'_, 'gc>, _: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
     Err(Fault::Malformed)
@@ -428,7 +428,7 @@ fn program(arena: &mut Arena, libraries: &Bundle, text: &str) -> Result<String, 
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [&session];
         let mut resolver = libraries.resolver(shelf);
-        let source = Source { name: "main", callable: Callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
+        let source = Source { name: "main", callable: Callable::NONE, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver)?;
         assert!(resolver.failed().is_none());
         let mut last = Value::VOID;
@@ -439,7 +439,7 @@ fn program(arena: &mut Arena, libraries: &Bundle, text: &str) -> Result<String, 
     })
 }
 
-// Disabled until host calls replace intrinsic groups.
+// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
 #[cfg(any())]
 /// Loads and runs `text` as a module over `libraries`. Returns the instructions of the procedures that the module defines, as
 /// debug text.
@@ -449,17 +449,17 @@ fn procedures(arena: &mut Arena, libraries: &Bundle, text: &str) -> String {
         let session = SyntaxSession::new(mc, text).unwrap();
         let files = [&session];
         let mut resolver = libraries.resolver(shelf);
-        let source = Source { name: "procedures", callable: Callable, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
+        let source = Source { name: "procedures", callable: Callable::NONE, printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] };
         let loaded = load(mc, shelf.symbols(mc), &source, &mut resolver).unwrap();
         for &thunk in &loaded.thunks {
             finish(mc, thunk);
         }
-        let items = ragwort_vm::objects::ModuleFields::items(loaded.module, mc);
+        let items = ragwort_bytecode_vm::objects::ModuleFields::items(loaded.module, mc);
         let mut listed = Vec::new();
         for index in 0..items.len() {
-            if let Some(closure) = items.get(index).downcast::<ragwort_vm::objects::Closure>(mc) {
-                let code = ragwort_vm::objects::ClosureFields::code(closure, mc).unwrap();
-                listed.push(crate::tests::listing(ragwort_vm::objects::BytecodeFields::ops(code, mc).unwrap()));
+            if let Some(closure) = items.get(index).downcast::<ragwort_bytecode_vm::objects::Closure>(mc) {
+                let code = ragwort_bytecode_vm::objects::ClosureFields::code(closure, mc).unwrap();
+                listed.push(crate::tests::listing(ragwort_bytecode_vm::objects::BytecodeFields::ops(code, mc).unwrap()));
             }
         }
         listed.join("\n")
@@ -684,7 +684,5 @@ fn a_library_with_warnings_is_built_and_keeps_them() {
     assert_eq!(libraries.warnings(), [warning]);
 }
 
-// Disabled until host calls replace intrinsic groups.
-#[cfg(any())]
 #[path = "intrinsics.rs"]
 mod intrinsics;

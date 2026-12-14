@@ -3,17 +3,16 @@
 use std::borrow::Cow;
 use std::rc::{Rc, Weak};
 
-use ragwort_front::Callable;
-use ragwort_front::bundle::{Bundle, Requires, Shelf};
-use ragwort_front::module::{Import, Resolver};
+use ragwort_common_front::bundle::{Bundle, Requires, Shelf};
+use ragwort_common_front::module::{Import, Resolver};
 use ragwort_modules_core::{Error as LoadError, Located, Source, library_of, load_located};
 use crate::static_types::Value;
-use ragwort_types::gc::{self, Gc, Handle, Mutation};
-use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::objects::Module as ModuleObject;
-use ragwort_vm::{Fault, Groups, IntrinsicTable, PrinterDef};
+use ragwort_common_types::gc::{self, Gc, Handle, Mutation};
+use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_bytecode_vm::objects::Module as ModuleObject;
+use ragwort_bytecode_vm::{Fault, PrinterDef};
 
-use crate::ragwort::{RawRagwort, SHELF};
+use crate::ragwort::{Hosts, RawRagwort, SHELF};
 use crate::{ConversionContext, Error, FromValue, Ragwort};
 
 /// A source file of a module.
@@ -57,14 +56,13 @@ pub struct ModuleBuilder {
     /// Modules in the order they were given. A `require` finds the last one of its name.
     requires: Vec<Module>,
     implicit: Vec<Implicit>,
-    intrinsics: &'static [&'static IntrinsicTable],
     printer: Option<&'static PrinterDef>,
 }
 
 impl ModuleBuilder {
     /// Starts a module called `name`, with no file.
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), files: Vec::new(), requires: Vec::new(), implicit: Vec::new(), intrinsics: &[], printer: Some(&ragwort_printer_scheme::PRINTER) }
+        Self { name: name.into(), files: Vec::new(), requires: Vec::new(), implicit: Vec::new(), printer: Some(&ragwort_printer_scheme::PRINTER) }
     }
 
     /// Adds a source file. Files are compiled in the order they are added, as one module. `path` names the file in errors.
@@ -93,12 +91,6 @@ impl ModuleBuilder {
         self
     }
 
-    /// Sets the extra intrinsic groups that the module's code names with `rg/intr`. The runtime's groups must include them.
-    pub fn intrinsics(mut self, tables: &'static [&'static IntrinsicTable]) -> Self {
-        self.intrinsics = tables;
-        self
-    }
-
     /// Sets the printer of interpolated strings. The default is Scheme's printer. With `None`, every interpolated value must be a string.
     pub fn printer(mut self, printer: Option<&'static PrinterDef>) -> Self {
         self.printer = printer;
@@ -110,17 +102,17 @@ impl ModuleBuilder {
     pub fn run(self, ragwort: &Ragwort) -> Result<(Module, Value), Error> {
         let raw = ragwort.raw();
         let mut call = raw.call()?;
-        let (bundle, groups) = (&*raw.bundle, raw.groups);
+        let (bundle, hosts) = (&*raw.bundle, raw.hosts);
         let compile_fuel = raw.compile_fuel();
         let nested = call.is_nested();
         let compiled = raw.step(|mc| {
-            let mut allowance = compile_fuel.saturating_mul(ragwort_vm::PER_FUEL);
+            let mut allowance = compile_fuel.saturating_mul(ragwort_bytecode_vm::PER_FUEL);
             // A nested compile draws on the run around it: it gets no more than that run can still pay for.
             if nested {
                 allowance = allowance.min(RawRagwort::payable(mc));
             }
             let outer = mc.begin_work(allowance);
-            let parts = self.compile(mc, bundle, groups);
+            let parts = self.compile(mc, bundle, hosts);
             let worked = mc.end_work(outer);
             if nested {
                 // The allowance was no more than what was left, so this is not refused.
@@ -139,7 +131,7 @@ impl ModuleBuilder {
     }
 
     /// Compiles the module in the arena of `mc`. Its top level does not run yet.
-    fn compile<'gc>(&self, mc: &Mutation<'gc>, bundle: &Bundle, groups: Groups) -> Result<Parts, Error> {
+    fn compile<'gc>(&self, mc: &Mutation<'gc>, bundle: &Bundle, hosts: Hosts) -> Result<Parts, Error> {
         let shelf = Shelf::of(mc, mc.root(SHELF)).ok_or(Error::Fault(Fault::Malformed))?;
         let mut sessions = Vec::with_capacity(self.files.len());
         for file in &self.files {
@@ -155,7 +147,7 @@ impl ModuleBuilder {
             module.object(mc)?;
         }
         let mut finder = Finder { required: &self.requires, bundle: bundle.resolver(shelf) };
-        let source = Source { name: &self.name, callable: Callable::new(groups, self.intrinsics), printer: self.printer, files: &files, implicit: &implicit };
+        let source = Source { name: &self.name, callable: hosts.callable(), printer: self.printer, files: &files, implicit: &implicit };
         let loaded = match load_located(mc, shelf.symbols(mc), &source, &mut finder) {
             Ok(loaded) => loaded,
             Err(failed) => {

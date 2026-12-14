@@ -5,14 +5,14 @@ edition = "2024"
 
 [dependencies]
 ragwort-parser-scheme = { path = "../parser" }
-ragwort-types = { path = "../../types", default-features = false }
+ragwort-common-types = { path = "../../common/types", default-features = false }
 
 [dev-dependencies]
 ragwort-printer-scheme = { path = "../printer", default-features = false }
 
 [features]
 default = ["mmap"]
-mmap = ["ragwort-types/mmap"]
+mmap = ["ragwort-common-types/mmap"]
 
 [lints]
 workspace = true

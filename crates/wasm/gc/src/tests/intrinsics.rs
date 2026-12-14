@@ -1,11 +1,11 @@
-use ragwort_intrinsics::Run;
-use ragwort_types::gc::Value;
-use ragwort_vm_core::equal::{Equality, PER_FUEL};
-use ragwort_vm_core::builder::Builders;
-use ragwort_vm_core::objects::StringBuilderFields;
-use ragwort_vm_core::kind::Kind;
-use ragwort_vm_core::{ExpectedArity, Fault, Fuel};
-use ragwort_wasm_intrinsics::Intrinsic;
+use ragwort_bytecode_intrinsics::Run;
+use ragwort_common_types::gc::Value;
+use ragwort_common_core::equal::{Equality, PER_FUEL};
+use ragwort_common_core::builder::Builders;
+use ragwort_common_core::objects::StringBuilderFields;
+use ragwort_common_core::kind::Kind;
+use ragwort_common_core::{ExpectedArity, Fault, Fuel};
+use ragwort_common_intrinsics::Intrinsic;
 
 use crate::abi::*;
 use crate::{ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut};

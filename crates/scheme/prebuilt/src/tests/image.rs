@@ -1,8 +1,8 @@
-use ragwort_front::module::Resolver;
+use ragwort_common_front::module::Resolver;
 use ragwort_modules_core::Source;
-use ragwort_types::gc::{Arena, Gc, Value};
-use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::{MIN_SEGMENT, Machine, Outcome};
+use ragwort_common_types::gc::{Arena, Gc, Value};
+use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
 
 use super::*;
 

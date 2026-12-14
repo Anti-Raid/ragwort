@@ -7,22 +7,22 @@
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 
-use ragwort_front::module::{self, ModuleBuilder, Resolver, SpecError};
-use ragwort_front::steps::Step;
-use ragwort_front::structs::Declared;
-use ragwort_front::{Backend, Core, Lambda, Place, Position, Prim, Var};
-use ragwort_expander::{CoreForm, Engine, Expand, Forms, Host};
-use ragwort_types::gc::{Gc, Mutation, OutOfMemory, Value};
-use ragwort_types::string::Strings;
-use ragwort_types::symbol::{Symbol, Symbols};
-use ragwort_vm::objects::{Module, ModuleFields};
-use ragwort_vm::{Intrinsic, MakeRunner, PrinterDef};
+use ragwort_common_front::module::{self, ModuleBuilder, Resolver, SpecError};
+use ragwort_common_front::steps::Step;
+use ragwort_common_front::structs::Declared;
+use ragwort_common_front::{BackendCompile, Core, Lambda, Place, Position, Prim, Var};
+use ragwort_common_expander::{CoreForm, Engine, Expand, Forms, Host};
+use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
+use ragwort_common_types::string::Strings;
+use ragwort_common_types::symbol::{Symbol, Symbols};
+use ragwort_bytecode_vm::objects::{Module, ModuleFields};
+use ragwort_bytecode_vm::{Intrinsic, PrinterDef};
 
 use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
-/// The tag of Scheme's macros. See [`ragwort_front::module::Export::transformer`].
+/// The tag of Scheme's macros. See [`ragwort_common_front::module::Export::transformer`].
 pub const LANGUAGE: u8 = 1;
 
 /// The forms that the expander handles directly.
@@ -208,7 +208,7 @@ const KEYWORDS: [(&str, Keyword); 67] = [
 ];
 
 /// What an identifier refers to, with this language's keywords.
-pub(crate) type Binding<'gc> = ragwort_expander::Binding<'gc, Keyword>;
+pub(crate) type Binding<'gc> = ragwort_common_expander::Binding<'gc, Keyword>;
 
 /// An item of a body: a variable definition or an expression. The items keep their source order.
 enum Item {
@@ -233,10 +233,10 @@ fn after_head(mut items: Vec<Stx>) -> Vec<Stx> {
     items
 }
 
-pub(crate) type Ex<'a, 'gc> = ragwort_expander::Ex<'a, 'gc, Expander<'a, 'gc>>;
+pub(crate) type Ex<'a, 'gc> = ragwort_common_expander::Ex<'a, 'gc, Expander<'a, 'gc>>;
 
 /// A call that the step driver runs for the expander.
-pub(crate) type Call<'a, 'gc> = ragwort_expander::Call<'a, 'gc, Expander<'a, 'gc>>;
+pub(crate) type Call<'a, 'gc> = ragwort_common_expander::Call<'a, 'gc, Expander<'a, 'gc>>;
 
 /// A form at the top level or in a body, classified by [`Expander::head`] after the macro uses at its head are expanded.
 enum Head {
@@ -314,7 +314,7 @@ impl Named {
 
     /// Returns whether `symbol` has this name. The hash settles nearly every case, and the text is compared only if it matches.
     fn is<'gc>(self, mc: &Mutation<'gc>, symbol: Symbol<'gc>) -> bool {
-        symbol.hash(mc) == self.hash && ragwort_types::string::chars(&Strings::new(mc), symbol.name(mc)).eq(self.text.chars())
+        symbol.hash(mc) == self.hash && ragwort_common_types::string::chars(&Strings::new(mc), symbol.name(mc)).eq(self.text.chars())
     }
 }
 
@@ -347,15 +347,14 @@ impl<'a, 'gc> Host<'a, 'gc> for Expander<'a, 'gc> {
 impl<'a, 'gc> Expander<'a, 'gc> {
     /// Creates an expander for the Scheme files of the module named `name`. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
     /// module shadows the same name from an earlier one. Without implicit modules, the module starts with Scheme's forms and no procedure.
-    /// `backend` compiles the module's forms, and `make_runner` makes the machine that runs its transformers.
+    /// `backend` compiles the module's forms and makes the machine that runs its transformers.
     pub fn new(
         mc: &'a Mutation<'gc>,
         symbols: Symbols<'gc>,
         name: &str,
         printer: Option<&'static PrinterDef>,
         implicit: &[Gc<'gc, Module>],
-        backend: &'a dyn Backend,
-        make_runner: MakeRunner,
+        backend: &'a dyn BackendCompile,
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
         let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), backend);
@@ -364,7 +363,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;
         }
         let (ellipsis, underscore) = (Keyword::Aux(Aux::Ellipsis), Keyword::Aux(Aux::Underscore));
-        let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE, make_runner)?;
+        let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE)?;
         engine.bind_internal("struct-ref", Keyword::Form(Form::StructRef))?;
         let kind_names = KindNames {
             modules: [Named::new(mc, symbols, "scheme/core"), Named::new(mc, symbols, "scheme/list")],
@@ -538,7 +537,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             // Each require binds every name again, so a file of many requires would otherwise cost far more than its size.
             let work = (imports.0.len() as u64).saturating_mul(NAME_WORK);
             if self.engine.mc.spend_work(work).is_err() {
-                return Err(self.error(ragwort_types::Error::OutOfWork, spec));
+                return Err(self.error(ragwort_common_types::Error::OutOfWork, spec));
             }
             if for_syntax || !self.for_syntax.is_empty() {
                 for (name, import) in &imports.0 {
@@ -840,7 +839,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         match self.engine.tree.view(stx)? {
             View::Id => self.reference(stx),
             // As in Racket, a keyword such as `#:k` is not an expression. It must be quoted to be used as a value.
-            View::Datum(value) if ragwort_types::symbol::Keyword::of(value).is_some() => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
+            View::Datum(value) if ragwort_common_types::symbol::Keyword::of(value).is_some() => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
             View::Datum(value) => Ok(Step::Done(Core::Quote(value))),
             View::Vector(_) => Ok(Step::Done(Core::Quote(self.strip(stx)?))),
             View::List(items, tail) => self.compound(stx, items, tail),
@@ -904,8 +903,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::Define | Form::Require | Form::Provide | Form::Struct | Form::BuiltinStruct | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
             (Form::Set, &[target, value]) if self.is_dot(target)? => {
-                let (object, names) = ragwort_expander::forms::dot_parts(self, target)?;
-                ragwort_expander::forms::set_dot(self, stx, object, names, value)
+                let (object, names) = ragwort_common_expander::forms::dot_parts(self, target)?;
+                ragwort_common_expander::forms::set_dot(self, stx, object, names, value)
             }
             (Form::Begin, &[_, ..]) => self.sequence(items[1..].to_vec()),
             (Form::Let, &[name, _, _, ..]) if self.is_id(name) => Ok(Step::Tail(Call::Expr(self.transform(Macro::NamedLet, stx)?))),
@@ -988,7 +987,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Warns if `datum` is not a symbol that names a kind.
     pub(crate) fn check_kind_name(&mut self, datum: Stx) {
         let known = match self.engine.text(datum) {
-            Some(name) => self.is_id(datum) && ragwort_vm::kind::Kind::named(&name).is_some(),
+            Some(name) => self.is_id(datum) && ragwort_bytecode_vm::kind::Kind::named(&name).is_some(),
             None => false,
         };
         if !known {

@@ -5,9 +5,9 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use ragwort_reader_scheme::read_all;
-use ragwort_types::gc::Arena;
-use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::SyntaxSession;
+use ragwort_common_types::gc::Arena;
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::syntax::SyntaxSession;
 
 /// Generates roughly `bytes` bytes of source. The output is the same on every run.
 fn source(bytes: usize) -> String {

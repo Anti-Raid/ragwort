@@ -1,0 +1,32 @@
+[package]
+name = "ragwort-bytecode-compiler"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bitflags = "2"
+ragwort-common-alloc = { path = "../../common/alloc" }
+ragwort-common-front = { path = "../../common/front", default-features = false }
+# The passes up to L5, which every back end shares.
+ragwort-common-compiler = { path = "../../common/compiler", default-features = false }
+ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-common-core = { path = "../../common/core" }
+ragwort-bytecode-core = { path = "../core" }
+ragwort-bytecode-intrinsics = { path = "../intrinsics" }
+ragwort-bytecode-verify = { path = "../verify", optional = true }
+# The machine that runs compiled code. It makes the compiler the bytecode back end (see `backend.rs`).
+ragwort-bytecode-vm = { path = "../vm", default-features = false }
+
+[dev-dependencies]
+ragwort-bytecode-verify = { path = "../verify" }
+
+[features]
+default = ["mmap", "arena"]
+mmap = ["ragwort-common-types/mmap", "ragwort-common-front/mmap", "ragwort-common-compiler/mmap", "ragwort-bytecode-vm/mmap"]
+# Keeps each compile's trees in one arena, freed at once, rather than one allocation each.
+arena = ["ragwort-common-alloc/bumpalo", "ragwort-common-front/arena", "ragwort-common-compiler/arena"]
+# Checks the bytecode of every compile. See ragwort-bytecode-verify.
+verify = ["dep:ragwort-bytecode-verify"]
+
+[lints]
+workspace = true

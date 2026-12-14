@@ -1,17 +1,17 @@
 //! Boxes, closures, structs/subtypes, Direct+Resume control objects, errors, and host external handles.
 //!
-//! Boxes, structs and errors are the VM's objects ([`ragwort_vm_core::objects`]), so the printer, `equal?` and the
+//! Boxes, structs and errors are the VM's objects ([`ragwort_common_core::objects`]), so the printer, `equal?` and the
 //! intrinsics treat them the same way in both runtimes.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-use ragwort_types::external::{ExternalKind, ExternalRefs};
-use ragwort_types::gc::{Object, Value};
-use ragwort_vm_core::failure::Failure;
-use ragwort_vm_core::objects::{self, BoxFields, Condition, ConditionFields, StructFields, StructTypeFields};
-use ragwort_vm_core::structs::Structs;
-use ragwort_vm_core::Fault;
+use ragwort_common_types::external::{ExternalKind, ExternalRefs};
+use ragwort_common_types::gc::{Mutation, Object, Value};
+use ragwort_common_core::failure::Failure;
+use ragwort_common_core::objects::{self, BoxFields, Condition, ConditionFields, StructFields, StructTypeFields};
+use ragwort_common_core::structs::Structs;
+use ragwort_common_core::Fault;
 
 use crate::{
     ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, OK, WasmClosure, WasmClosureFields,
@@ -526,6 +526,24 @@ pub fn make_external(kind_id: u32, handle: u64) -> u64 {
         let made = ExternalRefs::new(mc).make(&HOST, HostHandle { kind_id, handle }, 0, Value::NULL).map_err(code)?;
         Ok(made.value(mc))
     })
+}
+
+/// Makes a reference to the host's object `handle` of kind `kind_id`, as [`make_external`] does, in a running mutation.
+pub(crate) fn host_reference<'gc>(mc: &Mutation<'gc>, kind_id: u32, handle: u64) -> Result<Value<'gc>, i32> {
+    room(mc, SMALL)?;
+    let made = ExternalRefs::new(mc).make(&HOST, HostHandle { kind_id, handle }, 0, Value::NULL).map_err(code)?;
+    Ok(made.value(mc))
+}
+
+/// Returns the host's handle of `value` if it is a reference of kind `kind_id`.
+pub(crate) fn host_handle<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, kind_id: u32) -> Option<u64> {
+    let host = ExternalRefs::new(mc).external(value)?;
+    let host = host.data::<HostHandle>(mc)?;
+    if host.kind_id == kind_id {
+        Some(host.handle)
+    } else {
+        None
+    }
 }
 
 pub fn external_kind(ext: u64) -> i32 {

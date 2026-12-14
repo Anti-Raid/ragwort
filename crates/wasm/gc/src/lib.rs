@@ -12,19 +12,23 @@ pub mod builders;
 pub mod collections;
 pub mod control;
 pub mod coroutines;
+mod hosted;
 pub mod intrinsics;
 pub mod nums;
 pub mod weak;
 
 use std::cell::{Cell, RefCell};
 
-use ragwort_types::Error;
-use ragwort_types::gc::{Arena, Mutation, OutOfMemory, OutOfWork, Value};
-use ragwort_types::table::TableError;
-use ragwort_vm_core::Fault;
-use ragwort_types::string::{self, Strings};
-use ragwort_types::symbol::Symbols;
-use ragwort_types::vector::{AnyVector, Vectors};
+use ragwort_common_types::Error;
+use ragwort_common_types::gc::{Arena, Mutation, OutOfMemory, OutOfWork, Value};
+use ragwort_common_types::table::TableError;
+use ragwort_common_core::Fault;
+use ragwort_common_core::kind::Kind;
+use ragwort_common_core::layout::Descriptor;
+use ragwort_common_core::objects::Common;
+use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::symbol::{Symbol, Symbols};
+use ragwort_common_types::vector::{AnyVector, Vectors};
 
 /// Success status code returned by `i32`-returning ABI functions.
 pub const OK: i32 = 0;
@@ -70,11 +74,12 @@ const INITIAL_SHADOW_CAP: usize = 64;
 
 #[allow(clippy::enum_variant_names)]
 mod objs {
-    use ragwort_types::gc::objects;
+    use ragwort_common_types::gc::objects;
 
     objects! {
-    // Numbered after the VM's objects, which the runtime uses for boxes, structs and conditions.
-    pub(crate) kind WasmObj after ragwort_vm_core::objects::Vm;
+    // Numbered after the VM's objects. The runtime uses the common ones for boxes, structs and conditions. The shared
+    // intrinsics still make some bytecode objects, such as winders, so these numbers must not overlap theirs.
+    pub(crate) kind WasmObj after ragwort_bytecode_core::objects::Vm;
 
     /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
     /// carries encoded parameter arity, and `items` holds captured upvalues.
@@ -125,6 +130,22 @@ mod objs {
     }
 }
 pub(crate) use objs::*;
+
+/// The kinds of the runtime's object types, from [`Common::BASE`] up. The bytecode back end's own types in between are objects.
+pub static KINDS: [Kind; (WasmObj::END - Common::BASE) as usize] = wasm_kinds();
+
+const fn wasm_kinds<const N: usize>() -> [Kind; N] {
+    let mut table = Kind::object_table::<N>();
+    table = Kind::set_object::<WasmClosure, N>(table, Kind::Procedure);
+    table = Kind::set_object::<WasmContinuation, N>(table, Kind::Procedure);
+    table = Kind::set_object::<WasmCoroutine, N>(table, Kind::Coroutine);
+    table
+}
+
+/// Returns the layout descriptor of the runtime: [`ragwort_common_intrinsics::descriptor`] with the runtime's [`KINDS`].
+pub fn layout() -> Descriptor {
+    ragwort_common_intrinsics::descriptor(&KINDS)
+}
 
 pub(crate) struct Runtime {
     pub(crate) arena: Arena,
@@ -525,16 +546,16 @@ pub fn marking_addr() -> u32 {
 static DESCRIPTOR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 fn descriptor() -> &'static [u8] {
-    DESCRIPTOR.get_or_init(|| ragwort_wasm_intrinsics::descriptor().to_bytes())
+    DESCRIPTOR.get_or_init(|| layout().to_bytes())
 }
 
 static INDEX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 fn index() -> &'static [u8] {
-    INDEX.get_or_init(|| ragwort_wasm_intrinsics::index().to_bytes())
+    INDEX.get_or_init(|| ragwort_common_intrinsics::index().to_bytes())
 }
 
-/// Returns the byte address of the index of the intrinsics ([`ragwort_wasm_intrinsics::IntrinsicIndex`]).
+/// Returns the byte address of the index of the intrinsics ([`ragwort_common_intrinsics::IntrinsicIndex`]).
 /// Works before `gc_init`.
 pub fn intrinsic_index() -> u32 {
     index().as_ptr() as usize as u32
@@ -545,7 +566,7 @@ pub fn intrinsic_index_len() -> u32 {
     index().len() as u32
 }
 
-/// Returns the byte address of the layout descriptor ([`ragwort_vm_core::layout::Descriptor`]). Works before `gc_init`.
+/// Returns the byte address of the layout descriptor ([`ragwort_common_core::layout::Descriptor`]). Works before `gc_init`.
 pub fn layout_descriptor() -> u32 {
     descriptor().as_ptr() as usize as u32
 }
@@ -558,13 +579,14 @@ pub fn layout_descriptor_len() -> u32 {
 /// Returns the stamp of the layout descriptor. A compiled module compares it with the stamp of the descriptor it was
 /// built from before it reads any object.
 pub fn layout_stamp() -> u64 {
-    ragwort_vm_core::layout::Descriptor::hash(descriptor())
+    ragwort_common_core::layout::Descriptor::hash(descriptor())
 }
 
-/// Returns the number of the kind of `bits` ([`ragwort_vm_core::kind::Kind::of`]). Reads only the bits, so it works
+/// Returns the number of the kind of `bits` ([`ragwort_common_core::kind::Kind::of_in`]). Reads only the bits, so it works
 /// before `gc_init` and leaves `gc_last_error` alone. Compiled code calls it when the descriptor lacks the kind map.
+/// Object kinds come from [`KINDS`].
 pub fn kind_of(bits: u64) -> i32 {
-    i32::from(ragwort_vm_core::kind::Kind::of(Value::from_bits(bits)).number())
+    i32::from(Kind::of_in(Value::from_bits(bits), &KINDS).number())
 }
 
 /// Drops the current GC arena, releasing its backing memory.
@@ -830,6 +852,70 @@ pub fn scratch_reserve(len: u32) -> u32 {
         }
         set_last_error(OK);
         rt.scratch.as_ptr() as usize as u32
+    })
+}
+
+/// Copies the UTF-8 bytes of the string `s` to the start of the scratch buffer and returns their count. It spends a unit of work
+/// for each byte, before it copies. The buffer grows if it is shorter, so `gc_scratch_reserve(0)` gives its address after.
+pub fn string_to_scratch(s: u64) -> i32 {
+    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let copied = rt.arena.mutate(|mc| {
+            let strings = Strings::new(mc);
+            let text = strings.string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
+            let len = string::byte_len(&strings, text);
+            mc.spend_work(len as u64).map_err(code)?;
+            let mut bytes = String::with_capacity(len);
+            bytes.extend(string::chars(&strings, text));
+            Ok::<String, i32>(bytes)
+        });
+        let text = match copied {
+            Ok(text) => text,
+            Err(status) => {
+                set_last_error(status);
+                return -status;
+            }
+        };
+        let Ok(len) = i32::try_from(text.len()) else {
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return -ERR_OUT_OF_BOUNDS;
+        };
+        if rt.scratch.len() < text.len() {
+            rt.scratch.resize(text.len(), 0);
+        }
+        rt.scratch[..text.len()].copy_from_slice(text.as_bytes());
+        set_last_error(OK);
+        len
+    })
+}
+
+/// Copies the UTF-8 bytes of the name of the symbol `sym` to the start of the scratch buffer and returns their count, as
+/// [`string_to_scratch`] does for a string.
+pub fn symbol_to_scratch(sym: u64) -> i32 {
+    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let copied = rt.arena.mutate(|mc| {
+            let strings = Strings::new(mc);
+            let symbol = Symbol::of(Value::from_bits(sym)).ok_or(ERR_TYPE)?;
+            let name = symbol.name(mc);
+            mc.spend_work(string::byte_len(&strings, name) as u64).map_err(code)?;
+            Ok::<String, i32>(string::to_string(&strings, name))
+        });
+        let text = match copied {
+            Ok(text) => text,
+            Err(status) => {
+                set_last_error(status);
+                return -status;
+            }
+        };
+        let Ok(len) = i32::try_from(text.len()) else {
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return -ERR_OUT_OF_BOUNDS;
+        };
+        if rt.scratch.len() < text.len() {
+            rt.scratch.resize(text.len(), 0);
+        }
+        rt.scratch[..text.len()].copy_from_slice(text.as_bytes());
+        set_last_error(OK);
+        len
     })
 }
 

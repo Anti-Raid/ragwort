@@ -4,13 +4,13 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use ragwort_front::module::NoModules;
+use ragwort_common_front::module::NoModules;
 use ragwort_scheme::{MODULES, load};
-use ragwort_types::gc::{Arena, Mutation, Value};
-use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::objects::Module;
-use ragwort_vm::{MIN_SEGMENT, Machine, Outcome};
+use ragwort_common_types::gc::{Arena, Mutation, Value};
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_bytecode_vm::objects::Module;
+use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
 
 const N: i64 = 10_000_000;
 
@@ -78,7 +78,7 @@ fn run<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Value<'gc> {
     loop {
         match machine.run(mc).expect("run") {
             Outcome::Paused => {}
-            Outcome::Yielded(_) | Outcome::HostCall => panic!("yielded"),
+            Outcome::Yielded(_) => panic!("yielded"),
             Outcome::Done(value) => return value,
             Outcome::Raised(_) => panic!("raised"),
         }
@@ -99,7 +99,7 @@ fn arena() -> Arena {
             for thunk in loaded.thunks {
                 run(mc, thunk);
             }
-            libraries = ragwort_types::pair::Pairs::new(mc).cons(Value::object(mc, loaded.module), libraries).expect("a pair").value(mc);
+            libraries = ragwort_common_types::pair::Pairs::new(mc).cons(Value::object(mc, loaded.module), libraries).expect("a pair").value(mc);
         }
         mc.set_root(1, libraries);
     });
@@ -112,7 +112,7 @@ fn prepared(text: &str) -> (Arena, Duration, Machine) {
     arena.collect();
     let (loaded, machine) = arena.mutate(|mc| {
         let symbols = Symbols::of(mc.root(0)).expect("table");
-        let libraries: Vec<_> = ragwort_types::pair::Pairs::new(mc).elements(mc.root(1)).map(|module| module.downcast::<Module>(mc).expect("a library")).collect();
+        let libraries: Vec<_> = ragwort_common_types::pair::Pairs::new(mc).elements(mc.root(1)).map(|module| module.downcast::<Module>(mc).expect("a library")).collect();
         let session = SyntaxSession::new(mc, text).expect("session");
         let start = Instant::now();
         let loaded = load(mc, symbols, "main", Some(&ragwort_printer_scheme::PRINTER), &[&session], &libraries, &mut NoModules).expect("load");
@@ -153,7 +153,7 @@ fn time_yields(text: &str, answers: bool) -> Duration {
     for _ in 0..5 {
         let (mut arena, _, _) = prepared(text);
         let mut machine = arena.mutate(|mc| {
-            mc.set_root(2, ragwort_vm::Machine::make_coroutine(mc, mc.root(2)).expect("coroutine"));
+            mc.set_root(2, ragwort_bytecode_vm::Machine::make_coroutine(mc, mc.root(2)).expect("coroutine"));
             Machine::empty(mc, MIN_SEGMENT).expect("machine")
         });
         let start = Instant::now();
@@ -182,7 +182,7 @@ fn time_yields(text: &str, answers: bool) -> Duration {
                                 return false;
                             }
                             Outcome::Done(_) => return true,
-                            Outcome::Raised(_) | Outcome::HostCall => panic!("raised"),
+                            Outcome::Raised(_) => panic!("raised"),
                         }
                     }
                 })

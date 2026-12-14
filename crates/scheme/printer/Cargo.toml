@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-types = { path = "../../types", default-features = false }
-ragwort-vm = { path = "../../vm", default-features = false }
+ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
 ragwort-parser-scheme = { path = "../parser" }
 
 [features]
 default = ["mmap"]
-mmap = ["ragwort-types/mmap", "ragwort-vm/mmap"]
+mmap = ["ragwort-common-types/mmap", "ragwort-bytecode-vm/mmap"]
 
 [lints]
 workspace = true

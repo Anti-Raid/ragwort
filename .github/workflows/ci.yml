@@ -29,7 +29,7 @@ jobs:
           # Every optional feature but `become`, which needs nightly. A new feature goes here.
           - os: ubuntu-latest
             label: all stable features
-            features: --features ragwort-types/pages-16k,ragwort-compiler/verify
+            features: --features ragwort-common-types/pages-16k,ragwort-bytecode-compiler/verify
           - os: ubuntu-24.04-arm
             features: ""
           - os: macos-latest
@@ -77,7 +77,7 @@ jobs:
     env:
       # New seeds every run. A failure prints its seed, which reruns alone with RAGWORT_FUZZ_SEED.
       RAGWORT_FUZZ_FIRST: ${{ github.run_number }}000000
-      FUZZ: cargo test --locked --release -p ragwort-types --lib model_fuzz
+      FUZZ: cargo test --locked --release -p ragwort-common-types --lib model_fuzz
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable

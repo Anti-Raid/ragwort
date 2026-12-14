@@ -1,15 +1,15 @@
-use ragwort_types::bytevector::Bytevectors;
-use ragwort_types::external::{ExternalKind, ExternalRefs};
-use ragwort_types::gc::Arena;
-use ragwort_types::pair::Pairs;
-use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::{SyntaxMeta, SyntaxSpan};
-use ragwort_types::table::Tables;
-use ragwort_types::vector::Vectors;
-use ragwort_vm::{Intrinsic, Run};
+use ragwort_common_types::bytevector::Bytevectors;
+use ragwort_common_types::external::{ExternalKind, ExternalRefs};
+use ragwort_common_types::gc::Arena;
+use ragwort_common_types::pair::Pairs;
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::syntax::{SyntaxMeta, SyntaxSpan};
+use ragwort_common_types::table::Tables;
+use ragwort_common_types::vector::Vectors;
+use ragwort_bytecode_vm::{Intrinsic, Run};
 
 use super::*;
-use ragwort_vm::structs::Structs;
+use ragwort_bytecode_vm::structs::Structs;
 
 fn with<R>(f: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
     let arena = Arena::new(1 << 24, 0);
@@ -92,7 +92,7 @@ fn lists_vectors_and_bytevectors_nest() {
 }
 
 fn run<'gc>(mc: &Mutation<'gc>, op: Intrinsic, args: &[Value<'gc>]) -> Value<'gc> {
-    op.run(mc, args, &mut ragwort_vm::Fuel { run: u64::MAX, rest: 0 }).unwrap()
+    op.run(mc, args, &mut ragwort_bytecode_vm::Fuel { run: u64::MAX, rest: 0 }).unwrap()
 }
 
 #[test]

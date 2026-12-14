@@ -4,10 +4,10 @@
 //! identifiers resolve to base bindings (unshadowable by macro input), and per-step scope flips
 //! keep macro temporaries hygienic.
 
-use ragwort_front::steps::{self, Step};
-use ragwort_types::gc::Value;
+use ragwort_common_front::steps::{self, Step};
+use ragwort_common_types::gc::Value;
 
-use ragwort_expander::forms::CoreForm;
+use ragwort_common_expander::forms::CoreForm;
 
 use crate::expand::{Aux, Binding, Expander, Keyword, Macro};
 use crate::tree::{Stx, View};
@@ -239,7 +239,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Builds a `(request name arg ...)` or `(intrinsic name arg ...)` core form with the span of `at`.
     fn intrinsic(&mut self, at: Stx, name: &str, args: &[Stx]) -> Result<Stx, ExpandError> {
-        let is_request = ragwort_vm::Request::ALL.iter().any(|request| request.name() == name);
+        let is_request = ragwort_bytecode_vm::Request::ALL.iter().any(|request| request.name() == name);
         let form = if is_request {
             CoreForm::Request
         } else {
@@ -274,7 +274,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     fn receiving(&mut self, at: Stx, formals: Stx, init: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
         // A fixed list of a few names uses the core `receive`, whose body can break and continue.
         if let View::List(vars, None) = self.engine.tree.view(formals)?
-            && vars.len() <= ragwort_expander::forms::MAX_RECEIVED
+            && vars.len() <= ragwort_common_expander::forms::MAX_RECEIVED
         {
             return self.receive(at, formals, init, body);
         }

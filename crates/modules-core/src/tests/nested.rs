@@ -1,149 +1,23 @@
 //! Runs a procedure in a second machine on the same arena, inside the step of the machine that made the call. `calc-nest` is that
 //! host function. These tests check what two machines on one arena do to each other's continuations, coroutines and cleanup.
 
-use std::cell::{Cell, RefCell};
-
 use super::*;
 
-thread_local! {
-    /// The number of nested runs in progress.
-    static DEPTH: Cell<usize> = const { Cell::new(0) };
-    /// The machines of finished nested runs, for the arena of the test that runs now. See [`forget`].
-    static POOL: RefCell<Vec<Machine>> = const { RefCell::new(Vec::new()) };
-    /// Whether a nested run that was stopped runs its `dynamic-wind` exits.
-    static CLEAN: Cell<bool> = const { Cell::new(true) };
-    /// The cancel token of the machine that [`hosted`] runs. A nested machine shares it.
-    pub(super) static TOKEN: RefCell<Option<ragwort_vm::CancelToken>> = const { RefCell::new(None) };
-}
+/// Implements `(calc-nest procedure arg ...)` with [`HostCx::call`]. A machine of the call's own, which enters coroutines as
+/// the host does, is tested in the VM crate (`crates/bytecode/vm/src/tests/nested.rs`).
+pub(super) struct CalcNest;
 
-/// Drops the kept machines. A test calls it before it leaves its arena.
-pub(super) fn forget() {
-    POOL.take();
-}
+impl HostCall for CalcNest {
+    const DEF: HostDef = HostDef { name: "calc-nest", arity: ExpectedArity::AtLeast(1), flags: HostFlags::empty() };
 
-/// Each nested run is a call on the host's stack, so its depth is capped.
-const MAX_DEPTH: usize = 8;
-
-/// The fuel for the `dynamic-wind` exits of a nested run that was stopped.
-const CLEANUP_FUEL: u64 = 1_000;
-
-/// Implements `(calc-nest procedure arg ...)`. A run deeper than [`MAX_DEPTH`] fails with [`Fault::OutOfRange`].
-///
-/// With a fixnum in place of the procedure, the nested machine enters a coroutine as the host does: `(calc-nest 0 co value)`
-/// resumes it, 1 closes it, 2 kills it and 3 raises `value` in it. `(calc-nest 9 flag)` sets whether a nested run that was
-/// stopped runs its `dynamic-wind` exits before its machine is dropped.
-pub(super) fn call<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, procedure: Value<'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    if procedure.as_fixnum() == Some(9) {
-        CLEAN.set(args.get(0) != Some(Value::FALSE));
-        return Ok(Reply::Value(Value::VOID));
-    }
-    let depth = DEPTH.get();
-    if depth == MAX_DEPTH {
-        return Err(Fault::OutOfRange);
-    }
-    DEPTH.set(depth + 1);
-    let reply = match procedure.as_fixnum() {
-        Some(entry) => enter(cx, entry, args),
-        None => run(cx, procedure, args),
-    };
-    DEPTH.set(depth);
-    reply
-}
-
-/// Enters the coroutine `args[0]` from a new machine, as the host does. A yield gives `(-1 value ...)`, and a host function's yield `(-2 value ...)`.
-fn enter<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, entry: i64, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    let mc = cx.mc();
-    let coroutine = args.get(0).ok_or(Fault::Arity)?;
-    let mut machine = Machine::empty(mc, Groups::of::<CalcOnly>(), MIN_SEGMENT)?;
-    let granted = cx.fuel.left();
-    machine.set_fuel(granted);
-    let mut outcome = match entry {
-        0 => {
-            let values: Vec<Value<'gc>> = args.after(1).iter().collect();
-            machine.resume_coroutine(mc, coroutine, &values)
+    fn call<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<Reply<C::Value>, Fault> {
+        let procedure = host::arg(cx, 0)?;
+        let mut args = Vec::with_capacity(cx.len());
+        for position in 1..cx.len() {
+            args.push(host::arg(cx, position)?);
         }
-        1 => machine.close_coroutine(mc, coroutine),
-        2 => machine.kill_coroutine(mc, coroutine, CLEANUP_FUEL),
-        _ => machine.raise_in_coroutine(mc, coroutine, args.get(1).unwrap_or(Value::VOID)),
-    };
-    while outcome == Ok(Outcome::Paused) {
-        outcome = machine.run(mc);
+        Ok(cx.call(procedure, &args)?.into())
     }
-    if entry != 2 {
-        cx.charge(granted - machine.fuel())?;
-    }
-    match outcome {
-        Ok(Outcome::Done(value)) => Ok(Reply::Value(value)),
-        Ok(Outcome::Raised(raised)) => Ok(Reply::Raise(raised)),
-        Ok(Outcome::Yielded(list)) => {
-            // The machine is dropped here. After a host function's yield, its stack is still on the coroutine's segment.
-            let mark = if machine.host_yielded() {
-                -2
-            } else {
-                -1
-            };
-            Ok(Reply::Value(ragwort_types::pair::Pairs::new(mc).cons(fix(mark), list)?.value(mc)))
-        }
-        Ok(Outcome::Paused | Outcome::HostCall) => Err(Fault::NotPending),
-        Err(fault) => {
-            if CLEAN.get() {
-                clean_up(mc, &mut machine);
-            }
-            Err(fault)
-        }
-    }
-}
-
-/// Runs `procedure` to its end in a new machine. The run gets the fuel that the caller has left, and the caller pays what it used.
-fn run<'s, 'gc>(cx: &mut HostContext<'s, 'gc>, procedure: Value<'gc>, args: HostArgs<'s, 'gc>) -> Result<Reply<'gc>, Fault> {
-    let mc = cx.mc();
-    let args: Vec<Value<'gc>> = args.iter().collect();
-    // With `NESTED_POOL` set, a machine that finished its run is kept for the next nested run, which restarts it.
-    let pooled = if std::env::var_os("NESTED_POOL").is_some() {
-        POOL.with_borrow_mut(Vec::pop)
-    } else {
-        None
-    };
-    let mut machine = match pooled {
-        Some(mut machine) => {
-            machine.restart(mc, procedure, &args)?;
-            machine
-        }
-        None => Machine::start(mc, Groups::of::<CalcOnly>(), MIN_SEGMENT, procedure, &args)?,
-    };
-    if let Some(token) = TOKEN.with_borrow(Clone::clone) {
-        machine.set_cancel_token(token);
-    }
-    let granted = cx.fuel.left();
-    machine.set_fuel(granted);
-    let mut outcome = machine.run(mc);
-    while outcome == Ok(Outcome::Paused) {
-        outcome = machine.run(mc);
-    }
-    cx.charge(granted - machine.fuel())?;
-    let (reply, finished) = match outcome {
-        Ok(Outcome::Done(value)) => (Ok(Reply::Value(value)), true),
-        Ok(Outcome::Raised(raised)) => (Ok(Reply::Raise(raised)), true),
-        // The first task of a machine never yields, and the group's host call is not answered here.
-        Ok(Outcome::Paused | Outcome::Yielded(_) | Outcome::HostCall) => (Err(Fault::NotPending), false),
-        Err(fault) => {
-            let cleaned = CLEAN.get() && clean_up(mc, &mut machine);
-            (Err(fault), cleaned)
-        }
-    };
-    if finished && std::env::var_os("NESTED_POOL").is_some() {
-        POOL.with_borrow_mut(|pool| pool.push(machine));
-    }
-    reply
-}
-
-/// Runs the `dynamic-wind` exits of a nested run that ran out of fuel or was cancelled. Returns whether they all ran.
-fn clean_up<'gc>(mc: &Mutation<'gc>, machine: &mut Machine) -> bool {
-    let mut outcome = machine.unwind(mc, CLEANUP_FUEL);
-    while outcome == Ok(Outcome::Paused) {
-        outcome = machine.run(mc);
-    }
-    matches!(outcome, Ok(Outcome::Raised(_)))
 }
 
 /// A nested run returns and raises as a call does. A continuation of the run around it, called inside, runs the rest of that
@@ -328,8 +202,8 @@ impl Random {
             16 | 17 => self.wrapped(&format!("(begin (set! {coroutine} (make-coroutine (lambda (x) "), "))) 0)", depth, out),
             18 => out.push_str(&format!("(if (coroutine? {coroutine}) (co/close {coroutine}) 0)")),
             19 => self.wrapped("(wait1 ", ")", depth, out),
-            20 => self.wrapped("(each (lambda (i) ", " i) 2)", depth, out),
-            21 => self.wrapped("(try-call (lambda () ", ") 0)", depth, out),
+            20 => self.wrapped("(call-with (lambda (i) ", " i) 2)", depth, out),
+            21 => self.wrapped("(yield1 ", ")", depth, out),
             22 => self.wrapped("(call-with-continuation-prompt (lambda () ", ") tag (lambda (v) v))", depth, out),
             _ => {
                 self.wrapped("(begin ", "", depth, out);
@@ -346,8 +220,8 @@ impl Random {
 }
 
 /// Runs random programs that mix nested runs with continuations, coroutines, prompts and `dynamic-wind`, and fails if one
-/// panics or ends with a malformed fault. `NESTED_SEED` and `NESTED_CASES` choose the programs, `NESTED_SHOW` prints what
-/// each ended with, and `NESTED_POOL` keeps the nested machines.
+/// panics or ends with a malformed fault. `NESTED_SEED` and `NESTED_CASES` choose the programs, and `NESTED_SHOW` prints what
+/// each ended with.
 #[test]
 fn random_programs_with_nested_runs_do_not_break_the_machine() {
     use Host::*;
@@ -381,9 +255,8 @@ fn random_programs_with_nested_runs_do_not_break_the_machine() {
     assert_eq!(bad, 0);
 }
 
-/// The tasks of the run around a nested one cannot be entered from inside, by a script or as the host does. A nested machine
-/// that is dropped before its run ended leaves the coroutines it was in as running for good: nothing resumes, closes or kills
-/// them. That happens when its cleanup is skipped, and after a host function's yield in a coroutine that it entered as the host.
+/// The tasks of the run around a nested one cannot be entered from inside by a script. Entries as the host does, and machines
+/// dropped before their run ended, are tested in the VM crate (`crates/bytecode/vm/src/tests/nested.rs`).
 #[test]
 fn a_nested_run_cannot_enter_the_tasks_of_the_run_around_it() {
     use Host::*;
@@ -395,35 +268,6 @@ fn a_nested_run_cannot_enter_the_tasks_of_the_run_around_it() {
           (list (lambda () (co/resume p)) (lambda () (list (co/status p) (co/status a))))"),
          vec![Call(0), Call(1)],
          &["done ((not-pending not-pending not-pending not-pending not-pending running running))", "done ((dead dead))"]),
-        ("parent and running coroutine, host entries", format!("{kind}(define p #f) (define a #f)
-          (define (all co) (list (kind (lambda () (rg/intr calc-nest 0 co 1))) (kind (lambda () (rg/intr calc-nest 1 co))) (kind (lambda () (rg/intr calc-nest 2 co))) (kind (lambda () (rg/intr calc-nest 3 co 1)))))
-          (set! a (make-coroutine (lambda () (list (all p) (all a) (co/status p) (co/status a)))))
-          (set! p (make-coroutine (lambda () (co/resume a))))
-          (list (lambda () (co/resume p)) (lambda () (list (co/status p) (co/status a))))"),
-         vec![Call(0), Call(1)],
-         &["done (((not-pending not-pending not-pending not-pending) (not-pending not-pending not-pending not-pending) running running))", "done ((dead dead))"]),
-        ("host entries on a suspended coroutine", format!("{kind}(define (counter) (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (let loop ((i 0)) (co/yield i) (loop (+ i 1)))) (lambda () (note 'left))))))
-          (define a (counter)) (define b (counter)) (define c (counter))
-          (list (lambda () (list (rg/intr calc-nest 0 a) (rg/intr calc-nest 0 a) (co/resume a) (rg/intr calc-nest 1 a) (co/status a)))
-                (lambda () (list (co/resume b) (kind (lambda () (rg/intr calc-nest 2 b))) (co/status b) (kind (lambda () (co/resume b)))))
-                (lambda () (list (co/resume c) (guard (e (#t (list 'raised e))) (rg/intr calc-nest 3 c 'boom)) (co/status c) seen)))"),
-         vec![Call(0), Call(1), Call(2)],
-         &["done (((-1 0) (-1 1) 2 #<void> dead))", "done ((0 cancelled error not-pending))", "done ((0 (raised boom) error (left left left)))"]),
-        ("a machine dropped in a coroutine of the outer run", format!("{kind}(define b (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (co/yield 1) (spin)) (lambda () (note 'b-left))))))
-          (list (lambda () (rg/intr calc-nest 9 #f) (co/resume b) (nest (lambda () (co/resume b))))
-                (lambda () (list (co/status b) (kind (lambda () (co/resume b))) (kind (lambda () (co/close b))) (kind (lambda () (nest (lambda () (co/close b))))) (kind (lambda () (rg/intr calc-nest 2 b))) (co/status b)))
-                (lambda () (list (kind (lambda () (co/reset b (lambda () 7)))) (co/status b) (kind (lambda () (co/resume b))) seen))
-                b)"),
-         vec![Fuel(50_000), Call(0), Unwind(1_000), Fuel(50_000), Call(1), Call(2), Kill(3, 1_000), Close(3), Resume(3, &[]), Call(1)],
-         &["fuel", "fault OutOfFuel", "raised #<error out of fuel>", "fuel", "done ((running not-pending not-pending not-pending not-pending running))", "done ((not-pending running not-pending ()))", "fault NotPending", "fault NotPending", "fault NotPending", "done ((running not-pending not-pending not-pending not-pending running))"]),
-        ("a chain that waits for the host, entered inside", format!("{kind}(define h (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (list (wait1 1) (wait1 2) (wait1 3))) (lambda () (note 'h-left))))))
-          (list h (lambda () (rg/intr calc-nest 0 h 10)) (lambda () (list (co/status h) seen)) (lambda () (kind (lambda () (rg/intr calc-nest 2 h)))) (lambda () (kind (lambda () (co/close h)))))"),
-         vec![Resume(0, &[]), Call(1), Call(2), Resume(0, &[20]), Call(1), Call(3), Call(4), Kill(0, 1_000), Close(0), Call(2)],
-         &["yielded (1)", "done ((-2 2))", "done ((running ()))", "fault NotPending", "raised #<error calc-nest: coroutine is not suspended 0 #<coroutine> 10>", "done (not-pending)", "done (not-pending)", "fault NotPending", "fault NotPending", "done ((running ()))"]),
-        ("a waiting chain killed inside", format!("{kind}(define h (make-coroutine (lambda () (dynamic-wind (lambda () #f) (lambda () (list (wait1 1) (wait1 2))) (lambda () (note 'h-left) (nest (lambda () (note 'nested-exit))))))))
-          (list h (lambda () (kind (lambda () (rg/intr calc-nest 2 h)))) (lambda () (list (co/status h) seen)))"),
-         vec![Resume(0, &[]), Call(1), Call(2), Resume(0, &[20]), Kill(0, 1_000), Call(2)],
-         &["yielded (1)", "done (cancelled)", "done ((error (nested-exit h-left)))", "fault NotPending", "done (#<void>)", "done ((error (nested-exit h-left)))"]),
     ];
     for (name, program, steps, expected) in cases {
         for collect in [false, true] {

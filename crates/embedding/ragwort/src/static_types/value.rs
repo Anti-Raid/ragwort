@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use ragwort_types::gc::{self, ForeignRoot, Mutation, OutOfMemory};
-use ragwort_types::num::{Ints, Nums};
-use ragwort_vm::kind::Kind;
-use ragwort_vm::{Equality, Fault};
+use ragwort_common_types::gc::{self, ForeignRoot, Mutation, OutOfMemory};
+use ragwort_common_types::num::{Ints, Nums};
+use ragwort_bytecode_vm::kind::{Kind, kind_of};
+use ragwort_bytecode_vm::{Equality, Fault};
 
 use super::handle::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder, StringCursor,
@@ -141,7 +141,7 @@ impl Value {
 
     /// Returns `value`, which is no fixnum, as a static value.
     fn of_kind<'gc>(mc: &Mutation<'gc>, value: gc::Value<'gc>) -> Result<Self, OutOfMemory> {
-        Ok(match Kind::of(value) {
+        Ok(match kind_of(value) {
             Kind::Boolean => Self::Boolean(value == gc::Value::TRUE),
             Kind::Null => Self::Null,
             Kind::Nil => Self::Nil,

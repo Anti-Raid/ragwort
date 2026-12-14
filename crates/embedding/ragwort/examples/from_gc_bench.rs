@@ -11,17 +11,17 @@
 use std::hint::black_box;
 
 use ragwort::Value;
-use ragwort_types::bytevector::Bytevectors;
-use ragwort_types::external::{ExternalKind, ExternalRefs};
-use ragwort_types::gc::{self, Arena, Mutation};
-use ragwort_types::num::{Ints, Nums};
-use ragwort_types::pair::Pairs;
-use ragwort_types::string::{self, Strings};
-use ragwort_types::symbol::Symbols;
-use ragwort_types::table::Tables;
-use ragwort_types::vector::Vectors;
-use ragwort_vm::objects;
-use ragwort_vm::structs::Structs;
+use ragwort_common_types::bytevector::Bytevectors;
+use ragwort_common_types::external::{ExternalKind, ExternalRefs};
+use ragwort_common_types::gc::{self, Arena, Mutation};
+use ragwort_common_types::num::{Ints, Nums};
+use ragwort_common_types::pair::Pairs;
+use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::table::Tables;
+use ragwort_common_types::vector::Vectors;
+use ragwort_bytecode_vm::objects;
+use ragwort_bytecode_vm::structs::Structs;
 
 /// The number of conversions.
 const ROUNDS: usize = 2_000_000;

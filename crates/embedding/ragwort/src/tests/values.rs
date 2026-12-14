@@ -1,15 +1,15 @@
-use ragwort_front::module::NoModules;
+use ragwort_common_front::module::NoModules;
 use ragwort_scheme::MODULES;
-use ragwort_types::external::{ExternalKind, ExternalRefs};
-use ragwort_types::gc::{self, Arena, Mutation};
-use ragwort_types::string::Strings;
-use ragwort_types::symbol::Symbols;
-use ragwort_types::syntax::SyntaxSession;
-use ragwort_vm::objects::Module;
-use ragwort_vm::{MIN_SEGMENT, Machine, Outcome};
+use ragwort_common_types::external::{ExternalKind, ExternalRefs};
+use ragwort_common_types::gc::{self, Arena, Mutation};
+use ragwort_common_types::string::Strings;
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_bytecode_vm::objects::Module;
+use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
 
 use super::{Error, Number, Pair, Table, Value};
-use ragwort_vm::structs::Structs;
+use ragwort_bytecode_vm::structs::Structs;
 
 /// Creates an arena whose root 0 holds the symbol table and whose root 1 holds a list of the modules of Scheme's libraries, which have run.
 fn arena() -> Arena {
@@ -24,7 +24,7 @@ fn arena() -> Arena {
             for thunk in loaded.thunks {
                 run(mc, thunk);
             }
-            libraries = ragwort_types::pair::Pairs::new(mc).cons(gc::Value::object(mc, loaded.module), libraries).unwrap().value(mc);
+            libraries = ragwort_common_types::pair::Pairs::new(mc).cons(gc::Value::object(mc, loaded.module), libraries).unwrap().value(mc);
         }
         mc.set_root(1, libraries);
     });
@@ -45,7 +45,7 @@ fn run<'gc>(mc: &Mutation<'gc>, thunk: gc::Value<'gc>) -> gc::Value<'gc> {
 /// Runs the forms of `text` and returns the value of the last one.
 fn eval<'gc>(mc: &Mutation<'gc>, text: &str) -> gc::Value<'gc> {
     let symbols = Symbols::of(mc.root(0)).unwrap();
-    let libraries: Vec<_> = ragwort_types::pair::Pairs::new(mc).elements(mc.root(1)).map(|module| module.downcast::<Module>(mc).unwrap()).collect();
+    let libraries: Vec<_> = ragwort_common_types::pair::Pairs::new(mc).elements(mc.root(1)).map(|module| module.downcast::<Module>(mc).unwrap()).collect();
     let session = SyntaxSession::new(mc, text).unwrap();
     let loaded = ragwort_scheme::load(mc, symbols, "main", Some(&ragwort_printer_scheme::PRINTER), &[&session], &libraries, &mut NoModules).unwrap();
     let mut last = gc::Value::VOID;
@@ -164,8 +164,8 @@ fn external_values_and_short_strings() {
     let (external, short, long) = arena.mutate(|mc| {
         let external = ExternalRefs::new(mc).make(&COUNTER, 7u32, 0, gc::Value::NULL).unwrap();
         let strings = Strings::new(mc);
-        let short = ragwort_types::string::from_str(&strings, "héllo").unwrap().value();
-        let long = ragwort_types::string::from_str(&strings, "longer than seven bytes").unwrap().value();
+        let short = ragwort_common_types::string::from_str(&strings, "héllo").unwrap().value();
+        let long = ragwort_common_types::string::from_str(&strings, "longer than seven bytes").unwrap().value();
         (Value::from_gc(mc, external.value(mc)).unwrap(), Value::from_gc(mc, short).unwrap(), Value::from_gc(mc, long).unwrap())
     });
     // The short string is in its handle. The external value and the long string each take a slot.
@@ -177,8 +177,8 @@ fn external_values_and_short_strings() {
         assert_eq!(external.get(mc).unwrap().data::<u32>(mc), Some(&7));
         let (Value::String(short), Value::String(long)) = (&short, &long) else { panic!("strings") };
         let strings = Strings::new(mc);
-        assert_eq!(ragwort_types::string::to_string(&strings, short.get(mc).unwrap()), "héllo");
-        assert_eq!(ragwort_types::string::to_string(&strings, long.get(mc).unwrap()), "longer than seven bytes");
+        assert_eq!(ragwort_common_types::string::to_string(&strings, short.get(mc).unwrap()), "héllo");
+        assert_eq!(ragwort_common_types::string::to_string(&strings, long.get(mc).unwrap()), "longer than seven bytes");
     });
     // A value that is no object is the same in every arena. A handle of an object is refused by another arena.
     let other = Arena::new(1 << 20, 0);
@@ -193,7 +193,7 @@ fn external_values_and_short_strings() {
 fn typed_handles_check_the_kind_and_compare_by_identity() {
     let arena = Arena::new(1 << 20, 0);
     arena.mutate(|mc| {
-        let pairs = ragwort_types::pair::Pairs::new(mc);
+        let pairs = ragwort_common_types::pair::Pairs::new(mc);
         let pair = pairs.cons(gc::Value::fixnum(1).unwrap(), gc::Value::NULL).unwrap().value(mc);
         let twin = pairs.cons(gc::Value::fixnum(1).unwrap(), gc::Value::NULL).unwrap().value(mc);
         assert!(Table::of(mc, pair).unwrap().is_none() && Pair::of(mc, gc::Value::NULL).unwrap().is_none());
@@ -212,7 +212,7 @@ fn typed_handles_check_the_kind_and_compare_by_identity() {
 fn a_weak_handle_gives_its_typed_handle_while_the_object_lives() {
     let mut arena = Arena::new(1 << 20, 0);
     let pair = arena.mutate(|mc| {
-        let pair = ragwort_types::pair::Pairs::new(mc).cons(gc::Value::fixnum(9).unwrap(), gc::Value::NULL).unwrap();
+        let pair = ragwort_common_types::pair::Pairs::new(mc).cons(gc::Value::fixnum(9).unwrap(), gc::Value::NULL).unwrap();
         Pair::of(mc, pair.value(mc)).unwrap().unwrap()
     });
     let weak = pair.downgrade();
@@ -234,11 +234,11 @@ fn a_weak_handle_is_made_of_a_value_without_a_strong_one() {
     let mut arena = Arena::new(1 << 20, 1);
     // The pair is kept alive by root 0, not by a handle.
     let (weak, short) = arena.mutate(|mc| {
-        let pair = ragwort_types::pair::Pairs::new(mc).cons(gc::Value::fixnum(9).unwrap(), gc::Value::NULL).unwrap().value(mc);
+        let pair = ragwort_common_types::pair::Pairs::new(mc).cons(gc::Value::fixnum(9).unwrap(), gc::Value::NULL).unwrap().value(mc);
         mc.set_root(0, pair);
         // A value of another kind gives no weak handle of this kind.
         assert!(Weak::<Table>::of(mc, pair).unwrap().is_none());
-        let short = ragwort_types::string::from_str(&Strings::new(mc), "abc").unwrap().value();
+        let short = ragwort_common_types::string::from_str(&Strings::new(mc), "abc").unwrap().value();
         (Weak::<Pair>::of(mc, pair).unwrap().unwrap(), super::RagwortString::weak_of(mc, short).unwrap().unwrap())
     });
     assert_eq!(arena.handles(), 0);
@@ -290,7 +290,7 @@ fn the_other_kinds_of_a_program_have_handle_types_too() {
     }
     arena.mutate(|mc| {
         let Value::Box(boxed) = &values[0] else { panic!("a box") };
-        assert_eq!(ragwort_vm::objects::BoxFields::value(boxed.get(mc).unwrap(), mc).as_fixnum(), Some(1));
+        assert_eq!(ragwort_bytecode_vm::objects::BoxFields::value(boxed.get(mc).unwrap(), mc).as_fixnum(), Some(1));
         // A typed handle is only made of a value of its kind.
         let pair = values[9].to_gc(mc).unwrap();
         assert!(super::WeakRef::of(mc, pair).unwrap().is_some());

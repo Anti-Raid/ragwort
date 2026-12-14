@@ -1,8 +1,9 @@
 use super::*;
-use ragwort_types::gc::Value;
-use ragwort_wasm_intrinsics::IntrinsicIndex;
-use ragwort_vm_core::layout::{
-    IMMUTABLE_VECTOR, INDEX_MASK, KIND_TYPES, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, VECTOR, kind_of_type, stamp,
+use ragwort_common_types::gc::Value;
+use ragwort_wasm_gc::KINDS;
+use ragwort_common_intrinsics::IntrinsicIndex;
+use ragwort_common_core::layout::{
+    IMMUTABLE_VECTOR, INDEX_MASK, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, VECTOR, kind_of_type_in, kind_types_in,
 };
 use wasm_encoder::{
     CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, MemorySection,
@@ -226,6 +227,8 @@ impl Linked {
         let probe_module = wasmtime::Module::new(&engine, probe_module(&layout)).expect("the probe module is valid");
         let mut store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
+        // These tests make no host objects, so the host refuses each one as a wrong type.
+        linker.func_wrap("ragwort", "host_object", |_op: i32, _handle: i64, _exchange: i32| -> i64 { -3 }).expect("the import is defined");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, "gc", runtime).expect("the runtime links");
         let probes = linker.instantiate(&mut store, &probe_module).expect("the probes link to the runtime");
@@ -351,9 +354,9 @@ fn the_runtime_publishes_one_descriptor_in_its_section_and_its_memory() {
     linked.memory.read(&linked.store, address, &mut bytes).expect("the descriptor");
     let exported = Descriptor::parse(&bytes).expect("the exported descriptor parses");
     assert_eq!(exported, runtime_descriptor());
-    assert_eq!(exported, ragwort_wasm_intrinsics::descriptor(), "the asset was built from other sources: rebuild it");
+    assert_eq!(exported, ragwort_wasm_gc::layout(), "the asset was built from other sources: rebuild it");
     assert_eq!(linked.runtime_call::<(), i64>("gc_layout_stamp", ()) as u64, exported.stamp());
-    assert_ne!(exported.stamp(), stamp(), "the stamp covers the intrinsics");
+    assert_ne!(exported.stamp(), Descriptor::with_kinds(&KINDS).stamp(), "the stamp covers the intrinsics");
     assert_eq!(exported.get(Key::Intrinsics), Some(runtime_index().hash()));
     assert_eq!(RuntimeLayout::new(&exported).map(|layout| layout.disabled()), Ok(Vec::new()));
 }
@@ -422,7 +425,7 @@ fn a_descriptor_without_optional_facts_gives_calls_that_answer_the_same() {
         }
         let expected = linked.runtime_call::<i64, i32>("gc_vector_len", value as i64);
         assert_eq!(linked.probe_call::<i64, i32>("vector_len", value as i64), expected, "vector_len of {value:#x}");
-        let kind = Kind::of(Value::from_bits(value));
+        let kind = Kind::of_in(Value::from_bits(value), &KINDS);
         assert_eq!(linked.probe_call::<i64, i32>("is_pair", value as i64), i32::from(kind == Kind::Pair));
         assert_eq!(linked.probe_call::<i64, i32>("is_vector", value as i64), i32::from(kind == Kind::Vector));
         let expected = linked.runtime_call::<(i64, i64), i32>("gc_struct_is", (value as i64, ty as i64));
@@ -545,15 +548,15 @@ fn type_tests_agree_with_the_runtime_kinds() {
     // References to the other vector types, such as external vectors: `vector?` is true for them, though no item read
     // reads them inline. Only the bits are tested, so no such object is needed.
     let mut values = linked.samples();
-    for number in 0..KIND_TYPES {
-        if kind_of_type(number) == Kind::Vector && number != VECTOR.number && number != IMMUTABLE_VECTOR.number {
+    for number in 0..kind_types_in(&KINDS) {
+        if kind_of_type_in(number, &KINDS) == Kind::Vector && number != VECTOR.number && number != IMMUTABLE_VECTOR.number {
             values.push(1 << INDEX_SHIFT | u64::from(number) << TYPE_SHIFT | OBJECT_TAG);
         }
     }
     assert!(values.len() > linked.samples().len(), "no other vector type: the test needs another sample");
     for value in values {
         let kind = linked.runtime_call::<i64, i32>("gc_kind_of", value as i64);
-        assert_eq!(kind, i32::from(Kind::of(Value::from_bits(value)).number()));
+        assert_eq!(kind, i32::from(Kind::of_in(Value::from_bits(value), &KINDS).number()));
         let is_pair = i32::from(kind == i32::from(Kind::Pair.number()));
         let is_vector = i32::from(kind == i32::from(Kind::Vector.number()));
         assert_eq!(linked.probe_call::<i64, i32>("is_pair", value as i64), is_pair, "{value:#x}");
@@ -695,7 +698,7 @@ fn check_kinds(sets: &[Kinds], expected: fn(Kinds, u64) -> bool, expected_false:
 }
 
 fn kind_of_word(kinds: Kinds, word: u64) -> bool {
-    kinds.has(Kind::of(Value::from_bits(word)))
+    kinds.has(Kind::of_in(Value::from_bits(word), &KINDS))
 }
 
 fn false_word(word: u64) -> bool {
@@ -986,7 +989,7 @@ fn the_runtime_publishes_one_index_of_intrinsics_in_its_section_and_its_memory()
     linked.memory.read(&linked.store, address, &mut bytes).expect("the index");
     let exported = IntrinsicIndex::parse(&bytes).expect("the exported index parses");
     assert_eq!(exported, runtime_index());
-    assert_eq!(exported, ragwort_wasm_intrinsics::index(), "the asset was built from other sources: rebuild it");
+    assert_eq!(exported, ragwort_common_intrinsics::index(), "the asset was built from other sources: rebuild it");
 }
 
 impl Linked {
@@ -1041,11 +1044,11 @@ fn intrinsic_calls_return_what_the_intrinsics_return() {
 
 #[test]
 fn the_first_kind_entry_of_a_class_counts() {
-    let mut descriptor = Descriptor::current();
+    let mut descriptor = Descriptor::with_kinds(&KINDS);
     let first = descriptor.all(Key::KindOfClass)[0];
     // A later entry for the same class with another kind.
     descriptor.push(Key::KindOfClass as u32, (first & !0xFF) | ((first + 1) & 0xFF));
     let read = RuntimeLayout::new(&descriptor).expect("encoding");
-    let expected = RuntimeLayout::new(&Descriptor::current()).expect("encoding");
+    let expected = RuntimeLayout::new(&Descriptor::with_kinds(&KINDS)).expect("encoding");
     assert_eq!(read.kinds, expected.kinds);
 }

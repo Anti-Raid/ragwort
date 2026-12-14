@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
-use ragwort_types::gc::Arena;
-use ragwort_types::string::{self as text, ExternalText, Strings};
+use ragwort_common_types::gc::Arena;
+use ragwort_common_types::string::{self as text, ExternalText, Strings};
 
 use super::{Error, RagwortString, TextBuffer};
 

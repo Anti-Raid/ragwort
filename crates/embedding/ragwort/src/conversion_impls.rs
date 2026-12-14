@@ -17,11 +17,11 @@ use crate::static_types::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder,
     StringCursor, Struct, StructType, Symbol, Syntax, Table, Value, Vector, WeakRef,
 };
-use ragwort_types::gc::Handle;
-use ragwort_types::num::bigint::{DIGIT_BITS, Digit, Digits};
-use ragwort_types::num::{Host, IntView, Ints, Nums, Reals};
-use ragwort_types::string::{self as text, Strings};
-use ragwort_vm::{Expected, Fault};
+use ragwort_common_types::gc::Handle;
+use ragwort_common_types::num::bigint::{DIGIT_BITS, Digit, Digits};
+use ragwort_common_types::num::{Host, IntView, Ints, Nums, Reals};
+use ragwort_common_types::string::{self as text, Strings};
+use ragwort_bytecode_vm::{Expected, Fault};
 
 use crate::gc::{self, Mutation};
 use crate::{Chargeable, ConversionContext, ConversionError, Error, FromValue, IntoValue, Ragwort};

@@ -16,10 +16,10 @@
 use std::path::PathBuf;
 
 use ragwort_modules_core::{image, scheme};
-use ragwort_types::gc::{Arena, Value};
-use ragwort_types::symbol::Symbols;
-use ragwort_types::vector::{Vector, Vectors};
-use ragwort_vm::{Machine, Outcome, SEGMENT};
+use ragwort_common_types::gc::{Arena, Value};
+use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::vector::{Vector, Vectors};
+use ragwort_bytecode_vm::{Machine, Outcome, SEGMENT};
 
 /// The roots of the arena: the symbol table, a vector of the modules, and a vector of the thunks that have not run.
 const SYMBOLS: usize = 0;
@@ -84,7 +84,7 @@ fn main() {
         for index in 0..modules.len() {
             roots.push(modules.get(index));
         }
-        image::save(mc, &roots).expect("an image holds the libraries of Scheme")
+        image::save(mc, image::Callable::NONE, &roots).expect("an image holds the libraries of Scheme")
     });
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo says where the output goes"));
     std::fs::write(out.join("scheme.img"), bytes).expect("the image of the libraries");

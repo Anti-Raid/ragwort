@@ -13,8 +13,8 @@
 //! that [`FastPaths::load_bases`] loads in globals, and checks [`FastPaths::stamp_matches`] before its first read.
 //! `gc_init` and `gc_reset` move the heap, so the module loads the globals again after either.
 
-use ragwort_vm_core::kind::{Kind, Kinds};
-use ragwort_vm_core::layout::{
+use ragwort_common_core::kind::{Kind, Kinds};
+use ragwort_common_core::layout::{
     CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG, CURSOR_TAG, Class, Descriptor, FALSE, FALSE_IDS, FIXNUM_MASK, FLONUM_MASK,
     INDEX_SHIFT, INLINE_STRING_TAG, Key, OBJECT_TAG, ObjectEntry, ObjectLayout, TAG_MASK, TYPE_MASK, TYPE_SHIFT,
     kind_names,
@@ -579,7 +579,7 @@ impl FastPaths<'_> {
     }
 
     /// `gc_intrinsic`: pushes the result of intrinsic number `op` on the values in locals `args`, or the error sentinel. The
-    /// numbers come from the runtime's [`IntrinsicIndex`](ragwort_wasm_intrinsics::IntrinsicIndex).
+    /// numbers come from the runtime's [`IntrinsicIndex`](ragwort_common_intrinsics::IntrinsicIndex).
     ///
     /// Each argument goes onto the shadow stack, which keeps it through a collection in the call, and the call pops them.
     /// If a push fails, the ones before it are popped and the result is the sentinel, with the push's error.
@@ -632,7 +632,7 @@ impl FastPaths<'_> {
         code.local_get(value).i64_const(!FALSE_IDS as i64).i64_and().i64_const(FALSE as i64).i64_eq();
     }
 
-    /// Pushes 1 if the kind of `value` ([`ragwort_vm_core::kind::Kind::of`]) is in `kinds`, else 0. Reads no memory.
+    /// Pushes 1 if the kind of `value` ([`ragwort_common_core::kind::Kind::of_in`]) is in `kinds`, else 0. Reads no memory.
     ///
     /// The tests come from the descriptor's kind map: whole classes of immediates, then runs of type numbers and of
     /// constant ids, each run one range check. When the other kinds need fewer tests, it tests those and negates the

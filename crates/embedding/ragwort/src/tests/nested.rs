@@ -4,14 +4,18 @@ use std::cell::Cell;
 
 use super::*;
 
-/// Operations that run code in the runtime in [`RUNTIME`], from inside a run. See [`nest`].
-#[derive(crate::vm::Group)]
-#[group(crate = crate::vm, name = "nest", number = 259, replies = nest)]
+/// Host calls that run code in the runtime in [`RUNTIME`], from inside a run. See [`deeper`].
+#[derive(crate::host::HostLibrary)]
+#[host_library(crate = crate::host)]
 enum Nest {
-    #[reply("deeper", 1)] Deeper,
-    #[reply("run-text", 1)] Text,
-    #[reply("wind", 2)] Wind,
-    #[reply("tick", 0)] Tick,
+    #[host(Deeper)]
+    Deeper,
+    #[host(RunText)]
+    Text,
+    #[host(Wind)]
+    Wind,
+    #[host(Tick)]
+    Tick,
 }
 
 thread_local! {
@@ -40,35 +44,44 @@ const TEXTS: [&str; 6] = [
     "(require scheme) (+ 20 22)",
 ];
 
-/// `(deeper count)` returns 0 for a count of 0. Otherwise it runs a module that adds 1 to `(deeper (- count 1))`.
-/// `(run-text index)` runs the module [`TEXTS`]`[index]`. Both return the module's value, or one of the constants above.
-/// `(tick)` counts a call.
-///
+/// `(deeper count)` returns 0 for a count of 0. Otherwise it runs a module that adds 1 to `(deeper (- count 1))`. It returns
+/// the module's value, or one of the constants above.
+#[crate::host::host_call(name = "deeper", crate = crate::host)]
+fn deeper(count: i64) -> i64 {
+    if count == 0 {
+        0
+    } else {
+        ran(format!("(require scheme) (+ 1 (rg/intr deeper {}))", count - 1))
+    }
+}
+
+/// `(run-text index)` runs the module [`TEXTS`]`[index]`. It returns the module's value, or one of the constants above.
+#[crate::host::host_call(name = "run-text", crate = crate::host)]
+fn run_text(index: usize) -> i64 {
+    match TEXTS.get(index) {
+        Some(text) => ran((*text).to_owned()),
+        None => FAILED,
+    }
+}
+
 /// `(wind count ticks)` runs a module that ticks until its fuel is used up, with an exit that ticks `ticks` times. Before it
 /// ticks, it calls `(wind (- count 1) ticks)`. For a count of 0, it runs the first text.
-fn nest<'s, 'gc>(operation: Nest, _: &mut crate::vm::HostContext<'s, 'gc>, args: crate::vm::HostArgs<'s, 'gc>) -> Result<crate::vm::Reply<'gc>, Fault> {
-    let argument = args.get(0).and_then(crate::gc::Value::as_fixnum).unwrap_or(0);
-    let answer = match operation {
-        Nest::Tick => {
-            TICKS.set(TICKS.get() + 1);
-            TICKS.get()
-        }
-        Nest::Deeper if argument == 0 => 0,
-        Nest::Deeper => ran(format!("(require scheme) (+ 1 (rg/intr deeper {}))", argument - 1)),
-        Nest::Wind if argument == 0 => ran(TEXTS[0].to_owned()),
-        Nest::Wind => {
-            let ticks = args.get(1).and_then(crate::gc::Value::as_fixnum).unwrap_or(0);
-            ran(format!(
-                "(require scheme) (dynamic-wind (lambda () #f) (lambda () (rg/intr wind {} {ticks}) (let spin () (rg/intr tick) (spin))) (lambda () (let loop ([i 0]) (if (< i {ticks}) (begin (rg/intr tick) (loop (+ i 1))) #f))))",
-                argument - 1
-            ))
-        }
-        Nest::Text => match TEXTS.get(argument as usize) {
-            Some(text) => ran((*text).to_owned()),
-            None => FAILED,
-        },
-    };
-    Ok(crate::vm::Reply::Value(crate::gc::Value::fixnum(answer).ok_or(Fault::OutOfRange)?))
+#[crate::host::host_call(name = "wind", crate = crate::host)]
+fn wind(count: i64, ticks: i64) -> i64 {
+    if count == 0 {
+        return ran(TEXTS[0].to_owned());
+    }
+    ran(format!(
+        "(require scheme) (dynamic-wind (lambda () #f) (lambda () (rg/intr wind {} {ticks}) (let spin () (rg/intr tick) (spin))) (lambda () (let loop ([i 0]) (if (< i {ticks}) (begin (rg/intr tick) (loop (+ i 1))) #f))))",
+        count - 1
+    ))
+}
+
+/// `(tick)` counts a call and returns the count.
+#[crate::host::host_call(name = "tick", crate = crate::host)]
+fn tick() -> i64 {
+    TICKS.set(TICKS.get() + 1);
+    TICKS.get()
 }
 
 /// Runs a module of `text` in the runtime in [`RUNTIME`]. Returns its value, or the constant for its error.
@@ -86,14 +99,12 @@ fn ran(text: String) -> i64 {
 
 /// A module of `text` that can name the operations of [`Nest`].
 fn nesting(text: impl Into<String>) -> ModuleBuilder {
-    ModuleBuilder::new("main").file("main.rg", text.into()).intrinsics(&[Nest::TABLE])
+    ModuleBuilder::new("main").file("main.rg", text.into())
 }
 
-/// A runtime with the `nest` group, set as the one its operations reach. The tick count starts at 0.
+/// A runtime with the `nest` host library, set as the one its operations reach. The tick count starts at 0.
 fn nestable(limits: Limits) -> Ragwort {
-    let groups = crate::Groups::of::<crate::vm::Standard<crate::vm::intrinsics!(Nest)>>();
-    let bundle = Ragwort::build_bundle_with(&[&SCHEME], 64 << 20, groups).expect("the bundle builds");
-    let ragwort = Ragwort::with_groups(bundle, groups, limits).expect("a runtime starts");
+    let ragwort = Ragwort::with_hosts(BUNDLE.with(Rc::clone), crate::hosts!(Nest), limits).expect("a runtime starts");
     RUNTIME.with(|runtime| *runtime.borrow_mut() = Some(ragwort.clone()));
     TICKS.set(0);
     ragwort

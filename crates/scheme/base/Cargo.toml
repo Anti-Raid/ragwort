@@ -4,23 +4,23 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-types = { path = "../../types", default-features = false }
+ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-reader-scheme = { path = "../reader", default-features = false }
-ragwort-vm = { path = "../../vm", default-features = false }
-ragwort-compiler = { path = "../../compiler", default-features = false }
-ragwort-front = { path = "../../front", default-features = false }
-ragwort-expander = { path = "../../expander", default-features = false }
+ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
+ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false }
+ragwort-common-front = { path = "../../common/front", default-features = false }
+ragwort-common-expander = { path = "../../common/expander", default-features = false }
 
 [dev-dependencies]
 # The tests check the bytecode of every compile.
-ragwort-compiler = { path = "../../compiler", default-features = false, features = ["verify"] }
+ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false, features = ["verify"] }
 ragwort-printer-scheme = { path = "../printer", default-features = false }
 
 [features]
 default = ["mmap", "arena"]
-mmap = ["ragwort-types/mmap", "ragwort-reader-scheme/mmap", "ragwort-vm/mmap", "ragwort-compiler/mmap", "ragwort-front/mmap", "ragwort-expander/mmap"]
-# Keeps each compile's trees in an arena; see ragwort-compiler.
-arena = ["ragwort-compiler/arena", "ragwort-front/arena", "ragwort-expander/arena"]
+mmap = ["ragwort-common-types/mmap", "ragwort-reader-scheme/mmap", "ragwort-bytecode-vm/mmap", "ragwort-bytecode-compiler/mmap", "ragwort-common-front/mmap", "ragwort-common-expander/mmap"]
+# Keeps each compile's trees in an arena; see ragwort-bytecode-compiler.
+arena = ["ragwort-bytecode-compiler/arena", "ragwort-common-front/arena", "ragwort-common-expander/arena"]
 
 [lints]
 workspace = true
