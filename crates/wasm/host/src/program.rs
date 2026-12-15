@@ -274,17 +274,26 @@ fn library_vector(calls: &mut Calls<'_>, state: &mut HostState, image: &LibraryI
 /// Makes `constant` in the runtime, reading its parts from the program vector `program`.
 fn make_constant(calls: &mut Calls<'_>, program: u64, constant: &Constant) -> Result<u64, Fault> {
     match constant {
-        Constant::String(text) | Constant::Symbol(text) => {
+        Constant::String(text) | Constant::Symbol(text) | Constant::Keyword(text) => {
             let len = u32::try_from(text.len()).map_err(|_| Fault::OutOfMemory)?;
             let address = calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32;
             let target = calls.memory_mut()?.get_mut(address as usize..address as usize + text.len()).ok_or(Fault::Malformed)?;
             target.copy_from_slice(text.as_bytes());
-            let export = if let Constant::String(_) = constant {
-                Export::StringFromScratch
-            } else {
-                Export::InternFromScratch
+            let export = match constant {
+                Constant::String(_) => Export::StringFromScratch,
+                Constant::Symbol(_) => Export::InternFromScratch,
+                Constant::Keyword(_) => Export::KeywordFromScratch,
+                _ => unreachable!(),
             };
             calls.value(export, &[u64::from(len)])
+        }
+        Constant::Clauses(entries) => {
+            let len = u64::try_from(entries.len()).map_err(|_| Fault::OutOfMemory)?;
+            let clauses = calls.value(Export::MakeClauses, &[len])?;
+            for (index, &(rel, arity)) in (0u64..).zip(entries) {
+                calls.status(Export::ClausesSet, &[clauses, index, u64::from(rel), u64::from(arity)])?;
+            }
+            Ok(clauses)
         }
         Constant::Flonum(double) => calls.value(Export::Flonum, &[double.to_bits()]),
         Constant::Pair(head, tail) => {

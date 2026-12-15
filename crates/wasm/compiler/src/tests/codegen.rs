@@ -320,15 +320,30 @@ impl Loaded {
 
     fn make(&mut self, program: i64, constant: &Constant) -> i64 {
         match constant {
-            Constant::String(text) | Constant::Symbol(text) => {
+            Constant::String(text) | Constant::Symbol(text) | Constant::Keyword(text) => {
                 let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(text.len() as i32)]) as usize;
                 self.memory.write(&mut self.store, address, text.as_bytes()).expect("the scratch buffer");
-                let name = if let Constant::String(_) = constant {
-                    "gc_string_from_scratch"
-                } else {
-                    "gc_intern_from_scratch"
+                let name = match constant {
+                    Constant::String(_) => "gc_string_from_scratch",
+                    Constant::Symbol(_) => "gc_intern_from_scratch",
+                    Constant::Keyword(_) => "gc_keyword_from_scratch",
+                    _ => unreachable!(),
                 };
                 self.call(Which::Runtime, name, &[Val::I32(text.len() as i32)])
+            }
+            Constant::Clauses(entries) => {
+                let clauses = self.call(Which::Runtime, "gc_make_clauses", &[Val::I32(entries.len() as i32)]);
+                for (index, &(rel, arity)) in (0..).zip(entries) {
+                    assert_eq!(
+                        self.call(
+                            Which::Runtime,
+                            "gc_clauses_set",
+                            &[Val::I64(clauses), Val::I32(index), Val::I32(rel as i32), Val::I32(arity as i32)],
+                        ),
+                        0
+                    );
+                }
+                clauses
             }
             Constant::Flonum(double) => self.call(Which::Runtime, "gc_flonum", &[Val::F64(double.to_bits())]),
             Constant::Pair(head, tail) => {
@@ -976,13 +991,9 @@ fn module_variables_are_read_written_and_checked() {
 #[test]
 fn calls_and_other_constructs_are_refused_by_name() {
     assert_eq!(
-        refused(|_| Core::Intrinsic(Prim::Request(ragwort_common_core::Request::Close), vec![q(1)], None)),
+        refused(|_| Core::Intrinsic(Prim::Request(ragwort_common_core::Request::DebugInfo), vec![q(1), q(2)], None)),
         CompileError::NotYet("a request"),
     );
-    let optional = refused(|_| {
-        Core::Lambda(Lambda { id: lambda_id(), params: vec![Var(1), Var(2)], optional: 1, rest: None, body: Box::new(var(1)), name: None, at: None })
-    });
-    assert_eq!(optional, CompileError::NotYet("optional parameters"));
 }
 
 #[test]
@@ -1566,10 +1577,10 @@ fn a_builder_writes_each_form_with_its_own_items() {
         builder.add(mc, &program, "init").expect("the form compiles");
         let mut failing = Builder::new();
         failing.add(mc, &program, "init").expect("the form compiles");
-        let refused = Core::Lambda(Lambda { id: lambda_id(), params: vec![Var(1), Var(2)], optional: 1, rest: None, body: Box::new(var(1)), name: None, at: None });
+        let refused = Core::Intrinsic(Prim::Request(ragwort_common_core::Request::DebugInfo), vec![q(1), q(2)], None);
         let mut program = pipeline.core_to_l5(mc, &trees, &refused, &mut ir::Origins::default()).expect("L5");
         pipeline.optimize_l5(mc, &mut program);
-        assert_eq!(failing.add(mc, &program, "init1").err(), Some(CompileError::NotYet("optional parameters")));
+        assert_eq!(failing.add(mc, &program, "init1").err(), Some(CompileError::NotYet("a request")));
         assert_eq!(failing.len(), 1);
         assert_eq!(failing.finish(), builder.finish(), "the failed form left nothing behind");
     });

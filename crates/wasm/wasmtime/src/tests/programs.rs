@@ -214,7 +214,7 @@ fn what_the_code_generator_cannot_compile_yet_is_refused_by_name() {
     assert_eq!(seen, Seen::Fixnum(3));
     let (seen, _) = agree("(rg/guard e (rg/req raise 42) e)");
     assert_eq!(seen, Seen::Fixnum(42));
-    let refused = compile_wasm("(rg/req co/close 1)").map(drop);
+    let refused = compile_wasm("(rg/req debug-info 1 2)").map(drop);
     assert_eq!(refused, Err(Error::Compile(CompileError::NotYet("a request"))));
 }
 
@@ -534,4 +534,192 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
          (rg/intr + a (rg/intr + b (rg/intr + c d)))",
     );
     assert_eq!(seen, Seen::Fixnum(13));
+}
+
+#[test]
+fn optional_parameters_and_case_lambda_agree_with_the_vm() {
+    // Optional parameters with dependent defaults, rest args, `apply`, and arity checks.
+    let (seen, _) = agree(
+        "(define f (lambda (a (b (rg/intr + a 10)) (c (rg/intr + b 100))) (rg/intr + a (rg/intr + b c))))
+         (define g (lambda (a (b 5) . r) (rg/intr + a (rg/intr + b (rg/intr length r)))))
+         (define err0 (rg/guard e (f) (if (rg/intr eq? (rg/intr error-object-kind e) 'arity) 1 0)))
+         (define err4 (rg/guard e (f 1 2 3 4) (if (rg/intr eq? (rg/intr error-object-kind e) 'arity) 1 0)))
+         (rg/intr +
+           (rg/intr + (f 1) (f 1 2))
+           (rg/intr + (f 1 2 3)
+             (rg/intr + (rg/req apply f '(1 2))
+               (rg/intr + (g 10) (rg/intr + (g 10 20 1 2 3) (rg/intr + err0 err4))))))",
+    );
+    // f(1)=1+11+111=123, f(1,2)=1+2+102=105, f(1,2,3)=6, apply f '(1 2)=105, g(10)=15, g(10,20,1,2,3)=33, err0=1, err4=1
+    assert_eq!(seen, Seen::Fixnum(123 + 105 + 6 + 105 + 15 + 33 + 1 + 1));
+
+    // Optional parameters past `PARAMS_MAX` (7 positional parameters with 2 trailing optionals + rest).
+    let (seen, _) = agree(
+        "(define wide (lambda (a b c d e (f 10) (g 20) . r)
+                        (rg/intr + a (rg/intr + b (rg/intr + c (rg/intr + d (rg/intr + e (rg/intr + f (rg/intr + g (rg/intr length r))))))))))
+         (rg/intr + (wide 1 2 3 4 5)
+           (rg/intr + (wide 1 2 3 4 5 6)
+             (wide 1 2 3 4 5 6 7 8 9)))",
+    );
+    // (1+2+3+4+5+10+20+0)=45, (1+2+3+4+5+6+20+0)=41, (1+2+3+4+5+6+7+2)=30 => 116
+    assert_eq!(seen, Seen::Fixnum(116));
+
+    // `case-lambda` with shared captured upvalues, rest clause, `apply`, and empty `(case-lambda)`.
+    let (seen, _) = agree(
+        "(define (make-adder base)
+           (case-lambda
+             (() base)
+             ((x) (rg/intr + base x))
+             ((x y) (rg/intr + base (rg/intr + x y)))
+             ((x y . r) (rg/intr + base (rg/intr + x (rg/intr + y (rg/intr length r)))))))
+         (define add10 (make-adder 10))
+         (define empty (case-lambda))
+         (define e1 (rg/guard e (empty) (if (rg/intr eq? (rg/intr error-object-kind e) 'arity) 1 0)))
+         (define e2 (rg/guard e (empty 1) (if (rg/intr eq? (rg/intr error-object-kind e) 'arity) 1 0)))
+         (rg/intr +
+           (rg/intr + (add10) (add10 5))
+           (rg/intr + (add10 5 6)
+             (rg/intr + (add10 5 6 1 2 3)
+               (rg/intr + (rg/req apply add10 '(5 6))
+                 (rg/intr + e1 e2)))))",
+    );
+    // 10 + 15 + 21 + 24 + 21 + 1 + 1 = 93
+    assert_eq!(seen, Seen::Fixnum(93));
+}
+
+#[test]
+fn keyword_procedures_and_keyword_apply_agree_with_the_vm() {
+    // Optional keywords, positional-only `plain` fast path, required keywords, `keyword-apply` (direct & spread), and faults.
+    let (seen, _) = agree(
+        "(define f (lambda (x #:a (a 10) #:b (b 20)) (rg/intr + x (rg/intr + a b))))
+         (define req (lambda (x #:k k) (rg/intr + x k)))
+         (define kw-apply (lambda (p kws vals . rest) (rg/req/apply keyword-apply p kws vals rest)))
+         (define r1 (f 1))
+         (define r2 (f 1 #:b 200 #:a 100))
+         (define r3 (req 5 #:k 7))
+         (define r4 (rg/req keyword-apply f '(#:a) '(50) 2 '()))
+         (define r5 (kw-apply f '(#:b) '(60) 3 '()))
+         (define r6 (rg/req keyword-apply (lambda (a b) (rg/intr + a b)) '() '() 4 '(5)))
+         (define e_missing (rg/guard e (req 5) (if (rg/intr eq? (rg/intr error-object-kind e) 'keyword) 1 0)))
+         (define e_unknown (rg/guard e (f 1 #:z 9) (if (rg/intr eq? (rg/intr error-object-kind e) 'keyword) 1 0)))
+         (define e_arity (rg/guard e (f 1 2) (if (rg/intr eq? (rg/intr error-object-kind e) 'arity) 1 0)))
+         (define e_nonkw (rg/guard e (rg/req keyword-apply (lambda (a) a) '(#:a) '(1) '(2)) (if (rg/intr eq? (rg/intr error-object-kind e) 'keyword) 1 0)))
+         (define e_unsorted (rg/guard e (rg/req keyword-apply f '(#:b #:a) '(1 2) '(3)) (if (rg/intr eq? (rg/intr error-object-kind e) 'keyword) 1 0)))
+         (rg/intr + r1 (rg/intr + r2 (rg/intr + r3 (rg/intr + r4 (rg/intr + r5 (rg/intr + r6
+           (rg/intr + e_missing (rg/intr + e_unknown (rg/intr + e_arity (rg/intr + e_nonkw e_unsorted))))))))))",
+    );
+    // r1=31, r2=301, r3=12, r4=72, r5=73, r6=9, errors=5 => 503
+    assert_eq!(seen, Seen::Fixnum(503));
+}
+
+#[test]
+fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
+    // `co/resume-error`: caught inside coroutine, uncaught failing coroutine + running winders, and unstarted coroutine.
+    let (seen, _) = agree(
+        "(define (dw before thunk after)
+           (let ((outside (rg/intr winders))
+                 (w (rg/intr make-winder before after)))
+             (before)
+             (rg/intr set-winders! (rg/intr cons w outside))
+             (let ((res (thunk)))
+               (rg/intr set-winders! outside)
+               (after)
+               res)))
+         (define co1 (rg/intr make-coroutine
+                       (lambda ()
+                         (rg/guard e (rg/req co/yield 10) (rg/intr + e 100)))))
+         (define a (rg/req co/resume co1))
+         (define b (rg/req co/resume-error co1 7))
+         (define st1 (rg/intr coroutine-state co1))
+
+         (define log 0)
+         (define co2 (rg/intr make-coroutine
+                       (lambda ()
+                         (dw (lambda () (set! log (rg/intr + log 1)))
+                             (lambda () (rg/req co/yield 20))
+                             (lambda () (set! log (rg/intr + log 10)))))))
+         (define c (rg/req co/resume co2))
+         (define d (rg/guard e (rg/req co/resume-error co2 9) e))
+         (define st2 (rg/intr coroutine-state co2))
+
+         (define co3 (rg/intr make-coroutine (lambda () (set! log (rg/intr + log 1000)))))
+         (define e3 (rg/guard e (rg/req co/resume-error co3 5) e))
+         (define st3 (rg/intr coroutine-state co3))
+
+         (rg/intr + a (rg/intr + b (rg/intr + (rg/intr * st1 1000)
+           (rg/intr + c (rg/intr + d (rg/intr + (rg/intr * st2 10000)
+             (rg/intr + e3 (rg/intr + (rg/intr * st3 100000) log))))))))",
+    );
+    // a=10, b=107, st1=2 (dead), c=20, d=9, st2=3 (error), e3=5, st3=3 (error), log=11
+    assert_eq!(seen, Seen::Fixnum(10 + 107 + 2000 + 20 + 9 + 30000 + 5 + 300000 + 11));
+
+    // `co/close` and `co/reset`: nested winders innermost-first, `co/yield` refused during close,
+    // `after` raising uncaught still resets on `co/reset`, and invalid thunk leaves coroutine untouched.
+    let (seen, _) = agree(
+        "(define (dw before thunk after)
+           (let ((outside (rg/intr winders))
+                 (w (rg/intr make-winder before after)))
+             (before)
+             (rg/intr set-winders! (rg/intr cons w outside))
+             (let ((res (thunk)))
+               (rg/intr set-winders! outside)
+               (after)
+               res)))
+         (define trace 0)
+         (define (push-digit d) (set! trace (rg/intr + (rg/intr * trace 10) d)))
+         (define co
+           (rg/intr make-coroutine
+             (lambda ()
+               (dw (lambda () (push-digit 1))
+                   (lambda ()
+                     (dw (lambda () (push-digit 2))
+                         (lambda () (rg/req co/yield 99))
+                         (lambda ()
+                           (if (rg/intr = (rg/intr coroutine-state co) 4) (push-digit 3) 0)
+                           (rg/guard e (rg/req co/yield 0)
+                             (if (rg/intr eq? (rg/intr error-object-kind e) 'not-pending) (push-digit 4) 0)))))
+                   (lambda () (push-digit 5))))))
+         (define y (rg/req co/resume co))
+         (define closed (rg/req co/close co))
+         (define st_dead (rg/intr coroutine-state co))
+         (define e_resume (rg/guard e (rg/req co/resume co) (if (rg/intr eq? (rg/intr error-object-kind e) 'not-pending) 1 0)))
+
+         ;; Reset a dead coroutine and run it, then test failing `after` during `co/reset`.
+         (define same (if (rg/intr eq? (rg/req co/reset co (lambda (x) (rg/intr + x 1))) co) 1 0))
+         (define r_val (rg/req co/resume co 41))
+         (define bad_reset (rg/guard e (rg/req co/reset co 5) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 1 0)))
+
+         (define co_fail
+           (rg/intr make-coroutine
+             (lambda ()
+               (dw (lambda () 0)
+                   (lambda () (rg/req co/yield 1))
+                   (lambda () (rg/req raise 77))))))
+         (rg/req co/resume co_fail)
+         (define caught_reset (rg/guard e (rg/req co/reset co_fail (lambda () 88)) e))
+         (define after_reset (rg/req co/resume co_fail))
+
+         ;; Loop 100 resets to exercise segment reuse without leaks.
+         (define loop_sum
+           (let ((c (rg/intr make-coroutine (lambda () 0))))
+             (rg/loop go ((i 0) (acc 0))
+               (if (rg/intr = i 100)
+                 (rg/break go acc)
+                 (begin
+                   (rg/req co/reset c (lambda () i))
+                   (rg/continue go (rg/intr + i 1) (rg/intr + acc (rg/req co/resume c))))))))
+
+         (rg/intr + trace
+           (rg/intr + (rg/intr * y 1000000)
+             (rg/intr + (rg/intr * st_dead 100)
+               (rg/intr + e_resume
+                 (rg/intr + same
+                   (rg/intr + r_val
+                     (rg/intr + bad_reset
+                       (rg/intr + caught_reset
+                         (rg/intr + after_reset loop_sum)))))))))",
+    );
+    // trace = 12345, y = 99, st_dead = 2, e_resume = 1, same = 1, r_val = 42, bad_reset = 1,
+    // caught_reset = 77, after_reset = 88, loop_sum = 4950
+    assert_eq!(seen, Seen::Fixnum(12345 + 99_000_000 + 200 + 1 + 1 + 42 + 1 + 77 + 88 + 4950));
 }

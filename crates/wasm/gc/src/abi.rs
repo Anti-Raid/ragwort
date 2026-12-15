@@ -157,6 +157,7 @@ exports! {
     fn gc_string_from_scratch(len: u32) -> value = crate::string_from_scratch;
     fn gc_string_to_scratch(s: value) -> i32 = crate::string_to_scratch;
     fn gc_intern_from_scratch(len: u32) -> value = crate::intern_from_scratch;
+    fn gc_keyword_from_scratch(len: u32) -> value = crate::keyword_from_scratch;
     fn gc_symbol_to_scratch(sym: value) -> i32 = crate::symbol_to_scratch;
     fn gc_write_barrier(owner: value, slot_offset: u32, value: value) -> i32 = crate::write_barrier;
     fn gc_object_tag(bits: value) -> i32 = crate::object_tag;
@@ -253,6 +254,9 @@ exports! {
     fn gc_box_get(b: value) -> value = crate::control::box_get;
     fn gc_box_set(b: value, val: value) -> i32 = crate::control::box_set;
     fn gc_make_closure(func_idx: u32, arity: u32, upvalues: u32) -> value = crate::control::make_closure;
+    fn gc_make_clauses(count: u32) -> value = crate::control::make_clauses;
+    fn gc_clauses_set(clauses: value, index: u32, rel_func: u32, arity: u32) -> i32 = crate::control::clauses_set;
+    fn gc_make_case_closure(table_base: u32, clauses: value, upvalues: u32) -> value = crate::control::make_case_closure;
     fn gc_closure_func(cl: value) -> i32 = crate::control::closure_func;
     fn gc_closure_arity(cl: value) -> i64 = crate::control::closure_arity;
     fn gc_closure_len(cl: value) -> i32 = crate::control::closure_len;
@@ -288,12 +292,16 @@ exports! {
     fn gc_apply_target(procedure: value, arguments: value) -> i64 = crate::coroutines::records::apply_target;
     fn gc_apply(procedure: value, arguments: value) -> i32 = crate::coroutines::records::apply;
     fn gc_apply_spread(procedure: value, args_list: value) -> i32 = crate::coroutines::records::apply_spread;
+    fn gc_keyword_apply(callee: value, kws: value, vals: value, args_list: value) -> i32 = crate::coroutines::records::keyword_apply;
+    fn gc_keyword_apply_spread(all_args: value) -> i32 = crate::coroutines::records::keyword_apply_spread;
     fn gc_continuation_winders(k: value) -> value = crate::control::continuation_winders;
     fn gc_make_coroutine(entry: value, slots: u32) -> value = crate::coroutines::make_coroutine;
     fn gc_coroutine_state(co: value) -> i32 = crate::control::coroutine_state;
     fn gc_coroutine_entry(co: value) -> value = crate::control::coroutine_entry;
     fn gc_stack_window() -> u32 = crate::coroutines::stack_window;
     fn gc_coroutine_resume(co: value, val: value) -> i32 = crate::coroutines::resume;
+    fn gc_coroutine_resume_error(co: value, err: value) -> i32 = crate::coroutines::records::coroutine_resume_error;
+    fn gc_coroutine_close(co: value, renew: value) -> i32 = crate::coroutines::records::coroutine_close;
     fn gc_coroutine_suspend(val: value) -> i32 = crate::coroutines::suspend;
     fn gc_coroutine_finish(val: value) -> i32 = crate::coroutines::finish;
     fn gc_coroutine_current() -> value = crate::coroutines::current;

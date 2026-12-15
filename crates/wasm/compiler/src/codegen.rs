@@ -19,10 +19,11 @@ use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{OBJECT_TAG, TAG_MASK};
 use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::{self, Strings};
-use ragwort_common_types::symbol::Symbol;
+use ragwort_common_types::symbol::{Keyword, Symbol};
 use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_common_core::{Fault, Request};
 use ragwort_common_core::objects::{self, ModuleFields};
+use ragwort_wasm_layout::objects::{WasmClauses, WasmClausesFields};
 use ragwort_wasm_layout::{PARAMS_MAX, RECORD_HEADER_SLOTS, WINDOW_FRAME, WINDOW_VALUES};
 use wasm_encoder::{BlockType, ConstExpr, EntityType, Function, GlobalSection, GlobalType, ImportSection, MemArg, MemArgTarget, TypeSection, ValType};
 
@@ -61,6 +62,7 @@ const PROGRAM_ITEMS: usize = 7;
 /// A runtime export that compiled code calls, besides the fast paths' and the convention's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Extra {
+    MakeCaseClosure,
     ClosureSet,
     ClosureGet,
     RootWindow,
@@ -73,7 +75,8 @@ enum Extra {
 }
 
 impl Extra {
-    const ALL: [Extra; 9] = [
+    const ALL: [Extra; 10] = [
+        Extra::MakeCaseClosure,
         Extra::ClosureSet,
         Extra::ClosureGet,
         Extra::RootWindow,
@@ -87,6 +90,7 @@ impl Extra {
 
     fn name(self) -> &'static str {
         match self {
+            Extra::MakeCaseClosure => "gc_make_case_closure",
             Extra::ClosureSet => "gc_closure_set",
             Extra::ClosureGet => "gc_closure_get",
             Extra::RootWindow => "gc_root_window",
@@ -101,6 +105,7 @@ impl Extra {
 
     fn params(self) -> &'static [ValType] {
         match self {
+            Extra::MakeCaseClosure => &[ValType::I32, ValType::I64, ValType::I32],
             Extra::ClosureSet => &[ValType::I64, ValType::I32, ValType::I64],
             Extra::ClosureGet | Extra::MakeCoroutine => &[ValType::I64, ValType::I32],
             Extra::RootWindow | Extra::Running => &[],
@@ -112,7 +117,12 @@ impl Extra {
 
     fn results(self) -> &'static [ValType] {
         match self {
-            Extra::ClosureGet | Extra::IntrinsicApply | Extra::Running | Extra::MakeCoroutine | Extra::ErrorIrritants => &[ValType::I64],
+            Extra::MakeCaseClosure
+            | Extra::ClosureGet
+            | Extra::IntrinsicApply
+            | Extra::Running
+            | Extra::MakeCoroutine
+            | Extra::ErrorIrritants => &[ValType::I64],
             Extra::ClosureSet | Extra::RootWindow | Extra::ApplySpread | Extra::SetWinders => &[ValType::I32],
         }
     }
@@ -146,11 +156,15 @@ pub enum Constant {
     String(String),
     /// An interned symbol of this name.
     Symbol(String),
+    /// An interned keyword (`#:name`).
+    Keyword(String),
     /// A flonum that does not fit in a value word.
     Flonum(f64),
     Pair(Part, Part),
     /// An immutable vector.
     Vector(Vec<Part>),
+    /// A `case-lambda` clause table: `(rel_func_offset, encoded_arity)` entries in declaration order.
+    Clauses(Vec<(u32, u32)>),
     /// The variables of the library of this name, which the host registered with the runtime. Code reads them through the
     /// library's own vector, so it sees later stores. See `ABI.md`, section 4.18.
     Module(String),
@@ -278,6 +292,22 @@ impl<'gc> Constants<'gc> {
         self.index_of.get(&root.to_bits()).copied().ok_or(CompileError::NotYet("a constant of this kind"))
     }
 
+    /// Adds a `case-lambda` clause table constant and returns its position in [`Compiled::constants`].
+    fn add_clauses(&mut self, mc: &Mutation<'gc>, entries: &[(u32, u32)]) -> Result<u32, CompileError> {
+        mc.spend_work(CONSTANT_WORK + (entries.len() as u64).saturating_mul(ITEM_WORK))?;
+        let clauses = WasmClauses::new(mc, entries.len(), 0).map_err(|_| CompileError::OutOfMemory)?;
+        let items = clauses.items(mc);
+        for (i, &(rel, arity)) in entries.iter().enumerate() {
+            items.set(mc, i, u64::from(rel) | (u64::from(arity) << 32));
+        }
+        let value = Value::object(mc, clauses);
+        let position = u32::try_from(self.list.len()).map_err(|_| CompileError::TooManyConstants)?;
+        self.list.push(Constant::Clauses(entries.to_vec()));
+        self.values.push(value);
+        self.index_of.insert(value.to_bits(), position);
+        Ok(position)
+    }
+
     fn part(&self, value: Value<'_>) -> Part {
         let bits = value.to_bits();
         if is_object(bits) {
@@ -318,6 +348,21 @@ impl<'gc> Constants<'gc> {
             let name = string::to_string(&strings, symbol.name(mc));
             mc.spend_work(name.len() as u64)?;
             return Ok(Constant::Symbol(name));
+        }
+        if let Some(keyword) = Keyword::of(value) {
+            let name = string::to_string(&strings, keyword.symbol(mc).name(mc));
+            mc.spend_work(name.len() as u64)?;
+            return Ok(Constant::Keyword(name));
+        }
+        if let Some(clauses) = value.downcast::<WasmClauses>(mc) {
+            let items = clauses.items(mc);
+            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
+            let mut entries = Vec::with_capacity(items.len());
+            for i in 0..items.len() {
+                let packed = items.get(i);
+                entries.push((packed as u32, (packed >> 32) as u32));
+            }
+            return Ok(Constant::Clauses(entries));
         }
         if let Some(module) = value.downcast::<objects::Module>(mc) {
             let name = module_name(mc, module)?;
@@ -365,8 +410,10 @@ struct Plan {
     receive_resume: Option<u32>,
     /// Table slot of the form's shared tail-`collect` continuation shim, if the form uses tail `Request::Collect`.
     collect_tail_resume: Option<u32>,
-    /// For each L5 function, the closure arity word: its parameter count, with `ARITY_REST` for a rest list.
+    /// For each L5 function, the closure arity word: `required | (optional << ARITY_OPTIONAL_SHIFT) | (rest ? ARITY_REST : 0)`.
     arities: Vec<u32>,
+    /// For each L5 function that is a `case-lambda` (multi-clause or `takes_none`), the index of its `WasmClauses` constant.
+    clauses: Vec<Option<u32>>,
     /// The type index of a region function by its parameter count.
     region_types: HashMap<usize, u32>,
     /// The global that holds `gc_root_window()`.
@@ -545,12 +592,6 @@ pub(super) fn is_listed(function: &l5::Function<'_, '_>) -> bool {
 
 /// Fails with [`CompileError::NotYet`] if `function` uses what this round cannot compile.
 fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
-    if function.optional > 0 {
-        return Err(CompileError::NotYet("optional parameters"));
-    }
-    if !function.more.is_empty() || function.takes_none {
-        return Err(CompileError::NotYet("case-lambda"));
-    }
     for block in function.blocks.iter() {
         for inst in block.insts.iter() {
             match inst {
@@ -614,7 +655,7 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
                 Ok(())
             }
         }
-        Prim::Request(Request::Apply | Request::Resume | Request::Yield) => Ok(()),
+        Prim::Request(Request::Apply | Request::KeywordApply | Request::Resume | Request::Yield) => Ok(()),
         Prim::Request(
             Request::Raise
             | Request::WithMark
@@ -622,7 +663,10 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
             | Request::CallEc
             | Request::CallOneShot
             | Request::Receive
-            | Request::Collect,
+            | Request::Collect
+            | Request::ResumeError
+            | Request::Close
+            | Request::Reset,
         ) => {
             if spread {
                 Err(CompileError::NotYet("a spread request"))

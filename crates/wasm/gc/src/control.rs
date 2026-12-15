@@ -14,9 +14,10 @@ use ragwort_common_core::structs::Structs;
 use ragwort_common_core::Fault;
 
 use crate::{
-    ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, OK, WasmClosure, WasmClosureFields,
-    WasmContinuation, WasmContinuationFields, WasmCoroutine, WasmCoroutineFields, WasmWinder,
-    SMALL, WasmWinderFields, clear_error, code, room, with_mutation_i32, with_mutation_u64,
+    ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, OK, WasmCaseClosure, WasmCaseClosureFields,
+    WasmClauses, WasmClausesFields, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields,
+    WasmCoroutine, WasmCoroutineFields, WasmWinder, SMALL, WasmWinderFields, clear_error, code, room,
+    with_mutation_i32, with_mutation_u64,
 };
 
 pub(crate) fn type_tag_of<T: Object>() -> i32 {
@@ -129,19 +130,66 @@ pub fn closure_arity(cl: u64) -> i64 {
     })
 }
 
-/// Returns the number of upvalue slots on a closure, or a negative error code.
-pub fn closure_len(cl: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let cl = Value::from_bits(cl).downcast::<WasmClosure>(mc).ok_or(ERR_TYPE)?;
-        i32::try_from(cl.len(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
+/// Allocates a `WasmClauses` table with `count` clause slots initialized to 0.
+pub fn make_clauses(count: u32) -> u64 {
+    with_mutation_u64(|mc| {
+        room(mc, count as usize * 8 + SMALL)?;
+        let clauses = WasmClauses::new(mc, count as usize, 0).map_err(|_| ERR_OUT_OF_MEMORY)?;
+        Ok(Value::object(mc, clauses))
     })
 }
 
-/// Reads upvalue `index` from a closure.
+/// Writes clause `index` of `clauses` as `(rel_func, arity)`.
+pub fn clauses_set(clauses: u64, index: u32, rel_func: u32, arity: u32) -> i32 {
+    with_mutation_i32(|mc| {
+        let clauses = Value::from_bits(clauses).downcast::<WasmClauses>(mc).ok_or(ERR_TYPE)?;
+        let items = clauses.items(mc);
+        if index as usize >= items.len() {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        items.set(mc, index as usize, u64::from(rel_func) | (u64::from(arity) << 32));
+        Ok(OK)
+    })
+}
+
+/// Allocates a `WasmCaseClosure` referencing `clauses` (a [`WasmClauses`] table) relative to `table_base`,
+/// with `upvalues` GC-traced slots initialized to `NULL`.
+pub fn make_case_closure(table_base: u32, clauses: u64, upvalues: u32) -> u64 {
+    with_mutation_u64(|mc| {
+        room(mc, upvalues as usize * 8 + SMALL)?;
+        let clauses = Value::from_bits(clauses).downcast::<WasmClauses>(mc).ok_or(ERR_TYPE)?;
+        let cl = WasmCaseClosure::new(mc, table_base, Some(clauses), upvalues as usize, Value::NULL)
+            .map_err(|_| ERR_OUT_OF_MEMORY)?;
+        Ok(Value::object(mc, cl))
+    })
+}
+
+/// Returns the number of upvalue slots on a closure (single-clause or `case-lambda`), or a negative error code.
+pub fn closure_len(cl: u64) -> i32 {
+    with_mutation_i32(|mc| {
+        let val = Value::from_bits(cl);
+        let len = if let Some(cl) = val.downcast::<WasmClosure>(mc) {
+            cl.len(mc)
+        } else if let Some(cl) = val.downcast::<WasmCaseClosure>(mc) {
+            cl.len(mc)
+        } else {
+            return Err(ERR_TYPE);
+        };
+        i32::try_from(len).map_err(|_| ERR_OUT_OF_BOUNDS)
+    })
+}
+
+/// Reads upvalue `index` from a closure (single-clause or `case-lambda`).
 pub fn closure_get(cl: u64, index: u32) -> u64 {
     with_mutation_u64(|mc| {
-        let cl = Value::from_bits(cl).downcast::<WasmClosure>(mc).ok_or(ERR_TYPE)?;
-        let items = cl.items(mc);
+        let val = Value::from_bits(cl);
+        let items = if let Some(cl) = val.downcast::<WasmClosure>(mc) {
+            cl.items(mc)
+        } else if let Some(cl) = val.downcast::<WasmCaseClosure>(mc) {
+            cl.items(mc)
+        } else {
+            return Err(ERR_TYPE);
+        };
         if index as usize >= items.len() {
             return Err(ERR_OUT_OF_BOUNDS);
         }
@@ -149,11 +197,17 @@ pub fn closure_get(cl: u64, index: u32) -> u64 {
     })
 }
 
-/// Writes `val` to upvalue `index` of a closure.
+/// Writes `val` to upvalue `index` of a closure (single-clause or `case-lambda`).
 pub fn closure_set(cl: u64, index: u32, val: u64) -> i32 {
     with_mutation_i32(|mc| {
-        let cl = Value::from_bits(cl).downcast::<WasmClosure>(mc).ok_or(ERR_TYPE)?;
-        let items = cl.items(mc);
+        let closure = Value::from_bits(cl);
+        let items = if let Some(cl) = closure.downcast::<WasmClosure>(mc) {
+            cl.items(mc)
+        } else if let Some(cl) = closure.downcast::<WasmCaseClosure>(mc) {
+            cl.items(mc)
+        } else {
+            return Err(ERR_TYPE);
+        };
         if index as usize >= items.len() {
             return Err(ERR_OUT_OF_BOUNDS);
         }

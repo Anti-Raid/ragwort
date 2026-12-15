@@ -257,12 +257,19 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         if let Some(list_local) = self.tail_list {
             let positional = entry_params(self.function) - 2;
+            let null = Value::NULL.to_bits() as i64;
+            let unsupplied = Value::UNSUPPLIED.to_bits() as i64;
             code.local_get(list_local).local_set(self.wide);
             for &param in &self.function.params[positional..] {
+                code.local_get(self.wide).i64_const(null).i64_eq();
+                code.if_(BlockType::Empty);
+                code.i64_const(unsupplied).local_set(self.local(param));
+                code.else_();
                 self.convention.paths.car(&mut code, self.wide);
                 code.local_set(self.local(param));
                 self.convention.paths.cdr(&mut code, self.wide);
                 code.local_set(self.wide);
+                code.end();
             }
             if let Some(rest) = self.function.rest {
                 code.local_get(self.wide).local_set(self.local(rest));
@@ -493,6 +500,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn request_call(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], spread: bool, tail: bool) -> Result<(), CompileError> {
         match request {
             Request::Apply => self.apply_call(code, args, spread),
+            Request::KeywordApply => self.keyword_apply_call(code, args, spread),
             Request::Raise => {
                 let [value] = args else {
                     self.raise_fault(code, Fault::Arity);
@@ -563,6 +571,30 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_get(self.wide);
                 self.convention.control_call(code, Control::CoroutineSuspend);
             }
+            Request::ResumeError => {
+                let [co, err] = args else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                code.local_get(self.local(*co)).local_get(self.local(*err));
+                self.convention.control_call(code, Control::CoroutineResumeError);
+            }
+            Request::Close => {
+                let [co] = args else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                code.local_get(self.local(*co)).i64_const(Value::FALSE.to_bits() as i64);
+                self.convention.control_call(code, Control::CoroutineClose);
+            }
+            Request::Reset => {
+                let [co, thunk] = args else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                code.local_get(self.local(*co)).local_get(self.local(*thunk));
+                self.convention.control_call(code, Control::CoroutineClose);
+            }
             _ => return Err(CompileError::NotYet("a request")),
         }
         Ok(())
@@ -592,6 +624,43 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         } else {
             self.convention.control_call(code, Control::Apply);
         }
+    }
+
+    /// Emits `(keyword-apply f kws vals arg ... rest)` (or spread `(rg/req/apply keyword-apply ...)`) as a tail call.
+    fn keyword_apply_call(&self, code: &mut InstructionSink<'_>, args: &[Val], spread: bool) {
+        if spread {
+            let Some((&tail_list, leading)) = args.split_last() else {
+                self.raise_fault(code, Fault::Arity);
+                return;
+            };
+            code.local_get(self.local(tail_list)).local_set(self.wide);
+            for &arg in leading.iter().rev() {
+                code.local_get(self.local(arg)).local_get(self.wide);
+                self.convention.call_runtime(code, Control::Cons);
+                code.local_set(self.wide);
+                self.raise_on_error(code, self.wide);
+            }
+            code.local_get(self.wide);
+            self.convention.control_call(code, Control::KeywordApplySpread);
+            return;
+        }
+        if args.len() < 4 {
+            self.raise_fault(code, Fault::Arity);
+            return;
+        }
+        let (&tail_list, leading) = args[3..].split_last().expect("args.len() >= 4");
+        code.local_get(self.local(tail_list)).local_set(self.wide);
+        for &arg in leading.iter().rev() {
+            code.local_get(self.local(arg)).local_get(self.wide);
+            self.convention.call_runtime(code, Control::Cons);
+            code.local_set(self.wide);
+            self.raise_on_error(code, self.wide);
+        }
+        code.local_get(self.local(args[0]))
+            .local_get(self.local(args[1]))
+            .local_get(self.local(args[2]))
+            .local_get(self.wide);
+        self.convention.control_call(code, Control::KeywordApply);
     }
 
     /// Packs `vals` (or `leading...` + spread `tail_list`) into `self.wide` (single value or `Value::VALUES` with the
@@ -767,14 +836,26 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Inst::Closures { dsts, codes } => {
                 for (dst, made) in dsts.iter().zip(codes.iter()) {
                     let into = self.local(*dst);
-                    self.convention.paths.make_closure(
-                        code,
-                        |code| self.convention.table_index(code, self.plan.table + made.function),
-                        self.plan.arities[made.function as usize],
-                        made.captures.len() as u32,
-                    );
-                    code.local_set(into);
-                    self.raise_on_error(code, into);
+                    if let Some(clauses_const) = self.plan.clauses[made.function as usize] {
+                        code.i32_const((PROGRAM_CONSTANTS + clauses_const) as i32).local_set(self.index_local);
+                        self.convention.paths.vector_ref(code, self.program, self.index_local);
+                        code.local_set(self.wide);
+                        code.global_get(self.convention.table_base)
+                            .local_get(self.wide)
+                            .i32_const(made.captures.len() as i32)
+                            .call(Extra::MakeCaseClosure.index())
+                            .local_set(into);
+                        self.raise_on_error(code, into);
+                    } else {
+                        self.convention.paths.make_closure(
+                            code,
+                            |code| self.convention.table_index(code, self.plan.table + made.function),
+                            self.plan.arities[made.function as usize],
+                            made.captures.len() as u32,
+                        );
+                        code.local_set(into);
+                        self.raise_on_error(code, into);
+                    }
                 }
                 for (dst, made) in dsts.iter().zip(codes.iter()) {
                     for (position, captured) in (0..).zip(made.captures.iter()) {
@@ -859,13 +940,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.end();
                 self.convention.paths.object_field(code, co, WASM_COROUTINE, WASM_COROUTINE_STATE);
                 code.i32_wrap_i64().local_set(self.status);
-                // Map Wasm states (0=NEW, 1=RUNNING, 2=SUSPENDED, 3=DEAD, 4=FAILED) to Scheme fixnum indices
-                // (0=pending, 1=running, 2=dead, 3=error), shifted left 1 for fixnum tagging.
+                // Map Wasm states (0=NEW, 1=RUNNING, 2=SUSPENDED, 3=DEAD, 4=FAILED, 5=CLOSING) to Scheme fixnum indices
+                // (0=pending, 1=running, 2=dead, 3=error, 4=closing/running), shifted left 1 for fixnum tagging.
                 code.i64_const(1 << 1).i64_const(0).local_get(self.status).i32_const(1).i32_eq().select();
                 code.i64_const(2 << 1).local_set(self.wide);
                 code.local_set(into);
                 code.local_get(self.wide).local_get(into).local_get(self.status).i32_const(3).i32_eq().select().local_set(into);
                 code.i64_const(3 << 1).local_get(into).local_get(self.status).i32_const(4).i32_eq().select().local_set(into);
+                code.i64_const(4 << 1).local_get(into).local_get(self.status).i32_const(5).i32_eq().select().local_set(into);
             }
             MachineOp::ErrorObjectIrritants => {
                 code.local_get(self.local(args[0])).call(Extra::ErrorIrritants.index()).local_set(into);

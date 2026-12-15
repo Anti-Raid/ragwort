@@ -60,15 +60,19 @@ pub enum Control {
     CallTarget,
     ApplyTarget,
     Apply,
+    KeywordApply,
+    KeywordApplySpread,
     Cons,
     CoroutineResume,
+    CoroutineResumeError,
+    CoroutineClose,
     CoroutineSuspend,
     CoroutineFinish,
     WorkAddr,
 }
 
 impl Control {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 23;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -85,8 +89,12 @@ impl Control {
         Control::CallTarget,
         Control::ApplyTarget,
         Control::Apply,
+        Control::KeywordApply,
+        Control::KeywordApplySpread,
         Control::Cons,
         Control::CoroutineResume,
+        Control::CoroutineResumeError,
+        Control::CoroutineClose,
         Control::CoroutineSuspend,
         Control::CoroutineFinish,
         Control::WorkAddr,
@@ -109,8 +117,12 @@ impl Control {
             Control::CallTarget => "gc_call_target",
             Control::ApplyTarget => "gc_apply_target",
             Control::Apply => "gc_apply",
+            Control::KeywordApply => "gc_keyword_apply",
+            Control::KeywordApplySpread => "gc_keyword_apply_spread",
             Control::Cons => "gc_cons",
             Control::CoroutineResume => "gc_coroutine_resume",
+            Control::CoroutineResumeError => "gc_coroutine_resume_error",
+            Control::CoroutineClose => "gc_coroutine_close",
             Control::CoroutineSuspend => "gc_coroutine_suspend",
             Control::CoroutineFinish => "gc_coroutine_finish",
             Control::WorkAddr => "gc_work_addr",
@@ -121,14 +133,22 @@ impl Control {
         match self {
             Control::SetSupport | Control::Capture | Control::RaiseFault => &[ValType::I32],
             Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
+            Control::KeywordApply => &[ValType::I64, ValType::I64, ValType::I64, ValType::I64],
             Control::Throw
             | Control::SetMark
             | Control::MarkValue
             | Control::ApplyTarget
             | Control::Apply
             | Control::Cons
-            | Control::CoroutineResume => &[ValType::I64, ValType::I64],
-            Control::Raise | Control::Jump | Control::ValuesList | Control::CoroutineSuspend | Control::CoroutineFinish => &[ValType::I64],
+            | Control::CoroutineResume
+            | Control::CoroutineResumeError
+            | Control::CoroutineClose => &[ValType::I64, ValType::I64],
+            Control::Raise
+            | Control::Jump
+            | Control::ValuesList
+            | Control::KeywordApplySpread
+            | Control::CoroutineSuspend
+            | Control::CoroutineFinish => &[ValType::I64],
             Control::CallTarget | Control::EscapeDone => &[ValType::I64, ValType::I32],
             Control::WorkAddr => &[],
         }

@@ -39,7 +39,7 @@ use ragwort_common_core::Fault;
 use ragwort_wasm_layout::START_RECORD_SLOTS;
 
 use crate::{
-    CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL,
+    CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL,
     WasmCoroutine, WasmCoroutineFields, code, room, set_last_error, with_arena_mut, with_mutation_u64,
 };
 
@@ -602,7 +602,16 @@ impl Runtime {
         let result = arena.mutate(|mc| {
             let (moved, refused) = match switch {
                 Switch::Resume(co) => (stacks.resume(mc, Value::from_bits(co)), Fault::NotPending),
-                Switch::Suspend => (stacks.leave(mc, CORO_SUSPENDED), Fault::NoCoroutine),
+                Switch::Suspend => {
+                    let closing = Value::from_bits(stacks.current)
+                        .downcast::<WasmCoroutine>(mc)
+                        .is_some_and(|co| co.state(mc) == CORO_CLOSING);
+                    if closing {
+                        (Err(ERR_INVALID_ARG), Fault::NotPending)
+                    } else {
+                        (stacks.leave(mc, CORO_SUSPENDED), Fault::NoCoroutine)
+                    }
+                }
                 Switch::Finish => (stacks.leave(mc, CORO_DEAD), Fault::NoCoroutine),
             };
             stacks.switched(mc, moved, Value::from_bits(value), refused)
@@ -723,6 +732,10 @@ fn report(result: Result<i32, i32>) -> i32 {
 
 impl Stacks {
     fn resume<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<i32, i32> {
+        self.enter_coroutine(mc, co, CORO_RUNNING)
+    }
+
+    fn enter_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, next_state: u32) -> Result<i32, i32> {
         let made = co.downcast::<WasmCoroutine>(mc).ok_or(ERR_TYPE)?;
         let state = made.state(mc);
         if state != CORO_NEW && state != CORO_SUSPENDED {
@@ -736,7 +749,7 @@ impl Stacks {
         self.save_registers(mc, resumer);
         self.save_one_shot(mc, resumer, self.one_shot);
         made.set_resumer(mc, resumer);
-        made.set_state(mc, CORO_RUNNING);
+        made.set_state(mc, next_state);
         self.current = co.to_bits();
         self.enter(mc, co);
         self.show(mc, segment, top);

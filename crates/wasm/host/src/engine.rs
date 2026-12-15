@@ -180,11 +180,14 @@ exports! {
     IsShape = "gc_is_shape" (I64) -> I32;
     MakeShapedTable = "gc_make_shaped_table" (I64, I64) -> I64;
     InternFromScratch = "gc_intern_from_scratch" (I32) -> I64;
+    KeywordFromScratch = "gc_keyword_from_scratch" (I32) -> I64;
     SymbolToScratch = "gc_symbol_to_scratch" (I64) -> I32;
     StringLen = "gc_string_len" (I64) -> I32;
     StringByteLen = "gc_string_byte_len" (I64) -> I32;
     VectorFreeze = "gc_vector_freeze" (I64) -> I64;
     MakeClosure = "gc_make_closure" (I32, I32, I32) -> I64;
+    MakeClauses = "gc_make_clauses" (I32) -> I64;
+    ClausesSet = "gc_clauses_set" (I64, I32, I32, I32) -> I32;
     SetPause = "gc_set_pause" (I64) -> I32;
     UnwindRun = "gc_unwind_run" () -> I32;
     ErrorKind = "gc_error_kind" (I64) -> I32;

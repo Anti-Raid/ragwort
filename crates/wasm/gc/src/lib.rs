@@ -52,6 +52,7 @@ pub const CORO_RUNNING: u32 = 1;
 pub const CORO_SUSPENDED: u32 = 2;
 pub const CORO_DEAD: u32 = 3;
 pub const CORO_FAILED: u32 = 4;
+pub const CORO_CLOSING: u32 = 5;
 
 pub(crate) use ragwort_wasm_layout::objects::*;
 
@@ -860,6 +861,46 @@ pub fn intern_from_scratch(len: u32) -> u64 {
             let symbols = Symbols::of_arena(mc).map_err(code)?;
             let sym = symbols.intern_str(&Strings::new(mc), text).map_err(code)?;
             Ok::<u64, i32>(sym.value(mc).to_bits())
+        });
+        match res {
+            Ok(bits) => {
+                set_last_error(OK);
+                bits
+            }
+            Err(code) => {
+                set_last_error(code);
+                ERROR_SENTINEL
+            }
+        }
+    })
+}
+
+/// Interns the UTF-8 keyword name currently in the first `len` bytes of the scratch buffer and
+/// returns its tagged `Keyword` value.
+pub fn keyword_from_scratch(len: u32) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let len = len as usize;
+        if len > rt.scratch.len() {
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return ERROR_SENTINEL;
+        }
+        let mut ready = rt.ready_scratch(len);
+        if ready == Err(ERR_NEEDS_COLLECTION) {
+            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
+        }
+        if let Err(status) = ready {
+            set_last_error(status);
+            return ERROR_SENTINEL;
+        }
+        let Ok(text) = std::str::from_utf8(&rt.scratch[..len]) else {
+            set_last_error(ERR_INVALID_ARG);
+            return ERROR_SENTINEL;
+        };
+        let res = rt.arena.mutate(|mc| {
+            let symbols = Symbols::of_arena(mc).map_err(code)?;
+            let sym = symbols.intern_str(&Strings::new(mc), text).map_err(code)?;
+            let kw = symbols.keyword(mc, sym).map_err(code)?;
+            Ok::<u64, i32>(kw.value(mc).to_bits())
         });
         match res {
             Ok(bits) => {

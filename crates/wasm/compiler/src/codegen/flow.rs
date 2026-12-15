@@ -63,6 +63,7 @@ pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
             | Inst::Prim {
                 prim: Prim::Request(
                     Request::Apply
+                        | Request::KeywordApply
                         | Request::WithMark
                         | Request::CallCc
                         | Request::CallEc
@@ -70,6 +71,9 @@ pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
                         | Request::Receive
                         | Request::Collect
                         | Request::Resume
+                        | Request::ResumeError
+                        | Request::Close
+                        | Request::Reset
                         | Request::Yield
                 ),
                 ..

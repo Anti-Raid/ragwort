@@ -10,7 +10,7 @@ use ragwort_common_compiler::l5::{self, End, Inst};
 use ragwort_common_compiler::{CompileError, Pipeline, Prim};
 use ragwort_common_core::Request;
 use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_wasm_layout::{ARITY_REST, RECORD_HEADER_SLOTS};
+use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RECORD_HEADER_SLOTS};
 use wasm_encoder::{
     CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
     ImportSection, Module, TypeSection, ValType,
@@ -132,6 +132,7 @@ impl Builder {
             receive_resume: None,
             collect_tail_resume: None,
             arities: Vec::new(),
+            clauses: Vec::new(),
             region_types: HashMap::new(),
             roots,
             program: roots + 1,
@@ -176,7 +177,11 @@ impl Builder {
                     _ => {}
                 }
             }
-            let mut arity = function.params.len() as u32;
+            let required = function.params.len().checked_sub(function.optional as usize).ok_or(CompileError::TooLarge)?;
+            if required > ARITY_REQUIRED_MASK as usize || function.optional > ARITY_OPTIONAL_MASK {
+                return Err(CompileError::TooLarge);
+            }
+            let mut arity = (required as u32) | (function.optional << ARITY_OPTIONAL_SHIFT);
             if function.rest.is_some() {
                 arity |= ARITY_REST;
             }
@@ -259,6 +264,21 @@ impl Builder {
         // The form's functions are written aside and added to the module only once all of them compiled.
         let mut declared = vec![INIT_TYPE];
         let mut constants = Constants::new();
+        for (index, function) in program.functions.iter().enumerate() {
+            if !function.takes_none && function.more.is_empty() {
+                plan.clauses.push(None);
+                continue;
+            }
+            let mut entries = Vec::new();
+            if !function.takes_none {
+                entries.push((plan.table + index as u32, plan.arities[index]));
+                for &clause_idx in function.more.iter() {
+                    entries.push((plan.table + clause_idx, plan.arities[clause_idx as usize]));
+                }
+            }
+            let const_idx = constants.add_clauses(mc, &entries)?;
+            plan.clauses.push(Some(const_idx));
+        }
         let mut slots = 0;
         let mut cells = 0;
         // The init function goes first, but it asks for the cells that the regions use, so it is emitted after them.

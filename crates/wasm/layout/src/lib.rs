@@ -30,11 +30,22 @@ pub mod objects {
     /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
     /// carries encoded parameter arity, and `items` holds captured upvalues.
     ///
-    /// `arity` is the count of required parameters, with [`crate::ARITY_REST`] set when the procedure takes the rest of
-    /// its arguments as a list. See `ABI.md`, section 4.16.
+    /// `arity` encodes `required | (optional << ARITY_OPTIONAL_SHIFT) | (rest ? ARITY_REST : 0)`.
+    /// See `ABI.md`, section 4.16.
     pub struct WasmClosure {
         func_idx: u32,
         arity: u32,
+    } items Value
+
+    /// Immutable clause table for a `case-lambda`: each `u64` item packs
+    /// `u64::from(rel_func_idx) | (u64::from(arity) << 32)` in declaration order.
+    pub struct WasmClauses {} items u64
+
+    /// AOT-compiled `case-lambda` closure: `table_base` is the defining module's funcref-table base,
+    /// `clauses` holds `(rel_func_idx, arity)` entries, and `items` holds captured upvalues.
+    pub struct WasmCaseClosure {
+        table_base: u32,
+        clauses: Member<WasmClauses>,
     } items Value
 
     /// `dynamic-wind` entry linking `before`/`after` thunks to the enclosing winder chain.
@@ -112,6 +123,7 @@ pub static KINDS: [Kind; (objects::WasmObj::END - Common::BASE) as usize] = wasm
 const fn wasm_kinds<const N: usize>() -> [Kind; N] {
     let mut table = Kind::object_table::<N>();
     table = Kind::set_object::<objects::WasmClosure, N>(table, Kind::Procedure);
+    table = Kind::set_object::<objects::WasmCaseClosure, N>(table, Kind::Procedure);
     table = Kind::set_object::<objects::WasmContinuation, N>(table, Kind::Procedure);
     table = Kind::set_object::<objects::WasmCoroutine, N>(table, Kind::Coroutine);
     table
@@ -123,6 +135,10 @@ pub const WASM_CLOSURE: ObjectLayout = ObjectLayout::of::<objects::WasmClosure>(
 pub const WASM_CLOSURE_FUNC: usize = objects::WasmClosure::FUNC_IDX.index();
 /// Field index of [`objects::WasmClosure`]'s `arity` word.
 pub const WASM_CLOSURE_ARITY: usize = objects::WasmClosure::ARITY.index();
+/// Layout of a [`objects::WasmClauses`].
+pub const WASM_CLAUSES: ObjectLayout = ObjectLayout::of::<objects::WasmClauses>();
+/// Layout of a [`objects::WasmCaseClosure`].
+pub const WASM_CASE_CLOSURE: ObjectLayout = ObjectLayout::of::<objects::WasmCaseClosure>();
 /// Layout of a [`objects::WasmWinder`].
 pub const WASM_WINDER: ObjectLayout = ObjectLayout::of::<objects::WasmWinder>();
 /// Field index of [`objects::WasmWinder`]'s `before` thunk.
@@ -323,6 +339,12 @@ pub const APPLY_RECORD_SLOTS: u32 = APPLY_ARGUMENTS + 1;
 /// The most arguments that a procedure takes as Wasm parameters. A procedure of more, or one with a rest list, takes the
 /// first arguments as parameters and the others as a list in its last parameter. See `ABI.md`, section 4.16.
 pub const PARAMS_MAX: u32 = 6;
+/// Bit mask of the required parameter count in a closure's encoded `arity` word.
+pub const ARITY_REQUIRED_MASK: u32 = 0xffff;
+/// Bit shift of the optional parameter count in a closure's encoded `arity` word.
+pub const ARITY_OPTIONAL_SHIFT: u32 = 16;
+/// Bit mask of the optional parameter count once shifted down by [`ARITY_OPTIONAL_SHIFT`].
+pub const ARITY_OPTIONAL_MASK: u32 = 0x7fff;
 /// The bit of a closure's `arity` that says it takes the rest of its arguments as a list.
 pub const ARITY_REST: u32 = 1 << 31;
 /// Item of a program vector that holds the module vector: the values of the module's variables, by slot. See `ABI.md`,
@@ -380,6 +402,8 @@ pub enum JumpKind {
     Throw = 0,
     /// Delivers the raised value to the nearest guard.
     Raise = 1,
+    /// Finishes closing (or resetting) a coroutine once all its `after` winders have run.
+    Close = 2,
 }
 
 /// The status that a run returns with `ERROR_SENTINEL` when compiled code ran out of work and paused: its records stay,
@@ -581,6 +605,8 @@ pub fn facts() -> Vec<Fact> {
     facts.object("wasm_closure", WASM_CLOSURE);
     facts.add("wasm_closure.func", WASM_CLOSURE_FUNC as u64);
     facts.add("wasm_closure.arity", WASM_CLOSURE_ARITY as u64);
+    facts.object("wasm_clauses", WASM_CLAUSES);
+    facts.object("wasm_case_closure", WASM_CASE_CLOSURE);
     facts.object("wasm_winder", WASM_WINDER);
     facts.add("wasm_winder.before", WASM_WINDER_BEFORE as u64);
     facts.add("wasm_winder.after", WASM_WINDER_AFTER as u64);
@@ -637,6 +663,9 @@ pub fn facts() -> Vec<Fact> {
     facts.add("record.apply_arguments", APPLY_ARGUMENTS);
     facts.add("record.apply_slots", APPLY_RECORD_SLOTS);
     facts.add("params_max", PARAMS_MAX);
+    facts.add("arity.required_mask", ARITY_REQUIRED_MASK);
+    facts.add("arity.optional_shift", ARITY_OPTIONAL_SHIFT);
+    facts.add("arity.optional_mask", ARITY_OPTIONAL_MASK);
     facts.add("arity.rest", ARITY_REST);
     facts.add("program.module", PROGRAM_MODULE);
     facts.add("program.constants", PROGRAM_CONSTANTS);

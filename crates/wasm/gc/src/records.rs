@@ -11,21 +11,28 @@ use std::collections::HashMap;
 use ragwort_common_core::Fault;
 use ragwort_common_core::equal::STEP_WORK;
 use ragwort_common_core::failure::Failure;
-use ragwort_common_core::objects::Condition;
+use ragwort_common_core::keyword::Keywords;
+use ragwort_common_core::kind::Kind;
+use ragwort_common_core::objects::{Condition, KeywordProcedure, KeywordProcedureFields};
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
+use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::symbol::Keyword;
 use ragwort_wasm_layout::{
-    APPLY_RECORD_SLOTS, ARITY_REST, ContinuationKind, ENTRY_WINDERS, ESCAPE_CONTINUATION, ESCAPE_RECORD_SLOTS, JumpKind, PARAMS_MAX,
-    RECORD_HEADER_SLOTS, RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT,
-    RECORD_SIZE, RECORD_SLOTS_SHIFT, RecordKind, Support,
+    APPLY_RECORD_SLOTS, ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, ContinuationKind,
+    ENTRY_WINDERS, ESCAPE_CONTINUATION, ESCAPE_RECORD_SLOTS, JumpKind, KINDS, PARAMS_MAX, RECORD_HEADER_SLOTS,
+    RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SIZE,
+    RECORD_SLOTS_SHIFT, RecordKind, START_RECORD_SLOTS, Support,
 };
 
 use super::{LOW_HALF, SLOT, Stacks, report};
 use crate::{
-    CORO_DEAD, CORO_FAILED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK,
-    Runtime, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmJump, WasmJumpFields, WasmWinder,
-    WasmWinderFields, clear_error, code, note_allocated, set_last_error, with_arena_mut,
+    CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY,
+    ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields,
+    WasmClausesFields, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmCoroutine,
+    WasmCoroutineFields, WasmJump, WasmJumpFields, WasmWinder, WasmWinderFields, clear_error, code, note_allocated,
+    set_last_error, with_arena_mut,
 };
 
 #[cfg(test)]
@@ -189,6 +196,8 @@ enum Landing<'gc> {
     Uncaught { at: usize },
     /// The start record of the running coroutine, which a raise with no guard reaches.
     Failed,
+    /// Closing (or resetting, when `renew != FALSE`) a coroutine once all its `after` winders have run.
+    Closed { renew: Value<'gc> },
     /// The escape record at `at` of continuation `k`.
     Escape { at: usize, k: Gc<'gc, WasmContinuation> },
     /// The escape record at `at` of one-shot continuation `k`, whose records are in place below it. The escape record's
@@ -209,7 +218,7 @@ impl<'gc> Landing<'gc> {
         match self {
             Landing::Guard { winders, .. } => *winders,
             // A run and a coroutine start with no winders.
-            Landing::Uncaught { .. } | Landing::Failed | Landing::Refused(_) => Value::NULL,
+            Landing::Uncaught { .. } | Landing::Failed | Landing::Closed { .. } | Landing::Refused(_) => Value::NULL,
             Landing::Escape { k, .. } | Landing::InPlace { k, .. } | Landing::Reinstate { k, .. } | Landing::Borrow { k, .. } => {
                 k.winders(mc)
             }
@@ -564,6 +573,8 @@ impl Stacks {
         loop {
             let landing = if jump.kind(mc) == JumpKind::Throw as u32 {
                 self.throw_landing(mc, jump)?
+            } else if jump.kind(mc) == JumpKind::Close as u32 {
+                Landing::Closed { renew: jump.delivered(mc) }
             } else {
                 self.raise_landing(mc)?
             };
@@ -743,7 +754,7 @@ impl Stacks {
         let keep = match &landing {
             Landing::Guard { at, .. } | Landing::Uncaught { at } | Landing::Escape { at, .. } | Landing::InPlace { at, .. } => *at,
             Landing::Reinstate { delimiter, .. } | Landing::Borrow { delimiter, .. } => delimiter.at,
-            Landing::Failed => 0,
+            Landing::Failed | Landing::Closed { .. } => 0,
             Landing::Refused(_) => return Err(ERR_INVALID_ARG),
         };
         self.keep_one_shots(mc, keep)?;
@@ -768,8 +779,29 @@ impl Stacks {
                 at
             }
             Landing::Failed => {
+                // If an `after` thunk failed while `co/reset` was closing this coroutine, still reset its body.
+                let co = Value::from_bits(self.current).downcast::<WasmCoroutine>(mc);
+                let renew = co.filter(|c| c.state(mc) == CORO_CLOSING).map_or(Value::FALSE, |c| c.proc(mc));
                 self.leave(mc, CORO_FAILED)?;
+                if let Some(co) = co
+                    && renew != Value::FALSE
+                {
+                    self.reset_coroutine_body(mc, co, renew)?;
+                }
                 return Ok(None);
+            }
+            Landing::Closed { renew } => {
+                let co_val = Value::from_bits(self.current);
+                let co = co_val.downcast::<WasmCoroutine>(mc).ok_or(ERR_INVALID_ARG)?;
+                let resumer_frame = self.leave(mc, CORO_DEAD)? as usize;
+                let returned = if renew != Value::FALSE {
+                    self.reset_coroutine_body(mc, co, renew)?;
+                    co_val
+                } else {
+                    Value::VOID
+                };
+                self.window.value.set(returned.to_bits());
+                return Ok(Some(resumer_frame));
             }
             Landing::Escape { at, k } => {
                 k.set_used(mc, true);
@@ -1194,10 +1226,22 @@ pub fn call_target(procedure: u64, count: u32) -> i32 {
                 if !takes.fits(count) {
                     return refuse(Fault::Arity);
                 }
-                if takes.listed() {
+                if takes.through_apply() {
                     return THROUGH_APPLY;
                 }
                 return i32::try_from(closure.func_idx(mc)).unwrap_or(-2);
+            }
+            if let Some(closure) = procedure.downcast::<WasmCaseClosure>(mc) {
+                let Some((func_idx, takes)) = matching_clause(mc, closure, count) else {
+                    return refuse(Fault::Arity);
+                };
+                if takes.through_apply() {
+                    return THROUGH_APPLY;
+                }
+                return i32::try_from(func_idx).unwrap_or(-2);
+            }
+            if procedure.downcast::<KeywordProcedure>(mc).is_some() {
+                return THROUGH_APPLY;
             }
             if procedure.downcast::<WasmContinuation>(mc).is_some() {
                 if count == 1 {
@@ -1210,13 +1254,19 @@ pub fn call_target(procedure: u64, count: u32) -> i32 {
     })
 }
 
-/// Like [`call_target`], for a call with the arguments in list `arguments`, of any length: for a closure, returns its
-/// funcref-table index, with the count of arguments that it takes as parameters shifted by 32, and bit 40 set when its
-/// last parameter takes the others as a list. A continuation gives `-1` and anything else `-2`. Walking the list costs a
-/// unit of work for each argument.
+/// Like [`call_target`], for a call with the arguments in list `arguments`, of any length: for a closure or
+/// `case-lambda` closure, returns its funcref-table index, with the count of arguments that it takes as parameters
+/// shifted by 32, and bit 40 set when its last parameter takes the others as a list.
+///
+/// Negative results:
+/// - `-1`: continuation throw (`procedure` with `arguments`)
+/// - `-2`: refused fault (raise via `gc_raise_fault(-1)`)
+/// - `-3`: custom `Condition` placed in `Window.value` (raise via `gc_raise`)
+/// - `-4`: unwrapped `(procedure, arguments)` placed in `Window.value` and `Window.values` (retry `apply_target`)
 pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
     with_arena_mut(-i64::from(crate::ERR_NOT_INITIALIZED), |rt| {
-        let result = rt.arena.mutate(|mc| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
             let mut count = 0;
             let mut at = Value::from_bits(arguments);
             while let Some(cell) = Pair::of(at) {
@@ -1233,17 +1283,34 @@ pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
                 if !takes.fits(count) {
                     return Ok(i64::from(refuse(Fault::Arity)));
                 }
-                let positional = if takes.listed() {
-                    takes.params() - 1
-                } else {
-                    count
+                return Ok(pack_apply_target(closure.func_idx(mc), takes));
+            }
+            if let Some(closure) = procedure.downcast::<WasmCaseClosure>(mc) {
+                let Some((func_idx, takes)) = matching_clause(mc, closure, count) else {
+                    return Ok(i64::from(refuse(Fault::Arity)));
                 };
-                let listed = if takes.listed() {
-                    APPLY_LISTED
-                } else {
-                    0
+                return Ok(pack_apply_target(func_idx, takes));
+            }
+            if let Some(callee) = procedure.downcast::<KeywordProcedure>(mc) {
+                mc.spend_work(1).map_err(code)?;
+                let plain = callee.plain(mc);
+                if plain != Value::FALSE {
+                    if untaken(mc, plain, 0, count) {
+                        let cond = keyword_arity_condition(mc, callee, count)?;
+                        stacks.window.value.set(cond.to_bits());
+                        return Ok(APPLY_RAISE_CONDITION);
+                    }
+                    stacks.window.value.set(plain.to_bits());
+                    stacks.window.values.set(arguments);
+                    return Ok(APPLY_FORWARD);
+                }
+                // `plain == #f` means at least one keyword is required; find and report the first required keyword.
+                let Some(first_req) = Pair::of(callee.required(mc)).map(|p| p.head(mc)) else {
+                    return Ok(i64::from(refuse(Fault::Malformed)));
                 };
-                return Ok(i64::from(closure.func_idx(mc)) | (positional as i64) << APPLY_POSITIONAL_SHIFT | listed);
+                let cond = keyword_error_condition(mc, "missing required keyword", first_req)?;
+                stacks.window.value.set(cond.to_bits());
+                return Ok(APPLY_RAISE_CONDITION);
             }
             if procedure.downcast::<WasmContinuation>(mc).is_some() {
                 return Ok(-1);
@@ -1264,11 +1331,375 @@ pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
     })
 }
 
+/// Returns the packed `apply_target` word for `func_idx` and `takes`.
+fn pack_apply_target(func_idx: u32, takes: Takes) -> i64 {
+    let positional = if takes.listed() {
+        takes.params() - 1
+    } else {
+        takes.params()
+    };
+    let listed = if takes.listed() {
+        APPLY_LISTED
+    } else {
+        0
+    };
+    i64::from(func_idx) | (positional as i64) << APPLY_POSITIONAL_SHIFT | listed
+}
+
+/// Finds the first clause of `case-lambda` closure `closure` that accepts `count` arguments.
+fn matching_clause<'gc>(mc: &Mutation<'gc>, closure: Gc<'gc, WasmCaseClosure>, count: usize) -> Option<(u32, Takes)> {
+    let clauses = closure.clauses(mc)?;
+    let base = closure.table_base(mc);
+    let items = clauses.items(mc);
+    for i in 0..items.len() {
+        let entry = items.get(i);
+        let rel = entry as u32;
+        let arity = (entry >> 32) as u32;
+        let takes = Takes::of(arity);
+        if takes.fits(count) {
+            return Some((base.wrapping_add(rel), takes));
+        }
+    }
+    None
+}
+
+/// Returns whether procedure `proc` is a closure that rejects `leading + given` arguments.
+fn untaken<'gc>(mc: &Mutation<'gc>, proc: Value<'gc>, leading: usize, given: usize) -> bool {
+    let total = leading.saturating_add(given);
+    if let Some(cl) = proc.downcast::<WasmClosure>(mc) {
+        return !Takes::of(cl.arity(mc)).fits(total);
+    }
+    if let Some(cl) = proc.downcast::<WasmCaseClosure>(mc) {
+        return matching_clause(mc, cl, total).is_none();
+    }
+    false
+}
+
+/// Builds a `Fault::Keyword` condition with `message` and single irritant `kw`.
+fn keyword_error_condition<'gc>(mc: &Mutation<'gc>, message: &str, kw: Value<'gc>) -> Result<Value<'gc>, i32> {
+    note_allocated(MADE * 2);
+    let msg = string::from_str(&Strings::new(mc), message).map_err(code)?.value();
+    let irritants = Pairs::new(mc).cons(kw, Value::NULL).map_err(code)?.value(mc);
+    let failure = mc.frozen(Failure { fault: Fault::Keyword, operation: None }).map_err(code)?;
+    let cond = Condition::new(mc, failure, msg, irritants, Value::FALSE).map_err(code)?;
+    Ok(Value::object(mc, cond))
+}
+
+/// Builds a `Fault::Arity` condition naming keyword procedure `callee` and positional argument count `given`.
+fn keyword_arity_condition<'gc>(mc: &Mutation<'gc>, callee: Gc<'gc, KeywordProcedure>, given: usize) -> Result<Value<'gc>, i32> {
+    note_allocated(MADE * 2);
+    let pairs = Pairs::new(mc);
+    let count = i64::try_from(given).ok().and_then(Value::fixnum).unwrap_or(Value::VOID);
+    let tail = pairs.cons(count, Value::NULL).map_err(code)?.value(mc);
+    let irritants = pairs.cons(Value::object(mc, callee), tail).map_err(code)?.value(mc);
+    let failure = mc.frozen(Failure { fault: Fault::Arity, operation: None }).map_err(code)?;
+    let cond = Condition::new(mc, failure, Value::VOID, irritants, Value::FALSE).map_err(code)?;
+    Ok(Value::object(mc, cond))
+}
+
+/// Implements `(keyword-apply callee kws vals args_list)` as a control call, matching the VM's `KeywordCalls::apply`.
+pub fn keyword_apply(callee: u64, kws: u64, vals: u64, args_list: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            stacks.run_keyword_apply(
+                mc,
+                Value::from_bits(callee),
+                Value::from_bits(kws),
+                Value::from_bits(vals),
+                Value::from_bits(args_list),
+            )
+        });
+        report(result)
+    })
+}
+
+/// Like [`keyword_apply`], for a spread `(rg/req/apply keyword-apply ...)` call where `all_args` is the combined
+/// list `[callee, kws, vals, pos..., tail_list]`.
+pub fn keyword_apply_spread(all_args: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let mut items = ScratchVec::new(mc);
+            let mut at = Value::from_bits(all_args);
+            while let Some(cell) = Pair::of(at) {
+                mc.spend_work(1).map_err(code)?;
+                items.push(cell.head(mc)).map_err(code)?;
+                at = cell.tail(mc);
+            }
+            if at != Value::NULL {
+                let jump = make_raise(mc, fault_condition(mc, Fault::ImproperList)?)?;
+                return stacks.jump(mc, jump);
+            }
+            if items.len() < 4 {
+                let jump = make_raise(mc, fault_condition(mc, Fault::Arity)?)?;
+                return stacks.jump(mc, jump);
+            }
+            let callee = items[0];
+            let kws = items[1];
+            let vals = items[2];
+            let mut combined = items[items.len() - 1];
+            let pairs = Pairs::new(mc);
+            note_allocated(items.len().saturating_mul(MADE));
+            for value in items[3..items.len() - 1].iter().rev() {
+                mc.spend_work(1).map_err(code)?;
+                combined = pairs.cons(*value, combined).map_err(code)?.value(mc);
+            }
+            stacks.run_keyword_apply(mc, callee, kws, vals, combined)
+        });
+        report(result)
+    })
+}
+
+/// Implements `(co/resume-error co err)`: resumes pending coroutine `co` by raising `err` inside it.
+pub fn coroutine_resume_error(co: u64, err: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let co_val = Value::from_bits(co);
+            match stacks.resume(mc, co_val) {
+                Ok(_) => {
+                    let jump = make_raise(mc, Value::from_bits(err))?;
+                    stacks.jump(mc, jump)
+                }
+                Err(ERR_TYPE) => {
+                    let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
+                    stacks.jump(mc, jump)
+                }
+                Err(ERR_INVALID_ARG) => {
+                    let jump = make_raise(mc, fault_condition(mc, Fault::NotPending)?)?;
+                    stacks.jump(mc, jump)
+                }
+                Err(other) => Err(other),
+            }
+        });
+        report(result)
+    })
+}
+
+/// Implements `(co/close co)` (when `renew == #f`) and `(co/reset co renew)` (when `renew` is a procedure).
+pub fn coroutine_close(co: u64, renew: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.close_coroutine(mc, Value::from_bits(co), Value::from_bits(renew)));
+        report(result)
+    })
+}
+
+impl Stacks {
+    /// Validates keyword arguments and pushes an `Apply` record for `callee` (or raises a keyword/type/arity fault).
+    fn run_keyword_apply<'gc>(
+        &mut self,
+        mc: &Mutation<'gc>,
+        callee: Value<'gc>,
+        kws: Value<'gc>,
+        vals: Value<'gc>,
+        args_list: Value<'gc>,
+    ) -> Result<i32, i32> {
+        // Validate `args_list` is a proper list and count positional args.
+        let mut pos_len = 0usize;
+        let mut at = args_list;
+        while let Some(cell) = Pair::of(at) {
+            mc.spend_work(1).map_err(code)?;
+            pos_len += 1;
+            at = cell.tail(mc);
+        }
+        if at != Value::NULL {
+            let jump = make_raise(mc, fault_condition(mc, Fault::ImproperList)?)?;
+            return self.jump(mc, jump);
+        }
+
+        // Parse `(kws, vals)` checking sorted distinct keywords and matching proper-list lengths.
+        let mut given: Vec<(Keyword<'gc>, Value<'gc>)> = Vec::new();
+        let mut kw_at = kws;
+        let mut val_at = vals;
+        while let (Some(kp), Some(vp)) = (Pair::of(kw_at), Pair::of(val_at)) {
+            mc.spend_work(1).map_err(code)?;
+            let Some(kw) = Keyword::of(kp.head(mc)) else {
+                let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
+                return self.jump(mc, jump);
+            };
+            if given.last().is_some_and(|&(last, _)| Keywords(mc).order(last, kw).is_ge()) {
+                let cond = keyword_error_condition(mc, "keywords must be sorted and distinct", kw.value(mc))?;
+                let jump = make_raise(mc, cond)?;
+                return self.jump(mc, jump);
+            }
+            given.push((kw, vp.head(mc)));
+            kw_at = kp.tail(mc);
+            val_at = vp.tail(mc);
+        }
+        if kw_at != Value::NULL || val_at != Value::NULL {
+            let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
+            return self.jump(mc, jump);
+        }
+
+        let Some(kw_proc) = callee.downcast::<KeywordProcedure>(mc) else {
+            if let Some(&(kw, _)) = given.first() {
+                let cond = keyword_error_condition(mc, "procedure takes no keywords", kw.value(mc))?;
+                let jump = make_raise(mc, cond)?;
+                return self.jump(mc, jump);
+            }
+            let offset = self.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &[callee, args_list])?;
+            self.window.value.set(Value::VOID.to_bits());
+            return i32::try_from(offset).map_err(|_| ERR_OUT_OF_BOUNDS);
+        };
+
+        let pairs = Pairs::new(mc);
+        let mut accepted: Vec<Keyword<'gc>> = Vec::new();
+        let mut acc_at = kw_proc.keywords(mc);
+        while let Some(cell) = Pair::of(acc_at) {
+            mc.spend_work(1).map_err(code)?;
+            let Some(kw) = Keyword::of(cell.head(mc)) else {
+                let jump = make_raise(mc, fault_condition(mc, Fault::Malformed)?)?;
+                return self.jump(mc, jump);
+            };
+            accepted.push(kw);
+            acc_at = cell.tail(mc);
+        }
+        if let Some(&(kw, _)) = given.iter().find(|(kw, _)| !accepted.contains(kw)) {
+            let cond = keyword_error_condition(mc, "procedure doesn't take keyword", kw.value(mc))?;
+            let jump = make_raise(mc, cond)?;
+            return self.jump(mc, jump);
+        }
+
+        let mut required: Vec<Value<'gc>> = Vec::new();
+        let mut req_at = kw_proc.required(mc);
+        while let Some(cell) = Pair::of(req_at) {
+            mc.spend_work(1).map_err(code)?;
+            required.push(cell.head(mc));
+            req_at = cell.tail(mc);
+        }
+
+        let mut given_iter = given.into_iter().peekable();
+        let mut values = Vec::with_capacity(accepted.len());
+        for kw in accepted {
+            match given_iter.next_if(|&(g, _)| g == kw) {
+                Some((_, val)) => values.push(val),
+                None if required.contains(&kw.value(mc)) => {
+                    let cond = keyword_error_condition(mc, "missing required keyword", kw.value(mc))?;
+                    let jump = make_raise(mc, cond)?;
+                    return self.jump(mc, jump);
+                }
+                None => values.push(Value::UNSUPPLIED),
+            }
+        }
+
+        let core = kw_proc.core(mc);
+        if untaken(mc, core, values.len(), pos_len) {
+            let cond = keyword_arity_condition(mc, kw_proc, pos_len)?;
+            let jump = make_raise(mc, cond)?;
+            return self.jump(mc, jump);
+        }
+
+        note_allocated(values.len().saturating_mul(MADE));
+        let mut full_args = args_list;
+        for val in values.into_iter().rev() {
+            mc.spend_work(1).map_err(code)?;
+            full_args = pairs.cons(val, full_args).map_err(code)?.value(mc);
+        }
+        let offset = self.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &[core, full_args])?;
+        self.window.value.set(Value::VOID.to_bits());
+        i32::try_from(offset).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+
+    /// Re-initializes `co` as a fresh `CORO_NEW` coroutine with body `renew` on its segment.
+    fn reset_coroutine_body<'gc>(&self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>, renew: Value<'gc>) -> Result<(), i32> {
+        let segment = co.segment(mc).downcast::<Segment>(mc).ok_or(ERR_INVALID_ARG)?;
+        let words = segment.item_slots::<slot::u64>(mc).words();
+        Self::write_start(words, renew)?;
+        co.set_proc(mc, renew);
+        co.set_resumer(mc, Value::FALSE);
+        co.set_winders(mc, Value::NULL);
+        co.set_marks(mc, Value::NULL);
+        co.set_top(mc, START_RECORD_SLOTS);
+        co.set_frame(mc, 0);
+        co.set_state(mc, CORO_NEW);
+        co.set_one_shot(mc, 0);
+        Ok(())
+    }
+
+    /// Copies out any unused one-shot continuations still in place on suspended coroutine `co`'s segment before discarding it.
+    fn keep_one_shots_of<'gc>(&self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>) -> Result<(), i32> {
+        let mut one_shot = co.one_shot(mc) as usize;
+        if one_shot == 0 {
+            return Ok(());
+        }
+        let segment = co.segment(mc).downcast::<Segment>(mc).ok_or(ERR_INVALID_ARG)?;
+        let top = co.top(mc) as usize;
+        while one_shot > 0 {
+            let words = segment.item_slots::<slot::u64>(mc).words();
+            let k = Self::one_shot_at(mc, words, top, one_shot)?;
+            one_shot = k.below(mc) as usize;
+            if !k.used(mc) && k.copy(mc) == Value::FALSE {
+                let copy = Self::copy_one_shot(mc, segment, k.top(mc) as usize, k)?;
+                k.set_copy(mc, Value::object(mc, copy));
+            }
+        }
+        co.set_one_shot(mc, 0);
+        Ok(())
+    }
+
+    /// Closes coroutine `co_val` (`renew == #f`) or resets it to procedure `renew`.
+    fn close_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co_val: Value<'gc>, renew: Value<'gc>) -> Result<i32, i32> {
+        if renew != Value::FALSE && Kind::of_in(renew, &KINDS) != Kind::Procedure {
+            let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
+            return self.jump(mc, jump);
+        }
+        let Some(co) = co_val.downcast::<WasmCoroutine>(mc) else {
+            let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
+            return self.jump(mc, jump);
+        };
+        match co.state(mc) {
+            CORO_NEW | CORO_SUSPENDED => {
+                if co.winders(mc) != Value::NULL {
+                    // Switch onto `co` in `CORO_CLOSING`, drop its suspended body frames (keeping its winders/marks),
+                    // save `renew` on `co.proc` in case an `after` thunk fails, and run a `JumpKind::Close` jump.
+                    self.enter_coroutine(mc, co_val, CORO_CLOSING)?;
+                    self.keep_one_shots(mc, 0)?;
+                    self.cut_to(0, START_RECORD_SLOTS as usize);
+                    co.set_proc(mc, renew);
+                    let jump = make_jump(mc, JumpKind::Close, co_val, renew, Value::NULL)?;
+                    return self.jump(mc, jump);
+                }
+                self.keep_one_shots_of(mc, co)?;
+                if renew != Value::FALSE {
+                    self.reset_coroutine_body(mc, co, renew)?;
+                } else {
+                    co.set_top(mc, 0);
+                    co.set_frame(mc, 0);
+                    co.set_winders(mc, Value::NULL);
+                    co.set_marks(mc, Value::NULL);
+                    co.set_state(mc, CORO_DEAD);
+                }
+            }
+            CORO_DEAD | CORO_FAILED => {
+                if renew != Value::FALSE {
+                    self.reset_coroutine_body(mc, co, renew)?;
+                }
+            }
+            _ => {
+                let jump = make_raise(mc, fault_condition(mc, Fault::NotPending)?)?;
+                return self.jump(mc, jump);
+            }
+        }
+        let returned = if renew != Value::FALSE { co_val } else { Value::VOID };
+        self.window.value.set(returned.to_bits());
+        i32::try_from(self.window.frame.get()).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+}
+
 /// Shift of the count of arguments passed as parameters in a result of [`apply_target`].
 const APPLY_POSITIONAL_SHIFT: u32 = 32;
 
 /// The bit of a result of [`apply_target`] that says the last parameter takes the other arguments as a list.
 const APPLY_LISTED: i64 = 1 << 40;
+
+/// Return value of [`apply_target`] meaning a custom `Condition` was placed in `Window.value` to be raised.
+const APPLY_RAISE_CONDITION: i64 = -3;
+
+/// Return value of [`apply_target`] meaning `(procedure, arguments)` was unwrapped into `Window.value` and
+/// `Window.values` and `Support::Apply` should retry `apply_target`.
+const APPLY_FORWARD: i64 = -4;
 
 /// Notes `fault` as the reason a call cannot happen, and returns `-2`.
 fn refuse(fault: Fault) -> i32 {
@@ -1280,12 +1711,17 @@ fn refuse(fault: Fault) -> i32 {
 #[derive(Clone, Copy)]
 struct Takes {
     required: usize,
+    optional: usize,
     rest: bool,
 }
 
 impl Takes {
     fn of(arity: u32) -> Takes {
-        Takes { required: (arity & !ARITY_REST) as usize, rest: arity & ARITY_REST != 0 }
+        Takes {
+            required: (arity & ARITY_REQUIRED_MASK) as usize,
+            optional: ((arity >> ARITY_OPTIONAL_SHIFT) & ARITY_OPTIONAL_MASK) as usize,
+            rest: arity & ARITY_REST != 0,
+        }
     }
 
     /// Returns whether a call with `count` arguments fits.
@@ -1293,22 +1729,33 @@ impl Takes {
         if self.rest {
             count >= self.required
         } else {
-            count == self.required
+            count >= self.required && count <= self.required + self.optional
         }
     }
 
+    /// Returns the total count of positional (required + optional) parameters.
+    fn total_positional(self) -> usize {
+        self.required + self.optional
+    }
+
     /// Returns whether the last parameter takes some arguments as a list: a closure with a rest list, or with more than
-    /// `PARAMS_MAX` parameters.
+    /// `PARAMS_MAX` positional parameters.
     fn listed(self) -> bool {
-        self.rest || self.required > PARAMS_MAX as usize
+        self.rest || self.total_positional() > PARAMS_MAX as usize
+    }
+
+    /// Returns whether an indirect call must go through `Support::Apply` (listed, or optional parameters that may need
+    /// `Value::UNSUPPLIED` padding).
+    fn through_apply(self) -> bool {
+        self.listed() || self.optional > 0
     }
 
     /// Returns the closure's Wasm parameters after `this`.
     fn params(self) -> usize {
         let wanted = if self.rest {
-            self.required + 1
+            self.total_positional() + 1
         } else {
-            self.required
+            self.total_positional()
         };
         wanted.min(PARAMS_MAX as usize)
     }

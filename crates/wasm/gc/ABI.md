@@ -471,33 +471,37 @@ A used one-shot continuation, an escape continuation whose `call/ec` returned, a
 
 `gc_call_target(procedure, count)` gives the table index of a closure that takes `count` arguments as parameters, `-1` for a continuation called with one argument (the call is a throw), `-3` for a call that goes through `Apply` (4.16), or `-2` when the call cannot happen (`gc_raise_fault(-1)` raises why).
 
-### 4.16 Arguments: rest lists and `apply`
+### 4.16 Arguments: optional parameters, rest lists, `case-lambda`, keywords and `apply`
 
-A closure's `arity` holds `required | arity.rest` (`1 << 31`) when it takes a rest list. Its function has `params = min(required + rest, params_max)` parameters after `this`, of type `calls[params]`. A closure is **listed** when it has a rest list or more than `params_max` required parameters: its last parameter takes the arguments after the first `params - 1` as a list. So `(lambda (a . r) ..)` has type `calls[2]`, and a closure of 8 required parameters type `calls[6]`, its last parameter the list of the last 3 arguments.
+A closure's `arity` holds `required | (optional << arity.optional_shift) | (rest ? arity.rest : 0)`. Its function has `params = min(required + optional + rest, params_max)` parameters after `this`, of type `calls[params]`. A closure is **listed** when it has a rest list or more than `params_max` positional (`required + optional`) parameters: its last parameter takes the arguments after the first `params - 1` as a list. Omitted trailing optional parameters receive `Value::UNSUPPLIED`.
 
-- A call site that knows its callee calls it directly. One that does not calls `gc_call_target(procedure, count)`. A closure that is not listed and takes `count` arguments gives its index. A listed closure that `count` fits, and a continuation called with a count other than one, give `-3`. The caller then calls `gc_apply(procedure, list)` with the list of its arguments (`gc_cons`, from the last), which writes an apply record and returns it with `#<void>` at `Window.value`, and returns into it.
+- A call site that knows its callee calls it directly. One that does not calls `gc_call_target(procedure, count)`. A fixed-arity non-listed closure (or matching clause of a `WasmCaseClosure`) gives its table index. A listed closure, an optional-parameter closure, a `KeywordProcedure`, or a continuation called with a count other than one gives `-3`. The caller then calls `gc_apply(procedure, list)` with the list of its arguments (`gc_cons`, from the last), which writes an apply record and returns it with `#<void>` at `Window.value`, and returns into it.
 - A call of more than `params_max` arguments does the same without `gc_call_target`.
-- `Apply` calls `gc_apply_target(procedure, list)`. For a closure it gives `index | positional << 32 | listed << 40`: `Apply` passes the first `positional` items as parameters and, when `listed` is set, the rest of the list as the last one. It gives `-1` for a continuation, which `Apply` throws the single item to, or `VALUES` with the list at `Window.values`; or `-2` when the call cannot happen: a count that does not fit raises `arity`, an argument list that is not a proper list (a dotted list, or a value that is no list) `improper-list`, and something that is no procedure `not-procedure`. The VM raises `improper-list` for the same calls.
-- `gc_apply_target` walks the list once and charges one unit of work per item, so an `apply` of a long list pays for it. The list is a new heap object, charged to the arena like any other.
+- `Apply` calls `gc_apply_target(procedure, list)` in a loop:
+  - `>= 0`: `index | positional << 32 | listed << 40` for a closure or matching `WasmCaseClosure` clause (`Apply` pads omitted optional parameters with `Value::UNSUPPLIED`, and passes the remaining list when `listed` is set).
+  - `-1`: continuation throw (`Apply` throws the single item, or `VALUES` with the list at `Window.values`).
+  - `-2`: refused fault (`gc_raise_fault(-1)`).
+  - `-3`: custom `Condition` placed at `Window.value` (`gc_raise`, used for keyword errors and keyword-procedure arity errors).
+  - `-4`: unwrapped `(procedure, arguments)` placed at `Window.value` and `Window.values` (`KeywordProcedure` forwarding to its `plain` procedure; `Apply` reloads and loops).
+- `WasmCaseClosure` stores `(table_base, clauses: Member<WasmClauses>)` plus captured upvalues (`items Value`). `WasmClauses` is a position-independent constant holding packed `(rel_func_idx, arity)` entries in declaration order; `gc_call_target` and `gc_apply_target` pick the first clause that fits `count` and add `table_base`.
+- `gc_keyword_apply(callee, kws, vals, args_list)` and `gc_keyword_apply_spread(all_args)` validate sorted distinct keywords, match them against `KeywordProcedure.keywords`/`required` (filling omitted optional keywords with `Value::UNSUPPLIED`), check `core` arity, and push an `Apply` record.
 
-`case-lambda` (defined, not built) is a closure whose function is a clause table: `gc_call_target` picks the first clause whose arity fits `count` and gives its index, as the VM's clause table does.
+### 4.17 Closing, resetting, `co/resume-error` and host yields
 
-### 4.17 Closing, resetting and host yields (defined, not built)
-
-- `co/close`: a control call `gc_coroutine_close(co, v)` resumes `co` with a close jump: the jump runs `co`'s winders down to `()` on `co`'s own stack, then marks it dead and returns `v` into the closer. A coroutine that is new or dead closes with no jump.
-- `co/reset`: the same, then writes a new start record for the new body and leaves the coroutine new.
-- `co/resume-error`: `gc_coroutine_resume_error(co, err)` resumes `co` and raises `err` there, so `co`'s guards see it.
-- Host yields: a coroutine whose host call is waiting gets the state `CORO_WAITING` (4). The host call's record stays on its segment, and the host resumes it with `gc_coroutine_resume` once the answer is ready.
+- `co/close`: `gc_coroutine_close(co, #f)` closes a coroutine. If it is `CORO_NEW` or `CORO_SUSPENDED` with active winders, it enters `co` in state `CORO_CLOSING` (`5`), cuts its suspended body frames down to its `Start` record, and runs a `JumpKind::Close` jump to unwind all `after` winders innermost-first, then marks `co` `CORO_DEAD` and returns `#<void>` to the closer. `co/yield` raises `not-pending` while `CORO_CLOSING`.
+- `co/reset`: `gc_coroutine_close(co, thunk)` validates `thunk` is a procedure first, closes `co` as above, then re-initializes `co` as `CORO_NEW` with `thunk` on its segment and returns `co` (even if an `after` thunk raises an uncaught error, which still propagates to the caller).
+- `co/resume-error`: `gc_coroutine_resume_error(co, err)` switches onto pending `co` and raises `err` there, so `co`'s guards see it (an unstarted coroutine fails immediately without running its body).
+- Host yields (defined, not built): a coroutine whose host call is waiting gets the state `CORO_WAITING`. The host call's record stays on its segment, and the host resumes it once the answer is ready.
 
 ### 4.18 Compiled programs
 
-`ragwort_wasm_compiler::codegen::compile` turns a program of the shared compiler into one Wasm module and a description of its constants (`Compiled`). This round compiles arithmetic, comparisons, intrinsics (including spread intrinsics), branches, loops, switches, module variables, constants, closures, upvalues, calls, tail calls, rest arguments, `> PARAMS_MAX` parameters, `apply` (including spread `apply`), multi-value returns (`values`, `Take`, `ReturnAll`, `receive`, `collect`), guards and `raise`, `with-mark`, `call/cc` / `call/ec` / `call/1cc`, `dynamic-wind`, coroutines (`make-coroutine`, `co/resume`, `co/yield`, `co/running`, `coroutine-state`), and all machine operations. Anything else fails at compile time with `CompileError::NotYet`, which names the construct: optional parameters, `case-lambda`, `co/close` / `co/reset` / `co/resume-error`, debug/keyword requests, and host calls. Nothing is miscompiled in its place.
+`ragwort_wasm_compiler::codegen::compile` turns a program of the shared compiler into one Wasm module and a description of its constants (`Compiled`). This round compiles arithmetic, comparisons, intrinsics (including spread intrinsics), branches, loops, switches, module variables, constants, closures, optional parameters, `case-lambda`, keyword procedures and `keyword-apply`, upvalues, calls, tail calls, rest arguments, `> PARAMS_MAX` parameters, `apply` (including spread `apply`), multi-value returns (`values`, `Take`, `ReturnAll`, `receive`, `collect`), guards and `raise`, `with-mark`, `call/cc` / `call/ec` / `call/1cc`, `dynamic-wind`, coroutines (`make-coroutine`, `co/resume`, `co/resume-error`, `co/yield`, `co/close`, `co/reset`, `co/running`, `coroutine-state`), and all machine operations. Anything else fails at compile time with `CompileError::NotYet`, which names the construct: debug requests, host calls, and unsupported constant kinds. Nothing is miscompiled in its place.
 
 **Through the back end.** `ragwort_wasm_host::Wasm` compiles source as the bytecode compiler does (`load_with` in `ragwort-modules-core`). Each thunk it returns is a **program value** in the compiling arena: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells]`, which `Compiled::from_value` reads back. A host loads it with `WasmRuntime::load` and runs it with `WasmSession::start` and `Backend::run`, which do the steps below.
 
 **Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each item of each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
 
-**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_closure`, `gc_closure_set`, `gc_closure_get`, `gc_root_window`, `gc_intrinsic_apply`, `gc_apply_spread`, `gc_make_winder`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_coroutine_state` and `gc_error_irritants`. It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
+**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_closure_get`, `gc_root_window`, `gc_intrinsic_apply`, `gc_apply_spread`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, and `gc_error_irritants` (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_keyword_apply`, `gc_keyword_apply_spread`, `gc_coroutine_resume_error`, `gc_coroutine_close` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
 **Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps:
 
@@ -508,7 +512,7 @@ A closure's `arity` holds `required | arity.rest` (`1 << 31`) when it takes a re
 
 Each region function reads the program vector from its root slot when it starts, so it sees the vector wherever the last collection moved it. A constant that fits in a value word is an immediate in the code and needs no item.
 
-**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: a string (UTF-8 text), an interned symbol (its name), a flonum that does not fit in a word, a pair, an immutable vector, and a library module (its name). A pair's or a vector's item is either a value word or an earlier constant. An uninterned symbol, a cyclic constant and other kinds fail with `NotYet`.
+**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: a string (UTF-8 text), an interned symbol (its name), an interned keyword (its name), a flonum that does not fit in a word, a pair, an immutable vector, a `case-lambda` clause table (`WasmClauses`), and a library module (its name). A pair's or a vector's item is either a value word or an earlier constant. An uninterned symbol, a cyclic constant and other kinds fail with `NotYet`.
 
 **Inline operations.** Besides `+`, `-`, the comparisons, `eq?`, `car`, `cdr`, `not` and `null?`, the code does these with no runtime call in the common case, and calls `gc_intrinsic` otherwise:
 
@@ -606,6 +610,7 @@ See Section 4.11. The vector shadow stack is gone: values live in root slots or 
 | `gc_string_from_scratch` | `(len: u32) -> u64` | Decodes `scratch[..len]` as UTF-8 into a Ragwort string. Spends `len` work units; fails with `ERR_INVALID_ARG` on invalid UTF-8 or `ERR_OUT_OF_BOUNDS` if `len` exceeds buffer size. |
 | `gc_string_to_scratch` | `(s: u64) -> i32` | Copies the UTF-8 bytes of string `s` to `scratch[..len]` and returns `len`, growing the buffer if needed: `gc_scratch_reserve(0)` gives its address after. Spends `len` work units before it copies (`ERR_TYPE` if `s` is not a string). |
 | `gc_intern_from_scratch` | `(len: u32) -> u64` | Decodes `scratch[..len]` as UTF-8 and interns it as a Ragwort symbol. Spends `len` work units. |
+| `gc_keyword_from_scratch` | `(len: u32) -> u64` | Decodes `scratch[..len]` as UTF-8 and interns it as a Ragwort keyword (`#:name`). Spends `len` work units. |
 | `gc_symbol_to_scratch` | `(sym: u64) -> i32` | Copies the UTF-8 bytes of the name of symbol `sym` to `scratch[..len]` and returns `len`, as `gc_string_to_scratch` does. Spends `len` work units (`ERR_TYPE` if `sym` is not a symbol). |
 
 ### 5.5 Write Barrier & Type Tags
@@ -721,11 +726,14 @@ All arithmetic functions accept any Ragwort number (fixnum, bignum, rational, fl
 | `gc_box_get` | `(b: u64) -> u64` | Reads the value inside `b`. |
 | `gc_box_set` | `(b: u64, val: u64) -> i32` | Overwrites the value inside `b`. |
 | `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | Allocates a `WasmClosure` with table index `func_idx`, encoded `arity`, and `upvalues` GC-traced slots initialized to `NULL`. |
-| `gc_closure_func` | `(cl: u64) -> i32` | Returns `func_idx` (or negative error). |
+| `gc_make_clauses` | `(count: u32) -> u64` | Allocates a `WasmClauses` table with `count` slots initialized to `0`. |
+| `gc_clauses_set` | `(clauses: u64, index: u32, rel_func: u32, arity: u32) -> i32` | Writes clause `index` of `clauses` as `(rel_func, arity)`. |
+| `gc_make_case_closure` | `(table_base: u32, clauses: u64, upvalues: u32) -> u64` | Allocates a `WasmCaseClosure` for `table_base` and `clauses` with `upvalues` GC-traced slots initialized to `NULL`. |
+| `gc_closure_func` | `(cl: u64) -> i32` | Returns `func_idx` of a `WasmClosure` (or negative error). |
 | `gc_closure_arity` | `(cl: u64) -> i64` | Returns encoded `arity` zero-extended to `i64` (so `ARITY_REST` stays non-negative), or a negative error code. |
-| `gc_closure_len` | `(cl: u64) -> i32` | Number of upvalue slots. |
-| `gc_closure_get` | `(cl: u64, index: u32) -> u64` | Reads upvalue `index`. |
-| `gc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | Writes `val` to upvalue `index`. |
+| `gc_closure_len` | `(cl: u64) -> i32` | Number of upvalue slots (supports both `WasmClosure` and `WasmCaseClosure`). |
+| `gc_closure_get` | `(cl: u64, index: u32) -> u64` | Reads upvalue `index` (supports both `WasmClosure` and `WasmCaseClosure`). |
+| `gc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | Writes `val` to upvalue `index` (supports both `WasmClosure` and `WasmCaseClosure`). |
 
 ### 5.13 Structs & Subtypes
 
@@ -765,7 +773,9 @@ See [Section 4.15](#415-continuation-records-and-the-calling-convention). The ca
 | `gc_call_target` | `(procedure: u64, count: u32) -> i32` | Table index of a closure that takes `count` arguments as parameters, `-1` for a continuation called with one, `-3` for a call through `Apply`, `-2` when the call cannot happen (4.16). |
 | `gc_apply` | `(procedure: u64, arguments: u64) -> i32` | Writes an apply record for a call through `Apply`, with `#<void>` at `Window.value`. Returns the record. |
 | `gc_apply_spread` | `(procedure: u64, args_list: u64) -> i32` | Unpacks the final list element of `args_list` onto the leading elements and writes an apply record for `Apply`. |
-| `gc_apply_target` | `(procedure: u64, arguments: u64) -> i64` | Where `Apply` calls: `index \| positional << 32 \| listed << 40` for a closure, `-1` for a continuation, `-2` when the call cannot happen (4.16). |
+| `gc_keyword_apply` | `(callee: u64, kws: u64, vals: u64, args_list: u64) -> i32` | Validates sorted distinct keywords and applies `callee` with keyword and positional arguments (4.16). |
+| `gc_keyword_apply_spread` | `(all_args: u64) -> i32` | Spread form of `gc_keyword_apply` where `all_args` holds `[callee, kws, vals, pos..., tail_list]`. |
+| `gc_apply_target` | `(procedure: u64, arguments: u64) -> i64` | Where `Apply` calls: `index \| positional << 32 \| listed << 40` for a closure/`WasmCaseClosure`, `-1` for a continuation, `-2` for a refused fault, `-3` for a custom `Condition` at `Window.value`, `-4` for unwrapped `(procedure, arguments)` at `Window.value`/`Window.values` (4.16). |
 | `gc_make_winder` | `(before: u64, after: u64, parent: u64) -> u64` | Allocates a `dynamic-wind` chain node (`WasmWinder`). |
 | `gc_winder_before` | `(w: u64) -> u64` | Returns `before` thunk. |
 | `gc_winder_after` | `(w: u64) -> u64` | Returns `after` thunk. |
@@ -780,13 +790,15 @@ See [Section 4.4](#44-coroutine-segmented-stacks) for `Window` layout and invari
 | --- | --- | --- |
 | `gc_stack_window` | `() -> u32` | Fixed byte address of the 56-byte `Window` struct in linear memory. |
 | `gc_make_coroutine` | `(entry: u64, slots: u32) -> u64` | Allocates a `WasmCoroutine` in `CORO_NEW` state with body `entry` and a segment of `slots` words (`0` → 128; minimum 8) that starts with a start record. `ERR_INVALID_ARG` before `gc_set_support`. |
-| `gc_coroutine_state` | `(co: u64) -> i32` | Returns `CORO_NEW` (`0`), `CORO_RUNNING` (`1`), `CORO_SUSPENDED` (`2`), `CORO_DEAD` (`3`), or `CORO_FAILED` (`4`). |
+| `gc_coroutine_state` | `(co: u64) -> i32` | Returns `CORO_NEW` (`0`), `CORO_RUNNING` (`1`), `CORO_SUSPENDED` (`2`), `CORO_DEAD` (`3`), `CORO_FAILED` (`4`), or `CORO_CLOSING` (`5`). |
 | `gc_coroutine_entry` | `(co: u64) -> u64` | Returns the coroutine's `entry` value. |
 | `gc_coroutine_winders` | `(co: u64) -> u64` | Returns the coroutine's saved winder chain. |
 | `gc_coroutine_set_winders` | `(co: u64, winders: u64) -> i32` | Updates the coroutine's saved winder chain. |
 | `gc_coroutine_current` | `() -> u64` | Returns the currently running coroutine, or `#f` when running on the main stack. |
 | `gc_running` | `() -> u64` | Returns the currently running coroutine, or a persistent `CORO_RUNNING` coroutine handle representing the main stack (for `co/running`). |
-| `gc_coroutine_resume` | `(co: u64, val: u64) -> i32` | Moves to `co` and returns its top record, with `val` to deliver. Raises `not-pending` for a running or dead coroutine. |
+| `gc_coroutine_resume` | `(co: u64, val: u64) -> i32` | Moves to `co` and returns its top record, with `val` to deliver. Raises `not-pending` for a running, closing, or dead coroutine. |
+| `gc_coroutine_resume_error` | `(co: u64, err: u64) -> i32` | Switches onto pending `co` and raises `err` inside it (4.17). |
+| `gc_coroutine_close` | `(co: u64, renew: u64) -> i32` | Closes `co` (`renew == #f`) or resets it to procedure `renew`, unwinding `after` winders first in `CORO_CLOSING` state (4.17). |
 | `gc_coroutine_suspend` | `(val: u64) -> i32` | Leaves the running coroutine suspended with its top record at `Window.frame`, and returns the resumer's top record with `val`. Raises `no-coroutine` in the main program. |
 | `gc_coroutine_finish` | `(val: u64) -> i32` | Marks the running coroutine dead and returns the resumer's top record with `val`. |
 | `gc_stack_grow` | `(slots: u32) -> i32` | Moves the running segment's records to one with at least `slots` more free words (at least doubling capacity), and updates `Window`. Never collects. |

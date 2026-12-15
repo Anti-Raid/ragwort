@@ -229,21 +229,38 @@ impl SupportModule {
     fn apply(&self, code: &mut InstructionSink<'_>, own: Own) {
         let convention = &self.convention;
         let paths = &convention.paths;
+        let null = Value::NULL.to_bits() as i64;
+        let unsupplied = Value::UNSUPPLIED.to_bits() as i64;
         convention.record_value(code, own.record, APPLY_PROCEDURE);
         code.local_set(own.first);
         convention.record_value(code, own.record, APPLY_ARGUMENTS);
         code.local_set(own.second);
         convention.lower_sp(code, own.record);
+        code.loop_(BlockType::Empty);
         code.local_get(own.first).local_get(own.second);
         convention.call_runtime(code, Control::ApplyTarget);
         code.local_tee(own.packed).i64_const(0).i64_lt_s().if_(BlockType::Empty);
+        // -4: `KeywordProcedure` unwrapped `(plain, arguments)` into `Window.value` and `Window.values`.
+        code.local_get(own.packed).i64_const(-4).i64_eq().if_(BlockType::Empty);
+        self.window(code);
+        code.i64_load(self.memarg(WINDOW_VALUE)).local_set(own.first);
+        self.window(code);
+        code.i64_load(self.memarg(WINDOW_VALUES)).local_set(own.second);
+        code.br(2);
+        code.end();
+        // -3: custom `Condition` placed in `Window.value`.
+        code.local_get(own.packed).i64_const(-3).i64_eq().if_(BlockType::Empty);
+        self.window(code);
+        code.i64_load(self.memarg(WINDOW_VALUE));
+        convention.control_call(code, Control::Raise);
+        code.end();
         code.local_get(own.packed).i64_const(-1).i64_eq().if_(BlockType::Empty);
         // A continuation receives one argument as its value, and any other count as that many values.
         code.local_get(own.first);
         paths.is_pair(code, own.second);
         code.if_(BlockType::Result(ValType::I32));
         paths.cdr(code, own.second);
-        code.i64_const(Value::NULL.to_bits() as i64).i64_eq();
+        code.i64_const(null).i64_eq();
         code.else_().i32_const(0).end();
         code.if_(BlockType::Result(ValType::I64));
         paths.car(code, own.second);
@@ -257,6 +274,7 @@ impl SupportModule {
         code.i32_const(-1);
         convention.control_call(code, Control::RaiseFault);
         code.end();
+        code.end();
         code.local_get(own.packed).i32_wrap_i64().local_set(own.target);
         code.local_get(own.packed).i64_const(APPLY_POSITIONAL_SHIFT).i64_shr_u().i64_const(0xff).i64_and().i32_wrap_i64();
         code.local_get(own.packed).i64_const(APPLY_LISTED).i64_and().i64_const(0).i64_ne().i32_add().local_set(own.count);
@@ -269,16 +287,26 @@ impl SupportModule {
             code.local_get(own.first);
             if count > 0 {
                 for _ in 0..count - 1 {
+                    code.local_get(own.second).i64_const(null).i64_eq();
+                    code.if_(BlockType::Result(ValType::I64));
+                    code.i64_const(unsupplied);
+                    code.else_();
                     paths.car(code, own.second);
                     paths.cdr(code, own.second);
                     code.local_set(own.second);
+                    code.end();
                 }
-                // The last parameter takes the others as a list, or the last argument.
+                // The last parameter takes the others as a list, or the last positional argument (`UNSUPPLIED` if omitted).
                 code.local_get(own.packed).i64_const(APPLY_LISTED).i64_and().i64_const(0).i64_ne();
                 code.if_(BlockType::Result(ValType::I64));
                 code.local_get(own.second);
                 code.else_();
+                code.local_get(own.second).i64_const(null).i64_eq();
+                code.if_(BlockType::Result(ValType::I64));
+                code.i64_const(unsupplied);
+                code.else_();
                 paths.car(code, own.second);
+                code.end();
                 code.end();
             }
             code.local_get(own.target).return_call_indirect(convention.table, convention.types.calls[count]);
