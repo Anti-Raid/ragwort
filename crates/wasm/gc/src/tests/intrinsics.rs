@@ -439,3 +439,74 @@ fn text_of(bits: u64) -> Option<u64> {
         })
     })
 }
+
+#[test]
+fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines() {
+    assert_eq!(gc_init(4 << 20, 8), OK);
+    assert_eq!(gc_set_support(0), OK);
+    assert_eq!(gc_begin_step(), OK);
+    assert_eq!(gc_set_work(u64::MAX / 4), OK);
+
+    let cl = gc_make_closure(1, 0, 0);
+    let co = gc_make_coroutine(cl, 0);
+    assert_ne!(co, ERROR_SENTINEL);
+    let cont = with_arena_mut(ERROR_SENTINEL, |rt| {
+        rt.arena.mutate(|mc| {
+            let made = crate::WasmContinuation::new(
+                mc,
+                Value::NULL,
+                Value::NULL,
+                Value::FALSE,
+                0,
+                0,
+                0,
+                ragwort_wasm_layout::ContinuationKind::Full as u32,
+                false,
+                Value::FALSE,
+                0,
+                0,
+                Value::NULL,
+            )
+            .expect("allocate continuation");
+            Value::object(mc, made).to_bits()
+        })
+    });
+    let kw = call("keyword-procedure", &[cl, cl, Value::NULL.to_bits(), Value::NULL.to_bits()]);
+    assert_ne!(kw, ERROR_SENTINEL, "keyword-procedure must accept WasmClosure");
+
+    let t = Value::TRUE.to_bits();
+    let f = Value::FALSE.to_bits();
+    let type_name = |v: u64| call("symbol->string", &[call("type-of", &[v])]);
+
+    // `type-of` and `kind-index`
+    assert_eq!(call("string=?", &[type_name(cl), string("procedure")]), t);
+    assert_eq!(call("string=?", &[type_name(cont), string("procedure")]), t);
+    assert_eq!(call("string=?", &[type_name(kw), string("procedure")]), t);
+    assert_eq!(call("string=?", &[type_name(co), string("coroutine")]), t);
+    assert_eq!(call("kind-index", &[cl]), fix(i64::from(Kind::Procedure.number())));
+    assert_eq!(call("kind-index", &[co]), fix(i64::from(Kind::Coroutine.number())));
+
+    // `procedure?`, `coroutine?`, `continuation?` through `gc_intrinsic`
+    assert_eq!(call("procedure?", &[cl]), t);
+    assert_eq!(call("procedure?", &[cont]), t);
+    assert_eq!(call("procedure?", &[kw]), t);
+    assert_eq!(call("procedure?", &[co]), f);
+    assert_eq!(call("coroutine?", &[co]), t);
+    assert_eq!(call("coroutine?", &[cl]), f);
+    assert_eq!(call("continuation?", &[cont]), t);
+    assert_eq!(call("continuation?", &[cl]), f);
+    assert_eq!(call("continuation?", &[co]), f);
+
+    // `procedure-keywords` must accept WasmClosure and WasmContinuation
+    let cl_kw = call("procedure-keywords", &[cl]);
+    assert_ne!(cl_kw, ERROR_SENTINEL);
+    assert_eq!(gc_car(cl_kw), Value::NULL.to_bits());
+    assert_eq!(gc_cdr(cl_kw), Value::NULL.to_bits());
+    let cont_kw = call("procedure-keywords", &[cont]);
+    assert_ne!(cont_kw, ERROR_SENTINEL);
+    assert_eq!(call("procedure-keywords", &[co]), ERROR_SENTINEL);
+    assert_eq!(last_fault(), Some("wrong-type"));
+
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}

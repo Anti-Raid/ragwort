@@ -49,6 +49,8 @@ pub const FALSE_IDS: u64 = crate::gc::FALSE_IDS;
 pub const PAGE: u64 = crate::gc::PAGE as u64;
 /// Words per page record. Records follow each other from the records base, one per page.
 pub const RECORD_WORDS: u64 = crate::gc::PAGE_WORDS as u64;
+/// Word offset of the object-start bitmap in a record: one bit per word of the page, set at the header of each allocated object.
+pub const STARTS_OFFSET: u64 = crate::gc::STARTS_OFFSET as u64;
 /// Word offset of the mark bitmap in a record: one bit per word of the page, set at the header of each marked object.
 /// The write barrier does nothing for an object whose bit is clear.
 pub const MARKS_OFFSET: u64 = crate::gc::MARKS_OFFSET as u64;
@@ -128,6 +130,7 @@ pub const BOXED_FLONUM: ObjectLayout = ObjectLayout::of::<crate::gc::Boxed>();
 pub const PAIR: ObjectLayout = ObjectLayout::of::<objects::Pair>();
 pub const PAIR_HEAD: usize = objects::Pair::HEAD.index();
 pub const PAIR_TAIL: usize = objects::Pair::TAIL.index();
+pub const PAIR_LENGTH: usize = objects::Pair::LENGTH.index();
 /// A mutable vector: values as items, no fields.
 pub const VECTOR: ObjectLayout = ObjectLayout::of::<objects::Vector>();
 /// An immutable vector, laid out as [`VECTOR`].

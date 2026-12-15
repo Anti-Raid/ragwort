@@ -11,7 +11,7 @@ use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::AnyVector;
 
 use crate::objects::{self, BytecodeFields, ClosureFields, HINT_KEY, HINT_SLOTS, Hints, HintsFields, SpillFields, StructFields, TaskFields};
-use ragwort_bytecode_intrinsics::{Apply, Intrinsic, Run, RunMachine};
+use ragwort_bytecode_intrinsics::{Apply, BytecodeOps, Intrinsic, Run, RunMachine};
 use ragwort_common_core::operands::Registers;
 use crate::kind::kind_of;
 use crate::{Capture, Context, Control, Fault, Op};
@@ -584,7 +584,7 @@ impl Step for Op {
                 }
                 let rest = frame.get(base + args - 1);
                 if !Pairs::new(mc).is_list(rest) {
-                    return Err(Fault::WrongType);
+                    return Err(Fault::ImproperList);
                 }
                 cx.set_values(base, args - 1, rest)?;
                 return Ok(Control::Return);

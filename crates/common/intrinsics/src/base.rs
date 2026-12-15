@@ -4,13 +4,12 @@ use ragwort_common_types::external::ExternalRef;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_core::equal::Equality;
 use ragwort_common_core::kind::Kinds;
-use ragwort_bytecode_core::kind::kind_of;
 use ragwort_common_core::objects::{self, BoxFields, ModuleFields};
 use crate::simplify::{Rewrite, Simplify};
 use ragwort_common_core::HostContext;
 
 use crate::Fuel;
-use crate::{Fault, equal};
+use crate::{Fault, IntrinsicBackend, equal};
 
 use super::Operands;
 use crate::Intrinsic;
@@ -21,13 +20,22 @@ pub(crate) struct BaseArea;
 impl BaseArea {
     /// Runs this operation.
     #[inline(always)]
-    pub(crate) fn dispatch<'gc>(op: Intrinsic, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        Self::run_base(op, cx.mc, operands, &mut *cx.fuel)
+    pub(crate) fn dispatch<'gc, B: IntrinsicBackend>(
+        op: Intrinsic,
+        cx: &mut HostContext<'_, 'gc>,
+        operands: impl Operands<'gc>,
+    ) -> Result<Value<'gc>, Fault> {
+        Self::run_base::<B>(op, cx.mc, operands, &mut *cx.fuel)
     }
 
     /// Runs the operations of the group.
     #[inline(always)]
-    fn run_base<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+    fn run_base<'gc, B: IntrinsicBackend>(
+        op: Intrinsic,
+        mc: &Mutation<'gc>,
+        operands: impl Operands<'gc>,
+        fuel: &mut Fuel,
+    ) -> Result<Value<'gc>, Fault> {
         Ok(match op {
             Intrinsic::Eq => Value::boolean(operands.get(0) == operands.get(1)),
             Intrinsic::Eqv => Value::boolean(Equality(mc).eqv_charged(operands.get(0), operands.get(1))?),
@@ -44,11 +52,11 @@ impl BaseArea {
             Intrinsic::IsNil => Value::boolean(operands.get(0) == Value::NIL),
             Intrinsic::IsNone => Value::boolean(operands.get(0) == Value::NONE),
             Intrinsic::IsVoid => Value::boolean(operands.get(0) == Value::VOID),
-            Intrinsic::TypeOf => kind_of(operands.get(0)).symbol(mc)?,
-            Intrinsic::KindIndex => Value::fixnum(i64::from(kind_of(operands.get(0)).number())).ok_or(Fault::OutOfRange)?,
+            Intrinsic::TypeOf => B::kind_of(operands.get(0)).symbol(mc)?,
+            Intrinsic::KindIndex => Value::fixnum(i64::from(B::kind_of(operands.get(0)).number())).ok_or(Fault::OutOfRange)?,
             Intrinsic::IsKindIn => {
                 let kinds = operands.get(1).as_fixnum().and_then(Kinds::from_bits).unwrap_or(Kinds::NONE);
-                Value::boolean(kinds.has(kind_of(operands.get(0))))
+                Value::boolean(kinds.has(B::kind_of(operands.get(0))))
             }
             Intrinsic::IsBoolean => Value::boolean(operands.get(0) == Value::TRUE || operands.get(0) == Value::FALSE),
             Intrinsic::IsExternal => Value::boolean(ExternalRef::of(operands.get(0)).is_some()),

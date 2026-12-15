@@ -2,8 +2,9 @@ use super::*;
 use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::IntrinsicIndex;
 use ragwort_wasm_layout::{
-    HINT_CELL_BYTES, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT, IMMUTABLE_VECTOR, INDEX_MASK, KINDS, MARKS_OFFSET, PAGE, PAIR,
-    RECORD_WORDS, TABLE, TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, VECTOR, kind_of_type_in, kind_types_in,
+    ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT, IMMUTABLE_VECTOR,
+    INDEX_MASK, KINDS, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, TABLE, TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, VECTOR,
+    kind_of_type_in, kind_types_in,
 };
 use wasm_encoder::{
     CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, MemorySection,
@@ -29,19 +30,26 @@ enum Probe {
     StructIs,
     BoxSet,
     VectorSet,
+    Cons,
+    MakeBox,
+    MakeWinder,
+    MakeClosure,
+    MakeClosureWide,
     /// Calls of standard intrinsics through `gc_intrinsic`.
     CallCar,
     CallStringAppend,
     CallListTail,
     CallVectorSet,
     CallFxAdd,
+    CallLength,
+    CallIsList,
     /// Inline table reads, each with its own cell.
     TableRef,
     TableRefOther,
 }
 
 impl Probe {
-    const ALL: [Probe; 19] = [
+    const ALL: [Probe; 26] = [
         Probe::Car,
         Probe::Cdr,
         Probe::BoxGet,
@@ -54,11 +62,18 @@ impl Probe {
         Probe::StructIs,
         Probe::BoxSet,
         Probe::VectorSet,
+        Probe::Cons,
+        Probe::MakeBox,
+        Probe::MakeWinder,
+        Probe::MakeClosure,
+        Probe::MakeClosureWide,
         Probe::CallCar,
         Probe::CallStringAppend,
         Probe::CallListTail,
         Probe::CallVectorSet,
         Probe::CallFxAdd,
+        Probe::CallLength,
+        Probe::CallIsList,
         Probe::TableRef,
         Probe::TableRefOther,
     ];
@@ -77,11 +92,18 @@ impl Probe {
             Probe::StructIs => "struct_is",
             Probe::BoxSet => "box_set",
             Probe::VectorSet => "vector_set",
+            Probe::Cons => "cons",
+            Probe::MakeBox => "make_box",
+            Probe::MakeWinder => "make_winder",
+            Probe::MakeClosure => "make_closure",
+            Probe::MakeClosureWide => "make_closure_wide",
             Probe::CallCar => "call_car",
             Probe::CallStringAppend => "call_string_append",
             Probe::CallListTail => "call_list_tail",
             Probe::CallVectorSet => "call_vector_set",
             Probe::CallFxAdd => "call_fx_add",
+            Probe::CallLength => "call_length",
+            Probe::CallIsList => "call_is_list",
             Probe::TableRef => "table_ref",
             Probe::TableRefOther => "table_ref_other",
         }
@@ -89,15 +111,17 @@ impl Probe {
 
     fn params(self) -> &'static [ValType] {
         match self {
+            Probe::MakeClosure | Probe::MakeClosureWide => &[ValType::I32],
             Probe::VectorRef | Probe::StructRef => &[ValType::I64, ValType::I32],
-            Probe::StructIs
+            Probe::Cons
+            | Probe::StructIs
             | Probe::BoxSet
             | Probe::CallStringAppend
             | Probe::CallListTail
             | Probe::CallFxAdd
             | Probe::TableRef
             | Probe::TableRefOther => &[ValType::I64, ValType::I64],
-            Probe::CallVectorSet => &[ValType::I64, ValType::I64, ValType::I64],
+            Probe::MakeWinder | Probe::CallVectorSet => &[ValType::I64, ValType::I64, ValType::I64],
             Probe::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
             _ => &[ValType::I64],
         }
@@ -124,6 +148,8 @@ impl Probe {
             Probe::CallListTail => Some("list-tail"),
             Probe::CallVectorSet => Some("vector-set!"),
             Probe::CallFxAdd => Some("fx+"),
+            Probe::CallLength => Some("length"),
+            Probe::CallIsList => Some("list?"),
             _ => None,
         }
     }
@@ -148,6 +174,11 @@ impl Probe {
             Probe::StructIs => paths.struct_is(code, 0, 1),
             Probe::BoxSet => paths.box_set(code, 0, 1),
             Probe::VectorSet => paths.vector_set(code, 0, 1, 2),
+            Probe::Cons => paths.cons(code, 0, 1),
+            Probe::MakeBox => paths.make_box(code, 0),
+            Probe::MakeWinder => paths.make_winder(code, 0, 1, Some(2)),
+            Probe::MakeClosure => paths.make_closure(code, |c| { c.local_get(0); }, ARITY_REST | 2, 3),
+            Probe::MakeClosureWide => paths.make_closure(code, |c| { c.local_get(0); }, 1, MAX_INLINE_UPVALUES + 2),
             Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3),
             Probe::TableRefOther => paths.table_ref_hinted(code, 0, 1, CELLS, HINT_CELL_BYTES, 3),
             _ => {}
@@ -156,7 +187,7 @@ impl Probe {
 }
 
 /// The probe module's global that holds the address of its cells for inline table reads, which it exports as `cells`.
-const CELLS: u32 = 6;
+const CELLS: u32 = 7;
 /// Cells of the probe module: one per table read probe.
 const CELL_COUNT: u32 = 2;
 
@@ -195,9 +226,10 @@ fn probe_module() -> Vec<u8> {
         heap_base: 0,
         records_base: 1,
         marking: 2,
-        window: 3,
-        last_error: 4,
-        hint_epoch: 5,
+        alloc_window: 3,
+        window: 4,
+        last_error: 5,
+        hint_epoch: 6,
         scratch: 0,
         imports: functions,
     };
@@ -703,6 +735,7 @@ fn kind_module(sets: &[Kinds]) -> Vec<u8> {
         heap_base: 0,
         records_base: 0,
         marking: 0,
+        alloc_window: 0,
         window: 0,
         last_error: 0,
         hint_epoch: 0,
@@ -1495,4 +1528,205 @@ fn the_layout_json_next_to_the_asset_has_every_constant_and_the_runtime_stamp() 
         };
         assert_eq!(read, fact.value, "{key}");
     }
+}
+
+/// Reads `(cursor, end, young)` directly from the runtime's bump-allocation window in linear memory.
+fn read_alloc_window(linked: &mut Linked) -> (u32, u32, u32) {
+    let base = linked.runtime_call::<(), i32>("gc_alloc_window", ()) as u32 as usize;
+    let data = linked.memory.data(&linked.store);
+    let u32_at = |off: u32| u32::from_le_bytes(data[base + off as usize..base + off as usize + 4].try_into().unwrap());
+    (u32_at(ALLOC_CURSOR), u32_at(ALLOC_END), u32_at(ALLOC_YOUNG))
+}
+
+#[test]
+fn inline_alloc_fresh_arena_survives_moving_gc_and_computes_list_lengths() {
+    let mut linked = Linked::new();
+    // Open a bump hole using a vector so Rust has NOT yet allocated any Pair, Box, WasmWinder, or WasmClosure:
+    // every object allocated below takes the Wasm inline fast path on its very first appearance in this arena.
+    let seed = linked.runtime_value::<(i32, i64)>("gc_make_vector", (1, fixnum(99) as i64));
+    let (c0, e0, y0) = read_alloc_window(&mut linked);
+    assert!(e0 - c0 >= 64, "expected an active bump hole after seed vector");
+
+    let bx = {
+        linked.fail();
+        let val = linked.probe_call::<i64, i64>("make_box", seed);
+        assert_ne!(linked.last_error(), 0, "make_box should take the fast path");
+        val
+    };
+    let (c1, _, y1) = read_alloc_window(&mut linked);
+    assert_eq!(c1 - c0, 2, "inline box takes 2 words");
+    assert_eq!(y1 - y0, 16, "inline box charges 16 young bytes");
+
+    let winder = {
+        linked.fail();
+        let val = linked.probe_call::<(i64, i64, i64), i64>("make_winder", (bx, fixnum(7) as i64, Value::NULL.to_bits() as i64));
+        assert_ne!(linked.last_error(), 0, "make_winder should take the fast path");
+        val
+    };
+    let (c2, _, y2) = read_alloc_window(&mut linked);
+    assert_eq!(c2 - c1, 4, "inline winder takes 4 words");
+    assert_eq!(y2 - y1, 32, "inline winder charges 32 young bytes");
+
+    let cl = {
+        linked.fail();
+        let val = linked.probe_call::<i32, i64>("make_closure", 17);
+        assert_ne!(linked.last_error(), 0, "make_closure should take the fast path");
+        val
+    };
+    let (c3, _, y3) = read_alloc_window(&mut linked);
+    assert_eq!(c3 - c2, 6, "inline 3-upvalue closure takes 6 words");
+    assert_eq!(y3 - y2, 48, "inline 3-upvalue closure charges 48 young bytes");
+    assert_eq!(linked.runtime_call::<(i64, i32, i64), i32>("gc_closure_set", (cl, 0, bx)), 0);
+    assert_eq!(linked.runtime_call::<(i64, i32, i64), i32>("gc_closure_set", (cl, 1, winder)), 0);
+    assert_eq!(linked.runtime_call::<(i64, i32, i64), i32>("gc_closure_set", (cl, 2, fixnum(55) as i64)), 0);
+
+    // Build a proper list of length 3 and an improper pair inline.
+    let nil = Value::NULL.to_bits() as i64;
+    linked.fail();
+    let p3 = linked.probe_call::<(i64, i64), i64>("cons", (cl, nil));
+    let p2 = linked.probe_call::<(i64, i64), i64>("cons", (winder, p3));
+    let p1 = linked.probe_call::<(i64, i64), i64>("cons", (bx, p2));
+    assert_ne!(linked.last_error(), 0, "cons should take the fast path");
+    let (c4, _, y4) = read_alloc_window(&mut linked);
+    assert_eq!(c4 - c3, 12, "three inline pairs take 12 words");
+    assert_eq!(y4 - y3, 96, "three inline pairs charge 96 young bytes");
+
+    let dotted = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(1) as i64, fixnum(2) as i64));
+    let nested_dotted = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(0) as i64, dotted));
+
+    // Check list length and list? before GC.
+    assert_eq!(linked.probe_call::<i64, i64>("call_length", p1) as u64, fixnum(3));
+    assert_eq!(linked.probe_call::<i64, i64>("call_is_list", p1) as u64, Value::TRUE.to_bits());
+    assert_eq!(linked.probe_call::<i64, i64>("call_is_list", dotted) as u64, Value::FALSE.to_bits());
+    assert_eq!(linked.probe_call::<i64, i64>("call_is_list", nested_dotted) as u64, Value::FALSE.to_bits());
+
+    // Root only the outer list plus weak watchers on every inner object, then force an evacuating collection.
+    // Because no Rust path has constructed a Pair, Box, WasmWinder, or WasmClosure yet, survival proves pre-registration.
+    let w_seed = linked.runtime_value::<i64>("gc_make_weak", seed);
+    let w_bx = linked.runtime_value::<i64>("gc_make_weak", bx);
+    let w_winder = linked.runtime_value::<i64>("gc_make_weak", winder);
+    let w_cl = linked.runtime_value::<i64>("gc_make_weak", cl);
+    let watchers = linked.runtime_value::<(i32, i64)>("gc_make_vector", (4, Value::FALSE.to_bits() as i64));
+    for (idx, weak) in [w_seed, w_bx, w_winder, w_cl].into_iter().enumerate() {
+        assert_eq!(linked.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", (watchers, idx as i32, weak)), 0);
+    }
+    linked.set_root(0, p1 as u64);
+    linked.set_root(1, watchers as u64);
+    linked.collect("gc_collect_evacuating", None);
+    let p1 = linked.root(0) as i64;
+    let watchers = linked.root(1) as i64;
+    for (idx, name) in [(0, "seed"), (1, "bx"), (2, "winder"), (3, "cl")] {
+        let weak = linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (watchers, idx));
+        let watched = linked.runtime_call::<i64, i64>("gc_weak_get", weak);
+        assert_ne!(watched, Value::NIL.to_bits() as i64, "{name} was not traced through inline-allocated parents");
+    }
+
+    // Every nested object must have been traced (proving pre-registration and Bits::Starts) and updated in place.
+    assert_eq!(linked.probe_call::<i64, i64>("call_length", p1) as u64, fixnum(3));
+    let bx = linked.runtime_call::<i64, i64>("gc_car", p1);
+    let p2 = linked.runtime_call::<i64, i64>("gc_cdr", p1);
+    let winder = linked.runtime_call::<i64, i64>("gc_car", p2);
+    let p3 = linked.runtime_call::<i64, i64>("gc_cdr", p2);
+    let cl = linked.runtime_call::<i64, i64>("gc_car", p3);
+    let tail = linked.runtime_call::<i64, i64>("gc_cdr", p3);
+    assert_eq!(tail, nil);
+
+    let seed = linked.runtime_call::<i64, i64>("gc_box_get", bx);
+    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (seed, 0)) as u64, fixnum(99));
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_winder_before", winder), bx);
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_winder_after", winder) as u64, fixnum(7));
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_winder_parent", winder), nil);
+
+    assert_eq!(linked.runtime_call::<i64, i32>("gc_closure_func", cl), 17);
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_closure_arity", cl) as u32, ARITY_REST | 2);
+    assert_eq!(linked.runtime_call::<i64, i32>("gc_closure_len", cl), 3);
+    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 0)), bx);
+    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 1)), winder);
+    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 2)) as u64, fixnum(55));
+
+    // Also verify closures with > MAX_INLINE_UPVALUES fall back directly to `gc_make_closure`.
+    let wide_cl = {
+        linked.fail();
+        let val = linked.probe_call::<i32, i64>("make_closure_wide", 23);
+        assert_eq!(linked.last_error(), 0, "wide closure (> MAX_INLINE_UPVALUES) must call gc_make_closure");
+        val
+    };
+    assert_eq!(linked.runtime_call::<i64, i32>("gc_closure_func", wide_cl), 23);
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_closure_arity", wide_cl), 1);
+    assert_eq!(linked.runtime_call::<i64, i32>("gc_closure_len", wide_cl), (MAX_INLINE_UPVALUES + 2) as i32);
+}
+
+#[test]
+fn inline_alloc_falls_back_during_marking_and_across_holes_and_triggers_nursery_gc() {
+    let mut linked = Linked::new();
+    // 1. Allocate across many page holes (2000 pairs = 64 KiB > 16 pages) and verify list integrity.
+    let mut list = Value::NULL.to_bits() as i64;
+    linked.set_root(0, list as u64);
+    for i in 0..2000u64 {
+        list = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(i as i64) as i64, list));
+        linked.set_root(0, list as u64);
+    }
+    assert_eq!(linked.probe_call::<i64, i64>("call_length", list) as u64, fixnum(2000));
+    linked.collect("gc_collect", None);
+    let mut cur = linked.root(0) as i64;
+    for i in (0..2000u64).rev() {
+        assert_eq!(linked.probe_call::<i64, i64>("car", cur) as u64, fixnum(i as i64));
+        cur = linked.probe_call::<i64, i64>("cdr", cur);
+    }
+    assert_eq!(cur, Value::NULL.to_bits() as i64);
+
+    // 2. While a major collection is in Phase::Marking, inline alloc must fall back to the runtime so newly
+    // allocated objects are colored marked.
+    let anchor = linked.runtime_value::<(i32, i64)>("gc_make_vector", (2, fixnum(0) as i64));
+    linked.set_root(0, anchor as u64);
+    linked.collect("gc_collect_slice", Some(1));
+    // Open a bump hole so only the `marking != 0` check forces the slow path.
+    let _ = linked.runtime_value::<(i32, i64)>("gc_make_vector", (1, fixnum(0) as i64));
+    let (c_before, e_before, _) = read_alloc_window(&mut linked);
+    assert!(e_before - c_before >= 16, "hole should have room");
+    linked.fail();
+    let bx = linked.probe_call::<i64, i64>("make_box", fixnum(1234) as i64);
+    assert_eq!(linked.last_error(), 0, "make_box during Phase::Marking must take the slow path");
+    linked.fail();
+    let pair = linked.probe_call::<(i64, i64), i64>("cons", (bx, Value::NULL.to_bits() as i64));
+    assert_eq!(linked.last_error(), 0, "cons during Phase::Marking must take the slow path");
+    linked.set_root(1, pair as u64);
+    linked.collect("gc_collect", None);
+    let pair = linked.root(1) as i64;
+    let bx = linked.runtime_call::<i64, i64>("gc_car", pair);
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_box_get", bx) as u64, fixnum(1234));
+
+    // 3. Inline allocations update `young`, so allocating past the nursery triggers minor collections across steps.
+    let minors_before = linked.runtime_call::<(), i64>("gc_minors", ());
+    for _ in 0..40 {
+        assert_eq!(linked.runtime_call::<(), i32>("gc_end_step", ()), 0);
+        assert_eq!(linked.runtime_call::<(), i32>("gc_begin_step", ()), 0);
+        // Allocate ~16 KiB of dead pairs per step (~640 KiB total > 256 KiB nursery).
+        for i in 0..512i64 {
+            let _ = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(i) as i64, Value::NULL.to_bits() as i64));
+        }
+    }
+    let minors_after = linked.runtime_call::<(), i64>("gc_minors", ());
+    assert!(minors_after > minors_before, "inline young-byte accounting must trigger minor GC ({minors_before} -> {minors_after})");
+
+    // 4. Dirty-card scan on an old inline-allocated box: `scan_cards` uses `Bits::Starts` to locate headers inside a
+    // dirty card during minor GC. Without `Bits::Starts`, a young object stored into an old inline box is lost.
+    let _ = linked.runtime_value::<(i32, i64)>("gc_make_vector", (1, fixnum(0) as i64));
+    linked.fail();
+    let old_box = linked.probe_call::<i64, i64>("make_box", fixnum(0) as i64);
+    assert_ne!(linked.last_error(), 0, "old_box must be allocated inline");
+    linked.set_root(0, old_box as u64);
+    // Promote `old_box` in place (minor GC marks surviving young objects without moving them, keeping its `Bits::Starts` bit).
+    linked.collect("gc_collect_minor", None);
+    let old_box = linked.root(0) as i64;
+    // Allocate a young pair held ONLY by `old_box`, then watch it with a weak ref across minor GC.
+    let young_pair = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(777) as i64, Value::NULL.to_bits() as i64));
+    let watch = linked.runtime_value::<i64>("gc_make_weak", young_pair);
+    linked.set_root(1, watch as u64);
+    assert_eq!(linked.probe_call::<(i64, i64), i32>("box_set", (old_box, young_pair)), 0);
+    linked.collect("gc_collect_minor", None);
+    let watch = linked.root(1) as i64;
+    let alive = linked.runtime_call::<i64, i64>("gc_weak_get", watch);
+    assert_ne!(alive, Value::NIL.to_bits() as i64, "dirty card on old inline box must retain young target (needs Bits::Starts)");
+    assert_eq!(linked.runtime_call::<i64, i64>("gc_car", alive) as u64, fixnum(777));
 }

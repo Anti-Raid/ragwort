@@ -10,6 +10,52 @@ use ragwort_common_core::{Fault, Fuel, Operands, Traits};
 use crate::Intrinsic;
 use crate::simplify::Rule;
 
+/// Backend-specific object classification needed by intrinsics that inspect procedure, coroutine, or continuation values
+/// (`type-of`, `kind-index`, `kind-in?`, `procedure?`, `coroutine?`, `continuation?`, `keyword-procedure`,
+/// `procedure-keywords`).
+pub trait IntrinsicBackend {
+    /// Returns the object kind table starting at [`ragwort_common_core::objects::Common::BASE`], passed to [`Kind::of_in`].
+    fn kinds() -> &'static [Kind];
+    /// Fixed GC type number of a continuation object, or `None` if no continuation objects can appear.
+    const CONTINUATION_TYPE: Option<u16>;
+
+    /// Returns the [`Kind`] of `value` in this backend.
+    #[inline(always)]
+    fn kind_of(value: Value<'_>) -> Kind {
+        Kind::of_in(value, Self::kinds())
+    }
+
+    /// Returns whether `value` is callable as a procedure in this backend.
+    #[inline(always)]
+    fn is_procedure(value: Value<'_>) -> bool {
+        Self::kind_of(value) == Kind::Procedure
+    }
+
+    /// Returns whether `value` is a coroutine in this backend.
+    #[inline(always)]
+    fn is_coroutine(value: Value<'_>) -> bool {
+        Self::kind_of(value) == Kind::Coroutine
+    }
+
+    /// Returns whether `value` is a continuation object in this backend.
+    #[inline(always)]
+    fn is_continuation(value: Value<'_>) -> bool {
+        Self::CONTINUATION_TYPE.is_some_and(|ty| value.object_parts().is_some_and(|(found, _)| found == ty))
+    }
+}
+
+/// Backend for compile-time constant folding where only common/data objects exist (no backend closures, continuations,
+/// or coroutines).
+pub struct CommonBackend;
+
+impl IntrinsicBackend for CommonBackend {
+    #[inline(always)]
+    fn kinds() -> &'static [Kind] {
+        &[]
+    }
+    const CONTINUATION_TYPE: Option<u16> = None;
+}
+
 /// The entry point of an intrinsic for any number of arguments, passed as a slice. See [`ValueFns`].
 pub type SliceFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, &mut Fault, &[Value<'gc>]) -> Value<'gc>;
 
@@ -159,10 +205,9 @@ impl Test {
 #[derive(Clone, Copy, Debug)]
 pub struct Def {
     pub name: &'static str,
-    /// The encoded arity, in the format of [`Bytecode`](ragwort_bytecode_core::objects::Bytecode), or [`Shape::EVEN`].
+    /// The encoded arity, in the format of [`Shape`], or [`Shape::EVEN`].
     pub arity: i64,
     pub traits: Traits,
-    pub run: ValueFns,
     /// The rule that simplifies its calls when code is compiled. See [`crate::simplify`].
     pub rule: Option<Rule>,
     /// The kind of every value it returns, for an operation that makes a new object.
@@ -178,8 +223,8 @@ pub struct Def {
 impl Def {
     /// Returns the declaration of an intrinsic with no facts.
     #[inline]
-    pub const fn new(name: &'static str, arity: i64, traits: Traits, run: ValueFns) -> Self {
-        Def { name, arity, traits, run, rule: None, makes: None, returns: Kinds::ALL, needs: Needs::Any, test: None }
+    pub const fn new(name: &'static str, arity: i64, traits: Traits) -> Self {
+        Def { name, arity, traits, rule: None, makes: None, returns: Kinds::ALL, needs: Needs::Any, test: None }
     }
 
     /// Returns the declaration with the rule `rule`.
@@ -301,10 +346,33 @@ impl Def {
     pub const fn constructs(&self) -> bool {
         self.has(Traits::CONSTRUCTS) && self.has(Traits::DISCARD)
     }
+}
 
-    /// Runs the operation on `args` outside the loop of the VM, as the compiler does to fold a call.
-    pub fn run_outside<'gc>(&self, mc: &Mutation<'gc>, args: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+impl Intrinsic {
+    /// Returns whether this operation inspects backend-owned object kinds or continuation tags (`IntrinsicBackend`).
+    #[inline]
+    pub const fn needs_backend(self) -> bool {
+        matches!(
+            self,
+            Intrinsic::TypeOf
+                | Intrinsic::KindIndex
+                | Intrinsic::IsKindIn
+                | Intrinsic::IsProcedure
+                | Intrinsic::IsCoroutine
+                | Intrinsic::IsContinuation
+                | Intrinsic::MakeKeywordProcedure
+                | Intrinsic::ProcedureKeywords
+        )
+    }
+
+    /// Runs the operation on `args` outside a backend loop using backend `B`, as the compiler does to fold a call.
+    pub fn run_outside<'gc, B: IntrinsicBackend>(
+        self,
+        mc: &Mutation<'gc>,
+        args: &[Value<'gc>],
+        fuel: &mut Fuel,
+    ) -> Result<Value<'gc>, Fault> {
         let mut fault = Fault::WrongType;
-        ValueFns::checked((self.run.slice)(mc, fuel, &mut fault, args), fault)
+        ValueFns::checked((self.fns::<B>().slice)(mc, fuel, &mut fault, args), fault)
     }
 }

@@ -12,19 +12,34 @@
 
 use std::sync::OnceLock;
 
+use ragwort_common_core::gc::Value;
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_wasm_layout::{
-    BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG, CURSOR_TAG, Class, ERR_NOT_FOUND, EXTERN_TABLE,
-    EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FALSE, FALSE_IDS, FIXNUM_MASK, FLONUM_MASK, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE,
-    IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_STRING_TAG, KIND_CONSTANTS, KINDS, LENGTH_SHIFT, MARKS_OFFSET,
-    OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL, RECORD_WORDS, STRUCT, STRUCT_KIND, STRUCT_TYPE, TABLE,
-    TABLE_ENTRIES, TABLE_PAIRS, TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR,
-    WINDOW_END, WINDOW_SP, kind_of_constant, kind_of_type_in, kind_types_in,
+    ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG,
+    CURSOR_TAG, Class, ERR_NOT_FOUND, EXTERN_TABLE, EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FALSE, FALSE_IDS, FIXNUM_MASK,
+    FLONUM_MASK, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT,
+    INLINE_STRING_TAG, KIND_CONSTANTS, KINDS, LENGTH_SHIFT, MARKS_OFFSET, OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD,
+    PAIR_LENGTH, PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
+    TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CLOSURE, WASM_CLOSURE_ARITY,
+    WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_END, WINDOW_SP,
+    kind_of_constant, kind_of_type_in, kind_types_in,
 };
 use wasm_encoder::{BlockType, EntityType, ImportSection, InstructionSink, MemArg, MemArgTarget, TypeSection, ValType};
 
 /// The result of a runtime call that failed: an impossible value, since object index 0 is never used. See ABI.md §2.
 const ERROR_SENTINEL: i64 = ragwort_wasm_layout::ERROR_SENTINEL as i64;
+/// The empty list `()`.
+const NULL: i64 = Value::NULL.to_bits() as i64;
+/// Maximum closure upvalue count allocated inline before falling back directly to `gc_make_closure`.
+pub const MAX_INLINE_UPVALUES: u32 = 8;
+
+// Inline allocation writes every field of these layouts directly; fail to build if any layout changes.
+const _: () = {
+    assert!(PAIR.fields == 3 && !PAIR.items);
+    assert!(BOX.fields == 1 && !BOX.items);
+    assert!(WASM_WINDER.fields == 3 && !WASM_WINDER.items);
+    assert!(WASM_CLOSURE.fields == 2 && WASM_CLOSURE.items);
+};
 
 #[cfg(test)]
 #[path = "tests/fast_paths.rs"]
@@ -36,11 +51,16 @@ pub enum Import {
     HeapBase,
     RecordsBase,
     MarkingAddr,
+    AllocWindow,
     LastErrorAddr,
     LayoutStamp,
+    Cons,
     Car,
     Cdr,
+    MakeBox,
     BoxGet,
+    MakeWinder,
+    MakeClosure,
     VectorLen,
     VectorRef,
     StructRef,
@@ -57,16 +77,21 @@ pub enum Import {
 }
 
 impl Import {
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 26;
     pub const ALL: [Import; Import::COUNT] = [
         Import::HeapBase,
         Import::RecordsBase,
         Import::MarkingAddr,
+        Import::AllocWindow,
         Import::LastErrorAddr,
         Import::LayoutStamp,
+        Import::Cons,
         Import::Car,
         Import::Cdr,
+        Import::MakeBox,
         Import::BoxGet,
+        Import::MakeWinder,
+        Import::MakeClosure,
         Import::VectorLen,
         Import::VectorRef,
         Import::StructRef,
@@ -88,11 +113,16 @@ impl Import {
             Import::HeapBase => "gc_heap_base",
             Import::RecordsBase => "gc_records_base",
             Import::MarkingAddr => "gc_marking_addr",
+            Import::AllocWindow => "gc_alloc_window",
             Import::LastErrorAddr => "gc_last_error_addr",
             Import::LayoutStamp => "gc_layout_stamp",
+            Import::Cons => "gc_cons",
             Import::Car => "gc_car",
             Import::Cdr => "gc_cdr",
+            Import::MakeBox => "gc_make_box",
             Import::BoxGet => "gc_box_get",
+            Import::MakeWinder => "gc_make_winder",
+            Import::MakeClosure => "gc_make_closure",
             Import::VectorLen => "gc_vector_len",
             Import::VectorRef => "gc_vector_ref",
             Import::StructRef => "gc_struct_ref",
@@ -114,16 +144,19 @@ impl Import {
             Import::HeapBase
             | Import::RecordsBase
             | Import::MarkingAddr
+            | Import::AllocWindow
             | Import::LastErrorAddr
             | Import::LayoutStamp
             | Import::StackWindow
             | Import::HintEpochAddr => &[],
-            Import::Car | Import::Cdr | Import::BoxGet | Import::VectorLen => &[ValType::I64],
+            Import::Car | Import::Cdr | Import::MakeBox | Import::BoxGet | Import::VectorLen => &[ValType::I64],
             Import::StackGrow | Import::HintCells => &[ValType::I32],
             Import::TableGetHinted => &[ValType::I64, ValType::I64, ValType::I32],
             Import::Intrinsic => &[ValType::I32, ValType::I32],
             Import::VectorRef | Import::StructRef => &[ValType::I64, ValType::I32],
-            Import::StructIs | Import::BoxSet => &[ValType::I64, ValType::I64],
+            Import::Cons | Import::StructIs | Import::BoxSet => &[ValType::I64, ValType::I64],
+            Import::MakeWinder => &[ValType::I64, ValType::I64, ValType::I64],
+            Import::MakeClosure => &[ValType::I32, ValType::I32, ValType::I32],
             Import::WriteBarrier | Import::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
         }
     }
@@ -133,6 +166,7 @@ impl Import {
             Import::HeapBase
             | Import::RecordsBase
             | Import::MarkingAddr
+            | Import::AllocWindow
             | Import::LastErrorAddr
             | Import::VectorLen
             | Import::StructIs
@@ -144,9 +178,13 @@ impl Import {
             | Import::HintEpochAddr
             | Import::HintCells => &[ValType::I32],
             Import::LayoutStamp
+            | Import::Cons
             | Import::Car
             | Import::Cdr
+            | Import::MakeBox
             | Import::BoxGet
+            | Import::MakeWinder
+            | Import::MakeClosure
             | Import::VectorRef
             | Import::StructRef
             | Import::Intrinsic
@@ -250,6 +288,8 @@ pub struct FastPaths {
     pub records_base: u32,
     /// Global that holds `gc_marking_addr()`.
     pub marking: u32,
+    /// Global that holds `gc_alloc_window()`, the address of the bump-allocation window (`cursor`, `end`, `young`).
+    pub alloc_window: u32,
     /// Global that holds `gc_stack_window()`, the address of the window onto the running segment.
     pub window: u32,
     /// Global that holds `gc_last_error_addr()`, the address of the last-error word.
@@ -271,12 +311,13 @@ impl FastPaths {
         MemArg { offset: u64::from(offset), align: 3, target: MemArgTarget::Memory(self.memory), ordering: None }
     }
 
-    /// Stores `gc_heap_base()`, `gc_records_base()`, `gc_marking_addr()`, `gc_stack_window()`, `gc_last_error_addr()`
-    /// and `gc_hint_epoch_addr()` in their globals.
+    /// Stores `gc_heap_base()`, `gc_records_base()`, `gc_marking_addr()`, `gc_alloc_window()`, `gc_stack_window()`,
+    /// `gc_last_error_addr()` and `gc_hint_epoch_addr()` in their globals.
     pub fn load_bases(&self, code: &mut InstructionSink<'_>) {
         code.call(self.function(Import::HeapBase)).global_set(self.heap_base);
         code.call(self.function(Import::RecordsBase)).global_set(self.records_base);
         code.call(self.function(Import::MarkingAddr)).global_set(self.marking);
+        code.call(self.function(Import::AllocWindow)).global_set(self.alloc_window);
         code.call(self.function(Import::StackWindow)).global_set(self.window);
         code.call(self.function(Import::LastErrorAddr)).global_set(self.last_error);
         code.call(self.function(Import::HintEpochAddr)).global_set(self.hint_epoch);
@@ -381,13 +422,19 @@ impl FastPaths {
             .i32_add();
     }
 
+    /// Pushes field `number` of `value`, which the caller has already checked is an object of `layout`'s type.
+    pub fn object_field(&self, code: &mut InstructionSink<'_>, value: u32, layout: ObjectLayout, number: usize) {
+        self.header(code, value);
+        code.i64_load(self.memarg(layout.field_offset(number)));
+    }
+
     /// Reads field `number` of an object of layout `layout`, or calls `fallback` with `value`.
     fn field(&self, code: &mut InstructionSink<'_>, value: u32, layout: ObjectLayout, number: usize, fallback: Import) {
         code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
         self.is_object(code, value, layout);
         code.i32_eqz().br_if(0);
-        self.header(code, value);
-        code.i64_load(self.memarg(layout.field_offset(number))).br(1).end();
+        self.object_field(code, value, layout, number);
+        code.br(1).end();
         code.local_get(value).call(self.function(fallback)).end();
     }
 
@@ -594,6 +641,217 @@ impl FastPaths {
     /// Returns the `MemArg` of an `i32` at byte `offset`.
     fn memarg32(&self, offset: u32) -> MemArg {
         MemArg { offset: u64::from(offset), align: 2, target: MemArgTarget::Memory(self.memory), ordering: None }
+    }
+
+    /// `gc_cons`: allocates a pair `(head . tail)` inline via bump allocation, or calls `gc_cons` when the collector is
+    /// marking or the active hole is full. Overwrites `self.scratch`.
+    pub fn cons(&self, code: &mut InstructionSink<'_>, head: u32, tail: u32) {
+        self.alloc_object(
+            code,
+            PAIR,
+            0,
+            |code| {
+                code.local_get(self.scratch).local_get(head).i64_store(self.memarg(PAIR.field_offset(PAIR_HEAD)));
+                code.local_get(self.scratch).local_get(tail).i64_store(self.memarg(PAIR.field_offset(PAIR_TAIL)));
+                // Compute proper-list length: 1 for `()`, `tail.length + 1` for a proper-list pair, else 0.
+                code.local_get(self.scratch);
+                code.local_get(tail).i64_const(NULL).i64_eq();
+                code.if_(BlockType::Result(ValType::I64));
+                code.i64_const(1);
+                code.else_();
+                self.is_object(code, tail, PAIR);
+                code.if_(BlockType::Result(ValType::I64));
+                self.header(code, tail);
+                code.i64_load(self.memarg(PAIR.field_offset(PAIR_LENGTH))).i64_eqz();
+                code.if_(BlockType::Result(ValType::I64));
+                code.i64_const(0);
+                code.else_();
+                self.header(code, tail);
+                code.i64_load(self.memarg(PAIR.field_offset(PAIR_LENGTH))).i64_const(1).i64_add();
+                code.end();
+                code.else_();
+                code.i64_const(0);
+                code.end();
+                code.end();
+                code.i64_store(self.memarg(PAIR.field_offset(PAIR_LENGTH)));
+            },
+            |code| {
+                code.local_get(head).local_get(tail).call(self.function(Import::Cons));
+            },
+        );
+    }
+
+    /// `gc_make_box`: allocates a mutable box holding `value` inline via bump allocation, or calls `gc_make_box`.
+    /// Overwrites `self.scratch`.
+    pub fn make_box(&self, code: &mut InstructionSink<'_>, value: u32) {
+        self.alloc_object(
+            code,
+            BOX,
+            0,
+            |code| {
+                code.local_get(self.scratch).local_get(value).i64_store(self.memarg(BOX.field_offset(BOX_VALUE)));
+            },
+            |code| {
+                code.local_get(value).call(self.function(Import::MakeBox));
+            },
+        );
+    }
+
+    /// `gc_make_winder`: allocates a `WasmWinder` inline via bump allocation, or calls `gc_make_winder`.
+    /// When `parent` is `None`, stores `()` (`Value::NULL`) as the parent. Overwrites `self.scratch`.
+    pub fn make_winder(&self, code: &mut InstructionSink<'_>, before: u32, after: u32, parent: Option<u32>) {
+        self.alloc_object(
+            code,
+            WASM_WINDER,
+            0,
+            |code| {
+                code.local_get(self.scratch).local_get(before).i64_store(self.memarg(WASM_WINDER.field_offset(WASM_WINDER_BEFORE)));
+                code.local_get(self.scratch).local_get(after).i64_store(self.memarg(WASM_WINDER.field_offset(WASM_WINDER_AFTER)));
+                code.local_get(self.scratch);
+                match parent {
+                    Some(local) => {
+                        code.local_get(local);
+                    }
+                    None => {
+                        code.i64_const(NULL);
+                    }
+                }
+                code.i64_store(self.memarg(WASM_WINDER.field_offset(WASM_WINDER_PARENT)));
+            },
+            |code| {
+                code.local_get(before).local_get(after);
+                match parent {
+                    Some(local) => {
+                        code.local_get(local);
+                    }
+                    None => {
+                        code.i64_const(NULL);
+                    }
+                }
+                code.call(self.function(Import::MakeWinder));
+            },
+        );
+    }
+
+    /// `gc_make_closure`: allocates a `WasmClosure` with `upvalues` slots initialized to `()` inline when
+    /// `upvalues <= MAX_INLINE_UPVALUES`, or calls `gc_make_closure`. `emit_func_idx` must push the `i32` funcref
+    /// table index without modifying `self.scratch`. Overwrites `self.scratch`.
+    pub fn make_closure(
+        &self,
+        code: &mut InstructionSink<'_>,
+        emit_func_idx: impl Fn(&mut InstructionSink<'_>),
+        arity: u32,
+        upvalues: u32,
+    ) {
+        if upvalues > MAX_INLINE_UPVALUES {
+            emit_func_idx(code);
+            code.i32_const(arity as i32).i32_const(upvalues as i32).call(self.function(Import::MakeClosure));
+            return;
+        }
+        self.alloc_object(
+            code,
+            WASM_CLOSURE,
+            upvalues,
+            |code| {
+                code.local_get(self.scratch);
+                emit_func_idx(code);
+                code.i64_extend_i32_u().i64_store(self.memarg(WASM_CLOSURE.field_offset(WASM_CLOSURE_FUNC)));
+                code.local_get(self.scratch)
+                    .i64_const(i64::from(arity))
+                    .i64_store(self.memarg(WASM_CLOSURE.field_offset(WASM_CLOSURE_ARITY)));
+                for index in 0..upvalues {
+                    code.local_get(self.scratch)
+                        .i64_const(NULL)
+                        .i64_store(self.memarg(WASM_CLOSURE.items_offset() + index * 8));
+                }
+            },
+            |code| {
+                emit_func_idx(code);
+                code.i32_const(arity as i32).i32_const(upvalues as i32).call(self.function(Import::MakeClosure));
+            },
+        );
+    }
+
+    /// Allocates an object of `layout` with `items` trailing item words via the bump-pointer window, or runs `slow`
+    /// when a major collection is marking or the active hole has fewer than `1 + layout.fields + items` words left.
+    ///
+    /// Inside `write_body`, `self.scratch` holds the byte address of the object's header and the tagged object value
+    /// sits on the operand stack; `write_body` must leave stack height unchanged. `slow` must push one `i64` result.
+    fn alloc_object(
+        &self,
+        code: &mut InstructionSink<'_>,
+        layout: ObjectLayout,
+        items: u32,
+        write_body: impl FnOnce(&mut InstructionSink<'_>),
+        slow: impl FnOnce(&mut InstructionSink<'_>),
+    ) {
+        let size = 1 + layout.fields + items;
+        let bytes = (size * 8) as i32;
+        let header = u64::from(layout.number) | (u64::from(items) << LENGTH_SHIFT);
+
+        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        // Allocations during `Phase::Marking` must be colored marked; fall back to the runtime export.
+        code.global_get(self.marking).i32_load(self.window_field(0)).br_if(0);
+        // Check `cursor + size <= end`, saving the allocated word index `at` in `self.scratch`.
+        code.global_get(self.alloc_window)
+            .i32_load(self.window_field(ALLOC_CURSOR))
+            .local_tee(self.scratch)
+            .i32_const(size as i32)
+            .i32_add()
+            .global_get(self.alloc_window)
+            .i32_load(self.window_field(ALLOC_END))
+            .i32_gt_u()
+            .br_if(0);
+        // Advance `cursor` and `young`.
+        code.global_get(self.alloc_window)
+            .local_get(self.scratch)
+            .i32_const(size as i32)
+            .i32_add()
+            .i32_store(self.window_field(ALLOC_CURSOR));
+        code.global_get(self.alloc_window)
+            .global_get(self.alloc_window)
+            .i32_load(self.window_field(ALLOC_YOUNG))
+            .i32_const(bytes)
+            .i32_add()
+            .i32_store(self.window_field(ALLOC_YOUNG));
+        // Set `Bits::Starts` for word index `at` (`self.scratch`) in its page record.
+        self.starts_word_addr(code, self.scratch);
+        self.starts_word_addr(code, self.scratch);
+        code.i64_load(self.memarg((STARTS_OFFSET * 8) as u32))
+            .i64_const(1)
+            .local_get(self.scratch)
+            .i64_extend_i32_u()
+            .i64_shl()
+            .i64_or()
+            .i64_store(self.memarg((STARTS_OFFSET * 8) as u32));
+        // Push the tagged object value before replacing `self.scratch` with the header's byte address.
+        code.local_get(self.scratch)
+            .i64_extend_i32_u()
+            .i64_const(i64::from(INDEX_SHIFT))
+            .i64_shl()
+            .i64_const(layout.reference_bits() as i64)
+            .i64_or();
+        code.local_get(self.scratch)
+            .i32_const(3)
+            .i32_shl()
+            .global_get(self.heap_base)
+            .i32_add()
+            .local_tee(self.scratch);
+        code.i64_const(header as i64).i64_store(self.memarg(0));
+        write_body(code);
+        code.br(1).end();
+        slow(code);
+        code.end();
+    }
+
+    /// Pushes the byte address of the page-record bitmap word holding the start bit of word index `at` (`i32` local),
+    /// to be loaded or stored at byte offset `STARTS_OFFSET * 8`.
+    fn starts_word_addr(&self, code: &mut InstructionSink<'_>, at: u32) {
+        let page_shift = PAGE.trailing_zeros();
+        let bitmap_words = PAGE / 64;
+        code.local_get(at).i32_const(page_shift as i32).i32_shr_u().i32_const(RECORD_WORDS as i32).i32_mul();
+        code.local_get(at).i32_const(6).i32_shr_u().i32_const((bitmap_words - 1) as i32).i32_and().i32_add();
+        code.i32_const(3).i32_shl().global_get(self.records_base).i32_add();
     }
 
     /// `gc_box_get`: pushes the value in the box `value`.

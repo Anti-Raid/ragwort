@@ -51,6 +51,7 @@ pub const CORO_NEW: u32 = 0;
 pub const CORO_RUNNING: u32 = 1;
 pub const CORO_SUSPENDED: u32 = 2;
 pub const CORO_DEAD: u32 = 3;
+pub const CORO_FAILED: u32 = 4;
 
 pub(crate) use ragwort_wasm_layout::objects::*;
 
@@ -395,7 +396,17 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
     RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
     // The arena's own roots hold the main program's segment, the running coroutine, and the values of the stack window.
     match Arena::try_new(limit_bytes as usize, coroutines::STACK_ROOTS) {
-        Ok(arena) => {
+        Ok(mut arena) => {
+            // Pre-register every type that compiled Wasm may allocate inline, so the collector knows its descriptor
+            // even before Rust ever allocates one.
+            let registered = ragwort_common_types::pair::Pairs::register(&mut arena)
+                .and_then(|()| arena.register::<ragwort_common_core::objects::Box>())
+                .and_then(|()| arena.register::<WasmWinder>())
+                .and_then(|()| arena.register::<WasmClosure>());
+            if registered.is_err() {
+                set_error(ERR_OUT_OF_MEMORY);
+                return -ERR_OUT_OF_MEMORY;
+            }
             let made = arena.mutate(|mc| {
                 mc.grow_host_roots(roots as usize)?;
                 coroutines::Stacks::new(mc)
@@ -443,6 +454,23 @@ pub fn records_base() -> u32 {
 pub fn marking_addr() -> u32 {
     with_arena_mut(0, |rt| rt.arena.marking_addr() as u32)
 }
+
+/// Returns the byte address of the bump-allocation window (`cursor`, `end`, `young`, three `u32`s on wasm32; `0` if
+/// uninitialized). Compiled code bumps `cursor` up to `end` and adds `size * 8` to `young` to allocate fixed-size
+/// objects inline. Stable until `gc_init` or `gc_reset`.
+pub fn alloc_window() -> u32 {
+    with_arena_mut(0, |rt| rt.arena.alloc_window() as u32)
+}
+
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    // Compiled Wasm reads `Arena::alloc_window()` as three consecutive `u32`s at `ALLOC_*` offsets.
+    assert!(size_of::<usize>() == 4);
+    assert!(ragwort_wasm_layout::ALLOC_CURSOR == 0);
+    assert!(ragwort_wasm_layout::ALLOC_END == 4);
+    assert!(ragwort_wasm_layout::ALLOC_YOUNG == 8);
+    assert!(ragwort_wasm_layout::ALLOC_BYTES == 12);
+};
 
 static INDEX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 

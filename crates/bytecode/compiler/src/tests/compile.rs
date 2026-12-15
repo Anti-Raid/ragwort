@@ -6,6 +6,7 @@ use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_bytecode_vm::Intrinsic::{Add, Car, Cons, Eq, MakeBox, ModuleRef, Not, SetBox, Unbox};
 use ragwort_bytecode_vm::frame::{ARGS, MAX_PARAMS};
 use ragwort_bytecode_vm::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, GuardTableFields};
+use ragwort_bytecode_intrinsics::BytecodeOps;
 use ragwort_bytecode_vm::{Fault, Intrinsic, MIN_SEGMENT, Machine, MachineOp, Op, Outcome, Request};
 
 use ragwort_common_types::string::Strings;

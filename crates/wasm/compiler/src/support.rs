@@ -183,6 +183,12 @@ impl SupportModule {
                 code.i64_store(self.memarg(RECORD_LINK));
                 self.window(code);
                 code.local_get(own.record).i32_store(MemArg { align: 2, ..self.memarg(WINDOW_FRAME) });
+                code.local_get(own.value).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                code.local_get(own.first);
+                self.window(code);
+                code.i64_load(self.memarg(WINDOW_VALUES));
+                convention.control_call(code, Control::Apply);
+                code.end();
                 convention.call_procedure(code, own.first, &[own.value]);
             }
             Support::Finish => {

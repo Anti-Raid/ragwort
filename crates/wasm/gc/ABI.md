@@ -23,7 +23,8 @@ The module is a standalone, single-threaded WebAssembly GC and runtime core. Com
 - **Shared memory addresses:**
   - `gc_heap_base() -> u32`: Byte offset of word `0` of the GC arena in `memory`. Word index `w` lives at `heap_base + w * 8`. Stable for the lifetime of an initialized arena until `gc_init` or `gc_reset`.
   - `gc_records_base() -> u32`: Byte offset of the page records, whose mark bits and cards tell compiled code when a store needs `gc_write_barrier`. Stable until `gc_init` or `gc_reset`. See 4.7.
-  - `gc_marking_addr() -> u32`: Byte address of a `u64` that is 1 while a major collection marks, else 0. While it is 0, a store into a marked object whose card is already dirty needs no `gc_write_barrier`. Stable until `gc_init` or `gc_reset`. See 4.7.
+  - `gc_marking_addr() -> u32`: Byte address of a `u64` that is 1 while a major collection marks, else 0. While it is 0, a store into a marked object whose card is already dirty needs no `gc_write_barrier`, and compiled code may bump-allocate inline. Stable until `gc_init` or `gc_reset`. See 4.7.
+  - `gc_alloc_window() -> u32`: Byte address of the 12-byte `#[repr(C)]` bump-allocation window (`cursor`, `end`, `young`, three little-endian `u32`s at `ALLOC_CURSOR`, `ALLOC_END`, `ALLOC_YOUNG`). Stable until `gc_init` or `gc_reset`. See 4.7.
   - `gc_last_error_addr() -> u32`: Fixed byte address of the last-error word, the little-endian `i32` status of the last export call (see section 2). It does not depend on `gc_init`.
   - `gc_layout_stamp() -> u64`: The stamp of the layout constants that the runtime was built with (see 4.6). It does not depend on `gc_init`.
   - `gc_work_addr() -> u32`: Fixed byte address of the shared `u64` work-left counter (little-endian). Compiled code decrements this directly to share the allowance with runtime operations.
@@ -172,7 +173,8 @@ Compiled code writes the four values with no barrier: the runtime keeps them in 
 | `CORO_NEW` | `0` | Created, never resumed yet. |
 | `CORO_RUNNING` | `1` | Currently running (or on the active resume chain). |
 | `CORO_SUSPENDED` | `2` | Yielded via `gc_coroutine_suspend`. |
-| `CORO_DEAD` | `3` | Its body returned, or a raise left it. |
+| `CORO_DEAD` | `3` | Its body returned normally (or was unwound by `gc_unwind_run`). |
+| `CORO_FAILED` | `4` | An uncaught raise left it. |
 
 **Compiled-code contract:**
 - Each slot is 8 bytes (`u64` `Value`). Check `sp + needed > end` before writing and call `gc_stack_grow(slots)` if needed. `gc_stack_grow` never collects, so values held in Wasm locals survive it.
@@ -219,7 +221,14 @@ The call may be skipped when:
 2. the owner's mark bit is 0, because an unmarked owner is young and a collection traces it anyway; or
 3. the marking flag is 0 and the slot's card bit is already 1.
 
-Otherwise the call is needed: it sets the card bit and, while a major collection marks, marks the value. Compiled code only reads the records and the flag; it never writes them. Their addresses stay the same until `gc_init` or `gc_reset`, so code loads them once after either. `ragwort-wasm-inline` emits this sequence (`FastPaths::write_barrier`).
+Otherwise the call is needed: it sets the card bit and, while a major collection marks, marks the value. Their addresses stay the same until `gc_init` or `gc_reset`, so code loads them once after either. `ragwort-wasm-inline` emits this sequence (`FastPaths::write_barrier`).
+
+**Inline bump-pointer allocation.** Compiled code may allocate fixed-size pre-registered objects (`Pair`, `Box`, `WasmWinder`, and `WasmClosure` with up to `MAX_INLINE_UPVALUES` slots) without calling the runtime when:
+
+1. the marking flag at `gc_marking_addr()` is 0 (during `Phase::Marking`, new objects must be colored marked by the runtime); and
+2. `cursor + size <= end` in the 12-byte bump window at `gc_alloc_window()` (`ALLOC_CURSOR`, `ALLOC_END`, `ALLOC_YOUNG`, all little-endian `u32`s), where `size = 1 + fields + items` words.
+
+The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`). `gc_init` pre-registers those four descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`).
 
 ### 4.8 Intrinsics
 
@@ -433,7 +442,7 @@ Both header words are even, so a collection reads them as fixnums. The window's 
 
 A used one-shot continuation, an escape continuation whose `call/ec` returned, and a throw to something that is no procedure raise (`continuation-used`, `not-procedure`). With `v` `VALUES`, `Window.values` goes along. A continuation called with one argument throws it; called with none or several, it throws them as `VALUES` through `Apply`, so `(k 1 2)` delivers two values, as in the VM. There are no prompts: a continuation is delimited only by its run or its coroutine.
 
-**Winders.** `Window.winders` is the running program's chain. `dynamic-wind` is compiled code: it runs `before`, pushes a winder with `gc_make_winder`, runs the thunk, pops the winder and runs `after`. A jump (a throw or a raise) runs the thunks between the current chain and the target's: the `after`s of the winders that the target lacks, innermost first, then the `before`s of the winders that the current chain lacks, outermost first. Each thunk runs on top of the stack, with the winders outside its winder: the runtime writes a wind record (`record.wind_slots`: the jump at `record.wind_jump`, the winders after the thunk at `record.wind_winders`), and above it an apply record (`record.apply_slots`: the thunk at `record.apply_procedure`, the arguments at `record.apply_arguments`), and returns the apply record's offset. `Apply` calls the thunk; when it returns into the wind record, `Wind` sets the winders and calls `gc_jump`, which takes the next step. The jump finds its target again at each step, so a thunk that escapes or raises abandons it.
+**Winders.** `Window.winders` is the running program's chain: either linked `WasmWinder` nodes or a Scheme list of `(WasmWinder . parent)` pairs (as `prelude/dynamic-wind.rg` builds with `make-winder` and `cons`). `gc_set_winders(winders)` validates the chain and installs it in `Window.winders`. A jump (a throw or a raise) runs the thunks between the current chain and the target's: the `after`s of the winders that the target lacks, innermost first, then the `before`s of the winders that the current chain lacks, outermost first. Each thunk runs on top of the stack, with the winders outside its winder: the runtime writes a wind record (`record.wind_slots`: the jump at `record.wind_jump`, the winders after the thunk at `record.wind_winders`), and above it an apply record (`record.apply_slots`: the thunk at `record.apply_procedure`, the arguments at `record.apply_arguments`), and returns the apply record's offset. `Apply` calls the thunk; when it returns into the wind record, `Wind` sets the winders and calls `gc_jump`, which takes the next step. The jump finds its target again at each step, so a thunk that escapes or raises abandons it.
 
 **Raises and guards.** Compiled code registers each guard once with `gc_add_guard(resume, handler, winders_slot)`: a raise that reaches a record whose resume is `resume` calls `handler` in its place. `winders_slot`, when not `0`, is the record slot that holds the winders at the guard's start. `gc_raise(v)` walks the records from the top and takes the first guard whose winders are the current chain or a tail of it; a guard inside a winder that the raise is leaving is passed over, as in the VM. It runs the winders down to the guard's, rewrites the guard record's resume to `handler`, cuts the stack to it, and returns `v` into it. With no guard before the delimiter:
 
@@ -482,13 +491,13 @@ A closure's `arity` holds `required | arity.rest` (`1 << 31`) when it takes a re
 
 ### 4.18 Compiled programs
 
-`ragwort_wasm_compiler::codegen::compile` turns a program of the shared compiler into one Wasm module and a description of its constants (`Compiled`). This round compiles arithmetic, comparisons, intrinsics, branches, loops, switches, module variables, constants, closures and upvalues. Anything else fails at compile time with `CompileError::NotYet`, which names the construct: calls, several values, guards, optional parameters, `case-lambda`, requests, machine operations and host calls. Nothing is miscompiled in its place.
+`ragwort_wasm_compiler::codegen::compile` turns a program of the shared compiler into one Wasm module and a description of its constants (`Compiled`). This round compiles arithmetic, comparisons, intrinsics (including spread intrinsics), branches, loops, switches, module variables, constants, closures, upvalues, calls, tail calls, rest arguments, `> PARAMS_MAX` parameters, `apply` (including spread `apply`), multi-value returns (`values`, `Take`, `ReturnAll`, `receive`, `collect`), guards and `raise`, `with-mark`, `call/cc` / `call/ec` / `call/1cc`, `dynamic-wind`, coroutines (`make-coroutine`, `co/resume`, `co/yield`, `co/running`, `coroutine-state`), and all machine operations. Anything else fails at compile time with `CompileError::NotYet`, which names the construct: optional parameters, `case-lambda`, `co/close` / `co/reset` / `co/resume-error`, debug/keyword requests, and host calls. Nothing is miscompiled in its place.
 
 **Through the back end.** `ragwort_wasm_host::Wasm` compiles source as the bytecode compiler does (`load_with` in `ragwort-modules-core`). Each thunk it returns is a **program value** in the compiling arena: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells]`, which `Compiled::from_value` reads back. A host loads it with `WasmRuntime::load` and runs it with `WasmSession::start` and `Backend::run`, which do the steps below.
 
 **Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each item of each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
 
-**Imports and exports.** A compiled module imports what 4.15 lists, then `gc.gc_make_closure`, `gc.gc_closure_set`, `gc.gc_closure_get` and `gc.gc_root_window`. It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
+**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_closure`, `gc_closure_set`, `gc_closure_get`, `gc_root_window`, `gc_intrinsic_apply`, `gc_apply_spread`, `gc_make_winder`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_coroutine_state` and `gc_error_irritants`. It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
 **Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps:
 
@@ -548,6 +557,7 @@ Each region function reads the program vector from its root slot when it starts,
 | `gc_heap_base` | `() -> u32` | Returns byte address of arena word `0` in `memory` (`0` if uninitialized). |
 | `gc_records_base` | `() -> u32` | Returns the byte address of the page records in `memory` (`0` if uninitialized). |
 | `gc_marking_addr` | `() -> u32` | Returns the byte address of the marking flag (`0` if uninitialized). |
+| `gc_alloc_window` | `() -> u32` | Returns the byte address of the 12-byte bump-allocation window (`cursor`, `end`, `young`; `0` if uninitialized). |
 | `gc_layout_stamp` | `() -> u64` | Returns the stamp of the layout constants (Section 4.6). Works even if uninitialized. |
 | `gc_reset` | `()` | Drops the arena, clears scratch/dead-handle queue, and resets error and collection-request flags. |
 | `gc_last_error_addr` | `() -> u32` | Returns the fixed byte address of the last-error word, the `i32` status of the most recent ABI call (Section 2). Works even if uninitialized. |
@@ -712,7 +722,7 @@ All arithmetic functions accept any Ragwort number (fixnum, bignum, rational, fl
 | `gc_box_set` | `(b: u64, val: u64) -> i32` | Overwrites the value inside `b`. |
 | `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | Allocates a `WasmClosure` with table index `func_idx`, encoded `arity`, and `upvalues` GC-traced slots initialized to `NULL`. |
 | `gc_closure_func` | `(cl: u64) -> i32` | Returns `func_idx` (or negative error). |
-| `gc_closure_arity` | `(cl: u64) -> i32` | Returns encoded `arity` as `i32` (or negative error). |
+| `gc_closure_arity` | `(cl: u64) -> i64` | Returns encoded `arity` zero-extended to `i64` (so `ARITY_REST` stays non-negative), or a negative error code. |
 | `gc_closure_len` | `(cl: u64) -> i32` | Number of upvalue slots. |
 | `gc_closure_get` | `(cl: u64, index: u32) -> u64` | Reads upvalue `index`. |
 | `gc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | Writes `val` to upvalue `index`. |
@@ -741,7 +751,7 @@ See [Section 4.15](#415-continuation-records-and-the-calling-convention). The ca
 | --- | --- | --- |
 | `gc_set_support` | `(base: u32) -> i32` | Records the support module's table base. Stays through `gc_init`. |
 | `gc_add_guard` | `(resume: u32, handler: u32, winders_slot: u32) -> i32` | Registers a guard: a raise that reaches a record with resume `resume` calls `handler`. Stays through `gc_init`. |
-| `gc_capture` | `(kind: u32) -> u64` | Captures a continuation of kind `continuation_kind.*`. `ERR_INVALID_ARG` with no call record above the delimiter. |
+| `gc_capture` | `(kind: u32) -> u64` | Captures a continuation of kind `continuation_kind.*` (including an empty continuation at the delimiter). |
 | `gc_throw` | `(k: u64, val: u64) -> i32` | Throws `val` to `k`, running winders. Returns the record to return into. |
 | `gc_raise` | `(val: u64) -> i32` | Raises `val` to the nearest guard, running winders. |
 | `gc_raise_fault` | `(code: i32) -> i32` | Raises the error object of a status (`code >= 0`), of the last refused call target (`-1`), or of fault kind `-(code + 2)`. |
@@ -749,10 +759,12 @@ See [Section 4.15](#415-continuation-records-and-the-calling-convention). The ca
 | `gc_escape_done` | `(k: u64, record: u32) -> i32` | Marks `k` used and drops it from the one-shot chain when `record` is its escape record (the `EscapeExit` support function). `1` when a throw used the one-shot `k` already: `EscapeExit` raises `continuation-used`. |
 | `gc_unwind_run` | `() -> i32` | Ends the innermost run after a fatal status (4.15). `-ERR_OUT_OF_BOUNDS` without an entry record. |
 | `gc_set_mark` | `(key: u64, val: u64) -> i32` | Sets mark `key` of the running frame. |
+| `gc_set_winders` | `(winders: u64) -> i32` | Validates that `winders` is a proper winder chain (`WasmWinder` or `(WasmWinder . parent)` pairs) and sets `Window.winders`. |
 | `gc_mark_value` | `(key: u64, default: u64) -> u64` | Returns the nearest mark for `key`, or `default`. |
 | `gc_values_list` | `(val: u64) -> u64` | Returns the list of values that `val` stands for. |
 | `gc_call_target` | `(procedure: u64, count: u32) -> i32` | Table index of a closure that takes `count` arguments as parameters, `-1` for a continuation called with one, `-3` for a call through `Apply`, `-2` when the call cannot happen (4.16). |
 | `gc_apply` | `(procedure: u64, arguments: u64) -> i32` | Writes an apply record for a call through `Apply`, with `#<void>` at `Window.value`. Returns the record. |
+| `gc_apply_spread` | `(procedure: u64, args_list: u64) -> i32` | Unpacks the final list element of `args_list` onto the leading elements and writes an apply record for `Apply`. |
 | `gc_apply_target` | `(procedure: u64, arguments: u64) -> i64` | Where `Apply` calls: `index \| positional << 32 \| listed << 40` for a closure, `-1` for a continuation, `-2` when the call cannot happen (4.16). |
 | `gc_make_winder` | `(before: u64, after: u64, parent: u64) -> u64` | Allocates a `dynamic-wind` chain node (`WasmWinder`). |
 | `gc_winder_before` | `(w: u64) -> u64` | Returns `before` thunk. |
@@ -768,11 +780,12 @@ See [Section 4.4](#44-coroutine-segmented-stacks) for `Window` layout and invari
 | --- | --- | --- |
 | `gc_stack_window` | `() -> u32` | Fixed byte address of the 56-byte `Window` struct in linear memory. |
 | `gc_make_coroutine` | `(entry: u64, slots: u32) -> u64` | Allocates a `WasmCoroutine` in `CORO_NEW` state with body `entry` and a segment of `slots` words (`0` → 128; minimum 8) that starts with a start record. `ERR_INVALID_ARG` before `gc_set_support`. |
-| `gc_coroutine_state` | `(co: u64) -> i32` | Returns `CORO_NEW` (`0`), `CORO_RUNNING` (`1`), `CORO_SUSPENDED` (`2`), or `CORO_DEAD` (`3`). |
+| `gc_coroutine_state` | `(co: u64) -> i32` | Returns `CORO_NEW` (`0`), `CORO_RUNNING` (`1`), `CORO_SUSPENDED` (`2`), `CORO_DEAD` (`3`), or `CORO_FAILED` (`4`). |
 | `gc_coroutine_entry` | `(co: u64) -> u64` | Returns the coroutine's `entry` value. |
 | `gc_coroutine_winders` | `(co: u64) -> u64` | Returns the coroutine's saved winder chain. |
 | `gc_coroutine_set_winders` | `(co: u64, winders: u64) -> i32` | Updates the coroutine's saved winder chain. |
 | `gc_coroutine_current` | `() -> u64` | Returns the currently running coroutine, or `#f` when running on the main stack. |
+| `gc_running` | `() -> u64` | Returns the currently running coroutine, or a persistent `CORO_RUNNING` coroutine handle representing the main stack (for `co/running`). |
 | `gc_coroutine_resume` | `(co: u64, val: u64) -> i32` | Moves to `co` and returns its top record, with `val` to deliver. Raises `not-pending` for a running or dead coroutine. |
 | `gc_coroutine_suspend` | `(val: u64) -> i32` | Leaves the running coroutine suspended with its top record at `Window.frame`, and returns the resumer's top record with `val`. Raises `no-coroutine` in the main program. |
 | `gc_coroutine_finish` | `(val: u64) -> i32` | Marks the running coroutine dead and returns the resumer's top record with `val`. |
@@ -845,6 +858,7 @@ See Section 4.8.
 | Function | Signature | Description |
 | --- | --- | --- |
 | `gc_intrinsic` | `(op: u32, count: u32) -> u64` | Runs intrinsic number `op` on the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them. |
+| `gc_intrinsic_apply` | `(op: u32, count: u32) -> u64` | Runs intrinsic number `op` with `count - 1` leading arguments and a final proper list argument unpacked from the top `count` slots below `Window.sp`, lowering `sp` past them. |
 | `gc_last_fault` | `() -> i32` | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. |
 | `gc_intrinsic_index` | `() -> u32` | Returns the byte address of the index of intrinsics. Works even if uninitialized. |
 | `gc_intrinsic_index_len` | `() -> u32` | Returns the length in bytes of the index of intrinsics. |

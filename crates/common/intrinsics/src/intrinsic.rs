@@ -726,14 +726,11 @@ pub enum Intrinsic {
     #[op("dot-ref", 3, REORDER | COMPILER_ONLY)] DotRef,
     /// `(dot-set! v name owner value)`: sets `v.name` to `value` using the same lookup rules as `dot-ref`, inserting missing keys into tables and requiring mutable fields on structs. Flagged as [compiler-only](Intrinsic::is_compiler_only).
     #[op("dot-set!", 4, TRUTHY | COMPILER_ONLY)] DotSet,
-    #[area(ControlArea::dispatch)]
+    #[area(ControlArea::dispatch, backend)]
     /// `(procedure-keywords f)`: returns a pair of two sorted lists. Its head lists the keywords
     /// procedure `f` requires and its tail the keywords `f` accepts. Both are empty if `f` accepts
     /// no keywords.
     #[op("procedure-keywords", 1)] ProcedureKeywords,
-    /// `(make-winder before after)`: constructs a dynamic winder object with `before` and `after`
-    /// thunks for stack unwinding and rewinding in `dynamic-wind`.
-    #[op("make-winder", 2, DISCARD | TRUTHY)] MakeWinder,
     /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
     /// containing `message` and optional `irritants`, raised by standard `error`.
     #[op("make-error", ragwort_common_core::arity::Shape::at_least(1), TRUTHY)] MakeError,
@@ -748,7 +745,7 @@ pub enum Intrinsic {
     /// required keywords; see `ragwort_bytecode_vm::keyword`. Flagged as [compiler-only](Intrinsic::is_compiler_only):
     /// the core takes the internal "unsupplied" value for an omitted keyword, which code must not see.
     #[op("keyword-procedure", 4, COMPILER_ONLY)] MakeKeywordProcedure,
-    /// `(values x)`: returns `x`; fails with [`Fault::ValueCount`](crate::Fault::ValueCount) for any other argument count because intrinsics return a single value. Tail-position `values` compiles to [`Op::ReturnValues`](ragwort_bytecode_core::Op::ReturnValues) instead.
+    /// `(values x)`: returns `x`; fails with [`Fault::ValueCount`](crate::Fault::ValueCount) for any other argument count because intrinsics return a single value. Tail-position `values` compiles to a multi-value return instead.
     #[op("values", -1, DISCARD)] Values,
     /// `(taken take index)`: the value at `index` of the values that the request `take` took. See `Request::Take`. It is
     /// [compiler-only](Intrinsic::is_compiler_only), and it never runs: the compiler reads the value from where the
@@ -757,7 +754,7 @@ pub enum Intrinsic {
     /// `(procedure? x)`: returns `#t` if `x` is callable (a closure, continuation, or keyword
     /// procedure), and `#f` otherwise.
     #[op("procedure?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Procedure))] IsProcedure,
-    /// `(continuation? x)`: returns `#t` if `x` is a continuation object ([`objects::Continuation`](ragwort_bytecode_core::objects::Continuation)),
+    /// `(continuation? x)`: returns `#t` if `x` is a continuation object,
     /// and `#f` otherwise.
     #[op("continuation?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::inside(Kind::Procedure, Intrinsic::IsProcedure))] IsContinuation,
     /// `(coroutine? x)`: returns `#t` if `x` is a coroutine object, and `#f` otherwise.
@@ -829,7 +826,7 @@ pub enum Intrinsic {
     /// `(ephemeron-table->vector t)`: allocates a vector of the keys and values of the entries alive in ephemeron table `t`: each
     /// key followed by its value. The vector holds them, so they stay alive while it does.
     #[op("ephemeron-table->vector", 1, TRUTHY)] EphemeronTableToVector,
-    #[area(BaseArea::dispatch)]
+    #[area(BaseArea::dispatch, backend)]
     /// `(eq? a b)`: returns `#t` if `a` and `b` share identical pointer or immediate value identity,
     /// and `#f` otherwise.
     #[op("eq?", 2, FOLD | DISCARD | COMMUTE | DIRECT, rule = BaseArea::rule_same, returns = facts::BOOLEAN)] Eq,

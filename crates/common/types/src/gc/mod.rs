@@ -285,6 +285,8 @@ pub(crate) const PAGE_WORDS: usize = 2 * (PAGE / 64) + 7;
 /// Total words for all page records, stored in the mmap region so unused pages stay uncommitted.
 const RECORDS: usize = PAGES * PAGE_WORDS;
 
+/// Word offset of the object-start bitmap in a page record.
+pub(crate) const STARTS_OFFSET: usize = Bits::Starts as usize;
 /// Word offset of the mark bitmap in a page record.
 pub(crate) const MARKS_OFFSET: usize = Bits::Marks as usize;
 /// Word offset of the dirty-card bits in a page record: one bit per card of `CARD` words.
@@ -1733,6 +1735,24 @@ struct Work {
     ephemerons: Vec<u32>,
 }
 
+/// Bump-allocation window boxed inside [`Meta`] so compiled code can read and advance it at a fixed address.
+#[repr(C)]
+struct Bump {
+    /// Current bump-allocation cursor word index (`cursor..hole_end`).
+    cursor: Cell<usize>,
+    /// Fast-path upper bound: equals `hole_end` normally, or `cursor` during failure injection so every allocation takes `reserve_slow`.
+    end: Cell<usize>,
+    /// Bytes allocated since the last collection.
+    young: Cell<usize>,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(Bump, cursor) == 0);
+    assert!(std::mem::offset_of!(Bump, end) == size_of::<usize>());
+    assert!(std::mem::offset_of!(Bump, young) == 2 * size_of::<usize>());
+    assert!(size_of::<Bump>() == 3 * size_of::<usize>());
+};
+
 /// Arena metadata outside the mmap region.
 struct Meta {
     /// Maximum pages this arena can hand out (covers `2x` the budget limit for evacuation).
@@ -1742,10 +1762,9 @@ struct Meta {
     /// High-water page count handed out from the start of the region.
     used: Cell<usize>,
     budget: Budget,
-    /// Current bump-allocation hole (`cursor..hole_end`). `end` equals `hole_end` normally, or
-    /// `cursor` during failure injection so every allocation takes `reserve_slow`.
-    cursor: Cell<usize>,
-    end: Cell<usize>,
+    /// Current bump-allocation window (`cursor`, `end`, `young`), boxed so compiled code reads it at a fixed address.
+    bump: Box<Bump>,
+    /// Upper bound of the active bump-allocation hole (`cursor..hole_end`).
     hole_end: Cell<usize>,
     /// Line index (`page * LINES + line`) where the next hole search resumes.
     scan: Cell<usize>,
@@ -1765,8 +1784,6 @@ struct Meta {
     /// Whether evacuation found no page in this cycle. Evacuated objects fit in one page and evacuation frees no page, so
     /// later objects would find none either. Without this, each of them would search every page again.
     to_failed: Cell<bool>,
-    /// Bytes allocated since the last collection.
-    young: Cell<usize>,
     /// The bytes of objects that the last minor collection found young.
     last_young: Cell<usize>,
     /// Count of pages that held live objects at their last sweep.
@@ -1938,7 +1955,7 @@ impl Meta {
     /// Returns effective memory usage against the limit (committed occupied pages + `young` + non-page charges).
     fn charged(&self) -> usize {
         let pages = (self.committed.get() - self.occupied.get().min(self.committed.get())) * PAGE_COST;
-        self.budget.used().saturating_sub(pages) + self.young.get()
+        self.budget.used().saturating_sub(pages) + self.bump.young.get()
     }
 
     /// Trims `used` back to the last committed page so trailing released pages can be handed out fresh.
@@ -1990,7 +2007,7 @@ impl Meta {
 
     /// Returns young bytes (objects + young frozen values) reclaimable by a minor collection.
     fn young_bytes(&self) -> usize {
-        self.young.get() + self.frozen.young_bytes()
+        self.bump.young.get() + self.frozen.young_bytes()
     }
 
     /// Returns bytes the current step can allocate before [`Arena::step`] owes a minor GC or major slice.
@@ -2108,8 +2125,7 @@ impl Arena {
             released: PageSet::new(count),
             used: Cell::new(1),
             budget: Budget::new(limit),
-            cursor: Cell::new(0),
-            end: Cell::new(0),
+            bump: Box::new(Bump { cursor: Cell::new(0), end: Cell::new(0), young: Cell::new(0) }),
             hole_end: Cell::new(0),
             scan: Cell::new(LINES),
             segment_cursor: Cell::new(0),
@@ -2120,7 +2136,6 @@ impl Arena {
             to_room: Cell::new(0),
             to_fresh: Cell::new(0),
             to_failed: Cell::new(false),
-            young: Cell::new(0),
             last_young: Cell::new(0),
             occupied: Cell::new(0),
             young_pages: PageSet::new(count),
@@ -2585,6 +2600,20 @@ impl Arena {
         self.meta.marking.as_ptr() as usize
     }
 
+    /// Returns the address of the bump-allocation window (`cursor`, `end`, `young`, each a `usize` in `#[repr(C)]` order).
+    /// Compiled code bumps `cursor` up to `end` and adds `size * 8` to `young` to allocate without calling into the runtime.
+    /// The address stays the same for the arena's life.
+    pub fn alloc_window(&self) -> usize {
+        self.meta.bump.cursor.as_ptr() as usize
+    }
+
+    /// Registers fixed-number object type `T` in the descriptor table so the collector can trace objects of `T` that
+    /// compiled code allocates inline before Rust ever allocates one.
+    pub fn register<T: Object>(&mut self) -> Result<(), OutOfMemory> {
+        view(&self.memory, &self.records, &self.meta).type_index(&T::DESC).ok_or(OutOfMemory)?;
+        Ok(())
+    }
+
     /// Returns the address and the number of the host root slots (see [`Mutation::grow_host_roots`]). Slot `index` is the
     /// `u64` at `address + index * 8`. They stay where they are until the table grows.
     pub fn host_roots(&self) -> (usize, usize) {
@@ -2644,11 +2673,11 @@ impl Arena {
         let meta = &self.meta;
         meta.budget.fail_after(allocations);
         let limit = if meta.budget.injecting() {
-            meta.cursor.get()
+            meta.bump.cursor.get()
         } else {
             meta.hole_end.get()
         };
-        meta.end.set(limit);
+        meta.bump.end.set(limit);
     }
 
     /// For testing. Makes every step end with a minor collection and a cycle slice of `work` bytes. `None` turns this off.
@@ -3207,7 +3236,7 @@ impl<'a> Heap<'a> {
         for slot in items {
             slot.set(item);
         }
-        self.m.young.set(self.m.young.get() + size * 8);
+        self.m.bump.young.set(self.m.bump.young.get() + size * 8);
         if self.m.phase.get() == Phase::Marking {
             self.color_marked(at);
         }
@@ -3232,7 +3261,7 @@ impl<'a> Heap<'a> {
         for slot in items {
             slot.set(item);
         }
-        self.m.young.set(self.m.young.get() + size * 8);
+        self.m.bump.young.set(self.m.bump.young.get() + size * 8);
         if self.m.phase.get() == Phase::Marking {
             self.color_marked(at);
         }
@@ -3256,7 +3285,7 @@ impl<'a> Heap<'a> {
         for slot in items {
             slot.set(0);
         }
-        self.m.young.set(self.m.young.get() + size * 8);
+        self.m.bump.young.set(self.m.bump.young.get() + size * 8);
         if self.m.phase.get() == Phase::Marking {
             self.color_marked(at);
         }
@@ -3274,7 +3303,7 @@ impl<'a> Heap<'a> {
         for (slot, &word) in object[1..].iter().zip(fields.iter().chain(std::iter::repeat(&0))) {
             slot.set(word);
         }
-        self.m.young.set(self.m.young.get() + size * 8);
+        self.m.bump.young.set(self.m.bump.young.get() + size * 8);
         if self.m.phase.get() == Phase::Marking {
             self.color_marked(at);
         }
@@ -3289,9 +3318,9 @@ impl<'a> Heap<'a> {
 
     #[inline]
     fn reserve(self, size: usize) -> Result<usize, OutOfMemory> {
-        let at = self.m.cursor.get();
-        let at = if at + size <= self.m.end.get() {
-            self.m.cursor.set(at + size);
+        let at = self.m.bump.cursor.get();
+        let at = if at + size <= self.m.bump.end.get() {
+            self.m.bump.cursor.set(at + size);
             at
         } else {
             self.reserve_slow(size)?
@@ -3305,15 +3334,15 @@ impl<'a> Heap<'a> {
         let meta = self.m;
         meta.budget.count_allocation()?;
         // During or right after failure injection, `end` was clamped below `hole_end`; check actual hole room.
-        let at = meta.cursor.get();
+        let at = meta.bump.cursor.get();
         if at + size <= meta.hole_end.get() {
-            meta.cursor.set(at + size);
+            meta.bump.cursor.set(at + size);
             let limit = if meta.budget.injecting() {
                 at + size
             } else {
                 meta.hole_end.get()
             };
-            meta.end.set(limit);
+            meta.bump.end.set(limit);
             return Ok(at);
         }
         if size > PAGE - LINE {
@@ -3346,14 +3375,14 @@ impl<'a> Heap<'a> {
                 }
             };
             if end - start >= size {
-                meta.cursor.set(start + size);
+                meta.bump.cursor.set(start + size);
                 meta.hole_end.set(end);
                 let limit = if meta.budget.injecting() {
                     start + size
                 } else {
                     end
                 };
-                meta.end.set(limit);
+                meta.bump.end.set(limit);
                 return Ok(start);
             }
         }
@@ -3567,14 +3596,14 @@ impl<'a> Heap<'a> {
 
     /// Abandons the current holes. The search for the next hole starts from line `scan`.
     fn reset_allocator(self, scan: usize) {
-        self.m.cursor.set(0);
-        self.m.end.set(0);
+        self.m.bump.cursor.set(0);
+        self.m.bump.end.set(0);
         self.m.hole_end.set(0);
         self.m.scan.set(scan);
         self.m.segment_cursor.set(0);
         self.m.segment_end.set(0);
         self.m.segment_scan.set(self.m.segment_scan.get().min(scan));
-        self.m.young.set(0);
+        self.m.bump.young.set(0);
     }
 
     /// Returns the record of page `index`, or `None` if the region has no such page.
@@ -3772,7 +3801,7 @@ impl<'a> Heap<'a> {
         self.trace_ephemerons(&mut work);
         self.clear_weaks(&mut work);
         self.m.frozen.sweep_young();
-        self.m.last_young.set(self.m.young.get());
+        self.m.last_young.set(self.m.bump.young.get());
         work.holders.clear();
         work.weak_runs.clear();
         work.ephemerons.clear();

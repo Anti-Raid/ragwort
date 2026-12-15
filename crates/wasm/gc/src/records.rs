@@ -13,7 +13,7 @@ use ragwort_common_core::equal::STEP_WORK;
 use ragwort_common_core::failure::Failure;
 use ragwort_common_core::objects::Condition;
 use ragwort_common_types::gc::raw::Raw;
-use ragwort_common_types::gc::{Gc, Mutation, Segment, Value, slot};
+use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_wasm_layout::{
     APPLY_RECORD_SLOTS, ARITY_REST, ContinuationKind, ENTRY_WINDERS, ESCAPE_CONTINUATION, ESCAPE_RECORD_SLOTS, JumpKind, PARAMS_MAX,
@@ -23,7 +23,7 @@ use ragwort_wasm_layout::{
 
 use super::{LOW_HALF, SLOT, Stacks, report};
 use crate::{
-    CORO_DEAD, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK,
+    CORO_DEAD, CORO_FAILED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK,
     Runtime, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmJump, WasmJumpFields, WasmWinder,
     WasmWinderFields, clear_error, code, note_allocated, set_last_error, with_arena_mut,
 };
@@ -217,6 +217,25 @@ impl<'gc> Landing<'gc> {
     }
 }
 
+/// One element of a winder chain: either a [`WasmWinder`] or a Scheme pair `(winder . parent)` built by `dynamic-wind`.
+#[derive(Clone, Copy)]
+struct WinderNode<'gc> {
+    node: Value<'gc>,
+    before: Value<'gc>,
+    after: Value<'gc>,
+    parent: Value<'gc>,
+}
+
+/// Decodes `at` as a winder chain element: either a [`WasmWinder`] or a Scheme pair `(WasmWinder . parent)` built by `dynamic-wind`.
+fn winder_node<'gc>(mc: &Mutation<'gc>, at: Value<'gc>) -> Option<WinderNode<'gc>> {
+    if let Some(w) = at.downcast::<WasmWinder>(mc) {
+        return Some(WinderNode { node: at, before: w.before(mc), after: w.after(mc), parent: w.parent(mc) });
+    }
+    let cell = Pair::of(at)?;
+    let w = cell.head(mc).downcast::<WasmWinder>(mc)?;
+    Some(WinderNode { node: at, before: w.before(mc), after: w.after(mc), parent: cell.tail(mc) })
+}
+
 /// One thunk that a jump runs: `before` or `after` of a winder, called with the window's winders at `during`. When it
 /// returns, the jump goes on with the winders at `after`.
 struct Step<'gc> {
@@ -270,7 +289,7 @@ fn fault_of(code: i32) -> Result<Fault, i32> {
 
 /// Returns the fault of kind `kind`, an index into [`Fault::KINDS`], for the kinds that need no detail.
 fn simple_fault(kind: usize) -> Option<Fault> {
-    const SIMPLE: [Fault; 14] = [
+    const SIMPLE: [Fault; 15] = [
         Fault::WrongType,
         Fault::OutOfRange,
         Fault::Immutable,
@@ -283,6 +302,7 @@ fn simple_fault(kind: usize) -> Option<Fault> {
         Fault::ContinuationUsed,
         Fault::NoField,
         Fault::NoCoroutine,
+        Fault::ImproperList,
         Fault::OutOfFuel,
         Fault::OutOfMemory,
     ];
@@ -369,11 +389,51 @@ impl Stacks {
         let (words, top) = self.running(mc)?;
         let frame = self.window.frame.get();
         if kind == ContinuationKind::OneShot {
+            // When there are no call records above the delimiter (tail `call/1cc` at the base), returning does not
+            // invalidate the continuation; only calling it twice fails.
+            if Header::read(words, top, frame)?.kind != RecordKind::Call {
+                let found = Delimiter::find(words, top, frame)?;
+                let start = found.end();
+                if frame != found.at || top != start / SLOT {
+                    return Err(ERR_OUT_OF_BOUNDS);
+                }
+                note_allocated(MADE * 2);
+                let empty = WasmContinuation::new(
+                    mc,
+                    winders,
+                    marks,
+                    owner,
+                    0,
+                    offset_word(start)?,
+                    offset_word(found.at)?,
+                    ContinuationKind::Full as u32,
+                    false,
+                    Value::FALSE,
+                    0,
+                    0,
+                    Value::VOID,
+                )
+                .map_err(code)?;
+                let made = WasmContinuation::new(
+                    mc,
+                    winders,
+                    marks,
+                    owner,
+                    0,
+                    0,
+                    0,
+                    kind as u32,
+                    false,
+                    Value::object(mc, empty),
+                    0,
+                    0,
+                    Value::VOID,
+                )
+                .map_err(code)?;
+                return Ok(Value::object(mc, made));
+            }
             // The records stay where they are, so capturing copies nothing and costs the same at any depth. The escape
             // record above the caller's uses the continuation when `call/1cc` returns.
-            if Header::read(words, top, frame)?.kind != RecordKind::Call {
-                return Err(ERR_INVALID_ARG);
-            }
             note_allocated(MADE);
             let below = offset_word(self.one_shot)?;
             let made =
@@ -386,14 +446,17 @@ impl Stacks {
         }
         let found = Delimiter::find(words, top, frame)?;
         let start = found.end();
-        if frame < start {
-            return Err(ERR_INVALID_ARG);
-        }
-        let count = top - start / SLOT;
+        let (count, top_offset) = if frame < start {
+            if frame != found.at || top != start / SLOT {
+                return Err(ERR_OUT_OF_BOUNDS);
+            }
+            (0, 0)
+        } else {
+            (top - start / SLOT, offset_word(frame - start)?)
+        };
         // Copying costs one unit a slot, and the walk one a record.
         mc.spend_work((count + found.passed) as u64).map_err(code)?;
         note_allocated(count * SLOT + MADE);
-        let top_offset = offset_word(frame - start)?;
         let start_offset = offset_word(start)?;
         let delimiter = offset_word(found.at)?;
         let made = WasmContinuation::new(
@@ -412,9 +475,11 @@ impl Stacks {
             Value::VOID,
         )
         .map_err(code)?;
-        let (segment, _) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
-        let source = segment.slots(mc).slice(start / SLOT..top).ok_or(ERR_OUT_OF_BOUNDS)?;
-        made.items(mc).copy_from(mc, source);
+        if count > 0 {
+            let (segment, _) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
+            let source = segment.slots(mc).slice(start / SLOT..top).ok_or(ERR_OUT_OF_BOUNDS)?;
+            made.items(mc).copy_from(mc, source);
+        }
         Ok(Value::object(mc, made))
     }
 
@@ -594,24 +659,24 @@ impl Stacks {
             if at == tail {
                 return Ok(true);
             }
-            let Some(winder) = at.downcast::<WasmWinder>(mc) else {
+            let Some(winder) = winder_node(mc, at) else {
                 return Ok(false);
             };
             mc.spend_work(1).map_err(code)?;
-            at = winder.parent(mc);
+            at = winder.parent;
         }
     }
 
     /// Returns the winders of chain `chain`, innermost first. Fails with [`ERR_TYPE`] for a chain that does not end in
     /// the empty list.
-    fn winder_list<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>) -> Result<Vec<Gc<'gc, WasmWinder>>, i32> {
+    fn winder_list<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>) -> Result<Vec<WinderNode<'gc>>, i32> {
         let mut list = Vec::new();
         let mut at = chain;
         while at != Value::NULL {
-            let winder = at.downcast::<WasmWinder>(mc).ok_or(ERR_TYPE)?;
+            let winder = winder_node(mc, at).ok_or(ERR_TYPE)?;
             mc.spend_work(1).map_err(code)?;
             list.push(winder);
-            at = winder.parent(mc);
+            at = winder.parent;
         }
         Ok(list)
     }
@@ -626,15 +691,39 @@ impl Stacks {
         let from = Self::winder_list(mc, current)?;
         let to = Self::winder_list(mc, target)?;
         let mut common = 0;
-        while common < from.len() && common < to.len() && from[from.len() - 1 - common] == to[to.len() - 1 - common] {
+        while common < from.len() && common < to.len() && from[from.len() - 1 - common].node == to[to.len() - 1 - common].node {
             common += 1;
         }
         if from.len() > common {
             let winder = from[0];
-            return Ok(Some(Step { thunk: winder.after(mc), during: winder.parent(mc), after: winder.parent(mc) }));
+            return Ok(Some(Step { thunk: winder.after, during: winder.parent, after: winder.parent }));
         }
         let winder = to[to.len() - 1 - common];
-        Ok(Some(Step { thunk: winder.before(mc), during: winder.parent(mc), after: Value::object(mc, winder) }))
+        Ok(Some(Step { thunk: winder.before, during: winder.parent, after: winder.node }))
+    }
+
+    /// Validates that `winders` is a proper winder chain (accepting both `WasmWinder` and Scheme lists of `Winder`s) and
+    /// installs it as the running program's winders.
+    fn set_winders<'gc>(&self, mc: &Mutation<'gc>, winders: Value<'gc>) -> Result<i32, i32> {
+        let current = Value::from_bits(self.window.winders.get());
+        if winders == Value::NULL || winders == current {
+            self.window.winders.set(winders.to_bits());
+            return Ok(OK);
+        }
+        if winder_node(mc, winders).is_some_and(|w| w.parent == current)
+            || winder_node(mc, current).is_some_and(|w| w.parent == winders)
+        {
+            self.window.winders.set(winders.to_bits());
+            return Ok(OK);
+        }
+        let mut at = winders;
+        while at != Value::NULL {
+            let winder = winder_node(mc, at).ok_or(ERR_TYPE)?;
+            mc.spend_work(1).map_err(code)?;
+            at = winder.parent;
+        }
+        self.window.winders.set(winders.to_bits());
+        Ok(OK)
     }
 
     /// Calls `step`'s thunk on top of the stack: a wind record that goes on with `jump` when the thunk returns, and an
@@ -679,7 +768,7 @@ impl Stacks {
                 at
             }
             Landing::Failed => {
-                self.leave(mc, CORO_DEAD)?;
+                self.leave(mc, CORO_FAILED)?;
                 return Ok(None);
             }
             Landing::Escape { at, k } => {
@@ -716,6 +805,14 @@ impl Stacks {
     /// Replaces the records above `delimiter` with a copy of continuation `k`'s and shows its marks. Returns its top
     /// record.
     fn install<'gc>(&mut self, mc: &Mutation<'gc>, delimiter: &Delimiter, k: Gc<'gc, WasmContinuation>) -> Result<usize, i32> {
+        let items = k.items(mc);
+        if items.is_empty() {
+            mc.spend_work(delimiter.passed as u64).map_err(code)?;
+            self.window.sp.set(self.window.base.get() + delimiter.end());
+            self.window.frame.set(delimiter.at);
+            self.window.marks.set(k.marks(mc).to_bits());
+            return Ok(delimiter.at);
+        }
         let (words, top) = self.running(mc)?;
         let first = delimiter.end() / SLOT;
         let items = k.items(mc);
@@ -953,6 +1050,43 @@ pub fn apply(procedure: u64, arguments: u64) -> i32 {
     })
 }
 
+/// Like [`apply`], for a spread `(rg/req/apply apply procedure args-list)` call where `args_list` holds the leading
+/// arguments followed by the final argument list. Unpacks the final element onto the leading arguments, charging work
+/// and memory, and writes an apply record. Raises `improper-list` or `arity` on a malformed `args_list`.
+pub fn apply_spread(procedure: u64, args_list: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let mut items = ScratchVec::new(mc);
+            let mut at = Value::from_bits(args_list);
+            while let Some(cell) = Pair::of(at) {
+                mc.spend_work(1).map_err(code)?;
+                items.push(cell.head(mc)).map_err(code)?;
+                at = cell.tail(mc);
+            }
+            if at != Value::NULL {
+                let jump = make_raise(mc, fault_condition(mc, Fault::ImproperList)?)?;
+                return stacks.jump(mc, jump);
+            }
+            let Some(mut combined) = items.pop() else {
+                let jump = make_raise(mc, fault_condition(mc, Fault::Arity)?)?;
+                return stacks.jump(mc, jump);
+            };
+            let pairs = Pairs::new(mc);
+            note_allocated(items.len().saturating_mul(MADE));
+            for value in items.iter().rev() {
+                mc.spend_work(1).map_err(code)?;
+                combined = pairs.cons(*value, combined).map_err(code)?.value(mc);
+            }
+            let values = [Value::from_bits(procedure), combined];
+            let offset = stacks.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &values)?;
+            stacks.window.value.set(Value::VOID.to_bits());
+            i32::try_from(offset).map_err(|_| ERR_OUT_OF_BOUNDS)
+        });
+        report(result)
+    })
+}
+
 /// Marks continuation `k` used: the call of `call/ec` or `call/1cc` that made it returned into its escape record at byte
 /// offset `record`. The support module's escape function calls it. Returns `1` for a one-shot continuation that was used
 /// already, whose records the return must not go on into: the escape function raises `continuation-used`.
@@ -985,6 +1119,15 @@ pub fn unwind_run() -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| stacks.unwind_run(mc));
+        report(result)
+    })
+}
+
+/// Validates that `winders` is a proper winder chain and sets the running program's winders to it.
+pub fn set_winders(winders: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.set_winders(mc, Value::from_bits(winders)));
         report(result)
     })
 }

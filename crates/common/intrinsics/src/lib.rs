@@ -13,7 +13,6 @@ mod intrinsic;
 pub mod intrinsic_index;
 mod lists;
 mod numeric;
-mod ops;
 mod predicates;
 mod properties;
 pub mod simplify;
@@ -30,7 +29,6 @@ use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::{Str, Strings};
 
 use ragwort_common_core::{Fault, Fuel, Operands, equal, objects, printer};
-pub use ragwort_bytecode_core::Procedures;
 
 use base::BaseArea;
 use builder::BuilderArea;
@@ -45,7 +43,7 @@ use text::TextArea;
 use vectors::VectorsArea;
 use weak::WeakArea;
 
-pub use def::{Def, Needs, OneFn, SliceFn, Test, ThreeFn, TwoFn, ValueFns};
+pub use def::{CommonBackend, Def, IntrinsicBackend, Needs, OneFn, SliceFn, Test, ThreeFn, TwoFn, ValueFns};
 pub use intrinsic::Intrinsic;
 pub use intrinsic_index::IntrinsicIndex;
 pub use simplify::Rule;

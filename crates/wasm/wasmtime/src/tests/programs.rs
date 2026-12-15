@@ -210,8 +210,12 @@ fn a_long_loop_pauses_and_goes_on() {
 
 #[test]
 fn what_the_code_generator_cannot_compile_yet_is_refused_by_name() {
-    let refused = compile_wasm("(define (f x) (rg/intr + x 1)) (f 2)").map(drop);
-    assert_eq!(refused, Err(Error::Compile(CompileError::NotYet("a call"))));
+    let (seen, _) = agree("(define (f x) (rg/intr + x 1)) (f 2)");
+    assert_eq!(seen, Seen::Fixnum(3));
+    let (seen, _) = agree("(rg/guard e (rg/req raise 42) e)");
+    assert_eq!(seen, Seen::Fixnum(42));
+    let refused = compile_wasm("(rg/req co/close 1)").map(drop);
+    assert_eq!(refused, Err(Error::Compile(CompileError::NotYet("a request"))));
 }
 
 #[test]
@@ -402,4 +406,132 @@ fn a_mutable_import_sees_the_library_s_later_stores() {
         let program = programs_of(mc, &compiled.thunks).pop().expect("a program");
         assert_eq!(fresh.load(&engine, &program, &module).err(), Some(ragwort_wasm_host::LoadError::UnknownLibrary("lib".to_string())));
     });
+}
+
+#[test]
+fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
+    // Dynamic-wind implemented exactly as in `prelude/dynamic-wind.rg`: winders run on raise and on call/cc escape + re-entry.
+    let dynamic_wind = "
+        (define (dynamic-wind before thunk after)
+          (let* ((_ (before))
+                 (outside (rg/intr winders))
+                 (_ (rg/intr set-winders! (rg/intr cons (rg/intr make-winder before after) outside)))
+                 (results (rg/req collect thunk))
+                 (_ (rg/intr set-winders! outside)))
+            (after)
+            (rg/intr/apply values results)))
+    ";
+
+    // Guard catches raise across dynamic-wind, running `after` before the handler runs.
+    let (seen, _) = agree(&format!(
+        "{dynamic_wind}
+         (define log 0)
+         (define (note n) (set! log (rg/intr + (rg/intr * log 10) n)))
+         (let ((caught
+                 (rg/guard e
+                   (dynamic-wind
+                     (lambda () (note 1))
+                     (lambda () (note 2) (rg/req raise 9))
+                     (lambda () (note 3)))
+                   (begin (note 4) e))))
+           (rg/intr + (rg/intr * log 10) caught))"
+    ));
+    assert_eq!(seen, Seen::Fixnum(12349));
+
+    // Multi-shot `call/cc` escaping and re-entering a `dynamic-wind` runs `after` then `before` then `after`.
+    let (seen, _) = agree(&format!(
+        "{dynamic_wind}
+         (define log 0)
+         (define saved #f)
+         (define (note n) (set! log (rg/intr + (rg/intr * log 10) n)))
+         (define (enter)
+           (dynamic-wind
+             (lambda () (note 1))
+             (lambda ()
+               (let ((v (rg/req call/cc (lambda (k) (set! saved k) 2))))
+                 (note v)))
+             (lambda () (note 3))))
+         ((lambda ()
+            (enter)
+            (let ((k saved))
+              (if k (begin (set! saved #f) (k 5)) log))))"
+    ));
+    assert_eq!(seen, Seen::Fixnum(123153));
+
+    // Escape continuation `call/ec` used after return raises `continuation-used`, caught by guard.
+    let (seen, _) = agree(
+        "(define saved #f)
+         (rg/req call/ec (lambda (k) (set! saved k) 1))
+         (rg/guard e (saved 2) (rg/intr eq? (rg/intr error-object-kind e) 'continuation-used))",
+    );
+    assert_eq!(seen, Seen::Boolean(true));
+
+    // Coroutine yielding multiple times, raising unhandled error -> state becomes error (3), re-raised in resumer.
+    let (seen, _) = agree(
+        "(define co
+           (rg/intr make-coroutine
+             (lambda (x)
+               (let ((y (rg/req co/yield (rg/intr + x 1))))
+                 (rg/req raise (rg/intr + x y))))))
+         (define a (rg/req co/resume co 10))
+         (define b (rg/guard e (rg/req co/resume co 20) e))
+         (define st (rg/intr coroutine-state co))
+         (rg/intr + (rg/intr * st 1000) (rg/intr + a b))",
+    );
+    assert_eq!(seen, Seen::Fixnum(3041));
+
+    // `(co/running)` is a running coroutine both on the main stack and inside a coroutine.
+    let (seen, _) = agree(
+        "(define inner (rg/intr make-coroutine (lambda () (rg/intr eq? (rg/intr co/running) inner))))
+         (let ((top (rg/intr co/running)))
+           (if (rg/intr coroutine? top)
+             (if (rg/intr eq? top (rg/intr co/running))
+               (if (rg/intr = (rg/intr coroutine-state top) 1)
+                 (rg/req co/resume inner)
+                 #f)
+               #f)
+             #f))",
+    );
+    assert_eq!(seen, Seen::Boolean(true));
+
+    // Nested guards with `set!` on an outer variable + `set-winders!` validation.
+    let (seen, _) = agree(
+        "(let ((x 1))
+           (rg/guard outer
+             (begin
+               (set! x 2)
+               (rg/guard inner
+                 (begin
+                   (set! x 3)
+                   (rg/intr set-winders! 99))
+                 (begin
+                   (set! x (rg/intr + x 10))
+                   (rg/req raise (rg/intr error-object-kind inner)))))
+             (if (rg/intr eq? outer 'wrong-type) x 0)))",
+    );
+    assert_eq!(seen, Seen::Fixnum(13));
+
+    // `set-winders!` inline push/pop fast paths and slow-path validation of invalid pairs.
+    let (seen, _) = agree(
+        "(define w (rg/intr make-winder (lambda () 0) (lambda () 0)))
+         (define a (rg/guard e (rg/intr set-winders! (rg/intr cons 1 '())) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 1 0)))
+         (define b (rg/guard e (rg/intr set-winders! (rg/intr cons w 5)) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 1 0)))
+         (rg/intr set-winders! (rg/intr cons w (rg/intr winders)))
+         (rg/intr set-winders! (rg/intr cons w (rg/intr winders)))
+         (rg/intr set-winders! (rg/intr cdr (rg/intr winders)))
+         (rg/intr set-winders! '())
+         (rg/intr + a b)",
+    );
+    assert_eq!(seen, Seen::Fixnum(2));
+
+    // `error-object-irritants`, `error-object-who`, `error-object-traceback` on a condition and on a non-condition.
+    let (seen, _) = agree(
+        "(define err (rg/intr/apply make-error \"boom\" '(10 20)))
+         (define a (rg/intr car (rg/intr error-object-irritants err)))
+         (define b (if (rg/intr error-object-who err) 0 1))
+         (define c (if (rg/intr null? (rg/intr error-object-traceback err)) 1 0))
+         (define d (rg/guard e (rg/intr error-object-irritants 5) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 1 0)))
+         (rg/intr + a (rg/intr + b (rg/intr + c d)))",
+    );
+    assert_eq!(seen, Seen::Fixnum(13));
 }

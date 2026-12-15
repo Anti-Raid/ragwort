@@ -27,6 +27,7 @@ use ragwort_bytecode_core::{Capture, Clause, GuardRange, Op};
 use ragwort_common_core::arity::Shape;
 use ragwort_common_core::objects::{self, ModuleFields};
 use ragwort_common_core::Request;
+use ragwort_bytecode_intrinsics::BytecodeOps;
 use ragwort_common_core::MachineOp;
 use ragwort_bytecode_intrinsics::Intrinsic;
 

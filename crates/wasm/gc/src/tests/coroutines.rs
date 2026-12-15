@@ -10,7 +10,7 @@ use ragwort_wasm_layout::{
     START_RECORD_SLOTS, Support,
 };
 
-use crate::{CORO_DEAD, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, stress_collections, with_arena_mut};
+use crate::{CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, stress_collections, with_arena_mut};
 
 use super::{MAIN_SLOTS, SLOT};
 
@@ -190,7 +190,7 @@ fn a_suspended_coroutine_goes_back_to_the_coroutine_that_resumed_it() {
     // the main program's entry record, which returns to the host.
     assert_eq!(gc_coroutine_resume(outer, no), 0);
     assert_eq!(gc_error_kind(value()), kind("not-pending"));
-    assert_eq!((gc_coroutine_state(inner), gc_coroutine_state(outer)), (CORO_DEAD as i32, CORO_DEAD as i32));
+    assert_eq!((gc_coroutine_state(inner), gc_coroutine_state(outer)), (CORO_FAILED as i32, CORO_FAILED as i32));
     assert_eq!((gc_coroutine_current(), frame(), resume_of(0)), (no, 0, support(Support::RaiseToHost)));
     assert_eq!(gc_end_step(), OK);
     gc_reset();
@@ -416,10 +416,19 @@ fn a_one_shot_continuation_is_refused_on_its_second_use() {
     assert_eq!(gc_throw(k, fix(3)), 0);
     assert_eq!(gc_error_kind(value()), kind("continuation-used"));
     assert_eq!((sp(), frame()), (ENTRY_RECORD_SLOTS as usize, 0));
-    // A capture needs a record above the delimiter.
+    // Capturing at the delimiter (with no call records above it) produces an empty continuation that returns directly to the delimiter.
     write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
-    assert_eq!(gc_capture(ContinuationKind::Full as u32), ERROR_SENTINEL);
-    assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
+    let empty_full = gc_capture(ContinuationKind::Full as u32);
+    assert_ne!(empty_full, ERROR_SENTINEL);
+    assert_eq!(gc_throw(empty_full, fix(7)), 0);
+    assert_eq!((sp(), frame(), value()), (ENTRY_RECORD_SLOTS as usize, 0, fix(7)));
+    let empty_once = gc_capture(ContinuationKind::OneShot as u32);
+    assert_ne!(empty_once, ERROR_SENTINEL);
+    assert_eq!(gc_throw(empty_once, fix(8)), 0);
+    assert_eq!((sp(), frame(), value()), (ENTRY_RECORD_SLOTS as usize, 0, fix(8)));
+    // A second throw to an empty one-shot continuation raises `continuation-used`.
+    assert_eq!(gc_throw(empty_once, fix(9)), 0);
+    assert_eq!(gc_error_kind(value()), kind("continuation-used"));
     // A throw to what is no continuation raises.
     assert_eq!(gc_throw(fix(3), fix(4)), 0);
     assert_eq!(gc_error_kind(value()), kind("not-procedure"));

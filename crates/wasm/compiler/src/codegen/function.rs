@@ -7,16 +7,23 @@ use std::collections::HashMap;
 
 use ragwort_common_compiler::l5::{Block, Captured, End, Function, Inst, Keys, Val};
 use ragwort_common_compiler::{CompileError, Prim, SlotOp};
-use ragwort_common_core::Fault;
+use ragwort_common_core::kind::{Kind, Kinds};
+use ragwort_common_core::{Fault, MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
-use ragwort_wasm_layout::{ERR_NOT_FOUND, HINT_CELL_BYTES, HINT_CELLS_MAX, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR};
+use ragwort_wasm_inline::Import;
+use ragwort_wasm_layout::{
+    ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL,
+    PROGRAM_CONSTANTS, PROGRAM_MODULE, RecordKind, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE, WINDOW_END, WINDOW_SP,
+    WINDOW_VALUES, WINDOW_WINDERS,
+    objects::{WasmContinuation, WasmWinder},
+};
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
-use super::flow::Flow;
-use super::{Constants, Extra, Plan, check_locals, is_object};
-use crate::{Convention, Scratch};
+use super::flow::{Flow, Stop, end_uses, inst_uses};
+use super::{Constants, Extra, Plan, check_locals, entry_params, is_listed, is_object};
+use crate::{Control, Convention, Record, Scratch};
 
 /// A label that a branch can name, innermost last.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,9 +79,15 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     locals: Vec<(u32, ValType)>,
     /// The constant that each value holds, for a value that an `Inst::Const` of the function defines.
     constant_of: HashMap<u32, Value<'gc>>,
+    /// The local of the trailing argument list parameter when `head == 0` and extra parameters must be unpacked from it.
+    tail_list: Option<u32>,
+    /// Which SSA values are read anywhere in the function (for unused non-tail `(values ...)`).
+    used: Vec<bool>,
     /// The number of the region's first inline table-read cell, and how many cells it has used.
     first_cell: u32,
     cells: u32,
+    /// Enclosing guard of the node currently being emitted, or `None` outside guards (and after pushing a guarded call record).
+    current_guard: Option<u32>,
 }
 
 impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
@@ -92,19 +105,37 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     ) -> Result<Emitter<'e, 'a, 'gc>, CompileError> {
         let mut local_of = vec![u32::MAX; function.values as usize];
         let mut next = 0;
+        let mut tail_list = None;
+        let mut extra_params: &[Val] = &[];
+        let mut extra_rest: Option<Val> = None;
         if head == 0 {
             local_of[function.this.0 as usize] = next;
             next += 1;
-            for param in function.params.iter() {
-                local_of[param.0 as usize] = next;
+            if is_listed(function) {
+                let positional = entry_params(function) - 2;
+                for param in &function.params[..positional] {
+                    local_of[param.0 as usize] = next;
+                    next += 1;
+                }
+                let list_local = next;
                 next += 1;
-            }
-            if let Some(rest) = function.rest {
-                local_of[rest.0 as usize] = next;
-                next += 1;
+                if function.params.len() == positional {
+                    if let Some(rest) = function.rest {
+                        local_of[rest.0 as usize] = list_local;
+                    }
+                } else {
+                    tail_list = Some(list_local);
+                    extra_params = &function.params[positional..];
+                    extra_rest = function.rest;
+                }
+            } else {
+                for param in function.params.iter() {
+                    local_of[param.0 as usize] = next;
+                    next += 1;
+                }
             }
         } else {
-            for param in function.blocks[head as usize].params.iter() {
+            for param in flow.node_params(function, head) {
                 local_of[param.0 as usize] = next;
                 next += 1;
             }
@@ -114,18 +145,27 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             }
         }
         let params = next;
-        for &block in &flow.order {
-            if flow.region[block as usize] != head {
+        for param in extra_params {
+            local_of[param.0 as usize] = next;
+            next += 1;
+        }
+        if let Some(rest) = extra_rest {
+            local_of[rest.0 as usize] = next;
+            next += 1;
+        }
+        for &node in &flow.order {
+            if flow.region[node as usize] != head {
                 continue;
             }
-            let data = &function.blocks[block as usize];
-            if block != head {
-                for param in data.params.iter() {
+            let info = flow.nodes[node as usize];
+            let data = &function.blocks[info.block as usize];
+            if node != head {
+                for param in flow.node_params(function, node) {
                     local_of[param.0 as usize] = next;
                     next += 1;
                 }
             }
-            for inst in data.insts.iter() {
+            for inst in &data.insts[info.start..info.end] {
                 for value in inst.defs() {
                     local_of[value.0 as usize] = next;
                     next += 1;
@@ -133,11 +173,23 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             }
         }
         let mut constant_of = HashMap::new();
+        let mut used = vec![false; function.values as usize];
+        let mut seen = Vec::new();
         for data in function.blocks.iter() {
             for inst in data.insts.iter() {
                 if let Inst::Const(dst, value) = inst {
                     constant_of.insert(dst.0, *value);
                 }
+                seen.clear();
+                inst_uses(inst, function.this, &mut seen);
+                for value in &seen {
+                    used[value.0 as usize] = true;
+                }
+            }
+            seen.clear();
+            end_uses(&data.end, &mut seen);
+            for value in &seen {
+                used[value.0 as usize] = true;
             }
         }
         let values = next - params;
@@ -166,8 +218,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             slots: 0,
             locals,
             constant_of,
+            tail_list,
+            used,
             first_cell,
             cells: 0,
+            current_guard: None,
         })
     }
 
@@ -194,9 +249,25 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             code.loop_(BlockType::Empty);
             self.labels.push(Label::Loop(self.head));
         }
-        let live: Vec<u32> = (0..self.params).collect();
-        let resume = self.plan.resumes[self.index][&self.head];
-        self.convention.charge(&mut code, self.flow.work[self.head as usize], resume, &live);
+        let work = self.flow.work[self.head as usize];
+        if work > 0 {
+            let live: Vec<u32> = (0..self.params).collect();
+            let resume = self.plan.resumes[self.index][&self.head];
+            self.convention.charge(&mut code, work, resume, &live);
+        }
+        if let Some(list_local) = self.tail_list {
+            let positional = entry_params(self.function) - 2;
+            code.local_get(list_local).local_set(self.wide);
+            for &param in &self.function.params[positional..] {
+                self.convention.paths.car(&mut code, self.wide);
+                code.local_set(self.local(param));
+                self.convention.paths.cdr(&mut code, self.wide);
+                code.local_set(self.wide);
+            }
+            if let Some(rest) = self.function.rest {
+                code.local_get(self.wide).local_set(self.local(rest));
+            }
+        }
         self.actions.push(Action::Tree(self.head));
         while let Some(action) = self.actions.pop() {
             self.step(&mut code, action)?;
@@ -265,12 +336,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         depth
     }
 
-    /// Emits the edge from `from` to `to`: sets the target's parameters from the jump's arguments, then branches, calls
-    /// the target's region function, or goes on with the target's code here.
+    /// Emits the edge from node `from` to node `to`: sets the target's parameters from the jump's arguments, then
+    /// branches, calls the target's region function, or goes on with the target's code here.
     fn edge(&mut self, code: &mut InstructionSink<'_>, from: u32, to: u32) {
         let function = self.function;
+        let from_block = self.flow.nodes[from as usize].block;
         let mut arguments: &[Val] = &[];
-        if let End::Jump(_, args) = &function.blocks[from as usize].end {
+        if let End::Jump(_, args) = &function.blocks[from_block as usize].end {
             arguments = args.as_slice();
         }
         let target = to as usize;
@@ -288,7 +360,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         for argument in arguments {
             code.local_get(self.local(*argument));
         }
-        for param in function.blocks[target].params.iter().rev() {
+        for param in self.flow.node_params(function, to).iter().rev() {
             code.local_set(self.local(*param));
         }
         if to == self.head {
@@ -300,42 +372,297 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
     }
 
-    /// Emits the instructions of `block` and its end.
-    fn body(&mut self, code: &mut InstructionSink<'_>, block: u32) -> Result<(), CompileError> {
+    /// Pushes the self-catch record for the current node's innermost guard before a direct raise or fault inside a guard
+    /// body, so `gc_raise` / `gc_raise_fault` lands in the guard without leaving orphaned records on the stack.
+    fn push_guard_records(&self, code: &mut InstructionSink<'_>) {
+        let Some(guard) = self.current_guard else { return };
+        if let Some(slot) = self.plan.guard_self[self.index][guard as usize] {
+            let handler_node = self.flow.entry_node[self.function.guards[guard as usize].handler.0 as usize];
+            let live: Vec<u32> = self.flow.live_in[handler_node as usize].iter().map(|&v| self.local(v)).collect();
+            self.convention.push_record(code, Record::call(slot), &live);
+        }
+    }
+
+    /// Raises `fault`, pushing self-catch records first if inside a guard body.
+    fn raise_fault(&self, code: &mut InstructionSink<'_>, fault: Fault) {
+        self.push_guard_records(code);
+        self.convention.raise_fault(code, fault);
+    }
+
+    /// Raises if `local` holds `ERROR_SENTINEL`, saving `last_error` before pushing any guard records (since
+    /// `gc_stack_grow` clears `last_error`).
+    fn raise_on_error(&self, code: &mut InstructionSink<'_>, local: u32) {
+        if self.current_guard.is_none() {
+            self.convention.raise_on_error(code, local);
+            return;
+        }
+        code.local_get(local).i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+        self.convention.paths.last_error(code);
+        code.local_set(self.status);
+        self.push_guard_records(code);
+        code.local_get(self.status);
+        self.convention.control_call(code, Control::RaiseFault);
+        code.end();
+    }
+
+    /// Raises if `i32` status local `status` is negative, preserving `last_error` across guard-record pushes.
+    fn raise_on_negative(&self, code: &mut InstructionSink<'_>, status: u32) {
+        code.local_get(status).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        self.convention.paths.last_error(code);
+        code.local_set(self.status);
+        self.push_guard_records(code);
+        code.local_get(self.status);
+        self.convention.control_call(code, Control::RaiseFault);
+        code.end();
+    }
+
+    /// Emits the instructions of `node` and its stop (call or block end).
+    fn body(&mut self, code: &mut InstructionSink<'_>, node: u32) -> Result<(), CompileError> {
         let function = self.function;
-        let data = &function.blocks[block as usize];
-        for inst in data.insts.iter() {
+        let info = self.flow.nodes[node as usize];
+        let data = &function.blocks[info.block as usize];
+        self.current_guard = data.guard;
+        for inst in &data.insts[info.start..info.end] {
             self.inst(code, inst)?;
         }
-        match &data.end {
-            End::Jump(to, _) => self.edge(code, block, to.0),
-            End::Branch { test, then, other } => {
-                if then == other {
-                    self.edge(code, block, then.0);
-                } else {
-                    self.convention.paths.is_false(code, self.local(*test));
-                    code.i32_eqz().if_(BlockType::Empty);
-                    self.labels.push(Label::Plain);
-                    self.actions.push(Action::End);
-                    self.actions.push(Action::Edge { from: block, to: other.0 });
-                    self.actions.push(Action::Else);
-                    self.actions.push(Action::Edge { from: block, to: then.0 });
+        match info.stop {
+            Stop::Call { inst, next } => self.call_stop(code, &data.insts[inst], next)?,
+            Stop::End => match &data.end {
+                End::Jump(to, _) => self.edge(code, node, self.flow.entry_node[to.0 as usize]),
+                End::Guard { body, .. } => self.edge(code, node, self.flow.entry_node[body.0 as usize]),
+                End::Branch { test, then, other } => {
+                    let then_node = self.flow.entry_node[then.0 as usize];
+                    let other_node = self.flow.entry_node[other.0 as usize];
+                    if then_node == other_node {
+                        self.edge(code, node, then_node);
+                    } else {
+                        self.convention.paths.is_false(code, self.local(*test));
+                        code.i32_eqz().if_(BlockType::Empty);
+                        self.labels.push(Label::Plain);
+                        self.actions.push(Action::End);
+                        self.actions.push(Action::Edge { from: node, to: other_node });
+                        self.actions.push(Action::Else);
+                        self.actions.push(Action::Edge { from: node, to: then_node });
+                    }
                 }
-            }
-            End::Switch { index, keys, targets, default } => self.switch(code, block, *index, keys, targets, *default)?,
-            End::Return(value) => self.convention.return_value(code, self.local(*value)),
-            _ => return Err(CompileError::NotYet("this block end")),
+                End::Switch { index, keys, targets, default } => self.switch(code, node, *index, keys, targets, *default)?,
+                End::Return(value) | End::ReturnAll(value) => self.convention.return_value(code, self.local(*value)),
+                End::TailCall { f, args } => self.tail_call(code, *f, args),
+                End::TailPrim { prim: Prim::Intrinsic(Intrinsic::Values), args, spread } => self.tail_values(code, args, *spread),
+                End::TailPrim { prim: Prim::Request(request), args, spread } => self.request_call(code, *request, args, *spread, true)?,
+                _ => return Err(CompileError::NotYet("this block end")),
+            },
         }
         Ok(())
     }
 
+    /// Emits a non-tail call or control request instruction that resumes at continuation node `next`.
+    fn call_stop(&mut self, code: &mut InstructionSink<'_>, inst: &Inst<'a, 'gc>, next: u32) -> Result<(), CompileError> {
+        let mut live = Vec::with_capacity(self.flow.live_in[next as usize].len());
+        for value in &self.flow.live_in[next as usize] {
+            live.push(self.local(*value));
+        }
+        let resume = self.plan.resumes[self.index][&next];
+        let marked = matches!(inst, Inst::Prim { prim: Prim::Request(Request::WithMark), .. });
+        let record = Record { resume, kind: RecordKind::Call, marked };
+        self.convention.push_record(code, record, &live);
+        // `record` is now on the stack and registered with `gc_add_guard` if guarded, so subsequent faults/raises land on it.
+        let saved_guard = self.current_guard.take();
+        let result = match inst {
+            Inst::Call { f, args, .. } | Inst::Take { f, args, .. } => {
+                self.tail_call(code, *f, args);
+                Ok(())
+            }
+            Inst::Prim { prim: Prim::Request(request), args, spread, .. } => self.request_call(code, *request, args, *spread, false),
+            _ => Err(CompileError::NotYet("this call")),
+        };
+        self.current_guard = saved_guard;
+        result
+    }
+
+    /// Emits a tail call to procedure `f` with `args`.
+    fn tail_call(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) {
+        let mut locals = Vec::with_capacity(args.len());
+        for arg in args {
+            locals.push(self.local(*arg));
+        }
+        self.convention.call_procedure(code, self.local(f), &locals);
+    }
+
+    /// Emits a `Request` (either in tail position or after `call_stop` pushed the continuation record).
+    fn request_call(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], spread: bool, tail: bool) -> Result<(), CompileError> {
+        match request {
+            Request::Apply => self.apply_call(code, args, spread),
+            Request::Raise => {
+                let [value] = args else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                self.push_guard_records(code);
+                code.local_get(self.local(*value));
+                self.convention.control_call(code, Control::Raise);
+            }
+            Request::WithMark => {
+                if args.len() < 3 {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                }
+                code.local_get(self.local(args[0])).local_get(self.local(args[1]));
+                self.convention.call_runtime(code, Control::SetMark);
+                code.local_set(self.status);
+                self.raise_on_negative(code, self.status);
+                self.tail_call(code, args[2], &args[3..]);
+            }
+            Request::CallCc | Request::CallEc | Request::CallOneShot => {
+                let [procedure] = args else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                let kind = match request {
+                    Request::CallCc => ContinuationKind::Full,
+                    Request::CallEc => ContinuationKind::Escape,
+                    _ => ContinuationKind::OneShot,
+                };
+                code.i32_const(kind as i32);
+                self.convention.call_runtime(code, Control::Capture);
+                code.local_set(self.wide);
+                self.raise_on_error(code, self.wide);
+                self.convention.call_procedure(code, self.local(*procedure), &[self.wide]);
+            }
+            Request::Receive => {
+                if args.len() < 2 {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                }
+                let resume = self.plan.receive_resume.ok_or(CompileError::NotYet("receive"))?;
+                self.convention.push_record(code, Record::call(resume), &[self.local(args[0])]);
+                self.tail_call(code, args[1], &args[2..]);
+            }
+            Request::Collect => {
+                let Some((&producer, prod_args)) = args.split_first() else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                if tail {
+                    let resume = self.plan.collect_tail_resume.ok_or(CompileError::NotYet("collect"))?;
+                    self.convention.push_record(code, Record::call(resume), &[]);
+                }
+                self.tail_call(code, producer, prod_args);
+            }
+            Request::Resume => {
+                let Some((&co, passed)) = args.split_first() else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                self.pack_values(code, passed, spread);
+                code.local_get(self.local(co)).local_get(self.wide);
+                self.convention.control_call(code, Control::CoroutineResume);
+            }
+            Request::Yield => {
+                self.pack_values(code, args, spread);
+                code.local_get(self.wide);
+                self.convention.control_call(code, Control::CoroutineSuspend);
+            }
+            _ => return Err(CompileError::NotYet("a request")),
+        }
+        Ok(())
+    }
+
+    /// Emits `(apply f a0 .. ak rest)` (or spread `(rg/req/apply apply f a0 .. args_list)`) as a tail call.
+    fn apply_call(&self, code: &mut InstructionSink<'_>, args: &[Val], spread: bool) {
+        let Some((&procedure, rest)) = args.split_first() else {
+            self.raise_fault(code, Fault::Arity);
+            return;
+        };
+        let Some((&tail_list, leading)) = rest.split_last() else {
+            self.raise_fault(code, Fault::Arity);
+            return;
+        };
+        code.local_get(self.local(tail_list)).local_set(self.wide);
+        for &arg in leading.iter().rev() {
+            code.local_get(self.local(arg)).local_get(self.wide);
+            self.convention.call_runtime(code, Control::Cons);
+            code.local_set(self.wide);
+            self.raise_on_error(code, self.wide);
+        }
+        code.local_get(self.local(procedure)).local_get(self.wide);
+        if spread {
+            code.call(Extra::ApplySpread.index());
+            self.convention.control_result(code);
+        } else {
+            self.convention.control_call(code, Control::Apply);
+        }
+    }
+
+    /// Packs `vals` (or `leading...` + spread `tail_list`) into `self.wide` (single value or `Value::VALUES` with the
+    /// list stored in `Window.values`), validating any spread list via fuel-charged `list?`.
+    fn pack_values(&self, code: &mut InstructionSink<'_>, vals: &[Val], spread: bool) {
+        if !spread {
+            if let [only] = vals {
+                code.local_get(self.local(*only)).local_set(self.wide);
+                return;
+            }
+            code.i64_const(Value::NULL.to_bits() as i64).local_set(self.wide);
+            for &val in vals.iter().rev() {
+                code.local_get(self.local(val)).local_get(self.wide);
+                self.convention.call_runtime(code, Control::Cons);
+                code.local_set(self.wide);
+                self.raise_on_error(code, self.wide);
+            }
+            code.global_get(self.convention.paths.window).local_get(self.wide).i64_store(self.memarg64(u64::from(WINDOW_VALUES)));
+            code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.wide);
+            return;
+        }
+        let Some((&tail_list, leading)) = vals.split_last() else {
+            self.raise_fault(code, Fault::Arity);
+            return;
+        };
+        self.convention.paths.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[self.local(tail_list)]);
+        code.local_set(self.wide);
+        self.raise_on_error(code, self.wide);
+        code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+        self.raise_fault(code, Fault::ImproperList);
+        code.end();
+        code.local_get(self.local(tail_list)).local_set(self.wide);
+        for &arg in leading.iter().rev() {
+            code.local_get(self.local(arg)).local_get(self.wide);
+            self.convention.call_runtime(code, Control::Cons);
+            code.local_set(self.wide);
+            self.raise_on_error(code, self.wide);
+        }
+        if leading.len() <= 1 {
+            self.convention.paths.is_pair(code, self.wide);
+            code.if_(BlockType::Result(ValType::I32));
+            self.convention.paths.cdr(code, self.wide);
+            code.i64_const(Value::NULL.to_bits() as i64).i64_eq();
+            code.else_().i32_const(0).end();
+            code.if_(BlockType::Empty);
+            self.convention.paths.car(code, self.wide);
+            code.local_set(self.wide);
+            code.else_();
+            code.global_get(self.convention.paths.window).local_get(self.wide).i64_store(self.memarg64(u64::from(WINDOW_VALUES)));
+            code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.wide);
+            code.end();
+        } else {
+            code.global_get(self.convention.paths.window).local_get(self.wide).i64_store(self.memarg64(u64::from(WINDOW_VALUES)));
+            code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.wide);
+        }
+    }
+
+    /// Emits `(values args...)` (or `(apply values a0 .. tail)` when `spread`) in tail position.
+    fn tail_values(&self, code: &mut InstructionSink<'_>, args: &[Val], spread: bool) {
+        self.pack_values(code, args, spread);
+        self.convention.return_value(code, self.wide);
+    }
+
     /// Emits a switch: a `block` for each distinct target, innermost first, the dispatch inside them all, and after each
     /// `end` the edge to that target.
-    fn switch(&mut self, code: &mut InstructionSink<'_>, block: u32, index: Val, keys: &Keys<'_, 'gc>, targets: &[Block], default: Block) -> Result<(), CompileError> {
+    fn switch(&mut self, code: &mut InstructionSink<'_>, node: u32, index: Val, keys: &Keys<'_, 'gc>, targets: &[Block], default: Block) -> Result<(), CompileError> {
         let mut distinct: Vec<u32> = Vec::new();
         for target in targets.iter().chain(std::iter::once(&default)) {
-            if !distinct.contains(&target.0) {
-                distinct.push(target.0);
+            let target_node = self.flow.entry_node[target.0 as usize];
+            if !distinct.contains(&target_node) {
+                distinct.push(target_node);
             }
         }
         for _ in &distinct {
@@ -343,7 +670,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             self.labels.push(Label::Plain);
         }
         let value = self.local(index);
-        let default_depth = position(&distinct, default.0);
+        let default_depth = position(&distinct, self.flow.entry_node[default.0 as usize]);
         match keys {
             Keys::From(low) => {
                 code.local_get(value).i64_const(1).i64_and().i32_wrap_i64().br_if(default_depth);
@@ -351,13 +678,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.i64_const(targets.len() as i64).i64_ge_u().br_if(default_depth);
                 let mut depths = Vec::with_capacity(targets.len());
                 for target in targets {
-                    depths.push(position(&distinct, target.0));
+                    depths.push(position(&distinct, self.flow.entry_node[target.0 as usize]));
                 }
                 code.local_get(self.wide).i32_wrap_i64().br_table(depths, default_depth);
             }
             Keys::Of { keys: values, equal } | Keys::Table { keys: values, equal } => {
                 for (key, target) in values.iter().zip(targets) {
-                    let depth = position(&distinct, target.0);
+                    let depth = position(&distinct, self.flow.entry_node[target.0 as usize]);
                     let bits = key.to_bits();
                     if !is_object(bits) && bits & TAG_MASK != INLINE_STRING_TAG {
                         code.local_get(value).i64_const(bits as i64).i64_eq().br_if(depth);
@@ -371,14 +698,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     };
                     self.convention.paths.intrinsic_call(code, u32::from(op as u16), &[value, self.wide]);
                     code.local_set(self.wide);
-                    self.convention.raise_on_error(code, self.wide);
+                    self.raise_on_error(code, self.wide);
                     code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_ne().br_if(depth);
                 }
                 code.br(default_depth);
             }
         }
         for target in distinct.iter().rev() {
-            self.actions.push(Action::Edge { from: block, to: *target });
+            self.actions.push(Action::Edge { from: node, to: *target });
             self.actions.push(Action::End);
         }
         Ok(())
@@ -404,18 +731,50 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Inst::Upvalue(dst, upvalue) => {
                 let into = self.local(*dst);
                 code.local_get(self.local(self.function.this)).i32_const(*upvalue as i32).call(Extra::ClosureGet.index()).local_set(into);
-                self.convention.raise_on_error(code, into);
+                self.raise_on_error(code, into);
             }
-            Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::ModuleRef), args, .. } => self.module_ref(code, self.local(*dst), args)?,
-            Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, .. } => self.intrinsic(code, *intrinsic, self.local(*dst), args),
+            Inst::Caught { .. } => {}
+            Inst::Pin { dst, src } => {
+                code.local_get(self.local(*src)).local_set(self.local(*dst));
+            }
+            Inst::Store { operands: [home, value] } => {
+                code.local_get(self.local(*value)).local_set(self.local(*home));
+            }
+            Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::Values), args, spread: false } => {
+                let into = self.local(*dst);
+                if let [only] = args.as_slice() {
+                    code.local_get(self.local(*only)).local_set(into);
+                } else if !self.used[dst.0 as usize] {
+                    code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
+                } else {
+                    self.raise_fault(code, Fault::ValueCount);
+                }
+            }
+            Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::ModuleRef), args, spread: false } => {
+                self.module_ref(code, self.local(*dst), args)?;
+            }
+            Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, spread: true } => {
+                self.intrinsic_apply(code, *intrinsic, self.local(*dst), args);
+            }
+            Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, spread: false } => {
+                self.intrinsic(code, *intrinsic, self.local(*dst), args);
+            }
             Inst::Prim { dst, prim: Prim::Slot(op, slot), args, .. } => self.slot(code, *op, *slot, self.local(*dst), args),
+            Inst::Prim { dst, prim: Prim::Machine(op), args, .. } => self.machine_op(code, *op, self.local(*dst), args),
+            Inst::Prim { prim: Prim::Request(Request::Raise), args, spread: false, .. } => {
+                self.request_call(code, Request::Raise, args, false, false)?;
+            }
             Inst::Closures { dsts, codes } => {
                 for (dst, made) in dsts.iter().zip(codes.iter()) {
                     let into = self.local(*dst);
-                    self.convention.table_index(code, self.plan.table + made.function);
-                    code.i32_const(self.plan.arities[made.function as usize] as i32).i32_const(made.captures.len() as i32);
-                    code.call(Extra::MakeClosure.index()).local_set(into);
-                    self.convention.raise_on_error(code, into);
+                    self.convention.paths.make_closure(
+                        code,
+                        |code| self.convention.table_index(code, self.plan.table + made.function),
+                        self.plan.arities[made.function as usize],
+                        made.captures.len() as u32,
+                    );
+                    code.local_set(into);
+                    self.raise_on_error(code, into);
                 }
                 for (dst, made) in dsts.iter().zip(codes.iter()) {
                     for (position, captured) in (0..).zip(made.captures.iter()) {
@@ -428,17 +787,150 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                                 code.local_get(self.local(self.function.this)).i32_const(*upvalue as i32).call(Extra::ClosureGet.index());
                             }
                         }
-                        code.call(Extra::ClosureSet.index()).local_tee(self.status).i32_const(0).i32_lt_s().if_(BlockType::Empty);
-                        self.convention.paths.last_error(code);
-                        self.convention.call_runtime(code, crate::Control::RaiseFault);
-                        self.convention.control_result(code);
-                        code.end();
+                        code.call(Extra::ClosureSet.index()).local_set(self.status);
+                        self.raise_on_negative(code, self.status);
                     }
                 }
             }
             _ => return Err(CompileError::NotYet("this instruction")),
         }
         Ok(())
+    }
+
+    /// Emits a spread intrinsic call `(rg/intr/apply op args...)` through `gc_intrinsic_apply`.
+    fn intrinsic_apply(&self, code: &mut InstructionSink<'_>, intrinsic: Intrinsic, into: u32, args: &[Val]) {
+        let op = u32::from(intrinsic as u16);
+        let bytes = (args.len() * 8) as i32;
+        let scratch = self.convention.paths.scratch;
+        let window = self.convention.paths.window;
+        code.block(BlockType::Result(ValType::I64));
+        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
+        code.local_get(scratch).i32_const(bytes).i32_add().global_get(window).i32_load(self.memarg32(u64::from(WINDOW_END))).i32_gt_u();
+        code.if_(BlockType::Empty);
+        code.i32_const(args.len() as i32).call(self.convention.paths.imports[Import::StackGrow as usize]).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        code.i64_const(ERROR_SENTINEL as i64).br(2).end();
+        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
+        code.end();
+        for (position, arg) in (0..).zip(args) {
+            code.local_get(scratch).local_get(self.local(*arg)).i64_store(self.memarg64(position * 8));
+        }
+        code.global_get(window).local_get(scratch).i32_const(bytes).i32_add().i32_store(self.memarg32(u64::from(WINDOW_SP)));
+        code.i32_const(op as i32).i32_const(args.len() as i32).call(Extra::IntrinsicApply.index()).end();
+        code.local_set(into);
+        self.raise_on_error(code, into);
+    }
+
+    /// Emits one [`MachineOp`] into local `into`.
+    fn machine_op(&self, code: &mut InstructionSink<'_>, op: MachineOp, into: u32, args: &[Val]) {
+        match op {
+            MachineOp::MarkValue => {
+                code.local_get(self.local(args[0])).local_get(self.local(args[1]));
+                self.convention.call_runtime(code, Control::MarkValue);
+                code.local_set(into);
+                self.raise_on_error(code, into);
+            }
+            MachineOp::Running => {
+                code.call(Extra::Running.index()).local_set(into);
+                self.raise_on_error(code, into);
+            }
+            MachineOp::Winders => {
+                code.global_get(self.convention.paths.window).i64_load(self.memarg64(u64::from(WINDOW_WINDERS))).local_set(into);
+            }
+            MachineOp::SetWinders => self.set_winders(code, self.local(args[0]), into),
+            MachineOp::MakeWinder => {
+                self.convention.paths.make_winder(code, self.local(args[0]), self.local(args[1]), None);
+                code.local_set(into);
+                self.raise_on_error(code, into);
+            }
+            MachineOp::MakeCoroutine => {
+                let body = self.local(args[0]);
+                self.convention.paths.is_kind(code, body, Kinds::of(Kind::Procedure));
+                code.i32_eqz().if_(BlockType::Empty);
+                self.raise_fault(code, Fault::WrongType);
+                code.end();
+                code.local_get(body).i32_const(0).call(Extra::MakeCoroutine.index()).local_set(into);
+                self.raise_on_error(code, into);
+            }
+            MachineOp::CoroutineState => {
+                let co = self.local(args[0]);
+                self.convention.paths.is_object(code, co, WASM_COROUTINE);
+                code.i32_eqz().if_(BlockType::Empty);
+                self.raise_fault(code, Fault::WrongType);
+                code.end();
+                self.convention.paths.object_field(code, co, WASM_COROUTINE, WASM_COROUTINE_STATE);
+                code.i32_wrap_i64().local_set(self.status);
+                // Map Wasm states (0=NEW, 1=RUNNING, 2=SUSPENDED, 3=DEAD, 4=FAILED) to Scheme fixnum indices
+                // (0=pending, 1=running, 2=dead, 3=error), shifted left 1 for fixnum tagging.
+                code.i64_const(1 << 1).i64_const(0).local_get(self.status).i32_const(1).i32_eq().select();
+                code.i64_const(2 << 1).local_set(self.wide);
+                code.local_set(into);
+                code.local_get(self.wide).local_get(into).local_get(self.status).i32_const(3).i32_eq().select().local_set(into);
+                code.i64_const(3 << 1).local_get(into).local_get(self.status).i32_const(4).i32_eq().select().local_set(into);
+            }
+            MachineOp::ErrorObjectIrritants => {
+                code.local_get(self.local(args[0])).call(Extra::ErrorIrritants.index()).local_set(into);
+                self.raise_on_error(code, into);
+            }
+            MachineOp::ErrorObjectWho => {
+                self.convention.paths.is_kind(code, self.local(args[0]), Kinds::of(Kind::Error));
+                code.i32_eqz().if_(BlockType::Empty);
+                self.raise_fault(code, Fault::WrongType);
+                code.end();
+                code.i64_const(Value::FALSE.to_bits() as i64).local_set(into);
+            }
+            MachineOp::ErrorObjectTraceback => {
+                self.convention.paths.is_kind(code, self.local(args[0]), Kinds::of(Kind::Error));
+                code.i32_eqz().if_(BlockType::Empty);
+                self.raise_fault(code, Fault::WrongType);
+                code.end();
+                code.i64_const(Value::NULL.to_bits() as i64).local_set(into);
+            }
+        }
+    }
+
+    /// Emits `set-winders!` with an inline O(1) fast path for the common `dynamic-wind` transitions
+    /// (empty, unchanged, push `(WasmWinder . current)`, pop `cdr(current)`), falling back to `gc_set_winders`
+    /// for full validation of arbitrary chains.
+    fn set_winders(&self, code: &mut InstructionSink<'_>, arg: u32, into: u32) {
+        let paths = &self.convention.paths;
+        let current = self.wide;
+        let head = self.convention.scratch.link;
+        let winder = ObjectLayout::of::<WasmWinder>();
+        let window_winders = self.memarg64(u64::from(WINDOW_WINDERS));
+
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        code.local_get(arg).i64_const(Value::NULL.to_bits() as i64).i64_eq().br_if(0);
+        code.global_get(paths.window).i64_load(window_winders).local_tee(current);
+        code.local_get(arg).i64_eq().br_if(0);
+
+        // Push: `(cons (make-winder ...) current)`.
+        paths.is_pair(code, arg);
+        code.if_(BlockType::Empty);
+        paths.object_field(code, arg, PAIR, PAIR_TAIL);
+        code.local_get(current).i64_eq().if_(BlockType::Empty);
+        paths.object_field(code, arg, PAIR, PAIR_HEAD);
+        code.local_set(head);
+        paths.is_object(code, head, winder);
+        code.br_if(2);
+        code.end().end();
+
+        // Pop: `arg == cdr(current)` (`current` is already validated, so its tail is a valid chain).
+        paths.is_pair(code, current);
+        code.if_(BlockType::Empty);
+        paths.object_field(code, current, PAIR, PAIR_TAIL);
+        code.local_get(arg).i64_eq().br_if(1);
+        code.end();
+
+        // Slow path: arbitrary chain validated with fuel in `gc_set_winders`.
+        code.local_get(arg).call(Extra::SetWinders.index()).local_set(self.status);
+        self.raise_on_negative(code, self.status);
+        code.br(1);
+        code.end();
+
+        // `Window.winders` is kept in a GC root slot, so storing directly needs no write barrier.
+        code.global_get(paths.window).local_get(arg).i64_store(window_winders);
+        code.end();
+        code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
     }
 
     /// Emits a read or write of module variable `slot`.
@@ -449,7 +941,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if checked {
             self.convention.paths.vector_ref(code, self.module, self.index_local);
             code.i64_const(Value::UNDEFINED.to_bits() as i64).i64_eq().if_(BlockType::Empty);
-            self.convention.raise_fault(code, Fault::Unbound);
+            self.raise_fault(code, Fault::Unbound);
             code.end();
         }
         match op {
@@ -486,11 +978,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(self.index_local).i32_le_u().br_if(0);
         self.convention.paths.vector_item(code, vector, self.index_local);
         code.local_tee(into).i64_const(Value::UNDEFINED.to_bits() as i64).i64_eq().if_(BlockType::Empty);
-        self.convention.raise_fault(code, Fault::Unbound);
+        self.raise_fault(code, Fault::Unbound);
         code.end().br(2).end();
-        self.convention.raise_fault(code, Fault::OutOfRange);
+        self.raise_fault(code, Fault::OutOfRange);
         code.br(1).end();
-        self.convention.raise_fault(code, Fault::WrongType);
+        self.raise_fault(code, Fault::WrongType);
         code.end();
         Ok(())
     }
@@ -522,6 +1014,19 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 }
                 Intrinsic::Mul | Intrinsic::FxMul => return self.multiply(code, op, first, second, into),
                 Intrinsic::VectorRef => return self.vector_ref(code, op, first, second, into),
+                Intrinsic::Cons => {
+                    self.convention.paths.cons(code, first, second);
+                    code.local_set(into);
+                    self.raise_on_error(code, into);
+                    return;
+                }
+                Intrinsic::SetBox => {
+                    self.convention.paths.box_set(code, first, second);
+                    code.local_set(self.status);
+                    self.raise_on_negative(code, self.status);
+                    code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -542,13 +1047,25 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Intrinsic::Car => {
                     self.convention.paths.car(code, only);
                     code.local_set(into);
-                    self.convention.raise_on_error(code, into);
+                    self.raise_on_error(code, into);
                     return;
                 }
                 Intrinsic::Cdr => {
                     self.convention.paths.cdr(code, only);
                     code.local_set(into);
-                    self.convention.raise_on_error(code, into);
+                    self.raise_on_error(code, into);
+                    return;
+                }
+                Intrinsic::MakeBox => {
+                    self.convention.paths.make_box(code, only);
+                    code.local_set(into);
+                    self.raise_on_error(code, into);
+                    return;
+                }
+                Intrinsic::Unbox => {
+                    self.convention.paths.box_get(code, only);
+                    code.local_set(into);
+                    self.raise_on_error(code, into);
                     return;
                 }
                 Intrinsic::Not => {
@@ -568,6 +1085,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     code.select().local_set(into);
                     return;
                 }
+                Intrinsic::IsContinuation => {
+                    self.boolean(code, into);
+                    self.convention.paths.is_object(code, only, ObjectLayout::of::<WasmContinuation>());
+                    code.select().local_set(into);
+                    return;
+                }
                 Intrinsic::VectorLength => return self.vector_length(code, op, only, into),
                 _ => {}
             }
@@ -583,7 +1106,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         self.convention.paths.intrinsic_call(code, op, &locals);
         code.local_set(into);
-        self.convention.raise_on_error(code, into);
+        self.raise_on_error(code, into);
     }
 
     /// Pushes `#t` then `#f`, for a `select` on a test.
@@ -614,7 +1137,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(result).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[first, second]);
         code.end().local_set(into);
-        self.convention.raise_on_error(code, into);
+        self.raise_on_error(code, into);
     }
 
     /// Multiplies two fixnums inline, or calls intrinsic `op` when either is no fixnum, either is too large, or the product
@@ -635,7 +1158,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(product).i64_const(1).i64_shl().br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[first, second]);
         code.end().local_set(into);
-        self.convention.raise_on_error(code, into);
+        self.raise_on_error(code, into);
     }
 
     /// Sets the `i32` index local to the fixnum in `index`, or branches to `fail` if it is no fixnum from 0 to `i32::MAX`.
@@ -658,7 +1181,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[vector, index]);
         code.end().local_set(into);
-        self.convention.raise_on_error(code, into);
+        self.raise_on_error(code, into);
     }
 
     /// Stores item `index` of a mutable vector inline, or calls intrinsic `op` for any other value, index or vector kind.
@@ -673,7 +1196,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i64_const(Value::VOID.to_bits() as i64).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[vector, index, new]);
         code.end().local_set(into);
-        self.convention.raise_on_error(code, into);
+        self.raise_on_error(code, into);
     }
 
     /// Reads the length of a vector inline, or calls intrinsic `op` for any other value.
@@ -685,7 +1208,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i64_extend_i32_u().i64_const(1).i64_shl().br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[vector]);
         code.end().local_set(into);
-        self.convention.raise_on_error(code, into);
+        self.raise_on_error(code, into);
     }
 
     /// Reads the value of the constant key in `key` from `table` through an inline cache cell of this site, or `default` if
@@ -700,7 +1223,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i32_const(ERR_NOT_FOUND).i32_eq().if_(BlockType::Empty);
         code.local_get(default).local_set(into);
         code.end().end();
-        self.convention.raise_on_error(code, into);
+        self.raise_on_error(code, into);
     }
 
     /// Compares two fixnums inline, or calls intrinsic `op` when either is no fixnum.
@@ -719,7 +1242,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.select().br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[first, second]);
         code.end().local_set(into);
-        self.convention.raise_on_error(code, into);
+        self.raise_on_error(code, into);
     }
 }
 

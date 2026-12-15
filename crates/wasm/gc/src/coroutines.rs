@@ -39,7 +39,7 @@ use ragwort_common_core::Fault;
 use ragwort_wasm_layout::START_RECORD_SLOTS;
 
 use crate::{
-    CORO_DEAD, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL,
+    CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL,
     WasmCoroutine, WasmCoroutineFields, code, room, set_last_error, with_arena_mut, with_mutation_u64,
 };
 
@@ -145,10 +145,12 @@ enum Root {
     Values,
     /// The window's `value`.
     Value,
+    /// The main program's coroutine handle returned by `gc_running`, `#f` until requested.
+    MainCoro,
 }
 
 /// The number of the arena's own root slots.
-pub(crate) const STACK_ROOTS: usize = Root::Value as usize + 1;
+pub(crate) const STACK_ROOTS: usize = Root::MainCoro as usize + 1;
 
 /// The marks and winders of a program while it is away.
 #[derive(Clone, Copy)]
@@ -191,6 +193,8 @@ pub(crate) struct Stacks {
     seen: Vec<u64>,
     /// The coroutine, or `#f` for the main program, whose segment the last settle left the stack on.
     on: u64,
+    /// Coroutine handle representing the main program for `(co/running)`, lazily allocated.
+    main_coro: u64,
 }
 
 impl Stacks {
@@ -217,6 +221,7 @@ impl Stacks {
             main_seen: true,
             seen: Vec::new(),
             on: Value::FALSE.to_bits(),
+            main_coro: Value::FALSE.to_bits(),
         };
         stacks.show(mc, segment, 0);
         stacks.keep_registers(mc);
@@ -407,6 +412,7 @@ impl Stacks {
         mc.set_root(Root::Value as usize, Value::from_bits(window.value.get()));
         mc.set_root(Root::MainMarks as usize, Value::from_bits(self.main_marks));
         mc.set_root(Root::MainWinders as usize, Value::from_bits(self.main_winders));
+        mc.set_root(Root::MainCoro as usize, Value::from_bits(self.main_coro));
     }
 
     /// Reads the values held as bits again after a collection, which may have moved them, and points the window at the
@@ -421,6 +427,7 @@ impl Stacks {
         window.value.set(mc.root(Root::Value as usize).to_bits());
         self.main_marks = mc.root(Root::MainMarks as usize).to_bits();
         self.main_winders = mc.root(Root::MainWinders as usize).to_bits();
+        self.main_coro = mc.root(Root::MainCoro as usize).to_bits();
         self.on = self.current;
         let segment = self.stack.segment(mc);
         self.show(mc, segment, self.stack.top());
@@ -645,6 +652,60 @@ pub fn current() -> u64 {
     })
 }
 
+/// Returns the running coroutine object for `(co/running)`: the active coroutine, or a persistent `CORO_RUNNING`
+/// coroutine representing the main program.
+pub fn running() -> u64 {
+    with_arena_mut(crate::ERROR_SENTINEL, |rt| {
+        if rt.stacks.current != Value::FALSE.to_bits() {
+            set_last_error(OK);
+            return rt.stacks.current;
+        }
+        if rt.stacks.main_coro != Value::FALSE.to_bits() {
+            set_last_error(OK);
+            return rt.stacks.main_coro;
+        }
+        if rt.arena.mutate(|mc| room(mc, SMALL)) == Err(crate::ERR_NEEDS_COLLECTION)
+            && let Err(status) = rt.collect_for_call()
+        {
+            set_last_error(status);
+            return crate::ERROR_SENTINEL;
+        }
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let made = WasmCoroutine::new(
+                mc,
+                Value::FALSE,
+                Value::from_bits(stacks.main),
+                Value::FALSE,
+                Value::NULL,
+                0,
+                0,
+                CORO_RUNNING,
+                0,
+                Value::NULL,
+                0,
+            )
+            .map_err(code)?;
+            let value = Value::object(mc, made);
+            stacks.main_coro = value.to_bits();
+            mc.set_root(Root::MainCoro as usize, value);
+            Ok::<u64, i32>(value.to_bits())
+        });
+        crate::note_allocated(SMALL);
+        rt.pause_if_due();
+        match result {
+            Ok(bits) => {
+                set_last_error(OK);
+                bits
+            }
+            Err(error) => {
+                set_last_error(error);
+                crate::ERROR_SENTINEL
+            }
+        }
+    })
+}
+
 /// Records `result` as the last error and returns it as a status.
 fn report(result: Result<i32, i32>) -> i32 {
     let status = match result {
@@ -699,8 +760,9 @@ impl Stacks {
         let (segment, resumer_top) = self.place(mc, resumer).ok_or(ERR_INVALID_ARG)?;
         let resumer_frame = self.frame_of(mc, resumer);
         let resumed = i32::try_from(resumer_frame).map_err(|_| ERR_OUT_OF_BOUNDS)?;
-        // A dead coroutine keeps no frames, so the collector frees what they held.
-        let (kept, kept_frame) = if state == CORO_DEAD {
+        // A dead or failed coroutine keeps no frames, so the collector frees what they held.
+        let dead = state == CORO_DEAD || state == CORO_FAILED;
+        let (kept, kept_frame) = if dead {
             (0, 0)
         } else {
             (top, frame)
@@ -708,7 +770,7 @@ impl Stacks {
         let resumer_registers = self.registers_of(mc, resumer);
         let resumer_one_shot = self.one_shot_of(mc, resumer);
         // A dead coroutine's one-shot continuations were copied out when its records were cut. See [`records`].
-        let kept_one_shot = if state == CORO_DEAD {
+        let kept_one_shot = if dead {
             0
         } else {
             self.one_shot

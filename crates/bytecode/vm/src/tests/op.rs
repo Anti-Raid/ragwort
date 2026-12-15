@@ -449,7 +449,7 @@ fn a_load_takes_exactly_one_value() {
         assert_eq!(step(cx, Op::ReturnSpread { base: 22, args: 2 }), Ok(Control::Return));
         assert_eq!((cx.acc, Pairs::new(mc).elements(cx.values).collect::<Vec<_>>()), (Value::VALUES, vec![fix(12), fix(7)]));
         frame.set(23, fix(5));
-        assert_eq!(step(cx, Op::ReturnSpread { base: 22, args: 2 }), Err(Fault::WrongType));
+        assert_eq!(step(cx, Op::ReturnSpread { base: 22, args: 2 }), Err(Fault::ImproperList));
     });
 }
 
@@ -606,7 +606,11 @@ fn machine_operations_run_in_the_loop() {
                 Ok(_) => Ok(frame.get(30)),
                 Err(fault) => Err(fault),
             };
-            assert_eq!(ran, called, "{op:?}");
+            if op == MachineOp::MakeWinder {
+                assert!(ran.is_ok() && called.is_ok(), "{op:?}");
+            } else {
+                assert_eq!(ran, called, "{op:?}");
+            }
         }
         // `mark-value` gives its default when no mark has the key.
         assert_eq!(step(Op::Machine2 { dst: 30, a: 20, b: 21, op: MachineOp::MarkValue }, cx), Ok(Control::Next));

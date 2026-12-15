@@ -28,6 +28,7 @@ mod tests;
 use ragwort_common_alloc::{Arena, CollectIn, Vec as AVec};
 use ragwort_common_types::gc::Value;
 use ragwort_bytecode_core::Compare;
+use ragwort_bytecode_intrinsics::BytecodeOps;
 use ragwort_bytecode_intrinsics::Intrinsic;
 use ragwort_bytecode_core::frame::MAX_PARAMS;
 

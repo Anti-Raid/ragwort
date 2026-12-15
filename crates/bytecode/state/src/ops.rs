@@ -1,12 +1,24 @@
-//! The instructions of the VM that run an intrinsic. See [`Intrinsic::op1`].
+//! The instructions of the bytecode VM that run an intrinsic. See [`BytecodeOps`].
 
 use ragwort_bytecode_core::op::{Compare, Op};
+use ragwort_common_intrinsics::Intrinsic;
 
-use crate::Intrinsic;
-
-impl Intrinsic {
+/// Bytecode-VM instruction mappings for [`Intrinsic`].
+pub trait BytecodeOps: Sized {
     /// Returns the instruction that runs the intrinsic on register `a` into `dst`: its own instruction if it has one.
-    pub fn op1(self, dst: u8, a: u8) -> Op {
+    fn op1(self, dst: u8, a: u8) -> Op;
+    /// Returns the specialized binary instruction for the intrinsic if one exists, otherwise [`Op::Intrinsic2`].
+    fn op2(self, dst: u8, a: u8, b: u8) -> Op;
+    /// Returns the intrinsic that a specialized instruction stands for (e.g. `Add` -> `Intrinsic::Add`), or `None`.
+    fn of_own_op(op: Op) -> Option<Self>;
+    /// Maps a comparison intrinsic to its [`Compare`] variant, if any.
+    fn compare(self) -> Option<Compare>;
+    /// Returns the intrinsic of the comparison `compare`.
+    fn of_compare(compare: Compare) -> Self;
+}
+
+impl BytecodeOps for Intrinsic {
+    fn op1(self, dst: u8, a: u8) -> Op {
         match self {
             Intrinsic::Car => Op::Car { dst, a },
             Intrinsic::Cdr => Op::Cdr { dst, a },
@@ -14,8 +26,7 @@ impl Intrinsic {
         }
     }
 
-    /// Returns the specialized binary instruction for the intrinsic if one exists, otherwise [`Op::Intrinsic2`].
-    pub fn op2(self, dst: u8, a: u8, b: u8) -> Op {
+    fn op2(self, dst: u8, a: u8, b: u8) -> Op {
         match self {
             Intrinsic::Add => Op::Add { dst, a, b },
             Intrinsic::Sub => Op::Sub { dst, a, b },
@@ -25,9 +36,8 @@ impl Intrinsic {
         }
     }
 
-    /// Returns the intrinsic that a specialized instruction stands for (e.g. `Add` -> `Intrinsic::Add`), or `None`.
     #[inline]
-    pub fn of_own_op(op: Op) -> Option<Intrinsic> {
+    fn of_own_op(op: Op) -> Option<Intrinsic> {
         Some(match op {
             Op::Add { .. } => Intrinsic::Add,
             Op::Sub { .. } => Intrinsic::Sub,
@@ -40,9 +50,8 @@ impl Intrinsic {
         })
     }
 
-    /// Maps a comparison intrinsic to its [`Compare`] variant, if any.
     #[inline]
-    pub fn compare(self) -> Option<Compare> {
+    fn compare(self) -> Option<Compare> {
         Some(match self {
             Intrinsic::NumEq => Compare::NumEq,
             Intrinsic::Lt => Compare::Lt,
@@ -58,9 +67,8 @@ impl Intrinsic {
         })
     }
 
-    /// Returns the intrinsic of the comparison `compare`.
     #[inline]
-    pub fn of_compare(compare: Compare) -> Intrinsic {
+    fn of_compare(compare: Compare) -> Intrinsic {
         match compare {
             Compare::NumEq => Intrinsic::NumEq,
             Compare::Lt => Intrinsic::Lt,

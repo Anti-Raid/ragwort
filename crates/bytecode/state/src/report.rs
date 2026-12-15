@@ -21,6 +21,7 @@ use ragwort_bytecode_core::keyword::Signatures;
 use crate::segments::Chains;
 use ragwort_common_core::equal::STEP_WORK;
 use crate::{Fault, Op};
+use crate::BytecodeOps;
 use ragwort_common_intrinsics::Intrinsic;
 use crate::coroutine::Coroutine;
 

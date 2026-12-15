@@ -21,9 +21,10 @@ use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::{AnyVector, Vectors};
+use ragwort_common_core::{Fault, Request};
 use ragwort_common_core::objects::{self, ModuleFields};
-use ragwort_wasm_layout::PARAMS_MAX;
-use wasm_encoder::{ConstExpr, EntityType, Function, GlobalSection, GlobalType, ImportSection, TypeSection, ValType};
+use ragwort_wasm_layout::{PARAMS_MAX, RECORD_HEADER_SLOTS, WINDOW_FRAME, WINDOW_VALUES};
+use wasm_encoder::{BlockType, ConstExpr, EntityType, Function, GlobalSection, GlobalType, ImportSection, MemArg, MemArgTarget, TypeSection, ValType};
 
 use crate::{Convention, RUNTIME_MODULE, Scratch};
 
@@ -31,7 +32,7 @@ mod builder;
 mod flow;
 mod function;
 
-use flow::Flow;
+use flow::{Flow, Resume};
 pub use builder::{Builder, Linked, LinkedForm};
 
 #[cfg(test)]
@@ -60,37 +61,59 @@ const PROGRAM_ITEMS: usize = 7;
 /// A runtime export that compiled code calls, besides the fast paths' and the convention's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Extra {
-    MakeClosure,
     ClosureSet,
     ClosureGet,
     RootWindow,
+    IntrinsicApply,
+    ApplySpread,
+    SetWinders,
+    Running,
+    MakeCoroutine,
+    ErrorIrritants,
 }
 
 impl Extra {
-    const ALL: [Extra; 4] = [Extra::MakeClosure, Extra::ClosureSet, Extra::ClosureGet, Extra::RootWindow];
+    const ALL: [Extra; 9] = [
+        Extra::ClosureSet,
+        Extra::ClosureGet,
+        Extra::RootWindow,
+        Extra::IntrinsicApply,
+        Extra::ApplySpread,
+        Extra::SetWinders,
+        Extra::Running,
+        Extra::MakeCoroutine,
+        Extra::ErrorIrritants,
+    ];
 
     fn name(self) -> &'static str {
         match self {
-            Extra::MakeClosure => "gc_make_closure",
             Extra::ClosureSet => "gc_closure_set",
             Extra::ClosureGet => "gc_closure_get",
             Extra::RootWindow => "gc_root_window",
+            Extra::IntrinsicApply => "gc_intrinsic_apply",
+            Extra::ApplySpread => "gc_apply_spread",
+            Extra::SetWinders => "gc_set_winders",
+            Extra::Running => "gc_running",
+            Extra::MakeCoroutine => "gc_make_coroutine",
+            Extra::ErrorIrritants => "gc_error_irritants",
         }
     }
 
     fn params(self) -> &'static [ValType] {
         match self {
-            Extra::MakeClosure => &[ValType::I32, ValType::I32, ValType::I32],
             Extra::ClosureSet => &[ValType::I64, ValType::I32, ValType::I64],
-            Extra::ClosureGet => &[ValType::I64, ValType::I32],
-            Extra::RootWindow => &[],
+            Extra::ClosureGet | Extra::MakeCoroutine => &[ValType::I64, ValType::I32],
+            Extra::RootWindow | Extra::Running => &[],
+            Extra::IntrinsicApply => &[ValType::I32, ValType::I32],
+            Extra::ApplySpread => &[ValType::I64, ValType::I64],
+            Extra::SetWinders | Extra::ErrorIrritants => &[ValType::I64],
         }
     }
 
     fn results(self) -> &'static [ValType] {
         match self {
-            Extra::MakeClosure | Extra::ClosureGet => &[ValType::I64],
-            Extra::ClosureSet | Extra::RootWindow => &[ValType::I32],
+            Extra::ClosureGet | Extra::IntrinsicApply | Extra::Running | Extra::MakeCoroutine | Extra::ErrorIrritants => &[ValType::I64],
+            Extra::ClosureSet | Extra::RootWindow | Extra::ApplySpread | Extra::SetWinders => &[ValType::I32],
         }
     }
 
@@ -336,6 +359,12 @@ struct Plan {
     resumes: Vec<HashMap<u32, u32>>,
     /// For each L5 function, the Wasm function index of each head's resume function, by block.
     resume_functions: Vec<HashMap<u32, u32>>,
+    /// For each L5 function and each guard index, the table slot of its self-catch shim (used on direct raises/faults).
+    guard_self: Vec<Vec<Option<u32>>>,
+    /// Table slot of the form's shared `receive` continuation shim, if the form uses `Request::Receive`.
+    receive_resume: Option<u32>,
+    /// Table slot of the form's shared tail-`collect` continuation shim, if the form uses tail `Request::Collect`.
+    collect_tail_resume: Option<u32>,
     /// For each L5 function, the closure arity word: its parameter count, with `ARITY_REST` for a rest list.
     arities: Vec<u32>,
     /// The type index of a region function by its parameter count.
@@ -501,9 +530,17 @@ impl Compiled {
     }
 }
 
-/// Returns the Wasm parameters of a function's entry: the closure, then each parameter, then the rest list.
-fn entry_params(function: &l5::Function<'_, '_>) -> usize {
-    1 + function.params.len() + usize::from(function.rest.is_some())
+/// Returns the Wasm parameters of a function's entry: `this`, then up to `PARAMS_MAX` argument parameters.
+/// Functions with a rest list or more than `PARAMS_MAX` parameters receive the trailing arguments as a list in the last
+/// parameter (`ABI.md`, section 4.16).
+pub(super) fn entry_params(function: &l5::Function<'_, '_>) -> usize {
+    let wanted = function.params.len() + usize::from(function.rest.is_some());
+    1 + wanted.min(PARAMS_MAX as usize)
+}
+
+/// Returns whether a function's last Wasm parameter receives trailing arguments as a Scheme list.
+pub(super) fn is_listed(function: &l5::Function<'_, '_>) -> bool {
+    function.rest.is_some() || function.params.len() > PARAMS_MAX as usize
 }
 
 /// Fails with [`CompileError::NotYet`] if `function` uses what this round cannot compile.
@@ -514,54 +551,94 @@ fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
     if !function.more.is_empty() || function.takes_none {
         return Err(CompileError::NotYet("case-lambda"));
     }
-    if !function.guards.is_empty() {
-        return Err(CompileError::NotYet("a guard"));
-    }
-    if entry_params(function) > PARAMS_MAX as usize + 1 {
-        return Err(CompileError::NotYet("more parameters than PARAMS_MAX"));
-    }
     for block in function.blocks.iter() {
         for inst in block.insts.iter() {
             match inst {
-                Inst::Const(..) | Inst::Upvalue(..) | Inst::Closures { .. } => {}
-                Inst::Prim { prim, spread, .. } => check_prim(prim, *spread)?,
-                Inst::Call { .. } => return Err(CompileError::NotYet("a call")),
-                Inst::Take { .. } => return Err(CompileError::NotYet("a call that takes several values")),
-                Inst::Caught { .. } | Inst::Pin { .. } | Inst::Store { .. } => return Err(CompileError::NotYet("a guard")),
+                Inst::Const(..)
+                | Inst::Upvalue(..)
+                | Inst::Closures { .. }
+                | Inst::Call { .. }
+                | Inst::Take { .. }
+                | Inst::Caught { .. }
+                | Inst::Pin { .. }
+                | Inst::Store { .. } => {}
+                Inst::Prim { prim, spread, .. } => check_prim(prim, *spread, false)?,
             }
         }
         match &block.end {
-            End::Jump(..) | End::Branch { .. } | End::Return(_) | End::Switch { .. } => {}
-            End::ReturnAll(_) => return Err(CompileError::NotYet("returning several values")),
-            End::TailCall { .. } => return Err(CompileError::NotYet("a call")),
-            End::TailPrim { prim, spread, .. } => {
-                check_prim(prim, *spread)?;
-                return Err(CompileError::NotYet("an operation in tail position"));
-            }
-            End::Guard { .. } => return Err(CompileError::NotYet("a guard")),
+            End::Jump(..)
+            | End::Branch { .. }
+            | End::Return(_)
+            | End::ReturnAll(_)
+            | End::Switch { .. }
+            | End::TailCall { .. }
+            | End::Guard { .. } => {}
+            End::TailPrim { prim, spread, .. } => check_prim(prim, *spread, true)?,
         }
     }
     Ok(())
 }
 
 /// Fails with [`CompileError::NotYet`] if `prim` is an operation that this round cannot compile.
-fn check_prim(prim: &Prim, spread: bool) -> Result<(), CompileError> {
-    if spread {
-        return Err(CompileError::NotYet("a spread intrinsic call"));
-    }
+fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError> {
     match prim {
-        Prim::Intrinsic(Intrinsic::Values) => Err(CompileError::NotYet("several values")),
-        Prim::Intrinsic(_) | Prim::Slot(..) => Ok(()),
+        Prim::Intrinsic(Intrinsic::Values) => {
+            if !tail && spread {
+                Err(CompileError::NotYet("a spread values call"))
+            } else {
+                Ok(())
+            }
+        }
+        Prim::Intrinsic(_) => {
+            if tail {
+                Err(CompileError::NotYet("an operation in tail position"))
+            } else {
+                Ok(())
+            }
+        }
+        Prim::Slot(..) => {
+            if spread {
+                Err(CompileError::NotYet("a spread slot operation"))
+            } else if tail {
+                Err(CompileError::NotYet("an operation in tail position"))
+            } else {
+                Ok(())
+            }
+        }
+        Prim::Machine(_) => {
+            if spread {
+                Err(CompileError::NotYet("a spread machine operation"))
+            } else if tail {
+                Err(CompileError::NotYet("a machine operation in tail position"))
+            } else {
+                Ok(())
+            }
+        }
+        Prim::Request(Request::Apply | Request::Resume | Request::Yield) => Ok(()),
+        Prim::Request(
+            Request::Raise
+            | Request::WithMark
+            | Request::CallCc
+            | Request::CallEc
+            | Request::CallOneShot
+            | Request::Receive
+            | Request::Collect,
+        ) => {
+            if spread {
+                Err(CompileError::NotYet("a spread request"))
+            } else {
+                Ok(())
+            }
+        }
         Prim::Request(_) => Err(CompileError::NotYet("a request")),
-        Prim::Machine(_) => Err(CompileError::NotYet("a machine operation")),
         Prim::Host { .. } => Err(CompileError::NotYet("a host call")),
     }
 }
 
 /// The module's `init(root)`: returns 0 if the runtime's layout stamp differs from the module's, else stores the
 /// runtime's addresses and the byte offset of root slot `root`, which holds the program vector, asks for the module's
-/// `cells` inline table-read cells, and returns 1. Returns 2 if the runtime refused the cells.
-fn init_function(convention: Convention, plan: &Plan, cells: u32) -> Function {
+/// `cells` inline table-read cells, registers the form's guards, and returns 1. Returns 2 if the runtime refused the cells.
+fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32, u32, u32)]) -> Function {
     let convention = convention.with_scratch(1);
     let mut function = Function::new(Scratch::LOCALS);
     let mut code = function.instructions();
@@ -574,25 +651,213 @@ fn init_function(convention: Convention, plan: &Plan, cells: u32) -> Function {
         convention.paths.hint_cells(&mut code, cells, plan.cells);
         code.global_get(plan.cells).i32_eqz().if_(wasm_encoder::BlockType::Empty).i32_const(2).return_().end();
     }
+    for &(resume_slot, catch_slot, winders_slot) in guards {
+        convention.table_index(&mut code, resume_slot);
+        convention.table_index(&mut code, catch_slot);
+        code.i32_const(winders_slot as i32);
+        convention.call_runtime(&mut code, crate::Control::AddGuard);
+        code.drop();
+    }
     code.i32_const(1).end();
     function
 }
 
-/// The resume function of head `block` of function `index`: reloads the head's values from the record, lowers `sp` to
-/// it, and goes on in the head's region function.
-fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<'_, '_>, flow: &Flow, index: usize, block: u32) -> Function {
+/// Emits a raise of `fault` from a resume function, restoring `record` as `Window.frame` first if the continuation node
+/// is inside a guard so `gc_raise_fault` lands in that guard instead of skipping it.
+fn resume_raise(convention: Convention, code: &mut wasm_encoder::InstructionSink<'_>, guarded: bool, fault: Fault) {
+    if guarded {
+        let frame_memarg = MemArg {
+            offset: u64::from(WINDOW_FRAME),
+            align: 2,
+            target: MemArgTarget::Memory(convention.paths.memory),
+            ordering: None,
+        };
+        code.global_get(convention.paths.window).local_get(0).i32_store(frame_memarg);
+    }
+    convention.raise_fault(code, fault);
+}
+
+/// The resume function of head `node` of function `index`: validates/unpacks the returned value (for call continuations),
+/// reloads the head's saved values from the record, lowers `sp` to it, and tail-calls the head's region function.
+fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<'_, '_>, flow: &Flow, index: usize, node: u32) -> Function {
+    let resume = flow.nodes[node as usize].resume;
+    let live_count = flow.live_in[node as usize].len() as u32;
+    let guarded = function.blocks[flow.nodes[node as usize].block as usize].guard.is_some();
+    match resume {
+        Resume::Pause | Resume::Caught => {
+            let mut wasm = Function::new([]);
+            let mut code = wasm.instructions();
+            let count = if node == 0 {
+                entry_params(function)
+            } else {
+                flow.node_params(function, node).len() + flow.live_in[node as usize].len()
+            };
+            for slot in 0..count as u32 {
+                convention.record_value(&mut code, 0, RECORD_HEADER_SLOTS + slot);
+            }
+            convention.lower_sp(&mut code, 0);
+            code.return_call(plan.regions[index][&node]);
+            code.end();
+            wasm
+        }
+        Resume::Single { pass_all } => {
+            let convention = convention.with_scratch(2);
+            let mut wasm = Function::new(Scratch::LOCALS);
+            let mut code = wasm.instructions();
+            if !pass_all {
+                code.local_get(1).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                resume_raise(convention, &mut code, guarded, Fault::ValueCount);
+                code.end();
+            }
+            code.local_get(1);
+            for slot in 0..live_count {
+                convention.record_value(&mut code, 0, RECORD_HEADER_SLOTS + slot);
+            }
+            convention.lower_sp(&mut code, 0);
+            code.return_call(plan.regions[index][&node]);
+            code.end();
+            wasm
+        }
+        Resume::Collect => {
+            let convention = convention.with_scratch(2);
+            let list_local = 7u32;
+            let mut locals = Scratch::LOCALS.to_vec();
+            locals.push((1, ValType::I64));
+            let mut wasm = Function::new(locals);
+            let mut code = wasm.instructions();
+            code.local_get(1);
+            convention.call_runtime(&mut code, crate::Control::ValuesList);
+            code.local_set(list_local);
+            convention.raise_on_error(&mut code, list_local);
+            code.local_get(list_local);
+            for slot in 0..live_count {
+                convention.record_value(&mut code, 0, RECORD_HEADER_SLOTS + slot);
+            }
+            convention.lower_sp(&mut code, 0);
+            code.return_call(plan.regions[index][&node]);
+            code.end();
+            wasm
+        }
+        Resume::Take { count } => {
+            let convention = convention.with_scratch(2);
+            let list_local = 7u32;
+            let first_val = 8u32;
+            let mut locals = Scratch::LOCALS.to_vec();
+            if count >= 2 {
+                locals.push((1 + count as u32, ValType::I64));
+            }
+            let mut wasm = Function::new(locals);
+            let mut code = wasm.instructions();
+            let values_memarg = MemArg {
+                offset: u64::from(WINDOW_VALUES),
+                align: 3,
+                target: MemArgTarget::Memory(convention.paths.memory),
+                ordering: None,
+            };
+            match count {
+                0 => {
+                    code.local_get(1).i64_const(Value::VALUES.to_bits() as i64).i64_ne().if_(BlockType::Empty);
+                    resume_raise(convention, &mut code, guarded, Fault::Arity);
+                    code.end();
+                    code.global_get(convention.paths.window).i64_load(values_memarg).i64_const(Value::NULL.to_bits() as i64).i64_ne().if_(BlockType::Empty);
+                    resume_raise(convention, &mut code, guarded, Fault::Arity);
+                    code.end();
+                }
+                1 => {
+                    code.local_get(1).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                    resume_raise(convention, &mut code, guarded, Fault::Arity);
+                    code.end();
+                    code.local_get(1);
+                }
+                _ => {
+                    code.local_get(1).i64_const(Value::VALUES.to_bits() as i64).i64_ne().if_(BlockType::Empty);
+                    resume_raise(convention, &mut code, guarded, Fault::Arity);
+                    code.end();
+                    code.global_get(convention.paths.window).i64_load(values_memarg).local_set(list_local);
+                    for i in 0..count as u32 {
+                        convention.paths.is_pair(&mut code, list_local);
+                        code.i32_eqz().if_(BlockType::Empty);
+                        resume_raise(convention, &mut code, guarded, Fault::Arity);
+                        code.end();
+                        convention.paths.car(&mut code, list_local);
+                        code.local_set(first_val + i);
+                        convention.paths.cdr(&mut code, list_local);
+                        code.local_set(list_local);
+                    }
+                    code.local_get(list_local).i64_const(Value::NULL.to_bits() as i64).i64_ne().if_(BlockType::Empty);
+                    resume_raise(convention, &mut code, guarded, Fault::Arity);
+                    code.end();
+                    for i in 0..count as u32 {
+                        code.local_get(first_val + i);
+                    }
+                }
+            }
+            for slot in 0..live_count {
+                convention.record_value(&mut code, 0, RECORD_HEADER_SLOTS + slot);
+            }
+            convention.lower_sp(&mut code, 0);
+            code.return_call(plan.regions[index][&node]);
+            code.end();
+            wasm
+        }
+    }
+}
+
+/// A guard catch shim `(record: i32, raised: i64) -> i64`: reloads `handler_live` from their positions in `saved_live`
+/// in `record`, lowers `sp` to `record`, and tail-calls `handler_region` with `(raised, handler_live...)`.
+fn catch_function(convention: Convention, handler_region: u32, saved_live: &[l5::Val], handler_live: &[l5::Val]) -> Function {
     let mut wasm = Function::new([]);
     let mut code = wasm.instructions();
-    let count = if block == 0 {
-        entry_params(function)
-    } else {
-        function.blocks[block as usize].params.len() + flow.live_in[block as usize].len()
-    };
-    for slot in 0..count as u32 {
-        convention.record_value(&mut code, 0, ragwort_wasm_layout::RECORD_HEADER_SLOTS + slot);
+    code.local_get(1);
+    for &value in handler_live {
+        if let Some(pos) = saved_live.iter().position(|&saved| saved == value) {
+            convention.record_value(&mut code, 0, RECORD_HEADER_SLOTS + pos as u32);
+        }
     }
     convention.lower_sp(&mut code, 0);
-    code.return_call(plan.regions[index][&block]);
+    code.return_call(handler_region);
+    code.end();
+    wasm
+}
+
+/// Shared continuation shim for `Request::Receive`: reads `consumer` from slot `RECORD_HEADER_SLOTS`, lowers `sp`,
+/// converts the producer's return value(s) to a list via `gc_values_list`, and tail-calls `gc_apply(consumer, list)`.
+fn receive_resume_function(convention: Convention) -> Function {
+    let convention = convention.with_scratch(2);
+    let consumer = 7u32;
+    let list = 8u32;
+    let mut locals = Scratch::LOCALS.to_vec();
+    locals.push((2, ValType::I64));
+    let mut wasm = Function::new(locals);
+    let mut code = wasm.instructions();
+    convention.record_value(&mut code, 0, RECORD_HEADER_SLOTS);
+    code.local_set(consumer);
+    convention.lower_sp(&mut code, 0);
+    code.local_get(1);
+    convention.call_runtime(&mut code, crate::Control::ValuesList);
+    code.local_set(list);
+    convention.raise_on_error(&mut code, list);
+    code.local_get(consumer).local_get(list);
+    convention.control_call(&mut code, crate::Control::Apply);
+    code.end();
+    wasm
+}
+
+/// Shared continuation shim for tail `Request::Collect`: lowers `sp`, converts the producer's return value(s) to a list
+/// via `gc_values_list`, and returns that list to the caller's record.
+fn collect_tail_resume_function(convention: Convention) -> Function {
+    let convention = convention.with_scratch(2);
+    let list = 7u32;
+    let mut locals = Scratch::LOCALS.to_vec();
+    locals.push((1, ValType::I64));
+    let mut wasm = Function::new(locals);
+    let mut code = wasm.instructions();
+    convention.lower_sp(&mut code, 0);
+    code.local_get(1);
+    convention.call_runtime(&mut code, crate::Control::ValuesList);
+    code.local_set(list);
+    convention.raise_on_error(&mut code, list);
+    convention.return_value(&mut code, list);
     code.end();
     wasm
 }

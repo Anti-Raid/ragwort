@@ -108,11 +108,24 @@ pub fn closure_func(cl: u64) -> i32 {
     })
 }
 
-/// Returns a closure's encoded `arity`, or a negative error code.
-pub fn closure_arity(cl: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let cl = Value::from_bits(cl).downcast::<WasmClosure>(mc).ok_or(ERR_TYPE)?;
-        Ok(cl.arity(mc) as i32)
+/// Returns a closure's encoded `arity` as a non-negative `i64` (so bit 31 `ARITY_REST` stays positive), or a negative
+/// error code.
+pub fn closure_arity(cl: u64) -> i64 {
+    crate::with_arena_mut(-i64::from(crate::ERR_NOT_INITIALIZED), |rt| {
+        let res = rt.arena.mutate(|mc| {
+            let cl = Value::from_bits(cl).downcast::<WasmClosure>(mc).ok_or(ERR_TYPE)?;
+            Ok(i64::from(cl.arity(mc)))
+        });
+        match res {
+            Ok(arity) => {
+                crate::set_last_error(OK);
+                arity
+            }
+            Err(code) => {
+                crate::set_last_error(code);
+                -i64::from(code)
+            }
+        }
     })
 }
 

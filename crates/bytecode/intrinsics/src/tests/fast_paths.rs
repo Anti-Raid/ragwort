@@ -81,14 +81,15 @@ fn every_entry_point_refuses_the_counts_that_the_arity_refuses() {
         let mut wrong = Vec::new();
         for intrinsic in Intrinsic::ALL {
             let def = intrinsic.def();
+            let fns = intrinsic.fns::<VmBackend>();
             for count in 0..operands.len() {
                 if def.takes(count) {
                     continue;
                 }
                 let mut fuel = Fuel { run: u64::MAX, rest: 0 };
-                let called = def.run.call(mc, &mut fuel, &operands[..count]);
+                let called = fns.call(mc, &mut fuel, &operands[..count]);
                 let mut fault = Fault::WrongType;
-                let sliced = ValueFns::checked((def.run.slice)(mc, &mut fuel, &mut fault, &operands[..count]), fault);
+                let sliced = ValueFns::checked((fns.slice)(mc, &mut fuel, &mut fault, &operands[..count]), fault);
                 if called != Err(Fault::Arity) || sliced != Err(Fault::Arity) {
                     wrong.push(format!("{intrinsic:?} {count}: {called:?} {sliced:?}"));
                 }

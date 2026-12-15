@@ -117,11 +117,37 @@ const fn wasm_kinds<const N: usize>() -> [Kind; N] {
     table
 }
 
+/// Layout of a [`objects::WasmClosure`].
+pub const WASM_CLOSURE: ObjectLayout = ObjectLayout::of::<objects::WasmClosure>();
+/// Field index of [`objects::WasmClosure`]'s `func_idx` word.
+pub const WASM_CLOSURE_FUNC: usize = objects::WasmClosure::FUNC_IDX.index();
+/// Field index of [`objects::WasmClosure`]'s `arity` word.
+pub const WASM_CLOSURE_ARITY: usize = objects::WasmClosure::ARITY.index();
+/// Layout of a [`objects::WasmWinder`].
+pub const WASM_WINDER: ObjectLayout = ObjectLayout::of::<objects::WasmWinder>();
+/// Field index of [`objects::WasmWinder`]'s `before` thunk.
+pub const WASM_WINDER_BEFORE: usize = objects::WasmWinder::BEFORE.index();
+/// Field index of [`objects::WasmWinder`]'s `after` thunk.
+pub const WASM_WINDER_AFTER: usize = objects::WasmWinder::AFTER.index();
+/// Field index of [`objects::WasmWinder`]'s `parent` winder.
+pub const WASM_WINDER_PARENT: usize = objects::WasmWinder::PARENT.index();
+/// Layout of a [`objects::WasmCoroutine`].
+pub const WASM_COROUTINE: ObjectLayout = ObjectLayout::of::<objects::WasmCoroutine>();
+/// Field index of [`objects::WasmCoroutine`]'s `state` word (`CORO_NEW`..=`CORO_FAILED`).
+pub const WASM_COROUTINE_STATE: usize = objects::WasmCoroutine::STATE.index();
+
 // The fields that code reads by number exist.
 const _: () = {
     assert!(PAIR_HEAD < PAIR.fields as usize);
     assert!(PAIR_TAIL < PAIR.fields as usize);
+    assert!(PAIR_LENGTH < PAIR.fields as usize);
     assert!(BOX_VALUE < BOX.fields as usize);
+    assert!(WASM_CLOSURE_FUNC < WASM_CLOSURE.fields as usize);
+    assert!(WASM_CLOSURE_ARITY < WASM_CLOSURE.fields as usize && WASM_CLOSURE.items);
+    assert!(WASM_WINDER_BEFORE < WASM_WINDER.fields as usize);
+    assert!(WASM_WINDER_AFTER < WASM_WINDER.fields as usize);
+    assert!(WASM_WINDER_PARENT < WASM_WINDER.fields as usize);
+    assert!(WASM_COROUTINE_STATE < WASM_COROUTINE.fields as usize);
     assert!(STRUCT_KIND < STRUCT.fields as usize && STRUCT.items);
     assert!(VECTOR.items && IMMUTABLE_VECTOR.items && VECTOR.fields == IMMUTABLE_VECTOR.fields);
     assert!(FLAT_STRING_CHARS < FLAT_STRING.fields as usize && FLAT_STRING.items);
@@ -167,6 +193,7 @@ const _: () = {
     let card_shift = CARD.trailing_zeros();
     assert!(page_shift >= 6 && page_shift <= 30);
     // A page has at least one bitmap word and at most 64 cards, and both fit in its record.
+    assert!(STARTS_OFFSET + PAGE / 64 <= RECORD_WORDS);
     assert!(MARKS_OFFSET + PAGE / 64 <= RECORD_WORDS);
     assert!(page_shift >= card_shift && page_shift - card_shift <= 6);
     assert!(CARDS_OFFSET < RECORD_WORDS);
@@ -196,6 +223,16 @@ pub const WINDOW_VALUE: u32 = 40;
 pub const WINDOW_PAUSE_AT: u32 = 48;
 /// Bytes of the stack window.
 pub const WINDOW_BYTES: u32 = 56;
+
+/// Byte offsets in the bump-allocation window: three `u32`s (`usize` on wasm32) at `gc_alloc_window()`.
+/// Compiled code bumps `cursor` up to `end` and adds `size * 8` to `young` to allocate inline.
+pub const ALLOC_CURSOR: u32 = 0;
+/// Fast-path upper bound on `cursor`, in words.
+pub const ALLOC_END: u32 = 4;
+/// Bytes allocated since the last collection.
+pub const ALLOC_YOUNG: u32 = 8;
+/// Bytes of the bump-allocation window.
+pub const ALLOC_BYTES: u32 = 12;
 
 /// The header of a continuation record: the first slots of every record on a segment. `link` and `size` are even, so
 /// the collector reads them as fixnums. See `ABI.md`, section 4.15.
@@ -509,6 +546,7 @@ pub fn facts() -> Vec<Fact> {
     facts.object("pair", PAIR);
     facts.add("pair.head", PAIR_HEAD as u64);
     facts.add("pair.tail", PAIR_TAIL as u64);
+    facts.add("pair.length", PAIR_LENGTH as u64);
     facts.object("vector", VECTOR);
     facts.object("immutable_vector", IMMUTABLE_VECTOR);
     facts.object("box", BOX);
@@ -540,18 +578,29 @@ pub fn facts() -> Vec<Fact> {
     facts.add("extern_table.memo", EXTERN_TABLE_MEMO as u64);
     facts.add("extern_table.fields_field", EXTERN_TABLE_FIELDS as u64);
     facts.add("value.broken", BROKEN);
-    facts.object("wasm_closure", ObjectLayout::of::<objects::WasmClosure>());
-    facts.object("wasm_winder", ObjectLayout::of::<objects::WasmWinder>());
+    facts.object("wasm_closure", WASM_CLOSURE);
+    facts.add("wasm_closure.func", WASM_CLOSURE_FUNC as u64);
+    facts.add("wasm_closure.arity", WASM_CLOSURE_ARITY as u64);
+    facts.object("wasm_winder", WASM_WINDER);
+    facts.add("wasm_winder.before", WASM_WINDER_BEFORE as u64);
+    facts.add("wasm_winder.after", WASM_WINDER_AFTER as u64);
+    facts.add("wasm_winder.parent", WASM_WINDER_PARENT as u64);
     facts.object("wasm_continuation", ObjectLayout::of::<objects::WasmContinuation>());
-    facts.object("wasm_coroutine", ObjectLayout::of::<objects::WasmCoroutine>());
+    facts.object("wasm_coroutine", WASM_COROUTINE);
+    facts.add("wasm_coroutine.state", WASM_COROUTINE_STATE as u64);
     facts.object("wasm_jump", ObjectLayout::of::<objects::WasmJump>());
-    // The page records that the write barrier reads.
+    // The page records that the write barrier and inline allocator read/write.
     facts.add("page", PAGE);
     facts.add("record_words", RECORD_WORDS);
+    facts.add("starts_offset", STARTS_OFFSET);
     facts.add("marks_offset", MARKS_OFFSET);
     facts.add("cards_offset", CARDS_OFFSET);
     facts.add("card", CARD);
     // The windows.
+    facts.add("alloc.cursor", ALLOC_CURSOR);
+    facts.add("alloc.end", ALLOC_END);
+    facts.add("alloc.young", ALLOC_YOUNG);
+    facts.add("alloc.bytes", ALLOC_BYTES);
     facts.add("window.base", WINDOW_BASE);
     facts.add("window.end", WINDOW_END);
     facts.add("window.sp", WINDOW_SP);

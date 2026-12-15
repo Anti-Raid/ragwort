@@ -27,6 +27,8 @@ named! {
         /// `(winders)`: returns the list of active dynamic winders for the current task delimited by
         /// the nearest continuation prompt, ordered innermost first.
         Winders = ("winders", takes(0, DISCARD | DYNAMIC)),
+        /// `(make-winder before after)`: constructs a dynamic winder object for the active back end.
+        MakeWinder = ("make-winder", takes(2, DISCARD | TRUTHY)),
         /// `(make-coroutine f)`: constructs a new suspended coroutine initialized to invoke procedure
         /// `f` upon its first resumption via `co/resume`.
         MakeCoroutine = ("make-coroutine", takes(1, TRUTHY)),

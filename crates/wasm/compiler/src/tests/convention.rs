@@ -1438,7 +1438,7 @@ fn a_raise_lands_in_the_nearest_guard_across_continuation_calls() {
     let co = linked.coroutine(Fun::RaiseBody);
     let pair = linked.run(Fun::GuardCo, &[co]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(3), fix(5)));
-    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(co)]), 3);
+    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(co)]), 4);
 }
 
 /// Makes the two winders of the tests: `outer` with thunks 1 and 4, and `inner` inside it with thunks 2 and 3.
@@ -1673,5 +1673,5 @@ fn a_one_shot_continuation_from_another_coroutine_runs_its_records_once() {
     // The coroutine's own records are used: resuming into them raises in it, and the raise ends it.
     let result = linked.run(Fun::ResumeIt, &[a]);
     assert_eq!(linked.raised_kind(result), "continuation-used");
-    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(a)]), 3);
+    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(a)]), 4);
 }

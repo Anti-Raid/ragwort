@@ -2,8 +2,7 @@
 
 use ragwort_common_types::gc::Value;
 use ragwort_common_core::Traits;
-use ragwort_common_core::kind::Kinds;
-use ragwort_bytecode_core::kind::kind_of;
+use ragwort_common_core::kind::{Kind, Kinds};
 
 use crate::{Intrinsic, Test};
 
@@ -37,7 +36,8 @@ impl Intrinsic {
     /// Returns the type predicate that accepts only `value`, if there is one. `#f` has none: `not` also accepts `#nil` and
     /// `#none`.
     pub fn predicate_of(value: Value<'_>) -> Option<Intrinsic> {
-        let kind = kind_of(value);
+        // Only immediate values have a `sole_value`, so backend object kinds cannot match here.
+        let kind = Kind::of_in(value, &[]);
         if kind.sole_value() != Some(value) {
             return None;
         }

@@ -17,8 +17,22 @@ use ragwort_bytecode_state::coroutine::Coroutine;
 use ragwort_bytecode_state::prompts::Delimited;
 use ragwort_bytecode_state::report::{Reports, VmCode};
 pub use ragwort_bytecode_core::Procedures;
+pub use ragwort_bytecode_state::BytecodeOps;
 
-pub use ragwort_common_intrinsics::{Def, Intrinsic, IntrinsicIndex, Needs, Test, ValueFns, simplify};
+pub use ragwort_common_intrinsics::{Def, Intrinsic, IntrinsicBackend, IntrinsicIndex, Needs, Test, ValueFns, simplify};
+
+/// Bytecode VM backend for [`IntrinsicBackend`].
+pub struct VmBackend;
+
+impl IntrinsicBackend for VmBackend {
+    #[inline(always)]
+    fn kinds() -> &'static [ragwort_common_core::kind::Kind] {
+        &ragwort_bytecode_core::kind::BYTECODE_KINDS
+    }
+
+    const CONTINUATION_TYPE: Option<u16> =
+        Some(ragwort_common_types::layout::ObjectLayout::of::<objects::Continuation>().number);
+}
 
 /// Runs an intrinsic outside the loop, as the compiler does to fold a call.
 pub trait Run {
@@ -31,7 +45,7 @@ impl Run for Intrinsic {
     /// mutating boxes cannot be folded).
     #[inline]
     fn run<'gc>(self, mc: &Mutation<'gc>, args: &[Value<'gc>], fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        self.def().run_outside(mc, args, fuel)
+        self.run_outside::<VmBackend>(mc, args, fuel)
     }
 }
 
@@ -188,7 +202,7 @@ impl Apply for Intrinsic {
     /// holds no copy of the code.
     #[inline(always)]
     fn apply<'gc>(self, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        self.def().run.call(mc, fuel, operands)
+        self.fns::<VmBackend>().call(mc, fuel, operands)
     }
 }
 
@@ -214,6 +228,7 @@ impl RunMachine for MachineOp {
                 Value::VOID
             }
             MachineOp::Winders => task.winders(mc),
+            MachineOp::MakeWinder => fuel.made(mc, Value::object(mc, objects::Winder::new(mc, operands.get(0), operands.get(1))?)),
             MachineOp::MakeCoroutine => {
                 let body = operands.get(0);
                 if !Procedures(mc).is_procedure(body) {

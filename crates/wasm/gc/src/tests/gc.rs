@@ -224,6 +224,10 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
     assert_ne!(cl, ERROR_SENTINEL);
     assert_eq!(gc_closure_func(cl), 7);
     assert_eq!(gc_closure_arity(cl), 2);
+    let rest_arity = ragwort_wasm_layout::ARITY_REST | 1;
+    let rest_cl = gc_make_closure(8, rest_arity, 0);
+    assert_eq!(gc_closure_arity(rest_cl), i64::from(rest_arity));
+    assert_eq!(gc_closure_arity(fix(0)), -i64::from(ERR_TYPE));
     assert_eq!(gc_closure_len(cl), 2);
     assert_eq!(gc_closure_set(cl, 0, b), OK);
     assert_eq!(gc_closure_set(cl, 1, fix(42)), OK);

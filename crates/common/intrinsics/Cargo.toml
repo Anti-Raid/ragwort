@@ -6,9 +6,6 @@ edition = "2024"
 [dependencies]
 ragwort-common-types = { path = "../types", default-features = false }
 ragwort-common-core = { path = "../core" }
-# The run of a few intrinsics reads bytecode objects and kinds: `make-winder`, `continuation?`, `coroutine?`, `procedure?`
-# and `type-of`.
-ragwort-bytecode-core = { path = "../../bytecode/core" }
 ragwort-common-derive = { path = "../derive" }
 
 [lints]

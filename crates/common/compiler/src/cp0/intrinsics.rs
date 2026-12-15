@@ -102,10 +102,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             && traits.contains(Traits::FOLD)
             && let Some(values) = self.all_constants(&args)
             && (traits.is_stable() || Self::fixed(self.mc, self.backend.object_kinds(), &values))
+            && (!callee.needs_backend()
+                || !values
+                    .iter()
+                    .any(|v| v.object_parts().is_some_and(|(ty, _)| ty >= ragwort_common_core::objects::Common::BASE)))
         {
             // Leave faulting or out-of-fuel calls to run at runtime.
             let mut fold = Fold::begin(self.mc);
-            let ran = callee.def().run_outside(self.mc, &values, &mut fold.fuel);
+            let ran = callee.run_outside::<ragwort_common_intrinsics::CommonBackend>(self.mc, &values, &mut fold.fuel);
             fold.end(self.mc);
             if let Ok(value) = ran {
                 return Ok(self.quote(value));

@@ -2,7 +2,7 @@
 //! at it, so `length` and `list?` take constant time. An immutable pair cannot become part of a
 //! cycle, so the stored length is always exact.
 
-use crate::gc::{Gc, Mutation, OutOfMemory, Value};
+use crate::gc::{Arena, Gc, Mutation, OutOfMemory, Value};
 use crate::objects::{self, Data, PairFields};
 
 #[cfg(test)]
@@ -51,6 +51,11 @@ pub struct Pairs<'a, 'gc> {
 }
 
 impl<'a, 'gc> Pairs<'a, 'gc> {
+    /// Registers the internal pair object descriptor on `arena` so compiled code can allocate pairs inline before Rust does.
+    pub fn register(arena: &mut Arena) -> Result<(), OutOfMemory> {
+        arena.register::<objects::Pair>()
+    }
+
     /// Returns the bytes that `count` new pairs take from the budget.
     pub const fn room(count: usize) -> usize {
         // A header, the head, the tail and the length.

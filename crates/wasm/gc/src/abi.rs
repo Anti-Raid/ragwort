@@ -124,6 +124,7 @@ exports! {
     fn gc_heap_base() -> u32 = crate::heap_base;
     fn gc_records_base() -> u32 = crate::records_base;
     fn gc_marking_addr() -> u32 = crate::marking_addr;
+    fn gc_alloc_window() -> u32 = crate::alloc_window;
     fn gc_layout_stamp() -> u64 = crate::layout_stamp;
     fn gc_intrinsic_index() -> u32 = crate::intrinsic_index;
     fn gc_intrinsic_index_len() -> u32 = crate::intrinsic_index_len;
@@ -161,6 +162,7 @@ exports! {
     fn gc_object_tag(bits: value) -> i32 = crate::object_tag;
     fn gc_kind_of(bits: u64) -> i32 = crate::kind_of;
     fn gc_intrinsic(op: u32, count: u32) -> value = crate::intrinsics::intrinsic;
+    fn gc_intrinsic_apply(op: u32, count: u32) -> value = crate::intrinsics::intrinsic_apply;
     fn gc_last_fault() -> i32 = crate::intrinsics::last_fault;
     fn gc_tag_box() -> i32 = crate::control::tag_box;
     fn gc_tag_closure() -> i32 = crate::control::tag_closure;
@@ -252,7 +254,7 @@ exports! {
     fn gc_box_set(b: value, val: value) -> i32 = crate::control::box_set;
     fn gc_make_closure(func_idx: u32, arity: u32, upvalues: u32) -> value = crate::control::make_closure;
     fn gc_closure_func(cl: value) -> i32 = crate::control::closure_func;
-    fn gc_closure_arity(cl: value) -> i32 = crate::control::closure_arity;
+    fn gc_closure_arity(cl: value) -> i64 = crate::control::closure_arity;
     fn gc_closure_len(cl: value) -> i32 = crate::control::closure_len;
     fn gc_closure_get(cl: value, index: u32) -> value = crate::control::closure_get;
     fn gc_closure_set(cl: value, index: u32, val: value) -> i32 = crate::control::closure_set;
@@ -279,11 +281,13 @@ exports! {
     fn gc_escape_done(k: value, record: u32) -> i32 = crate::coroutines::records::escape_done;
     fn gc_unwind_run() -> i32 = crate::coroutines::records::unwind_run;
     fn gc_set_mark(key: value, val: value) -> i32 = crate::coroutines::records::set_mark;
+    fn gc_set_winders(winders: value) -> i32 = crate::coroutines::records::set_winders;
     fn gc_mark_value(key: value, default: value) -> value = crate::coroutines::records::mark_value;
     fn gc_values_list(val: value) -> value = crate::coroutines::records::values_list;
     fn gc_call_target(procedure: value, count: u32) -> i32 = crate::coroutines::records::call_target;
     fn gc_apply_target(procedure: value, arguments: value) -> i64 = crate::coroutines::records::apply_target;
     fn gc_apply(procedure: value, arguments: value) -> i32 = crate::coroutines::records::apply;
+    fn gc_apply_spread(procedure: value, args_list: value) -> i32 = crate::coroutines::records::apply_spread;
     fn gc_continuation_winders(k: value) -> value = crate::control::continuation_winders;
     fn gc_make_coroutine(entry: value, slots: u32) -> value = crate::coroutines::make_coroutine;
     fn gc_coroutine_state(co: value) -> i32 = crate::control::coroutine_state;
@@ -293,6 +297,7 @@ exports! {
     fn gc_coroutine_suspend(val: value) -> i32 = crate::coroutines::suspend;
     fn gc_coroutine_finish(val: value) -> i32 = crate::coroutines::finish;
     fn gc_coroutine_current() -> value = crate::coroutines::current;
+    fn gc_running() -> value = crate::coroutines::running;
     fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
     fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
     fn gc_coroutine_winders(co: value) -> value = crate::control::coroutine_winders;

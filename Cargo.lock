@@ -755,7 +755,6 @@ dependencies = [
 name = "ragwort-common-intrinsics"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-core",
  "ragwort-common-core",
  "ragwort-common-derive",
  "ragwort-common-types",

@@ -975,12 +975,470 @@ fn module_variables_are_read_written_and_checked() {
 
 #[test]
 fn calls_and_other_constructs_are_refused_by_name() {
-    assert_eq!(refused(|_| app(slot(0, false), vec![q(1)])), CompileError::NotYet("a call"));
-    assert_eq!(refused(|_| prim(Intrinsic::Values, vec![slot(0, false), slot(1, false)])), CompileError::NotYet("several values"));
+    assert_eq!(
+        refused(|_| Core::Intrinsic(Prim::Request(ragwort_common_core::Request::Close), vec![q(1)], None)),
+        CompileError::NotYet("a request"),
+    );
     let optional = refused(|_| {
         Core::Lambda(Lambda { id: lambda_id(), params: vec![Var(1), Var(2)], optional: 1, rest: None, body: Box::new(var(1)), name: None, at: None })
     });
     assert_eq!(optional, CompileError::NotYet("optional parameters"));
+}
+
+#[test]
+fn calls_recursion_and_closures_agree_with_the_vm() {
+    // Non-tail recursive fib(14) through a closure variable (forces continuation records + pauses + moving GC).
+    agree(|_| {
+        letrec(
+            vec![(
+                1,
+                lambda(
+                    &[2],
+                    when(
+                        prim(Intrinsic::Lt, vec![var(2), q(2)]),
+                        var(2),
+                        prim(
+                            Intrinsic::Add,
+                            vec![
+                                app(var(1), vec![prim(Intrinsic::Sub, vec![var(2), q(1)])]),
+                                app(var(1), vec![prim(Intrinsic::Sub, vec![var(2), q(2)])]),
+                            ],
+                        ),
+                    ),
+                ),
+            )],
+            app(var(1), vec![q(14)]),
+        )
+    });
+
+    // Higher-order closure passed through a module slot (unknown callee at call site).
+    agree(|_| {
+        let_(
+            vec![
+                (1, set_slot(0, lambda(&[2, 3], prim(Intrinsic::Add, vec![prim(Intrinsic::Mul, vec![var(2), q(10)]), var(3)])))),
+                (4, app(slot(0, false), vec![q(3), q(4)])),
+            ],
+            app(slot(0, false), vec![var(4), q(5)]),
+        )
+    });
+
+    // Deep tail recursion (must not overflow the Wasm stack; pauses and collects across steps).
+    agree(|_| {
+        letrec(
+            vec![(
+                1,
+                lambda(
+                    &[2, 3],
+                    when(
+                        prim(Intrinsic::NumEq, vec![var(2), q(0)]),
+                        var(3),
+                        app(var(1), vec![prim(Intrinsic::Sub, vec![var(2), q(1)]), prim(Intrinsic::Add, vec![var(3), var(2)])]),
+                    ),
+                ),
+            )],
+            app(var(1), vec![q(20_000), q(0)]),
+        )
+    });
+
+    // Wrong arity and non-procedure call faults.
+    agree(|_| let_(vec![(1, set_slot(0, lambda(&[2], var(2))))], app(slot(0, false), vec![q(1), q(2)])));
+    agree(|_| app(slot(1, false), vec![q(1)]));
+}
+
+#[test]
+fn rest_args_and_many_parameters_agree_with_the_vm() {
+    // Rest argument only: (lambda r r)
+    agree(|_| {
+        let f = Core::Lambda(Lambda {
+            id: lambda_id(),
+            params: vec![],
+            optional: 0,
+            rest: Some(Var(1)),
+            body: Box::new(var(1)),
+            name: None,
+            at: None,
+        });
+        let_(vec![(2, set_slot(0, f))], app(slot(0, false), vec![q(10), q(20), q(30)]))
+    });
+
+    // Fixed + rest: (lambda (a b . r) (cons (+ a b) r))
+    agree(|_| {
+        let f = Core::Lambda(Lambda {
+            id: lambda_id(),
+            params: vec![Var(1), Var(2)],
+            optional: 0,
+            rest: Some(Var(3)),
+            body: Box::new(prim(Intrinsic::Cons, vec![prim(Intrinsic::Add, vec![var(1), var(2)]), var(3)])),
+            name: None,
+            at: None,
+        });
+        let_(vec![(4, set_slot(0, f))], app(slot(0, false), vec![q(1), q(2), q(3), q(4)]))
+    });
+
+    // More than PARAMS_MAX (8 required parameters, no rest).
+    agree(|_| {
+        let f = lambda(
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            prim(
+                Intrinsic::Add,
+                vec![
+                    prim(Intrinsic::Add, vec![prim(Intrinsic::Add, vec![var(1), var(2)]), prim(Intrinsic::Add, vec![var(3), var(4)])]),
+                    prim(Intrinsic::Add, vec![prim(Intrinsic::Add, vec![var(5), var(6)]), prim(Intrinsic::Add, vec![var(7), var(8)])]),
+                ],
+            ),
+        );
+        let_(vec![(9, set_slot(0, f))], app(slot(0, false), vec![q(1), q(2), q(3), q(4), q(5), q(6), q(7), q(8)]))
+    });
+
+    // 7 required parameters + rest list.
+    agree(|_| {
+        let f = Core::Lambda(Lambda {
+            id: lambda_id(),
+            params: vec![Var(1), Var(2), Var(3), Var(4), Var(5), Var(6), Var(7)],
+            optional: 0,
+            rest: Some(Var(8)),
+            body: Box::new(prim(Intrinsic::Cons, vec![prim(Intrinsic::Add, vec![var(6), var(7)]), var(8)])),
+            name: None,
+            at: None,
+        });
+        let_(
+            vec![(9, set_slot(0, f))],
+            app(slot(0, false), vec![q(1), q(2), q(3), q(4), q(5), q(6), q(7), q(8), q(9)]),
+        )
+    });
+}
+
+#[test]
+fn multi_value_returns_and_take_agree_with_the_vm() {
+    use ragwort_common_core::Request;
+
+    // Producer returning 3 values consumed by call-with-values (lowers to Inst::Take).
+    agree(|_| {
+        let producer = lambda(&[], prim(Intrinsic::Values, vec![q(10), q(20), q(30)]));
+        let consumer = lambda(&[1, 2, 3], prim(Intrinsic::Add, vec![var(1), prim(Intrinsic::Mul, vec![var(2), var(3)])]));
+        let_(
+            vec![(4, set_slot(0, producer))],
+            Core::Intrinsic(Prim::Request(Request::Receive), vec![consumer, lambda(&[], app(slot(0, false), vec![]))], None),
+        )
+    });
+
+    // Producer returning 0 values consumed by 0-arg lambda.
+    agree(|_| {
+        let producer = lambda(&[], prim(Intrinsic::Values, vec![]));
+        let consumer = lambda(&[], q(77));
+        let_(
+            vec![(1, set_slot(0, producer))],
+            Core::Intrinsic(Prim::Request(Request::Receive), vec![consumer, lambda(&[], app(slot(0, false), vec![]))], None),
+        )
+    });
+
+    // Mismatched value count (2 values into 1-value context and 3-arg consumer) raises value-count.
+    agree(|_| {
+        let producer = lambda(&[], prim(Intrinsic::Values, vec![q(1), q(2)]));
+        let_(vec![(1, set_slot(0, producer))], prim(Intrinsic::Add, vec![app(slot(0, false), vec![]), q(1)]))
+    });
+    agree(|_| {
+        let producer = lambda(&[], prim(Intrinsic::Values, vec![q(1), q(2)]));
+        let consumer = lambda(&[1, 2, 3], var(1));
+        let_(
+            vec![(4, set_slot(0, producer))],
+            Core::Intrinsic(Prim::Request(Request::Receive), vec![consumer, lambda(&[], app(slot(0, false), vec![]))], None),
+        )
+    });
+
+    // Unused multi-value in effect position succeeds.
+    agree(|_| let_(vec![(1, prim(Intrinsic::Values, vec![q(1), q(2)]))], q(99)));
+
+    // Reading an upvalue after a non-tail call (ensures `this` stays live across continuation records).
+    agree(|_| {
+        let helper = lambda(&[1], prim(Intrinsic::Add, vec![var(1), q(1)]));
+        let make = lambda(
+            &[2],
+            lambda(
+                &[],
+                let_(vec![(3, app(slot(0, false), vec![q(10)]))], prim(Intrinsic::Add, vec![var(3), var(2)])),
+            ),
+        );
+        let_(
+            vec![(4, set_slot(0, helper)), (5, set_slot(1, make))],
+            app(app(slot(1, false), vec![q(31)]), vec![]),
+        )
+    });
+
+    // Spread `(apply values ...)` with 1 value, multiple values, and improper list (`improper-list`).
+    agree(|_| {
+        let single = prim(Intrinsic::Cons, vec![q(42), Core::Quote(Value::NULL)]);
+        Core::ApplyIntrinsic(Prim::Intrinsic(Intrinsic::Values), vec![single], None)
+    });
+    agree(|_| {
+        let producer = lambda(
+            &[],
+            Core::ApplyIntrinsic(
+                Prim::Intrinsic(Intrinsic::Values),
+                vec![q(5), prim(Intrinsic::Cons, vec![q(6), Core::Quote(Value::NULL)])],
+                None,
+            ),
+        );
+        let consumer = lambda(&[1, 2], prim(Intrinsic::Mul, vec![var(1), var(2)]));
+        let_(
+            vec![(3, set_slot(0, producer))],
+            Core::Intrinsic(Prim::Request(Request::Receive), vec![consumer, lambda(&[], app(slot(0, false), vec![]))], None),
+        )
+    });
+    agree(|_| Core::ApplyIntrinsic(Prim::Intrinsic(Intrinsic::Values), vec![q(7)], None));
+}
+
+#[test]
+fn apply_agrees_with_the_vm() {
+    use ragwort_common_core::Request;
+
+    fn apply_call<'gc>(args: Vec<Core<'gc>>) -> Core<'gc> {
+        Core::Intrinsic(Prim::Request(Request::Apply), args, None)
+    }
+
+    // Tail apply with leading args + list.
+    agree(|_| {
+        let f = lambda(&[1, 2, 3], prim(Intrinsic::Add, vec![var(1), prim(Intrinsic::Mul, vec![var(2), var(3)])]));
+        let tail = prim(Intrinsic::Cons, vec![q(4), prim(Intrinsic::Cons, vec![q(5), Core::Quote(Value::NULL)])]);
+        let_(vec![(4, set_slot(0, f))], apply_call(vec![slot(0, false), q(2), tail]))
+    });
+
+    // Non-tail apply (splits block + resumes).
+    agree(|_| {
+        let f = lambda(&[1, 2], prim(Intrinsic::Add, vec![var(1), var(2)]));
+        let list = prim(Intrinsic::Cons, vec![q(10), prim(Intrinsic::Cons, vec![q(20), Core::Quote(Value::NULL)])]);
+        let_(
+            vec![(3, set_slot(0, f)), (4, apply_call(vec![slot(0, false), list]))],
+            prim(Intrinsic::Add, vec![var(4), q(5)]),
+        )
+    });
+
+    // Improper list raises improper-list.
+    agree(|_| {
+        let f = lambda(&[1, 2], var(1));
+        let_(vec![(3, set_slot(0, f))], apply_call(vec![slot(0, false), q(1), q(2)]))
+    });
+
+    // Spread `(rg/req/apply apply f args)` matches first-class `apply` in `core.rg`.
+    agree(|_| {
+        let f = lambda(&[1, 2, 3], prim(Intrinsic::Add, vec![var(1), prim(Intrinsic::Mul, vec![var(2), var(3)])]));
+        let inner = prim(Intrinsic::Cons, vec![q(4), prim(Intrinsic::Cons, vec![q(5), Core::Quote(Value::NULL)])]);
+        let args_list = prim(Intrinsic::Cons, vec![q(2), prim(Intrinsic::Cons, vec![inner, Core::Quote(Value::NULL)])]);
+        let_(
+            vec![(4, set_slot(0, f))],
+            Core::ApplyIntrinsic(Prim::Request(Request::Apply), vec![slot(0, false), args_list], None),
+        )
+    });
+}
+
+#[test]
+fn guards_and_pinned_mutations_agree_with_the_vm() {
+    use ragwort_common_core::Request;
+    use ragwort_common_front::{Guard, Place};
+
+    fn guard<'gc>(v: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
+        Core::Guard(Box::new(Guard { var: Var(v), body, handler, traced: false }))
+    }
+
+    // Direct raise inside a guard body (no call in body).
+    agree(|_| guard(1, Core::Intrinsic(Prim::Request(Request::Raise), vec![q(77)], None), prim(Intrinsic::Add, vec![var(1), q(1)])));
+
+    // Direct fault inside a guard body (car of non-pair), caught and inspected via error-object-kind.
+    agree(|_| guard(1, prim(Intrinsic::Car, vec![q(5)]), prim(Intrinsic::ErrorObjectKind, vec![var(1)])));
+
+    // Guard catching a raise from a nested callee across continuation records.
+    agree(|_| {
+        let boom = lambda(&[1], Core::Intrinsic(Prim::Request(Request::Raise), vec![prim(Intrinsic::Mul, vec![var(1), q(10)])], None));
+        let_(
+            vec![(2, set_slot(0, boom))],
+            guard(3, prim(Intrinsic::Add, vec![app(slot(0, false), vec![q(4)]), q(1)]), prim(Intrinsic::Add, vec![var(3), q(2)])),
+        )
+    });
+
+    // Guard catching value-count mismatch on a call returning 2 values into a single-value context.
+    agree(|_| {
+        let two = lambda(&[], prim(Intrinsic::Values, vec![q(1), q(2)]));
+        let_(
+            vec![(1, set_slot(0, two))],
+            guard(2, prim(Intrinsic::Add, vec![app(slot(0, false), vec![]), q(1)]), prim(Intrinsic::ErrorObjectKind, vec![var(2)])),
+        )
+    });
+
+    // Guard catching arity mismatch on `Inst::Take` (2 values into 3-arg consumer).
+    agree(|_| {
+        let two = lambda(&[], prim(Intrinsic::Values, vec![q(1), q(2)]));
+        let consumer = lambda(&[1, 2, 3], var(1));
+        let_(
+            vec![(4, set_slot(0, two))],
+            guard(
+                5,
+                Core::Intrinsic(Prim::Request(Request::Receive), vec![consumer, lambda(&[], app(slot(0, false), vec![]))], None),
+                prim(Intrinsic::ErrorObjectKind, vec![var(5)]),
+            ),
+        )
+    });
+
+    // Outer local mutated inside a guard body (`Inst::Pin` / `Inst::Store`), visible in the handler after a direct fault and after a call.
+    agree(|_| {
+        let_(
+            vec![(1, q(10))],
+            guard(2, let_(vec![(3, Core::Set(Place::Local(Var(1)), Box::new(q(25))))], prim(Intrinsic::Car, vec![q(0)])), var(1)),
+        )
+    });
+    agree(|_| {
+        let step = lambda(&[10], prim(Intrinsic::Add, vec![var(10), q(5)]));
+        let boom = lambda(&[], Core::Intrinsic(Prim::Request(Request::Raise), vec![q(9)], None));
+        let_(
+            vec![(1, set_slot(0, step)), (2, set_slot(1, boom)), (3, q(1))],
+            guard(
+                4,
+                let_(
+                    vec![
+                        (5, Core::Set(Place::Local(Var(3)), Box::new(app(slot(0, false), vec![var(3)])))),
+                        (6, Core::Set(Place::Local(Var(3)), Box::new(app(slot(0, false), vec![var(3)])))),
+                    ],
+                    app(slot(1, false), vec![]),
+                ),
+                prim(Intrinsic::Add, vec![var(3), var(4)]),
+            ),
+        )
+    });
+}
+
+#[test]
+fn marks_continuations_and_coroutines_agree_with_the_vm() {
+    use ragwort_common_core::{MachineOp, Request};
+
+    // Non-tail `with-mark` restores outer mark on return; tail `with-mark` replaces mark in place.
+    agree(|_| {
+        let read_k = lambda(
+            &[],
+            Core::Intrinsic(Prim::Machine(MachineOp::MarkValue), vec![q(1), q(0)], None),
+        );
+        let tail_replace = lambda(
+            &[],
+            Core::Intrinsic(Prim::Request(Request::WithMark), vec![q(1), q(99), slot(0, false)], None),
+        );
+        let_(
+            vec![(1, set_slot(0, read_k)), (2, set_slot(1, tail_replace))],
+            Core::Intrinsic(
+                Prim::Request(Request::WithMark),
+                vec![
+                    q(1),
+                    q(10),
+                    lambda(
+                        &[],
+                        let_(
+                            vec![(3, Core::Intrinsic(Prim::Request(Request::WithMark), vec![q(1), q(20), slot(1, false)], None))],
+                            prim(Intrinsic::Add, vec![var(3), app(slot(0, false), vec![])]),
+                        ),
+                    ),
+                ],
+                None,
+            ),
+        )
+    });
+
+    // `call/cc`, `call/ec`, `call/1cc` (both non-tail and tail at the base of the stack) plus `continuation?`.
+    agree(|_| {
+        Core::Intrinsic(
+            Prim::Request(Request::CallCc),
+            vec![lambda(
+                &[1],
+                let_(
+                    vec![(2, prim(Intrinsic::IsContinuation, vec![var(1)]))],
+                    when(var(2), app(var(1), vec![q(42)]), q(0)),
+                ),
+            )],
+            None,
+        )
+    });
+    agree(|_| {
+        prim(
+            Intrinsic::Add,
+            vec![
+                q(10),
+                Core::Intrinsic(Prim::Request(Request::CallEc), vec![lambda(&[1], app(var(1), vec![q(32)]))], None),
+            ],
+        )
+    });
+    agree(|_| {
+        Core::Intrinsic(Prim::Request(Request::CallOneShot), vec![lambda(&[1], app(var(1), vec![q(55)]))], None)
+    });
+
+    // `collect` in non-tail and tail position, and `receive` with a non-lambda consumer.
+    agree(|_| {
+        let prod = lambda(&[], prim(Intrinsic::Values, vec![q(3), q(4), q(5)]));
+        let_(
+            vec![(1, set_slot(0, prod))],
+            Core::Intrinsic(Prim::Request(Request::Collect), vec![slot(0, false)], None),
+        )
+    });
+    agree(|_| {
+        let prod = lambda(&[], prim(Intrinsic::Values, vec![q(3), q(4), q(5)]));
+        let add3 = lambda(&[1, 2, 3], prim(Intrinsic::Add, vec![var(1), prim(Intrinsic::Add, vec![var(2), var(3)])]));
+        let_(
+            vec![(4, set_slot(0, prod)), (5, set_slot(1, add3))],
+            Core::Intrinsic(Prim::Request(Request::Receive), vec![slot(1, false), slot(0, false)], None),
+        )
+    });
+
+    // Coroutine with 0-arg resume, multi-value yield, multi-arg resume, and coroutine-state transitions.
+    agree(|_| {
+        let body = lambda(
+            &[],
+            let_(
+                vec![(
+                    1,
+                    Core::Intrinsic(Prim::Request(Request::Yield), vec![q(10)], None),
+                )],
+                prim(Intrinsic::Add, vec![var(1), q(5)]),
+            ),
+        );
+        let_(
+            vec![(2, Core::Intrinsic(Prim::Machine(MachineOp::MakeCoroutine), vec![body], None))],
+            let_(
+                vec![(3, Core::Intrinsic(Prim::Machine(MachineOp::CoroutineState), vec![var(2)], None))],
+                let_(
+                    vec![(4, Core::Intrinsic(Prim::Request(Request::Resume), vec![var(2)], None))],
+                    let_(
+                        vec![(5, Core::Intrinsic(Prim::Machine(MachineOp::CoroutineState), vec![var(2)], None))],
+                        let_(
+                            vec![(6, Core::Intrinsic(Prim::Request(Request::Resume), vec![var(2), q(27)], None))],
+                            let_(
+                                vec![(7, Core::Intrinsic(Prim::Machine(MachineOp::CoroutineState), vec![var(2)], None))],
+                                prim(
+                                    Intrinsic::Add,
+                                    vec![
+                                        prim(Intrinsic::Mul, vec![var(3), q(1000)]),
+                                        prim(
+                                            Intrinsic::Add,
+                                            vec![
+                                                prim(Intrinsic::Mul, vec![var(5), q(100)]),
+                                                prim(
+                                                    Intrinsic::Add,
+                                                    vec![prim(Intrinsic::Mul, vec![var(7), q(10)]), prim(Intrinsic::Add, vec![var(4), var(6)])],
+                                                ),
+                                            ],
+                                        ),
+                                    ],
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    });
+
+    // Spread intrinsic `(rg/intr/apply + 1 '(2 3 4))`.
+    agree(|_| {
+        let list = prim(
+            Intrinsic::Cons,
+            vec![q(2), prim(Intrinsic::Cons, vec![q(3), prim(Intrinsic::Cons, vec![q(4), Core::Quote(Value::NULL)])])],
+        );
+        Core::ApplyIntrinsic(Prim::Intrinsic(Intrinsic::Add), vec![q(1), list], None)
+    });
 }
 
 /// Lowers `build` to L5 with no allowance, then runs the code generator alone, under an allowance of `allowance` units of

@@ -241,7 +241,7 @@ pub struct Convention {
 
 /// The globals of a module after [`Convention::declare`]: the imported table base, then the addresses that
 /// [`Convention::load`] stores.
-const GLOBALS: u32 = 8;
+const GLOBALS: u32 = 9;
 
 impl Convention {
     /// Imported functions after [`Convention::declare`]: the module's own functions start here.
@@ -274,13 +274,14 @@ impl Convention {
             heap_base: 1,
             records_base: 2,
             marking: 3,
-            window: 4,
-            last_error: 5,
-            hint_epoch: 6,
+            alloc_window: 4,
+            window: 5,
+            last_error: 6,
+            hint_epoch: 7,
             scratch: scratch.paths,
             imports: functions,
         };
-        Convention { paths, control, types: convention_types, table: 0, table_base: 0, work: 7, scratch }
+        Convention { paths, control, types: convention_types, table: 0, table_base: 0, work: 8, scratch }
     }
 
     /// Returns the convention for a function whose scratch locals start at local `first`.

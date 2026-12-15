@@ -4,10 +4,13 @@
 //! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 
 pub mod coroutine;
+pub mod ops;
 pub mod prompts;
 pub mod report;
 pub mod segments;
 pub mod wind;
+
+pub use ops::BytecodeOps;
 
 use ragwort_common_core::{Fault, failure};
 use ragwort_bytecode_core::{frame, objects, positions};

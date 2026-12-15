@@ -6,18 +6,21 @@
 
 use std::collections::HashMap;
 
-use ragwort_common_compiler::l5;
-use ragwort_common_compiler::{CompileError, Pipeline};
+use ragwort_common_compiler::l5::{self, End, Inst};
+use ragwort_common_compiler::{CompileError, Pipeline, Prim};
+use ragwort_common_core::Request;
 use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_wasm_layout::ARITY_REST;
+use ragwort_wasm_layout::{ARITY_REST, RECORD_HEADER_SLOTS};
 use wasm_encoder::{
     CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
     ImportSection, Module, TypeSection, ValType,
 };
 
-use super::flow::Flow;
-use super::{Constant, Constants, FIRST_OWN, INIT_TYPE, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, check, entry_params, function};
-use super::{init_function, resume_function};
+use super::flow::{Flow, Resume, UNREACHED};
+use super::{
+    Constant, Constants, FIRST_OWN, INIT_TYPE, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, catch_function, check,
+    collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
+};
 use crate::Convention;
 
 /// The forms of a module, written into one module by [`Builder::finish`].
@@ -125,6 +128,9 @@ impl Builder {
             regions: Vec::new(),
             resumes: Vec::new(),
             resume_functions: Vec::new(),
+            guard_self: Vec::new(),
+            receive_resume: None,
+            collect_tail_resume: None,
             arities: Vec::new(),
             region_types: HashMap::new(),
             roots,
@@ -134,8 +140,10 @@ impl Builder {
         };
         // The parameter count of each region type that this form declares, in order.
         let mut region_params = Vec::new();
-        // The init function first, then every region function, then every resume function.
+        // The init function first, then every region function, then resumes, guard catch shims, and shared shims.
         let mut next_function = first_own + 1;
+        let mut uses_receive = false;
+        let mut uses_tail_collect = false;
         for (function, flow) in program.functions.iter().zip(&flows) {
             let mut regions = HashMap::new();
             for &block in &flow.order {
@@ -145,7 +153,7 @@ impl Builder {
                 regions.insert(block, next_function);
                 next_function += 1;
                 if block != 0 {
-                    let params = function.blocks[block as usize].params.len() + flow.live_in[block as usize].len();
+                    let params = flow.node_params(function, block).len() + flow.live_in[block as usize].len();
                     if params > MAX_REGION_PARAMS {
                         return Err(CompileError::TooLarge);
                     }
@@ -156,6 +164,18 @@ impl Builder {
                 }
             }
             plan.regions.push(regions);
+            for block in function.blocks.iter() {
+                for inst in block.insts.iter() {
+                    if matches!(inst, Inst::Prim { prim: Prim::Request(Request::Receive), .. }) {
+                        uses_receive = true;
+                    }
+                }
+                match &block.end {
+                    End::TailPrim { prim: Prim::Request(Request::Receive), .. } => uses_receive = true,
+                    End::TailPrim { prim: Prim::Request(Request::Collect), .. } => uses_tail_collect = true,
+                    _ => {}
+                }
+            }
             let mut arity = function.params.len() as u32;
             if function.rest.is_some() {
                 arity |= ARITY_REST;
@@ -167,7 +187,7 @@ impl Builder {
             let mut resumes = HashMap::new();
             let mut resume_functions = HashMap::new();
             for &block in &flow.order {
-                if flow.is_head[block as usize] {
+                if flow.is_head[block as usize] && !matches!(flow.nodes[block as usize].resume, Resume::Caught) {
                     resumes.insert(block, next_slot);
                     resume_functions.insert(block, next_function);
                     next_slot += 1;
@@ -177,6 +197,64 @@ impl Builder {
             plan.resumes.push(resumes);
             plan.resume_functions.push(resume_functions);
         }
+        // Guard catch shims: one self-catch shim per reached guard (for direct raises/faults) and one per guarded call continuation.
+        let mut guard_regs: Vec<(u32, u32, u32)> = Vec::new();
+        let mut self_shims: Vec<(usize, u32, u32)> = Vec::new();
+        for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
+            let mut slots = vec![None; function.guards.len()];
+            for (guard_idx, guard) in function.guards.iter().enumerate() {
+                let handler_node = flow.entry_node[guard.handler.0 as usize];
+                if flow.rank[handler_node as usize] == UNREACHED {
+                    continue;
+                }
+                let slot = next_slot;
+                let func = next_function;
+                next_slot += 1;
+                next_function += 1;
+                slots[guard_idx] = Some(slot);
+                let winders = winders_slot(&flow.live_in[handler_node as usize], guard_winders(function, guard_idx as u32));
+                guard_regs.push((slot, slot, winders));
+                self_shims.push((index, handler_node, func));
+            }
+            plan.guard_self.push(slots);
+        }
+        let mut call_shims: Vec<(usize, u32, u32, u32)> = Vec::new();
+        for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
+            for &node in &flow.order {
+                if !flow.is_head[node as usize] || matches!(flow.nodes[node as usize].resume, Resume::Pause | Resume::Caught) {
+                    continue;
+                }
+                let Some(guard_idx) = function.blocks[flow.nodes[node as usize].block as usize].guard else { continue };
+                let handler_node = flow.entry_node[function.guards[guard_idx as usize].handler.0 as usize];
+                if flow.rank[handler_node as usize] == UNREACHED {
+                    continue;
+                }
+                let catch_slot = next_slot;
+                let func = next_function;
+                next_slot += 1;
+                next_function += 1;
+                let resume_slot = plan.resumes[index][&node];
+                let winders = winders_slot(&flow.live_in[node as usize], guard_winders(function, guard_idx));
+                guard_regs.push((resume_slot, catch_slot, winders));
+                call_shims.push((index, node, handler_node, func));
+            }
+        }
+        let receive_fn = uses_receive.then(|| {
+            let slot = next_slot;
+            let func = next_function;
+            next_slot += 1;
+            next_function += 1;
+            plan.receive_resume = Some(slot);
+            func
+        });
+        let collect_tail_fn = uses_tail_collect.then(|| {
+            let slot = next_slot;
+            let func = next_function;
+            next_slot += 1;
+            next_function += 1;
+            plan.collect_tail_resume = Some(slot);
+            func
+        });
 
         // The form's functions are written aside and added to the module only once all of them compiled.
         let mut declared = vec![INIT_TYPE];
@@ -194,7 +272,7 @@ impl Builder {
                 let ty = if block == 0 {
                     convention.types.calls[entry_params(function) - 1]
                 } else {
-                    let params = function.blocks[block as usize].params.len() + flow.live_in[block as usize].len();
+                    let params = flow.node_params(function, block).len() + flow.live_in[block as usize].len();
                     plan.region_types[&params]
                 };
                 declared.push(ty);
@@ -208,8 +286,8 @@ impl Builder {
                 regions.push(region);
             }
         }
-        let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + 1);
-        bodies.push(init_function(convention, &plan, cells));
+        let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + self_shims.len() + call_shims.len() + 3);
+        bodies.push(init_function(convention, &plan, cells, &guard_regs));
         bodies.extend(regions);
         let mut table = Vec::new();
         for regions in &plan.regions {
@@ -217,13 +295,36 @@ impl Builder {
         }
         for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
             for &block in &flow.order {
-                if !flow.is_head[block as usize] {
+                if !flow.is_head[block as usize] || matches!(flow.nodes[block as usize].resume, Resume::Caught) {
                     continue;
                 }
                 declared.push(convention.types.resume);
                 bodies.push(resume_function(convention, &plan, function, flow, index, block));
                 table.push(plan.resume_functions[index][&block]);
             }
+        }
+        for &(index, handler_node, func) in &self_shims {
+            let live = &flows[index].live_in[handler_node as usize];
+            declared.push(convention.types.resume);
+            bodies.push(catch_function(convention, plan.regions[index][&handler_node], live, live));
+            table.push(func);
+        }
+        for &(index, node, handler_node, func) in &call_shims {
+            let saved_live = &flows[index].live_in[node as usize];
+            let handler_live = &flows[index].live_in[handler_node as usize];
+            declared.push(convention.types.resume);
+            bodies.push(catch_function(convention, plan.regions[index][&handler_node], saved_live, handler_live));
+            table.push(func);
+        }
+        if let Some(func) = receive_fn {
+            declared.push(convention.types.resume);
+            bodies.push(receive_resume_function(convention));
+            table.push(func);
+        }
+        if let Some(func) = collect_tail_fn {
+            declared.push(convention.types.resume);
+            bodies.push(collect_tail_resume_function(convention));
+            table.push(func);
         }
 
         for params in &region_params {
@@ -265,5 +366,22 @@ impl Builder {
             .section(&elements)
             .section(&self.code);
         Linked { bytes: module.finish(), table_size, forms: self.forms }
+    }
+}
+
+/// Returns the saved winders SSA value of guard `guard` in `function`, if any.
+fn guard_winders(function: &l5::Function<'_, '_>, guard: u32) -> Option<l5::Val> {
+    let handler_block = function.guards[guard as usize].handler.0 as usize;
+    match function.blocks[handler_block].insts.first() {
+        Some(Inst::Caught { winders, .. }) => *winders,
+        _ => None,
+    }
+}
+
+/// Returns the record slot of `winders` within `saved_live`, or `0` if the guard saved no winders.
+fn winders_slot(saved_live: &[l5::Val], winders: Option<l5::Val>) -> u32 {
+    match winders {
+        Some(value) => saved_live.iter().position(|&saved| saved == value).map_or(0, |pos| RECORD_HEADER_SLOTS + pos as u32),
+        None => 0,
     }
 }

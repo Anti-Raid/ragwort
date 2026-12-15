@@ -1,62 +1,151 @@
-//! The shape of one L5 function that the emitter needs: its regions, the dominator tree inside each region, and the
-//! values live into each region's head.
+//! The shape of one L5 function that the emitter needs: its call-split nodes, regions, dominator tree inside each region,
+//! and the values live into each region's head.
 //!
-//! A region is a part of the function that one Wasm function holds. Its head is the function's entry, the target of a
-//! retreating edge (a loop head), or a block reached from two regions. Every other block belongs to the region of its
-//! predecessors, so a region has one entry, and its only cycles go back to its head. That makes each region a loop
-//! around an acyclic graph, which structured control flow always expresses, however irreducible the whole function is.
-//! An edge into another region is a tail call of that region's function with the values live there.
+//! Each L5 block is split at every non-tail call (`Inst::Call`, `Inst::Take`, or non-tail `Request::Apply`) into a chain
+//! of [`Node`]s. Every continuation node after a call is a region head so its live-in values become the record slots saved
+//! across the call. Other region heads are entry node 0, retreating-edge targets (loop heads), and nodes reached from two
+//! regions. Every region is therefore a loop around an acyclic graph, expressed with structured Wasm control flow.
 
-use ragwort_common_compiler::CompileError;
 use ragwort_common_compiler::l5::{End, Function, Inst, Val};
+use ragwort_common_compiler::{CompileError, Prim};
+use ragwort_common_core::Request;
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_types::gc::Mutation;
 
-/// A block that no path from the entry reaches.
+/// A node that no path from the entry reaches.
 pub(super) const UNREACHED: u32 = u32::MAX;
 
 /// The most bits of liveness sets that one function may take, past which it fails with [`CompileError::TooLarge`].
 const MAX_LIVENESS_WORDS: usize = 1 << 22;
 
-/// The units of compile work that a pass pays for each block and each edge it visits, and liveness for each word of a
-/// block's set. See [`Mutation::spend_work`].
+/// The units of compile work that a pass pays for each node and each edge it visits, and liveness for each word of a
+/// node's set. See [`Mutation::spend_work`].
 const VISIT_WORK: u64 = 64;
 
+/// How a [`Node`] ends: either at a non-tail call (resuming at `next`), or at its L5 block's `End`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Stop {
+    Call { inst: usize, next: u32 },
+    End,
+}
+
+/// How a region head's resume function delivers its incoming value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Resume {
+    /// Entry node 0 or a loop/merge head paused by `charge`.
+    Pause,
+    /// Continuation of a single-value call or request. `pass_all` skips `one_value` for `End::ReturnAll`.
+    Single { pass_all: bool },
+    /// Continuation of `Inst::Take`, expecting `count` return values.
+    Take { count: usize },
+    /// Continuation of non-tail `Request::Collect`, turning returned values into a list via `gc_values_list`.
+    Collect,
+    /// Entry node of a guard handler (starts with `Inst::Caught`), entered via a guard catch shim.
+    Caught,
+}
+
+/// A slice of one L5 block between non-tail calls.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Node {
+    pub block: u32,
+    pub start: usize,
+    pub end: usize,
+    pub stop: Stop,
+    pub resume: Resume,
+}
+
+/// Returns whether `inst` performs a non-tail continuation call that splits its block.
+pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
+    matches!(
+        inst,
+        Inst::Call { .. }
+            | Inst::Take { .. }
+            | Inst::Prim {
+                prim: Prim::Request(
+                    Request::Apply
+                        | Request::WithMark
+                        | Request::CallCc
+                        | Request::CallEc
+                        | Request::CallOneShot
+                        | Request::Receive
+                        | Request::Collect
+                        | Request::Resume
+                        | Request::Yield
+                ),
+                ..
+            }
+    )
+}
+
 pub(super) struct Flow {
-    /// The reached blocks in reverse postorder.
+    /// Every node of the function; node 0 is the entry of block 0.
+    pub nodes: Vec<Node>,
+    /// The first node of each L5 block.
+    pub entry_node: Vec<u32>,
+    /// The reached nodes in reverse postorder.
     pub order: Vec<u32>,
-    /// Each block's position in `order`, or [`UNREACHED`].
+    /// Each node's position in `order`, or [`UNREACHED`].
     pub rank: Vec<u32>,
-    /// Each block's distinct reached predecessors.
+    /// Each node's distinct reached predecessors.
     pub preds: Vec<Vec<u32>>,
-    /// Each block's region head, or [`UNREACHED`].
+    /// Each node's region head, or [`UNREACHED`].
     pub region: Vec<u32>,
-    /// Whether a block is the head of its region.
+    /// Whether a node is the head of its region.
     pub is_head: Vec<bool>,
     /// Whether a head is the target of an edge from its own region, so its region is a loop.
     pub loops: Vec<bool>,
-    /// The children of each block in its region's dominator tree that have more than one predecessor, by rank.
+    /// The children of each node in its region's dominator tree that have more than one predecessor, by rank.
     pub merges: Vec<Vec<u32>>,
-    /// Whether a block has more than one predecessor in its region. Its code follows a `block` that edges into it leave.
+    /// Whether a node has more than one predecessor in its region. Its code follows a `block` that edges into it leave.
     pub is_merge: Vec<bool>,
-    /// The values each head's region function takes after the head's own block parameters, in order.
+    /// The values each head's region function takes after the head's own parameters, in order.
     pub live_in: Vec<Vec<Val>>,
-    /// The work that each region's head charges when the region starts and at each iteration of its loop: one unit of
-    /// fuel, as the VM charges for a call or a jump.
+    /// The work that each region's head charges when the region starts and at each iteration of its loop.
     pub work: Vec<u64>,
 }
 
 impl Flow {
-    /// Returns the flow of `function`. Each pass charges compile work for the blocks and edges it visits, once per sweep,
+    /// Returns the flow of `function`. Each pass charges compile work for the nodes and edges it visits, once per sweep,
     /// so a function that is too large for the compile's allowance fails with [`CompileError::OutOfFuel`].
     pub(super) fn of(mc: &Mutation<'_>, function: &Function<'_, '_>) -> Result<Flow, CompileError> {
-        let count = function.blocks.len();
+        let mut nodes = Vec::with_capacity(function.blocks.len());
+        let mut entry_node = Vec::with_capacity(function.blocks.len());
         let mut edges = 0u64;
-        for block in function.blocks.iter() {
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            let block_id = block_index as u32;
+            entry_node.push(nodes.len() as u32);
+            let (mut start, mut resume) = if matches!(block.insts.first(), Some(Inst::Caught { .. })) {
+                (1, Resume::Caught)
+            } else {
+                (0, Resume::Pause)
+            };
+            for (index, inst) in block.insts.iter().enumerate().skip(start) {
+                if !is_call_inst(inst) {
+                    continue;
+                }
+                let next = nodes.len() as u32 + 1;
+                nodes.push(Node { block: block_id, start, end: index, stop: Stop::Call { inst: index, next }, resume });
+                edges += 1;
+                resume = match inst {
+                    Inst::Prim { prim: Prim::Request(Request::Collect), .. } => Resume::Collect,
+                    Inst::Call { dst, .. } | Inst::Prim { dst, .. } => {
+                        let pass_all = index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst);
+                        Resume::Single { pass_all }
+                    }
+                    Inst::Take { dsts, .. } => Resume::Take { count: dsts.len() },
+                    _ => Resume::Pause,
+                };
+                start = index + 1;
+            }
+            nodes.push(Node { block: block_id, start, end: block.insts.len(), stop: Stop::End, resume });
             edges += block.end.successors().count() as u64;
         }
+
+        let count = nodes.len();
         let sweep = (count as u64).saturating_add(edges).saturating_mul(VISIT_WORK);
         let mut flow = Flow {
+            nodes,
+            entry_node,
             order: Vec::new(),
             rank: vec![UNREACHED; count],
             preds: vec![Vec::new(); count],
@@ -74,71 +163,121 @@ impl Flow {
         flow.split();
         flow.dominate(mc, sweep)?;
         flow.liveness(mc, function, sweep)?;
-        for &block in &flow.order {
-            if flow.is_head[block as usize] {
-                flow.work[block as usize] = PER_FUEL;
+        for &node in &flow.order {
+            if flow.is_head[node as usize] && matches!(flow.nodes[node as usize].resume, Resume::Pause) {
+                flow.work[node as usize] = PER_FUEL;
             }
         }
         Ok(flow)
     }
 
-    /// Numbers the reached blocks in reverse postorder with an explicit stack, and records their predecessors.
+    /// Returns the SSA values defined on entry to `node` (block parameters for block starts, caught value for guard
+    /// handlers, call results for continuations).
+    pub(super) fn node_params<'f>(&self, function: &'f Function<'_, '_>, node: u32) -> &'f [Val] {
+        let info = self.nodes[node as usize];
+        let block = &function.blocks[info.block as usize];
+        if matches!(info.resume, Resume::Caught) {
+            block.insts[0].defs()
+        } else if info.start == 0 {
+            block.params.as_slice()
+        } else {
+            block.insts[info.start - 1].defs()
+        }
+    }
+
+    /// Returns the `nth` successor node of `node`, if any.
+    fn nth_successor(&self, function: &Function<'_, '_>, node: u32, nth: usize) -> Option<u32> {
+        let info = self.nodes[node as usize];
+        match info.stop {
+            Stop::Call { next, .. } => (nth == 0).then_some(next),
+            Stop::End => function.blocks[info.block as usize].end.successors().nth(nth).map(|target| self.entry_node[target.0 as usize]),
+        }
+    }
+
+    /// Calls `visit` for each successor node of `node`.
+    fn each_successor(&self, function: &Function<'_, '_>, node: u32, mut visit: impl FnMut(u32)) {
+        let info = self.nodes[node as usize];
+        match info.stop {
+            Stop::Call { next, .. } => visit(next),
+            Stop::End => {
+                for target in function.blocks[info.block as usize].end.successors() {
+                    visit(self.entry_node[target.0 as usize]);
+                }
+            }
+        }
+    }
+
+    /// Numbers the reached nodes in reverse postorder with an explicit stack, and records their predecessors.
     fn number(&mut self, function: &Function<'_, '_>) {
-        let count = function.blocks.len();
+        let count = self.nodes.len();
         let mut visited = vec![false; count];
         let mut postorder = Vec::with_capacity(count);
-        // Each entry is a block and how many of its successors it has pushed.
         let mut stack: Vec<(u32, usize)> = vec![(0, 0)];
         visited[0] = true;
         while let Some(top) = stack.last_mut() {
-            let (block, next) = *top;
-            let successor = function.blocks[block as usize].end.successors().nth(next);
-            if let Some(target) = successor {
+            let (node, next) = *top;
+            if let Some(target) = self.nth_successor(function, node, next) {
                 top.1 += 1;
-                if !visited[target.0 as usize] {
-                    visited[target.0 as usize] = true;
-                    stack.push((target.0, 0));
+                if !visited[target as usize] {
+                    visited[target as usize] = true;
+                    stack.push((target, 0));
                 }
             } else {
-                postorder.push(block);
+                postorder.push(node);
                 stack.pop();
             }
         }
         postorder.reverse();
-        for (position, block) in (0..).zip(&postorder) {
-            self.rank[*block as usize] = position;
+        for (position, node) in (0..).zip(&postorder) {
+            self.rank[*node as usize] = position;
         }
-        for &block in &postorder {
-            for target in function.blocks[block as usize].end.successors() {
-                let preds = &mut self.preds[target.0 as usize];
-                if !preds.contains(&block) {
-                    preds.push(block);
+        for &node in &postorder {
+            let info = self.nodes[node as usize];
+            match info.stop {
+                Stop::Call { next, .. } => {
+                    let preds = &mut self.preds[next as usize];
+                    if !preds.contains(&node) {
+                        preds.push(node);
+                    }
+                }
+                Stop::End => {
+                    for target in function.blocks[info.block as usize].end.successors() {
+                        let target_node = self.entry_node[target.0 as usize];
+                        let preds = &mut self.preds[target_node as usize];
+                        if !preds.contains(&node) {
+                            preds.push(node);
+                        }
+                    }
                 }
             }
         }
         self.order = postorder;
     }
 
-    /// Picks the heads and gives every reached block its region, in reverse postorder.
+    /// Picks the heads and gives every reached node its region, in reverse postorder.
     fn split(&mut self) {
         self.is_head[0] = true;
-        for &block in &self.order {
-            for &pred in &self.preds[block as usize] {
-                if self.rank[pred as usize] >= self.rank[block as usize] {
-                    self.is_head[block as usize] = true;
+        for &node in &self.order {
+            let index = node as usize;
+            if !matches!(self.nodes[index].resume, Resume::Pause) {
+                self.is_head[index] = true;
+            }
+            for &pred in &self.preds[index] {
+                if self.rank[pred as usize] >= self.rank[index] {
+                    self.is_head[index] = true;
                 }
             }
         }
         for position in 0..self.order.len() {
-            let block = self.order[position] as usize;
-            if self.is_head[block] {
-                self.region[block] = block as u32;
+            let node = self.order[position] as usize;
+            if self.is_head[node] {
+                self.region[node] = node as u32;
                 continue;
             }
             // Every predecessor comes earlier, as only heads have retreating edges into them.
             let mut region = UNREACHED;
             let mut mixed = false;
-            for &pred in &self.preds[block] {
+            for &pred in &self.preds[node] {
                 let pred_region = self.region[pred as usize];
                 if region == UNREACHED {
                     region = pred_region;
@@ -147,46 +286,46 @@ impl Flow {
                 }
             }
             if mixed {
-                self.is_head[block] = true;
-                self.region[block] = block as u32;
+                self.is_head[node] = true;
+                self.region[node] = node as u32;
             } else {
-                self.region[block] = region;
+                self.region[node] = region;
             }
         }
-        for &block in &self.order {
-            if self.is_head[block as usize] {
-                for &pred in &self.preds[block as usize] {
-                    if self.region[pred as usize] == block {
-                        self.loops[block as usize] = true;
+        for &node in &self.order {
+            if self.is_head[node as usize] {
+                for &pred in &self.preds[node as usize] {
+                    if self.region[pred as usize] == node {
+                        self.loops[node as usize] = true;
                     }
                 }
             }
         }
     }
 
-    /// Finds the dominator tree of each region over its forward edges (Cooper, Harvey and Kennedy), then each block's
-    /// merge children. Each sweep over the blocks charges `sweep` units of compile work.
+    /// Finds the dominator tree of each region over its forward edges (Cooper, Harvey and Kennedy), then each node's
+    /// merge children. Each sweep over the nodes charges `sweep` units of compile work.
     fn dominate(&mut self, mc: &Mutation<'_>, sweep: u64) -> Result<(), CompileError> {
         let count = self.rank.len();
         let mut idom = vec![UNREACHED; count];
-        for &block in &self.order {
-            if self.is_head[block as usize] {
-                idom[block as usize] = block;
+        for &node in &self.order {
+            if self.is_head[node as usize] {
+                idom[node as usize] = node;
             }
         }
         let mut changed = true;
         while changed {
             changed = false;
             mc.spend_work(sweep)?;
-            for &block in &self.order {
-                if self.is_head[block as usize] {
+            for &node in &self.order {
+                if self.is_head[node as usize] {
                     continue;
                 }
                 let mut found = UNREACHED;
-                for &pred in &self.preds[block as usize] {
+                for &pred in &self.preds[node as usize] {
                     // A predecessor in another region would break `meet`; `split` leaves none, and this keeps a bug
                     // there from hanging the compile.
-                    if idom[pred as usize] == UNREACHED || self.region[pred as usize] != self.region[block as usize] {
+                    if idom[pred as usize] == UNREACHED || self.region[pred as usize] != self.region[node as usize] {
                         continue;
                     }
                     if found == UNREACHED {
@@ -195,27 +334,27 @@ impl Flow {
                         found = self.meet(&idom, found, pred);
                     }
                 }
-                if found != idom[block as usize] {
-                    idom[block as usize] = found;
+                if found != idom[node as usize] {
+                    idom[node as usize] = found;
                     changed = true;
                 }
             }
         }
-        // Reverse postorder pushes each block's merge children by rank.
-        for &block in &self.order {
-            let index = block as usize;
+        // Reverse postorder pushes each node's merge children by rank.
+        for &node in &self.order {
+            let index = node as usize;
             if self.is_head[index] {
                 continue;
             }
             if self.preds[index].len() > 1 {
                 self.is_merge[index] = true;
-                self.merges[idom[index] as usize].push(block);
+                self.merges[idom[index] as usize].push(node);
             }
         }
         Ok(())
     }
 
-    /// Returns the nearest common dominator of `one` and `other`, two blocks of the same region.
+    /// Returns the nearest common dominator of `one` and `other`, two nodes of the same region.
     fn meet(&self, idom: &[u32], one: u32, other: u32) -> u32 {
         let mut first = one;
         let mut second = other;
@@ -234,7 +373,7 @@ impl Flow {
     /// compile work for each word of a set, and the first one each instruction as well.
     fn liveness(&mut self, mc: &Mutation<'_>, function: &Function<'_, '_>, sweep: u64) -> Result<(), CompileError> {
         let words = (function.values as usize).div_ceil(64).max(1);
-        let count = function.blocks.len();
+        let count = self.nodes.len();
         let set_words = words.saturating_mul(count).saturating_mul(3);
         if set_words > MAX_LIVENESS_WORDS || !mc.fits(set_words.saturating_mul(8)) {
             return Err(CompileError::TooLarge);
@@ -248,13 +387,21 @@ impl Flow {
         let mut uses = vec![0u64; words * count];
         let mut defs = vec![0u64; words * count];
         let mut uses_seen = Vec::new();
-        for &block in &self.order {
-            let base = block as usize * words;
-            let data = &function.blocks[block as usize];
-            for param in &data.params {
-                set(&mut defs[base..base + words], *param);
+        for &node in &self.order {
+            let base = node as usize * words;
+            let info = self.nodes[node as usize];
+            let block = &function.blocks[info.block as usize];
+            for &param in self.node_params(function, node) {
+                set(&mut defs[base..base + words], param);
             }
-            for inst in &data.insts {
+            // A guard handler's leading `Inst::Caught` is skipped by `start = 1`, but its saved `winders` value is read by
+            // `gc_add_guard` from every guarded record and must stay live into the handler.
+            if matches!(info.resume, Resume::Caught)
+                && let Some(Inst::Caught { winders: Some(winders), .. }) = block.insts.first()
+            {
+                set(&mut uses[base..base + words], *winders);
+            }
+            for inst in &block.insts[info.start..info.end] {
                 uses_seen.clear();
                 inst_uses(inst, function.this, &mut uses_seen);
                 for value in &uses_seen {
@@ -267,7 +414,10 @@ impl Flow {
                 }
             }
             uses_seen.clear();
-            end_uses(&data.end, &mut uses_seen);
+            match info.stop {
+                Stop::Call { inst, .. } => inst_uses(&block.insts[inst], function.this, &mut uses_seen),
+                Stop::End => end_uses(&block.end, &mut uses_seen),
+            }
             for value in &uses_seen {
                 if !has(&defs[base..base + words], *value) {
                     set(&mut uses[base..base + words], *value);
@@ -280,15 +430,23 @@ impl Flow {
         while changed {
             changed = false;
             mc.spend_work(word_sweep)?;
-            for &block in self.order.iter().rev() {
+            for &node in self.order.iter().rev() {
                 out.fill(0);
-                for target in function.blocks[block as usize].end.successors() {
-                    let target_base = target.0 as usize * words;
+                self.each_successor(function, node, |target| {
+                    let target_base = target as usize * words;
                     for word in 0..words {
                         out[word] |= live[target_base + word];
                     }
+                });
+                // Any raise inside a guarded block transfers control to its handler, keeping handler live-ins alive across the body.
+                if let Some(guard) = function.blocks[self.nodes[node as usize].block as usize].guard {
+                    let handler = self.entry_node[function.guards[guard as usize].handler.0 as usize] as usize;
+                    let handler_base = handler * words;
+                    for word in 0..words {
+                        out[word] |= live[handler_base + word];
+                    }
                 }
-                let base = block as usize * words;
+                let base = node as usize * words;
                 for word in 0..words {
                     let next = uses[base + word] | (out[word] & !defs[base + word]);
                     if next != live[base + word] {
@@ -298,11 +456,11 @@ impl Flow {
                 }
             }
         }
-        for &block in &self.order {
-            if !self.is_head[block as usize] || block == 0 {
+        for &node in &self.order {
+            if !self.is_head[node as usize] || node == 0 {
                 continue;
             }
-            let base = block as usize * words;
+            let base = node as usize * words;
             let mut values = Vec::new();
             for word in 0..words {
                 let mut bits = live[base + word];
@@ -312,7 +470,7 @@ impl Flow {
                     bits &= bits - 1;
                 }
             }
-            self.live_in[block as usize] = values;
+            self.live_in[node as usize] = values;
         }
         Ok(())
     }

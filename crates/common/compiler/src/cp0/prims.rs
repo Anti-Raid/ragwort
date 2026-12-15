@@ -119,7 +119,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         // A part whose text is too long to make within the fuel is left for run time.
         let mut fold = Fold::begin(self.mc);
-        let ran = Intrinsic::StringInterpolate.def().run_outside(self.mc, &values, &mut fold.fuel);
+        let ran = Intrinsic::StringInterpolate.run_outside::<ragwort_common_intrinsics::CommonBackend>(self.mc, &values, &mut fold.fuel);
         fold.end(self.mc);
         match ran {
             Ok(joined) => {
