@@ -5,6 +5,8 @@
 //! reads it back with [`Compiled::from_value`] and loads it into a runtime with [`WasmRuntime::load`]. Programs of one module
 //! share a [`WasmModule`], whose vector holds the module's variables.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use ragwort_common_core::Fault;
@@ -12,7 +14,10 @@ use ragwort_common_front::Ran;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_compiler::codegen::{Compiled, Constant, LibraryImage, Linked as LinkedModule, Part};
 use ragwort_wasm_compiler::support::{SUPPORT_FUNCTIONS, enter_name};
-use ragwort_wasm_layout::{PAUSE_NOW, PROGRAM_CONSTANTS, PROGRAM_MODULE, STATUS_PAUSED, STATUS_RAISED, WINDOW_PAUSE_AT, WINDOW_VALUE};
+use ragwort_wasm_layout::{
+    PAUSE_NOW, PROGRAM_CONSTANTS, PROGRAM_MODULE, STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, WINDOW_PAUSE_AT,
+    WINDOW_VALUE, WINDOW_VALUES,
+};
 
 use crate::backend::{Wasm, WasmRuntime, WasmSession};
 use crate::cx::{Calls, ERROR_SENTINEL, WasmValue, fault_of};
@@ -27,6 +32,9 @@ pub const SLICE: u64 = 1 << 26;
 pub struct WasmModule {
     vector: WasmHandle,
     slots: u32,
+    /// Shared identity constants (`StructType`, `EnumBase`, `UninternedSymbol`) keyed by compiler-side id, so every
+    /// form of the module gets the exact same runtime descriptor / symbol object.
+    shared: RefCell<HashMap<u64, WasmHandle>>,
 }
 
 impl WasmModule {
@@ -93,7 +101,7 @@ impl<E: Engine> WasmRuntime<E> {
         state.scope.clear();
         let made = module_vector(&mut calls, &mut state, slots);
         calls.status(Export::EndStep, &[])?;
-        Ok(WasmModule { vector: made?, slots })
+        Ok(WasmModule { vector: made?, slots, shared: RefCell::new(HashMap::new()) })
     }
 
     /// Makes the vector of the library in `image`, a library that ran on the VM, and registers it under the image's name, so
@@ -111,7 +119,7 @@ impl<E: Engine> WasmRuntime<E> {
         calls.status(Export::CollectInsideSteps, &[1])?;
         calls.status(Export::EndStep, &[])?;
         drop(state);
-        let module = WasmModule { vector: made?, slots };
+        let module = WasmModule { vector: made?, slots, shared: RefCell::new(HashMap::new()) };
         self.register_library(&image.name, &module);
         Ok(module)
     }
@@ -216,6 +224,7 @@ impl<E: Engine> WasmRuntime<E> {
         if ready as i64 != 1 {
             return Err(LoadError::Engine(EngineError::CodeStamp));
         }
+        self.keep_program(program.clone());
         Ok(WasmProgram { code: Rc::clone(code), table_base, root, program })
     }
 }
@@ -247,7 +256,7 @@ fn make_program(
             let library = imports.next().ok_or(Fault::Malformed)?;
             calls.root_value(state, library)?.bits()
         } else {
-            make_constant(calls, vector, constant)?
+            make_constant(calls, state, vector, Some(&mut module.shared.borrow_mut()), constant)?
         };
         calls.status(Export::VectorSet, &[vector, u64::from(PROGRAM_CONSTANTS + position), made])?;
     }
@@ -259,8 +268,9 @@ fn make_program(
 fn library_vector(calls: &mut Calls<'_>, state: &mut HostState, image: &LibraryImage, slots: u32) -> Result<WasmHandle, Fault> {
     let count = u64::from(PROGRAM_CONSTANTS) + image.constants.len() as u64;
     let constants = calls.value(Export::MakeVector, &[count, Value::VOID.to_bits()])?;
+    let mut shared = HashMap::new();
     for (position, constant) in (0..).zip(&image.constants) {
-        let made = make_constant(calls, constants, constant)?;
+        let made = make_constant(calls, state, constants, Some(&mut shared), constant)?;
         calls.status(Export::VectorSet, &[constants, u64::from(PROGRAM_CONSTANTS + position), made])?;
     }
     let vector = calls.value(Export::MakeVector, &[u64::from(slots), Value::UNDEFINED.to_bits()])?;
@@ -272,7 +282,13 @@ fn library_vector(calls: &mut Calls<'_>, state: &mut HostState, image: &LibraryI
 }
 
 /// Makes `constant` in the runtime, reading its parts from the program vector `program`.
-fn make_constant(calls: &mut Calls<'_>, program: u64, constant: &Constant) -> Result<u64, Fault> {
+fn make_constant(
+    calls: &mut Calls<'_>,
+    state: &mut HostState,
+    program: u64,
+    shared: Option<&mut HashMap<u64, WasmHandle>>,
+    constant: &Constant,
+) -> Result<u64, Fault> {
     match constant {
         Constant::String(text) | Constant::Symbol(text) | Constant::Keyword(text) => {
             let len = u32::try_from(text.len()).map_err(|_| Fault::OutOfMemory)?;
@@ -286,6 +302,140 @@ fn make_constant(calls: &mut Calls<'_>, program: u64, constant: &Constant) -> Re
                 _ => unreachable!(),
             };
             calls.value(export, &[u64::from(len)])
+        }
+        Constant::UninternedSymbol { id, name } => {
+            if let Some(existing) = shared.as_deref().and_then(|map| map.get(id)) {
+                return Ok(calls.root_value(state, existing)?.bits());
+            }
+            let len = u32::try_from(name.len()).map_err(|_| Fault::OutOfMemory)?;
+            let address = calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32;
+            let target = calls.memory_mut()?.get_mut(address as usize..address as usize + name.len()).ok_or(Fault::Malformed)?;
+            target.copy_from_slice(name.as_bytes());
+            let made = calls.value(Export::UninternedFromScratch, &[u64::from(len)])?;
+            if let Some(map) = shared {
+                let handle = calls.root(state, WasmValue::new(made))?;
+                map.insert(*id, handle);
+            }
+            Ok(made)
+        }
+        Constant::Bytevector { bytes, immutable } => {
+            let len = u32::try_from(bytes.len()).map_err(|_| Fault::OutOfMemory)?;
+            let address = calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32;
+            let target = calls.memory_mut()?.get_mut(address as usize..address as usize + bytes.len()).ok_or(Fault::Malformed)?;
+            target.copy_from_slice(bytes);
+            calls.value(Export::BytevectorFromScratch, &[u64::from(len), u64::from(*immutable)])
+        }
+        Constant::BigInt { negative, limbs } => {
+            let bytes_len = limbs.len().checked_mul(8).and_then(|n| u32::try_from(n).ok()).ok_or(Fault::OutOfMemory)?;
+            let address = calls.raw(Export::ScratchReserve, &[u64::from(bytes_len)])? as u32;
+            let target = calls.memory_mut()?.get_mut(address as usize..address as usize + bytes_len as usize).ok_or(Fault::Malformed)?;
+            for (chunk, &limb) in target.as_chunks_mut::<8>().0.iter_mut().zip(limbs) {
+                *chunk = limb.to_le_bytes();
+            }
+            calls.value(Export::BigFromScratch, &[limbs.len() as u64, u64::from(*negative)])
+        }
+        Constant::Ratio(num, den) => {
+            let num = part(calls, program, *num)?;
+            let den = part(calls, program, *den)?;
+            calls.value(Export::MakeRatio, &[num, den])
+        }
+        Constant::Complex(re, im) => {
+            let re = part(calls, program, *re)?;
+            let im = part(calls, program, *im)?;
+            calls.value(Export::MakeComplex, &[re, im])
+        }
+        Constant::Shape(keys) => {
+            let len = u64::try_from(keys.len()).map_err(|_| Fault::OutOfMemory)?;
+            let vector = calls.value(Export::MakeVector, &[len, Value::VOID.to_bits()])?;
+            for (index, key) in (0u64..).zip(keys) {
+                let value = part(calls, program, *key)?;
+                calls.status(Export::VectorSet, &[vector, index, value])?;
+            }
+            calls.value(Export::MakeShape, &[vector])
+        }
+        Constant::Table { entries, frozen } => {
+            let table = calls.value(Export::MakeTable, &[])?;
+            for (key, val) in entries {
+                let key = part(calls, program, *key)?;
+                let val = part(calls, program, *val)?;
+                calls.status(Export::TableSet, &[table, key, val])?;
+            }
+            if *frozen {
+                calls.status(Export::TableFreeze, &[table])?;
+            }
+            Ok(table)
+        }
+        Constant::StructType { id, name, parent, fields, field_flags, flags, owner, meta } => {
+            if let Some(existing) = shared.as_deref().and_then(|map| map.get(id)) {
+                return Ok(calls.root_value(state, existing)?.bits());
+            }
+            let name = part(calls, program, *name)?;
+            let parent = part(calls, program, *parent)?;
+            let owner = part(calls, program, *owner)?;
+            let meta = part(calls, program, *meta)?;
+            let mut fields_list = Value::NULL.to_bits();
+            for field in fields.iter().rev() {
+                let f = part(calls, program, *field)?;
+                fields_list = calls.value(Export::Cons, &[f, fields_list])?;
+            }
+            let mut flags_list = Value::NULL.to_bits();
+            for &ff in field_flags.iter().rev() {
+                let bits = Value::fixnum(i64::from(ff)).ok_or(Fault::OutOfRange)?.to_bits();
+                flags_list = calls.value(Export::Cons, &[bits, flags_list])?;
+            }
+            let flags_bits = Value::fixnum(i64::from(*flags)).ok_or(Fault::OutOfRange)?.to_bits();
+            let ty = calls.value(Export::MakeStructType, &[name, parent, fields_list, flags_list, flags_bits, owner])?;
+            if meta != Value::FALSE.to_bits() {
+                calls.status(Export::StructSetMeta, &[ty, meta])?;
+            }
+            if let Some(map) = shared {
+                let handle = calls.root(state, WasmValue::new(ty))?;
+                map.insert(*id, handle);
+            }
+            Ok(ty)
+        }
+        Constant::EnumBase { id, name, variants, fold } => {
+            if let Some(existing) = shared.as_deref().and_then(|map| map.get(id)) {
+                return Ok(calls.root_value(state, existing)?.bits());
+            }
+            let name = part(calls, program, *name)?;
+            let mut specs_list = Value::NULL.to_bits();
+            for (v_name, v_fields, v_flags) in variants.iter().rev() {
+                let vn = part(calls, program, *v_name)?;
+                let mut flist = Value::NULL.to_bits();
+                for f in v_fields.iter().rev() {
+                    let fv = part(calls, program, *f)?;
+                    flist = calls.value(Export::Cons, &[fv, flist])?;
+                }
+                let mut ff_list = Value::NULL.to_bits();
+                for &ff in v_flags.iter().rev() {
+                    let bits = Value::fixnum(i64::from(ff)).ok_or(Fault::OutOfRange)?.to_bits();
+                    ff_list = calls.value(Export::Cons, &[bits, ff_list])?;
+                }
+                let t3 = calls.value(Export::Cons, &[ff_list, Value::NULL.to_bits()])?;
+                let t2 = calls.value(Export::Cons, &[flist, t3])?;
+                let triple = calls.value(Export::Cons, &[vn, t2])?;
+                specs_list = calls.value(Export::Cons, &[triple, specs_list])?;
+            }
+            let base = calls.value(Export::MakeEnum, &[name, specs_list, u64::from(*fold)])?;
+            if let Some(map) = shared {
+                let handle = calls.root(state, WasmValue::new(base))?;
+                map.insert(*id, handle);
+            }
+            Ok(base)
+        }
+        Constant::EnumVariant { base, index } => {
+            let base = part(calls, program, *base)?;
+            calls.value(Export::EnumVariant, &[base, u64::from(*index)])
+        }
+        Constant::Struct { kind, fields } => {
+            let kind = part(calls, program, *kind)?;
+            let inst = calls.value(Export::MakeStruct, &[kind])?;
+            for (index, field) in (0u64..).zip(fields) {
+                let val = part(calls, program, *field)?;
+                calls.status(Export::StructInitField, &[inst, index, val])?;
+            }
+            Ok(inst)
         }
         Constant::Clauses(entries) => {
             let len = u64::try_from(entries.len()).map_err(|_| Fault::OutOfMemory)?;
@@ -348,6 +498,52 @@ pub(crate) fn resume_run<'gc, E: Engine>(session: &mut WasmSession<'_, 'gc, E>) 
     enter_run(instance, state, &linked.support, "continue_run", &[])
 }
 
+/// Resumes `coroutine` with `values`, as [`Backend::resume`](ragwort_common_front::Backend::resume) does.
+pub(crate) fn resume_coroutine<'gc, E: Engine>(
+    session: &mut WasmSession<'_, 'gc, E>,
+    coroutine: WasmValue<'gc>,
+    values: &[WasmValue<'gc>],
+) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+    let (instance, state, linked) = session.parts();
+    let Some(linked) = linked else { return Err(Fault::NotPending) };
+    let (val, list) = match values {
+        [only] => (only.bits(), Value::NULL.to_bits()),
+        [] => (Value::VALUES.to_bits(), Value::NULL.to_bits()),
+        many => {
+            let mut held = state.borrow_mut();
+            let mut calls = Calls { access: &mut *instance, error_word: held.last_error_word };
+            let mut list = Value::NULL.to_bits();
+            for item in many.iter().rev() {
+                list = calls.value(Export::Cons, &[item.bits(), list])?;
+                calls.keep(&mut held, list)?;
+            }
+            (Value::VALUES.to_bits(), list)
+        }
+    };
+    enter_run(instance, state, &linked.support, "enter_resume", &[coroutine.bits(), val, list])
+}
+
+/// Resumes `coroutine` by raising `raised` inside it, as [`Backend::raise_in`](ragwort_common_front::Backend::raise_in) does.
+pub(crate) fn raise_in_coroutine<'gc, E: Engine>(
+    session: &mut WasmSession<'_, 'gc, E>,
+    coroutine: WasmValue<'gc>,
+    raised: WasmValue<'gc>,
+) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+    let (instance, state, linked) = session.parts();
+    let Some(linked) = linked else { return Err(Fault::NotPending) };
+    enter_run(instance, state, &linked.support, "enter_raise_in", &[coroutine.bits(), raised.bits()])
+}
+
+/// Closes `coroutine`, running its `after` winders first, as [`Backend::close`](ragwort_common_front::Backend::close) does.
+pub(crate) fn close_coroutine<'gc, E: Engine>(
+    session: &mut WasmSession<'_, 'gc, E>,
+    coroutine: WasmValue<'gc>,
+) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+    let (instance, state, linked) = session.parts();
+    let Some(linked) = linked else { return Err(Fault::NotPending) };
+    enter_run(instance, state, &linked.support, "enter_close", &[coroutine.bits()])
+}
+
 /// Calls support export `name` with `args`, with the next slice set and collections inside the step off, and returns how
 /// the run ended. Compiled code pauses instead of running out of work, so a pause in the allowance's last slice is
 /// [`Fault::OutOfFuel`], and the host unwinds the run.
@@ -379,8 +575,21 @@ fn enter_run<'gc, E: Engine>(
         return Err(Fault::Malformed);
     };
     if result != ERROR_SENTINEL {
-        calls.keep(&mut held, result)?;
-        return Ok(Ran::Done(WasmValue::new(result)));
+        let returned = if result == Value::VALUES.to_bits() {
+            let window = calls.stack_window(&mut held)?;
+            let mut word = [0; 8];
+            calls.access.read(window + WINDOW_VALUES, &mut word).map_err(|_| Fault::Malformed)?;
+            let list = u64::from_le_bytes(word);
+            if list == Value::NULL.to_bits() {
+                Value::VOID.to_bits()
+            } else {
+                calls.value(Export::Car, &[list])?
+            }
+        } else {
+            result
+        };
+        calls.keep(&mut held, returned)?;
+        return Ok(Ran::Done(WasmValue::new(returned)));
     }
     let window = calls.stack_window(&mut held)?;
     if status == i64::from(STATUS_PAUSED) {
@@ -399,6 +608,13 @@ fn enter_run<'gc, E: Engine>(
         let raised = u64::from_le_bytes(word);
         calls.keep(&mut held, raised)?;
         return Ok(Ran::Raised(WasmValue::new(raised)));
+    }
+    if status == i64::from(STATUS_YIELDED) || status == i64::from(STATUS_HOST_YIELDED) {
+        let mut word = [0; 8];
+        calls.access.read(window + WINDOW_VALUE, &mut word).map_err(|_| Fault::Malformed)?;
+        let values = u64::from_le_bytes(word);
+        calls.keep(&mut held, values)?;
+        return Ok(Ran::Yielded { values: WasmValue::new(values), host: status == i64::from(STATUS_HOST_YIELDED) });
     }
     // A fatal fault: the run's records are dropped before the host enters again.
     calls.status(Export::UnwindRun, &[])?;

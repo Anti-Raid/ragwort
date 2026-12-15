@@ -334,6 +334,8 @@ enum Source<'gc> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Who {
     Value(u64),
+    /// An imported procedure from a `by_slot` module, by `(module.to_bits(), slot)`.
+    Import(u64, u32),
     Slot(u32),
     /// A local procedure, by its lambda ID.
     Lambda(u32),

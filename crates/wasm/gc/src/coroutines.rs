@@ -33,7 +33,8 @@
 use std::cell::Cell;
 
 use ragwort_common_types::gc::raw::Raw;
-use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Segment, Stack, Value, slot};
+use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, ScratchVec, Segment, Stack, Value, slot};
+use ragwort_common_types::pair::Pair;
 
 use ragwort_common_core::Fault;
 use ragwort_wasm_layout::START_RECORD_SLOTS;
@@ -578,6 +579,7 @@ pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
             0,
             Value::NULL,
             0,
+            Value::FALSE,
         )
         .map_err(code)?;
         Ok(Value::object(mc, made))
@@ -589,8 +591,6 @@ pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
 enum Switch {
     /// To a coroutine, from its resumer.
     Resume(u64),
-    /// Back to the resumer, leaving the coroutine suspended.
-    Suspend,
     /// Back to the resumer, leaving the coroutine dead.
     Finish,
 }
@@ -602,22 +602,67 @@ impl Runtime {
         let result = arena.mutate(|mc| {
             let (moved, refused) = match switch {
                 Switch::Resume(co) => (stacks.resume(mc, Value::from_bits(co)), Fault::NotPending),
-                Switch::Suspend => {
-                    let closing = Value::from_bits(stacks.current)
-                        .downcast::<WasmCoroutine>(mc)
-                        .is_some_and(|co| co.state(mc) == CORO_CLOSING);
-                    if closing {
-                        (Err(ERR_INVALID_ARG), Fault::NotPending)
-                    } else {
-                        (stacks.leave(mc, CORO_SUSPENDED), Fault::NoCoroutine)
-                    }
-                }
                 Switch::Finish => (stacks.leave(mc, CORO_DEAD), Fault::NoCoroutine),
             };
             stacks.switched(mc, moved, Value::from_bits(value), refused)
         });
         report(result)
     }
+}
+
+/// Unpacks the last of `count` slots below `Window.sp` as a proper Scheme list onto the running segment, growing the
+/// segment if needed, and returns the new total slot count. Returns `i32::MIN` (with `REFUSED = Fault::ImproperList`) if
+/// the last slot is not a proper list, or a negative status code on a fatal error.
+pub fn stack_spread(count: u32) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let count = count as usize;
+            if count == 0 {
+                return Err(ERR_OUT_OF_BOUNDS);
+            }
+            let (segment, base) = stacks.arguments(mc, count)?;
+            let tail_val = Value::from_bits(
+                segment
+                    .item_slots::<slot::u64>(mc)
+                    .words()
+                    .get(base + count - 1)
+                    .ok_or(ERR_OUT_OF_BOUNDS)?
+                    .get(),
+            );
+            let mut items = ScratchVec::new(mc);
+            let mut at = tail_val;
+            while let Some(cell) = Pair::of(at) {
+                mc.spend_work(1).map_err(code)?;
+                items.push(cell.head(mc)).map_err(code)?;
+                at = cell.tail(mc);
+            }
+            if at != Value::NULL {
+                records::set_refused(Fault::ImproperList);
+                set_last_error(OK);
+                return Ok(i32::MIN);
+            }
+            let leading = count - 1;
+            let total = leading.checked_add(items.len()).ok_or(ERR_OUT_OF_BOUNDS)?;
+            let needed_end = base.checked_add(total).ok_or(ERR_OUT_OF_BOUNDS)?;
+            let used = stacks.used()?;
+            if needed_end > segment.len(mc) {
+                let extra = needed_end.saturating_sub(used);
+                stacks.grow(mc, extra)?;
+            }
+            let (segment, _) = stacks.arguments(mc, 0)?;
+            let words = segment.item_slots::<slot::u64>(mc).words();
+            for (offset, item) in items.iter().enumerate() {
+                words.get(base + leading + offset).ok_or(ERR_OUT_OF_BOUNDS)?.set(item.to_bits());
+            }
+            stacks.window.sp.set(stacks.window.base.get() + needed_end * SLOT);
+            i32::try_from(total).map_err(|_| ERR_OUT_OF_BOUNDS)
+        });
+        match result {
+            Ok(i32::MIN) => i32::MIN,
+            other => report(other),
+        }
+    })
 }
 
 /// Moves to coroutine `co`, which is new or suspended, and returns the byte offset of its top record, which compiled code
@@ -632,7 +677,22 @@ pub fn resume(co: u64, value: u64) -> i32 {
 /// Returns the byte offset of the resumer's top record, which compiled code returns `value` into. The main program has
 /// nothing to leave and raises `no-coroutine`.
 pub fn suspend(value: u64) -> i32 {
-    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.switch(Switch::Suspend, value))
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let closing = Value::from_bits(stacks.current)
+                .downcast::<WasmCoroutine>(mc)
+                .is_some_and(|co| co.state(mc) == CORO_CLOSING);
+            let moved = if closing {
+                Err(ERR_INVALID_ARG)
+            } else {
+                stacks.leave(mc, CORO_SUSPENDED)
+            };
+            let refused = if closing { Fault::NotPending } else { Fault::NoCoroutine };
+            stacks.switched_suspend(mc, moved, Value::from_bits(value), refused)
+        });
+        report(result)
+    })
 }
 
 /// Marks the current coroutine dead, because its body returned `value`, and moves back to its resumer. Returns the byte
@@ -693,6 +753,7 @@ pub fn running() -> u64 {
                 0,
                 Value::NULL,
                 0,
+                Value::FALSE,
             )
             .map_err(code)?;
             let value = Value::object(mc, made);
@@ -794,6 +855,7 @@ impl Stacks {
         self.save_registers(mc, Value::from_bits(self.current));
         made.set_state(mc, state);
         made.set_resumer(mc, Value::FALSE);
+        made.set_waiting(mc, Value::FALSE);
         self.current = resumer.to_bits();
         self.enter(mc, resumer);
         self.show(mc, segment, resumer_top);

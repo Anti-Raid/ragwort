@@ -69,6 +69,9 @@ pub struct WasmRuntime<E: Engine> {
     linked: Option<Loaded<E>>,
     /// The vectors of the libraries that loaded programs may import, by name.
     libraries: HashMap<String, WasmHandle>,
+    /// Program-vector root handles of loaded forms, kept alive as long as the runtime's instances live so closures'
+    /// `plan.program` root-slot globals never alias a reused root slot.
+    programs: Vec<WasmHandle>,
 }
 
 impl<E: Engine> WasmRuntime<E> {
@@ -86,7 +89,7 @@ impl<E: Engine> WasmRuntime<E> {
         if results[0] as i64 != 0 {
             return Err(EngineError::Start(results[0] as i64 as i32));
         }
-        let mut runtime = Self { instance, state, linked: None, libraries: HashMap::new() };
+        let mut runtime = Self { instance, state, linked: None, libraries: HashMap::new(), programs: Vec::new() };
         {
             let mut state = runtime.state.borrow_mut();
             let mut calls = Calls { access: &mut runtime.instance, error_word: 0 };
@@ -158,6 +161,10 @@ impl<E: Engine> WasmRuntime<E> {
 
     pub(crate) fn libraries(&mut self) -> &mut HashMap<String, WasmHandle> {
         &mut self.libraries
+    }
+
+    pub(crate) fn keep_program(&mut self, handle: WasmHandle) {
+        self.programs.push(handle);
     }
 
     /// Runs a full collection, between steps, and drops the data of the external references that it freed. The root slots of
@@ -277,6 +284,12 @@ impl<E: Engine> BackendCompile for Wasm<E> {
     fn image_types(&self) -> ragwort_common_front::image::Types {
         ragwort_common_front::image::Types::default()
     }
+
+    /// Wasm-compiled modules run in Wasm linear memory, not in the compiling arena, so importing their variables reads
+    /// them dynamically via `module-ref`.
+    fn imports_by_slot(&self) -> bool {
+        true
+    }
 }
 
 /// The compile-time runner of this back end, which runs no code at compile time. Every run fails with
@@ -342,24 +355,25 @@ impl<E: Engine> Backend for Wasm<E> {
         Ok(WasmValue::new(bits))
     }
 
-    fn resume<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>, _values: &[Self::Value<'gc>]) -> Result<Ran<'gc, Self>, Fault> {
-        Err(Fault::NotPending)
+    fn resume<'gc>(session: &mut Self::Session<'_, 'gc>, coroutine: Self::Value<'gc>, values: &[Self::Value<'gc>]) -> Result<Ran<'gc, Self>, Fault> {
+        crate::program::resume_coroutine(session, coroutine, values)
     }
 
-    fn raise_in<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>, _raised: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {
-        Err(Fault::NotPending)
+    fn raise_in<'gc>(session: &mut Self::Session<'_, 'gc>, coroutine: Self::Value<'gc>, raised: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {
+        crate::program::raise_in_coroutine(session, coroutine, raised)
     }
 
     fn run<'gc>(session: &mut Self::Session<'_, 'gc>) -> Result<Ran<'gc, Self>, Fault> {
         crate::program::resume_run(session)
     }
 
-    fn close<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {
-        Err(Fault::NotPending)
+    fn close<'gc>(session: &mut Self::Session<'_, 'gc>, coroutine: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {
+        crate::program::close_coroutine(session, coroutine)
     }
 
-    fn kill<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>, _fuel: u64) -> Result<Ran<'gc, Self>, Fault> {
-        Err(Fault::NotPending)
+    fn kill<'gc>(session: &mut Self::Session<'_, 'gc>, coroutine: Self::Value<'gc>, fuel: u64) -> Result<Ran<'gc, Self>, Fault> {
+        Self::set_fuel(session, fuel);
+        crate::program::close_coroutine(session, coroutine)
     }
 
     /// The runtime counts work, and a unit of fuel is [`PER_FUEL`] units of work.

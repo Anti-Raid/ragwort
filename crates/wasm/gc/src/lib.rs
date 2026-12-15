@@ -53,6 +53,7 @@ pub const CORO_SUSPENDED: u32 = 2;
 pub const CORO_DEAD: u32 = 3;
 pub const CORO_FAILED: u32 = 4;
 pub const CORO_CLOSING: u32 = 5;
+pub const CORO_WAITING: u32 = 6;
 
 pub(crate) use ragwort_wasm_layout::objects::*;
 
@@ -700,7 +701,7 @@ pub fn set_root(index: u32, bits: u64) -> i32 {
     })
 }
 
-/// Returns the address of the [`RootWindow`] (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`; the
+/// Returns the address of the `RootWindow` (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`; the
 /// slots it shows move when they grow.
 pub fn root_window() -> u32 {
     // `base` is the window's first field, so its address is the window's.
@@ -708,7 +709,7 @@ pub fn root_window() -> u32 {
 }
 
 /// Grows the root slots to at least `len`, and to twice as many as before, so a host that takes one slot at a time grows
-/// them rarely. The new slots hold `()`. The slots move, and the [`RootWindow`] shows where to.
+/// them rarely. The new slots hold `()`. The slots move, and the `RootWindow` shows where to.
 pub fn grow_roots(len: u32) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let (_, old) = rt.arena.host_roots();
@@ -901,6 +902,125 @@ pub fn keyword_from_scratch(len: u32) -> u64 {
             let sym = symbols.intern_str(&Strings::new(mc), text).map_err(code)?;
             let kw = symbols.keyword(mc, sym).map_err(code)?;
             Ok::<u64, i32>(kw.value(mc).to_bits())
+        });
+        match res {
+            Ok(bits) => {
+                set_last_error(OK);
+                bits
+            }
+            Err(code) => {
+                set_last_error(code);
+                ERROR_SENTINEL
+            }
+        }
+    })
+}
+
+/// Makes an uninterned symbol whose name is the UTF-8 text in the first `len` bytes of the scratch buffer.
+pub fn uninterned_from_scratch(len: u32) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let len = len as usize;
+        if len > rt.scratch.len() {
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return ERROR_SENTINEL;
+        }
+        let mut ready = rt.ready_scratch(len);
+        if ready == Err(ERR_NEEDS_COLLECTION) {
+            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
+        }
+        if let Err(status) = ready {
+            set_last_error(status);
+            return ERROR_SENTINEL;
+        }
+        let Ok(text) = std::str::from_utf8(&rt.scratch[..len]) else {
+            set_last_error(ERR_INVALID_ARG);
+            return ERROR_SENTINEL;
+        };
+        let res = rt.arena.mutate(|mc| {
+            let symbols = Symbols::of_arena(mc).map_err(code)?;
+            let sym = symbols.unique_str(&Strings::new(mc), text).map_err(code)?;
+            Ok::<u64, i32>(sym.value(mc).to_bits())
+        });
+        match res {
+            Ok(bits) => {
+                set_last_error(OK);
+                bits
+            }
+            Err(code) => {
+                set_last_error(code);
+                ERROR_SENTINEL
+            }
+        }
+    })
+}
+
+/// Makes a bytevector (immutable when `immutable != 0`, mutable otherwise) from the first `len` bytes of the scratch
+/// buffer.
+pub fn bytevector_from_scratch(len: u32, immutable: u32) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let len = len as usize;
+        if len > rt.scratch.len() {
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return ERROR_SENTINEL;
+        }
+        let mut ready = rt.ready_scratch(len);
+        if ready == Err(ERR_NEEDS_COLLECTION) {
+            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
+        }
+        if let Err(status) = ready {
+            set_last_error(status);
+            return ERROR_SENTINEL;
+        }
+        let bytes = &rt.scratch[..len];
+        let res = rt.arena.mutate(|mc| {
+            let bvs = ragwort_common_types::bytevector::Bytevectors::new(mc);
+            let value = if immutable != 0 {
+                bvs.immutable_from_slice(bytes).map_err(code)?.value(mc)
+            } else {
+                bvs.from_slice(bytes).map_err(code)?.value(mc)
+            };
+            Ok::<u64, i32>(value.to_bits())
+        });
+        match res {
+            Ok(bits) => {
+                set_last_error(OK);
+                bits
+            }
+            Err(code) => {
+                set_last_error(code);
+                ERROR_SENTINEL
+            }
+        }
+    })
+}
+
+/// Makes an exact integer from `limbs` little-endian `u64` magnitude limbs in the scratch buffer (negative when
+/// `negative != 0`). Normalizes leading zero limbs and returns a fixnum if it fits.
+pub fn big_from_scratch(limbs: u32, negative: u32) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let Some(bytes_len) = (limbs as usize).checked_mul(8) else {
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return ERROR_SENTINEL;
+        };
+        if bytes_len > rt.scratch.len() {
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return ERROR_SENTINEL;
+        }
+        let mut ready = rt.ready_scratch(bytes_len);
+        if ready == Err(ERR_NEEDS_COLLECTION) {
+            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(bytes_len));
+        }
+        if let Err(status) = ready {
+            set_last_error(status);
+            return ERROR_SENTINEL;
+        }
+        let (chunks, _) = rt.scratch[..bytes_len].as_chunks::<8>();
+        let cells: Vec<std::cell::Cell<u64>> = chunks.iter().map(|chunk| std::cell::Cell::new(u64::from_le_bytes(*chunk))).collect();
+        let res = rt.arena.mutate(|mc| {
+            let nums = ragwort_common_types::num::Nums::new(mc);
+            let digits = ragwort_common_types::num::bigint::Digits::new(&cells);
+            let made = ragwort_common_types::num::Ints(&nums).from_digits(negative != 0, digits).map_err(code)?;
+            Ok::<u64, i32>(made.value().to_bits())
         });
         match res {
             Ok(bits) => {

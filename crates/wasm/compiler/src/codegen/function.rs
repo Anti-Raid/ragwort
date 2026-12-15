@@ -14,15 +14,15 @@ use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
 use ragwort_wasm_inline::Import;
 use ragwort_wasm_layout::{
-    ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL,
-    PROGRAM_CONSTANTS, PROGRAM_MODULE, RecordKind, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE, WINDOW_END, WINDOW_SP,
-    WINDOW_VALUES, WINDOW_WINDERS,
+    ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
+    ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, RecordKind, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
+    WINDOW_BASE, WINDOW_END, WINDOW_SP, WINDOW_VALUES, WINDOW_WINDERS,
     objects::{WasmContinuation, WasmWinder},
 };
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
 use super::flow::{Flow, Stop, end_uses, inst_uses};
-use super::{Constants, Extra, Plan, check_locals, entry_params, is_listed, is_object};
+use super::{Constants, Extra, HOST_CALL_IMPORT, Plan, check_locals, entry_params, is_listed, is_object};
 use crate::{Control, Convention, Record, Scratch};
 
 /// A label that a branch can name, innermost last.
@@ -457,7 +457,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 End::TailCall { f, args } => self.tail_call(code, *f, args),
                 End::TailPrim { prim: Prim::Intrinsic(Intrinsic::Values), args, spread } => self.tail_values(code, args, *spread),
                 End::TailPrim { prim: Prim::Request(request), args, spread } => self.request_call(code, *request, args, *spread, true)?,
-                _ => return Err(CompileError::NotYet("this block end")),
+                End::TailPrim { prim: Prim::Host { index, .. }, args, spread } => self.host_call(code, *index, args, *spread, true),
+                _ => return Err(CompileError::InvalidIrFound("unexpected block terminator")),
             },
         }
         Ok(())
@@ -481,7 +482,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Ok(())
             }
             Inst::Prim { prim: Prim::Request(request), args, spread, .. } => self.request_call(code, *request, args, *spread, false),
-            _ => Err(CompileError::NotYet("this call")),
+            Inst::Prim { prim: Prim::Host { index, .. }, args, spread, .. } => {
+                self.host_call(code, *index, args, *spread, false);
+                Ok(())
+            }
+            _ => Err(CompileError::InvalidIrFound("unexpected call stop instruction")),
         };
         self.current_guard = saved_guard;
         result
@@ -494,6 +499,149 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             locals.push(self.local(*arg));
         }
         self.convention.call_procedure(code, self.local(f), &locals);
+    }
+
+    /// Emits a host call (`Prim::Host`): uses the typed `ragwort.host/<name>` import when declared for exact arity
+    /// and `!spread`, otherwise passes arguments on the running segment through `ragwort.host_call`.
+    ///
+    /// For non-tail calls `call_stop` has already pushed the continuation record, so `HOST_VALUE`, `HOST_RAISE`,
+    /// `HOST_CALL`, `HOST_YIELD`, and `HOST_FAULT` all return or transfer control cleanly through the convention.
+    fn host_call(&self, code: &mut InstructionSink<'_>, index: u16, args: &[Val], spread: bool, tail: bool) {
+        let second = self.convention.scratch.value;
+        if !spread
+            && let Some(&(func_idx, arity)) = self.plan.typed_hosts.get(&index)
+            && args.len() == arity as usize
+        {
+            for &arg in args {
+                code.local_get(self.local(arg));
+            }
+            code.call(func_idx);
+            code.local_set(second).local_set(self.wide).local_set(self.status);
+            self.host_dispatch_reply(code, second, tail);
+            return;
+        }
+
+        // Untyped segment path (`ragwort.host_call(index, base_slot, count) -> status`).
+        let bytes = (args.len() * 8) as i32;
+        let scratch = self.convention.paths.scratch;
+        let window = self.convention.paths.window;
+        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
+        if !args.is_empty() {
+            code.local_get(scratch)
+                .i32_const(bytes)
+                .i32_add()
+                .global_get(window)
+                .i32_load(self.memarg32(u64::from(WINDOW_END)))
+                .i32_gt_u();
+            code.if_(BlockType::Empty);
+            code.i32_const(args.len() as i32)
+                .call(self.convention.paths.imports[Import::StackGrow as usize])
+                .local_set(self.status);
+            self.raise_on_negative(code, self.status);
+            code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
+            code.end();
+        }
+        // Record `base_slot = (sp - base) >> 3` in `index_local` (survives segment growth).
+        code.local_get(scratch)
+            .global_get(window)
+            .i32_load(self.memarg32(u64::from(WINDOW_BASE)))
+            .i32_sub()
+            .i32_const(3)
+            .i32_shr_u()
+            .local_set(self.index_local);
+        for (position, arg) in (0..).zip(args) {
+            code.local_get(scratch).local_get(self.local(*arg)).i64_store(self.memarg64(position * 8));
+        }
+        code.global_get(window)
+            .local_get(scratch)
+            .i32_const(bytes)
+            .i32_add()
+            .i32_store(self.memarg32(u64::from(WINDOW_SP)));
+        if spread {
+            code.i32_const(args.len() as i32).call(Extra::StackSpread.index()).local_set(self.status);
+            code.local_get(self.status).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+            // Restore `sp` to `base_slot` before raising `ImproperList` (`i32::MIN`) or a fatal error.
+            code.global_get(window)
+                .global_get(window)
+                .i32_load(self.memarg32(u64::from(WINDOW_BASE)))
+                .local_get(self.index_local)
+                .i32_const(3)
+                .i32_shl()
+                .i32_add()
+                .i32_store(self.memarg32(u64::from(WINDOW_SP)));
+            code.local_get(self.status).i32_const(i32::MIN).i32_eq().if_(BlockType::Empty);
+            if tail {
+                self.push_guard_records(code);
+            }
+            code.i32_const(-1);
+            self.convention.control_call(code, Control::RaiseFault);
+            code.else_();
+            if tail {
+                self.push_guard_records(code);
+            }
+            code.i32_const(0).local_get(self.status).i32_sub();
+            self.convention.control_call(code, Control::RaiseFault);
+            code.end();
+            code.end();
+        } else {
+            code.i32_const(args.len() as i32).local_set(self.status);
+        }
+        code.i32_const(i32::from(index))
+            .local_get(self.index_local)
+            .local_get(self.status)
+            .call(HOST_CALL_IMPORT)
+            .local_set(self.status);
+        // Reload `slot_addr = Window.base + base_slot * 8`, since `host_call` may have grown the segment.
+        code.global_get(window)
+            .i32_load(self.memarg32(u64::from(WINDOW_BASE)))
+            .local_get(self.index_local)
+            .i32_const(3)
+            .i32_shl()
+            .i32_add()
+            .local_set(scratch);
+        // Read reply slots before lowering `sp`.
+        code.local_get(self.status).i32_const(0).i32_ge_s().if_(BlockType::Empty);
+        code.local_get(scratch).i64_load(self.memarg64(0)).local_set(self.wide);
+        code.local_get(self.status).i32_const(HOST_CALL).i32_eq().if_(BlockType::Empty);
+        code.local_get(scratch).i64_load(self.memarg64(8)).local_set(second);
+        code.end();
+        code.end();
+        // Restore `sp = slot_addr` (drops reply slots or untouched argument slots on fault).
+        code.global_get(window).local_get(scratch).i32_store(self.memarg32(u64::from(WINDOW_SP)));
+        self.host_dispatch_reply(code, second, tail);
+    }
+
+    /// Dispatches the result of a host call: `self.status` is `HOST_*`, `self.wide` is the first reply word, and
+    /// `second` is the second reply word (for `HOST_CALL`).
+    fn host_dispatch_reply(&self, code: &mut InstructionSink<'_>, second: u32, tail: bool) {
+        code.local_get(self.status).i32_const(HOST_VALUE).i32_eq().if_(BlockType::Empty);
+        self.convention.return_value(code, self.wide);
+        code.end();
+        code.local_get(self.status).i32_const(HOST_RAISE).i32_eq().if_(BlockType::Empty);
+        if tail {
+            self.push_guard_records(code);
+        }
+        code.local_get(self.wide);
+        self.convention.control_call(code, Control::Raise);
+        code.end();
+        code.local_get(self.status).i32_const(HOST_CALL).i32_eq().if_(BlockType::Empty);
+        code.local_get(self.wide).local_get(second);
+        self.convention.control_call(code, Control::Apply);
+        code.end();
+        code.local_get(self.status).i32_const(HOST_YIELD).i32_eq().if_(BlockType::Empty);
+        code.local_get(self.wide);
+        self.convention.control_call(code, Control::CoroutineHostYield);
+        code.end();
+        // `HOST_FAULT`: `HostDispatch` wrote `-(fault.kind() + 2)` to `last_error`.
+        self.convention.paths.last_error(code);
+        code.local_tee(self.status).i32_eqz().if_(BlockType::Empty);
+        code.i32_const(-(Fault::Malformed.kind() as i32 + 2)).local_set(self.status);
+        code.end();
+        if tail {
+            self.push_guard_records(code);
+        }
+        code.local_get(self.status);
+        self.convention.control_call(code, Control::RaiseFault);
     }
 
     /// Emits a `Request` (either in tail position or after `call_stop` pushed the continuation record).
@@ -542,7 +690,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_fault(code, Fault::Arity);
                     return Ok(());
                 }
-                let resume = self.plan.receive_resume.ok_or(CompileError::NotYet("receive"))?;
+                let resume = self.plan.receive_resume.ok_or(CompileError::InvalidIrFound("missing receive continuation shim"))?;
                 self.convention.push_record(code, Record::call(resume), &[self.local(args[0])]);
                 self.tail_call(code, args[1], &args[2..]);
             }
@@ -552,7 +700,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     return Ok(());
                 };
                 if tail {
-                    let resume = self.plan.collect_tail_resume.ok_or(CompileError::NotYet("collect"))?;
+                    let resume = self.plan.collect_tail_resume.ok_or(CompileError::InvalidIrFound("missing tail collect continuation shim"))?;
                     self.convention.push_record(code, Record::call(resume), &[]);
                 }
                 self.tail_call(code, producer, prod_args);
@@ -819,6 +967,47 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_fault(code, Fault::ValueCount);
                 }
             }
+            Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::Values), args, spread: true } => {
+                let into = self.local(*dst);
+                let Some((&tail_list, leading)) = args.split_last() else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                let tail = self.local(tail_list);
+                self.convention.paths.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[tail]);
+                code.local_set(self.wide);
+                self.raise_on_error(code, self.wide);
+                code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                self.raise_fault(code, Fault::ImproperList);
+                code.end();
+                if !self.used[dst.0 as usize] {
+                    code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
+                } else {
+                    match leading {
+                        [] => {
+                            self.convention.paths.is_pair(code, tail);
+                            code.if_(BlockType::Result(ValType::I32));
+                            self.convention.paths.cdr(code, tail);
+                            code.i64_const(Value::NULL.to_bits() as i64).i64_eq();
+                            code.else_().i32_const(0).end();
+                            code.if_(BlockType::Empty);
+                            self.convention.paths.car(code, tail);
+                            code.local_set(into);
+                            code.else_();
+                            self.raise_fault(code, Fault::ValueCount);
+                            code.end();
+                        }
+                        [only] => {
+                            code.local_get(tail).i64_const(Value::NULL.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                            code.local_get(self.local(*only)).local_set(into);
+                            code.else_();
+                            self.raise_fault(code, Fault::ValueCount);
+                            code.end();
+                        }
+                        _ => self.raise_fault(code, Fault::ValueCount),
+                    }
+                }
+            }
             Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::ModuleRef), args, spread: false } => {
                 self.module_ref(code, self.local(*dst), args)?;
             }
@@ -873,7 +1062,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     }
                 }
             }
-            _ => return Err(CompileError::NotYet("this instruction")),
+            _ => return Err(CompileError::InvalidIrFound("unexpected instruction")),
         }
         Ok(())
     }
@@ -940,14 +1129,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.end();
                 self.convention.paths.object_field(code, co, WASM_COROUTINE, WASM_COROUTINE_STATE);
                 code.i32_wrap_i64().local_set(self.status);
-                // Map Wasm states (0=NEW, 1=RUNNING, 2=SUSPENDED, 3=DEAD, 4=FAILED, 5=CLOSING) to Scheme fixnum indices
-                // (0=pending, 1=running, 2=dead, 3=error, 4=closing/running), shifted left 1 for fixnum tagging.
+                // Map Wasm states (0=NEW, 1=RUNNING, 2=SUSPENDED, 3=DEAD, 4=FAILED, 5=CLOSING, 6=WAITING) to Scheme
+                // fixnum indices (0=pending, 1=running, 2=dead, 3=error, 4=closing/running, 5=waiting), shifted left 1.
                 code.i64_const(1 << 1).i64_const(0).local_get(self.status).i32_const(1).i32_eq().select();
                 code.i64_const(2 << 1).local_set(self.wide);
                 code.local_set(into);
                 code.local_get(self.wide).local_get(into).local_get(self.status).i32_const(3).i32_eq().select().local_set(into);
                 code.i64_const(3 << 1).local_get(into).local_get(self.status).i32_const(4).i32_eq().select().local_set(into);
                 code.i64_const(4 << 1).local_get(into).local_get(self.status).i32_const(5).i32_eq().select().local_set(into);
+                code.i64_const(5 << 1).local_get(into).local_get(self.status).i32_const(6).i32_eq().select().local_set(into);
             }
             MachineOp::ErrorObjectIrritants => {
                 code.local_get(self.local(args[0])).call(Extra::ErrorIrritants.index()).local_set(into);
@@ -1043,10 +1233,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// loader puts the library's own vector in its place, so the read sees later stores. The runtime's `gc_intrinsic` has
     /// no module objects, so any other module is refused.
     fn module_ref(&mut self, code: &mut InstructionSink<'_>, into: u32, args: &[Val]) -> Result<(), CompileError> {
-        let [module, slot] = args else { return Err(CompileError::NotYet("a module-ref of a module that is no constant")) };
+        let [module, slot] = args else { return Err(CompileError::InvalidIrFound("a module-ref of a module that is no constant")) };
         let constant = self.constant_of.get(&module.0).copied();
         if constant.and_then(|value| value.downcast::<ragwort_common_core::objects::Module>(self.mc)).is_none() {
-            return Err(CompileError::NotYet("a module-ref of a module that is no constant"));
+            return Err(CompileError::InvalidIrFound("a module-ref of a module that is no constant"));
         }
         let vector = self.local(*module);
         let slot = self.local(*slot);

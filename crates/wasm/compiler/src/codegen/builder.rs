@@ -4,22 +4,23 @@
 //! table slots the forms before it took, so the module needs no linking step and no Wasm is ever read back. Each form keeps
 //! its own functions, globals, program vector and `init` export.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ragwort_common_compiler::l5::{self, End, Inst};
 use ragwort_common_compiler::{CompileError, Pipeline, Prim};
-use ragwort_common_core::Request;
+use ragwort_common_core::host::HostDef;
+use ragwort_common_core::{ExpectedArity, Request};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RECORD_HEADER_SLOTS};
 use wasm_encoder::{
-    CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
+    CodeSection, ConstExpr, ElementSection, Elements, EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
     ImportSection, Module, TypeSection, ValType,
 };
 
 use super::flow::{Flow, Resume, UNREACHED};
 use super::{
-    Constant, Constants, FIRST_OWN, INIT_TYPE, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, catch_function, check,
-    collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
+    Constant, Constants, FIRST_OWN, INIT_TYPE, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, TYPED_HOST_MODULE,
+    catch_function, check, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
 use crate::Convention;
 
@@ -73,6 +74,12 @@ pub struct Builder {
     table: Vec<u32>,
     taken: Taken,
     forms: Vec<LinkedForm>,
+    /// Typed `ragwort.host/<name>` imports declared before the first own function: `host_index -> (func_idx, arity)`.
+    typed_hosts: HashMap<u16, (u32, u32)>,
+    /// Number of typed host imports declared after `Prefix`.
+    typed_imports: u32,
+    /// Number of typed host function types declared after `INIT_TYPE`.
+    typed_types: u32,
 }
 
 impl Default for Builder {
@@ -96,6 +103,9 @@ impl Builder {
             table: Vec::new(),
             taken: Taken::default(),
             forms: Vec::new(),
+            typed_hosts: HashMap::new(),
+            typed_imports: 0,
+            typed_types: 0,
         }
     }
 
@@ -112,16 +122,56 @@ impl Builder {
     /// Adds `program` as the next form, whose `init` is exported as `init`. Returns the form and the value of each of its
     /// constants, in the order of [`LinkedForm::constants`]. A compile that fails leaves the builder as it was.
     pub fn add<'gc>(&mut self, mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>, init: &str) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
+        self.add_with_hosts(mc, program, init, &[], false)
+    }
+
+    /// Like [`Builder::add`], also declaring typed `ragwort.host/<name>` imports from `hosts` before the first form.
+    /// When `only_used` is true (a single-form module), only typed host calls actually invoked by `program` are imported.
+    pub(super) fn add_with_hosts<'gc>(
+        &mut self,
+        mc: &Mutation<'gc>,
+        program: &l5::Program<'_, 'gc>,
+        init: &str,
+        hosts: &'static [&'static [HostDef]],
+        only_used: bool,
+    ) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
         let mut flows = Vec::with_capacity(program.functions.len());
         for function in program.functions.iter() {
             check(function)?;
             flows.push(Flow::of(mc, function)?);
         }
 
+        // Before the first own function is emitted, declare typed `ragwort.host/<name>` imports for fixed-arity host calls.
+        let mut new_typed_hosts: Vec<(u16, &'static str, u32)> = Vec::new();
+        let mut typed_map = self.typed_hosts.clone();
+        let mut extra_imports = self.typed_imports;
+        let mut extra_types = self.typed_types;
+        if self.forms.is_empty() && self.typed_imports == 0 && !hosts.is_empty() {
+            let used: Option<HashSet<u16>> = only_used.then(|| used_typed_hosts(program));
+            let mut seen_names: HashSet<&'static str> = HashSet::new();
+            let mut host_index: u16 = 0;
+            for library in hosts {
+                for def in *library {
+                    if let ExpectedArity::Exactly(arity) = def.arity
+                        && arity <= MAX_FLAT_HOST
+                        && seen_names.insert(def.name)
+                        && used.as_ref().is_none_or(|set| set.contains(&host_index))
+                    {
+                        let func_idx = FIRST_OWN + extra_imports;
+                        typed_map.insert(host_index, (func_idx, arity));
+                        new_typed_hosts.push((host_index, def.name, arity));
+                        extra_imports += 1;
+                        extra_types += 1;
+                    }
+                    host_index = host_index.saturating_add(1);
+                }
+            }
+        }
+
         let convention = self.convention;
         let taken = self.taken;
-        let first_own = FIRST_OWN + taken.functions;
-        let first_type = INIT_TYPE + 1 + taken.types;
+        let first_own = FIRST_OWN + extra_imports + taken.functions;
+        let first_type = INIT_TYPE + 1 + extra_types + taken.types;
         let roots = Convention::DECLARED_GLOBALS + taken.globals;
         let count = program.functions.len() as u32;
         let mut plan = Plan {
@@ -133,6 +183,7 @@ impl Builder {
             collect_tail_resume: None,
             arities: Vec::new(),
             clauses: Vec::new(),
+            typed_hosts: typed_map.clone(),
             region_types: HashMap::new(),
             roots,
             program: roots + 1,
@@ -347,6 +398,17 @@ impl Builder {
             table.push(func);
         }
 
+        if !new_typed_hosts.is_empty() {
+            for (offset, &(_, name, arity)) in (0u32..).zip(&new_typed_hosts) {
+                let ty_idx = INIT_TYPE + 1 + offset;
+                self.types.ty().function(vec![ValType::I64; arity as usize], [ValType::I32, ValType::I64, ValType::I64]);
+                self.imports.import(TYPED_HOST_MODULE, name, EntityType::Function(ty_idx));
+            }
+            self.typed_hosts = typed_map;
+            self.typed_imports = extra_imports;
+            self.typed_types = extra_types;
+        }
+
         for params in &region_params {
             self.types.ty().function(vec![ValType::I64; *params], [ValType::I64]);
         }
@@ -363,7 +425,7 @@ impl Builder {
         let form = LinkedForm { constants: constants.list, root: taken.table + count - 1, slots, cells, table_size, init: init.to_string() };
         self.forms.push(form.clone());
         self.taken = Taken {
-            functions: next_function - FIRST_OWN,
+            functions: next_function - (FIRST_OWN + self.typed_imports),
             types: taken.types + region_params.len() as u32,
             globals: taken.globals + OWN_GLOBALS,
             table: next_slot,
@@ -404,4 +466,28 @@ fn winders_slot(saved_live: &[l5::Val], winders: Option<l5::Val>) -> u32 {
         Some(value) => saved_live.iter().position(|&saved| saved == value).map_or(0, |pos| RECORD_HEADER_SLOTS + pos as u32),
         None => 0,
     }
+}
+
+/// Collects the indices of fixed-arity (`<= MAX_FLAT_HOST`) non-spread host calls invoked in `program`.
+fn used_typed_hosts(program: &l5::Program<'_, '_>) -> HashSet<u16> {
+    let mut used = HashSet::new();
+    for function in program.functions.iter() {
+        for block in function.blocks.iter() {
+            for inst in block.insts.iter() {
+                if let Inst::Prim { prim: Prim::Host { index, arity: ExpectedArity::Exactly(n), .. }, args, spread: false, .. } = inst
+                    && *n <= MAX_FLAT_HOST
+                    && args.len() == *n as usize
+                {
+                    used.insert(*index);
+                }
+            }
+            if let End::TailPrim { prim: Prim::Host { index, arity: ExpectedArity::Exactly(n), .. }, args, spread: false } = &block.end
+                && *n <= MAX_FLAT_HOST
+                && args.len() == *n as usize
+            {
+                used.insert(*index);
+            }
+        }
+    }
+    used
 }

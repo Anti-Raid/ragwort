@@ -113,6 +113,8 @@ pub mod objects {
         /// The escape record of its innermost one-shot continuation whose records are in place, `0` for none, while it is
         /// away.
         one_shot: u32,
+        /// While waiting for a host call in a nested coroutine, the direct child coroutine in the waiting chain, or `#f`.
+        waiting: Value,
     }
     }
 }
@@ -292,14 +294,22 @@ pub const RECORD_KIND_SHIFT: u32 = 32;
 pub enum RecordKind {
     /// Written by a continuation call: the rest of the caller.
     Call = 0,
-    /// Written by an entry stub: a return into it ends the run and returns to the host.
+    /// Written by an entry stub (`enter_n` / `enter_close`): a return into it ends the run and returns to the host.
     Entry = 1,
     /// The bottom record of a coroutine's segment: a return into it finishes the coroutine.
     Start = 2,
+    /// Written by `enter_resume` / `enter_raise_in`: a host-entered coroutine run, so `co/yield` and
+    /// `Reply::HostYield` deliver `Ran::Yielded` to the host.
+    HostEntry = 3,
 }
 
 impl RecordKind {
-    pub const ALL: [RecordKind; 3] = [RecordKind::Call, RecordKind::Entry, RecordKind::Start];
+    pub const ALL: [RecordKind; 4] = [RecordKind::Call, RecordKind::Entry, RecordKind::Start, RecordKind::HostEntry];
+
+    /// Returns whether this record is a host entry delimiter (`Entry` or `HostEntry`).
+    pub const fn is_entry(self) -> bool {
+        matches!(self, RecordKind::Entry | RecordKind::HostEntry)
+    }
 
     /// Returns the kind numbered `number`, if any.
     pub fn from_number(number: u64) -> Option<RecordKind> {
@@ -375,11 +385,25 @@ pub enum Support {
     Wind = 5,
     /// Resume of an apply record: pops it and calls its procedure with its arguments.
     Apply = 6,
+    /// Resume of an entry record that a `co/yield` reached: pops it and returns `ERROR_SENTINEL` with [`STATUS_YIELDED`].
+    YieldToHost = 7,
+    /// Resume of an entry record that a host-call yield reached: pops it and returns `ERROR_SENTINEL` with
+    /// [`STATUS_HOST_YIELDED`].
+    HostYieldToHost = 8,
 }
 
 impl Support {
-    pub const ALL: [Support; 7] =
-        [Support::ReturnToHost, Support::RaiseToHost, Support::Start, Support::Finish, Support::EscapeExit, Support::Wind, Support::Apply];
+    pub const ALL: [Support; 9] = [
+        Support::ReturnToHost,
+        Support::RaiseToHost,
+        Support::Start,
+        Support::Finish,
+        Support::EscapeExit,
+        Support::Wind,
+        Support::Apply,
+        Support::YieldToHost,
+        Support::HostYieldToHost,
+    ];
 }
 
 /// What a continuation is. See [`objects::WasmContinuation`].
@@ -412,6 +436,12 @@ pub const STATUS_PAUSED: i32 = 10;
 /// The status that a run returns with `ERROR_SENTINEL` when a raise found no guard: the run's records are gone, and the
 /// raised value is at [`WINDOW_VALUE`].
 pub const STATUS_RAISED: i32 = 11;
+/// The status that a run returns with `ERROR_SENTINEL` when a host-resumed coroutine yielded via `co/yield`: the entry
+/// record is gone, and the list of yielded values is at [`WINDOW_VALUE`].
+pub const STATUS_YIELDED: i32 = 12;
+/// The status that a run returns with `ERROR_SENTINEL` when a coroutine paused in a host call returning `Reply::HostYield`:
+/// the entry record is gone, the coroutine is in `CORO_WAITING`, and the list of yielded values is at [`WINDOW_VALUE`].
+pub const STATUS_HOST_YIELDED: i32 = 13;
 
 /// Byte offsets in the root window, the two `u32`s at `gc_root_window()`. See `ABI.md`, section 4.11. The runtime asserts
 /// them against its `RootWindow` when it is built for wasm32.
@@ -484,6 +514,8 @@ pub const HOST_RAISE: i32 = 1;
 /// The status of a host call that tail-calls a procedure. The procedure is in slot `base`, and the list of its arguments in
 /// slot `base + 1`.
 pub const HOST_CALL: i32 = 2;
+/// The status of a host call that yields to the host (`Reply::HostYield`). The list of yielded values is in slot `base`.
+pub const HOST_YIELD: i32 = 3;
 /// The status of a host call that failed. The host keeps the fault.
 pub const HOST_FAULT: i32 = -1;
 
@@ -708,9 +740,12 @@ pub fn facts() -> Vec<Fact> {
     facts.add("status.out_of_work", ERR_OUT_OF_WORK);
     facts.add("status.paused", STATUS_PAUSED);
     facts.add("status.raised", STATUS_RAISED);
+    facts.add("status.yielded", STATUS_YIELDED);
+    facts.add("status.host_yielded", STATUS_HOST_YIELDED);
     facts.add("host_status.value", HOST_VALUE);
     facts.add("host_status.raise", HOST_RAISE);
     facts.add("host_status.call", HOST_CALL);
+    facts.add("host_status.yield", HOST_YIELD);
     facts.add("host_status.fault", HOST_FAULT);
     // Code names intrinsics by number.
     facts.add("intrinsics", ragwort_common_intrinsics::index().hash());

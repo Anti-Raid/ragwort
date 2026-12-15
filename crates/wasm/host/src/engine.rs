@@ -156,6 +156,8 @@ exports! {
     Flonum = "gc_flonum" (F64) -> I64;
     AsFlonum = "gc_as_flonum" (I64) -> F64;
     NumFromI64 = "gc_num_from_i64" (I64) -> I64;
+    MakeRatio = "gc_make_ratio" (I64, I64) -> I64;
+    MakeComplex = "gc_make_complex" (I64, I64) -> I64;
     MakeExternal = "gc_make_external" (I32, I64) -> I64;
     ExternalKind = "gc_external_kind" (I64) -> I32;
     ExternalHandle = "gc_external_handle" (I64) -> I64;
@@ -166,6 +168,7 @@ exports! {
     StringHostText = "gc_string_host_text" (I64) -> I64;
     HostTextAddr = "gc_host_text_addr" () -> I32;
     MakeCoroutine = "gc_make_coroutine" (I64, I32) -> I64;
+    CoroutineCurrent = "gc_coroutine_current" () -> I64;
     MakeTable = "gc_make_table" () -> I64;
     TableLen = "gc_table_len" (I64) -> I32;
     TableGet = "gc_table_get" (I64, I64) -> I64;
@@ -175,12 +178,16 @@ exports! {
     TableHas = "gc_table_has" (I64, I64) -> I32;
     TableSet = "gc_table_set" (I64, I64, I64) -> I32;
     TableDelete = "gc_table_delete" (I64, I64) -> I32;
+    TableFreeze = "gc_table_freeze" (I64) -> I32;
     TableKeys = "gc_table_keys" (I64) -> I64;
     MakeShape = "gc_make_shape" (I64) -> I64;
     IsShape = "gc_is_shape" (I64) -> I32;
     MakeShapedTable = "gc_make_shaped_table" (I64, I64) -> I64;
     InternFromScratch = "gc_intern_from_scratch" (I32) -> I64;
     KeywordFromScratch = "gc_keyword_from_scratch" (I32) -> I64;
+    UninternedFromScratch = "gc_uninterned_from_scratch" (I32) -> I64;
+    BytevectorFromScratch = "gc_bytevector_from_scratch" (I32, I32) -> I64;
+    BigFromScratch = "gc_big_from_scratch" (I32, I32) -> I64;
     SymbolToScratch = "gc_symbol_to_scratch" (I64) -> I32;
     StringLen = "gc_string_len" (I64) -> I32;
     StringByteLen = "gc_string_byte_len" (I64) -> I32;
@@ -188,6 +195,12 @@ exports! {
     MakeClosure = "gc_make_closure" (I32, I32, I32) -> I64;
     MakeClauses = "gc_make_clauses" (I32) -> I64;
     ClausesSet = "gc_clauses_set" (I64, I32, I32, I32) -> I32;
+    MakeStructType = "gc_make_struct_type" (I64, I64, I64, I64, I64, I64) -> I64;
+    MakeEnum = "gc_make_enum" (I64, I64, I32) -> I64;
+    EnumVariant = "gc_enum_variant" (I64, I32) -> I64;
+    StructSetMeta = "gc_struct_set_meta" (I64, I64) -> I32;
+    MakeStruct = "gc_make_struct" (I64) -> I64;
+    StructInitField = "gc_struct_init_field" (I64, I32, I64) -> I32;
     SetPause = "gc_set_pause" (I64) -> I32;
     UnwindRun = "gc_unwind_run" () -> I32;
     ErrorKind = "gc_error_kind" (I64) -> I32;

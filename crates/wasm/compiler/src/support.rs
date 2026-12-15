@@ -11,7 +11,8 @@ use ragwort_common_core::Fault;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{
     APPLY_ARGUMENTS, APPLY_PROCEDURE, ENTRY_WINDERS, ERROR_SENTINEL, ESCAPE_CONTINUATION, RECORD_LINK, RECORD_RESUME_SHIFT, RecordKind,
-    START_BODY, STATUS_RAISED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE, WINDOW_VALUES, WINDOW_WINDERS,
+    START_BODY, STATUS_HOST_YIELDED, STATUS_RAISED, STATUS_YIELDED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE,
+    WINDOW_VALUES, WINDOW_WINDERS,
 };
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
@@ -88,6 +89,13 @@ impl SupportModule {
             params.extend(vec![ValType::I64; count + 1]);
             types.ty().function(params, [ValType::I64]);
         }
+        // enter_resume(co, val, values_list), enter_raise_in(co, err), enter_close(co).
+        let ty_enter_resume = first_type + 2 + CALLS as u32;
+        types.ty().function([ValType::I64, ValType::I64, ValType::I64], [ValType::I64]);
+        let ty_enter_raise_in = ty_enter_resume + 1;
+        types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
+        let ty_enter_close = ty_enter_raise_in + 1;
+        types.ty().function([ValType::I64], [ValType::I64]);
 
         let mut declared = FunctionSection::new();
         let mut code = CodeSection::new();
@@ -127,6 +135,28 @@ impl SupportModule {
             code.function(&enter);
             exports.export(&enter_name(count), ExportKind::Func, after + 2 + count as u32);
         }
+
+        let next = after + 2 + CALLS as u32;
+        declared.function(ty_enter_resume);
+        let mut enter_resume = Function::new(Scratch::LOCALS);
+        support.enter_resume(&mut enter_resume.instructions());
+        enter_resume.instructions().end();
+        code.function(&enter_resume);
+        exports.export("enter_resume", ExportKind::Func, next);
+
+        declared.function(ty_enter_raise_in);
+        let mut enter_raise_in = Function::new(Scratch::LOCALS);
+        support.enter_raise_in(&mut enter_raise_in.instructions());
+        enter_raise_in.instructions().end();
+        code.function(&enter_raise_in);
+        exports.export("enter_raise_in", ExportKind::Func, next + 1);
+
+        declared.function(ty_enter_close);
+        let mut enter_close = Function::new(Scratch::LOCALS);
+        support.enter_close(&mut enter_close.instructions());
+        enter_close.instructions().end();
+        code.function(&enter_close);
+        exports.export("enter_close", ExportKind::Func, next + 2);
 
         let mut elements = ElementSection::new();
         elements.active(Some(convention.table), &ConstExpr::global_get(convention.table_base), Elements::Functions(Cow::Owned(table)));
@@ -220,6 +250,24 @@ impl SupportModule {
                 convention.control_call(code, Control::Jump);
             }
             Support::Apply => self.apply(code, own),
+            Support::YieldToHost => {
+                self.restore_winders(code, own.record);
+                convention.lower_sp(code, own.record);
+                self.window(code);
+                code.local_get(own.value).i64_store(self.memarg(WINDOW_VALUE));
+                code.global_get(convention.paths.last_error).i32_const(STATUS_YIELDED);
+                code.i32_store(MemArg { align: 2, ..self.memarg(0) });
+                code.i64_const(SENTINEL);
+            }
+            Support::HostYieldToHost => {
+                self.restore_winders(code, own.record);
+                convention.lower_sp(code, own.record);
+                self.window(code);
+                code.local_get(own.value).i64_store(self.memarg(WINDOW_VALUE));
+                code.global_get(convention.paths.last_error).i32_const(STATUS_HOST_YIELDED);
+                code.i32_store(MemArg { align: 2, ..self.memarg(0) });
+                code.i64_const(SENTINEL);
+            }
         }
     }
 
@@ -343,5 +391,47 @@ impl SupportModule {
             code.local_get(argument);
         }
         code.local_get(0).return_call_indirect(convention.table, convention.types.calls[count]);
+    }
+
+    /// Pushes an entry record saving the current winders and clears marks and winders for a host-entered run.
+    fn push_entry(&self, code: &mut InstructionSink<'_>, convention: Convention, kind: RecordKind) {
+        let winders = convention.scratch.value;
+        self.window(code);
+        code.i64_load(self.memarg(WINDOW_WINDERS)).local_set(winders);
+        let record = Record { resume: Support::ReturnToHost as u32, kind, marked: true };
+        convention.push_record(code, record, &[winders]);
+        let empty = Value::NULL.to_bits() as i64;
+        self.window(code);
+        code.i64_const(empty).i64_store(self.memarg(WINDOW_MARKS));
+        self.window(code);
+        code.i64_const(empty).i64_store(self.memarg(WINDOW_WINDERS));
+    }
+
+    /// Enters coroutine `co` from the host: `enter_resume(co, val, values_list) -> i64`.
+    fn enter_resume(&self, code: &mut InstructionSink<'_>) {
+        let convention = self.convention.with_scratch(3);
+        self.push_entry(code, convention, RecordKind::HostEntry);
+        code.local_get(1).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+        self.window(code);
+        code.local_get(2).i64_store(self.memarg(WINDOW_VALUES));
+        code.end();
+        code.local_get(0).local_get(1);
+        convention.control_call(code, Control::CoroutineHostResume);
+    }
+
+    /// Enters coroutine `co` from the host by raising `err`: `enter_raise_in(co, err) -> i64`.
+    fn enter_raise_in(&self, code: &mut InstructionSink<'_>) {
+        let convention = self.convention.with_scratch(2);
+        self.push_entry(code, convention, RecordKind::HostEntry);
+        code.local_get(0).local_get(1);
+        convention.control_call(code, Control::CoroutineHostResumeError);
+    }
+
+    /// Closes coroutine `co` from the host: `enter_close(co) -> i64`.
+    fn enter_close(&self, code: &mut InstructionSink<'_>) {
+        let convention = self.convention.with_scratch(1);
+        self.push_entry(code, convention, RecordKind::Entry);
+        code.local_get(0).i64_const(Value::FALSE.to_bits() as i64);
+        convention.control_call(code, Control::CoroutineClose);
     }
 }

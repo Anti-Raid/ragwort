@@ -66,13 +66,16 @@ pub enum Control {
     CoroutineResume,
     CoroutineResumeError,
     CoroutineClose,
+    CoroutineHostResume,
+    CoroutineHostResumeError,
+    CoroutineHostYield,
     CoroutineSuspend,
     CoroutineFinish,
     WorkAddr,
 }
 
 impl Control {
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 26;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -95,6 +98,9 @@ impl Control {
         Control::CoroutineResume,
         Control::CoroutineResumeError,
         Control::CoroutineClose,
+        Control::CoroutineHostResume,
+        Control::CoroutineHostResumeError,
+        Control::CoroutineHostYield,
         Control::CoroutineSuspend,
         Control::CoroutineFinish,
         Control::WorkAddr,
@@ -123,6 +129,9 @@ impl Control {
             Control::CoroutineResume => "gc_coroutine_resume",
             Control::CoroutineResumeError => "gc_coroutine_resume_error",
             Control::CoroutineClose => "gc_coroutine_close",
+            Control::CoroutineHostResume => "gc_coroutine_host_resume",
+            Control::CoroutineHostResumeError => "gc_coroutine_host_resume_error",
+            Control::CoroutineHostYield => "gc_coroutine_host_yield",
             Control::CoroutineSuspend => "gc_coroutine_suspend",
             Control::CoroutineFinish => "gc_coroutine_finish",
             Control::WorkAddr => "gc_work_addr",
@@ -142,11 +151,14 @@ impl Control {
             | Control::Cons
             | Control::CoroutineResume
             | Control::CoroutineResumeError
-            | Control::CoroutineClose => &[ValType::I64, ValType::I64],
+            | Control::CoroutineClose
+            | Control::CoroutineHostResume
+            | Control::CoroutineHostResumeError => &[ValType::I64, ValType::I64],
             Control::Raise
             | Control::Jump
             | Control::ValuesList
             | Control::KeywordApplySpread
+            | Control::CoroutineHostYield
             | Control::CoroutineSuspend
             | Control::CoroutineFinish => &[ValType::I64],
             Control::CallTarget | Control::EscapeDone => &[ValType::I64, ValType::I32],

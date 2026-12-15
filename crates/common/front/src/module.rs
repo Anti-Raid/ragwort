@@ -54,8 +54,12 @@ pub struct Interface {
     /// Macro-introduced unnamed top-level bindings referenced by exported syntax, keyed by slot as `(display_name, export)`. Also
     /// the variables that are not exported and that kept templates call. See [`Interface::at_slot`].
     hidden: HashMap<u32, (Box<str>, Export)>,
-    /// The export names of the exported variables that kept templates call, by slot.
+    /// The export names of the exported variables that kept templates call, by slot (or all exported inlineable
+    /// variables when `by_slot` is set, so `cp0` can resolve `module-ref` calls back to their templates).
     named: HashMap<u32, Box<str>>,
+    /// Whether importing variables from this module reads them dynamically via `module-ref` (for backends whose
+    /// runtime values live outside the compiling arena) while still exposing immutable exports' templates.
+    by_slot: bool,
 }
 
 /// Re-export forwarded from another module stored in `holder` under its original export `name`.
@@ -92,6 +96,11 @@ impl Interface {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Export)> {
         self.exports.iter().map(|(name, export)| (&**name, export))
     }
+
+    /// Returns whether importing variables from this module reads them dynamically via `module-ref`.
+    pub fn by_slot(&self) -> bool {
+        self.by_slot
+    }
 }
 
 /// Writes `exports` sorted by name.
@@ -125,7 +134,7 @@ fn read_export(input: &mut Reader<'_>) -> Result<Export, Malformed> {
 
 /// Serializes module exports sorted lexicographically by export name.
 impl Wire for Interface {
-    const SHAPE: u64 = shape_of("Interface with locals, forwards, hidden and named");
+    const SHAPE: u64 = shape_of("Interface with locals, forwards, hidden, named and by_slot");
 
     fn write(&self, out: &mut Writer) {
         write_exports(&self.exports, out);
@@ -152,6 +161,7 @@ impl Wire for Interface {
             out.u32(slot);
             name.write(out);
         }
+        self.by_slot.write(out);
     }
 
     fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -172,7 +182,8 @@ impl Wire for Interface {
             let slot = input.u32()?;
             named.insert(slot, Box::<str>::read(input)?);
         }
-        Ok(Self { exports, locals, forwards, hidden, named })
+        let by_slot = bool::read(input)?;
+        Ok(Self { exports, locals, forwards, hidden, named, by_slot })
     }
 }
 
@@ -382,13 +393,14 @@ impl<'gc> Import<'gc> {
         self.module == other.module && self.export.slot == other.export.slot && self.export.structure == other.export.structure
     }
 
-    /// Emits a reference to the imported binding: either an inlined constant quote for immutable slots, or a dynamic `module-ref` intrinsic for mutable slots.
+    /// Emits a reference to the imported binding: either an inlined constant quote for immutable arena-resident slots,
+    /// or a dynamic `module-ref` intrinsic for mutable slots and `by_slot` modules.
     pub fn reference(self, mc: &Mutation<'gc>) -> Result<Core<'gc>, Unusable> {
         if self.export.structure.as_deref().is_some_and(|def| def.match_only) {
             return Err(Unusable::MatchOnly);
         }
         let slot = self.export.slot;
-        if self.export.mutable {
+        if self.export.mutable || interface(mc, self.module).is_some_and(Interface::by_slot) {
             let index = Value::fixnum(i64::from(slot)).expect("slots are fixnums");
             let read = vec![Core::Quote(Value::object(mc, self.module)), Core::Quote(index)];
             return Ok(Core::Intrinsic(Prim::Intrinsic(Intrinsic::ModuleRef), read, None));
@@ -415,14 +427,18 @@ impl<'gc> Import<'gc> {
         }
     }
 
-    /// Returns the template for a call with `args` arguments, and the procedure that it was made from, whose code holds the template's
-    /// constants. Returns `None` if the template does not take `args`, or if the procedure's variable or a variable that the template
-    /// reads is undefined (a REPL module may have stopped partway through).
-    pub fn template(self, mc: &Mutation<'gc>, args: usize) -> Option<(&'gc Inline, Value<'gc>)> {
+    /// Returns the template for a call with `args` arguments, and the procedure that it was made from (when the
+    /// defining module's values live in this arena), whose code holds the template's constants. Returns `None` if
+    /// the template does not take `args`, or if the template's constants or variables are unavailable (for instance,
+    /// a REPL module that stopped partway through, or a `by_slot` template that needs pooled constants).
+    pub fn template(self, mc: &Mutation<'gc>, args: usize) -> Option<(&'gc Inline, Option<Value<'gc>>)> {
         let inline = self.export.inline.as_ref().filter(|inline| inline.takes(args))?;
+        if interface(mc, self.module).is_some_and(Interface::by_slot) {
+            return inline.pool.is_empty().then_some((inline, None));
+        }
         let procedure = self.variable(mc, self.export.slot)?;
         if inline.slots().all(|slot| self.variable(mc, slot).is_some()) {
-            Some((inline, procedure))
+            Some((inline, Some(procedure)))
         } else {
             None
         }
@@ -1879,6 +1895,9 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             }
             Binding::Import(import) => {
                 let inline = import.export.inline.as_ref().filter(|inline| !import.export.mutable && inline.slots().next().is_none())?.clone();
+                if interface(mc, import.module).is_some_and(Interface::by_slot) {
+                    return inline.pool.is_empty().then_some((inline, None));
+                }
                 Some((inline, Some(import.variable(mc, import.export.slot)?)))
             }
         }
@@ -1952,6 +1971,11 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             todo.extend(def.fields.iter().filter_map(|field| field.holder));
         }
         let mut named = HashMap::default();
+        if self.backend.imports_by_slot() {
+            for (&slot, &name) in &exported {
+                named.insert(slot, name.clone());
+            }
+        }
         let mut seen = HashSet::default();
         while let Some(slot) = todo.pop() {
             if !seen.insert(slot) {
@@ -2084,7 +2108,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             hidden.insert(slot, (self.text(mc, slot).into(), export));
         }
         let named = self.keep_templates(mc, &exports, &mut hidden);
-        Modules(mc).set_interface(module, Interface { exports, locals, forwards, hidden, named })?;
+        Modules(mc).set_interface(module, Interface { exports, locals, forwards, hidden, named, by_slot: self.backend.imports_by_slot() })?;
         Ok(module)
     }
 }

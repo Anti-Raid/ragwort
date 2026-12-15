@@ -158,6 +158,9 @@ exports! {
     fn gc_string_to_scratch(s: value) -> i32 = crate::string_to_scratch;
     fn gc_intern_from_scratch(len: u32) -> value = crate::intern_from_scratch;
     fn gc_keyword_from_scratch(len: u32) -> value = crate::keyword_from_scratch;
+    fn gc_uninterned_from_scratch(len: u32) -> value = crate::uninterned_from_scratch;
+    fn gc_bytevector_from_scratch(len: u32, immutable: u32) -> value = crate::bytevector_from_scratch;
+    fn gc_big_from_scratch(limbs: u32, negative: u32) -> value = crate::big_from_scratch;
     fn gc_symbol_to_scratch(sym: value) -> i32 = crate::symbol_to_scratch;
     fn gc_write_barrier(owner: value, slot_offset: u32, value: value) -> i32 = crate::write_barrier;
     fn gc_object_tag(bits: value) -> i32 = crate::object_tag;
@@ -225,6 +228,8 @@ exports! {
     fn gc_flonum(val: f64) -> value = crate::nums::flonum;
     fn gc_as_flonum(val: value) -> real = crate::nums::as_flonum;
     fn gc_num_from_i64(n: i64) -> value = crate::nums::num_from_i64;
+    fn gc_make_ratio(num: value, den: value) -> value = crate::nums::make_ratio;
+    fn gc_make_complex(re: value, im: value) -> value = crate::nums::make_complex;
     fn gc_num_add(a: value, b: value) -> value = crate::nums::num_add;
     fn gc_num_sub(a: value, b: value) -> value = crate::nums::num_sub;
     fn gc_num_mul(a: value, b: value) -> value = crate::nums::num_mul;
@@ -263,6 +268,8 @@ exports! {
     fn gc_closure_get(cl: value, index: u32) -> value = crate::control::closure_get;
     fn gc_closure_set(cl: value, index: u32, val: value) -> i32 = crate::control::closure_set;
     fn gc_make_struct_type(name: value, parent: value, fields: value, field_flags: value, flags: value, owner: value) -> value = crate::control::make_struct_type;
+    fn gc_make_enum(name: value, variants: value, fold: u32) -> value = crate::control::make_enum;
+    fn gc_enum_variant(base: value, index: u32) -> value = crate::control::enum_variant;
     fn gc_struct_set_meta(ty: value, meta: value) -> i32 = crate::control::struct_set_meta;
     fn gc_make_struct(ty: value) -> value = crate::control::make_struct;
     fn gc_struct_type(inst: value) -> value = crate::control::struct_type;
@@ -302,11 +309,15 @@ exports! {
     fn gc_coroutine_resume(co: value, val: value) -> i32 = crate::coroutines::resume;
     fn gc_coroutine_resume_error(co: value, err: value) -> i32 = crate::coroutines::records::coroutine_resume_error;
     fn gc_coroutine_close(co: value, renew: value) -> i32 = crate::coroutines::records::coroutine_close;
+    fn gc_coroutine_host_resume(co: value, val: value) -> i32 = crate::coroutines::records::coroutine_host_resume;
+    fn gc_coroutine_host_resume_error(co: value, err: value) -> i32 = crate::coroutines::records::coroutine_host_resume_error;
+    fn gc_coroutine_host_yield(values: value) -> i32 = crate::coroutines::records::coroutine_host_yield;
     fn gc_coroutine_suspend(val: value) -> i32 = crate::coroutines::suspend;
     fn gc_coroutine_finish(val: value) -> i32 = crate::coroutines::finish;
     fn gc_coroutine_current() -> value = crate::coroutines::current;
     fn gc_running() -> value = crate::coroutines::running;
     fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
+    fn gc_stack_spread(count: u32) -> i32 = crate::coroutines::stack_spread;
     fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
     fn gc_coroutine_winders(co: value) -> value = crate::control::coroutine_winders;
     fn gc_coroutine_set_winders(co: value, winders: value) -> i32 = crate::control::coroutine_set_winders;

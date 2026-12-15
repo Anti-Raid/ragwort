@@ -765,7 +765,7 @@ fn structs_are_of_their_types_and_equal_by_their_fields_or_themselves() {
         let listed = run_group(mc, Intrinsic::StructToList, &[q]).unwrap();
         assert_eq!(run(mc, Intrinsic::Equal, &[listed, pairs.list(&[fix(1), fix(2), fix(30), fix(4)]).unwrap()]), Ok(Value::TRUE));
         assert_eq!(run_group(mc, Intrinsic::StructToList, &[point]), Err(Fault::WrongType));
-        for internal in [Intrinsic::MakeStructType, Intrinsic::MakeStruct, Intrinsic::StructRef, Intrinsic::StructField, Intrinsic::StructSet, Intrinsic::MakeKeywordProcedure, Intrinsic::KindIndex, Intrinsic::IsKindIn] {
+        for internal in [Intrinsic::MakeStructType, Intrinsic::MakeStruct, Intrinsic::StructRef, Intrinsic::StructField, Intrinsic::StructSet, Intrinsic::MakeKeywordProcedure, Intrinsic::KindIndex, Intrinsic::IsKindIn, Intrinsic::ModuleRef] {
             assert!(internal.is_compiler_only(), "{internal:?}");
         }
         for public in [Intrinsic::IsStruct, Intrinsic::IsStructType, Intrinsic::IsStructDerivedFrom, Intrinsic::Car] {

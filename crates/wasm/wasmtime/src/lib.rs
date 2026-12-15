@@ -167,9 +167,9 @@ fn long(args: &[u64], index: usize) -> i64 {
     args.get(index).copied().unwrap_or(0) as i64
 }
 
-/// Calls `func`, the runtime's `export`, with values checked by the engine. No export of the runtime takes more than five.
+/// Calls `func`, the runtime's `export`, with values checked by the engine. No export of the runtime takes more than six.
 fn untyped(func: &Func, mut store: impl AsContextMut, export: Export, args: &[u64]) -> Result<u64, wasmtime::Error> {
-    let mut params = [Val::I32(0), Val::I32(0), Val::I32(0), Val::I32(0), Val::I32(0)];
+    let mut params = [Val::I32(0), Val::I32(0), Val::I32(0), Val::I32(0), Val::I32(0), Val::I32(0)];
     let count = export.params().len().min(params.len()).min(args.len());
     for (index, ty) in export.params().iter().take(count).enumerate() {
         params[index] = match ty {

@@ -244,6 +244,7 @@ impl Loaded {
         let mut linker = Linker::new(engine);
         linker.allow_shadowing(true);
         linker.func_wrap("ragwort", "host_object", |_op: i32, _handle: i64, _exchange: i32| -> i64 { -3 }).expect("the import");
+        linker.func_wrap("ragwort", "host_call", |_index: i32, _base: i32, _count: i32| -> i32 { -1 }).expect("the import");
         let runtime = linker.instantiate(&mut store, &shared.runtime).expect("the runtime instantiates");
         linker.instance(&mut store, RUNTIME_MODULE, runtime).expect("the runtime links");
         let size = SUPPORT_FUNCTIONS + compiled.table_size;
@@ -320,16 +321,68 @@ impl Loaded {
 
     fn make(&mut self, program: i64, constant: &Constant) -> i64 {
         match constant {
-            Constant::String(text) | Constant::Symbol(text) | Constant::Keyword(text) => {
+            Constant::String(text)
+            | Constant::Symbol(text)
+            | Constant::UninternedSymbol { name: text, .. }
+            | Constant::Keyword(text) => {
                 let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(text.len() as i32)]) as usize;
                 self.memory.write(&mut self.store, address, text.as_bytes()).expect("the scratch buffer");
                 let name = match constant {
                     Constant::String(_) => "gc_string_from_scratch",
                     Constant::Symbol(_) => "gc_intern_from_scratch",
+                    Constant::UninternedSymbol { .. } => "gc_uninterned_from_scratch",
                     Constant::Keyword(_) => "gc_keyword_from_scratch",
                     _ => unreachable!(),
                 };
                 self.call(Which::Runtime, name, &[Val::I32(text.len() as i32)])
+            }
+            Constant::Bytevector { bytes, immutable } => {
+                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(bytes.len() as i32)]) as usize;
+                self.memory.write(&mut self.store, address, bytes).expect("the scratch buffer");
+                self.call(Which::Runtime, "gc_bytevector_from_scratch", &[Val::I32(bytes.len() as i32), Val::I32(i32::from(*immutable))])
+            }
+            Constant::BigInt { negative, limbs } => {
+                let bytes_len = limbs.len() * 8;
+                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(bytes_len as i32)]) as usize;
+                let mut raw = Vec::with_capacity(bytes_len);
+                for &limb in limbs {
+                    raw.extend_from_slice(&limb.to_le_bytes());
+                }
+                self.memory.write(&mut self.store, address, &raw).expect("the scratch buffer");
+                self.call(Which::Runtime, "gc_big_from_scratch", &[Val::I32(limbs.len() as i32), Val::I32(i32::from(*negative))])
+            }
+            Constant::Ratio(num, den) => {
+                let num = self.part(program, *num);
+                let den = self.part(program, *den);
+                self.call(Which::Runtime, "gc_make_ratio", &[Val::I64(num), Val::I64(den)])
+            }
+            Constant::Complex(re, im) => {
+                let re = self.part(program, *re);
+                let im = self.part(program, *im);
+                self.call(Which::Runtime, "gc_make_complex", &[Val::I64(re), Val::I64(im)])
+            }
+            Constant::Shape(keys) => {
+                let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(keys.len() as i32), Val::I64(bits(Value::VOID))]);
+                for (index, key) in (0..).zip(keys) {
+                    let value = self.part(program, *key);
+                    self.vector_set(vector, index, value);
+                }
+                self.call(Which::Runtime, "gc_make_shape", &[Val::I64(vector)])
+            }
+            Constant::Table { entries, frozen } => {
+                let table = self.call(Which::Runtime, "gc_make_table", &[]);
+                for (key, val) in entries {
+                    let key = self.part(program, *key);
+                    let val = self.part(program, *val);
+                    assert_eq!(self.call(Which::Runtime, "gc_table_set", &[Val::I64(table), Val::I64(key), Val::I64(val)]), 0);
+                }
+                if *frozen {
+                    assert_eq!(self.call(Which::Runtime, "gc_table_freeze", &[Val::I64(table)]), 0);
+                }
+                table
+            }
+            Constant::StructType { .. } | Constant::EnumBase { .. } | Constant::EnumVariant { .. } | Constant::Struct { .. } => {
+                panic!("struct/enum constants are tested in ragwort-wasm-wasmtime")
             }
             Constant::Clauses(entries) => {
                 let clauses = self.call(Which::Runtime, "gc_make_clauses", &[Val::I32(entries.len() as i32)]);
@@ -1523,7 +1576,7 @@ fn a_program_value_keeps_the_compiled_module() {
         let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
         let mut program = pipeline.core_to_l5(mc, &trees, &build, &mut ir::Origins::default()).expect("L5");
         pipeline.optimize_l5(mc, &mut program);
-        let (compiled, values) = compile_with_values(mc, &program).expect("it compiles");
+        let (compiled, values) = compile_with_values(mc, &program, &[]).expect("it compiles");
         let value = compiled.to_value(mc, &values).expect("a program value");
         assert_eq!(Compiled::from_value(mc, value), Ok(Some(compiled)));
         assert_eq!(Compiled::from_value(mc, vector), Ok(None), "another vector is no program value");

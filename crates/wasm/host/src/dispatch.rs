@@ -7,13 +7,14 @@
 
 use ragwort_common_core::host::{HostDef, HostLibrary, Reply};
 use ragwort_common_core::{ExpectedArity, Fault};
+use ragwort_common_types::gc::Value;
 
 use crate::cx::{Arguments, Calls, WasmCx, WasmValue};
 use crate::direct::{self, Stack};
 use crate::engine::{Access, Export};
 use crate::state::HostState;
 
-pub use ragwort_wasm_layout::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE};
+pub use ragwort_wasm_layout::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HOST_YIELD};
 
 /// The most slots that a reply fills.
 const REPLY_SLOTS: u32 = 2;
@@ -108,6 +109,7 @@ impl HostDispatch {
             Ok((status, first, second)) => (status, first as i64, second as i64),
             Err(fault) => {
                 state.fault = Some(fault);
+                write_fault_kind(access, state, fault);
                 (HOST_FAULT, 0, 0)
             }
         }
@@ -130,7 +132,14 @@ impl HostDispatch {
             Reply::Value(value) => (HOST_VALUE, value.bits(), 0),
             Reply::Raise(raised) => (HOST_RAISE, raised.bits(), 0),
             Reply::Call(procedure, arguments) => (HOST_CALL, procedure.bits(), arguments.bits()),
-            Reply::HostYield(_) | Reply::Yield(_) => return Err(Fault::NoCoroutine),
+            Reply::HostYield(values) => {
+                let mut calls = Calls { access, error_word: state.last_error_word };
+                if calls.raw(Export::CoroutineCurrent, &[])? == Value::FALSE.to_bits() {
+                    return Err(Fault::NoCoroutine);
+                }
+                (HOST_YIELD, values.bits(), 0)
+            }
+            Reply::Yield(_) => return Err(Fault::NoCoroutine),
         })
     }
 
@@ -147,6 +156,7 @@ impl HostDispatch {
             Ok(status) => status,
             Err(fault) => {
                 state.fault = Some(fault);
+                write_fault_kind(access, state, fault);
                 HOST_FAULT
             }
         }
@@ -183,7 +193,13 @@ impl HostDispatch {
             Reply::Value(value) => (HOST_VALUE, value, None),
             Reply::Raise(raised) => (HOST_RAISE, raised, None),
             Reply::Call(procedure, arguments) => (HOST_CALL, procedure, Some(arguments)),
-            Reply::HostYield(_) | Reply::Yield(_) => return Err(Fault::NoCoroutine),
+            Reply::HostYield(values) => {
+                if calls.raw(Export::CoroutineCurrent, &[])? == Value::FALSE.to_bits() {
+                    return Err(Fault::NoCoroutine);
+                }
+                (HOST_YIELD, values, None)
+            }
+            Reply::Yield(_) => return Err(Fault::NoCoroutine),
         };
         let memory = calls.memory_mut()?;
         let stack = Stack::read(memory, window)?;
@@ -211,4 +227,11 @@ impl HostDispatch {
         }
         None
     }
+}
+
+/// Writes `-(fault.kind() + 2)` to the runtime's last-error word so compiled code can pass it straight to
+/// `gc_raise_fault` when a host call returns [`HOST_FAULT`].
+fn write_fault_kind(access: &mut dyn Access, state: &HostState, fault: Fault) {
+    let encoded = -(fault.kind() as i32 + 2);
+    let _ = access.write(state.last_error_word, &encoded.to_le_bytes());
 }

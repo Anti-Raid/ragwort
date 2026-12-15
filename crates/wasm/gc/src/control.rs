@@ -236,6 +236,40 @@ pub fn make_struct_type(name: u64, parent: u64, fields: u64, field_flags: u64, f
     })
 }
 
+/// Creates an enum base type `name` and its variant subtypes from `variants`, a list of `(variant-name fields-list
+/// field-flags-list)` triples, and returns the enum base `StructType`.
+pub fn make_enum(name: u64, variants: u64, fold: u32) -> u64 {
+    with_mutation_u64(|mc| {
+        let name = Value::from_bits(name);
+        let mut specs = Vec::new();
+        let mut at = Value::from_bits(variants);
+        while let Some(cell) = ragwort_common_types::pair::Pair::of(at) {
+            mc.spend_work(1).map_err(code)?;
+            let triple = cell.head(mc);
+            let p1 = ragwort_common_types::pair::Pair::of(triple).ok_or(ERR_TYPE)?;
+            let p2 = ragwort_common_types::pair::Pair::of(p1.tail(mc)).ok_or(ERR_TYPE)?;
+            let p3 = ragwort_common_types::pair::Pair::of(p2.tail(mc)).ok_or(ERR_TYPE)?;
+            specs.push((p1.head(mc), p2.head(mc), p3.head(mc)));
+            at = cell.tail(mc);
+        }
+        if at != Value::NULL {
+            return Err(ERR_TYPE);
+        }
+        room(mc, (specs.len() + 2).saturating_mul(8 * SMALL))?;
+        let (base, _) = Structs(mc).make_enum_with(name, &specs, fold != 0).map_err(code)?;
+        Ok(Value::object(mc, base))
+    })
+}
+
+/// Returns variant `index` of enum base type `base`.
+pub fn enum_variant(base: u64, index: u32) -> u64 {
+    with_mutation_u64(|mc| {
+        let kind = Structs(mc).type_of(Value::from_bits(base)).map_err(code)?;
+        let variants = ragwort_common_types::vector::AnyVector::of(kind.variants(mc)).ok_or(ERR_TYPE)?;
+        variants.get(mc, index as usize).ok_or(ERR_OUT_OF_BOUNDS)
+    })
+}
+
 /// Allocates a struct instance of `ty` with every field `Value::VOID`. A constructor fills them with
 /// [`struct_init_field`].
 pub fn make_struct(ty: u64) -> u64 {

@@ -28,11 +28,11 @@ use ragwort_wasm_layout::{
 
 use super::{LOW_HALF, SLOT, Stacks, report};
 use crate::{
-    CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY,
-    ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields,
-    WasmClausesFields, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmCoroutine,
-    WasmCoroutineFields, WasmJump, WasmJumpFields, WasmWinder, WasmWinderFields, clear_error, code, note_allocated,
-    set_last_error, with_arena_mut,
+    CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG,
+    ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
+    WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields, WasmContinuation,
+    WasmContinuationFields, WasmCoroutine, WasmCoroutineFields, WasmJump, WasmJumpFields, WasmWinder, WasmWinderFields,
+    clear_error, code, note_allocated, set_last_error, with_arena_mut,
 };
 
 #[cfg(test)]
@@ -296,26 +296,40 @@ fn fault_of(code: i32) -> Result<Fault, i32> {
     Ok(fault)
 }
 
-/// Returns the fault of kind `kind`, an index into [`Fault::KINDS`], for the kinds that need no detail.
+/// Returns the fault of kind `kind`, an index into [`Fault::KINDS`], for every fault kind.
 fn simple_fault(kind: usize) -> Option<Fault> {
-    const SIMPLE: [Fault; 15] = [
+    use ragwort_common_types::num::NumError;
+    use ragwort_common_types::string::StrError;
+    const ALL: [Fault; 27] = [
+        Fault::Malformed,
+        Fault::OutOfMemory,
         Fault::WrongType,
         Fault::OutOfRange,
         Fault::Immutable,
         Fault::Arity,
         Fault::NotProcedure,
         Fault::Unbound,
+        Fault::Finished,
+        Fault::OutOfFuel,
         Fault::Error,
         Fault::NotPending,
+        Fault::Num(NumError::DivideByZero),
+        Fault::Num(NumError::NoExactValue),
+        Fault::Num(NumError::NotInteger),
+        Fault::Str(StrError::TooLong),
+        Fault::Syntax,
+        Fault::Keyword,
+        Fault::Str(StrError::NotUtf8),
         Fault::ValueCount,
         Fault::ContinuationUsed,
         Fault::NoField,
         Fault::NoCoroutine,
+        Fault::Cancelled,
+        Fault::CheckedField,
+        Fault::NotBuilt,
         Fault::ImproperList,
-        Fault::OutOfFuel,
-        Fault::OutOfMemory,
     ];
-    SIMPLE.into_iter().find(|&fault| fault.kind() == kind)
+    ALL.into_iter().find(|&fault| fault.kind() == kind)
 }
 
 /// Returns the fault of a runtime call that failed with `status`: the intrinsic's own when the call was `gc_intrinsic`.
@@ -639,7 +653,7 @@ impl Stacks {
             let header = Header::read(words, top, at)?;
             // Searching costs one unit a record, as in the VM.
             mc.spend_work(1).map_err(code)?;
-            if header.kind == RecordKind::Entry {
+            if header.kind.is_entry() {
                 return Ok(Landing::Uncaught { at });
             }
             if header.kind == RecordKind::Start {
@@ -890,7 +904,7 @@ impl Stacks {
             let found = Delimiter::find(words, top, self.window.frame.get())?;
             self.keep_one_shots(mc, found.at)?;
             let (words, _) = self.running(mc)?;
-            if found.header.kind == RecordKind::Entry {
+            if found.header.kind.is_entry() {
                 let winders = word(words, found.at / SLOT + ENTRY_WINDERS as usize)?.get();
                 self.window.sp.set(self.window.base.get() + found.at);
                 self.window.frame.set(found.header.parent);
@@ -1486,6 +1500,56 @@ pub fn coroutine_close(co: u64, renew: u64) -> i32 {
     })
 }
 
+/// Resumes coroutine `co` from the host (`Backend::resume`), accepting `CORO_NEW`, `CORO_SUSPENDED`, or `CORO_WAITING`.
+pub fn coroutine_host_resume(co: u64, value: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let co_val = Value::from_bits(co);
+            let moved = stacks.host_enter(mc, co_val);
+            stacks.switched(mc, moved, Value::from_bits(value), Fault::NotPending)
+        });
+        report(result)
+    })
+}
+
+/// Resumes coroutine `co` from the host by raising `err` inside it (`Backend::raise_in`), accepting `CORO_NEW`,
+/// `CORO_SUSPENDED`, or `CORO_WAITING`.
+pub fn coroutine_host_resume_error(co: u64, err: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let co_val = Value::from_bits(co);
+            match stacks.host_enter(mc, co_val) {
+                Ok(_) => {
+                    let jump = make_raise(mc, Value::from_bits(err))?;
+                    stacks.jump(mc, jump)
+                }
+                Err(ERR_TYPE) => {
+                    let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
+                    stacks.jump(mc, jump)
+                }
+                Err(ERR_INVALID_ARG) => {
+                    let jump = make_raise(mc, fault_condition(mc, Fault::NotPending)?)?;
+                    stacks.jump(mc, jump)
+                }
+                Err(other) => Err(other),
+            }
+        });
+        report(result)
+    })
+}
+
+/// Parks the running coroutine chain in `CORO_WAITING` because a host call returned `Reply::HostYield(values)`,
+/// returning `values` to the host through `Support::HostYieldToHost`.
+pub fn coroutine_host_yield(values: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.host_yield(mc, Value::from_bits(values)));
+        report(result)
+    })
+}
+
 impl Stacks {
     /// Validates keyword arguments and pushes an `Apply` record for `callee` (or raises a keyword/type/arity fault).
     fn run_keyword_apply<'gc>(
@@ -1615,6 +1679,7 @@ impl Stacks {
         co.set_frame(mc, 0);
         co.set_state(mc, CORO_NEW);
         co.set_one_shot(mc, 0);
+        co.set_waiting(mc, Value::FALSE);
         Ok(())
     }
 
@@ -1650,10 +1715,28 @@ impl Stacks {
             return self.jump(mc, jump);
         };
         match co.state(mc) {
-            CORO_NEW | CORO_SUSPENDED => {
+            CORO_NEW | CORO_SUSPENDED | CORO_WAITING => {
+                // If `co` is the outer coroutine of a nested waiting chain, clear and kill inner waiting coroutines first.
+                let mut child = co.waiting(mc);
+                co.set_waiting(mc, Value::FALSE);
+                while let Some(inner) = child.downcast::<WasmCoroutine>(mc) {
+                    mc.spend_work(1).map_err(code)?;
+                    child = inner.waiting(mc);
+                    self.keep_one_shots_of(mc, inner)?;
+                    inner.set_waiting(mc, Value::FALSE);
+                    inner.set_resumer(mc, Value::FALSE);
+                    inner.set_top(mc, 0);
+                    inner.set_frame(mc, 0);
+                    inner.set_winders(mc, Value::NULL);
+                    inner.set_marks(mc, Value::NULL);
+                    inner.set_state(mc, CORO_DEAD);
+                }
                 if co.winders(mc) != Value::NULL {
                     // Switch onto `co` in `CORO_CLOSING`, drop its suspended body frames (keeping its winders/marks),
                     // save `renew` on `co.proc` in case an `after` thunk fails, and run a `JumpKind::Close` jump.
+                    if co.state(mc) == CORO_WAITING {
+                        co.set_state(mc, CORO_SUSPENDED);
+                    }
                     self.enter_coroutine(mc, co_val, CORO_CLOSING)?;
                     self.keep_one_shots(mc, 0)?;
                     self.cut_to(0, START_RECORD_SLOTS as usize);
@@ -1705,6 +1788,18 @@ const APPLY_FORWARD: i64 = -4;
 fn refuse(fault: Fault) -> i32 {
     REFUSED.set(Some(fault));
     -2
+}
+
+/// Records `fault` as the last refused fault (for [`raise_fault`] with `-1`).
+pub(super) fn set_refused(fault: Fault) {
+    REFUSED.set(Some(fault));
+}
+
+/// Rewrites the resume function slot in the link word of the record at byte offset `at`.
+fn rewrite_resume(words: &[Cell<u64>], at: usize, resume: u32) -> Result<(), i32> {
+    let link = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
+    link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(resume) << RECORD_RESUME_SHIFT);
+    Ok(())
 }
 
 /// How a closure takes its arguments, from its `arity` word.
@@ -1795,6 +1890,138 @@ impl Stacks {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Like [`Stacks::switched`] for `co/yield`: if the resumer is the host's entry record on the main segment,
+    /// converts `value` to a list and rewrites the entry record to `Support::YieldToHost`.
+    pub(super) fn switched_suspend<'gc>(&mut self, mc: &Mutation<'gc>, result: Result<i32, i32>, value: Value<'gc>, refused: Fault) -> Result<i32, i32> {
+        match result {
+            Ok(at) => {
+                if self.current == Value::FALSE.to_bits() {
+                    let (words, top) = self.running(mc)?;
+                    if let Ok(header) = Header::read(words, top, at as usize)
+                        && header.kind == RecordKind::HostEntry
+                    {
+                        let list = if value == Value::VALUES {
+                            Value::from_bits(self.window.values.get())
+                        } else {
+                            note_allocated(MADE);
+                            Pairs::new(mc).cons(value, Value::NULL).map_err(code)?.value(mc)
+                        };
+                        let yield_to_host = support(Support::YieldToHost)?;
+                        rewrite_resume(words, at as usize, yield_to_host)?;
+                        self.window.value.set(list.to_bits());
+                        return Ok(at);
+                    }
+                }
+                self.window.value.set(value.to_bits());
+                Ok(at)
+            }
+            other => self.switched(mc, other, value, refused),
+        }
+    }
+
+    /// Enters coroutine `co` from the host, accepting `CORO_NEW`, `CORO_SUSPENDED`, or `CORO_WAITING` (rejoining a
+    /// waiting coroutine chain down to the innermost waiting coroutine).
+    fn host_enter<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<i32, i32> {
+        let made = co.downcast::<WasmCoroutine>(mc).ok_or(ERR_TYPE)?;
+        if made.state(mc) != CORO_WAITING {
+            return self.enter_coroutine(mc, co, CORO_RUNNING);
+        }
+        let used = self.used()?;
+        let resumer = Value::from_bits(self.current);
+        self.save_top(mc, resumer, used);
+        self.save_frame(mc, resumer, self.window.frame.get());
+        self.save_registers(mc, resumer);
+        self.save_one_shot(mc, resumer, self.one_shot);
+        made.set_resumer(mc, resumer);
+        let mut curr = made;
+        loop {
+            mc.spend_work(1).map_err(code)?;
+            curr.set_state(mc, CORO_RUNNING);
+            let next = curr.waiting(mc);
+            curr.set_waiting(mc, Value::FALSE);
+            if let Some(child) = next.downcast::<WasmCoroutine>(mc) {
+                curr = child;
+            } else {
+                break;
+            }
+        }
+        let target = Value::object(mc, curr);
+        let (segment, top) = self.place(mc, target).ok_or(ERR_INVALID_ARG)?;
+        self.current = target.to_bits();
+        self.enter(mc, target);
+        self.show(mc, segment, top);
+        let frame = curr.frame(mc) as usize;
+        self.window.frame.set(frame);
+        self.show_registers(self.registers_of(mc, target));
+        self.one_shot = self.one_shot_of(mc, target);
+        i32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+
+    /// Parks the running coroutine chain in `CORO_WAITING` and returns `values` to the host through `HostYieldToHost`.
+    fn host_yield<'gc>(&mut self, mc: &Mutation<'gc>, values: Value<'gc>) -> Result<i32, i32> {
+        let Some(curr) = Value::from_bits(self.current).downcast::<WasmCoroutine>(mc) else {
+            let jump = make_raise(mc, fault_condition(mc, Fault::NoCoroutine)?)?;
+            return self.jump(mc, jump);
+        };
+        if !Pairs::new(mc).is_list(values) {
+            let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
+            return self.jump(mc, jump);
+        }
+        // Verify no coroutine in the chain is closing and that the root resumer is a host `Entry` record.
+        let mut scan = curr;
+        loop {
+            mc.spend_work(1).map_err(code)?;
+            if scan.state(mc) == CORO_CLOSING {
+                let jump = make_raise(mc, fault_condition(mc, Fault::NotPending)?)?;
+                return self.jump(mc, jump);
+            }
+            match scan.resumer(mc).downcast::<WasmCoroutine>(mc) {
+                Some(parent) => scan = parent,
+                None => break,
+            }
+        }
+        let (main_seg, main_top) = self.place(mc, Value::FALSE).ok_or(ERR_INVALID_ARG)?;
+        let main_frame = self.frame_of(mc, Value::FALSE);
+        let main_words = main_seg.item_slots::<slot::u64>(mc).words();
+        let header = Header::read(main_words, main_top, main_frame)?;
+        if header.kind != RecordKind::HostEntry {
+            let jump = make_raise(mc, fault_condition(mc, Fault::NoCoroutine)?)?;
+            return self.jump(mc, jump);
+        }
+        // Save current coroutine state and mark the chain `CORO_WAITING`.
+        let top = self.used()?;
+        let frame = self.window.frame.get();
+        if !frame.is_multiple_of(SLOT) || frame >= top * SLOT {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        curr.set_top(mc, u32::try_from(top).map_err(|_| ERR_OUT_OF_BOUNDS)?);
+        curr.set_frame(mc, u32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)?);
+        curr.set_one_shot(mc, u32::try_from(self.one_shot).map_err(|_| ERR_OUT_OF_BOUNDS)?);
+        self.save_registers(mc, Value::object(mc, curr));
+        curr.set_state(mc, CORO_WAITING);
+        curr.set_waiting(mc, Value::FALSE);
+        let mut child = curr;
+        while let Some(parent) = child.resumer(mc).downcast::<WasmCoroutine>(mc) {
+            parent.set_state(mc, CORO_WAITING);
+            parent.set_waiting(mc, Value::object(mc, child));
+            child = parent;
+        }
+        child.set_resumer(mc, Value::FALSE);
+        // Switch back to the main segment's entry record with `HostYieldToHost`.
+        let resumer_registers = self.registers_of(mc, Value::FALSE);
+        let resumer_one_shot = self.one_shot_of(mc, Value::FALSE);
+        self.current = Value::FALSE.to_bits();
+        self.enter(mc, Value::FALSE);
+        self.show(mc, main_seg, main_top);
+        self.window.frame.set(main_frame);
+        self.show_registers(resumer_registers);
+        self.one_shot = resumer_one_shot;
+        let host_yield_to_host = support(Support::HostYieldToHost)?;
+        rewrite_resume(main_words, main_frame, host_yield_to_host)?;
+        self.window.value.set(values.to_bits());
+        i32::try_from(main_frame).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
     /// Writes a coroutine's start record at the bottom of `words`: a return into it calls the support module's start

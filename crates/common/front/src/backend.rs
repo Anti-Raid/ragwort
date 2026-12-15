@@ -42,6 +42,12 @@ pub trait BackendCompile {
     fn object_kinds(&self) -> &'static [Kind] {
         &COMMON_KINDS
     }
+
+    /// Returns whether modules compiled by this back end run outside the compiling arena, so importing their variables
+    /// reads them dynamically via `module-ref` rather than quoting live values from the compiling arena.
+    fn imports_by_slot(&self) -> bool {
+        false
+    }
 }
 
 /// The kinds of the [`Common`] object types, from [`Common::BASE`] up.

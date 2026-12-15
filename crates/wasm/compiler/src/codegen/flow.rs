@@ -61,21 +61,22 @@ pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
         Inst::Call { .. }
             | Inst::Take { .. }
             | Inst::Prim {
-                prim: Prim::Request(
-                    Request::Apply
-                        | Request::KeywordApply
-                        | Request::WithMark
-                        | Request::CallCc
-                        | Request::CallEc
-                        | Request::CallOneShot
-                        | Request::Receive
-                        | Request::Collect
-                        | Request::Resume
-                        | Request::ResumeError
-                        | Request::Close
-                        | Request::Reset
-                        | Request::Yield
-                ),
+                prim: Prim::Host { .. }
+                    | Prim::Request(
+                        Request::Apply
+                            | Request::KeywordApply
+                            | Request::WithMark
+                            | Request::CallCc
+                            | Request::CallEc
+                            | Request::CallOneShot
+                            | Request::Receive
+                            | Request::Collect
+                            | Request::Resume
+                            | Request::ResumeError
+                            | Request::Close
+                            | Request::Reset
+                            | Request::Yield
+                    ),
                 ..
             }
     )
@@ -112,6 +113,22 @@ impl Flow {
     /// Returns the flow of `function`. Each pass charges compile work for the nodes and edges it visits, once per sweep,
     /// so a function that is too large for the compile's allowance fails with [`CompileError::OutOfFuel`].
     pub(super) fn of(mc: &Mutation<'_>, function: &Function<'_, '_>) -> Result<Flow, CompileError> {
+        let mut used = vec![false; function.values as usize];
+        let mut seen = Vec::new();
+        for block in function.blocks.iter() {
+            for inst in block.insts.iter() {
+                seen.clear();
+                inst_uses(inst, function.this, &mut seen);
+                for value in &seen {
+                    used[value.0 as usize] = true;
+                }
+            }
+            seen.clear();
+            end_uses(&block.end, &mut seen);
+            for value in &seen {
+                used[value.0 as usize] = true;
+            }
+        }
         let mut nodes = Vec::with_capacity(function.blocks.len());
         let mut entry_node = Vec::with_capacity(function.blocks.len());
         let mut edges = 0u64;
@@ -133,7 +150,8 @@ impl Flow {
                 resume = match inst {
                     Inst::Prim { prim: Prim::Request(Request::Collect), .. } => Resume::Collect,
                     Inst::Call { dst, .. } | Inst::Prim { dst, .. } => {
-                        let pass_all = index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst);
+                        let pass_all = !used[dst.0 as usize]
+                            || (index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst));
                         Resume::Single { pass_all }
                     }
                     Inst::Take { dsts, .. } => Resume::Take { count: dsts.len() },

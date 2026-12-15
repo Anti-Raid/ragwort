@@ -661,6 +661,8 @@ pub enum CompileError {
     ContinueCount { expected: usize, got: usize, start: u32, end: u32 },
     /// Internal error: backend received unexpanded optional lambdas, keyword calls, or `case-lambda` after `params`.
     Unexpanded,
+    /// Internal error: a back end received IR that violates a compiler invariant. The text names the violation.
+    InvalidIrFound(&'static str),
     /// Internal error: the bytecode check found `problem` at instruction `pc` of code that a back end made. `operand` is the number
     /// the problem is about, such as a register.
     Unverified { pc: u32, problem: &'static str, operand: Option<u32> },
@@ -743,6 +745,7 @@ impl fmt::Display for CompileError {
             Self::TooManyRegisters => write!(formatter, "too many parameters or mutually recursive procedures: they do not fit in the frame's registers"),
             Self::TooManyArguments => write!(formatter, "too many arguments for host call frame"),
             Self::Unexpanded => write!(formatter, "internal error: a back end got optional parameters, a keyword call or a case-lambda that were not expanded"),
+            Self::InvalidIrFound(problem) => write!(formatter, "internal error: invalid IR ({problem})"),
             Self::Unverified { pc, problem, operand: Some(operand) } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem} ({operand})"),
             Self::Unverified { pc, problem, operand: None } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem}"),
             Self::OutOfMemory => write!(formatter, "out of memory"),

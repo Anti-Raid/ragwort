@@ -723,3 +723,714 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
     // caught_reset = 77, after_reset = 88, loop_sum = 4950
     assert_eq!(seen, Seen::Fixnum(12345 + 99_000_000 + 200 + 1 + 1 + 42 + 1 + 77 + 88 + 4950));
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4d: Host calls, remaining constants, host yields, and scheme/base prelude
+// ---------------------------------------------------------------------------
+
+mod phase4d_hosts {
+    use ragwort_common_core::{ExpectedArity, Fault};
+    use ragwort_common_core::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
+    use ragwort_common_types::num::NumError;
+
+    #[host_call(crate = ragwort_common_core::host, name = "p4d/shout", flags = DISCARD | REORDER)]
+    fn shout(text: String) -> String {
+        text.to_uppercase()
+    }
+
+    #[host_call(crate = ragwort_common_core::host, name = "p4d/add2")]
+    fn add2(a: i64, b: i64) -> i64 {
+        a + b
+    }
+
+    #[host_call(crate = ragwort_common_core::host, name = "p4d/call-with")]
+    fn call_with<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value) -> Result<Reply<C::Value>, Fault> {
+        let args = cx.list(&[arg])?;
+        Ok(Reply::Call(procedure, args))
+    }
+
+    #[host_call(crate = ragwort_common_core::host, name = "p4d/raise-it")]
+    fn raise_it<'gc, C: HostCx<'gc>>(_cx: &mut C, value: C::Value) -> Reply<C::Value> {
+        Reply::Raise(value)
+    }
+
+    #[host_call(crate = ragwort_common_core::host, name = "p4d/checked-div")]
+    fn checked_div(a: i64, b: i64) -> Result<i64, Fault> {
+        if b == 0 {
+            return Err(Fault::Num(NumError::DivideByZero));
+        }
+        Ok(a / b)
+    }
+
+    #[host_call(crate = ragwort_common_core::host, name = "p4d/wait-host")]
+    fn wait_host<'gc, C: HostCx<'gc>>(cx: &mut C, value: C::Value) -> Result<Reply<C::Value>, Fault> {
+        Ok(Reply::HostYield(cx.list(&[value])?))
+    }
+
+    pub struct SumAll;
+
+    impl HostCall for SumAll {
+        const DEF: HostDef = HostDef { name: "p4d/sum-all", arity: ExpectedArity::AtLeast(0), flags: HostFlags::empty() };
+
+        fn call<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<Reply<C::Value>, Fault> {
+            let mut total = 0i64;
+            for index in 0..cx.len() {
+                let val = cx.arg(index).ok_or(Fault::Arity)?;
+                let n = cx.as_integer(val).ok_or(Fault::WrongType)?;
+                total = total.checked_add(n).ok_or(Fault::OutOfRange)?;
+            }
+            Ok(Reply::Value(cx.integer(total)?))
+        }
+    }
+
+    #[host_call(crate = ragwort_common_core::host, name = "p4d/sum9")]
+    #[allow(clippy::too_many_arguments)]
+    fn sum9(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64 {
+        a + b + c + d + e + f + g + h + i
+    }
+
+    #[derive(HostLibrary)]
+    #[host_library(crate = ragwort_common_core::host)]
+    pub enum Lib {
+        #[host(Shout)]
+        Shout,
+        #[host(Add2)]
+        Add2,
+        #[host(CallWith)]
+        CallWith,
+        #[host(RaiseIt)]
+        RaiseIt,
+        #[host(CheckedDiv)]
+        CheckedDiv,
+        #[host(WaitHost)]
+        WaitHost,
+        #[host(SumAll)]
+        SumAll,
+        #[host(Sum9)]
+        Sum9,
+    }
+}
+
+/// Runs `source` with `phase4d_hosts::Lib` on both the VM and Wasm (single-form and linked) and checks agreement.
+fn agree_hosted(source: &str) -> Seen {
+    use ragwort_bytecode_vm::host::HostLib;
+    use ragwort_common_core::host::HostLibrary;
+    use ragwort_wasm_host::WasmHostLib;
+
+    static DEFS: &[&[ragwort_common_core::host::HostDef]] = &[phase4d_hosts::Lib::DEFS];
+    static WASM_LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<phase4d_hosts::Lib>()];
+    const WASM_HOSTS: HostDispatch = HostDispatch { libs: &WASM_LIBS };
+    static VM_LIBS: [HostLib; 1] = [HostLib::of::<phase4d_hosts::Lib>()];
+    let callable = Callable::new(DEFS);
+
+    let vm_seen = Arena::new(1 << 26, 0).mutate(|mc| {
+        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
+        let session = SyntaxSession::new(mc, source).expect("room for the source");
+        let files = [&session];
+        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[] };
+        let loaded = load(mc, symbols, &src, &mut NoModules).expect("the VM compiles it");
+        let mut last = Seen::Other;
+        for thunk in loaded.thunks {
+            let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).expect("a machine");
+            machine.set_hosts(&VM_LIBS);
+            machine.set_fuel(FUEL);
+            last = loop {
+                match machine.run(mc).expect("a run") {
+                    Outcome::Paused => {}
+                    Outcome::Yielded(_) => panic!("the program yielded"),
+                    Outcome::Done(value) => break seen_bits(value.to_bits()),
+                    Outcome::Raised(raised) => {
+                        let fault = raised.downcast::<Condition>(mc).expect("a condition").failure(mc).expect("a failure").fault;
+                        break Seen::Raised(ragwort_common_core::Fault::KINDS[fault.kind()]);
+                    }
+                }
+            };
+        }
+        last
+    });
+
+    // Single-form Wasm compile (uses selective typed `ragwort.host/<name>` imports + `ragwort.host_call`).
+    let (programs, slots) = Arena::new(1 << 26, 0).mutate(|mc| {
+        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
+        let session = SyntaxSession::new(mc, source).expect("room for the source");
+        let files = [&session];
+        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[] };
+        let backend = Wasm::<Wasmtime>::new();
+        let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm compiles it");
+        let programs = programs_of(mc, &loaded.thunks);
+        (programs, loaded.module.items(mc).len() as u32)
+    });
+    let engine = Wasmtime::new().expect("an engine");
+    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
+    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, WASM_HOSTS).expect("the runtime starts");
+    let module = runtime.make_module(slots).expect("a module");
+    let mut wasm_seen = Seen::Other;
+    for compiled in &programs {
+        let loaded = runtime.load(&engine, compiled, &module).expect("the program loads");
+        wasm_seen = run_wasm(&mut runtime, &loaded);
+    }
+    assert_eq!(wasm_seen, vm_seen, "single: {source}");
+
+    // Linked Wasm compile (one module for all forms, typed host imports declared across the module).
+    let (linked, linked_slots) = Arena::new(1 << 26, 0).mutate(|mc| {
+        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
+        let session = SyntaxSession::new(mc, source).expect("room for the source");
+        let files = [&session];
+        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[] };
+        let backend = Wasm::<Wasmtime>::linking();
+        let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm links it");
+        (backend.finish_module().expect("linked module"), loaded.module.items(mc).len() as u32)
+    });
+    let mut linked_rt = WasmRuntime::new(&engine, &bytes, 32 << 20, WASM_HOSTS).expect("the runtime starts");
+    let linked_mod = linked_rt.make_module(linked_slots).expect("a module");
+    let loaded = linked_rt.load_linked(&engine, &linked, &linked_mod).expect("the linked module loads");
+    let mut linked_seen = Seen::Other;
+    for program in &loaded {
+        linked_seen = run_wasm(&mut linked_rt, program);
+    }
+    assert_eq!(linked_seen, vm_seen, "linked: {source}");
+    wasm_seen
+}
+
+#[test]
+fn compiled_host_calls_agree_with_the_vm() {
+    // Fixed-arity typed imports (tail & non-tail), variadic `host_call`, >8-arg `host_call`, and spread `rg/intr/apply`.
+    let seen = agree_hosted(
+        "(define s (rg/intr p4d/shout \"hello\"))
+         (define a (rg/intr p4d/add2 10 32))
+         (define v (rg/intr p4d/sum-all 1 2 3 4 5))
+         (define n9 (rg/intr p4d/sum9 1 2 3 4 5 6 7 8 9))
+         (define sp1 (rg/intr/apply p4d/add2 '(20 22)))
+         (define sp2 (rg/intr/apply p4d/sum-all 10 20 '(30 40)))
+         (rg/intr + (if (rg/intr string=? s \"HELLO\") 1 0)
+           (rg/intr + a (rg/intr + v (rg/intr + n9 (rg/intr + sp1 sp2)))))",
+    );
+    assert_eq!(seen, Seen::Fixnum(1 + 42 + 15 + 45 + 42 + 100));
+
+    // Tail host call (`Reply::Value` and `Reply::Call`).
+    assert_eq!(agree_hosted("(define (f x) (rg/intr p4d/add2 x 5)) (f 37)"), Seen::Fixnum(42));
+    assert_eq!(
+        agree_hosted(
+            "(define (double x) (rg/intr * x 2))
+             (define a (rg/intr p4d/call-with double 21))
+             (define (tail-call x) (rg/intr p4d/call-with double x))
+             (rg/intr + a (tail-call 10))",
+        ),
+        Seen::Fixnum(62),
+    );
+
+    // `Reply::Raise` and catchable host faults (`divide-by-zero`, `wrong-type`, `improper-list`, `no-coroutine`) caught by guards.
+    let seen = agree_hosted(
+        "(define r1 (rg/guard e (rg/intr p4d/raise-it 100) e))
+         (define r2 (rg/guard e (rg/intr p4d/checked-div 10 0) (if (rg/intr eq? (rg/intr error-object-kind e) 'divide-by-zero) 20 0)))
+         (define r3 (rg/guard e (rg/intr p4d/add2 #t 1) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 3 0)))
+         (define r4 (rg/guard e (rg/intr/apply p4d/sum-all #t) (if (rg/intr eq? (rg/intr error-object-kind e) 'improper-list) 4 0)))
+         (define r5 (rg/guard e (rg/intr p4d/wait-host 1) (if (rg/intr eq? (rg/intr error-object-kind e) 'no-coroutine) 5 0)))
+         (rg/intr + r1 (rg/intr + r2 (rg/intr + r3 (rg/intr + r4 r5))))",
+    );
+    assert_eq!(seen, Seen::Fixnum(132));
+
+    // Uncaught host fault propagates with the same fault kind on both back ends.
+    assert_eq!(agree_hosted("(rg/intr p4d/checked-div 10 0)"), Seen::Raised("divide-by-zero"));
+    assert_eq!(agree_hosted("(rg/intr p4d/add2 #f 1)"), Seen::Raised("wrong-type"));
+}
+
+#[test]
+fn remaining_constant_kinds_agree_with_the_vm() {
+    // Bytevector literal, immutability check, exact bignum, exact rational, exact & inexact complex numbers.
+    let (seen, _) = agree(
+        "(define bv '#u8(10 20 255))
+         (define imm (rg/guard e (rg/intr bytevector-int-set! bv 0 1 #f 1) (if (rg/intr eq? (rg/intr error-object-kind e) 'immutable) 1 0)))
+         (define big 1000000000000000000000000000000)
+         (define big_ok (if (rg/intr = (rg/intr - (rg/intr + big 42) big) 42) 10 0))
+         (define neg_big -1000000000000000000000000000000)
+         (define neg_ok (if (rg/intr = (rg/intr + big neg_big) 0) 20 0))
+         (define rat 3/7)
+         (define rat_ok (if (rg/intr = (rg/intr * rat 14) 6) 30 0))
+         (define c1 3+4i)
+         (define c2 1-2i)
+         (define c_ok (if (rg/intr = (rg/intr + c1 c2) 4+2i) 40 0))
+         (define c3 1.5+2.5i)
+         (define c3_ok (if (rg/intr = (rg/intr imag-part c3) 2.5) 50 0))
+         (rg/intr + (rg/intr bytevector-int-ref bv 2 #f 1)
+           (rg/intr + imm (rg/intr + big_ok (rg/intr + neg_ok (rg/intr + rat_ok (rg/intr + c_ok c3_ok))))))",
+    );
+    assert_eq!(seen, Seen::Fixnum(255 + 1 + 10 + 20 + 30 + 40 + 50));
+
+    // Frozen table constant (produced by cp0 folding an immutable table / shape) and uninterned symbol constant.
+    let (seen, _) = agree(
+        "(define t (rg/intr table 'a 10 'b 32))
+         (rg/intr + (rg/intr table-ref t 'a 0) (rg/intr table-ref t 'b 0))",
+    );
+    assert_eq!(seen, Seen::Fixnum(42));
+}
+
+#[test]
+fn host_yields_and_backend_coroutines_work_end_to_end() {
+    use ragwort_common_core::host::{HostCx, HostLibrary};
+    use ragwort_wasm_host::WasmHostLib;
+
+    static DEFS: &[&[ragwort_common_core::host::HostDef]] = &[phase4d_hosts::Lib::DEFS];
+    static WASM_LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<phase4d_hosts::Lib>()];
+    const WASM_HOSTS: HostDispatch = HostDispatch { libs: &WASM_LIBS };
+    let callable = Callable::new(DEFS);
+
+    // Program returns a vector of 4 coroutines exercising:
+    //   0: `co/yield` to host + multi-value resume from host
+    //   1: `Reply::HostYield` (`CORO_WAITING`) + resume with answer
+    //   2: nested coroutine calling `Reply::HostYield` inside `outer`
+    //   3: coroutine with `dynamic-wind` that yields (for `raise_in` and `close`)
+    let source = "
+        (define trace 0)
+        (define (dw before thunk after)
+          (let ((outside (rg/intr winders))
+                (w (rg/intr make-winder before after)))
+            (before)
+            (rg/intr set-winders! (rg/intr cons w outside))
+            (let ((res (thunk)))
+              (rg/intr set-winders! outside)
+              (after)
+              res)))
+        (define c0
+          (rg/intr make-coroutine
+            (lambda ()
+              (let ((got (rg/req collect (lambda () (rg/req co/yield 11 22)))))
+                (rg/intr + (rg/intr car got) (rg/intr car (rg/intr cdr got)))))))
+        (define c1
+          (rg/intr make-coroutine
+            (lambda ()
+              (let ((ans (rg/intr p4d/wait-host 99)))
+                (rg/intr + ans 1)))))
+        (define inner
+          (rg/intr make-coroutine
+            (lambda ()
+              (let ((ans (rg/intr p4d/wait-host 77)))
+                (rg/intr * ans 2)))))
+        (define c2
+          (rg/intr make-coroutine
+            (lambda ()
+              (rg/intr + 100 (rg/req co/resume inner)))))
+        (define c3
+          (rg/intr make-coroutine
+            (lambda ()
+              (dw (lambda () (set! trace (rg/intr + trace 1)))
+                  (lambda () (rg/guard e (rg/intr p4d/wait-host 55) (rg/intr + e 1000)))
+                  (lambda () (set! trace (rg/intr + trace 10)))))))
+        (define c4
+          (rg/intr make-coroutine
+            (lambda ()
+              (dw (lambda () (set! trace (rg/intr + trace 100)))
+                  (lambda () (rg/intr p4d/wait-host 66))
+                  (lambda () (set! trace (rg/intr + trace 1000)))))))
+        (define (get-trace) trace)
+        (define (status-of co) (rg/intr coroutine-state co))
+        (rg/intr vector c0 c1 c2 c3 c4 get-trace status-of inner)
+    ";
+    let (programs, slots) = Arena::new(1 << 26, 0).mutate(|mc| {
+        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
+        let session = SyntaxSession::new(mc, source).expect("room for the source");
+        let files = [&session];
+        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[] };
+        let backend = Wasm::<Wasmtime>::new();
+        let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm compiles it");
+        (programs_of(mc, &loaded.thunks), loaded.module.items(mc).len() as u32)
+    });
+
+    let engine = Wasmtime::new().expect("an engine");
+    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
+    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, WASM_HOSTS).expect("the runtime starts");
+    let module = runtime.make_module(slots).expect("a module");
+    let mut loaded = Vec::new();
+    for compiled in &programs {
+        loaded.push(runtime.load(&engine, compiled, &module).expect("loads"));
+    }
+    let mut vec_handle = None;
+    for (idx, program) in loaded.iter().enumerate() {
+        let is_last = idx + 1 == loaded.len();
+        runtime
+            .step(|session| {
+                Wasm::<Wasmtime>::set_fuel(session, FUEL);
+                let mut ran = session.start(program).expect("starts");
+                while matches!(ran, Ran::Paused) {
+                    ran = Wasm::<Wasmtime>::run(session).expect("continues");
+                }
+                let Ran::Done(val) = ran else { panic!("expected Done") };
+                if is_last {
+                    vec_handle = Some(Wasm::<Wasmtime>::handle(session, val).expect("handle"));
+                }
+            })
+            .expect("step");
+    }
+    let vec_handle = vec_handle.expect("vector handle");
+
+    runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, FUEL);
+            let vec_val = Wasm::<Wasmtime>::value(session, &vec_handle).expect("vec");
+            let items = session
+                .with_cx(|cx| {
+                    let v = cx.as_vector(vec_val).ok_or(ragwort_common_core::Fault::WrongType)?;
+                    cx.vector_items(v)
+                })
+                .expect("items");
+            let (c0, c1, c2, c3, c4) = (items[0], items[1], items[2], items[3], items[4]);
+            let inner = items[7];
+
+            // 1. `co/yield` to host (`host == false`), then multi-value resume from host.
+            let Ran::Yielded { values, host } = Wasm::<Wasmtime>::resume(session, c0, &[]).expect("resume c0") else {
+                panic!("expected c0 yield");
+            };
+            assert!(!host);
+            let yielded = session.with_cx(|cx| cx.list_items(values)).expect("list").expect("proper list");
+            assert_eq!(yielded.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(11), Seen::Fixnum(22)]);
+            let (a, b) = session.with_cx(|cx| (cx.integer(20).unwrap(), cx.integer(22).unwrap()));
+            let Ran::Done(done) = Wasm::<Wasmtime>::resume(session, c0, &[a, b]).expect("resume c0 again") else {
+                panic!("expected c0 done");
+            };
+            assert_eq!(seen_bits(done.bits()), Seen::Fixnum(42));
+
+            // 2. `Reply::HostYield` (`host == true`), status is `CORO_WAITING` (6), then resume with answer.
+            let Ran::Yielded { values, host } = Wasm::<Wasmtime>::resume(session, c1, &[]).expect("resume c1") else {
+                panic!("expected c1 host yield");
+            };
+            assert!(host);
+            let yielded = session.with_cx(|cx| cx.list_items(values)).expect("list").expect("proper list");
+            assert_eq!(yielded.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(99)]);
+            let mut st = [0];
+            session.instance().call(Export::CoroutineCurrent, &[], &mut st).expect("current");
+            assert_eq!(st[0], Value::FALSE.to_bits());
+            let ans = session.with_cx(|cx| cx.integer(41).unwrap());
+            let Ran::Done(done) = Wasm::<Wasmtime>::resume(session, c1, &[ans]).expect("resume c1 with answer") else {
+                panic!("expected c1 done");
+            };
+            assert_eq!(seen_bits(done.bits()), Seen::Fixnum(42));
+
+            // 3. Nested coroutine host yield (`c2` -> `inner` -> `wait-host`).
+            let Ran::Yielded { values, host } = Wasm::<Wasmtime>::resume(session, c2, &[]).expect("resume c2") else {
+                panic!("expected c2 nested host yield");
+            };
+            assert!(host);
+            let yielded = session.with_cx(|cx| cx.list_items(values)).expect("list").expect("proper list");
+            assert_eq!(yielded.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(77)]);
+            let ans = session.with_cx(|cx| cx.integer(21).unwrap());
+            let Ran::Done(done) = Wasm::<Wasmtime>::resume(session, c2, &[ans]).expect("resume c2 with answer") else {
+                panic!("expected c2 done");
+            };
+            assert_eq!(seen_bits(done.bits()), Seen::Fixnum(142));
+            let _ = inner;
+
+            // 4. `Backend::raise_in` on a `CORO_WAITING` coroutine catches inside its `rg/guard` and runs its `after` winder.
+            let Ran::Yielded { host, .. } = Wasm::<Wasmtime>::resume(session, c3, &[]).expect("resume c3") else {
+                panic!("expected c3 host yield");
+            };
+            assert!(host);
+            let err_val = session.with_cx(|cx| cx.integer(7).unwrap());
+            let Ran::Done(done) = Wasm::<Wasmtime>::raise_in(session, c3, err_val).expect("raise_in c3") else {
+                panic!("expected c3 caught raise");
+            };
+            assert_eq!(seen_bits(done.bits()), Seen::Fixnum(1007));
+
+            // 5. `Backend::close` on a `CORO_WAITING` coroutine runs its `after` winder and marks it dead.
+            let Ran::Yielded { host, .. } = Wasm::<Wasmtime>::resume(session, c4, &[]).expect("resume c4") else {
+                panic!("expected c4 host yield");
+            };
+            assert!(host);
+            let Ran::Done(done) = Wasm::<Wasmtime>::close(session, c4).expect("close c4") else {
+                panic!("expected c4 closed");
+            };
+            assert_eq!(done.bits(), Value::VOID.to_bits());
+            // Resuming a closed coroutine raises `not-pending`.
+            let Ran::Raised(raised) = Wasm::<Wasmtime>::resume(session, c4, &[]).expect("resume dead c4") else {
+                panic!("expected not-pending raise");
+            };
+            let mut kind = [0];
+            session.instance().call(Export::ErrorKind, &[raised.bits()], &mut kind).expect("error kind");
+            assert_eq!(ragwort_common_core::Fault::KINDS[kind[0] as usize], "not-pending");
+
+            // Verify `get-trace` recorded c3 before (1) + after (10) + c4 before (100) + after (1000) = 1111.
+            let get_trace = items[5];
+            let trace_co = Wasm::<Wasmtime>::make_coroutine(session, get_trace).expect("trace coro");
+            let Ran::Done(traced) = Wasm::<Wasmtime>::resume(session, trace_co, &[]).expect("run get-trace") else {
+                panic!("expected trace result");
+            };
+            assert_eq!(seen_bits(traced.bits()), Seen::Fixnum(1111));
+        })
+        .expect("step");
+}
+
+#[test]
+fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
+    use std::collections::HashMap;
+    use ragwort_common_types::gc::Gc;
+    use ragwort_common_core::objects::Module;
+
+    // Every runtime prelude library except `scheme/debug` (debug requests) and `scheme/syntax` / `scheme/datatype` (macro-only).
+    const PRELUDE: &[&str] = &[
+        "scheme/core",
+        "scheme/list",
+        "scheme/number",
+        "scheme/fixnum",
+        "scheme/string",
+        "scheme/vector",
+        "scheme/bytevector",
+        "scheme/table",
+        "scheme/error",
+        "scheme/cont",
+        "scheme/dynamic-wind",
+        "scheme/coro",
+        "scheme/weak",
+    ];
+
+    struct MapResolver<'gc>(HashMap<&'static str, Gc<'gc, Module>>);
+    impl<'gc> ragwort_common_front::module::Resolver<'gc> for MapResolver<'gc> {
+        fn resolve(&mut self, _: &Mutation<'gc>, name: &str, _: Value<'gc>) -> Option<Gc<'gc, Module>> {
+            self.0.get(name).copied()
+        }
+    }
+
+    let program_src = r#"
+        (require "scheme/core" "scheme/list" "scheme/number" "scheme/fixnum"
+                 "scheme/string" "scheme/vector" "scheme/bytevector" "scheme/table"
+                 "scheme/error" "scheme/cont" "scheme/dynamic-wind" "scheme/coro" "scheme/weak")
+
+        ;; Higher-order list ops, foldl, map, filter
+        (define xs (map (lambda (x) (* x x)) '(1 2 3 4 5)))
+        (define sum-sq (foldl + 0 xs))
+
+        ;; Dynamic-wind + call/cc + guard
+        (define dw-log 0)
+        (define caught
+          (guard (e ((error-object? e) 100))
+            (dynamic-wind
+              (lambda () (set! dw-log (+ dw-log 1)))
+              (lambda () (error "boom" 1 2))
+              (lambda () (set! dw-log (+ dw-log 10))))))
+
+        ;; Coroutines with co/status, co/resume, co/yield, co/close
+        (define co (make-coroutine (lambda (x) (co/yield (+ x 1)) (+ x 2))))
+        (define st0 (if (eq? (co/status co) 'pending) 1 0))
+        (define y1 (co/resume co 10))
+        (define st1 (if (eq? (co/status co) 'pending) 1 0))
+        (define y2 (co/resume co))
+        (define st2 (if (eq? (co/status co) 'dead) 1 0))
+
+        ;; Structs & enums with match
+        (struct point (x y))
+        (enum Opt None (Some v))
+        (define p (point 12 30))
+        (define o (Opt:Some (+ (point-x p) (point-y p))))
+        (define matched (match o [(Opt:None) 0] [(Opt:Some n) n]))
+
+        ;; Keyword procedures & case-lambda
+        (define (kw-fn a #:scale [s 2] #:offset [off 0]) (+ (* a s) off))
+        (define kv (+ (kw-fn 5) (kw-fn 5 #:scale 3 #:offset 1)))
+        (define cl (case-lambda [(x) x] [(x y) (+ x y)]))
+        (define clv (+ (cl 3) (cl 4 5)))
+
+        ;; Exact rationals, bytevectors, tables, strings
+        (define num-ok (if (= (+ 1/3 1/6) 1/2) 1 0))
+        (define bv (make-bytevector 4 7))
+        (define bv-sum (+ (bytevector-u8-ref bv 0) (bytevector-length bv)))
+        (define t (table 'k 8))
+        (define tv (table-ref t 'k 0))
+        (define sv (string-length (string-append "rag" "wort")))
+
+        (+ sum-sq dw-log caught st0 y1 st1 y2 st2 matched kv clv num-ok bv-sum tv sv)
+    "#;
+
+    let engine = Wasmtime::new().expect("an engine");
+    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
+    let mut runtime = WasmRuntime::new(&engine, &bytes, 64 << 20, HostDispatch::NONE).expect("the runtime starts");
+
+    Arena::new(1 << 27, 0).mutate(|mc| {
+        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
+        let mut vm_mods = MapResolver(HashMap::new());
+        let mut wasm_mods = MapResolver(HashMap::new());
+
+        for &name in PRELUDE {
+            let text = ragwort_scheme::MODULES
+                .iter()
+                .find(|&&(n, _)| n == name)
+                .map(|&(_, s)| s)
+                .unwrap_or_else(|| panic!("missing prelude library {name}"));
+
+            // Compile & run on VM
+            let session = SyntaxSession::new(mc, text).expect("syntax");
+            let files = [&session];
+            let src = Source { name, callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+            let vm_loaded = load(mc, symbols, &src, &mut vm_mods).unwrap_or_else(|e| panic!("VM failed on {name}: {e:?}"));
+            for thunk in vm_loaded.thunks {
+                run_vm(mc, thunk);
+            }
+            vm_mods.0.insert(name, vm_loaded.module);
+
+            // Compile & run on Wasm (one linked module per prelude library!)
+            let session = SyntaxSession::new(mc, text).expect("syntax");
+            let files = [&session];
+            let src = Source { name, callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+            let backend = Wasm::<Wasmtime>::linking();
+            let wasm_loaded = load_with(mc, symbols, &src, &mut wasm_mods, &backend)
+                .unwrap_or_else(|e| panic!("Wasm compile failed on {name}: {e:?}"));
+            let linked = backend.finish_module().expect("linked prelude module");
+            let slots = wasm_loaded.module.items(mc).len() as u32;
+            let wasm_mod = runtime.make_module(slots).expect("wasm module");
+            runtime.register_library(name, &wasm_mod);
+            let loaded = runtime
+                .load_linked(&engine, &linked, &wasm_mod)
+                .unwrap_or_else(|e| panic!("Wasm load failed on {name}: {e:?}"));
+            for (i, prog) in loaded.iter().enumerate() {
+                let res = run_wasm(&mut runtime, prog);
+                assert!(!matches!(res, Seen::Raised(_)), "prelude {name} form {i} raised: {res:?}");
+            }
+            wasm_mods.0.insert(name, wasm_loaded.module);
+        }
+
+        // Now compile & run the test program against the prelude on BOTH VM and Wasm!
+        let session = SyntaxSession::new(mc, program_src).expect("syntax");
+        let files = [&session];
+        let src = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let vm_main = load(mc, symbols, &src, &mut vm_mods).expect("VM compiles main");
+        let mut vm_result = Seen::Other;
+        for thunk in vm_main.thunks {
+            vm_result = run_vm(mc, thunk);
+        }
+
+        let session = SyntaxSession::new(mc, program_src).expect("syntax");
+        let files = [&session];
+        let src = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let backend = Wasm::<Wasmtime>::linking();
+        let wasm_main = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles main");
+        let linked = backend.finish_module().expect("linked main");
+        let wasm_mod = runtime.make_module(wasm_main.module.items(mc).len() as u32).expect("main module");
+        let loaded = runtime.load_linked(&engine, &linked, &wasm_mod).expect("main loads");
+        let mut wasm_result = Seen::Other;
+        for (i, prog) in loaded.iter().enumerate() {
+            wasm_result = run_wasm(&mut runtime, prog);
+            assert!(!matches!(wasm_result, Seen::Raised(_)), "main form {i}/{} raised: {wasm_result:?} (constants: {:?})", loaded.len(), linked.forms[i].constants);
+        }
+
+        // sum-sq=55, dw-log=11, caught=100, st0=1, y1=11, st1=1, y2=12, st2=1,
+        // matched=42, kv=10+16=26, clv=3+9=12, num-ok=1, bv-sum=11, tv=8, sv=7
+        let expected = Seen::Fixnum(55 + 11 + 100 + 1 + 11 + 1 + 12 + 1 + 42 + 26 + 12 + 1 + 11 + 8 + 7);
+        assert_eq!(vm_result, expected);
+        assert_eq!(wasm_result, vm_result);
+    });
+}
+
+/// Proves that `Interface::by_slot` keeps `Export::inline` intact so `cp0` inlines cross-module calls to
+/// Wasm-compiled prelude libraries (such as `+`, `-`, `*`, `<`, `car`, `cdr`, `cons`, `null?`, `map`), leaving
+/// zero `module-ref` references to those libraries when all calls are direct, while still supporting first-class
+/// use of those same imports via `module-ref`.
+#[test]
+fn wasm_inlines_cross_module_prelude_calls() {
+    use std::collections::HashMap;
+
+    use ragwort_wasm_compiler::codegen::Constant;
+
+    struct MapResolver<'gc>(HashMap<&'static str, ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>>);
+    impl<'gc> ragwort_common_front::module::Resolver<'gc> for MapResolver<'gc> {
+        fn resolve(
+            &mut self,
+            _mc: &Mutation<'gc>,
+            name: &str,
+            _from: Value<'gc>,
+        ) -> Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>> {
+            self.0.get(name).copied()
+        }
+    }
+
+    const LIBS: &[&str] = &["scheme/core", "scheme/number", "scheme/list"];
+
+    // All calls to scheme/number and scheme/list here are direct and should inline completely.
+    let direct_src = r#"
+        (require "scheme/core")
+        (require "scheme/number")
+        (require "scheme/list")
+
+        (define (build n acc)
+          (if (= n 0) acc (build (- n 1) (cons (* n n) acc))))
+
+        (define (sum-list xs acc)
+          (if (null? xs) acc (sum-list (cdr xs) (+ acc (car xs)))))
+
+        (sum-list (build 10 '()) 0)
+    "#;
+
+    // Passing `+` as a first-class value to `foldl` still works via `module-ref`.
+    let first_class_src = r#"
+        (require "scheme/core")
+        (require "scheme/number")
+        (require "scheme/list")
+
+        (define (apply-op op xs) (foldl op 0 xs))
+        (apply-op + (list 1 2 3 4 5 6 7 8 9 10))
+    "#;
+
+    let engine = Wasmtime::new().expect("an engine");
+    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
+    let mut runtime = WasmRuntime::new(&engine, &bytes, 64 << 20, HostDispatch::NONE).expect("the runtime starts");
+
+    Arena::new(1 << 26, 0).mutate(|mc| {
+        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
+        let mut wasm_mods = MapResolver(HashMap::new());
+
+        for &name in LIBS {
+            let text = ragwort_scheme::MODULES.iter().find(|&&(n, _)| n == name).map(|&(_, s)| s).expect("prelude library");
+            let session = SyntaxSession::new(mc, text).expect("syntax");
+            let files = [&session];
+            let src = Source { name, callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+            let backend = Wasm::<Wasmtime>::linking();
+            let wasm_loaded = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles library");
+            let linked = backend.finish_module().expect("linked library");
+            let wasm_mod = runtime.make_module(wasm_loaded.module.items(mc).len() as u32).expect("wasm module");
+            runtime.register_library(name, &wasm_mod);
+            let loaded = runtime.load_linked(&engine, &linked, &wasm_mod).expect("library loads");
+            for prog in &loaded {
+                let res = run_wasm(&mut runtime, prog);
+                assert!(!matches!(res, Seen::Raised(_)), "library {name} raised: {res:?}");
+            }
+            wasm_mods.0.insert(name, wasm_loaded.module);
+        }
+
+        // Direct calls: zero `Constant::Module("scheme/number" | "scheme/list")` should remain!
+        let session = SyntaxSession::new(mc, direct_src).expect("syntax");
+        let files = [&session];
+        let src = Source { name: "direct", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let backend = Wasm::<Wasmtime>::linking();
+        let loaded_mod = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles direct");
+        let linked = backend.finish_module().expect("linked direct");
+        for (i, form) in linked.forms.iter().enumerate() {
+            for constant in &form.constants {
+                if let Constant::Module(name) = constant {
+                    assert!(
+                        name != "scheme/number" && name != "scheme/list",
+                        "direct form {i} unexpectedly kept a module-ref to {name:?}: {:?}",
+                        form.constants
+                    );
+                }
+            }
+        }
+        let wasm_mod = runtime.make_module(loaded_mod.module.items(mc).len() as u32).expect("direct module");
+        let loaded = runtime.load_linked(&engine, &linked, &wasm_mod).expect("direct loads");
+        let mut out = Seen::Other;
+        for prog in &loaded {
+            out = run_wasm(&mut runtime, prog);
+        }
+        assert_eq!(out, Seen::Fixnum(385));
+
+        // First-class import value (`+` passed to a higher-order function) still works via `module-ref`.
+        let session = SyntaxSession::new(mc, first_class_src).expect("syntax");
+        let files = [&session];
+        let src = Source { name: "first-class", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let backend = Wasm::<Wasmtime>::linking();
+        let loaded_mod = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles first-class");
+        let linked = backend.finish_module().expect("linked first-class");
+        let wasm_mod = runtime.make_module(loaded_mod.module.items(mc).len() as u32).expect("first-class module");
+        let loaded = runtime.load_linked(&engine, &linked, &wasm_mod).expect("first-class loads");
+        let mut out = Seen::Other;
+        for prog in &loaded {
+            out = run_wasm(&mut runtime, prog);
+        }
+        assert_eq!(out, Seen::Fixnum(55));
+    });
+}

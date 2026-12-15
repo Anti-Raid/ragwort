@@ -17,12 +17,15 @@ use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{OBJECT_TAG, TAG_MASK};
+use ragwort_common_types::num::{BigFields, ComplexFields, Numbers, RatioFields};
 use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::{Keyword, Symbol};
+use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_common_core::{Fault, Request};
-use ragwort_common_core::objects::{self, ModuleFields};
+use ragwort_common_core::objects::{self, ModuleFields, StructFields, StructTypeFields};
+use ragwort_common_core::structs::{Structs, TypeFlags};
 use ragwort_wasm_layout::objects::{WasmClauses, WasmClausesFields};
 use ragwort_wasm_layout::{PARAMS_MAX, RECORD_HEADER_SLOTS, WINDOW_FRAME, WINDOW_VALUES};
 use wasm_encoder::{BlockType, ConstExpr, EntityType, Function, GlobalSection, GlobalType, ImportSection, MemArg, MemArgTarget, TypeSection, ValType};
@@ -72,10 +75,11 @@ enum Extra {
     Running,
     MakeCoroutine,
     ErrorIrritants,
+    StackSpread,
 }
 
 impl Extra {
-    const ALL: [Extra; 10] = [
+    const ALL: [Extra; 11] = [
         Extra::MakeCaseClosure,
         Extra::ClosureSet,
         Extra::ClosureGet,
@@ -86,6 +90,7 @@ impl Extra {
         Extra::Running,
         Extra::MakeCoroutine,
         Extra::ErrorIrritants,
+        Extra::StackSpread,
     ];
 
     fn name(self) -> &'static str {
@@ -100,6 +105,7 @@ impl Extra {
             Extra::Running => "gc_running",
             Extra::MakeCoroutine => "gc_make_coroutine",
             Extra::ErrorIrritants => "gc_error_irritants",
+            Extra::StackSpread => "gc_stack_spread",
         }
     }
 
@@ -112,6 +118,7 @@ impl Extra {
             Extra::IntrinsicApply => &[ValType::I32, ValType::I32],
             Extra::ApplySpread => &[ValType::I64, ValType::I64],
             Extra::SetWinders | Extra::ErrorIrritants => &[ValType::I64],
+            Extra::StackSpread => &[ValType::I32],
         }
     }
 
@@ -123,7 +130,7 @@ impl Extra {
             | Extra::Running
             | Extra::MakeCoroutine
             | Extra::ErrorIrritants => &[ValType::I64],
-            Extra::ClosureSet | Extra::RootWindow | Extra::ApplySpread | Extra::SetWinders => &[ValType::I32],
+            Extra::ClosureSet | Extra::RootWindow | Extra::ApplySpread | Extra::SetWinders | Extra::StackSpread => &[ValType::I32],
         }
     }
 
@@ -156,13 +163,49 @@ pub enum Constant {
     String(String),
     /// An interned symbol of this name.
     Symbol(String),
+    /// An uninterned symbol with this name and compiler-side identity `id`.
+    UninternedSymbol { id: u64, name: String },
     /// An interned keyword (`#:name`).
     Keyword(String),
     /// A flonum that does not fit in a value word.
     Flonum(f64),
+    /// An exact bignum: sign and little-endian `u64` magnitude limbs.
+    BigInt { negative: bool, limbs: Vec<u64> },
+    /// An exact rational (`num / den`).
+    Ratio(Part, Part),
+    /// A complex number (`re + im*i`).
+    Complex(Part, Part),
+    /// A bytevector (mutable or immutable).
+    Bytevector { bytes: Vec<u8>, immutable: bool },
     Pair(Part, Part),
     /// An immutable vector.
     Vector(Vec<Part>),
+    /// A table shape, by its ordered key parts.
+    Shape(Vec<Part>),
+    /// A table (mutable or frozen), by its `(key, value)` entries.
+    Table { entries: Vec<(Part, Part)>, frozen: bool },
+    /// A plain struct type descriptor, identified by compiler-side `id` so forms of a module share one runtime type.
+    StructType {
+        id: u64,
+        name: Part,
+        parent: Part,
+        fields: Vec<Part>,
+        field_flags: Vec<u8>,
+        flags: u32,
+        owner: Part,
+        meta: Part,
+    },
+    /// An enum base type and its variants `(variant_name, field_names, field_flags)`, identified by compiler-side `id`.
+    EnumBase {
+        id: u64,
+        name: Part,
+        variants: Vec<(Part, Vec<Part>, Vec<u8>)>,
+        fold: bool,
+    },
+    /// Variant `index` of enum base type `base`.
+    EnumVariant { base: Part, index: u32 },
+    /// A struct instance of type `kind` with field values `fields`.
+    Struct { kind: Part, fields: Vec<Part> },
     /// A `case-lambda` clause table: `(rel_func_offset, encoded_arity)` entries in declaration order.
     Clauses(Vec<(u32, u32)>),
     /// The variables of the library of this name, which the host registered with the runtime. Code reads them through the
@@ -323,6 +366,28 @@ impl<'gc> Constants<'gc> {
             let double = value.as_flonum(mc).ok_or(CompileError::NotYet("a constant of this kind"))?;
             return Ok(Constant::Flonum(double));
         }
+        if let Some(number) = Numbers::of(value) {
+            return match number {
+                Numbers::Big(big) => {
+                    let count = big.digits(mc) as usize;
+                    mc.spend_work((count as u64).saturating_mul(ITEM_WORK))?;
+                    let words = big.items(mc).words();
+                    let mut limbs = Vec::with_capacity(count);
+                    for cell in words.iter().take(count) {
+                        limbs.push(cell.get());
+                    }
+                    Ok(Constant::BigInt { negative: big.negative(mc), limbs })
+                }
+                Numbers::Ratio(ratio) => Ok(Constant::Ratio(self.part(ratio.num(mc)), self.part(ratio.den(mc)))),
+                Numbers::Complex(complex) => Ok(Constant::Complex(self.part(complex.re(mc)), self.part(complex.im(mc)))),
+            };
+        }
+        if let Some(bv) = AnyBytevector::of(value) {
+            let bytes = bv.to_vec(mc);
+            mc.spend_work(bytes.len() as u64)?;
+            let immutable = Bytevectors::new(mc).mutable(value).is_none();
+            return Ok(Constant::Bytevector { bytes, immutable });
+        }
         if let Some(pair) = Pair::of(value) {
             return Ok(Constant::Pair(self.part(pair.head(mc)), self.part(pair.tail(mc))));
         }
@@ -335,6 +400,25 @@ impl<'gc> Constants<'gc> {
             }
             return Ok(Constant::Vector(items));
         }
+        if let Some(shape) = Shape::of(value) {
+            let len = shape.len(mc);
+            mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
+            let mut keys = Vec::with_capacity(len);
+            for index in 0..len {
+                let key = shape.key(mc, index).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                keys.push(self.part(key));
+            }
+            return Ok(Constant::Shape(keys));
+        }
+        if let Some(table) = Table::of(value) {
+            let iter = table.entries(mc).map_err(|_| CompileError::OutOfMemory)?;
+            let mut entries = Vec::new();
+            for (key, val) in iter {
+                mc.spend_work(2 * ITEM_WORK)?;
+                entries.push((self.part(key), self.part(val)));
+            }
+            return Ok(Constant::Table { entries, frozen: table.is_frozen(mc) });
+        }
         let strings = Strings::new(mc);
         if let Some(string) = strings.string(value) {
             let text = string::to_string(&strings, string);
@@ -342,12 +426,13 @@ impl<'gc> Constants<'gc> {
             return Ok(Constant::String(text));
         }
         if let Some(symbol) = Symbol::of(value) {
-            if !symbol.is_interned(mc) {
-                return Err(CompileError::NotYet("an uninterned symbol constant"));
-            }
             let name = string::to_string(&strings, symbol.name(mc));
             mc.spend_work(name.len() as u64)?;
-            return Ok(Constant::Symbol(name));
+            if symbol.is_interned(mc) {
+                return Ok(Constant::Symbol(name));
+            }
+            let id = symbol.unique_number(mc).unwrap_or(value.to_bits());
+            return Ok(Constant::UninternedSymbol { id, name });
         }
         if let Some(keyword) = Keyword::of(value) {
             let name = string::to_string(&strings, keyword.symbol(mc).name(mc));
@@ -363,6 +448,71 @@ impl<'gc> Constants<'gc> {
                 entries.push((packed as u32, (packed >> 32) as u32));
             }
             return Ok(Constant::Clauses(entries));
+        }
+        if let Some(st) = value.downcast::<objects::StructType>(mc) {
+            if let Some((base, index)) = Structs(mc).variant_of(st) {
+                return Ok(Constant::EnumVariant { base: self.part(Value::object(mc, base)), index: index as u32 });
+            }
+            if let Some(variants_vec) = AnyVector::of(st.variants(mc)) {
+                let count = variants_vec.len(mc);
+                mc.spend_work((count as u64).saturating_mul(ITEM_WORK))?;
+                let mut variants = Vec::with_capacity(count);
+                let mut fold = false;
+                for i in 0..count {
+                    let v = variants_vec
+                        .get(mc, i)
+                        .and_then(|val| val.downcast::<objects::StructType>(mc))
+                        .ok_or(CompileError::NotYet("a constant of this kind"))?;
+                    if i == 0 {
+                        fold = TypeFlags::from_bits_truncate(v.flags(mc)).contains(TypeFlags::FOLD_CONST);
+                    }
+                    let v_names = AnyVector::of(v.names(mc)).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                    let v_flags = AnyBytevector::of(v.field_flags(mc)).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                    let n_fields = v.fields(mc) as usize;
+                    let mut field_names = Vec::with_capacity(n_fields);
+                    let mut field_flags = Vec::with_capacity(n_fields);
+                    for f in 0..n_fields {
+                        let fname = v_names.get(mc, f).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                        field_names.push(self.part(fname));
+                        field_flags.push(v_flags.get(mc, f).unwrap_or(0));
+                    }
+                    variants.push((self.part(v.name(mc)), field_names, field_flags));
+                }
+                return Ok(Constant::EnumBase { id: value.to_bits(), name: self.part(st.name(mc)), variants, fold });
+            }
+            let supers = st.items(mc);
+            let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
+            let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
+            let total_fields = st.fields(mc) as usize;
+            let names_vec = AnyVector::of(st.names(mc)).ok_or(CompileError::NotYet("a constant of this kind"))?;
+            let flags_bv = AnyBytevector::of(st.field_flags(mc)).ok_or(CompileError::NotYet("a constant of this kind"))?;
+            let mut fields = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
+            let mut field_flags = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
+            for f in parent_fields..total_fields {
+                let fname = names_vec.get(mc, f).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                fields.push(self.part(fname));
+                field_flags.push(flags_bv.get(mc, f).unwrap_or(0));
+            }
+            return Ok(Constant::StructType {
+                id: value.to_bits(),
+                name: self.part(st.name(mc)),
+                parent: self.part(parent_val),
+                fields,
+                field_flags,
+                flags: st.flags(mc),
+                owner: self.part(st.owner(mc)),
+                meta: self.part(st.meta(mc)),
+            });
+        }
+        if let Some(inst) = value.downcast::<objects::Struct>(mc) {
+            let kind = inst.kind(mc).ok_or(CompileError::NotYet("a constant of this kind"))?;
+            let items = inst.items(mc);
+            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
+            let mut fields = Vec::with_capacity(items.len());
+            for i in 0..items.len() {
+                fields.push(self.part(items.get(i)));
+            }
+            return Ok(Constant::Struct { kind: self.part(Value::object(mc, kind)), fields });
         }
         if let Some(module) = value.downcast::<objects::Module>(mc) {
             let name = module_name(mc, module)?;
@@ -392,6 +542,80 @@ fn parts_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Vec<Value<'gc>
                 parts.push(item);
             }
         }
+    } else if let Some(number) = Numbers::of(value) {
+        match number {
+            Numbers::Big(_) => {}
+            Numbers::Ratio(ratio) => {
+                mc.spend_work(2 * ITEM_WORK)?;
+                parts.push(ratio.num(mc));
+                parts.push(ratio.den(mc));
+            }
+            Numbers::Complex(complex) => {
+                mc.spend_work(2 * ITEM_WORK)?;
+                parts.push(complex.re(mc));
+                parts.push(complex.im(mc));
+            }
+        }
+    } else if let Some(shape) = Shape::of(value) {
+        let len = shape.len(mc);
+        mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
+        for index in 0..len {
+            if let Some(key) = shape.key(mc, index) {
+                parts.push(key);
+            }
+        }
+    } else if let Some(table) = Table::of(value) {
+        let iter = table.entries(mc).map_err(|_| CompileError::OutOfMemory)?;
+        for (key, val) in iter {
+            mc.spend_work(2 * ITEM_WORK)?;
+            parts.push(key);
+            parts.push(val);
+        }
+    } else if let Some(st) = value.downcast::<objects::StructType>(mc) {
+        if let Some((base, _)) = Structs(mc).variant_of(st) {
+            mc.spend_work(ITEM_WORK)?;
+            parts.push(Value::object(mc, base));
+        } else if let Some(variants_vec) = AnyVector::of(st.variants(mc)) {
+            parts.push(st.name(mc));
+            for i in 0..variants_vec.len(mc) {
+                mc.spend_work(ITEM_WORK)?;
+                if let Some(v) = variants_vec.get(mc, i).and_then(|val| val.downcast::<objects::StructType>(mc)) {
+                    parts.push(v.name(mc));
+                    if let Some(v_names) = AnyVector::of(v.names(mc)) {
+                        for f in 0..v.fields(mc) as usize {
+                            if let Some(fname) = v_names.get(mc, f) {
+                                parts.push(fname);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            parts.push(st.name(mc));
+            let supers = st.items(mc);
+            let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
+            parts.push(parent_val);
+            parts.push(st.owner(mc));
+            parts.push(st.meta(mc));
+            let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
+            if let Some(names_vec) = AnyVector::of(st.names(mc)) {
+                for f in parent_fields..st.fields(mc) as usize {
+                    mc.spend_work(ITEM_WORK)?;
+                    if let Some(fname) = names_vec.get(mc, f) {
+                        parts.push(fname);
+                    }
+                }
+            }
+        }
+    } else if let Some(inst) = value.downcast::<objects::Struct>(mc) {
+        if let Some(kind) = inst.kind(mc) {
+            parts.push(Value::object(mc, kind));
+        }
+        let items = inst.items(mc);
+        mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
+        for i in 0..items.len() {
+            parts.push(items.get(i));
+        }
     }
     Ok(parts)
 }
@@ -414,6 +638,8 @@ struct Plan {
     arities: Vec<u32>,
     /// For each L5 function that is a `case-lambda` (multi-clause or `takes_none`), the index of its `WasmClauses` constant.
     clauses: Vec<Option<u32>>,
+    /// Maps a host call index to its typed `ragwort.host/<name>` import `(func_index, fixed_arity)`, if declared.
+    typed_hosts: HashMap<u16, (u32, u32)>,
     /// The type index of a region function by its parameter count.
     region_types: HashMap<usize, u32>,
     /// The global that holds `gc_root_window()`.
@@ -428,14 +654,18 @@ struct Plan {
 
 /// Compiles `program` to a module. Fails with [`CompileError::NotYet`] if it uses what this round cannot compile.
 pub fn compile<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<Compiled, CompileError> {
-    compile_with_values(mc, program).map(|(compiled, _values)| compiled)
+    compile_with_values(mc, program, &[]).map(|(compiled, _values)| compiled)
 }
 
 /// Compiles `program` as [`compile`] does, and also returns the value of each constant, in the order of
 /// [`Compiled::constants`].
-fn compile_with_values<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<(Compiled, Vec<Value<'gc>>), CompileError> {
+fn compile_with_values<'gc>(
+    mc: &Mutation<'gc>,
+    program: &l5::Program<'_, 'gc>,
+    hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
+) -> Result<(Compiled, Vec<Value<'gc>>), CompileError> {
     let mut builder = Builder::new();
-    let (form, values) = builder.add(mc, program, "init")?;
+    let (form, values) = builder.add_with_hosts(mc, program, "init", hosts, true)?;
     let linked = builder.finish();
     let compiled = Compiled {
         bytes: linked.bytes,
@@ -448,17 +678,32 @@ fn compile_with_values<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) 
     Ok((compiled, values))
 }
 
-/// The type of a module's `init`. The region types follow it.
-const INIT_TYPE: u32 = Convention::DECLARED_TYPES + Extra::ALL.len() as u32;
+/// The most fixed arguments of a host call that uses a typed `ragwort.host/<name>` import.
+pub(super) const MAX_FLAT_HOST: u32 = 8;
 
-/// The index of a module's first own function, its `init`. Imported functions come before it.
-const FIRST_OWN: u32 = Convention::IMPORTED_FUNCTIONS + Extra::ALL.len() as u32;
+/// The import module for untyped `ragwort.host_call`.
+const HOST_CALL_MODULE: &str = "ragwort";
+
+/// The import module for typed `ragwort.host/<name>` imports.
+pub(super) const TYPED_HOST_MODULE: &str = "ragwort.host";
+
+/// The type index of `ragwort.host_call: (i32, i32, i32) -> i32`.
+const HOST_CALL_TYPE: u32 = Convention::DECLARED_TYPES + Extra::ALL.len() as u32;
+
+/// The function index of `ragwort.host_call`.
+pub(super) const HOST_CALL_IMPORT: u32 = Convention::IMPORTED_FUNCTIONS + Extra::ALL.len() as u32;
+
+/// The type of a module's `init`. Typed host-call types and region types follow it.
+const INIT_TYPE: u32 = HOST_CALL_TYPE + 1;
+
+/// The index of a module's first own function (before any typed host imports).
+const FIRST_OWN: u32 = HOST_CALL_IMPORT + 1;
 
 /// The globals that each module of a form declares after the convention's: `roots`, `program` and `cells` of [`Plan`].
 const OWN_GLOBALS: u32 = 3;
 
 /// The sections that every module of compiled code starts with: the convention's types, imports and globals, the
-/// imports of [`Extra`], and the type of `init`.
+/// imports of [`Extra`], `ragwort.host_call`, and the type of `init`.
 struct Prefix {
     types: TypeSection,
     imports: ImportSection,
@@ -476,6 +721,8 @@ impl Prefix {
             types.ty().function(extra.params().iter().copied(), extra.results().iter().copied());
             imports.import(RUNTIME_MODULE, extra.name(), EntityType::Function(Convention::DECLARED_TYPES + position));
         }
+        types.ty().function([ValType::I32, ValType::I32, ValType::I32], [ValType::I32]);
+        imports.import(HOST_CALL_MODULE, "host_call", EntityType::Function(HOST_CALL_TYPE));
         types.ty().function([ValType::I32], [ValType::I32]);
         Prefix { types, imports, globals, convention }
     }
@@ -508,9 +755,10 @@ pub fn compile_form<'id, 'gc>(
     let (mut program, snapshots) = pipeline.lower_to_l5(mc, &trees, form, names, unit)?;
     Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
     pipeline.optimize_l5(mc, &mut program);
+    let hosts = unit.map(module::Unit::hosts).unwrap_or(&[]);
     let (compiled, values) = if let Some(builder) = into {
         let init = format!("init{}", builder.len());
-        let (form, values) = builder.add(mc, &program, &init)?;
+        let (form, values) = builder.add_with_hosts(mc, &program, &init, hosts, false)?;
         let compiled = Compiled {
             bytes: Vec::new(),
             constants: form.constants,
@@ -521,7 +769,7 @@ pub fn compile_form<'id, 'gc>(
         };
         (compiled, values)
     } else {
-        compile_with_values(mc, &program)?
+        compile_with_values(mc, &program, hosts)?
     };
     let thunk = compiled.to_value(mc, &values)?;
     let mut templates = Vec::with_capacity(snapshots.len());
@@ -623,34 +871,37 @@ fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
 /// Fails with [`CompileError::NotYet`] if `prim` is an operation that this round cannot compile.
 fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError> {
     match prim {
-        Prim::Intrinsic(Intrinsic::Values) => {
-            if !tail && spread {
-                Err(CompileError::NotYet("a spread values call"))
+        Prim::Intrinsic(Intrinsic::Values) => Ok(()),
+        Prim::Intrinsic(Intrinsic::ModuleRef) => {
+            if spread {
+                Err(CompileError::InvalidIrFound("a spread module-ref"))
+            } else if tail {
+                Err(CompileError::InvalidIrFound("an intrinsic in tail position"))
             } else {
                 Ok(())
             }
         }
         Prim::Intrinsic(_) => {
             if tail {
-                Err(CompileError::NotYet("an operation in tail position"))
+                Err(CompileError::InvalidIrFound("an intrinsic in tail position"))
             } else {
                 Ok(())
             }
         }
         Prim::Slot(..) => {
             if spread {
-                Err(CompileError::NotYet("a spread slot operation"))
+                Err(CompileError::InvalidIrFound("a spread slot operation"))
             } else if tail {
-                Err(CompileError::NotYet("an operation in tail position"))
+                Err(CompileError::InvalidIrFound("a slot operation in tail position"))
             } else {
                 Ok(())
             }
         }
         Prim::Machine(_) => {
             if spread {
-                Err(CompileError::NotYet("a spread machine operation"))
+                Err(CompileError::InvalidIrFound("a spread machine operation"))
             } else if tail {
-                Err(CompileError::NotYet("a machine operation in tail position"))
+                Err(CompileError::InvalidIrFound("a machine operation in tail position"))
             } else {
                 Ok(())
             }
@@ -675,7 +926,7 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
             }
         }
         Prim::Request(_) => Err(CompileError::NotYet("a request")),
-        Prim::Host { .. } => Err(CompileError::NotYet("a host call")),
+        Prim::Host { .. } => Ok(()),
     }
 }
 

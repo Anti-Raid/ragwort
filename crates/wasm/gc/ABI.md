@@ -270,9 +270,10 @@ stores the arguments and raises `Window.sp` as for an intrinsic (4.8). The host 
 | `0` | `HOST_VALUE` | The value of the call. |
 | `1` | `HOST_RAISE` | A value to raise at the call. |
 | `2` | `HOST_CALL` | A procedure, then the list of its arguments: a tail call that replaces the host call. |
-| `-1` | `HOST_FAULT` | Unchanged, and `sp` too. The host keeps the fault. |
+| `3` | `HOST_YIELD` | A list of yielded values (`Reply::HostYield`), parking the coroutine chain in `CORO_WAITING` (4.17). |
+| `-1` | `HOST_FAULT` | Unchanged, and `sp` too. The host keeps the fault and writes `-(fault.kind() + 2)` to the last-error word for `gc_raise_fault`. |
 
-A host call reads immediates from their bits, and flat strings, pairs, vectors and the other objects of 4.14 in memory by the layout constants (4.6). It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. An allocation during the call may collect (4.2), but nothing moves inside a step, and the host keeps the arguments of a typed import and every value that it makes or reads in the scope (4.13), so they stay valid until it returns. A host yield fails with a fault: a coroutine switch unwinds the frames of compiled code (4.4), so it needs code that returns to the resume loop.
+A host call reads immediates from their bits, and flat strings, pairs, vectors and the other objects of 4.14 in memory by the layout constants (4.6). It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. An allocation during the call may collect (4.2), but nothing moves inside a step, and the host keeps the arguments of a typed import and every value that it makes or reads in the scope (4.13), so they stay valid until it returns. A host yield outside a host-resumed coroutine raises `no-coroutine`; inside one, compiled code calls `gc_coroutine_host_yield`, parking the coroutine chain in `CORO_WAITING` and returning `Ran::Yielded { values, host: true }` to the host (4.17).
 
 ### 4.10 Host objects
 
@@ -405,7 +406,7 @@ Compiled code keeps its continuation in **records** on the running segment, not 
 | Word | Contents |
 | --- | --- |
 | `record.link` (`+0`) | `parent \| marked \| resume << record.resume_shift`. `parent` (masked by `record.parent_mask`) is the offset of the record below; `marked` is `record.marked` (2); `resume` is the funcref-table index of the record's resume function. |
-| `record.size` (`+8`) | `slots << record.slots_shift \| kind << record.kind_shift`: the record's slots, header included, and its kind (`record_kind.call` 0, `record_kind.entry` 1, `record_kind.start` 2). |
+| `record.size` (`+8`) | `slots << record.slots_shift \| kind << record.kind_shift`: the record's slots, header included, and its kind (`record_kind.call` 0, `record_kind.entry` 1, `record_kind.start` 2, `record_kind.host_entry` 3). |
 | `record.marks` (`+16`) | The marks that a return into the record restores. Read only when `marked` is set. |
 
 Both header words are even, so a collection reads them as fixnums. The window's `frame` is the offset of the top record. Every record below `frame` is reachable by following `parent`. The first record below the top that is not a call is the **delimiter**: the run's entry record or the running coroutine's start record.
@@ -468,6 +469,8 @@ A used one-shot continuation, an escape continuation whose `call/ec` returned, a
 | `EscapeExit` | 4 | An escape record. |
 | `Wind` | 5 | A wind record. |
 | `Apply` | 6 | An apply record: calls its procedure with its list of arguments (4.16). |
+| `YieldToHost` | 7 | A `HostEntry` record that `co/yield` reached: returns `ERROR_SENTINEL` with `STATUS_YIELDED` (`12`) and the yielded values list at `Window.value`. |
+| `HostYieldToHost` | 8 | A `HostEntry` record that `Reply::HostYield` reached: returns `ERROR_SENTINEL` with `STATUS_HOST_YIELDED` (`13`) and the yielded values list at `Window.value`. |
 
 `gc_call_target(procedure, count)` gives the table index of a closure that takes `count` arguments as parameters, `-1` for a continuation called with one argument (the call is a throw), `-3` for a call that goes through `Apply` (4.16), or `-2` when the call cannot happen (`gc_raise_fault(-1)` raises why).
 
@@ -491,19 +494,19 @@ A closure's `arity` holds `required | (optional << arity.optional_shift) | (rest
 - `co/close`: `gc_coroutine_close(co, #f)` closes a coroutine. If it is `CORO_NEW` or `CORO_SUSPENDED` with active winders, it enters `co` in state `CORO_CLOSING` (`5`), cuts its suspended body frames down to its `Start` record, and runs a `JumpKind::Close` jump to unwind all `after` winders innermost-first, then marks `co` `CORO_DEAD` and returns `#<void>` to the closer. `co/yield` raises `not-pending` while `CORO_CLOSING`.
 - `co/reset`: `gc_coroutine_close(co, thunk)` validates `thunk` is a procedure first, closes `co` as above, then re-initializes `co` as `CORO_NEW` with `thunk` on its segment and returns `co` (even if an `after` thunk raises an uncaught error, which still propagates to the caller).
 - `co/resume-error`: `gc_coroutine_resume_error(co, err)` switches onto pending `co` and raises `err` there, so `co`'s guards see it (an unstarted coroutine fails immediately without running its body).
-- Host yields (defined, not built): a coroutine whose host call is waiting gets the state `CORO_WAITING`. The host call's record stays on its segment, and the host resumes it once the answer is ready.
+- Host yields and `Backend` coroutine control: the support module exports `enter_resume(co, val, values_list)`, `enter_raise_in(co, err)` (pushing a `RecordKind::HostEntry` record), and `enter_close(co)` (pushing `RecordKind::Entry`). When a host call inside a host-resumed coroutine returns `Reply::HostYield(values)` (`HOST_YIELD`), compiled code calls `gc_coroutine_host_yield(values)`, which saves the coroutine chain in state `CORO_WAITING` (`6`, linked via `WasmCoroutine.waiting`), rewrites the `HostEntry` record to `HostYieldToHost`, and returns `Ran::Yielded { values, host: true }`. A `co/yield` reaching `HostEntry` rewrites it to `YieldToHost` (`Ran::Yielded { values, host: false }`). `gc_coroutine_host_resume` and `gc_coroutine_host_resume_error` accept `CORO_WAITING` (rejoining down to the innermost waiting coroutine), while Scheme `co/resume` refuses `CORO_WAITING` with `not-pending` and `coroutine-state` reports `5` (`waiting`).
 
 ### 4.18 Compiled programs
 
-`ragwort_wasm_compiler::codegen::compile` turns a program of the shared compiler into one Wasm module and a description of its constants (`Compiled`). This round compiles arithmetic, comparisons, intrinsics (including spread intrinsics), branches, loops, switches, module variables, constants, closures, optional parameters, `case-lambda`, keyword procedures and `keyword-apply`, upvalues, calls, tail calls, rest arguments, `> PARAMS_MAX` parameters, `apply` (including spread `apply`), multi-value returns (`values`, `Take`, `ReturnAll`, `receive`, `collect`), guards and `raise`, `with-mark`, `call/cc` / `call/ec` / `call/1cc`, `dynamic-wind`, coroutines (`make-coroutine`, `co/resume`, `co/resume-error`, `co/yield`, `co/close`, `co/reset`, `co/running`, `coroutine-state`), and all machine operations. Anything else fails at compile time with `CompileError::NotYet`, which names the construct: debug requests, host calls, and unsupported constant kinds. Nothing is miscompiled in its place.
+`ragwort_wasm_compiler::codegen::compile` turns a program of the shared compiler into one Wasm module and a description of its constants (`Compiled`). It compiles arithmetic, comparisons, intrinsics (including spread intrinsics), branches, loops, switches, module variables, constants, closures, optional parameters, `case-lambda`, keyword procedures and `keyword-apply`, upvalues, calls, tail calls, rest arguments, `> PARAMS_MAX` parameters, `apply` (including spread `apply`), multi-value returns (`values` including spread `values`, `Take`, `ReturnAll`, `receive`, `collect`), guards and `raise`, `with-mark`, `call/cc` / `call/ec` / `call/1cc`, `dynamic-wind`, coroutines (`make-coroutine`, `co/resume`, `co/resume-error`, `co/yield`, `co/close`, `co/reset`, `co/running`, `coroutine-state`), host calls (typed `ragwort.host/<name>` for fixed arity `<= 8`, and `ragwort.host_call` + `gc_stack_spread` for variadic, `> 8`, and spread host calls), and all machine operations. Anything else fails at compile time with `CompileError::NotYet`, which names the construct: debug requests and cyclic constants. Nothing is miscompiled in its place.
 
-**Through the back end.** `ragwort_wasm_host::Wasm` compiles source as the bytecode compiler does (`load_with` in `ragwort-modules-core`). Each thunk it returns is a **program value** in the compiling arena: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells]`, which `Compiled::from_value` reads back. A host loads it with `WasmRuntime::load` and runs it with `WasmSession::start` and `Backend::run`, which do the steps below.
+**Through the back end.** `ragwort_wasm_host::Wasm` compiles source as the bytecode compiler does (`load_with` in `ragwort-modules-core`). Each thunk it returns is a **program value** in the compiling arena: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells]`, which `Compiled::from_value` reads back. A host loads it with `WasmRuntime::load` and runs it with `WasmSession::start` and `Backend::run`, which do the steps below. Because Wasm-compiled libraries live in Wasm linear memory rather than the compiling arena, `BackendCompile::imports_by_slot` returns `true` for `Wasm`, setting `Interface::by_slot`: imported variables read dynamically via `module-ref`, while `Export::mutable` stays accurate so immutable library exports keep their `Export::inline` templates and `cp0` still inlines cross-module calls (e.g. prelude `+`, `car`, `map`).
 
 **Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each item of each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
 
-**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_closure_get`, `gc_root_window`, `gc_intrinsic_apply`, `gc_apply_spread`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, and `gc_error_irritants` (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_keyword_apply`, `gc_keyword_apply_spread`, `gc_coroutine_resume_error`, `gc_coroutine_close` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
+**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_closure_get`, `gc_root_window`, `gc_intrinsic_apply`, `gc_apply_spread`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `ragwort.host_call`, and typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_keyword_apply`, `gc_keyword_apply_spread`, `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
-**Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps:
+**Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps for the lifetime of the runtime (so closures created by a form never alias a reused root slot):
 
 | Item | Contents |
 | --- | --- |
@@ -512,7 +515,7 @@ A closure's `arity` holds `required | (optional << arity.optional_shift) | (rest
 
 Each region function reads the program vector from its root slot when it starts, so it sees the vector wherever the last collection moved it. A constant that fits in a value word is an immediate in the code and needs no item.
 
-**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: a string (UTF-8 text), an interned symbol (its name), an interned keyword (its name), a flonum that does not fit in a word, a pair, an immutable vector, a `case-lambda` clause table (`WasmClauses`), and a library module (its name). A pair's or a vector's item is either a value word or an earlier constant. An uninterned symbol, a cyclic constant and other kinds fail with `NotYet`.
+**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: strings, interned symbols, uninterned symbols, interned keywords, boxed flonums, exact bignums, exact rationals, complex numbers, mutable and immutable bytevectors, pairs, immutable vectors, table shapes, mutable and frozen tables, plain `StructType` descriptors, enum bases and variants, `Struct` instances, `case-lambda` clause tables (`WasmClauses`), and library modules (by name). Identity-bearing constants (`StructType`, `EnumBase`, `UninternedSymbol`) carry a compiler-side id cached on `WasmModule` so all forms of a module share the exact same runtime descriptor or symbol. Cyclic constants fail with `NotYet`.
 
 **Inline operations.** Besides `+`, `-`, the comparisons, `eq?`, `car`, `cdr`, `not` and `null?`, the code does these with no runtime call in the common case, and calls `gc_intrinsic` otherwise:
 
@@ -611,6 +614,9 @@ See Section 4.11. The vector shadow stack is gone: values live in root slots or 
 | `gc_string_to_scratch` | `(s: u64) -> i32` | Copies the UTF-8 bytes of string `s` to `scratch[..len]` and returns `len`, growing the buffer if needed: `gc_scratch_reserve(0)` gives its address after. Spends `len` work units before it copies (`ERR_TYPE` if `s` is not a string). |
 | `gc_intern_from_scratch` | `(len: u32) -> u64` | Decodes `scratch[..len]` as UTF-8 and interns it as a Ragwort symbol. Spends `len` work units. |
 | `gc_keyword_from_scratch` | `(len: u32) -> u64` | Decodes `scratch[..len]` as UTF-8 and interns it as a Ragwort keyword (`#:name`). Spends `len` work units. |
+| `gc_uninterned_from_scratch` | `(len: u32) -> u64` | Decodes `scratch[..len]` as UTF-8 and allocates a fresh uninterned symbol with that name. Spends `len` work units. |
+| `gc_bytevector_from_scratch` | `(len: u32, immutable: u32) -> u64` | Copies `scratch[..len]` into a new bytevector (immutable when `immutable != 0`, mutable otherwise). |
+| `gc_big_from_scratch` | `(limbs: u32, negative: u32) -> u64` | Reads `limbs` little-endian `u64` magnitude limbs from `scratch[..limbs * 8]` and returns a normalized exact integer (fixnum or `Big`). |
 | `gc_symbol_to_scratch` | `(sym: u64) -> i32` | Copies the UTF-8 bytes of the name of symbol `sym` to `scratch[..len]` and returns `len`, as `gc_string_to_scratch` does. Spends `len` work units (`ERR_TYPE` if `sym` is not a symbol). |
 
 ### 5.5 Write Barrier & Type Tags
@@ -700,6 +706,8 @@ All arithmetic functions accept any Ragwort number (fixnum, bignum, rational, fl
 | `gc_flonum` | `(val: f64) -> u64` | Boxes an `f64` as a flonum. |
 | `gc_as_flonum` | `(val: u64) -> f64` | Unboxes a flonum (`NaN` + `ERR_TYPE` if not a flonum). |
 | `gc_num_from_i64` | `(n: i64) -> u64` | Converts `i64` to a fixnum or bignum. |
+| `gc_make_ratio` | `(num: u64, den: u64) -> u64` | Constructs a normalized exact rational `num / den`. |
+| `gc_make_complex` | `(re: u64, im: u64) -> u64` | Constructs a rectangular complex number `re + im*i`. |
 | `gc_num_add` | `(a: u64, b: u64) -> u64` | `a + b` |
 | `gc_num_sub` | `(a: u64, b: u64) -> u64` | `a - b` |
 | `gc_num_mul` | `(a: u64, b: u64) -> u64` | `a * b` |
@@ -742,6 +750,8 @@ Backed by `ragwort_common_core::structs::Structs`.
 | Function | Signature | Description |
 | --- | --- | --- |
 | `gc_make_struct_type` | `(name: u64, parent: u64, fields: u64, field_flags: u64, flags: u64, owner: u64) -> u64` | Defines a `StructType`: `name` (symbol), `parent` (`StructType` or `#f`), `fields` (list of symbols), `field_flags` (list of fixnum `FieldFlags`), `flags` (fixnum `TypeFlags`), `owner` (value or `#f`). |
+| `gc_make_enum` | `(name: u64, variants: u64, fold: u32) -> u64` | Defines an enum base `StructType` and its variant subtypes from a list of `(variant-name fields-list field-flags-list)` triples; returns the base type. |
+| `gc_enum_variant` | `(base: u64, index: u32) -> u64` | Returns variant `StructType` at `index` of enum base type `base`. |
 | `gc_struct_set_meta` | `(ty: u64, meta: u64) -> i32` | Attaches metadata table `meta` (freezes it in place) or `#f` for none. |
 | `gc_make_struct` | `(ty: u64) -> u64` | Allocates an instance of `ty` with all fields initialized to `VOID` (fails with `ERR_INVALID_ARG` if `ty` is abstract). |
 | `gc_struct_type` | `(inst: u64) -> u64` | Returns the `StructType` of `inst`. |
@@ -790,18 +800,22 @@ See [Section 4.4](#44-coroutine-segmented-stacks) for `Window` layout and invari
 | --- | --- | --- |
 | `gc_stack_window` | `() -> u32` | Fixed byte address of the 56-byte `Window` struct in linear memory. |
 | `gc_make_coroutine` | `(entry: u64, slots: u32) -> u64` | Allocates a `WasmCoroutine` in `CORO_NEW` state with body `entry` and a segment of `slots` words (`0` → 128; minimum 8) that starts with a start record. `ERR_INVALID_ARG` before `gc_set_support`. |
-| `gc_coroutine_state` | `(co: u64) -> i32` | Returns `CORO_NEW` (`0`), `CORO_RUNNING` (`1`), `CORO_SUSPENDED` (`2`), `CORO_DEAD` (`3`), `CORO_FAILED` (`4`), or `CORO_CLOSING` (`5`). |
+| `gc_coroutine_state` | `(co: u64) -> i32` | Returns `CORO_NEW` (`0`), `CORO_RUNNING` (`1`), `CORO_SUSPENDED` (`2`), `CORO_DEAD` (`3`), `CORO_FAILED` (`4`), `CORO_CLOSING` (`5`), or `CORO_WAITING` (`6`). |
 | `gc_coroutine_entry` | `(co: u64) -> u64` | Returns the coroutine's `entry` value. |
 | `gc_coroutine_winders` | `(co: u64) -> u64` | Returns the coroutine's saved winder chain. |
 | `gc_coroutine_set_winders` | `(co: u64, winders: u64) -> i32` | Updates the coroutine's saved winder chain. |
 | `gc_coroutine_current` | `() -> u64` | Returns the currently running coroutine, or `#f` when running on the main stack. |
 | `gc_running` | `() -> u64` | Returns the currently running coroutine, or a persistent `CORO_RUNNING` coroutine handle representing the main stack (for `co/running`). |
-| `gc_coroutine_resume` | `(co: u64, val: u64) -> i32` | Moves to `co` and returns its top record, with `val` to deliver. Raises `not-pending` for a running, closing, or dead coroutine. |
+| `gc_coroutine_resume` | `(co: u64, val: u64) -> i32` | Moves to `co` and returns its top record, with `val` to deliver. Raises `not-pending` for a running, closing, waiting, or dead coroutine. |
 | `gc_coroutine_resume_error` | `(co: u64, err: u64) -> i32` | Switches onto pending `co` and raises `err` inside it (4.17). |
 | `gc_coroutine_close` | `(co: u64, renew: u64) -> i32` | Closes `co` (`renew == #f`) or resets it to procedure `renew`, unwinding `after` winders first in `CORO_CLOSING` state (4.17). |
-| `gc_coroutine_suspend` | `(val: u64) -> i32` | Leaves the running coroutine suspended with its top record at `Window.frame`, and returns the resumer's top record with `val`. Raises `no-coroutine` in the main program. |
+| `gc_coroutine_host_resume` | `(co: u64, val: u64) -> i32` | Host entry resume (`Backend::resume`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain (4.17). |
+| `gc_coroutine_host_resume_error` | `(co: u64, err: u64) -> i32` | Host entry raise (`Backend::raise_in`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain and raises `err` (4.17). |
+| `gc_coroutine_host_yield` | `(values: u64) -> i32` | Parks the running coroutine chain in `CORO_WAITING` and returns `values` through `HostYieldToHost` (4.17). |
+| `gc_coroutine_suspend` | `(val: u64) -> i32` | Leaves the running coroutine suspended with its top record at `Window.frame`, and returns the resumer's top record with `val` (rewriting a `HostEntry` record to `YieldToHost`). Raises `no-coroutine` in the main program. |
 | `gc_coroutine_finish` | `(val: u64) -> i32` | Marks the running coroutine dead and returns the resumer's top record with `val`. |
 | `gc_stack_grow` | `(slots: u32) -> i32` | Moves the running segment's records to one with at least `slots` more free words (at least doubling capacity), and updates `Window`. Never collects. |
+| `gc_stack_spread` | `(count: u32) -> i32` | Unpacks the final list argument among the top `count` slots on the running segment, growing the segment if needed; returns the new total slot count, or `i32::MIN` (setting `REFUSED = ImproperList`) on an improper list. |
 
 ### 5.16 Error Objects
 
