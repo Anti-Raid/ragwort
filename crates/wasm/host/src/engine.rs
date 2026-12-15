@@ -1,5 +1,5 @@
 //! What the host needs of a wasm engine: load the runtime, instantiate it with the host-call import, read and write its
-//! memory, and call its exports.
+//! memory, and call its exports. To run compiled code it also links modules to the runtime and calls their exports.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -12,9 +12,25 @@ use crate::state::HostState;
 pub trait Engine: 'static {
     type Module;
     type Instance: Access;
+    /// An instance of compiled code or of the support module, linked to an instance of the runtime.
+    type Code;
 
     /// Compiles a module.
     fn load(&self, bytes: &[u8]) -> Result<Self::Module, EngineError>;
+
+    /// Returns the support module (`ABI.md`, section 4.15), compiled. An engine may compile it once and share it.
+    fn support(&self) -> Result<Self::Module, EngineError> {
+        self.load(&ragwort_wasm_compiler::support::SupportModule::bytes())
+    }
+
+    /// Instantiates `module`, compiled code or the support module, against `runtime`: its exports as `gc`, the runtime's
+    /// shared funcref table as `env.table`, and `base` as `env.table_base`. The table grows to hold `slots` slots from
+    /// `base`. See `ABI.md`, sections 4.15 and 4.18.
+    fn link_code(runtime: &mut Self::Instance, module: &Self::Module, base: u32, slots: u32) -> Result<Self::Code, EngineError>;
+
+    /// Calls export `name` of `code` with `args`, one per parameter, as [`Access::call`] passes them, and returns its result
+    /// as [`Access::call`] does, or 0 if it has none.
+    fn call_code(runtime: &mut Self::Instance, code: &Self::Code, name: &str, args: &[u64]) -> Result<u64, Trap>;
 
     /// Instantiates the runtime module. Modules linked to it later import `ragwort.host_call`, which runs [`HostDispatch::run`]
     /// with `hosts` and `state`, and `ragwort.host` / `<name>` for each host call that has a typed import
@@ -167,6 +183,11 @@ exports! {
     SymbolToScratch = "gc_symbol_to_scratch" (I64) -> I32;
     StringLen = "gc_string_len" (I64) -> I32;
     StringByteLen = "gc_string_byte_len" (I64) -> I32;
+    VectorFreeze = "gc_vector_freeze" (I64) -> I64;
+    MakeClosure = "gc_make_closure" (I32, I32, I32) -> I64;
+    SetPause = "gc_set_pause" (I64) -> I32;
+    UnwindRun = "gc_unwind_run" () -> I32;
+    ErrorKind = "gc_error_kind" (I64) -> I32;
 }
 
 /// An engine could not load or instantiate a module.
@@ -181,6 +202,8 @@ pub enum EngineError {
     Stamp { runtime: u64, host: u64 },
     /// Compiled code imports a host call that the host does not have, or has with another arity. The text is its name.
     UnknownHost(String),
+    /// Compiled code was built against another layout: its `init` refused the runtime's stamp. See `ABI.md`, section 4.18.
+    CodeStamp,
     /// The runtime failed to start, with this status code.
     Start(i32),
     /// The engine trapped.
@@ -196,6 +219,7 @@ impl fmt::Display for EngineError {
                 write!(formatter, "the runtime's layout stamp {runtime:#x} is not this host's {host:#x}: build both from one source")
             }
             Self::UnknownHost(name) => write!(formatter, "the host has no host call {name} with a typed import"),
+            Self::CodeStamp => write!(formatter, "compiled code was built against another layout of the runtime"),
             Self::Start(status) => write!(formatter, "the runtime did not start: status {status}"),
             Self::Trap(trap) => write!(formatter, "{trap}"),
         }

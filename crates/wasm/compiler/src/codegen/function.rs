@@ -3,13 +3,15 @@
 //! edges into it leave, and the rest of the code nests in its dominator. An explicit stack of actions does the walk, so
 //! deep code needs no deep native stack.
 
+use std::collections::HashMap;
+
 use ragwort_common_compiler::l5::{Block, Captured, End, Function, Inst, Keys, Val};
 use ragwort_common_compiler::{CompileError, Prim, SlotOp};
 use ragwort_common_core::Fault;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
-use ragwort_wasm_layout::{PROGRAM_CONSTANTS, PROGRAM_MODULE};
+use ragwort_wasm_layout::{ERR_NOT_FOUND, HINT_CELL_BYTES, HINT_CELLS_MAX, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR};
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
 use super::flow::Flow;
@@ -47,7 +49,7 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     mc: &'e Mutation<'gc>,
     convention: Convention,
     plan: &'e Plan,
-    constants: &'e mut Constants,
+    constants: &'e mut Constants<'gc>,
     function: &'e Function<'a, 'gc>,
     flow: &'e Flow,
     /// The L5 function's index in the program.
@@ -68,6 +70,11 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     /// One more than the highest module slot that the region uses.
     slots: u32,
     locals: Vec<(u32, ValType)>,
+    /// The constant that each value holds, for a value that an `Inst::Const` of the function defines.
+    constant_of: HashMap<u32, Value<'gc>>,
+    /// The number of the region's first inline table-read cell, and how many cells it has used.
+    first_cell: u32,
+    cells: u32,
 }
 
 impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
@@ -76,11 +83,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         mc: &'e Mutation<'gc>,
         convention: Convention,
         plan: &'e Plan,
-        constants: &'e mut Constants,
+        constants: &'e mut Constants<'gc>,
         function: &'e Function<'a, 'gc>,
         flow: &'e Flow,
         index: usize,
         head: u32,
+        first_cell: u32,
     ) -> Result<Emitter<'e, 'a, 'gc>, CompileError> {
         let mut local_of = vec![u32::MAX; function.values as usize];
         let mut next = 0;
@@ -124,6 +132,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 }
             }
         }
+        let mut constant_of = HashMap::new();
+        for data in function.blocks.iter() {
+            for inst in data.insts.iter() {
+                if let Inst::Const(dst, value) = inst {
+                    constant_of.insert(dst.0, *value);
+                }
+            }
+        }
         let values = next - params;
         let program = next;
         let scratch_first = program + 5;
@@ -149,11 +165,19 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             actions: Vec::new(),
             slots: 0,
             locals,
+            constant_of,
+            first_cell,
+            cells: 0,
         })
     }
 
     pub(super) fn slots(&self) -> u32 {
         self.slots
+    }
+
+    /// Returns how many inline table-read cells the region used.
+    pub(super) fn cells(&self) -> u32 {
+        self.cells
     }
 
     fn local(&self, value: Val) -> u32 {
@@ -382,12 +406,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_get(self.local(self.function.this)).i32_const(*upvalue as i32).call(Extra::ClosureGet.index()).local_set(into);
                 self.convention.raise_on_error(code, into);
             }
+            Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::ModuleRef), args, .. } => self.module_ref(code, self.local(*dst), args)?,
             Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, .. } => self.intrinsic(code, *intrinsic, self.local(*dst), args),
             Inst::Prim { dst, prim: Prim::Slot(op, slot), args, .. } => self.slot(code, *op, *slot, self.local(*dst), args),
             Inst::Closures { dsts, codes } => {
                 for (dst, made) in dsts.iter().zip(codes.iter()) {
                     let into = self.local(*dst);
-                    self.convention.table_index(code, made.function);
+                    self.convention.table_index(code, self.plan.table + made.function);
                     code.i32_const(self.plan.arities[made.function as usize] as i32).i32_const(made.captures.len() as i32);
                     code.call(Extra::MakeClosure.index()).local_set(into);
                     self.convention.raise_on_error(code, into);
@@ -440,6 +465,36 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
     }
 
+    /// Reads a variable of an imported library, as `(module-ref module slot)` does. The module must be a constant: the
+    /// loader puts the library's own vector in its place, so the read sees later stores. The runtime's `gc_intrinsic` has
+    /// no module objects, so any other module is refused.
+    fn module_ref(&mut self, code: &mut InstructionSink<'_>, into: u32, args: &[Val]) -> Result<(), CompileError> {
+        let [module, slot] = args else { return Err(CompileError::NotYet("a module-ref of a module that is no constant")) };
+        let constant = self.constant_of.get(&module.0).copied();
+        if constant.and_then(|value| value.downcast::<ragwort_common_core::objects::Module>(self.mc)).is_none() {
+            return Err(CompileError::NotYet("a module-ref of a module that is no constant"));
+        }
+        let vector = self.local(*module);
+        let slot = self.local(*slot);
+        code.block(BlockType::Empty).block(BlockType::Empty).block(BlockType::Empty);
+        code.local_get(slot).i64_const(1).i64_and().i32_wrap_i64().br_if(1);
+        code.local_get(slot).i64_const(1).i64_shr_s().local_tee(self.wide).i64_const(i64::from(i32::MAX)).i64_gt_u().br_if(0);
+        code.local_get(self.wide).i32_wrap_i64().local_set(self.index_local);
+        self.convention.paths.is_vector_object(code, vector);
+        code.i32_eqz().br_if(1);
+        self.convention.paths.vector_count(code, vector);
+        code.local_get(self.index_local).i32_le_u().br_if(0);
+        self.convention.paths.vector_item(code, vector, self.index_local);
+        code.local_tee(into).i64_const(Value::UNDEFINED.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+        self.convention.raise_fault(code, Fault::Unbound);
+        code.end().br(2).end();
+        self.convention.raise_fault(code, Fault::OutOfRange);
+        code.br(1).end();
+        self.convention.raise_fault(code, Fault::WrongType);
+        code.end();
+        Ok(())
+    }
+
     /// Emits intrinsic `intrinsic` on `args` into local `into`: inline for the common cases on fixnums, else through
     /// `gc_intrinsic`. A fault raises.
     fn intrinsic(&mut self, code: &mut InstructionSink<'_>, intrinsic: Intrinsic, into: u32, args: &[Val]) {
@@ -465,8 +520,22 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     code.local_get(first).local_get(second).i64_eq().select().local_set(into);
                     return;
                 }
+                Intrinsic::Mul | Intrinsic::FxMul => return self.multiply(code, op, first, second, into),
+                Intrinsic::VectorRef => return self.vector_ref(code, op, first, second, into),
                 _ => {}
             }
+        }
+        if let [table, key, default] = locals[..]
+            && intrinsic == Intrinsic::TableRef
+            && self.constant_of.contains_key(&args[1].0)
+            && self.first_cell + self.cells < HINT_CELLS_MAX
+        {
+            return self.table_ref(code, table, key, default, into);
+        }
+        if let [vector, index, new] = locals[..]
+            && intrinsic == Intrinsic::VectorSet
+        {
+            return self.vector_set(code, op, vector, index, new, into);
         }
         if let [only] = locals[..] {
             match intrinsic {
@@ -493,7 +562,23 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     code.local_get(only).i64_const(Value::NULL.to_bits() as i64).i64_eq().select().local_set(into);
                     return;
                 }
+                Intrinsic::IsFixnum => {
+                    self.boolean(code, into);
+                    self.convention.paths.is_fixnum(code, only);
+                    code.select().local_set(into);
+                    return;
+                }
+                Intrinsic::VectorLength => return self.vector_length(code, op, only, into),
                 _ => {}
+            }
+            // A type predicate that tests the kind alone reads no memory.
+            if intrinsic.is_type_predicate()
+                && let Some(kinds) = intrinsic.tested_by()
+            {
+                self.boolean(code, into);
+                self.convention.paths.is_kind(code, only, kinds);
+                code.select().local_set(into);
+                return;
             }
         }
         self.convention.paths.intrinsic_call(code, op, &locals);
@@ -529,6 +614,92 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(result).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[first, second]);
         code.end().local_set(into);
+        self.convention.raise_on_error(code, into);
+    }
+
+    /// Multiplies two fixnums inline, or calls intrinsic `op` when either is no fixnum, either is too large, or the product
+    /// is no fixnum.
+    fn multiply(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
+        let product = self.wide;
+        let other = self.convention.scratch.link;
+        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
+        // Each factor must fit in 32 bits, so the 64-bit product cannot overflow.
+        code.local_get(first).i64_const(1).i64_shr_s().local_tee(product);
+        code.local_get(product).i32_wrap_i64().i64_extend_i32_s().i64_ne().br_if(0);
+        code.local_get(second).i64_const(1).i64_shr_s().local_tee(other);
+        code.local_get(other).i32_wrap_i64().i64_extend_i32_s().i64_ne().br_if(0);
+        code.local_get(product).local_get(other).i64_mul().local_tee(product);
+        // The product is a fixnum if shifting it into place and back keeps it.
+        code.i64_const(1).i64_shl().i64_const(1).i64_shr_s().local_get(product).i64_ne().br_if(0);
+        code.local_get(product).i64_const(1).i64_shl().br(1).end();
+        self.convention.paths.intrinsic_call(code, op, &[first, second]);
+        code.end().local_set(into);
+        self.convention.raise_on_error(code, into);
+    }
+
+    /// Sets the `i32` index local to the fixnum in `index`, or branches to `fail` if it is no fixnum from 0 to `i32::MAX`.
+    fn small_index(&mut self, code: &mut InstructionSink<'_>, index: u32, fail: u32) {
+        code.local_get(index).i64_const(1).i64_and().i32_wrap_i64().br_if(fail);
+        // A negative index is a large unsigned number.
+        code.local_get(index).i64_const(1).i64_shr_s().local_tee(self.wide).i64_const(i64::from(i32::MAX)).i64_gt_u().br_if(fail);
+        code.local_get(self.wide).i32_wrap_i64().local_set(self.index_local);
+    }
+
+    /// Reads item `index` of a vector inline, or calls intrinsic `op` for any other value, index or vector kind.
+    fn vector_ref(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, index: u32, into: u32) {
+        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        self.small_index(code, index, 0);
+        self.convention.paths.is_vector_object(code, vector);
+        code.i32_eqz().br_if(0);
+        self.convention.paths.vector_count(code, vector);
+        code.local_get(self.index_local).i32_le_u().br_if(0);
+        self.convention.paths.vector_item(code, vector, self.index_local);
+        code.br(1).end();
+        self.convention.paths.intrinsic_call(code, op, &[vector, index]);
+        code.end().local_set(into);
+        self.convention.raise_on_error(code, into);
+    }
+
+    /// Stores item `index` of a mutable vector inline, or calls intrinsic `op` for any other value, index or vector kind.
+    fn vector_set(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, index: u32, new: u32, into: u32) {
+        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        self.small_index(code, index, 0);
+        self.convention.paths.is_object(code, vector, VECTOR);
+        code.i32_eqz().br_if(0);
+        self.convention.paths.vector_count(code, vector);
+        code.local_get(self.index_local).i32_le_u().br_if(0);
+        self.convention.paths.store_vector_item(code, vector, self.index_local, new);
+        code.i64_const(Value::VOID.to_bits() as i64).br(1).end();
+        self.convention.paths.intrinsic_call(code, op, &[vector, index, new]);
+        code.end().local_set(into);
+        self.convention.raise_on_error(code, into);
+    }
+
+    /// Reads the length of a vector inline, or calls intrinsic `op` for any other value.
+    fn vector_length(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, into: u32) {
+        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        self.convention.paths.is_vector_object(code, vector);
+        code.i32_eqz().br_if(0);
+        self.convention.paths.vector_count(code, vector);
+        code.i64_extend_i32_u().i64_const(1).i64_shl().br(1).end();
+        self.convention.paths.intrinsic_call(code, op, &[vector]);
+        code.end().local_set(into);
+        self.convention.raise_on_error(code, into);
+    }
+
+    /// Reads the value of the constant key in `key` from `table` through an inline cache cell of this site, or `default` if
+    /// the table has no such key. See `ABI.md`, section 4.12.
+    fn table_ref(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: u32, into: u32) {
+        let cell = (self.first_cell + self.cells) * HINT_CELL_BYTES;
+        self.cells += 1;
+        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, self.wide);
+        code.local_set(into);
+        code.local_get(into).i64_const(ragwort_wasm_layout::ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+        self.convention.paths.last_error(code);
+        code.i32_const(ERR_NOT_FOUND).i32_eq().if_(BlockType::Empty);
+        code.local_get(default).local_set(into);
+        code.end().end();
         self.convention.raise_on_error(code, into);
     }
 

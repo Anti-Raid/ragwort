@@ -617,6 +617,32 @@ impl FastPaths {
         self.item(code, value, index, Self::vectors(), Import::VectorRef);
     }
 
+    /// Pushes 1 if `value` refers to a vector, mutable or not, else 0. An external vector is no such object.
+    pub fn is_vector_object(&self, code: &mut InstructionSink<'_>, value: u32) {
+        self.is_owner(code, value, Self::vectors());
+    }
+
+    /// Pushes the length of the vector `value` as an `i32`, for a `value` that [`FastPaths::is_vector_object`] accepted.
+    pub fn vector_count(&self, code: &mut InstructionSink<'_>, value: u32) {
+        self.header(code, value);
+        Self::item_count(code, self.memarg(0));
+    }
+
+    /// Pushes item `index`, an `i32` local, of the vector `value`, for a `value` that [`FastPaths::is_vector_object`] accepted
+    /// and an `index` below its [`FastPaths::vector_count`].
+    pub fn vector_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
+        self.header(code, value);
+        code.local_get(index).i32_const(3).i32_shl().i32_add().i64_load(self.memarg(Self::vectors().layout().items_offset()));
+    }
+
+    /// Stores `new` as item `index`, an `i32` local, of the mutable vector `value`, and applies the write barrier. `value` must
+    /// be a mutable vector and `index` below its [`FastPaths::vector_count`]. Overwrites the scratch local.
+    pub fn store_vector_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32) {
+        self.header(code, value);
+        code.local_get(index).i32_const(3).i32_shl().i32_add().local_get(new).i64_store(self.memarg(VECTOR.items_offset()));
+        self.write_barrier(code, value, Slot::Item(VECTOR, index), new);
+    }
+
     /// `gc_struct_ref`: pushes field `index` of the struct instance `value`.
     pub fn struct_ref(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
         self.item(code, value, index, Owner::One(STRUCT), Import::StructRef);

@@ -5,12 +5,19 @@
 //! runtime later import it as `gc`. Cranelift inlines across modules, so compiled code
 //! inlines the runtime's small exports. It also defines `ragwort.host_object`, which the runtime imports to ask about the tables
 //! and vectors that the host keeps.
+//!
+//! Each instance of the runtime has one shared funcref table, which compiled code and the support module import as
+//! `env.table`. [`Engine::link_code`] grows it and defines each module's own `env.table_base`.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use ragwort_wasm_host::{Access, Engine, EngineError, Export, HOST_FAULT, HOST_MODULE, HostDispatch, HostObjects, HostState, Trap, Ty};
-use wasmtime::{AsContext, AsContextMut, Caller, Config, ExternType, Func, Inlining, Linker, Memory, Module, Store, TypedFunc, Val};
+use ragwort_wasm_compiler::TABLE_MODULE;
+use wasmtime::{
+    AsContext, AsContextMut, Caller, Config, ExternType, Func, Global, GlobalType, Inlining, Instance, Linker, Memory, Module, Mutability, Ref,
+    RefType, Store, Table, TableType, TypedFunc, Val, ValType,
+};
 
 #[cfg(test)]
 #[path = "tests/host.rs"]
@@ -28,17 +35,31 @@ mod typed;
 #[path = "tests/direct.rs"]
 mod direct;
 
+#[cfg(test)]
+#[path = "tests/programs.rs"]
+mod programs;
+
 /// The wasmtime engine, configured for the runtime.
 pub struct Wasmtime {
     engine: wasmtime::Engine,
+    /// The support module, compiled once for every instance.
+    support: OnceCell<Module>,
 }
 
 impl Wasmtime {
     pub fn new() -> Result<Self, EngineError> {
         let mut config = Config::new();
         config.compiler_inlining(Inlining::Yes);
+        Self::with_config(config)
+    }
+
+    /// Makes the engine from `config`, such as one with another compiler strategy for a measurement. [`Wasmtime::new`]
+    /// gives the default.
+    pub fn with_config(mut config: Config) -> Result<Self, EngineError> {
+        // Compiled code needs tail calls (`ABI.md`, section 1).
+        config.wasm_tail_call(true);
         let engine = wasmtime::Engine::new(&config).map_err(|error| EngineError::Module(error.to_string()))?;
-        Ok(Self { engine })
+        Ok(Self { engine, support: OnceCell::new() })
     }
 }
 
@@ -171,18 +192,68 @@ fn untyped(func: &Func, mut store: impl AsContextMut, export: Export, args: &[u6
     }
 }
 
-/// An instance of the runtime, with the linker that links later modules to it.
+/// An instance of the runtime, with the linker that links later modules to it and the funcref table that they share.
 pub struct WasmtimeInstance {
     pub store: Store<Data>,
     pub linker: Linker<Data>,
+    pub table: Table,
 }
 
 impl Engine for Wasmtime {
     type Module = Module;
     type Instance = WasmtimeInstance;
+    type Code = Instance;
 
     fn load(&self, bytes: &[u8]) -> Result<Module, EngineError> {
         Module::new(&self.engine, bytes).map_err(|error| EngineError::Module(error.to_string()))
+    }
+
+    fn support(&self) -> Result<Module, EngineError> {
+        if let Some(compiled) = self.support.get() {
+            return Ok(compiled.clone());
+        }
+        let compiled = self.load(&ragwort_wasm_compiler::support::SupportModule::bytes())?;
+        Ok(self.support.get_or_init(|| compiled).clone())
+    }
+
+    fn link_code(runtime: &mut WasmtimeInstance, module: &Module, base: u32, slots: u32) -> Result<Instance, EngineError> {
+        let wanted = u64::from(base) + u64::from(slots);
+        let size = runtime.table.size(&runtime.store);
+        if size < wanted {
+            runtime.table.grow(&mut runtime.store, wanted - size, Ref::Func(None)).map_err(module_refused)?;
+        }
+        let ty = GlobalType::new(ValType::I32, Mutability::Const);
+        let table_base = Global::new(&mut runtime.store, ty, Val::I32(base as i32)).map_err(module_refused)?;
+        runtime.linker.define(&runtime.store, TABLE_MODULE, "table_base", table_base).map_err(module_refused)?;
+        runtime.link(module)
+    }
+
+    fn call_code(runtime: &mut WasmtimeInstance, code: &Instance, name: &str, args: &[u64]) -> Result<u64, Trap> {
+        let func = code.get_func(&mut runtime.store, name).ok_or_else(|| Trap(format!("compiled code does not export {name}")))?;
+        let ty = func.ty(&runtime.store);
+        let mut params = Vec::with_capacity(args.len());
+        for (index, param) in ty.params().enumerate() {
+            let bits = args.get(index).copied().unwrap_or(0);
+            let value = match param {
+                ValType::I32 => Val::I32(bits as u32 as i32),
+                ValType::I64 => Val::I64(bits as i64),
+                ValType::F64 => Val::F64(bits),
+                _ => return Err(Trap(format!("{name} takes a parameter that the host cannot pass"))),
+            };
+            params.push(value);
+        }
+        let mut results = [Val::I32(0)];
+        let count = ty.results().len().min(1);
+        func.call(&mut runtime.store, &params, &mut results[..count]).map_err(|error| Trap(error.to_string()))?;
+        if count == 0 {
+            return Ok(0);
+        }
+        match results[0] {
+            Val::I32(value) => Ok(i64::from(value) as u64),
+            Val::I64(value) => Ok(value as u64),
+            Val::F64(bits) => Ok(bits),
+            _ => Err(Trap(format!("{name} returned a value that the host cannot read"))),
+        }
     }
 
     fn instantiate(&self, runtime: &Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>) -> Result<WasmtimeInstance, EngineError> {
@@ -199,6 +270,11 @@ impl Engine for Wasmtime {
         }
         let instance = linker.instantiate(&mut store, runtime).map_err(refused)?;
         linker.instance(&mut store, "gc", instance).map_err(refused)?;
+        // Each module that links later defines its own `env.table_base`.
+        linker.allow_shadowing(true);
+        let table_type = TableType::new(RefType::FUNCREF, 0, None).map_err(refused)?;
+        let table = Table::new(&mut store, table_type, Ref::Func(None)).map_err(refused)?;
+        linker.define(&store, TABLE_MODULE, "table", table).map_err(refused)?;
         let memory = instance.get_memory(&mut store, "memory").ok_or(EngineError::Missing("memory"))?;
         let mut funcs = Vec::with_capacity(Export::ALL.len());
         for export in Export::ALL {
@@ -206,8 +282,13 @@ impl Engine for Wasmtime {
             funcs.push(Exported::of(&store, *export, func)?);
         }
         store.data_mut().runtime = Some(Rc::new(Runtime { memory, funcs }));
-        Ok(WasmtimeInstance { store, linker })
+        Ok(WasmtimeInstance { store, linker, table })
     }
+}
+
+/// The error of a module that wasmtime refused to link.
+fn module_refused(error: wasmtime::Error) -> EngineError {
+    EngineError::Module(error.to_string())
 }
 
 /// The import `ragwort.host_call(index, base, count) -> status`. See `ABI.md`, section 4.9.

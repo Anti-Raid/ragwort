@@ -7,8 +7,9 @@
 //!   Immediates are decoded from their bits, and everything else is a call of the runtime's exports.
 //! - [`HostDispatch`] runs the import `ragwort.host_call` that compiled code calls. See `ABI.md`, section 4.9. It also runs
 //!   the typed imports `ragwort.host` / `<name>`.
-//! - [`Wasm`] is the back end as a [`ragwort_common_front::Backend`]. It cannot compile or run code until the wasm compiler exists:
-//!   [`ragwort_common_front::CompileError::NoCompiler`] and [`ragwort_common_core::Fault::NotPending`].
+//! - [`Wasm`] is the back end as a [`ragwort_common_front::Backend`]. It compiles what the code generator can compile, and
+//!   fails with [`ragwort_common_front::CompileError::NotYet`] on the rest. [`WasmRuntime::load`] loads a compiled program, and
+//!   [`WasmSession::start`] runs it.
 
 mod backend;
 mod cx;
@@ -16,9 +17,11 @@ mod direct;
 mod dispatch;
 mod engine;
 mod hosted;
+mod program;
 mod state;
 
 pub use backend::{Wasm, WasmRuntime, WasmSession};
+pub use program::{LoadError, SLICE, WasmModule, WasmProgram};
 pub use cx::{WasmCx, WasmShape, WasmStr, WasmSymbol, WasmTable, WasmValue, WasmVector};
 pub use dispatch::{HOST_CALL, HOST_FAULT, HOST_MODULE, HOST_RAISE, HOST_VALUE, HostDispatch, HostEntry, MAX_FLAT_HOST, WasmHostLib};
 pub use hosted::{HostObjects, host_object};

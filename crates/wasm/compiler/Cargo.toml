@@ -11,6 +11,8 @@ ragwort-common-core = { path = "../../common/core" }
 # The code generator reads L5, the SSA form of the shared passes, and reports the front crate's `CompileError`.
 ragwort-common-compiler = { path = "../../common/compiler", default-features = false }
 ragwort-common-front = { path = "../../common/front", default-features = false }
+# The trees of the shared passes in one compile, as the bytecode back end keeps them.
+ragwort-common-alloc = { path = "../../common/alloc" }
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
 # The bits of the constant values that the convention passes, such as `VALUES` and `VOID`.
 ragwort-common-types = { path = "../../common/types", default-features = false }
@@ -24,7 +26,6 @@ ragwort-wasm-gc = { path = "../gc" }
 # The code generator's tests run each program on the bytecode VM too, and compare the results.
 ragwort-bytecode-compiler = { path = "../../bytecode/compiler" }
 ragwort-bytecode-vm = { path = "../../bytecode/vm" }
-ragwort-common-alloc = { path = "../../common/alloc" }
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
 # Checks that each compiled module validates with exactly the baseline features (`ABI.md`, section 1).
 wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd"] }

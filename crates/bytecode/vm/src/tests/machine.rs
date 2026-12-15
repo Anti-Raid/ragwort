@@ -356,7 +356,7 @@ fn rest_arguments_and_apply() {
             assert_eq!(run(mc, codes[entry], &[exact, fix(1), list(mc, &[2, 3])]), Ok(vec![6]));
             assert_eq!(run(mc, codes[entry], &[exact, fix(1), list(mc, &[2])]), Err(Fault::Arity));
             assert_eq!(run(mc, codes[entry], &[exact, fix(1), list(mc, &[2, 3, 4])]), Err(Fault::Arity));
-            assert_eq!(run(mc, codes[entry], &[exact, fix(1), fix(2)]), Err(Fault::WrongType));
+            assert_eq!(run(mc, codes[entry], &[exact, fix(1), fix(2)]), Err(Fault::ImproperList));
             assert_eq!(run(mc, codes[entry], &[fix(5), fix(1), Value::NULL]), Err(Fault::NotProcedure));
         }
         assert_eq!(run(mc, codes[0], &[]), Err(Fault::Arity));
@@ -1411,7 +1411,7 @@ fn a_case_procedure_runs_the_first_clause_that_takes_the_arguments() {
         assert_eq!(run(mc, codes[5], &[procedure, fix(1), list(mc, &[2])]), Ok(vec![3]));
         assert_eq!(run(mc, codes[5], &[procedure, fix(7), Value::NULL]), Ok(vec![7]));
         assert_eq!(run(mc, codes[5], &[procedure, fix(1), list(mc, &[2, 3, 4, 5])]), Ok(vec![45]));
-        assert_eq!(run(mc, codes[5], &[procedure, fix(1), fix(2)]), Err(Fault::WrongType));
+        assert_eq!(run(mc, codes[5], &[procedure, fix(1), fix(2)]), Err(Fault::ImproperList));
         assert_eq!(Reports(mc, VmCode).procedure_expected_arity(procedure), Some(ExpectedArity::OneOf { counts: 0, at_least: Some(1) }));
     });
 }
@@ -1684,7 +1684,7 @@ fn a_host_call_that_does_not_fit_its_declaration_fails() {
     assert_eq!(failed_calc(&[Op::TailCallHost { base: 2, args: 0, host: DOUBLE }]), Ok(Fault::Arity));
     assert_eq!(failed_calc(&[Op::TailCallHost { base: 2, args: 0, host: CALC_RAISE }]), Ok(Fault::Arity));
     // `(apply double #t)`: what is applied is not a list.
-    assert_eq!(failed_calc(&[Op::LoadConst { dst: 2, index: 0 }, Op::TailApplyHost { base: 2, args: 1, host: DOUBLE }]), Ok(Fault::WrongType));
+    assert_eq!(failed_calc(&[Op::LoadConst { dst: 2, index: 0 }, Op::TailApplyHost { base: 2, args: 1, host: DOUBLE }]), Ok(Fault::ImproperList));
     // Malformed code is fatal: an apply without a list, indexes past the host calls, and arguments past the window.
     assert_eq!(failed_calc(&[Op::TailApplyHost { base: 2, args: 0, host: SUM_HOST }]), Err(Fault::Malformed));
     assert_eq!(failed_calc(&[Op::TailCallHost { base: 2, args: 0, host: COUNT + 1 }]), Err(Fault::Malformed));

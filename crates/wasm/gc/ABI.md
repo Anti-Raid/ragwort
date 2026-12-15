@@ -468,7 +468,7 @@ A closure's `arity` holds `required | arity.rest` (`1 << 31`) when it takes a re
 
 - A call site that knows its callee calls it directly. One that does not calls `gc_call_target(procedure, count)`. A closure that is not listed and takes `count` arguments gives its index. A listed closure that `count` fits, and a continuation called with a count other than one, give `-3`. The caller then calls `gc_apply(procedure, list)` with the list of its arguments (`gc_cons`, from the last), which writes an apply record and returns it with `#<void>` at `Window.value`, and returns into it.
 - A call of more than `params_max` arguments does the same without `gc_call_target`.
-- `Apply` calls `gc_apply_target(procedure, list)`. For a closure it gives `index | positional << 32 | listed << 40`: `Apply` passes the first `positional` items as parameters and, when `listed` is set, the rest of the list as the last one. It gives `-1` for a continuation, which `Apply` throws the single item to, or `VALUES` with the list at `Window.values`; or `-2` when the call cannot happen: a count that does not fit raises `arity`, an improper list `wrong-type`, and something that is no procedure `not-procedure`.
+- `Apply` calls `gc_apply_target(procedure, list)`. For a closure it gives `index | positional << 32 | listed << 40`: `Apply` passes the first `positional` items as parameters and, when `listed` is set, the rest of the list as the last one. It gives `-1` for a continuation, which `Apply` throws the single item to, or `VALUES` with the list at `Window.values`; or `-2` when the call cannot happen: a count that does not fit raises `arity`, an argument list that is not a proper list (a dotted list, or a value that is no list) `improper-list`, and something that is no procedure `not-procedure`. The VM raises `improper-list` for the same calls.
 - `gc_apply_target` walks the list once and charges one unit of work per item, so an `apply` of a long list pays for it. The list is a new heap object, charged to the arena like any other.
 
 `case-lambda` (defined, not built) is a closure whose function is a clause table: `gc_call_target` picks the first clause whose arity fits `count` and gives its index, as the VM's clause table does.
@@ -484,7 +484,11 @@ A closure's `arity` holds `required | arity.rest` (`1 << 31`) when it takes a re
 
 `ragwort_wasm_compiler::codegen::compile` turns a program of the shared compiler into one Wasm module and a description of its constants (`Compiled`). This round compiles arithmetic, comparisons, intrinsics, branches, loops, switches, module variables, constants, closures and upvalues. Anything else fails at compile time with `CompileError::NotYet`, which names the construct: calls, several values, guards, optional parameters, `case-lambda`, requests, machine operations and host calls. Nothing is miscompiled in its place.
 
-**Imports and exports.** A compiled module imports what 4.15 lists, then `gc.gc_make_closure`, `gc.gc_closure_set`, `gc.gc_closure_get` and `gc.gc_root_window`. It exports one function, `init(root: i32) -> i32`, and no memory or table of its own.
+**Through the back end.** `ragwort_wasm_host::Wasm` compiles source as the bytecode compiler does (`load_with` in `ragwort-modules-core`). Each thunk it returns is a **program value** in the compiling arena: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells]`, which `Compiled::from_value` reads back. A host loads it with `WasmRuntime::load` and runs it with `WasmSession::start` and `Backend::run`, which do the steps below.
+
+**Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each item of each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
+
+**Imports and exports.** A compiled module imports what 4.15 lists, then `gc.gc_make_closure`, `gc.gc_closure_set`, `gc.gc_closure_get` and `gc.gc_root_window`. It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
 **Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps:
 
@@ -495,7 +499,17 @@ A closure's `arity` holds `required | arity.rest` (`1 << 31`) when it takes a re
 
 Each region function reads the program vector from its root slot when it starts, so it sees the vector wherever the last collection moved it. A constant that fits in a value word is an immediate in the code and needs no item.
 
-**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: a string (UTF-8 text), an interned symbol (its name), a flonum that does not fit in a word, a pair, and an immutable vector. A pair's or a vector's item is either a value word or an earlier constant. An uninterned symbol, a cyclic constant and other kinds fail with `NotYet`.
+**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: a string (UTF-8 text), an interned symbol (its name), a flonum that does not fit in a word, a pair, an immutable vector, and a library module (its name). A pair's or a vector's item is either a value word or an earlier constant. An uninterned symbol, a cyclic constant and other kinds fail with `NotYet`.
+
+**Inline operations.** Besides `+`, `-`, the comparisons, `eq?`, `car`, `cdr`, `not` and `null?`, the code does these with no runtime call in the common case, and calls `gc_intrinsic` otherwise:
+
+- `*` and `fx*` on two fixnums that each fit in 32 bits, whose product is a fixnum. Any other operands, and a product past the fixnums, take the call, which makes a bignum or faults.
+- `vector-ref`, `vector-set!` and `vector-length` on a vector and a fixnum index inside it. `vector-set!` takes only a mutable vector and applies the write barrier (4.5).
+- Type predicates that test only the kind (`pair?`, `vector?`, `string?`, `symbol?`, `procedure?`, `table?` and the like), and `fixnum?`. They read no memory.
+
+**Inline table reads.** A `table-ref` whose key is a constant reads through a hint cell of its own (4.12). A module asks for all of its cells in `init` with `gc_hint_cells(cells)`, where `cells` is the last item of the program value. An absent key gives the read's default; any fault raises as from `gc_intrinsic`.
+
+**Library imports.** A program reads an assigned variable of a library it requires with `module-ref` on the library's module, a constant. The loader puts the library's own module vector in that constant's place, so the read sees every later store to it. The host registers each library's vector by name first: `WasmRuntime::register_library` for a library that runs in the runtime, or `WasmRuntime::add_library` with a `LibraryImage` for a library that ran on the VM. An image copies the library's variables as constants once; a variable that no constant can hold, such as a procedure, is `UNDEFINED`, so reading it raises `unbound`. A variable that the library never assigns comes in as a constant at compile time and needs no registration. A load whose library is not registered fails with `LoadError::UnknownLibrary`.
 
 **Functions and the table.** The shared compiler gives each procedure a control-flow graph. The code generator splits each graph into **regions**: the entry block's, and one for each block that a back edge reaches or whose predecessors lie in different regions. Within a region the graph is a loop around acyclic code, so it compiles to structured Wasm (`block`, `loop`, `if`, `br_table`), with no dispatch loop. An edge to another region is a `return_call` of that region's function, with the target's parameters and the values live into it. The module fills `table_size` table slots from its `table_base`:
 
@@ -506,16 +520,21 @@ Each region function reads the program vector from its root slot when it starts,
 
 **Pause points.** Each region charges its work when it starts, and a region with a loop charges at every iteration, at the loop's head. A charge that would leave less than `Window.pause_at` pauses as in 4.15: it writes a record of the region's parameters, whose resume function reloads them and goes on in the region. So a loop never runs a slice past its allowance, and its values move with the segment at a collection between steps. Running out of the whole allowance or of memory stays fatal.
 
+**Fuel.** Each charge is one unit of fuel, `PER_FUEL` (1024) units of work, as the VM charges one for a call or a jump. A charge never fails on its own: it pauses. So a host that set `pause_at` to `0` for the allowance's last slice treats a pause there as the allowance's end, unless `Window.pause_at` is `pause_now`. It calls `gc_unwind_run` and fails the run with `OutOfFuel`.
+
 **Collections inside steps stay off.** Compiled code keeps values in Wasm locals between its runtime calls, and a collection inside a step (4.2) does not see them. A host that runs compiled code leaves `gc_collect_inside_steps` off, the default after `gc_init`. In its place, an allocating export that finds the step's allocation allowance used (`step_due`) sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host collects at the boundary. `gc_begin_step` sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
 
-**Loading** (`Loaded` in `ragwort-wasm-compiler`'s tests does each step with wasmtime):
+**Loading** (`Loaded` in `ragwort-wasm-compiler`'s tests does each step with wasmtime, and so does `WasmRuntime::load` in `ragwort-wasm-host` on any engine):
 
 1. Instantiate the module against the runtime's `gc` exports, the shared table and its own `env.table_base`, with `table_size` free slots from there. Keep the support module's instance (4.15).
 2. Make the module vector, `gc_make_vector(slots, UNDEFINED)` or a shared one, and store the values of variables that are already defined. `Compiled.slots` is one more than the highest variable that the code uses.
 3. Make the program vector, `gc_make_vector(program.constants + constants, #<void>)`, put it in a root slot `r` with `gc_set_root`, and store the module vector at `program.module`.
 4. Make each constant in order and store it at `program.constants + i`: `gc_string_from_scratch` and `gc_intern_from_scratch` for text, `gc_flonum`, `gc_cons`, and `gc_make_vector`, `gc_vector_set` and `gc_vector_freeze` for a vector. An item that is an earlier constant is read back from the program vector, so a collection between the steps of a load moves nothing that the loader holds.
-5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, and `1` after it has read the runtime's addresses.
+   A library constant is the library's registered module vector itself, not a copy.
+5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, `2` when `gc_hint_cells` refused the module's cells, and `1` after it has read the runtime's addresses.
 6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with `gc_closure_func` and `enter_n`.
+
+**One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its constants, `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. `Wasm::linking()` is a back end whose compiles add each form to its builder; `Wasm::finish_module()` returns the module, and each compile's program value then holds no bytes. `WasmRuntime::load_linked` instantiates the module once with `Linked.table_size` slots, then does steps 2 to 5 for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
 
 ---
 

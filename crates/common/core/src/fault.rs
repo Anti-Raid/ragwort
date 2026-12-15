@@ -64,6 +64,8 @@ pub enum Fault {
     /// An operation needs room that a collection inside the step could free. The instruction loop runs it again inside a
     /// `Collecting` scope, so no program sees this fault. Anywhere else it counts as [`Fault::OutOfMemory`].
     NeedsCollection,
+    /// The list of arguments of a spread call, such as the last argument of `apply`, is not a proper list.
+    ImproperList,
 }
 
 /// Names the argument of a [`Fault::WrongArgument`] or a [`Fault::ArgumentOutOfRange`], and says what it should have been.
@@ -219,7 +221,7 @@ impl fmt::Display for Described {
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 26] = [
+    pub const KINDS: [&str; 27] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -246,10 +248,11 @@ impl Fault {
         "cancelled",
         "checked-field",
         "not-built",
+        "improper-list",
     ];
 
     /// Short human-readable descriptions indexed by [`Fault::kind`], shown after the operation name (e.g. `car: wrong type of argument: 5`).
-    pub const MESSAGES: [&str; 26] = [
+    pub const MESSAGES: [&str; 27] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -276,6 +279,7 @@ impl Fault {
         "the program was cancelled",
         "field has a predicate: assign it with its mutator",
         "result is not an instance of the struct it builds",
+        "argument list is not a proper list",
     ];
 
     /// Returns the short description of this fault from [`Fault::MESSAGES`].
@@ -318,6 +322,7 @@ impl Fault {
             Fault::Cancelled => 23,
             Fault::CheckedField => 24,
             Fault::NotBuilt => 25,
+            Fault::ImproperList => 26,
         }
     }
 

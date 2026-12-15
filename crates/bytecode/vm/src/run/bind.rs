@@ -32,7 +32,7 @@ impl<'gc> Bind<'gc> for Frame<'_, 'gc> {
         let given = if rest == Value::NULL {
             u64::from(argc)
         } else {
-            Pairs::new(mc).list_len(rest).ok_or(Fault::WrongType)? + u64::from(argc)
+            Pairs::new(mc).list_len(rest).ok_or(Fault::ImproperList)? + u64::from(argc)
         };
         let clause = clauses.of_count(given).ok_or(Fault::Arity)?;
         self.bind(mc, clause.arity, argc, rest, fuel)?;
@@ -55,7 +55,7 @@ impl<'gc> Bind<'gc> for Frame<'_, 'gc> {
                     rest = pair.tail(mc);
                     pair.head(mc)
                 }
-                None if rest != Value::NULL => return Err(Fault::WrongType),
+                None if rest != Value::NULL => return Err(Fault::ImproperList),
                 None if argc < required => return Err(Fault::Arity),
                 None => Value::UNSUPPLIED,
             };
@@ -66,7 +66,7 @@ impl<'gc> Bind<'gc> for Frame<'_, 'gc> {
             return if argc > fixed || Pair::of(rest).is_some() {
                 Err(Fault::Arity)
             } else if rest != Value::NULL {
-                Err(Fault::WrongType)
+                Err(Fault::ImproperList)
             } else {
                 Ok(())
             };
@@ -74,7 +74,7 @@ impl<'gc> Bind<'gc> for Frame<'_, 'gc> {
         // The remaining arguments become the tail of the rest parameter, so they must form a proper list. A pair stores whether it starts a proper list, so this check does not walk the list.
         let pairs = Pairs::new(mc);
         if !pairs.is_list(rest) {
-            return Err(Fault::WrongType);
+            return Err(Fault::ImproperList);
         }
         for i in (fixed..argc).rev() {
             rest = pairs.cons(self.get(ARGS + i), rest)?.value(mc);
@@ -99,7 +99,7 @@ impl<'gc> Bind<'gc> for Frame<'_, 'gc> {
             let fault = if rest == Value::NULL {
                 Fault::Arity
             } else {
-                Fault::WrongType
+                Fault::ImproperList
             };
             let pair = Pair::of(rest).ok_or(fault)?;
             self.set(ARGS + argc, pair.head(mc));
@@ -107,7 +107,7 @@ impl<'gc> Bind<'gc> for Frame<'_, 'gc> {
         }
         // The count is checked before the list is built, so a refused call leaves the arguments as they were.
         let pairs = Pairs::new(mc);
-        let count = pairs.list_len(rest).ok_or(Fault::WrongType)? + u64::from(argc - keep);
+        let count = pairs.list_len(rest).ok_or(Fault::ImproperList)? + u64::from(argc - keep);
         let required = slots - u64::from(variadic) - u64::from(keep);
         if count < required || (!variadic && count > required) {
             return Err(Fault::Arity);

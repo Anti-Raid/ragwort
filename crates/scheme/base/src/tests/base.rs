@@ -2090,8 +2090,18 @@ fn apply_spreads_only_a_proper_list() {
     assert_eq!(caught("(apply list 1 2 '(3 4))"), "(1 2 3 4)");
     assert_eq!(caught("(apply apply list 1 '(2 (3 4)))"), "(1 2 3 4)");
     assert_eq!(caught("(apply (lambda (a . r) (list a r)) '(1 2 3))"), "(1 (2 3))");
-    for improper in ["(apply list 1)", "(apply list 1 2 '(3 . 4))", "(apply (lambda (a . r) r) 1 2)", "(apply apply list 1 '(2 3))", "(keyword-apply list '() '() 1 2)"] {
-        assert_eq!(caught(improper), "wrong-type", "{improper}");
+    for improper in [
+        "(apply list 1)",
+        "(apply list 1 2 '(3 . 4))",
+        "(apply (lambda (a . r) r) 1 2)",
+        "(apply apply list 1 '(2 3))",
+        "(keyword-apply list '() '() 1 2)",
+        "(apply + 1 '(2 . 3))",
+        "(apply (lambda (x) x) 'x)",
+        "(apply (lambda (x y) x) 1 '(2 . 3))",
+        "(apply car '(1 . 2))",
+    ] {
+        assert_eq!(caught(improper), "improper-list", "{improper}");
     }
     // Several values are not a list of arguments, however `apply` is reached. The call that would take them as one argument fails, and the error can be caught.
     for values in ["(apply list (two))", "(a list (two))", "(a apply list (two))", "(a keyword-apply list '() '() (two))", "(a (lambda (x . r) r) 0 (two))"] {
@@ -2131,7 +2141,7 @@ fn calls_through_a_value_reach_keyword_procedures_and_apply() {
     assert_eq!(caught(defs, "((pick 2) (pick 4) 1 2 '(3))"), "(1 2 3)");
     assert_eq!(caught(defs, "((pick 2) (pick 2) (pick 4) '((1 2)))"), "(1 2)");
     for improper in ["((pick 2) (pick 4) 5)", "((pick 2) (pick 4) '(1 . 2))"] {
-        assert_eq!(caught(defs, improper), "(wrong-type ())", "{improper}");
+        assert_eq!(caught(defs, improper), "(improper-list ())", "{improper}");
     }
 }
 

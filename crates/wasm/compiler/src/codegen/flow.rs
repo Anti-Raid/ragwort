@@ -9,12 +9,18 @@
 
 use ragwort_common_compiler::CompileError;
 use ragwort_common_compiler::l5::{End, Function, Inst, Val};
+use ragwort_common_core::equal::PER_FUEL;
+use ragwort_common_types::gc::Mutation;
 
 /// A block that no path from the entry reaches.
 pub(super) const UNREACHED: u32 = u32::MAX;
 
 /// The most bits of liveness sets that one function may take, past which it fails with [`CompileError::TooLarge`].
 const MAX_LIVENESS_WORDS: usize = 1 << 22;
+
+/// The units of compile work that a pass pays for each block and each edge it visits, and liveness for each word of a
+/// block's set. See [`Mutation::spend_work`].
+const VISIT_WORK: u64 = 64;
 
 pub(super) struct Flow {
     /// The reached blocks in reverse postorder.
@@ -35,13 +41,21 @@ pub(super) struct Flow {
     pub is_merge: Vec<bool>,
     /// The values each head's region function takes after the head's own block parameters, in order.
     pub live_in: Vec<Vec<Val>>,
-    /// The L5 instructions of each region, counted once each, which its head charges as work.
+    /// The work that each region's head charges when the region starts and at each iteration of its loop: one unit of
+    /// fuel, as the VM charges for a call or a jump.
     pub work: Vec<u64>,
 }
 
 impl Flow {
-    pub(super) fn of(function: &Function<'_, '_>) -> Result<Flow, CompileError> {
+    /// Returns the flow of `function`. Each pass charges compile work for the blocks and edges it visits, once per sweep,
+    /// so a function that is too large for the compile's allowance fails with [`CompileError::OutOfFuel`].
+    pub(super) fn of(mc: &Mutation<'_>, function: &Function<'_, '_>) -> Result<Flow, CompileError> {
         let count = function.blocks.len();
+        let mut edges = 0u64;
+        for block in function.blocks.iter() {
+            edges += block.end.successors().count() as u64;
+        }
+        let sweep = (count as u64).saturating_add(edges).saturating_mul(VISIT_WORK);
         let mut flow = Flow {
             order: Vec::new(),
             rank: vec![UNREACHED; count],
@@ -54,14 +68,16 @@ impl Flow {
             live_in: vec![Vec::new(); count],
             work: vec![0; count],
         };
+        mc.spend_work(sweep)?;
         flow.number(function);
+        mc.spend_work(sweep)?;
         flow.split();
-        flow.dominate();
-        flow.liveness(function)?;
+        flow.dominate(mc, sweep)?;
+        flow.liveness(mc, function, sweep)?;
         for &block in &flow.order {
-            let data = &function.blocks[block as usize];
-            let head = flow.region[block as usize] as usize;
-            flow.work[head] += data.insts.len() as u64 + 1;
+            if flow.is_head[block as usize] {
+                flow.work[block as usize] = PER_FUEL;
+            }
         }
         Ok(flow)
     }
@@ -149,8 +165,8 @@ impl Flow {
     }
 
     /// Finds the dominator tree of each region over its forward edges (Cooper, Harvey and Kennedy), then each block's
-    /// merge children.
-    fn dominate(&mut self) {
+    /// merge children. Each sweep over the blocks charges `sweep` units of compile work.
+    fn dominate(&mut self, mc: &Mutation<'_>, sweep: u64) -> Result<(), CompileError> {
         let count = self.rank.len();
         let mut idom = vec![UNREACHED; count];
         for &block in &self.order {
@@ -161,6 +177,7 @@ impl Flow {
         let mut changed = true;
         while changed {
             changed = false;
+            mc.spend_work(sweep)?;
             for &block in &self.order {
                 if self.is_head[block as usize] {
                     continue;
@@ -195,6 +212,7 @@ impl Flow {
                 self.merges[idom[index] as usize].push(block);
             }
         }
+        Ok(())
     }
 
     /// Returns the nearest common dominator of `one` and `other`, two blocks of the same region.
@@ -212,13 +230,21 @@ impl Flow {
         first
     }
 
-    /// Computes the values live into each head, over bit sets, until nothing changes.
-    fn liveness(&mut self, function: &Function<'_, '_>) -> Result<(), CompileError> {
+    /// Computes the values live into each head, over bit sets, until nothing changes. Each sweep charges `sweep` units of
+    /// compile work for each word of a set, and the first one each instruction as well.
+    fn liveness(&mut self, mc: &Mutation<'_>, function: &Function<'_, '_>, sweep: u64) -> Result<(), CompileError> {
         let words = (function.values as usize).div_ceil(64).max(1);
         let count = function.blocks.len();
-        if words.saturating_mul(count).saturating_mul(3) > MAX_LIVENESS_WORDS {
+        let set_words = words.saturating_mul(count).saturating_mul(3);
+        if set_words > MAX_LIVENESS_WORDS || !mc.fits(set_words.saturating_mul(8)) {
             return Err(CompileError::TooLarge);
         }
+        let mut insts = 0u64;
+        for block in function.blocks.iter() {
+            insts += block.insts.len() as u64;
+        }
+        mc.spend_work(insts.saturating_mul(VISIT_WORK))?;
+        let word_sweep = sweep.saturating_mul(words as u64);
         let mut uses = vec![0u64; words * count];
         let mut defs = vec![0u64; words * count];
         let mut uses_seen = Vec::new();
@@ -253,6 +279,7 @@ impl Flow {
         let mut changed = true;
         while changed {
             changed = false;
+            mc.spend_work(word_sweep)?;
             for &block in self.order.iter().rev() {
                 out.fill(0);
                 for target in function.blocks[block as usize].end.successors() {

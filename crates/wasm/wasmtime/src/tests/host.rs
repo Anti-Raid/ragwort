@@ -1,7 +1,7 @@
 //! Host calls on the wasm runtime under wasmtime. The calls are those of the VM's tests (`modules-core/src/tests/hosts.rs`), and
 //! they give the same results. A small module stands in for compiled code: it calls the import `ragwort.host_call`.
 
-use ragwort_common_front::{Backend, BackendCompile, Callable, CompileError};
+use ragwort_common_front::{Backend, BackendCompile, Callable};
 use ragwort_modules_core::{Error, Source, load_with};
 use ragwort_common_types::external::ExternalKind;
 use ragwort_common_types::gc::{Arena, Gc, Mutation, Value};
@@ -407,13 +407,20 @@ impl<'gc> ragwort_common_front::module::Resolver<'gc> for NoModules {
 }
 
 #[test]
-fn the_wasm_back_end_cannot_compile_yet() {
+fn the_wasm_back_end_compiles_into_program_values() {
     let backend = Wasm::<Wasmtime>::new();
-    let failed = Arena::new(1 << 24, 0).mutate(|mc| {
+    let compiled = Arena::new(1 << 24, 0).mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, "1").expect("room for the source");
         let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &[&session], implicit: &[] };
-        load_with(mc, symbols, &source, &mut NoModules, &backend as &dyn BackendCompile).map(drop).map_err(|located| located.error)
+        let loaded = load_with(mc, symbols, &source, &mut NoModules, &backend as &dyn BackendCompile).map_err(|located| located.error)?;
+        let mut programs = 0;
+        for thunk in loaded.thunks {
+            if ragwort_wasm_compiler::codegen::Compiled::from_value(mc, thunk).map_err(Error::Compile)?.is_some() {
+                programs += 1;
+            }
+        }
+        Ok::<usize, Error>(programs)
     });
-    assert_eq!(failed, Err(Error::Compile(CompileError::NoCompiler)));
+    assert_eq!(compiled, Ok(1));
 }

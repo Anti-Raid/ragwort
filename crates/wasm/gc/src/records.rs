@@ -1082,7 +1082,7 @@ pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
                 at = cell.tail(mc);
             }
             if at != Value::NULL {
-                return Ok(i64::from(refuse(Fault::WrongType)));
+                return Ok(i64::from(refuse(Fault::ImproperList)));
             }
             let procedure = Value::from_bits(procedure);
             if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {

@@ -21,7 +21,7 @@ use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref
 const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
 
 /// Work in each slice: small, so loops pause often.
-const SLICE: u64 = 1 << 12;
+const SLICE: u64 = 64 * ragwort_common_core::equal::PER_FUEL;
 const ALLOWANCE: u64 = 1 << 30;
 const FUEL: u64 = 1 << 34;
 const SENTINEL: i64 = ragwort_wasm_layout::ERROR_SENTINEL as i64;
@@ -195,6 +195,11 @@ struct Loaded {
     slice: u64,
 }
 
+thread_local! {
+    /// The calls of `gc_table_get_hinted` from compiled code on this thread: the misses of its inline table reads.
+    static HINTED_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The engine, the runtime and the support module, compiled once for all the tests.
 struct Shared {
     engine: Engine,
@@ -250,6 +255,14 @@ impl Loaded {
         let support = linker.instantiate(&mut store, &shared.support).expect("the support module links");
         let compiled_base = Global::new(&mut store, base_type, Val::I32(SUPPORT_FUNCTIONS as i32)).expect("a global");
         linker.define(&store, TABLE_MODULE, "table_base", compiled_base).expect("the base");
+        // The compiled module's slow table reads go through a counter, so a test sees how often its cells missed.
+        let hinted = runtime.get_typed_func::<(i64, i64, i32), i64>(&mut store, "gc_table_get_hinted").expect("the export");
+        linker
+            .func_wrap(RUNTIME_MODULE, "gc_table_get_hinted", move |mut caller: wasmtime::Caller<'_, ()>, table: i64, key: i64, cell: i32| {
+                HINTED_MISSES.with(|misses| misses.set(misses.get() + 1));
+                hinted.call(&mut caller, (table, key, cell))
+            })
+            .expect("the counted import");
         let compiled_instance = linker.instantiate(&mut store, &compiled_module).expect("the compiled module links");
         let memory = runtime.get_memory(&mut store, "memory").expect("the runtime's memory");
         let mut loaded = Loaded {
@@ -331,6 +344,7 @@ impl Loaded {
                 }
                 self.call(Which::Runtime, "gc_vector_freeze", &[Val::I64(vector)])
             }
+            Constant::Module(name) => panic!("no library {name} in these tests"),
         }
     }
 
@@ -537,14 +551,20 @@ fn refused(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> CompileE
 
 /// `(let loop ((i n) (acc 0)) (if (= i 0) acc (loop (- i 1) (+ acc i))))`.
 fn sum_to<'gc>(n: Core<'gc>) -> Core<'gc> {
+    sum_to_in(90, n)
+}
+
+/// [`sum_to`] with its variables numbered from `first`, so that one program can hold two.
+fn sum_to_in<'gc>(first: u32, n: Core<'gc>) -> Core<'gc> {
     let span = SyntaxSpan::default();
+    let (label, i, acc) = (first, first + 1, first + 2);
     Core::Loop(
-        Var(90),
-        vec![(Var(91), n), (Var(92), q(0))],
+        Var(label),
+        vec![(Var(i), n), (Var(acc), q(0))],
         Box::new(when(
-            prim(Intrinsic::NumEq, vec![var(91), q(0)]),
-            Core::Break(Var(90), Box::new(var(92)), span),
-            Core::Continue(Var(90), vec![prim(Intrinsic::Sub, vec![var(91), q(1)]), prim(Intrinsic::Add, vec![var(92), var(91)])], span),
+            prim(Intrinsic::NumEq, vec![var(i), q(0)]),
+            Core::Break(Var(label), Box::new(var(acc)), span),
+            Core::Continue(Var(label), vec![prim(Intrinsic::Sub, vec![var(i), q(1)]), prim(Intrinsic::Add, vec![var(acc), var(i)])], span),
         )),
     )
 }
@@ -560,6 +580,99 @@ fn arithmetic_agrees_with_the_vm_and_overflows_to_bignums() {
     let max = Value::MAX_FIXNUM;
     agree(|_| prim(Intrinsic::Sub, vec![prim(Intrinsic::Add, vec![q(max), q(5)]), q(max)]));
     agree(|_| prim(Intrinsic::Add, vec![q(1), Core::Quote(Value::TRUE)]));
+}
+
+/// `(begin (set! v0 first) (set! v1 second) body)`: the operands come from module variables, so no pass folds them.
+fn with_operands<'gc>(first: Core<'gc>, second: Core<'gc>, body: Core<'gc>) -> Core<'gc> {
+    let_(vec![(1, set_slot(0, first)), (2, set_slot(1, second))], body)
+}
+
+/// `(* v0 v1)`.
+fn product<'gc>() -> Core<'gc> {
+    prim(Intrinsic::Mul, vec![slot(0, false), slot(1, false)])
+}
+
+/// `(make-vector 3 5)`.
+fn new_vector<'gc>() -> Core<'gc> {
+    prim(Intrinsic::MakeVector, vec![q(3), q(5)])
+}
+
+#[test]
+fn inline_multiplication_agrees_with_the_vm_at_its_limits() {
+    agree(|_| with_operands(q(6), q(-7), product()));
+    agree(|_| with_operands(q(0), q(-7), product()));
+    // The largest factors that the inline path takes, and their product.
+    let big = i64::from(i32::MAX);
+    agree(|_| with_operands(q(big), q(big), product()));
+    agree(|_| with_operands(q(-big - 1), q(big), product()));
+    // (-2^31)^2 = 2^62 is one past the largest fixnum: the result must be a bignum, so subtracting the largest fixnum
+    // gives 1.
+    let small = i64::from(i32::MIN);
+    let seen = agree(|_| with_operands(q(small), q(small), prim(Intrinsic::Sub, vec![product(), q(Value::MAX_FIXNUM)])));
+    assert_eq!(seen.seen, Seen::Fixnum(1));
+    // Factors past 32 bits, a flonum, and a non-number take the runtime's path.
+    agree(|_| with_operands(q(1 << 40), q(3), prim(Intrinsic::Sub, vec![product(), q(3 << 40)])));
+    agree(|mc| with_operands(Core::Quote(Value::flonum(mc, 1.5).expect("a flonum")), q(2), product()));
+    agree(|_| with_operands(Core::Quote(Value::TRUE), q(2), product()));
+    // `fx*` takes the inline path too, and faults as the VM's does past a fixnum.
+    agree(|_| with_operands(q(6), q(7), prim(Intrinsic::FxMul, vec![slot(0, false), slot(1, false)])));
+    agree(|_| with_operands(q(small), q(small), prim(Intrinsic::FxMul, vec![slot(0, false), slot(1, false)])));
+}
+
+#[test]
+fn inline_vector_operations_agree_with_the_vm() {
+    // Read, write, length, and each refusal.
+    agree(|_| with_operands(new_vector(), q(2), prim(Intrinsic::VectorRef, vec![slot(0, false), slot(1, false)])));
+    agree(|_| with_operands(new_vector(), q(3), prim(Intrinsic::VectorRef, vec![slot(0, false), slot(1, false)])));
+    agree(|_| with_operands(new_vector(), q(-1), prim(Intrinsic::VectorRef, vec![slot(0, false), slot(1, false)])));
+    agree(|_| with_operands(new_vector(), Core::Quote(Value::TRUE), prim(Intrinsic::VectorRef, vec![slot(0, false), slot(1, false)])));
+    agree(|_| with_operands(q(4), q(0), prim(Intrinsic::VectorRef, vec![slot(0, false), slot(1, false)])));
+    agree(|_| {
+        with_operands(
+            new_vector(),
+            q(1),
+            let_(
+                vec![(3, prim(Intrinsic::VectorSet, vec![slot(0, false), slot(1, false), q(9)]))],
+                prim(Intrinsic::Add, vec![prim(Intrinsic::VectorRef, vec![slot(0, false), q(1)]), prim(Intrinsic::VectorLength, vec![slot(0, false)])]),
+            ),
+        )
+    });
+    agree(|_| with_operands(new_vector(), q(7), prim(Intrinsic::VectorSet, vec![slot(0, false), slot(1, false), q(9)])));
+    agree(|mc| {
+        let constant = ragwort_common_types::vector::Vectors::new(mc).immutable_from_slice(&[fix(1), fix(2)]).expect("a vector").value(mc);
+        with_operands(Core::Quote(constant), q(0), prim(Intrinsic::VectorSet, vec![slot(0, false), slot(1, false), q(9)]))
+    });
+    agree(|mc| {
+        let constant = ragwort_common_types::vector::Vectors::new(mc).immutable_from_slice(&[fix(1), fix(2)]).expect("a vector").value(mc);
+        with_operands(Core::Quote(constant), q(0), prim(Intrinsic::VectorLength, vec![slot(0, false)]))
+    });
+    agree(|_| with_operands(q(4), q(0), prim(Intrinsic::VectorLength, vec![slot(0, false)])));
+    // A store of a young object into an old vector after a collection goes through the write barrier.
+    agree(|mc| {
+        let kept = text(mc, "a string kept by the vector");
+        with_operands(
+            new_vector(),
+            q(0),
+            let_(
+                vec![(3, sum_to(q(20_000))), (4, prim(Intrinsic::VectorSet, vec![slot(0, false), q(0), prim(Intrinsic::StringAppend, vec![Core::Quote(kept), Core::Quote(kept)])]))],
+                let_(vec![(5, sum_to_in(80, q(20_000)))], prim(Intrinsic::VectorRef, vec![slot(0, false), q(0)])),
+            ),
+        )
+    });
+}
+
+#[test]
+fn type_predicates_agree_with_the_vm() {
+    let predicates = [Intrinsic::IsPair, Intrinsic::IsVector, Intrinsic::IsString, Intrinsic::IsSymbol, Intrinsic::IsFixnum, Intrinsic::IsProcedure, Intrinsic::IsTable, Intrinsic::IsBoolean];
+    for predicate in predicates {
+        agree(|_| with_operands(prim(Intrinsic::MakeVector, vec![q(1), q(0)]), q(0), prim(predicate, vec![slot(0, false)])));
+        agree(|mc| with_operands(Core::Quote(text(mc, "text")), q(0), prim(predicate, vec![slot(0, false)])));
+        agree(|mc| with_operands(Core::Quote(symbol(mc, "name")), q(0), prim(predicate, vec![slot(0, false)])));
+        agree(|_| with_operands(q(5), q(0), prim(predicate, vec![slot(0, false)])));
+        agree(|_| with_operands(Core::Quote(Value::TRUE), q(0), prim(predicate, vec![slot(0, false)])));
+        agree(|_| with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), prim(predicate, vec![slot(0, false)])));
+        agree(|_| with_operands(lambda(&[7], var(7)), q(0), prim(predicate, vec![slot(0, false)])));
+    }
 }
 
 #[test]
@@ -601,6 +714,120 @@ fn tables_agree_with_the_vm() {
             ),
         )
     });
+}
+
+/// `(table-ref v0 key #f)` for each key in turn, summed, with absent keys as 100.
+fn read_keys<'gc>(mc: &Mutation<'gc>, keys: &[&str]) -> Core<'gc> {
+    let mut sum = q(0);
+    for key in keys {
+        let read = prim(Intrinsic::TableRef, vec![slot(0, false), Core::Quote(symbol(mc, key)), q(100)]);
+        sum = prim(Intrinsic::Add, vec![sum, read]);
+    }
+    sum
+}
+
+#[test]
+fn inline_table_reads_agree_with_the_vm_across_table_kinds() {
+    // A table that grows key by key, and a frozen one. A literal table's shape is a constant that this round cannot
+    // compile.
+    agree(|mc| {
+        with_operands(
+            prim(Intrinsic::MakeTable, vec![]),
+            q(0),
+            let_(
+                vec![
+                    (3, prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(symbol(mc, "x")), q(1)])),
+                    (4, prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(symbol(mc, "y")), q(2)])),
+                ],
+                read_keys(mc, &["x", "y", "absent"]),
+            ),
+        )
+    });
+    agree(|mc| {
+        with_operands(
+            prim(Intrinsic::MakeTable, vec![]),
+            q(0),
+            let_(
+                vec![
+                    (3, prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(symbol(mc, "a")), q(1)])),
+                    (4, prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(symbol(mc, "b")), q(2)])),
+                    (5, prim(Intrinsic::TableFreeze, vec![slot(0, false)])),
+                ],
+                read_keys(mc, &["a", "b", "c"]),
+            ),
+        )
+    });
+    // A string key, and a table that is no table.
+    agree(|mc| {
+        let key = text(mc, "a string key");
+        with_operands(
+            prim(Intrinsic::MakeTable, vec![]),
+            q(0),
+            let_(
+                vec![(3, prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(key), q(5)]))],
+                prim(Intrinsic::TableRef, vec![slot(0, false), Core::Quote(key), q(100)]),
+            ),
+        )
+    });
+    agree(|mc| with_operands(q(3), q(0), read_keys(mc, &["a"])));
+}
+
+/// A loop of `n` turns over table `v0`: each turn reads key `y` from the same site, then adds key `i`, which changes the
+/// table's shape; turn 10 sets `y`. Returns the sum of the reads, absent reads counting 100.
+fn reads_while_the_shape_changes<'gc>(mc: &Mutation<'gc>, n: i64) -> Core<'gc> {
+    let span = SyntaxSpan::default();
+    let y = Core::Quote(symbol(mc, "y"));
+    let read = prim(Intrinsic::TableRef, vec![slot(0, false), y.clone(), q(100)]);
+    let grow = prim(Intrinsic::TableSet, vec![slot(0, false), var(91), var(91)]);
+    let set_y = when(prim(Intrinsic::NumEq, vec![var(91), q(10)]), prim(Intrinsic::TableSet, vec![slot(0, false), y, q(1)]), q(0));
+    Core::Loop(
+        Var(90),
+        vec![(Var(91), q(0)), (Var(92), q(0))],
+        Box::new(when(
+            prim(Intrinsic::NumEq, vec![var(91), q(n)]),
+            Core::Break(Var(90), Box::new(var(92)), span),
+            let_(
+                vec![(93, read), (94, grow), (95, set_y)],
+                Core::Continue(Var(90), vec![prim(Intrinsic::Add, vec![var(91), q(1)]), prim(Intrinsic::Add, vec![var(92), var(93)])], span),
+            ),
+        )),
+    )
+}
+
+/// A loop of `n` turns that reads keys `x` and `absent` of table `v0` from the same two sites each turn, summed, with absent
+/// reads counting 100.
+fn repeated_reads<'gc>(mc: &Mutation<'gc>, n: i64) -> Core<'gc> {
+    let span = SyntaxSpan::default();
+    let reads = read_keys(mc, &["x", "absent"]);
+    Core::Loop(
+        Var(90),
+        vec![(Var(91), q(0)), (Var(92), q(0))],
+        Box::new(when(
+            prim(Intrinsic::NumEq, vec![var(91), q(n)]),
+            Core::Break(Var(90), Box::new(var(92)), span),
+            Core::Continue(Var(90), vec![prim(Intrinsic::Add, vec![var(91), q(1)]), prim(Intrinsic::Add, vec![var(92), reads])], span),
+        )),
+    )
+}
+
+#[test]
+fn an_inline_table_read_follows_shape_changes_and_absent_keys() {
+    let seen = agree(|mc| with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), reads_while_the_shape_changes(mc, 40)));
+    // Turns 0 to 10 read before `y` is set, then 29 turns read 1.
+    assert_eq!(seen.seen, Seen::Fixnum(11 * 100 + 29));
+    // The same sites read a present and an absent key many times, so their cells are filled and then hit. Each site has
+    // its own cell: a shared one would miss at every read.
+    HINTED_MISSES.with(|misses| misses.set(0));
+    let seen = agree(|mc| {
+        with_operands(
+            prim(Intrinsic::MakeTable, vec![]),
+            q(0),
+            let_(vec![(3, prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(symbol(mc, "x")), q(1)]))], repeated_reads(mc, 50)),
+        )
+    });
+    assert_eq!(seen.seen, Seen::Fixnum(50 * 101));
+    let misses = HINTED_MISSES.with(std::cell::Cell::get);
+    assert!(misses <= 6, "the cells missed {misses} times in 100 reads");
 }
 
 #[test]
@@ -754,4 +981,138 @@ fn calls_and_other_constructs_are_refused_by_name() {
         Core::Lambda(Lambda { id: lambda_id(), params: vec![Var(1), Var(2)], optional: 1, rest: None, body: Box::new(var(1)), name: None, at: None })
     });
     assert_eq!(optional, CompileError::NotYet("optional parameters"));
+}
+
+/// Lowers `build` to L5 with no allowance, then runs the code generator alone, under an allowance of `allowance` units of
+/// work if there is one. Returns its result and the work it spent.
+fn codegen_under<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, allowance: Option<u64>) -> (Result<Compiled, CompileError>, u64) {
+    let trees = ragwort_common_alloc::Arena::new();
+    let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+    let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("the shared passes lower it");
+    pipeline.optimize_l5(mc, &mut program);
+    let outer = mc.begin_work(allowance.unwrap_or(u64::MAX));
+    let compiled = compile(mc, &program);
+    let spent = mc.end_work(outer);
+    (compiled, spent)
+}
+
+/// A vector constant of `len` fixnums.
+fn long_vector<'gc>(mc: &Mutation<'gc>, len: usize) -> Value<'gc> {
+    let mut items = Vec::with_capacity(len);
+    for index in 0..len {
+        items.push(fix(index as i64));
+    }
+    ragwort_common_types::vector::Vectors::new(mc).immutable_from_slice(&items).expect("a vector").value(mc)
+}
+
+/// `(if (= x 0) 0 (if (= x 1) 1 ...))` over module variable 0, `depth` deep: one block or more for each test.
+fn branches<'gc>(depth: i64) -> Core<'gc> {
+    let mut built = q(-1);
+    for index in (0..depth).rev() {
+        built = when(prim(Intrinsic::NumEq, vec![slot(0, false), q(index)]), q(index), built);
+    }
+    built
+}
+
+#[test]
+fn the_code_generator_charges_compile_work_and_stops_at_the_allowance() {
+    let arena = Arena::new(1 << 27, 0);
+    arena.mutate(|mc| {
+        // A small program spends little, so the allowances that hosts give are far from its cost.
+        let (small, spent) = codegen_under(mc, &sum_to(q(10)), None);
+        small.expect("a small program compiles");
+        assert!(spent > 0 && spent < 200_000, "a small program spent {spent} units");
+        let (within, _) = codegen_under(mc, &sum_to(q(10)), Some(10_000_000 * ragwort_common_core::equal::PER_FUEL));
+        within.expect("a small program compiles within a host's allowance");
+
+        // A long constant costs work for each item.
+        let vector = long_vector(mc, 100_000);
+        let (unbounded, spent) = codegen_under(mc, &Core::Quote(vector), None);
+        unbounded.expect("a long constant compiles without an allowance");
+        assert!(spent > 1_000_000, "the constant's items were charged: {spent} units");
+        let (bounded, _) = codegen_under(mc, &Core::Quote(vector), Some(1_000_000));
+        assert_eq!(bounded, Err(CompileError::OutOfFuel));
+
+        // So does a large function: each pass over its blocks, and each byte that the emitter writes.
+        let (unbounded, spent) = codegen_under(mc, &branches(3_000), None);
+        unbounded.expect("a large function compiles without an allowance");
+        assert!(spent > 1_000_000, "the passes were charged: {spent} units");
+        let (bounded, _) = codegen_under(mc, &branches(3_000), Some(500_000));
+        assert_eq!(bounded, Err(CompileError::OutOfFuel));
+    });
+}
+
+#[test]
+fn a_program_value_keeps_the_compiled_module() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let shared = text(mc, "shared by both items");
+        let pair = ragwort_common_types::pair::Pairs::new(mc).list(&[shared, symbol(mc, "s"), fix(3)]).expect("a list");
+        let vector = ragwort_common_types::vector::Vectors::new(mc).immutable_from_slice(&[pair, shared]).expect("a vector").value(mc);
+        let build = prim(Intrinsic::VectorRef, vec![Core::Quote(vector), slot(1, false)]);
+        let trees = ragwort_common_alloc::Arena::new();
+        let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+        let mut program = pipeline.core_to_l5(mc, &trees, &build, &mut ir::Origins::default()).expect("L5");
+        pipeline.optimize_l5(mc, &mut program);
+        let (compiled, values) = compile_with_values(mc, &program).expect("it compiles");
+        let value = compiled.to_value(mc, &values).expect("a program value");
+        assert_eq!(Compiled::from_value(mc, value), Ok(Some(compiled)));
+        assert_eq!(Compiled::from_value(mc, vector), Ok(None), "another vector is no program value");
+        assert_eq!(Compiled::from_value(mc, fix(1)), Ok(None));
+    });
+}
+
+#[test]
+fn a_builder_writes_each_form_with_its_own_items() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let key = symbol(mc, "k");
+        let builds = [
+            sum_to(q(10)),
+            let_(vec![(1, lambda(&[7], prim(Intrinsic::Add, vec![var(7), q(1)])))], prim(Intrinsic::IsProcedure, vec![var(1)])),
+            with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), prim(Intrinsic::TableRef, vec![slot(0, false), Core::Quote(key), q(3)])),
+            Core::Quote(text(mc, "a string constant")),
+        ];
+        let mut builder = Builder::new();
+        let mut forms = Vec::new();
+        for (index, build) in builds.iter().enumerate() {
+            let alone = both(mc, build).1.expect("the form compiles");
+            let trees = ragwort_common_alloc::Arena::new();
+            let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+            let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("L5");
+            pipeline.optimize_l5(mc, &mut program);
+            let (form, _values) = builder.add(mc, &program, &format!("init{index}")).expect("the form compiles");
+            forms.push((alone, form));
+        }
+        let linked = builder.finish();
+        validate_baseline(&linked.bytes);
+        let mut table = 0;
+        for (index, (alone, form)) in forms.iter().enumerate() {
+            assert_eq!(form.root, table + alone.root, "form {index}");
+            assert_eq!(form.init, format!("init{index}"));
+            assert_eq!(form.constants, alone.constants);
+            assert_eq!(form.table_size, alone.table_size);
+            assert_eq!((form.slots, form.cells), (alone.slots, alone.cells));
+            assert_eq!(&linked.forms[index], form);
+            table += alone.table_size;
+        }
+        assert_eq!(linked.table_size, table);
+        assert!(linked.bytes.len() < forms.iter().map(|(alone, _form)| alone.bytes.len()).sum::<usize>(), "the imports are written once");
+
+        // A form that fails to compile leaves the builder as it was.
+        let mut builder = Builder::new();
+        let trees = ragwort_common_alloc::Arena::new();
+        let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+        let mut program = pipeline.core_to_l5(mc, &trees, &builds[0], &mut ir::Origins::default()).expect("L5");
+        pipeline.optimize_l5(mc, &mut program);
+        builder.add(mc, &program, "init").expect("the form compiles");
+        let mut failing = Builder::new();
+        failing.add(mc, &program, "init").expect("the form compiles");
+        let refused = Core::Lambda(Lambda { id: lambda_id(), params: vec![Var(1), Var(2)], optional: 1, rest: None, body: Box::new(var(1)), name: None, at: None });
+        let mut program = pipeline.core_to_l5(mc, &trees, &refused, &mut ir::Origins::default()).expect("L5");
+        pipeline.optimize_l5(mc, &mut program);
+        assert_eq!(failing.add(mc, &program, "init1").err(), Some(CompileError::NotYet("optional parameters")));
+        assert_eq!(failing.len(), 1);
+        assert_eq!(failing.finish(), builder.finish(), "the failed form left nothing behind");
+    });
 }

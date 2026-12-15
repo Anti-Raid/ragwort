@@ -11,6 +11,9 @@ ragwort-common-core = { path = "../../common/core" }
 ragwort-common-front = { path = "../../common/front", default-features = false }
 # The layout constants that the host reads memory by, and their stamp.
 ragwort-wasm-layout = { path = "../layout" }
+# The code generator that `Wasm` compiles with, the support module that every runtime links, and the program values that
+# a compile returns.
+ragwort-wasm-compiler = { path = "../compiler" }
 
 [dev-dependencies]
 # The doc test that a library of the VM's context does not run on wasm.

@@ -42,6 +42,6 @@ fn passed_values_are_read_skipped_and_spread() {
         assert!(matches!(Passed::slots(slots.slice(1..2).unwrap(), Value::NULL).take(mc), Ok(Taken::One(value)) if value == fix(1)));
         assert!(matches!(Passed::none().take(mc), Ok(Taken::List(Value::NULL))));
         assert!(matches!(Passed::list(pairs.list(&[fix(9)]).unwrap()).take(mc), Ok(Taken::List(list)) if pairs.elements(list).eq([fix(9)])));
-        assert!(matches!(Passed::slots(slots, fix(5)).take(mc), Err(Fault::WrongType)));
+        assert!(matches!(Passed::slots(slots, fix(5)).take(mc), Err(Fault::ImproperList)));
     });
 }

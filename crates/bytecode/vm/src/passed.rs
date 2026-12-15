@@ -120,13 +120,13 @@ impl<'gc> Passed<'gc> {
         }
         // Here `rest` is a list that the caller supplied, such as the list of an outer `apply`.
         let mut before = Vec::new();
-        let mut at = Pair::of(self.rest).ok_or(Fault::WrongType)?;
+        let mut at = Pair::of(self.rest).ok_or(Fault::ImproperList)?;
         while let Some(next) = Pair::of(at.tail(mc)) {
             before.push(at.head(mc));
             at = next;
         }
         if at.tail(mc) != Value::NULL {
-            return Err(Fault::WrongType);
+            return Err(Fault::ImproperList);
         }
         let pairs = Pairs::new(mc);
         let mut rest = at.head(mc);
@@ -148,7 +148,7 @@ impl<'gc> Passed<'gc> {
         Ok(list)
     }
 
-    /// Takes the values off the stack. Exactly one value is taken as it is, without allocating. Fails with [`Fault::WrongType`] if `rest` is not a proper list.
+    /// Takes the values off the stack. Exactly one value is taken as it is, without allocating. Fails with [`Fault::ImproperList`] if `rest` is not a proper list.
     pub(crate) fn take(self, mc: &Mutation<'gc>) -> Result<Taken<'gc>, Fault> {
         if let Some(slots) = self.slots.filter(|slots| slots.len() == 1 && self.rest == Value::NULL) {
             return Ok(Taken::One(slots.get(0)));
@@ -157,7 +157,7 @@ impl<'gc> Passed<'gc> {
             return Ok(Taken::List(Value::NULL));
         }
         if !Pairs::new(mc).is_list(self.rest) {
-            return Err(Fault::WrongType);
+            return Err(Fault::ImproperList);
         }
         Ok(Taken::List(self.to_list(mc)?))
     }

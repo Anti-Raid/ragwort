@@ -366,7 +366,7 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
         self.loaded.variables().filter(|slots| (slot as usize) < slots.len()).ok_or(Fault::Malformed)
     }
 
-    /// Unpacks the elements of a proper Scheme list into a `Vec<Value>`, returning [`Fault::WrongType`] if the list is improper or non-nil terminated.
+    /// Unpacks the elements of a proper Scheme list into a `Vec<Value>`, returning [`Fault::ImproperList`] if the list is improper or non-nil terminated.
     fn list_items(&self, mut list: Value<'gc>) -> Result<Vec<Value<'gc>>, Fault> {
         let mut items = Vec::new();
         while let Some(pair) = Pair::of(list) {
@@ -374,7 +374,7 @@ impl<'gc> Helpers<'gc> for Context<'_, 'gc> {
             list = pair.tail(self.mc);
         }
         if list != Value::NULL {
-            return Err(Fault::WrongType);
+            return Err(Fault::ImproperList);
         }
         Ok(items)
     }

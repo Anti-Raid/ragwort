@@ -1,6 +1,7 @@
 //! [`Wasm`], the wasm back end as a [`Backend`], and [`WasmRuntime`], an instance of the runtime that hosts drive.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -10,11 +11,13 @@ use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::objects::Module;
 use ragwort_common_core::runner::Outcome;
 use ragwort_common_core::{Fault, Runner};
+use ragwort_wasm_compiler::codegen::{Builder, Linked};
 
 use crate::cx::{Calls, Invariant, WasmCx, WasmValue};
 use crate::direct::Layouts;
 use crate::dispatch::HostDispatch;
 use crate::engine::{Access, Engine, EngineError, Export};
+use crate::program::Linked as Loaded;
 use crate::state::{HostState, WasmHandle};
 
 #[cfg(test)]
@@ -24,14 +27,31 @@ mod tests;
 /// The root slots that a runtime starts with. Each handle holds one, and the table grows when they are all held.
 const INITIAL_ROOTS: u32 = 64;
 
-/// The wasm back end on the engine `E`. It is a type, not a value of use: its methods are the [`Backend`] functions.
+/// The wasm back end on the engine `E`. It is a type, not a value of use: its methods are the [`Backend`] functions. A
+/// value from [`Wasm::linking`] also gathers the forms that it compiles into one module.
 pub struct Wasm<E> {
     engine: PhantomData<fn() -> E>,
+    /// The module that compiles add their forms to, for a back end from [`Wasm::linking`].
+    builder: Option<RefCell<Builder>>,
 }
 
 impl<E> Wasm<E> {
+    /// Returns a back end whose compiles each make a module of their own.
     pub const fn new() -> Self {
-        Self { engine: PhantomData }
+        Self { engine: PhantomData, builder: None }
+    }
+
+    /// Returns a back end whose compiles add each form to one module, as the forms of a file. Each compile's program value
+    /// holds no bytes; [`Wasm::finish_module`] returns the module, which [`WasmRuntime::load_linked`] loads.
+    pub fn linking() -> Self {
+        Self { engine: PhantomData, builder: Some(RefCell::new(Builder::new())) }
+    }
+
+    /// Returns the module of the forms compiled since the last call, and starts a new one. Returns `None` for a back end from
+    /// [`Wasm::new`].
+    pub fn finish_module(&self) -> Option<Linked> {
+        let builder = self.builder.as_ref()?;
+        Some(builder.replace(Builder::new()).finish())
     }
 }
 
@@ -45,6 +65,10 @@ impl<E> Default for Wasm<E> {
 pub struct WasmRuntime<E: Engine> {
     instance: E::Instance,
     state: Rc<RefCell<HostState>>,
+    /// The support module and the shared table's next free slot, once a program is loaded.
+    linked: Option<Loaded<E>>,
+    /// The vectors of the libraries that loaded programs may import, by name.
+    libraries: HashMap<String, WasmHandle>,
 }
 
 impl<E: Engine> WasmRuntime<E> {
@@ -62,7 +86,7 @@ impl<E: Engine> WasmRuntime<E> {
         if results[0] as i64 != 0 {
             return Err(EngineError::Start(results[0] as i64 as i32));
         }
-        let mut runtime = Self { instance, state };
+        let mut runtime = Self { instance, state, linked: None, libraries: HashMap::new() };
         {
             let mut state = runtime.state.borrow_mut();
             let mut calls = Calls { access: &mut runtime.instance, error_word: 0 };
@@ -124,7 +148,16 @@ impl<E: Engine> WasmRuntime<E> {
         Calls { access: &mut self.instance, error_word }.status(Export::BeginStep, &[])?;
         // The runtime empties the scope when a step begins.
         self.state.borrow_mut().scope.clear();
-        Ok(WasmSession { instance: &mut self.instance, state: &self.state, step: PhantomData })
+        Ok(WasmSession { instance: &mut self.instance, state: &self.state, linked: self.linked.as_ref(), step: PhantomData })
+    }
+
+    /// Returns the runtime's instance, its host state and what it has linked, apart.
+    pub(crate) fn parts_linked(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>, &mut Option<Loaded<E>>) {
+        (&mut self.instance, &self.state, &mut self.linked)
+    }
+
+    pub(crate) fn libraries(&mut self) -> &mut HashMap<String, WasmHandle> {
+        &mut self.libraries
     }
 
     /// Runs a full collection, between steps, and drops the data of the external references that it freed. The root slots of
@@ -172,10 +205,17 @@ fn check_stamp(instance: &mut dyn Access) -> Result<(), EngineError> {
 pub struct WasmSession<'s, 'gc, E: Engine> {
     instance: &'s mut E::Instance,
     state: &'s Rc<RefCell<HostState>>,
+    /// The support module, which runs of compiled code enter through, once a program is loaded.
+    linked: Option<&'s Loaded<E>>,
     step: PhantomData<(&'s &'gc (), Invariant<'gc>)>,
 }
 
 impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
+    /// Returns the runtime's instance, its host state and what it has linked, apart.
+    pub(crate) fn parts(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>, Option<&Loaded<E>>) {
+        (&mut *self.instance, self.state, self.linked)
+    }
+
     fn calls(&mut self) -> Calls<'_> {
         let error_word = self.state.borrow().last_error_word;
         Calls { access: &mut *self.instance, error_word }
@@ -201,17 +241,22 @@ impl<E: Engine> Drop for WasmSession<'_, '_, E> {
     }
 }
 
-/// Fails with [`CompileError::NoCompiler`] until the wasm compiler exists.
+/// A compile returns a program value as its thunk ([`ragwort_wasm_compiler::codegen::Compiled::to_value`]), which
+/// [`WasmRuntime::load`] loads. What the code generator cannot compile yet fails with [`CompileError::NotYet`].
 impl<E: Engine> BackendCompile for Wasm<E> {
     fn compile<'id, 'gc>(
         &self,
-        _mc: &Mutation<'gc>,
+        mc: &Mutation<'gc>,
         _module: Option<Gc<'gc, Module>>,
-        _form: Lowered<'id, 'gc>,
-        _names: &mut ir::Origins<'gc>,
-        _unit: Option<&module::Unit<'_, 'gc>>,
+        form: Lowered<'id, 'gc>,
+        names: &mut ir::Origins<'gc>,
+        unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
-        Err(CompileError::NoCompiler)
+        if let Some(builder) = &self.builder {
+            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, Some(&mut builder.borrow_mut()))
+        } else {
+            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, None)
+        }
     }
 
     fn runner(&self, _segment: usize, fuel: u64) -> Box<dyn Runner> {
@@ -234,7 +279,7 @@ impl<E: Engine> BackendCompile for Wasm<E> {
     }
 }
 
-/// The compile-time runner of a back end that cannot compile: there is no code to run. Every run fails with
+/// The compile-time runner of this back end, which runs no code at compile time. Every run fails with
 /// [`Fault::NotPending`].
 struct NoRunner {
     fuel: u64,
@@ -258,10 +303,11 @@ impl Runner for NoRunner {
     }
 }
 
-/// Values, handles and coroutines go through the runtime's exports. Running a coroutine needs compiled code: until the wasm
-/// compiler exists, [`Backend::resume`], [`Backend::raise_in`], [`Backend::run`], [`Backend::close`] and [`Backend::kill`] fail
-/// with [`Fault::NotPending`]. The runtime's side of a switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames stay
-/// on the coroutine's segment as continuation records, and a switch returns into the other coroutine's top record.
+/// Values, handles and coroutines go through the runtime's exports. [`WasmSession::start`] starts a run of a loaded program,
+/// and [`Backend::run`] goes on with it after a pause. Compiled code cannot switch coroutines yet, so [`Backend::resume`],
+/// [`Backend::raise_in`], [`Backend::close`] and [`Backend::kill`] fail with [`Fault::NotPending`]. The runtime's side of a
+/// switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames stay on the coroutine's segment as continuation
+/// records, and a switch returns into the other coroutine's top record.
 impl<E: Engine> Backend for Wasm<E> {
     type Value<'gc> = WasmValue<'gc>;
     type Handle = WasmHandle;
@@ -304,8 +350,8 @@ impl<E: Engine> Backend for Wasm<E> {
         Err(Fault::NotPending)
     }
 
-    fn run<'gc>(_session: &mut Self::Session<'_, 'gc>) -> Result<Ran<'gc, Self>, Fault> {
-        Err(Fault::NotPending)
+    fn run<'gc>(session: &mut Self::Session<'_, 'gc>) -> Result<Ran<'gc, Self>, Fault> {
+        crate::program::resume_run(session)
     }
 
     fn close<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {

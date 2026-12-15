@@ -1604,6 +1604,15 @@ fn apply_passes_any_number_of_arguments() {
     let list = linked.make_list(&counting(7));
     let result = linked.run(Fun::ApplyIt, &[spill, list]);
     assert_eq!(linked.raised_kind(result), "arity");
+    // An argument list that is not a proper list raises `improper-list`, as on the VM: a dotted list, and a last argument
+    // that is no list at all.
+    let dotted = linked.runtime_call("gc_cons", &[Val::I64(fix(1)), Val::I64(fix(2))]);
+    for list in [dotted, fix(5)] {
+        for procedure in [rest, rest2, spill] {
+            let result = linked.run(Fun::ApplyIt, &[procedure, list]);
+            assert_eq!(linked.raised_kind(result), "improper-list");
+        }
+    }
     // A call site with more than `PARAMS_MAX` arguments, or one whose callee has a rest list, goes through `Apply`.
     let result = linked.run(Fun::CallSeven, &[rest]);
     assert_eq!(linked.list(result), vec![fix(1), fix(2), fix(1), fix(2), fix(1), fix(2), fix(3)]);

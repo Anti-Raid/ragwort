@@ -6,6 +6,8 @@ edition = "2024"
 # The wasm host's `Engine` on wasmtime. The one crate with a normal dependency on wasmtime.
 [dependencies]
 ragwort-wasm-host = { path = "../host" }
+# The support module, and the name of the module that compiled code imports the shared table from.
+ragwort-wasm-compiler = { path = "../compiler" }
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
 
 [dev-dependencies]
@@ -13,6 +15,8 @@ ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-common-core = { path = "../../common/core" }
 ragwort-common-front = { path = "../../common/front", default-features = false }
 ragwort-modules-core = { path = "../../modules-core", default-features = false }
+# The program tests run each source on the VM too, and compare.
+ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
 # The typed host-call tests build the module that stands in for compiled code.
 wasm-encoder = { version = "0.264", default-features = false }
 
