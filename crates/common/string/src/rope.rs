@@ -63,6 +63,21 @@ pub fn concat_all<H: Host>(h: &H, parts: &[H::Str]) -> Res<H> {
 
 /// Returns the characters of `string` from index `start` up to, but not including, `end`. Shares the parts of a rope that it can and copies the rest.
 pub fn substring<H: Host>(h: &H, string: H::Str, start: usize, end: usize) -> Res<H> {
+    // In ASCII every character is a byte, so a part that the host can share needs no read of the text.
+    if let Some(info) = h.known_info(string)
+        && info.depth == 0
+        && info.chars == info.bytes
+    {
+        if start > end || end > info.chars {
+            return Err(StrError::OutOfRange.into());
+        }
+        if start == 0 && end == info.chars {
+            return Ok(string);
+        }
+        if let Some(shared) = h.slice(string, start, end, Some(end - start))? {
+            return Ok(shared);
+        }
+    }
     let (from, to) = match h.view(string) {
         StrView::Flat { units, chars } => {
             if start > end || end > chars {

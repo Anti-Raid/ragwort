@@ -3,13 +3,14 @@
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::ops::Range;
 
 use ragwort_common_types::Error;
 use ragwort_common_types::external::{ExternalKind, ExternalRef, ExternalRefs};
 use ragwort_common_types::gc::{Handle, Mutation, Value};
 use ragwort_common_types::num::{Ints, Nums};
 use ragwort_common_types::pair::{Pair, Pairs};
-use ragwort_common_types::string::{self, Str, Strings, from_str, to_string};
+use ragwort_common_types::string::{self, COPY_EXTERNAL, Str, Strings, from_str, to_string};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::table::{ExternalTable, KeyCopy, Shape, ShapeError, Table, Tables};
 use ragwort_common_types::vector::{EveryVector, ExternalVector, Vectors};
@@ -460,6 +461,21 @@ impl<'gc> HostCx<'gc> for VmCx<'_, 'gc> {
         let strings = Strings::new(self.mc);
         self.charge_bytes(string::byte_len(&strings, string.0))?;
         Ok(to_string(&strings, string.0))
+    }
+
+    fn external_string<T: HostText>(&mut self, text: T) -> Result<VmStr<'gc>, Fault> {
+        let bytes = text.text().len();
+        // Short text is copied, which costs as a string does.
+        if bytes < COPY_EXTERNAL {
+            self.charge_bytes(bytes)?;
+        }
+        Ok(VmStr(Strings::new(self.mc).external(HostedText(text))?))
+    }
+
+    fn host_text<T: HostText + Clone>(&mut self, string: VmStr<'gc>) -> Option<(T, Range<usize>)> {
+        let (external, start, len) = Strings::new(self.mc).external_of(string.0)?;
+        let text = external.as_any()?.downcast_ref::<T>()?;
+        Some((text.clone(), start..start + len))
     }
 
     fn symbol(&mut self, name: &str) -> Result<VmSymbol<'gc>, Fault> {

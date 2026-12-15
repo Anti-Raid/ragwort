@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ragwort_common_core::Fault;
-use crate::direct::Layouts;
+use crate::direct::{Layouts, Scope};
 use crate::hosted::{HostObjects, OBJECT_BIT, SharedObjects};
 
 /// Numbers each [`HostState`], so a handle of another runtime is noticed.
@@ -29,6 +29,16 @@ pub struct HostState {
     pub(crate) root_window: Option<u32>,
     /// The object layouts that the host reads in place. Without them every read is an export call.
     pub(crate) layouts: Layouts,
+    /// The values that the host holds inside the step, which a collection inside it keeps.
+    pub(crate) scope: Scope,
+    /// The address of the last-error word, read once at load. It is a static of the runtime, so it never moves.
+    pub(crate) last_error_word: u32,
+    /// The address of the area where `gc_string_host_text` leaves a byte range, read once at load. It is a static too.
+    pub(crate) host_text_area: u32,
+    /// The address of the epoch word of the inline table read, read once at load. It is a static too.
+    pub(crate) hint_epoch: u32,
+    /// The address of the cells that the host's table reads use, once `gc_hint_cells` gave them, or 0 if it refused.
+    pub(crate) table_cells: Option<u32>,
     /// The fault of the last host call that failed. See [`HostDispatch::run`](crate::HostDispatch::run).
     pub(crate) fault: Option<Fault>,
     /// The tables and vectors that the host keeps, shared with the runtime's import. See [`crate::hosted`].
@@ -46,6 +56,11 @@ impl HostState {
             stack_window: None,
             root_window: None,
             layouts: Layouts::default(),
+            scope: Scope::default(),
+            last_error_word: 0,
+            host_text_area: 0,
+            hint_epoch: 0,
+            table_cells: None,
             fault: None,
             objects: SharedObjects::default(),
         }

@@ -17,7 +17,8 @@ pub trait Engine: 'static {
     fn load(&self, bytes: &[u8]) -> Result<Self::Module, EngineError>;
 
     /// Instantiates the runtime module. Modules linked to it later import `ragwort.host_call`, which runs [`HostDispatch::run`]
-    /// with `hosts` and `state`. See `ABI.md`, section 4.9.
+    /// with `hosts` and `state`, and `ragwort.host` / `<name>` for each host call that has a typed import
+    /// ([`HostDispatch::entries`]), which runs [`HostDispatch::run_typed`]. See `ABI.md`, section 4.9.
     ///
     /// The runtime imports `ragwort.host_object`, which runs [`host_object`](crate::host_object) with the objects of `state`
     /// ([`HostState::objects`]). See section 4.10.
@@ -112,15 +113,17 @@ exports! {
     BeginStep = "gc_begin_step" () -> I32;
     EndStep = "gc_end_step" () -> I32;
     Collect = "gc_collect" () -> I32;
-    LastError = "gc_last_error" () -> I32;
+    LastErrorAddr = "gc_last_error_addr" () -> I32;
+    LayoutStamp = "gc_layout_stamp" () -> I64;
     SetWork = "gc_set_work" (I64) -> I32;
     WorkAddr = "gc_work_addr" () -> I32;
-    LayoutDescriptor = "gc_layout_descriptor" () -> I32;
-    LayoutDescriptorLen = "gc_layout_descriptor_len" () -> I32;
     GetRoot = "gc_get_root" (I32) -> I64;
     SetRoot = "gc_set_root" (I32, I64) -> I32;
     RootWindow = "gc_root_window" () -> I32;
     GrowRoots = "gc_grow_roots" (I32) -> I32;
+    ScopeWindow = "gc_scope_window" () -> I32;
+    GrowScope = "gc_grow_scope" (I32) -> I32;
+    CollectInsideSteps = "gc_collect_inside_steps" (I32) -> I32;
     StackWindow = "gc_stack_window" () -> I32;
     StackGrow = "gc_stack_grow" (I32) -> I32;
     HeapBase = "gc_heap_base" () -> I32;
@@ -143,10 +146,16 @@ exports! {
     DeadHandle = "gc_dead_handle" () -> I64;
     MakeHostTable = "gc_make_host_table" (I64, I64, I32, I32, I32) -> I64;
     MakeHostVector = "gc_make_host_vector" (I64, I32, I32, I32, I32) -> I64;
+    MakeHostString = "gc_make_host_string" (I64, I32, I32) -> I64;
+    StringHostText = "gc_string_host_text" (I64) -> I64;
+    HostTextAddr = "gc_host_text_addr" () -> I32;
     MakeCoroutine = "gc_make_coroutine" (I64, I32) -> I64;
     MakeTable = "gc_make_table" () -> I64;
     TableLen = "gc_table_len" (I64) -> I32;
     TableGet = "gc_table_get" (I64, I64) -> I64;
+    TableGetHinted = "gc_table_get_hinted" (I64, I64, I32) -> I64;
+    HintCells = "gc_hint_cells" (I32) -> I32;
+    HintEpochAddr = "gc_hint_epoch_addr" () -> I32;
     TableHas = "gc_table_has" (I64, I64) -> I32;
     TableSet = "gc_table_set" (I64, I64, I64) -> I32;
     TableDelete = "gc_table_delete" (I64, I64) -> I32;
@@ -167,8 +176,11 @@ pub enum EngineError {
     Module(String),
     /// The runtime module lacks this export.
     Missing(&'static str),
-    /// The runtime encodes values differently from this build: the asset is of another version.
-    Encoding,
+    /// The runtime's layout stamp differs from this build's: the asset was built from other sources. See `ABI.md`, section
+    /// 4.6.
+    Stamp { runtime: u64, host: u64 },
+    /// Compiled code imports a host call that the host does not have, or has with another arity. The text is its name.
+    UnknownHost(String),
     /// The runtime failed to start, with this status code.
     Start(i32),
     /// The engine trapped.
@@ -180,7 +192,10 @@ impl fmt::Display for EngineError {
         match self {
             Self::Module(message) => write!(formatter, "module refused: {message}"),
             Self::Missing(name) => write!(formatter, "the runtime does not export {name}"),
-            Self::Encoding => formatter.write_str("the runtime encodes values differently: rebuild it from this source"),
+            Self::Stamp { runtime, host } => {
+                write!(formatter, "the runtime's layout stamp {runtime:#x} is not this host's {host:#x}: build both from one source")
+            }
+            Self::UnknownHost(name) => write!(formatter, "the host has no host call {name} with a typed import"),
             Self::Start(status) => write!(formatter, "the runtime did not start: status {status}"),
             Self::Trap(trap) => write!(formatter, "{trap}"),
         }

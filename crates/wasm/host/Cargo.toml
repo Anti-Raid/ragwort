@@ -9,6 +9,8 @@ edition = "2024"
 ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-common-core = { path = "../../common/core" }
 ragwort-common-front = { path = "../../common/front", default-features = false }
+# The layout constants that the host reads memory by, and their stamp.
+ragwort-wasm-layout = { path = "../layout" }
 
 [dev-dependencies]
 # The doc test that a library of the VM's context does not run on wasm.

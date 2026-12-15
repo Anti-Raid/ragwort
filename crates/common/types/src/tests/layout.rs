@@ -51,3 +51,33 @@ fn the_tags_and_the_false_values_agree_with_the_value_methods() {
         assert_eq!(false_value.to_bits() & !FALSE_IDS, FALSE);
     }
 }
+
+/// A string of the host's text that compiled code or a host reads in place: its range, its counted characters and the
+/// host's number for the text.
+#[test]
+fn a_view_of_host_text_holds_its_range_count_and_host_number() {
+    struct Text(String);
+    impl ragwort_common_string::External for Text {
+        fn text(&self) -> &str {
+            &self.0
+        }
+    }
+    Arena::new(4 << 20, 1).mutate(|mc| {
+        let strings = crate::string::Strings::new(mc);
+        let text = strings.external_counted(Text("\u{e9}".repeat(40)), 40, 9).expect("room").value();
+        assert_eq!(text.to_bits() & (TAG_MASK | TYPE_MASK << TYPE_SHIFT), EXTERN_STRING.reference_bits());
+        assert_eq!(word_at(mc, text, EXTERN_STRING.field_offset(EXTERN_STRING_HOST)), 9);
+        assert_eq!(word_at(mc, text, EXTERN_STRING.field_offset(EXTERN_STRING_RANGE)), 80);
+        let counted = word_at(mc, text, EXTERN_STRING.field_offset(EXTERN_STRING_HASH)) & ((1 << EXTERN_COUNTED_BITS) - 1);
+        assert_eq!(counted, 41);
+    });
+}
+
+#[test]
+fn a_boxed_flonum_holds_its_bits_in_its_field() {
+    Arena::new(4 << 20, 1).mutate(|mc| {
+        let boxed = Value::flonum(mc, 1e300).expect("room");
+        assert_eq!(boxed.to_bits() & (TAG_MASK | TYPE_MASK << TYPE_SHIFT), BOXED_FLONUM.reference_bits());
+        assert_eq!(word_at(mc, boxed, BOXED_FLONUM.field_offset(0)), 1e300_f64.to_bits());
+    });
+}

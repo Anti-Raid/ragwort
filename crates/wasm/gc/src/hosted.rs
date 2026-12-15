@@ -12,13 +12,14 @@ use std::cell::{Cell, OnceCell, RefCell};
 use ragwort_common_types::Error;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::num::{Ints, Nums};
-use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::string::{self, External, Strings};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::table::{ExternalTable, Key, KeyCopy, Refused, Shape, Table, Tables};
 use ragwort_common_types::vector::{ExternVector, ExternalVector, Vectors};
 
 use crate::control::queue_dead;
-use crate::{ERR_INVALID_ARG, ERR_TYPE, SMALL, code, room, with_mutation_u64};
+use crate::{ERR_INVALID_ARG, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, OK, SMALL, code, room, with_mutation_u64};
+use ragwort_wasm_layout::{HOST_TEXT_BYTES, HOST_TEXT_LEN, HOST_TEXT_START};
 
 // The operations of `ragwort.host_object`.
 const TABLE_LEN: u32 = 0;
@@ -32,6 +33,7 @@ const TABLE_CLEAR: u32 = 7;
 const VECTOR_GET: u32 = 8;
 const VECTOR_SET: u32 = 9;
 const TAKE_TEXT: u32 = 10;
+const STRING_TEXT: u32 = 11;
 
 // The tags of an item of the exchange record.
 const TAG_VOID: u64 = 0;
@@ -73,6 +75,8 @@ thread_local! {
     static BUFFER_TEXT: RefCell<Vec<u8>> = RefCell::new(vec![0; BUFFER_BYTES]);
     /// The status of the first question to the host that failed in the running export, which the export reports.
     static FAILED: Cell<Option<i32>> = const { Cell::new(None) };
+    /// The work of host texts read since an export last paid for them. See [`settle_work`].
+    static TEXT_WORK: Cell<u64> = const { Cell::new(0) };
 }
 
 fn set_word(at: usize, word: u64) {
@@ -112,12 +116,17 @@ pub(crate) fn failure() -> Option<i32> {
 /// Asks the host operation `op` of the object `handle`, with the items already written. Returns the host's answer. A failure
 /// is kept for the export to report, and returns `None`.
 fn ask(op: u32, handle: u64) -> Option<i64> {
-    let address = BUFFER_TEXT.with(|buffer| {
+    BUFFER_TEXT.with(|buffer| {
         let buffer = buffer.borrow();
         set_word(BUFFER, buffer.as_ptr() as usize as u64);
         set_word(BUFFER + 1, buffer.len() as u64);
-        WORDS.with(|words| words.as_ptr() as usize as u32)
     });
+    ask_written(op, handle)
+}
+
+/// Asks as [`ask`] does, with the result buffer's address and capacity already written.
+fn ask_written(op: u32, handle: u64) -> Option<i64> {
+    let address = WORDS.with(|words| words.as_ptr() as usize as u32);
     set_word(RESULT, TAG_UNSET);
     // No borrow of the buffer is held while the host writes to it.
     let answer = crate::abi::host_object(op, handle, address);
@@ -305,7 +314,180 @@ fn read_word(text: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.try_into().ok()?))
 }
 
-/// Gives `handle` back to the host once the arena drops the table or vector that holds it.
+/// Pays for the host texts read since the last export paid, as work in `mc`. A text is read inside an operation that has no
+/// mutation at hand, so the export that ran it pays when it ends. Fails with `ERR_OUT_OF_WORK` once the allowance is spent.
+pub(crate) fn settle_work(mc: &Mutation<'_>) -> Result<(), i32> {
+    let work = TEXT_WORK.take();
+    if work == 0 {
+        return Ok(());
+    }
+    mc.spend_work(work).map_err(|_| ERR_OUT_OF_WORK)
+}
+
+/// Text that the host keeps, read into the runtime the first time an operation needs its characters. Until then its length
+/// and character count, which the host gave, answer for it. See `ABI.md`, section 4.10.
+struct RemoteText {
+    handle: Handle,
+    bytes: usize,
+    chars: usize,
+    /// The text, once it is read.
+    read: OnceCell<Box<str>>,
+    /// The status of a read that failed. Every later read fails its export with it.
+    failed: Cell<Option<i32>>,
+    /// Text of the right length and character count that stands in after a failed read, so no operation sees a wrong length.
+    stand_in: OnceCell<Box<str>>,
+}
+
+impl RemoteText {
+    /// Reads the text from the host into a new buffer of the length the host gave, and checks it.
+    fn load(&self) -> Result<Box<str>, i32> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(self.bytes).map_err(|_| ERR_OUT_OF_MEMORY)?;
+        buffer.resize(self.bytes, 0);
+        set_word(BUFFER, buffer.as_mut_ptr() as usize as u64);
+        set_word(BUFFER + 1, self.bytes as u64);
+        // The host writes the text to the buffer, and no borrow of it is held meanwhile.
+        let written = ask_written(STRING_TEXT, self.handle.0).ok_or(ERR_INVALID_ARG)?;
+        // Checking the text reads each byte once, which the export pays for.
+        TEXT_WORK.set(TEXT_WORK.get().saturating_add(self.bytes as u64));
+        if written != self.bytes as i64 {
+            return Err(ERR_INVALID_ARG);
+        }
+        let text = String::from_utf8(buffer).map_err(|_| ERR_INVALID_ARG)?;
+        if text.chars().count() != self.chars {
+            return Err(ERR_INVALID_ARG);
+        }
+        Ok(text.into_boxed_str())
+    }
+}
+
+impl External for RemoteText {
+    fn text(&self) -> &str {
+        if let Some(text) = self.read.get() {
+            return text;
+        }
+        if self.failed.get().is_none() {
+            match self.load() {
+                Ok(text) => {
+                    let _set = self.read.set(text);
+                    if let Some(text) = self.read.get() {
+                        return text;
+                    }
+                }
+                Err(status) => self.failed.set(Some(status)),
+            }
+        }
+        fail(self.failed.get().unwrap_or(ERR_INVALID_ARG));
+        if self.stand_in.get().is_none() {
+            let _set = self.stand_in.set(stand_in(self.bytes, self.chars));
+        }
+        self.stand_in.get().map_or("", |text| &**text)
+    }
+
+    fn len(&self) -> usize {
+        self.bytes
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+/// Returns text of `bytes` bytes and `chars` characters, as a host text of that length would be. `chars` is at most `bytes`, and
+/// `bytes` at most four times `chars`.
+fn stand_in(bytes: usize, chars: usize) -> Box<str> {
+    // Each character takes one byte, and some take up to three more until the bytes are used up.
+    let mut extra = bytes.saturating_sub(chars);
+    let mut text = String::with_capacity(bytes);
+    for _ in 0..chars {
+        let more = extra.min(3);
+        extra -= more;
+        let character = match more {
+            0 => 'x',
+            1 => '\u{e9}',
+            2 => '\u{fffd}',
+            _ => '\u{1f600}',
+        };
+        text.push(character);
+    }
+    text.into_boxed_str()
+}
+
+/// Makes a string of the host's text `handle`, of `bytes` bytes and `chars` characters, without reading the text. The runtime
+/// takes the handle, as for [`make_host_table`]. The arena counts the text's bytes.
+pub fn make_host_string(handle: u64, bytes: u32, chars: u32) -> u64 {
+    let unused = Cell::new(Some(Handle(handle)));
+    with_mutation_u64(|mc| {
+        room(mc, SMALL + bytes as usize)?;
+        let handle = unused.take().ok_or(ERR_INVALID_ARG)?;
+        let number = handle.0;
+        let text = RemoteText {
+            handle,
+            bytes: bytes as usize,
+            chars: chars as usize,
+            read: OnceCell::new(),
+            failed: Cell::new(None),
+            stand_in: OnceCell::new(),
+        };
+        // The view holds the handle too, where a host that reads memory finds it.
+        Ok(Strings::new(mc).external_counted(text, chars as usize, number).map_err(code)?.value())
+    })
+}
+
+/// Where `gc_string_host_text` leaves the byte range of a part of a host's text, at the offsets of `ragwort_wasm_layout`.
+#[repr(C)]
+pub(crate) struct HostTextArea {
+    start: Cell<u32>,
+    len: Cell<u32>,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(HostTextArea, start) == HOST_TEXT_START as usize);
+    assert!(std::mem::offset_of!(HostTextArea, len) == HOST_TEXT_LEN as usize);
+    assert!(size_of::<HostTextArea>() == HOST_TEXT_BYTES as usize);
+};
+
+thread_local! {
+    static HOST_TEXT: HostTextArea = const { HostTextArea { start: Cell::new(0), len: Cell::new(0) } };
+}
+
+/// Returns the byte address of the area where `gc_string_host_text` leaves a byte range. It is a static, so its address never
+/// changes and works before `gc_init`.
+pub fn host_text_addr() -> u32 {
+    HOST_TEXT.with(|area| area.start.as_ptr() as usize as u32)
+}
+
+/// Returns the start and length in the area at `gc_host_text_addr()`, for tests on a native build, whose addresses do not fit
+/// in a `u32`.
+#[cfg(test)]
+pub(crate) fn host_text_area() -> (u32, u32) {
+    HOST_TEXT.with(|area| (area.start.get(), area.len.get()))
+}
+
+/// Returns the handle of the host's text that the string `value` is a part of, and leaves the part's byte range in the area
+/// at `gc_host_text_addr()`. Returns `0` and leaves the area alone if `value` is no part of such a text. Reads no text.
+pub fn string_host_text(value: u64) -> u64 {
+    crate::with_arena_mut(0, |rt| {
+        let part = rt.arena.mutate(|mc| remote_part(mc, value));
+        crate::set_last_error(OK);
+        let Some((handle, start, len)) = part else { return 0 };
+        HOST_TEXT.with(|area| {
+            area.start.set(start as u32);
+            area.len.set(len as u32);
+        });
+        handle
+    })
+}
+
+/// Returns the handle of the host's text that the string `value` is a part of, with the start and length of the part. It
+/// reads the fields that a host may read in place instead. See `ABI.md`, section 4.10.
+fn remote_part(mc: &Mutation<'_>, value: u64) -> Option<(u64, usize, usize)> {
+    let strings = Strings::new(mc);
+    let string = strings.string(Value::from_bits(value))?;
+    strings.host_of(string)
+}
+
+/// Gives `handle` back to the host once the arena drops the table, vector or string that holds it.
 struct Handle(u64);
 
 impl Drop for Handle {
@@ -509,3 +691,7 @@ pub fn make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32, limit:
         Ok(remote_vector(mc, handle, len as usize, made).map_err(code)?.value(mc))
     })
 }
+
+#[cfg(test)]
+#[path = "tests/hosted.rs"]
+mod tests;

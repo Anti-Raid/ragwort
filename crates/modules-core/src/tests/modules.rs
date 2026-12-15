@@ -1072,6 +1072,42 @@ mod events {
         #[host(MakeCounters)] Counters,
         #[host(MakeNumbers)] Numbers,
         #[host(MakeSquared)] Squared,
+        #[host(MakeText)] Text,
+        #[host(TextRange)] Range,
+    }
+
+    /// The host's text of `make-text`, which counts its reads.
+    #[derive(Clone)]
+    pub struct Counted(std::sync::Arc<str>);
+
+    thread_local! {
+        /// The reads of every `Counted` text so far.
+        pub static TEXT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl ragwort_bytecode_vm::host::HostText for Counted {
+        fn text(&self) -> &str {
+            TEXT_READS.with(|reads| reads.set(reads.get() + 1));
+            &self.0
+        }
+    }
+
+    /// Makes a string of the host's text: `len` copies of `x`.
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "make-text")]
+    fn make_text<'gc, C: HostCx<'gc>>(cx: &mut C, len: i64) -> Result<C::Value, Fault> {
+        let len = usize::try_from(len).map_err(|_| Fault::OutOfRange)?;
+        let made = cx.external_string(Counted("x".repeat(len).into()))?;
+        Ok(cx.str_value(made))
+    }
+
+    /// Returns the byte range of `string` in the host's text that it was made of, as a list, or `#f`.
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "text-range")]
+    fn text_range<'gc, C: HostCx<'gc>>(cx: &mut C, string: C::Value) -> Result<C::Value, Fault> {
+        let string = cx.as_str(string).ok_or(Fault::WrongType)?;
+        let Some((_, range)) = cx.host_text::<Counted>(string) else { return Ok(cx.boolean(false)) };
+        let start = cx.integer(range.start as i64)?;
+        let end = cx.integer(range.end as i64)?;
+        cx.list(&[start, end])
     }
 
     #[host_call(crate = ragwort_bytecode_vm::host, name = "message")]
@@ -1160,6 +1196,27 @@ fn the_vm_caches_at_most_the_limit_of_a_host_table() {
     let zero = "(require \"squares\") (define z (squared 0)) (list (table-ref z 3) (table-ref z 3) (eq? (table-ref z -1) (table-ref z -1)))";
     assert_eq!(module_calling(&mut arena, "zero", &[zero]), Ok(Ok("(9 9 #t)".into())));
     assert_eq!(squared_reads() - before, 3);
+}
+
+/// A host call makes a string of the host's text without a copy, and a later host call gets the text back with the string's
+/// range in it. A part that shares the text keeps it, and a short text is copied, so it has no host text.
+#[test]
+fn a_host_text_comes_back_to_the_host() {
+    let mut arena = arena();
+    let bindings = "(define (make-text len) (rg/intr make-text len)) (define (text-range s) (rg/intr text-range s)) (provide (all-defined-out))";
+    assert_eq!(module_calling(&mut arena, "texts", &[bindings]), Ok(Ok("#<void>".into())));
+    let program = "(require \"texts\")
+                   (define s (make-text 100))
+                   (list (string-length s) (text-range s) (text-range (substring s 10 90)) (text-range (substring s 0 3))
+                         (text-range (make-text 10)) (string=? (make-text 10) \"xxxxxxxxxx\"))";
+    assert_eq!(module_calling(&mut arena, "ranges", &[program]), Ok(Ok("(100 (0 100) (10 90) #f #f #t)".into())));
+    let kept = "(require \"texts\") (define kept (make-text 70)) (provide kept)";
+    assert_eq!(module_calling(&mut arena, "kept", &[kept]), Ok(Ok("#<void>".into())));
+    // The range comes from the string, so getting the text back reads none of it.
+    let before = events::TEXT_READS.with(std::cell::Cell::get);
+    let back = "(require \"texts\" \"kept\") (text-range kept)";
+    assert_eq!(module_calling(&mut arena, "back", &[back]), Ok(Ok("(0 70)".into())));
+    assert_eq!(events::TEXT_READS.with(std::cell::Cell::get), before);
 }
 
 /// Returns the bytes that a module holding a `Squared` table with the cache limit `limit` keeps after it reads `keys` distinct

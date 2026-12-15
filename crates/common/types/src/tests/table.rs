@@ -1934,3 +1934,78 @@ fn a_table_of_a_shape_caches_at_most_its_limit() {
         assert_eq!((field_read(mc, table, &reads, "zzz"), field_read(mc, table, &reads, "yy")), ((Some(fix(3)), 0), (Some(fix(2)), 1)));
     });
 }
+
+/// Returns the word index of `shape`, as a value that refers to it holds it.
+fn shape_index<'gc>(mc: &Mutation<'gc>, shape: Shape<'gc>) -> u32 {
+    word_index(Value::object(mc, shape.0))
+}
+
+#[test]
+fn an_inline_place_names_the_shape_of_the_object_that_holds_the_value() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        let (x, y) = (symbol(mc, "x"), symbol(mc, "y"));
+        let shape = shape_of(mc, &["x", "y"]);
+        let record = shaped(mc, shape, &[Some(1), Some(2)]);
+        assert_eq!(record.inline_place(mc, y, 1).unwrap(), Some((shape_index(mc, shape), 1)));
+        // Another key, or a position past the values, is no place.
+        assert_eq!(record.inline_place(mc, x, 1).unwrap(), None);
+        assert_eq!(record.inline_place(mc, y, 2).unwrap(), None);
+        // A table that grows its shape key by key reaches the same shape.
+        let table = Tables::new(mc).make().unwrap();
+        table.set(mc, x, fix(1)).unwrap();
+        table.set(mc, y, fix(2)).unwrap();
+        let (place, _) = table.find(mc, y).unwrap().unwrap();
+        assert_eq!(table.inline_place(mc, y, place.position).unwrap(), Some((shape_index(mc, shape), 1)));
+        // A frozen table names its frozen shape, which is the one its shape field holds.
+        table.freeze(mc).unwrap();
+        let frozen = table.inline_place(mc, y, 1).unwrap().unwrap();
+        assert_ne!(frozen.0, shape_index(mc, shape));
+        assert_eq!(table.find(mc, y).unwrap().map(|(place, value)| (place.position, value)), Some((1, fix(2))));
+    });
+}
+
+#[test]
+fn an_inline_place_without_a_shape_is_the_entry_that_has_the_key() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        let (x, y) = (symbol(mc, "x"), symbol(mc, "y"));
+        let map = Tables::new(mc).with_room(4).unwrap();
+        map.set(mc, fix(5), fix(50)).unwrap();
+        map.set(mc, x, fix(1)).unwrap();
+        let (place, _) = map.find(mc, x).unwrap().unwrap();
+        assert_eq!(map.inline_place(mc, x, place.position).unwrap(), Some((0, place.position as u32)));
+        assert_eq!(map.inline_place(mc, y, place.position).unwrap(), None);
+        assert_eq!(map.inline_place(mc, x, place.position + 1).unwrap(), None);
+        assert_eq!(map.inline_place(mc, x, usize::MAX).unwrap(), None);
+        // A removed entry has no key.
+        map.delete(mc, x).unwrap();
+        assert_eq!(map.inline_place(mc, x, place.position).unwrap(), None);
+    });
+}
+
+/// Only a shaped table of the arena can remember a key as absent, and only a key that no collection replaces unnoticed.
+#[test]
+fn an_absent_key_is_remembered_only_for_a_shape() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        let (x, y, z) = (symbol(mc, "x"), symbol(mc, "y"), symbol(mc, "z"));
+        let shape = shape_of(mc, &["x", "y"]);
+        let record = shaped(mc, shape, &[Some(1), Some(2)]);
+        assert_eq!(record.inline_absent(mc, z).unwrap(), Some(shape_index(mc, shape)));
+        assert_eq!(record.inline_absent(mc, fix(3)).unwrap(), Some(shape_index(mc, shape)));
+        // A key that the shape has is not absent.
+        assert_eq!(record.inline_absent(mc, x).unwrap(), None);
+        // An object other than an interned symbol can die and another can take its word index.
+        assert_eq!(record.inline_absent(mc, text(mc, LONG_KEY)).unwrap(), None);
+        let unique = Symbols::of_arena(mc).unwrap().unique_str(&Strings::new(mc), "z").unwrap().value(mc);
+        assert_eq!(record.inline_absent(mc, unique).unwrap(), None);
+        // A table without a shape can gain the key without changing a shape word.
+        let map = Tables::new(mc).with_room(4).unwrap();
+        map.set(mc, fix(5), fix(50)).unwrap();
+        assert_eq!(map.inline_absent(mc, z).unwrap(), None);
+        // A table with a shape, even an empty one, qualifies.
+        let empty = Tables::new(mc).make().unwrap();
+        assert!(empty.inline_absent(mc, y).unwrap().is_some());
+    });
+}

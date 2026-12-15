@@ -5,12 +5,29 @@
 //! Strings are immutable, so the owner must never change the text. The library relies on this and cannot check it.
 //! It caches values that it has read from a string, such as the number of characters and the hash.
 
+use std::any::Any;
+
 use crate::{MAX_LEN, StrError};
 
 /// Text that is owned outside the heap and never changes.
 pub trait External: 'static {
     /// Returns the text. Every call must return the same text.
     fn text(&self) -> &str;
+
+    /// Returns the length of the text in bytes. Text that is read on first use answers without reading it.
+    fn len(&self) -> usize {
+        self.text().len()
+    }
+
+    /// Returns whether the text is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the host's own object behind the text, if it lets the host have it back.
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
 }
 
 /// Checks that `text` is valid as a flat string: it must be no longer than [`MAX_LEN`] bytes.

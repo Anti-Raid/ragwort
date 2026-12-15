@@ -1,15 +1,16 @@
 //! The wasm host's [`Engine`] on wasmtime.
 //!
 //! [`Wasmtime`] instantiates the runtime module and defines the import `ragwort.host_call`, which runs host calls through
-//! [`HostDispatch`]. Modules linked to the runtime later import it as `gc`. Cranelift inlines across modules, so compiled code
+//! [`HostDispatch`], and a typed import `ragwort.host` / `<name>` for each host call that has one. Modules linked to the
+//! runtime later import it as `gc`. Cranelift inlines across modules, so compiled code
 //! inlines the runtime's small exports. It also defines `ragwort.host_object`, which the runtime imports to ask about the tables
 //! and vectors that the host keeps.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ragwort_wasm_host::{Access, Engine, EngineError, Export, HostDispatch, HostObjects, HostState, Trap, Ty};
-use wasmtime::{AsContext, AsContextMut, Caller, Config, Func, Inlining, Linker, Memory, Module, Store, TypedFunc, Val};
+use ragwort_wasm_host::{Access, Engine, EngineError, Export, HOST_FAULT, HOST_MODULE, HostDispatch, HostObjects, HostState, Trap, Ty};
+use wasmtime::{AsContext, AsContextMut, Caller, Config, ExternType, Func, Inlining, Linker, Memory, Module, Store, TypedFunc, Val};
 
 #[cfg(test)]
 #[path = "tests/host.rs"]
@@ -18,6 +19,14 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/objects.rs"]
 mod objects;
+
+#[cfg(test)]
+#[path = "tests/typed.rs"]
+mod typed;
+
+#[cfg(test)]
+#[path = "tests/direct.rs"]
+mod direct;
 
 /// The wasmtime engine, configured for the runtime.
 pub struct Wasmtime {
@@ -183,6 +192,11 @@ impl Engine for Wasmtime {
         let mut linker = Linker::new(&self.engine);
         linker.func_wrap("ragwort", "host_call", host_call).map_err(refused)?;
         linker.func_wrap("ragwort", "host_object", host_object).map_err(refused)?;
+        for entry in hosts.entries() {
+            if let Some(arity) = entry.typed_arity() {
+                define_typed(&mut linker, entry.name, arity, entry.library, entry.entry).map_err(refused)?;
+            }
+        }
         let instance = linker.instantiate(&mut store, runtime).map_err(refused)?;
         linker.instance(&mut store, "gc", instance).map_err(refused)?;
         let memory = instance.get_memory(&mut store, "memory").ok_or(EngineError::Missing("memory"))?;
@@ -203,6 +217,43 @@ fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) ->
     // A host call that is already running holds the state: compiled code cannot call the host from inside a host call.
     let Ok(mut held) = state.try_borrow_mut() else { return ragwort_wasm_host::HOST_FAULT };
     hosts.run(&mut Context(&mut caller), &mut held, index, base, count)
+}
+
+/// Defines `ragwort.host` / `name`, the typed import of entry `entry` of library `library`, which takes `arity` `i64`s. See
+/// `ABI.md`, section 4.9.
+///
+/// Each import is a closure that holds where its host call is, since wasmtime's [`Linker::func_wrap`] takes the import as
+/// a closure, one per number of parameters.
+fn define_typed(linker: &mut Linker<Data>, name: &str, arity: u32, library: usize, entry: u16) -> Result<(), wasmtime::Error> {
+    macro_rules! typed {
+        ($($arg:ident),*) => {
+            linker.func_wrap(HOST_MODULE, name, move |mut caller: Caller<'_, Data>, $($arg: i64),*| -> (i32, i64, i64) {
+                typed_call(&mut caller, library, entry, &[$($arg as u64),*])
+            })
+        };
+    }
+    match arity {
+        0 => typed!(),
+        1 => typed!(a0),
+        2 => typed!(a0, a1),
+        3 => typed!(a0, a1, a2),
+        4 => typed!(a0, a1, a2, a3),
+        5 => typed!(a0, a1, a2, a3, a4),
+        6 => typed!(a0, a1, a2, a3, a4, a5),
+        7 => typed!(a0, a1, a2, a3, a4, a5, a6),
+        8 => typed!(a0, a1, a2, a3, a4, a5, a6, a7),
+        _ => return Err(wasmtime::Error::msg(format!("{name} takes {arity} arguments, more than a typed import does"))),
+    }?;
+    Ok(())
+}
+
+/// Runs a typed host-call import: entry `entry` of library `library` on `args`. See `ABI.md`, section 4.9.
+fn typed_call(caller: &mut Caller<'_, Data>, library: usize, entry: u16, args: &[u64]) -> (i32, i64, i64) {
+    let state = Rc::clone(&caller.data().state);
+    let hosts = caller.data().hosts;
+    // A host call that is already running holds the state: compiled code cannot call the host from inside a host call.
+    let Ok(mut held) = state.try_borrow_mut() else { return (HOST_FAULT, 0, 0) };
+    hosts.run_typed(&mut Context(caller), &mut held, library, entry, args)
 }
 
 /// The import `ragwort.host_object(op, handle, exchange) -> answer`. See `ABI.md`, section 4.10.
@@ -245,6 +296,34 @@ impl<C: AsContextMut<Data = Data>> Access for Context<C> {
             *first = result;
         }
         Ok(())
+    }
+}
+
+impl WasmtimeInstance {
+    /// Instantiates `module`, compiled code, with the runtime as `gc` and the host's imports. A typed host-call import that the
+    /// host lacks, or has with another number of parameters, fails with [`EngineError::UnknownHost`]; any other refusal with
+    /// [`EngineError::Module`].
+    pub fn link(&mut self, module: &Module) -> Result<wasmtime::Instance, EngineError> {
+        let entries = self.store.data().hosts.entries();
+        for import in module.imports() {
+            if import.module() != HOST_MODULE {
+                continue;
+            }
+            let params = match import.ty() {
+                ExternType::Func(func) => Some(func.params().len()),
+                _ => None,
+            };
+            let mut known = false;
+            for entry in &entries {
+                if entry.name == import.name() && entry.typed_arity().map(|arity| arity as usize) == params && params.is_some() {
+                    known = true;
+                }
+            }
+            if !known {
+                return Err(EngineError::UnknownHost(import.name().to_string()));
+            }
+        }
+        self.linker.instantiate(&mut self.store, module).map_err(|error| EngineError::Module(error.to_string()))
     }
 }
 

@@ -10,13 +10,14 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-common-core = { path = "../../common/core" }
-# Only for the number of the bytecode back end's last object type: the shared intrinsics still make some bytecode objects,
-# so the runtime's own types are numbered after them. See `WasmObj` in `src/lib.rs`.
-ragwort-bytecode-core = { path = "../../bytecode/core" }
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
+# The runtime's own object types and the layout facts that the host and compiled code share.
+ragwort-wasm-layout = { path = "../layout" }
 
 [dev-dependencies]
 ragwort-bytecode-intrinsics = { path = "../../bytecode/intrinsics" }
+# The tests check the kinds of bytecode objects that the shared intrinsics make.
+ragwort-bytecode-core = { path = "../../bytecode/core" }
 
 # Like `ragwort-common-gc-region`, unsafe code is denied everywhere except `src/abi.rs`, which only uses
 # edition-2024 `#[unsafe(no_mangle)]` attributes on the exported `extern "C"` shims (no `unsafe` blocks).

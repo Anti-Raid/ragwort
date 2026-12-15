@@ -777,3 +777,60 @@ fn the_bytes_of_a_long_string_are_shared() {
     });
 }
 
+
+/// Text that counts the reads of its characters. Its length answers without a read.
+struct Lazy(String, Rc<Cell<usize>>);
+
+impl External for Lazy {
+    fn text(&self) -> &str {
+        self.1.set(self.1.get() + 1);
+        &self.0
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// A string of counted text answers its lengths and gives a shared part of ASCII text without reading it. Comparing it with
+/// other text, and hashing it, read it. Counts that no UTF-8 text has are refused.
+#[test]
+fn counted_external_text_is_read_only_for_its_characters() {
+    let arena = arena(8 << 20);
+    arena.mutate(|mc| {
+        let h = Strings::new(mc);
+        let reads = Rc::new(Cell::new(0));
+        let text = h.external_counted(Lazy("q".repeat(100), Rc::clone(&reads)), 100, 0).unwrap();
+        assert_eq!((len(&h, text), byte_len(&h, text)), (100, 100));
+        let part = substring(&h, text, 10, 90).unwrap();
+        assert_eq!((len(&h, part), h.external_of(part).map(|(_, start, len)| (start, len))), (80, Some((10, 80))));
+        assert_eq!(reads.get(), 0);
+        assert!(equal(&h, text, string(&h, &"q".repeat(100))).unwrap());
+        assert!(reads.get() > 0);
+        let read = reads.get();
+        h.hash(part).unwrap();
+        assert!(reads.get() > read);
+
+        let wide = h.external_counted(Lazy("\u{e9}".repeat(50), Rc::new(Cell::new(0))), 50, 0).unwrap();
+        assert_eq!((len(&h, wide), byte_len(&h, wide)), (50, 100));
+        assert!(h.external_counted(Lazy("q".repeat(10), Rc::new(Cell::new(0))), 20, 0).is_err());
+        assert!(h.external_counted(Lazy("q".repeat(100), Rc::new(Cell::new(0))), 20, 0).is_err());
+    });
+}
+
+/// The number that the host gave its text stays with every view of the text: a shared part, and a view that interning
+/// points at the text of an equal string.
+#[test]
+fn a_host_number_follows_the_views_of_its_text() {
+    let arena = arena(8 << 20);
+    arena.mutate(|mc| {
+        let h = Strings::new(mc);
+        let text = h.external_counted(Lazy("q".repeat(100), Rc::new(Cell::new(0))), 100, 7).unwrap();
+        assert_eq!(h.host_of(text), Some((7, 0, 100)));
+        let part = substring(&h, text, 10, 90).unwrap();
+        assert_eq!(h.host_of(part), Some((7, 10, 80)));
+        let unnumbered = h.external_counted(Lazy("q".repeat(100), Rc::new(Cell::new(0))), 100, 0).unwrap();
+        assert_eq!(h.host_of(unnumbered), None);
+        assert_eq!(h.host_of(string(&h, "short")), None);
+    });
+}

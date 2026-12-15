@@ -6,15 +6,16 @@ publish = false
 
 [dependencies]
 ragwort-common-core = { path = "../../common/core" }
-# Only the section tool uses it, to publish the runtime's index of intrinsics.
-ragwort-common-intrinsics = { path = "../../common/intrinsics" }
-# Only the section tool uses it, to publish the runtime's descriptor with the runtime's object kinds.
-ragwort-wasm-gc = { path = "../gc" }
+# The layout constants and the stamp that the fast paths are built from.
+ragwort-wasm-layout = { path = "../layout" }
 wasm-encoder = { version = "0.264", default-features = false }
 
 # The tests run the fast paths in wasmtime against the runtime asset (`assets/ragwort_wasm_gc.wasm`).
 [dev-dependencies]
 ragwort-common-types = { path = "../../common/types", default-features = false }
+# The index of intrinsics in the asset, and the runtime's list of exports.
+ragwort-common-intrinsics = { path = "../../common/intrinsics" }
+ragwort-wasm-gc = { path = "../gc" }
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
 
 [lints]

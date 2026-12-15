@@ -43,6 +43,24 @@ impl Store {
         }
     }
 
+    /// Returns the number of bytes. Text that is read on first use answers without reading it.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Bytes(bytes) => (**bytes).as_ref().len(),
+            Self::Owned(bytes) => bytes.len(),
+        }
+    }
+
+    /// Returns the host's text, if the store is one.
+    pub(crate) fn external(&self) -> Option<&dyn External> {
+        match self {
+            Self::Text(text) => Some(&**text),
+            _ => None,
+        }
+    }
+
     /// Returns the bytes in `range` as text, or `None` if they are no text or `range` is not in the store.
     /// Text of the host is returned without a check. Other bytes are checked each time.
     pub(crate) fn text(&self, range: Range<usize>) -> Option<&str> {

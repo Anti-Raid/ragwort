@@ -71,6 +71,15 @@ pub struct Window {
     frame: Cell<usize>,
 }
 
+// The offsets that the host and compiled code read the window by. Only wasm32 has them: `usize` is wider elsewhere.
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    assert!(std::mem::offset_of!(Window, base) == ragwort_wasm_layout::WINDOW_BASE as usize);
+    assert!(std::mem::offset_of!(Window, end) == ragwort_wasm_layout::WINDOW_END as usize);
+    assert!(std::mem::offset_of!(Window, sp) == ragwort_wasm_layout::WINDOW_SP as usize);
+    assert!(std::mem::offset_of!(Window, frame) == ragwort_wasm_layout::WINDOW_FRAME as usize);
+};
+
 impl Window {
     fn new() -> Self {
         Self { base: Cell::new(0), end: Cell::new(0), sp: Cell::new(0), frame: Cell::new(0) }
@@ -268,6 +277,7 @@ impl Runtime {
         let Runtime { arena, stacks, .. } = self;
         arena.mutate(|mc| stacks.refresh(mc));
         crate::note_collection();
+        crate::hints::saw_changes(arena.hint_changes());
         match settled {
             Ok(()) => status,
             Err(error) => {

@@ -1,0 +1,61 @@
+use super::*;
+
+use crate::engine::{Engine, Trap};
+
+/// An engine whose runtime answers only `gc_layout_stamp`, with `stamp`. Every other export traps.
+struct FakeEngine {
+    stamp: u64,
+}
+
+struct FakeInstance {
+    stamp: u64,
+}
+
+impl Engine for FakeEngine {
+    type Module = ();
+    type Instance = FakeInstance;
+
+    fn load(&self, _bytes: &[u8]) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn instantiate(&self, _runtime: &(), _hosts: HostDispatch, _state: Rc<RefCell<HostState>>) -> Result<FakeInstance, EngineError> {
+        Ok(FakeInstance { stamp: self.stamp })
+    }
+}
+
+impl Access for FakeInstance {
+    fn memory(&self) -> Result<&[u8], Trap> {
+        Err(Trap("no memory".to_string()))
+    }
+
+    fn memory_mut(&mut self) -> Result<&mut [u8], Trap> {
+        Err(Trap("no memory".to_string()))
+    }
+
+    fn call(&mut self, export: Export, _args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
+        if export != Export::LayoutStamp {
+            return Err(Trap(format!("{} is not faked", export.name())));
+        }
+        results[0] = self.stamp;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_runtime_with_another_stamp_is_refused_at_load() {
+    let host = ragwort_wasm_layout::stamp();
+    let engine = FakeEngine { stamp: host ^ 1 };
+    let refused = WasmRuntime::new(&engine, &[], 1 << 20, HostDispatch::NONE).err();
+    assert_eq!(refused, Some(EngineError::Stamp { runtime: host ^ 1, host }));
+    let message = refused.map(|error| error.to_string()).unwrap_or_default();
+    assert!(message.contains("layout stamp") && message.contains("build both from one source"), "{message}");
+}
+
+#[test]
+fn a_runtime_with_this_stamp_gets_past_the_check() {
+    let engine = FakeEngine { stamp: ragwort_wasm_layout::stamp() };
+    // The fake traps at `gc_init`, the first call after the check.
+    let error = WasmRuntime::new(&engine, &[], 1 << 20, HostDispatch::NONE).err();
+    assert_eq!(error, Some(EngineError::Trap(Trap("gc_init is not faked".to_string()))));
+}

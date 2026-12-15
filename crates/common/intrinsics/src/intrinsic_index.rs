@@ -1,5 +1,5 @@
 //! The index of a runtime's intrinsics: each operation, by its number, with what a compiler needs to call it. The runtime
-//! publishes it in its [`SECTION`] custom section and in its memory, as it does the layout descriptor.
+//! publishes it in its [`SECTION`] custom section and in its memory.
 //!
 //! The bytes are little-endian: the magic `rgin`, a `u32` format, a `u32` count of operations, and then each operation in
 //! order: its name, an `i64` arity (as in [`Def::arity`]), `u16` traits, the `i64` kinds that it returns, the `u8` number of
@@ -8,7 +8,7 @@
 //! `u16` number). A name is a `u32` length and UTF-8 bytes.
 
 use ragwort_common_core::kind::{Kind, Kinds};
-use ragwort_common_core::layout::{Descriptor, append_custom_section, custom_section};
+use ragwort_common_core::layout::{custom_section, hash};
 
 use crate::{Def, Intrinsic, Needs};
 
@@ -96,19 +96,14 @@ impl IntrinsicIndex {
         Some(Self { ops })
     }
 
-    /// Returns the FNV-1a hash of the index's bytes, the value of [`Key::Intrinsics`](ragwort_common_core::layout::Key::Intrinsics).
+    /// Returns the FNV-1a hash of the index's bytes, which the runtime's layout stamp covers.
     pub fn hash(&self) -> u64 {
-        Descriptor::hash(&self.to_bytes())
+        hash(&self.to_bytes())
     }
 
     /// Reads the index from the [`SECTION`] custom section of a Wasm module.
     pub fn from_module(module: &[u8]) -> Option<Self> {
         Self::parse(custom_section(module, SECTION)?)
-    }
-
-    /// Appends the index to a Wasm module as its [`SECTION`] custom section.
-    pub fn append_to(&self, module: &mut Vec<u8>) {
-        append_custom_section(module, SECTION, &self.to_bytes());
     }
 
     fn write_name(bytes: &mut Vec<u8>, name: &str) {

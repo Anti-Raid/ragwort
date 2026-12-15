@@ -155,7 +155,7 @@ impl<'gc> ExternalBytevector<'gc> {
     /// Returns `(store, start_offset, store_len)` for this view.
     pub(crate) fn store(self, mc: &Mutation<'gc>) -> Option<(FrozenRef<'gc, Store>, usize, usize)> {
         let store = self.0.frozen_ref(mc, objects::ExternBytevector::OWNER)?;
-        Some((store, range_of(self.0.bytes(mc)).0, self.0.owner(mc)?.bytes().len()))
+        Some((store, range_of(self.0.bytes(mc)).0, self.0.owner(mc)?.len()))
     }
 }
 

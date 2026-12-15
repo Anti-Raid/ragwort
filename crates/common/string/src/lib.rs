@@ -117,6 +117,13 @@ pub trait Host {
         }
     }
 
+    /// Returns `string`'s [`Info`] if the host knows it without reading the text, such as for text that is read on first use.
+    #[inline]
+    fn known_info(&self, string: Self::Str) -> Option<Info> {
+        let _ = string;
+        None
+    }
+
     /// Allocates a rope node joining two non-empty strings `left` and `right` with precomputed `info`.
     fn rope(&self, left: Self::Str, right: Self::Str, info: Info) -> Result<Self::Str, Self::Error>;
 

@@ -30,8 +30,6 @@ use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::{Str, Strings};
 
 use ragwort_common_core::{Fault, Fuel, Operands, equal, objects, printer};
-use ragwort_common_core::kind::Kind;
-use ragwort_common_core::layout::{Descriptor, Key};
 pub use ragwort_bytecode_core::Procedures;
 
 use base::BaseArea;
@@ -57,14 +55,6 @@ pub fn index() -> IntrinsicIndex {
     IntrinsicIndex::current()
 }
 
-/// Returns the layout descriptor of the runtime: the facts of this build and the hash of [`index`].
-/// `objects` are the kinds of the runtime's object types. See [`Descriptor::with_kinds`].
-pub fn descriptor(objects: &[Kind]) -> Descriptor {
-    let mut descriptor = Descriptor::with_kinds(objects);
-    descriptor.push(Key::Intrinsics as u32, index().hash());
-    descriptor
-}
-
 /// Returns a hash of the names of the intrinsics in the order of their numbers. An instruction holds an intrinsic by its
 /// number, so an image of compiled code is only good for a build with the same hash.
 pub fn stamp() -> u64 {
@@ -73,7 +63,7 @@ pub fn stamp() -> u64 {
         bytes.extend(intrinsic.name().as_bytes());
         bytes.push(0);
     }
-    Descriptor::hash(&bytes)
+    ragwort_common_core::layout::hash(&bytes)
 }
 
 /// Argument checks and small results shared by the areas.

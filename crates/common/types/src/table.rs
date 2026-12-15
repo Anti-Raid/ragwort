@@ -313,6 +313,45 @@ impl<'gc> Shape<'gc> {
         thawed.0.plain(mc).map_or(thawed, Self)
     }
 
+    /// Returns whether a weak reference that a collection counts in [`crate::gc::Arena::hint_changes`] holds `self` or a
+    /// shape that keeps `self` alive: a frozen twin through its shape, a meta twin through its plain shape's list, and a plain
+    /// shape through its parent's list of children, up to the arena's root shape. A shape of an image whose tree is not the
+    /// arena's, or that its parent does not list, is not held.
+    fn is_held(self, mc: &Mutation<'gc>) -> Result<bool, Error> {
+        let mut shape = self;
+        if let Some(thawed) = shape.0.thawed(mc) {
+            if thawed.frozen(mc) != Some(shape.0) {
+                return Ok(false);
+            }
+            shape = Self(thawed);
+        }
+        if let Some(plain) = shape.0.plain(mc) {
+            let Some(metas) = plain.metas(mc) else { return Ok(false) };
+            let slots = metas.items(mc);
+            let mut listed = false;
+            for slot in 0..slots.len() {
+                if slots.get(slot) == Some(shape.0) {
+                    listed = true;
+                }
+            }
+            if !listed {
+                return Ok(false);
+            }
+            shape = Self(plain);
+        }
+        let root = Symbols::of_arena(mc)?.shapes(mc);
+        loop {
+            mc.spend_work(1)?;
+            let Some(parent) = shape.0.parent(mc) else { return Ok(root == Some(shape.0)) };
+            let key = shape.0.key(mc);
+            let hashed = hash(mc, parent.seed(mc), key)?;
+            if Self(parent).found(mc, key, hashed.hash)? != Some(shape) {
+                return Ok(false);
+            }
+            shape = Self(parent);
+        }
+    }
+
     /// Returns the meta table of records of this shape, or `#f`.
     fn meta(self, mc: &Mutation<'gc>) -> Value<'gc> {
         self.thawed(mc).0.meta(mc)
@@ -670,6 +709,59 @@ impl<'gc> Table<'gc> {
         }
     }
 
+    /// Returns where the inline table read of compiled Wasm code finds `key`, which a lookup found at `position`: the word
+    /// index of the shape of the object that holds the values (0 for one without a shape) and the position. Returns
+    /// `None` if that read would not find `key` there.
+    ///
+    /// The read takes the values from this table, or from the cache of a host table, and checks only that object's shape
+    /// word. So a shape is returned only if the object's own shape has `key` at `position`. Without a shape, the read
+    /// compares the key word of the entry at `position` itself.
+    ///
+    /// A shape is returned only if it is held as [`crate::gc::Arena::hint_changes`] needs, which costs work for each of its
+    /// keys the first time.
+    pub fn inline_place(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Result<Option<(u32, u32)>, Error> {
+        let Ok(position_word) = u32::try_from(position) else { return Ok(None) };
+        let found = match self.0 {
+            Kept::Inside(table) => table.inline_shape(mc, key, position),
+            Kept::Record(record) => record.inline_shape(mc, key, position),
+            Kept::Outside(table) => match table.cached(mc) {
+                Some(Memo::Plain(cache)) => cache.inline_shape(mc, key, position),
+                Some(Memo::Fields(cache)) => cache.inline_shape(mc, key, position),
+                None => None,
+            },
+        };
+        let Some((shape, word)) = found else { return Ok(None) };
+        if let Some(shape) = shape
+            && !shape.is_held(mc)?
+        {
+            return Ok(None);
+        }
+        Ok(Some((word, position_word)))
+    }
+
+    /// Returns the word index of the shape that the inline read of compiled code may remember `key` as absent from, or
+    /// `None` (see [`Table::inline_place`]). Only a table of the arena with a shape that lacks `key` qualifies: the shape fixes
+    /// the keys, and a host may answer for a key later. The key must be one that no collection frees and replaces unnoticed: not
+    /// an object, or an interned symbol. The shape must be held as [`crate::gc::Arena::hint_changes`] needs.
+    pub fn inline_absent(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<u32>, Error> {
+        let shape = match self.0 {
+            Kept::Inside(table) => table.0.shape(mc),
+            Kept::Record(record) => record.0.shape(mc),
+            Kept::Outside(_) => None,
+        };
+        let Some(shape) = shape.map(Shape) else { return Ok(None) };
+        if key.to_bits() & crate::layout::TAG_MASK == crate::layout::OBJECT_TAG {
+            let Some(symbol) = Symbol::of(key) else { return Ok(None) };
+            if !symbol.is_interned(mc) {
+                return Ok(None);
+            }
+        }
+        if shape.position(mc, key)?.is_some() || !shape.is_held(mc)? {
+            return Ok(None);
+        }
+        Ok(Some(word_index(Value::object(mc, shape.0))))
+    }
+
     /// Like [`Table::find`], probing `position` first by value equality to avoid hashing (e.g. for long strings).
     /// For shaped external tables, fetches and caches via [`ExternalTable::get_at`] on a position hit.
     pub fn find_from(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
@@ -967,6 +1059,29 @@ impl<'gc> Inside<'gc> {
             None => self.0.set_live(mc, self.0.live(mc) | FROZEN),
         }
         Ok(())
+    }
+
+    /// Returns the shape and the shape word that the inline read of compiled code compares for `key` at `position` (see
+    /// [`Table::inline_place`]): the word index of the table's shape if the shape has `key` there, or 0 without a shape if
+    /// the entry at `position` has `key`.
+    fn inline_shape(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Option<(Option<Shape<'gc>>, u32)> {
+        let values = self.0.pairs(mc)?.items(mc).len();
+        match self.0.shape(mc) {
+            Some(shape) => {
+                if position < values && Shape(shape).key(mc, position) == Some(key) {
+                    Some((Some(Shape(shape)), word_index(Value::object(mc, shape))))
+                } else {
+                    None
+                }
+            }
+            None => {
+                if self.get_at_own(mc, key, position).is_some() {
+                    Some((None, 0))
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     /// Returns the value at `position` in shape mode, or `None` if absent or out of bounds.
@@ -1506,6 +1621,17 @@ impl<'gc> Record<'gc> {
     #[inline]
     fn own(self, mc: &Mutation<'gc>) -> Option<Inside<'gc>> {
         self.0.own(mc).map(Inside)
+    }
+
+    /// Returns the record's shape and its word index if the shape has `key` at `position`, for the inline read of compiled
+    /// code (see [`Table::inline_place`]). A record that grew past its shape has none, and the read takes its slow path.
+    fn inline_shape(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Option<(Option<Shape<'gc>>, u32)> {
+        let shape = self.0.shape(mc)?;
+        if position < self.0.items(mc).len() && Shape(shape).key(mc, position) == Some(key) {
+            Some((Some(Shape(shape)), word_index(Value::object(mc, shape))))
+        } else {
+            None
+        }
     }
 
     /// Returns the value at `position` on an un-grown record, or `None` if absent or out of bounds.
@@ -2902,6 +3028,11 @@ fn mix(word: u64) -> u64 {
 }
 
 /// A [`Hasher`] over the words that make up a number.
+/// Returns the word index of the object that `value` refers to.
+fn word_index(value: Value<'_>) -> u32 {
+    (value.to_bits() >> crate::layout::INDEX_SHIFT & crate::layout::INDEX_MASK) as u32
+}
+
 struct Mixer(u64);
 
 impl Hasher for Mixer {

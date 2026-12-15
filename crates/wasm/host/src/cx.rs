@@ -1,28 +1,29 @@
 //! [`WasmCx`], the context of a host call on the wasm runtime. Immediates are decoded from their bits, as compiled code decodes
-//! them. Arguments, roots, flat strings, pairs and vectors are read in the runtime's memory, as the descriptor lays them out.
+//! them. Arguments, roots, flat strings, the lengths and the host's text of other strings, pairs, vectors, shapes, boxed
+//! flonums and table values that a cell finds are read in the runtime's memory, as the layout constants lay them out.
 //! Everything else is an export call.
 
 use std::any::Any;
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use ragwort_common_types::external::ExternalKind;
 use ragwort_common_types::gc::Value;
-use ragwort_common_core::host::{AsShape, AsStr, AsSymbol, AsTable, AsValue, AsVector, Called, HostCx, HostTable, HostVector, Typed};
+use ragwort_common_core::host::{AsShape, AsStr, AsSymbol, AsTable, AsValue, AsVector, Called, HostCx, HostTable, HostText, HostVector, ScopeBody, Typed};
+use ragwort_common_types::string::COPY_EXTERNAL;
 use ragwort_common_core::kind::Kind;
 use ragwort_common_core::Fault;
 use ragwort_common_core::equal::PER_FUEL;
 
-use crate::direct::{self, RootTable, Stack};
+use crate::direct::{self, Hinted, RootTable, Stack, TextPlace};
 use crate::engine::{Access, Export, Trap};
 use crate::state::{HOST_EXTERNAL_KIND, HostState, WasmHandle};
-
-/// What an export that returns a value returns when it fails. `gc_last_error` gives the status.
-pub(crate) const ERROR_SENTINEL: u64 = 1;
+use ragwort_wasm_layout::{HINT_CELL_BYTES, HOST_TEXT_BYTES, HOST_TEXT_LEN, HOST_TEXT_START};
 
 /// The status of a table read that found no entry.
-const ERR_NOT_FOUND: i64 = 7;
+const ERR_NOT_FOUND: i64 = ragwort_wasm_layout::ERR_NOT_FOUND as i64;
 /// The status of a shape that the runtime refused for a duplicate key or one that compares by identity.
-const ERR_INVALID_ARG: i64 = 6;
+const ERR_INVALID_ARG: i64 = ragwort_wasm_layout::ERR_INVALID_ARG as i64;
 
 /// The work that a list or vector read pays for each item, as for 8 bytes of text. The VM charges the same.
 const ITEM_WORK: u64 = 8;
@@ -160,6 +161,16 @@ typed_values! {
     WasmStr {} = AsStr;
 }
 
+/// Returns the little-endian `u32` at byte `offset` of `bytes`, or 0 past their end.
+fn u32_at(bytes: &[u8], offset: u32) -> u32 {
+    let offset = offset as usize;
+    let mut word = [0; 4];
+    if let Some(found) = bytes.get(offset..offset + 4) {
+        word.copy_from_slice(found);
+    }
+    u32::from_le_bytes(word)
+}
+
 /// Returns the fault for status code `status` of the runtime. See `ABI.md`, section 2.
 pub(crate) fn fault_of(status: i64) -> Fault {
     match status {
@@ -172,9 +183,14 @@ pub(crate) fn fault_of(status: i64) -> Fault {
     }
 }
 
+/// What an export that returns a value returns when it fails. The last-error word gives the status.
+pub(crate) use ragwort_wasm_layout::ERROR_SENTINEL;
+
 /// Calls of the runtime's exports, with their failures as faults.
 pub(crate) struct Calls<'a> {
     pub(crate) access: &'a mut dyn Access,
+    /// The address of the last-error word ([`HostState::last_error_word`]).
+    pub(crate) error_word: u32,
 }
 
 impl Calls<'_> {
@@ -199,9 +215,11 @@ impl Calls<'_> {
         Err(fault_of(status))
     }
 
-    /// Returns the status of the last export call.
-    fn last_error(&mut self) -> Result<i64, Fault> {
-        Ok(self.raw(Export::LastError, &[])? as i64)
+    /// Reads the last-error word, the status of the last export call, from memory.
+    pub(crate) fn last_error(&mut self) -> Result<i64, Fault> {
+        let mut word = [0; 4];
+        self.access.read(self.error_word, &mut word).map_err(|_| Fault::Malformed)?;
+        Ok(i64::from(i32::from_le_bytes(word)))
     }
 
     /// Calls `export`, which returns a value or [`ERROR_SENTINEL`].
@@ -223,6 +241,18 @@ impl Calls<'_> {
             }
         }
         Ok(number)
+    }
+
+    /// Calls `export`, which returns a float or NaN. A NaN is the answer only if the last-error word is `OK`.
+    pub(crate) fn real(&mut self, export: Export, args: &[u64]) -> Result<f64, Fault> {
+        let real = f64::from_bits(self.raw(export, args)?);
+        if real.is_nan() {
+            let status = self.last_error()?;
+            if status != 0 {
+                return Err(fault_of(status));
+            }
+        }
+        Ok(real)
     }
 
     /// Calls `export`, which returns a status or count, negative on failure.
@@ -296,6 +326,7 @@ impl Calls<'_> {
 
     /// Roots `value` in a free root slot, growing the table if every slot is held.
     pub(crate) fn root(&mut self, state: &mut HostState, value: WasmValue<'_>) -> Result<WasmHandle, Fault> {
+        self.flush(state)?;
         let mut table = self.roots(state)?;
         let handle = match state.roots.take(table.len) {
             Some(handle) => handle,
@@ -311,11 +342,13 @@ impl Calls<'_> {
         Ok(handle)
     }
 
-    /// Returns the value in the root slot of `handle`.
+    /// Returns the value in the root slot of `handle`. The caller keeps it: the handle may be dropped while it is in use.
     pub(crate) fn root_value<'gc>(&mut self, state: &mut HostState, handle: &WasmHandle) -> Result<WasmValue<'gc>, Fault> {
         let slot = state.roots.slot(handle)?;
+        self.flush(state)?;
         let table = self.roots(state)?;
-        Ok(WasmValue::new(direct::word(self.memory()?, table.slot(slot)?)?))
+        let bits = direct::word(self.memory()?, table.slot(slot)?)?;
+        Ok(WasmValue::new(bits))
     }
 
     /// Writes `value` to root slot `slot` of `table`. The collector scans the slots at every collection, so the write needs
@@ -325,8 +358,49 @@ impl Calls<'_> {
         direct::set_word(self.memory_mut()?, address, value)
     }
 
+    /// Keeps the value `bits` in the scope until the scope is released below it, so a collection inside the step keeps it.
+    /// A value that is not an object needs no slot. It writes the slot at once, for work outside a host call, after which
+    /// compiled code may run.
+    pub(crate) fn keep(&mut self, state: &mut HostState, bits: u64) -> Result<(), Fault> {
+        state.scope.hold(bits);
+        self.flush(state)
+    }
+
+    /// Writes the values that the scope holds and has not written yet to its slots, so a collection keeps them. Every export
+    /// call while the host holds values comes after one.
+    pub(crate) fn flush(&mut self, state: &mut HostState) -> Result<(), Fault> {
+        let count = state.scope.pending.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if !state.scope.fits(count) {
+            self.grow_scope(state, count)?;
+        }
+        let memory = self.access.memory_mut().map_err(broken)?;
+        state.scope.write_pending(memory)
+    }
+
+    /// Grows the scope's slots so that `count` more fit. Growing never collects.
+    fn grow_scope(&mut self, state: &mut HostState, count: usize) -> Result<(), Fault> {
+        if state.scope.window == 0 {
+            state.scope.window = self.raw(Export::ScopeWindow, &[])? as u32;
+            if state.scope.window == 0 {
+                return Err(Fault::Malformed);
+            }
+        }
+        let count = u32::try_from(count).map_err(|_| Fault::OutOfMemory)?;
+        let wanted = state.scope.top.checked_add(count).ok_or(Fault::OutOfMemory)?;
+        self.status(Export::GrowScope, &[u64::from(wanted)])?;
+        state.scope.read_slots(self.memory()?)?;
+        if !state.scope.fits(count as usize) {
+            return Err(Fault::Malformed);
+        }
+        Ok(())
+    }
+
     /// Clears the root slots that no handle holds, so their values can go.
     pub(crate) fn clear_freed_roots(&mut self, state: &mut HostState) -> Result<(), Fault> {
+        self.flush(state)?;
         let table = self.roots(state)?;
         for slot in state.roots.freed() {
             self.set_root(table, slot, Value::FALSE.to_bits())?;
@@ -340,20 +414,69 @@ fn broken(_trap: Trap) -> Fault {
     Fault::Malformed
 }
 
+/// Where the arguments of a host call are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Arguments<'a> {
+    /// `count` slots of the running segment from slot `first`, for `ragwort.host_call`. They are read when asked for, since
+    /// nothing moves the segment during a call.
+    Slots { first: u32, count: u32 },
+    /// The parameters of a typed import.
+    Given(&'a [u64]),
+}
+
+impl Arguments<'_> {
+    /// No arguments, for work outside a host call.
+    pub(crate) const NONE: Arguments<'static> = Arguments::Given(&[]);
+
+    fn count(self) -> u32 {
+        match self {
+            Arguments::Slots { count, .. } => count,
+            Arguments::Given(args) => args.len() as u32,
+        }
+    }
+}
+
 /// The context of a host call on the wasm runtime: its arguments, and the runtime that it reads and makes values in.
+///
+/// The values that a call holds wait in a list of the host's, and every export call writes them to the scope's slots first.
+/// Only an export call can collect while the host runs, so a call that makes none writes no slot. See `ABI.md`, section 4.13.
 pub struct WasmCx<'a, 'gc> {
     calls: Calls<'a>,
     state: &'a mut HostState,
-    /// The arguments are `count` slots of the running segment from slot `first`. They are read when asked for, since
-    /// nothing moves the segment during a call.
-    first: u32,
-    count: u32,
+    arguments: Arguments<'a>,
+    /// Whether each held value is written at once, for work outside a host call: compiled code may run after it, and no
+    /// export call of the context comes first.
+    eager: bool,
     step: Step<'gc>,
 }
 
+/// The cells of the inline table read that a host's table reads use. A key's bits pick its cell.
+const TABLE_CELLS: u32 = 64;
+
 impl<'a, 'gc> WasmCx<'a, 'gc> {
-    pub(crate) fn new(access: &'a mut dyn Access, state: &'a mut HostState, first: u32, count: u32) -> Self {
-        Self { calls: Calls { access }, state, first, count, step: PhantomData }
+    /// A context for a host call, which holds values until its next export call.
+    pub(crate) fn new(access: &'a mut dyn Access, state: &'a mut HostState, arguments: Arguments<'a>) -> Self {
+        Self { calls: Calls { access, error_word: state.last_error_word }, state, arguments, eager: false, step: PhantomData }
+    }
+
+    /// A context for work outside a host call, which writes each value that it holds at once.
+    pub(crate) fn outside(access: &'a mut dyn Access, state: &'a mut HostState) -> Self {
+        Self { calls: Calls { access, error_word: state.last_error_word }, state, arguments: Arguments::NONE, eager: true, step: PhantomData }
+    }
+
+    /// Writes the held values to the scope's slots and returns the calls of the runtime's exports. Every export call of the
+    /// context goes through here, since any of them may collect.
+    fn export(&mut self) -> Result<&mut Calls<'a>, Fault> {
+        self.flush()?;
+        Ok(&mut self.calls)
+    }
+
+    /// Writes the held values to the scope's slots. See [`Calls::flush`].
+    fn flush(&mut self) -> Result<(), Fault> {
+        if self.state.scope.pending.is_empty() {
+            return Ok(());
+        }
+        self.calls.flush(self.state)
     }
 
     /// Returns the value with the bits `bits`, such as a result that compiled code left in memory. The bits must be of a
@@ -362,12 +485,50 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
         WasmValue::new(bits)
     }
 
-    /// Reads argument `position`, which must be below `count`.
+    /// Returns the handle of the host's text that the string `bits` is a part of, with the byte range of the part, or `None` if
+    /// the runtime keeps the string's text.
+    fn remote_text(&mut self, bits: u64) -> Result<Option<(u64, Range<usize>)>, Fault> {
+        // The string holds the handle and the range in fields, so the host reads them in place.
+        match self.state.layouts.text_place(self.calls.memory()?, bits)? {
+            TextPlace::Host { handle, start, len } => {
+                let start = start as usize;
+                return Ok(Some((handle, start..start + len as usize)));
+            }
+            TextPlace::Runtime => return Ok(None),
+            TextPlace::Unknown => {}
+        }
+        let handle = self.export()?.number(Export::StringHostText, &[bits])?;
+        if handle == 0 {
+            return Ok(None);
+        }
+        let mut area = [0; HOST_TEXT_BYTES as usize];
+        self.calls.access.read(self.state.host_text_area, &mut area).map_err(|_| Fault::Malformed)?;
+        let start = u32_at(&area, HOST_TEXT_START) as usize;
+        let len = u32_at(&area, HOST_TEXT_LEN) as usize;
+        Ok(Some((handle, start..start + len)))
+    }
+
+    /// Reads argument `position`, which must be below the count.
     fn read_arg(&self, position: u32) -> Result<WasmValue<'gc>, Fault> {
+        let first = match self.arguments {
+            Arguments::Given(args) => return Ok(WasmValue::new(*args.get(position as usize).ok_or(Fault::Malformed)?)),
+            Arguments::Slots { first, .. } => first,
+        };
         let window = self.state.stack_window.ok_or(Fault::Malformed)?;
         let memory = self.calls.memory()?;
         let stack = Stack::read(memory, window)?;
-        Ok(WasmValue::new(direct::word(memory, stack.slot(self.first.wrapping_add(position)))?))
+        Ok(WasmValue::new(direct::word(memory, stack.slot(first.wrapping_add(position)))?))
+    }
+
+    /// Holds `bits`, a value that the call made or read, in the scope and returns them. It is written to a slot before the
+    /// next export call, or at once outside a host call.
+    fn kept(&mut self, bits: u64) -> Result<u64, Fault> {
+        if self.eager {
+            self.calls.keep(self.state, bits)?;
+        } else {
+            self.state.scope.hold(bits);
+        }
+        Ok(bits)
     }
 
     /// Returns the head (`tail` false) or the tail of the pair `pair`.
@@ -380,7 +541,7 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
         } else {
             Export::Car
         };
-        Ok(WasmValue::new(self.calls.value(export, &[pair.bits])?))
+        Ok(WasmValue::new(self.export()?.value(export, &[pair.bits])?))
     }
 
     /// Returns the character count and the byte length of `string`, if its layout is known.
@@ -388,8 +549,30 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
         if let Some(inline) = direct::inline_string(string.bits) {
             return Ok(Some((inline.chars(), inline.len())));
         }
-        let flat = self.state.layouts.flat(self.calls.memory()?, string.bits)?;
-        Ok(flat.map(|flat| (flat.chars, flat.bytes.len())))
+        let memory = self.calls.memory()?;
+        if let Some(flat) = self.state.layouts.flat(memory, string.bits)? {
+            return Ok(Some((flat.chars, flat.bytes.len())));
+        }
+        self.state.layouts.extern_counts(memory, string.bits)
+    }
+
+    /// Returns the address of the cell for `key` of the host's table reads, or `None` if the runtime gave no cells.
+    fn table_cell(&mut self, key: u64) -> Result<Option<u32>, Fault> {
+        let cells = match self.state.table_cells {
+            Some(cells) => cells,
+            None => {
+                // Cells stay for the life of the module. Without them, every read is a `gc_table_get`.
+                let cells = self.export()?.raw(Export::HintCells, &[u64::from(TABLE_CELLS)])? as u32;
+                self.state.table_cells = Some(cells);
+                cells
+            }
+        };
+        if cells == 0 {
+            return Ok(None);
+        }
+        let mixed = (key ^ key >> 32) as u32;
+        let index = mixed.wrapping_mul(0x9E37_79B9) >> (32 - TABLE_CELLS.trailing_zeros());
+        Ok(Some(cells.wrapping_add(index * HINT_CELL_BYTES)))
     }
 
     /// Spends one unit of work for each item of `items`, as [`ITEM_WORK`] says.
@@ -401,7 +584,7 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
     /// Writes `text` to the start of the runtime's scratch buffer and returns its length.
     fn text_to_scratch(&mut self, text: &str) -> Result<u64, Fault> {
         let len = u32::try_from(text.len()).map_err(|_| Fault::OutOfRange)?;
-        let address = self.calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32;
+        let address = self.export()?.raw(Export::ScratchReserve, &[u64::from(len)])? as u32;
         if address == 0 {
             return Err(Fault::Malformed);
         }
@@ -411,7 +594,7 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
 
     /// Reads `len` bytes of text from the start of the runtime's scratch buffer.
     fn text_from_scratch(&mut self, len: u32) -> Result<String, Fault> {
-        let address = self.calls.raw(Export::ScratchReserve, &[0])? as u32;
+        let address = self.export()?.raw(Export::ScratchReserve, &[0])? as u32;
         let mut bytes = vec![0; len as usize];
         self.calls.access.read(address, &mut bytes).map_err(|_| Fault::Malformed)?;
         String::from_utf8(bytes).map_err(|_| Fault::Malformed)
@@ -420,9 +603,9 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
     /// Fills `vector` from `items`.
     fn filled(&mut self, items: &[WasmValue<'gc>]) -> Result<u64, Fault> {
         let len = u32::try_from(items.len()).map_err(|_| Fault::OutOfRange)?;
-        let vector = self.calls.value(Export::MakeVector, &[u64::from(len), Value::FALSE.to_bits()])?;
+        let vector = self.export()?.value(Export::MakeVector, &[u64::from(len), Value::FALSE.to_bits()])?;
         for (index, item) in (0..len).zip(items) {
-            self.calls.status(Export::VectorSet, &[vector, u64::from(index), item.bits])?;
+            self.export()?.status(Export::VectorSet, &[vector, u64::from(index), item.bits])?;
         }
         Ok(vector)
     }
@@ -438,11 +621,11 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     type Str = WasmStr<'gc>;
 
     fn len(&self) -> usize {
-        self.count as usize
+        self.arguments.count() as usize
     }
 
     fn arg(&self, position: usize) -> Option<WasmValue<'gc>> {
-        let position = u32::try_from(position).ok().filter(|position| *position < self.count)?;
+        let position = u32::try_from(position).ok().filter(|position| *position < self.arguments.count())?;
         self.read_arg(position).ok()
     }
 
@@ -485,7 +668,8 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         if let Some(fixnum) = Value::fixnum(integer) {
             return Ok(WasmValue::encoded(fixnum));
         }
-        Ok(WasmValue::new(self.calls.value(Export::NumFromI64, &[integer as u64])?))
+        let bits = self.export()?.value(Export::NumFromI64, &[integer as u64])?;
+        Ok(WasmValue::new(self.kept(bits)?))
     }
 
     fn as_integer(&mut self, value: WasmValue<'gc>) -> Option<i64> {
@@ -497,7 +681,8 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         if let Some(inline) = Value::inline_flonum(real) {
             return Ok(WasmValue::encoded(inline));
         }
-        Ok(WasmValue::new(self.calls.value(Export::Flonum, &[real.to_bits()])?))
+        let bits = self.export()?.value(Export::Flonum, &[real.to_bits()])?;
+        Ok(WasmValue::new(self.kept(bits)?))
     }
 
     fn as_real(&mut self, value: WasmValue<'gc>) -> Option<f64> {
@@ -507,17 +692,17 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         if Kind::of_in(value.decoded(), NO_OBJECTS) != Kind::Number {
             return None;
         }
-        let real = f64::from_bits(self.calls.raw(Export::AsFlonum, &[value.bits]).ok()?);
-        // A NaN is also the answer for a number that is no flonum, such as a ratio. The status tells them apart.
-        if real.is_nan() && self.calls.last_error().ok()? != 0 {
-            return None;
+        if let Ok(Some(boxed)) = self.state.layouts.boxed_flonum(self.calls.memory().ok()?, value.bits) {
+            return Some(boxed);
         }
-        Some(real)
+        // A NaN is also the answer for a number that is no flonum, such as a ratio. The status tells them apart.
+        self.export().ok()?.real(Export::AsFlonum, &[value.bits]).ok()
     }
 
     fn string(&mut self, text: &str) -> Result<WasmStr<'gc>, Fault> {
         let len = self.text_to_scratch(text)?;
-        Ok(WasmStr::new(self.calls.value(Export::StringFromScratch, &[len])?))
+        let bits = self.export()?.value(Export::StringFromScratch, &[len])?;
+        Ok(WasmStr::new(self.kept(bits)?))
     }
 
     fn as_string(&mut self, value: WasmValue<'gc>) -> Result<Option<String>, Fault> {
@@ -540,14 +725,14 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         if let Some((chars, _)) = self.str_counts(string)? {
             return Ok(chars);
         }
-        Ok(self.calls.status(Export::StringLen, &[string.bits])? as usize)
+        Ok(self.export()?.status(Export::StringLen, &[string.bits])? as usize)
     }
 
     fn str_byte_len(&mut self, string: WasmStr<'gc>) -> Result<usize, Fault> {
         if let Some((_, bytes)) = self.str_counts(string)? {
             return Ok(bytes);
         }
-        Ok(self.calls.status(Export::StringByteLen, &[string.bits])? as usize)
+        Ok(self.export()?.status(Export::StringByteLen, &[string.bits])? as usize)
     }
 
     /// Spends work by the length, as the runtime does when it copies the text to its scratch buffer.
@@ -558,19 +743,48 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
             let text = std::str::from_utf8(bytes.get(..inline.len()).ok_or(Fault::Malformed)?).map_err(|_| Fault::Malformed)?;
             return Ok(text.to_string());
         }
-        if let Some((_, len)) = self.str_counts(string)? {
+        let flat_len = self.state.layouts.flat(self.calls.memory()?, string.bits)?.map(|flat| flat.bytes.len());
+        if let Some(len) = flat_len {
             self.calls.spend(self.state, len as u64)?;
             let flat = self.state.layouts.flat(self.calls.memory()?, string.bits)?.ok_or(Fault::Malformed)?;
             let text = std::str::from_utf8(flat.bytes).map_err(|_| Fault::Malformed)?;
             return Ok(text.to_string());
         }
-        let len = self.calls.status(Export::StringToScratch, &[string.bits])?;
+        // The host's own text is read where the host keeps it, so the runtime never reads it in.
+        if let Some((handle, range)) = self.remote_text(string.bits)? {
+            self.calls.spend(self.state, range.len() as u64)?;
+            let objects = self.state.objects.borrow();
+            let text = objects.any_text(handle).and_then(|text| text.get(range)).ok_or(Fault::Malformed)?;
+            return Ok(text.to_string());
+        }
+        let len = self.export()?.status(Export::StringToScratch, &[string.bits])?;
         self.text_from_scratch(len)
+    }
+
+    fn external_string<T: HostText>(&mut self, text: T) -> Result<WasmStr<'gc>, Fault> {
+        let content = text.text();
+        if content.len() < COPY_EXTERNAL {
+            return HostCx::string(self, content);
+        }
+        let bytes = u32::try_from(content.len()).map_err(|_| Fault::OutOfMemory)?;
+        let chars = u32::try_from(content.chars().count()).map_err(|_| Fault::OutOfMemory)?;
+        // The runtime takes the handle: it goes back to the host when the string is collected, or at once if making it fails.
+        self.flush()?;
+        let handle = self.state.objects.borrow_mut().keep_text(text);
+        let bits = self.export()?.value(Export::MakeHostString, &[handle, u64::from(bytes), u64::from(chars)])?;
+        Ok(WasmStr::new(self.kept(bits)?))
+    }
+
+    fn host_text<T: HostText + Clone>(&mut self, string: WasmStr<'gc>) -> Option<(T, Range<usize>)> {
+        let (handle, range) = self.remote_text(string.bits).ok()??;
+        let text = self.state.objects.borrow().text::<T>(handle)?.clone();
+        Some((text, range))
     }
 
     fn symbol(&mut self, name: &str) -> Result<WasmSymbol<'gc>, Fault> {
         let len = self.text_to_scratch(name)?;
-        Ok(WasmSymbol::new(self.calls.value(Export::InternFromScratch, &[len])?))
+        let bits = self.export()?.value(Export::InternFromScratch, &[len])?;
+        Ok(WasmSymbol::new(self.kept(bits)?))
     }
 
     fn as_symbol(&mut self, value: WasmValue<'gc>) -> Option<WasmSymbol<'gc>> {
@@ -586,17 +800,18 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
 
     /// The runtime spends work by the length as it copies the name to its scratch buffer.
     fn symbol_text(&mut self, symbol: WasmSymbol<'gc>) -> Result<String, Fault> {
-        let len = self.calls.status(Export::SymbolToScratch, &[symbol.bits])?;
+        let len = self.export()?.status(Export::SymbolToScratch, &[symbol.bits])?;
         self.text_from_scratch(len)
     }
 
     fn list(&mut self, items: &[WasmValue<'gc>]) -> Result<WasmValue<'gc>, Fault> {
         self.spend_items(items.len())?;
         let mut list = Value::NULL.to_bits();
+        // Each pair is an argument of the next `gc_cons`, which keeps it if it collects.
         for item in items.iter().rev() {
-            list = self.calls.value(Export::Cons, &[item.bits, list])?;
+            list = self.export()?.value(Export::Cons, &[item.bits, list])?;
         }
-        Ok(WasmValue::new(list))
+        Ok(WasmValue::new(self.kept(list)?))
     }
 
     fn list_items(&mut self, value: WasmValue<'gc>) -> Result<Option<Vec<WasmValue<'gc>>>, Fault> {
@@ -605,7 +820,8 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         while Kind::of_in(rest.decoded(), NO_OBJECTS) == Kind::Pair {
             // A cycle never ends the list, so each item pays as it is read.
             self.spend_items(1)?;
-            items.push(self.pair_field(rest, false)?);
+            let item = self.pair_field(rest, false)?;
+            items.push(WasmValue::new(self.kept(item.bits)?));
             rest = self.pair_field(rest, true)?;
         }
         if rest.decoded() == Value::NULL {
@@ -617,7 +833,8 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
 
     fn vector(&mut self, items: &[WasmValue<'gc>]) -> Result<WasmVector<'gc>, Fault> {
         self.spend_items(items.len())?;
-        Ok(WasmVector::new(self.filled(items)?))
+        let bits = self.filled(items)?;
+        Ok(WasmVector::new(self.kept(bits)?))
     }
 
     fn as_vector(&mut self, value: WasmValue<'gc>) -> Option<WasmVector<'gc>> {
@@ -635,16 +852,17 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         if let Some(len) = self.state.layouts.vector_len(self.calls.memory()?, vector.bits)? {
             return Ok(len);
         }
-        Ok(self.calls.status(Export::VectorLen, &[vector.bits])? as usize)
+        Ok(self.export()?.status(Export::VectorLen, &[vector.bits])? as usize)
     }
 
     /// A vector that the host keeps is read through the runtime, which caches what it reads.
     fn vector_ref(&mut self, vector: WasmVector<'gc>, index: usize) -> Result<WasmValue<'gc>, Fault> {
         if let Some(bits) = self.state.layouts.vector_ref(self.calls.memory()?, vector.bits, index)? {
-            return Ok(WasmValue::new(bits));
+            return Ok(WasmValue::new(self.kept(bits)?));
         }
         let index = u32::try_from(index).map_err(|_| Fault::OutOfRange)?;
-        Ok(WasmValue::new(self.calls.value(Export::VectorRef, &[vector.bits, u64::from(index)])?))
+        let bits = self.export()?.value(Export::VectorRef, &[vector.bits, u64::from(index)])?;
+        Ok(WasmValue::new(self.kept(bits)?))
     }
 
     fn vector_items(&mut self, vector: WasmVector<'gc>) -> Result<Vec<WasmValue<'gc>>, Fault> {
@@ -659,11 +877,12 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
 
     fn table(&mut self, entries: &[(WasmValue<'gc>, WasmValue<'gc>)]) -> Result<WasmTable<'gc>, Fault> {
         self.spend_items(entries.len())?;
-        let table = self.calls.value(Export::MakeTable, &[])?;
+        let table = self.export()?.value(Export::MakeTable, &[])?;
+        // The table is an argument of each `gc_table_set`, which keeps it if it collects.
         for (key, value) in entries {
-            self.calls.status(Export::TableSet, &[table, key.bits, value.bits])?;
+            self.export()?.status(Export::TableSet, &[table, key.bits, value.bits])?;
         }
-        Ok(WasmTable::new(table))
+        Ok(WasmTable::new(self.kept(table)?))
     }
 
     fn as_table(&mut self, value: WasmValue<'gc>) -> Option<WasmTable<'gc>> {
@@ -678,43 +897,59 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn table_len(&mut self, table: WasmTable<'gc>) -> Result<usize, Fault> {
-        Ok(self.calls.status(Export::TableLen, &[table.bits])? as usize)
+        Ok(self.export()?.status(Export::TableLen, &[table.bits])? as usize)
     }
 
     /// A table that the host keeps is read through the runtime, which caches what it reads.
+    ///
+    /// The host reads the table in place through a cell of the inline table read, as compiled code does. A miss asks the
+    /// runtime, which fills the cell.
     fn table_get(&mut self, table: WasmTable<'gc>, key: WasmValue<'gc>) -> Result<Option<WasmValue<'gc>>, Fault> {
-        let found = self.calls.optional(Export::TableGet, &[table.bits, key.bits], ERR_NOT_FOUND)?;
-        Ok(found.map(WasmValue::new))
+        let Some(cell) = self.table_cell(key.bits)? else {
+            let Some(bits) = self.export()?.optional(Export::TableGet, &[table.bits, key.bits], ERR_NOT_FOUND)? else { return Ok(None) };
+            return Ok(Some(WasmValue::new(self.kept(bits)?)));
+        };
+        let memory = self.calls.memory()?;
+        let epoch = direct::word(memory, self.state.hint_epoch)?;
+        match self.state.layouts.table_hinted(memory, table.bits, key.bits, cell, epoch)? {
+            Hinted::Found(bits) => return Ok(Some(WasmValue::new(self.kept(bits)?))),
+            Hinted::Absent => return Ok(None),
+            Hinted::Miss => {}
+        }
+        let args = [table.bits, key.bits, u64::from(cell)];
+        let Some(bits) = self.export()?.optional(Export::TableGetHinted, &args, ERR_NOT_FOUND)? else { return Ok(None) };
+        Ok(Some(WasmValue::new(self.kept(bits)?)))
     }
 
     fn table_set(&mut self, table: WasmTable<'gc>, key: WasmValue<'gc>, value: WasmValue<'gc>) -> Result<(), Fault> {
-        self.calls.status(Export::TableSet, &[table.bits, key.bits, value.bits]).map(drop)
+        self.export()?.status(Export::TableSet, &[table.bits, key.bits, value.bits]).map(drop)
     }
 
     fn table_keys(&mut self, table: WasmTable<'gc>) -> Result<Vec<WasmValue<'gc>>, Fault> {
         let len = self.table_len(table)?;
         self.spend_items(len)?;
-        let keys = self.calls.value(Export::TableKeys, &[table.bits])?;
+        let keys = self.export()?.value(Export::TableKeys, &[table.bits])?;
         self.vector_items(WasmVector::new(keys))
     }
 
     fn shape(&mut self, keys: &[WasmValue<'gc>]) -> Result<WasmShape<'gc>, Fault> {
         self.spend_items(keys.len())?;
         let listed = self.filled(keys)?;
-        let bits = self.calls.raw(Export::MakeShape, &[listed])?;
+        let bits = self.export()?.raw(Export::MakeShape, &[listed])?;
         if bits == ERROR_SENTINEL {
-            let status = self.calls.last_error()?;
+            let status = self.export()?.last_error()?;
             if status == ERR_INVALID_ARG {
                 return Err(Fault::WrongType);
             }
             return Err(fault_of(status));
         }
-        Ok(WasmShape::new(bits))
+        Ok(WasmShape::new(self.kept(bits)?))
     }
 
     fn as_shape(&mut self, value: WasmValue<'gc>) -> Option<WasmShape<'gc>> {
-        let shape = self.calls.status(Export::IsShape, &[value.bits]).ok()?;
-        if shape == 1 {
+        // A shape is an object of its own type, so the value's bits and its header tell.
+        let shape = self.state.layouts.is_shape(self.calls.memory().ok()?, value.bits).ok()?;
+        if shape {
             Some(WasmShape::new(value.bits))
         } else {
             None
@@ -728,54 +963,64 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     fn shaped_table(&mut self, shape: WasmShape<'gc>, values: &[WasmValue<'gc>]) -> Result<WasmTable<'gc>, Fault> {
         self.spend_items(values.len())?;
         let listed = self.filled(values)?;
-        Ok(WasmTable::new(self.calls.value(Export::MakeShapedTable, &[shape.bits, listed])?))
+        let bits = self.export()?.value(Export::MakeShapedTable, &[shape.bits, listed])?;
+        Ok(WasmTable::new(self.kept(bits)?))
     }
 
     /// The runtime caches what it reads of the table, as the VM does. It takes the handle, and gives it back if making the
     /// table fails.
     fn external_table<T: HostTable>(&mut self, table: T, shape: Option<WasmShape<'gc>>, bytes: usize) -> Result<WasmTable<'gc>, Fault> {
         let bytes = u32::try_from(bytes).map_err(|_| Fault::OutOfMemory)?;
+        self.flush()?;
         let (handle, writable, limit) = self.state.objects.borrow_mut().keep_table(Box::new(table));
         let shape = match shape {
             Some(shape) => shape.bits,
             None => Value::FALSE.to_bits(),
         };
         let args = [handle, shape, u64::from(writable), u64::from(bytes), u64::from(limit)];
-        Ok(WasmTable::new(self.calls.value(Export::MakeHostTable, &args)?))
+        let bits = self.export()?.value(Export::MakeHostTable, &args)?;
+        Ok(WasmTable::new(self.kept(bits)?))
     }
 
     /// The runtime caches what it reads of the vector, as for [`WasmCx::external_table`].
     fn external_vector<T: HostVector>(&mut self, vector: T, bytes: usize) -> Result<WasmVector<'gc>, Fault> {
         let bytes = u32::try_from(bytes).map_err(|_| Fault::OutOfMemory)?;
+        self.flush()?;
         let (handle, writable, len, limit) = self.state.objects.borrow_mut().keep_vector(Box::new(vector));
         let Ok(len) = u32::try_from(len) else {
             self.state.objects.borrow_mut().drop_handle(handle);
             return Err(Fault::OutOfRange);
         };
         let args = [handle, u64::from(len), u64::from(writable), u64::from(bytes), u64::from(limit)];
-        Ok(WasmVector::new(self.calls.value(Export::MakeHostVector, &args)?))
+        let bits = self.export()?.value(Export::MakeHostVector, &args)?;
+        Ok(WasmVector::new(self.kept(bits)?))
     }
 
     /// The runtime compares the reference by identity: `kind`'s equality and hash are not used on wasm, and the arena does not
     /// count `bytes`.
     fn external<T: Any>(&mut self, _kind: &'static ExternalKind<T>, data: T, _bytes: usize) -> Result<WasmValue<'gc>, Fault> {
+        // The flush comes first, so a failed one leaves no handle behind.
+        self.flush()?;
         let handle = self.state.externals.keep(Box::new(data));
-        let made = self.calls.value(Export::MakeExternal, &[u64::from(HOST_EXTERNAL_KIND), handle]);
+        let made = match self.export() {
+            Ok(calls) => calls.value(Export::MakeExternal, &[u64::from(HOST_EXTERNAL_KIND), handle]),
+            Err(fault) => Err(fault),
+        };
         if made.is_err() {
             self.state.externals.drop_handle(handle);
         }
-        Ok(WasmValue::new(made?))
+        Ok(WasmValue::new(self.kept(made?)?))
     }
 
     fn as_external<T: Any>(&mut self, value: WasmValue<'gc>) -> Option<&T> {
         if Kind::of_in(value.decoded(), NO_OBJECTS) != Kind::External {
             return None;
         }
-        let kind = self.calls.status(Export::ExternalKind, &[value.bits]).ok()?;
+        let kind = self.export().ok()?.status(Export::ExternalKind, &[value.bits]).ok()?;
         if kind != HOST_EXTERNAL_KIND {
             return None;
         }
-        let handle = self.calls.number(Export::ExternalHandle, &[value.bits]).ok()?;
+        let handle = self.export().ok()?.number(Export::ExternalHandle, &[value.bits]).ok()?;
         self.state.externals.get(handle)?.downcast_ref::<T>()
     }
 
@@ -784,7 +1029,22 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn root_value(&mut self, handle: &WasmHandle) -> Result<WasmValue<'gc>, Fault> {
-        self.calls.root_value(self.state, handle)
+        let value = self.calls.root_value(self.state, handle)?;
+        Ok(WasmValue::new(self.kept(value.bits)?))
+    }
+
+    /// The scope is a part of the runtime's scope, from the `top` that it starts at.
+    fn scope<D: 'static>(
+        &mut self,
+        data: &mut D,
+        carried: &[WasmValue<'gc>],
+        body: ScopeBody<Self, D, WasmValue<'gc>>,
+    ) -> Result<WasmValue<'gc>, Fault> {
+        let mark = self.state.scope.mark();
+        let result = body(self, data, carried);
+        self.state.scope.release(mark);
+        let bits = result?.bits;
+        Ok(WasmValue::new(self.kept(bits)?))
     }
 
     /// Fails with [`Fault::NotPending`]: compiled code runs procedures on wasm, and there is no wasm compiler yet.

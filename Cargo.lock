@@ -855,6 +855,7 @@ dependencies = [
  "ragwort-common-core",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
+ "ragwort-wasm-layout",
 ]
 
 [[package]]
@@ -865,6 +866,7 @@ dependencies = [
  "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-types",
+ "ragwort-wasm-layout",
 ]
 
 [[package]]
@@ -875,8 +877,19 @@ dependencies = [
  "ragwort-common-intrinsics",
  "ragwort-common-types",
  "ragwort-wasm-gc",
+ "ragwort-wasm-layout",
  "wasm-encoder 0.264.0",
  "wasmtime",
+]
+
+[[package]]
+name = "ragwort-wasm-layout"
+version = "0.1.0"
+dependencies = [
+ "ragwort-bytecode-core",
+ "ragwort-common-core",
+ "ragwort-common-intrinsics",
+ "ragwort-common-types",
 ]
 
 [[package]]
@@ -888,6 +901,7 @@ dependencies = [
  "ragwort-common-types",
  "ragwort-modules-core",
  "ragwort-wasm-host",
+ "wasm-encoder 0.264.0",
  "wasmtime",
 ]
 

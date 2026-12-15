@@ -180,12 +180,12 @@ fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
     // Fewer slots than arguments: nothing is popped.
     let car = find("car");
     assert_eq!(gc_intrinsic(car, 1), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_OUT_OF_BOUNDS as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
     assert_eq!(last_fault(), None);
     // No such operation.
     assert!(crate::coroutines::push(fix(1)) >= 0);
     assert_eq!(gc_intrinsic(Intrinsic::COUNT as u32, 1), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_INVALID_ARG as u32);
+    assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
     assert_eq!(last_fault(), Some("malformed"));
     assert_eq!(crate::coroutines::depth(), 0);
     assert!(crate::coroutines::push(fix(1)) >= 0);
@@ -202,7 +202,7 @@ fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
     assert_eq!(call("table-ref", &[table, fix(1), Value::FALSE.to_bits()]), fix(2));
     // A fault of the operation itself.
     assert_eq!(call("car", &[fix(1)]), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_TYPE as u32);
+    assert_eq!(crate::last_error(), ERR_TYPE as u32);
     assert_eq!(last_fault(), Some(kind_name(Fault::WrongType)));
     assert_eq!(crate::coroutines::depth(), 0);
     let pair = call("cons", &[fix(1), fix(2)]);
@@ -228,7 +228,7 @@ fn operations_spend_the_shared_allowance() {
     // An allowance too small for the copy runs out, and is spent.
     assert_eq!(gc_set_work(PER_FUEL * 10 + 7), OK);
     assert_eq!(call("string-upcase", &[text]), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_OUT_OF_WORK as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(gc_work_left(), 0);
     assert_eq!(crate::coroutines::depth(), 0);
     assert_eq!(gc_end_step(), OK);

@@ -7,7 +7,6 @@ use std::rc::Rc;
 use ragwort_common_front::{Backend, BackendCompile, CompileError, Compiled, Lowered, Ran, ir, module};
 use ragwort_common_types::gc::{Gc, Mutation, Value};
 use ragwort_common_core::equal::PER_FUEL;
-use ragwort_common_core::layout::{Descriptor, Key};
 use ragwort_common_core::objects::Module;
 use ragwort_common_core::runner::Outcome;
 use ragwort_common_core::{Fault, Runner};
@@ -18,28 +17,12 @@ use crate::dispatch::HostDispatch;
 use crate::engine::{Access, Engine, EngineError, Export};
 use crate::state::{HostState, WasmHandle};
 
+#[cfg(test)]
+#[path = "tests/backend.rs"]
+mod tests;
+
 /// The root slots that a runtime starts with. Each handle holds one, and the table grows when they are all held.
 const INITIAL_ROOTS: u32 = 64;
-
-/// The layout keys of the value encoding and kind numbers. The host decodes immediates with this build's encoding, so the
-/// runtime must have the same values. See `ABI.md`, section 4.6.
-const ENCODING: [Key; 15] = [
-    Key::TagMask,
-    Key::ObjectTag,
-    Key::TypeShift,
-    Key::TypeMask,
-    Key::IndexShift,
-    Key::FixnumMask,
-    Key::FlonumMask,
-    Key::InlineStringTag,
-    Key::CursorTag,
-    Key::ConstantTag,
-    Key::ConstantShift,
-    Key::CharBit,
-    Key::False,
-    Key::FalseIds,
-    Key::KindNames,
-];
 
 /// The wasm back end on the engine `E`. It is a type, not a value of use: its methods are the [`Backend`] functions.
 pub struct Wasm<E> {
@@ -68,12 +51,12 @@ impl<E: Engine> WasmRuntime<E> {
     /// Loads the runtime module `runtime` (`ragwort_wasm_gc.wasm`) and starts an arena of `heap` bytes in it. Host calls run
     /// from `hosts`.
     ///
-    /// Fails with [`EngineError::Encoding`] if the runtime encodes values differently from this build.
+    /// Fails with [`EngineError::Stamp`] if the runtime's layout stamp differs from this build's.
     pub fn new(engine: &E, runtime: &[u8], heap: u32, hosts: HostDispatch) -> Result<Self, EngineError> {
         let module = engine.load(runtime)?;
         let state = Rc::new(RefCell::new(HostState::new()));
         let mut instance = engine.instantiate(&module, hosts, Rc::clone(&state))?;
-        let descriptor = check_encoding(&mut instance)?;
+        check_stamp(&mut instance)?;
         let mut results = [0];
         instance.call(Export::Init, &[u64::from(heap), u64::from(INITIAL_ROOTS)], &mut results)?;
         if results[0] as i64 != 0 {
@@ -82,11 +65,18 @@ impl<E: Engine> WasmRuntime<E> {
         let mut runtime = Self { instance, state };
         {
             let mut state = runtime.state.borrow_mut();
-            let mut calls = Calls { access: &mut runtime.instance };
+            let mut calls = Calls { access: &mut runtime.instance, error_word: 0 };
+            calls.error_word = calls.raw(Export::LastErrorAddr, &[]).map_err(|_| EngineError::Start(-1))? as u32;
+            state.last_error_word = calls.error_word;
+            state.host_text_area = calls.raw(Export::HostTextAddr, &[]).map_err(|_| EngineError::Start(-1))? as u32;
+            state.hint_epoch = calls.raw(Export::HintEpochAddr, &[]).map_err(|_| EngineError::Start(-1))? as u32;
             calls.work_address(&mut state).map_err(|_| EngineError::Start(-1))?;
             calls.stack_window(&mut state).map_err(|_| EngineError::Start(-1))?;
             let heap_base = calls.raw(Export::HeapBase, &[]).map_err(|_| EngineError::Start(-1))? as u32;
-            state.layouts = Layouts::of(&descriptor, heap_base);
+            state.layouts = Layouts::new(heap_base);
+            // The host keeps the values that it holds in the scope, so an allocation inside a step may collect when the arena
+            // needs room, as one by compiled code does.
+            calls.status(Export::CollectInsideSteps, &[1]).map_err(|_| EngineError::Start(-1))?;
         }
         Ok(runtime)
     }
@@ -130,15 +120,18 @@ impl<E: Engine> WasmRuntime<E> {
 
     /// Starts a step. Only [`WasmRuntime::step`] calls it, so each step's `'gc` is a fresh one.
     fn begin_step(&mut self) -> Result<WasmSession<'_, '_, E>, Fault> {
-        Calls { access: &mut self.instance }.status(Export::BeginStep, &[])?;
+        let error_word = self.state.borrow().last_error_word;
+        Calls { access: &mut self.instance, error_word }.status(Export::BeginStep, &[])?;
+        // The runtime empties the scope when a step begins.
+        self.state.borrow_mut().scope.clear();
         Ok(WasmSession { instance: &mut self.instance, state: &self.state, step: PhantomData })
     }
 
     /// Runs a full collection, between steps, and drops the data of the external references that it freed. The root slots of
     /// dropped handles are cleared first, so their values can go.
     pub fn collect(&mut self) -> Result<(), Fault> {
-        let mut calls = Calls { access: &mut self.instance };
         let mut state = self.state.borrow_mut();
+        let mut calls = Calls { access: &mut self.instance, error_word: state.last_error_word };
         calls.clear_freed_roots(&mut state)?;
         calls.status(Export::Collect, &[])?;
         loop {
@@ -161,22 +154,16 @@ impl<E: Engine> WasmRuntime<E> {
     }
 }
 
-/// Checks that the runtime's descriptor has this build's value encoding, and returns the descriptor.
-fn check_encoding(instance: &mut dyn Access) -> Result<Descriptor, EngineError> {
-    let mut calls = Calls { access: instance };
-    let address = calls.raw(Export::LayoutDescriptor, &[]).map_err(|_| EngineError::Encoding)? as u32;
-    let len = calls.raw(Export::LayoutDescriptorLen, &[]).map_err(|_| EngineError::Encoding)? as u32;
-    let mut bytes = vec![0; len as usize];
-    instance.read(address, &mut bytes)?;
-    let runtime = Descriptor::parse(&bytes).ok_or(EngineError::Encoding)?;
-    // Only the keys of the encoding are compared, so no object kinds are needed.
-    let own = Descriptor::with_kinds(&[]);
-    for key in ENCODING {
-        if runtime.get(key) != own.get(key) {
-            return Err(EngineError::Encoding);
-        }
+/// Checks that the runtime's layout stamp is this build's ([`ragwort_wasm_layout::stamp`]): the host reads memory by the
+/// same constants as the runtime.
+fn check_stamp(instance: &mut dyn Access) -> Result<(), EngineError> {
+    let mut results = [0];
+    instance.call(Export::LayoutStamp, &[], &mut results)?;
+    let host = ragwort_wasm_layout::stamp();
+    if results[0] != host {
+        return Err(EngineError::Stamp { runtime: results[0], host });
     }
-    Ok(runtime)
+    Ok(())
 }
 
 /// A step of a [`WasmRuntime`]: what the host holds while it drives the runtime. Dropping it ends the step.
@@ -190,13 +177,16 @@ pub struct WasmSession<'s, 'gc, E: Engine> {
 
 impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
     fn calls(&mut self) -> Calls<'_> {
-        Calls { access: &mut *self.instance }
+        let error_word = self.state.borrow().last_error_word;
+        Calls { access: &mut *self.instance, error_word }
     }
 
     /// Returns a context for host-call-style work outside a call, such as making the values that a host passes in.
+    ///
+    /// The values that it makes or reads stay in the scope until the step ends, since they may be used anywhere in it.
     pub fn with_cx<R>(&mut self, body: impl FnOnce(&mut WasmCx<'_, 'gc>) -> R) -> R {
         let mut state = self.state.borrow_mut();
-        body(&mut WasmCx::new(&mut *self.instance, &mut state, 0, 0))
+        body(&mut WasmCx::outside(&mut *self.instance, &mut state))
     }
 
     /// Returns the engine's instance of the runtime, to run code in the step.
@@ -286,17 +276,24 @@ impl<E: Engine> Backend for Wasm<E> {
 
     fn handle<'gc>(session: &mut Self::Session<'_, 'gc>, value: Self::Value<'gc>) -> Result<WasmHandle, Fault> {
         let mut state = session.state.borrow_mut();
-        Calls { access: &mut *session.instance }.root(&mut state, value)
+        Calls { access: &mut *session.instance, error_word: state.last_error_word }.root(&mut state, value)
     }
 
     fn value<'gc>(session: &mut Self::Session<'_, 'gc>, handle: &WasmHandle) -> Result<Self::Value<'gc>, Fault> {
         let mut state = session.state.borrow_mut();
-        Calls { access: &mut *session.instance }.root_value(&mut state, handle)
+        let mut calls = Calls { access: &mut *session.instance, error_word: state.last_error_word };
+        let value = calls.root_value(&mut state, handle)?;
+        // The handle may be dropped while the value is in use.
+        calls.keep(&mut state, value.bits())?;
+        Ok(value)
     }
 
     fn make_coroutine<'gc>(session: &mut Self::Session<'_, 'gc>, body: Self::Value<'gc>) -> Result<Self::Value<'gc>, Fault> {
         // A segment of 0 slots is the runtime's default.
-        Ok(WasmValue::new(session.calls().value(Export::MakeCoroutine, &[body.bits(), 0])?))
+        let bits = session.calls().value(Export::MakeCoroutine, &[body.bits(), 0])?;
+        let mut state = session.state.borrow_mut();
+        Calls { access: &mut *session.instance, error_word: state.last_error_word }.keep(&mut state, bits)?;
+        Ok(WasmValue::new(bits))
     }
 
     fn resume<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>, _values: &[Self::Value<'gc>]) -> Result<Ran<'gc, Self>, Fault> {

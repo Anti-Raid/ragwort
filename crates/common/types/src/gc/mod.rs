@@ -351,7 +351,7 @@ fn decode(word: u64) -> f64 {
 }
 
 /// Boxed `f64` for doubles outside the inline range (`~1e-77..1e77`) or non-canonical NaNs. Always registered as type 0.
-struct Boxed;
+pub(crate) struct Boxed;
 
 impl Object for Boxed {
     const DESC: Desc = Desc::of::<Boxed>(1).numbered(0);
@@ -363,6 +363,17 @@ pub const FIRST_TYPE: u16 = crate::objects::Data::END;
 /// Header layout: low 16 bits = type ID, bit 16 = `FORWARDED`, upper 32 bits = item count (or forwarding index when `FORWARDED`).
 pub(crate) const TYPE_BITS: u64 = 0xFFFF;
 const FORWARDED: u64 = 1 << 16;
+/// Type numbers whose deaths [`Arena::hint_changes`] counts.
+const SHAPE_TYPE: u64 = type_number(crate::objects::TableShape::DESC.number);
+const SYMBOL_TYPE: u64 = type_number(crate::objects::Sym::DESC.number);
+
+/// Returns a fixed type number, or a number no header has.
+const fn type_number(number: Option<u16>) -> u64 {
+    match number {
+        Some(number) => number as u64,
+        None => u64::MAX,
+    }
+}
 const TYPES: usize = 1 << 16;
 static NEXT_ARENA: AtomicU64 = AtomicU64::new(0);
 
@@ -1867,6 +1878,8 @@ struct Meta {
     minors: Cell<u64>,
     /// Count of evacuating collections (invalidates identity-hashed tables).
     evacuations: Cell<u64>,
+    /// Count of weak references cleared because their target, a table shape or a symbol, died. See [`Arena::hint_changes`].
+    hint_deaths: Cell<u64>,
     /// Bytes charged for live host values.
     host_bytes: Cell<usize>,
     /// Minimum starting generation for newly appended host slots (exceeds all truncated slots so stale refs never alias).
@@ -2172,6 +2185,7 @@ impl Arena {
             collections: Cell::new(0),
             minors: Cell::new(0),
             evacuations: Cell::new(0),
+            hint_deaths: Cell::new(0),
         };
         if let Some(boxed) = meta.descs.get_or_grow(0) {
             boxed.set(Some(&Boxed::DESC));
@@ -2301,6 +2315,19 @@ impl Arena {
         if meta.held.replace(false) {
             meta.depth.set(meta.depth.get() - 1);
         }
+    }
+
+    /// Frees the Rust-owned memory of the dead values that collections inside the step refunded. Nothing borrows them
+    /// while the arena is borrowed mutably, so a host that collects inside a held step frees them here, not when the step
+    /// ends. Otherwise a long step holds memory past the limit.
+    pub fn free_refunded(&mut self) {
+        if !self.meta.refunded_dead.replace(false) {
+            return;
+        }
+        let dead = std::mem::take(&mut *self.meta.dead_hosts.borrow_mut());
+        drop(dead);
+        let meta = &mut self.meta;
+        meta.frozen.free_dead(&meta.budget, usize::MAX);
     }
 
     /// Runs `body` like `mutate`, then performs paced GC work (minor GC when the nursery fills,
@@ -2453,6 +2480,22 @@ impl Arena {
 
     pub fn collections(&self) -> (u64, u64) {
         (self.meta.collections.get(), self.meta.minors.get())
+    }
+
+    /// Returns a count that changes when a collection moves objects, or frees a table shape or a symbol that a weak reference
+    /// held. A cache that names a shape or a symbol by its word index stays valid while the count is unchanged.
+    ///
+    /// Every shape that a table can have is held weakly by its parent shape or its plain shape, up to the arena's root shape,
+    /// and every interned symbol by the intern table. So a collection that frees such an object clears at least one of those
+    /// weak references, which this counts.
+    pub fn hint_changes(&self) -> u64 {
+        self.meta.evacuations.get().wrapping_add(self.meta.hint_deaths.get())
+    }
+
+    /// Charges `bytes` kept outside the arena for as long as the arena lives, such as the cells of compiled code. Fails as an
+    /// allocation does if the budget cannot cover them.
+    pub fn charge_kept(&self, bytes: usize) -> Result<(), OutOfMemory> {
+        self.meta.budget.charge(bytes)
     }
 
     /// Bytes covered by handed-out pages (`0..used`), dropping when trailing pages are released.
@@ -4065,7 +4108,19 @@ impl<'a> Heap<'a> {
         let word = slot.get();
         let target = word as u32;
         if target != 0 && !self.has_bit(target as usize, Bits::Marks) {
+            self.note_death(target as usize);
             slot.set(word & !0xFFFF_FFFF);
+        }
+    }
+
+    /// Counts the death of the object at `index` in [`Arena::hint_changes`] if it is a table shape or a symbol. The object is
+    /// dead but not yet swept, so its header is still there.
+    #[cold]
+    fn note_death(self, index: usize) {
+        let Some(header) = self.words().get(index).map(Cell::get) else { return };
+        let number = header & TYPE_BITS;
+        if number == SHAPE_TYPE || number == SYMBOL_TYPE {
+            self.m.hint_deaths.set(self.m.hint_deaths.get() + 1);
         }
     }
 

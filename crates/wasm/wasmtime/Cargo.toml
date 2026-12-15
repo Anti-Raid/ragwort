@@ -13,6 +13,8 @@ ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-common-core = { path = "../../common/core" }
 ragwort-common-front = { path = "../../common/front", default-features = false }
 ragwort-modules-core = { path = "../../modules-core", default-features = false }
+# The typed host-call tests build the module that stands in for compiled code.
+wasm-encoder = { version = "0.264", default-features = false }
 
 [lints]
 workspace = true

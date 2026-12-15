@@ -63,6 +63,9 @@
 
 use std::any::Any;
 use std::marker::PhantomData;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use ragwort_common_types::cache::CACHE_LIMIT;
 use ragwort_common_types::external::ExternalKind;
@@ -170,8 +173,8 @@ impl<V> From<Called<V>> for Reply<V> {
 
 /// What a host call can do on a back end: read its arguments, pay fuel, read and make values, keep values, and call procedures.
 ///
-/// A value stays valid until the call returns: nothing collects during a host call. A [`HostCx::Handle`] keeps a value past it,
-/// and a [`Kept`] keeps a typed one.
+/// A value stays valid until the call returns: a collection during a host call keeps every value that the call is given,
+/// makes or reads (see [`HostCx::scope`]). A [`HostCx::Handle`] keeps a value past it, and a [`Kept`] keeps a typed one.
 ///
 /// The typed values, such as [`HostCx::Table`], are values that a check found to be of that type. Their operations take them
 /// without checking again. Readers that may ask the back end, such as for a bignum or the data of an external reference, take
@@ -232,6 +235,13 @@ pub trait HostCx<'gc>: Sized {
     fn str_byte_len(&mut self, string: Self::Str) -> Result<usize, Fault>;
     /// Returns a copy of the text of `string`. It costs fuel by its length.
     fn str_text(&mut self, string: Self::Str) -> Result<String, Fault>;
+    /// Makes a string of the host's `text` without copying it. Wasm reads it into its memory only when an operation needs the
+    /// characters; the length, `eq?` and passing it on need no read. Text shorter than 64 bytes is copied at once. The arena
+    /// counts its bytes.
+    fn external_string<T: HostText>(&mut self, text: T) -> Result<Self::Str, Fault>;
+    /// Returns a clone of the host's text that `string` was made of by [`HostCx::external_string`], with the byte range of
+    /// `string` in it, or `None` if `string` is not a part of such a text of type `T`. Nothing is read into the arena.
+    fn host_text<T: HostText + Clone>(&mut self, string: Self::Str) -> Option<(T, Range<usize>)>;
 
     /// Returns the interned symbol named `name`. It costs fuel by the length of the name.
     fn symbol(&mut self, name: &str) -> Result<Self::Symbol, Fault>;
@@ -291,6 +301,37 @@ pub trait HostCx<'gc>: Sized {
     /// Returns the value that `handle` keeps. A handle of another runtime fails with [`Fault::WrongType`].
     fn root_value(&mut self, handle: &Self::Handle) -> Result<Self::Value, Fault>;
 
+    /// Runs `body` on `data` and `carried`, then drops the values that it made or read, all but the one that it returns. A
+    /// loop that makes values it does not keep runs each round in a scope, so that a collection during the call can free them.
+    ///
+    /// `body` is a function or a closure that captures nothing, and `data` can hold no value, so no value of the scope
+    /// outlives it:
+    ///
+    /// ```compile_fail
+    /// use ragwort_common_core::Fault;
+    /// use ragwort_common_core::host::HostCx;
+    ///
+    /// fn leaked<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<(), Fault> {
+    ///     let mut kept = Vec::new();
+    ///     cx.scope(&mut (), &[], |cx, _, _| {
+    ///         let text = cx.string("dropped with the scope")?;
+    ///         kept.push(cx.str_value(text));
+    ///         Ok(cx.void())
+    ///     })?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// A back end that does not collect during a call just runs `body`.
+    fn scope<D: 'static>(
+        &mut self,
+        data: &mut D,
+        carried: &[Self::Value],
+        body: ScopeBody<Self, D, Self::Value>,
+    ) -> Result<Self::Value, Fault> {
+        body(self, data, carried)
+    }
+
     /// Keeps the typed value `value` past the call. [`HostCx::handle_value`] gives it back as the same type.
     fn handle<T: Typed>(&mut self, value: T) -> Result<Kept<Self::Handle, T::Kind>, Fault>
     where
@@ -312,6 +353,10 @@ pub trait HostCx<'gc>: Sized {
     /// The procedure runs nested, inside this call: a yield in it fails with [`Fault::NoCoroutine`], as at the root.
     fn call(&mut self, procedure: Self::Value, args: &[Self::Value]) -> Result<Called<Self::Value>, Fault>;
 }
+
+/// The body of a [`HostCx::scope`]: it takes the context `C`, the data and the carried values, and returns the value that
+/// outlives the scope.
+pub type ScopeBody<C, D, V> = fn(&mut C, &mut D, &[V]) -> Result<V, Fault>;
 
 /// A typed value of a context, such as [`HostCx::Table`]: a value that a check found to be of one type. It has no operations of
 /// its own: the context has them. `Kind` names the type, so [`HostCx::handle`] keeps it as a typed handle.
@@ -446,6 +491,55 @@ pub trait HostOut {
     fn table(&mut self, table: Box<dyn HostTable>, bytes: usize);
     /// Puts a vector whose items `vector` keeps, which the arena counts as `bytes`.
     fn vector(&mut self, vector: Box<dyn HostVector>, bytes: usize);
+}
+
+/// Text that the host keeps for a string: see [`HostCx::external_string`]. It must return the same text on every call. A host
+/// that forwards strings back to itself can use a cheap clone, such as `Rc<str>` or `Arc<str>`, for [`HostCx::host_text`].
+pub trait HostText: Any {
+    fn text(&self) -> &str;
+}
+
+impl HostText for String {
+    fn text(&self) -> &str {
+        self
+    }
+}
+
+impl HostText for Box<str> {
+    fn text(&self) -> &str {
+        self
+    }
+}
+
+impl HostText for Rc<str> {
+    fn text(&self) -> &str {
+        self
+    }
+}
+
+impl HostText for Arc<str> {
+    fn text(&self) -> &str {
+        self
+    }
+}
+
+impl HostText for &'static str {
+    fn text(&self) -> &str {
+        self
+    }
+}
+
+/// The host's text as the arena's external text. Each back end keeps it so: the VM in its arena, wasm on the host's side.
+pub struct HostedText<T>(pub T);
+
+impl<T: HostText> ragwort_common_types::string::External for HostedText<T> {
+    fn text(&self) -> &str {
+        self.0.text()
+    }
+
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(&self.0)
+    }
 }
 
 /// A table whose entries the host keeps. A program reads it in place, on every back end: see [`HostCx::external_table`].

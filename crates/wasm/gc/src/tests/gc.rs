@@ -56,9 +56,9 @@ fn the_runtime_objects_have_their_kinds() {
 fn uninitialized_calls_report_not_initialized() {
     gc_reset();
     assert_eq!(gc_collect(), -ERR_NOT_INITIALIZED);
-    assert_eq!(gc_last_error(), ERR_NOT_INITIALIZED as u32);
+    assert_eq!(crate::last_error(), ERR_NOT_INITIALIZED as u32);
     assert_eq!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_NOT_INITIALIZED as u32);
+    assert_eq!(crate::last_error(), ERR_NOT_INITIALIZED as u32);
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
     assert_eq!(gc_vector_set(v, 1, fix(99)), OK);
     assert_eq!(gc_vector_ref(v, 1), fix(99));
     assert_eq!(gc_vector_ref(v, 3), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_OUT_OF_BOUNDS as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
     assert_eq!(gc_set_root(1, v), OK);
 
     // Bytevectors
@@ -106,11 +106,11 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
 
     // Type errors
     assert_eq!(gc_car(fix(5)), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_TYPE as u32);
+    assert_eq!(crate::last_error(), ERR_TYPE as u32);
 
     // Root bounds
     assert_eq!(gc_get_root(4), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_OUT_OF_BOUNDS as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
 
     assert_eq!(gc_end_step(), OK);
 
@@ -188,7 +188,7 @@ fn heap_base_stack_tables_strings_and_nums() {
     assert_eq!(gc_table_get(tbl, sym1), fix(42));
     assert_eq!(gc_table_delete(tbl, sym1), 1);
     assert_eq!(gc_table_get(tbl, sym1), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_NOT_FOUND as u32);
+    assert_eq!(crate::last_error(), ERR_NOT_FOUND as u32);
 
     // Numbers (bignum promotion + rational division + div-by-zero)
     let big = gc_num_from_i64(i64::MAX);
@@ -201,7 +201,7 @@ fn heap_base_stack_tables_strings_and_nums() {
     let one = gc_num_mul(half, fix(2));
     assert_eq!(gc_num_equal(one, fix(1)), 1);
     assert_eq!(gc_num_div(fix(1), fix(0)), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_INVALID_ARG as u32);
+    assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
 
     assert_eq!(gc_end_step(), OK);
     gc_reset();
@@ -238,7 +238,7 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
     assert_ne!(gc_scratch_reserve(32), 0);
     // Out-of-bounds scratch read rejected cleanly
     assert_eq!(gc_string_from_scratch(1024), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_OUT_OF_BOUNDS as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
 
     // eqv? & equal?
     let f0_a = gc_flonum(0.0);
@@ -287,7 +287,7 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(gc_struct_type_meta(child_ty), meta);
     // Cannot subtype a sealed struct
     assert_eq!(gc_make_struct_type(sym("grandchild"), child_ty, null_val, null_val, fix(0), f_val), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_TYPE as u32);
+    assert_eq!(crate::last_error(), ERR_TYPE as u32);
 
     let inst = gc_make_struct(child_ty);
     assert_ne!(inst, ERROR_SENTINEL);
@@ -420,7 +420,7 @@ fn equal_finds_cycles_and_spends_work() {
     }
     assert_eq!(gc_set_work(50), OK);
     assert_eq!(gc_equal(long, other), -ERR_OUT_OF_WORK);
-    assert_eq!(gc_last_error(), ERR_OUT_OF_WORK as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(gc_work_left(), 0);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
@@ -454,7 +454,7 @@ fn long_operations_spend_the_shared_allowance() {
     assert_ne!(gc_make_vector(60, fix(0)), ERROR_SENTINEL);
     assert_eq!(gc_work_left(), 40);
     assert_eq!(gc_make_vector(60, fix(0)), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_OUT_OF_WORK as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
@@ -504,7 +504,7 @@ fn garbage_made_in_one_long_step_runs_out_of_memory_without_collections_inside_i
         made += 1;
         assert!(made < 1 << 20, "a step that never collects ran out of memory");
     }
-    assert_eq!(gc_last_error(), ERR_OUT_OF_MEMORY as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_MEMORY as u32);
     gc_reset();
 }
 
@@ -538,7 +538,7 @@ fn live_data_that_fills_the_arena_runs_out_of_memory_inside_a_step() {
     loop {
         let made = gc_cons(fix(1), list);
         if made == ERROR_SENTINEL {
-            assert_eq!(gc_last_error(), ERR_OUT_OF_MEMORY as u32);
+            assert_eq!(crate::last_error(), ERR_OUT_OF_MEMORY as u32);
             break;
         }
         list = made;
@@ -945,7 +945,7 @@ fn a_weak_reference_lets_its_target_die() {
     // A fixnum never dies.
     assert_eq!(gc_weak_get(plain), fix(5));
     assert_eq!(gc_weak_get(fix(5)), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_TYPE as u32);
+    assert_eq!(crate::last_error(), ERR_TYPE as u32);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
@@ -965,7 +965,7 @@ fn an_ephemeron_entry_lives_only_while_its_key_does() {
     assert_eq!(gc_ephemeron_len(table), 2);
     assert_eq!(gc_ephemeron_has(table, dropped), 1);
     assert_eq!(gc_ephemeron_get(table, fix(9)), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_NOT_FOUND as u32);
+    assert_eq!(crate::last_error(), ERR_NOT_FOUND as u32);
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_begin_step(), OK);
@@ -1004,7 +1004,7 @@ fn string_builders_keep_their_first_bytes_and_buffers_append_in_place() {
     assert_eq!((gc_string_len(second), gc_string_char_at(second, 3)), (4, i32::from(b'x')));
     // A length inside a character would cut it in two.
     assert_eq!(gc_string_builder_to_string(builder, 4), ERROR_SENTINEL);
-    assert_eq!(gc_last_error(), ERR_OUT_OF_BOUNDS as u32);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
 
     let buffer = gc_make_string_buffer(0);
     assert_eq!(gc_object_tag(buffer), gc_tag_string_buffer());
@@ -1089,5 +1089,31 @@ fn values_stored_directly_in_the_root_table_survive_minors_majors_and_evacuation
     assert_ne!(after, before, "the evacuation moved nothing");
     assert!(is_numbered(after, 3), "evacuation");
     assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+#[test]
+fn every_export_clears_the_last_error_word_and_a_failure_sets_it() {
+    let address = gc_last_error_addr();
+    assert_eq!(gc_init(1 << 20, 4), OK);
+    assert_eq!(gc_last_error_addr(), address, "the word stays where it is");
+    let pair = gc_cons(fix(1), fix(2));
+    // A failure, then a call whose answer is NaN: the NaN is the answer, so the word is 0.
+    assert_eq!(gc_car(fix(1)), ERROR_SENTINEL);
+    assert_eq!(crate::last_error(), ERR_TYPE as u32);
+    let nan = gc_flonum(f64::NAN);
+    assert_eq!(crate::last_error(), OK as u32);
+    assert_eq!(gc_car(fix(1)), ERROR_SENTINEL);
+    assert!(gc_as_flonum(nan).is_nan());
+    assert_eq!(crate::last_error(), OK as u32);
+    // A failure, then a call that returns a value.
+    assert!(gc_as_flonum(pair).is_nan());
+    assert_eq!(crate::last_error(), ERR_TYPE as u32);
+    assert_eq!(gc_car(pair), fix(1));
+    assert_eq!(crate::last_error(), OK as u32);
+    // A failure, then an export that cannot fail.
+    assert_eq!(gc_car(fix(1)), ERROR_SENTINEL);
+    gc_heap_base();
+    assert_eq!(crate::last_error(), OK as u32);
     gc_reset();
 }

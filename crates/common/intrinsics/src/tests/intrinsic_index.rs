@@ -2,7 +2,6 @@ use super::{IntrinsicIndex, SECTION};
 use crate::{Intrinsic, ValueFns};
 use ragwort_common_core::arity::{ExpectedArity, Shape};
 use ragwort_common_core::kind::Kind;
-use ragwort_common_core::layout::{Descriptor, append_custom_section};
 
 /// Returns the index of three intrinsics, small enough to try every cut of its bytes.
 fn small() -> IntrinsicIndex {
@@ -45,15 +44,36 @@ fn other_bytes_are_refused() {
     assert_eq!(IntrinsicIndex::parse(&longer), None);
 }
 
+/// Appends a custom section named `name` holding `content`. The runtime's sections are written by `ragwort-wasm-tools`.
+fn append_custom_section(module: &mut Vec<u8>, name: &str, content: &[u8]) {
+    let mut section = Vec::new();
+    leb(&mut section, name.len() as u32);
+    section.extend(name.as_bytes());
+    section.extend(content);
+    module.push(0);
+    leb(module, section.len() as u32);
+    module.extend(section);
+}
+
+fn leb(bytes: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            bytes.push(byte);
+            return;
+        }
+        bytes.push(byte | 0x80);
+    }
+}
+
 #[test]
 fn the_index_is_found_among_other_sections() {
     let index = small();
     let mut module = b"\0asm\x01\0\0\0".to_vec();
     append_custom_section(&mut module, "other", b"abc");
-    Descriptor::with_kinds(&[]).append_to(&mut module);
-    index.append_to(&mut module);
+    append_custom_section(&mut module, SECTION, &index.to_bytes());
     assert_eq!(IntrinsicIndex::from_module(&module), Some(index));
-    assert_eq!(Descriptor::from_module(&module), Some(Descriptor::with_kinds(&[])));
     let mut without = b"\0asm\x01\0\0\0".to_vec();
     append_custom_section(&mut without, SECTION.trim_end_matches('s'), b"abc");
     assert_eq!(IntrinsicIndex::from_module(&without), None);

@@ -12,10 +12,14 @@ pub mod builders;
 pub mod collections;
 pub mod control;
 pub mod coroutines;
+pub mod hints;
 mod hosted;
 pub mod intrinsics;
 pub mod nums;
+pub mod scope;
 pub mod weak;
+
+pub use abi::{EXPORTS, Returns, Signature};
 
 use std::cell::{Cell, RefCell};
 
@@ -24,29 +28,13 @@ use ragwort_common_types::gc::{Arena, Mutation, OutOfMemory, OutOfWork, Value};
 use ragwort_common_types::table::TableError;
 use ragwort_common_core::Fault;
 use ragwort_common_core::kind::Kind;
-use ragwort_common_core::layout::Descriptor;
-use ragwort_common_core::objects::Common;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 
-/// Success status code returned by `i32`-returning ABI functions.
-pub const OK: i32 = 0;
-/// Error: `gc_init` has not been called yet.
-pub const ERR_NOT_INITIALIZED: i32 = 1;
-/// Error: allocation or step failed with out-of-memory.
-pub const ERR_OUT_OF_MEMORY: i32 = 2;
-/// Error: argument had the wrong Ragwort value type.
-pub const ERR_TYPE: i32 = 3;
-/// Error: index out of bounds.
-pub const ERR_OUT_OF_BOUNDS: i32 = 4;
-/// Error: attempted to mutate an immutable/frozen/sealed object or field.
-pub const ERR_IMMUTABLE: i32 = 5;
-/// Error: invalid numeric or structural argument (e.g. byte > 255, division by zero, bad UTF-8).
-pub const ERR_INVALID_ARG: i32 = 6;
-/// Error: key not found in table.
-pub const ERR_NOT_FOUND: i32 = 7;
-/// Error: the work allowance that [`set_work`] started is spent.
-pub const ERR_OUT_OF_WORK: i32 = 8;
+pub use ragwort_wasm_layout::{
+    ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK,
+    ERR_TYPE, ERROR_SENTINEL, OK,
+};
 
 /// Status inside the runtime: the operation would draw on the reserve and changed nothing. Its export collects inside the
 /// step and runs it again, so no export returns it.
@@ -58,102 +46,22 @@ const HELD_MAX: usize = 8;
 /// Bytes assumed for an allocation of a small object.
 pub(crate) const SMALL: usize = 64;
 
-/// Impossible `Value` bit pattern (object tag `0b0001` with word index `0`, which page 0 never
-/// allocates) returned by `u64`-returning ABI functions on error.
-pub const ERROR_SENTINEL: u64 = 1;
-
 /// Coroutine states for `WasmCoroutine`.
 pub const CORO_NEW: u32 = 0;
 pub const CORO_RUNNING: u32 = 1;
 pub const CORO_SUSPENDED: u32 = 2;
 pub const CORO_DEAD: u32 = 3;
 
-#[allow(clippy::enum_variant_names)]
-mod objs {
-    use ragwort_common_types::gc::objects;
+pub(crate) use ragwort_wasm_layout::objects::*;
 
-    objects! {
-    // Numbered after the VM's objects. The runtime uses the common ones for boxes, structs and conditions. The shared
-    // intrinsics still make some bytecode objects, such as winders, so these numbers must not overlap theirs.
-    pub(crate) kind WasmObj after ragwort_bytecode_core::objects::Vm;
-
-    /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
-    /// carries encoded parameter arity, and `items` holds captured upvalues.
-    pub(crate) struct WasmClosure {
-        func_idx: u32,
-        arity: u32,
-    } items Value
-
-    /// Heap-materialized activation frame for Direct+Resume (`call/cc`, coroutines, fuel pauses).
-    pub(crate) struct WasmFrame {
-        func_idx: u32,
-        resume_pc: u32,
-        parent: Value,
-        marks: Value,
-    } items Value
-
-    /// `dynamic-wind` entry linking `before`/`after` thunks to the enclosing winder chain.
-    pub(crate) struct WasmWinder {
-        before: Value,
-        after: Value,
-        parent: Value,
-    }
-
-    /// Captured continuation (`call/cc`, `call/1cc`, `call/ec`).
-    pub(crate) struct WasmContinuation {
-        frame: Value,
-        winders: Value,
-        one_shot: bool,
-        used: bool,
-    }
-
-    /// Coroutine whose frames live on its own segment. See [`crate::coroutines`].
-    pub(crate) struct WasmCoroutine {
-        proc: Value,
-        /// The coroutine's segment, replaced when it grows.
-        segment: Value,
-        /// The coroutine that resumed it while it runs, `#f` for the main program or while it is away.
-        resumer: Value,
-        winders: Value,
-        /// Slots of the segment in use while it is away.
-        top: u32,
-        /// Byte offset of its innermost frame while it is suspended.
-        frame: u32,
-        state: u32,
-        /// The settle in which it was last entered. See [`crate::coroutines::Stacks`].
-        seen: u64,
-    }
-    }
-}
-pub(crate) use objs::*;
-
-/// The kinds of the runtime's object types, from [`Common::BASE`] up. The bytecode back end's own types in between are objects.
-pub static KINDS: [Kind; (WasmObj::END - Common::BASE) as usize] = wasm_kinds();
-
-const fn wasm_kinds<const N: usize>() -> [Kind; N] {
-    let mut table = Kind::object_table::<N>();
-    table = Kind::set_object::<WasmClosure, N>(table, Kind::Procedure);
-    table = Kind::set_object::<WasmContinuation, N>(table, Kind::Procedure);
-    table = Kind::set_object::<WasmCoroutine, N>(table, Kind::Coroutine);
-    table
-}
-
-/// Returns the layout descriptor of the runtime: [`ragwort_common_intrinsics::descriptor`] with the runtime's [`KINDS`], and the
-/// layout of flat strings, which the host reads in place.
-pub fn layout() -> Descriptor {
-    use ragwort_common_core::layout::{Key, ObjectEntry};
-    use ragwort_common_types::layout::{FLAT_CHARS_BITS, FLAT_STRING, FLAT_STRING_CHARS, FLAT_UNUSED_SHIFT};
-    let mut descriptor = ragwort_common_intrinsics::descriptor(&KINDS);
-    let flat = ObjectEntry { layout: FLAT_STRING, first: FLAT_STRING_CHARS, second: 0 };
-    descriptor.push(Key::FlatString as u32, flat.pack());
-    descriptor.push(Key::FlatStringCounts as u32, u64::from(FLAT_CHARS_BITS) | u64::from(FLAT_UNUSED_SHIFT) << 8);
-    descriptor
-}
+pub use ragwort_wasm_layout::KINDS;
 
 pub(crate) struct Runtime {
     pub(crate) arena: Arena,
     /// Where the host finds the root slots. Boxed so that its address stays the same while the runtime moves.
     pub(crate) root_window: Box<RootWindow>,
+    /// The values that the host holds inside the step.
+    pub(crate) scope: scope::Scope,
     pub(crate) stacks: coroutines::Stacks,
     /// True between `gc_begin_step` and `gc_end_step`, while the arena holds the step open. Every call in it then skips
     /// the setup of a step.
@@ -170,6 +78,16 @@ pub(crate) struct RootWindow {
     base: Cell<usize>,
     len: Cell<usize>,
 }
+
+// The offsets that the host reads the root window by. Only wasm32 has them: `usize` is wider elsewhere.
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    assert!(std::mem::offset_of!(RootWindow, base) == ragwort_wasm_layout::ROOTS_BASE as usize);
+    assert!(std::mem::offset_of!(RootWindow, len) == ragwort_wasm_layout::ROOTS_LEN as usize);
+};
+
+// The last-error word is a `Cell<u32>` that compiled code and hosts read as an `i32`.
+const _: () = assert!(size_of::<Cell<u32>>() == ragwort_wasm_layout::LAST_ERROR_BYTES as usize);
 
 impl Runtime {
     /// Holds the step open again after a collection that ran inside it.
@@ -197,7 +115,7 @@ impl Runtime {
 
     /// Collects inside the held step for an operation that [`room`] stopped, keeping the value arguments that the export
     /// recorded. The export then runs the operation again. Outside a held step nothing collects, and the operation goes
-    /// ahead.
+    /// ahead. It also keeps the values in the host's scope ([`scope`]).
     pub(crate) fn collect_for_call(&mut self) -> Result<(), i32> {
         let settled = self.settle_stacks();
         let count = HELD_COUNT.get();
@@ -207,9 +125,11 @@ impl Runtime {
                 let bits = HELD.with(|held| held[index].get());
                 kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
             }
+            self.scope.keep(mc, &mut kept).map_err(code)?;
             mc.collect_in_held_step();
             Ok(())
         });
+        self.arena.free_refunded();
         let status = self.collected(settled, OK);
         collected?;
         if status < 0 {
@@ -224,6 +144,7 @@ thread_local! {
     /// by the estimates passed to [`room`].
     static ASK: Cell<Option<usize>> = const { Cell::new(None) };
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+    /// The last-error word, which the host and compiled code read at [`last_error_addr`].
     static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
     /// The value arguments of the running export, which a collection inside it keeps. See [`hold_argument`].
     static HELD: [Cell<u64>; HELD_MAX] = const { [const { Cell::new(0) }; HELD_MAX] };
@@ -234,9 +155,11 @@ thread_local! {
     static STRESS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Starts an export call: it has recorded no value arguments yet. Every export shim calls it first.
+/// Starts an export call: it has recorded no value arguments yet. Every export shim calls it first. It clears the
+/// last-error word.
 #[inline]
 pub(crate) fn start_call() {
+    clear_error();
     HELD_COUNT.set(0);
     hosted::begin();
 }
@@ -348,7 +271,7 @@ pub(crate) fn note_collection() {
 
 /// Turns collections inside a step on (`on != 0`) or off. With them on, a call that would allocate into the reserve
 /// first runs a collection that moves nothing, keeping its own arguments. The caller promises that between calls every
-/// value it still needs is in a root, in an object, or in a segment slot below `sp`. Calls that only read never
+/// value it still needs is in a root, in an object, in a segment slot below `sp`, or in the host's scope ([`scope`]). Calls that only read never
 /// collect. `gc_init` and `gc_reset` turn them off.
 pub fn collect_inside_steps(on: u32) -> i32 {
     // Nothing is known of what the last collection freed, so the first allocation into the reserve asks.
@@ -395,12 +318,18 @@ pub(crate) fn with_arena_mut<R>(on_uninit: R, f: impl FnOnce(&mut Runtime) -> R)
 /// Runs `f` in a mutation and reports its result. If [`room`] stops it, collects and runs it again.
 pub(crate) fn with_mutation_u64(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<Value<'gc>, i32>) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
-        let mut res = rt.arena.mutate(|mc| f(mc).map(Value::to_bits));
+        let mut res = rt.arena.mutate(|mc| paid(mc, f(mc).map(Value::to_bits)));
         if res == Err(ERR_NEEDS_COLLECTION) {
-            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| f(mc).map(Value::to_bits)));
+            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| paid(mc, f(mc).map(Value::to_bits))));
         }
         report_u64(res)
     })
+}
+
+/// Returns `res` once the host texts that the operation read are paid for. See [`hosted::settle_work`].
+pub(crate) fn paid<T>(mc: &Mutation<'_>, res: Result<T, i32>) -> Result<T, i32> {
+    hosted::settle_work(mc)?;
+    res
 }
 
 /// Records the error of `res`, if any, and returns its value or [`ERROR_SENTINEL`].
@@ -422,16 +351,16 @@ fn report_u64(res: Result<u64, i32>) -> u64 {
 /// Like [`with_mutation_u64`] for an operation that returns a status.
 pub(crate) fn with_mutation_i32(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<i32, i32>) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let mut res = rt.arena.mutate(&f);
+        let mut res = rt.arena.mutate(|mc| paid(mc, f(mc)));
         if res == Err(ERR_NEEDS_COLLECTION) {
-            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(&f));
+            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| paid(mc, f(mc))));
         }
         report_i32(res)
     })
 }
 
 /// Records the error of `res`, if any, and returns its value or the negated error.
-fn report_i32(res: Result<i32, i32>) -> i32 {
+pub(crate) fn report_i32(res: Result<i32, i32>) -> i32 {
     let res = hosted::failure().map_or(res, Err);
     match res {
         Ok(val) => {
@@ -462,8 +391,14 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 set_error(ERR_OUT_OF_MEMORY);
                 return -ERR_OUT_OF_MEMORY;
             };
+            // The cells of compiled code stay through `gc_init`, so each arena counts them.
+            if arena.charge_kept(hints::cell_bytes()).is_err() {
+                set_error(ERR_OUT_OF_MEMORY);
+                return -ERR_OUT_OF_MEMORY;
+            }
             let root_window = Box::new(RootWindow { base: Cell::new(0), len: Cell::new(0) });
-            let runtime = Runtime { arena, root_window, stacks, in_step: false, scratch: Vec::new() };
+            hints::new_arena();
+            let runtime = Runtime { arena, root_window, scope: scope::Scope::new(), stacks, in_step: false, scratch: Vec::new() };
             runtime.show_roots();
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(runtime);
@@ -496,13 +431,6 @@ pub fn marking_addr() -> u32 {
     with_arena_mut(0, |rt| rt.arena.marking_addr() as u32)
 }
 
-/// The bytes of this build's layout descriptor, made on first use. They stay at one address for the instance's life.
-static DESCRIPTOR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-
-fn descriptor() -> &'static [u8] {
-    DESCRIPTOR.get_or_init(|| layout().to_bytes())
-}
-
 static INDEX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 fn index() -> &'static [u8] {
@@ -520,24 +448,14 @@ pub fn intrinsic_index_len() -> u32 {
     index().len() as u32
 }
 
-/// Returns the byte address of the layout descriptor ([`ragwort_common_core::layout::Descriptor`]). Works before `gc_init`.
-pub fn layout_descriptor() -> u32 {
-    descriptor().as_ptr() as usize as u32
-}
-
-/// Returns the length in bytes of the layout descriptor.
-pub fn layout_descriptor_len() -> u32 {
-    descriptor().len() as u32
-}
-
-/// Returns the stamp of the layout descriptor. A compiled module compares it with the stamp of the descriptor it was
-/// built from before it reads any object.
+/// Returns the stamp of this build's layout ([`ragwort_wasm_layout::stamp`]). A compiled module compares it with the stamp
+/// it was built with before it reads any object, and the host does before it uses the runtime.
 pub fn layout_stamp() -> u64 {
-    ragwort_common_core::layout::Descriptor::hash(descriptor())
+    ragwort_wasm_layout::stamp()
 }
 
 /// Returns the number of the kind of `bits` ([`ragwort_common_core::kind::Kind::of_in`]). Reads only the bits, so it works
-/// before `gc_init` and leaves `gc_last_error` alone. Compiled code calls it when the descriptor lacks the kind map.
+/// before `gc_init` and sets no error.
 /// Object kinds come from [`KINDS`].
 pub fn kind_of(bits: u64) -> i32 {
     i32::from(Kind::of_in(Value::from_bits(bits), &KINDS).number())
@@ -549,12 +467,19 @@ pub fn reset() {
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    hints::new_arena();
     clear_error();
 }
 
 /// Returns the last error code (`0` means no error).
 pub fn last_error() -> u32 {
     LAST_ERROR.get()
+}
+
+/// Returns the byte address of the last-error word: the `i32` status of the last export, `0` after a success. Every
+/// export clears it when it starts. It is a static, so its address never changes and works before `gc_init`.
+pub fn last_error_addr() -> u32 {
+    LAST_ERROR.with(|cell| cell.as_ptr() as usize as u32)
 }
 
 /// Returns the number of bytes currently used in the arena (`0` if uninitialized).
@@ -586,6 +511,7 @@ pub fn begin_step() -> i32 {
             Ok(()) => {
                 rt.arena.open_step();
                 rt.in_step = true;
+                rt.scope.clear();
                 set_last_error(OK);
                 OK
             }
@@ -604,6 +530,7 @@ pub fn end_step() -> i32 {
         let synced = rt.settle_stacks();
         rt.arena.close_step();
         rt.in_step = false;
+        rt.scope.clear();
         let status = match rt.arena.end_step() {
             Ok(()) => {
                 set_last_error(OK);
@@ -682,6 +609,7 @@ pub fn trim() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         rt.arena.close_step();
         rt.arena.trim();
+        hints::saw_changes(rt.arena.hint_changes());
         rt.reopen_step();
         set_last_error(OK);
         OK
@@ -761,7 +689,8 @@ pub fn string_to_scratch(s: u64) -> i32 {
             mc.spend_work(len as u64).map_err(code)?;
             let mut bytes = String::with_capacity(len);
             bytes.extend(string::chars(&strings, text));
-            Ok::<String, i32>(bytes)
+            // A host's text that failed to read is not copied out.
+            paid(mc, hosted::failure().map_or(Ok(bytes), Err))
         });
         let text = match copied {
             Ok(text) => text,
@@ -792,7 +721,8 @@ pub fn symbol_to_scratch(sym: u64) -> i32 {
             let symbol = Symbol::of(Value::from_bits(sym)).ok_or(ERR_TYPE)?;
             let name = symbol.name(mc);
             mc.spend_work(string::byte_len(&strings, name) as u64).map_err(code)?;
-            Ok::<String, i32>(string::to_string(&strings, name))
+            let text = string::to_string(&strings, name);
+            paid(mc, hosted::failure().map_or(Ok(text), Err))
         });
         let text = match copied {
             Ok(text) => text,

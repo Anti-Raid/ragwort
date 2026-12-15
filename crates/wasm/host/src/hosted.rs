@@ -5,10 +5,11 @@
 //! The objects live in [`HostObjects`], apart from [`HostState`](crate::HostState), so the runtime can ask about them while a
 //! host call holds the state.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ragwort_common_core::host::{HostOut, HostTable, HostVector, Key};
+use ragwort_common_core::host::{HostOut, HostTable, HostText, HostVector, Key};
 
 // The operations of `ragwort.host_object`.
 const TABLE_LEN: i32 = 0;
@@ -22,6 +23,7 @@ const TABLE_CLEAR: i32 = 7;
 const VECTOR_GET: i32 = 8;
 const VECTOR_SET: i32 = 9;
 const TAKE_TEXT: i32 = 10;
+const STRING_TEXT: i32 = 11;
 
 // The tags of an item of the exchange record.
 const TAG_VOID: u64 = 0;
@@ -48,19 +50,33 @@ const REFUSED: i64 = 1;
 const NO_POSITIONS: i64 = 2;
 
 // The runtime's status codes that an access fails with. See `ABI.md`, section 2.
-const ERR_TYPE: i32 = 3;
-const ERR_OUT_OF_BOUNDS: i32 = 4;
-const ERR_IMMUTABLE: i32 = 5;
-const ERR_INVALID_ARG: i32 = 6;
+use ragwort_wasm_layout::{ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE};
 
 /// The bit that marks a handle of [`HostObjects`], so a dead handle finds its owner. Handles of plain external references
 /// count up from 1 and never reach it.
 pub(crate) const OBJECT_BIT: u64 = 1 << 63;
 
-/// A table or vector that the host keeps, with what was read of it when it was made.
+/// A table, vector or text that the host keeps, with what was read of it when it was made.
 enum Object {
     Table { table: Box<dyn HostTable>, writable: bool },
     Vector { vector: Box<dyn HostVector>, writable: bool, len: usize },
+    Text { text: Box<dyn AnyText> },
+}
+
+/// A [`HostText`] whose type is erased, which [`HostObjects::text`] gives back as its own type.
+trait AnyText {
+    fn text(&self) -> &str;
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T: HostText> AnyText for T {
+    fn text(&self) -> &str {
+        HostText::text(self)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 /// The tables and vectors that the host keeps for an instance of the runtime, by handle.
@@ -98,6 +114,23 @@ impl HostObjects {
         (self.keep(Object::Vector { vector, writable, len }), writable, len, limit)
     }
 
+    /// Keeps `text` and returns its handle.
+    pub(crate) fn keep_text<T: HostText>(&mut self, text: T) -> u64 {
+        self.keep(Object::Text { text: Box::new(text) })
+    }
+
+    /// Returns the text of `handle` if it is a `T`.
+    pub(crate) fn text<T: HostText>(&self, handle: u64) -> Option<&T> {
+        let Ok(Object::Text { text }) = object(&self.slots, handle) else { return None };
+        text.as_any().downcast_ref::<T>()
+    }
+
+    /// Returns the text of `handle`, of any type.
+    pub(crate) fn any_text(&self, handle: u64) -> Option<&str> {
+        let Ok(Object::Text { text }) = object(&self.slots, handle) else { return None };
+        Some(text.text())
+    }
+
     fn keep(&mut self, object: Object) -> u64 {
         self.live += 1;
         let index = match self.free.pop() {
@@ -113,7 +146,7 @@ impl HostObjects {
         OBJECT_BIT | (index as u64 + 1)
     }
 
-    /// Drops the object of `handle`, whose table or vector the runtime collected.
+    /// Drops the object of `handle`, whose table, vector or string the runtime collected.
     pub(crate) fn drop_handle(&mut self, handle: u64) {
         let Some(index) = (handle & !OBJECT_BIT).checked_sub(1).and_then(|index| usize::try_from(index).ok()) else { return };
         if let Some(slot) = self.slots.get_mut(index)
@@ -124,7 +157,7 @@ impl HostObjects {
         }
     }
 
-    /// Returns the number of tables and vectors that the host still keeps.
+    /// Returns the number of tables, vectors and texts that the host still keeps.
     pub fn live(&self) -> usize {
         self.live
     }
@@ -311,6 +344,18 @@ impl Asked<'_> {
                     return Ok(REFUSED);
                 }
                 return Ok(0);
+            }
+            STRING_TEXT => {
+                let Object::Text { text } = object(slots, handle)? else { return Err(ERR_TYPE) };
+                let bytes = text.text().as_bytes();
+                // The runtime made the buffer as long as the text was when the string was made. A text that grew does not fit.
+                let capacity = usize::try_from(self.word(BUFFER + 1)?).map_err(|_| ERR_INVALID_ARG)?;
+                if bytes.len() > capacity {
+                    return Err(ERR_INVALID_ARG);
+                }
+                let address = self.word(BUFFER)? as u32;
+                self.bytes_mut(address, bytes.len())?.copy_from_slice(bytes);
+                return Ok(bytes.len() as i64);
             }
             TAKE_TEXT => {
                 let capacity = usize::try_from(self.word(BUFFER + 1)?).map_err(|_| ERR_INVALID_ARG)?;

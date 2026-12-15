@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ragwort_common_core::Fault;
-use ragwort_common_core::host::{AsStr, AsTable, AsVector, HostCx, HostOut, HostTable, HostVector, Key, Kept, Refused};
+use ragwort_common_core::host::{AsStr, AsTable, AsVector, HostCx, HostOut, HostTable, HostText, HostVector, Key, Kept, Refused};
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_host::{HostDispatch, WasmCx, WasmHandle, WasmRuntime};
 
@@ -29,6 +29,19 @@ fn export(runtime: &mut WasmRuntime<Wasmtime>, export: Export, args: &[u64]) -> 
     let mut results = [0];
     runtime.instance().call(export, args, &mut results).expect("the export returns");
     results[0]
+}
+
+/// Returns the address of the runtime's last-error word. Read it before the call whose status matters: this export is a
+/// call too, and clears the word.
+fn error_word(runtime: &mut WasmRuntime<Wasmtime>) -> u32 {
+    export(runtime, Export::LastErrorAddr, &[]) as u32
+}
+
+/// Reads the last-error word at `address`: the status of the last export call.
+fn last_error(runtime: &mut WasmRuntime<Wasmtime>, address: u32) -> u64 {
+    let mut word = [0; 4];
+    runtime.instance().read(address, &mut word).expect("the word is in memory");
+    i64::from(i32::from_le_bytes(word)) as u64
 }
 
 /// Runs `body` with a context in a step of `runtime`. What it returns outlives the step, so it holds no values: bits, or
@@ -210,8 +223,9 @@ fn the_runtime_caches_what_it_reads_of_a_host_table() {
     // `has` asks whether the key is there, and reads no value.
     assert_eq!(export(&mut runtime, Export::TableHas, &[table, posts]), 1);
     // A miss is not cached: the host is asked each time.
+    let word = error_word(&mut runtime);
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, missing]), 1);
-    assert_eq!(export(&mut runtime, Export::LastError, &[]), ERR_NOT_FOUND);
+    assert_eq!(last_error(&mut runtime, word), ERR_NOT_FOUND);
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, missing]), 1);
     assert_eq!(*counts.asked.borrow(), ["age", "missing", "missing"]);
 
@@ -263,8 +277,9 @@ fn writes_to_a_host_table_reach_the_host() {
     assert_eq!(counts.listings.get(), 1);
     assert_eq!(export(&mut runtime, Export::TableDelete, &[table, age]), 1);
     assert_eq!(counts.writes.get(), 3);
+    let word = error_word(&mut runtime);
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, age]), 1);
-    assert_eq!(export(&mut runtime, Export::LastError, &[]), ERR_NOT_FOUND);
+    assert_eq!(last_error(&mut runtime, word), ERR_NOT_FOUND);
     export(&mut runtime, Export::TableKeys, &[table]);
     assert_eq!(counts.listings.get(), 2);
 }
@@ -286,8 +301,9 @@ fn the_runtime_caches_what_it_reads_of_a_host_vector() {
     assert_eq!(export(&mut runtime, Export::VectorSet, &[vector, 0, fixnum(9)]), 0);
     assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, 0]), fixnum(9));
     assert_eq!((counts.reads.get(), counts.writes.get()), (1, 1));
+    let word = error_word(&mut runtime);
     assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, 2]), 1);
-    assert_eq!(export(&mut runtime, Export::LastError, &[]), 4);
+    assert_eq!(last_error(&mut runtime, word), 4);
 }
 
 /// A host call reads the host's objects through the runtime too, so it shares the cache that programs fill.
@@ -525,4 +541,155 @@ fn the_cache_of_a_host_object_fits_a_small_arena() {
         runtime.collect().expect("a collection");
     }
     assert_eq!(counts.reads.get(), 2 * 199_999);
+}
+
+/// The status of a host text that is not what the host said it was.
+const ERR_INVALID_ARG: u64 = 6;
+
+/// The status of an export whose work allowance ran out.
+const ERR_OUT_OF_WORK: u64 = 8;
+
+/// The host's text of a host string, which counts its reads.
+#[derive(Clone)]
+struct Counted {
+    text: Rc<str>,
+    reads: Rc<Cell<usize>>,
+}
+
+impl HostText for Counted {
+    fn text(&self) -> &str {
+        self.reads.set(self.reads.get() + 1);
+        &self.text
+    }
+}
+
+/// Makes a string of `text` in a step of `runtime` and returns its bits, with the count of the text's reads.
+fn host_string(runtime: &mut WasmRuntime<Wasmtime>, text: &str) -> (u64, Rc<Cell<usize>>) {
+    let reads = Rc::new(Cell::new(0));
+    let counted = Counted { text: text.into(), reads: Rc::clone(&reads) };
+    let string = in_step(runtime, |cx| {
+        let made = cx.external_string(counted)?;
+        Ok(cx.str_value(made).bits())
+    });
+    (string, reads)
+}
+
+/// The runtime reads a host string's text only for an operation on its characters, and then once: the lengths, storing it and
+/// reading it back read none of it, and hashing it as a key reads it.
+#[test]
+fn the_runtime_reads_a_host_string_once_when_it_needs_the_characters() {
+    let mut runtime = runtime();
+    let (string, reads) = host_string(&mut runtime, &"x".repeat(100));
+    // Making the string counts its characters on the host.
+    assert_eq!(reads.get(), 1);
+    assert_eq!(export(&mut runtime, Export::StringLen, &[string]), 100);
+    assert_eq!(export(&mut runtime, Export::StringByteLen, &[string]), 100);
+    let table = export(&mut runtime, Export::MakeTable, &[]);
+    assert_eq!(export(&mut runtime, Export::TableSet, &[table, fixnum(1), string]), 0);
+    assert_eq!(export(&mut runtime, Export::TableGet, &[table, fixnum(1)]), string);
+    assert_eq!(reads.get(), 1);
+
+    assert_eq!(export(&mut runtime, Export::TableSet, &[table, string, fixnum(2)]), 0);
+    assert_eq!(reads.get(), 2);
+    assert_eq!(export(&mut runtime, Export::TableGet, &[table, string]), fixnum(2));
+    assert_eq!(export(&mut runtime, Export::StringToScratch, &[string]), 100);
+    assert_eq!(reads.get(), 2);
+}
+
+/// A host call gets the host's own text back with no read into the runtime. A short text is copied at once, so it has no host
+/// text.
+#[test]
+fn a_host_call_gets_its_text_back_without_a_read() {
+    let mut runtime = runtime();
+    let (string, reads) = host_string(&mut runtime, &"y".repeat(80));
+    let (range, text) = in_step(&mut runtime, |cx| {
+        let string = cx.as_str(cx.value_from_bits(string)).ok_or(Fault::WrongType)?;
+        let (_, range) = cx.host_text::<Counted>(string).ok_or(Fault::WrongType)?;
+        Ok((range, cx.str_text(string)?))
+    });
+    assert_eq!((range, text.len()), (0..80, 80));
+    // `host_text` read nothing, and `str_text` read the text on the host.
+    assert_eq!(reads.get(), 2);
+    // The runtime had not read it: the first operation on its characters does.
+    let table = export(&mut runtime, Export::MakeTable, &[]);
+    assert_eq!(export(&mut runtime, Export::TableSet, &[table, string, fixnum(1)]), 0);
+    assert_eq!(reads.get(), 3);
+
+    let (short, _) = host_string(&mut runtime, "short");
+    let back = in_step(&mut runtime, |cx| {
+        let short = cx.as_str(cx.value_from_bits(short)).ok_or(Fault::WrongType)?;
+        Ok(cx.host_text::<Counted>(short).is_some())
+    });
+    assert!(!back);
+}
+
+/// A collected host string gives its handle back, and the host drops the text.
+#[test]
+fn a_collected_host_string_gives_its_handle_back() {
+    let mut runtime = runtime();
+    let (_, reads) = host_string(&mut runtime, &"z".repeat(100));
+    assert_eq!(runtime.state().borrow().externals(), 1);
+    runtime.collect().expect("a collection");
+    assert_eq!(runtime.state().borrow().externals(), 0);
+    assert_eq!(Rc::strong_count(&reads), 1);
+}
+
+/// The arena counts a host string's bytes when it is made, and reading the text costs work by its length.
+#[test]
+fn a_host_string_counts_its_bytes_and_its_read_costs_work() {
+    let engine = Wasmtime::new().expect("the engine starts");
+    let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
+    let mut small = WasmRuntime::new(&engine, &bytes, 1 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let refused = in_step(&mut small, |cx| Ok(cx.external_string("w".repeat(2 << 20)).err()));
+    assert_eq!(refused, Some(Fault::OutOfMemory));
+    small.collect().expect("a collection");
+    assert_eq!(small.state().borrow().externals(), 0);
+
+    let mut runtime = runtime();
+    let (string, _) = host_string(&mut runtime, &"v".repeat(100_000));
+    let table = export(&mut runtime, Export::MakeTable, &[]);
+    assert_eq!(export(&mut runtime, Export::SetWork, &[1_000]), 0);
+    let word = error_word(&mut runtime);
+    assert_ne!(export(&mut runtime, Export::TableSet, &[table, string, fixnum(1)]), 0);
+    assert_eq!(last_error(&mut runtime, word), ERR_OUT_OF_WORK);
+}
+
+/// Host text that changes after the string is made.
+struct Changing {
+    first: String,
+    later: String,
+    calls: Cell<usize>,
+}
+
+impl HostText for Changing {
+    fn text(&self) -> &str {
+        self.calls.set(self.calls.get() + 1);
+        if self.calls.get() == 1 {
+            return &self.first;
+        }
+        &self.later
+    }
+}
+
+/// A host text whose length or character count differs from what the host gave fails the operation that reads it, and every
+/// later one that reads it, and the string keeps the lengths it had.
+#[test]
+fn a_host_text_that_changed_fails_the_read() {
+    let changes = [("a".repeat(100), "a".repeat(80)), ("a".repeat(100), "a".repeat(120)), ("a".repeat(100), "\u{e9}".repeat(50))];
+    for (first, later) in changes {
+        let mut runtime = runtime();
+        let text = Changing { first, later, calls: Cell::new(0) };
+        let string = in_step(&mut runtime, |cx| {
+            let made = cx.external_string(text)?;
+            Ok(cx.str_value(made).bits())
+        });
+        let table = export(&mut runtime, Export::MakeTable, &[]);
+        let word = error_word(&mut runtime);
+        assert_ne!(export(&mut runtime, Export::TableSet, &[table, string, fixnum(1)]), 0);
+        assert_eq!(last_error(&mut runtime, word), ERR_INVALID_ARG);
+        // The read is not tried again.
+        assert_eq!(export(&mut runtime, Export::StringToScratch, &[string]) as i32, -(ERR_INVALID_ARG as i32));
+        assert_eq!(export(&mut runtime, Export::StringLen, &[string]), 100);
+        assert_eq!(export(&mut runtime, Export::StringByteLen, &[string]), 100);
+    }
 }

@@ -104,6 +104,26 @@ pub const FLAT_STRING_CHARS: usize = crate::string::Flat::CHARS.index();
 pub const FLAT_CHARS_BITS: u32 = crate::string::COUNT.count_ones();
 /// Bit shift of the 3-bit count of unused bytes in the last item.
 pub const FLAT_UNUSED_SHIFT: u32 = crate::string::UNUSED_SHIFT;
+/// Bit shift of an inline string's byte count, a 4-bit field above its tag.
+pub const INLINE_LEN_SHIFT: u32 = crate::string::INLINE_LEN_SHIFT;
+/// Bit shift of an inline string's bytes, little-endian above its byte count.
+pub const INLINE_BYTES_SHIFT: u32 = crate::string::INLINE_BYTES_SHIFT;
+/// A view of text outside the arena: of the host's text, or of a long string's bytes.
+pub const EXTERN_STRING: ObjectLayout = ObjectLayout::of::<crate::string::Extern>();
+/// The field of a view that packs its character count plus one at the bottom, or 0 if they are not counted yet.
+pub const EXTERN_STRING_HASH: usize = crate::string::Extern::HASH.index();
+/// Bits of the character count plus one, at the bottom of the hash field.
+pub const EXTERN_COUNTED_BITS: u32 = crate::string::COUNTED.count_ones();
+/// The field of a view that packs its byte range in the text: `start << 32 | len`.
+pub const EXTERN_STRING_RANGE: usize = crate::string::Extern::RANGE.index();
+/// The field of a view that holds the number that the host gave its text, or 0 for text that the host did not give.
+pub const EXTERN_STRING_HOST: usize = crate::string::Extern::HOST.index();
+/// A concatenation of two strings. One whose right part is `#f` forwards to its left part.
+pub const ROPE: ObjectLayout = ObjectLayout::of::<crate::string::Rope>();
+pub const ROPE_LEFT: usize = crate::string::Rope::LEFT.index();
+pub const ROPE_RIGHT: usize = crate::string::Rope::RIGHT.index();
+/// A boxed flonum: the `f64`'s bits in field 0.
+pub const BOXED_FLONUM: ObjectLayout = ObjectLayout::of::<crate::gc::Boxed>();
 
 pub const PAIR: ObjectLayout = ObjectLayout::of::<objects::Pair>();
 pub const PAIR_HEAD: usize = objects::Pair::HEAD.index();
@@ -112,3 +132,27 @@ pub const PAIR_TAIL: usize = objects::Pair::TAIL.index();
 pub const VECTOR: ObjectLayout = ObjectLayout::of::<objects::Vector>();
 /// An immutable vector, laid out as [`VECTOR`].
 pub const IMMUTABLE_VECTOR: ObjectLayout = ObjectLayout::of::<objects::ImmutableVector>();
+
+/// A table that may grow. With a shape, its entries array holds one value per key of the shape; without one, it holds
+/// `(key, value)` pairs in insertion order.
+pub const TABLE: ObjectLayout = ObjectLayout::of::<objects::Table>();
+/// The field of a table that holds the word index of its shape, or 0 if it has none.
+pub const TABLE_SHAPE: usize = objects::Table::SHAPE.index();
+/// The field of a table that holds the word index of its entries array, or 0 before the first entry.
+pub const TABLE_PAIRS: usize = objects::Table::PAIRS.index();
+/// A compact table of one shape: one value per key of the shape, as items.
+pub const TABLE_RECORD: ObjectLayout = ObjectLayout::of::<objects::TableRecord>();
+/// The field of a compact table that holds the word index of its shape, or 0 once it grew past it.
+pub const TABLE_RECORD_SHAPE: usize = objects::TableRecord::SHAPE.index();
+/// The shape of a table, which is a value of its own.
+pub const SHAPE: ObjectLayout = ObjectLayout::of::<objects::TableShape>();
+/// The entries array of a table: values, or `(key, value)` pairs, as items.
+pub const TABLE_ENTRIES: ObjectLayout = ObjectLayout::of::<objects::TableEntries>();
+/// A table that the host keeps. The values it read are cached in a compact table or in a table without a shape.
+pub const EXTERN_TABLE: ObjectLayout = ObjectLayout::of::<objects::ExternTable>();
+/// The field of a host table that holds the word index of its cache without a shape, or 0.
+pub const EXTERN_TABLE_MEMO: usize = objects::ExternTable::MEMO.index();
+/// The field of a host table that holds the word index of its compact cache, or 0. A table with one uses no other.
+pub const EXTERN_TABLE_FIELDS: usize = objects::ExternTable::FIELDS.index();
+/// The word of an absent value in a table's values, and of a removed key.
+pub const BROKEN: u64 = Value::BROKEN.to_bits();

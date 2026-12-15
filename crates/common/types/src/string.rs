@@ -100,7 +100,9 @@ crate::gc::objects! {
     pub struct Rope { left: Value, right: Value, info: u64, chars: u64, reads: u64 }
     /// Flat UTF-8 view into an out-of-arena `owner` [`Store`]. `hash` packs char count, interned flag, and hash;
     /// `range` packs `(start << 32) | len`. See [module docs](self).
-    pub struct Extern { owner: Frozen<Store>, hash: u64, range: u64 }
+    /// `host` is the number that the host gave the store's text, or 0. A host that reads memory finds its own text by it,
+    /// since the store itself is out of its reach.
+    pub struct Extern { owner: Frozen<Store>, hash: u64, range: u64, host: u64 }
 }
 
 /// Maximum byte length of a flat string (bounded by [`Extern`]'s 31-bit start/len/char fields).
@@ -109,7 +111,7 @@ pub const FLAT_MAX: usize = STORE_MAX;
 /// Mask for the character count in `Flat`'s `chars` word.
 pub(crate) const COUNT: u64 = (1 << 28) - 1;
 /// Mask for `chars + 1` in `Extern`'s `hash` word (`0` means uncounted).
-const COUNTED: u64 = (1 << 31) - 1;
+pub(crate) const COUNTED: u64 = (1 << 31) - 1;
 /// Low 32-bit mask (everything except the cached hash).
 const LOW: u64 = (1 << 32) - 1;
 /// Bit shift for the 3-bit trailing unused-byte count in `Flat`'s `chars` word.
@@ -132,7 +134,7 @@ const BUILD_SHORT: usize = 8;
 const MIN_SLOTS: usize = 8;
 
 /// External strings shorter than this byte threshold are copied into the arena instead of wrapped in a [`Store`].
-const COPY_EXTERNAL: usize = 64;
+pub const COPY_EXTERNAL: usize = 64;
 
 /// Maximum UTF-8 byte length stored inline in the immediate value word (no allocation, inherently interned).
 pub const INLINE_BYTES: usize = 7;
@@ -142,15 +144,20 @@ fn is_inline(value: Value<'_>) -> bool {
     value.to_bits() & TAG == INLINE_STRING
 }
 
+/// Bit shift of an inline string's byte count, 4 bits above its tag.
+pub(crate) const INLINE_LEN_SHIFT: u32 = 4;
+/// Bit shift of an inline string's bytes, little-endian above its byte count.
+pub(crate) const INLINE_BYTES_SHIFT: u32 = 8;
+
 #[inline]
 fn inline_value<'gc>(units: Inline) -> Value<'gc> {
-    Value::from_bits(units.word() << 8 | (units.len() as u64) << 4 | INLINE_STRING)
+    Value::from_bits(units.word() << INLINE_BYTES_SHIFT | (units.len() as u64) << INLINE_LEN_SHIFT | INLINE_STRING)
 }
 
 #[inline]
 fn inline_units(value: Value<'_>) -> Inline {
     let word = value.to_bits();
-    Inline::new(word >> 8, (word >> 4 & 0xF) as usize)
+    Inline::new(word >> INLINE_BYTES_SHIFT, (word >> INLINE_LEN_SHIFT & 0xF) as usize)
 }
 
 /// A flat string, a [`Rope`] or an [`Extern`].
@@ -206,13 +213,68 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
             return Err(StrError::TooLong.into());
         }
         let store = self.mc.frozen_owning(Store::Text(Box::new(text)), bytes)?;
-        self.view_of(store, 0, bytes, None)
+        self.view_of(store, 0, bytes, None, 0)
     }
 
-    /// Creates an [`Extern`] view of `store[start..start + len]`, optionally recording a known `chars` count.
-    fn view_of(&self, store: FrozenRef<'gc, Store>, start: usize, len: usize, chars: Option<usize>) -> Result<Str<'gc>, Error> {
+    /// Wraps `text`, whose length and character count the host gives, without reading it, so text that is read on first use
+    /// stays unread until an operation needs it. Unlike [`Strings::external`], short text is wrapped too. `host` is the number
+    /// that the host gave the text, which [`Strings::host_of`] returns; 0 gives it none.
+    pub fn external_counted(&self, text: impl External, chars: usize, host: u64) -> Result<Str<'gc>, Error> {
+        let bytes = text.len();
+        if bytes > FLAT_MAX {
+            return Err(StrError::TooLong.into());
+        }
+        // UTF-8 takes one to four bytes for each character.
+        if chars > bytes || bytes > chars.saturating_mul(4) {
+            return Err(StrError::NotUtf8.into());
+        }
+        let store = self.mc.frozen_owning(Store::Text(Box::new(text)), bytes)?;
+        self.view_of(store, 0, bytes, Some(chars), host)
+    }
+
+    /// Returns the number that the host gave the text that `string` is a view of, with the start and length of the view in
+    /// bytes, as a host that reads memory finds them. Returns `None` for a string without one.
+    pub fn host_of(&self, string: Str<'gc>) -> Option<(u64, usize, usize)> {
+        let mc = self.mc;
+        match Text::of(string.0) {
+            Some(Text::Extern(external)) if external.host(mc) != 0 => {
+                let (start, len) = range_of(external.range(mc));
+                Some((external.host(mc), start, len))
+            }
+            Some(Text::Rope(rope)) if rope.right(mc) == Value::FALSE => self.host_of(Str(rope.left(mc))),
+            _ => None,
+        }
+    }
+
+    /// Returns the host's text that `string` is a view of, with the start and length of the view in bytes. Returns `None` for a
+    /// string that the arena keeps.
+    pub fn external_of(&self, string: Str<'gc>) -> Option<(&'gc dyn External, usize, usize)> {
+        let mc = self.mc;
+        match Text::of(string.0) {
+            Some(Text::Extern(external)) => {
+                let (start, len) = range_of(external.range(mc));
+                Some((external.owner(mc)?.external()?, start, len))
+            }
+            Some(Text::Rope(rope)) if rope.right(mc) == Value::FALSE => self.external_of(Str(rope.left(mc))),
+            _ => None,
+        }
+    }
+
+    /// Returns the [`Info`] of an [`Extern`] view whose characters are counted, without reading its text.
+    fn counted_info(&self, external: Gc<'gc, Extern>) -> Option<Info> {
+        let word = external.hash(self.mc);
+        if word & COUNTED == 0 {
+            return None;
+        }
+        let (_, bytes) = range_of(external.range(self.mc));
+        Some(Info { bytes, chars: (word & COUNTED) as usize - 1, depth: 0 })
+    }
+
+    /// Creates an [`Extern`] view of `store[start..start + len]`, optionally recording a known `chars` count. `host` is the
+    /// number that the host gave the store's text, or 0.
+    fn view_of(&self, store: FrozenRef<'gc, Store>, start: usize, len: usize, chars: Option<usize>, host: u64) -> Result<Str<'gc>, Error> {
         let counted = chars.map_or(0, |chars| chars as u64 + 1);
-        Ok(Str(Value::object(self.mc, Extern::new(self.mc, store, counted, range_word(start, len))?)))
+        Ok(Str(Value::object(self.mc, Extern::new(self.mc, store, counted, range_word(start, len), host)?)))
     }
 
     /// Converts `bytevector[start..end]` to a string, failing with [`StrError::NotUtf8`] if invalid UTF-8.
@@ -224,7 +286,7 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
         {
             let part = bytevector.bytes(self.mc, start, end);
             let text = std::str::from_utf8(&part).map_err(|_| StrError::NotUtf8)?;
-            return self.view_of(store, from + start, end - start, Some(text.chars().count()));
+            return self.view_of(store, from + start, end - start, Some(text.chars().count()), 0);
         }
         from_utf8(self, &bytevector.bytes(self.mc, start, end))
     }
@@ -373,6 +435,7 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
                 {
                     external.set_owner(mc, store);
                     external.set_range(mc, held.range(mc));
+                    external.set_host(mc, held.host(mc));
                 }
                 return Ok(candidate);
             }
@@ -392,18 +455,21 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
 
     /// Returns a zero-copy view of `string[start..end]` if `string` is backed by a [`Store`] and the slice is large enough to share.
     fn shared(&self, string: Str<'gc>, start: usize, end: usize, chars: Option<usize>) -> Result<Option<Str<'gc>>, Error> {
-        let Some((store, from, whole)) = self.store_of(string) else { return Ok(None) };
+        let Some((store, from, whole, host)) = self.store_of(string) else { return Ok(None) };
         if !shares(end - start, whole) {
             return Ok(None);
         }
-        self.view_of(store, from + start, end - start, chars).map(Some)
+        self.view_of(store, from + start, end - start, chars, host).map(Some)
     }
 
-    /// Returns `(store, start_offset, store_byte_len)` if `string` is backed by a [`Store`].
-    fn store_of(&self, string: Str<'gc>) -> Option<(FrozenRef<'gc, Store>, usize, usize)> {
+    /// Returns `(store, start_offset, store_byte_len, host)` if `string` is backed by a [`Store`]. `host` is the number that
+    /// the host gave the store's text, or 0.
+    fn store_of(&self, string: Str<'gc>) -> Option<(FrozenRef<'gc, Store>, usize, usize, u64)> {
         let mc = self.mc;
         match Text::of(string.0) {
-            Some(Text::Extern(external)) => Some((external.frozen_ref(mc, Extern::OWNER)?, range_of(external.range(mc)).0, external.owner(mc)?.bytes().len())),
+            Some(Text::Extern(external)) => {
+                Some((external.frozen_ref(mc, Extern::OWNER)?, range_of(external.range(mc)).0, external.owner(mc)?.len(), external.host(mc)))
+            }
             // Follow forwarded ropes to their backing string.
             Some(Text::Rope(rope)) if rope.right(mc) == Value::FALSE => self.store_of(Str(rope.left(mc))),
             _ => None,
@@ -413,7 +479,7 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
     /// Returns the UTF-8 bytes of `string[start..end]` as a read-only bytevector, sharing the backing store when possible.
     pub fn utf8_of(&self, string: Str<'gc>, start: usize, end: usize) -> Result<AnyBytevector<'gc>, Error> {
         let mc = self.mc;
-        if let Some((store, from, whole)) = self.store_of(string)
+        if let Some((store, from, whole, _)) = self.store_of(string)
             && shares(end - start, whole)
         {
             return Ok(Bytevectors::new(mc).view(store, from + start, end - start)?);
@@ -648,16 +714,27 @@ impl<'gc, M: Meter> Host for Strings<'_, 'gc, M> {
 
     #[inline(always)]
     fn info(&self, string: Str<'gc>) -> Info {
-        // Read non-forwarded rope metadata directly without constructing a full view.
-        if let Some(Text::Rope(rope)) = Text::of(string.0)
-            && rope.right(self.mc) != Value::FALSE
-        {
-            return rope_info(self.mc, rope);
+        match Text::of(string.0) {
+            // Read non-forwarded rope metadata directly without constructing a full view.
+            Some(Text::Rope(rope)) if rope.right(self.mc) != Value::FALSE => return rope_info(self.mc, rope),
+            // A counted external view answers without its text, which may not be read yet.
+            Some(Text::Extern(external)) => {
+                if let Some(info) = self.counted_info(external) {
+                    return info;
+                }
+            }
+            _ => {}
         }
         match self.view(string) {
             StrView::Flat { units, chars } => Info { bytes: units.len(), chars, depth: 0 },
             StrView::Rope { info, .. } => info,
         }
+    }
+
+    #[inline]
+    fn known_info(&self, string: Str<'gc>) -> Option<Info> {
+        let Some(Text::Extern(external)) = Text::of(string.0) else { return None };
+        self.counted_info(external)
     }
 
     fn flat(&self, bytes: usize, chars: usize, init: impl FnOnce(UnitsMut<'_>)) -> Result<Str<'gc>, Error> {
@@ -688,7 +765,7 @@ impl<'gc, M: Meter> Host for Strings<'_, 'gc, M> {
         let mut buffer = vec![0; bytes];
         init(UnitsMut::Slice(&mut buffer));
         let store = mc.frozen_owning(Store::Owned(buffer.into_boxed_slice()), bytes)?;
-        self.view_of(store, 0, bytes, Some(chars))
+        self.view_of(store, 0, bytes, Some(chars), 0)
     }
 
     fn slice(&self, string: Str<'gc>, start: usize, end: usize, chars: Option<usize>) -> Result<Option<Str<'gc>>, Error> {

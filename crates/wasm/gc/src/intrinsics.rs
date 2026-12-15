@@ -27,7 +27,7 @@ enum Failed {
 }
 
 impl Failed {
-    /// Records the failure for `gc_last_error` and `gc_last_fault`.
+    /// Records the failure for the last-error word and `gc_last_fault`.
     fn report(self) {
         match self {
             Failed::Status(status) => {
@@ -44,7 +44,7 @@ impl Failed {
 
 /// Runs intrinsic number `op` on the top `count` slots below `sp` of the running segment, deepest first, and pops them by
 /// lowering `sp`. Compiled code stores the arguments there and raises `sp` itself, with no call. Returns the result, or
-/// [`ERROR_SENTINEL`] with the error in `gc_last_error`.
+/// [`ERROR_SENTINEL`] with the error in the last-error word.
 ///
 /// Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, when fewer than `count` slots are in use. Every other failure pops the
 /// arguments too.
@@ -94,10 +94,14 @@ impl Runtime {
         let Runtime { arena, stacks, .. } = self;
         let (result, allocated) = arena.mutate(|mc| {
             let before = mc.used();
-            let result = match stacks.arguments(mc, count) {
+            let mut result = match stacks.arguments(mc, count) {
                 Ok((segment, first)) => Runtime::call_value(mc, fns, segment, first, count),
                 Err(_) => Err(Fault::Malformed),
             };
+            // The host texts that the operation read are paid for as its work.
+            if crate::hosted::settle_work(mc).is_err() {
+                result = Err(Fault::OutOfFuel);
+            }
             (result, mc.used().saturating_sub(before))
         });
         // The operation did not ask before it allocated, so the next call asks for what it took.
