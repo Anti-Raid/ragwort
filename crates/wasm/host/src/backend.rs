@@ -12,7 +12,7 @@ use ragwort_common_core::objects::Module;
 use ragwort_common_core::runner::Outcome;
 use ragwort_common_core::{Fault, Runner};
 
-use crate::cx::{Calls, WasmCx, WasmValue};
+use crate::cx::{Calls, Invariant, WasmCx, WasmValue};
 use crate::direct::Layouts;
 use crate::dispatch::HostDispatch;
 use crate::engine::{Access, Engine, EngineError, Export};
@@ -91,8 +91,45 @@ impl<E: Engine> WasmRuntime<E> {
         Ok(runtime)
     }
 
-    /// Starts a step, in which values do not move. See `ABI.md`, section 4.1.
-    pub fn begin_step(&mut self) -> Result<WasmSession<'_, 'static, E>, Fault> {
+    /// Runs `body` in a step, in which values do not move, and ends the step after it. See `ABI.md`, section 4.1.
+    ///
+    /// Each step has its own `'gc`, so its values cannot leave `body` or reach another runtime's step. A handle keeps a value
+    /// across steps.
+    ///
+    /// ```compile_fail
+    /// use ragwort_common_core::Fault;
+    /// use ragwort_common_core::host::HostCx;
+    /// use ragwort_wasm_host::{Engine, WasmRuntime};
+    ///
+    /// fn escaped<E: Engine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
+    ///     // A collection after the step may move or free the string.
+    ///     let text = runtime.step(|session| session.with_cx(|cx| HostCx::string(cx, "made in the step")))??;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// A value of one runtime is no value of another:
+    ///
+    /// ```compile_fail
+    /// use ragwort_common_core::Fault;
+    /// use ragwort_common_core::host::HostCx;
+    /// use ragwort_wasm_host::{Engine, WasmRuntime};
+    ///
+    /// fn mixed<E: Engine>(first: &mut WasmRuntime<E>, second: &mut WasmRuntime<E>) -> Result<(), Fault> {
+    ///     first.step(|first_session| {
+    ///         let text = first_session.with_cx(|cx| HostCx::string(cx, "made in the first runtime"))?;
+    ///         second.step(|second_session| second_session.with_cx(|cx| HostCx::str_len(cx, text)))?
+    ///     })??;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn step<R>(&mut self, body: impl for<'gc> FnOnce(&mut WasmSession<'_, 'gc, E>) -> R) -> Result<R, Fault> {
+        let mut session = self.begin_step()?;
+        Ok(body(&mut session))
+    }
+
+    /// Starts a step. Only [`WasmRuntime::step`] calls it, so each step's `'gc` is a fresh one.
+    fn begin_step(&mut self) -> Result<WasmSession<'_, '_, E>, Fault> {
         Calls { access: &mut self.instance }.status(Export::BeginStep, &[])?;
         Ok(WasmSession { instance: &mut self.instance, state: &self.state, step: PhantomData })
     }
@@ -144,22 +181,27 @@ fn check_encoding(instance: &mut dyn Access) -> Result<Descriptor, EngineError> 
 
 /// A step of a [`WasmRuntime`]: what the host holds while it drives the runtime. Dropping it ends the step.
 ///
-/// `'gc` is the step's, as for [`Backend::Session`]. Values of the runtime do not borrow it.
+/// `'gc` is the step's, as for [`Backend::Session`]. Values of the runtime carry it, so none outlives the step.
 pub struct WasmSession<'s, 'gc, E: Engine> {
     instance: &'s mut E::Instance,
     state: &'s Rc<RefCell<HostState>>,
-    step: PhantomData<&'s &'gc ()>,
+    step: PhantomData<(&'s &'gc (), Invariant<'gc>)>,
 }
 
-impl<E: Engine> WasmSession<'_, '_, E> {
+impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
     fn calls(&mut self) -> Calls<'_> {
         Calls { access: &mut *self.instance }
     }
 
     /// Returns a context for host-call-style work outside a call, such as making the values that a host passes in.
-    pub fn with_cx<R>(&mut self, body: impl FnOnce(&mut WasmCx<'_>) -> R) -> R {
+    pub fn with_cx<R>(&mut self, body: impl FnOnce(&mut WasmCx<'_, 'gc>) -> R) -> R {
         let mut state = self.state.borrow_mut();
         body(&mut WasmCx::new(&mut *self.instance, &mut state, 0, 0))
+    }
+
+    /// Returns the engine's instance of the runtime, to run code in the step.
+    pub fn instance(&mut self) -> &mut E::Instance {
+        self.instance
     }
 }
 
@@ -231,14 +273,14 @@ impl Runner for NoRunner {
 /// with [`Fault::NotPending`]. The runtime's side of a switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames unwind
 /// when a coroutine switches, and only the top frame is entered again.
 impl<E: Engine> Backend for Wasm<E> {
-    type Value<'gc> = WasmValue;
+    type Value<'gc> = WasmValue<'gc>;
     type Handle = WasmHandle;
     type Session<'s, 'gc>
         = WasmSession<'s, 'gc, E>
     where
         'gc: 's;
     type Cx<'s, 'gc>
-        = WasmCx<'s>
+        = WasmCx<'s, 'gc>
     where
         'gc: 's;
 
@@ -254,7 +296,7 @@ impl<E: Engine> Backend for Wasm<E> {
 
     fn make_coroutine<'gc>(session: &mut Self::Session<'_, 'gc>, body: Self::Value<'gc>) -> Result<Self::Value<'gc>, Fault> {
         // A segment of 0 slots is the runtime's default.
-        Ok(WasmValue(session.calls().value(Export::MakeCoroutine, &[body.0, 0])?))
+        Ok(WasmValue::new(session.calls().value(Export::MakeCoroutine, &[body.bits(), 0])?))
     }
 
     fn resume<'gc>(_session: &mut Self::Session<'_, 'gc>, _coroutine: Self::Value<'gc>, _values: &[Self::Value<'gc>]) -> Result<Ran<'gc, Self>, Fault> {

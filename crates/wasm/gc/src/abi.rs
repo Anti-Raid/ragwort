@@ -239,8 +239,8 @@ exports! {
     fn gc_external_kind(ext: value) -> i32 = crate::control::external_kind;
     fn gc_external_handle(ext: value) -> u64 = crate::control::external_handle;
     fn gc_dead_handle() -> u64 = crate::control::dead_handle;
-    fn gc_make_host_table(handle: u64, shape: value, writable: u32, bytes: u32) -> u64 = crate::hosted::make_host_table;
-    fn gc_make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32) -> u64 = crate::hosted::make_host_vector;
+    fn gc_make_host_table(handle: u64, shape: value, writable: u32, bytes: u32, limit: u32) -> u64 = crate::hosted::make_host_table;
+    fn gc_make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32, limit: u32) -> u64 = crate::hosted::make_host_vector;
     fn gc_tag_weak() -> i32 = crate::weak::tag_weak;
     fn gc_tag_ephemeron_table() -> i32 = crate::weak::tag_ephemeron_table;
     fn gc_make_weak(target: value) -> u64 = crate::weak::make_weak;

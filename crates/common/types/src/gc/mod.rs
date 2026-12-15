@@ -1187,7 +1187,9 @@ impl<'gc, S: Item> Slots<'gc, S> {
         S::load(self.region, self.words[index].get())
     }
 
-    #[inline]
+    // A wasm call costs more than the store and its barrier, so the wasm build always inlines it.
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn set(self, mc: &Mutation<'gc>, index: usize, value: S::In<'gc>) {
         let word = S::store(value);
         self.words[index].set(word);

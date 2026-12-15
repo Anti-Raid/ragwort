@@ -83,17 +83,19 @@ impl std::fmt::Debug for HostObjects {
 pub(crate) type SharedObjects = Rc<RefCell<HostObjects>>;
 
 impl HostObjects {
-    /// Keeps `table` and returns its handle and whether it is writable.
-    pub(crate) fn keep_table(&mut self, table: Box<dyn HostTable>) -> (u64, bool) {
+    /// Keeps `table` and returns its handle, whether it is writable, and its cache limit word.
+    pub(crate) fn keep_table(&mut self, table: Box<dyn HostTable>) -> (u64, bool, u32) {
         let writable = table.writable();
-        (self.keep(Object::Table { table, writable }), writable)
+        let limit = limit_word(table.cache_limit());
+        (self.keep(Object::Table { table, writable }), writable, limit)
     }
 
-    /// Keeps `vector` and returns its handle, whether it is writable, and its length.
-    pub(crate) fn keep_vector(&mut self, vector: Box<dyn HostVector>) -> (u64, bool, usize) {
+    /// Keeps `vector` and returns its handle, whether it is writable, its length, and its cache limit word.
+    pub(crate) fn keep_vector(&mut self, vector: Box<dyn HostVector>) -> (u64, bool, usize, u32) {
         let writable = vector.writable();
         let len = vector.len();
-        (self.keep(Object::Vector { vector, writable, len }), writable, len)
+        let limit = limit_word(vector.cache_limit());
+        (self.keep(Object::Vector { vector, writable, len }), writable, len, limit)
     }
 
     fn keep(&mut self, object: Object) -> u64 {
@@ -379,13 +381,15 @@ impl Asked<'_> {
             Made::Real(real) => (TAG_REAL, real.to_bits(), 0, 0),
             Made::String => return self.put_text(&objects.text, TAG_STRING, 0, 0),
             Made::Symbol => return self.put_text(&objects.text, TAG_SYMBOL, 0, 0),
+            // Word 3 has the cache limit in its high half, and a vector's length in its low half.
             Made::Table(table, bytes) => {
-                let (handle, writable) = objects.keep_table(table);
-                (TAG_TABLE, handle, flags(writable, bytes), 0)
+                let (handle, writable, limit) = objects.keep_table(table);
+                (TAG_TABLE, handle, flags(writable, bytes), u64::from(limit) << 32)
             }
             Made::Vector(vector, bytes) => {
-                let (handle, writable, len) = objects.keep_vector(vector);
-                (TAG_VECTOR, handle, flags(writable, bytes), len as u64)
+                let Ok(len) = u32::try_from(vector.len()) else { return Err(ERR_OUT_OF_BOUNDS) };
+                let (handle, writable, _, limit) = objects.keep_vector(vector);
+                (TAG_VECTOR, handle, flags(writable, bytes), u64::from(len) | u64::from(limit) << 32)
             }
         };
         self.set_word(RESULT, tag)?;
@@ -424,6 +428,17 @@ fn object_mut(slots: &mut [Option<Object>], handle: u64) -> Result<&mut Object, 
 /// Returns the third word of a table or vector result: whether it is writable, and the bytes that the arena counts for it.
 fn flags(writable: bool, bytes: usize) -> u64 {
     (bytes as u64) << 1 | u64::from(writable)
+}
+
+/// The cache limit word of a host table or vector that caches every value it reads.
+const NO_LIMIT: u32 = u32::MAX;
+
+/// Returns `limit` as the runtime reads it. A limit of `u32::MAX` or more caches as much as no limit would.
+pub(crate) fn limit_word(limit: Option<usize>) -> u32 {
+    match limit {
+        Some(limit) => u32::try_from(limit).unwrap_or(NO_LIMIT - 1).min(NO_LIMIT - 1),
+        None => NO_LIMIT,
+    }
 }
 
 /// Appends `key` to a listing of keys: its tag, bits and text length as words, then its text, padded to a word.

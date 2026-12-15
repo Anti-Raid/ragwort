@@ -235,9 +235,9 @@ A host call reads immediates from their bits, and flat strings, pairs and vector
 
 ### 4.10 Host objects
 
-A table or vector that the host keeps is an external table or vector of the arena, made by `gc_make_host_table(handle, shape, writable, bytes)` or `gc_make_host_vector(handle, len, writable, bytes)`. `handle` is the host's number for the object, `shape` a shape for position reads or `#f`, `writable` whether programs may change it, `len` the vector's length, which is read once, and `bytes` what the arena counts for it. The runtime takes the handle: it reports it through `gc_dead_handle` when the table or vector is collected, or at once if making it fails, so the host never frees it itself.
+A table or vector that the host keeps is an external table or vector of the arena, made by `gc_make_host_table(handle, shape, writable, bytes, limit)` or `gc_make_host_vector(handle, len, writable, bytes, limit)`. `handle` is the host's number for the object, `shape` a shape for position reads or `#f`, `writable` whether programs may change it, `len` the vector's length, which is read once, `bytes` what the arena counts for it, and `limit` its cache limit, `u32::MAX` for none. The runtime takes the handle: it reports it through `gc_dead_handle` when the table or vector is collected, or at once if making it fails, so the host never frees it itself.
 
-The table and vector exports (`gc_table_len`, `gc_table_get`, `gc_table_has`, `gc_table_set`, `gc_table_delete`, `gc_table_keys`, `gc_vector_len`, `gc_vector_ref`, `gc_vector_set`) and the intrinsics work on them as on the VM's external tables. Nothing is copied when the object is made. The runtime caches each value it reads: the host sees a key, position or index once, until a program writes it. A miss is not cached. `has` and `len` ask the host each time. The key listing is cached until the next write. A set stores the written value in the cache, a delete drops it, and a clear drops everything. A nested table or vector is cached like any value, so later reads give the same object. A miss asks the host through one import:
+The table and vector exports (`gc_table_len`, `gc_table_get`, `gc_table_has`, `gc_table_set`, `gc_table_delete`, `gc_table_keys`, `gc_vector_len`, `gc_vector_ref`, `gc_vector_set`) and the intrinsics work on them as on the VM's external tables. Nothing is copied when the object is made. The runtime caches each value it reads: the host sees a key, position or index once, until a program writes it or the cache limit pushes it out. Past `limit` plain values, each new one pushes out the oldest; `0` caches none. A miss is not cached. `has` and `len` ask the host each time. The key listing is cached until the next write. A set stores the written value in the cache, a delete drops it, and a clear drops everything. A nested table or vector is always cached and does not count against the limit, so later reads give the same object. A miss asks the host through one import:
 
 | Import | Signature | Description |
 | --- | --- | --- |
@@ -255,8 +255,8 @@ The exchange record is 14 little-endian `u64` words. Words `0..4` are the key it
 | `5` | real | `f64` bits |
 | `6` | string | — (text) |
 | `7` | symbol | — (name in text) |
-| `8` | host table | the host's handle of a new table. `extra` is `bytes << 1 \| writable`. Result only. |
-| `9` | host vector | as for a table, with the length in word 3. Result only. |
+| `8` | host table | the host's handle of a new table. `extra` is `bytes << 1 \| writable`, and word 3 is `limit << 32`. Result only. |
+| `9` | host vector | as for a table, with the length in the low half of word 3. Result only. |
 
 | `op` | Name | Items read | Answer |
 | --- | --- | --- | --- |
@@ -541,8 +541,8 @@ Backed by `ragwort_common_core::objects::Condition`.
 | `gc_external_kind` | `(ext: u64) -> i32` | Returns `kind_id` as `i32` (or negative error). |
 | `gc_external_handle` | `(ext: u64) -> u64` | Returns the `u64` handle (or `ERROR_SENTINEL`). |
 | `gc_dead_handle` | `() -> u64` | Pops and returns the oldest finalized `handle` collected by GC, or `0` if the queue is empty. |
-| `gc_make_host_table` | `(handle: u64, shape: u64, writable: u32, bytes: u32) -> u64` | Makes an external table of the host's table `handle` (4.10), with `shape` or `#f`. Takes the handle. |
-| `gc_make_host_vector` | `(handle: u64, len: u32, writable: u32, bytes: u32) -> u64` | Makes an external vector of `len` items of the host's vector `handle` (4.10). Takes the handle. |
+| `gc_make_host_table` | `(handle: u64, shape: u64, writable: u32, bytes: u32, limit: u32) -> u64` | Makes an external table of the host's table `handle` (4.10), with `shape` or `#f`. Takes the handle. |
+| `gc_make_host_vector` | `(handle: u64, len: u32, writable: u32, bytes: u32, limit: u32) -> u64` | Makes an external vector of `len` items of the host's vector `handle` (4.10). Takes the handle. |
 
 ### 5.18 Weak References & Ephemeron Tables
 

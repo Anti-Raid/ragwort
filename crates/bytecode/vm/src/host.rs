@@ -283,6 +283,10 @@ impl<const WRITABLE: bool> ExternalTable for HostedTable<WRITABLE> {
     fn clear(&mut self) {
         self.0.clear();
     }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.0.cache_limit()
+    }
 }
 
 /// A [`HostVector`] as an [`ExternalVector`] of the arena. `WRITABLE` is [`HostVector::writable`], read when the vector was made.
@@ -304,6 +308,10 @@ impl<const WRITABLE: bool> ExternalVector for HostedVector<WRITABLE> {
     fn set<'gc>(&mut self, mc: &Mutation<'gc>, index: usize, value: Value<'gc>) -> Result<(), Refused> {
         let copy = KeyCopy::of(mc, value).ok_or(Refused)?;
         self.0.set(index, copy.key())
+    }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.0.cache_limit()
     }
 }
 

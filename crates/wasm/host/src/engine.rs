@@ -141,8 +141,8 @@ exports! {
     ExternalKind = "gc_external_kind" (I64) -> I32;
     ExternalHandle = "gc_external_handle" (I64) -> I64;
     DeadHandle = "gc_dead_handle" () -> I64;
-    MakeHostTable = "gc_make_host_table" (I64, I64, I32, I32) -> I64;
-    MakeHostVector = "gc_make_host_vector" (I64, I32, I32, I32) -> I64;
+    MakeHostTable = "gc_make_host_table" (I64, I64, I32, I32, I32) -> I64;
+    MakeHostVector = "gc_make_host_vector" (I64, I32, I32, I32, I32) -> I64;
     MakeCoroutine = "gc_make_coroutine" (I64, I32) -> I64;
     MakeTable = "gc_make_table" () -> I64;
     TableLen = "gc_table_len" (I64) -> I32;

@@ -113,6 +113,7 @@
 //! Arena behavior for external tables:
 //!
 //! - Read values are cached so repeated reads skip the host and preserve nested-table identity.
+//!   Plain values are cached up to [`ExternalTable::cache_limit`]; a nested table or vector stays.
 //! - Iteration requests all keys at once and caches the walk until the next mutation; implementing
 //!   [`ExternalTable::entries`] supplies values in the same pass.
 //! - Writes are rejected unless [`ExternalTable::WRITABLE`] is `true`.
@@ -137,6 +138,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 
 use crate::Error;
+use crate::cache::{self, CACHE_LIMIT, UNLIMITED};
 use crate::external::ExternalRef;
 use crate::gc::{Gc, Mutation, OutOfMemory, Slots, Value, slot};
 use crate::num::{Complexes, Ints, Nums};
@@ -162,6 +164,8 @@ const META_TWINS: usize = 4;
 const SHAPED_ROOM: usize = 4;
 /// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
 const STILL: u64 = u64::MAX;
+/// Sentinel `epoch` for a table whose index a failed rebuild left part built (always stale, so the next access reindexes).
+const UNLINKED: u64 = u64::MAX - 1;
 /// Mask for the low 32 bits of an index slot (`entry_index + 1`).
 const ENTRY: u64 = u32::MAX as u64;
 /// Domain-separation constants mixed into symbol, string, and external-value hashes.
@@ -1295,6 +1299,7 @@ impl<'gc> Inside<'gc> {
         Entries { entries: self.0.pairs(mc).map(|entries| entries.items(mc)), values: None, at: 0, end: self.0.used(mc) as usize }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     fn held(self, mc: &Mutation<'gc>, index: usize) -> Option<Value<'gc>> {
         if let Some(shape) = self.0.shape(mc) {
             let count = Shape(shape).len(mc);
@@ -1316,19 +1321,23 @@ impl<'gc> Inside<'gc> {
         }
     }
 
-    #[inline]
+    // The wasm build inlines the helpers of each table read and write: a wasm call costs more than their work.
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn is_stale(self, mc: &Mutation<'gc>) -> bool {
         let epoch = self.0.epoch(mc);
         epoch != STILL && epoch != mc.moves()
     }
 
-    #[inline]
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn parts(self, mc: &Mutation<'gc>) -> Option<Parts<'gc>> {
         Some(Parts { index: self.0.index(mc)?.items(mc), entries: self.0.pairs(mc)?.items(mc) })
     }
 
     /// Returns the `(index, entries)` arrays, reindexing first if stale after GC evacuation.
-    #[inline]
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn settled(self, mc: &Mutation<'gc>) -> Result<Option<Parts<'gc>>, Error> {
         if self.is_stale(mc) {
             self.reindex(mc)
@@ -1360,17 +1369,37 @@ impl<'gc> Inside<'gc> {
         Ok(Some(parts))
     }
 
-    /// Reallocates both arrays for `need` entries (<= 50% load), compacting tombstones. Unchanged on OOM.
+    /// Rebuilds both arrays of a map-mode table for `need` entries (<= 50% load), compacting tombstones. Unchanged on error.
+    ///
+    /// A table that the compaction leaves more than half full gets the next size up. So a table that deletes as many keys as it
+    /// adds, as a cache does, rebuilds only after as many inserts as it holds. A rebuild that keeps the size reuses the arrays.
     #[inline(never)]
     fn rebuild(self, mc: &Mutation<'gc>, need: usize) -> Result<Parts<'gc>, Error> {
-        let fresh = arrays(mc, need)?;
+        mc.spend_work(self.0.used(mc))?;
+        let mut slots = index_slots(mc, need)?;
+        if self.len(mc) > slots / 4 * 3 / 2 {
+            slots = slots.checked_mul(2).ok_or_else(|| mc.out_of_memory())?;
+        }
+        if let Some(parts) = self.parts(mc)
+            && parts.index.len() == slots
+        {
+            return self.compact(mc, parts);
+        }
+        let fresh = sized(mc, slots)?;
         let seed = self.0.seed(mc);
         let mut kept = 0;
-        for (key, value) in self.entries(mc) {
-            fresh.parts.entries.set(mc, 2 * kept, key);
-            fresh.parts.entries.set(mc, 2 * kept + 1, value);
-            fresh.parts.link(mc, hash(mc, seed, key)?.hash, kept);
-            kept += 1;
+        if let Some(old) = self.parts(mc) {
+            for entry in 0..self.0.used(mc) as usize {
+                let key = old.entries.get(2 * entry);
+                let value = old.entries.get(2 * entry + 1);
+                if key == Value::BROKEN || value == Value::BROKEN {
+                    continue;
+                }
+                fresh.parts.entries.set(mc, 2 * kept, key);
+                fresh.parts.entries.set(mc, 2 * kept + 1, value);
+                fresh.parts.link(mc, hash(mc, seed, key)?.hash, kept);
+                kept += 1;
+            }
         }
         self.0.set_index(mc, Some(fresh.index));
         self.0.set_pairs(mc, Some(fresh.entries));
@@ -1379,6 +1408,59 @@ impl<'gc> Inside<'gc> {
             self.0.set_epoch(mc, mc.moves());
         }
         Ok(fresh.parts)
+    }
+
+    /// Moves the entries of `parts` to its front and relinks them, without allocation. See [`Inside::rebuild`].
+    fn compact(self, mc: &Mutation<'gc>, parts: Parts<'gc>) -> Result<Parts<'gc>, Error> {
+        let used = self.0.used(mc) as usize;
+        let mut kept = 0;
+        for entry in 0..used {
+            let key = parts.entries.get(2 * entry);
+            let value = parts.entries.get(2 * entry + 1);
+            if key == Value::BROKEN || value == Value::BROKEN {
+                continue;
+            }
+            if kept < entry {
+                parts.entries.set(mc, 2 * kept, key);
+                parts.entries.set(mc, 2 * kept + 1, value);
+            }
+            kept += 1;
+        }
+        if let Some(rest) = parts.entries.slice(2 * kept..2 * used) {
+            rest.fill(mc, Value::BROKEN);
+        }
+        parts.index.fill(mc, 0);
+        self.0.set_used(mc, kept as u64);
+        let seed = self.0.seed(mc);
+        for entry in 0..kept {
+            match hash(mc, seed, parts.entries.get(2 * entry)) {
+                Ok(hashed) => parts.link(mc, hashed.hash, entry),
+                Err(error) => {
+                    // The index is part built. A stale table rebuilds its index on the next access, so it still finds every key.
+                    self.0.set_epoch(mc, UNLINKED);
+                    return Err(error);
+                }
+            }
+        }
+        if self.0.epoch(mc) != STILL {
+            self.0.set_epoch(mc, mc.moves());
+        }
+        Ok(parts)
+    }
+
+    /// Removes the entry numbered `entry`, as [`Inside::delete`] does. `entry` must hold a key.
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    fn remove_at(self, mc: &Mutation<'gc>, entry: usize) {
+        if self.0.shape(mc).is_some() {
+            if let Some(values) = self.0.pairs(mc) {
+                values.items(mc).set(mc, entry, Value::BROKEN);
+            }
+        } else if let Some(entries) = self.0.pairs(mc) {
+            let entries = entries.items(mc);
+            entries.set(mc, 2 * entry, Value::BROKEN);
+            entries.set(mc, 2 * entry + 1, Value::BROKEN);
+        }
+        self.0.set_live(mc, self.0.live(mc) - 1);
     }
 }
 
@@ -1759,6 +1841,17 @@ impl<'gc> Record<'gc> {
         }
         values.set(mc, position, value);
     }
+
+    /// Removes the entry numbered `entry`, as [`Record::delete`] does. `entry` must hold a key.
+    fn remove_at(self, mc: &Mutation<'gc>, entry: usize) {
+        match self.own(mc) {
+            Some(own) => own.remove_at(mc, entry),
+            None => {
+                self.0.items(mc).set(mc, entry, Value::BROKEN);
+                self.0.set_live(mc, self.0.live(mc) - 1);
+            }
+        }
+    }
 }
 
 /// Cache of values fetched from an external table (unshaped [`Inside`] or shaped [`Record`]).
@@ -1804,6 +1897,24 @@ impl<'gc> Memo<'gc> {
         match self {
             Self::Plain(table) => table.delete(mc, key),
             Self::Fields(record) => record.delete(mc, key),
+        }
+    }
+
+    /// Returns raw slot `index` of the cache's entries, as [`Table::held`] does.
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    fn held(self, mc: &Mutation<'gc>, index: usize) -> Option<Value<'gc>> {
+        match self {
+            Self::Plain(table) => table.held(mc, index),
+            Self::Fields(record) => record.held(mc, index),
+        }
+    }
+
+    /// Removes the entry numbered `entry`, which must hold a key.
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    fn remove_at(self, mc: &Mutation<'gc>, entry: usize) {
+        match self {
+            Self::Plain(table) => table.remove_at(mc, entry),
+            Self::Fields(record) => record.remove_at(mc, entry),
         }
     }
 
@@ -1911,8 +2022,9 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     /// Wraps `host` as an external table, charging `bytes` to the arena budget until collected. See the [module docs](self).
     pub fn external<T: ExternalTable>(&self, host: T, bytes: usize) -> Result<Table<'gc>, Error> {
         let mc = self.mc;
+        let limit = cache::limit_word(host.cache_limit());
         let host: RefCell<Box<dyn Hosted>> = RefCell::new(Box::new(host));
-        let table = objects::ExternTable::new(mc, None, None, None, None, T::WRITABLE, Value::FALSE, mc.frozen_owning(host, bytes)?)?;
+        let table = objects::ExternTable::new(mc, None, None, None, None, T::WRITABLE, Value::FALSE, limit, 0, 0, mc.frozen_owning(host, bytes)?)?;
         Ok(Table(Kept::Outside(Outside(table))))
     }
 
@@ -1920,8 +2032,9 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     /// and first reads can use [`ExternalTable::get_at`]. The host promises no initial key lies outside `shape`.
     pub fn external_shaped<T: ExternalTable>(&self, shape: Shape<'gc>, host: T, bytes: usize) -> Result<Table<'gc>, Error> {
         let mc = self.mc;
+        let limit = cache::limit_word(host.cache_limit());
         let host: RefCell<Box<dyn Hosted>> = RefCell::new(Box::new(host));
-        let table = objects::ExternTable::new(mc, None, None, None, Some(shape.0), T::WRITABLE, Value::FALSE, mc.frozen_owning(host, bytes)?)?;
+        let table = objects::ExternTable::new(mc, None, None, None, Some(shape.0), T::WRITABLE, Value::FALSE, limit, 0, 0, mc.frozen_owning(host, bytes)?)?;
         Ok(Table(Kept::Outside(Outside(table))))
     }
 }
@@ -1993,6 +2106,13 @@ pub trait ExternalTable: 'static {
 
     /// Removes every entry.
     fn clear(&mut self) {}
+
+    /// Returns how many plain values the arena caches: `Some(0)` caches none, so every read asks the host, and `None` caches
+    /// every value read. Past the limit, a new plain value pushes out the oldest. A nested table or vector is always cached,
+    /// so it stays the same object, and it does not count. It is read once, when the table is created.
+    fn cache_limit(&self) -> Option<usize> {
+        Some(CACHE_LIMIT)
+    }
 }
 
 /// A type-erased [`ExternalTable`], as stored in a table object.
@@ -2210,6 +2330,7 @@ impl<'gc> Outside<'gc> {
     }
 
     /// Returns or lazily allocates the value cache (a [`Record`] if shaped, an [`Inside`] table otherwise).
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     fn memo(self, mc: &Mutation<'gc>) -> Result<Memo<'gc>, Error> {
         if let Some(memo) = self.cached(mc) {
             return Ok(memo);
@@ -2260,7 +2381,9 @@ impl<'gc> Outside<'gc> {
             None => self.fetch(mc, key)?,
         };
         let Some(value) = value else { return Ok(AtPosition::Absent) };
-        fields.fill(mc, position, value);
+        if self.admit(mc, key, value, None)? {
+            fields.fill(mc, position, value);
+        }
         Ok(AtPosition::Found(place, value))
     }
 
@@ -2279,7 +2402,91 @@ impl<'gc> Outside<'gc> {
             return Ok(Some(found));
         }
         let Some(value) = self.fetch(mc, key)? else { return Ok(None) };
-        Ok(Some((self.memo(mc)?.cache(mc, key, value)?, value)))
+        // A place without a shape is checked against the key, so an uncached value leaves a place that never matches another key.
+        let place = self.keep(mc, key, value, None)?.unwrap_or(Place { shape: None, position: 0 });
+        Ok(Some((place, value)))
+    }
+
+    /// Caches `value` for `key` and returns its place, or returns `None` if the value is not cached (see [`Outside::admit`]).
+    /// `old` is the value cached for `key` before, if any.
+    fn keep(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>, old: Option<Value<'gc>>) -> Result<Option<Place<'gc>>, Error> {
+        if !self.admit(mc, key, value, old)? {
+            return Ok(None);
+        }
+        Ok(Some(self.memo(mc)?.cache(mc, key, value)?))
+    }
+
+    /// Makes room to cache `value` for `key`, replacing `old`, and returns whether to cache it. A new plain value pushes out the
+    /// oldest plain value once the table holds its limit. A table with a limit of `0` caches no plain value, and drops the value
+    /// cached for `key`. See [`crate::cache`].
+    fn admit(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>, old: Option<Value<'gc>>) -> Result<bool, Error> {
+        let limit = self.0.limit(mc);
+        if limit == UNLIMITED {
+            return Ok(true);
+        }
+        let replaces_plain = old.is_some_and(cache::evictable);
+        if !cache::evictable(value) {
+            if replaces_plain {
+                self.0.set_plain(mc, self.0.plain(mc).saturating_sub(1));
+            }
+            return Ok(true);
+        }
+        if limit == 0 {
+            if old.is_some()
+                && let Some(memo) = self.cached(mc)
+            {
+                memo.delete(mc, key)?;
+            }
+            return Ok(false);
+        }
+        if !replaces_plain {
+            if self.0.plain(mc) >= limit {
+                self.evict(mc)?;
+            }
+            self.0.set_plain(mc, self.0.plain(mc) + 1);
+        }
+        Ok(true)
+    }
+
+    /// Drops the oldest plain value: the first one in cache order from the cursor on, wrapping to the start once. A table or
+    /// other object is skipped. Each entry looked at is charged as work. A rebuild moves the entries to the front, so the cursor
+    /// then usually lies past the last one, and the next search starts again at the front.
+    fn evict(self, mc: &Mutation<'gc>) -> Result<(), Error> {
+        let Some(memo) = self.cached(mc) else {
+            self.0.set_plain(mc, 0);
+            return Ok(());
+        };
+        let start = self.0.cursor(mc) as usize;
+        let mut entry = start;
+        let mut wrapped = false;
+        let mut looked = 0;
+        loop {
+            if wrapped && entry >= start {
+                break;
+            }
+            let Some(key) = memo.held(mc, 2 * entry) else {
+                if wrapped {
+                    break;
+                }
+                wrapped = true;
+                entry = 0;
+                continue;
+            };
+            looked += 1;
+            let value = memo.held(mc, 2 * entry + 1).unwrap_or(Value::BROKEN);
+            if key != Value::BROKEN && value != Value::BROKEN && cache::evictable(value) {
+                memo.remove_at(mc, entry);
+                self.0.set_cursor(mc, entry as u64 + 1);
+                self.0.set_plain(mc, self.0.plain(mc).saturating_sub(1));
+                mc.spend_work(looked)?;
+                return Ok(());
+            }
+            entry += 1;
+        }
+        // The cache holds no plain value, so the count starts again.
+        self.0.set_plain(mc, 0);
+        mc.spend_work(looked)?;
+        Ok(())
     }
 
     fn get(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<Value<'gc>>, Error> {
@@ -2288,7 +2495,7 @@ impl<'gc> Outside<'gc> {
         }
         let Some(value) = self.fetch(mc, key)? else { return Ok(None) };
         // Never cache misses so scripts cannot exhaust arena memory by probing unbounded missing keys.
-        self.memo(mc)?.cache(mc, key, value)?;
+        self.keep(mc, key, value, None)?;
         Ok(Some(value))
     }
 
@@ -2308,7 +2515,8 @@ impl<'gc> Outside<'gc> {
         host.try_borrow_mut().map_err(|_| TableError::Refused)?.store(mc, host_key.key(), value).map_err(|Refused| TableError::Refused)?;
         self.0.set_walk(mc, None);
         // Cache the written value so subsequent reads return the exact same arena value.
-        self.memo(mc)?.cache(mc, key, value)?;
+        let old = self.known(mc, key)?;
+        self.keep(mc, key, value, old)?;
         Ok(())
     }
 
@@ -2319,7 +2527,12 @@ impl<'gc> Outside<'gc> {
         let (Some(host_key), Some(host)) = (HostKey::of(mc, key), self.0.host(mc)) else { return Ok(false) };
         let removed = host.try_borrow_mut().map_err(|_| TableError::Refused)?.remove(host_key.key());
         self.0.set_walk(mc, None);
-        if let Some(memo) = self.cached(mc) {
+        if let Some(memo) = self.cached(mc)
+            && let Some(old) = memo.get(mc, key)?
+        {
+            if cache::evictable(old) && self.0.limit(mc) != UNLIMITED {
+                self.0.set_plain(mc, self.0.plain(mc).saturating_sub(1));
+            }
             memo.delete(mc, key)?;
         }
         Ok(removed)
@@ -2335,6 +2548,8 @@ impl<'gc> Outside<'gc> {
         self.0.set_walk(mc, None);
         self.0.set_memo(mc, None);
         self.0.set_fields(mc, None);
+        self.0.set_cursor(mc, 0);
+        self.0.set_plain(mc, 0);
         Ok(())
     }
 
@@ -2361,13 +2576,12 @@ impl<'gc> Outside<'gc> {
         let items = walk.items(mc);
         let mut place = 0;
         if with_values {
-            let memo = self.memo(mc)?;
             for &[key, given] in listed.as_chunks::<2>().0 {
                 // Prefer already-cached values to preserve nested-table identity.
                 let value = match self.known(mc, key)? {
                     Some(known) => known,
                     None => {
-                        memo.cache(mc, key, given)?;
+                        self.keep(mc, key, given, None)?;
                         given
                     }
                 };
@@ -2399,7 +2613,16 @@ struct Fresh<'gc> {
 
 /// Allocates empty `(index, entries)` arrays sized for `need` entries at <= 50% load.
 fn arrays<'gc>(mc: &Mutation<'gc>, need: usize) -> Result<Fresh<'gc>, Error> {
-    let slots = need.checked_mul(2).and_then(usize::checked_next_power_of_two).ok_or_else(|| mc.out_of_memory())?.max(MIN_SLOTS);
+    sized(mc, index_slots(mc, need)?)
+}
+
+/// Returns the number of index slots for `need` entries at <= 50% load.
+fn index_slots<'gc>(mc: &Mutation<'gc>, need: usize) -> Result<usize, Error> {
+    Ok(need.checked_mul(2).and_then(usize::checked_next_power_of_two).ok_or_else(|| mc.out_of_memory())?.max(MIN_SLOTS))
+}
+
+/// Allocates empty `(index, entries)` arrays with `slots` index slots.
+fn sized<'gc>(mc: &Mutation<'gc>, slots: usize) -> Result<Fresh<'gc>, Error> {
     let index = objects::TableIndex::new(mc, slots, 0)?;
     // Cap entries at 3/4 of index slots so at least one empty index slot always terminates probes.
     let entries = objects::TableEntries::new(mc, 2 * (slots / 4 * 3), Value::BROKEN)?;

@@ -1601,3 +1601,336 @@ fn an_external_string_is_a_key_as_itself() {
     });
 }
 
+
+/// Squares under integer keys, and a nested table under `-1` that the host makes when it is read. `reads` counts the calls of
+/// `get`. `limit` is the table's cache limit.
+struct Squared {
+    reads: Rc<Cell<usize>>,
+    limit: Option<usize>,
+}
+
+impl ExternalTable for Squared {
+    fn len(&self) -> usize {
+        0
+    }
+
+    fn has(&self, key: Key<'_>) -> bool {
+        matches!(key, Key::Integer(_))
+    }
+
+    fn get<'gc>(&self, mc: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
+        let Key::Integer(number) = key else { return Ok(None) };
+        self.reads.set(self.reads.get() + 1);
+        if number == -1 {
+            return Ok(Some(Tables::new(mc).external(Wide, 0)?.value(mc)));
+        }
+        Ok(Value::fixnum(number.wrapping_mul(number)))
+    }
+
+    fn keys(&self) -> impl Iterator<Item = Key<'_>> {
+        std::iter::empty()
+    }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
+}
+
+/// Returns the number of plain values that the external table `table` caches.
+fn plain_cached<'gc>(mc: &Mutation<'gc>, table: Table<'gc>) -> usize {
+    let Kept::Outside(outside) = table.0 else { return 0 };
+    let Some(memo) = outside.cached(mc) else { return 0 };
+    let mut count = 0;
+    let mut entry = 0;
+    while let Some(value) = memo.held(mc, 2 * entry + 1) {
+        if value != Value::BROKEN && cache::evictable(value) {
+            count += 1;
+        }
+        entry += 1;
+    }
+    count
+}
+
+/// An external table caches at most its limit of plain values. Past the limit, each new one pushes out the oldest, which the
+/// host is asked for again. A nested table is always kept, so it stays the same object.
+#[test]
+fn an_external_table_caches_at_most_its_limit() {
+    let reads = Rc::new(Cell::new(0));
+    arena().mutate(|mc| {
+        let table = Tables::new(mc).external(Squared { reads: reads.clone(), limit: Some(4) }, 0).unwrap();
+        let nested = table.get(mc, fix(-1)).unwrap();
+        for number in 0..100 {
+            table.get(mc, fix(number)).unwrap();
+            assert!(plain_cached(mc, table) <= 4, "{number}");
+        }
+        assert_eq!(reads.get(), 101);
+        for number in 96..100 {
+            table.get(mc, fix(number)).unwrap();
+        }
+        assert_eq!(reads.get(), 101);
+        // Key 95 was pushed out, so the host is asked again.
+        assert_eq!((table.get(mc, fix(95)), reads.get()), (Ok(Some(fix(95 * 95))), 102));
+        assert_eq!((table.get(mc, fix(-1)), reads.get(), plain_cached(mc, table)), (Ok(nested), 102, 4));
+    });
+}
+
+/// A limit of `0` caches no plain value, so the host is asked on every read. A nested table is still kept.
+#[test]
+fn a_table_with_a_limit_of_zero_asks_its_host_every_time() {
+    let reads = Rc::new(Cell::new(0));
+    arena().mutate(|mc| {
+        let table = Tables::new(mc).external(Squared { reads: reads.clone(), limit: Some(0) }, 0).unwrap();
+        assert_eq!((table.get(mc, fix(3)), table.get(mc, fix(3)), reads.get()), (Ok(Some(fix(9))), Ok(Some(fix(9))), 2));
+        let nested = table.get(mc, fix(-1)).unwrap();
+        assert_eq!((table.get(mc, fix(-1)), reads.get(), plain_cached(mc, table)), (Ok(nested), 3, 0));
+    });
+}
+
+/// Returns the bytes that the cache of a table holds after 200,000 distinct keys are read, with the cache limit `limit`.
+fn cache_bytes(limit: Option<usize>) -> usize {
+    let reads = Rc::new(Cell::new(0));
+    let mut arena = arena();
+    // The second collection sweeps what the first found dead, so the bytes are those of live objects.
+    arena.collect();
+    arena.collect();
+    let before = arena.occupied_bytes();
+    arena.mutate(|mc| mc.set_root(1, Tables::new(mc).external(Squared { reads: reads.clone(), limit }, 0).unwrap().value(mc)));
+    for start in (0..200_000).step_by(10_000) {
+        arena.mutate(|mc| {
+            let table = Table::of(mc.root(1)).unwrap();
+            for number in start..start + 10_000 {
+                table.get(mc, fix(number)).unwrap();
+            }
+        });
+    }
+    assert_eq!(reads.get(), 200_000);
+    arena.collect();
+    arena.collect();
+    arena.occupied_bytes().saturating_sub(before)
+}
+
+/// The cache of a table with a limit stays small however many keys are read: the collector takes back the bytes of what was
+/// pushed out. Without a limit, the cache holds every value.
+#[test]
+fn a_table_cache_stays_small_over_many_keys() {
+    let capped = cache_bytes(Some(256));
+    assert!(capped < 128 << 10, "{capped} bytes with a limit");
+    let unlimited = cache_bytes(None);
+    assert!(unlimited > 1 << 20, "{unlimited} bytes without a limit");
+}
+
+/// Returns the index array of the map-mode table or external-table cache `table`, as a value to compare.
+fn index_of<'gc>(mc: &Mutation<'gc>, table: Table<'gc>) -> Option<Value<'gc>> {
+    let inside = match table.0 {
+        Kept::Inside(inside) => inside,
+        Kept::Outside(outside) => match outside.cached(mc)? {
+            Memo::Plain(inside) => inside,
+            Memo::Fields(_) => return None,
+        },
+        Kept::Record(_) => return None,
+    };
+    Some(Value::object(mc, inside.0.index(mc)?))
+}
+
+/// A table that deletes a key for each key it adds keeps its arrays: each rebuild moves the entries to the front of the same
+/// arrays. The entries stay in insertion order, and every key is found.
+#[test]
+fn a_table_that_deletes_as_it_adds_keeps_its_arrays() {
+    arena().mutate(|mc| {
+        let table = Tables::new(mc).with_room(1).unwrap();
+        for number in 0..255 {
+            table.set(mc, fix(number), fix(-number)).unwrap();
+        }
+        let mut index = None;
+        for number in 0..20_000 {
+            table.delete(mc, fix(number)).unwrap();
+            table.set(mc, fix(number + 255), fix(-number)).unwrap();
+            if number == 2_000 {
+                index = index_of(mc, table);
+            }
+        }
+        // The index has room for twice the keys, so a rebuild comes only after as many inserts as the table holds.
+        let Kept::Inside(inside) = table.0 else { panic!("a table with room is in map mode") };
+        assert_eq!((index_of(mc, table) == index, inside.parts(mc).unwrap().index.len()), (true, 1024));
+        let keys: Vec<_> = entries(mc, table).into_iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, (20_000..20_255).map(fix).collect::<Vec<_>>());
+        for number in 20_000..20_255 {
+            assert_eq!(table.get(mc, fix(number)), Ok(Some(fix(255 - number))));
+        }
+        assert_eq!(table.get(mc, fix(19_999)), Ok(None));
+    });
+}
+
+/// Returns the integer `2^100 + number`, a key that costs work to hash.
+fn big<'gc>(mc: &Mutation<'gc>, number: i64) -> Value<'gc> {
+    Ints(&Nums::new(mc)).from_i128((1 << 100) + i128::from(number)).unwrap().value()
+}
+
+/// A rebuild in place that runs out of work while it hashes the keys again leaves the table whole: the next access builds the
+/// index again, and the table still finds every key.
+#[test]
+fn a_rebuild_that_runs_out_of_work_still_finds_every_key() {
+    arena().mutate(|mc| {
+        let table = Tables::new(mc).with_room(1).unwrap();
+        let Kept::Inside(inside) = table.0 else { panic!("a table with room is in map mode") };
+        for number in 0..255 {
+            table.set(mc, big(mc, number), fix(number)).unwrap();
+        }
+        // Each key deleted and added moves the table towards a rebuild. Once the index has 1024 slots, the rebuild keeps them.
+        let mut next = 255;
+        while inside.parts(mc).unwrap().index.len() < 1024 || (inside.0.used(mc) as usize) < inside.parts(mc).unwrap().room() {
+            table.delete(mc, big(mc, next - 255)).unwrap();
+            table.set(mc, big(mc, next), fix(next)).unwrap();
+            next += 1;
+        }
+        table.delete(mc, big(mc, next - 255)).unwrap();
+        let index = index_of(mc, table);
+        // The work of hashing one key: the new key is hashed once, and then the first key of the rebuild.
+        let outer = mc.begin_work(1 << 20);
+        table.get(mc, big(mc, next)).unwrap();
+        let per_key = mc.end_work(outer);
+        let outer = mc.begin_work(2 * per_key + inside.0.used(mc));
+        assert!(table.set(mc, big(mc, next), fix(next)).is_err());
+        mc.end_work(outer);
+        assert_eq!((index_of(mc, table) == index, inside.0.epoch(mc), table.len(mc)), (true, UNLINKED, 254));
+        for number in next - 254..next {
+            assert_eq!(table.get(mc, big(mc, number)), Ok(Some(fix(number))), "{number}");
+        }
+        assert_eq!(table.get(mc, big(mc, next)), Ok(None));
+        table.set(mc, big(mc, next), fix(next)).unwrap();
+        assert_eq!((table.get(mc, big(mc, next)), table.len(mc)), (Ok(Some(fix(next))), 255));
+    });
+}
+
+/// A writable table: an integer key `n` reads as `n * n` until a program writes it, `-1` reads as a nested table that the host
+/// makes, and a symbol reads as the length of its name. `reads` counts the calls of `get`. `limit` is the cache limit.
+struct Ledger {
+    reads: Rc<Cell<usize>>,
+    limit: Option<usize>,
+    written: Vec<(i64, i64)>,
+}
+
+impl ExternalTable for Ledger {
+    const WRITABLE: bool = true;
+
+    fn len(&self) -> usize {
+        0
+    }
+
+    fn has(&self, key: Key<'_>) -> bool {
+        matches!(key, Key::Integer(_) | Key::Symbol(_))
+    }
+
+    fn get<'gc>(&self, mc: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
+        self.reads.set(self.reads.get() + 1);
+        let number = match key {
+            Key::Integer(-1) => return Ok(Some(Tables::new(mc).external(Wide, 0)?.value(mc))),
+            Key::Integer(number) => number,
+            Key::Symbol(name) => return Ok(Value::fixnum(name.len() as i64)),
+            _ => return Ok(None),
+        };
+        match self.written.iter().find(|&&(held, _)| held == number) {
+            Some(&(_, value)) => Ok(Value::fixnum(value)),
+            None => Ok(Value::fixnum(number.wrapping_mul(number))),
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = Key<'_>> {
+        std::iter::empty()
+    }
+
+    fn set<'gc>(&mut self, _: &Mutation<'gc>, key: Key<'_>, value: Value<'gc>) -> Result<(), Refused> {
+        let Key::Integer(number) = key else { return Err(Refused) };
+        if let Some(value) = value.as_fixnum() {
+            self.written.push((number, value));
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, _: Key<'_>) -> bool {
+        true
+    }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
+}
+
+/// Returns how many times `table` asks its host when the integer keys `keys` are read.
+fn host_reads<'gc>(mc: &Mutation<'gc>, table: Table<'gc>, reads: &Rc<Cell<usize>>, keys: &[i64]) -> usize {
+    let before = reads.get();
+    for &key in keys {
+        table.get(mc, fix(key)).unwrap();
+    }
+    reads.get() - before
+}
+
+/// A value that a program writes over a cached one takes its place in the count: a table does not count, and a plain value
+/// over a plain value pushes nothing out. A deleted value no longer counts either.
+#[test]
+fn writes_and_deletes_keep_the_count_of_plain_values() {
+    let reads = Rc::new(Cell::new(0));
+    arena().mutate(|mc| {
+        let table = Tables::new(mc).external(Ledger { reads: reads.clone(), limit: Some(3), written: Vec::new() }, 0).unwrap();
+        assert_eq!(host_reads(mc, table, &reads, &[1, 2, 3]), 3);
+        let nested = Tables::new(mc).make().unwrap().value(mc);
+        table.set(mc, fix(2), nested).unwrap();
+        assert_eq!((host_reads(mc, table, &reads, &[4]), host_reads(mc, table, &reads, &[1, 3, 4]), plain_cached(mc, table)), (1, 0, 3));
+        table.delete(mc, fix(1)).unwrap();
+        assert_eq!((host_reads(mc, table, &reads, &[5]), host_reads(mc, table, &reads, &[3, 4, 5]), plain_cached(mc, table)), (1, 0, 3));
+        table.set(mc, fix(4), fix(40)).unwrap();
+        assert_eq!((host_reads(mc, table, &reads, &[3, 4, 5]), table.get(mc, fix(4))), (0, Ok(Some(fix(40)))));
+        // Key 3 is the oldest plain value, so key 6 pushes it out.
+        assert_eq!((host_reads(mc, table, &reads, &[6]), host_reads(mc, table, &reads, &[4, 5, 6]), host_reads(mc, table, &reads, &[3])), (1, 0, 1));
+        assert_eq!((table.get(mc, fix(2)), plain_cached(mc, table)), (Ok(Some(nested)), 3));
+        // A plain value written over the table counts again, and pushes out the oldest.
+        table.set(mc, fix(2), fix(20)).unwrap();
+        assert_eq!((plain_cached(mc, table), host_reads(mc, table, &reads, &[2])), (3, 0));
+    });
+}
+
+/// The cache of a table with a limit keeps the order in which it read its keys through every rebuild, and it keeps its arrays.
+#[test]
+fn a_cache_pushes_out_the_oldest_through_rebuilds() {
+    let reads = Rc::new(Cell::new(0));
+    arena().mutate(|mc| {
+        let table = Tables::new(mc).external(Squared { reads: reads.clone(), limit: Some(256) }, 0).unwrap();
+        let nested = table.get(mc, fix(-1)).unwrap();
+        let mut index = None;
+        for number in 0..5_000 {
+            table.get(mc, fix(number)).unwrap();
+            if number == 2_000 {
+                index = index_of(mc, table);
+            }
+        }
+        assert_eq!((index_of(mc, table) == index, plain_cached(mc, table)), (true, 256));
+        let newest: Vec<i64> = (4_744..5_000).collect();
+        assert_eq!((host_reads(mc, table, &reads, &newest), host_reads(mc, table, &reads, &[4_743])), (0, 1));
+        assert_eq!((table.get(mc, fix(-1)), host_reads(mc, table, &reads, &[-1])), (Ok(nested), 0));
+    });
+}
+
+/// Reads the field `name` of `table`, and returns its value and how many times the host was asked.
+fn field_read<'gc>(mc: &Mutation<'gc>, table: Table<'gc>, reads: &Rc<Cell<usize>>, name: &str) -> (Option<Value<'gc>>, usize) {
+    let before = reads.get();
+    let value = table.get(mc, symbol(mc, name)).unwrap();
+    (value, reads.get() - before)
+}
+
+/// A table with a shape caches its fields at their positions, and still caches at most its limit of plain values.
+#[test]
+fn a_table_of_a_shape_caches_at_most_its_limit() {
+    let reads = Rc::new(Cell::new(0));
+    arena().mutate(|mc| {
+        let shape = shape_of(mc, &["x", "yy", "zzz"]);
+        let host = Ledger { reads: reads.clone(), limit: Some(2), written: Vec::new() };
+        let table = Tables::new(mc).external_shaped(shape, host, 0).unwrap();
+        let three = [field_read(mc, table, &reads, "x"), field_read(mc, table, &reads, "yy"), field_read(mc, table, &reads, "zzz")];
+        assert_eq!(three, [(Some(fix(1)), 1), (Some(fix(2)), 1), (Some(fix(3)), 1)]);
+        let newest = [field_read(mc, table, &reads, "yy"), field_read(mc, table, &reads, "zzz")];
+        assert_eq!((newest, plain_cached(mc, table)), ([(Some(fix(2)), 0), (Some(fix(3)), 0)], 2));
+        assert_eq!((field_read(mc, table, &reads, "x"), plain_cached(mc, table)), ((Some(fix(1)), 1), 2));
+        // Reading `x` pushed out `yy`, the oldest field.
+        assert_eq!((field_read(mc, table, &reads, "zzz"), field_read(mc, table, &reads, "yy")), ((Some(fix(3)), 0), (Some(fix(2)), 1)));
+    });
+}

@@ -10,7 +10,7 @@ use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_common_core::Fault;
 use ragwort_common_core::host::{HostCx, HostLibrary, Reply, host_call};
 use ragwort_common_core::objects::Module;
-use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HostDispatch, Wasm, WasmHostLib, WasmRuntime, WasmValue};
+use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HostDispatch, Wasm, WasmHostLib, WasmRuntime, WasmSession, WasmValue};
 
 use super::*;
 
@@ -123,36 +123,79 @@ impl Hosted {
         Self { runtime, go }
     }
 
+    /// Runs `body` in a step, in which the test runs code and makes and reads values.
+    fn step<R>(&mut self, body: impl for<'gc> FnOnce(&mut Step<'_, '_, 'gc>) -> R) -> R {
+        let state = Rc::clone(self.runtime.state());
+        let go = &self.go;
+        self.runtime.step(|session| body(&mut Step { session, go, state })).expect("a step")
+    }
+}
+
+/// A step of a [`Hosted`] runtime. Its values are valid until it ends.
+struct Step<'a, 's, 'gc> {
+    session: &'a mut WasmSession<'s, 'gc, Wasmtime>,
+    go: &'a wasmtime::TypedFunc<(i32, i32, i32), i32>,
+    state: Rc<RefCell<HostState>>,
+}
+
+impl<'gc> Step<'_, '_, 'gc> {
     /// Stores `args` at `sp` of the running segment and raises `sp` past them, as compiled code does, calls host call `index`
     /// through the import, and returns its status and the slots from the base up to `sp`. Then lowers `sp` to where it was.
-    fn call(&mut self, index: i32, args: &[WasmValue]) -> (i32, Vec<WasmValue>) {
-        let instance = self.runtime.instance();
+    fn call(&mut self, index: i32, args: &[WasmValue<'gc>]) -> (i32, Vec<WasmValue<'gc>>) {
+        let instance = self.session.instance();
         let window = export(instance, Export::StackWindow, &[]) as u32;
         let (base, end, sp) = stack_window(instance, window);
         let slot = (sp - base) / 8;
         assert!(sp + 8 * args.len() as u32 <= end, "the test's arguments fit the segment");
         let mut stored = Vec::new();
         for arg in args {
-            stored.extend(arg.0.to_le_bytes());
+            stored.extend(arg.bits().to_le_bytes());
         }
         instance.write(sp, &stored).expect("the arguments are stored");
         instance.write(window + 8, &(sp + stored.len() as u32).to_le_bytes()).expect("sp is set");
         let status = self.go.call(&mut instance.store, (index, slot as i32, args.len() as i32)).expect("the call returns");
         // The call may have moved the segment, but slot offsets stay.
         let (base, _, top) = stack_window(instance, window);
-        let mut left = Vec::new();
+        let mut words = Vec::new();
         for address in (base + slot * 8..top).step_by(8) {
             let mut word = [0; 8];
             instance.read(address, &mut word).expect("a slot");
-            left.push(WasmValue(u64::from_le_bytes(word)));
+            words.push(u64::from_le_bytes(word));
         }
         instance.write(window + 8, &(base + slot * 8).to_le_bytes()).expect("sp is set");
+        let left = self.session.with_cx(|cx| {
+            let mut left = Vec::new();
+            for word in words {
+                left.push(cx.value_from_bits(word));
+            }
+            left
+        });
         (status, left)
     }
 
     /// Takes the fault of the last host call.
     fn fault(&self) -> Option<Fault> {
-        self.runtime.state().borrow_mut().take_fault()
+        self.state.borrow_mut().take_fault()
+    }
+
+    /// Makes the string `text`.
+    fn string(&mut self, text: &str) -> WasmValue<'gc> {
+        self.session
+            .with_cx(|cx| {
+                let made = HostCx::string(cx, text)?;
+                Ok::<WasmValue<'gc>, Fault>(HostCx::str_value(cx, made))
+            })
+            .expect("room for a string")
+    }
+
+    /// Reads the string `value`.
+    fn read_string(&mut self, value: WasmValue<'gc>) -> Option<String> {
+        self.session.with_cx(|cx| HostCx::as_string(cx, value)).expect("the string is read")
+    }
+
+    /// Returns the fixnum `number`.
+    fn fixnum(&mut self, number: i64) -> WasmValue<'gc> {
+        self.session.with_cx(|cx| cx.value_from_bits(fixnum_bits(number)))
     }
 }
 
@@ -171,121 +214,106 @@ fn stack_window(instance: &mut WasmtimeInstance, window: u32) -> (u32, u32, u32)
     (u32::from_le_bytes(halves[0]), u32::from_le_bytes(halves[1]), u32::from_le_bytes(halves[2]))
 }
 
-/// Makes the string `text` in a step of `hosted`.
-fn string(hosted: &mut Hosted, text: &str) -> WasmValue {
-    let mut session = hosted.runtime.begin_step().expect("a step");
-    session
-        .with_cx(|cx| {
-            let made = HostCx::string(cx, text)?;
-            Ok::<WasmValue, Fault>(HostCx::str_value(cx, made))
-        })
-        .expect("room for a string")
-}
-
-/// Reads the string `value` in a step of `hosted`.
-fn read_string(hosted: &mut Hosted, value: WasmValue) -> Option<String> {
-    let mut session = hosted.runtime.begin_step().expect("a step");
-    session.with_cx(|cx| HostCx::as_string(cx, value)).expect("the string is read")
-}
-
-/// Returns the fixnum `number`. Values made in a step stay valid in later steps until a collection, which runs between steps.
-fn fixnum(number: i64) -> WasmValue {
-    WasmValue(Value::fixnum(number).expect("a fixnum").to_bits())
+/// Returns the bits of the fixnum `number`.
+fn fixnum_bits(number: i64) -> u64 {
+    Value::fixnum(number).expect("a fixnum").to_bits()
 }
 
 #[test]
 fn host_calls_read_and_make_values_through_the_import() {
     let mut hosted = Hosted::new();
-    let text = string(&mut hosted, "hi");
-    let (status, reply) = hosted.call(0, &[text]);
-    assert_eq!(status, HOST_VALUE);
-    assert_eq!(read_string(&mut hosted, reply[0]).as_deref(), Some("HI"));
+    hosted.step(|step| {
+        let text = step.string("hi");
+        let (status, reply) = step.call(0, &[text]);
+        assert_eq!(status, HOST_VALUE);
+        assert_eq!(step.read_string(reply[0]).as_deref(), Some("HI"));
 
-    let list = {
-        let mut session = hosted.runtime.begin_step().expect("a step");
-        session.with_cx(|cx| HostCx::list(cx, &[fixnum(1), fixnum(2), fixnum(3)])).expect("room for a list")
-    };
-    assert_eq!(hosted.call(1, &[list]), (HOST_VALUE, vec![fixnum(6)]));
+        let numbers = [step.fixnum(1), step.fixnum(2), step.fixnum(3)];
+        let list = step.session.with_cx(|cx| HostCx::list(cx, &numbers)).expect("room for a list");
+        let six = step.fixnum(6);
+        assert_eq!(step.call(1, &[list]), (HOST_VALUE, vec![six]));
 
-    let mixed = {
-        let mut session = hosted.runtime.begin_step().expect("a step");
-        session.with_cx(|cx| HostCx::list(cx, &[fixnum(1), WasmValue(Value::TRUE.to_bits())])).expect("room for a list")
-    };
-    assert_eq!(hosted.call(1, &[mixed]).0, HOST_FAULT);
-    assert!(matches!(hosted.fault(), Some(Fault::WrongArgument(_))));
+        let mixed = step
+            .session
+            .with_cx(|cx| {
+                let truth = HostCx::boolean(cx, true);
+                HostCx::list(cx, &[numbers[0], truth])
+            })
+            .expect("room for a list");
+        assert_eq!(step.call(1, &[mixed]).0, HOST_FAULT);
+        assert!(matches!(step.fault(), Some(Fault::WrongArgument(_))));
+    });
 }
 
 #[test]
 fn immediates_and_boxed_numbers_go_both_ways() {
     let mut hosted = Hosted::new();
-    let big = i64::MAX - 5;
-    let args = {
-        let mut session = hosted.runtime.begin_step().expect("a step");
-        session.with_cx(|cx| [HostCx::real(cx, 0.1).expect("a real"), fixnum(-42), HostCx::char(cx, 'λ'), HostCx::boolean(cx, true)])
-    };
-    let (status, reply) = hosted.call(5, &args);
-    assert_eq!(status, HOST_VALUE);
-    // Four arguments in, one value out: `sp` is just past the reply.
-    assert_eq!(reply.len(), 1);
-    let mut session = hosted.runtime.begin_step().expect("a step");
-    let items = session
-        .with_cx(|cx| {
-            let vector = HostCx::as_vector(cx, reply[0]).ok_or(Fault::WrongType)?;
-            HostCx::vector_items(cx, vector)
-        })
-        .expect("a vector");
-    assert_eq!(items.len(), 4);
-    session.with_cx(|cx| {
-        assert_eq!(cx.as_real(items[0]), Some(0.1));
-        assert_eq!(cx.as_integer(items[1]), Some(-42));
-        assert_eq!(cx.as_char(items[2]), Some('λ'));
-        assert_eq!(cx.as_boolean(items[3]), Some(true));
-        let bignum = cx.integer(big).expect("a bignum");
-        assert!(Value::from_bits(bignum.0).as_fixnum().is_none());
+    hosted.step(|step| {
+        let big = i64::MAX - 5;
+        let minus = step.fixnum(-42);
+        let args = step.session.with_cx(|cx| [HostCx::real(cx, 0.1).expect("a real"), minus, HostCx::char(cx, 'λ'), HostCx::boolean(cx, true)]);
+        let (status, reply) = step.call(5, &args);
+        assert_eq!(status, HOST_VALUE);
+        // Four arguments in, one value out: `sp` is just past the reply.
+        assert_eq!(reply.len(), 1);
+        let items = step
+            .session
+            .with_cx(|cx| {
+                let vector = HostCx::as_vector(cx, reply[0]).ok_or(Fault::WrongType)?;
+                HostCx::vector_items(cx, vector)
+            })
+            .expect("a vector");
+        assert_eq!(items.len(), 4);
+        step.session.with_cx(|cx| {
+            assert_eq!(cx.as_real(items[0]), Some(0.1));
+            assert_eq!(cx.as_integer(items[1]), Some(-42));
+            assert_eq!(cx.as_char(items[2]), Some('λ'));
+            assert_eq!(cx.as_boolean(items[3]), Some(true));
+            let bignum = cx.integer(big).expect("a bignum");
+            assert!(Value::from_bits(bignum.bits()).as_fixnum().is_none());
+        });
     });
 }
 
 #[test]
 fn each_reply_comes_back_as_its_status() {
     let mut hosted = Hosted::new();
-    let (procedure, arg) = (fixnum(7), fixnum(8));
-    assert_eq!(hosted.call(3, &[arg]), (HOST_RAISE, vec![arg]));
-    let (status, reply) = hosted.call(2, &[procedure, arg]);
-    assert_eq!((status, reply[0]), (HOST_CALL, procedure));
-    let mut session = hosted.runtime.begin_step().expect("a step");
-    assert_eq!(session.with_cx(|cx| HostCx::list_items(cx, reply[1])), Ok(Some(vec![arg])));
-    drop(session);
+    hosted.step(|step| {
+        let (procedure, arg) = (step.fixnum(7), step.fixnum(8));
+        assert_eq!(step.call(3, &[arg]), (HOST_RAISE, vec![arg]));
+        let (status, reply) = step.call(2, &[procedure, arg]);
+        assert_eq!((status, reply[0]), (HOST_CALL, procedure));
+        assert_eq!(step.session.with_cx(|cx| HostCx::list_items(cx, reply[1])), Ok(Some(vec![arg])));
 
-    // A host yield needs compiled code that unwinds to the resume loop, and there is no wasm compiler yet.
-    assert_eq!(hosted.call(4, &[arg]), (HOST_FAULT, vec![arg]));
-    assert_eq!(hosted.fault(), Some(Fault::NoCoroutine));
-    assert_eq!(hosted.call(0, &[arg, arg]).0, HOST_FAULT);
-    assert_eq!(hosted.fault(), Some(Fault::Arity));
-    assert_eq!(hosted.call(99, &[]).0, HOST_FAULT);
-    assert_eq!(hosted.fault(), Some(Fault::Malformed));
+        // A host yield needs compiled code that unwinds to the resume loop, and there is no wasm compiler yet.
+        assert_eq!(step.call(4, &[arg]), (HOST_FAULT, vec![arg]));
+        assert_eq!(step.fault(), Some(Fault::NoCoroutine));
+        assert_eq!(step.call(0, &[arg, arg]).0, HOST_FAULT);
+        assert_eq!(step.fault(), Some(Fault::Arity));
+        assert_eq!(step.call(99, &[]).0, HOST_FAULT);
+        assert_eq!(step.fault(), Some(Fault::Malformed));
+    });
 }
 
 #[test]
 fn handles_and_externals_outlive_a_collection() {
     let mut hosted = Hosted::new();
-    let text = string(&mut hosted, "kept across a collection");
-    let handle = {
-        let mut session = hosted.runtime.begin_step().expect("a step");
-        Wasm::<Wasmtime>::handle(&mut session, text).expect("a root slot")
-    };
-    let (status, wrapped) = hosted.call(6, &[fixnum(11)]);
-    assert_eq!(status, HOST_VALUE);
-    let kept = {
-        let mut session = hosted.runtime.begin_step().expect("a step");
-        Wasm::<Wasmtime>::handle(&mut session, wrapped[0]).expect("a root slot")
-    };
+    let (handle, kept) = hosted.step(|step| {
+        let text = step.string("kept across a collection");
+        let handle = Wasm::<Wasmtime>::handle(step.session, text).expect("a root slot");
+        let eleven = step.fixnum(11);
+        let (status, wrapped) = step.call(6, &[eleven]);
+        assert_eq!(status, HOST_VALUE);
+        (handle, Wasm::<Wasmtime>::handle(step.session, wrapped[0]).expect("a root slot"))
+    });
     hosted.runtime.collect().expect("a collection");
-    let (text, wrapped) = {
-        let mut session = hosted.runtime.begin_step().expect("a step");
-        (Wasm::<Wasmtime>::value(&mut session, &handle).expect("the kept string"), Wasm::<Wasmtime>::value(&mut session, &kept).expect("the kept reference"))
-    };
-    assert_eq!(read_string(&mut hosted, text).as_deref(), Some("kept across a collection"));
-    assert_eq!(hosted.call(7, &[wrapped]), (HOST_VALUE, vec![fixnum(11)]));
+    hosted.step(|step| {
+        let text = Wasm::<Wasmtime>::value(step.session, &handle).expect("the kept string");
+        let wrapped = Wasm::<Wasmtime>::value(step.session, &kept).expect("the kept reference");
+        assert_eq!(step.read_string(text).as_deref(), Some("kept across a collection"));
+        let eleven = step.fixnum(11);
+        assert_eq!(step.call(7, &[wrapped]), (HOST_VALUE, vec![eleven]));
+    });
     assert_eq!(hosted.runtime.state().borrow().externals(), 1);
 
     // Its slot freed, the reference is garbage. The collection gives its handle back, and the host drops its data.
@@ -311,26 +339,28 @@ fn handles_grow_the_root_table_and_reuse_freed_slots() {
     let count = first_len as usize * 3;
     let mut handles = Vec::new();
     for number in 0..count {
-        let text = string(&mut hosted, &format!("handle number {number}"));
-        let mut session = hosted.runtime.begin_step().expect("a step");
-        handles.push(Wasm::<Wasmtime>::handle(&mut session, text).expect("a root slot"));
+        hosted.step(|step| {
+            let text = step.string(&format!("handle number {number}"));
+            handles.push(Wasm::<Wasmtime>::handle(step.session, text).expect("a root slot"));
+        });
     }
     let (table, len) = root_table(&mut hosted);
     assert!(len as usize >= count && table != first_table, "the table grew");
     hosted.runtime.collect().expect("a collection");
     for (number, handle) in handles.iter().enumerate() {
-        let text = {
-            let mut session = hosted.runtime.begin_step().expect("a step");
-            Wasm::<Wasmtime>::value(&mut session, handle).expect("the kept string")
-        };
-        assert_eq!(read_string(&mut hosted, text), Some(format!("handle number {number}")));
+        hosted.step(|step| {
+            let text = Wasm::<Wasmtime>::value(step.session, handle).expect("the kept string");
+            assert_eq!(step.read_string(text), Some(format!("handle number {number}")));
+        });
     }
 
     // Freed slots are taken again before the table grows.
     handles.truncate(count / 2);
     for _ in count / 2..count {
-        let mut session = hosted.runtime.begin_step().expect("a step");
-        handles.push(Wasm::<Wasmtime>::handle(&mut session, fixnum(5)).expect("a root slot"));
+        hosted.step(|step| {
+            let five = step.fixnum(5);
+            handles.push(Wasm::<Wasmtime>::handle(step.session, five).expect("a root slot"));
+        });
     }
     assert_eq!(root_table(&mut hosted), (table, len));
 }
@@ -338,30 +368,33 @@ fn handles_grow_the_root_table_and_reuse_freed_slots() {
 #[test]
 fn a_reply_that_does_not_fit_grows_the_segment() {
     let mut hosted = Hosted::new();
-    let instance = hosted.runtime.instance();
-    let window = export(instance, Export::StackWindow, &[]) as u32;
-    let (base, end, sp) = stack_window(instance, window);
-    let start = (sp - base) / 8;
-    // Fill the segment but for one slot: the argument fits, and a reply of two would not.
-    let filler = ((end - sp) / 8 - 1) as usize;
-    let mut stored = Vec::new();
-    for number in 0..filler {
-        stored.extend(fixnum(number as i64).0.to_le_bytes());
-    }
-    instance.write(sp, &stored).expect("the filler is stored");
-    instance.write(window + 8, &(sp + stored.len() as u32).to_le_bytes()).expect("sp is set");
+    hosted.step(|step| {
+        let instance = step.session.instance();
+        let window = export(instance, Export::StackWindow, &[]) as u32;
+        let (base, end, sp) = stack_window(instance, window);
+        let start = (sp - base) / 8;
+        // Fill the segment but for one slot: the argument fits, and a reply of two would not.
+        let filler = ((end - sp) / 8 - 1) as usize;
+        let mut stored = Vec::new();
+        for number in 0..filler {
+            stored.extend(fixnum_bits(number as i64).to_le_bytes());
+        }
+        instance.write(sp, &stored).expect("the filler is stored");
+        instance.write(window + 8, &(sp + stored.len() as u32).to_le_bytes()).expect("sp is set");
 
-    assert_eq!(hosted.call(6, &[fixnum(11)]).0, HOST_VALUE);
-    let instance = hosted.runtime.instance();
-    let (base, end, top) = stack_window(instance, window);
-    assert!(end - base > (filler as u32 + start + 1) * 8, "the segment grew");
-    for number in 0..filler {
-        let mut word = [0; 8];
-        instance.read(base + (start + number as u32) * 8, &mut word).expect("a slot");
-        assert_eq!(WasmValue(u64::from_le_bytes(word)), fixnum(number as i64), "the growth kept slot {number}");
-    }
-    assert_eq!(top, base + (start + filler as u32) * 8);
-    instance.write(window + 8, &(base + start * 8).to_le_bytes()).expect("sp is set");
+        let eleven = step.fixnum(11);
+        assert_eq!(step.call(6, &[eleven]).0, HOST_VALUE);
+        let instance = step.session.instance();
+        let (base, end, top) = stack_window(instance, window);
+        assert!(end - base > (filler as u32 + start + 1) * 8, "the segment grew");
+        for number in 0..filler {
+            let mut word = [0; 8];
+            instance.read(base + (start + number as u32) * 8, &mut word).expect("a slot");
+            assert_eq!(u64::from_le_bytes(word), fixnum_bits(number as i64), "the growth kept slot {number}");
+        }
+        assert_eq!(top, base + (start + filler as u32) * 8);
+        instance.write(window + 8, &(base + start * 8).to_le_bytes()).expect("sp is set");
+    });
 }
 
 /// Finds no module.

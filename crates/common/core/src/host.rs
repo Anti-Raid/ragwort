@@ -64,6 +64,7 @@
 use std::any::Any;
 use std::marker::PhantomData;
 
+use ragwort_common_types::cache::CACHE_LIMIT;
 use ragwort_common_types::external::ExternalKind;
 // Host-owned tables and vectors read keys and stored values as these.
 pub use ragwort_common_types::table::{Key, Refused};
@@ -496,6 +497,13 @@ pub trait HostTable: 'static {
 
     /// Removes every entry.
     fn clear(&mut self) {}
+
+    /// Returns how many plain values a back end caches, as
+    /// [`ExternalTable::cache_limit`](ragwort_common_types::table::ExternalTable::cache_limit) says. It is read once, when the
+    /// table is made.
+    fn cache_limit(&self) -> Option<usize> {
+        Some(CACHE_LIMIT)
+    }
 }
 
 /// A vector whose items the host keeps. A program reads it in place, on every back end: see [`HostCx::external_vector`]. It is
@@ -520,6 +528,12 @@ pub trait HostVector: 'static {
     fn set(&mut self, index: usize, value: Key<'_>) -> Result<(), Refused> {
         let _ = (index, value);
         Err(Refused)
+    }
+
+    /// Returns how many plain items a back end caches, as [`HostTable::cache_limit`] does for a table. It is read once, when
+    /// the vector is made.
+    fn cache_limit(&self) -> Option<usize> {
+        Some(CACHE_LIMIT)
     }
 }
 

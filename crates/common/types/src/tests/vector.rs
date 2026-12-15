@@ -4,6 +4,7 @@ use std::rc::Rc;
 use crate::gc::Arena;
 
 use super::*;
+use crate::cache;
 use crate::pair::Pairs;
 
 fn arena() -> Arena {
@@ -262,13 +263,19 @@ fn any_vector_is_set_through_one_method() {
 }
 
 /// The squares of the indices below a length. The host computes each square when it is requested. `reads` counts the calls of `get`.
+/// `limit` is the vector's cache limit.
 struct Squares {
     len: usize,
     reads: Rc<Cell<usize>>,
+    limit: Option<usize>,
 }
 
 impl ExternalVector for Squares {
     const WRITABLE: bool = true;
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
 
     fn len(&self) -> usize {
         self.len
@@ -289,7 +296,7 @@ impl ExternalVector for Squares {
 fn a_long_external_vector_remembers_what_is_read_in_chunks() {
     let reads = Rc::new(Cell::new(0));
     let arena = Arena::new(4 << 20, 1);
-    arena.mutate(|mc| mc.set_root(0, Vectors::new(mc).external(Squares { len: 10_000, reads: reads.clone() }, 0).unwrap().value(mc)));
+    arena.mutate(|mc| mc.set_root(0, Vectors::new(mc).external(Squares { len: 10_000, reads: reads.clone(), limit: None }, 0).unwrap().value(mc)));
     let before = arena.used();
     arena.mutate(|mc| {
         let vector = ExternVector::of(mc.root(0)).unwrap();
@@ -333,11 +340,119 @@ fn a_long_external_vector_remembers_what_is_read_in_chunks() {
     // Check vectors of one element, of exactly one chunk, and of one element more than a chunk.
     arena.mutate(|mc| {
         for len in [1, 64, 65] {
-            let vector = Vectors::new(mc).external(Squares { len, reads: reads.clone() }, 0).unwrap();
+            let vector = Vectors::new(mc).external(Squares { len, reads: reads.clone(), limit: None }, 0).unwrap();
             for index in 0..len {
                 assert_eq!(vector.get(mc, index), Ok(Some(fix((index * index) as i64))), "{index} of {len}");
             }
             assert_eq!(vector.get(mc, len), Ok(None));
         }
     });
+}
+
+/// Squares, except that element 0 is a vector that the host makes when it is read. `reads` counts the calls of `get`.
+struct Nested {
+    len: usize,
+    reads: Rc<Cell<usize>>,
+    limit: Option<usize>,
+}
+
+impl ExternalVector for Nested {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get<'gc>(&self, mc: &Mutation<'gc>, index: usize) -> Result<Value<'gc>, Error> {
+        self.reads.set(self.reads.get() + 1);
+        if index == 0 {
+            let inner = Squares { len: 1, reads: Rc::new(Cell::new(0)), limit: None };
+            return Ok(Vectors::new(mc).external(inner, 0)?.value(mc));
+        }
+        Ok(fix((index * index) as i64))
+    }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
+}
+
+/// Returns the number of plain elements that `vector` caches.
+fn plain_cached<'gc>(mc: &Mutation<'gc>, vector: ExternVector<'gc>) -> usize {
+    let mut count = 0;
+    for index in 0..vector.len(mc) {
+        if vector.remembered(mc, index).is_some_and(cache::evictable) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// A vector caches at most its limit of plain elements. Past the limit, each new one pushes out the oldest, which the host is
+/// asked for again. A nested vector is always kept, so it stays the same object. Both the flat and the chunked cache do this.
+#[test]
+fn an_external_vector_caches_at_most_its_limit() {
+    for len in [10, 1000] {
+        let reads = Rc::new(Cell::new(0));
+        arena().mutate(|mc| {
+            let vector = Vectors::new(mc).external(Nested { len, reads: reads.clone(), limit: Some(4) }, 0).unwrap();
+            let nested = vector.get(mc, 0).unwrap();
+            for index in 1..10 {
+                vector.get(mc, index).unwrap();
+                assert!(plain_cached(mc, vector) <= 4, "{index} of {len}");
+            }
+            assert_eq!(reads.get(), 10);
+            for index in 6..10 {
+                vector.get(mc, index).unwrap();
+            }
+            assert_eq!(reads.get(), 10);
+            // Element 5 was pushed out, so the host is asked again.
+            assert_eq!((vector.get(mc, 5), reads.get()), (Ok(Some(fix(25))), 11));
+            assert_eq!((vector.get(mc, 0), reads.get(), plain_cached(mc, vector)), (Ok(nested), 11, 4));
+        });
+    }
+}
+
+/// A limit of `0` caches no plain element, so the host is asked on every read. A nested vector is still kept.
+#[test]
+fn a_vector_with_a_limit_of_zero_asks_its_host_every_time() {
+    let reads = Rc::new(Cell::new(0));
+    arena().mutate(|mc| {
+        let vector = Vectors::new(mc).external(Nested { len: 3, reads: reads.clone(), limit: Some(0) }, 0).unwrap();
+        assert_eq!((vector.get(mc, 2), vector.get(mc, 2), reads.get()), (Ok(Some(fix(4))), Ok(Some(fix(4))), 2));
+        let nested = vector.get(mc, 0).unwrap();
+        assert_eq!((vector.get(mc, 0), reads.get(), plain_cached(mc, vector)), (Ok(nested), 3, 0));
+    });
+}
+
+/// Returns the bytes that the cache of a vector of 200,000 squares holds after every element is read, with the cache limit
+/// `limit`.
+fn cache_bytes(limit: Option<usize>) -> usize {
+    let reads = Rc::new(Cell::new(0));
+    let mut arena = Arena::new(64 << 20, 1);
+    // The second collection sweeps what the first found dead, so the bytes are those of live objects.
+    arena.collect();
+    arena.collect();
+    let before = arena.occupied_bytes();
+    arena.mutate(|mc| mc.set_root(0, Vectors::new(mc).external(Squares { len: 200_000, reads: reads.clone(), limit }, 0).unwrap().value(mc)));
+    for start in (0..200_000).step_by(10_000) {
+        arena.mutate(|mc| {
+            let vector = ExternVector::of(mc.root(0)).unwrap();
+            for index in start..start + 10_000 {
+                vector.get(mc, index).unwrap();
+            }
+        });
+    }
+    assert_eq!(reads.get(), 200_000);
+    arena.collect();
+    arena.collect();
+    arena.occupied_bytes().saturating_sub(before)
+}
+
+/// The cache of a vector with a limit stays small however many elements are read: the chunks that hold no element are dropped,
+/// and the collector takes back their bytes. Without a limit, the cache holds every element.
+#[test]
+fn a_vector_cache_stays_small_over_many_reads() {
+    let capped = cache_bytes(Some(256));
+    assert!(capped < 128 << 10, "{capped} bytes with a limit");
+    let unlimited = cache_bytes(None);
+    assert!(unlimited > 1 << 20, "{unlimited} bytes without a limit");
 }

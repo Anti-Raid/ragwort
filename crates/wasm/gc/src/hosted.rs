@@ -1,6 +1,7 @@
 //! Tables and vectors that the host keeps. Each one is an external table or vector of the arena, as on the VM, whose host is a
 //! [`Remote`] that asks the real host through the import `ragwort.host_object`. The arena caches what it reads, as for the VM's
-//! external tables, so the host sees a key once until a program writes it. Nothing of the host's data is copied up front.
+//! external tables, so the host sees a key once until a program writes it or the cache limit pushes it out. Nothing of the
+//! host's data is copied up front.
 //! See `ABI.md`, section 4.10.
 //!
 //! The import runs inside the mutation of the export that reads the table. Each such export asks [`room`](crate::room)
@@ -45,6 +46,9 @@ const TAG_TABLE: u64 = 8;
 const TAG_VECTOR: u64 = 9;
 /// Written to the result before each question, so a result the host did not write is noticed.
 const TAG_UNSET: u64 = 0xFF;
+
+/// The cache limit word of a host table or vector that caches every value it reads.
+const NO_LIMIT: u32 = u32::MAX;
 
 /// The words of an item: its tag, its bits, and two more. A key or value has the address and length of its text there.
 const ITEM_WORDS: usize = 4;
@@ -155,12 +159,15 @@ fn result<'gc>(mc: &Mutation<'gc>, handle: u64) -> Result<Option<Value<'gc>>, Er
         }
         TAG_REAL => return Ok(Some(Value::flonum(mc, f64::from_bits(bits))?)),
         // The handle is given to a `Handle` at once, which gives it back to the host if making the table fails.
+        // Word 3 of a table or vector has the cache limit in its high half, and a vector's length in its low half.
         TAG_TABLE => {
-            let table = remote_table(mc, Handle(bits), None, extra & 1 != 0, (extra >> 1) as usize)?;
+            let made = Made { writable: extra & 1 != 0, bytes: (extra >> 1) as usize, limit: cache_limit((len >> 32) as u32) };
+            let table = remote_table(mc, Handle(bits), None, made)?;
             return Ok(Some(table.value(mc)));
         }
         TAG_VECTOR => {
-            let vector = remote_vector(mc, Handle(bits), len as usize, extra & 1 != 0, (extra >> 1) as usize)?;
+            let made = Made { writable: extra & 1 != 0, bytes: (extra >> 1) as usize, limit: cache_limit((len >> 32) as u32) };
+            let vector = remote_vector(mc, Handle(bits), (len & u64::from(u32::MAX)) as usize, made)?;
             return Ok(Some(vector.value(mc)));
         }
         TAG_STRING | TAG_SYMBOL => {}
@@ -307,17 +314,36 @@ impl Drop for Handle {
     }
 }
 
+/// Returns the cache limit that the host wrote as `word`.
+fn cache_limit(word: u32) -> Option<usize> {
+    if word == NO_LIMIT {
+        None
+    } else {
+        Some(word as usize)
+    }
+}
+
+/// What the host said of a table or vector it made: whether it is writable, the bytes the arena counts for it, and its cache
+/// limit.
+#[derive(Clone, Copy)]
+struct Made {
+    writable: bool,
+    bytes: usize,
+    limit: Option<usize>,
+}
+
 /// The host of an external table whose entries the real host keeps. `WRITABLE` is whether the host's table was writable when
 /// it was made.
 struct Remote<const WRITABLE: bool> {
     handle: Handle,
     /// The keys of the last listing, until a program writes the table.
     keys: OnceCell<Vec<Listed>>,
+    limit: Option<usize>,
 }
 
 impl<const WRITABLE: bool> Remote<WRITABLE> {
-    fn new(handle: Handle) -> Self {
-        Self { handle, keys: OnceCell::new() }
+    fn new(handle: Handle, limit: Option<usize>) -> Self {
+        Self { handle, keys: OnceCell::new(), limit }
     }
 }
 
@@ -383,12 +409,17 @@ impl<const WRITABLE: bool> ExternalTable for Remote<WRITABLE> {
         self.keys = OnceCell::new();
         ask(TABLE_CLEAR, self.handle.0);
     }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
 }
 
 /// The host of an external vector whose items the real host keeps.
 struct RemoteVector<const WRITABLE: bool> {
     handle: Handle,
     len: usize,
+    limit: Option<usize>,
 }
 
 impl<const WRITABLE: bool> ExternalVector for RemoteVector<WRITABLE> {
@@ -418,32 +449,39 @@ impl<const WRITABLE: bool> ExternalVector for RemoteVector<WRITABLE> {
         }
         Err(Refused)
     }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
 }
 
-/// Makes an external table of the host's table `handle`. The arena counts `bytes` for it. The handle goes back to the host
-/// when the table is collected, or at once if making it fails.
-fn remote_table<'gc>(mc: &Mutation<'gc>, handle: Handle, shape: Option<Shape<'gc>>, writable: bool, bytes: usize) -> Result<Table<'gc>, Error> {
+/// Makes an external table of the host's table `handle`. The arena counts `made.bytes` for it. The handle goes back to the
+/// host when the table is collected, or at once if making it fails.
+fn remote_table<'gc>(mc: &Mutation<'gc>, handle: Handle, shape: Option<Shape<'gc>>, made: Made) -> Result<Table<'gc>, Error> {
     let tables = Tables::new(mc);
-    match (shape, writable) {
-        (Some(shape), true) => tables.external_shaped(shape, Remote::<true>::new(handle), bytes),
-        (Some(shape), false) => tables.external_shaped(shape, Remote::<false>::new(handle), bytes),
-        (None, true) => tables.external(Remote::<true>::new(handle), bytes),
-        (None, false) => tables.external(Remote::<false>::new(handle), bytes),
+    let bytes = made.bytes;
+    match (shape, made.writable) {
+        (Some(shape), true) => tables.external_shaped(shape, Remote::<true>::new(handle, made.limit), bytes),
+        (Some(shape), false) => tables.external_shaped(shape, Remote::<false>::new(handle, made.limit), bytes),
+        (None, true) => tables.external(Remote::<true>::new(handle, made.limit), bytes),
+        (None, false) => tables.external(Remote::<false>::new(handle, made.limit), bytes),
     }
 }
 
 /// Makes an external vector of `len` items of the host's vector `handle`, as [`remote_table`] does.
-fn remote_vector<'gc>(mc: &Mutation<'gc>, handle: Handle, len: usize, writable: bool, bytes: usize) -> Result<ExternVector<'gc>, Error> {
+fn remote_vector<'gc>(mc: &Mutation<'gc>, handle: Handle, len: usize, made: Made) -> Result<ExternVector<'gc>, Error> {
     let vectors = Vectors::new(mc);
-    if writable {
-        return Ok(vectors.external(RemoteVector::<true> { handle, len }, bytes)?);
+    let limit = made.limit;
+    if made.writable {
+        return Ok(vectors.external(RemoteVector::<true> { handle, len, limit }, made.bytes)?);
     }
-    Ok(vectors.external(RemoteVector::<false> { handle, len }, bytes)?)
+    Ok(vectors.external(RemoteVector::<false> { handle, len, limit }, made.bytes)?)
 }
 
 /// Makes an external table of the host's table `handle`, with the shape `shape`, or with none if `shape` is `#f`. The runtime
-/// takes the handle: it puts it on the dead list when the table is collected, or at once if making the table fails.
-pub fn make_host_table(handle: u64, shape: u64, writable: u32, bytes: u32) -> u64 {
+/// takes the handle: it puts it on the dead list when the table is collected, or at once if making the table fails. `limit` is
+/// the table's cache limit, or `u32::MAX` for none.
+pub fn make_host_table(handle: u64, shape: u64, writable: u32, bytes: u32, limit: u32) -> u64 {
     // The handle goes back to the host when this returns, unless a table took it.
     let unused = Cell::new(Some(Handle(handle)));
     with_mutation_u64(|mc| {
@@ -455,17 +493,19 @@ pub fn make_host_table(handle: u64, shape: u64, writable: u32, bytes: u32) -> u6
             Some(Shape::of(shape).ok_or(ERR_TYPE)?)
         };
         let handle = unused.take().ok_or(ERR_INVALID_ARG)?;
-        Ok(remote_table(mc, handle, shape, writable != 0, bytes as usize).map_err(code)?.value(mc))
+        let made = Made { writable: writable != 0, bytes: bytes as usize, limit: cache_limit(limit) };
+        Ok(remote_table(mc, handle, shape, made).map_err(code)?.value(mc))
     })
 }
 
 /// Makes an external vector of `len` items of the host's vector `handle`. The runtime takes the handle, as for
 /// [`make_host_table`].
-pub fn make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32) -> u64 {
+pub fn make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32, limit: u32) -> u64 {
     let unused = Cell::new(Some(Handle(handle)));
     with_mutation_u64(|mc| {
         room(mc, SMALL + bytes as usize)?;
         let handle = unused.take().ok_or(ERR_INVALID_ARG)?;
-        Ok(remote_vector(mc, handle, len as usize, writable != 0, bytes as usize).map_err(code)?.value(mc))
+        let made = Made { writable: writable != 0, bytes: bytes as usize, limit: cache_limit(limit) };
+        Ok(remote_vector(mc, handle, len as usize, made).map_err(code)?.value(mc))
     })
 }

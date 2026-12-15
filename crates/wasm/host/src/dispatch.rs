@@ -25,7 +25,7 @@ pub const HOST_FAULT: i32 = -1;
 const REPLY_SLOTS: u32 = 2;
 
 /// The function that runs an entry of a library on the runtime.
-type RunEntry = for<'a, 'c> fn(u16, &'a mut WasmCx<'c>) -> Result<Reply<WasmValue>, Fault>;
+type RunEntry = for<'a, 'c, 'gc> fn(u16, &'a mut WasmCx<'c, 'gc>) -> Result<Reply<WasmValue<'gc>>, Fault>;
 
 /// A [`HostLibrary`](ragwort_common_core::host::HostLibrary) as the wasm runtime runs it. Host calls are numbered across the libraries in order, as
 /// `ragwort_common_front::Callable` numbers them.
@@ -49,7 +49,7 @@ impl std::fmt::Debug for WasmHostLib {
 }
 
 /// Runs entry `entry` of `L`. Its lifetimes are late-bound, so it is a [`RunEntry`].
-fn run_entry<L: HostLibrary>(entry: u16, cx: &mut WasmCx<'_>) -> Result<Reply<WasmValue>, Fault> {
+fn run_entry<'gc, L: HostLibrary>(entry: u16, cx: &mut WasmCx<'_, 'gc>) -> Result<Reply<WasmValue<'gc>>, Fault> {
     L::run(entry, cx)
 }
 
@@ -116,10 +116,10 @@ impl HostDispatch {
         if reply_end > stack.capacity() {
             return Err(Fault::Malformed);
         }
-        direct::set_word(memory, stack.slot(base), first.0)?;
+        direct::set_word(memory, stack.slot(base), first.bits())?;
         let mut top = base + 1;
         if let Some(second) = second {
-            direct::set_word(memory, stack.slot(top), second.0)?;
+            direct::set_word(memory, stack.slot(top), second.bits())?;
             top += 1;
         }
         stack.set_top(memory, window, top)?;

@@ -1071,6 +1071,7 @@ mod events {
         #[host(MakeMessage)] Message,
         #[host(MakeCounters)] Counters,
         #[host(MakeNumbers)] Numbers,
+        #[host(MakeSquared)] Squared,
     }
 
     #[host_call(crate = ragwort_bytecode_vm::host, name = "message")]
@@ -1087,6 +1088,110 @@ mod events {
     fn make_numbers<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<C::Vector, Fault> {
         cx.external_vector(Numbers(vec![1, 2, 3]), 24)
     }
+
+    thread_local! {
+        /// The reads of every `Squared` table so far.
+        pub static SQUARED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Squares under integer keys, and an `Author` table under `-1`. It holds its cache limit.
+    struct Squared(Option<usize>);
+
+    impl HostTable for Squared {
+        fn len(&self) -> usize {
+            0
+        }
+
+        fn has(&self, key: Key<'_>) -> bool {
+            matches!(key, Key::Integer(_))
+        }
+
+        fn get(&self, key: Key<'_>, out: &mut dyn HostOut) -> bool {
+            let Key::Integer(number) = key else { return false };
+            SQUARED_READS.with(|reads| reads.set(reads.get() + 1));
+            if number == -1 {
+                out.table(Box::new(Author), 0);
+            } else {
+                out.integer(number.wrapping_mul(number));
+            }
+            true
+        }
+
+        fn keys(&self) -> Vec<Key<'_>> {
+            Vec::new()
+        }
+
+        fn cache_limit(&self) -> Option<usize> {
+            self.0
+        }
+    }
+
+    /// Makes a `Squared` table with the cache limit `limit`, or with none if `limit` is negative.
+    #[host_call(crate = ragwort_bytecode_vm::host, name = "squared")]
+    fn make_squared<'gc, C: HostCx<'gc>>(cx: &mut C, limit: i64) -> Result<C::Table, Fault> {
+        cx.external_table(Squared(usize::try_from(limit).ok()), None, 0)
+    }
+}
+
+/// Returns the reads of every `Squared` table so far.
+fn squared_reads() -> usize {
+    events::SQUARED_READS.with(std::cell::Cell::get)
+}
+
+/// A program reads a host table with a cache limit. The VM caches at most the limit of plain values: past it, each new one pushes
+/// out the oldest, which the host is asked for again. A nested table is always kept, so it stays the same object. A limit of `0`
+/// asks the host on every read.
+#[test]
+fn the_vm_caches_at_most_the_limit_of_a_host_table() {
+    let mut arena = arena();
+    let bindings = "(define (squared limit) (rg/intr squared limit)) (provide (all-defined-out))";
+    assert_eq!(module_calling(&mut arena, "squares", &[bindings]), Ok(Ok("#<void>".into())));
+    let before = squared_reads();
+    let capped = "(require \"squares\")
+                  (define t (squared 4))
+                  (define author (table-ref t -1))
+                  (let loop ((i 0)) (if (< i 100) (begin (table-ref t i) (loop (+ i 1)))))
+                  (let loop ((i 96)) (if (< i 100) (begin (table-ref t i) (loop (+ i 1)))))
+                  (list (table-ref t 95) (eq? author (table-ref t -1)))";
+    assert_eq!(module_calling(&mut arena, "capped", &[capped]), Ok(Ok("(9025 #t)".into())));
+    // The nested table, the 100 keys, and key 95 again, which was pushed out.
+    assert_eq!(squared_reads() - before, 102);
+    let before = squared_reads();
+    let zero = "(require \"squares\") (define z (squared 0)) (list (table-ref z 3) (table-ref z 3) (eq? (table-ref z -1) (table-ref z -1)))";
+    assert_eq!(module_calling(&mut arena, "zero", &[zero]), Ok(Ok("(9 9 #t)".into())));
+    assert_eq!(squared_reads() - before, 3);
+}
+
+/// Returns the bytes that a module holding a `Squared` table with the cache limit `limit` keeps after it reads `keys` distinct
+/// keys.
+fn squared_cache_bytes(limit: i64, keys: i64) -> usize {
+    let mut arena = arena();
+    let bindings = "(define (squared limit) (rg/intr squared limit)) (provide (all-defined-out))";
+    assert_eq!(module_calling(&mut arena, "squares", &[bindings]), Ok(Ok("#<void>".into())));
+    let held = format!("(require \"squares\") (provide big) (define big (squared {limit}))");
+    assert_eq!(module_calling(&mut arena, "big", &[&held]), Ok(Ok("#<void>".into())));
+    // The second collection sweeps what the first found dead, so the bytes are those of live objects.
+    arena.collect();
+    arena.collect();
+    let before = arena.occupied_bytes();
+    // Each step runs in one mutation, which never collects, so the keys are read in steps of 10,000 with a collection after each.
+    for start in (0..keys).step_by(10_000) {
+        let reading = format!("(require \"big\") (let loop ((i {start})) (if (< i {}) (begin (table-ref big i) (loop (+ i 1))))) (table-ref big {start})", start + 10_000);
+        assert_eq!(module_calling(&mut arena, &format!("reading-{start}"), &[&reading]), Ok(Ok((start * start).to_string())));
+        arena.collect();
+    }
+    arena.collect();
+    arena.occupied_bytes().saturating_sub(before)
+}
+
+/// The cache of a host table with a limit stays small however many keys a program reads. Without a limit, it holds every value.
+#[test]
+fn the_vm_cache_of_a_host_table_stays_small_over_many_keys() {
+    let capped = squared_cache_bytes(256, 200_000);
+    assert!(capped < 256 << 10, "{capped} bytes with a limit");
+    // 200,000 values would not fit the arena without a limit.
+    let unlimited = squared_cache_bytes(-1, 50_000);
+    assert!(unlimited > 1 << 20, "{unlimited} bytes without a limit");
 }
 
 /// A program uses a host-owned table as it uses a table of its own: it can read it, iterate over it, compare it and print it. It can modify the table only if the host's type is writable.

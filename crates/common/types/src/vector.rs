@@ -37,8 +37,8 @@
 //! What the arena does with an external vector:
 //!
 //! - It reads the length once, when the vector is created. A vector never changes its length.
-//! - It caches each element it reads. A second read of an index returns the cached value without
-//!   calling the host. So a table that the host created for an element stays the same object. A
+//! - It caches each element it reads, up to [`ExternalVector::cache_limit`] plain ones. A second read
+//!   of an index returns the cached value, while it is cached, without calling the host. So a table that the host created for an element stays the same object. A
 //!   long vector caches its elements in chunks of 64, allocated on demand. So reading one element
 //!   of ten thousand does not allocate room for all of them.
 //! - It rejects a write to a vector whose type does not set [`ExternalVector::WRITABLE`].
@@ -60,6 +60,7 @@ use std::any::Any;
 use std::cell::{Ref, RefCell};
 
 use crate::Error;
+use crate::cache::{self, CACHE_LIMIT, Ring, UNLIMITED};
 use crate::gc::{Gc, Mutation, OutOfMemory, Slots, Value};
 use crate::objects::{self, Data, ExternVectorFields, ImmutableVectorFields, VectorFields};
 pub use crate::table::Refused;
@@ -229,6 +230,12 @@ pub trait ExternalVector: 'static {
         let _ = (mc, index, value);
         Err(Refused)
     }
+
+    /// Returns how many plain elements the arena caches, as [`ExternalTable::cache_limit`](crate::table::ExternalTable::cache_limit)
+    /// does for a table. It is read once, when the vector is created.
+    fn cache_limit(&self) -> Option<usize> {
+        Some(CACHE_LIMIT)
+    }
 }
 
 /// A type-erased [`ExternalVector`], as stored in a vector object.
@@ -348,8 +355,68 @@ impl<'gc> ExternVector<'gc> {
         }
     }
 
-    /// Caches `value` as the element at `index`. `index` must be less than the length. See [`ExternVector::remembered`].
+    /// Caches `value` as the element at `index`, unless the vector caches no plain elements. `index` must be less than the
+    /// length. A plain element is listed in the ring and pushes out the oldest once the vector holds its limit, as
+    /// [`crate::cache`] describes. See [`ExternVector::remembered`] for the layout.
     fn remember(self, mc: &Mutation<'gc>, index: usize, value: Value<'gc>) -> Result<(), Error> {
+        let limit = self.0.limit(mc);
+        if limit != UNLIMITED && cache::evictable(value) {
+            if limit == 0 {
+                self.forget(mc, index);
+                return Ok(());
+            }
+            let key = Value::fixnum(index as i64).ok_or_else(|| mc.out_of_memory())?;
+            let mut ring = Ring { slots: self.0.ring(mc), next: self.0.next(mc) };
+            let oldest = ring.push(mc, limit, key)?;
+            self.0.set_ring(mc, ring.slots);
+            self.0.set_next(mc, ring.next);
+            // An index written since the ring listed it may hold a table now, which stays.
+            if let Some(oldest) = oldest.and_then(Value::as_fixnum)
+                && self.remembered(mc, oldest as usize).is_some_and(cache::evictable)
+            {
+                mc.spend_work(1)?;
+                self.forget(mc, oldest as usize);
+            }
+        }
+        self.store(mc, index, value)
+    }
+
+    /// Drops the cached element at `index`, and drops its chunk once the chunk caches nothing. A long vector's chunk keeps the
+    /// number of elements it caches in its last slot.
+    fn forget(self, mc: &Mutation<'gc>, index: usize) {
+        let Some(memo) = self.0.memo(mc) else { return };
+        let memo = memo.items(mc);
+        if self.len(mc) <= CHUNK {
+            memo.set(mc, index, Value::BROKEN);
+            return;
+        }
+        let Some(chunk) = Vector::of(memo.get(index / CHUNK)) else { return };
+        let items = chunk.items(mc);
+        if items.get(index % CHUNK) == Value::BROKEN {
+            return;
+        }
+        items.set(mc, index % CHUNK, Value::BROKEN);
+        let held = Self::held(items) - 1;
+        if held <= 0 {
+            memo.set(mc, index / CHUNK, Value::BROKEN);
+        } else {
+            Self::set_held(mc, items, held);
+        }
+    }
+
+    /// Returns the number of elements that a chunk caches. A new chunk's last slot is [`Value::BROKEN`], which counts as `0`.
+    fn held(chunk: Slots<'gc>) -> i64 {
+        chunk.get(chunk.len() - 1).as_fixnum().unwrap_or(0)
+    }
+
+    fn set_held(mc: &Mutation<'gc>, chunk: Slots<'gc>, held: i64) {
+        if let Some(count) = Value::fixnum(held) {
+            chunk.set(mc, chunk.len() - 1, count);
+        }
+    }
+
+    /// Stores `value` as the element at `index` in the cache, allocating the cache or its chunk on demand.
+    fn store(self, mc: &Mutation<'gc>, index: usize, value: Value<'gc>) -> Result<(), Error> {
         let len = self.len(mc);
         let memo = match self.0.memo(mc) {
             Some(memo) => memo,
@@ -372,12 +439,17 @@ impl<'gc> ExternVector<'gc> {
         let chunk = match Vector::of(memo.items(mc).get(index / CHUNK)) {
             Some(chunk) => chunk,
             None => {
-                let chunk = Vector(objects::Vector::new(mc, CHUNK.min(len - index / CHUNK * CHUNK), Value::BROKEN)?);
+                // The last slot counts the elements the chunk caches.
+                let chunk = Vector(objects::Vector::new(mc, CHUNK.min(len - index / CHUNK * CHUNK) + 1, Value::BROKEN)?);
                 memo.items(mc).set(mc, index / CHUNK, chunk.value(mc));
                 chunk
             }
         };
-        chunk.items(mc).set(mc, index % CHUNK, value);
+        let items = chunk.items(mc);
+        if items.get(index % CHUNK) == Value::BROKEN {
+            Self::set_held(mc, items, Self::held(items) + 1);
+        }
+        items.set(mc, index % CHUNK, value);
         Ok(())
     }
 }
@@ -504,8 +576,9 @@ impl<'a, 'gc> Vectors<'a, 'gc> {
     /// until the vector is collected and `host` is dropped.
     pub fn external<T: ExternalVector>(&self, host: T, bytes: usize) -> Result<ExternVector<'gc>, OutOfMemory> {
         let len = host.len() as u64;
+        let limit = cache::limit_word(host.cache_limit());
         let host: RefCell<Box<dyn HostedVector>> = RefCell::new(Box::new(host));
-        objects::ExternVector::new(self.mc, len, T::WRITABLE, None, self.mc.frozen_owning(host, bytes)?).map(ExternVector)
+        objects::ExternVector::new(self.mc, len, T::WRITABLE, None, limit, None, 0, self.mc.frozen_owning(host, bytes)?).map(ExternVector)
     }
 
     pub fn immutable_from_slice(&self, items: &[Value<'gc>]) -> Result<ImmutableVector<'gc>, OutOfMemory> {

@@ -6,9 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ragwort_common_core::Fault;
-use ragwort_common_core::host::{AsStr, AsTable, HostCx, HostOut, HostTable, HostVector, Key, Kept, Refused};
+use ragwort_common_core::host::{AsStr, AsTable, AsVector, HostCx, HostOut, HostTable, HostVector, Key, Kept, Refused};
 use ragwort_common_types::gc::Value;
-use ragwort_wasm_host::{HostDispatch, WasmCx, WasmHandle, WasmRuntime, WasmValue};
+use ragwort_wasm_host::{HostDispatch, WasmCx, WasmHandle, WasmRuntime};
 
 use super::*;
 
@@ -31,10 +31,10 @@ fn export(runtime: &mut WasmRuntime<Wasmtime>, export: Export, args: &[u64]) -> 
     results[0]
 }
 
-/// Runs `body` with a context in a step of `runtime`.
-fn in_step<R>(runtime: &mut WasmRuntime<Wasmtime>, body: impl FnOnce(&mut WasmCx<'_>) -> Result<R, Fault>) -> R {
-    let mut session = runtime.begin_step().expect("a step");
-    session.with_cx(body).expect("the step's work")
+/// Runs `body` with a context in a step of `runtime`. What it returns outlives the step, so it holds no values: bits, or
+/// handles.
+fn in_step<R>(runtime: &mut WasmRuntime<Wasmtime>, body: impl FnOnce(&mut WasmCx<'_, '_>) -> Result<R, Fault>) -> R {
+    runtime.step(|session| session.with_cx(body)).expect("a step").expect("the step's work")
 }
 
 /// What the host's objects saw.
@@ -184,9 +184,9 @@ fn fixnum(number: i64) -> u64 {
 }
 
 /// Returns the bits of the symbol `name`.
-fn symbol(cx: &mut WasmCx<'_>, name: &str) -> Result<u64, Fault> {
+fn symbol(cx: &mut WasmCx<'_, '_>, name: &str) -> Result<u64, Fault> {
     let made = cx.symbol(name)?;
-    Ok(cx.symbol_value(made).0)
+    Ok(cx.symbol_value(made).bits())
 }
 
 /// A program reads a host table through the runtime's exports. The runtime caches each value it reads, as the VM does, so the
@@ -199,7 +199,7 @@ fn the_runtime_caches_what_it_reads_of_a_host_table() {
     let (table, age, posts, missing, bio_key, author_key, name) = in_step(&mut runtime, |cx| {
         let table = cx.external_table(profile, None, 0)?;
         let keys = (symbol(cx, "age")?, symbol(cx, "posts")?, symbol(cx, "missing")?, symbol(cx, "bio")?, symbol(cx, "author")?, symbol(cx, "name")?);
-        Ok((cx.table_value(table).0, keys.0, keys.1, keys.2, keys.3, keys.4, keys.5))
+        Ok((cx.table_value(table).bits(), keys.0, keys.1, keys.2, keys.3, keys.4, keys.5))
     });
     assert_eq!(counts.reads.get(), 0);
 
@@ -221,8 +221,8 @@ fn the_runtime_caches_what_it_reads_of_a_host_table() {
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, author_key]), author);
     let author_name = export(&mut runtime, Export::TableGet, &[author, name]);
     let (bio, author_name) = in_step(&mut runtime, |cx| {
-        let bio = cx.as_str(WasmValue(bio)).ok_or(Fault::WrongType)?;
-        let author_name = cx.as_str(WasmValue(author_name)).ok_or(Fault::WrongType)?;
+        let bio = cx.as_str(cx.value_from_bits(bio)).ok_or(Fault::WrongType)?;
+        let author_name = cx.as_str(cx.value_from_bits(author_name)).ok_or(Fault::WrongType)?;
         Ok((cx.str_text(bio)?, cx.str_text(author_name)?))
     });
     assert_eq!(bio, self::bio());
@@ -243,7 +243,7 @@ fn writes_to_a_host_table_reach_the_host() {
     let (table, age, text) = in_step(&mut runtime, |cx| {
         let table = cx.external_table(profile, None, 0)?;
         let text = cx.string("thirty")?;
-        Ok((cx.table_value(table).0, symbol(cx, "age")?, cx.str_value(text).0))
+        Ok((cx.table_value(table).bits(), symbol(cx, "age")?, cx.str_value(text).bits()))
     });
     assert_eq!(export(&mut runtime, Export::TableGet, &[table, age]), fixnum(30));
     assert_eq!(export(&mut runtime, Export::TableSet, &[table, age, fixnum(31)]), 0);
@@ -277,7 +277,7 @@ fn the_runtime_caches_what_it_reads_of_a_host_vector() {
     let scores = Scores { counts: Rc::clone(&counts), items: vec![3, 5] };
     let vector = in_step(&mut runtime, |cx| {
         let vector = cx.external_vector(scores, 0)?;
-        Ok(cx.vector_value(vector).0)
+        Ok(cx.vector_value(vector).bits())
     });
     assert_eq!(export(&mut runtime, Export::VectorLen, &[vector]), 2);
     assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, 1]), fixnum(5));
@@ -303,10 +303,11 @@ fn a_host_call_reads_host_objects_through_the_cache() {
         // Read back from its value, as a host call reads an argument.
         let table = cx.as_table(cx.table_value(table)).ok_or(Fault::WrongType)?;
         let key = symbol(cx, "age")?;
-        let age = cx.table_get(table, WasmValue(key))?.and_then(|value| cx.as_integer(value));
+        let key = cx.value_from_bits(key);
+        let age = cx.table_get(table, key)?.and_then(|value| cx.as_integer(value));
         let thirty_one = cx.integer(31)?;
-        cx.table_set(table, WasmValue(key), thirty_one)?;
-        let set = cx.table_get(table, WasmValue(key))?.and_then(|value| cx.as_integer(value));
+        cx.table_set(table, key, thirty_one)?;
+        let set = cx.table_get(table, key)?.and_then(|value| cx.as_integer(value));
         let keys = cx.table_keys(table)?.len();
         let score = cx.vector_ref(vector, 1)?;
         let again = cx.vector_ref(vector, 1)?;
@@ -332,7 +333,7 @@ fn typed_values_work_on_wasm() {
         let text_value = cx.str_value(text);
         assert!(cx.as_table(text_value).is_none() && cx.as_vector(text_value).is_none() && cx.as_shape(text_value).is_none());
 
-        let (one, two) = (WasmValue(fixnum(1)), WasmValue(fixnum(2)));
+        let (one, two) = (cx.value_from_bits(fixnum(1)), cx.value_from_bits(fixnum(2)));
         let table = cx.table(&[(name_value, one)])?;
         cx.table_set(table, text_value, two)?;
         assert_eq!(cx.table_len(table)?, 2);
@@ -372,4 +373,156 @@ fn a_kept_string_comes_back_as_a_string() {
         Ok((cx.str_len(text)?, cx.str_text(text)?, cx.table_len(table)?))
     });
     assert_eq!((len, text.as_str(), entries), (16, "kept, not copied", 0));
+}
+
+/// Squares under integer keys, and an `Author` table under `-1`. `limit` is the table's cache limit.
+struct Squared {
+    counts: Rc<Counts>,
+    limit: Option<usize>,
+}
+
+impl HostTable for Squared {
+    fn len(&self) -> usize {
+        0
+    }
+
+    fn has(&self, key: Key<'_>) -> bool {
+        matches!(key, Key::Integer(_))
+    }
+
+    fn get(&self, key: Key<'_>, out: &mut dyn HostOut) -> bool {
+        let Key::Integer(number) = key else { return false };
+        self.counts.read(key);
+        if number == -1 {
+            out.table(Box::new(Author), 0);
+        } else {
+            out.integer(number.wrapping_mul(number));
+        }
+        true
+    }
+
+    fn keys(&self) -> Vec<Key<'_>> {
+        Vec::new()
+    }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
+}
+
+/// The squares of `len` indices, with an `Author` table at index 0. `limit` is the vector's cache limit.
+struct SquaredItems {
+    counts: Rc<Counts>,
+    len: usize,
+    limit: Option<usize>,
+}
+
+impl HostVector for SquaredItems {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, index: usize, out: &mut dyn HostOut) {
+        self.counts.reads.set(self.counts.reads.get() + 1);
+        if index == 0 {
+            out.table(Box::new(Author), 0);
+        } else {
+            out.integer((index * index) as i64);
+        }
+    }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
+}
+
+/// Makes a `Squared` table and a `SquaredItems` vector of `len` items in `runtime`, both with the cache limit `limit`.
+fn squared(runtime: &mut WasmRuntime<Wasmtime>, counts: &Rc<Counts>, len: usize, limit: Option<usize>) -> (u64, u64) {
+    in_step(runtime, |cx| {
+        let table = cx.external_table(Squared { counts: Rc::clone(counts), limit }, None, 0)?;
+        let vector = cx.external_vector(SquaredItems { counts: Rc::clone(counts), len, limit }, 0)?;
+        Ok((cx.table_value(table).bits(), cx.vector_value(vector).bits()))
+    })
+}
+
+/// The runtime caches at most the limit of plain values of a host table or vector, as the VM does. Past the limit, each new one
+/// pushes out the oldest, which the host is asked for again. A nested table is always kept, so it stays the same object.
+#[test]
+fn the_runtime_caches_at_most_the_limit_of_a_host_object() {
+    let mut runtime = runtime();
+    let counts = Rc::new(Counts::default());
+    let (table, vector) = squared(&mut runtime, &counts, 1000, Some(4));
+    let nested = export(&mut runtime, Export::TableGet, &[table, fixnum(-1)]);
+    for number in 0..100 {
+        assert_eq!(export(&mut runtime, Export::TableGet, &[table, fixnum(number)]), fixnum(number * number));
+    }
+    assert_eq!(counts.reads.get(), 101);
+    for number in 96..100 {
+        export(&mut runtime, Export::TableGet, &[table, fixnum(number)]);
+    }
+    assert_eq!(counts.reads.get(), 101);
+    // Key 95 was pushed out, so the host is asked again.
+    export(&mut runtime, Export::TableGet, &[table, fixnum(95)]);
+    assert_eq!(counts.reads.get(), 102);
+    assert_eq!((export(&mut runtime, Export::TableGet, &[table, fixnum(-1)]), counts.reads.get()), (nested, 102));
+
+    let nested = export(&mut runtime, Export::VectorRef, &[vector, 0]);
+    for index in 1..100 {
+        export(&mut runtime, Export::VectorRef, &[vector, index]);
+    }
+    assert_eq!(counts.reads.get(), 202);
+    for index in 96..100 {
+        export(&mut runtime, Export::VectorRef, &[vector, index]);
+    }
+    assert_eq!(counts.reads.get(), 202);
+    assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, 95]), fixnum(95 * 95));
+    assert_eq!(counts.reads.get(), 203);
+    assert_eq!((export(&mut runtime, Export::VectorRef, &[vector, 0]), counts.reads.get()), (nested, 203));
+}
+
+/// A limit of `0` caches no plain value, so the host is asked on every read. A nested table is still kept.
+#[test]
+fn a_host_object_with_a_limit_of_zero_is_asked_every_time() {
+    let mut runtime = runtime();
+    let counts = Rc::new(Counts::default());
+    let (table, vector) = squared(&mut runtime, &counts, 3, Some(0));
+    export(&mut runtime, Export::TableGet, &[table, fixnum(3)]);
+    export(&mut runtime, Export::TableGet, &[table, fixnum(3)]);
+    export(&mut runtime, Export::VectorRef, &[vector, 2]);
+    export(&mut runtime, Export::VectorRef, &[vector, 2]);
+    assert_eq!(counts.reads.get(), 4);
+    let nested = export(&mut runtime, Export::TableGet, &[table, fixnum(-1)]);
+    assert_eq!((export(&mut runtime, Export::TableGet, &[table, fixnum(-1)]), counts.reads.get()), (nested, 5));
+    let nested = export(&mut runtime, Export::VectorRef, &[vector, 0]);
+    assert_eq!((export(&mut runtime, Export::VectorRef, &[vector, 0]), counts.reads.get()), (nested, 6));
+}
+
+/// A program reads 200,000 distinct keys of a host table and items of a host vector in an arena of 8 MB, with a collection after
+/// every 10,000. The cache holds at most the default limit, so the arena never runs out; without a limit the cache would not fit.
+#[test]
+fn the_cache_of_a_host_object_fits_a_small_arena() {
+    let engine = Wasmtime::new().expect("the engine starts");
+    let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
+    let mut runtime = WasmRuntime::new(&engine, &bytes, 8 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let counts = Rc::new(Counts::default());
+    let limit = Some(ragwort_common_types::cache::CACHE_LIMIT);
+    let (table, vector): (Kept<WasmHandle, AsTable>, Kept<WasmHandle, AsVector>) = in_step(&mut runtime, |cx| {
+        let table = cx.external_table(Squared { counts: Rc::clone(&counts), limit }, None, 0)?;
+        let vector = cx.external_vector(SquaredItems { counts: Rc::clone(&counts), len: 200_000, limit }, 0)?;
+        Ok((cx.handle(table)?, cx.handle(vector)?))
+    });
+    for start in (1..200_000).step_by(10_000) {
+        // A collection can move the objects, so their bits are read again after each one.
+        let (table, vector) = in_step(&mut runtime, |cx| {
+            let table = cx.handle_value(&table)?;
+            let vector = cx.handle_value(&vector)?;
+            Ok((cx.table_value(table).bits(), cx.vector_value(vector).bits()))
+        });
+        for number in start..(start + 10_000).min(200_000) {
+            assert_eq!(export(&mut runtime, Export::TableGet, &[table, fixnum(number)]), fixnum(number * number), "key {number}");
+            assert_eq!(export(&mut runtime, Export::VectorRef, &[vector, number as u64]), fixnum(number * number), "item {number}");
+        }
+        runtime.collect().expect("a collection");
+    }
+    assert_eq!(counts.reads.get(), 2 * 199_999);
 }
