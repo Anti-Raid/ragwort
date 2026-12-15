@@ -16,6 +16,7 @@ use ragwort_common_front::{BackendCompile, Lowered, Made};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_common_types::gc::{Mutation, Value};
+use ragwort_common_types::kind::Basic;
 use ragwort_common_types::layout::{OBJECT_TAG, TAG_MASK};
 use ragwort_common_types::num::{BigFields, ComplexFields, Numbers, RatioFields};
 use ragwort_common_types::pair::Pair;
@@ -227,8 +228,7 @@ pub struct LibraryImage {
 
 /// Copies the variables of `module`, a library that ran on the VM, as data. A variable whose value no constant can hold, such
 /// as a procedure, is `UNDEFINED` in the image, so code that reads it raises `unbound`. Charges compile work for each item.
-pub fn library_image<'gc>(mc: &Mutation<'gc>, module: Value<'gc>) -> Result<LibraryImage, CompileError> {
-    let library = module.downcast::<objects::Module>(mc).ok_or(CompileError::NotYet("a library that is no module"))?;
+pub fn library_image<'gc>(mc: &Mutation<'gc>, library: ragwort_common_types::gc::Gc<'gc, objects::Module>) -> Result<LibraryImage, CompileError> {
     let name = module_name(mc, library)?;
     let items = library.items(mc);
     let mut constants = Constants::new();
@@ -243,7 +243,10 @@ pub fn library_image<'gc>(mc: &Mutation<'gc>, module: Value<'gc>) -> Result<Libr
         // A constant that fails part-way leaves its finished parts in the list, which costs room but changes nothing.
         match constants.index(mc, value) {
             Ok(position) => parts.push(Part::Constant(position)),
-            Err(CompileError::NotYet(_)) => parts.push(Part::Bits(Value::UNDEFINED.to_bits())),
+            // A VM-run library's module slots legitimately hold VM closures and other values that cannot cross arenas.
+            Err(CompileError::NotYet(_) | CompileError::InvalidIrFound("VM control or host object in L5 constant")) => {
+                parts.push(Part::Bits(Value::UNDEFINED.to_bits()));
+            }
             Err(error) => return Err(error),
         }
     }
@@ -260,7 +263,7 @@ fn module_name<'gc>(mc: &Mutation<'gc>, module: ragwort_common_types::gc::Gc<'gc
     if let Some(symbol) = Symbol::of(name) {
         return Ok(string::to_string(&strings, symbol.name(mc)));
     }
-    Err(CompileError::NotYet("a module constant without a name"))
+    Err(CompileError::InvalidIrFound("module constant without a symbol or string name"))
 }
 
 /// An item of a pair or vector constant.
@@ -332,7 +335,7 @@ impl<'gc> Constants<'gc> {
                 stack.push((part, false));
             }
         }
-        self.index_of.get(&root.to_bits()).copied().ok_or(CompileError::NotYet("a constant of this kind"))
+        self.index_of.get(&root.to_bits()).copied().ok_or(CompileError::InvalidIrFound("constant root missing after indexing"))
     }
 
     /// Adds a `case-lambda` clause table constant and returns its position in [`Compiled::constants`].
@@ -363,7 +366,7 @@ impl<'gc> Constants<'gc> {
     /// Returns the constant for `value`, whose parts are in the list already.
     fn constant(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Constant, CompileError> {
         if value.is_flonum() {
-            let double = value.as_flonum(mc).ok_or(CompileError::NotYet("a constant of this kind"))?;
+            let double = value.as_flonum(mc).ok_or(CompileError::InvalidIrFound("flonum constant failed to decode"))?;
             return Ok(Constant::Flonum(double));
         }
         if let Some(number) = Numbers::of(value) {
@@ -395,7 +398,7 @@ impl<'gc> Constants<'gc> {
             mc.spend_work((vector.len(mc) as u64).saturating_mul(ITEM_WORK))?;
             let mut items = Vec::with_capacity(vector.len(mc));
             for index in 0..vector.len(mc) {
-                let item = vector.get(mc, index).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                let item = vector.get(mc, index).ok_or(CompileError::InvalidIrFound("vector constant item out of bounds"))?;
                 items.push(self.part(item));
             }
             return Ok(Constant::Vector(items));
@@ -405,7 +408,7 @@ impl<'gc> Constants<'gc> {
             mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
             let mut keys = Vec::with_capacity(len);
             for index in 0..len {
-                let key = shape.key(mc, index).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                let key = shape.key(mc, index).ok_or(CompileError::InvalidIrFound("table shape key out of bounds"))?;
                 keys.push(self.part(key));
             }
             return Ok(Constant::Shape(keys));
@@ -462,17 +465,17 @@ impl<'gc> Constants<'gc> {
                     let v = variants_vec
                         .get(mc, i)
                         .and_then(|val| val.downcast::<objects::StructType>(mc))
-                        .ok_or(CompileError::NotYet("a constant of this kind"))?;
+                        .ok_or(CompileError::InvalidIrFound("enum variant entry is not a struct type"))?;
                     if i == 0 {
                         fold = TypeFlags::from_bits_truncate(v.flags(mc)).contains(TypeFlags::FOLD_CONST);
                     }
-                    let v_names = AnyVector::of(v.names(mc)).ok_or(CompileError::NotYet("a constant of this kind"))?;
-                    let v_flags = AnyBytevector::of(v.field_flags(mc)).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                    let v_names = AnyVector::of(v.names(mc)).ok_or(CompileError::InvalidIrFound("enum variant field names is not a vector"))?;
+                    let v_flags = AnyBytevector::of(v.field_flags(mc)).ok_or(CompileError::InvalidIrFound("enum variant field flags is not a bytevector"))?;
                     let n_fields = v.fields(mc) as usize;
                     let mut field_names = Vec::with_capacity(n_fields);
                     let mut field_flags = Vec::with_capacity(n_fields);
                     for f in 0..n_fields {
-                        let fname = v_names.get(mc, f).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                        let fname = v_names.get(mc, f).ok_or(CompileError::InvalidIrFound("enum variant field name out of bounds"))?;
                         field_names.push(self.part(fname));
                         field_flags.push(v_flags.get(mc, f).unwrap_or(0));
                     }
@@ -484,12 +487,12 @@ impl<'gc> Constants<'gc> {
             let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
             let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
             let total_fields = st.fields(mc) as usize;
-            let names_vec = AnyVector::of(st.names(mc)).ok_or(CompileError::NotYet("a constant of this kind"))?;
-            let flags_bv = AnyBytevector::of(st.field_flags(mc)).ok_or(CompileError::NotYet("a constant of this kind"))?;
+            let names_vec = AnyVector::of(st.names(mc)).ok_or(CompileError::InvalidIrFound("struct type field names is not a vector"))?;
+            let flags_bv = AnyBytevector::of(st.field_flags(mc)).ok_or(CompileError::InvalidIrFound("struct type field flags is not a bytevector"))?;
             let mut fields = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
             let mut field_flags = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
             for f in parent_fields..total_fields {
-                let fname = names_vec.get(mc, f).ok_or(CompileError::NotYet("a constant of this kind"))?;
+                let fname = names_vec.get(mc, f).ok_or(CompileError::InvalidIrFound("struct type field name out of bounds"))?;
                 fields.push(self.part(fname));
                 field_flags.push(flags_bv.get(mc, f).unwrap_or(0));
             }
@@ -505,7 +508,7 @@ impl<'gc> Constants<'gc> {
             });
         }
         if let Some(inst) = value.downcast::<objects::Struct>(mc) {
-            let kind = inst.kind(mc).ok_or(CompileError::NotYet("a constant of this kind"))?;
+            let kind = inst.kind(mc).ok_or(CompileError::InvalidIrFound("struct instance missing struct type"))?;
             let items = inst.items(mc);
             mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
             let mut fields = Vec::with_capacity(items.len());
@@ -519,7 +522,19 @@ impl<'gc> Constants<'gc> {
             mc.spend_work(name.len() as u64)?;
             return Ok(Constant::Module(name));
         }
-        Err(CompileError::NotYet("a constant of this kind"))
+        if value.downcast::<objects::Box>(mc).is_some()
+            || value.downcast::<objects::Condition>(mc).is_some()
+            || value.downcast::<objects::WeakRef>(mc).is_some()
+            || value.downcast::<objects::EphemeronTable>(mc).is_some()
+            || value.downcast::<objects::StringBuilder>(mc).is_some()
+            || value.downcast::<objects::StringBuffer>(mc).is_some()
+            || matches!(Basic::of(value), Basic::StringCursor | Basic::Syntax)
+        {
+            return Err(CompileError::NotYet("a constant of this kind"));
+        }
+        // 3D syntax is not allowed by the expander, so VM control/host objects (procedures, continuations,
+        // coroutines, externals, etc.) should never appear in L5 constants.
+        Err(CompileError::InvalidIrFound("VM control or host object in L5 constant"))
     }
 }
 

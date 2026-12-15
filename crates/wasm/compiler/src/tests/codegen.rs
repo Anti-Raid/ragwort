@@ -173,7 +173,9 @@ fn run_vm<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -
 }
 
 fn module<'gc>(mc: &Mutation<'gc>) -> Gc<'gc, ragwort_bytecode_vm::objects::Module> {
-    let made = ragwort_common_core::module::Modules(mc).make(Value::FALSE, &initial()).expect("a module");
+    let symbols = ragwort_common_types::symbol::Symbols::with_seed(mc, 1).expect("symbols");
+    let name = symbols.intern_str(&ragwort_common_types::string::Strings::new(mc), "test").expect("a symbol");
+    let made = ragwort_common_core::module::Modules(mc).make(name, &initial()).expect("a module");
     for (index, value) in initial().into_iter().enumerate() {
         made.items(mc).set(mc, index, value);
     }

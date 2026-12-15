@@ -357,7 +357,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         backend: &'a dyn BackendCompile,
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
-        let mut builder = ModuleBuilder::new(symbols.intern_str(&strings, name)?.value(mc), backend);
+        let mut builder = ModuleBuilder::new(mc, symbols.intern_str(&strings, name)?, backend);
         builder.set_printer(printer);
         for &module in implicit {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;

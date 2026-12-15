@@ -331,7 +331,7 @@ fn a_program_reads_the_variables_of_a_library_that_ran_on_the_vm() {
         let engine = Wasmtime::new().expect("an engine");
         let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
         let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
-        let image = ragwort_wasm_compiler::codegen::library_image(mc, Value::object(mc, lib.module)).expect("an image");
+        let image = ragwort_wasm_compiler::codegen::library_image(mc, lib.module).expect("an image");
         runtime.add_library(&image).expect("the library's vector");
 
         for (text, wanted) in programs {

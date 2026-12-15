@@ -1414,8 +1414,12 @@ fn micropass_optimizations() {
 }
 
 fn symbol<'gc>(mc: &Mutation<'gc>, name: &str) -> Value<'gc> {
+    sym(mc, name).value(mc)
+}
+
+fn sym<'gc>(mc: &Mutation<'gc>, name: &str) -> ragwort_common_types::symbol::Symbol<'gc> {
     let symbols = Symbols::with_seed(mc, 1).unwrap();
-    symbols.intern_str(&Strings::new(mc), name).unwrap().value(mc)
+    symbols.intern_str(&Strings::new(mc), name).unwrap()
 }
 
 /// Builds and runs a module that defines and exports `defs`, including assignments for definitions
@@ -1426,7 +1430,7 @@ fn exporting<'gc>(mc: &Mutation<'gc>, defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<
 
 /// Builds a module as [`exporting`] does, with named dependencies `imports`.
 fn exporting_with<'gc>(mc: &Mutation<'gc>, imports: &[(&str, Import<'gc>)], defs: Vec<(&str, Core<'gc>, bool)>) -> Gc<'gc, ragwort_bytecode_vm::objects::Module> {
-    let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler::DEFAULT);
+    let mut builder = ModuleBuilder::new(mc, sym(mc, "test"), &Compiler::DEFAULT);
     let symbols = Symbols::with_seed(mc, 1).unwrap();
     for &(name, import) in imports {
         builder.import(symbols.intern_str(&Strings::new(mc), name).unwrap().value(mc), import).unwrap();
@@ -1475,7 +1479,7 @@ fn items_refer_to_the_module_by_name() {
             Item::Define(name, SyntaxSpan::default(), value)
         }
         let items = vec![define(g, lambda(&[], None, call)), define(f, made), define(x, app(global(g), vec![])), Item::Expr(assign), Item::Expr(global(x))];
-        let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler::DEFAULT);
+        let mut builder = ModuleBuilder::new(mc, sym(mc, "test"), &Compiler::DEFAULT);
         builder.import(plus, imported(mc, lib, "plus")).unwrap();
         for (i, item) in items.iter().enumerate() {
             builder.declare(mc, &mut NoModules, i as u32, item).unwrap();
@@ -1567,7 +1571,7 @@ fn a_description_builds_a_whole_module() {
                 Item::Define(name(mc, symbols, "total"), span, total),
                 Item::Expr(global(mc, symbols, span, "total")),
             ];
-            Description { name: name(mc, symbols, "made"), locals, items }
+            Description { name: symbols.intern_str(&Strings::new(mc), "made").unwrap(), locals, items }
         }
         let built = items(mc, symbols, span, "total", None).build(mc, &mut OnlyLib(lib), &Compiler::DEFAULT).unwrap();
         let mut last = Value::VOID;
@@ -1584,10 +1588,10 @@ fn a_description_builds_a_whole_module() {
         assert_eq!(items(mc, symbols, span, "missing", None).build(mc, &mut OnlyLib(lib), &Compiler::DEFAULT).unwrap_err(), BuildError::Declare(ModuleError::NotDefined, span));
         assert_eq!(items(mc, symbols, span, "total", Some("plus")).build(mc, &mut OnlyLib(lib), &Compiler::DEFAULT).unwrap_err(), BuildError::Declare(ModuleError::Supertype, span));
         assert_eq!(items(mc, symbols, span, "total", None).build(mc, &mut NoModules, &Compiler::DEFAULT).unwrap_err(), BuildError::Declare(ModuleError::Resolve, span));
-        let unprovided = Description { name: name(mc, symbols, "made"), locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("times".into(), span)])])] };
+        let unprovided = Description { name: symbols.intern_str(&Strings::new(mc), "made").unwrap(), locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("times".into(), span)])])] };
         assert_eq!(unprovided.build(mc, &mut OnlyLib(lib), &Compiler::DEFAULT).unwrap_err(), BuildError::Declare(ModuleError::NotProvided, span));
         // The require leaves out `minus`, so the name is unbound.
-        let unbound = Description { name: name(mc, symbols, "made"), locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("plus".into(), span)])]), Item::Expr(global(mc, symbols, span, "minus"))] };
+        let unbound = Description { name: symbols.intern_str(&Strings::new(mc), "made").unwrap(), locals: Locals::default(), items: vec![require(span, vec![Filter::Only(vec![("plus".into(), span)])]), Item::Expr(global(mc, symbols, span, "minus"))] };
         assert_eq!(unbound.build(mc, &mut OnlyLib(lib), &Compiler::DEFAULT).unwrap_err(), BuildError::Compile(CompileError::Global { kind: GlobalError::Unbound, start: span.start(), end: span.end() }));
     });
 }
@@ -1627,7 +1631,7 @@ fn an_enum_declares_its_type_and_its_variants() {
             Item::Define(name(mc, symbols, "picked"), span, app(global(mc, symbols, "Option:Some"), vec![q(5)])),
         ];
         items.extend(checks.into_iter().map(Item::Expr));
-        let built = Description { name: name(mc, symbols, "options"), locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler::DEFAULT).unwrap();
+        let built = Description { name: symbols.intern_str(&Strings::new(mc), "options").unwrap(), locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler::DEFAULT).unwrap();
         let mut results = Vec::new();
         for &thunk in &built.thunks {
             results.push(run_to_end(mc, thunk).unwrap());
@@ -1648,7 +1652,7 @@ fn an_enum_declares_its_type_and_its_variants() {
         // No struct can extend the enum.
         let extending = structs::Form { name: (name(mc, symbols, "Other"), span), span, parent: Some((name(mc, symbols, "Option"), span)), fields: Vec::new(), flags: ragwort_bytecode_vm::structs::TypeFlags::empty(), constructors: Vec::new() };
         let items = vec![Item::Enum(option(mc, symbols)), Item::Struct(extending)];
-        let refused = Description { name: name(mc, symbols, "other"), locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler::DEFAULT);
+        let refused = Description { name: symbols.intern_str(&Strings::new(mc), "other").unwrap(), locals: Locals::default(), items }.build(mc, &mut NoModules, &Compiler::DEFAULT);
         assert_eq!(refused.unwrap_err(), BuildError::Declare(ModuleError::Supertype, span));
     });
 }
@@ -1751,7 +1755,7 @@ fn modules_export_what_code_that_requires_them_needs() {
         let call = call(imported(mc, lib4, "car-or"), vec![prim(Cons, vec![q(1), q(2)])]);
         assert_eq!(run_to_end(mc, Compiler::DEFAULT.compile_core(mc, None, &call).unwrap()), Ok(fix(1)));
         // Reject references to immutable exports that have not been initialized.
-        let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler::DEFAULT);
+        let mut builder = ModuleBuilder::new(mc, sym(mc, "test"), &Compiler::DEFAULT);
         builder.define(symbol(mc, "x"), 0).unwrap();
         builder.provide_all(mc).unwrap();
         let unrun = builder.finish(mc).unwrap();
@@ -1770,7 +1774,7 @@ fn intrinsic_calls_inline_into_the_modules_that_require_them() {
         let mid = exporting_with(mc, &[("plus", plus)], vec![("add10", lambda(&[0], None, body), false)]);
         let add10 = imported(mc, mid, "add10");
         assert!(ragwort_compiler_interface(mc, mid).get("add10").unwrap().inline.is_some());
-        let mut user = ModuleBuilder::new(Value::FALSE, &Compiler::DEFAULT);
+        let mut user = ModuleBuilder::new(mc, sym(mc, "user"), &Compiler::DEFAULT);
         user.import(symbol(mc, "add10"), add10).unwrap();
         user.start(mc).unwrap();
         let call = call(add10, vec![q(5)]);
@@ -1794,7 +1798,7 @@ fn procedures_with_strings_and_thunks_inline() {
         let lib = exporting(mc, vec![("pick", lambda(&[0], None, body), false)]);
         let pick = imported(mc, lib, "pick");
         assert!(ragwort_compiler_interface(mc, lib).get("pick").unwrap().inline.is_some());
-        let mut user = ModuleBuilder::new(Value::FALSE, &Compiler::DEFAULT);
+        let mut user = ModuleBuilder::new(mc, sym(mc, "user"), &Compiler::DEFAULT);
         user.import(symbol(mc, "pick"), pick).unwrap();
         user.start(mc).unwrap();
         let thunk = user.compile(mc, 0, Form::Expr(call(pick, vec![q(0)]))).unwrap();
@@ -1815,7 +1819,7 @@ fn nested_imports_are_integrated() {
         let plus = imported(mc, lib, "plus");
         let mid = exporting_with(mc, &[("plus", plus)], vec![("add10", lambda(&[0], None, call(plus, vec![var(0), q(10)])), false)]);
         let add10 = imported(mc, mid, "add10");
-        let mut user = ModuleBuilder::new(Value::FALSE, &Compiler::DEFAULT);
+        let mut user = ModuleBuilder::new(mc, sym(mc, "user"), &Compiler::DEFAULT);
         user.import(symbol(mc, "add10"), add10).unwrap();
         user.start(mc).unwrap();
         let thunk = user.compile(mc, 0, Form::Expr(call(add10, vec![q(5)]))).unwrap();
@@ -1841,7 +1845,7 @@ fn module_builders_check_names_and_where_variables_are_defined() {
     arena.mutate(|mc| {
         let lib = exporting(mc, vec![("a", q(1), false), ("b", q(2), false)]);
         let (a, b, c) = (symbol(mc, "a"), symbol(mc, "b"), symbol(mc, "c"));
-        let mut builder = ModuleBuilder::new(Value::FALSE, &Compiler::DEFAULT);
+        let mut builder = ModuleBuilder::new(mc, sym(mc, "test"), &Compiler::DEFAULT);
         assert_eq!(builder.define(a, 0), Ok(0));
         assert_eq!(builder.define(a, 1), Err(ModuleError::Duplicate));
         assert_eq!(builder.import(a, imported(mc, lib, "a")), Err(ModuleError::Conflict));
@@ -2084,8 +2088,8 @@ static HOSTS: [ragwort_bytecode_vm::HostLib; 1] = [ragwort_bytecode_vm::HostLib:
 const CALLABLE: ragwort_common_front::Callable = ragwort_common_front::Callable::new(&[Calc::DEFS]);
 
 /// Returns a builder of a module whose code runs on a machine with the host calls of [`Calc`].
-fn calc_module<'gc>(backend: &dyn BackendCompile) -> ModuleBuilder<'_, 'gc> {
-    let mut builder = ModuleBuilder::new(Value::FALSE, backend);
+fn calc_module<'b, 'gc>(mc: &Mutation<'gc>, backend: &'b dyn BackendCompile) -> ModuleBuilder<'b, 'gc> {
+    let mut builder = ModuleBuilder::new(mc, sym(mc, "calc"), backend);
     builder.set_callable(CALLABLE);
     builder
 }
@@ -2129,7 +2133,7 @@ fn is_host_op(op: &Op) -> bool {
 
 /// Creates the test module with three uninitialized variables.
 fn hosting<'gc>(mc: &Mutation<'gc>) -> Gc<'gc, ragwort_bytecode_vm::objects::Module> {
-    Modules(mc).make(Value::FALSE, &[fix(0), fix(1), fix(2)]).unwrap()
+    Modules(mc).make(sym(mc, "hosting"), &[fix(0), fix(1), fix(2)]).unwrap()
 }
 
 fn slot<'gc>(slot: u32) -> Core<'gc> {
@@ -2192,7 +2196,7 @@ fn module_variables_are_slots() {
 #[test]
 fn other_modules_variables_are_read_with_module_ref() {
     fn module_ref<'gc>(mc: &Mutation<'gc>, defined: bool, k: Core<'gc>) -> Core<'gc> {
-        let other = Modules(mc).make(Value::FALSE, &[fix(0)]).unwrap();
+        let other = Modules(mc).make(sym(mc, "other"), &[fix(0)]).unwrap();
         if defined {
             ragwort_bytecode_vm::objects::ModuleFields::items(other, mc).set(mc, 0, fix(9));
         }
@@ -2210,7 +2214,7 @@ fn host<'gc>(name: &str, args: Vec<Core<'gc>>) -> Core<'gc> {
 
 /// Compiles `core` in a module whose code can call [`Calc`].
 fn hosted_thunk<'gc>(mc: &Mutation<'gc>, core: Core<'gc>) -> Value<'gc> {
-    let mut builder = calc_module(&Compiler::DEFAULT);
+    let mut builder = calc_module(mc, &Compiler::DEFAULT);
     builder.start(mc).unwrap();
     builder.compile(mc, 0, Form::Expr(core)).unwrap()
 }

@@ -950,7 +950,9 @@ fn running_out_of_fuel_finishes_the_task() {
 fn module_variables_are_checked_until_defined() {
     let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
-        let instance = Modules(mc).make(Value::FALSE, &[fix(0), fix(1)]).unwrap();
+        let symbols = ragwort_common_types::symbol::Symbols::with_seed(mc, 1).unwrap();
+        let mod_name = symbols.intern_str(&ragwort_common_types::string::Strings::new(mc), "test").unwrap();
+        let instance = Modules(mc).make(mod_name, &[fix(0), fix(1)]).unwrap();
         let constants = [Value::VOID, fix(5), fix(6)];
         let funcs: [Func<'_>; 6] = [
             (0, &[], &[Op::LoadSlotChecked { dst: 2, slot: 0 }, Op::Return { src: 2 }]),

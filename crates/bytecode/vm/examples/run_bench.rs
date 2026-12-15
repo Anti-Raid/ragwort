@@ -190,7 +190,9 @@ fn time(name: &str, ops: &[Op], callee: Callee, n: i64, runs: usize) {
         arena.collect();
         let mut machine = arena.mutate(|mc| {
             let empty = Vectors::new(mc).immutable_from_slice(&[]).expect("alloc").value(mc);
-            let owner = Modules(mc).make(Value::FALSE, &[fix(0)]).expect("alloc");
+            let symbols = ragwort_common_types::symbol::Symbols::with_seed(mc, 1).expect("alloc");
+            let name = symbols.intern_str(&ragwort_common_types::string::Strings::new(mc), "bench").expect("alloc");
+            let owner = Modules(mc).make(name, &[fix(0)]).expect("alloc");
             let f = match callee {
                 Callee::None => Value::VOID,
                 Callee::Closure => closure(mc, owner, IDENTITY, empty),

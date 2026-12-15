@@ -83,7 +83,9 @@ fn fix<'gc>(number: i64) -> Value<'gc> {
 /// Makes the countdown of `ops`, root 0 a coroutine that runs it, and a machine for the host to enter the coroutine. Module slot 1
 /// holds a procedure that returns its argument.
 fn start<'gc>(mc: &Mutation<'gc>, ops: Vec<Op>) -> Machine {
-    let owner = Modules(mc).make(Value::FALSE, &[fix(0), fix(1)]).expect("alloc");
+    let symbols = ragwort_common_types::symbol::Symbols::with_seed(mc, 1).expect("alloc");
+    let name = symbols.intern_str(&ragwort_common_types::string::Strings::new(mc), "bench").expect("alloc");
+    let owner = Modules(mc).make(name, &[fix(0), fix(1)]).expect("alloc");
     let constants = Vectors::new(mc).immutable_from_slice(&[fix(0), fix(-1)]).expect("alloc").value(mc);
     let captures = mc.frozen(Box::from([])).expect("alloc");
     let code = Bytecode::new(mc, mc.frozen(Box::from(ops)).expect("alloc"), constants, captures, 1, Some(owner), Value::FALSE, Value::FALSE, 0, Value::FALSE, 0, 0, None, None, None).expect("alloc");

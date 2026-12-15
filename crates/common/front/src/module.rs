@@ -803,7 +803,7 @@ pub enum Provide<'gc> {
 /// Self-contained module description lowered from top-level [`Item`]s; see [`Description::build`].
 pub struct Description<'gc> {
     /// Module name symbol.
-    pub name: Value<'gc>,
+    pub name: Symbol<'gc>,
     /// Allocator used for local variables and lambda IDs in `items`.
     pub locals: Locals<'gc>,
     pub items: Vec<Item<'gc>>,
@@ -832,7 +832,7 @@ impl<'gc> From<(ModuleError, SyntaxSpan<'gc>)> for BuildError<'gc> {
 impl<'gc> Description<'gc> {
     /// Compiles all items into a [`Loaded`] module and ordered initialization thunks.
     pub fn build(self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, backend: &dyn BackendCompile) -> Result<Loaded<'gc>, BuildError<'gc>> {
-        let mut builder = ModuleBuilder::new(self.name, backend);
+        let mut builder = ModuleBuilder::new(mc, self.name, backend);
         builder.locals = self.locals;
         fn index(position: usize) -> Result<u32, CompileError> {
             u32::try_from(position).map_err(|_| CompileError::OutOfMemory)
@@ -1003,7 +1003,8 @@ struct Reached<'gc> {
 /// sequentially lower and compile top-level forms via [`ModuleBuilder::compile`]; and finally call [`ModuleBuilder::finish`]
 /// to publish the module's [`Interface`].
 pub struct ModuleBuilder<'b, 'gc> {
-    name: Value<'gc>,
+    name: Symbol<'gc>,
+    name_value: Value<'gc>,
     /// What the module's code can call besides the standard primitives (see [`ModuleBuilder::set_callable`]).
     callable: Callable,
     backend: &'b dyn BackendCompile,
@@ -1124,9 +1125,10 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     }
 
     /// Creates a new `ModuleBuilder` for a module named `name`.
-    pub fn new(name: Value<'gc>, backend: &'b dyn BackendCompile) -> Self {
+    pub fn new(mc: &Mutation<'gc>, name: Symbol<'gc>, backend: &'b dyn BackendCompile) -> Self {
         Self {
             name,
+            name_value: name.value(mc),
             callable: Callable::NONE,
             backend,
             printer: None,
@@ -1221,7 +1223,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     }
 
     pub fn name(&self) -> Value<'gc> {
-        self.name
+        self.name_value
     }
 
     /// Sets what the module's code can call besides the standard primitives.
@@ -1487,7 +1489,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         if let Some(&(_, holder)) = self.holders.iter().find(|(held, _)| *held == module) {
             return Ok(holder);
         }
-        let holder = self.define_private(self.name, 0)?;
+        let holder = self.define_private(self.name_value, 0)?;
         self.holders.push((module, holder));
         Ok(holder)
     }
@@ -1758,7 +1760,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             Item::Expr(_) => {}
             Item::Require(requires) => {
                 for require in requires {
-                    let parts = require.spec.imports(mc, resolver, self.name).map_err(|error| match error {
+                    let parts = require.spec.imports(mc, resolver, self.name_value).map_err(|error| match error {
                         SpecError::Resolve(span) => (ModuleError::Resolve, span),
                         SpecError::NotProvided(span) => (ModuleError::NotProvided, span),
                     })?;

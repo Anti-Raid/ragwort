@@ -6,6 +6,7 @@ use std::any::Any;
 use std::fmt;
 
 use ragwort_common_types::gc::{Frame, Gc, Mutation, OutOfMemory, Value};
+use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::Vectors;
 
 use crate::objects::{Module, ModuleFields};
@@ -106,11 +107,11 @@ pub struct Modules<'m, 'gc>(pub &'m Mutation<'gc>);
 
 impl<'gc> Modules<'_, 'gc> {
     /// Creates a new [`Module`] named `name` with uninitialized top-level variable slots corresponding to `names`.
-    pub fn make(self, name: Value<'gc>, names: &[Value<'gc>]) -> Result<Gc<'gc, Module>, OutOfMemory> {
+    pub fn make(self, name: Symbol<'gc>, names: &[Value<'gc>]) -> Result<Gc<'gc, Module>, OutOfMemory> {
         let mc = self.0;
         let vector = Vectors::new(mc).immutable_from_slice(names)?.value(mc);
         let interface: Box<dyn Any> = Box::new(());
-        Module::new(mc, name, vector, mc.frozen(interface)?, names.len(), Value::UNDEFINED)
+        Module::new(mc, name.value(mc), vector, mc.frozen(interface)?, names.len(), Value::UNDEFINED)
     }
 
     /// Downcasts and returns a reference to the compiler export interface stored in `module` if it matches type `T`.

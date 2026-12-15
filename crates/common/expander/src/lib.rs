@@ -90,6 +90,8 @@ pub enum ExpandErrorKind {
     /// A macro transformer failed: it raised an error or yielded to the host. Also
     /// reported when a transformer expression does not evaluate to a procedure.
     Transformer,
+    /// A macro transformer produced a non-datum runtime value (3D syntax), such as a procedure, coroutine, box, table, or external object.
+    ThreeDSyntax,
     /// The macro transformers of a load used up their shared fuel budget ([`MACRO_FUEL`]).
     MacroOutOfFuel,
     /// A macro transformer refers to a variable of the surrounding code. The variable does not
@@ -171,6 +173,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::Ambiguous => "ambiguous identifier binding",
             ExpandErrorKind::Unsupported => "unsupported syntax",
             ExpandErrorKind::Transformer => "macro transformer failed",
+            ExpandErrorKind::ThreeDSyntax => "3D syntax is not allowed in macro output",
             ExpandErrorKind::MacroOutOfFuel => "macro transformer ran out of fuel",
             ExpandErrorKind::Phase => "macro transformer references runtime variable",
             ExpandErrorKind::ForSyntax => "for-syntax binding used in runtime code",

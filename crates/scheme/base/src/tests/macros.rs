@@ -275,6 +275,20 @@ fn quasisyntax_templates_take_expressions() {
 }
 
 #[test]
+fn macro_3d_syntax_is_rejected() {
+    // Returning a live runtime/VM control object from a macro (bare, via `datum->syntax`, or via `quasisyntax`) is 3D syntax.
+    assert_eq!(error("(define-syntax m (lambda (stx) (lambda (x) x))) (m)"), (ThreeDSyntax, "(m)"));
+    assert_eq!(error("(define-syntax m (lambda (stx) (datum->syntax stx (lambda (x) x)))) (m)"), (ThreeDSyntax, "(m)"));
+    assert_eq!(error("(define-syntax m (lambda (stx) #`(quote #,(lambda (x) x)))) (m)"), (ThreeDSyntax, "(m)"));
+    assert_eq!(error("(define-syntax m (lambda (stx) (box 1))) (m)"), (ThreeDSyntax, "(m)"));
+    assert_eq!(error("(define-syntax m (lambda (stx) (table 'a 1))) (m)"), (ThreeDSyntax, "(m)"));
+    // Plain 2D datums (numbers, strings, chars, booleans, keywords, bytevectors, lists, vectors) stay allowed.
+    let ok = "(define-syntax ok (lambda (stx) #`(list #,42 #,3.5 #,1/2 #,\"hi\" #,#\\a #,#t #,#u8(1 2))))
+              (ok)";
+    assert_eq!(eval(ok), "(42 3.5 1/2 \"hi\" #\\a #t #u8(1 2))");
+}
+
+#[test]
 fn define_datatype_is_an_enum_with_checked_fields() {
     let expression = "(define-datatype expression expression?
                         (var-exp (id symbol?))

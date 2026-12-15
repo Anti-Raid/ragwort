@@ -6,6 +6,7 @@
 use std::fmt;
 
 use ragwort_common_types::gc::{OutOfMemory, Value};
+use ragwort_common_types::kind::Basic;
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::syntax::{Syntax, SyntaxContext, SyntaxKind, SyntaxMeta, SyntaxScope, SyntaxSpan};
@@ -320,10 +321,35 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     todo.push(Task::Make(span, items.len(), false, true));
                     todo.extend(items.into_iter().rev().map(Task::Visit));
                 }
-                SyntaxKind::Literal if Symbol::of(datum).is_none() => done.push(self.tree.datum(datum, span)?),
+                SyntaxKind::Literal if Symbol::of(datum).is_none() => {
+                    if !is_syntax_datum(datum) {
+                        return Err(self.error(ExpandErrorKind::ThreeDSyntax, at));
+                    }
+                    done.push(self.tree.datum(datum, span)?);
+                }
                 _ => return Err(self.error(ExpandErrorKind::BadSyntax, at)),
             }
         }
         Ok(done.pop().expect("the root's made"))
     }
+}
+
+/// Returns whether `value` is a plain 2D syntax datum allowed in macro output.
+///
+/// Live runtime and VM control objects (procedures, continuations, coroutines, boxes, tables, structs,
+/// externals, etc.) are 3D syntax and rejected here so they cannot appear as L5 constants.
+fn is_syntax_datum(value: Value<'_>) -> bool {
+    matches!(
+        Basic::of(value),
+        Basic::Boolean
+            | Basic::Null
+            | Basic::Nil
+            | Basic::None
+            | Basic::Void
+            | Basic::Number
+            | Basic::Char
+            | Basic::String
+            | Basic::Keyword
+            | Basic::Bytevector
+    )
 }
