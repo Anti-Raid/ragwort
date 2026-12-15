@@ -80,13 +80,13 @@ objects! {
         owns: bool,
         next: Value,
     }
-    /// A delimited continuation prompt, represented as a frame in the metacontinuation (modeled after Racket CS). `chain`, `attachments`, and `winders` preserve the outer continuation to which the prompt eventually returns, isolating it from the prompt body. An abort targeting `tag` transfers control to `handler`. Prompts pushed by composable continuations to resume execution at their call site carry no prompt tag (storing void).
+    /// A delimited continuation prompt, represented as a frame in the metacontinuation (modeled after Racket CS). `chain`, `attachments`, and `winders` preserve the outer continuation to which the prompt eventually returns, isolating it from the prompt body. Only `call/ec` pushes prompts: `tag` is the exit continuation that aborts to the prompt.
     ///
     /// `next` links enclosing prompts innermost-first, terminating in `'()`.
-    pub struct Prompt { tag: Value, handler: Value, chain: Value, attachments: Value, winders: Value, next: Value }
-    /// A first-class, callable continuation object: encapsulates the continuation record chain (`chain`) and delimited prompts (`prompts`) delimited by an enclosing prompt. `attachments` preserves continuation marks present at capture time (including any tail-position marks from the capturing frame), and `winders` records the dynamic-wind stack. A composable continuation splices on top of the calling continuation; an escape continuation (created by `call/cc` or `call/1cc`) aborts and replaces the current continuation up to the nearest default prompt.
+    pub struct Prompt { tag: Value, chain: Value, attachments: Value, winders: Value, next: Value }
+    /// A first-class, callable continuation object: encapsulates the continuation record chain (`chain`) and delimited prompts (`prompts`) delimited by an enclosing prompt. `attachments` preserves continuation marks present at capture time (including any tail-position marks from the capturing frame), and `winders` records the dynamic-wind stack. An escape continuation (created by `call/cc` or `call/1cc`) aborts and replaces the current continuation up to the base of the running task.
     ///
-    /// `kind` is one of `prompts::COMPOSABLE`, `prompts::ESCAPE`, or `prompts::EXIT`. An exit continuation (`call/ec`) stores only its prompt tag in `prompts` and aborts to that prompt when invoked.
+    /// `kind` is one of `prompts::ESCAPE`, `prompts::EXIT`, `prompts::ONCE` or `prompts::USED`. An exit continuation (`call/ec`) is the tag of its own prompt and aborts to that prompt when invoked.
     pub struct Continuation { chain: Value, attachments: Value, winders: Value, prompts: Value, kind: u32 }
     /// Represents a `dynamic-wind` guard holding `before` and `after` thunks executed when entering or exiting a dynamic extent. Maintained innermost-first in task and prompt winders lists.
     pub struct Winder { before: Value, after: Value }

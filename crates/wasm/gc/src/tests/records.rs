@@ -1,0 +1,124 @@
+//! Tests that act as compiled code around records: continuation marks and guards.
+
+use ragwort_common_types::gc::Value;
+use ragwort_common_types::gc::raw::Raw;
+use ragwort_wasm_layout::{RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIFT, RecordKind, Support};
+
+use crate::abi::*;
+use crate::{OK, with_arena_mut};
+
+use super::super::SLOT;
+
+/// The funcref-table index that the tests give the support module's first function.
+const SUPPORT: u32 = 100;
+
+fn fix(n: i64) -> u64 {
+    Value::fixnum(n).expect("fixnum").to_bits()
+}
+
+fn start() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_set_support(SUPPORT), OK);
+    assert_eq!(gc_begin_step(), OK);
+}
+
+fn set_slot(index: usize, bits: u64) {
+    with_arena_mut((), |rt| {
+        rt.arena.mutate(|mc| {
+            let (segment, _) = rt.stacks.place(mc, Value::from_bits(rt.stacks.current)).expect("a segment");
+            segment.slots(mc).set(mc, index, Value::from_bits(bits));
+        });
+    });
+}
+
+fn slot(index: usize) -> u64 {
+    with_arena_mut(0, |rt| {
+        rt.arena.mutate(|mc| {
+            let (segment, _) = rt.stacks.place(mc, Value::from_bits(rt.stacks.current)).expect("a segment");
+            segment.slots(mc).get(index).to_bits()
+        })
+    })
+}
+
+/// Writes a record at slot `at` and makes it the top record, with `sp` right above it.
+fn push_record(at: usize, parent: usize, resume: u32, kind: RecordKind, values: &[u64]) {
+    set_slot(at, parent as u64 | u64::from(resume) << RECORD_RESUME_SHIFT);
+    set_slot(at + 1, kind.size_word(RECORD_HEADER_SLOTS + values.len() as u32));
+    set_slot(at + 2, Value::NULL.to_bits());
+    for (index, value) in values.iter().enumerate() {
+        set_slot(at + RECORD_HEADER_SLOTS as usize + index, *value);
+    }
+    with_arena_mut((), |rt| {
+        let window = &rt.stacks.window;
+        window.frame.set(at * SLOT);
+        window.sp.set(window.base.get() + (at + RECORD_HEADER_SLOTS as usize + values.len()) * SLOT);
+    });
+}
+
+fn marks() -> u64 {
+    with_arena_mut(0, |rt| rt.stacks.window.marks.get())
+}
+
+/// Returns the length of list `list`.
+fn length(list: u64) -> usize {
+    let mut count = 0;
+    let mut at = list;
+    while at != Value::NULL.to_bits() {
+        count += 1;
+        at = gc_cdr(at);
+    }
+    count
+}
+
+#[test]
+fn a_mark_set_again_in_the_same_frame_replaces_the_old_one() {
+    start();
+    let (key, other) = (gc_cons(fix(1), fix(1)), gc_cons(fix(2), fix(2)));
+    let missing = Value::FALSE.to_bits();
+    // A run's entry record is the top record: the code that the host entered has no own marks yet.
+    push_record(0, 0, SUPPORT + Support::ReturnToHost as u32, RecordKind::Entry, &[Value::NULL.to_bits()]);
+    set_slot(0, slot(0) | RECORD_MARKED);
+    assert_eq!(gc_set_mark(key, fix(0)), OK);
+    assert_eq!(gc_mark_value(key, missing), fix(0));
+    // A call record above it: the callee's marks lie above the record's snapshot.
+    push_record(4, 0, 7, RecordKind::Call, &[]);
+    let outer = marks();
+    for round in 1..=1000 {
+        assert_eq!(gc_set_mark(key, fix(round)), OK);
+    }
+    assert_eq!(gc_set_mark(other, fix(5)), OK);
+    assert_eq!(gc_set_mark(key, fix(6)), OK);
+    // The tail loop kept one mark for each key.
+    assert_eq!(length(marks()), 3);
+    assert_eq!(gc_mark_value(key, missing), fix(6));
+    assert_eq!(gc_mark_value(other, missing), fix(5));
+    // The record keeps the marks of the frame that it returns to, and its flag says so.
+    assert_eq!(slot(4) & RECORD_MARKED, RECORD_MARKED);
+    assert_eq!(slot(6), outer);
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+#[test]
+fn a_raise_lands_in_the_nearest_guard() {
+    start();
+    assert_eq!(gc_add_guard(10, 20, 0), OK);
+    assert_eq!(gc_add_guard(11, 21, 0), OK);
+    push_record(0, 0, SUPPORT + Support::ReturnToHost as u32, RecordKind::Entry, &[Value::NULL.to_bits()]);
+    set_slot(0, slot(0) | RECORD_MARKED);
+    push_record(4, 0, 10, RecordKind::Call, &[]);
+    push_record(7, 32, 50, RecordKind::Call, &[]);
+    push_record(10, 56, 11, RecordKind::Call, &[]);
+    push_record(13, 80, 51, RecordKind::Call, &[]);
+    let raised = fix(9);
+    assert_eq!(gc_raise(raised), 80);
+    // The guard's record now returns into its handler, with the raised value.
+    assert_eq!(slot(10) >> RECORD_RESUME_SHIFT, 21);
+    with_arena_mut((), |rt| {
+        let window = &rt.stacks.window;
+        assert_eq!((window.frame.get(), (window.sp.get() - window.base.get()) / SLOT), (80, 13));
+        assert_eq!(window.value.get(), raised);
+    });
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}

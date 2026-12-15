@@ -263,8 +263,6 @@ fn the_other_kinds_of_a_program_have_handle_types_too() {
         ("(string-cursor-start \"a string that is longer than a value word\")", "string cursor"),
         ("(make-string-builder)", "string builder"),
         ("(make-string-buffer)", "string buffer"),
-        ("(make-continuation-prompt-tag)", "prompt tag"),
-        ("(default-continuation-prompt-tag)", "prompt tag"),
         ("(guard (e (#t e)) (error \"boom\" 1))", "error object"),
         ("(syntax (a b))", "syntax object"),
         ("(struct point (x y)) (struct-type (point 1 2))", "struct type"),
@@ -277,7 +275,7 @@ fn the_other_kinds_of_a_program_have_handle_types_too() {
         assert_eq!(value.type_name(), name, "{text}");
         values.push(value);
     }
-    // A cursor and the default tag are no objects.
+    // A cursor is no object.
     assert!(matches!(values[1], Value::StringCursor(cursor) if cursor.offset() == 0));
     arena.collect_minor();
     arena.set_evacuate_all(true);
@@ -292,10 +290,9 @@ fn the_other_kinds_of_a_program_have_handle_types_too() {
         let Value::Box(boxed) = &values[0] else { panic!("a box") };
         assert_eq!(ragwort_bytecode_vm::objects::BoxFields::value(boxed.get(mc).unwrap(), mc).as_fixnum(), Some(1));
         // A typed handle is only made of a value of its kind.
-        let pair = values[9].to_gc(mc).unwrap();
+        let pair = values[7].to_gc(mc).unwrap();
         assert!(super::WeakRef::of(mc, pair).unwrap().is_some());
         assert!(super::BoxRef::of(mc, pair).unwrap().is_none());
-        assert!(super::PromptTag::of(mc, gc::Value::DEFAULT_TAG).unwrap().is_some());
         assert!(super::ErrorObject::of(mc, gc::Value::NULL).unwrap().is_none());
     });
     drop(values);

@@ -11,8 +11,8 @@ use ragwort_common_intrinsics::{Intrinsic, ValueFns};
 use crate::{ERR_NEEDS_COLLECTION, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, ErrorCode, OK, Runtime, SMALL, note_allocated, room, set_last_error, with_arena_mut};
 
 thread_local! {
-    /// The fault of the last [`intrinsic`] call, as an index into [`Fault::KINDS`], or `-1` if it did not fail with one.
-    static LAST_FAULT: Cell<i32> = const { Cell::new(-1) };
+    /// The fault of the last [`intrinsic`] call, if it failed with one.
+    static LAST_FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
 }
 
 /// The most arguments that a call copies onto the Rust stack. More go into a charged scratch vector.
@@ -31,11 +31,11 @@ impl Failed {
     fn report(self) {
         match self {
             Failed::Status(status) => {
-                LAST_FAULT.set(-1);
+                LAST_FAULT.set(None);
                 set_last_error(status);
             }
             Failed::Fault(fault) => {
-                LAST_FAULT.set(i32::try_from(fault.kind()).unwrap_or(i32::MAX));
+                LAST_FAULT.set(Some(fault));
                 set_last_error(fault.code());
             }
         }
@@ -64,7 +64,7 @@ pub fn intrinsic(op: u32, count: u32) -> u64 {
         rt.stacks.pop(count);
         match result {
             Ok(bits) => {
-                LAST_FAULT.set(-1);
+                LAST_FAULT.set(None);
                 set_last_error(OK);
                 bits
             }
@@ -78,6 +78,14 @@ pub fn intrinsic(op: u32, count: u32) -> u64 {
 
 /// Returns the fault of the last [`intrinsic`] call as an index into [`Fault::KINDS`], or `-1` if it did not fail with one.
 pub fn last_fault() -> i32 {
+    match LAST_FAULT.get() {
+        Some(fault) => i32::try_from(fault.kind()).unwrap_or(i32::MAX),
+        None => -1,
+    }
+}
+
+/// Returns the fault of the last [`intrinsic`] call, if it failed with one.
+pub(crate) fn last_fault_value() -> Option<Fault> {
     LAST_FAULT.get()
 }
 

@@ -1,0 +1,952 @@
+//! Continuation records on a segment, and the control calls that read and write them: captures, throws, raises, the
+//! winders that a jump runs, continuation marks and multiple values. See `ABI.md`, section 4.15.
+//!
+//! Every control call that moves control returns the byte offset of a record, with the value to return into it in the
+//! window's `value`. Compiled code then returns that value into the record, as for an ordinary return. A Scheme error in
+//! the call raises instead, so the record is a guard's. Only a broken stack fails with a negative status.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+use ragwort_common_core::Fault;
+use ragwort_common_core::equal::STEP_WORK;
+use ragwort_common_core::failure::Failure;
+use ragwort_common_core::objects::Condition;
+use ragwort_common_types::gc::raw::Raw;
+use ragwort_common_types::gc::{Gc, Mutation, Value, slot};
+use ragwort_common_types::pair::{Pair, Pairs};
+use ragwort_wasm_layout::{
+    APPLY_RECORD_SLOTS, ContinuationKind, ENTRY_WINDERS, ESCAPE_CONTINUATION, ESCAPE_RECORD_SLOTS, JumpKind, RECORD_HEADER_SLOTS,
+    RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SIZE,
+    RECORD_SLOTS_SHIFT, RecordKind, Support,
+};
+
+use super::{LOW_HALF, SLOT, Stacks, report};
+use crate::{
+    CORO_DEAD, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK,
+    Runtime, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmJump, WasmJumpFields, WasmWinder,
+    WasmWinderFields, clear_error, code, note_allocated, set_last_error, with_arena_mut,
+};
+
+#[cfg(test)]
+#[path = "tests/records.rs"]
+mod tests;
+
+/// Bytes assumed for each object that a control call makes.
+const MADE: usize = 64;
+
+/// What [`raise_fault`] raises for code `-1`: the fault of the last [`call_target`] or [`apply_target`] that refused.
+const REFUSED_FAULT: i32 = -1;
+
+thread_local! {
+    /// The funcref-table index of the support module's first function. See [`set_support`].
+    static SUPPORT: Cell<Option<u32>> = const { Cell::new(None) };
+    /// The guards of compiled code, by the resume function of the records they cover. See [`add_guard`].
+    static GUARDS: RefCell<HashMap<u32, Guard>> = RefCell::new(HashMap::new());
+    /// The fault of the last [`call_target`] or [`apply_target`] that refused its procedure.
+    static REFUSED: Cell<Option<Fault>> = const { Cell::new(None) };
+}
+
+/// The handler of the records that a guard covers.
+#[derive(Clone, Copy, Debug)]
+struct Guard {
+    /// The resume function that a raise calls in place of the record's own.
+    handler: u32,
+    /// The slot of the record that holds the winders at the guard's start, if the guard saved them.
+    winders: Option<usize>,
+}
+
+/// Records `base` as the funcref-table index of the support module's first function. The runtime writes records that
+/// return into the support functions, in the order of [`Support`]. Stays through `gc_init`.
+pub fn set_support(base: u32) -> i32 {
+    SUPPORT.set(Some(base));
+    clear_error();
+    OK
+}
+
+/// Forgets the support module, as a thread that never called [`set_support`].
+#[cfg(test)]
+pub(crate) fn forget_support() {
+    SUPPORT.set(None);
+}
+
+/// Returns the funcref-table index of support function `which`. Fails with [`ERR_INVALID_ARG`] before [`set_support`].
+fn support(which: Support) -> Result<u32, i32> {
+    let base = SUPPORT.get().ok_or(ERR_INVALID_ARG)?;
+    base.checked_add(which as u32).ok_or(ERR_OUT_OF_BOUNDS)
+}
+
+/// Records that a raise reaching a record whose resume function is `resume` calls `handler` in its place, with the record
+/// and the raised value. `winders` is the slot of the record that holds the winders at the guard's start, or `0` if the
+/// guard did not save them. Stays through `gc_init`.
+pub fn add_guard(resume: u32, handler: u32, winders: u32) -> i32 {
+    let winders = if winders == 0 {
+        None
+    } else {
+        Some(winders as usize)
+    };
+    GUARDS.with(|guards| guards.borrow_mut().insert(resume, Guard { handler, winders }));
+    clear_error();
+    OK
+}
+
+/// Returns a byte offset in a segment as the `u32` that records and continuations hold.
+fn offset_word(offset: usize) -> Result<u32, i32> {
+    u32::try_from(offset).map_err(|_| ERR_OUT_OF_BOUNDS)
+}
+
+/// Returns the cell of word `index` of a segment.
+fn word(words: &[Cell<u64>], index: usize) -> Result<&Cell<u64>, i32> {
+    words.get(index).ok_or(ERR_OUT_OF_BOUNDS)
+}
+
+/// A record's header, read from a segment by [`Header::read`].
+#[derive(Clone, Copy, Debug)]
+struct Header {
+    /// Byte offset from `base` of the record below.
+    parent: usize,
+    /// The funcref-table index of the function that a return into the record calls.
+    resume: u32,
+    /// Slots of the record, its header included.
+    slots: usize,
+    kind: RecordKind,
+    /// The marks that a return into the record restores, if the record has them.
+    marks: Option<u64>,
+}
+
+impl Header {
+    /// Reads the record at byte offset `at` of `words`, of which the first `top` are in use. Fails with
+    /// [`ERR_OUT_OF_BOUNDS`] for a record that does not lie below `top`, and for a call record whose parent is not below
+    /// it, so a walk down the parents always ends.
+    fn read(words: &[Cell<u64>], top: usize, at: usize) -> Result<Self, i32> {
+        if !at.is_multiple_of(SLOT) {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let slot = at / SLOT;
+        let link = word(words, slot + RECORD_LINK as usize / SLOT)?.get();
+        let size = word(words, slot + RECORD_SIZE as usize / SLOT)?.get();
+        let slots = ((size & LOW_HALF) >> RECORD_SLOTS_SHIFT) as usize;
+        let kind = RecordKind::from_number(size >> RECORD_KIND_SHIFT).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let parent = (link & RECORD_PARENT_MASK) as usize;
+        if slots < RECORD_HEADER_SLOTS as usize || slot + slots > top {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        if kind == RecordKind::Call && parent >= at {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let marks = if link & RECORD_MARKED != 0 {
+            Some(word(words, slot + RECORD_MARKS as usize / SLOT)?.get())
+        } else {
+            None
+        };
+        Ok(Header { parent, resume: (link >> RECORD_RESUME_SHIFT) as u32, slots, kind, marks })
+    }
+}
+
+/// The nearest record below the top that is not a call: the entry record of the run, or the start record of the running
+/// coroutine. Captures, throws and raises stop at it.
+struct Delimiter {
+    /// Byte offset from `base` of the record.
+    at: usize,
+    header: Header,
+    /// The call records above it.
+    passed: usize,
+}
+
+impl Delimiter {
+    /// Walks down the parents from the record at byte offset `frame` of `words`, of which the first `top` are in use.
+    fn find(words: &[Cell<u64>], top: usize, frame: usize) -> Result<Self, i32> {
+        let mut at = frame;
+        let mut passed = 0;
+        loop {
+            let header = Header::read(words, top, at)?;
+            if header.kind != RecordKind::Call {
+                return Ok(Delimiter { at, header, passed });
+            }
+            at = header.parent;
+            passed += 1;
+        }
+    }
+
+    /// Byte offset from `base` of the first slot above the record.
+    fn end(&self) -> usize {
+        self.at + self.header.slots * SLOT
+    }
+}
+
+/// Where a jump lands once its winders have run.
+enum Landing<'gc> {
+    /// The record at `at`, which a guard covers. A raise returns into it through `handler`, after the window shows
+    /// `marks`, the marks of the frame that the record returns to, when they differ from the window's.
+    Guard { at: usize, handler: u32, winders: Value<'gc>, marks: Option<u64> },
+    /// The entry record at `at`, which a raise with no guard reaches.
+    Uncaught { at: usize },
+    /// The start record of the running coroutine, which a raise with no guard reaches.
+    Failed,
+    /// The escape record at `at` of continuation `k`.
+    Escape { at: usize, k: Gc<'gc, WasmContinuation> },
+    /// A copy of continuation `k`'s records above `delimiter`.
+    Reinstate { delimiter: Delimiter, k: Gc<'gc, WasmContinuation> },
+    /// A throw that cannot happen: it raises `fault` instead.
+    Refused(Fault),
+}
+
+impl<'gc> Landing<'gc> {
+    /// Returns the winders that the jump runs to before it lands.
+    fn winders(&self, mc: &Mutation<'gc>) -> Value<'gc> {
+        match self {
+            Landing::Guard { winders, .. } => *winders,
+            // A run and a coroutine start with no winders.
+            Landing::Uncaught { .. } | Landing::Failed | Landing::Refused(_) => Value::NULL,
+            Landing::Escape { k, .. } | Landing::Reinstate { k, .. } => k.winders(mc),
+        }
+    }
+}
+
+/// One thunk that a jump runs: `before` or `after` of a winder, called with the window's winders at `during`. When it
+/// returns, the jump goes on with the winders at `after`.
+struct Step<'gc> {
+    thunk: Value<'gc>,
+    during: Value<'gc>,
+    after: Value<'gc>,
+}
+
+/// Makes an error object for `fault`, as the VM raises it.
+fn fault_condition<'gc>(mc: &Mutation<'gc>, fault: Fault) -> Result<Value<'gc>, i32> {
+    note_allocated(MADE);
+    let failure = mc.frozen(Failure { fault, operation: None }).map_err(code)?;
+    let made = Condition::new(mc, failure, Value::VOID, Value::NULL, Value::FALSE).map_err(code)?;
+    Ok(Value::object(mc, made))
+}
+
+/// Makes a jump of `kind` to `target` that delivers `value`, with `list` when `value` is `VALUES`.
+fn make_jump<'gc>(mc: &Mutation<'gc>, kind: JumpKind, target: Value<'gc>, value: Value<'gc>, list: Value<'gc>) -> Result<Gc<'gc, WasmJump>, i32> {
+    note_allocated(MADE);
+    WasmJump::new(mc, kind as u32, target, value, list).map_err(code)
+}
+
+/// Makes a raise of `raised`.
+fn make_raise<'gc>(mc: &Mutation<'gc>, raised: Value<'gc>) -> Result<Gc<'gc, WasmJump>, i32> {
+    make_jump(mc, JumpKind::Raise, raised, raised, Value::NULL)
+}
+
+/// Returns the fault that [`raise_fault`] raises for `code`, or the status that ends the run for a fault that no guard
+/// may catch.
+fn fault_of(code: i32) -> Result<Fault, i32> {
+    let fault = if code == REFUSED_FAULT {
+        REFUSED.get().ok_or(ERR_INVALID_ARG)?
+    } else if code < 0 {
+        let kind = usize::try_from(-(code + 2)).map_err(|_| ERR_INVALID_ARG)?;
+        simple_fault(kind).ok_or(ERR_INVALID_ARG)?
+    } else {
+        status_fault(code)
+    };
+    if fault.is_fatal() {
+        let status = if fault == Fault::OutOfFuel {
+            ERR_OUT_OF_WORK
+        } else if fault == Fault::OutOfMemory || fault == Fault::NeedsCollection {
+            ERR_OUT_OF_MEMORY
+        } else {
+            ERR_INVALID_ARG
+        };
+        return Err(status);
+    }
+    Ok(fault)
+}
+
+/// Returns the fault of kind `kind`, an index into [`Fault::KINDS`], for the kinds that need no detail.
+fn simple_fault(kind: usize) -> Option<Fault> {
+    const SIMPLE: [Fault; 14] = [
+        Fault::WrongType,
+        Fault::OutOfRange,
+        Fault::Immutable,
+        Fault::Arity,
+        Fault::NotProcedure,
+        Fault::Unbound,
+        Fault::Error,
+        Fault::NotPending,
+        Fault::ValueCount,
+        Fault::ContinuationUsed,
+        Fault::NoField,
+        Fault::NoCoroutine,
+        Fault::OutOfFuel,
+        Fault::OutOfMemory,
+    ];
+    SIMPLE.into_iter().find(|&fault| fault.kind() == kind)
+}
+
+/// Returns the fault of a runtime call that failed with `status`: the intrinsic's own when the call was `gc_intrinsic`.
+fn status_fault(status: i32) -> Fault {
+    if let Some(fault) = crate::intrinsics::last_fault_value()
+        && fault.code() == status
+    {
+        return fault;
+    }
+    if status == ERR_TYPE {
+        Fault::WrongType
+    } else if status == ERR_OUT_OF_BOUNDS || status == crate::ERR_NOT_FOUND {
+        Fault::OutOfRange
+    } else if status == crate::ERR_IMMUTABLE {
+        Fault::Immutable
+    } else if status == ERR_OUT_OF_MEMORY {
+        Fault::OutOfMemory
+    } else if status == ERR_OUT_OF_WORK {
+        Fault::OutOfFuel
+    } else {
+        Fault::Malformed
+    }
+}
+
+impl Stacks {
+    /// Returns the running segment's words, the slots in use, and the running coroutine.
+    fn running<'gc>(&self, mc: &Mutation<'gc>) -> Result<(&'gc [Cell<u64>], usize), i32> {
+        let top = self.used()?;
+        let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
+        Ok((segment.item_slots::<slot::u64>(mc).words(), top))
+    }
+
+    /// Writes a record of `kind` at `sp` that returns into function `resume`, holding `values` after its header, and makes
+    /// it the top record. With `marked`, a return into it restores the current marks. Grows the segment when it is full.
+    /// Returns the record's offset.
+    fn push_record<'gc>(&mut self, mc: &Mutation<'gc>, resume: u32, kind: RecordKind, marked: bool, values: &[Value<'gc>]) -> Result<usize, i32> {
+        let slots = RECORD_HEADER_SLOTS as usize + values.len();
+        let (words, top) = self.running(mc)?;
+        if top + slots > words.len() {
+            self.grow(mc, slots)?;
+        }
+        let (words, top) = self.running(mc)?;
+        let flag = if marked {
+            RECORD_MARKED
+        } else {
+            0
+        };
+        let frame = self.window.frame.get() as u64;
+        word(words, top + RECORD_LINK as usize / SLOT)?.set(frame | flag | u64::from(resume) << RECORD_RESUME_SHIFT);
+        word(words, top + RECORD_SIZE as usize / SLOT)?.set(kind.size_word(slots as u32));
+        word(words, top + RECORD_MARKS as usize / SLOT)?.set(self.window.marks.get());
+        for (index, value) in values.iter().enumerate() {
+            word(words, top + RECORD_HEADER_SLOTS as usize + index)?.set(value.to_bits());
+        }
+        let at = top * SLOT;
+        self.window.frame.set(at);
+        self.window.sp.set(self.window.sp.get() + slots * SLOT);
+        Ok(at)
+    }
+
+    /// Makes the record at `at`, `slots` long, the top record, as a return into it expects.
+    fn cut_to(&self, at: usize, slots: usize) {
+        self.window.frame.set(at);
+        self.window.sp.set(self.window.base.get() + at + slots * SLOT);
+    }
+
+    fn capture<'gc>(&mut self, mc: &Mutation<'gc>, kind: ContinuationKind) -> Result<Value<'gc>, i32> {
+        let winders = Value::from_bits(self.window.winders.get());
+        let marks = Value::from_bits(self.window.marks.get());
+        let owner = Value::from_bits(self.current);
+        if kind == ContinuationKind::Escape {
+            note_allocated(MADE);
+            let made = WasmContinuation::new(mc, winders, marks, owner, 0, 0, 0, kind as u32, false, 0, Value::VOID).map_err(code)?;
+            let k = Value::object(mc, made);
+            let at = self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
+            made.set_top(mc, offset_word(at)?);
+            return Ok(k);
+        }
+        let (words, top) = self.running(mc)?;
+        let frame = self.window.frame.get();
+        let found = Delimiter::find(words, top, frame)?;
+        let start = found.end();
+        if frame < start {
+            return Err(ERR_INVALID_ARG);
+        }
+        let count = top - start / SLOT;
+        // Copying costs one unit a slot, and the walk one a record.
+        mc.spend_work((count + found.passed) as u64).map_err(code)?;
+        note_allocated(count * SLOT + MADE);
+        let top_offset = offset_word(frame - start)?;
+        let start_offset = offset_word(start)?;
+        let delimiter = offset_word(found.at)?;
+        let made = WasmContinuation::new(mc, winders, marks, owner, top_offset, start_offset, delimiter, kind as u32, false, count, Value::VOID)
+            .map_err(code)?;
+        let (segment, _) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
+        let source = segment.slots(mc).slice(start / SLOT..top).ok_or(ERR_OUT_OF_BOUNDS)?;
+        made.items(mc).copy_from(mc, source);
+        let k = Value::object(mc, made);
+        // The return of `call/1cc` uses its continuation.
+        if kind == ContinuationKind::OneShot {
+            self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
+        }
+        Ok(k)
+    }
+
+    /// Runs `jump` until it lands, or until it needs to call a winder's thunk. Returns the record to return the window's
+    /// `value` into.
+    fn jump<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>) -> Result<i32, i32> {
+        let mut jump = jump;
+        loop {
+            let landing = if jump.kind(mc) == JumpKind::Throw as u32 {
+                self.throw_landing(mc, jump)?
+            } else {
+                self.raise_landing(mc)?
+            };
+            if let Landing::Refused(fault) = landing {
+                jump = make_raise(mc, fault_condition(mc, fault)?)?;
+                continue;
+            }
+            if let Some(step) = self.wind_step(mc, landing.winders(mc))? {
+                return self.run_thunk(mc, jump, step);
+            }
+            if let Some(at) = self.land(mc, jump, landing)? {
+                return i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS);
+            }
+        }
+    }
+
+    fn throw_landing<'gc>(&self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>) -> Result<Landing<'gc>, i32> {
+        let Some(k) = jump.target(mc).downcast::<WasmContinuation>(mc) else {
+            return Ok(Landing::Refused(Fault::NotProcedure));
+        };
+        if k.used(mc) {
+            return Ok(Landing::Refused(Fault::ContinuationUsed));
+        }
+        let (words, top) = self.running(mc)?;
+        if k.kind(mc) != ContinuationKind::Escape as u32 {
+            let delimiter = Delimiter::find(words, top, self.window.frame.get())?;
+            return Ok(Landing::Reinstate { delimiter, k });
+        }
+        // The escape record is still where `call/ec` wrote it, so its call has not returned.
+        let at = k.top(mc) as usize;
+        let held = Header::read(words, top, at).is_ok_and(|header| {
+            header.kind == RecordKind::Call
+                && support(Support::EscapeExit) == Ok(header.resume)
+                && words.get(at / SLOT + ESCAPE_CONTINUATION as usize).map(Cell::get) == Some(Value::object(mc, k).to_bits())
+        });
+        if k.owner(mc).to_bits() != self.current || !held {
+            return Ok(Landing::Refused(Fault::ContinuationUsed));
+        }
+        Ok(Landing::Escape { at, k })
+    }
+
+    fn raise_landing<'gc>(&self, mc: &Mutation<'gc>) -> Result<Landing<'gc>, i32> {
+        let (words, top) = self.running(mc)?;
+        let winders = Value::from_bits(self.window.winders.get());
+        let mut at = self.window.frame.get();
+        let mut marks = None;
+        loop {
+            let header = Header::read(words, top, at)?;
+            // Searching costs one unit a record, as in the VM.
+            mc.spend_work(1).map_err(code)?;
+            if header.kind == RecordKind::Entry {
+                return Ok(Landing::Uncaught { at });
+            }
+            if header.kind == RecordKind::Start {
+                return Ok(Landing::Failed);
+            }
+            let guard = GUARDS.with(|guards| guards.borrow().get(&header.resume).copied());
+            if let Some(guard) = guard {
+                let saved = match guard.winders {
+                    Some(slot) => Value::from_bits(word(words, at / SLOT + slot)?.get()),
+                    None => winders,
+                };
+                // A guard inside a winder that the raise leaves is passed over, as in the VM.
+                if Self::is_tail(mc, saved, winders)? {
+                    return Ok(Landing::Guard { at, handler: guard.handler, winders: saved, marks });
+                }
+            }
+            if header.marks.is_some() {
+                marks = header.marks;
+            }
+            at = header.parent;
+        }
+    }
+
+    /// Returns whether the winder chain `tail` is `chain` or one of its parents.
+    fn is_tail<'gc>(mc: &Mutation<'gc>, tail: Value<'gc>, chain: Value<'gc>) -> Result<bool, i32> {
+        let mut at = chain;
+        loop {
+            if at == tail {
+                return Ok(true);
+            }
+            let Some(winder) = at.downcast::<WasmWinder>(mc) else {
+                return Ok(false);
+            };
+            mc.spend_work(1).map_err(code)?;
+            at = winder.parent(mc);
+        }
+    }
+
+    /// Returns the winders of chain `chain`, innermost first. Fails with [`ERR_TYPE`] for a chain that does not end in
+    /// the empty list.
+    fn winder_list<'gc>(mc: &Mutation<'gc>, chain: Value<'gc>) -> Result<Vec<Gc<'gc, WasmWinder>>, i32> {
+        let mut list = Vec::new();
+        let mut at = chain;
+        while at != Value::NULL {
+            let winder = at.downcast::<WasmWinder>(mc).ok_or(ERR_TYPE)?;
+            mc.spend_work(1).map_err(code)?;
+            list.push(winder);
+            at = winder.parent(mc);
+        }
+        Ok(list)
+    }
+
+    /// Returns the next thunk on the way from the window's winders to `target`: the `after` of the innermost winder that
+    /// `target` lacks, or else the `before` of the outermost winder that the window lacks. `None` when they are the same.
+    fn wind_step<'gc>(&self, mc: &Mutation<'gc>, target: Value<'gc>) -> Result<Option<Step<'gc>>, i32> {
+        let current = Value::from_bits(self.window.winders.get());
+        if current == target {
+            return Ok(None);
+        }
+        let from = Self::winder_list(mc, current)?;
+        let to = Self::winder_list(mc, target)?;
+        let mut common = 0;
+        while common < from.len() && common < to.len() && from[from.len() - 1 - common] == to[to.len() - 1 - common] {
+            common += 1;
+        }
+        if from.len() > common {
+            let winder = from[0];
+            return Ok(Some(Step { thunk: winder.after(mc), during: winder.parent(mc), after: winder.parent(mc) }));
+        }
+        let winder = to[to.len() - 1 - common];
+        Ok(Some(Step { thunk: winder.before(mc), during: winder.parent(mc), after: Value::object(mc, winder) }))
+    }
+
+    /// Calls `step`'s thunk on top of the stack: a wind record that goes on with `jump` when the thunk returns, and an
+    /// apply record above it that calls the thunk. Returns the apply record.
+    fn run_thunk<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, step: Step<'gc>) -> Result<i32, i32> {
+        self.push_record(mc, support(Support::Wind)?, RecordKind::Call, false, &[Value::object(mc, jump), step.after])?;
+        self.window.winders.set(step.during.to_bits());
+        let at = self.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &[step.thunk, Value::NULL])?;
+        self.window.value.set(Value::VOID.to_bits());
+        i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+
+    /// Lands `jump`: cuts the stack to its record and leaves the value to deliver in the window. Returns the record, or
+    /// `None` when the jump goes on in the resumer of a coroutine that the raise ended.
+    fn land<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, landing: Landing<'gc>) -> Result<Option<usize>, i32> {
+        let (words, top) = self.running(mc)?;
+        let at = match landing {
+            Landing::Guard { at, handler, marks, .. } => {
+                let header = Header::read(words, top, at)?;
+                let link = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
+                link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(handler) << RECORD_RESUME_SHIFT);
+                if let Some(marks) = marks {
+                    self.window.marks.set(marks);
+                }
+                self.cut_to(at, header.slots);
+                at
+            }
+            Landing::Uncaught { at } => {
+                let header = Header::read(words, top, at)?;
+                let link = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
+                let resume = support(Support::RaiseToHost)?;
+                link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(resume) << RECORD_RESUME_SHIFT);
+                self.cut_to(at, header.slots);
+                at
+            }
+            Landing::Failed => {
+                self.leave(mc, CORO_DEAD)?;
+                return Ok(None);
+            }
+            Landing::Escape { at, k } => {
+                k.set_used(mc, true);
+                self.cut_to(at, ESCAPE_RECORD_SLOTS as usize);
+                at
+            }
+            Landing::Reinstate { delimiter, k } => self.install(mc, &delimiter, k)?,
+            Landing::Refused(_) => return Err(ERR_INVALID_ARG),
+        };
+        self.window.value.set(jump.delivered(mc).to_bits());
+        if jump.delivered(mc) == Value::VALUES {
+            self.window.values.set(jump.list(mc).to_bits());
+        }
+        Ok(Some(at))
+    }
+
+    /// Replaces the records above `delimiter` with a copy of continuation `k`'s and shows its marks. Returns its top
+    /// record.
+    fn install<'gc>(&mut self, mc: &Mutation<'gc>, delimiter: &Delimiter, k: Gc<'gc, WasmContinuation>) -> Result<usize, i32> {
+        let (words, top) = self.running(mc)?;
+        let first = delimiter.end() / SLOT;
+        let items = k.items(mc);
+        let end = first + items.len();
+        // Copying costs one unit a slot, and the walk one a record.
+        mc.spend_work((items.len() + delimiter.passed) as u64).map_err(code)?;
+        if end > words.len() {
+            self.grow(mc, end - top)?;
+        }
+        if k.kind(mc) == ContinuationKind::OneShot as u32 {
+            k.set_used(mc, true);
+        }
+        let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
+        segment.slots(mc).slice(first..end).ok_or(ERR_OUT_OF_BOUNDS)?.copy_from(mc, items);
+        // The copied records keep the offsets they had where they were captured. Each parent moves with them, and the
+        // bottom one returns into this delimiter.
+        let words = segment.item_slots::<slot::u64>(mc).words();
+        let old_start = k.start(mc) as usize;
+        let old_delimiter = k.delimiter(mc) as usize;
+        let frame = delimiter.end() + k.top(mc) as usize;
+        let mut at = frame;
+        loop {
+            let cell = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
+            let link = cell.get();
+            let parent = (link & RECORD_PARENT_MASK) as usize;
+            if parent == old_delimiter {
+                cell.set(link & !RECORD_PARENT_MASK | delimiter.at as u64);
+                break;
+            }
+            let moved = parent.checked_sub(old_start).ok_or(ERR_OUT_OF_BOUNDS)? + delimiter.end();
+            if moved >= at {
+                return Err(ERR_OUT_OF_BOUNDS);
+            }
+            cell.set(link & !RECORD_PARENT_MASK | moved as u64);
+            at = moved;
+        }
+        self.window.sp.set(self.window.base.get() + end * SLOT);
+        self.window.frame.set(frame);
+        self.window.marks.set(k.marks(mc).to_bits());
+        Ok(frame)
+    }
+
+    fn unwind_run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<i32, i32> {
+        loop {
+            let (words, top) = self.running(mc)?;
+            let found = Delimiter::find(words, top, self.window.frame.get())?;
+            if found.header.kind == RecordKind::Entry {
+                let winders = word(words, found.at / SLOT + ENTRY_WINDERS as usize)?.get();
+                self.window.sp.set(self.window.base.get() + found.at);
+                self.window.frame.set(found.header.parent);
+                if let Some(marks) = found.header.marks {
+                    self.window.marks.set(marks);
+                }
+                self.window.winders.set(winders);
+                return Ok(OK);
+            }
+            // A start record: the coroutine's body did not return, and it cannot go on.
+            self.leave(mc, CORO_DEAD)?;
+        }
+    }
+
+    /// Sets mark `key` to `value` for the running frame, whose own marks lie above those of its top record. Replaces the
+    /// frame's own mark for `key` if it has one, so a loop that sets a mark in tail position runs in constant space.
+    fn set_mark<'gc>(&mut self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<i32, i32> {
+        let (words, top) = self.running(mc)?;
+        let frame = self.window.frame.get();
+        let header = Header::read(words, top, frame)?;
+        let marks = Value::from_bits(self.window.marks.get());
+        // A record without saved marks has seen no mark change while on top: the frame has none of its own yet. Code
+        // above an entry or start record starts with no marks, so all of them are its own.
+        let under = if header.kind != RecordKind::Call {
+            Value::NULL
+        } else {
+            header.marks.map_or(marks, Value::from_bits)
+        };
+        let mut own = Vec::new();
+        let mut at = marks;
+        while at != under {
+            let cell = Pair::of(at).ok_or(ERR_TYPE)?;
+            own.push(Pair::of(cell.head(mc)).ok_or(ERR_TYPE)?);
+            mc.spend_work(1).map_err(code)?;
+            at = cell.tail(mc);
+        }
+        let pairs = Pairs::new(mc);
+        let mut replaced = false;
+        for mark in &own {
+            if mark.head(mc) == key {
+                replaced = true;
+            }
+        }
+        let made = if replaced {
+            note_allocated(own.len() * 2 * MADE);
+            let mut list = under;
+            for mark in own.iter().rev() {
+                let kept = if mark.head(mc) == key {
+                    value
+                } else {
+                    mark.tail(mc)
+                };
+                let pair = pairs.cons(mark.head(mc), kept).map_err(code)?.value(mc);
+                list = pairs.cons(pair, list).map_err(code)?.value(mc);
+            }
+            list
+        } else {
+            note_allocated(2 * MADE);
+            let pair = pairs.cons(key, value).map_err(code)?.value(mc);
+            pairs.cons(pair, marks).map_err(code)?.value(mc)
+        };
+        if header.kind == RecordKind::Call && header.marks.is_none() {
+            word(words, frame / SLOT + RECORD_MARKS as usize / SLOT)?.set(marks.to_bits());
+            let link = word(words, frame / SLOT + RECORD_LINK as usize / SLOT)?;
+            link.set(link.get() | RECORD_MARKED);
+        }
+        self.window.marks.set(made.to_bits());
+        Ok(OK)
+    }
+}
+
+/// Returns `pair` as a mark, a pair of key and value.
+fn mark_of(pair: Value<'_>) -> Result<Pair<'_>, i32> {
+    Pair::of(pair).ok_or(ERR_TYPE)
+}
+
+/// How a control call starts a jump.
+#[derive(Clone, Copy)]
+enum Begin {
+    /// Throws value `value` to continuation `k`.
+    Throw { k: u64, value: u64 },
+    /// Raises `value`.
+    Raise(u64),
+    /// Raises an error object for a fault. See [`raise_fault`].
+    Fault(i32),
+    /// Goes on with a `WasmJump` after a winder's thunk returned.
+    Resume(u64),
+}
+
+impl Begin {
+    /// Makes the jump.
+    fn jump<'gc>(self, mc: &Mutation<'gc>, stacks: &Stacks) -> Result<Gc<'gc, WasmJump>, i32> {
+        match self {
+            Begin::Throw { k, value } => {
+                let value = Value::from_bits(value);
+                let list = if value == Value::VALUES {
+                    Value::from_bits(stacks.window.values.get())
+                } else {
+                    Value::NULL
+                };
+                make_jump(mc, JumpKind::Throw, Value::from_bits(k), value, list)
+            }
+            Begin::Raise(value) => make_raise(mc, Value::from_bits(value)),
+            Begin::Fault(code) => make_raise(mc, fault_condition(mc, fault_of(code)?)?),
+            Begin::Resume(jump) => Value::from_bits(jump).downcast::<WasmJump>(mc).ok_or(ERR_TYPE),
+        }
+    }
+}
+
+impl Runtime {
+    /// Makes the jump that `begin` describes and runs it, and reports the record to return into.
+    fn run_jump(&mut self, begin: Begin) -> i32 {
+        let Runtime { arena, stacks, .. } = self;
+        let result = arena.mutate(|mc| {
+            let jump = begin.jump(mc, stacks)?;
+            stacks.jump(mc, jump)
+        });
+        report(result)
+    }
+}
+
+/// Throws `value` to continuation `k`: runs the winders between here and `k`, then returns `value` to `k`'s top record,
+/// or to the record below an escape continuation's escape record. A used one-shot or escape continuation raises
+/// `continuation-used`. With `value` `VALUES`, the window's `values` go along.
+pub fn throw(k: u64, value: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::Throw { k, value }))
+}
+
+/// Raises `value`: runs the winders between here and the nearest guard, then returns `value` into the guard's record
+/// through its handler. With no guard in the run, the entry record returns to the host with `STATUS_RAISED`; with none in
+/// a coroutine, the coroutine dies and the raise goes on in its resumer.
+pub fn raise(value: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::Raise(value)))
+}
+
+/// Raises an error object for a fault, as the VM raises its faults: for `code >= 0`, the fault of a runtime call that
+/// failed with status `code`; for `-1`, the fault of the last [`call_target`] or [`apply_target`] that refused; for
+/// `-(kind + 2)`, the fault of kind `kind`, an index into `Fault::KINDS`, for kinds that need no detail. A fault that no
+/// guard may catch, such as running out of memory, fails with its status instead.
+pub fn raise_fault(code: i32) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::Fault(code)))
+}
+
+/// Goes on with `jump` after a winder's thunk returned. The support module's wind function calls it.
+pub fn jump(jump: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::Resume(jump)))
+}
+
+/// Captures a continuation of kind `kind`, a `ContinuationKind`. The caller has written its own record first, so the
+/// continuation returns into it.
+///
+/// - `Full` copies the records above the delimiter: the run's entry record or the coroutine's start record.
+/// - `OneShot` copies them too, then writes an escape record above the caller's, so the return of `call/1cc` uses it.
+/// - `Escape` copies nothing and writes an escape record, which marks it used when `call/ec` returns.
+///
+/// The caller then calls the procedure with the continuation as a tail call, so it returns into the top record.
+pub fn capture(kind: u32) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let kind = if kind == ContinuationKind::Full as u32 {
+                ContinuationKind::Full
+            } else if kind == ContinuationKind::OneShot as u32 {
+                ContinuationKind::OneShot
+            } else if kind == ContinuationKind::Escape as u32 {
+                ContinuationKind::Escape
+            } else {
+                return Err(ERR_INVALID_ARG);
+            };
+            stacks.capture(mc, kind).map(Value::to_bits)
+        });
+        report_value(result)
+    })
+}
+
+/// Marks continuation `k` used: the call of `call/ec` or `call/1cc` that made it returned. The support module's escape
+/// function calls it.
+pub fn escape_done(k: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let result = rt.arena.mutate(|mc| {
+            let made = Value::from_bits(k).downcast::<WasmContinuation>(mc).ok_or(ERR_TYPE)?;
+            made.set_used(mc, true);
+            Ok(OK)
+        });
+        report(result)
+    })
+}
+
+/// Ends a run that returned `ERROR_SENTINEL` with a status other than `STATUS_PAUSED` or `STATUS_RAISED`: marks dead each
+/// coroutine that the run entered and did not leave, moves back to the segment of the innermost entry record, and lowers
+/// `sp` and `frame` below it, restoring the marks and winders of the code that entered. Fails with
+/// [`ERR_OUT_OF_BOUNDS`] if there is no entry record.
+pub fn unwind_run() -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.unwind_run(mc));
+        report(result)
+    })
+}
+
+/// Sets continuation mark `key` to `value` for the running frame. See `ABI.md`, section 4.15.
+pub fn set_mark(key: u64, value: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.set_mark(mc, Value::from_bits(key), Value::from_bits(value)));
+        report(result)
+    })
+}
+
+/// Returns the value of the nearest continuation mark for `key`, or `default` if there is none.
+pub fn mark_value(key: u64, default: u64) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let key = Value::from_bits(key);
+            let mut at = Value::from_bits(stacks.window.marks.get());
+            while let Some(cell) = Pair::of(at) {
+                let mark = mark_of(cell.head(mc))?;
+                if mark.head(mc) == key {
+                    return Ok(mark.tail(mc).to_bits());
+                }
+                mc.spend_work(STEP_WORK).map_err(code)?;
+                at = cell.tail(mc);
+            }
+            Ok(default)
+        });
+        report_value(result)
+    })
+}
+
+/// Returns the values that `value` stands for, as a list: the window's `values` for `VALUES`, else the one value.
+pub fn values_list(value: u64) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            if value == Value::VALUES.to_bits() {
+                return Ok(stacks.window.values.get());
+            }
+            note_allocated(MADE);
+            let made = Pairs::new(mc).cons(Value::from_bits(value), Value::NULL).map_err(code)?;
+            Ok(made.value(mc).to_bits())
+        });
+        report_value(result)
+    })
+}
+
+/// Returns the funcref-table index of closure `procedure` for a call with `count` arguments, `-1` for a continuation,
+/// whose call is a throw, or `-2` when the call cannot happen: then [`raise_fault`] with `-1` raises its fault.
+pub fn call_target(procedure: u64, count: u32) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.arena.mutate(|mc| target_of(mc, Value::from_bits(procedure), count as usize)))
+}
+
+/// Like [`call_target`], for a call with the arguments in list `arguments`, of at most `APPLY_MAX`.
+pub fn apply_target(procedure: u64, arguments: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        rt.arena.mutate(|mc| {
+            let mut count = 0;
+            let mut at = Value::from_bits(arguments);
+            while let Some(cell) = Pair::of(at) {
+                count += 1;
+                at = cell.tail(mc);
+            }
+            if at != Value::NULL || count > ragwort_wasm_layout::APPLY_MAX as usize {
+                REFUSED.set(Some(Fault::Arity));
+                set_last_error(OK);
+                return -2;
+            }
+            target_of(mc, Value::from_bits(procedure), count)
+        })
+    })
+}
+
+/// See [`call_target`].
+fn target_of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, count: usize) -> i32 {
+    set_last_error(OK);
+    if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
+        if closure.arity(mc) as usize == count {
+            return i32::try_from(closure.func_idx(mc)).unwrap_or(-2);
+        }
+        REFUSED.set(Some(Fault::Arity));
+        return -2;
+    }
+    if procedure.downcast::<WasmContinuation>(mc).is_some() && count <= 1 {
+        return -1;
+    }
+    REFUSED.set(Some(Fault::NotProcedure));
+    -2
+}
+
+/// Records `result` as the last error and returns its value or [`ERROR_SENTINEL`].
+fn report_value(result: Result<u64, i32>) -> u64 {
+    match result {
+        Ok(bits) => {
+            set_last_error(OK);
+            bits
+        }
+        Err(error) => {
+            set_last_error(error);
+            ERROR_SENTINEL
+        }
+    }
+}
+
+impl Stacks {
+    /// Makes the result of a switch the record to return into: with `value` in the window on success, or a raise of
+    /// `refused` when the switch cannot happen. A broken stack fails as it is.
+    pub(super) fn switched<'gc>(&mut self, mc: &Mutation<'gc>, result: Result<i32, i32>, value: Value<'gc>, refused: Fault) -> Result<i32, i32> {
+        match result {
+            Ok(at) => {
+                self.window.value.set(value.to_bits());
+                Ok(at)
+            }
+            Err(error) if error == ERR_INVALID_ARG || error == ERR_TYPE => {
+                let fault = if error == ERR_TYPE {
+                    Fault::WrongType
+                } else {
+                    refused
+                };
+                let jump = make_raise(mc, fault_condition(mc, fault)?)?;
+                self.jump(mc, jump)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes a coroutine's start record at the bottom of `words`: a return into it calls the support module's start
+    /// function, which calls `body`.
+    pub(super) fn write_start(words: &[Cell<u64>], body: Value<'_>) -> Result<(), i32> {
+        let start = support(Support::Start)?;
+        word(words, RECORD_LINK as usize / SLOT)?.set(u64::from(start) << RECORD_RESUME_SHIFT);
+        word(words, RECORD_SIZE as usize / SLOT)?.set(RecordKind::Start.size_word(ragwort_wasm_layout::START_RECORD_SLOTS));
+        word(words, RECORD_MARKS as usize / SLOT)?.set(Value::NULL.to_bits());
+        word(words, ragwort_wasm_layout::START_BODY as usize)?.set(body.to_bits());
+        Ok(())
+    }
+}
+
+// The apply record is written by the runtime only; its length is checked here so the support module and the runtime agree.
+const _: () = assert!(APPLY_RECORD_SLOTS == RECORD_HEADER_SLOTS + 2);

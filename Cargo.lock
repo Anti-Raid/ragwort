@@ -847,6 +847,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ragwort-wasm-compiler"
+version = "0.1.0"
+dependencies = [
+ "ragwort-common-core",
+ "ragwort-common-types",
+ "ragwort-wasm-gc",
+ "ragwort-wasm-inline",
+ "ragwort-wasm-layout",
+ "wasm-encoder 0.264.0",
+ "wasmtime",
+]
+
+[[package]]
 name = "ragwort-wasm-gc"
 version = "0.1.0"
 dependencies = [

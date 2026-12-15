@@ -1,4 +1,4 @@
-//! Intrinsics for the running task's dynamic state, prompt tags, multiple values, procedures,
+//! Intrinsics for the running task's dynamic state, multiple values, procedures,
 //! coroutines and error objects.
 
 use ragwort_common_types::gc::{Mutation, Value};
@@ -10,7 +10,7 @@ use ragwort_common_core::HostContext;
 use crate::Fuel;
 use ragwort_common_core::failure::Failure;
 use crate::Fault;
-use crate::objects::{self, Condition, ConditionFields, KeywordProcedureFields, Tag};
+use crate::objects::{self, Condition, ConditionFields, KeywordProcedureFields};
 use ragwort_bytecode_core::objects::{Continuation, Task, Winder};
 
 
@@ -18,7 +18,7 @@ use super::{Operands, Procedures};
 use crate::Intrinsic;
 
 impl ControlArea {
-    /// Evaluates a prompt tag, multiple-value, keyword procedure, continuation or coroutine intrinsic on
+    /// Evaluates a multiple-value, keyword procedure, continuation or coroutine intrinsic on
     /// `operands`.
     #[inline(never)]
     pub(super) fn control<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
@@ -51,24 +51,19 @@ impl ControlArea {
     #[inline(always)]
     pub(crate) fn dispatch<'gc>(op: Intrinsic, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
         match op {
-            Intrinsic::MakePromptTag | Intrinsic::ProcedureKeywords => Self::run_control(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::ProcedureKeywords => Self::run_control(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::ErrorObjectKind | Intrinsic::ErrorObjectMessage | Intrinsic::MakeError => Self::run_condition(op, cx.mc, operands, &mut *cx.fuel),
-            Intrinsic::MakeWinder | Intrinsic::DefaultPromptTag => Self::run_root(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::MakeWinder => Self::run_root(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::Values | Intrinsic::Taken | Intrinsic::MakeKeywordProcedure | Intrinsic::IsContinuation | Intrinsic::IsCoroutine | Intrinsic::IsProcedure | Intrinsic::IsErrorObject => Self::control(op, cx.mc, operands, &mut *cx.fuel),
             _ => Err(Fault::Malformed),
         }
     }
 
-    /// Evaluates a prompt tag, multiple-value, keyword procedure, continuation or coroutine intrinsic on
+    /// Evaluates a multiple-value, keyword procedure, continuation or coroutine intrinsic on
     /// `operands`.
     #[inline(always)]
     fn run_control<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         Ok(match op {
-            Intrinsic::MakePromptTag => match operands.count() {
-                0 => fuel.made(mc, Value::object(mc, Tag::new(mc, Value::VOID)?)),
-                1 => fuel.made(mc, Value::object(mc, Tag::new(mc, operands.get(0))?)),
-                _ => return Err(Fault::Arity),
-            },
             Intrinsic::ProcedureKeywords => {
                 let procedure = operands.get(0);
                 if !Procedures(mc).is_procedure(procedure) {
@@ -121,7 +116,6 @@ impl ControlArea {
     fn run_root<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         Ok(match op {
             Intrinsic::MakeWinder => fuel.made(mc, Value::object(mc, Winder::new(mc, operands.get(0), operands.get(1))?)),
-            Intrinsic::DefaultPromptTag => Value::DEFAULT_TAG,
             _ => return Err(Fault::Malformed),
         })
     }

@@ -186,7 +186,7 @@ impl Random {
             4 => self.wrapped("(call/cc (lambda (k) (set! saved k) ", "))", depth, out),
             5 => self.wrapped("(call/1cc (lambda (k) (set! saved1 k) ", "))", depth, out),
             6 => self.wrapped("(call/ec (lambda (k) (set! savede k) ", "))", depth, out),
-            7 => self.wrapped("(call-with-composable-continuation (lambda (k) (set! savedc k) ", ") tag)", depth, out),
+            7 => self.wrapped("(call/cc (lambda (k) (set! savedc k) ", "))", depth, out),
             8 | 9 => self.wrapped(&format!("(if (procedure? {saved}) ({saved} "), ") 0)", depth, out),
             10 => {
                 self.wrapped("(dynamic-wind (lambda () (note 'in)) (lambda () ", ")", depth, out);
@@ -204,7 +204,7 @@ impl Random {
             19 => self.wrapped("(wait1 ", ")", depth, out),
             20 => self.wrapped("(call-with (lambda (i) ", " i) 2)", depth, out),
             21 => self.wrapped("(yield1 ", ")", depth, out),
-            22 => self.wrapped("(call-with-continuation-prompt (lambda () ", ") tag (lambda (v) v))", depth, out),
+            22 => self.wrapped("(call/ec (lambda (k) ", "))", depth, out),
             _ => {
                 self.wrapped("(begin ", "", depth, out);
                 self.wrapped(" ", ")", depth, out);
@@ -219,7 +219,7 @@ impl Random {
     }
 }
 
-/// Runs random programs that mix nested runs with continuations, coroutines, prompts and `dynamic-wind`, and fails if one
+/// Runs random programs that mix nested runs with continuations, coroutines and `dynamic-wind`, and fails if one
 /// panics or ends with a malformed fault. `NESTED_SEED` and `NESTED_CASES` choose the programs, and `NESTED_SHOW` prints what
 /// each ended with.
 #[test]
@@ -231,7 +231,7 @@ fn random_programs_with_nested_runs_do_not_break_the_machine() {
     let mut bad = 0;
     for seed in first..first + cases {
         let mut random = Random(seed);
-        let mut text = format!("{NOTES}(define saved #f) (define saved1 #f) (define savede #f) (define savedc #f) (define c0 #f) (define c1 #f) (define c2 #f) (define tag (make-continuation-prompt-tag)) (list (lambda () ");
+        let mut text = format!("{NOTES}(define saved #f) (define saved1 #f) (define savede #f) (define savedc #f) (define c0 #f) (define c1 #f) (define c2 #f) (list (lambda () ");
         random.expression(6, &mut text);
         text.push_str(") (lambda () ");
         random.expression(6, &mut text);

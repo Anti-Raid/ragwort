@@ -6,7 +6,7 @@ use ragwort_common_types::vector::Vectors;
 use super::*;
 use crate::Intrinsic::{Add, Car, Cons, Eq, MakeBox, SetBox, Unbox};
 use crate::frame::{ExpectedArity, MAX_PARAMS, Shape};
-use crate::objects::{Bytecode, BytecodeFields, ClauseTable, Closure, ClosureFields, Condition, ConditionFields, GuardTable, Tag};
+use crate::objects::{Bytecode, BytecodeFields, ClauseTable, Closure, ClosureFields, Condition, ConditionFields, GuardTable};
 use crate::objects::Module;
 use crate::{Capture, Clause, Fault, GuardRange, Intrinsic, MachineOp, Op, Request, Run};
 use ragwort_common_core::module::Modules;
@@ -51,11 +51,11 @@ fn with_clauses<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, Bytecode>, clauses: &[Cla
     code.set_clauses(mc, Some(ClauseTable::new(mc, mc.frozen(crate::Clauses::new(Box::from(clauses))).unwrap()).unwrap()));
 }
 
-/// Sentinel constant value (`i64::MIN`) that [`call`] and [`outcome`] map to a consistent, shared prompt tag object in the constant table.
+/// Sentinel constant value (`i64::MIN`) that [`call`] and [`outcome`] map to a consistent, shared object of its own in the constant table.
 const TAG: i64 = i64::MIN;
 
 fn table<'gc>(mc: &Mutation<'gc>, constants: &[i64]) -> Vec<Value<'gc>> {
-    let tag = Value::object(mc, Tag::new(mc, Value::VOID).unwrap());
+    let tag = Pairs::new(mc).cons(Value::VOID, Value::VOID).unwrap().value(mc);
     constants.iter().map(|&n| if n == TAG {
         tag
     } else {
@@ -460,46 +460,19 @@ fn a_consumer_receives_what_a_producer_returns() {
     }
 }
 
-/// Upvalue indices provided to function 0 when executing under the prelude, exposing core prelude procedures and the default prompt tag.
+/// Upvalue indices provided to function 0 when executing under the prelude, exposing core prelude procedures.
 const CALL_CC: u32 = 0;
 const GUARD: u32 = 1;
 const RAISE: u32 = 2;
 /// Bytecode implementation of runtime prelude primitives that Ragwort delegates to native code:
-/// sets up a delimited prompt with Racket's default abort handler (which re-invokes an aborted thunk under the prompt),
-/// implements `call/cc` via delimited capture and abort, and wraps exception-handling requests.
-/// Returns `(run, upvalues)` where `run` evaluates a thunk under the prompt.
+/// `call/cc` and wrappers of the exception-handling requests.
+/// Returns `(run, upvalues)` where `run` calls a thunk.
 fn prelude<'gc>(mc: &Mutation<'gc>) -> (Value<'gc>, Vec<Value<'gc>>) {
     fn raising(request: Request) -> [Op; 2] {
         [Op::Move { dst: 3, src: 1 }, Op::TailCallRequest { base: 3, args: 1, request }]
     }
-    let tag = Value::object(mc, Tag::new(mc, Value::VOID).unwrap());
-    // In the prelude constant table, index 0 is reserved for the prompt tag; functions are indexed at `1 + i`.
-    let default_handler = [
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::Move { dst: 4, src: 0 },
-        Op::Move { dst: 5, src: 1 },
-        Op::TailCallRequest { base: 3, args: 3, request: Request::CallWithPrompt },
-    ];
-    let run = [
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::NewClosure { dst: 4, count: 1, code: 1 },
-        Op::Move { dst: 5, src: 1 },
-        Op::TailCallRequest { base: 3, args: 3, request: Request::CallWithPrompt },
-    ];
-    // Delimited control encoding of `call/cc`:
-    // `(call/cc f) => (capture tag (lambda (k) (f (lambda (v) (abort tag (lambda () (k v)))))))`.
-    let call_cc = [
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::NewClosure { dst: 4, count: 1, code: 4 },
-        Op::TailCallRequest { base: 3, args: 2, request: Request::Capture },
-    ];
-    let receiver = [Op::NewClosure { dst: 4, count: 1, code: 5 }, Op::LoadUpvalue { dst: 3, index: 0 }, Op::TailCall { base: 3, args: 1 }];
-    let escape = [
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::NewClosure { dst: 4, count: 1, code: 6 },
-        Op::TailCallRequest { base: 3, args: 2, request: Request::Abort },
-    ];
-    let call_upvalue = [Op::LoadUpvalue { dst: 2, index: 0 }, Op::LoadUpvalue { dst: 3, index: 1 }, Op::TailCall { base: 2, args: 1 }];
+    let run = [Op::Move { dst: 3, src: 1 }, Op::TailCall { base: 3, args: 0 }];
+    let call_cc = raising(Request::CallCc);
     // `(guard thunk handler)` calls `thunk` under a guard of its own code. It saves the `dynamic-wind` state in register 4.
     let guard = [
         Op::CallMachine { base: 4, args: 0, op: MachineOp::Winders },
@@ -512,20 +485,11 @@ fn prelude<'gc>(mc: &Mutation<'gc>) -> (Value<'gc>, Vec<Value<'gc>>) {
         Op::TailCall { base: 5, args: 1 },
     ];
     let raise = raising(Request::Raise);
-    use Capture::{Register, Upvalue};
-    let funcs: [Func<'_>; 8] = [
-        (1, &[], &default_handler),
-        (1, &[], &run),
-        (1, &[], &call_cc),
-        (1, &[Register(1)], &receiver),
-        (1, &[Register(1)], &escape),
-        (0, &[Upvalue(0), Register(1)], &call_upvalue),
-        (2, &[], &guard),
-        (1, &[], &raise),
-    ];
-    let codes = module(mc, &[tag], &funcs);
-    with_guards(mc, codes[6], &[GuardRange { start: 3, end: 4, handler: 5, winders: Some(Register(4)), traced: true }]);
-    (closure(mc, codes[1]), vec![closure(mc, codes[2]), closure(mc, codes[6]), closure(mc, codes[7]), tag])
+    use Capture::Register;
+    let funcs: [Func<'_>; 4] = [(1, &[], &run), (1, &[], &call_cc), (2, &[], &guard), (1, &[], &raise)];
+    let codes = module(mc, &[], &funcs);
+    with_guards(mc, codes[2], &[GuardRange { start: 3, end: 4, handler: 5, winders: Some(Register(4)), traced: true }]);
+    (closure(mc, codes[0]), vec![closure(mc, codes[1]), closure(mc, codes[2]), closure(mc, codes[3])])
 }
 
 /// Returns a procedure that calls `thunk` under a guard. If `thunk` raises, the guard calls `handler` with the raised value in place of `thunk`.
@@ -553,7 +517,7 @@ fn prelude_main<'gc>(mc: &Mutation<'gc>, constants: &[i64], funcs: &[Func<'_>]) 
     (run, Value::object(mc, main))
 }
 
-/// Executes function 0 within the prelude's delimited prompt environment—supplying prelude procedures as upvalues and directing VM faults to `raise`—and passes the final [`Outcome`] to `check`.
+/// Executes function 0 under the prelude—supplying prelude procedures as upvalues and directing VM faults to `raise`—and passes the final [`Outcome`] to `check`.
 fn prelude_outcome(constants: &[i64], funcs: &[Func<'_>], check: impl for<'gc> FnOnce(&Mutation<'gc>, Outcome<'gc>)) {
     let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
@@ -577,126 +541,6 @@ fn prelude_call(constants: &[i64], funcs: &[Func<'_>]) -> Vec<i64> {
 }
 
 #[test]
-fn prompts_take_aborts() {
-    fn with(constants: &[i64], main: &[Op], handler: &[Op], thunk: &[Op]) -> Result<Vec<i64>, Fault> {
-        call(constants, &[(0, &[], main), (2, &[], handler), (0, &[], thunk)], &[])
-    }
-    // Tests aborting to a prompt handler with multiple arguments:
-    // `(+ 1000 (call-with-prompt tag (lambda (a b) (+ a b)) (lambda () (+ 1 (abort tag 5 2)))))` evaluates to 1007.
-    let main = [
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::NewClosure { dst: 4, count: 2, code: 6 },
-        Op::CallRequest { base: 3, args: 3, request: Request::CallWithPrompt },
-        Op::LoadAcc { dst: 3 },
-        Op::LoadConst { dst: 2, index: 1 },
-        Op::Intrinsic { base: 2, args: 2, intrinsic: Add.to_u16() },
-        Op::LoadAcc { dst: 2 },
-        Op::Return { src: 2 },
-    ];
-    let handler = [Op::TailIntrinsic { base: 1, args: 2, intrinsic: Add.to_u16() }];
-    let thunk = [
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::LoadConst { dst: 4, index: 2 },
-        Op::LoadConst { dst: 5, index: 3 },
-        Op::CallRequest { base: 3, args: 3, request: Request::Abort },
-        Op::LoadAcc { dst: 3 },
-        Op::LoadConst { dst: 2, index: 4 },
-        Op::Intrinsic { base: 2, args: 2, intrinsic: Add.to_u16() },
-        Op::LoadAcc { dst: 2 },
-        Op::Return { src: 2 },
-    ];
-    let constants = [TAG, 1000, 5, 2, 1];
-    assert_eq!(with(&constants, &main, &handler, &thunk), Ok(vec![1007]));
-
-    // When a thunk enclosed in a prompt returns normally without aborting, its return value passes directly through the prompt.
-    assert_eq!(with(&constants, &main, &handler, &[Op::LoadConst { dst: 2, index: 4 }, Op::Return { src: 2 }]), Ok(vec![1001]));
-
-    // Verifies that aborting to a tag without an active prompt or aborting to a non-tag value results in an appropriate fault.
-    let fresh = [
-        Op::Intrinsic { base: 3, args: 0, intrinsic: Intrinsic::MakePromptTag.to_u16() },
-        Op::LoadAcc { dst: 3 },
-        Op::CallRequest { base: 3, args: 1, request: Request::Abort },
-    ];
-    assert_eq!(with(&constants, &main, &handler, &fresh), Err(Fault::NoPrompt));
-    assert_eq!(with(&constants, &main, &handler, &[Op::LoadConst { dst: 3, index: 1 }, Op::CallRequest { base: 3, args: 1, request: Request::Abort }]), Err(Fault::WrongType));
-}
-
-#[test]
-fn composable_continuations_go_on_where_theyre_called() {
-    // Tests invoking a captured delimited continuation `k` multiple times within the body:
-    // `(+ 1000 (call-with-prompt tag h (lambda () (+ 1 (capture tag (lambda (k) (+ (k 1) (k 2))))))))`.
-    let main = [
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::NewClosure { dst: 4, count: 2, code: 7 },
-        Op::CallRequest { base: 3, args: 3, request: Request::CallWithPrompt },
-        Op::LoadAcc { dst: 3 },
-        Op::LoadConst { dst: 2, index: 1 },
-        Op::Intrinsic { base: 2, args: 2, intrinsic: Add.to_u16() },
-        Op::LoadAcc { dst: 2 },
-        Op::Return { src: 2 },
-    ];
-    let handler = [Op::LoadConst { dst: 3, index: 5 }, Op::Return { src: 3 }];
-    let thunk = [
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::NewClosure { dst: 4, count: 1, code: 9 },
-        Op::CallRequest { base: 3, args: 2, request: Request::Capture },
-        Op::LoadAcc { dst: 3 },
-        Op::LoadConst { dst: 2, index: 2 },
-        Op::Intrinsic { base: 2, args: 2, intrinsic: Add.to_u16() },
-        Op::LoadAcc { dst: 2 },
-        Op::Return { src: 2 },
-    ];
-    let twice = [
-        Op::Move { dst: 4, src: 1 },
-        Op::LoadConst { dst: 5, index: 2 },
-        Op::Call { base: 4, args: 1 },
-        Op::LoadAcc { dst: 3 },
-        Op::Move { dst: 5, src: 1 },
-        Op::LoadConst { dst: 6, index: 3 },
-        Op::Call { base: 5, args: 1 },
-        Op::LoadAcc { dst: 4 },
-        Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
-        Op::LoadAcc { dst: 3 },
-        Op::Return { src: 3 },
-    ];
-    let constants = [TAG, 1000, 1, 2, 10, 0];
-    assert_eq!(call(&constants, &[(0, &[], &main), (-1, &[], &handler), (0, &[], &thunk), (1, &[], &twice)], &[]), Ok(vec![1006]));
-    // Invokes captured continuation `(k 10)` in tail position.
-    assert_eq!(call(&constants, &[(0, &[], &main), (-1, &[], &handler), (0, &[], &thunk), (1, &[], &[Op::Move { dst: 3, src: 1 }, Op::LoadConst { dst: 4, index: 4 }, Op::TailCall { base: 3, args: 1 }])], &[]), Ok(vec![1012]));
-
-    // Tests escaping and resuming a delimited continuation outside the lifetime of its original prompt:
-    // `(let ((kb (box 0))) (+ (call-with-prompt tag h (lambda () (+ 1 (capture tag (lambda (k) (set-box! kb k) 0))))) ((unbox kb) 10)))`.
-    // Verifies that `k` resumes execution correctly in the outer caller context without an enclosing prompt.
-    let main = [
-        Op::LoadConst { dst: 2, index: 5 },
-        Op::Intrinsic { base: 2, args: 1, intrinsic: MakeBox.to_u16() },
-        Op::LoadAcc { dst: 2 },
-        Op::LoadConst { dst: 3, index: 0 },
-        Op::NewClosure { dst: 4, count: 2, code: 7 },
-        Op::CallRequest { base: 3, args: 3, request: Request::CallWithPrompt },
-        Op::LoadAcc { dst: 3 },
-        Op::Intrinsic { base: 2, args: 1, intrinsic: Unbox.to_u16() },
-        Op::LoadAcc { dst: 4 },
-        Op::LoadConst { dst: 5, index: 4 },
-        Op::Call { base: 4, args: 1 },
-        Op::LoadAcc { dst: 4 },
-        Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
-        Op::LoadAcc { dst: 3 },
-        Op::Return { src: 3 },
-    ];
-    let keep = [
-        Op::LoadUpvalue { dst: 3, index: 0 },
-        Op::Move { dst: 4, src: 1 },
-        Op::Intrinsic { base: 3, args: 2, intrinsic: SetBox.to_u16() },
-        Op::LoadConst { dst: 4, index: 5 },
-        Op::Return { src: 4 },
-    ];
-    use Capture::{Register, Upvalue};
-    let funcs = [(0, &[][..], &main[..]), (-1, &[], &handler), (0, &[Register(2)], &thunk), (1, &[Upvalue(0)], &keep)];
-    assert_eq!(call(&constants, &funcs, &[]), Ok(vec![12]));
-}
-
-#[test]
 fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
     // Verifies continuation mark scoping:
     // `(values (with-mark key 1 (lambda () (mark-value key 0))) (mark-value key 0))` yields `(1 0)`, showing that the mark is present during evaluation and cleared upon return.
@@ -716,22 +560,17 @@ fn marks_are_dropped_on_return_and_replaced_in_tail_position() {
     let constants = [TAG, 1, 0, 100_000, -1];
     assert_eq!(call(&constants, &[(0, &[], &main), (0, &[], &get)], &[]), Ok(vec![1, 0]));
 
-    // Verifies that continuation marks set outside a prompt remain visible across prompt boundaries:
-    // `(with-mark key 1 (lambda () (call-with-prompt (make-prompt-tag) h (lambda () (mark-value key 0)))))` reads the outer mark value `1`.
+    // Verifies that continuation marks set outside a `call/ec` remain visible inside it, though `call/ec` starts a prompt:
+    // `(with-mark key 1 (lambda () (call/ec (lambda (k) (mark-value key 0)))))` reads the outer mark value `1`.
     let main = [
         Op::LoadConst { dst: 3, index: 0 },
         Op::LoadConst { dst: 4, index: 1 },
         Op::NewClosure { dst: 5, count: 1, code: 6 },
         Op::TailCallRequest { base: 3, args: 3, request: Request::WithMark },
     ];
-    let inner = [
-        Op::Intrinsic { base: 2, args: 0, intrinsic: Intrinsic::MakePromptTag.to_u16() },
-        Op::LoadAcc { dst: 2 },
-        Op::NewClosure { dst: 3, count: 2, code: 7 },
-        Op::TailCallRequest { base: 2, args: 3, request: Request::CallWithPrompt },
-    ];
-    let handler = [Op::LoadConst { dst: 3, index: 2 }, Op::Return { src: 3 }];
-    let funcs = [(0, &[][..], &main[..]), (0, &[], &inner), (-1, &[], &handler), (0, &[], &get)];
+    let inner = [Op::NewClosure { dst: 2, count: 1, code: 7 }, Op::TailCallRequest { base: 2, args: 1, request: Request::CallEc }];
+    let got = [Op::LoadConst { dst: 3, index: 0 }, Op::LoadConst { dst: 4, index: 2 }, Op::TailCallMachine { base: 3, args: 2, op: MachineOp::MarkValue }];
+    let funcs = [(0, &[][..], &main[..]), (0, &[], &inner), (1, &[], &got)];
     assert_eq!(call(&constants, &funcs, &[]), Ok(vec![1]));
 
     // Verifies tail-mark replacement behavior:
@@ -778,10 +617,9 @@ fn deep_continuations_come_back_in_chunks() {
         Op::Move { dst: 4, src: 1 },
         Op::Intrinsic { base: 3, args: 2, intrinsic: Eq.to_u16() },
         Op::LoadAcc { dst: 5 },
-        Op::JumpIfFalse { test: 5, offset: 3 },
-        Op::LoadConst { dst: 6, index: 6 },
-        Op::NewClosure { dst: 7, count: 1, code: 10 },
-        Op::TailCallRequest { base: 6, args: 2, request: Request::Capture },
+        Op::JumpIfFalse { test: 5, offset: 2 },
+        Op::NewClosure { dst: 6, count: 1, code: 10 },
+        Op::TailCallRequest { base: 6, args: 1, request: Request::CallCc },
         Op::LoadConst { dst: 4, index: 1 },
         Op::Move { dst: 3, src: 1 },
         Op::Intrinsic { base: 3, args: 2, intrinsic: Add.to_u16() },
@@ -807,10 +645,9 @@ fn deep_continuations_come_back_in_chunks() {
         Op::LoadConst { dst: 2, index: 0 },
         Op::Intrinsic { base: 2, args: 1, intrinsic: MakeBox.to_u16() },
         Op::LoadAcc { dst: 4 },
-        Op::LoadConst { dst: 7, index: 6 },
-        Op::NewClosure { dst: 8, count: 2, code: 8 },
-        Op::LoadConst { dst: 10, index: 3 },
-        Op::CallRequest { base: 7, args: 4, request: Request::CallWithPrompt },
+        Op::NewClosure { dst: 7, count: 1, code: 9 },
+        Op::LoadConst { dst: 8, index: 3 },
+        Op::Call { base: 7, args: 1 },
         Op::LoadAcc { dst: 2 },
         Op::Intrinsic { base: 4, args: 1, intrinsic: Unbox.to_u16() },
         Op::LoadAcc { dst: 5 },
@@ -833,8 +670,7 @@ fn deep_continuations_come_back_in_chunks() {
     let handler = [Op::LoadConst { dst: 3, index: 0 }, Op::Return { src: 3 }];
     let mut arena = Arena::new(1 << 24, 0);
     let machine = arena.mutate(|mc| {
-        let tag = Value::object(mc, Tag::new(mc, Value::VOID).unwrap());
-        let constants = [fix(0), fix(-1), Value::FALSE, fix(3000), fix(1), fix(1000), tag];
+        let constants = [fix(0), fix(-1), Value::FALSE, fix(3000), fix(1), fix(1000), fix(0)];
         let funcs: [Func<'_>; 4] =
             [(0, &[], &main), (-1, &[], &handler), (1, &[Capture::Register(3)], &sum), (1, &[Capture::Upvalue(0)], &keep)];
         let codes = module(mc, &constants, &funcs);

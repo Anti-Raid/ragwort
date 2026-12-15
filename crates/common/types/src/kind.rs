@@ -34,8 +34,6 @@ pub enum Basic {
     External,
     Syntax,
     StringCursor,
-    /// The default prompt tag, which is a constant.
-    DefaultTag,
     Other,
 }
 
@@ -85,7 +83,6 @@ const fn constants() -> [Basic; 17] {
     table[Value::VOID.constant_id() as usize] = Basic::Void;
     table[Value::NIL.constant_id() as usize] = Basic::Nil;
     table[Value::NONE.constant_id() as usize] = Basic::None;
-    table[Value::DEFAULT_TAG.constant_id() as usize] = Basic::DefaultTag;
     table
 }
 

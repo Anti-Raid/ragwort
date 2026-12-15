@@ -1,0 +1,23 @@
+[package]
+name = "ragwort-wasm-compiler"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The calling convention of compiled code (`ABI.md`, section 4.15): emitters for records, returns and control calls, and
+# the support module that every runtime instantiates once.
+[dependencies]
+ragwort-common-core = { path = "../../common/core" }
+# The bits of the constant values that the convention passes, such as `VALUES` and `VOID`.
+ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-wasm-inline = { path = "../inline" }
+ragwort-wasm-layout = { path = "../layout" }
+wasm-encoder = { version = "0.264", default-features = false }
+
+# The tests run hand-assembled modules in wasmtime against the runtime asset (`assets/ragwort_wasm_gc.wasm`).
+[dev-dependencies]
+ragwort-wasm-gc = { path = "../gc" }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
+
+[lints]
+workspace = true

@@ -380,12 +380,12 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
     ASK.set(None);
     // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
     RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
-    // The arena's own two roots hold the main program's segment and the running coroutine.
-    match Arena::try_new(limit_bytes as usize, 2) {
+    // The arena's own roots hold the main program's segment, the running coroutine, and the values of the stack window.
+    match Arena::try_new(limit_bytes as usize, coroutines::STACK_ROOTS) {
         Ok(arena) => {
             let made = arena.mutate(|mc| {
                 mc.grow_host_roots(roots as usize)?;
-                coroutines::Stacks::new(mc, 0, 1)
+                coroutines::Stacks::new(mc)
             });
             let Ok(stacks) = made else {
                 set_error(ERR_OUT_OF_MEMORY);
@@ -551,6 +551,21 @@ pub fn collect() -> i32 {
         let synced = rt.settle_stacks();
         rt.arena.close_step();
         rt.arena.collect();
+        rt.reopen_step();
+        set_last_error(OK);
+        rt.collected(synced, OK)
+    })
+}
+
+/// Runs a full major collection that evacuates every page it can, so every object that it can move moves. Hosts and
+/// tests use it to find raw addresses kept across a step boundary.
+pub fn collect_evacuating() -> i32 {
+    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let synced = rt.settle_stacks();
+        rt.arena.close_step();
+        rt.arena.set_evacuate_all(true);
+        rt.arena.collect();
+        rt.arena.set_evacuate_all(false);
         rt.reopen_step();
         set_last_error(OK);
         rt.collected(synced, OK)

@@ -21,7 +21,7 @@
 //! The generators:
 //!
 //! - [`generate::Generator::Calls`] calls the procedures and the raw primitives of Scheme's libraries with hostile arguments.
-//! - [`generate::Generator::Control`] nests the control operations: continuations, prompts, coroutines, `dynamic-wind`, errors.
+//! - [`generate::Generator::Control`] nests the control operations: continuations, coroutines, `dynamic-wind`, errors.
 //! - [`generate::Generator::Text`] writes text that is mostly not a program, for the reader, the expander and the compiler.
 //! - [`generate::Generator::Mutate`] changes a few tokens of a file of a corpus.
 

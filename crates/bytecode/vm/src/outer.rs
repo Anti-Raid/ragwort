@@ -439,11 +439,9 @@ impl<'a, 'gc> Outer<'a, 'gc> {
                 return self.finish_next(next);
             }
             return self.resume_coroutine(args.get(mc, 0)?, args.skip(mc, 1)?);
-        } else if request != Request::Abort {
-            // An abort saves the caller's frames itself, and only when it has to.
-            self.keep(base, tail)?;
         }
-        let then = request.run(self, args, base, tail, spread)?;
+        self.keep(base, tail)?;
+        let then = request.run(self, args, tail, spread)?;
         self.trampoline(then)
     }
 

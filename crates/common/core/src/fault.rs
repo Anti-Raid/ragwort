@@ -25,8 +25,6 @@ pub enum Fault {
     Arity,
     /// Attempted to invoke a value that is not a callable procedure.
     NotProcedure,
-    /// An abort or continuation capture targeted a prompt tag with no matching active prompt on the continuation chain.
-    NoPrompt,
     /// Attempted to reference or mutate an undefined top-level variable.
     Unbound,
     /// Attempted to resume or execute a virtual machine whose task has already terminated.
@@ -136,7 +134,6 @@ pub enum Expected {
     StringCursor,
     StringBuilder,
     StringBuffer,
-    PromptTag,
     /// An error object.
     Error,
     Syntax,
@@ -183,7 +180,6 @@ impl Expected {
             Expected::StringCursor => "a string cursor",
             Expected::StringBuilder => "a string builder",
             Expected::StringBuffer => "a string buffer",
-            Expected::PromptTag => "a prompt tag",
             Expected::Error => "an error object",
             Expected::Syntax => "a syntax object",
             Expected::StructType => "a struct type",
@@ -223,7 +219,7 @@ impl fmt::Display for Described {
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 27] = [
+    pub const KINDS: [&str; 26] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -231,7 +227,6 @@ impl Fault {
         "immutable",
         "arity",
         "not-procedure",
-        "no-prompt",
         "unbound",
         "finished",
         "out-of-fuel",
@@ -254,7 +249,7 @@ impl Fault {
     ];
 
     /// Short human-readable descriptions indexed by [`Fault::kind`], shown after the operation name (e.g. `car: wrong type of argument: 5`).
-    pub const MESSAGES: [&str; 27] = [
+    pub const MESSAGES: [&str; 26] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -262,7 +257,6 @@ impl Fault {
         "immutable object",
         "wrong number of arguments",
         "not a procedure",
-        "no matching prompt",
         "undefined variable",
         "the program has finished",
         "out of fuel",
@@ -305,26 +299,25 @@ impl Fault {
             Fault::Immutable => 4,
             Fault::Arity => 5,
             Fault::NotProcedure => 6,
-            Fault::NoPrompt => 7,
-            Fault::Unbound => 8,
-            Fault::Finished => 9,
-            Fault::OutOfFuel => 10,
-            Fault::Error => 11,
-            Fault::NotPending => 12,
-            Fault::Num(NumError::DivideByZero) => 13,
-            Fault::Num(NumError::NoExactValue) => 14,
-            Fault::Num(NumError::NotInteger) => 15,
-            Fault::Str(StrError::TooLong) => 16,
-            Fault::Syntax => 17,
-            Fault::Keyword => 18,
-            Fault::Str(StrError::NotUtf8) => 19,
-            Fault::ValueCount => 20,
-            Fault::ContinuationUsed => 21,
-            Fault::NoField => 22,
-            Fault::NoCoroutine => 23,
-            Fault::Cancelled => 24,
-            Fault::CheckedField => 25,
-            Fault::NotBuilt => 26,
+            Fault::Unbound => 7,
+            Fault::Finished => 8,
+            Fault::OutOfFuel => 9,
+            Fault::Error => 10,
+            Fault::NotPending => 11,
+            Fault::Num(NumError::DivideByZero) => 12,
+            Fault::Num(NumError::NoExactValue) => 13,
+            Fault::Num(NumError::NotInteger) => 14,
+            Fault::Str(StrError::TooLong) => 15,
+            Fault::Syntax => 16,
+            Fault::Keyword => 17,
+            Fault::Str(StrError::NotUtf8) => 18,
+            Fault::ValueCount => 19,
+            Fault::ContinuationUsed => 20,
+            Fault::NoField => 21,
+            Fault::NoCoroutine => 22,
+            Fault::Cancelled => 23,
+            Fault::CheckedField => 24,
+            Fault::NotBuilt => 25,
         }
     }
 

@@ -11,11 +11,9 @@ pub enum Kind {
     Winds,
     /// Aborts to the nearest prompt matching tag `a`, passing the values in list `b`.
     Abort,
-    /// Reinstates escape continuation `a` in place of the current continuation up to the nearest default
-    /// prompt, passing values `b`.
+    /// Reinstates escape continuation `a` in place of the current continuation up to the base of the task,
+    /// passing values `b`.
     Escape,
-    /// Composes continuation `a` on top of the current continuation, passing values `b`.
-    ComposeContinuation,
     /// Value `a` was raised without a handler, and all intervening `after` thunks have finished running.
     Uncaught,
     /// Value `b` was raised, and the `after` thunks up to the guard that catches it have run. Cuts the chain at that guard.
@@ -34,11 +32,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 10] = [
+    const ALL: [Kind; 9] = [
         Kind::Winds,
         Kind::Abort,
         Kind::Escape,
-        Kind::ComposeContinuation,
         Kind::Uncaught,
         Kind::Catch,
         Kind::Receive,

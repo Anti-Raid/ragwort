@@ -13,8 +13,6 @@ objects! {
     pub struct SyntaxTemplate { shape: Frozen<std::boxed::Box<crate::syntax_case::TemplateShape>> } items Value
     /// A mutable heap cell (indirection box) representing a mutated variable shared across multiple capturing closures.
     pub struct Box { value: Value }
-    /// A continuation prompt tag used for delimited control. `name` holds the optional name passed to `make-continuation-prompt-tag`, or void.
-    pub struct Tag { name: Value }
     /// Language printer constant referenced by interpolated-string bytecode. See [`crate::printer`].
     pub struct Printer { printer: Frozen<&'static crate::printer::PrinterDef> }
     /// An exception condition object: `failure` classifies the error type and names the operation that raised it, while `message` and `irritants` hold the error message and detail values passed to `error`. For a fault raised by the VM, `message` is void and `irritants` holds the values the failed operation was given. `trace` is `#f` until the condition is first raised, and then holds the call trace recorded by `ragwort_bytecode_vm::report`.

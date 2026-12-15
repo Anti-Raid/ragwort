@@ -34,14 +34,6 @@ pub mod objects {
         arity: u32,
     } items Value
 
-    /// Heap-materialized activation frame for Direct+Resume (`call/cc`, coroutines, fuel pauses).
-    pub struct WasmFrame {
-        func_idx: u32,
-        resume_pc: u32,
-        parent: Value,
-        marks: Value,
-    } items Value
-
     /// `dynamic-wind` entry linking `before`/`after` thunks to the enclosing winder chain.
     pub struct WasmWinder {
         before: Value,
@@ -49,12 +41,35 @@ pub mod objects {
         parent: Value,
     }
 
-    /// Captured continuation (`call/cc`, `call/1cc`, `call/ec`).
+    /// Captured continuation (`call/cc`, `call/1cc`, `call/ec`). A copy of the segment slots above its delimiter record,
+    /// or for an escape continuation none. See `ABI.md`, section 4.15.
     pub struct WasmContinuation {
-        frame: Value,
         winders: Value,
-        one_shot: bool,
+        /// The continuation marks current when it was captured.
+        marks: Value,
+        /// For an escape continuation, the coroutine whose segment holds its escape record, `#f` for the main program.
+        owner: Value,
+        /// Byte offset of the top record from the first copied slot. For an escape continuation, the byte offset from
+        /// `base` of its escape record.
+        top: u32,
+        /// Byte offset from `base` of the first copied slot when it was captured.
+        start: u32,
+        /// Byte offset from `base` of the delimiter record that the copied records return into.
+        delimiter: u32,
+        /// A [`crate::ContinuationKind`].
+        kind: u32,
         used: bool,
+    } items Value
+
+    /// A jump in progress: what a jump does once the winders it crosses have run. See `ABI.md`, section 4.15.
+    pub struct WasmJump {
+        /// A [`crate::JumpKind`].
+        kind: u32,
+        /// The continuation to throw to, or the raised value.
+        target: Value,
+        /// The value that the jump delivers: one value, or `VALUES` with the list in `list`.
+        delivered: Value,
+        list: Value,
     }
 
     /// Coroutine whose frames live on its own segment. See `ragwort_wasm_gc::coroutines`.
@@ -67,11 +82,13 @@ pub mod objects {
         winders: Value,
         /// Slots of the segment in use while it is away.
         top: u32,
-        /// Byte offset of its innermost frame while it is suspended.
+        /// Byte offset of its top record while it is away.
         frame: u32,
         state: u32,
         /// The settle in which it was last entered. See `ragwort_wasm_gc::coroutines::Stacks`.
         seen: u64,
+        /// Its continuation marks while it is away.
+        marks: Value,
     }
     }
 }
@@ -120,6 +137,14 @@ const _: () = {
     assert!(HOST_TEXT_START + 4 <= HOST_TEXT_LEN && HOST_TEXT_LEN + 4 <= HOST_TEXT_BYTES);
 };
 
+// A record's header words are slots, and its fields fit the words they share.
+const _: () = {
+    assert!(size_of::<RecordHeader>().is_multiple_of(8) && RECORD_LINK.is_multiple_of(8) && RECORD_SIZE.is_multiple_of(8));
+    assert!(RECORD_RESUME_SHIFT >= 32 && RECORD_KIND_SHIFT >= 32 && RECORD_SLOTS_SHIFT >= 1);
+    // The marked bit lies below a slot's offset and above the fixnum bit.
+    assert!(RECORD_MARKED & RECORD_PARENT_MASK == 0 && RECORD_MARKED & 1 == 0 && RECORD_MARKED < 8);
+};
+
 // The header and barrier facts fit the emitted arithmetic.
 const _: () = {
     // Byte addresses of headers and records are computed in `i32`, and item counts are `i32`s.
@@ -135,14 +160,172 @@ const _: () = {
     assert!(((INDEX_MASK >> page_shift) + 1) * RECORD_WORDS * 8 <= i32::MAX as u64);
 };
 
-/// Byte offsets in the stack window, the four `u32`s at `gc_stack_window()`. See `ABI.md`, section 4.4. The runtime
-/// asserts them against its `Window` when it is built for wasm32.
+/// Byte offsets in the stack window, the four `u32`s and four `u64`s at `gc_stack_window()`. See `ABI.md`, section 4.4.
+/// The runtime asserts them against its `Window` when it is built for wasm32.
 pub const WINDOW_BASE: u32 = 0;
 /// Address past the running segment's last slot.
 pub const WINDOW_END: u32 = 4;
 /// Address of the first free slot.
 pub const WINDOW_SP: u32 = 8;
+/// Byte offset from `base` of the top continuation record.
 pub const WINDOW_FRAME: u32 = 12;
+/// The running program's continuation marks: a list of `(key . value)` pairs, innermost first. A `u64` value.
+pub const WINDOW_MARKS: u32 = 16;
+/// The running program's winders: a chain of `WasmWinder`s, innermost first, or the empty list. A `u64` value.
+pub const WINDOW_WINDERS: u32 = 24;
+/// The list of values that goes with a returned `VALUES`. A `u64` value.
+pub const WINDOW_VALUES: u32 = 32;
+/// The value that a control export leaves for compiled code to return into the record whose offset it returns. A `u64`
+/// value.
+pub const WINDOW_VALUE: u32 = 40;
+/// Compiled code pauses at a charge that would leave less work than this. The host lowers it by a slice at each step
+/// boundary. A `u64` value.
+pub const WINDOW_PAUSE_AT: u32 = 48;
+/// Bytes of the stack window.
+pub const WINDOW_BYTES: u32 = 56;
+
+/// The header of a continuation record: the first slots of every record on a segment. `link` and `size` are even, so
+/// the collector reads them as fixnums. See `ABI.md`, section 4.15.
+#[repr(C)]
+pub struct RecordHeader {
+    /// `parent | marked | resume << RECORD_RESUME_SHIFT`: the byte offset from `base` of the record below, the
+    /// [`RECORD_MARKED`] bit, and the funcref-table index of the function that a return into this record calls.
+    pub link: u64,
+    /// `slots << RECORD_SLOTS_SHIFT | kind << RECORD_KIND_SHIFT`: the record's length in slots, header included, and its
+    /// [`RecordKind`].
+    pub size: u64,
+    /// The marks that a return into the record restores, when the link word has [`RECORD_MARKED`]. Otherwise a stale
+    /// value that nothing reads: a call does not write it.
+    pub marks: u64,
+}
+
+/// Byte offset of a record's link word.
+pub const RECORD_LINK: u32 = std::mem::offset_of!(RecordHeader, link) as u32;
+/// Byte offset of a record's size word.
+pub const RECORD_SIZE: u32 = std::mem::offset_of!(RecordHeader, size) as u32;
+/// Byte offset of a record's marks word.
+pub const RECORD_MARKS: u32 = std::mem::offset_of!(RecordHeader, marks) as u32;
+/// The bit of a link word that says the record's marks word holds the marks that were current at the call. The first mark
+/// set while the record is on top sets it, so records under code that sets no marks cost no write.
+pub const RECORD_MARKED: u64 = 2;
+/// The parent offset in a link word: its low half without the bits below a slot, which hold [`RECORD_MARKED`].
+pub const RECORD_PARENT_MASK: u64 = (!7u32) as u64;
+/// Slots of a record's header. The caller's live values follow it.
+pub const RECORD_HEADER_SLOTS: u32 = (size_of::<RecordHeader>() / 8) as u32;
+/// Shift of the resume function's index in the link word. The parent offset is the low half; it is a multiple of 8, so the
+/// word is even.
+pub const RECORD_RESUME_SHIFT: u32 = 32;
+/// Shift of the slot count in the size word, which keeps the word even.
+pub const RECORD_SLOTS_SHIFT: u32 = 1;
+/// Shift of the [`RecordKind`] in the size word.
+pub const RECORD_KIND_SHIFT: u32 = 32;
+
+/// What a record is. Capture, reinstatement, raises and unwinding stop at the first record below the top that is not a
+/// call: the delimiter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordKind {
+    /// Written by a continuation call: the rest of the caller.
+    Call = 0,
+    /// Written by an entry stub: a return into it ends the run and returns to the host.
+    Entry = 1,
+    /// The bottom record of a coroutine's segment: a return into it finishes the coroutine.
+    Start = 2,
+}
+
+impl RecordKind {
+    pub const ALL: [RecordKind; 3] = [RecordKind::Call, RecordKind::Entry, RecordKind::Start];
+
+    /// Returns the kind numbered `number`, if any.
+    pub fn from_number(number: u64) -> Option<RecordKind> {
+        RecordKind::ALL.into_iter().find(|&kind| kind as u64 == number)
+    }
+
+    /// Returns the size word of a record of this kind and `slots` slots.
+    pub const fn size_word(self, slots: u32) -> u64 {
+        (slots as u64) << RECORD_SLOTS_SHIFT | (self as u64) << RECORD_KIND_SHIFT
+    }
+}
+
+/// Slot of a start record that holds the coroutine's body, a closure of one parameter.
+pub const START_BODY: u32 = RECORD_HEADER_SLOTS;
+/// Slots of a start record.
+pub const START_RECORD_SLOTS: u32 = START_BODY + 1;
+/// Slot of an entry record that holds the winders of the code that entered.
+pub const ENTRY_WINDERS: u32 = RECORD_HEADER_SLOTS;
+/// Slots of an entry record.
+pub const ENTRY_RECORD_SLOTS: u32 = ENTRY_WINDERS + 1;
+/// Slot of an escape record that holds its continuation. See [`Support::EscapeExit`].
+pub const ESCAPE_CONTINUATION: u32 = RECORD_HEADER_SLOTS;
+/// Slots of an escape record.
+pub const ESCAPE_RECORD_SLOTS: u32 = ESCAPE_CONTINUATION + 1;
+/// Slot of a wind record that holds its jump. See [`Support::Wind`].
+pub const WIND_JUMP: u32 = RECORD_HEADER_SLOTS;
+/// Slot of a wind record that holds the winders to install when the thunk returns.
+pub const WIND_WINDERS: u32 = WIND_JUMP + 1;
+/// Slots of a wind record.
+pub const WIND_RECORD_SLOTS: u32 = WIND_WINDERS + 1;
+/// Slot of an apply record that holds the procedure. See [`Support::Apply`].
+pub const APPLY_PROCEDURE: u32 = RECORD_HEADER_SLOTS;
+/// Slot of an apply record that holds the list of arguments.
+pub const APPLY_ARGUMENTS: u32 = APPLY_PROCEDURE + 1;
+/// Slots of an apply record.
+pub const APPLY_RECORD_SLOTS: u32 = APPLY_ARGUMENTS + 1;
+/// The most arguments that [`Support::Apply`] passes. Calls with more wait for the argument protocol of `ABI.md`, section
+/// 4.16.
+pub const APPLY_MAX: u32 = 6;
+
+/// The functions of the support module, which `ragwort-wasm-compiler` emits once for a runtime, in the order they sit in
+/// the funcref table from the base that `gc_set_support` records. Each is a resume function: `(record: i32, value: i64)
+/// -> i64`. See `ABI.md`, section 4.15.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Support {
+    /// Resume of an entry record: pops it and returns the value to the host.
+    ReturnToHost = 0,
+    /// Resume of an entry record that a raise reached: pops it and returns `ERROR_SENTINEL` with [`STATUS_RAISED`].
+    RaiseToHost = 1,
+    /// Resume of a new coroutine's start record: makes the record finish the coroutine, then calls the body with the value.
+    Start = 2,
+    /// Resume of a start record whose body returned: finishes the coroutine.
+    Finish = 3,
+    /// Resume of an escape record: marks its continuation used and returns the value below it.
+    EscapeExit = 4,
+    /// Resume of a wind record: installs its winders and goes on with its jump.
+    Wind = 5,
+    /// Resume of an apply record: pops it and calls its procedure with its arguments.
+    Apply = 6,
+}
+
+impl Support {
+    pub const ALL: [Support; 7] =
+        [Support::ReturnToHost, Support::RaiseToHost, Support::Start, Support::Finish, Support::EscapeExit, Support::Wind, Support::Apply];
+}
+
+/// What a continuation is. See [`objects::WasmContinuation`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContinuationKind {
+    /// `call/cc`: a copy, reinstated any number of times.
+    Full = 0,
+    /// `call/1cc`: a copy, used once: by a throw or by the return of `call/1cc`.
+    OneShot = 1,
+    /// `call/ec`: no copy, usable until `call/ec` returns.
+    Escape = 2,
+}
+
+/// What a jump does once its winders have run. See [`objects::WasmJump`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JumpKind {
+    /// Throws the value to a continuation.
+    Throw = 0,
+    /// Delivers the raised value to the nearest guard.
+    Raise = 1,
+}
+
+/// The status that a run returns with `ERROR_SENTINEL` when compiled code ran out of work and paused: its records stay,
+/// and the host continues it with the support module's `continue_run`. See `ABI.md`, section 4.15.
+pub const STATUS_PAUSED: i32 = 10;
+/// The status that a run returns with `ERROR_SENTINEL` when a raise found no guard: the run's records are gone, and the
+/// raised value is at [`WINDOW_VALUE`].
+pub const STATUS_RAISED: i32 = 11;
 
 /// Byte offsets in the root window, the two `u32`s at `gc_root_window()`. See `ABI.md`, section 4.11. The runtime asserts
 /// them against its `RootWindow` when it is built for wasm32.
@@ -333,10 +516,10 @@ pub fn facts() -> Vec<Fact> {
     facts.add("extern_table.fields_field", EXTERN_TABLE_FIELDS as u64);
     facts.add("value.broken", BROKEN);
     facts.object("wasm_closure", ObjectLayout::of::<objects::WasmClosure>());
-    facts.object("wasm_frame", ObjectLayout::of::<objects::WasmFrame>());
     facts.object("wasm_winder", ObjectLayout::of::<objects::WasmWinder>());
     facts.object("wasm_continuation", ObjectLayout::of::<objects::WasmContinuation>());
     facts.object("wasm_coroutine", ObjectLayout::of::<objects::WasmCoroutine>());
+    facts.object("wasm_jump", ObjectLayout::of::<objects::WasmJump>());
     // The page records that the write barrier reads.
     facts.add("page", PAGE);
     facts.add("record_words", RECORD_WORDS);
@@ -348,6 +531,45 @@ pub fn facts() -> Vec<Fact> {
     facts.add("window.end", WINDOW_END);
     facts.add("window.sp", WINDOW_SP);
     facts.add("window.frame", WINDOW_FRAME);
+    facts.add("window.marks", WINDOW_MARKS);
+    facts.add("window.winders", WINDOW_WINDERS);
+    facts.add("window.values", WINDOW_VALUES);
+    facts.add("window.value", WINDOW_VALUE);
+    facts.add("window.pause_at", WINDOW_PAUSE_AT);
+    facts.add("window.bytes", WINDOW_BYTES);
+    // Continuation records.
+    facts.add("record.link", RECORD_LINK);
+    facts.add("record.size", RECORD_SIZE);
+    facts.add("record.marks", RECORD_MARKS);
+    facts.add("record.marked", RECORD_MARKED);
+    facts.add("record.parent_mask", RECORD_PARENT_MASK);
+    facts.add("record.header_slots", RECORD_HEADER_SLOTS);
+    facts.add("record.resume_shift", RECORD_RESUME_SHIFT);
+    facts.add("record.slots_shift", RECORD_SLOTS_SHIFT);
+    facts.add("record.kind_shift", RECORD_KIND_SHIFT);
+    for kind in RecordKind::ALL {
+        facts.add(&format!("record_kind.{}", snake_case(&format!("{kind:?}"))), kind as u8);
+    }
+    facts.add("record.start_body", START_BODY);
+    facts.add("record.start_slots", START_RECORD_SLOTS);
+    facts.add("record.entry_winders", ENTRY_WINDERS);
+    facts.add("record.entry_slots", ENTRY_RECORD_SLOTS);
+    facts.add("record.escape_continuation", ESCAPE_CONTINUATION);
+    facts.add("record.escape_slots", ESCAPE_RECORD_SLOTS);
+    facts.add("record.wind_jump", WIND_JUMP);
+    facts.add("record.wind_winders", WIND_WINDERS);
+    facts.add("record.wind_slots", WIND_RECORD_SLOTS);
+    facts.add("record.apply_procedure", APPLY_PROCEDURE);
+    facts.add("record.apply_arguments", APPLY_ARGUMENTS);
+    facts.add("record.apply_slots", APPLY_RECORD_SLOTS);
+    facts.add("apply_max", APPLY_MAX);
+    for support in Support::ALL {
+        facts.add(&format!("support.{}", snake_case(&format!("{support:?}"))), support as u8);
+    }
+    facts.add("continuation_kind.full", ContinuationKind::Full as u8);
+    facts.add("continuation_kind.one_shot", ContinuationKind::OneShot as u8);
+    facts.add("continuation_kind.escape", ContinuationKind::Escape as u8);
+    facts.add("value.values", Value::VALUES.to_bits());
     facts.add("roots.base", ROOTS_BASE);
     facts.add("roots.len", ROOTS_LEN);
     facts.add("scope.base", SCOPE_BASE);
@@ -377,6 +599,8 @@ pub fn facts() -> Vec<Fact> {
     facts.add("status.invalid_arg", ERR_INVALID_ARG);
     facts.add("status.not_found", ERR_NOT_FOUND);
     facts.add("status.out_of_work", ERR_OUT_OF_WORK);
+    facts.add("status.paused", STATUS_PAUSED);
+    facts.add("status.raised", STATUS_RAISED);
     facts.add("host_status.value", HOST_VALUE);
     facts.add("host_status.raise", HOST_RAISE);
     facts.add("host_status.call", HOST_CALL);

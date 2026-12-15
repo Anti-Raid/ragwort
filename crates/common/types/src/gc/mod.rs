@@ -668,8 +668,6 @@ impl<'gc> Value<'gc> {
     pub const BROKEN: Self = Self::constant(7);
     /// `#nil`: absent value (e.g., missing table key); falsy in conditionals (see [`Value::is_false`]).
     pub const NIL: Self = Self::constant(8);
-    /// Default continuation prompt tag.
-    pub const DEFAULT_TAG: Self = Self::constant(9);
     /// `#none`: explicit "none" value (e.g., host `null`); falsy in conditionals (see [`Value::is_false`]).
     pub const NONE: Self = Self::constant(16);
 

@@ -59,7 +59,7 @@ impl<'gc> Outer<'_, 'gc> {
                 }
             }
             Kind::Abort => self.abort_now(first, Passed::list(second))?,
-            Kind::Escape | Kind::ComposeContinuation => self.go_now(first, kind == Kind::Escape, Passed::list(second))?,
+            Kind::Escape => self.go_now(first, Passed::list(second))?,
             Kind::Uncaught => Then::Uncaught(first, true),
             // The guard is found again, because the `after` thunks ran on the chain. A continuation that was captured in a thunk
             // can be entered later, under another guard or none. The value is then raised where the continuation runs.
@@ -267,43 +267,16 @@ impl<'gc> Outer<'_, 'gc> {
         self.abandon_then().map(Next::Then)
     }
 
-    /// Aborts to the nearest prompt matching `tag` with `args`, after unwinding all `after` winders up to
-    /// that prompt.
-    ///
-    /// `base` and `tail` identify the abort request frame (see [`Outer::keep`]). Caller frames are
-    /// saved only if winders must run on top of them, or if the abort fails and needs a traceback.
-    pub(crate) fn abort(&mut self, tag: Value<'gc>, args: Passed<'gc>, base: u8, tail: bool) -> Result<Then<'gc>, Fault> {
-        let mc = self.mc();
-        let todo = match Delimited(mc).tag_of(tag).and_then(|tag| Delimited(mc).winds_by_part(self.task(), Some(tag))) {
-            Ok(parts) => self.fuel.spend(Self::walked(&parts)).and_then(|()| Self::winds_todo(mc, &parts, &[])),
-            Err(fault) => Err(fault),
-        };
-        match todo {
-            Ok(Value::NULL) => self.abort_now(tag, args),
-            Ok(todo) => {
-                self.keep(base, tail)?;
-                self.unwind(todo, Kind::Abort, tag, args.to_list(mc)?)
-            }
-            Err(fault) => {
-                self.keep(base, tail)?;
-                Err(fault)
-            }
-        }
-    }
-
+    /// Aborts to the `call/ec` prompt `tag` and returns `args` from its `call/ec`.
     fn abort_now(&mut self, tag: Value<'gc>, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let mc = self.mc();
-        Ok(match Delimited(mc).abort(self.task(), tag)? {
-            // `call/ec` prompts have no handler and return the aborted values directly.
-            Some(Value::FALSE) => args.returned(mc)?,
-            Some(handler) => Then::Call(handler, args),
-            None => Then::Call(args.get(mc, 0)?, args.skip(mc, 1)?),
-        })
+        Delimited(mc).abort(self.task(), tag)?;
+        args.returned(mc)
     }
 
     /// Reinstates continuation `continuation` with `args` after executing necessary `before` and `after` winders:
     /// escape continuations unwind winders exited up to the common ancestor and rewind newly entered
-    /// winders, while composable continuations rewind all of their own winders.
+    /// winders.
     ///
     /// Exit continuations (`call/ec`) abort to their prompt. Expired continuations fail with
     /// [`Fault::ContinuationUsed`] before running any winders.
@@ -322,36 +295,28 @@ impl<'gc> Outer<'_, 'gc> {
         Delimited(mc).use_once(continuation)?;
         let to = Delimited(mc).winds_of(continuation)?;
         self.fuel.spend(to.len() as u64)?;
-        let (todo, kind) = if Delimited::is_escape(continuation.kind(mc)) {
-            let mut from = Delimited(mc).winds_by_part(self.task(), Some(Delimited::default_tag()))?;
-            self.fuel.spend(Self::walked(&from))?;
-            let left = from.iter().rev().flat_map(|part| part.winds.iter().rev());
-            let same = left.zip(to.iter().rev()).take_while(|(left, right)| left.0 == right.0).count();
-            // The outermost `same` winders are in both continuations, so they are not left.
-            let mut shared = same;
-            for part in from.iter_mut().rev() {
-                let cut = shared.min(part.winds.len());
-                part.winds.truncate(part.winds.len() - cut);
-                shared -= cut;
-            }
-            (Self::winds_todo(mc, &from, &to[..to.len() - same])?, Kind::Escape)
-        } else {
-            (Self::winds_todo(mc, &[], &to)?, Kind::ComposeContinuation)
-        };
-        if todo == Value::NULL {
-            return self.go_now(Value::object(mc, continuation), kind == Kind::Escape, args);
+        let mut from = Delimited(mc).winds_by_part(self.task(), None)?;
+        self.fuel.spend(Self::walked(&from))?;
+        let left = from.iter().rev().flat_map(|part| part.winds.iter().rev());
+        let same = left.zip(to.iter().rev()).take_while(|(left, right)| left.0 == right.0).count();
+        // The outermost `same` winders are in both continuations, so they are not left.
+        let mut shared = same;
+        for part in from.iter_mut().rev() {
+            let cut = shared.min(part.winds.len());
+            part.winds.truncate(part.winds.len() - cut);
+            shared -= cut;
         }
-        self.unwind(todo, kind, Value::object(mc, continuation), args.to_list(mc)?)
+        let todo = Self::winds_todo(mc, &from, &to[..to.len() - same])?;
+        if todo == Value::NULL {
+            return self.go_now(Value::object(mc, continuation), args);
+        }
+        self.unwind(todo, Kind::Escape, Value::object(mc, continuation), args.to_list(mc)?)
     }
 
-    /// Directly resumes continuation `continuation` with `args`, dispatching as either an escape continuation or a
-    /// composable continuation.
-    fn go_now(&mut self, continuation: Value<'gc>, escape: bool, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
+    /// Directly resumes escape continuation `continuation` with `args`.
+    fn go_now(&mut self, continuation: Value<'gc>, args: Passed<'gc>) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (self.mc(), self.task());
-        if escape {
-            Delimited(mc).clear_to_default(task)?;
-        }
-        Delimited(mc).compose_continuation(task, continuation.downcast::<Continuation>(mc).ok_or(Fault::Malformed)?)?;
+        Delimited(mc).reinstate(task, continuation.downcast::<Continuation>(mc).ok_or(Fault::Malformed)?)?;
         args.returned(mc)
     }
 

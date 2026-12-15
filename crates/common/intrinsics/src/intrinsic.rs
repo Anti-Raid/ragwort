@@ -734,12 +734,6 @@ pub enum Intrinsic {
     /// `(make-winder before after)`: constructs a dynamic winder object with `before` and `after`
     /// thunks for stack unwinding and rewinding in `dynamic-wind`.
     #[op("make-winder", 2, DISCARD | TRUTHY)] MakeWinder,
-    /// `(default-continuation-prompt-tag)`: returns the default continuation prompt tag for
-    /// delimited continuations.
-    #[op("default-continuation-prompt-tag", 0, FOLD | DISCARD | TRUTHY)] DefaultPromptTag,
-    /// `(make-continuation-prompt-tag [name])`: allocates a fresh unique continuation prompt tag,
-    /// optionally annotated with symbol `name`.
-    #[op("make-continuation-prompt-tag", ragwort_common_core::arity::Shape::between(0, 1), TRUTHY)] MakePromptTag,
     /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
     /// containing `message` and optional `irritants`, raised by standard `error`.
     #[op("make-error", ragwort_common_core::arity::Shape::at_least(1), TRUTHY)] MakeError,
@@ -764,7 +758,7 @@ pub enum Intrinsic {
     /// procedure), and `#f` otherwise.
     #[op("procedure?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Procedure))] IsProcedure,
     /// `(continuation? x)`: returns `#t` if `x` is a continuation object ([`objects::Continuation`](ragwort_bytecode_core::objects::Continuation)),
-    /// whether delimited/composable or undelimited, and `#f` otherwise.
+    /// and `#f` otherwise.
     #[op("continuation?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::inside(Kind::Procedure, Intrinsic::IsProcedure))] IsContinuation,
     /// `(coroutine? x)`: returns `#t` if `x` is a coroutine object, and `#f` otherwise.
     #[op("coroutine?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Coroutine))] IsCoroutine,

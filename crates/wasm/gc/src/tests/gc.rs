@@ -43,7 +43,6 @@ fn the_runtime_objects_have_their_kinds() {
     assert!(has_kind::<crate::WasmClosure>(Kind::Procedure));
     assert!(has_kind::<crate::WasmContinuation>(Kind::Procedure));
     assert!(has_kind::<crate::WasmCoroutine>(Kind::Coroutine));
-    assert!(has_kind::<crate::WasmFrame>(Kind::Object));
     assert!(has_kind::<crate::WasmWinder>(Kind::Object));
     // The common objects have the kinds that they have in the bytecode back end.
     assert!(has_kind::<objects::Box>(Kind::Box));
@@ -306,26 +305,14 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(gc_object_tag(inst), gc_tag_struct());
     assert_eq!(gc_set_root(0, inst), OK);
 
-    // Direct+Resume control objects: Frame, Winder, Continuation, Coroutine, Error
-    let frame = gc_make_frame(5, 12, f_val, null_val, 2);
-    assert_eq!(gc_frame_func(frame), 5);
-    assert_eq!(gc_frame_pc(frame), 12);
-    assert_eq!(gc_frame_set(frame, 0, inst), OK);
-    assert_eq!(gc_frame_get(frame, 0), inst);
-    assert_eq!(gc_object_tag(frame), gc_tag_frame());
-
+    // Control objects: Winder, Coroutine, Error
     let winder = gc_make_winder(fix(1), fix(2), f_val);
     assert_eq!(gc_winder_before(winder), fix(1));
     assert_eq!(gc_winder_after(winder), fix(2));
     assert_eq!(gc_winder_parent(winder), f_val);
+    let holder = gc_make_winder(inst, fix(2), f_val);
 
-    let k = gc_make_continuation(frame, winder, 1);
-    assert_eq!(gc_continuation_frame(k), frame);
-    assert_eq!(gc_continuation_winders(k), winder);
-    assert_eq!(gc_continuation_consume(k), OK);
-    assert_eq!(gc_continuation_consume(k), -ERR_INVALID_ARG); // one-shot already used
-    assert_eq!(gc_object_tag(k), gc_tag_continuation());
-
+    assert_eq!(gc_set_support(0), OK);
     let cl = gc_make_closure(9, 0, 0);
     let co = gc_make_coroutine(cl, 0);
     assert_eq!(gc_coroutine_state(co), CORO_NEW as i32);
@@ -333,11 +320,11 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(gc_coroutine_entry(co), cl);
     assert_eq!(gc_coroutine_winders(co), winder);
     assert_eq!(gc_object_tag(co), gc_tag_coroutine());
-    assert_eq!(gc_set_root(1, frame), OK);
+    assert_eq!(gc_set_root(1, holder), OK);
 
     let irritants = list(&[fix(8)]);
     let err = gc_make_error(fix(7), irritants);
-    assert_eq!(gc_error_kind(err), 11);
+    assert_eq!(gc_error_kind(err), 10);
     assert_eq!(gc_error_message(err), fix(7));
     assert_eq!(gc_error_irritants(err), irritants);
     assert_eq!(gc_error_trace(err), f_val);
@@ -387,12 +374,12 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(gc_as_flonum(inexact), 5.0);
     assert_eq!(gc_num_exact(inexact), fix(5));
 
-    // Collect and verify rooted struct, frame->struct, and external survive
+    // Collect and verify rooted struct, winder->struct, and external survive
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
 
-    let frame2 = gc_get_root(1);
-    let inst2 = gc_frame_get(frame2, 0);
+    let holder2 = gc_get_root(1);
+    let inst2 = gc_winder_before(holder2);
     assert_eq!(gc_struct_ref(inst2, 1), fix(21));
     let ext2 = gc_get_root(2);
     assert_eq!(gc_external_handle(ext2), 0x1234_5678_9abc_def0);
@@ -737,14 +724,6 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     churn(made);
     assert_eq!(gc_struct_init_field(made, 2, fix(5)), OK, "make_struct");
 
-    let (parent, marks) = (hold(1, gc_make_frame(1, 2, no, Value::NULL.to_bits(), 0)), hold(2, numbered(90)));
-    let_go();
-    watch(&[parent, marks]);
-    let frame = gc_make_frame(3, 4, parent, marks, 2);
-    survived("make_frame");
-    churn(frame);
-    assert!(gc_frame_func(gc_frame_parent(frame)) == 1 && is_numbered(gc_frame_marks(frame), 90), "make_frame");
-
     let (before, after, parent) = (hold(1, numbered(100)), hold(2, numbered(110)), hold(3, gc_make_winder(fix(1), fix(2), no)));
     let_go();
     watch(&[before, after, parent]);
@@ -753,14 +732,6 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     churn(winder);
     assert!(is_numbered(gc_winder_before(winder), 100) && is_numbered(gc_winder_after(winder), 110), "make_winder");
     assert_eq!(gc_winder_before(gc_winder_parent(winder)), fix(1), "make_winder");
-
-    let (frame, winders) = (hold(1, gc_make_frame(7, 8, no, Value::NULL.to_bits(), 1)), hold(2, gc_make_winder(fix(3), fix(4), no)));
-    let_go();
-    watch(&[frame, winders]);
-    let made = gc_make_continuation(frame, winders, 0);
-    survived("make_continuation");
-    churn(made);
-    assert!(gc_frame_func(gc_continuation_frame(made)) == 7 && gc_winder_after(gc_continuation_winders(made)) == fix(4), "make_continuation");
 
     let (message, irritants) = (hold(1, repeated(68, 40)), hold(2, list(&[hold(3, numbered(120))])));
     let_go();
@@ -828,6 +799,7 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     churn(made);
     assert_eq!(gc_string_char_at(made, 19), 71, "string_buffer_to_string");
 
+    assert_eq!(gc_set_support(0), OK);
     let entry = hold(1, gc_make_closure(9, 0, 0));
     let_go();
     watch(&[entry]);

@@ -5,19 +5,18 @@ use ragwort_common_types::gc::Value;
 use crate::{Fault, Request};
 use crate::passed::Passed;
 use crate::outer::{Outer, Then};
-use crate::objects::Continuation;
 use crate::prompts::{self, Delimited};
 use crate::wind::Kind;
 use crate::debug::Inspect;
 
 /// Runs a [`Request`] in the machine.
 pub(crate) trait Execute {
-    fn run<'gc>(self, outer: &mut Outer<'_, 'gc>, args: Passed<'gc>, base: u8, tail: bool, spread: bool) -> Result<Then<'gc>, Fault>;
+    fn run<'gc>(self, outer: &mut Outer<'_, 'gc>, args: Passed<'gc>, tail: bool, spread: bool) -> Result<Then<'gc>, Fault>;
 }
 
 impl Execute for Request {
-    /// Executes the request with `args`, which must satisfy [takes](Request::takes). `base` and `tail` give the position of the request, as for [`Outer::keep`]. `spread` is set if the last operand was a list of the rest.
-    fn run<'gc>(self, outer: &mut Outer<'_, 'gc>, args: Passed<'gc>, base: u8, tail: bool, spread: bool) -> Result<Then<'gc>, Fault> {
+    /// Executes the request with `args`, which must satisfy [takes](Request::takes). `tail` is set for a request in tail position. `spread` is set if the last operand was a list of the rest.
+    fn run<'gc>(self, outer: &mut Outer<'_, 'gc>, args: Passed<'gc>, tail: bool, spread: bool) -> Result<Then<'gc>, Fault> {
         let (mc, task) = (outer.mc(), outer.task());
         Ok(match self {
             Request::Apply => Then::Call(args.get(mc, 0)?, args.skip(mc, 1)?.spread_last(mc)?),
@@ -33,17 +32,8 @@ impl Execute for Request {
                 outer.segments.set_mark(args.get(mc, 0)?, args.get(mc, 1)?)?;
                 Then::Call(args.get(mc, 2)?, args.skip(mc, 3)?)
             }
-            Request::CallWithPrompt => {
-                Delimited(mc).push(task, Delimited(mc).tag_of(args.get(mc, 0)?)?, args.get(mc, 1)?)?;
-                Then::Call(args.get(mc, 2)?, args.skip(mc, 3)?)
-            }
-            Request::Abort => outer.abort(args.get(mc, 0)?, args.skip(mc, 1)?, base, tail)?,
-            Request::Capture => {
-                let continuation = Delimited(mc).capture(task, Delimited(mc).tag_of(args.get(mc, 0)?)?, prompts::COMPOSABLE, false)?;
-                Then::Call(args.get(mc, 1)?, outer.pass(&[continuation])?)
-            }
             Request::CallCc => {
-                let continuation = Delimited(mc).capture(task, Delimited::default_tag(), prompts::ESCAPE, false)?;
+                let continuation = Delimited(mc).capture(task, prompts::ESCAPE, false)?;
                 Then::Call(args.get(mc, 0)?, outer.pass(&[continuation])?)
             }
             Request::CallEc => {
@@ -59,12 +49,8 @@ impl Execute for Request {
                 } else {
                     prompts::ONCE
                 };
-                let continuation = Delimited(mc).capture(task, Delimited::default_tag(), kind, one_shot)?;
+                let continuation = Delimited(mc).capture(task, kind, one_shot)?;
                 Then::Call(procedure, outer.pass(&[continuation])?)
-            }
-            Request::ComposeContinuation => {
-                Delimited(mc).compose_continuation(task, args.get(mc, 0)?.downcast::<Continuation>(mc).ok_or(Fault::WrongType)?)?;
-                args.skip(mc, 1)?.returned(mc)?
             }
             Request::Raise => Then::Raise(args.get(mc, 0)?),
             // An applied request in tail position replaced the library procedure that wraps it. That frame is no level.

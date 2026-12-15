@@ -77,7 +77,6 @@ kinds! {
     StringCursor = "string-cursor",
     StringBuilder = "string-builder",
     StringBuffer = "string-buffer",
-    PromptTag = "prompt-tag",
     Syntax = "syntax",
     Weak = "weak",
     EphemeronTable = "ephemeron-table",
@@ -190,7 +189,6 @@ impl Kind {
             Basic::External => Kind::External,
             Basic::Syntax => Kind::Syntax,
             Basic::StringCursor => Kind::StringCursor,
-            Basic::DefaultTag => Kind::PromptTag,
             Basic::Other => Kind::of_object(value, objects),
         }
     }
@@ -249,7 +247,6 @@ impl Kind {
         table = Self::set_object::<objects::Struct, N>(table, Kind::Struct);
         table = Self::set_object::<objects::StructType, N>(table, Kind::StructType);
         table = Self::set_object::<objects::Box, N>(table, Kind::Box);
-        table = Self::set_object::<objects::Tag, N>(table, Kind::PromptTag);
         table = Self::set_object::<objects::Condition, N>(table, Kind::Error);
         table = Self::set_object::<objects::StringBuilder, N>(table, Kind::StringBuilder);
         table = Self::set_object::<objects::StringBuffer, N>(table, Kind::StringBuffer);

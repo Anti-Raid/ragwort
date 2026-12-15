@@ -102,7 +102,7 @@ fn steps_run_against_the_frame() {
         assert_eq!((cx.acc, frame.get(7)), (fix(7), fix(7)));
 
         assert_eq!(step(Op::Call { base: 8, args: 2 }, &mut cx), Ok(Control::Out(Op::Call { base: 8, args: 2 })));
-        let request = Op::TailCallRequest { base: 8, args: 1, request: Request::Abort };
+        let request = Op::TailCallRequest { base: 8, args: 1, request: Request::Raise };
         assert_eq!(step(request, &mut cx), Ok(Control::Out(request)));
     });
 }
@@ -124,7 +124,7 @@ fn malformed_bytecode_faults() {
             Op::CallMachine { base: 1, args: 1, op: MachineOp::Winders },
             Op::Machine1 { dst: 1, a: 0, op: MachineOp::Winders },
             Op::Machine2 { dst: 1, a: 0, b: 0, op: MachineOp::Winders },
-            Op::TailCallRequest { base: 1, args: 3, request: Request::Capture },
+            Op::TailCallRequest { base: 1, args: 3, request: Request::ResumeError },
             Op::CallRequest { base: 1, args: 1, request: Request::Apply },
             Op::Intrinsic1 { dst: 1, a: 0, intrinsic: Intrinsic::Cons.to_u16() },
             Op::Intrinsic2 { dst: 1, a: 0, b: 0, intrinsic: Intrinsic::Car.to_u16() },
@@ -467,7 +467,7 @@ fn every_built_in_is_listed_once_by_name() {
     assert_eq!(Intrinsic::find("frob"), None);
     assert_eq!(Intrinsic::from_u16(Intrinsic::COUNT as u16), None);
     assert_eq!(Op::Return { src: 0 }.name(), "return");
-    assert_eq!(Op::TailCallRequest { base: 0, args: 0, request: crate::Request::Abort }.name(), "tail-call-request");
+    assert_eq!(Op::TailCallRequest { base: 0, args: 0, request: crate::Request::Raise }.name(), "tail-call-request");
 }
 
 #[test]
@@ -627,11 +627,11 @@ fn intrinsics_on_the_task_need_one_and_are_never_folded_or_moved() {
     let dynamic: Vec<Intrinsic> = Intrinsic::ALL.iter().copied().filter(|i| i.is_dynamic()).collect();
     assert_eq!(dynamic, []);
     let control: Vec<MachineOp> = MachineOp::ALL.iter().copied().filter(|op| op.traits().contains(Traits::DYNAMIC)).collect();
-    assert_eq!(control, [MachineOp::MarkValue, MachineOp::FrameMark, MachineOp::FrameMarks, MachineOp::Running, MachineOp::SetWinders, MachineOp::Winders]);
+    assert_eq!(control, [MachineOp::MarkValue, MachineOp::Running, MachineOp::SetWinders, MachineOp::Winders]);
     for &op in &control {
         assert!(!op.traits().intersects(Traits::FOLD | Traits::REORDER), "{op:?}");
     }
-    assert!(!MachineOp::SetWinders.traits().contains(Traits::DISCARD) && !MachineOp::FrameMarks.traits().contains(Traits::DISCARD));
+    assert!(!MachineOp::SetWinders.traits().contains(Traits::DISCARD));
     assert!(MachineOp::MarkValue.traits().contains(Traits::DISCARD));
     // Asserts self-consistency of intrinsic metadata properties: type predicates are unary and discardable (pure); discardable operations are reorderable unless they depend dynamically on the task state.
     for i in Intrinsic::ALL {

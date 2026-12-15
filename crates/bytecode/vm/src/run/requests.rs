@@ -1,4 +1,4 @@
-//! Requests that the inner loop handles without leaving: continuation capture, prompts, aborts and coroutine switches.
+//! Requests that the inner loop handles without leaving: continuation capture and coroutine switches.
 
 use super::*;
 
@@ -14,8 +14,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// - A close or reset of a coroutine that has ended completes here.
     /// - `(call/cc f)`, `(call/ec f)` and `(call/1cc f)` with a closure `f` capture the continuation and call `f`. See
     ///   [`Run::capture`].
-    /// - `(call-with-prompt tag handler f)` with a closure `f` pushes its prompt and calls `f`. See [`Run::prompt_call`].
-    /// - An abort that runs no winder calls the handler of its prompt. See [`Run::abort_call`].
     ///
     /// Kept out of line. Inlined into the instruction loop, it made every plain call measurably slower.
     #[inline(never)]
@@ -42,8 +40,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 None => return Err(Exit::Request { base, args, request, spread, tail }),
             },
             Request::CallCc | Request::CallEc | Request::CallOneShot if !spread && args == 1 => return self.capture(base, request, tail),
-            Request::CallWithPrompt if !spread && args == 3 => return self.prompt_call(base, tail),
-            Request::Abort if !spread && (1..=MAX_PARAMS + 1).contains(&args) => return self.abort_call(base, args, tail),
             Request::Resume | Request::Yield if !spread => return self.switch_task(base, args, request, tail),
             Request::Close | Request::Reset if !spread => match self.ended(base, args, request) {
                 Some(value) => {
@@ -101,17 +97,17 @@ impl<'s, 'gc> Run<'s, 'gc> {
                 Some((spare, at)) => {
                     let len = Chains(mc).split_running(self.stack, task, spare, at)?;
                     self.limit = len.saturating_sub(WINDOW);
-                    (Delimited(mc).capture(task, Delimited::default_tag(), prompts::ESCAPE, true)?, at)
+                    (Delimited(mc).capture(task, prompts::ESCAPE, true)?, at)
                 }
                 None => {
                     let (kind, one_shot) = match Chains(mc).head(self.stack, task) {
                         segments::Head::Own => (prompts::ESCAPE, true),
                         _ => (prompts::ONCE, false),
                     };
-                    (Delimited(mc).capture(task, Delimited::default_tag(), kind, one_shot)?, end)
+                    (Delimited(mc).capture(task, kind, one_shot)?, end)
                 }
             },
-            _ => (Delimited(mc).capture(task, Delimited::default_tag(), prompts::ESCAPE, false)?, end),
+            _ => (Delimited(mc).capture(task, prompts::ESCAPE, false)?, end),
         };
         let callee = self.frames.frame(at).ok_or(Fault::Malformed)?;
         callee.set(CLOSURE, procedure);
@@ -133,66 +129,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
         } else {
             Err(Fault::Malformed.into())
         }
-    }
-
-    /// Inner-loop fast path for `(call-with-prompt tag handler f)`: reifies frames (like
-    /// [`Run::capture`]), pushes the prompt ([`prompts::Delimited::push`]), and calls closure `f` as the new
-    /// bottom frame (whose return pops the prompt in [`Run::underflow`]). Exits to the outer loop if
-    /// `f` is not a closure, `tag` is invalid, or the segment lacks space.
-    #[inline(never)]
-    pub(super) fn prompt_call(&mut self, base: u8, tail: bool) -> Result<(), Exit<'gc>> {
-        let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
-        let exit = Exit::Request { base, args: 3, request: Request::CallWithPrompt, spread: false, tail };
-        let (tag, handler, procedure) = (frame.get(base), frame.get(base + 1), frame.get(base + 2));
-        let Some(closure) = procedure.downcast::<Closure>(mc) else { return Err(exit) };
-        if Delimited(mc).tag_of(tag).is_err() {
-            return Err(exit);
-        }
-        let (end, link) = self.bottom_call(base, tail)?;
-        if end > self.limit {
-            return Err(exit);
-        }
-        Chains(mc).reify_running(self.stack, task, end, link)?;
-        Delimited(mc).push(task, tag, handler)?;
-        let callee = self.frames.frame(end).ok_or(Fault::Malformed)?;
-        callee.set(CLOSURE, procedure);
-        if mc.step_due() {
-            self.cx.fuel.pause();
-        }
-        let bottom = Link { tail, ..Link::BOTTOM }.value().ok_or(Fault::Malformed)?;
-        self.enter(callee, end, closure, Call { base, argc: 0, rest: Value::NULL }, bottom)
-    }
-
-    /// Inner-loop fast path for `(abort tag value ...)` via [`prompts::Delimited::abortable`]: calls the
-    /// prompt's closure handler at the stack base when no winders run. Exits to the outer loop
-    /// otherwise.
-    #[inline(never)]
-    pub(super) fn abort_call(&mut self, base: u8, args: u8, tail: bool) -> Result<(), Exit<'gc>> {
-        let (mc, task, frame) = (self.cx.mc, self.cx.task, self.cx.frame);
-        let exit = Exit::Request { base, args, request: Request::Abort, spread: false, tail };
-        if task.park_base(mc) != 0 {
-            return Err(exit);
-        }
-        let Some(found) = Delimited(mc).abortable(task, frame.get(base))? else { return Err(exit) };
-        let (handler, argc) = (found.handler, args - 1);
-        // The abort drops this frame and its callers. A fault after it would be raised in a frame that is gone, so a handler
-        // that refuses the values is left to the outer loop.
-        if !self.takes(handler, argc, Value::NULL) {
-            return Err(exit);
-        }
-        Delimited(mc).abort_to(task, &found);
-        let at = self.stack.base();
-        let callee = self.frames.frame(at).ok_or(Fault::Malformed)?;
-        // The callee's registers are at or below the values. So each value is read before a write can reach it.
-        for index in 0..argc {
-            callee.set(ARGS + index, frame.get(base + 1 + index));
-        }
-        callee.set(CLOSURE, Value::object(mc, handler));
-        if mc.step_due() {
-            self.cx.fuel.pause();
-        }
-        let bottom = Link::BOTTOM.value().ok_or(Fault::Malformed)?;
-        self.enter(callee, at, handler, Call { base, argc, rest: Value::NULL }, bottom)
     }
 
     /// Inner-loop fast path for `co/resume` and `co/yield`: parks the current task in place (see

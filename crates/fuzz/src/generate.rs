@@ -190,7 +190,7 @@ impl Writer<'_> {
             3 => format!("(raise 'raised{number})"),
             4 => "(error \"failed\" 1 2)".to_owned(),
             5 => format!("(co/yield {number})"),
-            6 => format!("(abort-current-continuation tag {number})"),
+            6 => format!("(call/ec (lambda (escape) (escape {number})))"),
             // Enters a saved continuation again, a bounded number of times.
             7 => format!("(if (and saved (< (bump!) 6)) (saved {number}) {number})"),
             8 => "(car '())".to_owned(),
@@ -202,8 +202,8 @@ impl Writer<'_> {
             15 => format!("(call/1cc (lambda (escape) (set! saved escape) {}))", self.flow(depth + 1)),
             16 | 17 => format!("(guard (raised (#t {})) {})", self.flow(depth + 1), self.flow(depth + 1)),
             18 => format!("(guard (raised ((symbol? raised) {})) {})", self.flow(depth + 1), self.flow(depth + 1)),
-            19 | 20 => format!("(call-with-continuation-prompt (lambda () {}) tag (lambda arguments {}))", self.flow(depth + 1), self.flow(depth + 1)),
-            21 => format!("(call-with-composable-continuation (lambda (inner) (set! saved inner) {}) tag)", self.flow(depth + 1)),
+            19 | 20 => format!("(call/ec (lambda (escape) (dynamic-wind (lambda () {}) (lambda () (escape {})) (lambda () (note 'left)))))", self.flow(depth + 2), self.flow(depth + 1)),
+            21 => format!("(call/1cc (lambda (escape) (escape {})))", self.flow(depth + 1)),
             22 | 23 => format!(
                 "(let ((inner (make-coroutine (lambda arguments {})))) (co/resume inner {number}) {} (co/status inner))",
                 self.flow(depth + 1),
@@ -234,7 +234,7 @@ impl Writer<'_> {
 
     fn control(&mut self) -> String {
         let mut program = String::from(
-            "(require scheme)\n(define saved #f)\n(define count 0)\n(define notes '())\n(define tag (make-continuation-prompt-tag))\n\
+            "(require scheme)\n(define saved #f)\n(define count 0)\n(define notes '())\n\
              (define (note value) (set! notes (cons value notes)) value)\n(define (bump!) (set! count (+ count 1)) count)\n",
         );
         for _ in 0..1 + self.rng.below(4) {

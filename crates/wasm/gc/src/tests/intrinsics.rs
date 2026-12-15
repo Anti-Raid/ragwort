@@ -408,7 +408,7 @@ fn same_contents(left: u64, right: u64, depth: u32) -> bool {
             same_contents(left_datum, call("syntax->datum", &[right]), deeper)
         }
         Kind::Symbol => same_value(call("symbol->string", &[left]), call("symbol->string", &[right])),
-        Kind::PromptTag | Kind::Object | Kind::Error | Kind::EphemeronTable => true,
+        Kind::Object | Kind::Error | Kind::EphemeronTable => true,
         _ => false,
     }
 }

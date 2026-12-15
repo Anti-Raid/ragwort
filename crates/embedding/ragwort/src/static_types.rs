@@ -55,7 +55,7 @@ mod tests;
 mod text_tests;
 
 pub use handle::{
-    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder, StringCursor,
+    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, RagwortString, StringBuffer, StringBuilder, StringCursor,
     Struct, StructType, Symbol, Syntax, Table, Vector, Weak, WeakRef,
 };
 pub use text::{Pieces, SHORT_TEXT, TextBuffer};

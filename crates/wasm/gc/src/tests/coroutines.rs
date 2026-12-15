@@ -4,9 +4,15 @@ use ragwort_common_types::gc::Value;
 use ragwort_common_types::gc::raw::Raw;
 
 use crate::abi::*;
-use crate::{CORO_DEAD, CORO_NEW, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, with_arena_mut};
+use ragwort_common_core::Fault;
+use ragwort_wasm_layout::{
+    ContinuationKind, ENTRY_RECORD_SLOTS, RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIFT, RecordKind, START_BODY,
+    START_RECORD_SLOTS, Support,
+};
 
-use super::SLOT;
+use crate::{CORO_DEAD, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, stress_collections, with_arena_mut};
+
+use super::{MAIN_SLOTS, SLOT};
 
 fn fix(n: i64) -> u64 {
     Value::fixnum(n).expect("fixnum").to_bits()
@@ -51,10 +57,81 @@ fn frame() -> usize {
     with_arena_mut(0, |rt| rt.stacks.window.frame.get())
 }
 
+/// Moves the window's `frame` to byte offset `offset`.
+fn set_frame(offset: usize) {
+    with_arena_mut((), |rt| rt.stacks.window.frame.set(offset));
+}
+
+/// The funcref-table index that the tests give the support module's first function.
+const SUPPORT: u32 = 100;
+
+/// Returns the funcref-table index of support function `which`.
+fn support(which: Support) -> u32 {
+    SUPPORT + which as u32
+}
+
+/// Starts a step of a new arena of `limit` bytes with `roots` host roots, with the support module at [`SUPPORT`].
+fn start(limit: u32, roots: u32) {
+    assert_eq!(gc_init(limit, roots), OK);
+    assert_eq!(gc_set_support(SUPPORT), OK);
+    assert_eq!(gc_begin_step(), OK);
+}
+
+/// Writes a record at slot `at` that returns into function `resume`: its header, then `values`.
+fn write_record(at: usize, parent: usize, resume: u32, kind: RecordKind, values: &[u64]) {
+    set_slot(at, parent as u64 | u64::from(resume) << RECORD_RESUME_SHIFT);
+    set_slot(at + 1, kind.size_word(RECORD_HEADER_SLOTS + values.len() as u32));
+    set_slot(at + 2, Value::NULL.to_bits());
+    for (index, value) in values.iter().enumerate() {
+        set_slot(at + RECORD_HEADER_SLOTS as usize + index, *value);
+    }
+}
+
+/// Writes the entry record of a run at slot `at`, whose marks are `marks` and winders `winders`, and makes it the top record.
+fn write_entry(at: usize, parent: usize, marks: u64, winders: u64) {
+    write_record(at, parent, support(Support::ReturnToHost), RecordKind::Entry, &[winders]);
+    set_slot(at, slot(at) | RECORD_MARKED);
+    set_slot(at + 2, marks);
+    set_frame(at * SLOT);
+    set_sp(at + ENTRY_RECORD_SLOTS as usize);
+}
+
+/// Returns the window's `value`.
+fn value() -> u64 {
+    with_arena_mut(0, |rt| rt.stacks.window.value.get())
+}
+
+/// Returns the window's `marks`.
+fn marks() -> u64 {
+    with_arena_mut(0, |rt| rt.stacks.window.marks.get())
+}
+
+/// Returns the window's `winders`.
+fn winders() -> u64 {
+    with_arena_mut(0, |rt| rt.stacks.window.winders.get())
+}
+
+/// Sets the window's `marks` and `winders`.
+fn set_registers(marks: u64, winders: u64) {
+    with_arena_mut((), |rt| {
+        rt.stacks.window.marks.set(marks);
+        rt.stacks.window.winders.set(winders);
+    });
+}
+
+/// Returns the resume function of the record at byte offset `at`.
+fn resume_of(at: usize) -> u32 {
+    (slot(at / SLOT) >> RECORD_RESUME_SHIFT) as u32
+}
+
+/// Returns the index in `Fault::KINDS` of fault kind `name`.
+fn kind(name: &str) -> i32 {
+    Fault::KINDS.iter().position(|kind| *kind == name).expect("a fault kind") as i32
+}
+
 #[test]
 fn a_coroutine_keeps_its_frames_across_a_collection() {
-    assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
+    start(4 << 20, 1);
     let no = Value::FALSE.to_bits();
     // The main program has two slots of frames.
     set_slot(0, fix(1));
@@ -62,142 +139,209 @@ fn a_coroutine_keeps_its_frames_across_a_collection() {
     set_sp(2);
     let co = gc_make_coroutine(no, 16);
     assert_eq!(gc_set_root(0, co), OK);
-    assert_eq!(gc_coroutine_resume(co), CORO_NEW as i32);
+    // A new coroutine's top record is its start record, which calls the body with the value.
+    assert_eq!(gc_coroutine_resume(co, fix(5)), 0);
+    assert_eq!(value(), fix(5));
     assert_eq!(gc_coroutine_current(), co);
-    assert_eq!((sp(), len()), (0, 16));
-    // The body unwinds one frame that holds a pair nothing else reaches.
+    assert_eq!((sp(), len()), (START_RECORD_SLOTS as usize, 16));
+    assert_eq!(slot(0), u64::from(support(Support::Start)) << RECORD_RESUME_SHIFT);
+    assert_eq!(slot(1), RecordKind::Start.size_word(START_RECORD_SLOTS));
+    assert_eq!(slot(START_BODY as usize), no);
+    // The body made a continuation call whose record holds a pair nothing else reaches.
     let pair = gc_cons(fix(7), fix(8));
-    set_slot(0, 0);
-    set_slot(1, pair);
-    set_slot(2, fix(3));
-    set_sp(3);
-    assert_eq!(gc_coroutine_suspend(0), OK);
-    assert_eq!(gc_coroutine_current(), no);
+    write_record(4, 0, 7, RecordKind::Call, &[pair]);
+    set_frame(32);
+    set_sp(8);
+    assert_eq!(gc_coroutine_suspend(fix(6)), 0);
+    assert_eq!((gc_coroutine_current(), value()), (no, fix(6)));
     assert_eq!((sp(), slot(1)), (2, fix(2)));
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_begin_step(), OK);
     assert_eq!(sp(), 2);
 
-    assert_eq!(gc_coroutine_resume(co), CORO_SUSPENDED as i32);
-    assert_eq!((sp(), frame()), (3, 0));
-    assert_eq!(gc_car(slot(1)), fix(7));
-    assert_eq!(gc_cdr(slot(1)), fix(8));
-    assert_eq!(gc_coroutine_finish(), OK);
+    assert_eq!(gc_coroutine_resume(co, fix(9)), 32);
+    assert_eq!((sp(), frame()), (8, 32));
+    assert_eq!(gc_car(slot(7)), fix(7));
+    assert_eq!(gc_cdr(slot(7)), fix(8));
+    assert_eq!(gc_coroutine_finish(fix(10)), 0);
     assert_eq!(gc_coroutine_state(co), CORO_DEAD as i32);
-    assert_eq!((gc_coroutine_current(), sp()), (no, 2));
-    assert_eq!(gc_coroutine_resume(co), -ERR_INVALID_ARG);
+    assert_eq!((gc_coroutine_current(), sp(), value()), (no, 2, fix(10)));
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn a_suspended_coroutine_goes_back_to_the_coroutine_that_resumed_it() {
-    assert_eq!(gc_init(4 << 20, 2), OK);
-    assert_eq!(gc_begin_step(), OK);
+    start(4 << 20, 2);
+    let no = Value::FALSE.to_bits();
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    let outer = gc_make_coroutine(no, 16);
+    let inner = gc_make_coroutine(no, 16);
+    assert_eq!(gc_set_root(0, outer), OK);
+    assert_eq!(gc_set_root(1, inner), OK);
+    assert_eq!(gc_coroutine_resume(outer, no), 0);
+    write_record(4, 0, 7, RecordKind::Call, &[]);
+    set_frame(32);
+    set_sp(7);
+    assert_eq!(gc_coroutine_resume(inner, no), 0);
+    // A running coroutine cannot be resumed again: the resume raises, and no guard in the inner coroutine catches it. So
+    // the inner coroutine dies, and the raise goes on in the outer one, whose start record ends it too. The raise reaches
+    // the main program's entry record, which returns to the host.
+    assert_eq!(gc_coroutine_resume(outer, no), 0);
+    assert_eq!(gc_error_kind(value()), kind("not-pending"));
+    assert_eq!((gc_coroutine_state(inner), gc_coroutine_state(outer)), (CORO_DEAD as i32, CORO_DEAD as i32));
+    assert_eq!((gc_coroutine_current(), frame(), resume_of(0)), (no, 0, support(Support::RaiseToHost)));
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+#[test]
+fn a_switch_goes_back_to_its_resumer_and_keeps_the_marks_and_winders_of_each() {
+    start(4 << 20, 2);
     let no = Value::FALSE.to_bits();
     let outer = gc_make_coroutine(no, 16);
     let inner = gc_make_coroutine(no, 16);
     assert_eq!(gc_set_root(0, outer), OK);
     assert_eq!(gc_set_root(1, inner), OK);
-    assert_eq!(gc_coroutine_resume(outer), CORO_NEW as i32);
+    set_registers(fix(1), fix(2));
+    assert_eq!(gc_coroutine_resume(outer, no), 0);
+    assert_eq!((marks(), winders()), (Value::NULL.to_bits(), Value::NULL.to_bits()));
+    set_registers(fix(3), fix(4));
     set_sp(4);
-    assert_eq!(gc_coroutine_resume(inner), CORO_NEW as i32);
-    // A running coroutine cannot be resumed again.
-    assert_eq!(gc_coroutine_resume(outer), -ERR_INVALID_ARG);
-    set_sp(1);
-    assert_eq!(gc_coroutine_suspend(0), OK);
-    assert_eq!((gc_coroutine_current(), sp()), (outer, 4));
-    assert_eq!(gc_coroutine_suspend(8), OK);
-    assert_eq!((gc_coroutine_current(), sp()), (no, 0));
+    assert_eq!(gc_coroutine_resume(inner, no), 0);
+    set_registers(fix(5), fix(6));
+    assert_eq!(gc_coroutine_suspend(no), 0);
+    assert_eq!((gc_coroutine_current(), sp(), marks(), winders()), (outer, 4, fix(3), fix(4)));
+    set_frame(8);
+    assert_eq!(gc_coroutine_suspend(no), 0);
+    assert_eq!((gc_coroutine_current(), sp(), marks(), winders()), (no, 0, fix(1), fix(2)));
+    assert_eq!(gc_coroutine_resume(inner, no), 0);
+    assert_eq!((marks(), winders()), (fix(5), fix(6)));
+    assert_eq!(gc_coroutine_suspend(no), 0);
+    assert_eq!(gc_coroutine_resume(outer, no), 8);
+    assert_eq!((marks(), winders()), (fix(3), fix(4)));
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn the_main_program_and_bad_frames_cannot_be_suspended() {
-    assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
-    assert_eq!(gc_coroutine_suspend(0), -ERR_INVALID_ARG);
+    start(4 << 20, 1);
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    // The main program has nothing to leave: the suspend raises `no-coroutine` into the entry record.
+    assert_eq!(gc_coroutine_suspend(fix(1)), 0);
+    assert_eq!(gc_error_kind(value()), kind("no-coroutine"));
+    assert_eq!(resume_of(0), support(Support::RaiseToHost));
     let co = gc_make_coroutine(Value::FALSE.to_bits(), 0);
     assert_eq!(gc_set_root(0, co), OK);
-    assert_eq!(gc_coroutine_resume(co), CORO_NEW as i32);
-    set_sp(2);
-    // The innermost frame starts below `sp`, at a slot.
-    assert_eq!(gc_coroutine_suspend(16), -ERR_OUT_OF_BOUNDS);
-    assert_eq!(gc_coroutine_suspend(4), -ERR_OUT_OF_BOUNDS);
+    assert_eq!(gc_coroutine_resume(co, fix(1)), 0);
+    set_sp(5);
+    // The top record starts below `sp`, at a slot.
+    set_frame(40);
+    assert_eq!(gc_coroutine_suspend(fix(1)), -ERR_OUT_OF_BOUNDS);
+    set_frame(4);
+    assert_eq!(gc_coroutine_suspend(fix(1)), -ERR_OUT_OF_BOUNDS);
     // An `sp` between two slots is refused and changes nothing.
+    set_frame(8);
     with_arena_mut((), |rt| rt.stacks.window.sp.set(rt.stacks.window.base.get() + 3));
-    assert_eq!(gc_coroutine_suspend(0), -ERR_OUT_OF_BOUNDS);
+    assert_eq!(gc_coroutine_suspend(fix(1)), -ERR_OUT_OF_BOUNDS);
     assert_eq!(gc_coroutine_current(), co);
-    set_sp(2);
-    assert_eq!(gc_coroutine_suspend(8), OK);
+    set_sp(5);
+    assert_eq!(gc_coroutine_suspend(fix(1)), 0);
     assert_eq!(gc_coroutine_state(co), CORO_SUSPENDED as i32);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
-fn growing_moves_the_frames_to_a_larger_segment() {
+fn a_coroutine_needs_the_support_module() {
     assert_eq!(gc_init(4 << 20, 1), OK);
     assert_eq!(gc_begin_step(), OK);
+    crate::coroutines::records::forget_support();
+    assert_eq!(gc_make_coroutine(Value::FALSE.to_bits(), 0), ERROR_SENTINEL);
+    assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+#[test]
+fn growing_moves_the_frames_to_a_larger_segment() {
+    start(4 << 20, 1);
     let co = gc_make_coroutine(Value::FALSE.to_bits(), 8);
     assert_eq!(gc_set_root(0, co), OK);
-    assert_eq!(gc_coroutine_resume(co), CORO_NEW as i32);
-    for index in 0..8 {
+    assert_eq!(gc_coroutine_resume(co, fix(0)), 0);
+    for index in 4..8 {
         set_slot(index, fix(index as i64));
     }
     set_sp(8);
     assert_eq!(gc_stack_grow(4), OK);
     assert_eq!((sp(), len()), (8, 16));
-    for index in 0..8 {
+    for index in 4..8 {
         assert_eq!(slot(index), fix(index as i64));
     }
-    assert_eq!(gc_coroutine_suspend(0), OK);
+    assert_eq!(slot(1), RecordKind::Start.size_word(START_RECORD_SLOTS));
+    assert_eq!(gc_coroutine_suspend(fix(0)), 0);
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_begin_step(), OK);
-    assert_eq!(gc_coroutine_resume(co), CORO_SUSPENDED as i32);
+    assert_eq!(gc_coroutine_resume(co, fix(0)), 0);
     assert_eq!((sp(), len(), slot(7)), (8, 16, fix(7)));
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
+fn growing_never_collects_inside_a_step() {
+    start(1 << 20, 1);
+    assert_eq!(gc_collect_inside_steps(1), OK);
+    stress_collections(true);
+    // Compiled code holds this pair only in a Wasm local while the segment grows.
+    let held = gc_cons(fix(7), fix(8));
+    let collections = gc_minors() + gc_majors();
+    set_sp(MAIN_SLOTS);
+    assert_eq!(gc_stack_grow(1), OK);
+    assert_eq!(gc_minors() + gc_majors(), collections);
+    assert_eq!(gc_car(held), fix(7));
+    set_sp(0);
+    stress_collections(false);
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+#[test]
 fn a_collection_clears_the_slots_above_sp() {
-    assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
+    start(4 << 20, 1);
     let co = gc_make_coroutine(Value::FALSE.to_bits(), 16);
     assert_eq!(gc_set_root(0, co), OK);
-    assert_eq!(gc_coroutine_resume(co), CORO_NEW as i32);
-    set_slot(0, 0);
-    set_slot(1, gc_cons(fix(7), fix(8)));
-    set_sp(1);
-    assert_eq!(gc_coroutine_suspend(0), OK);
+    assert_eq!(gc_coroutine_resume(co, fix(0)), 0);
+    set_slot(4, 0);
+    set_slot(5, gc_cons(fix(7), fix(8)));
+    set_sp(5);
+    assert_eq!(gc_coroutine_suspend(fix(0)), 0);
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_begin_step(), OK);
-    assert_eq!(gc_coroutine_resume(co), CORO_SUSPENDED as i32);
-    assert_eq!(slot(1), Value::VOID.to_bits());
+    assert_eq!(gc_coroutine_resume(co, fix(0)), 0);
+    assert_eq!(slot(5), Value::VOID.to_bits());
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn a_young_value_on_an_old_segment_survives_a_minor_collection() {
-    assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
+    start(4 << 20, 1);
     let co = gc_make_coroutine(Value::FALSE.to_bits(), 16);
     assert_eq!(gc_set_root(0, co), OK);
     assert_eq!(gc_end_step(), OK);
     // The coroutine and its segment are old now.
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_begin_step(), OK);
-    assert_eq!(gc_coroutine_resume(gc_get_root(0)), CORO_NEW as i32);
-    set_slot(0, 0);
-    set_slot(1, gc_cons(fix(5), fix(6)));
-    set_sp(2);
-    assert_eq!(gc_coroutine_suspend(0), OK);
+    assert_eq!(gc_coroutine_resume(gc_get_root(0), fix(0)), 0);
+    set_slot(4, 0);
+    set_slot(5, gc_cons(fix(5), fix(6)));
+    set_sp(6);
+    assert_eq!(gc_coroutine_suspend(fix(0)), 0);
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect_minor(), OK);
     // Garbage that would reuse a freed pair's words.
@@ -205,9 +349,102 @@ fn a_young_value_on_an_old_segment_survives_a_minor_collection() {
     for _ in 0..1000 {
         gc_cons(fix(0), fix(0));
     }
-    assert_eq!(gc_coroutine_resume(gc_get_root(0)), CORO_SUSPENDED as i32);
-    assert_eq!(gc_car(slot(1)), fix(5));
-    assert_eq!(gc_cdr(slot(1)), fix(6));
+    assert_eq!(gc_coroutine_resume(gc_get_root(0), fix(0)), 0);
+    assert_eq!(gc_car(slot(5)), fix(5));
+    assert_eq!(gc_cdr(slot(5)), fix(6));
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+#[test]
+fn a_continuation_copies_the_records_above_its_delimiter_and_moves_their_parents() {
+    start(4 << 20, 2);
+    // An entry record at slot 0, then two call records: one at slot 4 holding a pair, one at slot 8.
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    let pair = gc_cons(fix(7), fix(8));
+    write_record(4, 0, 2, RecordKind::Call, &[pair]);
+    write_record(8, 32, 3, RecordKind::Call, &[fix(4)]);
+    set_frame(64);
+    set_sp(12);
+    let k = gc_capture(ContinuationKind::Full as u32);
+    assert_ne!(k, ERROR_SENTINEL);
+    assert_eq!(gc_set_root(0, k), OK);
+    assert_eq!(gc_continuation_winders(k), Value::NULL.to_bits());
+    // The run goes on under a second entry record, at slot 15.
+    write_record(12, 64, 1, RecordKind::Call, &[]);
+    write_entry(15, 96, Value::NULL.to_bits(), Value::NULL.to_bits());
+    write_record(19, 120, 1, RecordKind::Call, &[]);
+    set_frame(152);
+    set_sp(22);
+    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect(), OK);
+    assert_eq!(gc_begin_step(), OK);
+    for round in 0..3 {
+        assert_eq!(gc_throw(gc_get_root(0), fix(round)), 152 + 32);
+        assert_eq!((sp(), frame(), value()), (27, 184, fix(round)));
+        // The records sit above the second entry record, and their parents moved with them.
+        assert_eq!(slot(23), 152 | 3 << RECORD_RESUME_SHIFT);
+        assert_eq!(slot(19), 120 | 2 << RECORD_RESUME_SHIFT);
+        assert_eq!(gc_car(slot(22)), fix(7));
+        // The run goes on from its call record again.
+        write_record(19, 120, 1, RecordKind::Call, &[]);
+        set_frame(152);
+        set_sp(22);
+    }
+    gc_reset();
+}
+
+#[test]
+fn a_one_shot_continuation_is_refused_on_its_second_use() {
+    start(4 << 20, 1);
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    write_record(4, 0, 2, RecordKind::Call, &[fix(1)]);
+    set_frame(32);
+    set_sp(8);
+    let k = gc_capture(ContinuationKind::OneShot as u32);
+    assert_eq!(gc_set_root(0, k), OK);
+    // The escape record above the caller's makes the return of `call/1cc` use the continuation.
+    assert_eq!((frame(), sp(), resume_of(64)), (64, 12, support(Support::EscapeExit)));
+    assert_eq!(gc_throw(k, fix(2)), 32);
+    assert_eq!((sp(), frame(), value()), (8, 32, fix(2)));
+    assert_eq!(gc_throw(k, fix(3)), 0);
+    assert_eq!(gc_error_kind(value()), kind("continuation-used"));
+    assert_eq!((sp(), frame()), (ENTRY_RECORD_SLOTS as usize, 0));
+    // A capture needs a record above the delimiter.
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    assert_eq!(gc_capture(ContinuationKind::Full as u32), ERROR_SENTINEL);
+    assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
+    // A throw to what is no continuation raises.
+    assert_eq!(gc_throw(fix(3), fix(4)), 0);
+    assert_eq!(gc_error_kind(value()), kind("not-procedure"));
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+#[test]
+fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry_record() {
+    start(4 << 20, 1);
+    let no = Value::FALSE.to_bits();
+    // An older run's call record, then this run's entry record and one call record.
+    write_record(0, 0, 1, RecordKind::Call, &[]);
+    write_entry(3, 0, fix(11), fix(12));
+    write_record(7, 24, 2, RecordKind::Call, &[]);
+    set_frame(56);
+    set_sp(10);
+    set_registers(fix(13), fix(14));
+    let co = gc_make_coroutine(no, 16);
+    assert_eq!(gc_set_root(0, co), OK);
+    assert_eq!(gc_coroutine_resume(co, no), 0);
+    write_record(4, 0, 2, RecordKind::Call, &[]);
+    set_frame(32);
+    set_sp(7);
+    assert_eq!(gc_unwind_run(), OK);
+    assert_eq!(gc_coroutine_state(co), CORO_DEAD as i32);
+    assert_eq!((gc_coroutine_current(), sp(), frame()), (no, 3, 0));
+    // The code that entered gets its marks and winders back.
+    assert_eq!((marks(), winders()), (fix(11), fix(12)));
+    // Nothing is left to unwind: the record below is a call whose parent is not below it.
+    assert_eq!(gc_unwind_run(), -ERR_OUT_OF_BOUNDS);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }

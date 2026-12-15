@@ -8,7 +8,7 @@ use ragwort_bytecode_vm::kind::{Kind, kind_of};
 use ragwort_bytecode_vm::{Equality, Fault};
 
 use super::handle::{
-    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder, StringCursor,
+    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, RagwortString, StringBuffer, StringBuilder, StringCursor,
     Struct, StructType, Symbol, Syntax, Table, Vector, WeakRef,
 };
 
@@ -113,7 +113,6 @@ pub enum Value {
     StringCursor(StringCursor),
     StringBuilder(StringBuilder),
     StringBuffer(StringBuffer),
-    PromptTag(PromptTag),
     /// An error object.
     Error(ErrorObject),
     Syntax(Syntax),
@@ -170,7 +169,6 @@ impl Value {
             },
             Kind::StringBuilder => Self::StringBuilder(StringBuilder::known(mc, value)?),
             Kind::StringBuffer => Self::StringBuffer(StringBuffer::known(mc, value)?),
-            Kind::PromptTag => Self::PromptTag(PromptTag::known(mc, value)?),
             Kind::Error => Self::Error(ErrorObject::known(mc, value)?),
             Kind::Syntax => Self::Syntax(Syntax::known(mc, value)?),
             Kind::StructType => Self::StructType(StructType::known(mc, value)?),
@@ -235,7 +233,6 @@ impl Value {
             Self::StringCursor(cursor) => cursor.value(),
             Self::StringBuilder(builder) => builder.value(mc)?,
             Self::StringBuffer(buffer) => buffer.value(mc)?,
-            Self::PromptTag(tag) => tag.value(mc)?,
             Self::Error(error) => error.value(mc)?,
             Self::Syntax(syntax) => syntax.value(mc)?,
             Self::StructType(kind) => kind.value(mc)?,
@@ -297,7 +294,6 @@ impl Value {
             Self::StringCursor(_) => "string cursor",
             Self::StringBuilder(_) => "string builder",
             Self::StringBuffer(_) => "string buffer",
-            Self::PromptTag(_) => "prompt tag",
             Self::Error(_) => "error object",
             Self::Syntax(_) => "syntax object",
             Self::StructType(_) => "struct type",
@@ -362,7 +358,6 @@ from! {
     StringCursor(StringCursor),
     StringBuilder(StringBuilder),
     StringBuffer(StringBuffer),
-    PromptTag(PromptTag),
     Error(ErrorObject),
     Syntax(Syntax),
     StructType(StructType),

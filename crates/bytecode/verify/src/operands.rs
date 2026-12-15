@@ -196,5 +196,5 @@ impl<'gc> Tables<'gc, '_> {
 
 /// Returns whether `request` never returns to the instruction after it.
 pub(crate) fn stops(request: Request) -> bool {
-    matches!(request, Request::Raise | Request::Abort)
+    matches!(request, Request::Raise)
 }

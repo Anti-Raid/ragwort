@@ -1,0 +1,480 @@
+//! The calling convention of compiled code. See `ABI.md`, section 4.15.
+//!
+//! Compiled code keeps the continuation in records on the running segment, not on the Wasm stack. Every call that may
+//! switch, capture or pause is a continuation call: the caller writes a record of its live values at `sp` and makes a tail
+//! call, and the callee returns by a tail call into the resume function that the record names. So the Wasm stack never
+//! grows with the depth of the program, and a switch, a capture or a pause is a plain return to the host or a tail call.
+//!
+//! [`Convention`] emits the parts of that protocol, and [`support`] emits the module of support functions that every
+//! runtime instantiates once.
+
+use ragwort_common_core::Fault;
+use ragwort_common_types::gc::Value;
+use ragwort_wasm_inline::{FastPaths, Import};
+use ragwort_wasm_layout::{
+    APPLY_MAX, ERROR_SENTINEL, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
+    RECORD_RESUME_SHIFT, RECORD_SIZE, RecordKind, STATUS_PAUSED, WINDOW_BASE, WINDOW_END, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT,
+    WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES,
+};
+use wasm_encoder::{
+    BlockType, ConstExpr, EntityType, GlobalSection, GlobalType, ImportSection, InstructionSink, MemArg, MemArgTarget, MemoryType,
+    RefType, TableType, TypeSection, ValType,
+};
+
+pub mod support;
+
+#[cfg(test)]
+#[path = "tests/convention.rs"]
+mod tests;
+
+/// The result of a call that failed. See `ABI.md`, section 2.
+const SENTINEL: i64 = ERROR_SENTINEL as i64;
+
+/// Bytes of one slot.
+const SLOT: u32 = 8;
+
+/// The number of call types: one for each count of arguments from `0` to `APPLY_MAX`.
+pub const CALLS: usize = APPLY_MAX as usize + 1;
+
+/// The module that compiled code imports the runtime's exports and memory from.
+pub const RUNTIME_MODULE: &str = "gc";
+
+/// The module that compiled code imports the shared funcref table and its own table base from.
+pub const TABLE_MODULE: &str = "env";
+
+/// A runtime export that the convention calls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Control {
+    SetSupport,
+    AddGuard,
+    Capture,
+    Throw,
+    Raise,
+    RaiseFault,
+    Jump,
+    EscapeDone,
+    SetMark,
+    MarkValue,
+    ValuesList,
+    CallTarget,
+    ApplyTarget,
+    CoroutineResume,
+    CoroutineSuspend,
+    CoroutineFinish,
+    WorkAddr,
+}
+
+impl Control {
+    pub const COUNT: usize = 17;
+
+    pub const ALL: [Control; Control::COUNT] = [
+        Control::SetSupport,
+        Control::AddGuard,
+        Control::Capture,
+        Control::Throw,
+        Control::Raise,
+        Control::RaiseFault,
+        Control::Jump,
+        Control::EscapeDone,
+        Control::SetMark,
+        Control::MarkValue,
+        Control::ValuesList,
+        Control::CallTarget,
+        Control::ApplyTarget,
+        Control::CoroutineResume,
+        Control::CoroutineSuspend,
+        Control::CoroutineFinish,
+        Control::WorkAddr,
+    ];
+
+    /// Returns the name of the runtime export.
+    pub fn name(self) -> &'static str {
+        match self {
+            Control::SetSupport => "gc_set_support",
+            Control::AddGuard => "gc_add_guard",
+            Control::Capture => "gc_capture",
+            Control::Throw => "gc_throw",
+            Control::Raise => "gc_raise",
+            Control::RaiseFault => "gc_raise_fault",
+            Control::Jump => "gc_jump",
+            Control::EscapeDone => "gc_escape_done",
+            Control::SetMark => "gc_set_mark",
+            Control::MarkValue => "gc_mark_value",
+            Control::ValuesList => "gc_values_list",
+            Control::CallTarget => "gc_call_target",
+            Control::ApplyTarget => "gc_apply_target",
+            Control::CoroutineResume => "gc_coroutine_resume",
+            Control::CoroutineSuspend => "gc_coroutine_suspend",
+            Control::CoroutineFinish => "gc_coroutine_finish",
+            Control::WorkAddr => "gc_work_addr",
+        }
+    }
+
+    fn params(self) -> &'static [ValType] {
+        match self {
+            Control::SetSupport | Control::Capture | Control::RaiseFault => &[ValType::I32],
+            Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
+            Control::Throw | Control::SetMark | Control::MarkValue | Control::ApplyTarget | Control::CoroutineResume => {
+                &[ValType::I64, ValType::I64]
+            }
+            Control::Raise | Control::Jump | Control::EscapeDone | Control::ValuesList | Control::CoroutineSuspend | Control::CoroutineFinish => {
+                &[ValType::I64]
+            }
+            Control::CallTarget => &[ValType::I64, ValType::I32],
+            Control::WorkAddr => &[],
+        }
+    }
+
+    fn results(self) -> &'static [ValType] {
+        match self {
+            Control::Capture | Control::MarkValue | Control::ValuesList => &[ValType::I64],
+            _ => &[ValType::I32],
+        }
+    }
+
+    /// Declares every control import as a function of `module`, each with a type of its own starting at `first_type`.
+    /// Returns their function indices, in [`Control::ALL`] order, given that `first_function` is the next function index.
+    pub fn declare(types: &mut TypeSection, imports: &mut ImportSection, module: &str, first_type: u32, first_function: u32) -> [u32; Control::COUNT] {
+        let mut indices = [0; Control::COUNT];
+        for (position, control) in (0..).zip(Control::ALL) {
+            types.ty().function(control.params().iter().copied(), control.results().iter().copied());
+            imports.import(module, control.name(), EntityType::Function(first_type + position));
+            indices[position as usize] = first_function + position;
+        }
+        indices
+    }
+}
+
+/// The function types of the convention.
+#[derive(Clone, Copy, Debug)]
+pub struct Types {
+    /// A resume function: `(record: i32, value: i64) -> i64`.
+    pub resume: u32,
+    /// Entry `n` is the type of a procedure of `n` arguments: `(this: i64, arguments: i64 × n) -> i64`.
+    pub calls: [u32; CALLS],
+}
+
+impl Types {
+    /// The number of types that [`Types::declare`] declares.
+    pub const COUNT: u32 = 1 + CALLS as u32;
+
+    /// Declares the types, the first at index `first`.
+    pub fn declare(types: &mut TypeSection, first: u32) -> Types {
+        types.ty().function([ValType::I32, ValType::I64], [ValType::I64]);
+        let mut calls = [0; CALLS];
+        for (count, index) in calls.iter_mut().enumerate() {
+            types.ty().function(vec![ValType::I64; count + 1], [ValType::I64]);
+            *index = first + 1 + count as u32;
+        }
+        Types { resume: first, calls }
+    }
+}
+
+/// The locals that the emitters of [`Convention`] overwrite. A function declares [`Scratch::LOCALS`] after its own and
+/// passes the index of the first to [`Convention::with_scratch`].
+#[derive(Clone, Copy, Debug)]
+pub struct Scratch {
+    /// An `i32`: an address.
+    pub address: u32,
+    /// An `i32`: a record's offset, or a funcref-table index.
+    pub record: u32,
+    /// An `i32` for the fast paths.
+    pub paths: u32,
+    /// An `i64`: a record's link word.
+    pub link: u32,
+    /// An `i64`: the value that a return delivers.
+    pub value: u32,
+}
+
+impl Scratch {
+    /// The scratch locals, three `i32`s then two `i64`s.
+    pub const LOCALS: [(u32, ValType); 2] = [(3, ValType::I32), (2, ValType::I64)];
+
+    /// Returns the scratch locals that start at local `first`.
+    pub fn at(first: u32) -> Scratch {
+        Scratch { address: first, record: first + 1, paths: first + 2, link: first + 3, value: first + 4 }
+    }
+}
+
+/// A record to write: the function that a return into it calls, what it is, and whether it saves the marks.
+#[derive(Clone, Copy, Debug)]
+pub struct Record {
+    /// The resume function, as an index into the funcref table from the module's table base.
+    pub resume: u32,
+    pub kind: RecordKind,
+    /// True if a return into it restores the marks that are current when it is written.
+    pub marked: bool,
+}
+
+impl Record {
+    /// A call record that returns into function `resume` of the module.
+    pub fn call(resume: u32) -> Record {
+        Record { resume, kind: RecordKind::Call, marked: false }
+    }
+}
+
+/// Emits the convention for one module. Values are `i64` locals.
+#[derive(Clone, Copy)]
+pub struct Convention {
+    /// The fast paths of the module. Their `window` and `last_error` globals are the convention's too.
+    pub paths: FastPaths,
+    /// Function index of each control import, in [`Control::ALL`] order.
+    pub control: [u32; Control::COUNT],
+    pub types: Types,
+    /// Index of the shared funcref table.
+    pub table: u32,
+    /// Global that holds the module's table base: the funcref-table index of its first function.
+    pub table_base: u32,
+    /// Global that holds `gc_work_addr()`, the address of the work left.
+    pub work: u32,
+    pub scratch: Scratch,
+}
+
+/// The globals of a module after [`Convention::declare`]: the imported table base, then the addresses that
+/// [`Convention::load`] stores.
+const GLOBALS: u32 = 8;
+
+impl Convention {
+    /// Imported functions after [`Convention::declare`]: the module's own functions start here.
+    pub const IMPORTED_FUNCTIONS: u32 = (Import::COUNT + Control::COUNT) as u32;
+    /// Types after [`Convention::declare`]: the module's own types start here.
+    pub const DECLARED_TYPES: u32 = Convention::IMPORTED_FUNCTIONS + Types::COUNT;
+    /// Globals after [`Convention::declare`]: the module's own globals start here.
+    pub const DECLARED_GLOBALS: u32 = GLOBALS;
+
+    /// Declares what a module of compiled code imports and the globals that [`Convention::load`] fills, into empty
+    /// sections: the runtime's memory and exports from [`RUNTIME_MODULE`], and the shared table and the module's table
+    /// base from [`TABLE_MODULE`]. The scratch locals start at local `0` until [`Convention::with_scratch`].
+    pub fn declare(types: &mut TypeSection, imports: &mut ImportSection, globals: &mut GlobalSection) -> Convention {
+        imports.import(RUNTIME_MODULE, "memory", MemoryType { minimum: 0, maximum: None, memory64: false, shared: false, page_size_log2: None });
+        imports.import(
+            TABLE_MODULE,
+            "table",
+            TableType { element_type: RefType::FUNCREF, table64: false, minimum: 0, maximum: None, shared: false },
+        );
+        imports.import(TABLE_MODULE, "table_base", GlobalType { val_type: ValType::I32, mutable: false, shared: false });
+        let functions = Import::declare(types, imports, RUNTIME_MODULE, 0, 0);
+        let control = Control::declare(types, imports, RUNTIME_MODULE, Import::COUNT as u32, Import::COUNT as u32);
+        let convention_types = Types::declare(types, Convention::IMPORTED_FUNCTIONS);
+        for _ in 1..GLOBALS {
+            globals.global(GlobalType { val_type: ValType::I32, mutable: true, shared: false }, &ConstExpr::i32_const(0));
+        }
+        let scratch = Scratch::at(0);
+        let paths = FastPaths {
+            memory: 0,
+            heap_base: 1,
+            records_base: 2,
+            marking: 3,
+            window: 4,
+            last_error: 5,
+            hint_epoch: 6,
+            scratch: scratch.paths,
+            imports: functions,
+        };
+        Convention { paths, control, types: convention_types, table: 0, table_base: 0, work: 7, scratch }
+    }
+
+    /// Returns the convention for a function whose scratch locals start at local `first`.
+    pub fn with_scratch(self, first: u32) -> Convention {
+        let scratch = Scratch::at(first);
+        Convention { scratch, paths: FastPaths { scratch: scratch.paths, ..self.paths }, ..self }
+    }
+
+    fn function(&self, control: Control) -> u32 {
+        self.control[control as usize]
+    }
+
+    fn memarg(&self, offset: u32, align: u32) -> MemArg {
+        MemArg { offset: u64::from(offset), align, target: MemArgTarget::Memory(self.paths.memory), ordering: None }
+    }
+
+    /// Stores the runtime's addresses in the module's globals. A module runs it after `gc_init` and `gc_reset`, before
+    /// its first call.
+    pub fn load(&self, code: &mut InstructionSink<'_>) {
+        self.paths.load_bases(code);
+        code.call(self.function(Control::WorkAddr)).global_set(self.work);
+    }
+
+    /// Pushes the `u32` field of the window at `offset`.
+    fn window_u32(&self, code: &mut InstructionSink<'_>, offset: u32) {
+        code.global_get(self.paths.window).i32_load(self.memarg(offset, 2));
+    }
+
+    /// Pushes the funcref-table index of the module's function `offset`.
+    pub fn table_index(&self, code: &mut InstructionSink<'_>, offset: u32) {
+        code.global_get(self.table_base).i32_const(offset as i32).i32_add();
+    }
+
+    /// Writes `record` at `sp` with `values` after its header, makes it the top record, and raises `sp` past it. Grows
+    /// the segment first when the record would pass `end`; if that fails, returns `ERROR_SENTINEL` from the function.
+    pub fn push_record(&self, code: &mut InstructionSink<'_>, record: Record, values: &[u32]) {
+        let slots = RECORD_HEADER_SLOTS + values.len() as u32;
+        let address = self.scratch.address;
+        self.window_u32(code, WINDOW_SP);
+        code.i32_const((slots * SLOT) as i32).i32_add();
+        self.window_u32(code, WINDOW_END);
+        code.i32_gt_u().if_(BlockType::Empty);
+        code.i32_const(slots as i32).call(self.paths.imports[Import::StackGrow as usize]).i32_const(0).i32_lt_s();
+        code.if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
+        code.end();
+        self.window_u32(code, WINDOW_SP);
+        code.local_set(address);
+        // The link word: the parent and the marked flag low, the resume function high. It is even, so a collection reads
+        // it as a fixnum.
+        code.local_get(address);
+        self.window_u32(code, WINDOW_FRAME);
+        self.window_u32(code, WINDOW_BASE);
+        code.i32_add();
+        code.i64_extend_i32_u();
+        if record.marked {
+            code.i64_const(RECORD_MARKED as i64).i64_or();
+        }
+        self.table_index(code, record.resume);
+        code.i64_extend_i32_u().i64_const(i64::from(RECORD_RESUME_SHIFT)).i64_shl().i64_or();
+        code.i64_store(self.memarg(RECORD_LINK, 3));
+        code.local_get(address).i64_const(record.kind.size_word(slots) as i64).i64_store(self.memarg(RECORD_SIZE, 3));
+        if record.marked {
+            code.local_get(address).global_get(self.paths.window).i64_load(self.memarg(WINDOW_MARKS, 3));
+            code.i64_store(self.memarg(RECORD_MARKS, 3));
+        }
+        for (position, value) in (RECORD_HEADER_SLOTS..).zip(values) {
+            code.local_get(address).local_get(*value).i64_store(self.memarg(position * SLOT, 3));
+        }
+        code.global_get(self.paths.window).local_get(address);
+        self.window_u32(code, WINDOW_BASE);
+        code.i32_sub().i32_store(self.memarg(WINDOW_FRAME, 2));
+        code.global_get(self.paths.window).local_get(address).i32_const((slots * SLOT) as i32).i32_add();
+        code.i32_store(self.memarg(WINDOW_SP, 2));
+    }
+
+    /// Returns `value` into the top record: makes its parent the top record, restores the marks it saved, and calls its
+    /// resume function with the record's offset and `value` as a tail call. The resume function lowers `sp` to the record.
+    pub fn return_value(&self, code: &mut InstructionSink<'_>, value: u32) {
+        let Scratch { record, link, .. } = self.scratch;
+        self.window_u32(code, WINDOW_FRAME);
+        code.local_set(record);
+        self.window_u32(code, WINDOW_BASE);
+        code.local_get(record).i32_add().i64_load(self.memarg(RECORD_LINK, 3)).local_set(link);
+        code.global_get(self.paths.window).local_get(link).i32_wrap_i64().i32_const(RECORD_PARENT_MASK as i32).i32_and();
+        code.i32_store(self.memarg(WINDOW_FRAME, 2));
+        code.local_get(link).i64_const(RECORD_MARKED as i64).i64_and().i64_const(0).i64_ne().if_(BlockType::Empty);
+        code.global_get(self.paths.window);
+        self.window_u32(code, WINDOW_BASE);
+        code.local_get(record).i32_add().i64_load(self.memarg(RECORD_MARKS, 3));
+        code.i64_store(self.memarg(WINDOW_MARKS, 3));
+        code.end();
+        code.local_get(record).local_get(value);
+        code.local_get(link).i64_const(i64::from(RECORD_RESUME_SHIFT)).i64_shr_u().i32_wrap_i64();
+        code.return_call_indirect(self.table, self.types.resume);
+    }
+
+    /// Returns the window's `value` into the top record. See [`Convention::return_value`].
+    pub fn return_window_value(&self, code: &mut InstructionSink<'_>) {
+        code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_VALUE, 3)).local_set(self.scratch.value);
+        self.return_value(code, self.scratch.value);
+    }
+
+    /// Finishes a control call whose `i32` result is on the stack: a negative status returns `ERROR_SENTINEL` from the
+    /// function, and an offset returns the window's `value` into the record that the call made the top record.
+    pub fn control_result(&self, code: &mut InstructionSink<'_>) {
+        code.i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
+        self.return_window_value(code);
+    }
+
+    /// Calls control export `control` with the operands on the stack, then finishes it with
+    /// [`Convention::control_result`].
+    pub fn control_call(&self, code: &mut InstructionSink<'_>, control: Control) {
+        code.call(self.function(control));
+        self.control_result(code);
+    }
+
+    /// Calls control export `control` with the operands on the stack, for its result.
+    pub fn call_runtime(&self, code: &mut InstructionSink<'_>, control: Control) {
+        code.call(self.function(control));
+    }
+
+    /// Pushes value slot `slot` of the record at offset `record`, an `i32` local.
+    pub fn record_value(&self, code: &mut InstructionSink<'_>, record: u32, slot: u32) {
+        self.window_u32(code, WINDOW_BASE);
+        code.local_get(record).i32_add().i64_load(self.memarg(slot * SLOT, 3));
+    }
+
+    /// Lowers `sp` to the record at offset `record`, an `i32` local. A resume function does it once it has read the
+    /// record, and before it writes a record or makes a control call. Until then the collector keeps the record's values.
+    pub fn lower_sp(&self, code: &mut InstructionSink<'_>, record: u32) {
+        code.global_get(self.paths.window);
+        self.window_u32(code, WINDOW_BASE);
+        code.local_get(record).i32_add().i32_store(self.memarg(WINDOW_SP, 2));
+    }
+
+    /// Calls procedure `procedure` with `arguments` as a tail call: a closure through the funcref table, a continuation
+    /// by a throw. Anything else, or a closure of another arity, raises.
+    pub fn call_procedure(&self, code: &mut InstructionSink<'_>, procedure: u32, arguments: &[u32]) {
+        let target = self.scratch.record;
+        let count = arguments.len();
+        code.local_get(procedure).i32_const(count as i32).call(self.function(Control::CallTarget)).local_tee(target);
+        code.i32_const(0).i32_ge_s().if_(BlockType::Empty);
+        code.local_get(procedure);
+        for argument in arguments {
+            code.local_get(*argument);
+        }
+        code.local_get(target).return_call_indirect(self.table, self.types.calls[count]);
+        code.end();
+        code.local_get(target).i32_const(-1).i32_eq().if_(BlockType::Empty);
+        code.local_get(procedure);
+        match arguments.first() {
+            Some(argument) => code.local_get(*argument),
+            None => code.i64_const(Value::VOID.to_bits() as i64),
+        };
+        self.control_call(code, Control::Throw);
+        code.end();
+        code.i32_const(-1);
+        self.control_call(code, Control::RaiseFault);
+    }
+
+    /// Raises an error object for fault `fault`, one that needs no detail.
+    pub fn raise_fault(&self, code: &mut InstructionSink<'_>, fault: Fault) {
+        code.i32_const(-(fault.kind() as i32 + 2));
+        self.control_call(code, Control::RaiseFault);
+    }
+
+    /// Raises the fault of a runtime call that returned `ERROR_SENTINEL` in `value`, if it did. A fault that no guard may
+    /// catch returns `ERROR_SENTINEL` from the function instead.
+    pub fn raise_on_error(&self, code: &mut InstructionSink<'_>, value: u32) {
+        code.local_get(value).i64_const(SENTINEL).i64_eq().if_(BlockType::Empty);
+        self.paths.last_error(code);
+        self.control_call(code, Control::RaiseFault);
+        code.end();
+    }
+
+    /// Raises `value-count` if `value` stands for several values, where one is read.
+    pub fn one_value(&self, code: &mut InstructionSink<'_>, value: u32) {
+        code.local_get(value).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+        self.raise_fault(code, Fault::ValueCount);
+        code.end();
+    }
+
+    /// Returns the values in list `list`: `VALUES`, with the list in the window's `values`.
+    pub fn return_values(&self, code: &mut InstructionSink<'_>, list: u32) {
+        code.global_get(self.paths.window).local_get(list).i64_store(self.memarg(WINDOW_VALUES, 3));
+        code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.scratch.value);
+        self.return_value(code, self.scratch.value);
+    }
+
+    /// Charges `amount` units of work. When that would leave less than the window's `pause_at`, writes a record that
+    /// returns into function `resume` with `live`, and pauses: returns `ERROR_SENTINEL` with `STATUS_PAUSED` in the
+    /// last-error word. The host reaches a step boundary, lowers `pause_at`, and calls the support module's
+    /// `continue_run`, which returns `#<void>` into the record.
+    pub fn charge(&self, code: &mut InstructionSink<'_>, amount: u64, resume: u32, live: &[u32]) {
+        let link = self.scratch.link;
+        code.global_get(self.work).i64_load(self.memarg(0, 3)).local_tee(link);
+        code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_PAUSE_AT, 3)).i64_const(amount as i64).i64_add();
+        code.i64_lt_u();
+        code.if_(BlockType::Empty);
+        self.push_record(code, Record::call(resume), live);
+        code.global_get(self.paths.last_error).i32_const(STATUS_PAUSED).i32_store(self.memarg(0, 2));
+        code.i64_const(SENTINEL).return_();
+        code.end();
+        code.global_get(self.work).local_get(link).i64_const(amount as i64).i64_sub().i64_store(self.memarg(0, 3));
+    }
+}

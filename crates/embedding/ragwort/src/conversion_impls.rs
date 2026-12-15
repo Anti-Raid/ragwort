@@ -14,7 +14,7 @@
 //! No conversion here counts as work of the run it happens in. [`Charged`](crate::Charged) is what limits one.
 
 use crate::static_types::{
-    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, PromptTag, RagwortString, StringBuffer, StringBuilder,
+    BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, RagwortString, StringBuffer, StringBuilder,
     StringCursor, Struct, StructType, Symbol, Syntax, Table, Value, Vector, WeakRef,
 };
 use ragwort_common_types::gc::Handle;
@@ -467,7 +467,6 @@ handles! {
     BoxRef => Box, Box;
     StringBuilder => StringBuilder, StringBuilder;
     StringBuffer => StringBuffer, StringBuffer;
-    PromptTag => PromptTag, PromptTag;
     ErrorObject => Error, Error;
     Syntax => Syntax, Syntax;
     StructType => StructType, StructType;

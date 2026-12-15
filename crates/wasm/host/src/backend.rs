@@ -260,8 +260,8 @@ impl Runner for NoRunner {
 
 /// Values, handles and coroutines go through the runtime's exports. Running a coroutine needs compiled code: until the wasm
 /// compiler exists, [`Backend::resume`], [`Backend::raise_in`], [`Backend::run`], [`Backend::close`] and [`Backend::kill`] fail
-/// with [`Fault::NotPending`]. The runtime's side of a switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames unwind
-/// when a coroutine switches, and only the top frame is entered again.
+/// with [`Fault::NotPending`]. The runtime's side of a switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames stay
+/// on the coroutine's segment as continuation records, and a switch returns into the other coroutine's top record.
 impl<E: Engine> Backend for Wasm<E> {
     type Value<'gc> = WasmValue<'gc>;
     type Handle = WasmHandle;

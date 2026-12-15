@@ -18,15 +18,6 @@ named! {
         /// `(mark-value key default)`: retrieves the value of the closest continuation mark associated
         /// with `key` in the running task's continuation, or returns `default` if no such mark exists.
         MarkValue = ("mark-value", takes(2, DISCARD | DYNAMIC)),
-        /// `(frame-mark key default)`: retrieves the value of the closest continuation mark for `key`
-        /// within the current delimited prompt frame, or returns `default` if none is found prior to the
-        /// prompt.
-        FrameMark = ("frame-mark", takes(2, DISCARD | DYNAMIC)),
-        /// `(frame-marks key default tag)`: returns a list containing the nearest continuation mark for
-        /// `key` in each delimited prompt segment (innermost segment first), substituting `default` for
-        /// segments lacking a mark, delimited by prompt `tag` (or traversing the entire continuation if
-        /// `tag` is `#f`).
-        FrameMarks = ("frame-marks", takes(3, DYNAMIC)),
         /// `(co/running)`: returns the currently executing coroutine object, or in a standalone task,
         /// returns the task itself.
         Running = ("co/running", takes(0, DISCARD | TRUTHY | DYNAMIC)),

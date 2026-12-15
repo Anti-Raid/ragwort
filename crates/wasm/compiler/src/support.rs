@@ -1,0 +1,287 @@
+//! The support module: the resume functions that the runtime writes into records, the entry exports that a host calls to
+//! run compiled code, and `continue_run`. A host instantiates it once for each runtime, before any compiled module, and
+//! calls its `init`. See `ABI.md`, section 4.15.
+//!
+//! Its functions sit in the shared funcref table from its table base, in [`Support`] order. `init` tells the runtime that
+//! base with `gc_set_support`.
+
+use std::borrow::Cow;
+
+use ragwort_common_types::gc::Value;
+use ragwort_wasm_layout::{
+    APPLY_ARGUMENTS, APPLY_PROCEDURE, ENTRY_WINDERS, ERROR_SENTINEL, ESCAPE_CONTINUATION, RECORD_LINK, RECORD_RESUME_SHIFT, RecordKind,
+    START_BODY, STATUS_RAISED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE, WINDOW_WINDERS,
+};
+use wasm_encoder::{
+    BlockType, CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
+    ImportSection, InstructionSink, MemArg, MemArgTarget, Module, TypeSection, ValType,
+};
+
+use crate::{CALLS, Control, Convention, Record, Scratch};
+
+/// The result of a call that failed.
+const SENTINEL: i64 = ERROR_SENTINEL as i64;
+
+/// The funcref-table slots that the support module fills from its table base.
+pub const SUPPORT_FUNCTIONS: u32 = Support::ALL.len() as u32;
+
+/// The name of the export that enters compiled code with `count` arguments.
+pub fn enter_name(count: usize) -> String {
+    format!("enter_{count}")
+}
+
+/// Locals of a support function after its two parameters and the scratch locals.
+const LOCALS: [(u32, ValType); 2] = [(2, ValType::I64), (2, ValType::I32)];
+
+/// A support function's own locals.
+#[derive(Clone, Copy)]
+struct Own {
+    /// The record's offset, the first parameter.
+    record: u32,
+    /// The returned value, the second parameter.
+    value: u32,
+    first: u32,
+    second: u32,
+    target: u32,
+    count: u32,
+}
+
+impl Own {
+    /// The scratch locals start after the parameters.
+    const SCRATCH: u32 = 2;
+
+    fn new() -> Own {
+        let after = Own::SCRATCH + 5;
+        Own { record: 0, value: 1, first: after, second: after + 1, target: after + 2, count: after + 3 }
+    }
+}
+
+/// Emits the support module.
+pub struct SupportModule {
+    convention: Convention,
+}
+
+impl SupportModule {
+    /// Returns the bytes of the support module.
+    pub fn bytes() -> Vec<u8> {
+        let mut types = TypeSection::new();
+        let mut imports = ImportSection::new();
+        let mut globals = GlobalSection::new();
+        let convention = Convention::declare(&mut types, &mut imports, &mut globals);
+        let support = SupportModule { convention: convention.with_scratch(Own::SCRATCH) };
+        let first_type = Convention::DECLARED_TYPES;
+        let first_function = Convention::IMPORTED_FUNCTIONS;
+        // init, continue_run, then one entry for each count of arguments.
+        types.ty().function([], [ValType::I32]);
+        types.ty().function([], [ValType::I64]);
+        for count in 0..CALLS {
+            let mut params = vec![ValType::I32];
+            params.extend(vec![ValType::I64; count + 1]);
+            types.ty().function(params, [ValType::I64]);
+        }
+
+        let mut declared = FunctionSection::new();
+        let mut code = CodeSection::new();
+        let mut exports = ExportSection::new();
+        let mut table = Vec::new();
+        for (position, which) in (0..).zip(Support::ALL) {
+            declared.function(convention.types.resume);
+            let mut locals = Scratch::LOCALS.to_vec();
+            locals.extend(LOCALS);
+            let mut function = Function::new(locals);
+            support.emit(which, &mut function.instructions());
+            function.instructions().end();
+            code.function(&function);
+            table.push(first_function + position);
+        }
+        let after = first_function + SUPPORT_FUNCTIONS;
+
+        declared.function(first_type);
+        let mut init = Function::new(Scratch::LOCALS);
+        support.init(&mut init.instructions());
+        init.instructions().end();
+        code.function(&init);
+        exports.export("init", ExportKind::Func, after);
+
+        declared.function(first_type + 1);
+        let mut continue_run = Function::new(Scratch::LOCALS);
+        convention.with_scratch(0).return_window_value(&mut continue_run.instructions());
+        continue_run.instructions().end();
+        code.function(&continue_run);
+        exports.export("continue_run", ExportKind::Func, after + 1);
+
+        for count in 0..CALLS {
+            declared.function(first_type + 2 + count as u32);
+            let mut enter = Function::new(Scratch::LOCALS);
+            support.enter(&mut enter.instructions(), count);
+            enter.instructions().end();
+            code.function(&enter);
+            exports.export(&enter_name(count), ExportKind::Func, after + 2 + count as u32);
+        }
+
+        let mut elements = ElementSection::new();
+        elements.active(Some(convention.table), &ConstExpr::global_get(convention.table_base), Elements::Functions(Cow::Owned(table)));
+        let mut module = Module::new();
+        module.section(&types).section(&imports).section(&declared).section(&globals).section(&exports).section(&elements).section(&code);
+        module.finish()
+    }
+
+    fn memarg(&self, offset: u32) -> MemArg {
+        MemArg { offset: u64::from(offset), align: 3, target: MemArgTarget::Memory(self.convention.paths.memory), ordering: None }
+    }
+
+    /// Pushes the window's address.
+    fn window(&self, code: &mut InstructionSink<'_>) {
+        code.global_get(self.convention.paths.window);
+    }
+
+    /// Restores the winders saved in the entry record at offset `record`.
+    fn restore_winders(&self, code: &mut InstructionSink<'_>, record: u32) {
+        self.window(code);
+        self.convention.record_value(code, record, ENTRY_WINDERS);
+        code.i64_store(self.memarg(WINDOW_WINDERS));
+    }
+
+    fn emit(&self, which: Support, code: &mut InstructionSink<'_>) {
+        let convention = &self.convention;
+        let own = Own::new();
+        match which {
+            Support::ReturnToHost => {
+                self.restore_winders(code, own.record);
+                convention.lower_sp(code, own.record);
+                code.local_get(own.value);
+            }
+            Support::RaiseToHost => {
+                self.restore_winders(code, own.record);
+                convention.lower_sp(code, own.record);
+                self.window(code);
+                code.local_get(own.value).i64_store(self.memarg(WINDOW_VALUE));
+                code.global_get(convention.paths.last_error).i32_const(STATUS_RAISED);
+                code.i32_store(MemArg { align: 2, ..self.memarg(0) });
+                code.i64_const(SENTINEL);
+            }
+            Support::Start => {
+                // The record stays as the coroutine's bottom record. The body's return finishes the coroutine.
+                let address = convention.scratch.address;
+                convention.record_value(code, own.record, START_BODY);
+                code.local_set(own.first);
+                self.window(code);
+                code.i32_load(MemArg { align: 2, ..self.memarg(ragwort_wasm_layout::WINDOW_BASE) });
+                code.local_get(own.record).i32_add().local_tee(address);
+                code.local_get(address).i64_load(self.memarg(RECORD_LINK)).i64_const(i64::from(u32::MAX)).i64_and();
+                convention.table_index(code, Support::Finish as u32);
+                code.i64_extend_i32_u().i64_const(i64::from(RECORD_RESUME_SHIFT)).i64_shl().i64_or();
+                code.i64_store(self.memarg(RECORD_LINK));
+                self.window(code);
+                code.local_get(own.record).i32_store(MemArg { align: 2, ..self.memarg(WINDOW_FRAME) });
+                convention.call_procedure(code, own.first, &[own.value]);
+            }
+            Support::Finish => {
+                code.local_get(own.value);
+                convention.control_call(code, Control::CoroutineFinish);
+            }
+            Support::EscapeExit => {
+                convention.record_value(code, own.record, ESCAPE_CONTINUATION);
+                code.local_set(own.first);
+                convention.lower_sp(code, own.record);
+                code.local_get(own.first);
+                convention.call_runtime(code, Control::EscapeDone);
+                code.i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
+                convention.return_value(code, own.value);
+            }
+            Support::Wind => {
+                convention.record_value(code, own.record, WIND_JUMP);
+                code.local_set(own.first);
+                convention.record_value(code, own.record, WIND_WINDERS);
+                code.local_set(own.second);
+                convention.lower_sp(code, own.record);
+                self.window(code);
+                code.local_get(own.second).i64_store(self.memarg(WINDOW_WINDERS));
+                code.local_get(own.first);
+                convention.control_call(code, Control::Jump);
+            }
+            Support::Apply => self.apply(code, own),
+        }
+    }
+
+    /// Calls the procedure of an apply record with its list of arguments.
+    fn apply(&self, code: &mut InstructionSink<'_>, own: Own) {
+        let convention = &self.convention;
+        let paths = &convention.paths;
+        convention.record_value(code, own.record, APPLY_PROCEDURE);
+        code.local_set(own.first);
+        convention.record_value(code, own.record, APPLY_ARGUMENTS);
+        code.local_set(own.second);
+        convention.lower_sp(code, own.record);
+        code.local_get(own.first).local_get(own.second);
+        convention.call_runtime(code, Control::ApplyTarget);
+        code.local_tee(own.target).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        code.local_get(own.target).i32_const(-1).i32_eq().if_(BlockType::Empty);
+        // A continuation takes at most one value.
+        code.local_get(own.first);
+        paths.is_pair(code, own.second);
+        code.if_(BlockType::Result(ValType::I64));
+        paths.car(code, own.second);
+        code.else_().i64_const(Value::VOID.to_bits() as i64).end();
+        convention.control_call(code, Control::Throw);
+        code.end();
+        code.i32_const(-1);
+        convention.control_call(code, Control::RaiseFault);
+        code.end();
+        // Counts the arguments, then calls with as many.
+        let cursor = convention.scratch.value;
+        code.i32_const(0).local_set(own.count).local_get(own.second).local_set(cursor);
+        code.block(BlockType::Empty).loop_(BlockType::Empty);
+        paths.is_pair(code, cursor);
+        code.i32_eqz().br_if(1);
+        code.local_get(own.count).i32_const(1).i32_add().local_set(own.count);
+        paths.cdr(code, cursor);
+        code.local_set(cursor).br(0).end().end();
+        for _ in 0..CALLS {
+            code.block(BlockType::Empty);
+        }
+        code.local_get(own.count).br_table(0..CALLS as u32, CALLS as u32 - 1);
+        for count in 0..CALLS {
+            code.end();
+            code.local_get(own.first);
+            for _ in 0..count {
+                paths.car(code, own.second);
+                paths.cdr(code, own.second);
+                code.local_set(own.second);
+            }
+            code.local_get(own.target).return_call_indirect(convention.table, convention.types.calls[count]);
+        }
+    }
+
+    /// Loads the runtime's addresses, tells the runtime the table base, and returns whether the layout stamps match.
+    fn init(&self, code: &mut InstructionSink<'_>) {
+        let convention = self.convention.with_scratch(0);
+        convention.load(code);
+        code.global_get(convention.table_base);
+        convention.call_runtime(code, Control::SetSupport);
+        code.drop();
+        convention.paths.stamp_matches(code);
+    }
+
+    /// Enters compiled code: `enter_n(function, this, arguments...)` calls funcref-table entry `function` with `this` and
+    /// `n` arguments on top of a new entry record, and returns what it returns: a value, or `ERROR_SENTINEL` with the
+    /// status in the last-error word.
+    fn enter(&self, code: &mut InstructionSink<'_>, count: usize) {
+        let convention = self.convention.with_scratch(count as u32 + 2);
+        let winders = convention.scratch.value;
+        self.window(code);
+        code.i64_load(self.memarg(WINDOW_WINDERS)).local_set(winders);
+        let record = Record { resume: Support::ReturnToHost as u32, kind: RecordKind::Entry, marked: true };
+        convention.push_record(code, record, &[winders]);
+        // The entered code starts with no marks and no winders of its own.
+        let empty = Value::NULL.to_bits() as i64;
+        self.window(code);
+        code.i64_const(empty).i64_store(self.memarg(WINDOW_MARKS));
+        self.window(code);
+        code.i64_const(empty).i64_store(self.memarg(WINDOW_WINDERS));
+        for argument in 1..=count as u32 + 1 {
+            code.local_get(argument);
+        }
+        code.local_get(0).return_call_indirect(convention.table, convention.types.calls[count]);
+    }
+}

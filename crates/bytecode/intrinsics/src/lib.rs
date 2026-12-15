@@ -206,15 +206,6 @@ impl RunMachine for MachineOp {
         let fuel = &mut cx.fuel;
         Ok(match self {
             MachineOp::MarkValue => Delimited(mc).mark(task, operands.get(0), operands.get(1))?,
-            MachineOp::FrameMark => Delimited(mc).frame_mark(task, operands.get(0), operands.get(1))?,
-            MachineOp::FrameMarks => {
-                let tag = if operands.get(2).is_false() {
-                    None
-                } else {
-                    Some(Delimited(mc).tag_of(operands.get(2))?)
-                };
-                fuel.made(mc, Delimited(mc).part_marks(task, operands.get(0), operands.get(1), tag)?)
-            }
             MachineOp::Running => Value::object(mc, task),
             MachineOp::SetWinders => {
                 let winders = operands.get(0);

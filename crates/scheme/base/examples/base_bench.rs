@@ -345,11 +345,13 @@ fn main() {
     each("guard catching a VM fault:", "(guard (e (#t e)) (car n))");
     each("call-with-mark:", "(call-with-mark 'k n (lambda () (mark-value 'k #f)))");
     each("mark set in tail position:", "(call-with-mark 'k n (lambda () (with-continuation-mark 'k 1 (mark-value 'k #f))))");
-    each("abort to a prompt:", "(call-with-continuation-prompt (lambda () (abort-current-continuation (default-continuation-prompt-tag) n)) (default-continuation-prompt-tag) (lambda (x) x))");
     each("dynamic-wind, nothing raised:", "(dynamic-wind (lambda () 1) (lambda () n) (lambda () 2))");
     // The compiler turns this `call/cc` into a block, so the escape is a jump.
     each("call/cc escape:", "(call/cc (lambda (k) (k n)))");
     // A continuation called in an argument keeps the `call/cc`.
     each("call/cc escape, captured:", "(call/cc (lambda (k) (+ 1 (k n))))");
     each("call/cc escape from a wind:", "(call/cc (lambda (k) (dynamic-wind (lambda () 1) (lambda () (k n)) (lambda () 2))))");
+    each("call/ec escape, captured:", "(call/ec (lambda (k) (+ 1 (k n))))");
+    each("call/1cc escape, captured:", "(call/1cc (lambda (k) (+ 1 (k n))))");
+    each("call/cc re-entered once:", "(let ((k #f) (count 0)) (+ 1 (call/cc (lambda (c) (set! k c) n))) (set! count (+ count 1)) (if (eqv? count 1) (k n) count))");
 }

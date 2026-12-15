@@ -138,6 +138,7 @@ exports! {
     fn gc_begin_step() -> i32 = crate::begin_step;
     fn gc_end_step() -> i32 = crate::end_step;
     fn gc_collect() -> i32 = crate::collect;
+    fn gc_collect_evacuating() -> i32 = crate::collect_evacuating;
     fn gc_collect_minor() -> i32 = crate::collect_minor;
     fn gc_collect_slice(work: u32) -> i32 = crate::collect_slice;
     fn gc_set_work(limit: u64) -> i32 = crate::set_work;
@@ -164,7 +165,6 @@ exports! {
     fn gc_tag_box() -> i32 = crate::control::tag_box;
     fn gc_tag_closure() -> i32 = crate::control::tag_closure;
     fn gc_tag_struct() -> i32 = crate::control::tag_struct;
-    fn gc_tag_frame() -> i32 = crate::control::tag_frame;
     fn gc_tag_continuation() -> i32 = crate::control::tag_continuation;
     fn gc_tag_coroutine() -> i32 = crate::control::tag_coroutine;
     fn gc_tag_error() -> i32 = crate::control::tag_error;
@@ -242,7 +242,7 @@ exports! {
 }
 
 // ---------------------------------------------------------------------------
-// Boxes, closures, structs/subtypes, Direct+Resume control objects, externals
+// Boxes, closures, structs/subtypes, control objects, externals
 // ---------------------------------------------------------------------------
 
 exports! {
@@ -265,30 +265,35 @@ exports! {
     fn gc_struct_ref(inst: value, index: u32) -> value = crate::control::struct_ref;
     fn gc_struct_set(inst: value, index: u32, val: value) -> i32 = crate::control::struct_set;
     fn gc_struct_init_field(inst: value, index: u32, val: value) -> i32 = crate::control::struct_init_field;
-    fn gc_make_frame(func_idx: u32, resume_pc: u32, parent: value, marks: value, locals: u32) -> value = crate::control::make_frame;
-    fn gc_frame_func(frame: value) -> i32 = crate::control::frame_func;
-    fn gc_frame_pc(frame: value) -> i32 = crate::control::frame_pc;
-    fn gc_frame_parent(frame: value) -> value = crate::control::frame_parent;
-    fn gc_frame_marks(frame: value) -> value = crate::control::frame_marks;
-    fn gc_frame_get(frame: value, index: u32) -> value = crate::control::frame_get;
-    fn gc_frame_set(frame: value, index: u32, val: value) -> i32 = crate::control::frame_set;
     fn gc_make_winder(before: value, after: value, parent: value) -> value = crate::control::make_winder;
     fn gc_winder_before(w: value) -> value = crate::control::winder_before;
     fn gc_winder_after(w: value) -> value = crate::control::winder_after;
     fn gc_winder_parent(w: value) -> value = crate::control::winder_parent;
-    fn gc_make_continuation(frame: value, winders: value, one_shot: u32) -> value = crate::control::make_continuation;
-    fn gc_continuation_frame(k: value) -> value = crate::control::continuation_frame;
+    fn gc_set_support(base: u32) -> i32 = crate::coroutines::records::set_support;
+    fn gc_add_guard(resume: u32, handler: u32, winders: u32) -> i32 = crate::coroutines::records::add_guard;
+    fn gc_capture(kind: u32) -> value = crate::coroutines::records::capture;
+    fn gc_throw(k: value, val: value) -> i32 = crate::coroutines::records::throw;
+    fn gc_raise(val: value) -> i32 = crate::coroutines::records::raise;
+    fn gc_raise_fault(code: i32) -> i32 = crate::coroutines::records::raise_fault;
+    fn gc_jump(jump: value) -> i32 = crate::coroutines::records::jump;
+    fn gc_escape_done(k: value) -> i32 = crate::coroutines::records::escape_done;
+    fn gc_unwind_run() -> i32 = crate::coroutines::records::unwind_run;
+    fn gc_set_mark(key: value, val: value) -> i32 = crate::coroutines::records::set_mark;
+    fn gc_mark_value(key: value, default: value) -> value = crate::coroutines::records::mark_value;
+    fn gc_values_list(val: value) -> value = crate::coroutines::records::values_list;
+    fn gc_call_target(procedure: value, count: u32) -> i32 = crate::coroutines::records::call_target;
+    fn gc_apply_target(procedure: value, arguments: value) -> i32 = crate::coroutines::records::apply_target;
     fn gc_continuation_winders(k: value) -> value = crate::control::continuation_winders;
-    fn gc_continuation_consume(k: value) -> i32 = crate::control::continuation_consume;
     fn gc_make_coroutine(entry: value, slots: u32) -> value = crate::coroutines::make_coroutine;
     fn gc_coroutine_state(co: value) -> i32 = crate::control::coroutine_state;
     fn gc_coroutine_entry(co: value) -> value = crate::control::coroutine_entry;
     fn gc_stack_window() -> u32 = crate::coroutines::stack_window;
-    fn gc_coroutine_resume(co: value) -> i32 = crate::coroutines::resume;
-    fn gc_coroutine_suspend(frame: u32) -> i32 = crate::coroutines::suspend;
-    fn gc_coroutine_finish() -> i32 = crate::coroutines::finish;
+    fn gc_coroutine_resume(co: value, val: value) -> i32 = crate::coroutines::resume;
+    fn gc_coroutine_suspend(val: value) -> i32 = crate::coroutines::suspend;
+    fn gc_coroutine_finish(val: value) -> i32 = crate::coroutines::finish;
     fn gc_coroutine_current() -> value = crate::coroutines::current;
     fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
+    fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
     fn gc_coroutine_winders(co: value) -> value = crate::control::coroutine_winders;
     fn gc_coroutine_set_winders(co: value, winders: value) -> i32 = crate::control::coroutine_set_winders;
     fn gc_make_error(message: value, irritants: value) -> value = crate::control::make_error;

@@ -151,13 +151,6 @@ handles! {
     /// A handle of a string buffer.
     StringBuffer: Gc<'gc, objects::StringBuffer>, "string buffer", (mc, value) { value.downcast::<objects::StringBuffer>(mc) }
 
-    /// A handle of a prompt tag: one that a program made, or the default tag.
-    PromptTag: gc::Value<'gc>, "prompt tag", (mc, value) { if value == gc::Value::DEFAULT_TAG || value.downcast::<objects::Tag>(mc).is_some() {
-        Some(value)
-    } else {
-        None
-    } }
-
     /// A handle of an error object.
     ErrorObject: Gc<'gc, objects::Condition>, "error object", (mc, value) { value.downcast::<objects::Condition>(mc) }
 

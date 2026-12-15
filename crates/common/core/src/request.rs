@@ -5,9 +5,9 @@
 //! as `mark-value`) are handled directly by the inner loop as
 //! [machine operations](crate::MachineOp).
 //!
-//! Requests implement delimited control operations (prompts, marks, and continuations modeled after
+//! Requests implement control operations (marks and continuations modeled after
 //! Racket), exception handling, `dynamic-wind` unwind/rewind trampolines, and coroutine resumption and
-//! yielding. The default prompt tag handler is provided by the prelude.
+//! yielding.
 
 use ragwort_common_types::{Wire, named};
 
@@ -38,24 +38,8 @@ named! {
         /// mark pairing `key` with `value` to the call's continuation. In tail position, replaces any existing
         /// mark for `key` in the current frame to preserve constant stack space.
         WithMark = "with-mark",
-        /// `(call-with-prompt tag handler f arg ...)`: evaluates `(f arg ...)` delimited by a continuation
-        /// prompt for `tag`. Aborting to `tag` removes the delimited continuation and invokes `handler` in its
-        /// place.
-        CallWithPrompt = "call-with-prompt",
-        /// `(abort tag value ...)`: unwinds `after` winders up to the nearest prompt matching `tag`, discards
-        /// the delimited continuation and the prompt, and invokes the prompt's handler with `value ...`
-        /// (implementing `abort-current-continuation`).
-        Abort = "abort",
-        /// `(capture tag f)`: captures the delimited continuation up to the nearest prompt matching `tag` and
-        /// invokes `f` with it as a composable continuation procedure, which when called reinstates the
-        /// captured frames atop the caller's continuation.
-        Capture = "capture",
-        /// `(compose k v ...)`: composes continuation `k` directly onto the current continuation and delivers
-        /// values `v ...` to it, bypassing the `before` winders normally executed when invoking `k` as a
-        /// procedure.
-        ComposeContinuation = "compose-continuation",
-        /// `(call/cc f)`: captures the escape continuation up to the nearest default prompt and calls `(f
-        /// k)`. Invoking `k` replaces the current continuation up to the default prompt after executing
+        /// `(call/cc f)`: captures the escape continuation up to the base of the running task and calls `(f
+        /// k)`. Invoking `k` replaces the current continuation up to the base of the running task after executing
         /// intervening `after` and `before` winders.
         CallCc = "call/cc",
         /// `(call/ec f)`: calls `(f k)` with escape continuation `k`, as in Racket. Calling `k` returns its arguments from `call/ec`,
@@ -117,10 +101,10 @@ impl Request {
         use crate::ExpectedArity::*;
         match self {
             Request::Apply | Request::Receive | Request::Take => AtLeast(2),
-            Request::WithMark | Request::CallWithPrompt => AtLeast(3),
-            Request::Capture | Request::ResumeError | Request::Reset => Exactly(2),
+            Request::WithMark => AtLeast(3),
+            Request::ResumeError | Request::Reset => Exactly(2),
             Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::Close => Exactly(1),
-            Request::Abort | Request::Resume | Request::ComposeContinuation | Request::Collect => AtLeast(1),
+            Request::Resume | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
             Request::KeywordApply => AtLeast(4),
             Request::DebugInfo => Range { min: 2, max: 3 },
@@ -148,16 +132,14 @@ impl Request {
             Request::Yield | Request::DebugInfo | Request::DebugTraceback => 0,
             Request::Apply
             | Request::Collect
-            | Request::Abort
-            | Request::ComposeContinuation
             | Request::CallCc
             | Request::CallEc
             | Request::CallOneShot
             | Request::Raise
             | Request::Resume
             | Request::Close => 1,
-            Request::Receive | Request::Take | Request::Capture | Request::ResumeError | Request::Reset => 2,
-            Request::WithMark | Request::CallWithPrompt | Request::KeywordApply => 3,
+            Request::Receive | Request::Take | Request::ResumeError | Request::Reset => 2,
+            Request::WithMark | Request::KeywordApply => 3,
         }
     }
 }

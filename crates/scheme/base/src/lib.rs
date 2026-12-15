@@ -77,7 +77,7 @@
 //! - `scheme/string`: strings, characters and string cursors
 //! - `scheme/vector`, `scheme/bytevector`, `scheme/table`
 //! - `scheme/error`: `raise`, `error`, `call-with-exception-handler` and the parts of an error object
-//! - `scheme/cont`: `call/cc`, prompts and continuation marks
+//! - `scheme/cont`: `call/cc` and continuation marks
 //! - `scheme/dynamic-wind`, `scheme/coro` (coroutines), `scheme/syntax` (syntax objects)
 //! - `scheme/weak`: weak references (`make-weak`, `weak?`, `weak/upgrade`) and ephemeron tables (`make-ephemeron-table` and the
 //!   `ephemeron-table-` procedures), which do not keep what they refer to alive

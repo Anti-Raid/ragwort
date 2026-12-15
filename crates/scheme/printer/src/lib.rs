@@ -41,7 +41,7 @@ use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{EveryVector, ExternVector, Vector};
 use ragwort_bytecode_vm::{Fault, Fuel, PrinterDef};
 use ragwort_bytecode_vm::report::{Failure, Name, Raised, Report, Reports, VmCode};
-use ragwort_bytecode_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Tag, Task, WeakRef};
+use ragwort_bytecode_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Task, WeakRef};
 use ragwort_bytecode_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_bytecode_vm::structs::{Structs, TypeFlags};
 
@@ -573,8 +573,6 @@ impl<'gc> Printer<'_, 'gc> {
                 _ if value.downcast::<EphemeronTable>(mc).is_some() => "#<ephemeron-table>",
                 _ if value.downcast::<StringBuilder>(mc).is_some() => "#<string-builder>",
                 _ if value.downcast::<StringBuffer>(mc).is_some() => "#<string-buffer>",
-                Value::DEFAULT_TAG => "#<prompt-tag>",
-                _ if value.downcast::<Tag>(mc).is_some() => "#<prompt-tag>",
                 _ => "#<object>",
             });
         }

@@ -570,15 +570,14 @@ fn keyword_call_arguments_are_evaluated_as_written() {
 
 #[test]
 fn requests() {
-    // (let ((tag (make-continuation-prompt-tag)))
-    //   (call-with-prompt tag (lambda (v) (+ v 1)) (lambda () (+ 100 (abort tag 5)))))
+    // (+ 1 (call/ec (lambda (k) (+ 100 (k 5)))))
     fn request<'gc>(r: Request, args: Vec<Core<'gc>>) -> Core<'gc> {
         Core::Intrinsic(Prim::Request(r), args, None)
     }
     assert_eq!(
         number(|_| {
-            let thunk = lambda(&[], None, add(q(100), request(Request::Abort, vec![var(0), q(5)])));
-            let_(vec![(0, std_call("make-continuation-prompt-tag", vec![]))], request(Request::CallWithPrompt, vec![var(0), lambda(&[1], None, add(var(1), q(1))), thunk]))
+            let receiver = lambda(&[1], None, add(q(100), app(var(1), vec![q(5)])));
+            add(q(1), request(Request::CallEc, vec![receiver]))
         }),
         Ok(6)
     );
@@ -598,7 +597,7 @@ fn bad_forms_dont_compile() {
     assert_eq!(error(|_| app(numbered(q(1)), vec![numbered(q(2))])), CompileError::SameLambda(7));
     // Reject a lambda with one parameter but an optional-parameter count of two.
     assert_eq!(error(|_| Core::Lambda(Lambda { id: 7, params: vec![Var(0)], optional: 2, rest: None, body: Box::new(q(1)), name: None, at: None })), CompileError::TooManyOptional(7));
-    assert_eq!(error(|_| Core::Intrinsic(Prim::Request(Request::Capture), vec![q(1)], None)), CompileError::Arity { prim: Prim::Request(Request::Capture), expected: ragwort_bytecode_vm::ExpectedArity::Exactly(2), got: 1 });
+    assert_eq!(error(|_| Core::Intrinsic(Prim::Request(Request::ResumeError), vec![q(1)], None)), CompileError::Arity { prim: Prim::Request(Request::ResumeError), expected: ragwort_bytecode_vm::ExpectedArity::Exactly(2), got: 1 });
 }
 
 
@@ -730,21 +729,18 @@ fn requests_take_any_number_of_arguments() {
     fn request<'gc>(r: Request, args: Vec<Core<'gc>>) -> Core<'gc> {
         Core::Intrinsic(Prim::Request(r), args, None)
     }
-    // (call-with-prompt tag (lambda vs vs) (lambda () (abort tag 0 ... 299))), with the abort in
-    // tail position and not.
+    // (with-mark 0 0 (lambda vs vs) 0 ... 299), with the request in tail position and not.
     for tail in [true, false] {
         eval(
             move |_| {
-                let mut args = vec![var(0)];
+                let mut args = vec![q(0), q(0), lambda(&[], Some(1), var(1))];
                 args.extend(nums(300));
-                let abort = request(Request::Abort, args);
-                let body = if tail {
-                    abort
+                let marked = request(Request::WithMark, args);
+                if tail {
+                    marked
                 } else {
-                    add(q(1), abort)
-                };
-                let thunk = lambda(&[], None, body);
-                let_(vec![(0, std_call("make-continuation-prompt-tag", vec![]))], request(Request::CallWithPrompt, vec![var(0), lambda(&[], Some(1), var(1)), thunk]))
+                    let_(vec![(0, marked)], var(0))
+                }
             },
             |mc, result| assert_eq!(items(mc, result.unwrap()), (0..300).collect::<Vec<_>>()),
         );
@@ -2020,10 +2016,10 @@ fn intrinsics_on_the_task_get_register_forms_and_unused_ones_go() {
         assert!(used.iter().any(|op| matches!(op, Op::Machine0 { .. }) && runs(op, "co/running")), "{used:?}");
         let unused = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("mark-value", vec![var(0), q(0)]))], q(1))));
         assert!(!unused.iter().any(|op| runs(op, "mark-value")), "{unused:?}");
-        // Retain faulting `FrameMarks` and effectful `SetWinders` operations even when their results are
+        // Retain faulting `ErrorObjectTraceback` and effectful `SetWinders` operations even when their results are
         // unused.
-        let faulting = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("frame-marks", vec![var(0), q(0), var(0)]))], q(1))));
-        assert!(faulting.iter().any(|op| matches!(op, Op::CallMachine { args: 3, .. }) && runs(op, "frame-marks")), "{faulting:?}");
+        let faulting = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("error-object-traceback", vec![var(0)]))], q(1))));
+        assert!(faulting.iter().any(|op| matches!(op, Op::Machine1 { .. }) && runs(op, "error-object-traceback")), "{faulting:?}");
         let setting = ops(mc, lambda(&[0], None, let_(vec![(1, std_call("set-winders!", vec![var(0)]))], q(1))));
         assert!(setting.iter().any(|op| matches!(op, Op::Machine1 { .. }) && runs(op, "set-winders!")), "{setting:?}");
         // Do not fold `MarkValue` even with constant arguments: its result depends on the runtime task.

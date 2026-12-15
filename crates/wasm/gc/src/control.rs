@@ -1,4 +1,4 @@
-//! Boxes, closures, structs/subtypes, Direct+Resume control objects, errors, and host external handles.
+//! Boxes, closures, structs/subtypes, control objects, errors, and host external handles.
 //!
 //! Boxes, structs and errors are the VM's objects ([`ragwort_common_core::objects`]), so the printer, `equal?` and the
 //! intrinsics treat them the same way in both runtimes.
@@ -15,7 +15,7 @@ use ragwort_common_core::Fault;
 
 use crate::{
     ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, OK, WasmClosure, WasmClosureFields,
-    WasmContinuation, WasmContinuationFields, WasmCoroutine, WasmCoroutineFields, WasmFrame, WasmFrameFields, WasmWinder,
+    WasmContinuation, WasmContinuationFields, WasmCoroutine, WasmCoroutineFields, WasmWinder,
     SMALL, WasmWinderFields, clear_error, code, room, with_mutation_i32, with_mutation_u64,
 };
 
@@ -39,11 +39,6 @@ pub fn tag_closure() -> i32 {
 /// Returns the type tag of struct instances.
 pub fn tag_struct() -> i32 {
     type_tag_of::<objects::Struct>()
-}
-
-/// Returns the dynamic arena type tag for `WasmFrame` (or `-1` if not yet allocated).
-pub fn tag_frame() -> i32 {
-    type_tag_of::<WasmFrame>()
 }
 
 /// Returns the dynamic arena type tag for `WasmContinuation` (or `-1` if not yet allocated).
@@ -258,77 +253,8 @@ pub fn struct_init_field(inst: u64, index: u32, val: u64) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Direct+Resume control objects: Frames, Winders, Continuations, Coroutines, Errors
+// Control objects: Winders, Continuations, Coroutines, Errors
 // ---------------------------------------------------------------------------
-
-/// Allocates a heap-materialized activation frame with `locals` slots initialized to `Value::VOID`.
-pub fn make_frame(func_idx: u32, resume_pc: u32, parent: u64, marks: u64, locals: u32) -> u64 {
-    with_mutation_u64(|mc| {
-        room(mc, locals as usize * 8 + SMALL)?;
-        let frame = WasmFrame::new(
-            mc,
-            func_idx,
-            resume_pc,
-            Value::from_bits(parent),
-            Value::from_bits(marks),
-            locals as usize,
-            Value::VOID,
-        )
-        .map_err(|_| ERR_OUT_OF_MEMORY)?;
-        Ok(Value::object(mc, frame))
-    })
-}
-
-pub fn frame_func(frame: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let f = Value::from_bits(frame).downcast::<WasmFrame>(mc).ok_or(ERR_TYPE)?;
-        i32::try_from(f.func_idx(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
-    })
-}
-
-pub fn frame_pc(frame: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let f = Value::from_bits(frame).downcast::<WasmFrame>(mc).ok_or(ERR_TYPE)?;
-        i32::try_from(f.resume_pc(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
-    })
-}
-
-pub fn frame_parent(frame: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        let f = Value::from_bits(frame).downcast::<WasmFrame>(mc).ok_or(ERR_TYPE)?;
-        Ok(f.parent(mc))
-    })
-}
-
-pub fn frame_marks(frame: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        let f = Value::from_bits(frame).downcast::<WasmFrame>(mc).ok_or(ERR_TYPE)?;
-        Ok(f.marks(mc))
-    })
-}
-
-pub fn frame_get(frame: u64, index: u32) -> u64 {
-    with_mutation_u64(|mc| {
-        let f = Value::from_bits(frame).downcast::<WasmFrame>(mc).ok_or(ERR_TYPE)?;
-        let items = f.items(mc);
-        if index as usize >= items.len() {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        Ok(items.get(index as usize))
-    })
-}
-
-pub fn frame_set(frame: u64, index: u32, val: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let f = Value::from_bits(frame).downcast::<WasmFrame>(mc).ok_or(ERR_TYPE)?;
-        let items = f.items(mc);
-        if index as usize >= items.len() {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        items.set(mc, index as usize, Value::from_bits(val));
-        Ok(OK)
-    })
-}
 
 /// Allocates a `dynamic-wind` entry.
 pub fn make_winder(before: u64, after: u64, parent: u64) -> u64 {
@@ -361,41 +287,10 @@ pub fn winder_parent(w: u64) -> u64 {
     })
 }
 
-/// Allocates a captured continuation (`one_shot != 0` for `call/1cc`).
-pub fn make_continuation(frame: u64, winders: u64, one_shot: u32) -> u64 {
-    with_mutation_u64(|mc| {
-        room(mc, SMALL)?;
-        let k = WasmContinuation::new(mc, Value::from_bits(frame), Value::from_bits(winders), one_shot != 0, false)
-            .map_err(|_| ERR_OUT_OF_MEMORY)?;
-        Ok(Value::object(mc, k))
-    })
-}
-
-pub fn continuation_frame(k: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        let k = Value::from_bits(k).downcast::<WasmContinuation>(mc).ok_or(ERR_TYPE)?;
-        Ok(k.frame(mc))
-    })
-}
-
 pub fn continuation_winders(k: u64) -> u64 {
     with_mutation_u64(|mc| {
         let k = Value::from_bits(k).downcast::<WasmContinuation>(mc).ok_or(ERR_TYPE)?;
         Ok(k.winders(mc))
-    })
-}
-
-/// Marks a one-shot continuation as consumed. Returns [`ERR_INVALID_ARG`] if already consumed.
-pub fn continuation_consume(k: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let k = Value::from_bits(k).downcast::<WasmContinuation>(mc).ok_or(ERR_TYPE)?;
-        if k.one_shot(mc) {
-            if k.used(mc) {
-                return Err(ERR_INVALID_ARG);
-            }
-            k.set_used(mc, true);
-        }
-        Ok(OK)
     })
 }
 

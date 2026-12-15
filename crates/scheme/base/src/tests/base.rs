@@ -358,9 +358,8 @@ fn prelude_procedures() {
                    (call/cc (lambda (k) (dynamic-wind (lambda () (set! log (cons 'in log))) (lambda () (+ 0 (k 1))) (lambda () (set! log (cons 'out log))))))
                    (reverse log))";
     assert_eq!(eval(wound), "(in out)");
-    let tag = "(let ([tag (make-continuation-prompt-tag 'inner)])
-                 (+ 1 (call/cc (lambda (k) (call-with-continuation-prompt (lambda () (+ 0 (k 10))) tag (lambda (x) x))))))";
-    assert_eq!(eval(tag), "11");
+    let exited = "(+ 1 (call/cc (lambda (k) (call/ec (lambda (e) (+ 0 (k 10)))))))";
+    assert_eq!(eval(exited), "11");
     assert_eq!(eval("(call-with-values (lambda () (call/cc (lambda (k) (+ 0 (k 1 2))))) list)"), "(1 2)");
     // A continuation captured by the inner loop can be entered again after its `call/cc` returned.
     let again = "(let ([n 0] [saved #f])
@@ -999,9 +998,8 @@ fn type_of_names_the_kind_of_a_value() {
     assert_eq!(eval(plain), "(boolean boolean null nil none void number number number number char string string symbol symbol keyword)");
     let held = "(struct point (x))
                 (map type-of (list '(1) (vector 1) (make-bytevector 1 0) (make-table) (box 1) car (lambda (x) x) (call/cc (lambda (k) k)) (make-coroutine car)
-                                   (point 1) struct:point (string-cursor-start \"abc\") (guard (e (#t e)) (car 5)) (default-continuation-prompt-tag)
-                                   (make-continuation-prompt-tag)))";
-    assert_eq!(eval(held), "(pair vector bytevector table box procedure procedure procedure coroutine struct struct-type string-cursor error prompt-tag prompt-tag)");
+                                   (point 1) struct:point (string-cursor-start \"abc\") (guard (e (#t e)) (car 5))))";
+    assert_eq!(eval(held), "(pair vector bytevector table box procedure procedure procedure coroutine struct struct-type string-cursor error)");
     // The name is a symbol, so a `case` chooses by it. A call with a constant argument is a constant.
     assert_eq!(eval("(define (f x) (case (type-of x) [(pair null) 'list] [(number) 'number] [else 'other])) (list (f '(1)) (f '()) (f 5) (f \"s\") (eq? (type-of 1) 'number))"), "(list list number other #t)");
 }
@@ -1443,7 +1441,7 @@ fn procedure_and_continuation_predicates() {
     );
     // Both kinds of continuation are `Continuation` objects, `continuation?` and `procedure?`.
     assert_eq!(
-        eval("(call-with-composable-continuation (lambda (k) (list (procedure? k) (continuation? k))))"),
+        eval("(call/ec (lambda (k) (list (procedure? k) (continuation? k))))"),
         "(#t #t)"
     );
     assert_eq!(eval("(call/cc (lambda (k) (list (procedure? k) (continuation? k))))"), "(#t #t)");
@@ -1455,7 +1453,7 @@ fn procedure_and_continuation_predicates() {
               (if (procedure? x)
                   (list 'proc (continuation? x) (if x 'truthy 'falsy) (null? x))
                   (list 'other (continuation? x) (procedure? x)))))
-        (list (call-with-composable-continuation classify)
+        (list (call/cc classify)
               (classify (lambda () 1))
               (classify 99))
     ";
@@ -1663,10 +1661,33 @@ fn a_yield_goes_to_what_resumed_the_coroutine() {
     assert_eq!(eval(many), "(398 200)");
 }
 
+/// A `call/cc` continuation reaches only to the base of the task that captured it. Called in a later top-level form, it ends that
+/// form with what its own frames return. Called after its coroutine is done, it does not go on into the frames of the resumer.
+#[test]
+fn a_continuation_ends_at_the_base_of_its_form_or_coroutine() {
+    let mut arena = arena();
+    let first = "(define k #f) (define count (box 0)) (list 'first (call/cc (lambda (c) (set! k c) 0)))";
+    assert_eq!(eval_in(&mut arena, first), Ok(Ok("(first 0)".into())));
+    assert_eq!(eval_in(&mut arena, "(set-box! count (+ (unbox count) 1)) (list 'second (k (unbox count)))"), Ok(Ok("(first 1)".into())));
+    assert_eq!(eval_in(&mut arena, "(list 'third (unbox count))"), Ok(Ok("(third 1)".into())));
+    let coroutine = "(define j #f)
+                     (define co (make-coroutine (lambda () (list 'co (call/cc (lambda (c) (set! j c) 0))))))
+                     (list 'top (call/cc (lambda (top) (co/resume co))))";
+    assert_eq!(eval_in(&mut arena, coroutine), Ok(Ok("(top (co 0))".into())));
+    assert_eq!(eval_in(&mut arena, "(list 'root (j 1))"), Ok(Ok("(co 1)".into())));
+    assert_eq!(eval_in(&mut arena, "(co/resume (make-coroutine (lambda () (list 'other (j 2)))))"), Ok(Ok("(co 2)".into())));
+    // Called again, the frames of the coroutine see their own marks, not those of the task that resumed it.
+    let marked = "(define m #f)
+                  (define mc (make-coroutine (lambda () (list (call/cc (lambda (c) (set! m c) 0)) (mark-value 'key 'none)))))
+                  (list 'top (call-with-mark 'key 'root (lambda () (list (co/resume mc)))))";
+    assert_eq!(eval_in(&mut arena, marked), Ok(Ok("(top ((0 none)))".into())));
+    assert_eq!(eval_in(&mut arena, "(call-with-mark 'key 'later (lambda () (list (m 1))))"), Ok(Ok("(1 none)".into())));
+}
+
 #[test]
 fn coroutines_keep_their_own_prompts_and_continuations() {
     assert_eq!(eval("(co/resume (make-coroutine (lambda () (+ 1 (call/cc (lambda (k) (k 41)))))))"), "42");
-    let prompt = "(define co (make-coroutine (lambda () (call-with-continuation-prompt (lambda () (+ 1 (co/yield 'in)))))))
+    let prompt = "(define co (make-coroutine (lambda () (call/ec (lambda (e) (+ 1 (co/yield 'in)))))))
                   (list (co/resume co) (co/resume co 5) (co/status co))";
     assert_eq!(eval(prompt), "(in 6 dead)");
     let escape = "(define co (make-coroutine (lambda () (call/cc (lambda (k) (co/yield 'a) (k 'escaped) 'not)))))
@@ -1695,10 +1716,10 @@ fn suspended_frames_survive_being_moved_and_shared() {
                  (let loop ((n 0) (top #t) (acc '()))
                    (if (eqv? n 6) (reverse acc) (loop (+ n 1) (not top) (cons (if top (co/resume gen) (co/resume other)) acc))))";
     assert_eq!(eval(turns), "(0 1 2 3 4 5)");
-    // A coroutine yields from three call depths. The second yield is made inside a continuation prompt.
+    // A coroutine yields from three call depths. The second yield is made inside a `call/ec`.
     let deep = "(define (down d) (if (eqv? d 0) (co/yield 'bottom) (list d (down (- d 1)))))
                 (define co (make-coroutine (lambda ()
-                             (list (down 3) (call-with-continuation-prompt (lambda () (down 2))) (down 30)))))
+                             (list (down 3) (call/ec (lambda (e) (down 2))) (down 30)))))
                 (let* ((a (co/resume co)) (b (co/resume co 'x)) (c (co/resume co 'y)) (d (co/resume co 'z)))
                   (list a b c (car d) (cadr d) (co/status co)))";
     assert_eq!(eval(deep), "(bottom bottom bottom (3 (2 (1 x))) (2 (1 y)) dead)");
@@ -2127,11 +2148,10 @@ fn multiple_values_pass_through_control_forms() {
     assert_eq!(received("(guard (e (#t (values 'a 'b))) (raise 'x))"), "(a b)");
     // The thunk of `call-with-exception-handler`.
     assert_eq!(received("(call-with-exception-handler (lambda (e) 0) (lambda () (values 1 2)))"), "(1 2)");
-    // A marked thunk, a prompt's thunk and a prompt's handler.
+    // A marked thunk, the procedure of a `call/ec` and its escape.
     assert_eq!(received("(call-with-mark 'key 1 (lambda () (values 1 2)))"), "(1 2)");
-    assert_eq!(received("(call-with-continuation-prompt (lambda () (values 1 2)))"), "(1 2)");
-    let tag = "(default-continuation-prompt-tag)";
-    assert_eq!(received(&format!("(call-with-continuation-prompt (lambda () (abort-current-continuation {tag} 1 2)) {tag} (lambda (a b) (values a b 3)))")), "(1 2 3)");
+    assert_eq!(received("(call/ec (lambda (k) (values 1 2)))"), "(1 2)");
+    assert_eq!(received("(call/ec (lambda (k) (+ 0 (k 1 2 3))))"), "(1 2 3)");
     // The thunk of `dynamic-wind`, and a continuation called from inside one.
     assert_eq!(received("(dynamic-wind (lambda () 0) (lambda () (values)) (lambda () 0))"), "()");
     assert_eq!(received("(dynamic-wind (lambda () 0) (lambda () (values 1 2 3)) (lambda () 0))"), "(1 2 3)");
@@ -2297,9 +2317,8 @@ fn escape_continuations_work_until_their_call_returns() {
                    (list (call/ec (lambda (k) (dynamic-wind (lambda () (set! trail (cons 'in trail))) (lambda () (+ 0 (k 'out))) (lambda () (set! trail (cons 'after trail))))))
                          (reverse trail)))";
     assert_eq!(eval(wound), "(out (in after))");
-    // An abort to another prompt tag inside the call passes through the prompt of `call/ec`.
-    let tagged = "(let ([tag (make-continuation-prompt-tag)])
-                    (call-with-continuation-prompt (lambda () (call/ec (lambda (k) (abort-current-continuation tag 4)))) tag (lambda (x) (+ x 1))))";
+    // A `call/cc` continuation called inside the call passes through the prompt of `call/ec`.
+    let tagged = "(+ 1 (call/cc (lambda (out) (call/ec (lambda (k) (+ 0 (out 4)))))))";
     assert_eq!(eval(tagged), "5");
     // Only called where a `break` could be, the continuation makes the `call/ec` a block.
     assert_eq!(eval("(define (first-neg l) (call/ec (lambda (return) (for-each (lambda (x) (when (< x 0) (return x))) l) #f))) (list (first-neg '(1 -2 3)) (first-neg '(1)))"), "(-2 #f)");
@@ -2352,7 +2371,7 @@ fn one_shot_continuations_work_once() {
     // A coroutine returns into frames that the root task used through the continuation. The error is raised in the coroutine.
     let coroutine = "(define co (make-coroutine (lambda () (list (call/1cc (lambda (k) (co/yield k) 'normal))))))
                      (define k (co/resume co))
-                     (list (call-with-continuation-prompt (lambda () (k 'root)))
+                     (list (co/resume (make-coroutine (lambda () (k 'root))))
                            (guard (e (#t (error-object-kind e))) (co/resume co)))";
     assert_eq!(eval(coroutine), "((root) continuation-used)");
 }
@@ -2531,7 +2550,7 @@ fn struct_meta_entries_are_looked_up() {
 #[test]
 fn calls_the_vm_builds_work_at_any_stack_depth() {
     let mut arena = arena();
-    let text = "(let ((tag (default-continuation-prompt-tag)))
+    let text = "(let ()
                   (define (level n)
                     (if (eqv? n 0)
                         0
@@ -2540,7 +2559,7 @@ fn calls_the_vm_builds_work_at_any_stack_depth() {
                            (guard (e (#t e)) (call-with-exception-handler (lambda (e) 0) (lambda () (raise 1))))
                            (guard (e (#t e)) (raise 1))
                            (guard (e (#t 1)) (car n))
-                           (car (call-with-continuation-prompt (lambda () (abort-current-continuation tag 1 2)) tag list))
+                           (call-with-mark 'key 1 (lambda () (mark-value 'key 0)))
                            (call-with-values (lambda () (call/cc (lambda (k) (k 1 2 3)))) (lambda (a b c) a))
                            (co/resume (make-coroutine (lambda (x) x)) 1)
                            (let ((co (make-coroutine (lambda () (co/yield 1 2) 3)))) (call-with-values (lambda () (co/resume co)) (lambda (a b) a)))
@@ -3305,14 +3324,6 @@ fn a_large_table_keeps_its_entries_through_collections() {
     assert_eq!(resume_to_outcome(&mut arena, &mut hosted), "done (0 14667 (0) 0)");
 }
 
-/// The default prompt tag is a value of its own. A variable that holds it is not taken for one that was never defined, and it is written as a prompt tag.
-#[test]
-fn the_default_prompt_tag_is_a_value_of_its_own() {
-    assert_eq!(eval("(define (late) later) (define later (default-continuation-prompt-tag)) (list (eq? (late) (default-continuation-prompt-tag)) (eq? later (if #f #f)) (late) (if later 'true 'false))"), "(#t #f #<prompt-tag> true)");
-    // It is not the value an optional parameter has when no argument is passed for it.
-    assert_eq!(eval("(define (tagged [tag (make-continuation-prompt-tag)]) (eq? tag (default-continuation-prompt-tag))) (list (tagged) (tagged (default-continuation-prompt-tag)))"), "(#f #t)");
-}
-
 /// A `table` call with constant keys takes its keys from a shape that every table of the call shares. The tables are separate tables in every way a program can see.
 #[test]
 fn tables_made_by_one_call_are_separate_tables() {
@@ -3775,19 +3786,19 @@ fn guards_go_back_to_the_frames_they_were_set_in() {
     let log = "(define log '()) (define (note x) (set! log (cons x log)))";
     let across = format!(
         "{log} (list (guard (e (#t (list 'g e)))
-                       (call-with-continuation-prompt
-                         (lambda () (dynamic-wind (lambda () (note 'in)) (lambda () (raise 'x)) (lambda () (note 'out))))))
+                       (call/ec
+                         (lambda (k) (dynamic-wind (lambda () (note 'in)) (lambda () (raise 'x)) (lambda () (note 'out))))))
                      (reverse log))"
     );
     assert_eq!(eval(&across), "((g x) (in out))");
-    // A guard inside a composable continuation catches a value that is raised when the continuation is called.
+    // A guard inside a continuation catches a value that is raised when the continuation is called from a later run.
     let mut arena = arena();
     let capture = "(define k #f)
-                   (call-with-continuation-prompt
-                     (lambda () (guard (e (#t (list 'caught (error-object-kind e))))
-                                  (+ 1 (call-with-composable-continuation (lambda (c) (set! k c) 0))))))";
+                   (guard (e (#t (list 'caught (error-object-kind e))))
+                     (+ 1 (call/cc (lambda (c) (set! k c) 0))))";
     assert_eq!(eval_in(&mut arena, capture), Ok(Ok("1".into())));
-    assert_eq!(eval_in(&mut arena, "(list (k 1) (k 'a))"), Ok(Ok("(2 (caught wrong-type))".into())));
+    assert_eq!(eval_in(&mut arena, "(k 1)"), Ok(Ok("2".into())));
+    assert_eq!(eval_in(&mut arena, "(k 'a)"), Ok(Ok("(caught wrong-type)".into())));
 }
 
 #[test]
@@ -3803,11 +3814,11 @@ fn winders_run_on_the_way_in_and_out() {
     assert_eq!(wind(log, escape), "(escaped (in out))");
     let inside = "(dynamic-wind (lambda () (note 'in)) (lambda () (call/cc (lambda (k) (note 'jump) (k 1)))) (lambda () (note 'out)))";
     assert_eq!(wind(log, inside), "(1 (in jump out))");
-    let nested = "(call-with-continuation-prompt
-                    (lambda ()
+    let nested = "(call/ec
+                    (lambda (k)
                       (dynamic-wind (lambda () (note 'a-in))
                                     (lambda () (dynamic-wind (lambda () (note 'b-in))
-                                                             (lambda () (abort-current-continuation (default-continuation-prompt-tag) (lambda () 'aborted)))
+                                                             (lambda () (k 'aborted))
                                                              (lambda () (note 'b-out))))
                                     (lambda () (note 'a-out)))))";
     assert_eq!(wind(log, nested), "(aborted (a-in b-in b-out a-out))");
@@ -3819,41 +3830,21 @@ fn winders_run_on_the_way_in_and_out() {
                                    (lambda () (add 'disconnect)))
                      (if (eqv? (length path) 3) (c 'talk2) (reverse path))))";
     assert_eq!(eval(again), "(connect talk1 disconnect connect talk2 disconnect)");
-    // Calling a composable continuation runs the `before` thunks of the winders that it holds.
+    // Calling a continuation from a later run runs the `before` thunks of the winders that it holds.
     let mut arena = arena();
     let capture = format!(
         "{log} (define k #f)
-         (call-with-continuation-prompt
-           (lambda () (dynamic-wind (lambda () (note 'in))
-                                    (lambda () (call-with-composable-continuation (lambda (c) (set! k c) 0)))
-                                    (lambda () (note 'out)))))"
+         (dynamic-wind (lambda () (note 'in))
+                       (lambda () (call/cc (lambda (c) (set! k c) 0)))
+                       (lambda () (note 'out)))"
     );
     assert_eq!(eval_in(&mut arena, &capture), Ok(Ok("0".into())));
-    assert_eq!(eval_in(&mut arena, "(list (+ 1 (k 5)) (reverse log))"), Ok(Ok("(6 (in out in out))".into())));
+    assert_eq!(eval_in(&mut arena, "(k 5)"), Ok(Ok("5".into())));
+    assert_eq!(eval_in(&mut arena, "(reverse log)"), Ok(Ok("(in out in out)".into())));
     // A guard that leaves the extent runs the `after` thunks before its clauses.
     let guarded = "(guard (e (#t (note (list 'caught e)) 'g))
                      (dynamic-wind (lambda () (note 'in)) (lambda () (raise 'x)) (lambda () (note 'out))))";
     assert_eq!(wind(log, guarded), "(g (in out (caught x)))");
-}
-
-/// An abort drops the frames above its prompt before it calls the handler. If the handler refuses the values, the error is raised
-/// in the prompt's continuation: a guard in the dropped frames does not catch it, and they are not gone back to.
-#[test]
-fn a_failed_abort_handler_does_not_bring_back_the_aborted_frames() {
-    let aborting = "(define tag (make-continuation-prompt-tag))
-                    (define (g) (abort-current-continuation tag 1 2))
-                    (define (m) (guard (e (#t 'inner)) (car (list (g)))))
-                    (define (winding) (guard (e (#t 'inner)) (dynamic-wind (lambda () 1) (lambda () (car (list (g)))) (lambda () 2))))";
-    for body in ["m", "winding"] {
-        let refused = format!("{aborting} (guard (e (#t 'outer)) (call-with-continuation-prompt (lambda () (cons 0 ({body}))) tag (lambda (x) x)))");
-        assert_eq!(eval(&refused), "outer", "{body}");
-        let taken = format!("{aborting} (call-with-continuation-prompt (lambda () (cons 0 ({body}))) tag (lambda (x . more) (list x more)))");
-        assert_eq!(eval(&taken), "(1 (2))", "{body}");
-    }
-    // With no prompt for the default tag, the first value is called. It is not a procedure, and nothing is left to catch that.
-    let unprompted = "(define f #f) (set! f (lambda () (abort-current-continuation (default-continuation-prompt-tag) 1)))
-                      (guard (e (#t 'caught)) (car (list (f))))";
-    assert_eq!(eval_in(&mut arena(), unprompted), Ok(Err(Fault::NotProcedure)));
 }
 
 /// A raise that nothing catches ends every nested coroutine in turn. So does the cleanup of a run that was stopped. Neither
@@ -3961,9 +3952,6 @@ mod arity;
 
 #[path = "dot.rs"]
 mod dot;
-
-#[path = "prompts.rs"]
-mod prompts;
 
 #[path = "prims.rs"]
 mod prims;
@@ -4747,13 +4735,13 @@ fn long_operations_stop_for_fuel() {
     // A rope is hashed for its first cursor, which reads all of its text.
     let rope = "(define s (let loop ((s \"\u{e9}\") (i 0)) (if (= i 36) s (loop (string-append s s) (+ i 1))))) (string-cursor-end s)";
     assert_eq!(last_with_fuel(rope, 10_000), Err(Fault::OutOfFuel));
-    let nested = "(define tag (make-continuation-prompt-tag)) (define missing (make-continuation-prompt-tag))
+    let nested = "(define held #f) (define stale (call/ec (lambda (k) k)))
                   (define (spin k thunk) (if (= k 0) 0 (begin (thunk) (spin (- k 1) thunk))))
-                  (define (nest n thunk) (if (= n 0) (thunk) (call-with-continuation-prompt (lambda () (nest (- n 1) thunk)) tag (lambda (x) x))))
+                  (define (nest n thunk) (if (= n 0) (thunk) (call/ec (lambda (k) (set! held k) (nest (- n 1) thunk)))))
                   (define (deep n thunk) (if (= n 0) (thunk) (+ 1 (deep (- n 1) thunk))))";
     let walks = [
         "(nest 2000 (lambda () (spin 20000 (lambda () (mark-value 'nokey 0)))))",
-        "(nest 2000 (lambda () (spin 20000 (lambda () (guard (e (#t 1)) (abort-current-continuation missing 1))))))",
+        "(nest 2000 (lambda () (spin 20000 (lambda () (guard (e (#t 1)) (stale 1))))))",
         "(deep 2000 (lambda () (spin 20000 (lambda () (debug/info 100000000 \"l\")))))",
     ];
     for last in walks {
@@ -4774,18 +4762,15 @@ fn a_loop_in_a_guard_inside_an_escape_compiles() {
     assert_eq!(eval("(guard (e (#t 'arity)) (call/ec (lambda (k) (begin (guard (e (#f 0)) (let loop ((left 3)) (if left (loop)))) 0))))"), "arity");
 }
 
-/// A continuation captured up to a prompt keeps its frames when the prompt is aborted and a guard under it then catches an
+/// A continuation captured inside a `call/ec` keeps its frames when the `call/ec` is left and a guard under it then catches an
 /// error. The guard must not reclaim the stack that the continuation's frames are on.
 #[test]
-fn a_captured_continuation_survives_an_abort_and_a_catch() {
-    let setup = "(define saved #f) (define tag (make-continuation-prompt-tag))";
-    let capture = "(car (call-with-composable-continuation (lambda (inner) (set! saved inner) (abort-current-continuation tag 1)) tag))";
-    // The handler refuses the aborted value, so the abort ends in an error that the guard catches.
-    let text = format!("{setup} (define got (guard (e (#t 10)) (call-with-continuation-prompt (lambda () {capture}) tag (lambda () 0)))) (+ got (saved (list 6)))");
-    assert_eq!(eval(&text), "16");
-    // The same with a handler that is a primitive.
-    let text = format!("{setup} (define got (guard (e (#t 10)) (call-with-continuation-prompt (lambda () {capture}) tag car))) (+ got (saved (list 6)))");
-    assert_eq!(eval(&text), "16");
+fn a_captured_continuation_survives_an_escape_and_a_catch() {
+    let setup = "(define saved #f)";
+    let capture = "(+ 0 (call/ec (lambda (out) (+ 0 (call/cc (lambda (inner) (set! saved inner) (out 'x)))))))";
+    // The escape returns a symbol, so the addition fails and the guard catches it. The continuation then goes back in.
+    let text = format!("{setup} (define got (guard (e (#t 10)) {capture})) (define first got) (saved 6) (list first got)");
+    assert_eq!(eval(&text), "(10 6)");
 }
 
 /// `set-winders!` takes only a proper list of winders. Anything else would stop the run when the VM unwinds.
