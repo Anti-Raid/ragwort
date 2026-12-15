@@ -650,6 +650,8 @@ pub enum CompileError {
     HostName(&'static str),
     /// The back end has no compiler yet, such as wasm until its compiler exists.
     NoCompiler,
+    /// The back end cannot compile this construct yet. The text names it.
+    NotYet(&'static str),
     /// A module-level name is used incorrectly. The name is at bytes `start..end` of its source.
     Global { kind: GlobalError, start: u32, end: u32 },
     /// Invalid [`Core::Break`] or [`Core::Continue`] at bytes `start..end`: missing enclosing label in the
@@ -722,6 +724,7 @@ impl fmt::Display for CompileError {
             Self::Global { kind: GlobalError::Import(unusable), .. } => Self::Import(*unusable).fmt(formatter),
             Self::HostName(name) => write!(formatter, "host call {name} has the name of a standard primitive or another host call"),
             Self::NoCompiler => formatter.write_str("this back end cannot compile yet"),
+            Self::NotYet(construct) => write!(formatter, "this back end cannot compile {construct} yet"),
             Self::Unbound(var) => write!(formatter, "unbound variable {}", var.0),
             Self::Rebound(var) => write!(formatter, "variable {} bound more than once", var.0),
             Self::SameLambda(id) => write!(formatter, "lambda {id} appears more than once"),

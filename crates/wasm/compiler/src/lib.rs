@@ -12,7 +12,7 @@ use ragwort_common_core::Fault;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_inline::{FastPaths, Import};
 use ragwort_wasm_layout::{
-    APPLY_MAX, ERROR_SENTINEL, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
+    ERROR_SENTINEL, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
     RECORD_RESUME_SHIFT, RECORD_SIZE, RecordKind, STATUS_PAUSED, WINDOW_BASE, WINDOW_END, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT,
     WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES,
 };
@@ -21,6 +21,7 @@ use wasm_encoder::{
     RefType, TableType, TypeSection, ValType,
 };
 
+pub mod codegen;
 pub mod support;
 
 #[cfg(test)]
@@ -33,8 +34,8 @@ const SENTINEL: i64 = ERROR_SENTINEL as i64;
 /// Bytes of one slot.
 const SLOT: u32 = 8;
 
-/// The number of call types: one for each count of arguments from `0` to `APPLY_MAX`.
-pub const CALLS: usize = APPLY_MAX as usize + 1;
+/// The number of call types: one for each count of arguments from `0` to `PARAMS_MAX`.
+pub const CALLS: usize = PARAMS_MAX as usize + 1;
 
 /// The module that compiled code imports the runtime's exports and memory from.
 pub const RUNTIME_MODULE: &str = "gc";
@@ -58,6 +59,8 @@ pub enum Control {
     ValuesList,
     CallTarget,
     ApplyTarget,
+    Apply,
+    Cons,
     CoroutineResume,
     CoroutineSuspend,
     CoroutineFinish,
@@ -65,7 +68,7 @@ pub enum Control {
 }
 
 impl Control {
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 19;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -81,6 +84,8 @@ impl Control {
         Control::ValuesList,
         Control::CallTarget,
         Control::ApplyTarget,
+        Control::Apply,
+        Control::Cons,
         Control::CoroutineResume,
         Control::CoroutineSuspend,
         Control::CoroutineFinish,
@@ -103,6 +108,8 @@ impl Control {
             Control::ValuesList => "gc_values_list",
             Control::CallTarget => "gc_call_target",
             Control::ApplyTarget => "gc_apply_target",
+            Control::Apply => "gc_apply",
+            Control::Cons => "gc_cons",
             Control::CoroutineResume => "gc_coroutine_resume",
             Control::CoroutineSuspend => "gc_coroutine_suspend",
             Control::CoroutineFinish => "gc_coroutine_finish",
@@ -114,20 +121,22 @@ impl Control {
         match self {
             Control::SetSupport | Control::Capture | Control::RaiseFault => &[ValType::I32],
             Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
-            Control::Throw | Control::SetMark | Control::MarkValue | Control::ApplyTarget | Control::CoroutineResume => {
-                &[ValType::I64, ValType::I64]
-            }
-            Control::Raise | Control::Jump | Control::EscapeDone | Control::ValuesList | Control::CoroutineSuspend | Control::CoroutineFinish => {
-                &[ValType::I64]
-            }
-            Control::CallTarget => &[ValType::I64, ValType::I32],
+            Control::Throw
+            | Control::SetMark
+            | Control::MarkValue
+            | Control::ApplyTarget
+            | Control::Apply
+            | Control::Cons
+            | Control::CoroutineResume => &[ValType::I64, ValType::I64],
+            Control::Raise | Control::Jump | Control::ValuesList | Control::CoroutineSuspend | Control::CoroutineFinish => &[ValType::I64],
+            Control::CallTarget | Control::EscapeDone => &[ValType::I64, ValType::I32],
             Control::WorkAddr => &[],
         }
     }
 
     fn results(self) -> &'static [ValType] {
         match self {
-            Control::Capture | Control::MarkValue | Control::ValuesList => &[ValType::I64],
+            Control::Capture | Control::MarkValue | Control::ValuesList | Control::ApplyTarget | Control::Cons => &[ValType::I64],
             _ => &[ValType::I32],
         }
     }
@@ -323,8 +332,6 @@ impl Convention {
         // it as a fixnum.
         code.local_get(address);
         self.window_u32(code, WINDOW_FRAME);
-        self.window_u32(code, WINDOW_BASE);
-        code.i32_add();
         code.i64_extend_i32_u();
         if record.marked {
             code.i64_const(RECORD_MARKED as i64).i64_or();
@@ -408,28 +415,45 @@ impl Convention {
     }
 
     /// Calls procedure `procedure` with `arguments` as a tail call: a closure through the funcref table, a continuation
-    /// by a throw. Anything else, or a closure of another arity, raises.
+    /// by a throw. Anything else, or a closure of another arity, raises. A call of more than `PARAMS_MAX` arguments, or
+    /// one that the callee takes partly as a list, goes through the support module's `Apply`.
     pub fn call_procedure(&self, code: &mut InstructionSink<'_>, procedure: u32, arguments: &[u32]) {
         let target = self.scratch.record;
         let count = arguments.len();
-        code.local_get(procedure).i32_const(count as i32).call(self.function(Control::CallTarget)).local_tee(target);
-        code.i32_const(0).i32_ge_s().if_(BlockType::Empty);
-        code.local_get(procedure);
-        for argument in arguments {
-            code.local_get(*argument);
+        if count <= PARAMS_MAX as usize {
+            code.local_get(procedure).i32_const(count as i32).call(self.function(Control::CallTarget)).local_tee(target);
+            code.i32_const(0).i32_ge_s().if_(BlockType::Empty);
+            code.local_get(procedure);
+            for argument in arguments {
+                code.local_get(*argument);
+            }
+            code.local_get(target).return_call_indirect(self.table, self.types.calls[count]);
+            code.end();
+            // A continuation called with one argument.
+            if let Some(argument) = arguments.first() {
+                code.local_get(target).i32_const(-1).i32_eq().if_(BlockType::Empty);
+                code.local_get(procedure).local_get(*argument);
+                self.control_call(code, Control::Throw);
+                code.end();
+            }
+            code.local_get(target).i32_const(-2).i32_eq().if_(BlockType::Empty);
+            code.i32_const(-1);
+            self.control_call(code, Control::RaiseFault);
+            code.end();
         }
-        code.local_get(target).return_call_indirect(self.table, self.types.calls[count]);
-        code.end();
-        code.local_get(target).i32_const(-1).i32_eq().if_(BlockType::Empty);
-        code.local_get(procedure);
-        match arguments.first() {
-            Some(argument) => code.local_get(*argument),
-            None => code.i64_const(Value::VOID.to_bits() as i64),
-        };
-        self.control_call(code, Control::Throw);
-        code.end();
-        code.i32_const(-1);
-        self.control_call(code, Control::RaiseFault);
+        self.apply(code, procedure, arguments);
+    }
+
+    /// Calls procedure `procedure` with `arguments` through the support module's `Apply`, which takes them as a list.
+    pub fn apply(&self, code: &mut InstructionSink<'_>, procedure: u32, arguments: &[u32]) {
+        let list = self.scratch.value;
+        code.i64_const(Value::NULL.to_bits() as i64).local_set(list);
+        for argument in arguments.iter().rev() {
+            code.local_get(*argument).local_get(list).call(self.function(Control::Cons)).local_set(list);
+            self.raise_on_error(code, list);
+        }
+        code.local_get(procedure).local_get(list);
+        self.control_call(code, Control::Apply);
     }
 
     /// Raises an error object for fault `fault`, one that needs no detail.

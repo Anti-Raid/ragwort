@@ -850,12 +850,19 @@ dependencies = [
 name = "ragwort-wasm-compiler"
 version = "0.1.0"
 dependencies = [
+ "ragwort-bytecode-compiler",
+ "ragwort-bytecode-vm",
+ "ragwort-common-alloc",
+ "ragwort-common-compiler",
  "ragwort-common-core",
+ "ragwort-common-front",
+ "ragwort-common-intrinsics",
  "ragwort-common-types",
  "ragwort-wasm-gc",
  "ragwort-wasm-inline",
  "ragwort-wasm-layout",
  "wasm-encoder 0.264.0",
+ "wasmparser",
  "wasmtime",
 ]
 

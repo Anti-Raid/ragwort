@@ -4,7 +4,7 @@ use super::support::{SUPPORT_FUNCTIONS, SupportModule, enter_name};
 use super::*;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{
-    ContinuationKind, ERR_OUT_OF_WORK, STATUS_PAUSED, STATUS_RAISED, WINDOW_BASE, WINDOW_FRAME, WINDOW_SP, WINDOW_WINDERS,
+    ARITY_REST, ContinuationKind, ERR_OUT_OF_WORK, STATUS_PAUSED, STATUS_RAISED, WINDOW_BASE, WINDOW_FRAME, WINDOW_SP, WINDOW_WINDERS,
 };
 use wasm_encoder::{CodeSection, ExportKind, ExportSection, Function, FunctionSection, Module};
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
@@ -101,10 +101,28 @@ enum Fun {
     CrossDriveB1,
     CrossDriveB2,
     Fatal,
+    OnceLoopStart,
+    OnceLoopAfter,
+    OnceLoopNest,
+    KCall,
+    RestList,
+    Rest2,
+    Spill8,
+    ApplyIt,
+    CallSeven,
+    CallThree,
+    CapDeep,
+    CapLeaf,
+    Promote,
+    PromoteInner,
+    PromoteEsc,
+    OnceDeep,
+    ThrowK,
+    ResumeIt,
 }
 
 impl Fun {
-    const ALL: [Fun; 66] = [
+    const ALL: [Fun; 84] = [
         Fun::Plain,
         Fun::Deep,
         Fun::DeepAfter,
@@ -171,6 +189,24 @@ impl Fun {
         Fun::CrossDriveB1,
         Fun::CrossDriveB2,
         Fun::Fatal,
+        Fun::OnceLoopStart,
+        Fun::OnceLoopAfter,
+        Fun::OnceLoopNest,
+        Fun::KCall,
+        Fun::RestList,
+        Fun::Rest2,
+        Fun::Spill8,
+        Fun::ApplyIt,
+        Fun::CallSeven,
+        Fun::CallThree,
+        Fun::CapDeep,
+        Fun::CapLeaf,
+        Fun::Promote,
+        Fun::PromoteInner,
+        Fun::PromoteEsc,
+        Fun::OnceDeep,
+        Fun::ThrowK,
+        Fun::ResumeIt,
     ];
 
     fn shape(self) -> Shape {
@@ -187,7 +223,10 @@ impl Fun {
             | Fun::Receive
             | Fun::CollectOne
             | Fun::ReadOne
-            | Fun::Fatal => Shape::Call(0),
+            | Fun::Fatal
+            | Fun::Promote
+            | Fun::OnceDeep
+            | Fun::ThrowK => Shape::Call(0),
             Fun::Deep
             | Fun::Hold
             | Fun::GenBody
@@ -208,8 +247,18 @@ impl Fun {
             | Fun::WindRe
             | Fun::CrossBody
             | Fun::CrossMain
-            | Fun::CrossB => Shape::Call(1),
-            Fun::Drive | Fun::RingDrive | Fun::CrossDriveB => Shape::Call(2),
+            | Fun::OnceLoopStart
+            | Fun::CrossB
+            | Fun::KCall
+            | Fun::RestList
+            | Fun::CallSeven
+            | Fun::CallThree
+            | Fun::CapLeaf
+            | Fun::PromoteInner
+            | Fun::ResumeIt => Shape::Call(1),
+            Fun::Drive | Fun::RingDrive | Fun::OnceLoopNest | Fun::CrossDriveB | Fun::ApplyIt | Fun::CapDeep => Shape::Call(2),
+            Fun::Rest2 => Shape::Call(3),
+            Fun::Spill8 => Shape::Call(6),
             _ => Shape::Resume,
         }
     }
@@ -244,10 +293,12 @@ enum Slot {
     Depth,
     /// The winders that a test entered.
     Winders,
+    /// The kind of continuation that the coroutine of the cross-coroutine tests captures, as a fixnum.
+    Kind,
 }
 
 impl Slot {
-    const COUNT: u32 = 6;
+    const COUNT: u32 = 7;
 
     fn global(self) -> u32 {
         Convention::DECLARED_GLOBALS + self as u32
@@ -758,7 +809,10 @@ impl Emitter {
             }
             Fun::CrossBody => {
                 self.push(code, Fun::CrossBodyAfter, &[]);
-                self.capture(code, ContinuationKind::Full, x0);
+                code.global_get(Slot::Kind.global()).i64_const(1).i64_shr_u().i32_wrap_i64();
+                convention.call_runtime(code, Control::Capture);
+                code.local_set(x0);
+                convention.raise_on_error(code, x0);
                 // `(call/cc (lambda (k) (co/yield k)))`
                 code.local_get(x0);
                 convention.control_call(code, Control::CoroutineSuspend);
@@ -797,9 +851,142 @@ impl Emitter {
                 code.local_get(x0).i64_const(void);
                 convention.control_call(code, Control::CoroutineResume);
             }
+            Fun::OnceLoopStart => {
+                self.push(code, Fun::OnceLoopAfter, &[]);
+                self.capture(code, ContinuationKind::OneShot, x0);
+                code.local_get(x0).local_get(second);
+                convention.control_call(code, Control::Throw);
+            }
+            Fun::OnceLoopAfter => {
+                // `(let loop ([n n]) (unless (zero? n) (loop (call/1cc (lambda (k) (k (- n 1)))))))`
+                self.lower(code);
+                code.local_get(second).i64_eqz().if_(BlockType::Empty);
+                self.ret(code, second);
+                code.end();
+                code.local_get(second).i64_const(fix(1)).i64_sub().local_set(second);
+                self.push(code, Fun::OnceLoopAfter, &[]);
+                self.capture(code, ContinuationKind::OneShot, x0);
+                code.local_get(x0).local_get(second);
+                convention.control_call(code, Control::Throw);
+            }
+            Fun::OnceLoopNest => {
+                code.local_get(third).i64_eqz().if_(BlockType::Empty);
+                self.tail(code, Fun::OnceLoopStart, &[second]);
+                code.end();
+                self.push(code, Fun::Plain, &[]);
+                code.local_get(third).i64_const(fix(1)).i64_sub().local_set(third);
+                self.tail(code, Fun::OnceLoopNest, &[second, third]);
+            }
             Fun::Fatal => {
                 self.push(code, Fun::Plain, &[]);
                 convention.raise_fault(code, ragwort_common_core::Fault::OutOfFuel);
+            }
+            Fun::KCall => {
+                // `(receive all (call/cc (lambda (k) (k ...))) all)` with `n` arguments.
+                self.push(code, Fun::ReceiveAfter, &[]);
+                self.capture(code, ContinuationKind::Full, x0);
+                code.local_get(second).i64_eqz().if_(BlockType::Empty);
+                convention.call_procedure(code, x0, &[]);
+                code.end();
+                code.local_get(second).i64_const(fix(1)).i64_eq().if_(BlockType::Empty);
+                code.i64_const(fix(5)).local_set(x1);
+                convention.call_procedure(code, x0, &[x1]);
+                code.end();
+                code.i64_const(fix(1)).local_set(x1);
+                code.i64_const(fix(2)).local_set(x2);
+                convention.call_procedure(code, x0, &[x1, x2]);
+            }
+            Fun::RestList => self.ret(code, second),
+            Fun::Rest2 => {
+                code.local_get(third).local_get(3);
+                self.cons(code);
+                code.local_set(x0).local_get(second).local_get(x0);
+                self.cons(code);
+                code.local_set(x0);
+                self.ret(code, x0);
+            }
+            Fun::Spill8 => {
+                // The first five arguments, then the list of the other three.
+                code.local_get(6).local_set(x0);
+                for parameter in (1..=5).rev() {
+                    code.local_get(parameter).local_get(x0);
+                    self.cons(code);
+                    code.local_set(x0);
+                }
+                self.ret(code, x0);
+            }
+            Fun::ApplyIt => {
+                code.local_get(second).local_get(third);
+                convention.control_call(code, Control::Apply);
+            }
+            Fun::CallSeven | Fun::CallThree => {
+                code.i64_const(fix(1)).local_set(x0);
+                code.i64_const(fix(2)).local_set(x1);
+                code.i64_const(fix(3)).local_set(x2);
+                if fun == Fun::CallSeven {
+                    convention.call_procedure(code, second, &[x0, x1, x0, x1, x0, x1, x2]);
+                } else {
+                    convention.call_procedure(code, second, &[x0, x1, x2]);
+                }
+            }
+            Fun::CapDeep => {
+                code.local_get(second).i64_eqz().if_(BlockType::Empty);
+                self.tail(code, Fun::CapLeaf, &[third]);
+                code.end();
+                self.push(code, Fun::DeepAfter, &[]);
+                code.local_get(second).i64_const(fix(1)).i64_sub().local_set(second);
+                self.tail(code, Fun::CapDeep, &[second, third]);
+            }
+            Fun::CapLeaf => {
+                self.push(code, Fun::Plain, &[]);
+                code.local_get(second).i64_const(1).i64_shr_u().i32_wrap_i64();
+                convention.call_runtime(code, Control::Capture);
+                code.local_set(x0);
+                convention.raise_on_error(code, x0);
+                code.i64_const(fix(0)).local_set(x1);
+                self.ret(code, x1);
+            }
+            Fun::Promote => {
+                // `(call/ec (lambda (e) (cons 7 (call/1cc (lambda (k) (e 1))))))`, after which the caller throws 5 to `k`.
+                self.push(code, Fun::PromoteEsc, &[]);
+                self.capture(code, ContinuationKind::Escape, x0);
+                self.tail(code, Fun::PromoteInner, &[x0]);
+            }
+            Fun::PromoteInner => {
+                code.i64_const(fix(7)).local_set(x1);
+                self.push(code, Fun::EscAfter, &[x1]);
+                self.capture(code, ContinuationKind::OneShot, x0);
+                code.local_get(x0).global_set(Slot::K.global());
+                code.local_get(second).i64_const(fix(1));
+                convention.control_call(code, Control::Throw);
+            }
+            Fun::PromoteEsc => {
+                self.lower(code);
+                code.local_get(second).i64_const(fix(1)).i64_eq().if_(BlockType::Empty);
+                code.global_get(Slot::K.global()).i64_const(fix(5));
+                convention.control_call(code, Control::Throw);
+                code.end();
+                self.ret(code, second);
+            }
+            Fun::OnceDeep => {
+                // `(cons 7 (call/1cc (lambda (k) (+ 0 (+ 0 (k 5))))))`
+                code.i64_const(fix(7)).local_set(x1);
+                self.push(code, Fun::EscAfter, &[x1]);
+                self.capture(code, ContinuationKind::OneShot, x0);
+                code.local_get(x0).global_set(Slot::K.global());
+                self.push(code, Fun::Plain, &[]);
+                self.push(code, Fun::Plain, &[]);
+                code.local_get(x0).i64_const(fix(5));
+                convention.control_call(code, Control::Throw);
+            }
+            Fun::ThrowK => {
+                code.global_get(Slot::K.global()).i64_const(fix(9));
+                convention.control_call(code, Control::Throw);
+            }
+            Fun::ResumeIt => {
+                self.push(code, Fun::Plain, &[]);
+                code.local_get(second).i64_const(void);
+                convention.control_call(code, Control::CoroutineResume);
             }
         }
     }
@@ -860,6 +1047,7 @@ fn test_module() -> Vec<u8> {
     exports.export("init", ExportKind::Func, init_index);
     exports.export("log", ExportKind::Global, Slot::Log.global());
     exports.export("depth", ExportKind::Global, Slot::Depth.global());
+    exports.export("kind", ExportKind::Global, Slot::Kind.global());
     let mut elements = wasm_encoder::ElementSection::new();
     elements.active(Some(base.table), &ConstExpr::global_get(base.table_base), wasm_encoder::Elements::Functions(table.into()));
     let mut module = Module::new();
@@ -881,25 +1069,36 @@ struct Linked {
 /// Work given to each slice.
 const SLICE: u64 = 1 << 20;
 
-/// The whole allowance of a test.
-const ALLOWANCE: u64 = 1 << 40;
+/// The whole allowance of a test: about four times what the most costly one spends, so a run that loops through the
+/// runtime fails soon.
+const ALLOWANCE: u64 = 1 << 26;
+
+/// The Wasm instructions that a test may run, counted as wasmtime fuel: about seven times what the most costly one runs,
+/// so a test that loops forever, in compiled code or in the runtime, fails in seconds instead of hanging.
+const FUEL: u64 = 1 << 33;
 
 impl Linked {
+    /// A store that counts the instructions it runs.
     fn new() -> Self {
-        Linked::with_fuel(false)
+        Linked::with_fuel(Some(FUEL))
     }
 
-    fn with_fuel(fuel: bool) -> Self {
+    /// A store that runs without counting, for benchmarks.
+    fn unmetered() -> Self {
+        Linked::with_fuel(None)
+    }
+
+    fn with_fuel(fuel: Option<u64>) -> Self {
         let mut config = Config::new();
         config.wasm_tail_call(true);
-        config.consume_fuel(fuel);
+        config.consume_fuel(fuel.is_some());
         let engine = Engine::new(&config).expect("an engine");
         let runtime_module = wasmtime::Module::new(&engine, std::fs::read(RUNTIME).expect("the runtime asset")).expect("the runtime compiles");
         let support_module = wasmtime::Module::new(&engine, SupportModule::bytes()).expect("the support module is valid");
         let test_module = wasmtime::Module::new(&engine, test_module()).expect("the test module is valid");
         let mut store = Store::new(&engine, ());
-        if fuel {
-            store.set_fuel(u64::MAX / 2).expect("fuel");
+        if let Some(fuel) = fuel {
+            store.set_fuel(fuel).expect("fuel");
         }
         let mut linker = Linker::new(&engine);
         linker.allow_shadowing(true);
@@ -1076,6 +1275,19 @@ impl Linked {
     fn sp(&self) -> u32 {
         (self.window_u32(WINDOW_SP) - self.window_u32(WINDOW_BASE)) / 8
     }
+
+    /// Makes a list of `items`.
+    fn make_list(&mut self, items: &[i64]) -> i64 {
+        let mut list = bits(Value::NULL);
+        for item in items.iter().rev() {
+            list = self.runtime_call("gc_cons", &[Val::I64(*item), Val::I64(list)]);
+        }
+        list
+    }
+
+    fn work_left(&mut self) -> u64 {
+        self.runtime_call("gc_work_left", &[]) as u64
+    }
 }
 
 /// A module of a [`Linked`] store.
@@ -1139,7 +1351,7 @@ fn a_generator_yields_into_its_driver() {
 /// Returns the fuel that driving 64 coroutines at depth `depth` round a ring for `rounds` rounds burns, after a first
 /// round that starts them.
 fn ring_fuel(depth: i64, rounds: i64) -> u64 {
-    let mut linked = Linked::with_fuel(true);
+    let mut linked = Linked::new();
     let global = linked.global("depth");
     global.set(&mut linked.store, Val::I64(fix(depth))).expect("the depth");
     let vector = linked.runtime_call("gc_make_vector", &[Val::I32(64), Val::I64(bits(Value::FALSE))]);
@@ -1299,7 +1511,8 @@ fn a_fatal_fault_ends_the_run_and_unwinding_lowers_the_stack() {
 }
 
 /// Runs `CONVENTION_BENCH="<case> <rounds>"` once, for instruction counts by two-run difference. Cases: `gen` (a generator
-/// round trip), `ring1` and `ring50` (64 coroutines in turn, each yielding at depth 1 or 50).
+/// round trip), `ring1` and `ring50` (64 coroutines in turn, each yielding at depth 1 or 50), `once0` and `once50` (a
+/// `call/1cc` capture and throw under 0 or 50 records).
 #[test]
 #[ignore = "a benchmark, run by hand"]
 fn convention_bench() {
@@ -1309,13 +1522,16 @@ fn convention_bench() {
     let mut words = spec.split_whitespace();
     let case = words.next().expect("a case");
     let rounds: i64 = words.next().expect("a round count").parse().expect("a number");
-    let mut linked = Linked::new();
+    let mut linked = Linked::unmetered();
     // Pause only when the allowance runs out.
     assert_eq!(linked.runtime_call("gc_set_pause", &[Val::I64(0)]), 0);
     let started = std::time::Instant::now();
     if case == "gen" {
         let co = linked.coroutine(Fun::GenBody);
         linked.run(Fun::Drive, &[co, fix(rounds)]);
+    } else if let Some(depth) = case.strip_prefix("once") {
+        let depth: i64 = depth.parse().expect("a depth");
+        assert_eq!(linked.run(Fun::OnceLoopNest, &[fix(rounds), fix(depth)]), 0);
     } else {
         let depth = if case == "ring50" {
             50
@@ -1333,4 +1549,120 @@ fn convention_bench() {
         linked.run(Fun::RingDrive, &[vector, fix(rounds / 64)]);
     }
     eprintln!("{case} {rounds}: {:?}", started.elapsed());
+}
+
+#[test]
+fn a_continuation_called_with_several_or_no_arguments_returns_them_as_values() {
+    let mut linked = Linked::new();
+    let list = linked.run(Fun::KCall, &[fix(2)]);
+    assert_eq!(linked.list(list), vec![fix(1), fix(2)]);
+    let list = linked.run(Fun::KCall, &[fix(0)]);
+    assert_eq!(linked.list(list), Vec::<i64>::new());
+    let list = linked.run(Fun::KCall, &[fix(1)]);
+    assert_eq!(linked.list(list), vec![fix(5)]);
+}
+
+/// Returns the fixnums from 1 to `count`.
+fn counting(count: i64) -> Vec<i64> {
+    let mut items = Vec::new();
+    for number in 1..=count {
+        items.push(fix(number));
+    }
+    items
+}
+
+#[test]
+fn apply_passes_any_number_of_arguments() {
+    let mut linked = Linked::new();
+    let rest = linked.closure(Fun::RestList, ARITY_REST);
+    for count in [0, 6, 7, 100, 10_000] {
+        let items = counting(count);
+        let list = linked.make_list(&items);
+        let before = linked.work_left();
+        let result = linked.run(Fun::ApplyIt, &[rest, list]);
+        assert_eq!(linked.list(result), items, "{count} arguments");
+        // Walking the arguments costs work.
+        assert!(before - linked.work_left() >= count as u64);
+    }
+    // A closure of eight parameters takes the last three as a list.
+    let spill = linked.closure(Fun::Spill8, 8);
+    let items = counting(8);
+    let list = linked.make_list(&items);
+    let result = linked.run(Fun::ApplyIt, &[spill, list]);
+    assert_eq!(linked.list(result), items);
+    let rest2 = linked.closure(Fun::Rest2, 2 | ARITY_REST);
+    for count in [2, 3, 9] {
+        let items = counting(count);
+        let list = linked.make_list(&items);
+        let result = linked.run(Fun::ApplyIt, &[rest2, list]);
+        assert_eq!(linked.list(result), items);
+    }
+    // Too few or too many arguments raise `arity`.
+    let list = linked.make_list(&counting(1));
+    let result = linked.run(Fun::ApplyIt, &[rest2, list]);
+    assert_eq!(linked.raised_kind(result), "arity");
+    let list = linked.make_list(&counting(7));
+    let result = linked.run(Fun::ApplyIt, &[spill, list]);
+    assert_eq!(linked.raised_kind(result), "arity");
+    // A call site with more than `PARAMS_MAX` arguments, or one whose callee has a rest list, goes through `Apply`.
+    let result = linked.run(Fun::CallSeven, &[rest]);
+    assert_eq!(linked.list(result), vec![fix(1), fix(2), fix(1), fix(2), fix(1), fix(2), fix(3)]);
+    let result = linked.run(Fun::CallThree, &[rest2]);
+    assert_eq!(linked.list(result), counting(3));
+}
+
+/// Returns the work that capturing a continuation of `kind` at depth `depth` costs, with the run around it.
+fn capture_work(linked: &mut Linked, depth: i64, kind: ContinuationKind) -> u64 {
+    let before = linked.work_left();
+    assert_eq!(linked.run(Fun::CapDeep, &[fix(depth), fix(kind as i64)]), fix(depth));
+    before - linked.work_left()
+}
+
+#[test]
+fn a_one_shot_capture_copies_nothing_at_any_depth() {
+    let mut linked = Linked::new();
+    // Grows the main segment first, so the runs below never grow it.
+    assert_eq!(linked.run(Fun::Deep, &[fix(5000)]), fix(5000));
+    let shallow = capture_work(&mut linked, 1, ContinuationKind::OneShot);
+    let deep = capture_work(&mut linked, 2000, ContinuationKind::OneShot);
+    assert_eq!(shallow, deep, "a one-shot capture costs the same at depth 1 and 2000");
+    let full_shallow = capture_work(&mut linked, 1, ContinuationKind::Full);
+    let full_deep = capture_work(&mut linked, 2000, ContinuationKind::Full);
+    assert!(full_deep > full_shallow + 2000, "a full capture copies the records: {full_shallow} and {full_deep}");
+}
+
+#[test]
+fn a_one_shot_continuation_thrown_from_above_lands_in_place_once() {
+    let mut linked = Linked::new();
+    let start = linked.sp();
+    let pair = linked.run(Fun::OnceDeep, &[]);
+    assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(7), fix(5)));
+    assert_eq!(linked.sp(), start);
+    let result = linked.run(Fun::ThrowK, &[]);
+    assert_eq!(linked.raised_kind(result), "continuation-used");
+}
+
+#[test]
+fn a_one_shot_continuation_survives_an_escape_that_cuts_its_records() {
+    let mut linked = Linked::new();
+    let pair = linked.run(Fun::Promote, &[]);
+    assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(7), fix(5)));
+    let result = linked.run(Fun::ThrowK, &[]);
+    assert_eq!(linked.raised_kind(result), "continuation-used");
+}
+
+#[test]
+fn a_one_shot_continuation_from_another_coroutine_runs_its_records_once() {
+    let mut linked = Linked::new();
+    let kind = linked.global("kind");
+    kind.set(&mut linked.store, Val::I64(fix(ContinuationKind::OneShot as i64))).expect("the kind");
+    // Thrown in the main program: a copy of the coroutine's records returns into the run's entry record.
+    let a = linked.coroutine(Fun::CrossBody);
+    let pair = linked.run(Fun::CrossMain, &[a]);
+    assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(100), fix(8)));
+    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(a)]), 2);
+    // The coroutine's own records are used: resuming into them raises in it, and the raise ends it.
+    let result = linked.run(Fun::ResumeIt, &[a]);
+    assert_eq!(linked.raised_kind(result), "continuation-used");
+    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(a)]), 3);
 }

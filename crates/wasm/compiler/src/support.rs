@@ -7,10 +7,11 @@
 
 use std::borrow::Cow;
 
+use ragwort_common_core::Fault;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{
     APPLY_ARGUMENTS, APPLY_PROCEDURE, ENTRY_WINDERS, ERROR_SENTINEL, ESCAPE_CONTINUATION, RECORD_LINK, RECORD_RESUME_SHIFT, RecordKind,
-    START_BODY, STATUS_RAISED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE, WINDOW_WINDERS,
+    START_BODY, STATUS_RAISED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE, WINDOW_VALUES, WINDOW_WINDERS,
 };
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
@@ -31,7 +32,13 @@ pub fn enter_name(count: usize) -> String {
 }
 
 /// Locals of a support function after its two parameters and the scratch locals.
-const LOCALS: [(u32, ValType); 2] = [(2, ValType::I64), (2, ValType::I32)];
+const LOCALS: [(u32, ValType); 2] = [(3, ValType::I64), (2, ValType::I32)];
+
+/// The bit of a result of `gc_apply_target` that says the callee's last parameter takes the other arguments as a list.
+const APPLY_LISTED: i64 = 1 << 40;
+
+/// Shift of the count of arguments that a callee takes as parameters, in a result of `gc_apply_target`.
+const APPLY_POSITIONAL_SHIFT: i64 = 32;
 
 /// A support function's own locals.
 #[derive(Clone, Copy)]
@@ -42,6 +49,8 @@ struct Own {
     value: u32,
     first: u32,
     second: u32,
+    /// A result of `gc_apply_target`.
+    packed: u32,
     target: u32,
     count: u32,
 }
@@ -52,7 +61,7 @@ impl Own {
 
     fn new() -> Own {
         let after = Own::SCRATCH + 5;
-        Own { record: 0, value: 1, first: after, second: after + 1, target: after + 2, count: after + 3 }
+        Own { record: 0, value: 1, first: after, second: after + 1, packed: after + 2, target: after + 3, count: after + 4 }
     }
 }
 
@@ -184,9 +193,13 @@ impl SupportModule {
                 convention.record_value(code, own.record, ESCAPE_CONTINUATION);
                 code.local_set(own.first);
                 convention.lower_sp(code, own.record);
-                code.local_get(own.first);
+                code.local_get(own.first).local_get(own.record);
                 convention.call_runtime(code, Control::EscapeDone);
-                code.i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
+                code.local_tee(own.target).i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
+                // A one-shot continuation that a throw used already: its records must not run twice.
+                code.local_get(own.target).if_(BlockType::Empty);
+                convention.raise_fault(code, Fault::ContinuationUsed);
+                code.end();
                 convention.return_value(code, own.value);
             }
             Support::Wind => {
@@ -204,7 +217,9 @@ impl SupportModule {
         }
     }
 
-    /// Calls the procedure of an apply record with its list of arguments.
+    /// Calls the procedure of an apply record with its list of arguments: a closure with as many as it takes as
+    /// parameters, and the rest as a list when its last parameter takes them; a continuation by a throw of the arguments
+    /// as its values.
     fn apply(&self, code: &mut InstructionSink<'_>, own: Own) {
         let convention = &self.convention;
         let paths = &convention.paths;
@@ -215,28 +230,30 @@ impl SupportModule {
         convention.lower_sp(code, own.record);
         code.local_get(own.first).local_get(own.second);
         convention.call_runtime(code, Control::ApplyTarget);
-        code.local_tee(own.target).i32_const(0).i32_lt_s().if_(BlockType::Empty);
-        code.local_get(own.target).i32_const(-1).i32_eq().if_(BlockType::Empty);
-        // A continuation takes at most one value.
+        code.local_tee(own.packed).i64_const(0).i64_lt_s().if_(BlockType::Empty);
+        code.local_get(own.packed).i64_const(-1).i64_eq().if_(BlockType::Empty);
+        // A continuation receives one argument as its value, and any other count as that many values.
         code.local_get(own.first);
         paths.is_pair(code, own.second);
+        code.if_(BlockType::Result(ValType::I32));
+        paths.cdr(code, own.second);
+        code.i64_const(Value::NULL.to_bits() as i64).i64_eq();
+        code.else_().i32_const(0).end();
         code.if_(BlockType::Result(ValType::I64));
         paths.car(code, own.second);
-        code.else_().i64_const(Value::VOID.to_bits() as i64).end();
+        code.else_();
+        self.window(code);
+        code.local_get(own.second).i64_store(self.memarg(WINDOW_VALUES));
+        code.i64_const(Value::VALUES.to_bits() as i64);
+        code.end();
         convention.control_call(code, Control::Throw);
         code.end();
         code.i32_const(-1);
         convention.control_call(code, Control::RaiseFault);
         code.end();
-        // Counts the arguments, then calls with as many.
-        let cursor = convention.scratch.value;
-        code.i32_const(0).local_set(own.count).local_get(own.second).local_set(cursor);
-        code.block(BlockType::Empty).loop_(BlockType::Empty);
-        paths.is_pair(code, cursor);
-        code.i32_eqz().br_if(1);
-        code.local_get(own.count).i32_const(1).i32_add().local_set(own.count);
-        paths.cdr(code, cursor);
-        code.local_set(cursor).br(0).end().end();
+        code.local_get(own.packed).i32_wrap_i64().local_set(own.target);
+        code.local_get(own.packed).i64_const(APPLY_POSITIONAL_SHIFT).i64_shr_u().i64_const(0xff).i64_and().i32_wrap_i64();
+        code.local_get(own.packed).i64_const(APPLY_LISTED).i64_and().i64_const(0).i64_ne().i32_add().local_set(own.count);
         for _ in 0..CALLS {
             code.block(BlockType::Empty);
         }
@@ -244,10 +261,19 @@ impl SupportModule {
         for count in 0..CALLS {
             code.end();
             code.local_get(own.first);
-            for _ in 0..count {
+            if count > 0 {
+                for _ in 0..count - 1 {
+                    paths.car(code, own.second);
+                    paths.cdr(code, own.second);
+                    code.local_set(own.second);
+                }
+                // The last parameter takes the others as a list, or the last argument.
+                code.local_get(own.packed).i64_const(APPLY_LISTED).i64_and().i64_const(0).i64_ne();
+                code.if_(BlockType::Result(ValType::I64));
+                code.local_get(own.second);
+                code.else_();
                 paths.car(code, own.second);
-                paths.cdr(code, own.second);
-                code.local_set(own.second);
+                code.end();
             }
             code.local_get(own.target).return_call_indirect(convention.table, convention.types.calls[count]);
         }

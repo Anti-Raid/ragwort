@@ -178,6 +178,11 @@ pub(crate) struct Stacks {
     main_marks: u64,
     /// The main program's winders while a coroutine runs, also in their root slot.
     main_winders: u64,
+    /// Byte offset from `base` of the escape record of the running program's innermost one-shot continuation whose
+    /// records are in place, `0` for none. Each such continuation names the next one below it. See [`records`].
+    one_shot: usize,
+    /// The main program's `one_shot` while a coroutine runs.
+    main_one_shot: usize,
     /// Counts the settles. A coroutine entered since the last one has this in its `seen` field.
     epoch: u64,
     /// True if the main program's segment was entered since the last settle.
@@ -206,6 +211,8 @@ impl Stacks {
             main_frame: 0,
             main_marks: Value::NULL.to_bits(),
             main_winders: Value::NULL.to_bits(),
+            one_shot: 0,
+            main_one_shot: 0,
             epoch: 1,
             main_seen: true,
             seen: Vec::new(),
@@ -308,6 +315,24 @@ impl Stacks {
                 self.main_marks = marks;
                 self.main_winders = winders;
             }
+        }
+    }
+
+    /// Returns the `one_shot` of `owner`, a coroutine or `#f` for the main program, while it is away.
+    fn one_shot_of<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>) -> usize {
+        match owner.downcast::<WasmCoroutine>(mc) {
+            Some(made) => made.one_shot(mc) as usize,
+            None => self.main_one_shot,
+        }
+    }
+
+    /// Saves `one_shot` as that of `owner`, a coroutine or `#f` for the main program, while it is away.
+    fn save_one_shot<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>, one_shot: usize) {
+        // An escape record lies in a segment, whose byte length fits.
+        let one_shot = u32::try_from(one_shot).unwrap_or(u32::MAX);
+        match owner.downcast::<WasmCoroutine>(mc) {
+            Some(made) => made.set_one_shot(mc, one_shot),
+            None => self.main_one_shot = one_shot as usize,
         }
     }
 
@@ -496,6 +521,21 @@ pub fn set_pause(at: u64) -> i32 {
     })
 }
 
+impl Stacks {
+    /// Makes compiled code pause at its next charge, so that a collection that is due runs at the step boundary.
+    pub(crate) fn pause_now(&self) {
+        self.window.pause_at.set(ragwort_wasm_layout::PAUSE_NOW);
+    }
+
+    /// Drops a request of [`Stacks::pause_now`] at a new step, so that a host that sets no new pause does not pause at
+    /// every charge after it.
+    pub(crate) fn forget_pause_now(&self) {
+        if self.window.pause_at.get() == ragwort_wasm_layout::PAUSE_NOW {
+            self.window.pause_at.set(0);
+        }
+    }
+}
+
 /// Returns the address of the [`Window`] (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`.
 pub fn stack_window() -> u32 {
     // `base` is the window's first field, so its address is the window's.
@@ -530,6 +570,7 @@ pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
             CORO_NEW,
             0,
             Value::NULL,
+            0,
         )
         .map_err(code)?;
         Ok(Value::object(mc, made))
@@ -632,6 +673,7 @@ impl Stacks {
         self.save_top(mc, resumer, used);
         self.save_frame(mc, resumer, self.window.frame.get());
         self.save_registers(mc, resumer);
+        self.save_one_shot(mc, resumer, self.one_shot);
         made.set_resumer(mc, resumer);
         made.set_state(mc, CORO_RUNNING);
         self.current = co.to_bits();
@@ -640,6 +682,7 @@ impl Stacks {
         let frame = made.frame(mc) as usize;
         self.window.frame.set(frame);
         self.show_registers(self.registers_of(mc, co));
+        self.one_shot = self.one_shot_of(mc, co);
         i32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
@@ -663,6 +706,14 @@ impl Stacks {
             (top, frame)
         };
         let resumer_registers = self.registers_of(mc, resumer);
+        let resumer_one_shot = self.one_shot_of(mc, resumer);
+        // A dead coroutine's one-shot continuations were copied out when its records were cut. See [`records`].
+        let kept_one_shot = if state == CORO_DEAD {
+            0
+        } else {
+            self.one_shot
+        };
+        made.set_one_shot(mc, u32::try_from(kept_one_shot).map_err(|_| ERR_OUT_OF_BOUNDS)?);
         made.set_top(mc, u32::try_from(kept).map_err(|_| ERR_OUT_OF_BOUNDS)?);
         made.set_frame(mc, u32::try_from(kept_frame).map_err(|_| ERR_OUT_OF_BOUNDS)?);
         self.save_registers(mc, Value::from_bits(self.current));
@@ -673,6 +724,7 @@ impl Stacks {
         self.show(mc, segment, resumer_top);
         self.window.frame.set(resumer_frame);
         self.show_registers(resumer_registers);
+        self.one_shot = resumer_one_shot;
         Ok(resumed)
     }
 

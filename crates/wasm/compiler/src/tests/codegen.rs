@@ -1,0 +1,757 @@
+//! The code generator against the bytecode VM: each program runs on both, and their results must agree. The wasm side
+//! loads the compiled module as a host does (`ABI.md`, section 4.18), and drives it through its pauses with a moving
+//! collection at each boundary.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use super::*;
+use crate::support::{SUPPORT_FUNCTIONS, SupportModule, enter_name};
+use crate::{RUNTIME_MODULE, TABLE_MODULE};
+use ragwort_bytecode_compiler::{Compiler, CompilerOptions};
+use ragwort_common_core::objects::{Condition, ConditionFields, ModuleFields};
+use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
+use ragwort_common_compiler::{Pipeline, Var, ir};
+use ragwort_common_core::kind::Kind;
+use ragwort_common_front::{Core, Lambda, Place};
+use ragwort_common_types::gc::{Arena, Gc};
+use ragwort_wasm_layout::{STATUS_PAUSED, STATUS_RAISED, WINDOW_VALUE};
+use ragwort_common_types::syntax::SyntaxSpan;
+use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
+
+const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
+
+/// Work in each slice: small, so loops pause often.
+const SLICE: u64 = 1 << 12;
+const ALLOWANCE: u64 = 1 << 30;
+const FUEL: u64 = 1 << 34;
+const SENTINEL: i64 = ragwort_wasm_layout::ERROR_SENTINEL as i64;
+
+/// A result, the same on both back ends.
+#[derive(Clone, Debug, PartialEq)]
+enum Seen {
+    Fixnum(i64),
+    Flonum(f64),
+    Boolean(bool),
+    Null,
+    Void,
+    String(String),
+    Symbol(String),
+    Pair(Box<Seen>, Box<Seen>),
+    Vector(Vec<Seen>),
+    /// A value of another kind, by its kind's name.
+    Other(&'static str),
+    /// A raise of an error object of this fault kind.
+    Raised(&'static str),
+}
+
+fn fix<'gc>(n: i64) -> Value<'gc> {
+    Value::fixnum(n).expect("a fixnum")
+}
+
+fn q<'gc>(n: i64) -> Core<'gc> {
+    Core::Quote(fix(n))
+}
+
+fn var<'gc>(v: u32) -> Core<'gc> {
+    Core::Ref(Place::Local(Var(v)))
+}
+
+fn prim<'gc>(intrinsic: Intrinsic, args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Intrinsic(intrinsic), args, None)
+}
+
+fn when<'gc>(test: Core<'gc>, then: Core<'gc>, other: Core<'gc>) -> Core<'gc> {
+    Core::If(Box::new(test), Box::new(then), Box::new(other))
+}
+
+fn let_<'gc>(binds: Vec<(u32, Core<'gc>)>, body: Core<'gc>) -> Core<'gc> {
+    let mut pairs = Vec::new();
+    for (v, e) in binds {
+        pairs.push((Var(v), e));
+    }
+    Core::Let(pairs, Box::new(body))
+}
+
+fn letrec<'gc>(binds: Vec<(u32, Core<'gc>)>, body: Core<'gc>) -> Core<'gc> {
+    let mut pairs = Vec::new();
+    for (v, e) in binds {
+        pairs.push((Var(v), e));
+    }
+    Core::Letrec(pairs, Box::new(body))
+}
+
+fn lambda_id() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lambda<'gc>(params: &[u32], body: Core<'gc>) -> Core<'gc> {
+    let mut vars = Vec::new();
+    for v in params {
+        vars.push(Var(*v));
+    }
+    Core::Lambda(Lambda { id: lambda_id(), params: vars, optional: 0, rest: None, body: Box::new(body), name: None, at: None })
+}
+
+fn app<'gc>(f: Core<'gc>, args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::App(Box::new(f), args, None)
+}
+
+fn text<'gc>(mc: &Mutation<'gc>, content: &str) -> Value<'gc> {
+    ragwort_common_types::string::from_str(&Strings::new(mc), content).expect("a string").value()
+}
+
+fn symbol<'gc>(mc: &Mutation<'gc>, name: &str) -> Value<'gc> {
+    let symbols = ragwort_common_types::symbol::Symbols::of_arena(mc).expect("the intern table");
+    symbols.intern_str(&Strings::new(mc), name).expect("a symbol").value(mc)
+}
+
+fn slot<'gc>(slot: u32, checked: bool) -> Core<'gc> {
+    Core::Ref(Place::Slot { slot, checked })
+}
+
+fn set_slot<'gc>(slot: u32, value: Core<'gc>) -> Core<'gc> {
+    Core::Set(Place::Slot { slot, checked: false }, Box::new(value))
+}
+
+/// The initial values of the module's variables, on both back ends.
+fn initial<'gc>() -> [Value<'gc>; 4] {
+    [fix(0), fix(1), fix(2), Value::UNDEFINED]
+}
+
+/// Reads `value` of the VM.
+fn seen_vm<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Seen {
+    if let Some(number) = value.as_fixnum() {
+        return Seen::Fixnum(number);
+    }
+    if value == Value::TRUE || value == Value::FALSE {
+        return Seen::Boolean(value == Value::TRUE);
+    }
+    if value == Value::NULL {
+        return Seen::Null;
+    }
+    if value == Value::VOID {
+        return Seen::Void;
+    }
+    if let Some(double) = value.as_flonum(mc) {
+        return Seen::Flonum(double);
+    }
+    if let Some(pair) = Pair::of(value) {
+        return Seen::Pair(Box::new(seen_vm(mc, pair.head(mc))), Box::new(seen_vm(mc, pair.tail(mc))));
+    }
+    if let Some(vector) = AnyVector::of(value) {
+        let mut items = Vec::new();
+        for index in 0..vector.len(mc) {
+            items.push(seen_vm(mc, vector.get(mc, index).expect("an item")));
+        }
+        return Seen::Vector(items);
+    }
+    let strings = Strings::new(mc);
+    if let Some(string) = strings.string(value) {
+        return Seen::String(ragwort_common_types::string::to_string(&strings, string));
+    }
+    if let Some(symbol) = Symbol::of(value) {
+        return Seen::Symbol(ragwort_common_types::string::to_string(&strings, symbol.name(mc)));
+    }
+    Seen::Other("other")
+}
+
+/// Runs `procedure` on the VM with `args`.
+fn run_vm<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Seen {
+    let mut machine = Machine::start(mc, MIN_SEGMENT, procedure, args).expect("a machine");
+    loop {
+        match machine.run(mc).expect("a run") {
+            Outcome::Paused => {}
+            Outcome::Yielded(_) => panic!("yielded"),
+            Outcome::Done(value) => return seen_vm(mc, value),
+            Outcome::Raised(raised) => {
+                let fault = raised.downcast::<Condition>(mc).expect("a condition").failure(mc).expect("a failure").fault;
+                return Seen::Raised(ragwort_common_core::Fault::KINDS[fault.kind()]);
+            }
+        }
+    }
+}
+
+fn module<'gc>(mc: &Mutation<'gc>) -> Gc<'gc, ragwort_bytecode_vm::objects::Module> {
+    let made = ragwort_common_core::module::Modules(mc).make(Value::FALSE, &initial()).expect("a module");
+    for (index, value) in initial().into_iter().enumerate() {
+        made.items(mc).set(mc, index, value);
+    }
+    made
+}
+
+/// The wasm side: the runtime, the support module and one compiled module, linked in one store.
+struct Loaded {
+    store: Store<()>,
+    runtime: Instance,
+    support: Instance,
+    compiled: Instance,
+    memory: Memory,
+    error_word: usize,
+    window: usize,
+    table_base: u32,
+    root: u32,
+    /// The work of a slice between pauses.
+    slice: u64,
+}
+
+/// The engine, the runtime and the support module, compiled once for all the tests.
+struct Shared {
+    engine: Engine,
+    runtime: wasmtime::Module,
+    support: wasmtime::Module,
+}
+
+fn shared() -> &'static Shared {
+    static SHARED: std::sync::OnceLock<Shared> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| {
+        let mut config = Config::new();
+        config.wasm_tail_call(true);
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("an engine");
+        let runtime = wasmtime::Module::new(&engine, std::fs::read(RUNTIME).expect("the runtime asset")).expect("the runtime");
+        let support = wasmtime::Module::new(&engine, SupportModule::bytes()).expect("the support module");
+        Shared { engine, runtime, support }
+    })
+}
+
+/// Checks that `bytes` validate with exactly the features of the baseline (`ABI.md`, section 1).
+fn validate_baseline(bytes: &[u8]) {
+    use wasmparser::WasmFeatures;
+    let features = WasmFeatures::WASM1
+        | WasmFeatures::MULTI_VALUE
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::SIMD
+        | WasmFeatures::BULK_MEMORY
+        | WasmFeatures::SIGN_EXTENSION
+        | WasmFeatures::SATURATING_FLOAT_TO_INT;
+    wasmparser::Validator::new_with_features(features).validate_all(bytes).expect("the module validates with the baseline features");
+}
+
+impl Loaded {
+    fn new(compiled: &Compiled, slice: u64) -> Loaded {
+        validate_baseline(&compiled.bytes);
+        let shared = shared();
+        let engine = &shared.engine;
+        let compiled_module = wasmtime::Module::new(engine, &compiled.bytes).expect("the compiled module compiles");
+        let mut store = Store::new(engine, ());
+        store.set_fuel(FUEL).expect("fuel");
+        let mut linker = Linker::new(engine);
+        linker.allow_shadowing(true);
+        linker.func_wrap("ragwort", "host_object", |_op: i32, _handle: i64, _exchange: i32| -> i64 { -3 }).expect("the import");
+        let runtime = linker.instantiate(&mut store, &shared.runtime).expect("the runtime instantiates");
+        linker.instance(&mut store, RUNTIME_MODULE, runtime).expect("the runtime links");
+        let size = SUPPORT_FUNCTIONS + compiled.table_size;
+        let table = Table::new(&mut store, wasmtime::TableType::new(wasmtime::RefType::FUNCREF, size, None).expect("a table type"), Ref::Func(None)).expect("a table");
+        linker.define(&store, TABLE_MODULE, "table", table).expect("the table");
+        let base_type = wasmtime::GlobalType::new(wasmtime::ValType::I32, Mutability::Const);
+        let support_base = Global::new(&mut store, base_type.clone(), Val::I32(0)).expect("a global");
+        linker.define(&store, TABLE_MODULE, "table_base", support_base).expect("the base");
+        let support = linker.instantiate(&mut store, &shared.support).expect("the support module links");
+        let compiled_base = Global::new(&mut store, base_type, Val::I32(SUPPORT_FUNCTIONS as i32)).expect("a global");
+        linker.define(&store, TABLE_MODULE, "table_base", compiled_base).expect("the base");
+        let compiled_instance = linker.instantiate(&mut store, &compiled_module).expect("the compiled module links");
+        let memory = runtime.get_memory(&mut store, "memory").expect("the runtime's memory");
+        let mut loaded = Loaded {
+            store,
+            runtime,
+            support,
+            compiled: compiled_instance,
+            memory,
+            error_word: 0,
+            window: 0,
+            table_base: SUPPORT_FUNCTIONS,
+            root: compiled.root,
+            slice,
+        };
+        assert_eq!(loaded.call(Which::Runtime, "gc_init", &[Val::I32(256 << 20), Val::I32(8)]), 0);
+        loaded.error_word = loaded.call(Which::Runtime, "gc_last_error_addr", &[]) as usize;
+        assert_eq!(loaded.call(Which::Support, "init", &[]), 1);
+        loaded.window = loaded.call(Which::Runtime, "gc_stack_window", &[]) as usize;
+        assert_eq!(loaded.call(Which::Runtime, "gc_begin_step", &[]), 0);
+        assert_eq!(loaded.call(Which::Runtime, "gc_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
+        loaded.load(compiled);
+        loaded.next_slice();
+        loaded
+    }
+
+    /// Loads `compiled`: makes the module vector and the program vector with its constants, roots the program vector in
+    /// slot 0, and runs the module's `init`.
+    fn load(&mut self, compiled: &Compiled) {
+        let slots = compiled.slots.max(initial().len() as u32);
+        let undefined = bits(Value::UNDEFINED);
+        let module = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(slots as i32), Val::I64(undefined)]);
+        for (index, value) in (0..).zip(initial()) {
+            self.vector_set(module, index, bits(value));
+        }
+        let count = ragwort_wasm_layout::PROGRAM_CONSTANTS + compiled.constants.len() as u32;
+        let program = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(count as i32), Val::I64(bits(Value::VOID))]);
+        assert_eq!(self.call(Which::Runtime, "gc_set_root", &[Val::I32(0), Val::I64(program)]), 0);
+        self.vector_set(program, ragwort_wasm_layout::PROGRAM_MODULE, module);
+        for (position, constant) in (0..).zip(&compiled.constants) {
+            let made = self.make(program, constant);
+            self.vector_set(program, ragwort_wasm_layout::PROGRAM_CONSTANTS + position, made);
+        }
+        assert_eq!(self.call(Which::Compiled, "init", &[Val::I32(0)]), 1, "the stamps match");
+    }
+
+    fn part(&mut self, program: i64, part: Part) -> i64 {
+        match part {
+            Part::Bits(bits) => bits as i64,
+            Part::Constant(index) => {
+                let at = ragwort_wasm_layout::PROGRAM_CONSTANTS + index;
+                self.call(Which::Runtime, "gc_vector_ref", &[Val::I64(program), Val::I32(at as i32)])
+            }
+        }
+    }
+
+    fn make(&mut self, program: i64, constant: &Constant) -> i64 {
+        match constant {
+            Constant::String(text) | Constant::Symbol(text) => {
+                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(text.len() as i32)]) as usize;
+                self.memory.write(&mut self.store, address, text.as_bytes()).expect("the scratch buffer");
+                let name = if let Constant::String(_) = constant {
+                    "gc_string_from_scratch"
+                } else {
+                    "gc_intern_from_scratch"
+                };
+                self.call(Which::Runtime, name, &[Val::I32(text.len() as i32)])
+            }
+            Constant::Flonum(double) => self.call(Which::Runtime, "gc_flonum", &[Val::F64(double.to_bits())]),
+            Constant::Pair(head, tail) => {
+                let head = self.part(program, *head);
+                let tail = self.part(program, *tail);
+                self.call(Which::Runtime, "gc_cons", &[Val::I64(head), Val::I64(tail)])
+            }
+            Constant::Vector(items) => {
+                let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(items.len() as i32), Val::I64(bits(Value::VOID))]);
+                for (index, item) in (0..).zip(items) {
+                    let value = self.part(program, *item);
+                    self.vector_set(vector, index, value);
+                }
+                self.call(Which::Runtime, "gc_vector_freeze", &[Val::I64(vector)])
+            }
+        }
+    }
+
+    fn vector_set(&mut self, vector: i64, index: u32, value: i64) {
+        assert_eq!(self.call(Which::Runtime, "gc_vector_set", &[Val::I64(vector), Val::I32(index as i32), Val::I64(value)]), 0);
+    }
+
+    fn instance(&self, which: Which) -> Instance {
+        match which {
+            Which::Runtime => self.runtime,
+            Which::Support => self.support,
+            Which::Compiled => self.compiled,
+        }
+    }
+
+    fn call(&mut self, which: Which, name: &str, params: &[Val]) -> i64 {
+        let function = self.instance(which).get_func(&mut self.store, name).unwrap_or_else(|| panic!("export {name}"));
+        let mut results = [Val::I64(0)];
+        let count = function.ty(&self.store).results().len();
+        function.call(&mut self.store, params, &mut results[..count]).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        if count == 0 {
+            return 0;
+        }
+        match results[0] {
+            Val::I32(number) => i64::from(number),
+            Val::I64(number) => number,
+            _ => panic!("{name} returned no number"),
+        }
+    }
+
+    fn next_slice(&mut self) {
+        let left = self.call(Which::Runtime, "gc_work_left", &[]) as u64;
+        assert_eq!(self.call(Which::Runtime, "gc_set_pause", &[Val::I64(left.saturating_sub(self.slice) as i64)]), 0);
+    }
+
+    fn status(&self) -> i32 {
+        let mut word = [0; 4];
+        self.memory.read(&self.store, self.error_word, &mut word).expect("the last-error word");
+        i32::from_le_bytes(word)
+    }
+
+    /// Runs the program's body, through its pauses. Returns the result and the count of pauses.
+    fn run_root(&mut self) -> (i64, u32) {
+        let index = self.table_base + self.root;
+        let this = self.call(Which::Runtime, "gc_make_closure", &[Val::I32(index as i32), Val::I32(0), Val::I32(0)]);
+        let result = self.call(Which::Support, &enter_name(0), &[Val::I32(index as i32), Val::I64(this)]);
+        self.drive(result)
+    }
+
+    /// Runs the closure `procedure` of the compiled module with `args`, through its pauses.
+    fn run_closure(&mut self, procedure: i64, args: &[i64]) -> (i64, u32) {
+        let index = self.call(Which::Runtime, "gc_closure_func", &[Val::I64(procedure)]);
+        let mut params = vec![Val::I32(index as i32), Val::I64(procedure)];
+        for arg in args {
+            params.push(Val::I64(*arg));
+        }
+        let result = self.call(Which::Support, &enter_name(args.len()), &params);
+        self.drive(result)
+    }
+
+    fn drive(&mut self, result: i64) -> (i64, u32) {
+        let mut result = result;
+        let mut pauses = 0;
+        while result == SENTINEL && self.status() == STATUS_PAUSED {
+            pauses += 1;
+            assert_eq!(self.call(Which::Runtime, "gc_end_step", &[]), 0);
+            assert_eq!(self.call(Which::Runtime, "gc_collect_evacuating", &[]), 0);
+            assert_eq!(self.call(Which::Runtime, "gc_begin_step", &[]), 0);
+            self.next_slice();
+            result = self.call(Which::Support, "continue_run", &[]);
+        }
+        (result, pauses)
+    }
+
+    /// Reads the result of a run.
+    fn seen(&mut self, result: i64) -> Seen {
+        if result == SENTINEL && self.status() == STATUS_RAISED {
+            let mut word = [0; 8];
+            self.memory.read(&self.store, self.window + WINDOW_VALUE as usize, &mut word).expect("the window");
+            let raised = i64::from_le_bytes(word);
+            let kind = self.call(Which::Runtime, "gc_error_kind", &[Val::I64(raised)]);
+            return Seen::Raised(ragwort_common_core::Fault::KINDS[kind as usize]);
+        }
+        assert_ne!(result, SENTINEL, "the run failed with status {}", self.status());
+        self.read(result)
+    }
+
+    fn read(&mut self, value: i64) -> Seen {
+        let word = value as u64;
+        if word & 1 == 0 {
+            return Seen::Fixnum(value >> 1);
+        }
+        for (constant, seen) in [(Value::TRUE, Seen::Boolean(true)), (Value::FALSE, Seen::Boolean(false)), (Value::NULL, Seen::Null), (Value::VOID, Seen::Void)] {
+            if word == constant.to_bits() {
+                return seen;
+            }
+        }
+        let kind = Kind::ALL[self.call(Which::Runtime, "gc_kind_of", &[Val::I64(value)]) as usize];
+        match kind {
+            Kind::Number => {
+                let function = self.runtime.get_func(&mut self.store, "gc_as_flonum").expect("gc_as_flonum");
+                let mut results = [Val::F64(0)];
+                function.call(&mut self.store, &[Val::I64(value)], &mut results).expect("a flonum");
+                Seen::Flonum(f64::from_bits(results[0].unwrap_f64().to_bits()))
+            }
+            Kind::String | Kind::Symbol => {
+                let name = if kind == Kind::String {
+                    "gc_string_to_scratch"
+                } else {
+                    "gc_symbol_to_scratch"
+                };
+                let len = self.call(Which::Runtime, name, &[Val::I64(value)]) as usize;
+                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(0)]) as usize;
+                let mut bytes = vec![0; len];
+                self.memory.read(&self.store, address, &mut bytes).expect("the scratch buffer");
+                let text = String::from_utf8(bytes).expect("UTF-8");
+                if kind == Kind::String {
+                    Seen::String(text)
+                } else {
+                    Seen::Symbol(text)
+                }
+            }
+            Kind::Pair => {
+                let head = self.call(Which::Runtime, "gc_car", &[Val::I64(value)]);
+                let tail = self.call(Which::Runtime, "gc_cdr", &[Val::I64(value)]);
+                Seen::Pair(Box::new(self.read(head)), Box::new(self.read(tail)))
+            }
+            Kind::Vector => {
+                let len = self.call(Which::Runtime, "gc_vector_len", &[Val::I64(value)]);
+                let mut items = Vec::new();
+                for index in 0..len {
+                    let item = self.call(Which::Runtime, "gc_vector_ref", &[Val::I64(value), Val::I32(index as i32)]);
+                    items.push(self.read(item));
+                }
+                Seen::Vector(items)
+            }
+            _ => Seen::Other("other"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    Runtime,
+    Support,
+    Compiled,
+}
+
+fn bits(value: Value<'_>) -> i64 {
+    value.to_bits() as i64
+}
+
+/// Compiles the program from `build` for both back ends.
+fn both<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>) -> (Value<'gc>, Result<Compiled, CompileError>) {
+    let thunk = Compiler::DEFAULT.compile_core(mc, Some(module(mc)), build).expect("the VM compiles it");
+    let trees = ragwort_common_alloc::Arena::new();
+    let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+    let compiled = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).and_then(|mut program| {
+        pipeline.optimize_l5(mc, &mut program);
+        compile(mc, &program)
+    });
+    (thunk, compiled)
+}
+
+/// Runs the program from `build` on both back ends, checks that they agree, and returns the result and the pauses.
+/// What a run on both back ends gave.
+struct Agreed {
+    seen: Seen,
+    /// The pauses of the wasm run.
+    pauses: u32,
+    /// The region heads of the compiled module: each has a resume function in the table, past one entry per function.
+    heads: u32,
+}
+
+fn agree(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Agreed {
+    agree_in_slices(SLICE, build)
+}
+
+/// Runs as [`agree`] does, with `slice` units of work between pauses.
+fn agree_in_slices(slice: u64, build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Agreed {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let core = build(mc);
+        let (thunk, compiled) = both(mc, &core);
+        let compiled = compiled.expect("the wasm back end compiles it");
+        let expected = run_vm(mc, thunk, &[]);
+        let mut loaded = Loaded::new(&compiled, slice);
+        let (result, pauses) = loaded.run_root();
+        let seen = loaded.seen(result);
+        assert_eq!(seen, expected);
+        Agreed { seen, pauses, heads: compiled.table_size - (compiled.root + 1) }
+    })
+}
+
+/// Returns why the wasm back end cannot compile the program from `build`.
+fn refused(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> CompileError {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let core = build(mc);
+        let (_, compiled) = both(mc, &core);
+        compiled.expect_err("the wasm back end refuses it")
+    })
+}
+
+/// `(let loop ((i n) (acc 0)) (if (= i 0) acc (loop (- i 1) (+ acc i))))`.
+fn sum_to<'gc>(n: Core<'gc>) -> Core<'gc> {
+    let span = SyntaxSpan::default();
+    Core::Loop(
+        Var(90),
+        vec![(Var(91), n), (Var(92), q(0))],
+        Box::new(when(
+            prim(Intrinsic::NumEq, vec![var(91), q(0)]),
+            Core::Break(Var(90), Box::new(var(92)), span),
+            Core::Continue(Var(90), vec![prim(Intrinsic::Sub, vec![var(91), q(1)]), prim(Intrinsic::Add, vec![var(92), var(91)])], span),
+        )),
+    )
+}
+
+#[test]
+fn arithmetic_agrees_with_the_vm_and_overflows_to_bignums() {
+    agree(|_| prim(Intrinsic::Add, vec![q(40), q(2)]));
+    agree(|_| prim(Intrinsic::Sub, vec![q(2), q(40)]));
+    agree(|_| prim(Intrinsic::Lt, vec![q(2), q(40)]));
+    agree(|_| prim(Intrinsic::Ge, vec![q(2), q(40)]));
+    agree(|_| prim(Intrinsic::Mul, vec![q(6), q(7)]));
+    // Past the largest fixnum and back.
+    let max = Value::MAX_FIXNUM;
+    agree(|_| prim(Intrinsic::Sub, vec![prim(Intrinsic::Add, vec![q(max), q(5)]), q(max)]));
+    agree(|_| prim(Intrinsic::Add, vec![q(1), Core::Quote(Value::TRUE)]));
+}
+
+#[test]
+fn strings_symbols_lists_and_vectors_come_through_as_constants() {
+    agree(|mc| Core::Quote(text(mc, "hello, wasm")));
+    agree(|mc| {
+        let first = text(mc, "a longer string than fits inline");
+        let second = text(mc, "!");
+        prim(Intrinsic::StringAppend, vec![Core::Quote(first), Core::Quote(second)])
+    });
+    agree(|mc| {
+        let symbol = symbol(mc, "a-symbol");
+        let text = text(mc, "text in a list");
+        let tail = ragwort_common_types::pair::Pairs::new(mc).list(&[symbol, text, fix(3)]).expect("a list");
+        Core::Quote(tail)
+    });
+    agree(|mc| {
+        let vector = ragwort_common_types::vector::Vectors::new(mc).immutable_from_slice(&[fix(1), fix(2), Value::TRUE]).expect("a vector").value(mc);
+        prim(Intrinsic::VectorRef, vec![Core::Quote(vector), q(1)])
+    });
+    agree(|mc| Core::Quote(Value::flonum(mc, 0.1).expect("a flonum")));
+    // A part that two items share is one constant.
+    agree(|mc| {
+        let shared = text(mc, "shared by both items");
+        let pair = ragwort_common_types::pair::Pairs::new(mc).list(&[shared, shared]).expect("a list");
+        Core::Quote(ragwort_common_types::vector::Vectors::new(mc).immutable_from_slice(&[pair, shared, pair]).expect("a vector").value(mc))
+    });
+}
+
+#[test]
+fn tables_agree_with_the_vm() {
+    agree(|mc| {
+        let key = symbol(mc, "key");
+        let_(
+            vec![(1, prim(Intrinsic::MakeTable, vec![]))],
+            let_(
+                vec![(2, prim(Intrinsic::TableSet, vec![var(1), Core::Quote(key), q(7)]))],
+                prim(Intrinsic::TableRef, vec![var(1), Core::Quote(key), Core::Quote(Value::FALSE)]),
+            ),
+        )
+    });
+}
+
+#[test]
+fn loops_pause_and_survive_moving_collections() {
+    let summed = agree(|_| sum_to(q(100_000)));
+    assert_eq!(summed.seen, Seen::Fixnum(5_000_050_000));
+    assert!(summed.pauses > 10, "the loop paused {} times", summed.pauses);
+    // A loop that keeps a growing list across pauses, so each boundary moves live objects.
+    let consed = agree(|_| {
+        let span = SyntaxSpan::default();
+        Core::Loop(
+            Var(80),
+            vec![(Var(81), q(20_000)), (Var(82), Core::Quote(Value::NULL))],
+            Box::new(when(
+                prim(Intrinsic::NumEq, vec![var(81), q(0)]),
+                Core::Break(Var(80), Box::new(prim(Intrinsic::Length, vec![var(82)])), span),
+                Core::Continue(Var(80), vec![prim(Intrinsic::Sub, vec![var(81), q(1)]), prim(Intrinsic::Cons, vec![var(81), var(82)])], span),
+            )),
+        )
+    });
+    assert_eq!(consed.seen, Seen::Fixnum(20_000));
+    assert!(consed.pauses > 0);
+}
+
+#[test]
+fn allocations_make_compiled_code_pause_for_a_due_collection() {
+    // The slice never runs out, so only the runtime's request at a due collection pauses this loop.
+    let allocated = agree_in_slices(ALLOWANCE, |_| {
+        let span = SyntaxSpan::default();
+        Core::Loop(
+            Var(70),
+            vec![(Var(71), q(3_000)), (Var(72), Core::Quote(Value::NULL))],
+            Box::new(when(
+                prim(Intrinsic::NumEq, vec![var(71), q(0)]),
+                Core::Break(Var(70), Box::new(prim(Intrinsic::Length, vec![var(72)])), span),
+                Core::Continue(Var(70), vec![prim(Intrinsic::Sub, vec![var(71), q(1)]), prim(Intrinsic::Cons, vec![prim(Intrinsic::MakeVector, vec![q(64), var(71)]), var(72)])], span),
+            )),
+        )
+    });
+    assert_eq!(allocated.seen, Seen::Fixnum(3_000));
+    assert!(allocated.pauses > 0, "no collection was due");
+}
+
+#[test]
+fn switches_of_each_kind_agree_with_the_vm() {
+    for index in [-1, 0, 1, 2, 3, 9] {
+        agree(|_| Core::Switch(Box::new(q(index)), vec![q(10), q(11), q(12)], Box::new(q(99))));
+    }
+    agree(|mc| Core::Switch(Box::new(Core::Quote(text(mc, "no"))), vec![q(1)], Box::new(q(2))));
+}
+
+#[test]
+fn mutually_recursive_loops_compile_as_an_irreducible_join() {
+    // even? and odd? called in tail position become one join group of blocks that jump to each other.
+    // Module variable 1 holds 1, which the compiler cannot see, so the loop has two entries.
+    for (n, first) in [(0, 1), (7, 1), (7, 0), (10_000, 0)] {
+        let joined = agree(|_| {
+            letrec(
+                vec![
+                    (10, lambda(&[11], when(prim(Intrinsic::NumEq, vec![var(11), q(0)]), Core::Quote(Value::TRUE), app(var(20), vec![prim(Intrinsic::Sub, vec![var(11), q(1)])])))),
+                    (20, lambda(&[21], when(prim(Intrinsic::NumEq, vec![var(21), q(0)]), Core::Quote(Value::FALSE), app(var(10), vec![prim(Intrinsic::Sub, vec![var(21), q(1)])])))),
+                ],
+                when(prim(Intrinsic::NumEq, vec![slot(1, false), q(first)]), app(var(10), vec![q(n)]), app(var(20), vec![q(n)])),
+            )
+        });
+        assert!(joined.heads >= 3, "the join has {} heads", joined.heads);
+    }
+}
+
+#[test]
+fn closures_capture_values_and_the_host_runs_them() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        // `(let ((k (+ m 40))) (lambda (x) (+ x k)))`, where module variable `m` holds 1, run with 1 on both back ends.
+        let core = let_(vec![(1, prim(Intrinsic::Add, vec![slot(1, false), q(40)]))], lambda(&[2], prim(Intrinsic::Add, vec![var(2), var(1)])));
+        let (thunk, compiled) = both(mc, &core);
+        let compiled = compiled.expect("it compiles");
+        let closure = run_vm_value(mc, thunk);
+        let expected = run_vm(mc, closure, &[fix(1)]);
+        let mut loaded = Loaded::new(&compiled, SLICE);
+        let (made, _) = loaded.run_root();
+        assert_ne!(made, SENTINEL);
+        let (result, _) = loaded.run_closure(made, &[bits(fix(1))]);
+        assert_eq!(loaded.seen(result), expected);
+        assert_eq!(expected, Seen::Fixnum(42));
+    });
+}
+
+#[test]
+fn upvalues_reach_loops_and_inner_closures() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        // `(let ((k (+ m 40))) (lambda (n) (loop ((i n) (acc 0)) (if (= i 0) (cons acc (lambda () k)) (loop (- i 1) (+ acc k))))))`:
+        // the loop reads the upvalue in its own region, and the inner closure captures it there.
+        let span = SyntaxSpan::default();
+        let body = Core::Loop(
+            Var(90),
+            vec![(Var(91), var(2)), (Var(92), q(0))],
+            Box::new(when(
+                prim(Intrinsic::NumEq, vec![var(91), q(0)]),
+                Core::Break(Var(90), Box::new(prim(Intrinsic::Cons, vec![var(92), lambda(&[], var(1))])), span),
+                Core::Continue(Var(90), vec![prim(Intrinsic::Sub, vec![var(91), q(1)]), prim(Intrinsic::Add, vec![var(92), var(1)])], span),
+            )),
+        );
+        let core = let_(vec![(1, prim(Intrinsic::Add, vec![slot(1, false), q(40)]))], lambda(&[2], body));
+        let (thunk, compiled) = both(mc, &core);
+        let compiled = compiled.expect("it compiles");
+        let closure = run_vm_value(mc, thunk);
+        let mut loaded = Loaded::new(&compiled, SLICE);
+        let (made, _) = loaded.run_root();
+        assert_ne!(made, SENTINEL);
+        let (result, pauses) = loaded.run_closure(made, &[bits(fix(5_000))]);
+        assert!(pauses > 0);
+        let pair = loaded.call(Which::Runtime, "gc_car", &[Val::I64(result)]);
+        assert_eq!(loaded.read(pair), Seen::Fixnum(205_000));
+        let inner = loaded.call(Which::Runtime, "gc_cdr", &[Val::I64(result)]);
+        let (captured, _) = loaded.run_closure(inner, &[]);
+        assert_eq!(loaded.seen(captured), Seen::Fixnum(41));
+        let pair = run_vm_value_with(mc, closure, &[fix(5_000)]);
+        assert_eq!(seen_vm(mc, Pair::of(pair).expect("a pair").head(mc)), Seen::Fixnum(205_000));
+    });
+}
+
+fn run_vm_value_with<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Value<'gc> {
+    let mut machine = Machine::start(mc, MIN_SEGMENT, procedure, args).expect("a machine");
+    loop {
+        match machine.run(mc).expect("a run") {
+            Outcome::Paused => {}
+            Outcome::Done(value) => return value,
+            _ => panic!("no value"),
+        }
+    }
+}
+
+fn run_vm_value<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Value<'gc> {
+    run_vm_value_with(mc, procedure, &[])
+}
+
+#[test]
+fn module_variables_are_read_written_and_checked() {
+    agree(|_| prim(Intrinsic::Add, vec![slot(1, false), slot(2, false)]));
+    agree(|_| let_(vec![(1, set_slot(0, q(30)))], prim(Intrinsic::Add, vec![slot(0, true), q(1)])));
+    agree(|_| slot(3, true));
+}
+
+#[test]
+fn calls_and_other_constructs_are_refused_by_name() {
+    assert_eq!(refused(|_| app(slot(0, false), vec![q(1)])), CompileError::NotYet("a call"));
+    assert_eq!(refused(|_| prim(Intrinsic::Values, vec![slot(0, false), slot(1, false)])), CompileError::NotYet("several values"));
+    let optional = refused(|_| {
+        Core::Lambda(Lambda { id: lambda_id(), params: vec![Var(1), Var(2)], optional: 1, rest: None, body: Box::new(var(1)), name: None, at: None })
+    });
+    assert_eq!(optional, CompileError::NotYet("optional parameters"));
+}

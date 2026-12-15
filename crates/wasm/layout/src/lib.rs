@@ -29,6 +29,9 @@ pub mod objects {
 
     /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
     /// carries encoded parameter arity, and `items` holds captured upvalues.
+    ///
+    /// `arity` is the count of required parameters, with [`crate::ARITY_REST`] set when the procedure takes the rest of
+    /// its arguments as a list. See `ABI.md`, section 4.16.
     pub struct WasmClosure {
         func_idx: u32,
         arity: u32,
@@ -42,7 +45,7 @@ pub mod objects {
     }
 
     /// Captured continuation (`call/cc`, `call/1cc`, `call/ec`). A copy of the segment slots above its delimiter record,
-    /// or for an escape continuation none. See `ABI.md`, section 4.15.
+    /// or for an escape or one-shot continuation none. See `ABI.md`, section 4.15.
     pub struct WasmContinuation {
         winders: Value,
         /// The continuation marks current when it was captured.
@@ -51,6 +54,7 @@ pub mod objects {
         owner: Value,
         /// Byte offset of the top record from the first copied slot. For an escape continuation, the byte offset from
         /// `base` of its escape record.
+        /// For a one-shot continuation, the byte offset from `base` of its escape record: its records stay in place.
         top: u32,
         /// Byte offset from `base` of the first copied slot when it was captured.
         start: u32,
@@ -59,6 +63,12 @@ pub mod objects {
         /// A [`crate::ContinuationKind`].
         kind: u32,
         used: bool,
+        /// For a one-shot continuation whose records a jump cut from the stack before it was used: a full continuation
+        /// holding a copy of them. `#f` while its records are in place.
+        copy: Value,
+        /// For a one-shot continuation, the escape record of the next one-shot continuation below it whose records are in
+        /// place on the same stack, `0` for none. See [`crate::ContinuationKind::OneShot`].
+        below: u32,
     } items Value
 
     /// A jump in progress: what a jump does once the winders it crosses have run. See `ABI.md`, section 4.15.
@@ -89,6 +99,9 @@ pub mod objects {
         seen: u64,
         /// Its continuation marks while it is away.
         marks: Value,
+        /// The escape record of its innermost one-shot continuation whose records are in place, `0` for none, while it is
+        /// away.
+        one_shot: u32,
     }
     }
 }
@@ -270,9 +283,19 @@ pub const APPLY_PROCEDURE: u32 = RECORD_HEADER_SLOTS;
 pub const APPLY_ARGUMENTS: u32 = APPLY_PROCEDURE + 1;
 /// Slots of an apply record.
 pub const APPLY_RECORD_SLOTS: u32 = APPLY_ARGUMENTS + 1;
-/// The most arguments that [`Support::Apply`] passes. Calls with more wait for the argument protocol of `ABI.md`, section
-/// 4.16.
-pub const APPLY_MAX: u32 = 6;
+/// The most arguments that a procedure takes as Wasm parameters. A procedure of more, or one with a rest list, takes the
+/// first arguments as parameters and the others as a list in its last parameter. See `ABI.md`, section 4.16.
+pub const PARAMS_MAX: u32 = 6;
+/// The bit of a closure's `arity` that says it takes the rest of its arguments as a list.
+pub const ARITY_REST: u32 = 1 << 31;
+/// Item of a program vector that holds the module vector: the values of the module's variables, by slot. See `ABI.md`,
+/// section 4.18.
+pub const PROGRAM_MODULE: u32 = 0;
+/// First item of a program vector that holds a constant of the compiled code.
+pub const PROGRAM_CONSTANTS: u32 = 1;
+/// The `pause_at` that the runtime writes into the window when a collection is due, so the next charge of compiled code
+/// pauses. See `ABI.md`, section 4.18.
+pub const PAUSE_NOW: u64 = u64::MAX >> 1;
 
 /// The functions of the support module, which `ragwort-wasm-compiler` emits once for a runtime, in the order they sit in
 /// the funcref table from the base that `gc_set_support` records. Each is a resume function: `(record: i32, value: i64)
@@ -305,7 +328,9 @@ impl Support {
 pub enum ContinuationKind {
     /// `call/cc`: a copy, reinstated any number of times.
     Full = 0,
-    /// `call/1cc`: a copy, used once: by a throw or by the return of `call/1cc`.
+    /// `call/1cc`: used once: by a throw or by the return of `call/1cc`. Its records stay where they are; a jump that cuts
+    /// them from the stack first copies them, and a throw from another program copies them from the program that holds
+    /// them.
     OneShot = 1,
     /// `call/ec`: no copy, usable until `call/ec` returns.
     Escape = 2,
@@ -562,7 +587,11 @@ pub fn facts() -> Vec<Fact> {
     facts.add("record.apply_procedure", APPLY_PROCEDURE);
     facts.add("record.apply_arguments", APPLY_ARGUMENTS);
     facts.add("record.apply_slots", APPLY_RECORD_SLOTS);
-    facts.add("apply_max", APPLY_MAX);
+    facts.add("params_max", PARAMS_MAX);
+    facts.add("arity.rest", ARITY_REST);
+    facts.add("program.module", PROGRAM_MODULE);
+    facts.add("program.constants", PROGRAM_CONSTANTS);
+    facts.add("pause_now", PAUSE_NOW);
     for support in Support::ALL {
         facts.add(&format!("support.{}", snake_case(&format!("{support:?}"))), support as u8);
     }

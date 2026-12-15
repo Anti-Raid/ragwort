@@ -62,6 +62,7 @@ pub fn intrinsic(op: u32, count: u32) -> u64 {
         }
         // The arguments go even when the allowance is spent: popping them is cleanup.
         rt.stacks.pop(count);
+        rt.pause_if_due();
         match result {
             Ok(bits) => {
                 LAST_FAULT.set(None);

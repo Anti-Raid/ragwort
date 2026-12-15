@@ -13,12 +13,12 @@ use ragwort_common_core::equal::STEP_WORK;
 use ragwort_common_core::failure::Failure;
 use ragwort_common_core::objects::Condition;
 use ragwort_common_types::gc::raw::Raw;
-use ragwort_common_types::gc::{Gc, Mutation, Value, slot};
+use ragwort_common_types::gc::{Gc, Mutation, Segment, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_wasm_layout::{
-    APPLY_RECORD_SLOTS, ContinuationKind, ENTRY_WINDERS, ESCAPE_CONTINUATION, ESCAPE_RECORD_SLOTS, JumpKind, RECORD_HEADER_SLOTS,
-    RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SIZE,
-    RECORD_SLOTS_SHIFT, RecordKind, Support,
+    APPLY_RECORD_SLOTS, ARITY_REST, ContinuationKind, ENTRY_WINDERS, ESCAPE_CONTINUATION, ESCAPE_RECORD_SLOTS, JumpKind, PARAMS_MAX,
+    RECORD_HEADER_SLOTS, RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT,
+    RECORD_SIZE, RECORD_SLOTS_SHIFT, RecordKind, Support,
 };
 
 use super::{LOW_HALF, SLOT, Stacks, report};
@@ -37,6 +37,12 @@ const MADE: usize = 64;
 
 /// What [`raise_fault`] raises for code `-1`: the fault of the last [`call_target`] or [`apply_target`] that refused.
 const REFUSED_FAULT: i32 = -1;
+
+/// What [`call_target`] returns for a call that goes through the support module's `Apply`, with its arguments in a list.
+const THROUGH_APPLY: i32 = -3;
+
+/// What [`escape_done`] returns for a one-shot continuation that was used already.
+const USED: i32 = 1;
 
 thread_local! {
     /// The funcref-table index of the support module's first function. See [`set_support`].
@@ -185,8 +191,14 @@ enum Landing<'gc> {
     Failed,
     /// The escape record at `at` of continuation `k`.
     Escape { at: usize, k: Gc<'gc, WasmContinuation> },
-    /// A copy of continuation `k`'s records above `delimiter`.
-    Reinstate { delimiter: Delimiter, k: Gc<'gc, WasmContinuation> },
+    /// The escape record at `at` of one-shot continuation `k`, whose records are in place below it. The escape record's
+    /// return uses `k`.
+    InPlace { at: usize, k: Gc<'gc, WasmContinuation> },
+    /// A copy of continuation `k`'s records above `delimiter`. `once` is the one-shot continuation that `k` copies, which
+    /// the jump uses.
+    Reinstate { delimiter: Delimiter, k: Gc<'gc, WasmContinuation>, once: Option<Gc<'gc, WasmContinuation>> },
+    /// A copy of one-shot continuation `k`'s records, which lie in place on another program's segment, above `delimiter`.
+    Borrow { delimiter: Delimiter, k: Gc<'gc, WasmContinuation> },
     /// A throw that cannot happen: it raises `fault` instead.
     Refused(Fault),
 }
@@ -198,7 +210,9 @@ impl<'gc> Landing<'gc> {
             Landing::Guard { winders, .. } => *winders,
             // A run and a coroutine start with no winders.
             Landing::Uncaught { .. } | Landing::Failed | Landing::Refused(_) => Value::NULL,
-            Landing::Escape { k, .. } | Landing::Reinstate { k, .. } => k.winders(mc),
+            Landing::Escape { k, .. } | Landing::InPlace { k, .. } | Landing::Reinstate { k, .. } | Landing::Borrow { k, .. } => {
+                k.winders(mc)
+            }
         }
     }
 }
@@ -345,7 +359,8 @@ impl Stacks {
         let owner = Value::from_bits(self.current);
         if kind == ContinuationKind::Escape {
             note_allocated(MADE);
-            let made = WasmContinuation::new(mc, winders, marks, owner, 0, 0, 0, kind as u32, false, 0, Value::VOID).map_err(code)?;
+            let made =
+                WasmContinuation::new(mc, winders, marks, owner, 0, 0, 0, kind as u32, false, Value::FALSE, 0, 0, Value::VOID).map_err(code)?;
             let k = Value::object(mc, made);
             let at = self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
             made.set_top(mc, offset_word(at)?);
@@ -353,6 +368,22 @@ impl Stacks {
         }
         let (words, top) = self.running(mc)?;
         let frame = self.window.frame.get();
+        if kind == ContinuationKind::OneShot {
+            // The records stay where they are, so capturing copies nothing and costs the same at any depth. The escape
+            // record above the caller's uses the continuation when `call/1cc` returns.
+            if Header::read(words, top, frame)?.kind != RecordKind::Call {
+                return Err(ERR_INVALID_ARG);
+            }
+            note_allocated(MADE);
+            let below = offset_word(self.one_shot)?;
+            let made =
+                WasmContinuation::new(mc, winders, marks, owner, 0, 0, 0, kind as u32, false, Value::FALSE, below, 0, Value::VOID).map_err(code)?;
+            let k = Value::object(mc, made);
+            let at = self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
+            made.set_top(mc, offset_word(at)?);
+            self.one_shot = at;
+            return Ok(k);
+        }
         let found = Delimiter::find(words, top, frame)?;
         let start = found.end();
         if frame < start {
@@ -365,17 +396,100 @@ impl Stacks {
         let top_offset = offset_word(frame - start)?;
         let start_offset = offset_word(start)?;
         let delimiter = offset_word(found.at)?;
-        let made = WasmContinuation::new(mc, winders, marks, owner, top_offset, start_offset, delimiter, kind as u32, false, count, Value::VOID)
-            .map_err(code)?;
+        let made = WasmContinuation::new(
+            mc,
+            winders,
+            marks,
+            owner,
+            top_offset,
+            start_offset,
+            delimiter,
+            kind as u32,
+            false,
+            Value::FALSE,
+            0,
+            count,
+            Value::VOID,
+        )
+        .map_err(code)?;
         let (segment, _) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
         let source = segment.slots(mc).slice(start / SLOT..top).ok_or(ERR_OUT_OF_BOUNDS)?;
         made.items(mc).copy_from(mc, source);
-        let k = Value::object(mc, made);
-        // The return of `call/1cc` uses its continuation.
-        if kind == ContinuationKind::OneShot {
-            self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
+        Ok(Value::object(mc, made))
+    }
+
+    /// Returns the one-shot continuation of the escape record at byte offset `at` of `words`, of which the first `top` are
+    /// in use. Fails with [`ERR_OUT_OF_BOUNDS`] if there is none.
+    fn one_shot_at<'gc>(mc: &Mutation<'gc>, words: &[Cell<u64>], top: usize, at: usize) -> Result<Gc<'gc, WasmContinuation>, i32> {
+        let header = Header::read(words, top, at)?;
+        if header.kind != RecordKind::Call || support(Support::EscapeExit) != Ok(header.resume) {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let held = Value::from_bits(word(words, at / SLOT + ESCAPE_CONTINUATION as usize)?.get());
+        let k = held.downcast::<WasmContinuation>(mc).ok_or(ERR_OUT_OF_BOUNDS)?;
+        if k.kind(mc) != ContinuationKind::OneShot as u32 {
+            return Err(ERR_OUT_OF_BOUNDS);
         }
         Ok(k)
+    }
+
+    /// Copies the records of one-shot continuation `k`, which lie in place below its escape record at byte offset `at` of
+    /// `segment`, into a new full continuation.
+    fn copy_one_shot<'gc>(
+        mc: &Mutation<'gc>,
+        segment: Gc<'gc, Segment>,
+        at: usize,
+        k: Gc<'gc, WasmContinuation>,
+    ) -> Result<Gc<'gc, WasmContinuation>, i32> {
+        let words = segment.item_slots::<slot::u64>(mc).words();
+        // The records below the escape record end where it starts.
+        let end = at / SLOT;
+        let caller = Header::read(words, end + ESCAPE_RECORD_SLOTS as usize, at)?.parent;
+        let found = Delimiter::find(words, end, caller)?;
+        let start = found.end();
+        if caller < start {
+            return Err(ERR_INVALID_ARG);
+        }
+        let count = end - start / SLOT;
+        // Copying costs one unit a slot, and the walk one a record.
+        mc.spend_work((count + found.passed) as u64).map_err(code)?;
+        note_allocated(count * SLOT + MADE);
+        let made = WasmContinuation::new(
+            mc,
+            k.winders(mc),
+            k.marks(mc),
+            k.owner(mc),
+            offset_word(caller - start)?,
+            offset_word(start)?,
+            offset_word(found.at)?,
+            ContinuationKind::Full as u32,
+            false,
+            Value::FALSE,
+            0,
+            count,
+            Value::VOID,
+        )
+        .map_err(code)?;
+        let source = segment.slots(mc).slice(start / SLOT..end).ok_or(ERR_OUT_OF_BOUNDS)?;
+        made.items(mc).copy_from(mc, source);
+        Ok(made)
+    }
+
+    /// Before a jump cuts the records above byte offset `keep` from the running stack, copies the records of every unused
+    /// one-shot continuation whose escape record lies above it, so the continuation still works once they are gone.
+    fn keep_one_shots<'gc>(&mut self, mc: &Mutation<'gc>, keep: usize) -> Result<(), i32> {
+        while self.one_shot > keep {
+            let at = self.one_shot;
+            let (words, top) = self.running(mc)?;
+            let k = Self::one_shot_at(mc, words, top, at)?;
+            self.one_shot = k.below(mc) as usize;
+            if !k.used(mc) && k.copy(mc) == Value::FALSE {
+                let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
+                let copy = Self::copy_one_shot(mc, segment, at, k)?;
+                k.set_copy(mc, Value::object(mc, copy));
+            }
+        }
+        Ok(())
     }
 
     /// Runs `jump` until it lands, or until it needs to call a winder's thunk. Returns the record to return the window's
@@ -409,11 +523,22 @@ impl Stacks {
             return Ok(Landing::Refused(Fault::ContinuationUsed));
         }
         let (words, top) = self.running(mc)?;
-        if k.kind(mc) != ContinuationKind::Escape as u32 {
+        let kind = k.kind(mc);
+        if kind == ContinuationKind::Full as u32 {
             let delimiter = Delimiter::find(words, top, self.window.frame.get())?;
-            return Ok(Landing::Reinstate { delimiter, k });
+            return Ok(Landing::Reinstate { delimiter, k, once: None });
         }
-        // The escape record is still where `call/ec` wrote it, so its call has not returned.
+        if kind == ContinuationKind::OneShot as u32 {
+            if let Some(copy) = k.copy(mc).downcast::<WasmContinuation>(mc) {
+                let delimiter = Delimiter::find(words, top, self.window.frame.get())?;
+                return Ok(Landing::Reinstate { delimiter, k: copy, once: Some(k) });
+            }
+            if k.owner(mc).to_bits() != self.current {
+                let delimiter = Delimiter::find(words, top, self.window.frame.get())?;
+                return Ok(Landing::Borrow { delimiter, k });
+            }
+        }
+        // The escape record is still where `call/ec` or `call/1cc` wrote it, so its call has not returned.
         let at = k.top(mc) as usize;
         let held = Header::read(words, top, at).is_ok_and(|header| {
             header.kind == RecordKind::Call
@@ -422,6 +547,9 @@ impl Stacks {
         });
         if k.owner(mc).to_bits() != self.current || !held {
             return Ok(Landing::Refused(Fault::ContinuationUsed));
+        }
+        if kind == ContinuationKind::OneShot as u32 {
+            return Ok(Landing::InPlace { at, k });
         }
         Ok(Landing::Escape { at, k })
     }
@@ -522,6 +650,14 @@ impl Stacks {
     /// Lands `jump`: cuts the stack to its record and leaves the value to deliver in the window. Returns the record, or
     /// `None` when the jump goes on in the resumer of a coroutine that the raise ended.
     fn land<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, landing: Landing<'gc>) -> Result<Option<usize>, i32> {
+        // Every landing cuts the records above the one it keeps.
+        let keep = match &landing {
+            Landing::Guard { at, .. } | Landing::Uncaught { at } | Landing::Escape { at, .. } | Landing::InPlace { at, .. } => *at,
+            Landing::Reinstate { delimiter, .. } | Landing::Borrow { delimiter, .. } => delimiter.at,
+            Landing::Failed => 0,
+            Landing::Refused(_) => return Err(ERR_INVALID_ARG),
+        };
+        self.keep_one_shots(mc, keep)?;
         let (words, top) = self.running(mc)?;
         let at = match landing {
             Landing::Guard { at, handler, marks, .. } => {
@@ -551,7 +687,23 @@ impl Stacks {
                 self.cut_to(at, ESCAPE_RECORD_SLOTS as usize);
                 at
             }
-            Landing::Reinstate { delimiter, k } => self.install(mc, &delimiter, k)?,
+            // The escape record's return uses the continuation.
+            Landing::InPlace { at, .. } => {
+                self.cut_to(at, ESCAPE_RECORD_SLOTS as usize);
+                at
+            }
+            Landing::Reinstate { delimiter, k, once } => {
+                if let Some(once) = once {
+                    once.set_used(mc, true);
+                }
+                self.install(mc, &delimiter, k)?
+            }
+            Landing::Borrow { delimiter, k } => {
+                let (segment, _) = self.place(mc, k.owner(mc)).ok_or(ERR_INVALID_ARG)?;
+                let copy = Self::copy_one_shot(mc, segment, k.top(mc) as usize, k)?;
+                k.set_used(mc, true);
+                self.install(mc, &delimiter, copy)?
+            }
             Landing::Refused(_) => return Err(ERR_INVALID_ARG),
         };
         self.window.value.set(jump.delivered(mc).to_bits());
@@ -572,9 +724,6 @@ impl Stacks {
         mc.spend_work((items.len() + delimiter.passed) as u64).map_err(code)?;
         if end > words.len() {
             self.grow(mc, end - top)?;
-        }
-        if k.kind(mc) == ContinuationKind::OneShot as u32 {
-            k.set_used(mc, true);
         }
         let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
         segment.slots(mc).slice(first..end).ok_or(ERR_OUT_OF_BOUNDS)?.copy_from(mc, items);
@@ -610,6 +759,8 @@ impl Stacks {
         loop {
             let (words, top) = self.running(mc)?;
             let found = Delimiter::find(words, top, self.window.frame.get())?;
+            self.keep_one_shots(mc, found.at)?;
+            let (words, _) = self.running(mc)?;
             if found.header.kind == RecordKind::Entry {
                 let winders = word(words, found.at / SLOT + ENTRY_WINDERS as usize)?.get();
                 self.window.sp.set(self.window.base.get() + found.at);
@@ -786,12 +937,39 @@ pub fn capture(kind: u32) -> u64 {
     })
 }
 
-/// Marks continuation `k` used: the call of `call/ec` or `call/1cc` that made it returned. The support module's escape
-/// function calls it.
-pub fn escape_done(k: u64) -> i32 {
+/// Writes an apply record that calls `procedure` with the arguments in list `arguments`, and returns its offset, with
+/// `#<void>` at the window's `value` to return into it. Compiled code calls this for a call that goes through the support
+/// module's `Apply`: one that [`call_target`] answers with `-3`, or one of more than `PARAMS_MAX` arguments.
+pub fn apply(procedure: u64, arguments: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
-        let result = rt.arena.mutate(|mc| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
+            let values = [Value::from_bits(procedure), Value::from_bits(arguments)];
+            let at = stacks.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &values)?;
+            stacks.window.value.set(Value::VOID.to_bits());
+            i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS)
+        });
+        report(result)
+    })
+}
+
+/// Marks continuation `k` used: the call of `call/ec` or `call/1cc` that made it returned into its escape record at byte
+/// offset `record`. The support module's escape function calls it. Returns `1` for a one-shot continuation that was used
+/// already, whose records the return must not go on into: the escape function raises `continuation-used`.
+pub fn escape_done(k: u64, record: u32) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| {
             let made = Value::from_bits(k).downcast::<WasmContinuation>(mc).ok_or(ERR_TYPE)?;
+            if made.kind(mc) == ContinuationKind::OneShot as u32 {
+                // The record is the running program's innermost one-shot escape record, unless it is a copy.
+                if stacks.one_shot == record as usize {
+                    stacks.one_shot = made.below(mc) as usize;
+                }
+                if made.used(mc) {
+                    return Ok(USED);
+                }
+            }
             made.set_used(mc, true);
             Ok(OK)
         });
@@ -857,47 +1035,140 @@ pub fn values_list(value: u64) -> u64 {
     })
 }
 
-/// Returns the funcref-table index of closure `procedure` for a call with `count` arguments, `-1` for a continuation,
-/// whose call is a throw, or `-2` when the call cannot happen: then [`raise_fault`] with `-1` raises its fault.
+/// Returns the funcref-table index of closure `procedure` for a call with `count` arguments in Wasm parameters, `-1` for a
+/// continuation called with one argument, whose call is a throw, `-3` for a call that goes through the support module's
+/// `Apply` with its arguments in a list (a closure with a rest list or more than `PARAMS_MAX` parameters, or a
+/// continuation called with another count), or `-2` when the call cannot happen: then [`raise_fault`] with `-1` raises its
+/// fault.
 pub fn call_target(procedure: u64, count: u32) -> i32 {
-    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.arena.mutate(|mc| target_of(mc, Value::from_bits(procedure), count as usize)))
-}
-
-/// Like [`call_target`], for a call with the arguments in list `arguments`, of at most `APPLY_MAX`.
-pub fn apply_target(procedure: u64, arguments: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         rt.arena.mutate(|mc| {
-            let mut count = 0;
-            let mut at = Value::from_bits(arguments);
-            while let Some(cell) = Pair::of(at) {
-                count += 1;
-                at = cell.tail(mc);
+            set_last_error(OK);
+            let procedure = Value::from_bits(procedure);
+            let count = count as usize;
+            if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
+                let takes = Takes::of(closure.arity(mc));
+                if !takes.fits(count) {
+                    return refuse(Fault::Arity);
+                }
+                if takes.listed() {
+                    return THROUGH_APPLY;
+                }
+                return i32::try_from(closure.func_idx(mc)).unwrap_or(-2);
             }
-            if at != Value::NULL || count > ragwort_wasm_layout::APPLY_MAX as usize {
-                REFUSED.set(Some(Fault::Arity));
-                set_last_error(OK);
-                return -2;
+            if procedure.downcast::<WasmContinuation>(mc).is_some() {
+                if count == 1 {
+                    return -1;
+                }
+                return THROUGH_APPLY;
             }
-            target_of(mc, Value::from_bits(procedure), count)
+            refuse(Fault::NotProcedure)
         })
     })
 }
 
-/// See [`call_target`].
-fn target_of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, count: usize) -> i32 {
-    set_last_error(OK);
-    if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
-        if closure.arity(mc) as usize == count {
-            return i32::try_from(closure.func_idx(mc)).unwrap_or(-2);
+/// Like [`call_target`], for a call with the arguments in list `arguments`, of any length: for a closure, returns its
+/// funcref-table index, with the count of arguments that it takes as parameters shifted by 32, and bit 40 set when its
+/// last parameter takes the others as a list. A continuation gives `-1` and anything else `-2`. Walking the list costs a
+/// unit of work for each argument.
+pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
+    with_arena_mut(-i64::from(crate::ERR_NOT_INITIALIZED), |rt| {
+        let result = rt.arena.mutate(|mc| {
+            let mut count = 0;
+            let mut at = Value::from_bits(arguments);
+            while let Some(cell) = Pair::of(at) {
+                mc.spend_work(1).map_err(code)?;
+                count += 1;
+                at = cell.tail(mc);
+            }
+            if at != Value::NULL {
+                return Ok(i64::from(refuse(Fault::WrongType)));
+            }
+            let procedure = Value::from_bits(procedure);
+            if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
+                let takes = Takes::of(closure.arity(mc));
+                if !takes.fits(count) {
+                    return Ok(i64::from(refuse(Fault::Arity)));
+                }
+                let positional = if takes.listed() {
+                    takes.params() - 1
+                } else {
+                    count
+                };
+                let listed = if takes.listed() {
+                    APPLY_LISTED
+                } else {
+                    0
+                };
+                return Ok(i64::from(closure.func_idx(mc)) | (positional as i64) << APPLY_POSITIONAL_SHIFT | listed);
+            }
+            if procedure.downcast::<WasmContinuation>(mc).is_some() {
+                return Ok(-1);
+            }
+            Ok(i64::from(refuse(Fault::NotProcedure)))
+        });
+        match result {
+            Ok(target) => {
+                set_last_error(OK);
+                target
+            }
+            // Running out of work while walking the list is the fault that `raise_fault` then reports.
+            Err(error) => {
+                set_last_error(OK);
+                i64::from(refuse(status_fault(error)))
+            }
         }
-        REFUSED.set(Some(Fault::Arity));
-        return -2;
-    }
-    if procedure.downcast::<WasmContinuation>(mc).is_some() && count <= 1 {
-        return -1;
-    }
-    REFUSED.set(Some(Fault::NotProcedure));
+    })
+}
+
+/// Shift of the count of arguments passed as parameters in a result of [`apply_target`].
+const APPLY_POSITIONAL_SHIFT: u32 = 32;
+
+/// The bit of a result of [`apply_target`] that says the last parameter takes the other arguments as a list.
+const APPLY_LISTED: i64 = 1 << 40;
+
+/// Notes `fault` as the reason a call cannot happen, and returns `-2`.
+fn refuse(fault: Fault) -> i32 {
+    REFUSED.set(Some(fault));
     -2
+}
+
+/// How a closure takes its arguments, from its `arity` word.
+#[derive(Clone, Copy)]
+struct Takes {
+    required: usize,
+    rest: bool,
+}
+
+impl Takes {
+    fn of(arity: u32) -> Takes {
+        Takes { required: (arity & !ARITY_REST) as usize, rest: arity & ARITY_REST != 0 }
+    }
+
+    /// Returns whether a call with `count` arguments fits.
+    fn fits(self, count: usize) -> bool {
+        if self.rest {
+            count >= self.required
+        } else {
+            count == self.required
+        }
+    }
+
+    /// Returns whether the last parameter takes some arguments as a list: a closure with a rest list, or with more than
+    /// `PARAMS_MAX` parameters.
+    fn listed(self) -> bool {
+        self.rest || self.required > PARAMS_MAX as usize
+    }
+
+    /// Returns the closure's Wasm parameters after `this`.
+    fn params(self) -> usize {
+        let wanted = if self.rest {
+            self.required + 1
+        } else {
+            self.required
+        };
+        wanted.min(PARAMS_MAX as usize)
+    }
 }
 
 /// Records `result` as the last error and returns its value or [`ERROR_SENTINEL`].

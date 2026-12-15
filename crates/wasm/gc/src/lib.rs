@@ -116,6 +116,18 @@ impl Runtime {
     /// Collects inside the held step for an operation that [`room`] stopped, keeping the value arguments that the export
     /// recorded. The export then runs the operation again. Outside a held step nothing collects, and the operation goes
     /// ahead. It also keeps the values in the host's scope ([`scope`]).
+    /// Asks compiled code to pause at its next charge when the step is due to end, while collections inside steps are
+    /// off. Compiled code keeps values in Wasm locals that no collection sees, so it runs with them off, and its
+    /// allocations reach a step boundary this way instead. See `ABI.md`, section 4.18.
+    pub(crate) fn pause_if_due(&mut self) {
+        if ASK.get().is_some() {
+            return;
+        }
+        if self.arena.mutate(|mc| mc.step_due()) {
+            self.stacks.pause_now();
+        }
+    }
+
     pub(crate) fn collect_for_call(&mut self) -> Result<(), i32> {
         let settled = self.settle_stacks();
         let count = HELD_COUNT.get();
@@ -322,6 +334,7 @@ pub(crate) fn with_mutation_u64(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<Va
         if res == Err(ERR_NEEDS_COLLECTION) {
             res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| paid(mc, f(mc).map(Value::to_bits))));
         }
+        rt.pause_if_due();
         report_u64(res)
     })
 }
@@ -512,6 +525,7 @@ pub fn begin_step() -> i32 {
                 rt.arena.open_step();
                 rt.in_step = true;
                 rt.scope.clear();
+                rt.stacks.forget_pause_now();
                 set_last_error(OK);
                 OK
             }

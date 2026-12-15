@@ -276,13 +276,14 @@ exports! {
     fn gc_raise(val: value) -> i32 = crate::coroutines::records::raise;
     fn gc_raise_fault(code: i32) -> i32 = crate::coroutines::records::raise_fault;
     fn gc_jump(jump: value) -> i32 = crate::coroutines::records::jump;
-    fn gc_escape_done(k: value) -> i32 = crate::coroutines::records::escape_done;
+    fn gc_escape_done(k: value, record: u32) -> i32 = crate::coroutines::records::escape_done;
     fn gc_unwind_run() -> i32 = crate::coroutines::records::unwind_run;
     fn gc_set_mark(key: value, val: value) -> i32 = crate::coroutines::records::set_mark;
     fn gc_mark_value(key: value, default: value) -> value = crate::coroutines::records::mark_value;
     fn gc_values_list(val: value) -> value = crate::coroutines::records::values_list;
     fn gc_call_target(procedure: value, count: u32) -> i32 = crate::coroutines::records::call_target;
-    fn gc_apply_target(procedure: value, arguments: value) -> i32 = crate::coroutines::records::apply_target;
+    fn gc_apply_target(procedure: value, arguments: value) -> i64 = crate::coroutines::records::apply_target;
+    fn gc_apply(procedure: value, arguments: value) -> i32 = crate::coroutines::records::apply;
     fn gc_continuation_winders(k: value) -> value = crate::control::continuation_winders;
     fn gc_make_coroutine(entry: value, slots: u32) -> value = crate::coroutines::make_coroutine;
     fn gc_coroutine_state(co: value) -> i32 = crate::control::coroutine_state;

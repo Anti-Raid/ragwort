@@ -405,8 +405,14 @@ fn a_one_shot_continuation_is_refused_on_its_second_use() {
     assert_eq!(gc_set_root(0, k), OK);
     // The escape record above the caller's makes the return of `call/1cc` use the continuation.
     assert_eq!((frame(), sp(), resume_of(64)), (64, 12, support(Support::EscapeExit)));
-    assert_eq!(gc_throw(k, fix(2)), 32);
-    assert_eq!((sp(), frame(), value()), (8, 32, fix(2)));
+    // The records stay in place: the throw lands in the escape record, whose return uses the continuation.
+    assert_eq!(gc_throw(k, fix(2)), 64);
+    assert_eq!((sp(), frame(), value()), (12, 64, fix(2)));
+    assert_eq!(gc_escape_done(k, 64), OK);
+    set_frame(32);
+    set_sp(8);
+    // A second return into the escape record finds the continuation used.
+    assert_eq!(gc_escape_done(k, 64), 1);
     assert_eq!(gc_throw(k, fix(3)), 0);
     assert_eq!(gc_error_kind(value()), kind("continuation-used"));
     assert_eq!((sp(), frame()), (ENTRY_RECORD_SLOTS as usize, 0));
