@@ -462,7 +462,96 @@ fn make_constant(
         }
         // `make_program` puts a library's own vector in place of this constant.
         Constant::Module(_) => Err(Fault::Malformed),
+        Constant::SyntaxScope { id } => shared_made(calls, state, shared, *id, |calls| calls.value(Export::MakeSyntaxScope, &[])),
+        Constant::SyntaxSource { id, name, size, lines } => shared_made(calls, state, shared, *id, |calls| {
+            let mut bytes = Vec::with_capacity(lines.len() * 4 + name.as_ref().map_or(0, Vec::len));
+            for line in lines {
+                bytes.extend_from_slice(&line.to_le_bytes());
+            }
+            bytes.extend(name.iter().flatten());
+            write_scratch(calls, &bytes)?;
+            let name_len = name.as_ref().map_or(Ok(u32::MAX), |name| u32::try_from(name.len()).map_err(|_| Fault::OutOfMemory))?;
+            let lines = u32::try_from(lines.len()).map_err(|_| Fault::OutOfMemory)?;
+            calls.value(Export::MakeSyntaxSource, &[u64::from(name_len), u64::from(*size), u64::from(lines)])
+        }),
+        Constant::SyntaxContext(scopes) => {
+            let scopes = parts_vector(calls, program, scopes)?;
+            calls.value(Export::MakeSyntaxContext, &[scopes])
+        }
+        Constant::SyntaxOrigin { source, span, parent } => {
+            let (source, parent) = (part(calls, program, *source)?, part(calls, program, *parent)?);
+            calls.value(Export::MakeSyntaxOrigin, &[source, *span, parent])
+        }
+        Constant::SyntaxMeta { kind, context, origin } => {
+            let (context, origin) = (part(calls, program, *context)?, part(calls, program, *origin)?);
+            calls.value(Export::MakeSyntaxMeta, &[u64::from(*kind), context, origin])
+        }
+        Constant::Syntax { datum, source, span, meta, binding } => {
+            let datum = part(calls, program, *datum)?;
+            let source = part(calls, program, *source)?;
+            let (meta, binding) = (part(calls, program, *meta)?, part(calls, program, *binding)?);
+            calls.value(Export::MakeSyntax, &[datum, source, *span, meta, binding])
+        }
+        Constant::ModuleBinding { module, key } => {
+            let len = u32::try_from(module.len()).map_err(|_| Fault::OutOfMemory)?;
+            write_scratch(calls, module.as_bytes())?;
+            let name = calls.value(Export::StringFromScratch, &[u64::from(len)])?;
+            let key = part(calls, program, *key)?;
+            let vector = calls.value(Export::MakeVector, &[2, Value::VOID.to_bits()])?;
+            calls.status(Export::VectorSet, &[vector, 0, name])?;
+            calls.status(Export::VectorSet, &[vector, 1, key])?;
+            calls.value(Export::VectorFreeze, &[vector])
+        }
+        Constant::SyntaxPattern { shape, items } | Constant::SyntaxTemplate { shape, items } => {
+            let items = parts_vector(calls, program, items)?;
+            write_scratch(calls, shape)?;
+            let export = if matches!(constant, Constant::SyntaxPattern { .. }) {
+                Export::MakeSyntaxPattern
+            } else {
+                Export::MakeSyntaxTemplate
+            };
+            calls.value(export, &[shape.len() as u64, items])
+        }
     }
+}
+
+/// Returns the constant of compiler-side `id` that `shared` holds, or makes it with `make` and keeps it there, so each form of a
+/// module gets the same one.
+fn shared_made(
+    calls: &mut Calls<'_>,
+    state: &mut HostState,
+    shared: Option<&mut HashMap<u64, WasmHandle>>,
+    id: u64,
+    make: impl FnOnce(&mut Calls<'_>) -> Result<u64, Fault>,
+) -> Result<u64, Fault> {
+    if let Some(existing) = shared.as_deref().and_then(|map| map.get(&id)) {
+        return Ok(calls.root_value(state, existing)?.bits());
+    }
+    let made = make(calls)?;
+    if let Some(map) = shared {
+        let handle = calls.root(state, WasmValue::new(made))?;
+        map.insert(id, handle);
+    }
+    Ok(made)
+}
+
+/// Copies `bytes` to the start of the runtime's scratch buffer.
+fn write_scratch(calls: &mut Calls<'_>, bytes: &[u8]) -> Result<(), Fault> {
+    let len = u32::try_from(bytes.len()).map_err(|_| Fault::OutOfMemory)?;
+    let address = calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32 as usize;
+    let target = calls.memory_mut()?.get_mut(address..address + bytes.len()).ok_or(Fault::Malformed)?;
+    target.copy_from_slice(bytes);
+    Ok(())
+}
+
+/// Makes a vector of `parts` in the runtime.
+fn parts_vector(calls: &mut Calls<'_>, program: u64, parts: &[Part]) -> Result<u64, Fault> {
+    let vector = calls.value(Export::MakeVector, &[parts.len() as u64, Value::VOID.to_bits()])?;
+    for (index, item) in (0u64..).zip(parts) {
+        let value = part(calls, program, *item)?;
+        calls.status(Export::VectorSet, &[vector, index, value])?;
+    }
+    Ok(vector)
 }
 
 /// Returns the value of `part`: its bits, or an earlier constant read from the program vector.

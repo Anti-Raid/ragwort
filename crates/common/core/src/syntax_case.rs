@@ -76,6 +76,26 @@ impl PatternShape {
     fn of(&self, list: &Range<u32>) -> &[u32] {
         &self.lists[list.start as usize..list.end as usize]
     }
+
+    /// Returns whether every index of the shape is in range, for a pattern with `items` items. A shape that was read from
+    /// bytes is matched only if it is. Matching relies on it.
+    pub fn is_well_formed(&self, items: usize) -> bool {
+        let (nodes, vars) = (self.nodes.len(), self.vars as usize);
+        let within = |range: &Range<u32>, len: usize| range.start <= range.end && range.end as usize <= len;
+        let list = |range: &Range<u32>| within(range, self.lists.len()) && self.lists[range.start as usize..range.end as usize].iter().all(|&node| (node as usize) < nodes);
+        nodes > 0
+            && self.nodes.iter().all(|node| match node {
+                Pattern::Any => true,
+                Pattern::Var(slot) => (*slot as usize) < vars,
+                Pattern::Literal(item) | Pattern::Datum(item) => (*item as usize) < items,
+                Pattern::Seq { before, repeat, after, tail, .. } => {
+                    list(before)
+                        && list(after)
+                        && repeat.as_ref().is_none_or(|repeat| (repeat.each as usize) < nodes && within(&repeat.slots, vars))
+                        && tail.is_none_or(|tail| (tail as usize) < nodes)
+                }
+            })
+    }
 }
 
 /// A compiled syntax template node. Constant syntax objects are stored in the enclosing [`SyntaxTemplate`]
@@ -126,6 +146,22 @@ impl TemplateShape {
             self.items.push(Item { template, ellipses, slots: at..SyntaxCase::index(self.slots.len()) });
         }
         start..SyntaxCase::index(self.items.len())
+    }
+
+    /// Returns whether every index of the shape is in range, for a template with `items` items. A shape that was read from
+    /// bytes is built only if it is. Building relies on it.
+    pub fn is_well_formed(&self, items: usize) -> bool {
+        let nodes = self.nodes.len();
+        let within = |range: &Range<u32>, len: usize| range.start <= range.end && range.end as usize <= len;
+        nodes > 0
+            && self.nodes.iter().all(|node| match node {
+                Template::Const(item) => (*item as usize) < items,
+                Template::Var(_) => true,
+                Template::Seq { items: listed, tail, like, .. } => {
+                    within(listed, self.items.len()) && tail.is_none_or(|tail| (tail as usize) < nodes) && (*like as usize) < items
+                }
+            })
+            && self.items.iter().all(|item| (item.template as usize) < nodes && within(&item.slots, self.slots.len()))
     }
 
     /// Truncates the `nodes`, `items`, and `slots` vectors back to the specified lengths (used during template compilation rollbacks).

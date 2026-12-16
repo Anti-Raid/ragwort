@@ -183,6 +183,14 @@ exports! {
     MakeShape = "gc_make_shape" (I64) -> I64;
     IsShape = "gc_is_shape" (I64) -> I32;
     MakeShapedTable = "gc_make_shaped_table" (I64, I64) -> I64;
+    MakeSyntaxScope = "gc_make_syntax_scope" () -> I64;
+    MakeSyntaxSource = "gc_make_syntax_source" (I32, I32, I32) -> I64;
+    MakeSyntaxContext = "gc_make_syntax_context" (I64) -> I64;
+    MakeSyntaxOrigin = "gc_make_syntax_origin" (I64, I64, I64) -> I64;
+    MakeSyntaxMeta = "gc_make_syntax_meta" (I32, I64, I64) -> I64;
+    MakeSyntax = "gc_make_syntax" (I64, I64, I64, I64, I64) -> I64;
+    MakeSyntaxPattern = "gc_make_syntax_pattern" (I32, I64) -> I64;
+    MakeSyntaxTemplate = "gc_make_syntax_template" (I32, I64) -> I64;
     InternFromScratch = "gc_intern_from_scratch" (I32) -> I64;
     KeywordFromScratch = "gc_keyword_from_scratch" (I32) -> I64;
     UninternedFromScratch = "gc_uninterned_from_scratch" (I32) -> I64;

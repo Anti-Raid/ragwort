@@ -883,14 +883,17 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.local_from = outer;
     }
 
-    /// Returns `stx` without the scopes of the binding forms of the code that runs during expansion around it, as Racket's
-    /// `quote-syntax` prunes them. Only the scopes of the node itself are looked at: [`Engine::quote_pruned`] prunes each node. So the identifiers that one transformer writes, in a template, an escape of a `quasisyntax` or a
-    /// `let` around them, are the same identifiers in its output, as R6RS has them. The scopes of the code around the transformer,
-    /// such as a lambda that a local macro refers to a variable of, stay.
+    /// Returns `stx` without the scopes of the local binding forms around it, as Racket's `quote-syntax` prunes them. In code that
+    /// runs during expansion, those are the scopes of its own binding forms: the identifiers that one transformer writes, in a
+    /// template, an escape of a `quasisyntax` or a `let` around them, are the same identifiers in its output, while the scopes of
+    /// the code around the transformer stay, so a local macro's template refers to a variable of that code and a `letrec-syntax`
+    /// macro to itself. Code that runs at run time belongs to the module, which has no local scopes, so it loses all of them:
+    /// `(let ((car 1)) #'car)` is the module's `car`. Only the scopes of the node itself are looked at: [`Engine::quote_pruned`]
+    /// prunes each node.
     pub fn pruned(&mut self, stx: Stx) -> Result<Stx, OutOfMemory> {
-        let Some(from) = self.local_from else { return Ok(stx) };
         let set = self.tree.scopes_of(stx)?;
-        let own: Vec<Scope> = self.tree.scopes.scopes(set).iter().copied().filter(|&scope| !from.keeps_scope(scope) && self.binding_scopes.contains_key(&scope)).collect();
+        let outside = |scope: Scope| self.local_from.is_some_and(|from| from.keeps_scope(scope));
+        let own: Vec<Scope> = self.tree.scopes.scopes(set).iter().copied().filter(|&scope| !outside(scope) && self.binding_scopes.contains_key(&scope)).collect();
         let mut stx = stx;
         for scope in own {
             stx = self.tree.with(stx, scope, Op::Remove)?;

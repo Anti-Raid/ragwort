@@ -15,17 +15,20 @@ use ragwort_common_compiler::{CompileError, CompilerOptions, Pipeline, Prim, ir,
 use ragwort_common_front::{BackendCompile, Lowered, Made};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};
-use ragwort_common_types::gc::{Mutation, Value};
+use ragwort_common_types::gc::{Gc, Mutation, Value};
 use ragwort_common_types::kind::Basic;
 use ragwort_common_types::layout::{OBJECT_TAG, TAG_MASK};
 use ragwort_common_types::num::{BigFields, ComplexFields, Numbers, RatioFields};
 use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::{Keyword, Symbol};
+use ragwort_common_types::syntax::{Syntax, SyntaxPart, SyntaxSpan};
+use ragwort_common_types::Wire;
+use ragwort_common_types::wire::Writer;
 use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_common_core::{Fault, Request};
-use ragwort_common_core::objects::{self, ModuleFields, StructFields, StructTypeFields};
+use ragwort_common_core::objects::{self, Common, ModuleFields, StructFields, StructTypeFields, SyntaxPatternFields, SyntaxTemplateFields};
 use ragwort_common_core::structs::{Structs, TypeFlags};
 use ragwort_wasm_layout::objects::{WasmClauses, WasmClausesFields};
 use ragwort_wasm_layout::{PARAMS_MAX, RECORD_HEADER_SLOTS, WINDOW_FRAME, WINDOW_VALUES};
@@ -213,6 +216,26 @@ pub enum Constant {
     /// The variables of the library of this name, which the host registered with the runtime. Code reads them through the
     /// library's own vector, so it sees later stores. See `ABI.md`, section 4.18.
     Module(String),
+    /// A scope of syntax objects. Syntax compares scopes by identity, so all forms of a module share the one of compiler-side `id`.
+    SyntaxScope { id: u64 },
+    /// The metadata of a source without its text: its name, its length and the offsets where its lines start. Shared by `id` as
+    /// a scope is.
+    SyntaxSource { id: u64, name: Option<Vec<u8>>, size: u32, lines: Vec<u32> },
+    /// The scopes of an identifier.
+    SyntaxContext(Vec<Part>),
+    /// A span `start | end << 32` of `source` in an expansion's history, and the origin before it. Each part is `#f` for none.
+    SyntaxOrigin { source: Part, span: u64, parent: Part },
+    /// The kind of syntax, as `SyntaxKind::tag` numbers it, its context and its origin.
+    SyntaxMeta { kind: u32, context: Part, origin: Part },
+    /// A syntax node: its datum, its span of `source`, its metadata, and its binding value.
+    Syntax { datum: Part, source: Part, span: u64, meta: Part, binding: Part },
+    /// The binding value of an identifier bound to variable `key` of a module: `#(name key)` with the module's name, as the
+    /// runtime has no module objects. `free-identifier=?` compares such bindings by their keys.
+    ModuleBinding { module: String, key: Part },
+    /// A pattern of `syntax-case`: its shape as `Wire` writes it, and its items.
+    SyntaxPattern { shape: Vec<u8>, items: Vec<Part> },
+    /// A template of `syntax`, as a pattern is.
+    SyntaxTemplate { shape: Vec<u8>, items: Vec<Part> },
 }
 
 /// The data of a library module that ran on the VM, for a runtime that runs code importing it. See
@@ -366,176 +389,259 @@ impl<'gc> Constants<'gc> {
 
     /// Returns the constant for `value`, whose parts are in the list already.
     fn constant(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Constant, CompileError> {
-        if value.is_flonum() {
-            let double = value.as_flonum(mc).ok_or(CompileError::InvalidIrFound("flonum constant failed to decode"))?;
-            return Ok(Constant::Flonum(double));
-        }
-        if let Some(number) = Numbers::of(value) {
-            return match number {
-                Numbers::Big(big) => {
-                    let count = big.digits(mc) as usize;
-                    mc.spend_work((count as u64).saturating_mul(ITEM_WORK))?;
-                    let words = big.items(mc).words();
-                    let mut limbs = Vec::with_capacity(count);
-                    for cell in words.iter().take(count) {
-                        limbs.push(cell.get());
-                    }
-                    Ok(Constant::BigInt { negative: big.negative(mc), limbs })
-                }
-                Numbers::Ratio(ratio) => Ok(Constant::Ratio(self.part(ratio.num(mc)), self.part(ratio.den(mc)))),
-                Numbers::Complex(complex) => Ok(Constant::Complex(self.part(complex.re(mc)), self.part(complex.im(mc)))),
-            };
-        }
-        if let Some(bv) = AnyBytevector::of(value) {
-            let bytes = bv.to_vec(mc);
-            mc.spend_work(bytes.len() as u64)?;
-            let immutable = Bytevectors::new(mc).mutable(value).is_none();
-            return Ok(Constant::Bytevector { bytes, immutable });
-        }
-        if let Some(pair) = Pair::of(value) {
-            return Ok(Constant::Pair(self.part(pair.head(mc)), self.part(pair.tail(mc))));
-        }
-        if let Some(vector) = AnyVector::of(value) {
-            mc.spend_work((vector.len(mc) as u64).saturating_mul(ITEM_WORK))?;
-            let mut items = Vec::with_capacity(vector.len(mc));
-            for index in 0..vector.len(mc) {
-                let item = vector.get(mc, index).ok_or(CompileError::InvalidIrFound("vector constant item out of bounds"))?;
-                items.push(self.part(item));
-            }
-            return Ok(Constant::Vector(items));
-        }
-        if let Some(shape) = Shape::of(value) {
-            let len = shape.len(mc);
-            mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
-            let mut keys = Vec::with_capacity(len);
-            for index in 0..len {
-                let key = shape.key(mc, index).ok_or(CompileError::InvalidIrFound("table shape key out of bounds"))?;
-                keys.push(self.part(key));
-            }
-            return Ok(Constant::Shape(keys));
-        }
-        if let Some(table) = Table::of(value) {
-            let iter = table.entries(mc).map_err(|_| CompileError::OutOfMemory)?;
-            let mut entries = Vec::new();
-            for (key, val) in iter {
-                mc.spend_work(2 * ITEM_WORK)?;
-                entries.push((self.part(key), self.part(val)));
-            }
-            return Ok(Constant::Table { entries, frozen: table.is_frozen(mc) });
-        }
-        let strings = Strings::new(mc);
-        if let Some(string) = strings.string(value) {
-            let text = string::to_string(&strings, string);
-            mc.spend_work(text.len() as u64)?;
-            return Ok(Constant::String(text));
-        }
-        if let Some(symbol) = Symbol::of(value) {
-            let name = string::to_string(&strings, symbol.name(mc));
-            mc.spend_work(name.len() as u64)?;
-            if symbol.is_interned(mc) {
-                return Ok(Constant::Symbol(name));
-            }
-            let id = symbol.unique_number(mc).unwrap_or(value.to_bits());
-            return Ok(Constant::UninternedSymbol { id, name });
-        }
-        if let Some(keyword) = Keyword::of(value) {
-            let name = string::to_string(&strings, keyword.symbol(mc).name(mc));
-            mc.spend_work(name.len() as u64)?;
-            return Ok(Constant::Keyword(name));
-        }
-        if let Some(clauses) = value.downcast::<WasmClauses>(mc) {
-            let items = clauses.items(mc);
-            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
-            let mut entries = Vec::with_capacity(items.len());
-            for i in 0..items.len() {
-                let packed = items.get(i);
-                entries.push((packed as u32, (packed >> 32) as u32));
-            }
-            return Ok(Constant::Clauses(entries));
-        }
-        if let Some(st) = value.downcast::<objects::StructType>(mc) {
-            if let Some((base, index)) = Structs(mc).variant_of(st) {
-                return Ok(Constant::EnumVariant { base: self.part(Value::object(mc, base)), index: index as u32 });
-            }
-            if let Some(variants_vec) = AnyVector::of(st.variants(mc)) {
-                let count = variants_vec.len(mc);
+        let none = Part::Bits(Value::FALSE.to_bits());
+        let span = |span: SyntaxSpan<'gc>| (span.source().map_or(none, |source| self.part(source.value(mc))), u64::from(span.start()) | u64::from(span.end()) << 32);
+        Ok(match Object::of(mc, value) {
+            Object::Flonum(double) => Constant::Flonum(double),
+            Object::Number(Numbers::Big(big)) => {
+                let count = big.digits(mc) as usize;
                 mc.spend_work((count as u64).saturating_mul(ITEM_WORK))?;
-                let mut variants = Vec::with_capacity(count);
-                let mut fold = false;
-                for i in 0..count {
-                    let v = variants_vec
-                        .get(mc, i)
-                        .and_then(|val| val.downcast::<objects::StructType>(mc))
-                        .ok_or(CompileError::InvalidIrFound("enum variant entry is not a struct type"))?;
-                    if i == 0 {
-                        fold = TypeFlags::from_bits_truncate(v.flags(mc)).contains(TypeFlags::FOLD_CONST);
-                    }
-                    let v_names = AnyVector::of(v.names(mc)).ok_or(CompileError::InvalidIrFound("enum variant field names is not a vector"))?;
-                    let v_flags = AnyBytevector::of(v.field_flags(mc)).ok_or(CompileError::InvalidIrFound("enum variant field flags is not a bytevector"))?;
-                    let n_fields = v.fields(mc) as usize;
-                    let mut field_names = Vec::with_capacity(n_fields);
-                    let mut field_flags = Vec::with_capacity(n_fields);
-                    for f in 0..n_fields {
-                        let fname = v_names.get(mc, f).ok_or(CompileError::InvalidIrFound("enum variant field name out of bounds"))?;
-                        field_names.push(self.part(fname));
-                        field_flags.push(v_flags.get(mc, f).unwrap_or(0));
-                    }
-                    variants.push((self.part(v.name(mc)), field_names, field_flags));
+                let limbs = big.items(mc).words().iter().take(count).map(|cell| cell.get()).collect();
+                Constant::BigInt { negative: big.negative(mc), limbs }
+            }
+            Object::Number(Numbers::Ratio(ratio)) => Constant::Ratio(self.part(ratio.num(mc)), self.part(ratio.den(mc))),
+            Object::Number(Numbers::Complex(complex)) => Constant::Complex(self.part(complex.re(mc)), self.part(complex.im(mc))),
+            Object::String => {
+                let strings = Strings::new(mc);
+                let string = strings.string(value).ok_or(CompileError::InvalidIrFound("a string constant that is no string"))?;
+                let text = string::to_string(&strings, string);
+                mc.spend_work(text.len() as u64)?;
+                Constant::String(text)
+            }
+            Object::Symbol(symbol) => {
+                let name = string::to_string(&Strings::new(mc), symbol.name(mc));
+                mc.spend_work(name.len() as u64)?;
+                if symbol.is_interned(mc) {
+                    Constant::Symbol(name)
+                } else {
+                    Constant::UninternedSymbol { id: symbol.unique_number(mc).unwrap_or(value.to_bits()), name }
                 }
-                return Ok(Constant::EnumBase { id: value.to_bits(), name: self.part(st.name(mc)), variants, fold });
             }
-            let supers = st.items(mc);
-            let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
-            let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
-            let total_fields = st.fields(mc) as usize;
-            let names_vec = AnyVector::of(st.names(mc)).ok_or(CompileError::InvalidIrFound("struct type field names is not a vector"))?;
-            let flags_bv = AnyBytevector::of(st.field_flags(mc)).ok_or(CompileError::InvalidIrFound("struct type field flags is not a bytevector"))?;
-            let mut fields = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
-            let mut field_flags = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
-            for f in parent_fields..total_fields {
-                let fname = names_vec.get(mc, f).ok_or(CompileError::InvalidIrFound("struct type field name out of bounds"))?;
-                fields.push(self.part(fname));
-                field_flags.push(flags_bv.get(mc, f).unwrap_or(0));
+            Object::Keyword(keyword) => {
+                let name = string::to_string(&Strings::new(mc), keyword.symbol(mc).name(mc));
+                mc.spend_work(name.len() as u64)?;
+                Constant::Keyword(name)
             }
-            return Ok(Constant::StructType {
-                id: value.to_bits(),
-                name: self.part(st.name(mc)),
-                parent: self.part(parent_val),
-                fields,
-                field_flags,
-                flags: st.flags(mc),
-                owner: self.part(st.owner(mc)),
-                meta: self.part(st.meta(mc)),
-            });
-        }
-        if let Some(inst) = value.downcast::<objects::Struct>(mc) {
-            let kind = inst.kind(mc).ok_or(CompileError::InvalidIrFound("struct instance missing struct type"))?;
-            let items = inst.items(mc);
-            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
-            let mut fields = Vec::with_capacity(items.len());
-            for i in 0..items.len() {
-                fields.push(self.part(items.get(i)));
+            Object::Pair(pair) => Constant::Pair(self.part(pair.head(mc)), self.part(pair.tail(mc))),
+            Object::Vector(vector) => {
+                mc.spend_work((vector.len(mc) as u64).saturating_mul(ITEM_WORK))?;
+                let mut items = Vec::with_capacity(vector.len(mc));
+                for index in 0..vector.len(mc) {
+                    let item = vector.get(mc, index).ok_or(CompileError::InvalidIrFound("vector constant item out of bounds"))?;
+                    items.push(self.part(item));
+                }
+                Constant::Vector(items)
             }
-            return Ok(Constant::Struct { kind: self.part(Value::object(mc, kind)), fields });
+            Object::ModuleBinding(module, key) => {
+                let name = module_name(mc, module)?;
+                mc.spend_work(name.len() as u64)?;
+                Constant::ModuleBinding { module: name, key: self.part(key) }
+            }
+            Object::Bytevector(bytevector) => {
+                let bytes = bytevector.to_vec(mc);
+                mc.spend_work(bytes.len() as u64)?;
+                Constant::Bytevector { bytes, immutable: Bytevectors::new(mc).mutable(value).is_none() }
+            }
+            Object::Shape(shape) => {
+                let len = shape.len(mc);
+                mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
+                let mut keys = Vec::with_capacity(len);
+                for index in 0..len {
+                    let key = shape.key(mc, index).ok_or(CompileError::InvalidIrFound("table shape key out of bounds"))?;
+                    keys.push(self.part(key));
+                }
+                Constant::Shape(keys)
+            }
+            Object::Table(table) => {
+                let mut entries = Vec::new();
+                for (key, val) in table.entries(mc).map_err(|_| CompileError::OutOfMemory)? {
+                    mc.spend_work(2 * ITEM_WORK)?;
+                    entries.push((self.part(key), self.part(val)));
+                }
+                Constant::Table { entries, frozen: table.is_frozen(mc) }
+            }
+            Object::Clauses(clauses) => {
+                let items = clauses.items(mc);
+                mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
+                Constant::Clauses((0..items.len()).map(|index| items.get(index)).map(|packed| (packed as u32, (packed >> 32) as u32)).collect())
+            }
+            Object::Syntax(syntax) => {
+                let (source, span) = span(syntax.span(mc));
+                let meta = syntax.metadata(mc).map_or(none, |meta| self.part(meta.value(mc)));
+                let binding = syntax.binding(mc).map_or(none, |binding| self.part(binding));
+                Constant::Syntax { datum: self.part(syntax.datum(mc)), source, span, meta, binding }
+            }
+            Object::SyntaxPart(SyntaxPart::Scope(_)) => Constant::SyntaxScope { id: value.to_bits() },
+            Object::SyntaxPart(SyntaxPart::Source(source)) => {
+                let lines = source.line_starts(mc).to_vec();
+                let name = source.name(mc).map(|name| name.bytes(mc).to_vec());
+                mc.spend_work((lines.len() + name.as_ref().map_or(0, Vec::len)) as u64)?;
+                let size = u32::try_from(source.byte_len(mc)).map_err(|_| CompileError::TooLarge)?;
+                Constant::SyntaxSource { id: value.to_bits(), name, size, lines }
+            }
+            Object::SyntaxPart(SyntaxPart::Context(context)) => Constant::SyntaxContext(context.scopes(mc).map(|scope| self.part(scope.value())).collect()),
+            Object::SyntaxPart(SyntaxPart::Origin(origin)) => {
+                let (source, span) = span(origin.span(mc));
+                let parent = origin.parent(mc).map_or(none, |parent| self.part(parent.value(mc)));
+                Constant::SyntaxOrigin { source, span, parent }
+            }
+            Object::SyntaxPart(SyntaxPart::Meta(meta)) => {
+                let kind = meta.kind(mc).ok_or(CompileError::InvalidIrFound("syntax metadata of no kind"))?.tag();
+                let context = meta.context(mc).map_or(none, |context| self.part(context.value(mc)));
+                let origin = meta.origin(mc).map_or(none, |origin| self.part(origin.value(mc)));
+                Constant::SyntaxMeta { kind, context, origin }
+            }
+            Object::Common(Common::SyntaxPattern(pattern)) => {
+                let shape = pattern.shape(mc).ok_or(CompileError::InvalidIrFound("a pattern without a shape"))?;
+                let items = pattern.items(mc);
+                Constant::SyntaxPattern { shape: self.wire(mc, &**shape)?, items: (0..items.len()).map(|index| self.part(items.get(index))).collect() }
+            }
+            Object::Common(Common::SyntaxTemplate(template)) => {
+                let shape = template.shape(mc).ok_or(CompileError::InvalidIrFound("a template without a shape"))?;
+                let items = template.items(mc);
+                Constant::SyntaxTemplate { shape: self.wire(mc, &**shape)?, items: (0..items.len()).map(|index| self.part(items.get(index))).collect() }
+            }
+            Object::Common(Common::StructType(st)) => self.struct_type(mc, value, st)?,
+            Object::Common(Common::Struct(inst)) => {
+                let kind = inst.kind(mc).ok_or(CompileError::InvalidIrFound("struct instance missing struct type"))?;
+                let items = inst.items(mc);
+                mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
+                Constant::Struct { kind: self.part(Value::object(mc, kind)), fields: (0..items.len()).map(|index| self.part(items.get(index))).collect() }
+            }
+            Object::Common(Common::Module(module)) => {
+                let name = module_name(mc, module)?;
+                mc.spend_work(name.len() as u64)?;
+                Constant::Module(name)
+            }
+            Object::Common(Common::Box(_) | Common::Condition(_) | Common::WeakRef(_) | Common::EphemeronTable(_) | Common::StringBuilder(_) | Common::StringBuffer(_))
+            | Object::Unsupported => return Err(CompileError::NotYet("a constant of this kind")),
+            // 3D syntax is not allowed by the expander, so VM control/host objects (procedures, continuations,
+            // coroutines, externals, etc.) should never appear in L5 constants.
+            Object::Common(Common::Printer(_) | Common::KeywordProcedure(_)) | Object::Other => {
+                return Err(CompileError::InvalidIrFound("VM control or host object in L5 constant"));
+            }
+        })
+    }
+
+    /// Returns the constant for the struct type `st`, the value `value`: a variant of an enum, an enum, or a plain struct type.
+    fn struct_type(&self, mc: &Mutation<'gc>, value: Value<'gc>, st: Gc<'gc, objects::StructType>) -> Result<Constant, CompileError> {
+        if let Some((base, index)) = Structs(mc).variant_of(st) {
+            return Ok(Constant::EnumVariant { base: self.part(Value::object(mc, base)), index: index as u32 });
         }
-        if let Some(module) = value.downcast::<objects::Module>(mc) {
-            let name = module_name(mc, module)?;
-            mc.spend_work(name.len() as u64)?;
-            return Ok(Constant::Module(name));
+        if let Some(variants_vec) = AnyVector::of(st.variants(mc)) {
+            let count = variants_vec.len(mc);
+            mc.spend_work((count as u64).saturating_mul(ITEM_WORK))?;
+            let mut variants = Vec::with_capacity(count);
+            let mut fold = false;
+            for i in 0..count {
+                let v = variants_vec
+                    .get(mc, i)
+                    .and_then(|val| val.downcast::<objects::StructType>(mc))
+                    .ok_or(CompileError::InvalidIrFound("enum variant entry is not a struct type"))?;
+                if i == 0 {
+                    fold = TypeFlags::from_bits_truncate(v.flags(mc)).contains(TypeFlags::FOLD_CONST);
+                }
+                let v_names = AnyVector::of(v.names(mc)).ok_or(CompileError::InvalidIrFound("enum variant field names is not a vector"))?;
+                let v_flags = AnyBytevector::of(v.field_flags(mc)).ok_or(CompileError::InvalidIrFound("enum variant field flags is not a bytevector"))?;
+                let n_fields = v.fields(mc) as usize;
+                let mut field_names = Vec::with_capacity(n_fields);
+                let mut field_flags = Vec::with_capacity(n_fields);
+                for f in 0..n_fields {
+                    let fname = v_names.get(mc, f).ok_or(CompileError::InvalidIrFound("enum variant field name out of bounds"))?;
+                    field_names.push(self.part(fname));
+                    field_flags.push(v_flags.get(mc, f).unwrap_or(0));
+                }
+                variants.push((self.part(v.name(mc)), field_names, field_flags));
+            }
+            return Ok(Constant::EnumBase { id: value.to_bits(), name: self.part(st.name(mc)), variants, fold });
         }
-        if value.downcast::<objects::Box>(mc).is_some()
-            || value.downcast::<objects::Condition>(mc).is_some()
-            || value.downcast::<objects::WeakRef>(mc).is_some()
-            || value.downcast::<objects::EphemeronTable>(mc).is_some()
-            || value.downcast::<objects::StringBuilder>(mc).is_some()
-            || value.downcast::<objects::StringBuffer>(mc).is_some()
-            || matches!(Basic::of(value), Basic::StringCursor | Basic::Syntax)
-        {
-            return Err(CompileError::NotYet("a constant of this kind"));
+        let supers = st.items(mc);
+        let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
+        let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
+        let total_fields = st.fields(mc) as usize;
+        let names_vec = AnyVector::of(st.names(mc)).ok_or(CompileError::InvalidIrFound("struct type field names is not a vector"))?;
+        let flags_bv = AnyBytevector::of(st.field_flags(mc)).ok_or(CompileError::InvalidIrFound("struct type field flags is not a bytevector"))?;
+        let mut fields = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
+        let mut field_flags = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
+        for f in parent_fields..total_fields {
+            let fname = names_vec.get(mc, f).ok_or(CompileError::InvalidIrFound("struct type field name out of bounds"))?;
+            fields.push(self.part(fname));
+            field_flags.push(flags_bv.get(mc, f).unwrap_or(0));
         }
-        // 3D syntax is not allowed by the expander, so VM control/host objects (procedures, continuations,
-        // coroutines, externals, etc.) should never appear in L5 constants.
-        Err(CompileError::InvalidIrFound("VM control or host object in L5 constant"))
+        Ok(Constant::StructType {
+            id: value.to_bits(),
+            name: self.part(st.name(mc)),
+            parent: self.part(parent_val),
+            fields,
+            field_flags,
+            flags: st.flags(mc),
+            owner: self.part(st.owner(mc)),
+            meta: self.part(st.meta(mc)),
+        })
+    }
+
+    /// Returns the bytes that `Wire` writes for `shape`, charging compile work for each.
+    fn wire(&self, mc: &Mutation<'gc>, shape: &impl Wire) -> Result<Vec<u8>, CompileError> {
+        let mut writer = Writer::new();
+        shape.write(&mut writer);
+        let bytes = writer.finish();
+        mc.spend_work(bytes.len() as u64)?;
+        Ok(bytes)
+    }
+}
+
+/// What the value of a constant is. [`Object::of`] finds it from the value's tag and type number, with a `match` for each group
+/// of types, so [`Constants::constant`] and [`parts_of`] each take a value apart with one `match`.
+#[derive(Clone, Copy)]
+enum Object<'gc> {
+    Flonum(f64),
+    Number(Numbers<'gc>),
+    String,
+    Symbol(Symbol<'gc>),
+    Keyword(Keyword<'gc>),
+    Pair(Pair<'gc>),
+    Vector(AnyVector<'gc>),
+    /// The binding value `#(module key)` of an identifier bound to a module's variable, where `module` is a module object.
+    ModuleBinding(Gc<'gc, objects::Module>, Value<'gc>),
+    Bytevector(AnyBytevector<'gc>),
+    Table(Table<'gc>),
+    Shape(Shape<'gc>),
+    Clauses(Gc<'gc, WasmClauses>),
+    Syntax(Syntax<'gc>),
+    SyntaxPart(SyntaxPart<'gc>),
+    /// An object of a type that every back end has.
+    Common(Common<'gc>),
+    /// A kind of value that no constant holds yet.
+    Unsupported,
+    /// Anything else, such as a procedure, which no constant holds.
+    Other,
+}
+
+impl<'gc> Object<'gc> {
+    fn of(mc: &Mutation<'gc>, value: Value<'gc>) -> Object<'gc> {
+        let found = match Basic::of(value) {
+            Basic::Number if value.is_flonum() => value.as_flonum(mc).map(Object::Flonum),
+            Basic::Number => Numbers::of(value).map(Object::Number),
+            Basic::String => Some(Object::String),
+            Basic::Symbol => Symbol::of(value).map(Object::Symbol),
+            Basic::Keyword => Keyword::of(value).map(Object::Keyword),
+            Basic::Pair => Pair::of(value).map(Object::Pair),
+            Basic::Vector => match module_binding(mc, value) {
+                Some((module, key)) => Some(Object::ModuleBinding(module, key)),
+                None => AnyVector::of(value).map(Object::Vector),
+            },
+            Basic::Bytevector => AnyBytevector::of(value).map(Object::Bytevector),
+            Basic::Table => Table::of(value).map(Object::Table),
+            Basic::Syntax => Syntax::of(value).map(Object::Syntax),
+            Basic::StringCursor => Some(Object::Unsupported),
+            Basic::Other => Common::of(value)
+                .map(Object::Common)
+                .or_else(|| SyntaxPart::of(value).map(Object::SyntaxPart))
+                .or_else(|| Shape::of(value).map(Object::Shape))
+                .or_else(|| value.downcast::<WasmClauses>(mc).map(Object::Clauses)),
+            _ => None,
+        };
+        found.unwrap_or(Object::Other)
     }
 }
 
@@ -544,96 +650,119 @@ fn program_item<'gc>(mc: &Mutation<'gc>, vector: AnyVector<'gc>, index: usize) -
     vector.get(mc, index).unwrap_or(Value::FALSE)
 }
 
-/// Returns the values that the constant `value` holds, charging compile work for each.
+/// Returns the module and the key of `value` if it is the binding value of an identifier bound to a module's variable:
+/// `#(module key)`, where `module` is a module object.
+fn module_binding<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<(Gc<'gc, objects::Module>, Value<'gc>)> {
+    let vector = AnyVector::of(value).filter(|vector| vector.len(mc) == 2)?;
+    Some((vector.get(mc, 0)?.downcast::<objects::Module>(mc)?, vector.get(mc, 1)?))
+}
+
+/// Returns the values that the constant of `value` refers to, which go into the list before it.
 fn parts_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Vec<Value<'gc>>, CompileError> {
     let mut parts = Vec::new();
-    if let Some(pair) = Pair::of(value) {
-        mc.spend_work(2 * ITEM_WORK)?;
-        parts.push(pair.head(mc));
-        parts.push(pair.tail(mc));
-    } else if let Some(vector) = AnyVector::of(value) {
-        mc.spend_work((vector.len(mc) as u64).saturating_mul(ITEM_WORK))?;
-        for index in 0..vector.len(mc) {
-            if let Some(item) = vector.get(mc, index) {
-                parts.push(item);
-            }
-        }
-    } else if let Some(number) = Numbers::of(value) {
-        match number {
-            Numbers::Big(_) => {}
-            Numbers::Ratio(ratio) => {
-                mc.spend_work(2 * ITEM_WORK)?;
-                parts.push(ratio.num(mc));
-                parts.push(ratio.den(mc));
-            }
-            Numbers::Complex(complex) => {
-                mc.spend_work(2 * ITEM_WORK)?;
-                parts.push(complex.re(mc));
-                parts.push(complex.im(mc));
-            }
-        }
-    } else if let Some(shape) = Shape::of(value) {
-        let len = shape.len(mc);
-        mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
-        for index in 0..len {
-            if let Some(key) = shape.key(mc, index) {
-                parts.push(key);
-            }
-        }
-    } else if let Some(table) = Table::of(value) {
-        let iter = table.entries(mc).map_err(|_| CompileError::OutOfMemory)?;
-        for (key, val) in iter {
+    match Object::of(mc, value) {
+        Object::Pair(pair) => {
             mc.spend_work(2 * ITEM_WORK)?;
-            parts.push(key);
-            parts.push(val);
+            parts.extend([pair.head(mc), pair.tail(mc)]);
         }
-    } else if let Some(st) = value.downcast::<objects::StructType>(mc) {
-        if let Some((base, _)) = Structs(mc).variant_of(st) {
+        Object::Vector(vector) => {
+            mc.spend_work((vector.len(mc) as u64).saturating_mul(ITEM_WORK))?;
+            parts.extend((0..vector.len(mc)).filter_map(|index| vector.get(mc, index)));
+        }
+        Object::ModuleBinding(_, key) => {
             mc.spend_work(ITEM_WORK)?;
-            parts.push(Value::object(mc, base));
-        } else if let Some(variants_vec) = AnyVector::of(st.variants(mc)) {
-            parts.push(st.name(mc));
-            for i in 0..variants_vec.len(mc) {
-                mc.spend_work(ITEM_WORK)?;
-                if let Some(v) = variants_vec.get(mc, i).and_then(|val| val.downcast::<objects::StructType>(mc)) {
-                    parts.push(v.name(mc));
-                    if let Some(v_names) = AnyVector::of(v.names(mc)) {
-                        for f in 0..v.fields(mc) as usize {
-                            if let Some(fname) = v_names.get(mc, f) {
-                                parts.push(fname);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            parts.push(st.name(mc));
-            let supers = st.items(mc);
-            let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
-            parts.push(parent_val);
-            parts.push(st.owner(mc));
-            parts.push(st.meta(mc));
-            let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
-            if let Some(names_vec) = AnyVector::of(st.names(mc)) {
-                for f in parent_fields..st.fields(mc) as usize {
-                    mc.spend_work(ITEM_WORK)?;
-                    if let Some(fname) = names_vec.get(mc, f) {
-                        parts.push(fname);
-                    }
-                }
+            parts.push(key);
+        }
+        Object::Number(Numbers::Ratio(ratio)) => {
+            mc.spend_work(2 * ITEM_WORK)?;
+            parts.extend([ratio.num(mc), ratio.den(mc)]);
+        }
+        Object::Number(Numbers::Complex(complex)) => {
+            mc.spend_work(2 * ITEM_WORK)?;
+            parts.extend([complex.re(mc), complex.im(mc)]);
+        }
+        Object::Shape(shape) => {
+            let len = shape.len(mc);
+            mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
+            parts.extend((0..len).filter_map(|index| shape.key(mc, index)));
+        }
+        Object::Table(table) => {
+            for (key, val) in table.entries(mc).map_err(|_| CompileError::OutOfMemory)? {
+                mc.spend_work(2 * ITEM_WORK)?;
+                parts.extend([key, val]);
             }
         }
-    } else if let Some(inst) = value.downcast::<objects::Struct>(mc) {
-        if let Some(kind) = inst.kind(mc) {
-            parts.push(Value::object(mc, kind));
+        Object::Syntax(syntax) => {
+            parts.push(syntax.datum(mc));
+            parts.extend(syntax.span(mc).source().map(|source| source.value(mc)));
+            parts.extend(syntax.metadata(mc).map(|meta| meta.value(mc)));
+            parts.extend(syntax.binding(mc));
         }
-        let items = inst.items(mc);
-        mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
-        for i in 0..items.len() {
-            parts.push(items.get(i));
+        Object::SyntaxPart(SyntaxPart::Context(context)) => {
+            mc.spend_work((context.scopes(mc).len() as u64).saturating_mul(ITEM_WORK))?;
+            parts.extend(context.scopes(mc).map(|scope| scope.value()));
         }
+        Object::SyntaxPart(SyntaxPart::Origin(origin)) => {
+            parts.extend(origin.span(mc).source().map(|source| source.value(mc)));
+            parts.extend(origin.parent(mc).map(|parent| parent.value(mc)));
+        }
+        Object::SyntaxPart(SyntaxPart::Meta(meta)) => {
+            parts.extend(meta.context(mc).map(|context| context.value(mc)));
+            parts.extend(meta.origin(mc).map(|origin| origin.value(mc)));
+        }
+        Object::Common(Common::SyntaxPattern(pattern)) => {
+            let items = pattern.items(mc);
+            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
+            parts.extend((0..items.len()).map(|index| items.get(index)));
+        }
+        Object::Common(Common::SyntaxTemplate(template)) => {
+            let items = template.items(mc);
+            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
+            parts.extend((0..items.len()).map(|index| items.get(index)));
+        }
+        Object::Common(Common::StructType(st)) => struct_type_parts(mc, st, &mut parts)?,
+        Object::Common(Common::Struct(inst)) => {
+            parts.extend(inst.kind(mc).map(|kind| Value::object(mc, kind)));
+            let items = inst.items(mc);
+            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
+            parts.extend((0..items.len()).map(|index| items.get(index)));
+        }
+        _ => {}
     }
     Ok(parts)
+}
+
+/// Adds the parts of the struct type `st` to `parts`: an enum variant's enum, an enum's names, or a plain type's name, parent,
+/// owner, meta table and field names.
+fn struct_type_parts<'gc>(mc: &Mutation<'gc>, st: Gc<'gc, objects::StructType>, parts: &mut Vec<Value<'gc>>) -> Result<(), CompileError> {
+    if let Some((base, _)) = Structs(mc).variant_of(st) {
+        mc.spend_work(ITEM_WORK)?;
+        parts.push(Value::object(mc, base));
+    } else if let Some(variants_vec) = AnyVector::of(st.variants(mc)) {
+        parts.push(st.name(mc));
+        for i in 0..variants_vec.len(mc) {
+            mc.spend_work(ITEM_WORK)?;
+            if let Some(v) = variants_vec.get(mc, i).and_then(|val| val.downcast::<objects::StructType>(mc)) {
+                parts.push(v.name(mc));
+                if let Some(v_names) = AnyVector::of(v.names(mc)) {
+                    parts.extend((0..v.fields(mc) as usize).filter_map(|f| v_names.get(mc, f)));
+                }
+            }
+        }
+    } else {
+        parts.push(st.name(mc));
+        let supers = st.items(mc);
+        let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
+        parts.extend([parent_val, st.owner(mc), st.meta(mc)]);
+        let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
+        if let Some(names_vec) = AnyVector::of(st.names(mc)) {
+            for f in parent_fields..st.fields(mc) as usize {
+                mc.spend_work(ITEM_WORK)?;
+                parts.extend(names_vec.get(mc, f));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where each function of the module goes.

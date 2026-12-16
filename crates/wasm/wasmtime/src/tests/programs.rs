@@ -587,6 +587,50 @@ fn optional_parameters_and_case_lambda_agree_with_the_vm() {
     assert_eq!(seen, Seen::Fixnum(93));
 }
 
+/// Syntax objects, and the patterns and templates of `syntax-case`, are constants of compiled code, and the syntax operations run
+/// on them as on the VM.
+#[test]
+fn syntax_at_run_time_agrees_with_the_vm() {
+    // Quoted syntax keeps its datum and its scopes. A form's syntax of a list is read back as the list.
+    let (seen, _) = agree(
+        "(define s (quote-syntax (a b c)))
+         (define d (rg/intr syntax->datum s))
+         (if (rg/intr eq? (rg/intr car d) 'a) (rg/intr length d) 0)",
+    );
+    assert_eq!(seen, Seen::Fixnum(3));
+    // `syntax-case` matches at run time: pattern variables, ellipses, a literal and a fender.
+    let (seen, _) = agree(
+        "(define (swap stx) (syntax-case stx () ((_ x y) (syntax (y x)))))
+         (define (count stx) (syntax-case stx (to) ((_ to n ...) (rg/intr length (rg/intr syntax->datum (syntax (n ...))))) (_ 0)))
+         (define (small stx) (syntax-case stx () ((_ n) (rg/intr < (rg/intr syntax->datum (syntax n)) 10) 1) (_ 2)))
+         (define r (rg/intr syntax->datum (swap (quote-syntax (f 1 2)))))
+         (rg/intr + (rg/intr car r)
+           (rg/intr + (rg/intr * 10 (rg/intr car (rg/intr cdr r)))
+             (rg/intr + (rg/intr * 100 (count (quote-syntax (g to 1 2 3))))
+               (rg/intr + (rg/intr * 1000 (count (quote-syntax (g from 1))))
+                 (rg/intr * 10000 (rg/intr + (small (quote-syntax (h 3))) (small (quote-syntax (h 30)))))))))",
+    );
+    assert_eq!(seen, Seen::Fixnum(2 + 10 + 300 + 30000));
+    // Identifiers: their scopes, their bindings, and new syntax in their context. Forms of a module share their scopes.
+    let (seen, _) = agree(
+        "(define y 1)
+         (define a (quote-syntax x))
+         (define b (quote-syntax y))
+         (define same-form (rg/intr bound-identifier=? a (quote-syntax x)))
+         (define other-form (rg/intr bound-identifier=? a (quote-syntax x)))
+         (define same-binding (rg/intr free-identifier=? b (quote-syntax y)))
+         (define other-binding (rg/intr free-identifier=? a b))
+         (define made (rg/intr datum->syntax a 'z))
+         (define list-is-identifier (rg/intr identifier? (quote-syntax (x))))
+         (and same-form other-form same-binding (if other-binding #f #t) (rg/intr identifier? made)
+              (rg/intr eq? (rg/intr syntax->datum made) 'z) (if list-is-identifier #f #t))",
+    );
+    assert_eq!(seen, Seen::Boolean(true));
+    // Input that no clause matches raises a syntax error.
+    let (seen, _) = agree("(define (one stx) (syntax-case stx () ((_ x) 1))) (one (quote-syntax (f 1 2)))");
+    assert_eq!(seen, Seen::Raised("syntax"));
+}
+
 #[test]
 fn keyword_procedures_and_keyword_apply_agree_with_the_vm() {
     // Optional keywords, positional-only `plain` fast path, required keywords, `keyword-apply` (direct & spread), and faults.

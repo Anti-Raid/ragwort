@@ -521,7 +521,7 @@ A closure's `arity` holds `required | (optional << arity.optional_shift) | (rest
 
 Each region function reads the program vector from its root slot when it starts, so it sees the vector wherever the last collection moved it. A constant that fits in a value word is an immediate in the code and needs no item.
 
-**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: strings, interned symbols, uninterned symbols, interned keywords, boxed flonums, exact bignums, exact rationals, complex numbers, mutable and immutable bytevectors, pairs, immutable vectors, table shapes, mutable and frozen tables, plain `StructType` descriptors, enum bases and variants, `Struct` instances, `case-lambda` clause tables (`WasmClauses`), and library modules (by name). Identity-bearing constants (`StructType`, `EnumBase`, `UninternedSymbol`) carry a compiler-side id cached on `WasmModule` so all forms of a module share the exact same runtime descriptor or symbol. Cyclic constants fail with `NotYet`.
+**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: strings, interned symbols, uninterned symbols, interned keywords, boxed flonums, exact bignums, exact rationals, complex numbers, mutable and immutable bytevectors, pairs, immutable vectors, table shapes, mutable and frozen tables, plain `StructType` descriptors, enum bases and variants, `Struct` instances, `case-lambda` clause tables (`WasmClauses`), library modules (by name), and syntax: scopes, sources (without their text), contexts, origins, metadata, syntax nodes, and the patterns and templates of `syntax-case` (their shapes as `Wire` bytes, which the runtime checks before it builds them; see 5.21). The binding value `#(module key)` of an identifier bound to a module's variable comes in as `#(name key)`, as the runtime has no module objects, so `free-identifier=?` compares such bindings by their keys. Identity-bearing constants (`StructType`, `EnumBase`, `UninternedSymbol`, syntax scopes and sources) carry a compiler-side id cached on `WasmModule` so all forms of a module share the exact same runtime object. Cyclic constants fail with `NotYet`.
 
 **Inline operations.** Besides `+`, `-`, the comparisons, `eq?`, `car`, `cdr`, `not` and `null?`, the code does these with no runtime call in the common case, and calls `gc_intrinsic` otherwise:
 
@@ -894,3 +894,18 @@ See Section 4.8.
 | `gc_last_fault` | `() -> i32` | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. |
 | `gc_intrinsic_index` | `() -> u32` | Returns the byte address of the index of intrinsics. Works even if uninitialized. |
 | `gc_intrinsic_index_len` | `() -> u32` | Returns the length in bytes of the index of intrinsics. |
+
+### 5.21 Syntax Objects
+
+The loader makes the syntax constants of compiled code (4.18) with these exports. An optional part is `#f` for none, and a span is `start | end << 32` of its source.
+
+| Function | Signature | Description |
+| --- | --- | --- |
+| `gc_make_syntax_scope` | `() -> u64` | Makes a scope, distinct from every other. |
+| `gc_make_syntax_source` | `(name_len: u32, size: u32, lines: u32) -> u64` | Makes the metadata of a source of `size` bytes without its text. The scratch buffer holds the offsets where its `lines` start, each a little-endian `u32`, then its name of `name_len` bytes (`u32::MAX` for none). `ERR_INVALID_ARG` unless the offsets start at zero, rise, and stay within `size`. Spends a work unit per byte. |
+| `gc_make_syntax_context` | `(scopes: u64) -> u64` | Makes the context whose scopes are the items of the vector `scopes`. |
+| `gc_make_syntax_origin` | `(source: u64, span: u64, parent: u64) -> u64` | Makes the origin of `span` of `source`, after the origin `parent`. |
+| `gc_make_syntax_meta` | `(kind: u32, context: u64, origin: u64) -> u64` | Makes the metadata of syntax of `kind` (`SyntaxKind::tag`), with `context` and `origin`. |
+| `gc_make_syntax` | `(datum: u64, source: u64, span: u64, meta: u64, binding: u64) -> u64` | Makes the syntax node of `datum`, with `span` of `source`, `meta`, and the binding value `binding`. |
+| `gc_make_syntax_pattern` | `(shape_len: u32, items: u64) -> u64` | Makes a pattern of `syntax-case` whose `PatternShape` is `scratch[..shape_len]` as `Wire` writes it, with the items of the vector `items`. `ERR_INVALID_ARG` if the shape does not read or an index of it is out of range. Spends a work unit per byte and item. |
+| `gc_make_syntax_template` | `(shape_len: u32, items: u64) -> u64` | Makes a template of `syntax` from a `TemplateShape`, as `gc_make_syntax_pattern` makes a pattern. |

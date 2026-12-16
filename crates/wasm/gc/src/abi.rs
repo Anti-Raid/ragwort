@@ -86,7 +86,7 @@ pub struct Signature {
 }
 
 /// Every export that `exports!` declares, by group.
-pub const EXPORTS: [&[Signature]; 4] = [LIFECYCLE, COLLECTIONS, NUMBERS, CONTROL];
+pub const EXPORTS: [&[Signature]; 5] = [LIFECYCLE, COLLECTIONS, NUMBERS, CONTROL, SYNTAX];
 
 /// Records parameter `param` if it is a value.
 macro_rules! hold {
@@ -217,6 +217,22 @@ exports! {
     fn gc_intern_symbol(s: value) -> value = crate::collections::intern_symbol;
     fn gc_eqv(a: value, b: value) -> i32 = crate::collections::eqv;
     fn gc_equal(a: value, b: value) -> i32 = crate::collections::equal;
+}
+
+// ---------------------------------------------------------------------------
+// Syntax objects, as constants of compiled code
+// ---------------------------------------------------------------------------
+
+exports! {
+    SYNTAX;
+    fn gc_make_syntax_scope() -> value = crate::syntax::make_syntax_scope;
+    fn gc_make_syntax_source(name_len: u32, size: u32, lines: u32) -> value = crate::syntax::make_syntax_source;
+    fn gc_make_syntax_context(scopes: value) -> value = crate::syntax::make_syntax_context;
+    fn gc_make_syntax_origin(source: value, span: number, parent: value) -> value = crate::syntax::make_syntax_origin;
+    fn gc_make_syntax_meta(kind: u32, context: value, origin: value) -> value = crate::syntax::make_syntax_meta;
+    fn gc_make_syntax(datum: value, source: value, span: number, meta: value, binding: value) -> value = crate::syntax::make_syntax;
+    fn gc_make_syntax_pattern(shape_len: u32, items: value) -> value = crate::syntax::make_syntax_pattern;
+    fn gc_make_syntax_template(shape_len: u32, items: value) -> value = crate::syntax::make_syntax_template;
 }
 
 // ---------------------------------------------------------------------------

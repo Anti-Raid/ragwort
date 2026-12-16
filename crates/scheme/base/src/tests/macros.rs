@@ -139,7 +139,8 @@ fn free_identifiers_are_the_same_if_they_refer_to_the_same_binding() {
     assert_eq!(eval(quoted), "((a x) (b #(c)) #t)");
     let runtime = "(list (free-identifier=? #'car #'car) (free-identifier=? #'car #'cdr) (free-identifier=? (let ((car 1)) (quote-syntax car)) #'car)
                          (free-identifier=? (datum->syntax #'car 'car) #'car) (free-identifier=? #'nowhere #'nowhere))";
-    assert_eq!(eval(runtime), "(#t #f #f #t #t)");
+    // Syntax quoted at run time loses the scopes of the local bindings around it, as in Racket: the local `car` is the module's.
+    assert_eq!(eval(runtime), "(#t #f #t #t #t)");
     // An identifier in a template refers to the module's definition of its name, even if the definition comes after the template.
     let later = "(define-syntax to? (lambda (stx) (syntax-case stx () ((_ x) (if (free-identifier=? #'x #'to) #''yes #''no)))))
                  (define-syntax range (lambda (stx) (syntax-case stx (to) ((_ a to b) #''(a b)) ((_ . _) #''bad))))
@@ -149,7 +150,8 @@ fn free_identifiers_are_the_same_if_they_refer_to_the_same_binding() {
     let mut arena = arena();
     assert_eq!(eval_in(&mut arena, "(define (a-car) #'car) (define (a-mine) #'mine) (define mine 1)"), Ok(Ok("#<void>".into())));
     let across = "(list (free-identifier=? (a-car) #'car) (let ((car 1)) (free-identifier=? (a-car) #'car)) (free-identifier=? (a-mine) #'mine))";
-    assert_eq!(eval_in(&mut arena, across), Ok(Ok("(#t #f #t)".into())));
+    // The `#'car` inside the `let` is the module's `car` too, as syntax quoted at run time has no local scopes.
+    assert_eq!(eval_in(&mut arena, across), Ok(Ok("(#t #t #t)".into())));
 }
 
 #[test]
@@ -267,6 +269,15 @@ fn identifiers_that_one_transformer_writes_bind_each_other() {
     // They stay apart from the program's own: a `t` of the macro's input is not the macro's `t`.
     let input = "(define-syntax m (lambda (stx) (syntax-case stx () ((_ e) #`(let ((t 1)) (list #,#'t e)))))) (define t 5) (m t)";
     assert_eq!(eval(input), "(1 5)");
+    // Syntax quoted at run time does not depend on the local bindings around it, such as the `let`s of `and`, or a parameter.
+    let runtime = "(define (param car) #'car)
+                   (let ((c #'x)) (list (bound-identifier=? c #'x) (and #t (bound-identifier=? c #'x)) (free-identifier=? (param 1) #'car)))";
+    assert_eq!(eval(runtime), "(#t #t #t)");
+    // The scopes of the code around a transformer stay: a `letrec-syntax` macro refers to itself, and a local macro to a definition
+    // that comes after it in the body.
+    let recursive = "(define (f) (letrec-syntax ([my-or (syntax-rules () [(_) #f] [(_ e r ...) (let ([t e]) (if t t (my-or r ...)))])]) (my-or #f 7))) (f)";
+    assert_eq!(eval(recursive), "7");
+    assert_eq!(eval("(define (f) (define-syntax m (syntax-rules () [(_) (g)])) (define (g) 8) (m)) (f)"), "8");
     // The scopes of the code around a local macro stay, so its template still refers to a variable of that code.
     assert_eq!(eval("(define (f y) (define-syntax m (lambda (stx) #'y)) (m)) (f 42)"), "42");
     assert_eq!(eval("(define (f y) (let ((z (+ y 1))) (let-syntax ((m (lambda (stx) #'(list y z)))) (m)))) (f 1)"), "(1 2)");

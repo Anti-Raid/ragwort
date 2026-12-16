@@ -395,6 +395,15 @@ impl Loaded {
             Constant::StructType { .. } | Constant::EnumBase { .. } | Constant::EnumVariant { .. } | Constant::Struct { .. } => {
                 panic!("struct/enum constants are tested in ragwort-wasm-wasmtime")
             }
+            Constant::SyntaxScope { .. }
+            | Constant::SyntaxSource { .. }
+            | Constant::SyntaxContext(_)
+            | Constant::SyntaxOrigin { .. }
+            | Constant::SyntaxMeta { .. }
+            | Constant::Syntax { .. }
+            | Constant::ModuleBinding { .. }
+            | Constant::SyntaxPattern { .. }
+            | Constant::SyntaxTemplate { .. } => panic!("syntax constants are tested in ragwort-wasm-wasmtime"),
             Constant::Clauses(entries) => {
                 let clauses = self.call(Which::Runtime, "gc_make_clauses", &[Val::I32(entries.len() as i32)]);
                 for (index, &(rel, arity)) in (0..).zip(entries) {

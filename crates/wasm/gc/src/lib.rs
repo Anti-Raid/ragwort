@@ -17,6 +17,7 @@ mod hosted;
 pub mod intrinsics;
 pub mod nums;
 pub mod scope;
+pub mod syntax;
 pub mod weak;
 
 pub use abi::{EXPORTS, Returns, Signature};
@@ -336,6 +337,23 @@ pub(crate) fn with_mutation_u64(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<Va
         let mut res = rt.arena.mutate(|mc| paid(mc, f(mc).map(Value::to_bits)));
         if res == Err(ERR_NEEDS_COLLECTION) {
             res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| paid(mc, f(mc).map(Value::to_bits))));
+        }
+        rt.pause_if_due();
+        report_u64(res)
+    })
+}
+
+/// Runs `f` on the first `len` bytes of the scratch buffer, as [`with_mutation_u64`] runs an operation. The bytes are copied
+/// first, so a run again after a collection reads the same ones.
+pub(crate) fn with_scratch_u64(len: u32, f: impl for<'gc> Fn(&Mutation<'gc>, &[u8]) -> Result<Value<'gc>, i32>) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let Some(bytes) = rt.scratch.get(..len as usize).map(<[u8]>::to_vec) else {
+            set_last_error(ERR_OUT_OF_BOUNDS);
+            return ERROR_SENTINEL;
+        };
+        let mut res = rt.arena.mutate(|mc| paid(mc, f(mc, &bytes).map(Value::to_bits)));
+        if res == Err(ERR_NEEDS_COLLECTION) {
+            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| paid(mc, f(mc, &bytes).map(Value::to_bits))));
         }
         rt.pause_if_due();
         report_u64(res)

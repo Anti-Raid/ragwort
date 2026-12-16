@@ -56,6 +56,17 @@ impl<'gc> SyntaxSource<'gc> {
         self.0.text(mc).map(SyntaxText)
     }
 
+    /// Makes the metadata of a source without its text: its `name`, its length `size` and the offsets where its lines start,
+    /// as [`SyntaxSource::line_starts`] gives them. `None` unless the offsets start at zero, rise, and stay within `size`.
+    pub fn detached(mc: &Mutation<'gc>, name: Option<&[u8]>, size: u32, lines: &[u32]) -> Result<Option<Self>, OutOfMemory> {
+        if lines.first() != Some(&0) || lines.windows(2).any(|pair| pair[0] >= pair[1]) || lines.last().is_some_and(|&last| last > size) {
+            return Ok(None);
+        }
+        let name = name.map(|name| SyntaxText::new(mc, name)).transpose()?;
+        let lines = frozen_slice(mc, lines.len(), |out| out.copy_from_slice(lines))?;
+        Ok(Some(Self(objects::SyntaxSource::new(mc, name.map(|label| label.0), None, u64::from(size), lines)?)))
+    }
+
     #[inline]
     pub fn byte_len(self, mc: &Mutation<'gc>) -> usize {
         self.0.size(mc) as usize
@@ -216,6 +227,31 @@ impl<'gc> SyntaxScope<'gc> {
     }
 }
 
+/// An object that syntax nodes are made of, other than a node: a scope that [`SyntaxScope::new`] made, a source, a context, an
+/// origin or metadata. [`SyntaxPart::of`] tells them apart by the type number alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyntaxPart<'gc> {
+    Scope(SyntaxScope<'gc>),
+    Source(SyntaxSource<'gc>),
+    Context(SyntaxContext<'gc>),
+    Origin(SyntaxOrigin<'gc>),
+    Meta(SyntaxMeta<'gc>),
+}
+
+impl<'gc> SyntaxPart<'gc> {
+    #[inline]
+    pub fn of(value: Value<'gc>) -> Option<Self> {
+        Some(match Data::of(value)? {
+            Data::SyntaxScope(_) => Self::Scope(SyntaxScope(value)),
+            Data::SyntaxSource(source) => Self::Source(SyntaxSource(source)),
+            Data::SyntaxContext(context) => Self::Context(SyntaxContext(context)),
+            Data::SyntaxOrigin(origin) => Self::Origin(SyntaxOrigin(origin)),
+            Data::SyntaxMeta(meta) => Self::Meta(SyntaxMeta(meta)),
+            _ => return None,
+        })
+    }
+}
+
 /// An identifier's scopes. Each scope appears once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SyntaxContext<'gc>(Gc<'gc, objects::SyntaxContext>);
@@ -228,6 +264,17 @@ impl<'gc> SyntaxContext<'gc> {
             items.set(mc, i, scope.0);
         }
         Ok(Self(context))
+    }
+
+    pub fn of(value: Value<'gc>) -> Option<Self> {
+        match Data::of(value) {
+            Some(Data::SyntaxContext(context)) => Some(Self(context)),
+            _ => None,
+        }
+    }
+
+    pub fn value(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        Value::object(mc, self.0)
     }
 
     pub fn scopes(self, mc: &Mutation<'gc>) -> impl ExactSizeIterator<Item = SyntaxScope<'gc>> + use<'gc> {
@@ -243,6 +290,17 @@ pub struct SyntaxOrigin<'gc>(Gc<'gc, objects::SyntaxOrigin>);
 impl<'gc> SyntaxOrigin<'gc> {
     pub fn new(mc: &Mutation<'gc>, span: SyntaxSpan<'gc>, parent: Option<Self>) -> Result<Self, OutOfMemory> {
         Ok(Self(objects::SyntaxOrigin::new(mc, span.source_gc(), span.word(), parent.map(|origin| origin.0))?))
+    }
+
+    pub fn of(value: Value<'gc>) -> Option<Self> {
+        match Data::of(value) {
+            Some(Data::SyntaxOrigin(origin)) => Some(Self(origin)),
+            _ => None,
+        }
+    }
+
+    pub fn value(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        Value::object(mc, self.0)
     }
 
     pub fn span(self, mc: &Mutation<'gc>) -> SyntaxSpan<'gc> {
@@ -300,7 +358,8 @@ pub enum SyntaxKind {
 }
 
 impl SyntaxKind {
-    fn tag(self) -> u32 {
+    /// Returns the number that stands for the kind, as [`SyntaxKind::from_tag`] reads it.
+    pub fn tag(self) -> u32 {
         match self {
             Self::Literal => 0,
             Self::Identifier => 1,
@@ -319,7 +378,8 @@ impl SyntaxKind {
         }
     }
 
-    fn from_tag(tag: u32) -> Option<Self> {
+    /// Returns the kind that [`SyntaxKind::tag`] gave `tag`, if any.
+    pub fn from_tag(tag: u32) -> Option<Self> {
         Some(match tag {
             0 => Self::Literal,
             1 => Self::Identifier,
@@ -352,6 +412,17 @@ impl<'gc> SyntaxMeta<'gc> {
         origin: Option<SyntaxOrigin<'gc>>,
     ) -> Result<Self, OutOfMemory> {
         Ok(Self(objects::SyntaxMeta::new(mc, kind.tag(), context.map(|inner| inner.0), origin.map(|inner| inner.0))?))
+    }
+
+    pub fn of(value: Value<'gc>) -> Option<Self> {
+        match Data::of(value) {
+            Some(Data::SyntaxMeta(meta)) => Some(Self(meta)),
+            _ => None,
+        }
+    }
+
+    pub fn value(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        Value::object(mc, self.0)
     }
 
     /// Returns `None` if the stored tag is invalid.
