@@ -13,7 +13,7 @@ The module is a standalone, single-threaded WebAssembly GC and runtime core. Com
 | `memory` | `Memory` | Shared linear memory containing the GC arena, scratch buffer, work counter, and coroutine stack `Window`. Its maximum is twice the region size (`RAGWORT_REGION_MB`, 64 by default) plus 5% for page records, plus `RAGWORT_WASM_HEAP_MB` (64 by default) of Rust heap: 199 MiB by default. A Rust allocation past it traps; an arena that does not fit fails with `ERR_OUT_OF_MEMORY`. |
 | `gc_*` | `Func` | Runtime ABI functions documented in [Section 5](#5-exported-function-reference). |
 
-- **Imports:** The runtime module imports one function, `ragwort.host_object` (4.10). A host must define it even if it keeps no tables or vectors, or the module does not instantiate. Compiled code imports `ragwort.host_call` and one `ragwort.host` function per host call of fixed arity (4.9).
+- **Imports:** The runtime module imports two functions, `ragwort.host_object` (4.10) and `ragwort.host_code` (4.19). A host must define both even if it keeps no tables or vectors and runs no compiled code from inside the runtime, or the module does not instantiate. Compiled code imports `ragwort.host_call` and one `ragwort.host` function per host call of fixed arity (4.9).
 - **Wasm baseline:**
   - Compiled code and hosts may rely on multi-value and tail calls (`return_call`, `return_call_indirect`) in every engine. Tail calls are required: there is no trampoline fallback. On wasmtime 51.0.1, Cranelift and Winch both pass a check of 10M mutual tail calls plus multi-value returns, on arm64 and x86-64.
   - Engines must support fixed-width SIMD (`simd128`).
@@ -38,7 +38,7 @@ What a host must do, and what it may do for speed. Every fact comes from `assets
 
 **Required of every host:**
 
-- the imports: `ragwort.host_object` for the runtime (4.10); `ragwort.host_call` for compiled code (4.9); and, if a module imports `ragwort.host` / `<name>`, that import. A module decides which imports it uses, and an instance needs every one. A JavaScript host can define the typed imports generically, one function per host-call name in the import object: its `i64` parameters arrive as `BigInt`, and it returns its three results as an array, which the JS API takes for multi-value. That costs a `BigInt` per argument and an array per call. A later compile option could emit only `ragwort.host_call`, whose arguments are on the segment and read as two `u32` halves without `BigInt`; it is not built.
+- the imports: `ragwort.host_object` and `ragwort.host_code` for the runtime (4.10, 4.19); `ragwort.host_call` for compiled code (4.9); and, if a module imports `ragwort.host` / `<name>`, that import. A module decides which imports it uses, and an instance needs every one. A JavaScript host can define the typed imports generically, one function per host-call name in the import object: its `i64` parameters arrive as `BigInt`, and it returns its three results as an array, which the JS API takes for multi-value. That costs a `BigInt` per argument and an array per call. A later compile option could emit only `ragwort.host_call`, whose arguments are on the segment and read as two `u32` halves without `BigInt`; it is not built.
 - the exports for every operation (section 5), the statuses and the last-error word (section 2);
 - the stack window: arguments at `Window.sp`, and segments that move when they grow (4.4, 4.8, 4.9);
 - the root window, for values kept across steps (4.11);
@@ -104,6 +104,7 @@ In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `l
 | — | `9` | Reserved. The runtime uses it internally and never returns it. |
 | `STATUS_PAUSED` | `10` | A run of compiled code paused at a charge (4.15). Only in the last-error word, with `ERROR_SENTINEL` from `enter_n` or `continue_run`. |
 | `STATUS_RAISED` | `11` | A raise in a run found no guard (4.15). Only in the last-error word, with `ERROR_SENTINEL` from `enter_n` or `continue_run`. |
+| `ERR_BUSY` | `14` | An export that runs compiled code shares the arena (4.19), so a step, a collection, `gc_init` or `gc_reset` waits for it to return. |
 
 ---
 
@@ -558,6 +559,18 @@ Each region function reads the program vector from its root slot when it starts,
 
 **One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its constants, `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. `Wasm::linking()` is a back end whose compiles add each form to its builder; `Wasm::finish_module()` returns the module, and each compile's program value then holds no bytes. `WasmRuntime::load_linked` instantiates the module once with `Linked.table_size` slots, then does steps 2 to 5 for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
 
+### 4.19 Compiled code inside an export
+
+An export of the runtime holds the runtime while it runs, so compiled code that it ran could not call the runtime's exports. An export that runs compiled procedures, such as an expander that runs macro transformers, releases the runtime first: it keeps only the arena, in a mutation that it holds open, and asks the host to run each procedure through an import:
+
+| Import | Signature | Description |
+| --- | --- | --- |
+| `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | Runs operation `op` of compiled code. Operation `0` calls the procedure `a` with the items of the list `b` and runs it to completion. It writes the value that the procedure returned or raised to the little-endian `u64` at address `exchange`, and returns `0` if it returned or `1` if it raised. A failure returns a status negated: `ERR_BUSY` while a run of compiled code is under way (an export called from compiled code cannot nest another run), `ERR_OUT_OF_WORK` once the allowance is spent, and `ERR_INVALID_ARG` if the procedure yielded or `op` is unknown. |
+
+The host runs the call as it runs a coroutine: it makes one with `gc_make_coroutine(a, 0)`, enters it with `enter_resume`, passing one argument as itself and several as a list, and goes on with `continue_run` after each pause (4.15). The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, whatever `gc_collect_inside_steps` says, so the values that the export holds stay where they are. What needs the arena alone (`gc_begin_step`, `gc_end_step`, the collections, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
+
+`gc_call` (5.14) is such an export. It is for hosts and tests: an expander inside the runtime runs its transformers the same way.
+
 ---
 
 ## 5. Exported Function Reference
@@ -778,6 +791,7 @@ See [Section 4.15](#415-continuation-records-and-the-calling-convention). The ca
 | `gc_capture` | `(kind: u32) -> u64` | Captures a continuation of kind `continuation_kind.*` (including an empty continuation at the delimiter). |
 | `gc_throw` | `(k: u64, val: u64) -> i32` | Throws `val` to `k`, running winders. Returns the record to return into. |
 | `gc_raise` | `(val: u64) -> i32` | Raises `val` to the nearest guard, running winders. |
+| `gc_call` | `(procedure: u64, args: u64) -> u64` | Calls `procedure` with the items of the list `args` from inside the runtime, through `ragwort.host_code` (4.19), and returns `(#t . value)` if it returned `value` or `(#f . raised)` if it raised `raised`. Fails with the status of the call, such as `ERR_OUT_OF_WORK`. |
 | `gc_raise_fault` | `(code: i32) -> i32` | Raises the error object of a status (`code >= 0`), of the last refused call target (`-1`), or of fault kind `-(code + 2)`. |
 | `gc_jump` | `(jump: u64) -> i32` | Goes on with a jump after a winder's thunk returned (the `Wind` support function). |
 | `gc_escape_done` | `(k: u64, record: u32) -> i32` | Marks `k` used and drops it from the one-shot chain when `record` is its escape record (the `EscapeExit` support function). `1` when a throw used the one-shot `k` already: `EscapeExit` raises `continuation-used`. |

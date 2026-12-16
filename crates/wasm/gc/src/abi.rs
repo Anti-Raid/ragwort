@@ -106,12 +106,22 @@ unsafe extern "C" {
     /// Runs operation `op` of the host's table or vector `handle`, with the exchange record at `exchange`. See `ABI.md`,
     /// section 4.10, and [`crate::hosted`].
     pub(crate) safe fn host_object(op: u32, handle: u64, exchange: u32) -> i64;
+
+    /// Runs operation `op` of compiled code with `a` and `b`, writing its value to the `u64` at `exchange`. See `ABI.md`,
+    /// section 4.19, and [`crate::calls`].
+    pub(crate) safe fn host_code(op: u32, a: u64, b: u64, exchange: u32) -> i32;
 }
 
 /// A native build has no host: every host object is unknown to it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn host_object(_op: u32, _handle: u64, _exchange: u32) -> i64 {
     -i64::from(crate::ERR_TYPE)
+}
+
+/// A native build has no host to run compiled code.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_code(_op: u32, _a: u64, _b: u64, _exchange: u32) -> i32 {
+    -crate::ERR_NOT_INITIALIZED
 }
 
 // ---------------------------------------------------------------------------
@@ -373,4 +383,5 @@ exports! {
     fn gc_string_buffer_add(buffer: value, added: value) -> i32 = crate::builders::string_buffer_add;
     fn gc_string_buffer_len(buffer: value) -> i32 = crate::builders::string_buffer_len;
     fn gc_string_buffer_to_string(buffer: value) -> value = crate::builders::string_buffer_to_string;
+    fn gc_call(procedure: value, args: value) -> value = crate::calls::call_procedure;
 }

@@ -6,14 +6,21 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::dispatch::HostDispatch;
+use crate::program::Links;
 use crate::state::HostState;
 
 /// A wasm engine that runs the runtime module (`ragwort_wasm_gc.wasm`).
-pub trait Engine: 'static {
+pub trait Engine: Sized + 'static {
     type Module;
     type Instance: Access;
     /// An instance of compiled code or of the support module, linked to an instance of the runtime.
     type Code;
+    /// An instance of the runtime as compiled code is linked and called through: from the host, by [`Engine::cx`], or from
+    /// inside an export of the runtime, in the import `ragwort.host_code`.
+    type Cx<'a>: Access;
+
+    /// Returns `instance` as compiled code is linked and called through.
+    fn cx(instance: &mut Self::Instance) -> Self::Cx<'_>;
 
     /// Compiles a module.
     fn load(&self, bytes: &[u8]) -> Result<Self::Module, EngineError>;
@@ -26,19 +33,20 @@ pub trait Engine: 'static {
     /// Instantiates `module`, compiled code or the support module, against `runtime`: its exports as `gc`, the runtime's
     /// shared funcref table as `env.table`, and `base` as `env.table_base`. The table grows to hold `slots` slots from
     /// `base`. See `ABI.md`, sections 4.15 and 4.18.
-    fn link_code(runtime: &mut Self::Instance, module: &Self::Module, base: u32, slots: u32) -> Result<Self::Code, EngineError>;
+    fn link_code(runtime: &mut Self::Cx<'_>, module: &Self::Module, base: u32, slots: u32) -> Result<Self::Code, EngineError>;
 
     /// Calls export `name` of `code` with `args`, one per parameter, as [`Access::call`] passes them, and returns its result
     /// as [`Access::call`] does, or 0 if it has none.
-    fn call_code(runtime: &mut Self::Instance, code: &Self::Code, name: &str, args: &[u64]) -> Result<u64, Trap>;
+    fn call_code(runtime: &mut Self::Cx<'_>, code: &Self::Code, name: &str, args: &[u64]) -> Result<u64, Trap>;
 
     /// Instantiates the runtime module. Modules linked to it later import `ragwort.host_call`, which runs [`HostDispatch::run`]
     /// with `hosts` and `state`, and `ragwort.host` / `<name>` for each host call that has a typed import
     /// ([`HostDispatch::entries`]), which runs [`HostDispatch::run_typed`]. See `ABI.md`, section 4.9.
     ///
     /// The runtime imports `ragwort.host_object`, which runs [`host_object`](crate::host_object) with the objects of `state`
-    /// ([`HostState::objects`]). See section 4.10.
-    fn instantiate(&self, runtime: &Self::Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>) -> Result<Self::Instance, EngineError>;
+    /// ([`HostState::objects`]), and `ragwort.host_code`, which runs [`host_code`](crate::host_code) with `state` and `links`. See
+    /// sections 4.10 and 4.19.
+    fn instantiate(&self, runtime: &Self::Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>, links: Links<Self>) -> Result<Self::Instance, EngineError>;
 }
 
 /// The memory and exports of an instance of the runtime. It is `dyn`, so a host call compiles once for every engine.
@@ -70,6 +78,20 @@ pub trait Access {
     /// Calls `export` with `args`, one per parameter as [`Export::params`] gives them. Writes its result to `results[0]`, if it
     /// has one. An `i32` is passed in the low 32 bits and returned sign-extended, and an `f64` as its bits.
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap>;
+}
+
+impl<A: Access + ?Sized> Access for &mut A {
+    fn memory(&self) -> Result<&[u8], Trap> {
+        (**self).memory()
+    }
+
+    fn memory_mut(&mut self) -> Result<&mut [u8], Trap> {
+        (**self).memory_mut()
+    }
+
+    fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
+        (**self).call(export, args, results)
+    }
 }
 
 /// The trap of an access past the end of the runtime's memory.
@@ -212,6 +234,7 @@ exports! {
     SetPause = "gc_set_pause" (I64) -> I32;
     UnwindRun = "gc_unwind_run" () -> I32;
     ErrorKind = "gc_error_kind" (I64) -> I32;
+    Call = "gc_call" (I64, I64) -> I64;
 }
 
 /// An engine could not load or instantiate a module.

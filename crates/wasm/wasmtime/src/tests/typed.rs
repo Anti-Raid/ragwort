@@ -326,7 +326,7 @@ fn window_fields(instance: &mut WasmtimeInstance, window: u32) -> (u32, u32, u32
 
 /// Returns the runtime's export `name`, typed `P -> R`.
 fn runtime_func<P: wasmtime::WasmParams, R: wasmtime::WasmResults>(instance: &mut WasmtimeInstance, name: &str) -> wasmtime::TypedFunc<P, R> {
-    let export = instance.linker.get(&mut instance.store, "gc", name).expect(name);
+    let export = instance.linker.borrow().get(&mut instance.store, "gc", name).expect(name);
     let func = export.into_func().expect(name);
     func.typed::<P, R>(&instance.store).expect(name)
 }

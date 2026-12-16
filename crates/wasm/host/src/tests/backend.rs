@@ -15,20 +15,25 @@ impl Engine for FakeEngine {
     type Module = ();
     type Instance = FakeInstance;
     type Code = ();
+    type Cx<'a> = &'a mut FakeInstance;
+
+    fn cx(instance: &mut FakeInstance) -> &mut FakeInstance {
+        instance
+    }
 
     fn load(&self, _bytes: &[u8]) -> Result<(), EngineError> {
         Ok(())
     }
 
-    fn instantiate(&self, _runtime: &(), _hosts: HostDispatch, _state: Rc<RefCell<HostState>>) -> Result<FakeInstance, EngineError> {
+    fn instantiate(&self, _runtime: &(), _hosts: HostDispatch, _state: Rc<RefCell<HostState>>, _links: Links<Self>) -> Result<FakeInstance, EngineError> {
         Ok(FakeInstance { stamp: self.stamp })
     }
 
-    fn link_code(_runtime: &mut FakeInstance, _module: &(), _base: u32, _slots: u32) -> Result<(), EngineError> {
+    fn link_code(_runtime: &mut &mut FakeInstance, _module: &(), _base: u32, _slots: u32) -> Result<(), EngineError> {
         Err(EngineError::Module("no compiled code".to_string()))
     }
 
-    fn call_code(_runtime: &mut FakeInstance, _code: &(), name: &str, _args: &[u64]) -> Result<u64, Trap> {
+    fn call_code(_runtime: &mut &mut FakeInstance, _code: &(), name: &str, _args: &[u64]) -> Result<u64, Trap> {
         Err(Trap(format!("{name} is not faked")))
     }
 }

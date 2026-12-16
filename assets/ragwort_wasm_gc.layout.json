@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "stamp": "0x0a239302c2a75507",
+  "stamp": "0xc65abe7a1bc76526",
   "tag_mask": 15,
   "object_tag": 1,
   "type_shift": 16,
@@ -208,6 +208,7 @@
   "status.invalid_arg": 6,
   "status.not_found": 7,
   "status.out_of_work": 8,
+  "status.busy": 14,
   "status.paused": 10,
   "status.raised": 11,
   "status.yielded": 12,

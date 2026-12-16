@@ -246,6 +246,98 @@ fn a_run_out_of_fuel_fails_and_the_runtime_runs_the_next_program() {
     assert_eq!(seen, Ok(Some(Seen::Fixnum(42))));
 }
 
+/// Calls `procedure` with `args` through `gc_call`, an export that runs it from inside the runtime, and returns whether it
+/// returned and what it returned or raised, or the export's status if it failed. The values are in no slot, so collections
+/// inside the step are off.
+fn call_inside(session: &mut WasmSession<'_, '_, Wasmtime>, procedure: u64, args: &[u64]) -> Result<(bool, u64), i32> {
+    let instance = session.instance();
+    let mut result = [0];
+    instance.call(Export::CollectInsideSteps, &[0], &mut result).expect("gc_collect_inside_steps");
+    let mut list = Value::NULL.to_bits();
+    for arg in args.iter().rev() {
+        instance.call(Export::Cons, &[*arg, list], &mut result).expect("gc_cons");
+        list = result[0];
+    }
+    instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
+    let error_word = result[0] as u32;
+    instance.call(Export::Call, &[procedure, list], &mut result).expect("gc_call");
+    if result[0] == ragwort_wasm_layout::ERROR_SENTINEL {
+        let mut status = [0; 4];
+        instance.read(error_word, &mut status).expect("the last-error word");
+        return Err(i32::from_le_bytes(status));
+    }
+    let pair = result[0];
+    instance.call(Export::Car, &[pair], &mut result).expect("gc_car");
+    let returned = result[0] == Value::TRUE.to_bits();
+    instance.call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+    Ok((returned, result[0]))
+}
+
+#[test]
+fn an_export_of_the_runtime_runs_compiled_procedures_inside_it() {
+    let source = "(define (sum-and-pair x y) (rg/intr cons (rg/intr + x y) (rg/intr vector x y)))
+                  (define (next x) (rg/intr + x 1))
+                  (define (bad) (rg/intr car 5))
+                  (define (count n) (rg/loop loop ((i n) (acc 0)) (if (rg/intr = i 0) (rg/break loop acc) (rg/continue loop (rg/intr - i 1) (rg/intr + acc i)))))
+                  (rg/intr vector sum-and-pair next bad count)";
+    let (programs, slots) = compile_wasm(source).expect("it compiles");
+    let engine = Wasmtime::new().expect("an engine");
+    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
+    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let module = runtime.make_module(slots).expect("a module");
+    let mut loaded = Vec::new();
+    for compiled in &programs {
+        loaded.push(runtime.load(&engine, compiled, &module).expect("the program loads"));
+    }
+    runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, FUEL);
+            let mut procedures = Value::VOID.to_bits();
+            for program in &loaded {
+                let Ok(Ran::Done(value)) = session.start(program) else { panic!("a form did not return") };
+                procedures = value.bits();
+            }
+            let procedure = |session: &mut WasmSession<'_, '_, Wasmtime>, index: u64| {
+                let mut result = [0];
+                session.instance().call(Export::VectorRef, &[procedures, index], &mut result).expect("gc_vector_ref");
+                result[0]
+            };
+            let fixnum = |value: i64| Value::fixnum(value).expect("a fixnum").to_bits();
+
+            // Several arguments, and allocations of the procedure, which go through the runtime's exports.
+            let sum_and_pair = procedure(session, 0);
+            let (returned, pair) = call_inside(session, sum_and_pair, &[fixnum(40), fixnum(2)]).expect("the call ends");
+            assert!(returned);
+            let mut result = [0];
+            session.instance().call(Export::Car, &[pair], &mut result).expect("gc_car");
+            assert_eq!(seen_bits(result[0]), Seen::Fixnum(42));
+            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[result[0], 1], &mut result).expect("gc_vector_ref");
+            assert_eq!(seen_bits(result[0]), Seen::Fixnum(2));
+            // One argument.
+            let next = procedure(session, 1);
+            assert_eq!(call_inside(session, next, &[fixnum(41)]).map(|(returned, value)| (returned, seen_bits(value))), Ok((true, Seen::Fixnum(42))));
+            // A raise comes back as the raised value.
+            let bad = procedure(session, 2);
+            let (returned, raised) = call_inside(session, bad, &[]).expect("the call ends");
+            assert!(!returned);
+            session.instance().call(Export::ErrorKind, &[raised], &mut result).expect("gc_error_kind");
+            assert_eq!(ragwort_common_core::Fault::KINDS[result[0] as usize], "wrong-type");
+            // A long run pauses inside the call and goes on.
+            let count = procedure(session, 3);
+            assert_eq!(call_inside(session, count, &[fixnum(300_000)]).map(|(_, value)| seen_bits(value)), Ok(Seen::Fixnum(45_000_150_000)));
+            // A run that spends the allowance fails the export.
+            Wasm::<Wasmtime>::set_fuel(session, 10);
+            assert_eq!(call_inside(session, count, &[fixnum(300_000)]), Err(ragwort_wasm_layout::ERR_OUT_OF_WORK));
+            // The runtime still runs procedures after it.
+            Wasm::<Wasmtime>::set_fuel(session, FUEL);
+            assert_eq!(call_inside(session, next, &[fixnum(1)]).map(|(_, value)| seen_bits(value)), Ok(Seen::Fixnum(2)));
+        })
+        .expect("a step");
+    // The step ended, so the arena is the runtime's alone again: it collects.
+    runtime.collect().expect("a collection");
+}
+
 /// Finds the one library `name`.
 struct OneLibrary<'gc> {
     name: &'static str,

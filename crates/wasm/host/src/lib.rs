@@ -12,6 +12,7 @@
 //!   [`WasmSession::start`] runs it.
 
 mod backend;
+mod calls;
 mod cx;
 mod direct;
 mod dispatch;
@@ -21,7 +22,8 @@ mod program;
 mod state;
 
 pub use backend::{Wasm, WasmRuntime, WasmSession};
-pub use program::{LoadError, SLICE, WasmModule, WasmProgram};
+pub use calls::host_code;
+pub use program::{Links, LoadError, SLICE, WasmModule, WasmProgram};
 pub use cx::{WasmCx, WasmShape, WasmStr, WasmSymbol, WasmTable, WasmValue, WasmVector};
 pub use dispatch::{HOST_CALL, HOST_FAULT, HOST_MODULE, HOST_RAISE, HOST_VALUE, HOST_YIELD, HostDispatch, HostEntry, MAX_FLAT_HOST, WasmHostLib};
 pub use hosted::{HostObjects, host_object};

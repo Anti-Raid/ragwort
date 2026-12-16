@@ -43,6 +43,9 @@ pub struct HostState {
     pub(crate) fault: Option<Fault>,
     /// The tables and vectors that the host keeps, shared with the runtime's import. See [`crate::hosted`].
     pub(crate) objects: SharedObjects,
+    /// True while compiled code runs. Compiled code that a run calls from inside an export of the runtime cannot be nested in
+    /// another run, so the import `ragwort.host_code` refuses then. See [`crate::host_code`].
+    pub(crate) running: bool,
 }
 
 impl HostState {
@@ -63,6 +66,7 @@ impl HostState {
             table_cells: None,
             fault: None,
             objects: SharedObjects::default(),
+            running: false,
         }
     }
 

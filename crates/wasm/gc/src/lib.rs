@@ -9,6 +9,7 @@
 
 mod abi;
 pub mod builders;
+pub mod calls;
 pub mod collections;
 pub mod control;
 pub mod coroutines;
@@ -23,6 +24,7 @@ pub mod weak;
 pub use abi::{EXPORTS, Returns, Signature};
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use ragwort_common_types::Error;
 use ragwort_common_types::gc::{Arena, Mutation, OutOfMemory, OutOfWork, Value};
@@ -33,7 +35,7 @@ use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 
 pub use ragwort_wasm_layout::{
-    ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK,
+    ERR_BUSY, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK,
     ERR_TYPE, ERROR_SENTINEL, OK,
 };
 
@@ -61,7 +63,8 @@ pub(crate) use ragwort_wasm_layout::objects::*;
 pub use ragwort_wasm_layout::KINDS;
 
 pub(crate) struct Runtime {
-    pub(crate) arena: Arena,
+    /// Shared only while an export that calls the host runs ([`calls`]): then what needs it alone fails with [`ERR_BUSY`].
+    pub(crate) arena: Rc<Arena>,
     /// Where the host finds the root slots. Boxed so that its address stays the same while the runtime moves.
     pub(crate) root_window: Box<RootWindow>,
     /// The values that the host holds inside the step.
@@ -94,6 +97,20 @@ const _: () = {
 const _: () = assert!(size_of::<Cell<u32>>() == ragwort_wasm_layout::LAST_ERROR_BYTES as usize);
 
 impl Runtime {
+    /// Returns the arena alone, or `None` while an export that calls the host shares it.
+    pub(crate) fn alone(&mut self) -> Option<&mut Arena> {
+        Rc::get_mut(&mut self.arena)
+    }
+
+    /// Fails with [`ERR_BUSY`] while an export that calls the host shares the arena.
+    pub(crate) fn not_busy(&self) -> Result<(), i32> {
+        if Rc::strong_count(&self.arena) > 1 {
+            set_last_error(ERR_BUSY);
+            return Err(-ERR_BUSY);
+        }
+        Ok(())
+    }
+
     /// Holds the step open again after a collection that ran inside it.
     pub(crate) fn reopen_step(&self) {
         if self.in_step {
@@ -145,7 +162,9 @@ impl Runtime {
             mc.collect_in_held_step();
             Ok(())
         });
-        self.arena.free_refunded();
+        if let Some(arena) = self.alone() {
+            arena.free_refunded();
+        }
         let status = self.collected(settled, OK);
         collected?;
         if status < 0 {
@@ -411,6 +430,9 @@ pub(crate) fn report_i32(res: Result<i32, i32>) -> i32 {
 /// Initializes (or re-initializes) the Wasm GC arena with a `limit_bytes` budget and `roots` root slots to start with. The
 /// root slots grow on demand with [`grow_roots`]. Returns [`OK`] on success or a negative error code on failure.
 pub fn init(limit_bytes: u32, roots: u32) -> i32 {
+    if let Err(status) = with_arena_mut(Ok(()), |rt| rt.not_busy()) {
+        return status;
+    }
     ASK.set(None);
     // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
     RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
@@ -442,7 +464,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             }
             let root_window = Box::new(RootWindow { base: Cell::new(0), len: Cell::new(0) });
             hints::new_arena();
-            let runtime = Runtime { arena, root_window, scope: scope::Scope::new(), stacks, in_step: false, scratch: Vec::new() };
+            let runtime = Runtime { arena: Rc::new(arena), root_window, scope: scope::Scope::new(), stacks, in_step: false, scratch: Vec::new() };
             runtime.show_roots();
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(runtime);
@@ -522,8 +544,12 @@ pub fn kind_of(bits: u64) -> i32 {
     i32::from(Kind::of_in(Value::from_bits(bits), &KINDS).number())
 }
 
-/// Drops the current GC arena, releasing its backing memory.
+/// Drops the current GC arena, releasing its backing memory. Fails with [`ERR_BUSY`] while an export that calls the host
+/// shares it.
 pub fn reset() {
+    if with_arena_mut(Ok(()), |rt| rt.not_busy()).is_err() {
+        return;
+    }
     ASK.set(None);
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = None;
@@ -566,9 +592,13 @@ pub fn minors() -> u64 {
 /// Begins a GC step (mirroring `Arena::begin_step`).
 pub fn begin_step() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        if let Err(status) = rt.not_busy() {
+            return status;
+        }
         let synced = rt.settle_stacks();
         rt.arena.close_step();
-        let status = match rt.arena.begin_step() {
+        let begun = rt.alone().map_or(Ok(()), Arena::begin_step);
+        let status = match begun {
             Ok(()) => {
                 rt.arena.open_step();
                 rt.in_step = true;
@@ -589,11 +619,15 @@ pub fn begin_step() -> i32 {
 /// Ends a GC step (mirroring `Arena::end_step`).
 pub fn end_step() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        if let Err(status) = rt.not_busy() {
+            return status;
+        }
         let synced = rt.settle_stacks();
         rt.arena.close_step();
         rt.in_step = false;
         rt.scope.clear();
-        let status = match rt.arena.end_step() {
+        let ended = rt.alone().map_or(Ok(()), Arena::end_step);
+        let status = match ended {
             Ok(()) => {
                 set_last_error(OK);
                 OK
@@ -610,9 +644,14 @@ pub fn end_step() -> i32 {
 /// Runs a full major collection.
 pub fn collect() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        if let Err(status) = rt.not_busy() {
+            return status;
+        }
         let synced = rt.settle_stacks();
         rt.arena.close_step();
-        rt.arena.collect();
+        if let Some(arena) = rt.alone() {
+            arena.collect();
+        }
         rt.reopen_step();
         set_last_error(OK);
         rt.collected(synced, OK)
@@ -623,11 +662,16 @@ pub fn collect() -> i32 {
 /// tests use it to find raw addresses kept across a step boundary.
 pub fn collect_evacuating() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        if let Err(status) = rt.not_busy() {
+            return status;
+        }
         let synced = rt.settle_stacks();
         rt.arena.close_step();
-        rt.arena.set_evacuate_all(true);
-        rt.arena.collect();
-        rt.arena.set_evacuate_all(false);
+        if let Some(arena) = rt.alone() {
+            arena.set_evacuate_all(true);
+            arena.collect();
+            arena.set_evacuate_all(false);
+        }
         rt.reopen_step();
         set_last_error(OK);
         rt.collected(synced, OK)
@@ -637,9 +681,14 @@ pub fn collect_evacuating() -> i32 {
 /// Runs a minor collection.
 pub fn collect_minor() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        if let Err(status) = rt.not_busy() {
+            return status;
+        }
         let synced = rt.settle_stacks();
         rt.arena.close_step();
-        rt.arena.collect_minor();
+        if let Some(arena) = rt.alone() {
+            arena.collect_minor();
+        }
         rt.reopen_step();
         set_last_error(OK);
         rt.collected(synced, OK)
@@ -649,9 +698,14 @@ pub fn collect_minor() -> i32 {
 /// Advances an incremental major collection by `work` units.
 pub fn collect_slice(work: u32) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        if let Err(status) = rt.not_busy() {
+            return status;
+        }
         let synced = rt.settle_stacks();
         rt.arena.close_step();
-        rt.arena.collect_slice(work as usize);
+        if let Some(arena) = rt.alone() {
+            arena.collect_slice(work as usize);
+        }
         rt.reopen_step();
         set_last_error(OK);
         rt.collected(synced, OK)
@@ -684,8 +738,13 @@ pub fn work_left() -> u64 {
 /// Trims unused pages after a minor collection.
 pub fn trim() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        if let Err(status) = rt.not_busy() {
+            return status;
+        }
         rt.arena.close_step();
-        rt.arena.trim();
+        if let Some(arena) = rt.alone() {
+            arena.trim();
+        }
         hints::saw_changes(rt.arena.hint_changes());
         rt.reopen_step();
         set_last_error(OK);

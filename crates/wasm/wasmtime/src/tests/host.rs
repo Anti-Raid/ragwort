@@ -118,7 +118,7 @@ impl Hosted {
         let mut runtime = WasmRuntime::new(&engine, &bytes, 16 << 20, HOSTS).expect("the runtime starts");
         let caller = engine.load(CALLER).expect("the caller module is valid");
         let instance = runtime.instance();
-        let linked = instance.linker.instantiate(&mut instance.store, &caller).expect("the caller links");
+        let linked = instance.linker.borrow().instantiate(&mut instance.store, &caller).expect("the caller links");
         let go = linked.get_typed_func(&mut instance.store, "go").expect("the caller exports go");
         Self { runtime, go }
     }

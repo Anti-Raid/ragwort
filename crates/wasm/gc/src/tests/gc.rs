@@ -5,7 +5,7 @@ use ragwort_common_core::objects::{self, HELD, WeakRef, WeakRefFields};
 
 use crate::abi::*;
 use crate::{
-    CORO_NEW, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS,
+    CORO_NEW, ERR_BUSY, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS,
     ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut,
 };
 
@@ -58,6 +58,36 @@ fn uninitialized_calls_report_not_initialized() {
     assert_eq!(crate::last_error(), ERR_NOT_INITIALIZED as u32);
     assert_eq!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_NOT_INITIALIZED as u32);
+}
+
+#[test]
+fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
+    assert_eq!(gc_init(2 << 20, 4), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let kept = crate::calls::released(|mc| {
+        // Exports run nested in the released mutation, as those that a called procedure makes do.
+        let pair = gc_cons(fix(1), fix(2));
+        assert_ne!(pair, ERROR_SENTINEL);
+        // What needs the arena alone waits.
+        assert_eq!(gc_collect(), -ERR_BUSY);
+        assert_eq!(gc_collect_minor(), -ERR_BUSY);
+        assert_eq!(gc_collect_slice(100), -ERR_BUSY);
+        assert_eq!(gc_trim(), -ERR_BUSY);
+        assert_eq!(gc_end_step(), -ERR_BUSY);
+        assert_eq!(gc_begin_step(), -ERR_BUSY);
+        assert_eq!(gc_init(2 << 20, 4), -ERR_BUSY);
+        gc_reset();
+        assert_eq!(crate::last_error(), ERR_BUSY as u32);
+        // A native build has no host to run a procedure.
+        assert_eq!(crate::calls::call(mc, Value::fixnum(0).expect("a fixnum"), Value::NULL), Err(ERR_NOT_INITIALIZED));
+        Ok(pair)
+    });
+    let Ok(pair) = kept else { panic!("the released mutation failed") };
+    assert_eq!(gc_car(pair), fix(1));
+    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect(), OK);
+    gc_reset();
+    assert_eq!(crate::calls::released(|_| Ok(())), Err(ERR_NOT_INITIALIZED));
 }
 
 #[test]
@@ -1056,9 +1086,9 @@ fn values_stored_directly_in_the_root_table_survive_minors_majors_and_evacuation
     store_root_directly(slot, moved);
     assert_eq!(gc_end_step(), OK);
     let before = gc_get_root(slot as u32);
-    with_arena_mut((), |rt| rt.arena.set_evacuate_all(true));
+    with_arena_mut(None, |rt| rt.alone().map(|arena| arena.set_evacuate_all(true)));
     assert_eq!(gc_collect(), OK);
-    with_arena_mut((), |rt| rt.arena.set_evacuate_all(false));
+    with_arena_mut(None, |rt| rt.alone().map(|arena| arena.set_evacuate_all(false)));
     assert_eq!(gc_begin_step(), OK);
     churn(Value::NULL.to_bits());
     let after = gc_get_root(slot as u32);

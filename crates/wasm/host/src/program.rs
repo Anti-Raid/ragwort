@@ -62,9 +62,30 @@ impl<E: Engine> WasmProgram<E> {
 }
 
 /// What the runtime keeps of the compiled code that it runs: the support module, and the next free slot of the shared table.
-pub(crate) struct Linked<E: Engine> {
-    pub(crate) support: E::Code,
+struct Linked<E: Engine> {
+    support: Rc<E::Code>,
     next_base: u32,
+}
+
+/// What a [`WasmRuntime`] has linked of compiled code, shared with its engine's import `ragwort.host_code`, which runs
+/// compiled code from inside the runtime.
+pub struct Links<E: Engine>(Rc<RefCell<Option<Linked<E>>>>);
+
+impl<E: Engine> Links<E> {
+    pub(crate) fn new() -> Self {
+        Self(Rc::new(RefCell::new(None)))
+    }
+
+    /// Returns the support module, which runs of compiled code enter through, once a program is loaded.
+    pub(crate) fn support(&self) -> Option<Rc<E::Code>> {
+        self.0.borrow().as_ref().map(|linked| Rc::clone(&linked.support))
+    }
+}
+
+impl<E: Engine> Clone for Links<E> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
 }
 
 /// A program could not be loaded.
@@ -94,7 +115,7 @@ impl From<Fault> for LoadError {
 impl<E: Engine> WasmRuntime<E> {
     /// Makes the vector of a module with `slots` variables, each `UNDEFINED` until a program defines it.
     pub fn make_module(&mut self, slots: u32) -> Result<WasmModule, Fault> {
-        let (instance, state, _linked) = self.parts_linked();
+        let (instance, state, _links) = self.parts_linked();
         let mut state = state.borrow_mut();
         let mut calls = Calls { access: instance, error_word: state.last_error_word };
         calls.status(Export::BeginStep, &[])?;
@@ -108,7 +129,7 @@ impl<E: Engine> WasmRuntime<E> {
     /// that programs loaded later can import it. See `ABI.md`, section 4.18.
     pub fn add_library(&mut self, image: &LibraryImage) -> Result<WasmModule, Fault> {
         let slots = u32::try_from(image.items.len()).map_err(|_| Fault::OutOfMemory)?;
-        let (instance, state, _linked) = self.parts_linked();
+        let (instance, state, _links) = self.parts_linked();
         let mut state = state.borrow_mut();
         let mut calls = Calls { access: instance, error_word: state.last_error_word };
         calls.status(Export::BeginStep, &[])?;
@@ -165,24 +186,29 @@ impl<E: Engine> WasmRuntime<E> {
     /// Links `loaded` at a free range of `table_size` slots of the shared table, linking the support module first if no
     /// load has. Returns the code and its table base.
     fn link_module(&mut self, engine: &E, loaded: &E::Module, table_size: u32) -> Result<(E::Code, u32), LoadError> {
-        let support = if self.parts_linked().2.is_none() {
+        let support = if self.parts_linked().2.support().is_none() {
             Some(engine.support()?)
         } else {
             None
         };
-        let (instance, _state, linked) = self.parts_linked();
+        let (instance, _state, links) = self.parts_linked();
+        let mut cx = E::cx(instance);
         if let Some(support) = support {
-            let code = E::link_code(instance, &support, 0, SUPPORT_FUNCTIONS)?;
-            let ready = E::call_code(instance, &code, "init", &[]).map_err(EngineError::Trap)?;
+            let code = E::link_code(&mut cx, &support, 0, SUPPORT_FUNCTIONS)?;
+            let ready = E::call_code(&mut cx, &code, "init", &[]).map_err(EngineError::Trap)?;
             if ready as i64 != 1 {
                 return Err(LoadError::Engine(EngineError::CodeStamp));
             }
-            *linked = Some(Linked { support: code, next_base: SUPPORT_FUNCTIONS });
+            *links.0.borrow_mut() = Some(Linked { support: Rc::new(code), next_base: SUPPORT_FUNCTIONS });
         }
-        let Some(linked) = linked.as_mut() else { return Err(LoadError::Fault(Fault::Malformed)) };
-        let table_base = linked.next_base;
-        let code = E::link_code(instance, loaded, table_base, table_size)?;
-        linked.next_base = table_base.checked_add(table_size).ok_or(LoadError::Fault(Fault::OutOfMemory))?;
+        let Some(table_base) = links.0.borrow().as_ref().map(|linked| linked.next_base) else {
+            return Err(LoadError::Fault(Fault::Malformed));
+        };
+        let code = E::link_code(&mut cx, loaded, table_base, table_size)?;
+        let next_base = table_base.checked_add(table_size).ok_or(LoadError::Fault(Fault::OutOfMemory))?;
+        if let Some(linked) = links.0.borrow_mut().as_mut() {
+            linked.next_base = next_base;
+        }
         Ok((code, table_base))
     }
 
@@ -203,7 +229,7 @@ impl<E: Engine> WasmRuntime<E> {
                 imports.push(library);
             }
         }
-        let (instance, state, _linked) = self.parts_linked();
+        let (instance, state, _links) = self.parts_linked();
         let mut state = state.borrow_mut();
         let mut calls = Calls { access: &mut *instance, error_word: state.last_error_word };
         calls.status(Export::BeginStep, &[])?;
@@ -216,7 +242,7 @@ impl<E: Engine> WasmRuntime<E> {
         let program = made?;
         let slot = state.roots.slot(&program)?;
         drop(state);
-        let ready = E::call_code(instance, code, init, &[u64::from(slot)]).map_err(EngineError::Trap)?;
+        let ready = E::call_code(&mut E::cx(instance), code, init, &[u64::from(slot)]).map_err(EngineError::Trap)?;
         // `init` returns 2 when the runtime refused the module's inline table-read cells.
         if ready as i64 == 2 {
             return Err(LoadError::Fault(Fault::OutOfMemory));
@@ -568,23 +594,25 @@ impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
     /// code keeps values in Wasm locals, so collections inside the step are off while it runs. See `ABI.md`, section 4.18.
     pub fn start(&mut self, program: &WasmProgram<E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
         let index = program.table_base + program.root;
-        let (instance, state, linked) = self.parts();
-        let Some(linked) = linked else { return Err(Fault::NotPending) };
+        let support = self.support();
+        let (instance, state) = self.parts();
+        let Some(support) = support else { return Err(Fault::NotPending) };
         let held = state.borrow();
         let mut calls = Calls { access: &mut *instance, error_word: held.last_error_word };
         // A program of another runtime fails here, so its table range is never read in this one.
         held.roots.slot(&program.program)?;
         let closure = calls.value(Export::MakeClosure, &[u64::from(index), 0, 0])?;
         drop(held);
-        enter_run(instance, state, &linked.support, &enter_name(0), &[u64::from(index), closure])
+        enter_run::<E>(&mut E::cx(instance), state, &support, &enter_name(0), &[u64::from(index), closure])
     }
 }
 
 /// Goes on with a run that paused, as [`Backend::run`](ragwort_common_front::Backend::run) does.
 pub(crate) fn resume_run<'gc, E: Engine>(session: &mut WasmSession<'_, 'gc, E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
-    let (instance, state, linked) = session.parts();
-    let Some(linked) = linked else { return Err(Fault::NotPending) };
-    enter_run(instance, state, &linked.support, "continue_run", &[])
+    let support = session.support();
+    let (instance, state) = session.parts();
+    let Some(support) = support else { return Err(Fault::NotPending) };
+    enter_run::<E>(&mut E::cx(instance), state, &support, "continue_run", &[])
 }
 
 /// Resumes `coroutine` with `values`, as [`Backend::resume`](ragwort_common_front::Backend::resume) does.
@@ -593,8 +621,9 @@ pub(crate) fn resume_coroutine<'gc, E: Engine>(
     coroutine: WasmValue<'gc>,
     values: &[WasmValue<'gc>],
 ) -> Result<Ran<'gc, Wasm<E>>, Fault> {
-    let (instance, state, linked) = session.parts();
-    let Some(linked) = linked else { return Err(Fault::NotPending) };
+    let support = session.support();
+    let (instance, state) = session.parts();
+    let Some(support) = support else { return Err(Fault::NotPending) };
     let (val, list) = match values {
         [only] => (only.bits(), Value::NULL.to_bits()),
         [] => (Value::VALUES.to_bits(), Value::NULL.to_bits()),
@@ -609,7 +638,7 @@ pub(crate) fn resume_coroutine<'gc, E: Engine>(
             (Value::VALUES.to_bits(), list)
         }
     };
-    enter_run(instance, state, &linked.support, "enter_resume", &[coroutine.bits(), val, list])
+    enter_run::<E>(&mut E::cx(instance), state, &support, "enter_resume", &[coroutine.bits(), val, list])
 }
 
 /// Resumes `coroutine` by raising `raised` inside it, as [`Backend::raise_in`](ragwort_common_front::Backend::raise_in) does.
@@ -618,9 +647,10 @@ pub(crate) fn raise_in_coroutine<'gc, E: Engine>(
     coroutine: WasmValue<'gc>,
     raised: WasmValue<'gc>,
 ) -> Result<Ran<'gc, Wasm<E>>, Fault> {
-    let (instance, state, linked) = session.parts();
-    let Some(linked) = linked else { return Err(Fault::NotPending) };
-    enter_run(instance, state, &linked.support, "enter_raise_in", &[coroutine.bits(), raised.bits()])
+    let support = session.support();
+    let (instance, state) = session.parts();
+    let Some(support) = support else { return Err(Fault::NotPending) };
+    enter_run::<E>(&mut E::cx(instance), state, &support, "enter_raise_in", &[coroutine.bits(), raised.bits()])
 }
 
 /// Closes `coroutine`, running its `after` winders first, as [`Backend::close`](ragwort_common_front::Backend::close) does.
@@ -628,17 +658,18 @@ pub(crate) fn close_coroutine<'gc, E: Engine>(
     session: &mut WasmSession<'_, 'gc, E>,
     coroutine: WasmValue<'gc>,
 ) -> Result<Ran<'gc, Wasm<E>>, Fault> {
-    let (instance, state, linked) = session.parts();
-    let Some(linked) = linked else { return Err(Fault::NotPending) };
-    enter_run(instance, state, &linked.support, "enter_close", &[coroutine.bits()])
+    let support = session.support();
+    let (instance, state) = session.parts();
+    let Some(support) = support else { return Err(Fault::NotPending) };
+    enter_run::<E>(&mut E::cx(instance), state, &support, "enter_close", &[coroutine.bits()])
 }
 
 /// Calls support export `name` with `args`, with the next slice set and collections inside the step off, and returns how
 /// the run ended. Compiled code pauses instead of running out of work, so a pause in the allowance's last slice is
 /// [`Fault::OutOfFuel`], and the host unwinds the run.
-fn enter_run<'gc, E: Engine>(
-    instance: &mut E::Instance,
-    state: &std::rc::Rc<std::cell::RefCell<HostState>>,
+pub(crate) fn enter_run<'gc, E: Engine>(
+    instance: &mut E::Cx<'_>,
+    state: &Rc<RefCell<HostState>>,
     support: &E::Code,
     name: &str,
     args: &[u64],
@@ -652,7 +683,9 @@ fn enter_run<'gc, E: Engine>(
         calls.status(Export::CollectInsideSteps, &[0])?;
         pause_at
     };
+    state.borrow_mut().running = true;
     let ran = E::call_code(instance, support, name, args);
+    state.borrow_mut().running = false;
     let mut held = state.borrow_mut();
     let mut calls = Calls { access: &mut *instance, error_word: held.last_error_word };
     // The status is read before the next export call, which clears the last-error word.

@@ -18,6 +18,8 @@ ragwort-modules-core = { path = "../../modules-core", default-features = false }
 # The program tests run each source on the VM too, and compare.
 ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
 ragwort-scheme = { path = "../../scheme/base", default-features = false }
+# The statuses and the failed result of the runtime's exports.
+ragwort-wasm-layout = { path = "../layout" }
 # The typed host-call tests build the module that stands in for compiled code.
 wasm-encoder = { version = "0.264", default-features = false }
 

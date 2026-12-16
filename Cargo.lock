@@ -924,6 +924,7 @@ dependencies = [
  "ragwort-scheme",
  "ragwort-wasm-compiler",
  "ragwort-wasm-host",
+ "ragwort-wasm-layout",
  "wasm-encoder 0.264.0",
  "wasmtime",
 ]

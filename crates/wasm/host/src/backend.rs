@@ -17,7 +17,7 @@ use crate::cx::{Calls, Invariant, WasmCx, WasmValue};
 use crate::direct::Layouts;
 use crate::dispatch::HostDispatch;
 use crate::engine::{Access, Engine, EngineError, Export};
-use crate::program::Linked as Loaded;
+use crate::program::Links;
 use crate::state::{HostState, WasmHandle};
 
 #[cfg(test)]
@@ -66,7 +66,7 @@ pub struct WasmRuntime<E: Engine> {
     instance: E::Instance,
     state: Rc<RefCell<HostState>>,
     /// The support module and the shared table's next free slot, once a program is loaded.
-    linked: Option<Loaded<E>>,
+    links: Links<E>,
     /// The vectors of the libraries that loaded programs may import, by name.
     libraries: HashMap<String, WasmHandle>,
     /// Program-vector root handles of loaded forms, kept alive as long as the runtime's instances live so closures'
@@ -82,14 +82,15 @@ impl<E: Engine> WasmRuntime<E> {
     pub fn new(engine: &E, runtime: &[u8], heap: u32, hosts: HostDispatch) -> Result<Self, EngineError> {
         let module = engine.load(runtime)?;
         let state = Rc::new(RefCell::new(HostState::new()));
-        let mut instance = engine.instantiate(&module, hosts, Rc::clone(&state))?;
+        let links = Links::new();
+        let mut instance = engine.instantiate(&module, hosts, Rc::clone(&state), links.clone())?;
         check_stamp(&mut instance)?;
         let mut results = [0];
         instance.call(Export::Init, &[u64::from(heap), u64::from(INITIAL_ROOTS)], &mut results)?;
         if results[0] as i64 != 0 {
             return Err(EngineError::Start(results[0] as i64 as i32));
         }
-        let mut runtime = Self { instance, state, linked: None, libraries: HashMap::new(), programs: Vec::new() };
+        let mut runtime = Self { instance, state, links, libraries: HashMap::new(), programs: Vec::new() };
         {
             let mut state = runtime.state.borrow_mut();
             let mut calls = Calls { access: &mut runtime.instance, error_word: 0 };
@@ -151,12 +152,12 @@ impl<E: Engine> WasmRuntime<E> {
         Calls { access: &mut self.instance, error_word }.status(Export::BeginStep, &[])?;
         // The runtime empties the scope when a step begins.
         self.state.borrow_mut().scope.clear();
-        Ok(WasmSession { instance: &mut self.instance, state: &self.state, linked: self.linked.as_ref(), step: PhantomData })
+        Ok(WasmSession { instance: &mut self.instance, state: &self.state, links: &self.links, step: PhantomData })
     }
 
     /// Returns the runtime's instance, its host state and what it has linked, apart.
-    pub(crate) fn parts_linked(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>, &mut Option<Loaded<E>>) {
-        (&mut self.instance, &self.state, &mut self.linked)
+    pub(crate) fn parts_linked(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>, &Links<E>) {
+        (&mut self.instance, &self.state, &self.links)
     }
 
     pub(crate) fn libraries(&mut self) -> &mut HashMap<String, WasmHandle> {
@@ -212,15 +213,20 @@ fn check_stamp(instance: &mut dyn Access) -> Result<(), EngineError> {
 pub struct WasmSession<'s, 'gc, E: Engine> {
     instance: &'s mut E::Instance,
     state: &'s Rc<RefCell<HostState>>,
-    /// The support module, which runs of compiled code enter through, once a program is loaded.
-    linked: Option<&'s Loaded<E>>,
+    /// What the runtime has linked: the support module, which runs of compiled code enter through, once a program is loaded.
+    links: &'s Links<E>,
     step: PhantomData<(&'s &'gc (), Invariant<'gc>)>,
 }
 
 impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
-    /// Returns the runtime's instance, its host state and what it has linked, apart.
-    pub(crate) fn parts(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>, Option<&Loaded<E>>) {
-        (&mut *self.instance, self.state, self.linked)
+    /// Returns the runtime's instance and its host state, apart.
+    pub(crate) fn parts(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>) {
+        (&mut *self.instance, self.state)
+    }
+
+    /// Returns the support module, which runs of compiled code enter through, once a program is loaded.
+    pub(crate) fn support(&self) -> Option<Rc<E::Code>> {
+        self.links.support()
     }
 
     fn calls(&mut self) -> Calls<'_> {

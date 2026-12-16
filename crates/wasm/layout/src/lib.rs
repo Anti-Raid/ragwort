@@ -499,6 +499,9 @@ pub const ERR_INVALID_ARG: i32 = 6;
 pub const ERR_NOT_FOUND: i32 = 7;
 /// Error: the work allowance that `gc_set_work` started is spent.
 pub const ERR_OUT_OF_WORK: i32 = 8;
+/// Error: an export that calls the host shares the arena, so what needs the arena alone (a step, a collection, `gc_init`,
+/// `gc_reset`) waits for it to return. The runtime uses 9 inside itself, and 10 to 13 are the statuses of runs.
+pub const ERR_BUSY: i32 = 14;
 
 /// Impossible `Value` bit pattern (object tag `0b0001` with word index `0`, which page 0 never
 /// allocates) returned by `u64`-returning ABI functions on error.
@@ -738,6 +741,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("status.invalid_arg", ERR_INVALID_ARG);
     facts.add("status.not_found", ERR_NOT_FOUND);
     facts.add("status.out_of_work", ERR_OUT_OF_WORK);
+    facts.add("status.busy", ERR_BUSY);
     facts.add("status.paused", STATUS_PAUSED);
     facts.add("status.raised", STATUS_RAISED);
     facts.add("status.yielded", STATUS_YIELDED);

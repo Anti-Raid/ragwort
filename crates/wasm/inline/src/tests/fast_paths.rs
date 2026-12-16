@@ -348,6 +348,7 @@ impl Linked {
         let mut linker = Linker::new(&engine);
         // The host knows one table, `HOST_TABLE`, and refuses every other object as a wrong type.
         linker.func_wrap("ragwort", "host_object", host_object).expect("the import is defined");
+        linker.func_wrap("ragwort", "host_code", |_op: i32, _a: i64, _b: i64, _exchange: i32| -> i32 { -1 }).expect("the import is defined");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, "gc", runtime).expect("the runtime links");
         let hinted = runtime.get_func(&mut store, "gc_table_get_hinted").expect("gc_table_get_hinted");
