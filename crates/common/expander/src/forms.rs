@@ -148,7 +148,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
                 }
                 let label = self.fresh();
-                let scope = self.tree.scopes.fresh()?;
+                let scope = self.binding_scope()?;
                 let name = self.tree.with(name, scope, Op::Add)?;
                 self.bind_label(name, label)?;
                 let body = self.scoped(body, scope)?;
@@ -174,7 +174,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 if !self.is_id(name) {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
                 }
-                let scope = self.tree.scopes.fresh()?;
+                let scope = self.binding_scope()?;
                 let name = self.tree.with(name, scope, Op::Add)?;
                 let [handler] = <[Stx; 1]>::try_from(self.scoped(&[handler], scope)?).expect("one handler");
                 let traced = form == CoreForm::Guard;
@@ -340,7 +340,7 @@ fn binding<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, recursive: bool, stx: St
     if body.is_empty() {
         return Err(this.error(ExpandErrorKind::BadSyntax, stx));
     }
-    let scope = this.tree.scopes.fresh()?;
+    let scope = this.binding_scope()?;
     let (mut ids, mut inits) = (Vec::new(), Vec::new());
     for bind in this.proper(binds)? {
         let bind = this.proper(bind)?;
@@ -371,7 +371,7 @@ fn looping<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, name: Stx, binds: Stx, b
         return Err(this.error(ExpandErrorKind::BadSyntax, name));
     }
     let label = this.fresh();
-    let scope = this.tree.scopes.fresh()?;
+    let scope = this.binding_scope()?;
     let name = this.tree.with(name, scope, Op::Add)?;
     this.bind_label(name, label)?;
     let (mut ids, mut inits) = (Vec::new(), Vec::new());
@@ -395,7 +395,7 @@ fn looping<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, name: Stx, binds: Stx, b
 /// Expands `(receive (var ...) producer body ...)`. The variables get a plain scope, not a lambda scope, so jumps in the body reach
 /// the loops around it. The producer is outside that scope.
 fn receive<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, formals: Stx, producer: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
-    let scope = this.tree.scopes.fresh()?;
+    let scope = this.binding_scope()?;
     let mut ids = Vec::new();
     for var in this.proper(formals)? {
         if !this.is_id(var) {
@@ -453,7 +453,7 @@ fn sequential_from<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, mut sequential: 
         name = this.tree.with(name, scope, Op::Add)?;
         init = this.tree.with(init, scope, Op::Add)?;
     }
-    let scope = this.tree.scopes.fresh()?;
+    let scope = this.binding_scope()?;
     let name = this.tree.with(name, scope, Op::Add)?;
     H::expr(init, move |this, init| {
         let var = this.local(name)?;

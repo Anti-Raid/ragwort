@@ -3135,6 +3135,21 @@ fn braces_make_a_table_of_keys_and_values() {
     assert_eq!(error("(car {'a})"), (BadSyntax, "{'a}"));
 }
 
+#[test]
+fn let_tbl_binds_names_to_values_of_a_table() {
+    // A name reads its own key, `(name key)` reads `key`, and `(name key default)` gives `default` for a missing key.
+    assert_eq!(eval("(let/tbl [a (b 'size) (c \"c\") (d 'missing 9) e] {'a 1 'size 2 \"c\" 3} (list a b c d e))"), "(1 2 3 9 #f)");
+    // The table is evaluated once, before the bindings, and the bindings are made all at once, as `let` makes them.
+    assert_eq!(eval("(define n 0) (define (opts) (set! n (+ n 1)) {'x 1 'y 2}) (let/tbl [x y] (opts) (list x y n))"), "(1 2 1)");
+    assert_eq!(eval("(define x 10) (let/tbl [x (y 'z x)] {'x 1} (list x y))"), "(1 10)");
+    // The macro's own variable for the table does not capture a `t` of the code around it.
+    assert_eq!(eval("(define t 5) (let/tbl [(a 'a t)] {} (list a t))"), "(5 5)");
+    // Any table works, including one a procedure is passed, and the body is a sequence.
+    assert_eq!(eval("(define (area o) (let/tbl [(w 'width 1) (h 'height 1)] o (define a (* w h)) a)) (list (area {'width 3 'height 4}) (area {'width 5}))"), "(12 5)");
+    assert_eq!(error("(let/tbl [(1 'a)] {} 0)").0, BadSyntax);
+    assert_eq!(error("(let/tbl [a] {})").0, BadSyntax);
+}
+
 /// `table-has?` with a constant key remembers where it found the key, and which shapes of table lack it. What it remembers must never change its answer.
 #[test]
 fn table_has_with_a_constant_key_gives_the_same_answers_as_a_search() {

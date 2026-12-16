@@ -243,6 +243,35 @@ fn compile_time_bindings_do_not_exist_at_run_time() {
     assert_eq!(error("(begin-for-syntax (define-syntax m (lambda (stx) stx)))"), (Definition, "(define-syntax m (lambda (stx) stx))"));
 }
 
+/// The identifiers that one transformer writes are the same identifiers in its output, wherever in the transformer they are written:
+/// in the template, in an escape of a `quasisyntax`, in a `let` around the `syntax-case`, or in a helper's argument. Racket's
+/// `quote-syntax` prunes the scopes of the transformer's own binding forms for this, and R6RS has no such scopes.
+#[test]
+fn identifiers_that_one_transformer_writes_bind_each_other() {
+    let shapes = [
+        "#`(let ((t v)) (+ #,#'t 1))",
+        "(let ((tt #'t)) #`(let ((t v)) (+ #,tt 1)))",
+        "((lambda () (define tt #'t) #`(let ((t v)) (+ #,tt 1))))",
+        "#`(let ((t v)) #,(add #'t))",
+    ];
+    for shape in shapes {
+        let text = format!(
+            "(define-for-syntax (add t) #`(+ #,t 1))
+             (define-syntax m (lambda (stx) (syntax-case stx () ((_ v) {shape}))))
+             (m 41)"
+        );
+        assert_eq!(eval(&text), "42", "{shape}");
+    }
+    let outside = "(define-syntax m (lambda (stx) (let ((tt #'t)) (syntax-case stx () ((_ v) #`(let ((t v)) (+ #,tt 1))))))) (m 41)";
+    assert_eq!(eval(outside), "42");
+    // They stay apart from the program's own: a `t` of the macro's input is not the macro's `t`.
+    let input = "(define-syntax m (lambda (stx) (syntax-case stx () ((_ e) #`(let ((t 1)) (list #,#'t e)))))) (define t 5) (m t)";
+    assert_eq!(eval(input), "(1 5)");
+    // The scopes of the code around a local macro stay, so its template still refers to a variable of that code.
+    assert_eq!(eval("(define (f y) (define-syntax m (lambda (stx) #'y)) (m)) (f 42)"), "42");
+    assert_eq!(eval("(define (f y) (let ((z (+ y 1))) (let-syntax ((m (lambda (stx) #'(list y z)))) (m)))) (f 1)"), "(1 2)");
+}
+
 #[test]
 fn quasisyntax_templates_take_expressions() {
     // `#,e` stands for the value of `e`, and `#,@e` for the elements of the list that `e` gives.

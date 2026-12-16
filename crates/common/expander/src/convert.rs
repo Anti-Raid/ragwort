@@ -63,6 +63,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     (stx, datum, kind)
                 }
             };
+            let stx = if self.pruning { self.pruned(stx)? } else { stx };
             let meta = match kind {
                 SyntaxKind::Literal => None,
                 _ => {
@@ -76,8 +77,12 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                 None
             };
             let value = Syntax::bound(mc, datum, self.tree.span(stx), meta, binding)?.value(mc);
-            self.tree.scopes.charge(size_of::<(u64, Stx)>())?;
-            self.unwrapped.insert(value.to_bits(), stx);
+            // A pruned list's own node keeps the scopes of its items, which pruning took from each of them. So `unwrap` rebuilds it from
+            // its items.
+            if !self.pruning || matches!(kind, SyntaxKind::Identifier | SyntaxKind::Literal) {
+                self.tree.scopes.charge(size_of::<(u64, Stx)>())?;
+                self.unwrapped.insert(value.to_bits(), stx);
+            }
             done.push(value);
         }
         Ok(done.pop().expect("the root's wrapped"))
@@ -90,6 +95,15 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         let wrapped = self.wrap(root);
         self.quoting = false;
         wrapped
+    }
+
+    /// Converts `root` as [`Engine::quote`] does, for `syntax` and `quote-syntax`: each identifier and list loses the scopes of the
+    /// binding forms of the code that runs during expansion around it. See [`Engine::pruned`].
+    pub fn quote_pruned(&mut self, root: Stx) -> Result<Value<'gc>, ExpandError> {
+        self.pruning = true;
+        let quoted = self.quote(root);
+        self.pruning = false;
+        quoted
     }
 
     /// Returns the metadata for syntax of `kind` with the scope set `set`. It is created once for each such pair and cached.

@@ -89,7 +89,9 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         let outer = std::mem::take(&mut self.quoted);
         self.in_transformer = true;
         let outer_time = std::mem::replace(&mut self.compile_time, true);
+        let outer_local = self.start_local();
         let core = self.expand_now(expr);
+        self.end_local(outer_local);
         self.compile_time = outer_time;
         self.in_transformer = false;
         let refers_to = std::mem::replace(&mut self.quoted, outer);
@@ -104,7 +106,9 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         let outer = std::mem::take(&mut self.quoted);
         let outer_time = std::mem::replace(&mut self.compile_time, true);
         let outer_transformer = std::mem::replace(&mut self.in_transformer, true);
+        let outer_local = self.start_local();
         let core = self.expand_now(expr);
+        self.end_local(outer_local);
         self.in_transformer = outer_transformer;
         self.compile_time = outer_time;
         let quoted = std::mem::replace(&mut self.quoted, outer);
@@ -117,7 +121,9 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
     fn transformer(&mut self, expr: Stx, at: Stx, then: impl FnOnce(&mut Self, u32) -> Result<Ex<'a, 'gc, Self>, ExpandError> + 'a) -> Result<Ex<'a, 'gc, Self>, ExpandError> {
         let outer = std::mem::take(&mut self.quoted);
         let outer_time = std::mem::replace(&mut self.compile_time, true);
+        let outer_local = self.start_local();
         Self::expr(expr, move |this, core| {
+            this.end_local(outer_local);
             this.compile_time = outer_time;
             let macro_index = this.made_transformer(&core, expr, at)?;
             // A macro defined in a body is used only in that body, so its templates do not leave the module. Inside the transformer of a top-level
@@ -160,7 +166,7 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         shape.vars = u32::try_from(vars.len()).expect("fewer than 2^32 variables");
         let pattern = Core::Quote(SyntaxCase(self.mc).pattern(shape, &items)?);
         let asked = Core::Intrinsic(Prim::Intrinsic(Intrinsic::SyntaxMatch), vec![pattern, local(input)], None);
-        let scope = self.tree.scopes.fresh()?;
+        let scope = self.binding_scope()?;
         let ids = vars.iter().map(|&(id, _)| self.tree.with(id, scope, Op::Add)).collect::<Result<Vec<_>, _>>()?;
         self.distinct(&ids)?;
         let matched = self.fresh();

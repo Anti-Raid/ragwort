@@ -75,7 +75,8 @@
 //! - `scheme/fixnum`: `fixnum?` and the `fx` operations, which take and return fixnums only (`fx+`, `fx<`, `fxand`, ...)
 //! - `scheme/list`: pairs and lists
 //! - `scheme/string`: strings, characters and string cursors
-//! - `scheme/vector`, `scheme/bytevector`, `scheme/table`
+//! - `scheme/vector`, `scheme/bytevector`
+//! - `scheme/table`: tables, and `let/tbl`, which binds names to values of a table, such as the options a procedure takes
 //! - `scheme/error`: `raise`, `error`, `call-with-exception-handler` and the parts of an error object
 //! - `scheme/cont`: `call/cc` and continuation marks
 //! - `scheme/dynamic-wind`, `scheme/coro` (coroutines), `scheme/syntax` (syntax objects)

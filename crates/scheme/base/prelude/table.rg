@@ -1,7 +1,7 @@
 ; scheme/table: tables. Most procedures wrap an intrinsic of the VM. A helper procedure is bound with
 ; letrec around the procedure that uses it, so it is created once and the library does not export it.
 
-(provide (all-var-defined-out))
+(provide (all-var-defined-out) let/tbl)
 
 ; Tables: maps that keep their entries in the order they were added. A string, a number, a symbol,
 ; a character or a boolean is a key by its value. Anything else is a key by identity. For a key
@@ -70,3 +70,24 @@
                                (let ((_ (f (rg/intr vector-ref entries at) (rg/intr vector-ref entries (rg/intr + at 1)))))
                                  (each (rg/intr + at 2)))))))
           (each 0))))))
+
+; `(let/tbl [binding ...] table body ...)` evaluates `table` once, then runs the body with each binding bound to a value read
+; from it, all at once as `let` binds them. A binding is `name`, which reads the key `'name`, `(name key)`, which reads `key`, or
+; `(name key default)`. A key that the table lacks gives `default`, or #f without one, as `table-ref` does.
+
+; Returns each of `bindings` as `(name key default)`.
+(define-for-syntax (table-bindings bindings)
+  (syntax-case bindings ()
+    (() '())
+    (((name key default) . rest) (rg/intr cons #'(name key default) (table-bindings #'rest)))
+    (((name key) . rest) (rg/intr cons #'(name key #f) (table-bindings #'rest)))
+    ((name . rest) (rg/intr identifier? #'name) (rg/intr cons #'(name 'name #f) (table-bindings #'rest)))))
+
+(define-syntax let/tbl
+  (lambda (stx)
+    (syntax-case stx ()
+      ((_ (binding ...) table body0 body ...)
+       (syntax-case (table-bindings #'(binding ...)) ()
+         (((name key default) ...)
+          #'(let ((t table))
+              (let ((name (table-ref t key default)) ...) body0 body ...))))))))

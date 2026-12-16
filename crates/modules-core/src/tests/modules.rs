@@ -379,7 +379,8 @@ fn a_checked_constructor_call_tests_its_fields_in_place() {
     let call = ops.lines().last().unwrap();
     assert_eq!((count(call, "TailCall"), count(call, "MakeStruct")), (1, 0), "{call}");
     // An assignment `(set! q.y v)` is one instruction. On a struct whose type the compiler knows, it is a plain write.
-    let text = "(struct point (x (y #:mutable))) (define (f q v) (set! q.y v)) (define (g v) (let ((p (point 1 2))) (set! p.y v) p))";
+    // `p` escapes twice, so it stays a struct that is written.
+    let text = "(struct point (x (y #:mutable))) (define (f q v) (set! q.y v)) (define (g v h) (let ((p (point 1 2))) (set! p.y v) (h p) p))";
     let ops = closure_ops(&mut arena, "assigned", text);
     let mut closures = ops.lines().rev();
     let (known, unknown) = (closures.next().unwrap(), closures.next().unwrap());
@@ -1626,7 +1627,10 @@ fn struct_code_is_optimized() {
     assert!(made(&ops) == 0 && checked(&ops) == 0 && unchecked(&ops) == 0 && count(&ops, "StructSet") == 0 && tests(&ops) == 0, "{ops}");
     let ops = ops_of(&mut arena, &mut users, "(define (f n) (let ((c (cell n))) (lambda () (set-cell-v! c (+ (cell-v c) 1)) (cell-v c))))");
     assert!(made(&ops) == 0, "{ops}");
+    // A struct that escapes once, after its last field use, is made there from its fields as they are.
     let ops = ops_of(&mut arena, &mut users, "(define (f n) (let ((c (cell n))) (set-cell-v! c (+ (cell-v c) 1)) c))");
+    assert!(made(&ops) == 1 && count(&ops, "StructSet") == 0, "{ops}");
+    let ops = ops_of(&mut arena, &mut users, "(define (f n h) (let ((c (cell n))) (set-cell-v! c 1) (h c) (cell-v c)))");
     assert!(made(&ops) == 1 && count(&ops, "StructSet") == 1, "{ops}");
     let ops = ops_of(&mut arena, &mut users, "(define (f n) (let ((c (cell n))) (set-cell-v! c c) (cell-v c)))");
     assert!(made(&ops) == 1 && count(&ops, "StructSet") == 1, "{ops}");
@@ -1780,6 +1784,58 @@ fn a_table_call_with_constant_keys_takes_its_keys_from_a_shape() {
                  (define (d) (table))";
     let ops = closure_ops(&mut arena, "plain", plain);
     assert_eq!((count(&ops, "MakeShapedTable"), count(&ops, "MakeTableOf")), (0, 4), "{ops}");
+}
+
+/// A table literal that the code uses only through constant keys is never made: its keys become variables. A single use that
+/// passes it on, after its last read, makes it there from the keys as they are.
+#[test]
+fn local_table_literals_are_replaced_by_their_keys() {
+    let mut arena = arena();
+    let text = "(provide opts f g h d r area)
+                (define (opts a o) (+ a (table-ref o 'size 1) (table-ref o 'hello 2)))
+                (define (f i) (opts i {'size 3 'hello 4}))
+                (define (g i) (opts i {'size 3}))
+                (define (h i)
+                  (let ((o {'a i 'b 2}))
+                    (table-set! o 'a (+ (table-ref o 'a) 1))
+                    (list (table-ref o 'a) (table-has? o 'b) (table-has? o 'c) (table-length o) (table? o) (table-frozen? o))))
+                (define (d)
+                  (let ((o {'k 1}) (n 0))
+                    (+ (table-ref o 'k (begin (set! n (+ n 1)) 0)) (table-ref o 'z (begin (set! n (+ n 10)) 5)) n)))
+                (define (r) (let ((o {'k 1})) (table-set! o 'k 7) o))
+                (define (area w) (let/tbl [(width 'width 1) (height 'height 1)] {'width w} (* width height)))";
+    let ops = closure_ops(&mut arena, "options", text);
+    let lines: Vec<&str> = ops.lines().collect();
+    let [_, f, g, h, d, r, area] = lines[..] else { panic!("seven procedures: {ops}") };
+    assert!(!area.contains("Table"), "{area}");
+    // `f` and `g` inline `opts` and read their literal's keys as variables. Only the call that cp0 keeps beside the inlined body,
+    // in case `opts` changes, makes the table.
+    for inlined in [f, g] {
+        assert!(!inlined.contains("TableRef") && count(inlined, "MakeShapedTable") <= 1, "{inlined}");
+    }
+    for local in [h, d] {
+        assert!(!local.contains("Table") && count(local, "MakeShapedTable") == 0, "{local}");
+    }
+    assert!(count(r, "MakeShapedTable") == 1 && count(r, "TableSet") == 0, "{r}");
+    let run = format!("{text} (list (f 1) (g 1) (h 5) (d) (table-ref (r) 'k) (area 6))");
+    assert_eq!(module_in(&mut arena, "run", &[&run]), Ok(Ok("(8 6 (6 #t #f 2 #t #f) 17 7 6)".into())));
+}
+
+/// A table literal that is passed on before a read, or whose read passes it on, stays a table, so the read sees what the callee
+/// did to it. A frozen literal refuses writes.
+#[test]
+fn table_literals_that_escape_before_a_read_stay_tables() {
+    let mut arena = arena();
+    let text = "(define bump #f)
+                (set! bump (lambda (t) (table-set! t 'k (+ (table-ref t 'k) 10)) 0))
+                (define (after) (let ((o {'k 1})) (table-set! o 'k 2) (bump o) (table-ref o 'k)))
+                (define (inside) (let ((o {'k 1})) (table-ref o 'k (bump o))))
+                (define (twice) (let ((o {'k 1})) (bump o) (bump o) (table-ref o 'k)))
+                (define (frozen) (let ((o (table-freeze! {'k 1}))) (table-ref o 'k)))
+                (list (after) (inside) (twice) (frozen))";
+    assert_eq!(module_in(&mut arena, "escapes", &[text]), Ok(Ok("(12 11 21 1)".into())));
+    let refused = "(define (write) (let ((o (table-freeze! {'k 1}))) (table-set! o 'k 2) (table-ref o 'k))) (write)";
+    assert_eq!(module_in(&mut arena, "refused", &[refused]), Ok(Err(Fault::Immutable)));
 }
 
 /// A shape is a constant of the code that uses it. An image keeps it, and the code makes working tables from it in another arena.

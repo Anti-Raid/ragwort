@@ -913,7 +913,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::LetSyntax | Form::LetrecSyntax, &[binds, ref body @ ..]) => self.let_syntax(stx, binds, body.to_vec(), form == Form::LetrecSyntax),
             (Form::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
             (Form::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
-            (Form::QuoteSyntax, &[datum]) => Ok(Step::Done(Core::Quote(self.quote(datum)?))),
+            (Form::QuoteSyntax, &[datum]) => Ok(Step::Done(Core::Quote(self.engine.quote_pruned(datum)?))),
             (Form::StructRef, &[instance, kind, index]) => Self::exprs(vec![instance, kind, index], move |this, parts| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::StructRef), parts, this.position(stx))))),
             _ => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
         }
@@ -1111,7 +1111,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Expands a `let` form, or a `letrec` form if `recursive`.
     fn binding(&mut self, stx: Stx, binds: Stx, body: Vec<Stx>, recursive: bool) -> Result<Ex<'a, 'gc>, ExpandError> {
-        let scope = self.engine.tree.scopes.fresh()?;
+        let scope = self.engine.binding_scope()?;
         let mut ids = Vec::new();
         let mut inits = Vec::new();
         for bind in self.proper(binds)? {
@@ -1163,7 +1163,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Expands a body. A body has definitions and expressions in any order, bound as by `letrec*`. Its last
     /// item must be an expression, which gives the value. `stx` is the form that owns the body.
     pub(crate) fn body(&mut self, stx: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
-        let scope = self.engine.tree.scopes.fresh()?;
+        let scope = self.engine.binding_scope()?;
         let mut queue = self.scoped(&body, scope)?;
         queue.reverse();
         self.scan(Scan { stx, queue, items: Vec::new(), defined: Vec::new(), names: Vec::new() })

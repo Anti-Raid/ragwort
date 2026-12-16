@@ -14,7 +14,7 @@ use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_core::objects::{Module, ModuleFields};
 
 use crate::forms::CoreForm;
-use crate::scope::{BASE, CORE, INTERNAL, Map, Op, Scope, Set, TOP};
+use crate::scope::{self, BASE, CORE, INTERNAL, Map, Op, Scope, Set, TOP};
 use crate::table::{Ambiguous, Table};
 use crate::tree::{self, Stx, Tree, View};
 use crate::{ExpandError, ExpandErrorKind};
@@ -87,6 +87,10 @@ pub struct Engine<'a, 'gc, K> {
     labels: Table<(Var, Set)>,
     /// Scopes introduced by lambda bodies, preventing `break`/`continue` from crossing lambdas (see [`Engine::label`]).
     lambda_scopes: Map<Scope, ()>,
+    /// Scopes that local binding forms introduce: bodies, lambdas, `syntax-case` clauses. See [`Engine::pruned`].
+    binding_scopes: Map<Scope, ()>,
+    /// Where the code that runs during expansion now being expanded starts, if any: the binding scopes made since are its own.
+    local_from: Option<scope::Mark>,
     pub warnings: Vec<Warning<'gc>>,
     /// Builder for the module being expanded; fallback for identifiers absent from `bindings` and lacking `BASE`.
     pub module: ModuleBuilder<'a, 'gc>,
@@ -112,6 +116,8 @@ pub struct Engine<'a, 'gc, K> {
     shared: Map<u32, u32>,
     /// True while converting quoted syntax (e.g. templates) into syntax objects (see [`Engine::quote`]).
     pub(crate) quoting: bool,
+    /// True while [`Engine::quote_pruned`] converts syntax.
+    pub(crate) pruning: bool,
     /// Module bindings (symbol names or slot fixnums) referenced by quoted syntax since the last transformer started.
     pub(crate) quoted: Vec<Value<'gc>>,
     /// True while expanding a top-level macro transformer expression.
@@ -231,6 +237,9 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             prims: Map::default(),
             labels: Table::default(),
             lambda_scopes: Map::default(),
+            binding_scopes: Map::default(),
+            local_from: None,
+            pruning: false,
             warnings: Vec::new(),
             module,
             base_cells,
@@ -329,12 +338,14 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.shared.retain(|_, &mut index| index < macros);
         self.binding_values.retain(|stamp, _| !matches!(*stamp, Stamp::Own(1, index) if index >= macros));
         self.lambda_scopes.retain(|&scope, _| scopes.keeps_scope(scope));
+        self.binding_scopes.retain(|&scope, _| scopes.keeps_scope(scope));
         self.unwrapped.retain(|_, &mut stx| mark.tree.keeps(stx));
         self.metas.retain(|&(set, _), _| scopes.keeps_set(set));
         self.contexts.retain(|&set, _| scopes.keeps_set(set));
         self.tree.roll_back(&mark.tree);
-        // A form that failed can leave the flag set.
+        // A form that failed can leave the flags set.
         self.compile_time = false;
+        self.local_from = None;
     }
 
     /// Adds the `TOP` scope to `form`, a form that the reader built in the tree.
@@ -848,9 +859,43 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
 
     /// Allocates a fresh lambda scope that blocks `break`/`continue` to enclosing loops (see [`Engine::label`]).
     pub fn lambda_scope(&mut self) -> Result<Scope, OutOfMemory> {
-        let scope = self.tree.scopes.fresh()?;
+        let scope = self.binding_scope()?;
         self.lambda_scopes.insert(scope, ());
         Ok(scope)
+    }
+
+    /// Allocates a fresh scope for a local binding form: one that [`Engine::pruned`] removes from syntax quoted inside it.
+    pub fn binding_scope(&mut self) -> Result<Scope, OutOfMemory> {
+        let scope = self.tree.scopes.fresh()?;
+        self.binding_scopes.insert(scope, ());
+        Ok(scope)
+    }
+
+    /// Starts expanding code that runs during expansion, and returns the start of the code around it, for
+    /// [`Engine::end_local`].
+    pub fn start_local(&mut self) -> Option<scope::Mark> {
+        let mark = self.tree.scopes.mark();
+        self.local_from.replace(mark)
+    }
+
+    /// Ends what [`Engine::start_local`] started.
+    pub fn end_local(&mut self, outer: Option<scope::Mark>) {
+        self.local_from = outer;
+    }
+
+    /// Returns `stx` without the scopes of the binding forms of the code that runs during expansion around it, as Racket's
+    /// `quote-syntax` prunes them. Only the scopes of the node itself are looked at: [`Engine::quote_pruned`] prunes each node. So the identifiers that one transformer writes, in a template, an escape of a `quasisyntax` or a
+    /// `let` around them, are the same identifiers in its output, as R6RS has them. The scopes of the code around the transformer,
+    /// such as a lambda that a local macro refers to a variable of, stay.
+    pub fn pruned(&mut self, stx: Stx) -> Result<Stx, OutOfMemory> {
+        let Some(from) = self.local_from else { return Ok(stx) };
+        let set = self.tree.scopes_of(stx)?;
+        let own: Vec<Scope> = self.tree.scopes.scopes(set).iter().copied().filter(|&scope| !from.keeps_scope(scope) && self.binding_scopes.contains_key(&scope)).collect();
+        let mut stx = stx;
+        for scope in own {
+            stx = self.tree.with(stx, scope, Op::Remove)?;
+        }
+        Ok(stx)
     }
 
     /// Resolves `id` to an intrinsic, machine operation or request, if it names one, or else to a host call of the module's

@@ -3,7 +3,8 @@
 //! constant, and the generated code matches the input against it. A successful match gives a vector with the match of each pattern variable.
 //! The match of a variable under ellipses is a list, nested once for each ellipsis. A template that contains pattern variables
 //! also becomes a constant, and the generated code builds syntax from it and the variables' matches. A template without pattern variables becomes
-//! its own syntax object.
+//! its own syntax object. The quoted parts of a template lose the scopes of the binding forms of the transformer around them (see
+//! [`Engine::pruned`]).
 
 use std::fmt;
 
@@ -204,7 +205,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     if built.iter().chain(&tail).all(|made| made.constant) && !inner {
                         parts.truncate(parts_at);
                         shape.truncate(nodes, items, slots);
-                        parts.push(self.quote(template)?);
+                        parts.push(self.quote_pruned(template)?);
                         done.push(Made { node: shape.add(Template::Const(index(&parts[..parts_at]))), slots: Vec::new(), constant: true, escapes: false });
                         continue;
                     }
@@ -221,7 +222,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     } else {
                         SyntaxKind::List
                     };
-                    let set = self.tree.scopes_of(template)?;
+                    let pruned = self.pruned(template)?;
+                    let set = self.tree.scopes_of(pruned)?;
                     let meta = self.meta(set, kind)?;
                     let like = index(parts);
                     parts.push(Syntax::new(self.mc, Value::NULL, self.tree.span(template), Some(meta))?.value(self.mc));
@@ -264,7 +266,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             };
             let Some(vector) = vector else {
                 let at = index(parts);
-                parts.push(self.quote(template)?);
+                parts.push(self.quote_pruned(template)?);
                 done.push(Made { node: shape.add(Template::Const(at)), slots: Vec::new(), constant: true, escapes: false });
                 continue;
             };

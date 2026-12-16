@@ -13,7 +13,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Expands a `let-syntax` form, or a `letrec-syntax` form if `recursive`. The transformer expressions of
     /// `letrec-syntax` are in the scope of the names that the form binds.
     pub(crate) fn let_syntax(&mut self, stx: Stx, binds: Stx, body: Vec<Stx>, recursive: bool) -> Result<Ex<'a, 'gc>, ExpandError> {
-        let scope = self.engine.tree.scopes.fresh()?;
+        let scope = self.engine.binding_scope()?;
         let (mut ids, mut exprs) = (Vec::new(), Vec::new());
         for bind in self.proper(binds)? {
             match *self.proper(bind)?.as_slice() {

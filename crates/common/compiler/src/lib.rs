@@ -63,7 +63,7 @@ bitflags::bitflags! {
         const CP0 = 1;
         /// `escapes`: turns escape-only continuations into local jumps.
         const ESCAPES = 1 << 1;
-        /// `locals`: replaces local structs and boxes with their fields.
+        /// `locals`: replaces local structs, boxes and table literals with their fields.
         const LOCALS = 1 << 2;
         /// `prune`: removes bindings that nothing uses.
         const PRUNE = 1 << 3;
