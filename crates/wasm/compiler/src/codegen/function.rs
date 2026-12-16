@@ -852,12 +852,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             return;
         };
         code.local_get(self.local(tail_list)).local_set(self.wide);
-        for &arg in leading.iter().rev() {
-            code.local_get(self.local(arg)).local_get(self.wide);
-            self.convention.call_runtime(code, Control::Cons);
-            code.local_set(self.wide);
-            self.raise_on_error(code, self.wide);
-        }
+        self.cons_leading(code, leading);
         code.local_get(self.local(procedure)).local_get(self.wide);
         if spread {
             code.call(Extra::ApplySpread.index());
@@ -876,33 +871,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 return;
             }
             code.i64_const(Value::NULL.to_bits() as i64).local_set(self.wide);
-            for &val in vals.iter().rev() {
-                code.local_get(self.local(val)).local_get(self.wide);
-                self.convention.call_runtime(code, Control::Cons);
-                code.local_set(self.wide);
-                self.raise_on_error(code, self.wide);
-            }
-            code.global_get(self.convention.paths.window).local_get(self.wide).i64_store(self.memarg64(u64::from(WINDOW_VALUES)));
-            code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.wide);
+            self.cons_leading(code, vals);
+            self.values_in_window(code);
             return;
         }
         let Some((&tail_list, leading)) = vals.split_last() else {
             self.raise_fault(code, Fault::Arity);
             return;
         };
-        self.convention.paths.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[self.local(tail_list)]);
-        code.local_set(self.wide);
-        self.raise_on_error(code, self.wide);
-        code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_eq().if_(BlockType::Empty);
-        self.raise_fault(code, Fault::ImproperList);
-        code.end();
+        self.check_proper_list(code, self.local(tail_list));
         code.local_get(self.local(tail_list)).local_set(self.wide);
-        for &arg in leading.iter().rev() {
-            code.local_get(self.local(arg)).local_get(self.wide);
-            self.convention.call_runtime(code, Control::Cons);
-            code.local_set(self.wide);
-            self.raise_on_error(code, self.wide);
-        }
+        self.cons_leading(code, leading);
         if leading.len() <= 1 {
             self.convention.paths.is_pair(code, self.wide);
             code.if_(BlockType::Result(ValType::I32));
@@ -913,13 +892,37 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             self.convention.paths.car(code, self.wide);
             code.local_set(self.wide);
             code.else_();
-            code.global_get(self.convention.paths.window).local_get(self.wide).i64_store(self.memarg64(u64::from(WINDOW_VALUES)));
-            code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.wide);
+            self.values_in_window(code);
             code.end();
         } else {
-            code.global_get(self.convention.paths.window).local_get(self.wide).i64_store(self.memarg64(u64::from(WINDOW_VALUES)));
-            code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.wide);
+            self.values_in_window(code);
         }
+    }
+
+    /// Conses the values of `leading` onto the list in `self.wide`, the last first. A cons that fails raises.
+    fn cons_leading(&self, code: &mut InstructionSink<'_>, leading: &[Val]) {
+        for &arg in leading.iter().rev() {
+            code.local_get(self.local(arg)).local_get(self.wide);
+            self.convention.call_runtime(code, Control::Cons);
+            code.local_set(self.wide);
+            self.raise_on_error(code, self.wide);
+        }
+    }
+
+    /// Raises `improper-list` unless the local `list` holds a proper list. The check pays for the list's length. Uses `self.wide`.
+    fn check_proper_list(&self, code: &mut InstructionSink<'_>, list: u32) {
+        self.convention.paths.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[list]);
+        code.local_set(self.wide);
+        self.raise_on_error(code, self.wide);
+        code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+        self.raise_fault(code, Fault::ImproperList);
+        code.end();
+    }
+
+    /// Stores the list of values in `self.wide` at `Window.values`, and sets `self.wide` to `#<values>`, which stands for them.
+    fn values_in_window(&self, code: &mut InstructionSink<'_>) {
+        code.global_get(self.convention.paths.window).local_get(self.wide).i64_store(self.memarg64(u64::from(WINDOW_VALUES)));
+        code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.wide);
     }
 
     /// Emits `(values args...)` (or `(apply values a0 .. tail)` when `spread`) in tail position.
@@ -1030,12 +1033,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     return Ok(());
                 };
                 let tail = self.local(tail_list);
-                self.convention.paths.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[tail]);
-                code.local_set(self.wide);
-                self.raise_on_error(code, self.wide);
-                code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_eq().if_(BlockType::Empty);
-                self.raise_fault(code, Fault::ImproperList);
-                code.end();
+                self.check_proper_list(code, tail);
                 if !self.used[dst.0 as usize] {
                     code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
                 } else {

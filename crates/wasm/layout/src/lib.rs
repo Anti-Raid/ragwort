@@ -473,6 +473,57 @@ pub const HINT_ABSENT: u32 = u32::MAX;
 /// The most cells that one `gc_hint_cells` call gives.
 pub const HINT_CELLS_MAX: u32 = 1 << 20;
 
+/// The protocol of the import `ragwort.host_object`, through which the runtime asks the host about the tables and vectors that
+/// the host keeps: the operations, the tags of the items of the exchange record, and where the items are in it. See `ABI.md`,
+/// section 4.10.
+pub mod host_object {
+    pub const TABLE_LEN: u32 = 0;
+    pub const TABLE_HAS: u32 = 1;
+    pub const TABLE_GET: u32 = 2;
+    pub const TABLE_SET: u32 = 3;
+    pub const TABLE_DELETE: u32 = 4;
+    pub const TABLE_KEYS: u32 = 5;
+    pub const TABLE_GET_AT: u32 = 6;
+    pub const TABLE_CLEAR: u32 = 7;
+    pub const VECTOR_GET: u32 = 8;
+    pub const VECTOR_SET: u32 = 9;
+    pub const TAKE_TEXT: u32 = 10;
+    pub const STRING_TEXT: u32 = 11;
+
+    pub const TAG_VOID: u64 = 0;
+    pub const TAG_NONE: u64 = 1;
+    pub const TAG_BOOLEAN: u64 = 2;
+    pub const TAG_CHAR: u64 = 3;
+    pub const TAG_INTEGER: u64 = 4;
+    pub const TAG_REAL: u64 = 5;
+    pub const TAG_STRING: u64 = 6;
+    pub const TAG_SYMBOL: u64 = 7;
+    pub const TAG_TABLE: u64 = 8;
+    pub const TAG_VECTOR: u64 = 9;
+    /// What the runtime writes to the result before each question, so a result that the host did not write is noticed.
+    pub const TAG_UNSET: u64 = 0xFF;
+
+    /// The words of an item: its tag, its bits, and two more. A key or value has the address and length of its text there.
+    pub const ITEM_WORDS: u32 = 4;
+    /// The first word of each item, and of the result buffer's address and capacity.
+    pub const KEY: u32 = 0;
+    pub const VALUE: u32 = KEY + ITEM_WORDS;
+    pub const RESULT: u32 = VALUE + ITEM_WORDS;
+    pub const BUFFER: u32 = RESULT + ITEM_WORDS;
+    /// The words of the exchange record.
+    pub const EXCHANGE_WORDS: u32 = BUFFER + 2;
+
+    /// The answer of [`TABLE_SET`] or [`VECTOR_SET`] when the host stored the value.
+    pub const STORED: i64 = 0;
+    /// The answer of [`TABLE_SET`] or [`VECTOR_SET`] when the host refused the value.
+    pub const REFUSED: i64 = 1;
+    /// The answer of [`TABLE_GET_AT`] for a table that reads by key only.
+    pub const NO_POSITIONS: i64 = 2;
+
+    /// The cache limit word of a host table or vector that caches every value it reads.
+    pub const NO_LIMIT: u32 = u32::MAX;
+}
+
 /// Bytes of the area at `gc_host_text_addr()`, where `gc_string_host_text` leaves the byte range of a part of a host's text:
 /// the start at [`HOST_TEXT_START`] and the length at [`HOST_TEXT_LEN`], both `u32`. See `ABI.md`, section 4.10.
 pub const HOST_TEXT_BYTES: u32 = 8;
@@ -724,6 +775,51 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_text.bytes", HOST_TEXT_BYTES);
     facts.add("host_text.start", HOST_TEXT_START);
     facts.add("host_text.len", HOST_TEXT_LEN);
+    // The protocol of `ragwort.host_object`.
+    {
+        use host_object::*;
+        for (name, op) in [
+            ("table_len", TABLE_LEN),
+            ("table_has", TABLE_HAS),
+            ("table_get", TABLE_GET),
+            ("table_set", TABLE_SET),
+            ("table_delete", TABLE_DELETE),
+            ("table_keys", TABLE_KEYS),
+            ("table_get_at", TABLE_GET_AT),
+            ("table_clear", TABLE_CLEAR),
+            ("vector_get", VECTOR_GET),
+            ("vector_set", VECTOR_SET),
+            ("take_text", TAKE_TEXT),
+            ("string_text", STRING_TEXT),
+        ] {
+            facts.add(&format!("host_object.op.{name}"), op);
+        }
+        for (name, tag) in [
+            ("void", TAG_VOID),
+            ("none", TAG_NONE),
+            ("boolean", TAG_BOOLEAN),
+            ("char", TAG_CHAR),
+            ("integer", TAG_INTEGER),
+            ("real", TAG_REAL),
+            ("string", TAG_STRING),
+            ("symbol", TAG_SYMBOL),
+            ("table", TAG_TABLE),
+            ("vector", TAG_VECTOR),
+            ("unset", TAG_UNSET),
+        ] {
+            facts.add(&format!("host_object.tag.{name}"), tag);
+        }
+        facts.add("host_object.item_words", ITEM_WORDS);
+        facts.add("host_object.key", KEY);
+        facts.add("host_object.value", VALUE);
+        facts.add("host_object.result", RESULT);
+        facts.add("host_object.buffer", BUFFER);
+        facts.add("host_object.exchange_words", EXCHANGE_WORDS);
+        facts.add("host_object.stored", STORED);
+        facts.add("host_object.refused", REFUSED);
+        facts.add("host_object.no_positions", NO_POSITIONS);
+        facts.add("host_object.no_limit", NO_LIMIT);
+    }
     // Results, statuses and the last-error word.
     facts.add("error_sentinel", ERROR_SENTINEL);
     facts.add("last_error_bytes", LAST_ERROR_BYTES);

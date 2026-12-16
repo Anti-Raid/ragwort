@@ -317,47 +317,25 @@ fn make_constant(
 ) -> Result<u64, Fault> {
     match constant {
         Constant::String(text) | Constant::Symbol(text) | Constant::Keyword(text) => {
-            let len = u32::try_from(text.len()).map_err(|_| Fault::OutOfMemory)?;
-            let address = calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32;
-            let target = calls.memory_mut()?.get_mut(address as usize..address as usize + text.len()).ok_or(Fault::Malformed)?;
-            target.copy_from_slice(text.as_bytes());
+            let len = write_scratch(calls, text.as_bytes())?;
             let export = match constant {
                 Constant::String(_) => Export::StringFromScratch,
                 Constant::Symbol(_) => Export::InternFromScratch,
-                Constant::Keyword(_) => Export::KeywordFromScratch,
-                _ => unreachable!(),
+                _ => Export::KeywordFromScratch,
             };
-            calls.value(export, &[u64::from(len)])
+            calls.value(export, &[len])
         }
-        Constant::UninternedSymbol { id, name } => {
-            if let Some(existing) = shared.as_deref().and_then(|map| map.get(id)) {
-                return Ok(calls.root_value(state, existing)?.bits());
-            }
-            let len = u32::try_from(name.len()).map_err(|_| Fault::OutOfMemory)?;
-            let address = calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32;
-            let target = calls.memory_mut()?.get_mut(address as usize..address as usize + name.len()).ok_or(Fault::Malformed)?;
-            target.copy_from_slice(name.as_bytes());
-            let made = calls.value(Export::UninternedFromScratch, &[u64::from(len)])?;
-            if let Some(map) = shared {
-                let handle = calls.root(state, WasmValue::new(made))?;
-                map.insert(*id, handle);
-            }
-            Ok(made)
-        }
+        Constant::UninternedSymbol { id, name } => shared_made(calls, state, shared, *id, |calls| {
+            let len = write_scratch(calls, name.as_bytes())?;
+            calls.value(Export::UninternedFromScratch, &[len])
+        }),
         Constant::Bytevector { bytes, immutable } => {
-            let len = u32::try_from(bytes.len()).map_err(|_| Fault::OutOfMemory)?;
-            let address = calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32;
-            let target = calls.memory_mut()?.get_mut(address as usize..address as usize + bytes.len()).ok_or(Fault::Malformed)?;
-            target.copy_from_slice(bytes);
-            calls.value(Export::BytevectorFromScratch, &[u64::from(len), u64::from(*immutable)])
+            let len = write_scratch(calls, bytes)?;
+            calls.value(Export::BytevectorFromScratch, &[len, u64::from(*immutable)])
         }
         Constant::BigInt { negative, limbs } => {
-            let bytes_len = limbs.len().checked_mul(8).and_then(|n| u32::try_from(n).ok()).ok_or(Fault::OutOfMemory)?;
-            let address = calls.raw(Export::ScratchReserve, &[u64::from(bytes_len)])? as u32;
-            let target = calls.memory_mut()?.get_mut(address as usize..address as usize + bytes_len as usize).ok_or(Fault::Malformed)?;
-            for (chunk, &limb) in target.as_chunks_mut::<8>().0.iter_mut().zip(limbs) {
-                *chunk = limb.to_le_bytes();
-            }
+            let bytes: Vec<u8> = limbs.iter().flat_map(|limb| limb.to_le_bytes()).collect();
+            write_scratch(calls, &bytes)?;
             calls.value(Export::BigFromScratch, &[limbs.len() as u64, u64::from(*negative)])
         }
         Constant::Ratio(num, den) => {
@@ -371,12 +349,7 @@ fn make_constant(
             calls.value(Export::MakeComplex, &[re, im])
         }
         Constant::Shape(keys) => {
-            let len = u64::try_from(keys.len()).map_err(|_| Fault::OutOfMemory)?;
-            let vector = calls.value(Export::MakeVector, &[len, Value::VOID.to_bits()])?;
-            for (index, key) in (0u64..).zip(keys) {
-                let value = part(calls, program, *key)?;
-                calls.status(Export::VectorSet, &[vector, index, value])?;
-            }
+            let vector = parts_vector(calls, program, keys)?;
             calls.value(Export::MakeShape, &[vector])
         }
         Constant::Table { entries, frozen } => {
@@ -391,65 +364,30 @@ fn make_constant(
             }
             Ok(table)
         }
-        Constant::StructType { id, name, parent, fields, field_flags, flags, owner, meta } => {
-            if let Some(existing) = shared.as_deref().and_then(|map| map.get(id)) {
-                return Ok(calls.root_value(state, existing)?.bits());
-            }
+        Constant::StructType { id, name, parent, fields, field_flags, flags, owner, meta } => shared_made(calls, state, shared, *id, |calls| {
             let name = part(calls, program, *name)?;
             let parent = part(calls, program, *parent)?;
             let owner = part(calls, program, *owner)?;
             let meta = part(calls, program, *meta)?;
-            let mut fields_list = Value::NULL.to_bits();
-            for field in fields.iter().rev() {
-                let f = part(calls, program, *field)?;
-                fields_list = calls.value(Export::Cons, &[f, fields_list])?;
-            }
-            let mut flags_list = Value::NULL.to_bits();
-            for &ff in field_flags.iter().rev() {
-                let bits = Value::fixnum(i64::from(ff)).ok_or(Fault::OutOfRange)?.to_bits();
-                flags_list = calls.value(Export::Cons, &[bits, flags_list])?;
-            }
-            let flags_bits = Value::fixnum(i64::from(*flags)).ok_or(Fault::OutOfRange)?.to_bits();
-            let ty = calls.value(Export::MakeStructType, &[name, parent, fields_list, flags_list, flags_bits, owner])?;
+            let fields = parts_list(calls, program, fields)?;
+            let field_flags = flags_list(calls, field_flags)?;
+            let flags = fixnum(i64::from(*flags))?;
+            let ty = calls.value(Export::MakeStructType, &[name, parent, fields, field_flags, flags, owner])?;
             if meta != Value::FALSE.to_bits() {
                 calls.status(Export::StructSetMeta, &[ty, meta])?;
             }
-            if let Some(map) = shared {
-                let handle = calls.root(state, WasmValue::new(ty))?;
-                map.insert(*id, handle);
-            }
             Ok(ty)
-        }
-        Constant::EnumBase { id, name, variants, fold } => {
-            if let Some(existing) = shared.as_deref().and_then(|map| map.get(id)) {
-                return Ok(calls.root_value(state, existing)?.bits());
-            }
+        }),
+        Constant::EnumBase { id, name, variants, fold } => shared_made(calls, state, shared, *id, |calls| {
             let name = part(calls, program, *name)?;
-            let mut specs_list = Value::NULL.to_bits();
-            for (v_name, v_fields, v_flags) in variants.iter().rev() {
-                let vn = part(calls, program, *v_name)?;
-                let mut flist = Value::NULL.to_bits();
-                for f in v_fields.iter().rev() {
-                    let fv = part(calls, program, *f)?;
-                    flist = calls.value(Export::Cons, &[fv, flist])?;
-                }
-                let mut ff_list = Value::NULL.to_bits();
-                for &ff in v_flags.iter().rev() {
-                    let bits = Value::fixnum(i64::from(ff)).ok_or(Fault::OutOfRange)?.to_bits();
-                    ff_list = calls.value(Export::Cons, &[bits, ff_list])?;
-                }
-                let t3 = calls.value(Export::Cons, &[ff_list, Value::NULL.to_bits()])?;
-                let t2 = calls.value(Export::Cons, &[flist, t3])?;
-                let triple = calls.value(Export::Cons, &[vn, t2])?;
-                specs_list = calls.value(Export::Cons, &[triple, specs_list])?;
+            let mut specs = Vec::with_capacity(variants.len());
+            for (variant, fields, field_flags) in variants {
+                let spec = [part(calls, program, *variant)?, parts_list(calls, program, fields)?, flags_list(calls, field_flags)?];
+                specs.push(list_of(calls, &spec)?);
             }
-            let base = calls.value(Export::MakeEnum, &[name, specs_list, u64::from(*fold)])?;
-            if let Some(map) = shared {
-                let handle = calls.root(state, WasmValue::new(base))?;
-                map.insert(*id, handle);
-            }
-            Ok(base)
-        }
+            let specs = list_of(calls, &specs)?;
+            calls.value(Export::MakeEnum, &[name, specs, u64::from(*fold)])
+        }),
         Constant::EnumVariant { base, index } => {
             let base = part(calls, program, *base)?;
             calls.value(Export::EnumVariant, &[base, u64::from(*index)])
@@ -478,12 +416,7 @@ fn make_constant(
             calls.value(Export::Cons, &[head, tail])
         }
         Constant::Vector(items) => {
-            let len = u64::try_from(items.len()).map_err(|_| Fault::OutOfMemory)?;
-            let vector = calls.value(Export::MakeVector, &[len, Value::VOID.to_bits()])?;
-            for (index, item) in (0u64..).zip(items) {
-                let value = part(calls, program, *item)?;
-                calls.status(Export::VectorSet, &[vector, index, value])?;
-            }
+            let vector = parts_vector(calls, program, items)?;
             calls.value(Export::VectorFreeze, &[vector])
         }
         // `make_program` puts a library's own vector in place of this constant.
@@ -519,13 +452,10 @@ fn make_constant(
             calls.value(Export::MakeSyntax, &[datum, source, *span, meta, binding])
         }
         Constant::ModuleBinding { module, key } => {
-            let len = u32::try_from(module.len()).map_err(|_| Fault::OutOfMemory)?;
-            write_scratch(calls, module.as_bytes())?;
-            let name = calls.value(Export::StringFromScratch, &[u64::from(len)])?;
+            let len = write_scratch(calls, module.as_bytes())?;
+            let name = calls.value(Export::StringFromScratch, &[len])?;
             let key = part(calls, program, *key)?;
-            let vector = calls.value(Export::MakeVector, &[2, Value::VOID.to_bits()])?;
-            calls.status(Export::VectorSet, &[vector, 0, name])?;
-            calls.status(Export::VectorSet, &[vector, 1, key])?;
+            let vector = vector_of(calls, &[name, key])?;
             calls.value(Export::VectorFreeze, &[vector])
         }
         Constant::SyntaxPattern { shape, items } | Constant::SyntaxTemplate { shape, items } => {
@@ -561,23 +491,59 @@ fn shared_made(
     Ok(made)
 }
 
-/// Copies `bytes` to the start of the runtime's scratch buffer.
-fn write_scratch(calls: &mut Calls<'_>, bytes: &[u8]) -> Result<(), Fault> {
+/// Copies `bytes` to the start of the runtime's scratch buffer, and returns their count.
+fn write_scratch(calls: &mut Calls<'_>, bytes: &[u8]) -> Result<u64, Fault> {
     let len = u32::try_from(bytes.len()).map_err(|_| Fault::OutOfMemory)?;
     let address = calls.raw(Export::ScratchReserve, &[u64::from(len)])? as u32 as usize;
     let target = calls.memory_mut()?.get_mut(address..address + bytes.len()).ok_or(Fault::Malformed)?;
     target.copy_from_slice(bytes);
-    Ok(())
+    Ok(u64::from(len))
+}
+
+/// Makes a vector of `values` in the runtime. The loader keeps no collection from running meanwhile, so the values stay put.
+fn vector_of(calls: &mut Calls<'_>, values: &[u64]) -> Result<u64, Fault> {
+    let vector = calls.value(Export::MakeVector, &[values.len() as u64, Value::VOID.to_bits()])?;
+    for (index, &value) in (0u64..).zip(values) {
+        calls.status(Export::VectorSet, &[vector, index, value])?;
+    }
+    Ok(vector)
+}
+
+/// Makes a list of `values` in the runtime, as [`vector_of`] makes a vector.
+fn list_of(calls: &mut Calls<'_>, values: &[u64]) -> Result<u64, Fault> {
+    let mut list = Value::NULL.to_bits();
+    for &value in values.iter().rev() {
+        list = calls.value(Export::Cons, &[value, list])?;
+    }
+    Ok(list)
+}
+
+/// Returns the values of `parts`.
+fn parts_of(calls: &mut Calls<'_>, program: u64, parts: &[Part]) -> Result<Vec<u64>, Fault> {
+    parts.iter().map(|&item| part(calls, program, item)).collect()
 }
 
 /// Makes a vector of `parts` in the runtime.
 fn parts_vector(calls: &mut Calls<'_>, program: u64, parts: &[Part]) -> Result<u64, Fault> {
-    let vector = calls.value(Export::MakeVector, &[parts.len() as u64, Value::VOID.to_bits()])?;
-    for (index, item) in (0u64..).zip(parts) {
-        let value = part(calls, program, *item)?;
-        calls.status(Export::VectorSet, &[vector, index, value])?;
-    }
-    Ok(vector)
+    let values = parts_of(calls, program, parts)?;
+    vector_of(calls, &values)
+}
+
+/// Makes a list of `parts` in the runtime.
+fn parts_list(calls: &mut Calls<'_>, program: u64, parts: &[Part]) -> Result<u64, Fault> {
+    let values = parts_of(calls, program, parts)?;
+    list_of(calls, &values)
+}
+
+/// Makes a list of the field flags `flags` in the runtime, each a fixnum.
+fn flags_list(calls: &mut Calls<'_>, flags: &[u8]) -> Result<u64, Fault> {
+    let values = flags.iter().map(|&flag| fixnum(i64::from(flag))).collect::<Result<Vec<_>, _>>()?;
+    list_of(calls, &values)
+}
+
+/// Returns the bits of the fixnum `number`.
+fn fixnum(number: i64) -> Result<u64, Fault> {
+    Ok(Value::fixnum(number).ok_or(Fault::OutOfRange)?.to_bits())
 }
 
 /// Returns the value of `part`: its bits, or an earlier constant read from the program vector.

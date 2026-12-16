@@ -11,43 +11,7 @@ use std::rc::Rc;
 
 use ragwort_common_core::host::{HostOut, HostTable, HostText, HostVector, Key};
 
-// The operations of `ragwort.host_object`.
-const TABLE_LEN: i32 = 0;
-const TABLE_HAS: i32 = 1;
-const TABLE_GET: i32 = 2;
-const TABLE_SET: i32 = 3;
-const TABLE_DELETE: i32 = 4;
-const TABLE_KEYS: i32 = 5;
-const TABLE_GET_AT: i32 = 6;
-const TABLE_CLEAR: i32 = 7;
-const VECTOR_GET: i32 = 8;
-const VECTOR_SET: i32 = 9;
-const TAKE_TEXT: i32 = 10;
-const STRING_TEXT: i32 = 11;
-
-// The tags of an item of the exchange record.
-const TAG_VOID: u64 = 0;
-const TAG_NONE: u64 = 1;
-const TAG_BOOLEAN: u64 = 2;
-const TAG_CHAR: u64 = 3;
-const TAG_INTEGER: u64 = 4;
-const TAG_REAL: u64 = 5;
-const TAG_STRING: u64 = 6;
-const TAG_SYMBOL: u64 = 7;
-const TAG_TABLE: u64 = 8;
-const TAG_VECTOR: u64 = 9;
-
-/// The words of an item: its tag, its bits, and two more. A key or value has the address and length of its text there.
-const ITEM_WORDS: u32 = 4;
-const KEY: u32 = 0;
-const VALUE: u32 = KEY + ITEM_WORDS;
-const RESULT: u32 = VALUE + ITEM_WORDS;
-const BUFFER: u32 = RESULT + ITEM_WORDS;
-
-/// The answer of [`TABLE_SET`] or [`VECTOR_SET`] when the host refused the value.
-const REFUSED: i64 = 1;
-/// The answer of [`TABLE_GET_AT`] for a table that reads by key only.
-const NO_POSITIONS: i64 = 2;
+use ragwort_wasm_layout::host_object::*;
 
 // The runtime's status codes that an access fails with. See `ABI.md`, section 2.
 use ragwort_wasm_layout::{ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE};
@@ -169,6 +133,7 @@ pub fn host_object(memory: &mut [u8], objects: &mut HostObjects, op: i32, handle
     if (handle as u64) & OBJECT_BIT == 0 {
         return -i64::from(ERR_TYPE);
     }
+    let Ok(op) = u32::try_from(op) else { return -i64::from(ERR_INVALID_ARG) };
     let mut asked = Asked { memory, exchange: exchange as u32 };
     match asked.answer(objects, op, handle as u64) {
         Ok(answer) => answer,
@@ -254,7 +219,7 @@ struct Asked<'a> {
 }
 
 impl Asked<'_> {
-    fn answer(&mut self, objects: &mut HostObjects, op: i32, handle: u64) -> Result<i64, i32> {
+    fn answer(&mut self, objects: &mut HostObjects, op: u32, handle: u64) -> Result<i64, i32> {
         let HostObjects { slots, text, .. } = &mut *objects;
         let mut out = WasmOut { made: Made::Void, text };
         let answer = match op {
@@ -474,9 +439,6 @@ fn object_mut(slots: &mut [Option<Object>], handle: u64) -> Result<&mut Object, 
 fn flags(writable: bool, bytes: usize) -> u64 {
     (bytes as u64) << 1 | u64::from(writable)
 }
-
-/// The cache limit word of a host table or vector that caches every value it reads.
-const NO_LIMIT: u32 = u32::MAX;
 
 /// Returns `limit` as the runtime reads it. A limit of `u32::MAX` or more caches as much as no limit would.
 pub(crate) fn limit_word(limit: Option<usize>) -> u32 {

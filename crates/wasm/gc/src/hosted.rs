@@ -19,58 +19,15 @@ use ragwort_common_types::vector::{ExternVector, ExternalVector, Vectors};
 
 use crate::control::queue_dead;
 use crate::{ERR_INVALID_ARG, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, OK, SMALL, code, room, with_mutation_u64};
+use ragwort_wasm_layout::host_object::*;
 use ragwort_wasm_layout::{HOST_TEXT_BYTES, HOST_TEXT_LEN, HOST_TEXT_START};
 
-// The operations of `ragwort.host_object`.
-const TABLE_LEN: u32 = 0;
-const TABLE_HAS: u32 = 1;
-const TABLE_GET: u32 = 2;
-const TABLE_SET: u32 = 3;
-const TABLE_DELETE: u32 = 4;
-const TABLE_KEYS: u32 = 5;
-const TABLE_GET_AT: u32 = 6;
-const TABLE_CLEAR: u32 = 7;
-const VECTOR_GET: u32 = 8;
-const VECTOR_SET: u32 = 9;
-const TAKE_TEXT: u32 = 10;
-const STRING_TEXT: u32 = 11;
-
-// The tags of an item of the exchange record.
-const TAG_VOID: u64 = 0;
-const TAG_NONE: u64 = 1;
-const TAG_BOOLEAN: u64 = 2;
-const TAG_CHAR: u64 = 3;
-const TAG_INTEGER: u64 = 4;
-const TAG_REAL: u64 = 5;
-const TAG_STRING: u64 = 6;
-const TAG_SYMBOL: u64 = 7;
-const TAG_TABLE: u64 = 8;
-const TAG_VECTOR: u64 = 9;
-/// Written to the result before each question, so a result the host did not write is noticed.
-const TAG_UNSET: u64 = 0xFF;
-
-/// The cache limit word of a host table or vector that caches every value it reads.
-const NO_LIMIT: u32 = u32::MAX;
-
-/// The words of an item: its tag, its bits, and two more. A key or value has the address and length of its text there.
-const ITEM_WORDS: usize = 4;
-/// The first word of each item, and of the result buffer's address and capacity.
-const KEY: usize = 0;
-const VALUE: usize = KEY + ITEM_WORDS;
-const RESULT: usize = VALUE + ITEM_WORDS;
-const BUFFER: usize = RESULT + ITEM_WORDS;
-const EXCHANGE_WORDS: usize = BUFFER + 2;
 /// The bytes of result text that the buffer holds before the host has to keep the text for [`TAKE_TEXT`].
 const BUFFER_BYTES: usize = 256;
 
-/// The answer of [`TABLE_SET`] or [`VECTOR_SET`] when the host stored the value. It answers `1` when it refused it.
-const STORED: i64 = 0;
-/// The answer of [`TABLE_GET_AT`] for a host table that reads by key only.
-const NO_POSITIONS: i64 = 2;
-
 thread_local! {
     /// The record that the runtime and the host exchange items in. Its address never changes.
-    static WORDS: [Cell<u64>; EXCHANGE_WORDS] = const { [const { Cell::new(0) }; EXCHANGE_WORDS] };
+    static WORDS: [Cell<u64>; EXCHANGE_WORDS as usize] = const { [const { Cell::new(0) }; EXCHANGE_WORDS as usize] };
     /// The buffer that the host writes result text to.
     static BUFFER_TEXT: RefCell<Vec<u8>> = RefCell::new(vec![0; BUFFER_BYTES]);
     /// The status of the first question to the host that failed in the running export, which the export reports.
@@ -79,16 +36,16 @@ thread_local! {
     static TEXT_WORK: Cell<u64> = const { Cell::new(0) };
 }
 
-fn set_word(at: usize, word: u64) {
-    WORDS.with(|words| words[at].set(word));
+fn set_word(at: u32, word: u64) {
+    WORDS.with(|words| words[at as usize].set(word));
 }
 
-fn word(at: usize) -> u64 {
-    WORDS.with(|words| words[at].get())
+fn word(at: u32) -> u64 {
+    WORDS.with(|words| words[at as usize].get())
 }
 
 /// Writes `key` as the item at word `at`. Its text stays where it is: the host reads it there during the question.
-fn put_key(at: usize, key: Key<'_>) {
+fn put_key(at: u32, key: Key<'_>) {
     let (tag, bits, text) = match key {
         Key::String(text) => (TAG_STRING, 0, text.as_bytes()),
         Key::Symbol(name) => (TAG_SYMBOL, 0, name.as_bytes()),

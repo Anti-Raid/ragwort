@@ -1229,34 +1229,13 @@ pub fn call_target(procedure: u64, count: u32) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         rt.arena.mutate(|mc| {
             set_last_error(OK);
-            let procedure = Value::from_bits(procedure);
-            let count = count as usize;
-            if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
-                let takes = Takes::of(closure.arity(mc));
-                if !takes.fits(count) {
-                    return refuse(Fault::Arity);
-                }
-                if takes.through_apply() {
-                    return THROUGH_APPLY;
-                }
-                return i32::try_from(closure.func_idx(mc)).unwrap_or(-2);
+            match resolve_target(mc, Value::from_bits(procedure), count as usize) {
+                Target::Function(_, takes) if takes.through_apply() => THROUGH_APPLY,
+                Target::Function(func_idx, _) => i32::try_from(func_idx).unwrap_or(-2),
+                Target::Continuation if count == 1 => -1,
+                Target::Continuation => THROUGH_APPLY,
+                Target::Refused(fault) => refuse(fault),
             }
-            if let Some(closure) = procedure.downcast::<WasmCaseClosure>(mc) {
-                let Some((func_idx, takes)) = matching_clause(mc, closure, count) else {
-                    return refuse(Fault::Arity);
-                };
-                if takes.through_apply() {
-                    return THROUGH_APPLY;
-                }
-                return i32::try_from(func_idx).unwrap_or(-2);
-            }
-            if procedure.downcast::<WasmContinuation>(mc).is_some() {
-                if count == 1 {
-                    return -1;
-                }
-                return THROUGH_APPLY;
-            }
-            refuse(Fault::NotProcedure)
         })
     })
 }
@@ -1282,24 +1261,11 @@ pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
             if at != Value::NULL {
                 return Ok(i64::from(refuse(Fault::ImproperList)));
             }
-            let procedure = Value::from_bits(procedure);
-            if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
-                let takes = Takes::of(closure.arity(mc));
-                if !takes.fits(count) {
-                    return Ok(i64::from(refuse(Fault::Arity)));
-                }
-                return Ok(pack_apply_target(closure.func_idx(mc), takes));
-            }
-            if let Some(closure) = procedure.downcast::<WasmCaseClosure>(mc) {
-                let Some((func_idx, takes)) = matching_clause(mc, closure, count) else {
-                    return Ok(i64::from(refuse(Fault::Arity)));
-                };
-                return Ok(pack_apply_target(func_idx, takes));
-            }
-            if procedure.downcast::<WasmContinuation>(mc).is_some() {
-                return Ok(-1);
-            }
-            Ok(i64::from(refuse(Fault::NotProcedure)))
+            Ok(match resolve_target(mc, Value::from_bits(procedure), count) {
+                Target::Function(func_idx, takes) => pack_apply_target(func_idx, takes),
+                Target::Continuation => -1,
+                Target::Refused(fault) => i64::from(refuse(fault)),
+            })
         });
         match result {
             Ok(target) => {
@@ -1313,6 +1279,38 @@ pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
             }
         }
     })
+}
+
+/// What a call of a procedure with some number of arguments reaches.
+enum Target {
+    /// The function at this funcref-table index, which takes the arguments as `Takes` says.
+    Function(u32, Takes),
+    /// A continuation, whose call is a throw.
+    Continuation,
+    /// No call can happen, for this fault.
+    Refused(Fault),
+}
+
+/// Returns what a call of `procedure` with `count` arguments reaches: a closure's function, or the clause of a `case-lambda`
+/// closure that takes them, or a continuation.
+fn resolve_target<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, count: usize) -> Target {
+    if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
+        let takes = Takes::of(closure.arity(mc));
+        if !takes.fits(count) {
+            return Target::Refused(Fault::Arity);
+        }
+        return Target::Function(closure.func_idx(mc), takes);
+    }
+    if let Some(closure) = procedure.downcast::<WasmCaseClosure>(mc) {
+        return match matching_clause(mc, closure, count) {
+            Some((func_idx, takes)) => Target::Function(func_idx, takes),
+            None => Target::Refused(Fault::Arity),
+        };
+    }
+    if procedure.downcast::<WasmContinuation>(mc).is_some() {
+        return Target::Continuation;
+    }
+    Target::Refused(Fault::NotProcedure)
 }
 
 /// Returns the packed `apply_target` word for `func_idx` and `takes`.

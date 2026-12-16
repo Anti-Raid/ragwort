@@ -268,27 +268,24 @@ const HOST_TABLE: i64 = 77;
 
 /// Answers the runtime's questions about host objects (`ABI.md`, section 4.10) for [`HOST_TABLE`].
 fn host_object(mut caller: Caller<'_, ()>, op: i32, handle: i64, exchange: i32) -> i64 {
-    const TABLE_GET: i32 = 2;
-    const TABLE_GET_AT: i32 = 6;
-    const INTEGER: u64 = 4;
-    const SYMBOL: u64 = 7;
-    const WRONG_TYPE: i64 = -3;
+    use ragwort_wasm_layout::host_object::{KEY, NO_POSITIONS, RESULT, TABLE_GET, TABLE_GET_AT, TAG_INTEGER, TAG_SYMBOL};
+    const WRONG_TYPE: i64 = -(ragwort_wasm_layout::ERR_TYPE as i64);
     if handle != HOST_TABLE {
         return WRONG_TYPE;
     }
     let memory = caller.get_export("memory").and_then(Extern::into_memory).expect("the runtime's memory");
     let exchange = exchange as u32 as usize;
-    match op {
+    match op as u32 {
         // The table reads by key only.
-        TABLE_GET_AT => 2,
+        TABLE_GET_AT => NO_POSITIONS,
         TABLE_GET => {
             let mut key = [0; 32];
-            memory.read(&caller, exchange, &mut key).expect("the key item");
+            memory.read(&caller, exchange + 8 * KEY as usize, &mut key).expect("the key item");
             let (tag, bits) = (word_of(&key, 0), word_of(&key, 1));
             let (text, text_len) = (word_of(&key, 2), word_of(&key, 3));
             let number = match tag {
-                INTEGER if bits < 100 => bits * 10,
-                SYMBOL if text_len == 1 => {
+                TAG_INTEGER if bits < 100 => bits * 10,
+                TAG_SYMBOL if text_len == 1 => {
                     let mut name = [0];
                     memory.read(&caller, text as usize, &mut name).expect("the key's name");
                     if (b'a'..=b'e').contains(&name[0]) {
@@ -300,9 +297,9 @@ fn host_object(mut caller: Caller<'_, ()>, op: i32, handle: i64, exchange: i32) 
                 _ => return 0,
             };
             let mut result = [0; 32];
-            result[..8].copy_from_slice(&INTEGER.to_le_bytes());
+            result[..8].copy_from_slice(&TAG_INTEGER.to_le_bytes());
             result[8..16].copy_from_slice(&number.to_le_bytes());
-            memory.write(&mut caller, exchange + 64, &result).expect("the result item");
+            memory.write(&mut caller, exchange + 8 * RESULT as usize, &result).expect("the result item");
             1
         }
         _ => WRONG_TYPE,
