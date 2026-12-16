@@ -713,6 +713,11 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     if hidden {
         return Err(this.error(kinds.unknown(), name));
     }
+    if spread && let Prim::Request(found) = prim
+        && !found.spreads()
+    {
+        return Err(this.error(ExpandErrorKind::NoSpread, name));
+    }
     if spread {
         return H::exprs(args, move |this, args| Ok(Step::Done(Core::ApplyIntrinsic(prim, args, this.position(stx)))));
     }

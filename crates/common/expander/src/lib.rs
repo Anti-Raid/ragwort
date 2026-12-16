@@ -106,6 +106,8 @@ pub enum ExpandErrorKind {
     UnknownIntrinsic,
     /// An `rg/req` or `rg/req/apply` names something that is not a request.
     UnknownRequest,
+    /// An `rg/req/apply` names a request that cannot be spread (see `Request::spreads`). `apply` of its procedure spreads it instead.
+    NoSpread,
     /// An `rg/intr` has a number of arguments that the primitive does not accept.
     Arity { expected: ragwort_common_core::ExpectedArity, got: u32 },
     /// A `break` or `continue` names a loop that is not around it.
@@ -180,6 +182,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::NotAForm => "list does not start with a form name",
             ExpandErrorKind::UnknownIntrinsic => "unknown intrinsic",
             ExpandErrorKind::UnknownRequest => "unknown request",
+            ExpandErrorKind::NoSpread => "request cannot be spread: use apply",
             ExpandErrorKind::Arity { .. } => unreachable!(),
             ExpandErrorKind::Label => "break or continue outside enclosing loop",
             ExpandErrorKind::LabelInLambda => "break or continue inside a lambda within its loop",

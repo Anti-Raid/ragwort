@@ -125,6 +125,13 @@ impl Request {
         self.expected_arity().takes(args)
     }
 
+    /// Returns whether `rg/req/apply` can name the request. Only requests whose procedures take a rest list need a spread form.
+    /// The others are spread with `apply` of their procedure, so backends need no spread path for them.
+    #[inline]
+    pub fn spreads(self) -> bool {
+        matches!(self, Request::Apply | Request::KeywordApply | Request::Resume | Request::Yield | Request::DebugInfo | Request::DebugTraceback)
+    }
+
     /// Returns the number of leading operands the request reads itself. The operands after them are passed on to a procedure or returned.
     #[inline]
     pub fn fixed(self) -> usize {

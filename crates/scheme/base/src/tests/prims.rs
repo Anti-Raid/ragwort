@@ -25,3 +25,16 @@ fn each_form_names_only_its_own_kind() {
     assert_eq!(error("(rg/intr 5)"), (ExpandErrorKind::BadSyntax, "5"));
     assert!(matches!(error("(rg/intr car 1 2)").0, ExpandErrorKind::Arity { got: 2, .. }));
 }
+
+#[test]
+fn rg_req_apply_spreads_only_rest_list_requests() {
+    for name in ["raise", "call/cc", "call/ec", "call/1cc", "with-mark", "receive", "collect", "co/resume-error", "co/close", "co/reset"] {
+        let text = format!("(rg/req/apply {name} '(1))");
+        assert_eq!(error(&text), (ExpandErrorKind::NoSpread, name));
+    }
+    // Their procedures spread them with `apply` instead.
+    assert_eq!(eval("(rg/guard e (apply raise '(5)) e)"), "5");
+    assert_eq!(eval("(rg/req with-mark 'k 1 apply list '(2 3))"), "(2 3)");
+    assert_eq!(eval("(rg/req collect apply values '(1 2))"), "(1 2)");
+    assert_eq!(eval("(let ((co (make-coroutine (lambda xs (co/yield xs))))) (rg/req/apply co/resume co 1 '(2)))"), "(1 2)");
+}

@@ -935,12 +935,15 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
             | Request::Reset,
         ) => {
             if spread {
-                Err(CompileError::NotYet("a spread request"))
+                // The expander rejects these in `rg/req/apply`, and no pass makes a spread call of one.
+                Err(CompileError::InvalidIrFound("a spread request that cannot be spread"))
             } else {
                 Ok(())
             }
         }
-        Prim::Request(_) => Err(CompileError::NotYet("a request")),
+        // L5 lowers `take-values` to `Inst::Take`, so it never reaches here as a primitive.
+        Prim::Request(Request::Take) => Err(CompileError::InvalidIrFound("a take-values request primitive")),
+        Prim::Request(Request::DebugInfo | Request::DebugTraceback) => Err(CompileError::NotYet("a request")),
         Prim::Host { .. } => Ok(()),
     }
 }
