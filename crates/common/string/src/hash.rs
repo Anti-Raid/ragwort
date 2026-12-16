@@ -12,7 +12,7 @@
 //! with values that come from the seed, so no input makes a multiplication come out the same under every seed.
 
 use crate::word::{MEDIUM, SHORT, fingerprint, pack};
-use crate::{Host, Info, Packed, Units, chunks, flat, summary};
+use crate::{Host, Packed, Units, units};
 
 const K0: u64 = 0x243f_6a88_85a3_08d3;
 const K1: u64 = 0x1319_8a2e_0370_7344;
@@ -173,30 +173,18 @@ impl State {
 /// Hashes the bytes of `string` with `seed`.
 #[inline]
 pub fn hash<H: Host>(h: &H, string: H::Str, seed: u64) -> Result<u64, H::Error> {
-    if let Some(units) = flat(h, string) {
-        h.charge(units.len() as u64)?;
-        return Ok(hash_flat(units, seed));
-    }
-    rope_hash(h, string, seed)
+    let units = units(h, string);
+    h.charge(units.len() as u64)?;
+    Ok(hash_flat(units, seed))
 }
 
-#[inline(never)]
-fn rope_hash<H: Host>(h: &H, string: H::Str, seed: u64) -> Result<u64, H::Error> {
-    let (info, flat) = summary(h, string);
-    h.charge(info.bytes as u64)?;
-    Ok(match flat {
-        Some(units) => hash_flat(units, seed),
-        None => hash_chunks(h, string, info, seed),
-    })
-}
-
-/// Returns the hash that [`hash`] gives a flat string with the bytes `units`. A host uses it to hash bytes that are not in a string yet.
+/// Returns the hash that [`hash`] gives a string with the bytes `units`. A host uses it to hash bytes that are not in a string yet.
 #[inline]
 pub fn hash_units(units: Units<'_>, seed: u64) -> u64 {
     hash_flat(units, seed)
 }
 
-/// Returns the hash of a flat string's bytes.
+/// Returns the hash of a string's bytes.
 #[inline]
 fn hash_flat(units: Units<'_>, seed: u64) -> u64 {
     let n = units.len();
@@ -216,22 +204,6 @@ fn hash_flat(units: Units<'_>, seed: u64) -> u64 {
             compact(&buf[..n], seed)
         }
     }
-}
-
-#[inline(never)]
-fn hash_chunks<H: Host>(h: &H, string: H::Str, info: Info, seed: u64) -> u64 {
-    if info.bytes <= MEDIUM {
-        let mut buf = [0; MEDIUM];
-        let mut at = 0;
-        for units in chunks(h, string) {
-            units.copy_to(&mut buf[at..]);
-            at += units.len();
-        }
-        return compact(&buf[..at], seed);
-    }
-    let mut state = State::new(seed);
-    chunks(h, string).for_each(|units| state.units(units));
-    state.finish(info.bytes)
 }
 
 /// Returns the hash that [`hash`] gives a string with the characters of `string`.

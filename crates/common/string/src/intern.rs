@@ -1,13 +1,13 @@
 //! String interning over a table that the host owns. Hashing, name comparison and symbol creation
 //! are implemented here. The table supplies storage, probing and growth.
 
-use crate::{Host, equal, equal_str, flatten, from_str, hash, hash_str};
+use crate::{Host, equal, equal_str, from_str, hash, hash_str};
 
 #[cfg(test)]
 #[path = "tests/intern.rs"]
 mod tests;
 
-/// A table of symbols, each named by a flat string.
+/// A table of symbols, each named by a string.
 pub trait Table<H: Host> {
     type Entry: Copy;
 
@@ -31,7 +31,7 @@ pub trait Table<H: Host> {
 #[inline]
 pub fn intern<H: Host, T: Table<H>>(h: &H, table: &T, name: H::Str) -> Result<T::Entry, H::Error> {
     let hash = hash(h, name, table.seed())?;
-    table.find_or_insert(h, probe_hash(hash), |entry| equal(h, table.name(h, entry), name), || table.make(h, flatten(h, name)?, hash))
+    table.find_or_insert(h, probe_hash(hash), |entry| equal(h, table.name(h, entry), name), || table.make(h, h.known(name).unwrap_or(name), hash))
 }
 
 /// Returns the symbol named `name`, creating it if it does not exist. A string is allocated only when the symbol is new.

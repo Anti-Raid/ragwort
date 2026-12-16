@@ -85,13 +85,7 @@ fn strings_match_a_model() {
                     let strs: Vec<_> = parts.iter().map(|&(s, _)| s).collect();
                     (concat_all(&h, &strs).unwrap(), want)
                 }
-                _ => {
-                    let (a, x) = pick(&mut rng, &pool);
-                    let flat = flatten(&h, a).unwrap();
-                    assert!(is_flat(&h, flat));
-                    agrees(&h, &mut rng, a, &x);
-                    (flat, x)
-                }
+                _ => pick(&mut rng, &pool),
             };
             agrees(&h, &mut rng, s, &want);
             let (b, y) = pick(&mut rng, &pool.iter().chain([&(s, want.clone())]).cloned().collect::<Vec<_>>());
@@ -108,12 +102,12 @@ fn strings_match_a_model() {
 }
 
 #[test]
-fn shape_doesnt_change_what_a_string_is() {
+fn joined_pieces_are_the_string_that_they_spell() {
     let h = TestHost::new();
     let mut rng = Rng(7);
     let text: Vec<char> = (0..5000).map(|_| rng.char(Width::Two)).collect();
     let flat = make(&h, &text);
-    let mut ropes = Vec::new();
+    let mut joined = Vec::new();
     for _ in 0..10 {
         let cuts: Vec<usize> = {
             let mut cuts: Vec<usize> = (0..rng.below(20)).map(|_| rng.below(text.len())).collect();
@@ -122,17 +116,17 @@ fn shape_doesnt_change_what_a_string_is() {
             cuts
         };
         let parts: Vec<_> = cuts.windows(2).map(|w| make(&h, &text[w[0]..w[1]])).collect();
-        let joined = parts.iter().fold(empty(&h).unwrap(), |acc, &p| concat(&h, acc, p).unwrap());
-        h.check(joined);
-        ropes.push(joined);
+        let whole = parts.iter().fold(empty(&h).unwrap(), |acc, &p| concat(&h, acc, p).unwrap());
+        h.check(whole);
+        joined.push(whole);
     }
-    for &s in &ropes {
+    for &s in &joined {
         assert_eq!(equal(&h, s, flat), Ok(true));
         assert_eq!(compare(&h, s, flat), Ok(Ordering::Equal));
         assert_eq!(hash_of(&h, s), hash_of(&h, flat));
     }
     let other = make(&h, &[&text[..4999], &['\u{100}']].concat());
-    assert_eq!(equal(&h, ropes[0], other), Ok(text[4999] == '\u{100}'));
+    assert_eq!(equal(&h, joined[0], other), Ok(text[4999] == '\u{100}'));
 }
 
 /// A string takes the bytes of its UTF-8 encoding, and a substring takes the bytes of its own characters.
@@ -158,64 +152,11 @@ fn a_string_takes_its_utf8_bytes() {
     assert_eq!(rfind(&h, mixed, from_str(&h, "é").unwrap(), 5), Ok(Some(1)));
 }
 
-/// Building a string a piece at a time, at either end, gives nearly full flat strings in a
-/// balanced rope.
-#[test]
-fn piece_at_a_time_stays_shallow() {
-    for piece in [1, 7, 100] {
-        for prepend in [false, true] {
-            let h = TestHost::with_capacity(1 << 20);
-            let mut rng = Rng(piece as u64);
-            let mut s = empty(&h).unwrap();
-            let mut pieces = Vec::new();
-            for _ in 0..20_000 {
-                let text: Vec<char> = (0..piece).map(|_| rng.char(Width::One)).collect();
-                let p = make(&h, &text);
-                s = if prepend {
-                    concat(&h, p, s)
-                } else {
-                    concat(&h, s, p)
-                }.unwrap();
-                pieces.push(text);
-            }
-            if prepend {
-                pieces.reverse();
-            }
-            let want = pieces.concat();
-            h.check(s);
-            assert!(chars(&h, s).eq(want.iter().copied()));
-            let leaves = h.leaves(s);
-            let depth = crate::info(&h, s).depth as f64;
-            assert!(depth <= 1.45 * (leaves as f64 + 2.0).log2(), "depth {depth} for {leaves} leaves");
-            // Flat strings fill to about 512 bytes. Without merging at the edges, they would fill to about half of that.
-            let bytes = byte_len(&h, s);
-            assert!(bytes / leaves >= 384, "{leaves} leaves for {bytes} bytes");
-        }
-    }
-}
-
 #[test]
 fn length_is_capped() {
     let h = TestHost::new();
-    let mut s = from_str(&h, "ab").unwrap();
-    let mut n = 2usize;
-    loop {
-        match concat(&h, s, s) {
-            Ok(t) => (s, n) = (t, n * 2),
-            Err(e) => {
-                assert_eq!(e, TestError::Str(StrError::TooLong));
-                break;
-            }
-        }
-    }
-    assert_eq!(n, 1 << 47);
-    assert_eq!(len(&h, s), n);
-    h.check(s);
-    assert_eq!(char_at(&h, s, n - 1), Ok('b'));
-    assert_eq!(char_at(&h, s, n - 2), Ok('a'));
-    let tail = substring(&h, s, n - 5, n).unwrap();
-    assert_eq!(display(&h, tail).to_string(), "babab");
     assert_eq!(repeat(&h, 'x', MAX_LEN + 1), Err(TestError::Str(StrError::TooLong)));
+    assert_eq!(repeat(&h, 'é', MAX_LEN / 2 + 1), Err(TestError::Str(StrError::TooLong)));
 }
 
 #[test]
@@ -244,68 +185,10 @@ fn external_text_is_read_as_it_is() {
     }
 }
 
-/// Reading an ASCII rope by index often enough flattens it once, and later reads use the flat copy. A rope with other characters is never flattened by reads:
-/// its nodes count the characters of each piece, which a flat copy cannot do.
-#[test]
-fn reads_by_position_flatten_a_rope() {
-    let h = TestHost::with_capacity(1 << 20);
-    let mut rng = Rng(3);
-    let (mut s, mut mixed) = (empty(&h).unwrap(), empty(&h).unwrap());
-    let (mut want, mut mixed_want) = (Vec::new(), Vec::new());
-    for _ in 0..400 {
-        let text: Vec<char> = (0..50).map(|_| char::from(b' ' + rng.below(95) as u8)).collect();
-        s = concat(&h, s, make(&h, &text)).unwrap();
-        want.extend(text);
-        let text: Vec<char> = (0..50).map(|_| rng.char(Width::Two)).collect();
-        mixed = concat(&h, mixed, make(&h, &text)).unwrap();
-        mixed_want.extend(text);
-    }
-    let shared = concat(&h, s, from_str(&h, &"z".repeat(600)).unwrap()).unwrap();
-    assert!(!h.is_flattened(s));
-    let reads = want.len().div_ceil(crate::rope::CHARS_PER_READ as usize);
-    for n in 0..reads + 10 {
-        let i = rng.below(want.len());
-        assert_eq!(char_at(&h, s, i), Ok(want[i]));
-        assert_eq!(h.is_flattened(s), n + 1 >= reads, "after {} reads", n + 1);
-        assert_eq!(char_at(&h, mixed, i), Ok(mixed_want[i]));
-        assert!(!h.is_flattened(mixed), "after {} reads", n + 1);
-    }
-    h.check(s);
-    h.check(shared);
-    h.check(mixed);
-    let flat = flatten(&h, s).unwrap();
-    assert_eq!(flatten(&h, s), Ok(flat), "the copy is kept");
-    assert!(chars(&h, s).eq(want.iter().copied()));
-    assert_eq!(chunks(&h, s).count(), 1, "iterating reads the copy");
-    assert_eq!(char_at(&h, shared, want.len()), Ok('z'));
-}
-
-/// Appending between reads makes a new rope each time, so nothing is flattened and each step
-/// stays logarithmic.
-#[test]
-fn appends_between_reads_dont_flatten() {
-    let h = TestHost::with_capacity(1 << 20);
-    let piece = from_str(&h, &"ab".repeat(100)).unwrap();
-    let mut s = empty(&h).unwrap();
-    for i in 0..2000 {
-        s = concat(&h, s, piece).unwrap();
-        assert_eq!(char_at(&h, s, i * 200 + 1), Ok('b'));
-        assert!(is_flat(&h, s) || !h.is_flattened(s));
-    }
-}
-
 /// Strings that differ in one character, at each width and in each shape, compare as their
 /// characters do.
 #[test]
 fn near_misses_compare_by_their_characters() {
-    fn shapes(h: &TestHost, text: &[char]) -> [TestStr; 3] {
-        let flat = make(h, text);
-        let half = text.len() / 2;
-        let rope = concat(h, make(h, &text[..half]), make(h, &text[half..])).unwrap();
-        let flattened = concat(h, make(h, &text[..half]), make(h, &text[half..])).unwrap();
-        flatten(h, flattened).unwrap();
-        [flat, rope, flattened]
-    }
     let h = TestHost::with_capacity(1 << 20);
     let mut rng = Rng(11);
     for widest in [Width::One, Width::Two, Width::Four] {
@@ -330,7 +213,8 @@ fn near_misses_compare_by_their_characters() {
     }
 }
 
-/// A string short enough to hash from at most 32 bytes has the same hash as a flat string, as a rope cut at any index and as a `&str`.
+/// A string short enough to hash from at most 32 bytes has the same hash however it was made: whole, joined from two pieces cut at
+/// any index, and as a `&str`.
 /// This holds at every width and on both sides of each length cutoff. Each string also compares equal to its text.
 #[test]
 fn short_strings_hash_alike_in_every_shape() {
@@ -349,9 +233,9 @@ fn short_strings_hash_alike_in_every_shape() {
             assert_eq!(hash_str(&string, SEED), want, "{n} long at {widest:?}");
             assert_eq!(equal_str(&h, flat, &string), Ok(true));
             for cut in 1..n {
-                let rope = concat(&h, make(&h, &text[..cut]), make(&h, &text[cut..])).unwrap();
-                assert_eq!(hash_of(&h, rope), want, "{n} long at {widest:?}, cut at {cut}");
-                assert_eq!(equal(&h, rope, flat), Ok(true));
+                let joined = concat(&h, make(&h, &text[..cut]), make(&h, &text[cut..])).unwrap();
+                assert_eq!(hash_of(&h, joined), want, "{n} long at {widest:?}, cut at {cut}");
+                assert_eq!(equal(&h, joined, flat), Ok(true));
             }
         }
     }
@@ -371,8 +255,8 @@ fn short_strings_hash_alike_in_every_shape() {
     }
 }
 
-/// A rope with pieces narrower than the whole string, cut at each offset within a word, has the same hash as the flat
-/// string. Changing any character or the seed changes the hash.
+/// A string joined from pieces narrower than the whole string, cut at each offset within a word, has the same hash as the
+/// string made whole. Changing any character or the seed changes the hash.
 #[test]
 fn hashes_follow_the_characters() {
     let h = TestHost::with_capacity(1 << 20);
@@ -384,9 +268,8 @@ fn hashes_follow_the_characters() {
         let want = hash_of(&h, flat);
         for cut in 1..20 {
             let cuts = [0, cut, 700 + cut, 1500 + cut, 2200 + cut, text.len()];
-            let rope = cuts.windows(2).fold(empty(&h).unwrap(), |acc, w| concat(&h, acc, make(&h, &text[w[0]..w[1]])).unwrap());
-            assert!(!is_flat(&h, rope));
-            assert_eq!(hash_of(&h, rope), want);
+            let joined = cuts.windows(2).fold(empty(&h).unwrap(), |acc, w| concat(&h, acc, make(&h, &text[w[0]..w[1]])).unwrap());
+            assert_eq!(hash_of(&h, joined), want);
         }
         let mut seen = std::collections::HashSet::from([want]);
         for i in [0, 1, 7, 8, 9, 15, 16, 1499, 1500, 2999] {
@@ -473,7 +356,7 @@ fn byte_offsets_agree_with_character_indices() {
         let text = rng.text();
         let string: String = text.iter().collect();
         let starts: Vec<usize> = string.char_indices().map(|(offset, _)| offset).chain([string.len()]).collect();
-        for s in shapes(&h, &text, rng.below(text.len().max(1))) {
+        for s in shapes(&h, &text) {
             assert_eq!(byte_len(&h, s), string.len());
             for _ in 0..8 {
                 let index = rng.below(text.len() + 1);
@@ -519,7 +402,7 @@ fn text_crosses_to_the_host_as_bytes() {
         let text = rng.text();
         let string: String = text.iter().collect();
         let starts: Vec<usize> = string.char_indices().map(|(offset, _)| offset).chain([string.len()]).collect();
-        for s in shapes(&h, &text, rng.below(text.len().max(1))) {
+        for s in shapes(&h, &text) {
             assert_eq!(to_string(&h, s), string);
             let mut buffer = b"before ".to_vec();
             append_utf8(&h, s, &mut buffer);

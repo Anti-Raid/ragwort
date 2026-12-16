@@ -23,7 +23,7 @@ fn arena(limit: usize) -> Arena {
     arena
 }
 
-/// Flat strings with characters of each size and ropes over them survive collections that move them.
+/// Strings with characters of each size, and strings joined from them, survive collections that move them.
 #[test]
 fn strings_live_in_the_arena() {
     let mut arena = arena(8 << 20);
@@ -35,19 +35,16 @@ fn strings_live_in_the_arena() {
         let sizes: Vec<_> = flats.iter().map(|&s| (byte_len(&h, s), len(&h, s))).collect();
         assert_eq!(sizes, [(0, 0), (11, 11), (5, 4), (18, 10), (15, 12)]);
         let long = repeat(&h, 'x', 2000).unwrap();
-        let mut rope = long;
+        let mut joined = long;
         for &s in flats.iter().cycle().take(40) {
-            rope = concat(&h, rope, s).unwrap();
+            joined = concat(&h, joined, s).unwrap();
         }
-        assert!(!is_flat(&h, rope));
-        let middle = substring(&h, rope, 1990, 2030).unwrap();
-        let flattened = concat(&h, rope, flats[2]).unwrap();
-        flatten(&h, flattened).unwrap();
-        let kept = [flats[3], flats[4], rope, middle, flattened];
+        let middle = substring(&h, joined, 1990, 2030).unwrap();
+        let kept = [flats[3], flats[4], joined, middle];
         for s in kept {
             root(mc).push(mc, s.value()).unwrap();
         }
-        assert_eq!(h.string(rope.value()), Some(rope));
+        assert_eq!(h.string(joined.value()), Some(joined));
         assert_eq!(h.string(Value::TRUE), None);
         kept.map(|s| display(&h, s).to_string())
     });
@@ -58,18 +55,12 @@ fn strings_live_in_the_arena() {
         for (i, want) in expected.iter().enumerate() {
             let s = h.string(root(mc).get(mc, i).unwrap()).unwrap();
             assert_eq!(&display(&h, s).to_string(), want);
-            if i == 4 {
-                assert_eq!(chunks(&h, s).count(), 1, "reads use the kept flat copy");
-            }
-            let flat = flatten(&h, s).unwrap();
-            assert_eq!(equal(&h, s, flat), Ok(true));
-            let again = flatten(&h, s).unwrap();
-            assert_eq!((is_flat(&h, again), equal(&h, again, flat)), (true, Ok(true)));
+            assert_eq!(equal(&h, s, string(&h, want)), Ok(true));
         }
     });
 }
 
-/// Runs the operations that a bot performs on a message, on an external string and on a rope over
+/// Runs the operations that a bot performs on a message, on an external string and on a string joined from
 /// it. The results survive collections that move them.
 #[test]
 fn text_operations_work_on_every_kind_of_string() {
@@ -80,19 +71,19 @@ fn text_operations_work_on_every_kind_of_string() {
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         let external = h.external(ExternalText::new(message.clone())).unwrap();
-        let rope = concat(&h, string(&h, &"x".repeat(600)), external).unwrap();
-        assert!(h.is_external(external) && !is_flat(&h, rope));
+        let joined = concat(&h, string(&h, &"x".repeat(600)), external).unwrap();
+        assert!(h.is_external(external));
         let trimmed = trim(&h, external).unwrap();
         assert_eq!(display(&h, trimmed).to_string(), command);
         let words: Vec<_> = split_whitespace(&h, external).map(Result::unwrap).collect();
         assert_eq!(words.len(), command.split_whitespace().count());
         assert_eq!(compare_ci(&h, words[0], string(&h, "!BAN")), Ok(Ordering::Equal));
         assert_eq!(starts_with(&h, words[1], string(&h, "@")), Ok(true));
-        assert_eq!(find(&h, rope, string(&h, "rude"), 0), Ok(command.find("rude").map(|i| i + 600 + 2)));
-        assert_eq!(split(&h, rope, string(&h, "rude")).count(), 11);
-        let loud = upcase(&h, rope).unwrap();
+        assert_eq!(find(&h, joined, string(&h, "rude"), 0), Ok(command.find("rude").map(|i| i + 600 + 2)));
+        assert_eq!(split(&h, joined, string(&h, "rude")).count(), 11);
+        let loud = upcase(&h, joined).unwrap();
         assert_eq!(ends_with(&h, loud, string(&h, "RUDE ")), Ok(true));
-        assert_eq!(equal(&h, foldcase(&h, loud).unwrap(), downcase(&h, rope).unwrap()), Ok(true));
+        assert_eq!(equal(&h, foldcase(&h, loud).unwrap(), downcase(&h, joined).unwrap()), Ok(true));
         for kept in [trimmed, words[1], loud] {
             root(mc).push(mc, kept.value()).unwrap();
         }
@@ -151,14 +142,12 @@ fn short_strings_live_in_the_word() {
         assert_eq!(compare(&h, string(&h, "abc"), substring(&h, long, 5, 9).unwrap()), Ok(Ordering::Less));
         assert_eq!(equal_str(&h, string(&h, "café"), "café"), Ok(true));
         assert_eq!(char_at(&h, string(&h, "café"), 3), Ok('é'));
-        let rope = concat(&h, long, string(&h, "!")).unwrap();
+        let joined = concat(&h, long, string(&h, "!")).unwrap();
         let text = format!("{}!", display(&h, long));
-        assert!(!is_flat(&h, rope));
-        assert_eq!(display(&h, rope).to_string(), text);
-        assert_eq!(hash(&h, rope, 3), Ok(hash_str(&text, 3)));
-        assert_eq!(equal(&h, rope, flatten(&h, rope).unwrap()), Ok(true));
-        assert_eq!(ends_with(&h, rope, string(&h, "links !")), Ok(true));
-        root(mc).push(mc, rope.value()).unwrap();
+        assert_eq!(display(&h, joined).to_string(), text);
+        assert_eq!(hash(&h, joined, 3), Ok(hash_str(&text, 3)));
+        assert_eq!(ends_with(&h, joined, string(&h, "links !")), Ok(true));
+        root(mc).push(mc, joined.value()).unwrap();
     });
     arena.collect();
     arena.collect();
@@ -167,8 +156,8 @@ fn short_strings_live_in_the_word() {
         for (i, t) in texts.iter().enumerate() {
             assert_eq!(h.string(root(mc).get(mc, i).unwrap()), Some(from_str(&h, t).unwrap()));
         }
-        let rope = h.string(root(mc).get(mc, texts.len()).unwrap()).unwrap();
-        assert_eq!(ends_with(&h, rope, from_str(&h, "links !").unwrap()), Ok(true));
+        let joined = h.string(root(mc).get(mc, texts.len()).unwrap()).unwrap();
+        assert_eq!(ends_with(&h, joined, from_str(&h, "links !").unwrap()), Ok(true));
     });
 }
 
@@ -230,16 +219,16 @@ fn errors_come_back_as_the_crate_error() {
         let s = from_str(&h, "abc").unwrap();
         assert_eq!(char_at(&h, s, 3), Err(Error::Str(StrError::OutOfRange)));
         assert_eq!(repeat(&h, 'x', 4 << 20), Err(Error::OutOfMemory));
-        // Build a rope that shares one string many times and is too long to flatten in this arena.
-        // Searching it and splitting it both need a flat copy.
+        // Doubling a string copies it each time, until the arena has no room for the copy.
         let mut big = from_str(&h, "word word ").unwrap();
-        for _ in 0..17 {
-            big = concat(&h, big, big).unwrap();
-        }
-        assert_eq!(find(&h, big, s, 0), Err(Error::OutOfMemory));
-        let mut words = split_whitespace(&h, big);
-        assert_eq!(words.next(), Some(Err(Error::OutOfMemory)));
-        assert_eq!(words.next(), None, "an error ends the split");
+        let failed = loop {
+            match concat(&h, big, big) {
+                Ok(doubled) => big = doubled,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(failed, Error::OutOfMemory);
+        assert!(byte_len(&h, big) >= 1 << 18);
     });
 }
 
@@ -270,7 +259,7 @@ fn external_strings_keep_their_owner_while_reachable() {
         let h = Strings::new(mc);
         for (text, dropped) in texts.iter().zip(&dropped) {
             let s = h.external(Watched(ExternalText::new(text.clone()), dropped.clone())).unwrap();
-            assert!(h.is_external(s) && is_flat(&h, s));
+            assert!(h.is_external(s));
             let with = concat(&h, from_str(&h, "> ").unwrap(), s).unwrap();
             root(mc).push(mc, s.value()).unwrap();
             root(mc).push(mc, with.value()).unwrap();
@@ -323,20 +312,20 @@ fn a_string_keeps_its_hash() {
     let mut arena = arena(1 << 22);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
-        // The same characters stored five ways: in the word, as an object, as a rope, outside the arena, and wide.
+        // The same characters stored five ways: in the word, as an object, joined from two parts, outside the arena, and wide.
         let object = string(&h, LONG);
         let again = string(&h, LONG);
-        let rope = concat(&h, repeat(&h, 'x', 600).unwrap(), object).unwrap();
-        let same_rope = concat(&h, string(&h, &"x".repeat(300)), concat(&h, string(&h, &"x".repeat(300)), again).unwrap()).unwrap();
+        let joined = concat(&h, repeat(&h, 'x', 600).unwrap(), object).unwrap();
+        let same_joined = concat(&h, string(&h, &"x".repeat(300)), concat(&h, string(&h, &"x".repeat(300)), again).unwrap()).unwrap();
         let padded: Arc<str> = Arc::from(format!("{LONG}{}", " ".repeat(40)));
         let outside = h.external(ExternalText::new(padded.clone())).unwrap();
         let inside = string(&h, &padded);
         // A flat string is interned when it is made, so making the same text again gives the same string.
         assert!(h.is_external(outside) && !h.is_external(inside) && object == again);
-        assert_eq!((h.hash(object), h.hash(outside), h.hash(rope)), (h.hash(again), h.hash(inside), h.hash(same_rope)));
+        assert_eq!((h.hash(object), h.hash(outside), h.hash(joined)), (h.hash(again), h.hash(inside), h.hash(same_joined)));
         assert_eq!((h.hash(string(&h, "id")), h.hash(string(&h, "wide ← text"))), (h.hash(string(&h, "id")), h.hash(string(&h, "wide ← text"))));
         // Strings with other characters have other hashes, and no hash is 0.
-        let hashes = [h.hash(object), h.hash(outside), h.hash(rope), h.hash(string(&h, "id")), h.hash(string(&h, "")), h.hash(string(&h, &LONG[1..]))].map(Result::unwrap);
+        let hashes = [h.hash(object), h.hash(outside), h.hash(joined), h.hash(string(&h, "id")), h.hash(string(&h, "")), h.hash(string(&h, &LONG[1..]))].map(Result::unwrap);
         for (index, hash) in hashes.iter().enumerate() {
             assert!(*hash != 0 && !hashes[..index].contains(hash), "{hashes:?}");
         }
@@ -401,41 +390,26 @@ fn a_text_has_one_flat_string() {
     });
 }
 
-/// A rope is interned as it is when it is first compared with a string of its length, or interned by name. It keeps its halves. A flat string that is made with its characters afterwards becomes its flat copy. An external string is not interned yet.
+/// A long string that concatenation makes is kept outside the arena, as an external string is, and is interned only when it is
+/// compared or used as a key.
 #[test]
-fn ropes_and_external_strings_meet_the_interned_strings() {
+fn long_and_external_strings_meet_the_interned_strings() {
     let arena = arena(1 << 22);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         let (head, tail) = ("x".repeat(600), "y".repeat(40));
-        let rope = concat(&h, string(&h, &head), string(&h, &tail)).unwrap();
-        assert!(!is_flat(&h, rope) && !h.is_interned(rope));
-        // A lookup finds nothing, and leaves the rope as it is. So does a comparison with a string of another length.
-        assert_eq!((h.interned(rope), equal(&h, rope, string(&h, &head)), h.is_interned(rope)), (Ok(None), Ok(false), false));
+        let joined = concat(&h, string(&h, &head), string(&h, &tail)).unwrap();
+        assert!(h.is_external(joined) && !h.is_interned(joined));
+        // A lookup finds nothing, and leaves the string as it is. So does a comparison with a string of another length.
+        assert_eq!((h.interned(joined), equal(&h, joined, string(&h, &head)), h.is_interned(joined)), (Ok(None), Ok(false), false));
         let before = h.interned_count();
-        let interned = h.intern(rope).unwrap();
-        // The rope itself is the interned string. Nothing was copied: it still has its two halves.
-        assert!(interned == rope && h.is_interned(rope) && !is_flat(&h, rope));
-        assert_eq!((chunks(&h, rope).count(), h.interned_count(), h.intern(rope), h.interned(rope), h.hash(rope)), (2, before + 1, Ok(rope), Ok(Some(rope)), h.hash(rope)));
-        // Another rope with the same characters is found by a lookup, which leaves it as it is. A comparison makes it read as the interned rope.
+        assert_eq!((h.intern(joined), h.is_interned(joined), h.interned_count()), (Ok(joined), true, before + 1));
+        // Another string with the same characters is found by a lookup, which leaves it as it is. A comparison makes it lead to the interned one.
         let other = concat(&h, string(&h, &head), string(&h, &tail)).unwrap();
-        assert_eq!((h.interned(other), h.is_interned(other), other == rope), (Ok(Some(rope)), false, false));
-        assert_eq!((equal(&h, other, rope), h.intern(other), h.interned(other), chunks(&h, other).count(), h.interned_count()), (Ok(true), Ok(rope), Ok(Some(rope)), 2, before + 1));
-        assert_eq!((display(&h, other).to_string(), h.hash(other)), (format!("{head}{tail}"), h.hash(rope)));
-        // A long flat string that is made with these characters is a string of its own, outside the arena. It is not interned until it is compared, and then it leads to the rope.
-        let made = string(&h, &format!("{head}{tail}"));
-        assert!(made != rope && is_flat(&h, made) && h.is_external(made) && !h.is_interned(made));
-        assert_eq!((h.interned(made), equal(&h, made, rope), h.intern(made), h.is_interned(made), h.interned_count()), (Ok(Some(rope)), Ok(true), Ok(rope), false, before + 1));
-        // The rope stays the interned string when it is flattened, and reads as a flat string from then on.
-        assert_eq!((flatten(&h, rope).map(|flat| is_flat(&h, flat)), is_flat(&h, rope), is_flat(&h, other), h.is_interned(rope), h.intern(rope)), (Ok(true), true, true, true, Ok(rope)));
-        assert_eq!((h.interned_count(), equal(&h, other, made), display(&h, rope).to_string()), (before + 1, Ok(true), format!("{head}{tail}")));
-        // A rope that is deeper than the interned string reads as it too. A rope with other characters of the same length does not.
-        let deeper = concat(&h, string(&h, &head[..300]), concat(&h, string(&h, &head[300..]), string(&h, &tail)).unwrap()).unwrap();
-        let unlike = concat(&h, string(&h, &head), string(&h, &"z".repeat(40))).unwrap();
-        let count = h.interned_count();
-        assert_eq!((equal(&h, deeper, rope), h.intern(deeper), is_flat(&h, deeper), h.interned_count()), (Ok(true), Ok(rope), true, count));
-        assert_eq!((equal(&h, unlike, rope), h.intern(unlike), is_flat(&h, unlike), h.interned_count()), (Ok(false), Ok(unlike), false, count + 1));
-        let interned = rope;
+        assert_eq!((h.interned(other), h.is_interned(other), other == joined), (Ok(Some(joined)), false, false));
+        assert_eq!((equal(&h, other, joined), h.intern(other), h.interned(other), h.interned_count()), (Ok(true), Ok(joined), Ok(Some(joined)), before + 1));
+        assert_eq!((display(&h, other).to_string(), h.hash(other)), (format!("{head}{tail}"), h.hash(joined)));
+        let interned = joined;
         // An external string is not interned when it is made. A lookup finds nothing and leaves it as it is.
         let text: Arc<str> = Arc::from("external text of a length that is kept outside the arena, well past the limit");
         let outside = h.external(ExternalText::new(text.clone())).unwrap();
@@ -453,61 +427,12 @@ fn ropes_and_external_strings_meet_the_interned_strings() {
         let inside = string(&h, &other);
         let late = h.external(ExternalText::new(other.clone())).unwrap();
         assert_eq!((equal(&h, late, inside), h.intern(late), h.is_interned(late), equal(&h, late, outside), h.interned_count()), (Ok(true), Ok(inside), false, Ok(false), count + 2));
-        // A comparison of an external string with a string of its length interns it. A rope with its characters then reads as it.
+        // A comparison of an external string with a string of its length interns it. A string made with its characters then leads to it.
         let long: Arc<str> = Arc::from(format!("{head}{}", "w".repeat(40)));
         let wide = h.external(ExternalText::new(long.clone())).unwrap();
-        assert_eq!((equal(&h, wide, rope), h.is_interned(wide)), (Ok(false), true));
-        let joined = concat(&h, string(&h, &head), string(&h, &"w".repeat(40))).unwrap();
-        assert_eq!((equal(&h, joined, wide), h.intern(joined), is_flat(&h, joined), display(&h, joined).to_string()), (Ok(true), Ok(wide), true, long.to_string()));
-    });
-}
-
-/// An interned rope keeps its halves until it is flattened. Once it is flattened, the halves are collected if nothing else holds them, and the rope is still the interned string.
-/// The halves and the flat copy are long strings, so each has a store outside the arena. The number of stores shows which of them are alive.
-#[test]
-fn a_flattened_rope_keeps_its_characters_once() {
-    let mut arena = arena(1 << 22);
-    arena.mutate(|mc| {
-        let h = Strings::new(mc);
-        let rope = concat(&h, string(&h, &"left ".repeat(200)), string(&h, &"right ".repeat(200))).unwrap();
-        assert!(!is_flat(&h, rope));
-        root(mc).push(mc, rope.value()).unwrap();
-        // Long strings are not interned when they are made.
-        assert_eq!(h.interned_count(), 0);
-    });
-    arena.collect();
-    arena.collect();
-    arena.mutate(|_| {});
-    // The two halves are alive.
-    assert_eq!(arena.frozen_values(), 2);
-    arena.mutate(|mc| {
-        let h = Strings::new(mc);
-        let rope = h.string(root(mc).get(mc, 0).unwrap()).unwrap();
-        assert_eq!((h.intern(rope), len(&h, rope), h.interned_count(), is_flat(&h, rope)), (Ok(rope), 2200, 1, false));
-    });
-    arena.collect();
-    arena.collect();
-    arena.mutate(|mc| {
-        let h = Strings::new(mc);
-        let rope = h.string(root(mc).get(mc, 0).unwrap()).unwrap();
-        // The interned rope has kept its halves.
-        assert_eq!((h.interned_count(), is_flat(&h, rope), h.is_interned(rope)), (1, false, true));
-        // The flat copy belongs to the rope. It is not one more interned string.
-        assert_eq!((flatten(&h, rope).map(|flat| is_flat(&h, flat)), is_flat(&h, rope), h.interned_count()), (Ok(true), true, 1));
-    });
-    arena.set_evacuate_all(true);
-    arena.collect();
-    arena.collect();
-    arena.mutate(|_| {});
-    // Only the store of the flat copy is left.
-    assert_eq!(arena.frozen_values(), 1);
-    arena.mutate(|mc| {
-        let h = Strings::new(mc);
-        let rope = h.string(root(mc).get(mc, 0).unwrap()).unwrap();
-        let text = format!("{}{}", "left ".repeat(200), "right ".repeat(200));
-        // The rope is still the interned string, and it reads as before. A string that is made with its characters leads to it.
-        assert_eq!((h.interned_count(), len(&h, rope), display(&h, rope).to_string(), h.is_interned(rope)), (1, 2200, text.clone(), true));
-        assert_eq!((h.intern(string(&h, &text)), h.interned(rope), h.interned_count()), (Ok(rope), Ok(Some(rope)), 1));
+        assert_eq!((equal(&h, wide, joined), h.is_interned(wide)), (Ok(false), true));
+        let made = concat(&h, string(&h, &head), string(&h, &"w".repeat(40))).unwrap();
+        assert_eq!((equal(&h, made, wide), h.intern(made), display(&h, made).to_string()), (Ok(true), Ok(wide), long.to_string()));
     });
 }
 
@@ -633,7 +558,7 @@ fn long_strings_are_views_of_a_store() {
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         let whole = string(&h, &text);
-        assert!(h.is_external(whole) && is_flat(&h, whole) && !h.is_interned(whole));
+        assert!(h.is_external(whole) && !h.is_interned(whole));
         assert_eq!((h.as_str(whole), len(&h, whole), byte_len(&h, whole)), (Some(&*text), text.chars().count(), text.len()));
         root(mc).push(mc, whole.value()).unwrap();
         // More than half of the string: a view of the same store. Its characters are found from character positions.
@@ -759,9 +684,9 @@ fn the_bytes_of_a_long_string_are_shared() {
         let short = h.utf8_of(string(&h, "a string in the arena, é"), 2, 25).unwrap();
         assert!(matches!(short, AnyBytevector::Immutable(_)));
         assert_eq!(short.to_vec(mc), "string in the arena, é".as_bytes());
-        // The bytes of a rope are copied, because no one store holds them.
-        let rope = concat(&h, long, string(&h, &"z".repeat(600))).unwrap();
-        assert!(matches!(h.utf8_of(rope, 0, byte_len(&h, rope)).unwrap(), AnyBytevector::Immutable(_)));
+        // A long string that concatenation makes has a store of its own, which its bytes share too.
+        let joined = concat(&h, long, string(&h, &"z".repeat(600))).unwrap();
+        assert!(matches!(h.utf8_of(joined, 0, byte_len(&h, joined)).unwrap(), AnyBytevector::External(_)));
         for kept in [whole, most] {
             root(mc).push(mc, kept.value(mc)).unwrap();
         }

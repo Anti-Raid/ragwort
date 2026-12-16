@@ -173,8 +173,6 @@ const _: () = {
     assert!(EXTERN_STRING_HASH < EXTERN_STRING.fields as usize && EXTERN_COUNTED_BITS < 32);
     assert!(EXTERN_STRING_RANGE < EXTERN_STRING.fields as usize);
     assert!(EXTERN_STRING_HOST < EXTERN_STRING.fields as usize);
-    assert!(ROPE_LEFT < ROPE.fields as usize);
-    assert!(ROPE_RIGHT < ROPE.fields as usize);
     assert!(BOXED_FLONUM.fields == 1);
 };
 
@@ -622,9 +620,6 @@ pub fn facts() -> Vec<Fact> {
     facts.add("extern_string.counted_bits", EXTERN_COUNTED_BITS);
     facts.add("extern_string.range", EXTERN_STRING_RANGE as u64);
     facts.add("extern_string.host", EXTERN_STRING_HOST as u64);
-    facts.object("rope", ROPE);
-    facts.add("rope.left", ROPE_LEFT as u64);
-    facts.add("rope.right", ROPE_RIGHT as u64);
     facts.object("boxed_flonum", BOXED_FLONUM);
     facts.object("table", TABLE);
     facts.add("table.shape", TABLE_SHAPE as u64);

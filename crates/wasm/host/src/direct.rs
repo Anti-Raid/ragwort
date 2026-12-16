@@ -8,16 +8,12 @@ use ragwort_common_core::Fault;
 use ragwort_common_types::string::Inline;
 use ragwort_wasm_layout::{
     BOXED_FLONUM, BROKEN, EXTERN_COUNTED_BITS, EXTERN_STRING, EXTERN_STRING_HASH, EXTERN_STRING_HOST, EXTERN_STRING_RANGE,
-    EXTERN_TABLE, EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FALSE, FLAT_CHARS_BITS, FLAT_STRING, FLAT_STRING_CHARS,
+    EXTERN_TABLE, EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FLAT_CHARS_BITS, FLAT_STRING, FLAT_STRING_CHARS,
     FLAT_UNUSED_SHIFT, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK,
     INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT, INLINE_STRING_TAG, LENGTH_SHIFT, OBJECT_TAG, ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, ROOTS_BASE, ROOTS_LEN,
-    ROPE, ROPE_LEFT, ROPE_RIGHT, SCOPE_BASE, SCOPE_LEN, SCOPE_TOP, SHAPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS, TABLE_RECORD,
+    SCOPE_BASE, SCOPE_LEN, SCOPE_TOP, SHAPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS, TABLE_RECORD,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WINDOW_BASE, WINDOW_END, WINDOW_SP,
 };
-
-/// The most forwarding ropes that a read of a host's text follows before it asks the runtime. The runtime forwards a rope
-/// once, to a flat copy or an interned string, so real chains are short.
-const FORWARDS: usize = 8;
 
 /// Where the host reads objects in place: the heap base, once the runtime has an arena.
 #[derive(Clone, Copy, Debug, Default)]
@@ -49,7 +45,7 @@ pub(crate) enum TextPlace {
     Host { handle: u64, start: u32, len: u32 },
     /// The runtime keeps the text.
     Runtime,
-    /// The read gave up: the runtime answers.
+    /// The host cannot read the runtime's memory: the runtime answers.
     Unknown,
 }
 
@@ -164,26 +160,18 @@ impl Layouts {
         Ok(Some((counted as usize - 1, (range & 0xFFFF_FFFF) as usize)))
     }
 
-    /// Returns where the text of the string `bits` is, as `gc_string_host_text` answers: the host's text that it is a view
-    /// of, through ropes that forward to it.
+    /// Returns where the text of the string `bits` is, as `gc_string_host_text` answers: the host's text that it is a view of.
     pub(crate) fn text_place(&self, memory: &[u8], bits: u64) -> Result<TextPlace, Fault> {
-        let mut string = bits;
-        for _ in 0..FORWARDS {
-            if let Some(header) = self.checked(memory, string, EXTERN_STRING)? {
-                let handle = Self::field(memory, header, EXTERN_STRING, EXTERN_STRING_HOST)?;
-                if handle == 0 {
-                    return Ok(TextPlace::Runtime);
-                }
-                let range = Self::field(memory, header, EXTERN_STRING, EXTERN_STRING_RANGE)?;
-                return Ok(TextPlace::Host { handle, start: (range >> 32) as u32, len: range as u32 });
-            }
-            let Some(header) = self.checked(memory, string, ROPE)? else { return Ok(TextPlace::Runtime) };
-            if Self::field(memory, header, ROPE, ROPE_RIGHT)? != FALSE {
-                return Ok(TextPlace::Runtime);
-            }
-            string = Self::field(memory, header, ROPE, ROPE_LEFT)?;
+        if self.heap_base.is_none() {
+            return Ok(TextPlace::Unknown);
         }
-        Ok(TextPlace::Unknown)
+        let Some(header) = self.checked(memory, bits, EXTERN_STRING)? else { return Ok(TextPlace::Runtime) };
+        let handle = Self::field(memory, header, EXTERN_STRING, EXTERN_STRING_HOST)?;
+        if handle == 0 {
+            return Ok(TextPlace::Runtime);
+        }
+        let range = Self::field(memory, header, EXTERN_STRING, EXTERN_STRING_RANGE)?;
+        Ok(TextPlace::Host { handle, start: (range >> 32) as u32, len: range as u32 })
     }
 
     /// Returns whether `bits` are of a shape, as `gc_is_shape` answers.

@@ -1,11 +1,10 @@
 //! GC-managed UTF-8 strings implementing `ragwort-common-string`'s [`Host`].
 //!
-//! A string uses one of four representations:
+//! A string uses one of three representations:
 //! - Up to [`INLINE_BYTES`] bytes: stored inline in the immediate value word.
 //! - Up to [`BUILD`] words: a [`Flat`] object with UTF-8 bytes packed 8 per `u64` item.
-//! - Longer flat strings: an [`Extern`] view into an out-of-arena [`Store`] (host-owned or
+//! - Longer strings: an [`Extern`] view into an out-of-arena [`Store`] (host-owned or
 //!   arena-allocated); multiple views can share one store.
-//! - Concatenations: a [`Rope`] object.
 //!
 //! # Lengths
 //!
@@ -15,8 +14,8 @@
 //!
 //! # Hashes
 //!
-//! [`Strings::hash`] hashes a string's bytes using the arena's hash seed. [`Flat`], [`Rope`], and
-//! [`Extern`] objects cache the 32-bit hash in an existing metadata word once computed.
+//! [`Strings::hash`] hashes a string's bytes using the arena's hash seed. [`Flat`] and [`Extern`]
+//! objects cache the 32-bit hash in an existing metadata word once computed.
 //!
 //! [`Flat`] `chars` word layout:
 //!
@@ -27,9 +26,8 @@
 //! bits 32..64     cached hash (0 if uncomputed)
 //! ```
 //!
-//! [`Rope`]'s `reads` word uses bits 31..64 the same way (bits 0..31 hold the indexed read count).
-//! [`Extern`]'s `hash` word also uses bits 31..64 the same way, with bits 0..31 storing `chars + 1`
-//! (or `0` until counted). Flat strings are capped at [`FLAT_MAX`] bytes; ropes can be longer.
+//! [`Extern`]'s `hash` word uses bits 31..64 the same way, with bits 0..31 storing `chars + 1`
+//! (or `0` until counted). Strings are capped at [`FLAT_MAX`] bytes.
 //!
 //! # Interned strings
 //!
@@ -38,21 +36,14 @@
 //!
 //! - Inline strings are implicitly interned (equal texts have identical value words).
 //! - [`Flat`] objects are interned on creation; matching texts return the existing object.
-//! - [`Rope`] and [`Extern`] strings are interned lazily on same-length equality checks or table
-//!   key insertion, avoiding copies on construction.
+//! - [`Extern`] strings are interned lazily on same-length equality checks or table key insertion,
+//!   avoiding copies on construction.
 //!
 //! ## Interned views
 //!
 //! If no interned string has the same text, an [`Extern`] view becomes the interned entry in
 //! place. If another [`Extern`] is already interned, the duplicate view repoints to the canonical
 //! view's store range and drops its previous store reference.
-//!
-//! ## Interned ropes
-//!
-//! If no interned string matches, a [`Rope`] becomes the interned entry while keeping its child
-//! references. If another string is already interned, the rope forwards to it (replacing `left`
-//! and setting `right` to `#f`). Flattening an interned rope keeps the rope itself as the
-//! interned entry; its flat backing copy is not interned.
 //!
 //! ## Intern table
 //!
@@ -94,10 +85,6 @@ crate::gc::objects! {
 
     /// Flat UTF-8 string packed 8 bytes per `u64` item; `chars` packs char count, trailing unused bytes, interned flag, and hash. See [module docs](self).
     pub struct Flat { chars: u64 } items u64
-    /// Concatenation of two non-empty strings (`left`, `right`). `info` packs byte length (low 48 bits) and depth (high 8 bits).
-    /// When `right == #f`, the rope forwards to `left` (either a flattened copy or an existing interned string).
-    /// `reads` packs indexed read count, interned flag, and hash. See [module docs](self).
-    pub struct Rope { left: Value, right: Value, info: u64, chars: u64, reads: u64 }
     /// Flat UTF-8 view into an out-of-arena `owner` [`Store`]. `hash` packs char count, interned flag, and hash;
     /// `range` packs `(start << 32) | len`. See [module docs](self).
     /// `host` is the number that the host gave the store's text, or 0. A host that reads memory finds its own text by it,
@@ -105,7 +92,7 @@ crate::gc::objects! {
     pub struct Extern { owner: Frozen<Store>, hash: u64, range: u64, host: u64 }
 }
 
-/// Maximum byte length of a flat string (bounded by [`Extern`]'s 31-bit start/len/char fields).
+/// Maximum byte length of a string (bounded by [`Extern`]'s 31-bit start/len/char fields).
 pub const FLAT_MAX: usize = STORE_MAX;
 
 /// Mask for the character count in `Flat`'s `chars` word.
@@ -118,14 +105,10 @@ const LOW: u64 = (1 << 32) - 1;
 pub(crate) const UNUSED_SHIFT: u32 = 28;
 /// Mask for char count and unused-byte count in `Flat`'s `chars` word.
 const SHAPE: u64 = (1 << 31) - 1;
-/// Mask for the indexed read count in `Rope`'s `reads` word.
-const READS: u64 = (1 << 31) - 1;
-/// Bit flag marking an interned string in `Flat::chars`, `Rope::reads`, or `Extern::hash`.
+/// Bit flag marking an interned string in `Flat::chars` or `Extern::hash`.
 const INTERNED: u64 = 1 << 31;
 /// Bit shift for the cached 32-bit hash.
 const HASH_SHIFT: u32 = 32;
-/// Bit shift for rope depth in `Rope`'s `info` word.
-const DEPTH_SHIFT: u32 = 56;
 /// Stack buffer size (in `u64` words) for building and deduplicating flat strings before allocation.
 pub const BUILD: usize = 64;
 /// Smaller stack buffer size (in `u64` words) to avoid zeroing [`BUILD`] words for short strings.
@@ -160,7 +143,7 @@ fn inline_units(value: Value<'_>) -> Inline {
     Inline::new(word >> INLINE_BYTES_SHIFT, (word >> INLINE_LEN_SHIFT & 0xF) as usize)
 }
 
-/// A flat string, a [`Rope`] or an [`Extern`].
+/// An inline string, a [`Flat`] or an [`Extern`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Str<'gc>(Value<'gc>);
 
@@ -241,7 +224,6 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
                 let (start, len) = range_of(external.range(mc));
                 Some((external.host(mc), start, len))
             }
-            Some(Text::Rope(rope)) if rope.right(mc) == Value::FALSE => self.host_of(Str(rope.left(mc))),
             _ => None,
         }
     }
@@ -255,7 +237,6 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
                 let (start, len) = range_of(external.range(mc));
                 Some((external.owner(mc)?.external()?, start, len))
             }
-            Some(Text::Rope(rope)) if rope.right(mc) == Value::FALSE => self.external_of(Str(rope.left(mc))),
             _ => None,
         }
     }
@@ -267,7 +248,7 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
             return None;
         }
         let (_, bytes) = range_of(external.range(self.mc));
-        Some(Info { bytes, chars: (word & COUNTED) as usize - 1, depth: 0 })
+        Some(Info { bytes, chars: (word & COUNTED) as usize - 1 })
     }
 
     /// Creates an [`Extern`] view of `store[start..start + len]`, optionally recording a known `chars` count. `host` is the
@@ -317,13 +298,12 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
     }
 
     /// Returns a non-zero 32-bit hash of `string` seeded with the arena's hash seed.
-    /// Heap-allocated strings cache the result; inline strings are hashed on the fly, and ropes are hashed without flattening.
+    /// Heap-allocated strings cache the result; inline strings are hashed on the fly.
     #[inline]
     pub fn hash(&self, string: Str<'gc>) -> Result<u32, Error> {
         let mc = self.mc;
         let kept = match Text::of(string.0) {
             Some(Text::Flat(flat)) => flat.chars(mc) >> HASH_SHIFT,
-            Some(Text::Rope(rope)) => rope.reads(mc) >> HASH_SHIFT,
             Some(Text::Extern(external)) => external.hash(mc) >> HASH_SHIFT,
             None => 0,
         };
@@ -341,7 +321,6 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
         let hash = u64::from(narrowed(ragwort_common_string::hash(self, string, seed)?));
         match Text::of(string.0) {
             Some(Text::Flat(flat)) => flat.set_chars(mc, flat.chars(mc) & (SHAPE | INTERNED) | hash << HASH_SHIFT),
-            Some(Text::Rope(rope)) => rope.set_reads(mc, rope.reads(mc) & (READS | INTERNED) | hash << HASH_SHIFT),
             Some(Text::Extern(external)) => external.set_hash(mc, external.hash(mc) & LOW | hash << HASH_SHIFT),
             None => {}
         }
@@ -353,7 +332,6 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
         match Text::of(string.0) {
             // Flat objects are interned on creation.
             Some(Text::Flat(_)) => Ok(string),
-            Some(Text::Rope(rope)) => self.intern_rope(rope, string),
             Some(Text::Extern(external)) => self.intern_extern(external, string),
             // Inline strings are inherently interned.
             None => Ok(string),
@@ -380,33 +358,9 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
         let mc = self.mc;
         match Text::of(string.0) {
             Some(Text::Flat(flat)) => flat.chars(mc) & INTERNED != 0,
-            Some(Text::Rope(rope)) => rope.reads(mc) & INTERNED != 0,
             Some(Text::Extern(external)) => external.hash(mc) & INTERNED != 0,
             None => true,
         }
-    }
-
-    /// Interns `rope` in place, or forwards it to an existing interned match.
-    fn intern_rope(&self, rope: Gc<'gc, Rope>, string: Str<'gc>) -> Result<Str<'gc>, Error> {
-        let mc = self.mc;
-        if let Some(known) = self.known(string) {
-            return Ok(known);
-        }
-        let hash = self.hash(string)?;
-        let symbols = Symbols::of_arena(mc)?;
-        let mut probe = Probe::new(mc, symbols, hash);
-        for candidate in probe.by_ref() {
-            if same_chars(self, candidate, string)? {
-                // Only forward if doing so does not increase depth, preserving balance of enclosing ropes.
-                if self.depth(candidate) <= (rope.info(mc) >> DEPTH_SHIFT) as u8 {
-                    self.flattened(string, candidate);
-                }
-                return Ok(candidate);
-            }
-        }
-        self.insert(symbols, &probe, string)?;
-        rope.set_reads(mc, rope.reads(mc) | INTERNED);
-        Ok(string)
     }
 
     /// Interns `external` in place, or deduplicates its store backing against an existing interned view.
@@ -445,14 +399,6 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
         Ok(string)
     }
 
-    /// Returns the rope depth of `string` (`0` for flat strings and forwarded flat ropes).
-    fn depth(&self, string: Str<'gc>) -> u8 {
-        match self.view(string) {
-            StrView::Flat { .. } => 0,
-            StrView::Rope { info, .. } => info.depth,
-        }
-    }
-
     /// Returns a zero-copy view of `string[start..end]` if `string` is backed by a [`Store`] and the slice is large enough to share.
     fn shared(&self, string: Str<'gc>, start: usize, end: usize, chars: Option<usize>) -> Result<Option<Str<'gc>>, Error> {
         let Some((store, from, whole, host)) = self.store_of(string) else { return Ok(None) };
@@ -470,8 +416,6 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
             Some(Text::Extern(external)) => {
                 Some((external.frozen_ref(mc, Extern::OWNER)?, range_of(external.range(mc)).0, external.owner(mc)?.len(), external.host(mc)))
             }
-            // Follow forwarded ropes to their backing string.
-            Some(Text::Rope(rope)) if rope.right(mc) == Value::FALSE => self.store_of(Str(rope.left(mc))),
             _ => None,
         }
     }
@@ -498,10 +442,9 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
         let hash = narrowed(hash_units(units, symbols.seed(mc)));
         let mut probe = Probe::new(mc, symbols, hash);
         for candidate in probe.by_ref() {
-            // Strings within `BUILD` words are never ropes, only `Flat` or `Extern`.
             match Text::of(candidate.0) {
                 Some(Text::Extern(_)) => {
-                    let StrView::Flat { units: held, .. } = self.view(candidate) else { continue };
+                    let held = self.view(candidate).units;
                     if held.len() == bytes && held.equal(units) {
                         return Ok(candidate);
                     }
@@ -644,19 +587,11 @@ fn narrowed(hash: u64) -> u32 {
 }
 
 impl<'gc, M: Meter> Strings<'_, 'gc, M> {
-    /// Out-of-line [`Host::view`] slow path for ropes and external strings so flat views stay inline.
+    /// Out-of-line [`Host::view`] slow path for external strings so the views of the others stay inline.
     #[inline(never)]
-    fn view_rest(&self, string: Str<'gc>) -> StrView<'_, Str<'gc>> {
+    fn view_rest(&self, string: Str<'gc>) -> StrView<'_> {
         let mc = self.mc;
         match Text::of(string.0) {
-            Some(Text::Rope(rope)) => {
-                // Forwarded rope (`right == #f`).
-                let right = rope.right(mc);
-                if right == Value::FALSE {
-                    return self.view(Str(rope.left(mc)));
-                }
-                StrView::Rope { left: Str(rope.left(mc)), right: Str(right), info: rope_info(mc, rope), flat: None }
-            }
             Some(Text::Extern(external)) => {
                 let (start, len) = range_of(external.range(mc));
                 let bytes = external.owner(mc).and_then(|store| store.bytes().get(start..start + len)).unwrap_or(&[]);
@@ -670,9 +605,9 @@ impl<'gc, M: Meter> Strings<'_, 'gc, M> {
                 } else {
                     (word & COUNTED) as usize - 1
                 };
-                StrView::Flat { units, chars }
+                StrView { units, chars }
             }
-            _ => panic!("strings are flat, ropes or external"),
+            _ => panic!("strings are inline, flat or external"),
         }
     }
 }
@@ -683,30 +618,23 @@ fn same_part<'gc>(mc: &Mutation<'gc>, first: Gc<'gc, Extern>, second: Gc<'gc, Ex
     stores.0.is_some() && stores.0 == stores.1 && first.range(mc) == second.range(mc)
 }
 
-/// Reads the [`Info`] of a non-forwarded [`Rope`].
-#[inline]
-fn rope_info<'gc>(mc: &Mutation<'gc>, rope: Gc<'gc, Rope>) -> Info {
-    let word = rope.info(mc);
-    Info { bytes: (word & MAX_LEN as u64) as usize, chars: rope.chars(mc) as usize, depth: (word >> DEPTH_SHIFT) as u8 }
-}
-
 impl<'gc, M: Meter> Host for Strings<'_, 'gc, M> {
     type Str = Str<'gc>;
     type Error = Error;
 
     #[inline(always)]
-    fn view(&self, string: Str<'gc>) -> StrView<'_, Str<'gc>> {
+    fn view(&self, string: Str<'gc>) -> StrView<'_> {
         let mc = self.mc;
         match Text::of(string.0) {
             Some(Text::Flat(flat)) => {
                 let (word, words) = (flat.chars(mc), flat.items(mc).words());
                 let bytes = (words.len() * 8).saturating_sub((word >> UNUSED_SHIFT & 7) as usize);
-                StrView::Flat { units: Units::Packed(Packed::new(words, bytes)), chars: (word & COUNT) as usize }
+                StrView { units: Units::Packed(Packed::new(words, bytes)), chars: (word & COUNT) as usize }
             }
             None => {
                 debug_assert!(is_inline(string.0), "a string that's no object is inline");
                 let inline = inline_units(string.0);
-                StrView::Flat { units: Units::Inline(inline), chars: inline.chars() }
+                StrView { units: Units::Inline(inline), chars: inline.chars() }
             }
             _ => self.view_rest(string),
         }
@@ -714,21 +642,14 @@ impl<'gc, M: Meter> Host for Strings<'_, 'gc, M> {
 
     #[inline(always)]
     fn info(&self, string: Str<'gc>) -> Info {
-        match Text::of(string.0) {
-            // Read non-forwarded rope metadata directly without constructing a full view.
-            Some(Text::Rope(rope)) if rope.right(self.mc) != Value::FALSE => return rope_info(self.mc, rope),
-            // A counted external view answers without its text, which may not be read yet.
-            Some(Text::Extern(external)) => {
-                if let Some(info) = self.counted_info(external) {
-                    return info;
-                }
-            }
-            _ => {}
+        // A counted external view answers without its text, which may not be read yet.
+        if let Some(Text::Extern(external)) = Text::of(string.0)
+            && let Some(info) = self.counted_info(external)
+        {
+            return info;
         }
-        match self.view(string) {
-            StrView::Flat { units, chars } => Info { bytes: units.len(), chars, depth: 0 },
-            StrView::Rope { info, .. } => info,
-        }
+        let StrView { units, chars } = self.view(string);
+        Info { bytes: units.len(), chars }
     }
 
     #[inline]
@@ -781,16 +702,6 @@ impl<'gc, M: Meter> Host for Strings<'_, 'gc, M> {
             } else {
                 None
             },
-            // A rope may be interned itself, or forward to an interned string (its flattened copy is not interned).
-            Some(Text::Rope(rope)) => {
-                if rope.reads(mc) & INTERNED != 0 {
-                    return Some(string);
-                }
-                if rope.right(mc) != Value::FALSE {
-                    return None;
-                }
-                self.known(Str(rope.left(mc)))
-            }
             Some(Text::Extern(external)) => if external.hash(mc) & INTERNED != 0 {
                 Some(string)
             } else {
@@ -802,31 +713,6 @@ impl<'gc, M: Meter> Host for Strings<'_, 'gc, M> {
 
     fn canonical(&self, string: Str<'gc>) -> Result<Option<Str<'gc>>, Error> {
         self.intern(string).map(Some)
-    }
-
-    fn rope(&self, left: Str<'gc>, right: Str<'gc>, info: Info) -> Result<Str<'gc>, Error> {
-        let rope = Rope::new(self.mc, left.0, right.0, info.bytes as u64 | u64::from(info.depth) << DEPTH_SHIFT, info.chars as u64, 0)?;
-        Ok(Str(Value::object(self.mc, rope)))
-    }
-
-    fn flattened(&self, rope: Str<'gc>, flat: Str<'gc>) {
-        // Skip self-forwarding if `rope` was already interned and returned as `flat`.
-        if rope == flat {
-            return;
-        }
-        if let Some(Text::Rope(object)) = Text::of(rope.0) {
-            // Forward `rope` to `flat` and drop its child references.
-            object.set_left(self.mc, flat.0);
-            object.set_right(self.mc, Value::FALSE);
-        }
-    }
-
-    fn count_read(&self, rope: Str<'gc>) -> u64 {
-        let Some(Text::Rope(object)) = Text::of(rope.0) else { return 0 };
-        let word = object.reads(self.mc);
-        let reads = ((word & READS) + 1).min(READS);
-        object.set_reads(self.mc, word & !READS | reads);
-        reads
     }
 
     #[inline]

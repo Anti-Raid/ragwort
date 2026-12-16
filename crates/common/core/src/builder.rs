@@ -196,10 +196,6 @@ impl<'gc> Builders<'_, 'gc> {
         let mut out = UnitsMut::Packed(PackedMut::new(words, end));
         let strings = Strings::new(mc);
         let Some(text) = strings.string(value) else { return };
-        let mut at = length;
-        for chunk in string::chunks(&strings, text) {
-            out.write(at, chunk);
-            at += chunk.len();
-        }
+        out.write(length, string::units(&strings, text));
     }
 }

@@ -17,7 +17,7 @@ fn pooled(c: Constant) -> Const {
     }
 }
 
-/// Returns the `i`th constant of a repeating sequence: symbols, strings (some as ropes), bignums,
+/// Returns the `i`th constant of a repeating sequence: symbols, strings (some joined from two halves), bignums,
 /// ratios and boxed flonums.
 fn make<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, i: usize) -> Result<Value<'gc>, Error> {
     let (h, n) = (Strings::new(mc), Nums::new(mc));

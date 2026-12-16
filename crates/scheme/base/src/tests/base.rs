@@ -629,7 +629,7 @@ fn strings_append_and_count_characters() {
     let text = "(list (string-length \"\") (string-length \"héllo\") (string-length \"🦀ab\") (string-append) (string-append \"a\")
                       (string-append \"ab\" \"\" \"cd\" \"é🦀\") (apply string-append (list \"x\" \"y\" \"z\")))";
     assert_eq!(eval(text), "(0 5 3 \"\" \"a\" \"abcdé🦀\" \"xyz\")");
-    // Long strings are joined into ropes. A rope has the length of its characters and compares by them.
+    // Long strings are joined by copying. A joined string has the length of its characters and compares by them.
     let long = "(define (grow s n) (if (eqv? n 0) s (grow (string-append s s \"!\") (- n 1))))
                 (define s (grow \"ab\" 12))
                 (list (string-length s) (equal? (string-append s \"z\") (string-append s \"z\")) (string-length (string-append s s)))";
@@ -4681,9 +4681,10 @@ fn long_operations_stop_for_fuel() {
     for body in ["(string-ref s 199999)", "(substring s 199998 199999)", "(string-find s \"x\")"] {
         assert_eq!(last_with_fuel(&format!("{text} (spin 20000 (lambda () {body}))"), 100_000), Err(Fault::OutOfFuel), "{body}");
     }
-    // A rope is hashed for its first cursor, which reads all of its text.
-    let rope = "(define s (let loop ((s \"\u{e9}\") (i 0)) (if (= i 36) s (loop (string-append s s) (+ i 1))))) (string-cursor-end s)";
-    assert_eq!(last_with_fuel(rope, 10_000), Err(Fault::OutOfFuel));
+    // Concatenation copies its parts, so doubling a string pays for every byte that it copies.
+    let doubled = "(string-length (let loop ((s \"\u{e9}\") (i 0)) (if (= i 20) s (loop (string-append s s) (+ i 1)))))";
+    assert_eq!(last_with_fuel(doubled, 1_000), Err(Fault::OutOfFuel));
+    assert_eq!(last_with_fuel(doubled, 10_000_000), Ok("1048576".to_string()));
     let nested = "(define held #f) (define stale (call/ec (lambda (k) k)))
                   (define (spin k thunk) (if (= k 0) 0 (begin (thunk) (spin (- k 1) thunk))))
                   (define (nest n thunk) (if (= n 0) (thunk) (call/ec (lambda (k) (set! held k) (nest (- n 1) thunk)))))

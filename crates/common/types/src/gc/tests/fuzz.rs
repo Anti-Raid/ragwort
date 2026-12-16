@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::gc::raw::Raw;
-use crate::string::{ExternalText, Str, Strings, concat, display, equal, equal_str, flatten, from_str, hash, len, substring};
+use crate::string::{ExternalText, Str, Strings, concat, display, equal, equal_str, from_str, hash, len, substring};
 use crate::gc::table::{Ephemerons, Strong, TableHead, WeakObjects};
 
 objects! {
@@ -402,7 +402,7 @@ fn model_fuzz() {
                                 Got::Done
                             }
                             19 if plan.is_some() => {
-                                let s = flatten(&h, text_of(&h, items.get(a)).unwrap())?;
+                                let s = text_of(&h, items.get(a)).unwrap();
                                 items.get(b).unwrap().set_text(mc, s.value());
                                 Got::Done
                             }

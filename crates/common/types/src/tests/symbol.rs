@@ -31,17 +31,14 @@ fn one_symbol_per_name() {
         for text in ["content", "", "café", "日本語", "😀", &"long name ".repeat(300)] {
             let half = text.len() / 2;
             let half = (0..=half).rev().find(|&i| text.is_char_boundary(i)).unwrap();
-            let rope = concat(&h, from_str(&h, &text[..half]).unwrap(), from_str(&h, &text[half..]).unwrap()).unwrap();
-            let flattened = concat(&h, from_str(&h, &text[..half]).unwrap(), from_str(&h, &text[half..]).unwrap()).unwrap();
-            flatten(&h, flattened).unwrap();
+            let joined = concat(&h, from_str(&h, &text[..half]).unwrap(), from_str(&h, &text[half..]).unwrap()).unwrap();
             let external = h.external(ExternalText::new(String::from(text))).unwrap();
             let first = symbols.intern_str(&h, text).unwrap();
-            for s in [from_str(&h, text).unwrap(), rope, flattened, external] {
+            for s in [from_str(&h, text).unwrap(), joined, external] {
                 assert_eq!(symbols.intern(&h, s), Ok(first), "{text:?}");
             }
             assert_eq!(symbols.intern_str(&h, text), Ok(first));
             let name = first.name(mc);
-            assert!(is_flat(&h, name));
             assert_eq!(display(&h, name).to_string(), text);
             // An interned symbol stores the hash of its name without the top bit, which marks a symbol that is not interned.
             assert_eq!(first.hash(mc), hash_str(text, symbols.seed(mc)) & !(1 << 63));

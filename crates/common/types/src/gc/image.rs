@@ -76,7 +76,7 @@ const PLAIN: u8 = 0;
 const SYMBOL: u8 = 1;
 const KEYWORD: u8 = 2;
 const SYMBOLS: u8 = 3;
-/// A flat string, or a rope that is an interned string. It is saved as its text, and loaded as a string of the arena with that text: the interned string, if the text is short enough to be interned when it is made.
+/// A string. It is saved as its text, and loaded as a string of the arena with that text: the interned string, if the text is short enough to be interned when it is made.
 const STRING: u8 = 4;
 /// An object of an image that was saved earlier. It is saved as the number of that image and the object's position in it.
 const IMPORT: u8 = 5;

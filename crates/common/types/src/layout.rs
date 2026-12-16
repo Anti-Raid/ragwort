@@ -120,10 +120,6 @@ pub const EXTERN_COUNTED_BITS: u32 = crate::string::COUNTED.count_ones();
 pub const EXTERN_STRING_RANGE: usize = crate::string::Extern::RANGE.index();
 /// The field of a view that holds the number that the host gave its text, or 0 for text that the host did not give.
 pub const EXTERN_STRING_HOST: usize = crate::string::Extern::HOST.index();
-/// A concatenation of two strings. One whose right part is `#f` forwards to its left part.
-pub const ROPE: ObjectLayout = ObjectLayout::of::<crate::string::Rope>();
-pub const ROPE_LEFT: usize = crate::string::Rope::LEFT.index();
-pub const ROPE_RIGHT: usize = crate::string::Rope::RIGHT.index();
 /// A boxed flonum: the `f64`'s bits in field 0.
 pub const BOXED_FLONUM: ObjectLayout = ObjectLayout::of::<crate::gc::Boxed>();
 

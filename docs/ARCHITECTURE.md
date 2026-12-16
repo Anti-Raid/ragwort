@@ -60,7 +60,7 @@ Cross-module compilation (`crates/common/front/src/module.rs`) records immutable
 
 - **Tables (`types/src/table.rs`)**: Insertion-ordered hash maps with **hidden-class `Shape` trees**, 4-way inline-cached reads/writes (`TableRefHinted`), and zero-copy host-backed `ExternalTable`s.
 - **Numeric tower (`crates/common/num`)**: Heap-agnostic fixnums, arbitrary-precision bigints, exact rationals, flonums, and exact/inexact complex numbers.
-- **Strings (`crates/common/string`)**: Immutable UTF-8 flat strings and balanced ropes with O(1) ASCII fast paths, Unicode case folding, interning, and external host-owned text.
+- **Strings (`crates/common/string`)**: Immutable UTF-8 strings with O(1) ASCII fast paths, Unicode case folding, interning, and external host-owned text.
 
 ## 6. Back Ends & Host Calls (`crates/common/front`, `crates/common/core`, `crates/wasm/host`)
 

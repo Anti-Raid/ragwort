@@ -220,11 +220,9 @@ fn text_converts_both_ways() {
         assert_eq!(converted::<String>(&ragwort, &made(&ragwort, contents.to_owned())), Ok(contents.to_owned()));
         assert_eq!(converted::<String>(&ragwort, &borrowed), Ok(contents.to_owned()));
     }
-    // A rope is copied piece by piece, and stays a rope.
-    let rope = value_of(&ragwort, "(require scheme) (string-append (make-string 600 #\\a) (make-string 600 #\\b))");
-    assert_eq!(converted::<String>(&ragwort, &rope), Ok(format!("{}{}", "a".repeat(600), "b".repeat(600))));
-    let Value::String(string) = &rope else { panic!("a string") };
-    assert_eq!(ragwort.raw().step(|mc| string.is_rope(mc)).expect("a step"), Ok(true));
+    // A string that a program joined converts as any other.
+    let joined = value_of(&ragwort, "(require scheme) (string-append (make-string 600 #\\a) (make-string 600 #\\b))");
+    assert_eq!(converted::<String>(&ragwort, &joined), Ok(format!("{}{}", "a".repeat(600), "b".repeat(600))));
 }
 
 /// Only a string converts to a `String`. A symbol, a keyword, a character and a number are refused.

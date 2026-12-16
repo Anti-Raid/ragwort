@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::testing::*;
-use crate::{ExternalText, concat, display, is_flat};
+use crate::{ExternalText, concat, display};
 
 thread_local! {
     /// The mask of hash bits that [`probe_hash`] keeps.
@@ -39,8 +39,7 @@ impl Table<TestHost> for TestTable {
         self.seed
     }
 
-    fn make(&self, h: &TestHost, name: TestStr, hash: u64) -> Result<usize, TestError> {
-        assert!(is_flat(h, name), "names are flat");
+    fn make(&self, _h: &TestHost, name: TestStr, hash: u64) -> Result<usize, TestError> {
         let mut symbols = self.symbols.borrow_mut();
         symbols.push((name, hash, true));
         Ok(symbols.len() - 1)
@@ -81,10 +80,10 @@ fn one_symbol_per_name() {
     let table = TestTable::new(1);
     for text in ["content", "", "café", "日本語", "😀", &"long name ".repeat(300)] {
         let half = (0..=text.len() / 2).rev().find(|&i| text.is_char_boundary(i)).unwrap();
-        let rope = concat(&h, from_str(&h, &text[..half]).unwrap(), from_str(&h, &text[half..]).unwrap()).unwrap();
+        let joined = concat(&h, from_str(&h, &text[..half]).unwrap(), from_str(&h, &text[half..]).unwrap()).unwrap();
         let external = h.external(ExternalText::new(String::from(text))).unwrap();
-        let first = intern(&h, &table, rope).unwrap();
-        for s in [from_str(&h, text).unwrap(), rope, external] {
+        let first = intern(&h, &table, joined).unwrap();
+        for s in [from_str(&h, text).unwrap(), joined, external] {
             assert_eq!(intern(&h, &table, s), Ok(first), "{text:?}");
         }
         assert_eq!(intern_str(&h, &table, text), Ok(first));

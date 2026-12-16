@@ -201,13 +201,13 @@ fn keys_are_the_same_by_value_or_by_identity_as_their_kind_has_it() {
     arena().mutate(|mc| {
         let (strings, nums, pairs) = (Strings::new(mc), Nums::new(mc), Pairs::new(mc));
         let table = Tables::new(mc).make().unwrap();
-        // Strings are compared by their characters, however they are stored: inline in the value word, flat, or as a rope.
+        // Strings are compared by their characters, however they are stored: inline in the value word, in the arena, or outside it.
         let long = "a string of more characters than a value holds, with é and 日本 in it";
         let (short, flat) = (add(mc, table, text(mc, "id")), add(mc, table, text(mc, long)));
-        let rope = concat(&strings, strings.string(text(mc, &long[..20])).unwrap(), strings.string(text(mc, &long[20..])).unwrap()).unwrap();
+        let joined = concat(&strings, strings.string(text(mc, &long[..20])).unwrap(), strings.string(text(mc, &long[20..])).unwrap()).unwrap();
         assert_eq!(table.get(mc, text(mc, "id")), Ok(Some(short)));
         assert_eq!(table.get(mc, text(mc, long)), Ok(Some(flat)));
-        assert_eq!(table.get(mc, rope.value()), Ok(Some(flat)));
+        assert_eq!(table.get(mc, joined.value()), Ok(Some(flat)));
         assert_eq!(table.get(mc, text(mc, &long[1..])), Ok(None));
         // A symbol and the string of its name are different keys.
         let named = add(mc, table, symbol(mc, "id"));
@@ -1228,7 +1228,7 @@ fn tables_of_a_shape_with_one_meta_table_share_a_shape() {
     });
 }
 
-/// Equal strings are one string, so tables that are given the same text as a field name share a shape. A rope is stored as its interned string. External references are shared as keys only if they are the same object.
+/// Equal strings are one string, so tables that are given the same text as a field name share a shape. A long key is stored as its interned string. External references are shared as keys only if they are the same object.
 #[test]
 fn equal_strings_are_one_key_of_a_shape() {
     arena().mutate(|mc| {
@@ -1241,20 +1241,18 @@ fn equal_strings_are_one_key_of_a_shape() {
         second.set_field(mc, second_key, fix(2)).unwrap();
         assert!(first.shape(mc).is_some() && first.shape(mc) == second.shape(mc));
         assert_eq!((tables.shape(&[text(mc, LONG_KEY)]).ok(), first.get(mc, second_key), entries(mc, second)), (first.shape(mc), Ok(Some(fix(1))), vec![(first_key, fix(2))]));
-        // A key that is a rope is stored as its interned string, in a table with a shape and in a table with keys of its own. The rope and every string with its characters find the entry.
-        let (head, tail) = ("a long key ".repeat(60), "that is a rope".to_string());
-        let rope = concat(&strings, strings.string(text(mc, &head)).unwrap(), strings.string(text(mc, &tail)).unwrap()).unwrap();
-        assert!(!string::is_flat(&strings, rope));
+        // A long key that concatenation made is stored as its interned string, in a table with a shape and in a table with keys of its own. Every string with its characters finds the entry.
+        let (head, tail) = ("a long key ".repeat(60), "that is long".to_string());
+        let joined = concat(&strings, strings.string(text(mc, &head)).unwrap(), strings.string(text(mc, &tail)).unwrap()).unwrap();
         let (fielded, mapped) = (tables.make().unwrap(), tables.with_room(4).unwrap());
-        fielded.set_field(mc, rope.value(), fix(1)).unwrap();
-        mapped.set(mc, rope.value(), fix(2)).unwrap();
-        // The rope is the interned string of its characters, so it is the key that the tables hold. A flat string that is made with them is another object, and finds the entries.
+        fielded.set_field(mc, joined.value(), fix(1)).unwrap();
+        mapped.set(mc, joined.value(), fix(2)).unwrap();
+        // The key is the interned string of its characters, so it is the key that the tables hold. A string that is made with them is another object, and finds the entries.
         let flat = text(mc, &format!("{head}{tail}"));
-        assert!(flat != rope.value() && strings.is_interned(rope));
-        assert_eq!((entries(mc, fielded), entries(mc, mapped), tables.shape(&[rope.value()]).ok()), (vec![(rope.value(), fix(1))], vec![(rope.value(), fix(2))], fielded.shape(mc)));
+        assert!(flat != joined.value() && strings.is_interned(joined));
+        assert_eq!((entries(mc, fielded), entries(mc, mapped), tables.shape(&[joined.value()]).ok()), (vec![(joined.value(), fix(1))], vec![(joined.value(), fix(2))], fielded.shape(mc)));
         let again = concat(&strings, strings.string(text(mc, &head[..330])).unwrap(), strings.string(text(mc, &format!("{}{tail}", &head[330..]))).unwrap()).unwrap();
-        assert!(!string::is_flat(&strings, again));
-        assert_eq!((fielded.get(mc, rope.value()), mapped.get(mc, again.value()), mapped.get(mc, flat), mapped.has(mc, text(mc, &head))), (Ok(Some(fix(1))), Ok(Some(fix(2))), Ok(Some(fix(2))), Ok(false)));
+        assert_eq!((fielded.get(mc, joined.value()), mapped.get(mc, again.value()), mapped.get(mc, flat), mapped.has(mc, text(mc, &head))), (Ok(Some(fix(1))), Ok(Some(fix(2))), Ok(Some(fix(2))), Ok(false)));
         // Numbers that are objects are shared by value as well.
         let (third, fourth) = (tables.make().unwrap(), tables.make().unwrap());
         third.set_field(mc, Value::flonum(mc, 2.5).unwrap(), fix(3)).unwrap();
@@ -1576,7 +1574,7 @@ fn held_values_are_read_by_position() {
     });
 }
 
-/// A key that is an external string is stored as it is: the table keeps the string of the host, and copies no character. A flat string, a rope and another external string with its characters find the entry.
+/// A key that is an external string is stored as it is: the table keeps the string of the host, and copies no character. A string made with its characters, one joined from two halves and another external string with them find the entry.
 #[test]
 fn an_external_string_is_a_key_as_itself() {
     arena().mutate(|mc| {
@@ -1591,10 +1589,10 @@ fn an_external_string_is_a_key_as_itself() {
         assert_eq!((entries(mc, fielded), entries(mc, mapped), tables.shape(&[outside.value()]).ok()), (vec![(outside.value(), fix(1))], vec![(outside.value(), fix(2))], fielded.shape(mc)));
         // The same text in three other forms.
         let flat = text(mc, &name);
-        let rope = concat(&strings, strings.string(text(mc, &name[..300])).unwrap(), strings.string(text(mc, &name[300..])).unwrap()).unwrap();
+        let joined = concat(&strings, strings.string(text(mc, &name[..300])).unwrap(), strings.string(text(mc, &name[300..])).unwrap()).unwrap();
         let second = strings.external(crate::string::ExternalText::new(name.clone())).unwrap();
-        assert!(flat != outside.value() && rope != outside && second != outside);
-        assert_eq!((fielded.get(mc, flat), mapped.get(mc, rope.value()), mapped.get(mc, second.value()), fielded.get(mc, second.value())), (Ok(Some(fix(1))), Ok(Some(fix(2))), Ok(Some(fix(2))), Ok(Some(fix(1)))));
+        assert!(flat != outside.value() && joined != outside && second != outside);
+        assert_eq!((fielded.get(mc, flat), mapped.get(mc, joined.value()), mapped.get(mc, second.value()), fielded.get(mc, second.value())), (Ok(Some(fix(1))), Ok(Some(fix(2))), Ok(Some(fix(2))), Ok(Some(fix(1)))));
         // A write through another form changes the entry, and the key stays the first external string.
         mapped.set(mc, second.value(), fix(3)).unwrap();
         assert_eq!((entries(mc, mapped), mapped.has(mc, text(mc, &name[1..]))), (vec![(outside.value(), fix(3))], Ok(false)));

@@ -58,5 +58,5 @@ pub use handle::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, RagwortString, StringBuffer, StringBuilder, StringCursor,
     Struct, StructType, Symbol, Syntax, Table, Vector, Weak, WeakRef,
 };
-pub use text::{Pieces, SHORT_TEXT, TextBuffer};
+pub use text::{SHORT_TEXT, TextBuffer};
 pub use value::{Error, Value};

@@ -10,9 +10,9 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use crate::rope::sub;
+use crate::parts::sub;
 use crate::word::{HIGH, ONES, low_bytes};
-use crate::{Chunks, Host, Packed, Res, StrError, StrView, Units, byte_len, chunks, compare_runs, flat, flat_counted, flatten, info, offset};
+use crate::{Host, Packed, Res, StrError, StrView, Units, byte_len, offset, units};
 
 #[cfg(test)]
 #[path = "tests/search.rs"]
@@ -21,19 +21,15 @@ mod tests;
 /// Returns the index of the first occurrence of `pattern` in `string` that starts at or after character `from`, or `None` if there is none.
 #[inline]
 pub fn find<H: Host>(h: &H, string: H::Str, pattern: H::Str, from: usize) -> Result<Option<usize>, H::Error> {
-    match (flat_counted(h, string), flat(h, pattern)) {
-        (Some((text, chars)), Some(pattern)) => find_units::<H, false>(h, text, chars, pattern, from),
-        _ => rope_find::<H, false>(h, string, pattern, from),
-    }
+    let StrView { units: text, chars } = h.view(string);
+    find_units::<H, false>(h, text, chars, units(h, pattern), from)
 }
 
 /// Returns the index of the last occurrence of `pattern` in `string` that ends at or before character `to`, or `None` if there is none.
 #[inline]
 pub fn rfind<H: Host>(h: &H, string: H::Str, pattern: H::Str, to: usize) -> Result<Option<usize>, H::Error> {
-    match (flat_counted(h, string), flat(h, pattern)) {
-        (Some((text, chars)), Some(pattern)) => find_units::<H, true>(h, text, chars, pattern, to),
-        _ => rope_find::<H, true>(h, string, pattern, to),
-    }
+    let StrView { units: text, chars } = h.view(string);
+    find_units::<H, true>(h, text, chars, units(h, pattern), to)
 }
 
 /// Returns the range of a text of `n` bytes to search. A forward search covers `at..n`, and a backward search (`BACK`) covers `0..at`.
@@ -45,21 +41,7 @@ fn room<const BACK: bool>(at: usize, n: usize) -> Range<usize> {
     }
 }
 
-#[inline(never)]
-fn rope_find<H: Host, const BACK: bool>(h: &H, string: H::Str, pattern: H::Str, at: usize) -> Result<Option<usize>, H::Error> {
-    let (is, ip) = (info(h, string), info(h, pattern));
-    if at > is.chars {
-        return Err(StrError::OutOfRange.into());
-    }
-    if ip.bytes > is.bytes {
-        return Ok(None);
-    }
-    let (text, pattern) = (flatten(h, string)?, flatten(h, pattern)?);
-    let (units, chars) = flat_counted(h, text).expect("flattened");
-    find_units::<H, BACK>(h, units, chars, flat(h, pattern).expect("flattened"), at)
-}
-
-/// Searches the flat string `text`, which holds `chars` characters. `at` and the result are character indices.
+/// Searches the string `text`, which holds `chars` characters. `at` and the result are character indices.
 fn find_units<H: Host, const BACK: bool>(h: &H, text: Units<'_>, chars: usize, pattern: Units<'_>, at: usize) -> Result<Option<usize>, H::Error> {
     if at > chars {
         return Err(StrError::OutOfRange.into());
@@ -94,13 +76,7 @@ pub fn rfind_bytes<H: Host>(h: &H, string: H::Str, pattern: H::Str, to: usize) -
     if !crate::is_boundary(h, string, to) {
         return Err(StrError::OutOfRange.into());
     }
-    let (text, pattern) = match (flat(h, string), flat(h, pattern)) {
-        (Some(text), Some(pattern)) => (text, pattern),
-        _ => {
-            let (text, pattern) = (flatten(h, string)?, flatten(h, pattern)?);
-            (flat(h, text).expect("flattened"), flat(h, pattern).expect("flattened"))
-        }
-    };
+    let (text, pattern) = (units(h, string), units(h, pattern));
     if pattern.len() > to {
         return Ok(None);
     }
@@ -114,13 +90,7 @@ pub fn find_bytes<H: Host>(h: &H, string: H::Str, pattern: H::Str, from: usize) 
     if !crate::is_boundary(h, string, from) {
         return Err(StrError::OutOfRange.into());
     }
-    let (text, pattern) = match (flat(h, string), flat(h, pattern)) {
-        (Some(text), Some(pattern)) => (text, pattern),
-        _ => {
-            let (text, pattern) = (flatten(h, string)?, flatten(h, pattern)?);
-            (flat(h, text).expect("flattened"), flat(h, pattern).expect("flattened"))
-        }
-    };
+    let (text, pattern) = (units(h, string), units(h, pattern));
     let room = text.len() - from;
     if pattern.len() > room {
         return Ok(None);
@@ -303,20 +273,20 @@ fn maximal_suffix(pattern: impl Fn(usize) -> u32, pattern_len: usize, order: Ord
 
 #[inline]
 pub fn starts_with<H: Host>(h: &H, string: H::Str, prefix: H::Str) -> Result<bool, H::Error> {
-    match (flat(h, string), flat(h, prefix)) {
-        (Some(units), Some(prefix_units)) if prefix_units.len() <= units.len() => units_at(h, units, 0, prefix_units),
-        (Some(_), Some(_)) => Ok(false),
-        _ => rope_at(h, string, |_, _| 0, prefix),
+    let (text, prefix) = (units(h, string), units(h, prefix));
+    if prefix.len() > text.len() {
+        return Ok(false);
     }
+    units_at(h, text, 0, prefix)
 }
 
 #[inline]
 pub fn ends_with<H: Host>(h: &H, string: H::Str, suffix: H::Str) -> Result<bool, H::Error> {
-    match (flat(h, string), flat(h, suffix)) {
-        (Some(units), Some(suffix_units)) if suffix_units.len() <= units.len() => units_at(h, units, units.len() - suffix_units.len(), suffix_units),
-        (Some(_), Some(_)) => Ok(false),
-        _ => rope_at(h, string, |n, suffix_len| n - suffix_len, suffix),
+    let (text, suffix) = (units(h, string), units(h, suffix));
+    if suffix.len() > text.len() {
+        return Ok(false);
     }
+    units_at(h, text, text.len() - suffix.len(), suffix)
 }
 
 /// Returns whether `units` contains the bytes of `part` starting at byte `at`. The caller ensures that `part` fits there.
@@ -334,35 +304,9 @@ fn units_at<H: Host>(h: &H, units: Units<'_>, at: usize, part: Units<'_>) -> Res
     Ok(run.equal(part))
 }
 
-/// Returns whether `string` contains the bytes of `part` at the byte offset that `at` returns. `at` is called with the byte lengths of
-/// `string` and `part`. Returns `false` if `part` is longer than `string`.
-#[inline(never)]
-fn rope_at<H: Host>(h: &H, string: H::Str, at: fn(usize, usize) -> usize, part: H::Str) -> Result<bool, H::Error> {
-    let (n, part_len) = (byte_len(h, string), byte_len(h, part));
-    if part_len > n {
-        return Ok(false);
-    }
-    h.charge(part_len as u64)?;
-    let at = at(n, part_len);
-    Ok(compare_runs(Chunks::new(h, string, at, at + part_len), chunks(h, part)).is_eq())
-}
-
 /// Returns the number of bytes of the character that starts at byte `at` of `string`.
-fn char_size_at<H: Host>(h: &H, mut string: H::Str, mut at: usize) -> usize {
-    loop {
-        match h.view(string) {
-            StrView::Flat { units, .. } => return units.char_at(at).1,
-            StrView::Rope { flat: Some(flat), .. } => string = flat,
-            StrView::Rope { left, right, .. } => {
-                let left_bytes = byte_len(h, left);
-                (string, at) = if at < left_bytes {
-                    (left, at)
-                } else {
-                    (right, at - left_bytes)
-                };
-            }
-        }
-    }
+fn char_size_at<H: Host>(h: &H, string: H::Str, at: usize) -> usize {
+    units(h, string).char_at(at).1
 }
 
 /// Returns an iterator over the pieces of `string` between occurrences of `separator`, in order. There is one more piece than there are
@@ -413,14 +357,12 @@ impl<H: Host> Iterator for Split<'_, H> {
 
 /// Returns an iterator over the runs of non-whitespace characters in `string`. No run is empty.
 pub fn split_whitespace<H: Host>(h: &H, string: H::Str) -> SplitWhitespace<'_, H> {
-    SplitWhitespace { h, s: string, text: None, at: Some(0) }
+    SplitWhitespace { h, s: string, at: Some(0) }
 }
 
 pub struct SplitWhitespace<'h, H: Host> {
     h: &'h H,
     s: H::Str,
-    /// The flattened `s` and its bytes. They are set when the first run is requested.
-    text: Option<(H::Str, Units<'h>)>,
     /// The byte offset from which to look for the next run, or `None` once there are no more runs.
     at: Option<usize>,
 }
@@ -430,16 +372,7 @@ impl<H: Host> Iterator for SplitWhitespace<'_, H> {
 
     fn next(&mut self) -> Option<Res<H>> {
         let (h, from) = (self.h, self.at?);
-        let (text, units) = match self.text {
-            Some(text) => text,
-            None => match flatten(h, self.s) {
-                Ok(text) => *self.text.insert((text, flat(h, text).expect("flattened"))),
-                Err(error) => {
-                    self.at = None;
-                    return Some(Err(error));
-                }
-            },
-        };
+        let units = units(h, self.s);
         let n = units.len();
         let start = spaces_end(units, from);
         if start == n {
@@ -455,7 +388,7 @@ impl<H: Host> Iterator for SplitWhitespace<'_, H> {
             end += size;
         }
         self.at = Some(end);
-        Some(h.charge((end - from) as u64).and_then(|()| sub(h, text, start, end, None)))
+        Some(h.charge((end - from) as u64).and_then(|()| sub(h, self.s, start, end, None)))
     }
 }
 
@@ -486,8 +419,7 @@ pub fn trim_end<H: Host>(h: &H, string: H::Str) -> Res<H> {
 }
 
 fn trimmed<H: Host>(h: &H, string: H::Str, start: bool, end: bool) -> Res<H> {
-    let text = flatten(h, string)?;
-    let units = flat(h, text).expect("flattened");
+    let units = units(h, string);
     let n = units.len();
     let from = if start {
         spaces_end(units, 0)
@@ -506,5 +438,5 @@ fn trimmed<H: Host>(h: &H, string: H::Str, start: bool, end: bool) -> Res<H> {
     if from == 0 && to == n {
         return Ok(string);
     }
-    sub(h, text, from, to, None)
+    sub(h, string, from, to, None)
 }

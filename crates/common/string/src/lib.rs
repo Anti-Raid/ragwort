@@ -1,7 +1,7 @@
 //! Immutable UTF-8 strings parameterized over an arbitrary heap via [`Host`].
 //!
-//! Strings are either flat UTF-8 byte arrays (heap-allocated or [`External`]) or balanced binary
-//! ropes built by [`concat()`] when copying would be too expensive.
+//! A string is one run of UTF-8 bytes, in the host's heap or [`External`]. Concatenation copies; a program that builds a long
+//! string a piece at a time uses a string builder instead.
 //!
 //! # Positions
 //!
@@ -19,7 +19,7 @@ mod external;
 mod hash;
 mod intern;
 mod iter;
-mod rope;
+mod parts;
 mod search;
 mod units;
 mod word;
@@ -39,12 +39,12 @@ pub use digit::digit_value;
 pub use external::{External, ExternalText, check_external};
 pub use hash::{hash, hash_str, hash_units};
 pub use intern::{Table, intern, intern_str};
-pub use iter::{Chars, Chunks};
-pub use rope::{concat, concat_all, flatten, substring, substring_bytes};
+pub use iter::Chars;
+pub use parts::{concat, concat_all, substring, substring_bytes};
 pub use search::{Split, SplitWhitespace, ends_with, find, find_bytes, rfind, rfind_bytes, split, split_whitespace, splitn, starts_with, trim, trim_end, trim_start};
 pub use units::{Inline, Packed, PackedMut, Units, UnitsMut};
 
-/// Maximum string length in bytes (ropes can share subtrees, so memory alone does not bound length).
+/// Maximum string length in bytes. Memory bounds it too; this keeps sums of lengths from overflowing.
 // A 32-bit `usize` cannot hold 2^48. There the limit is half of `usize::MAX`, so the sum of two lengths cannot overflow.
 pub const MAX_LEN: usize = if usize::BITS > 48 {
     ((1u64 << 48) - 1) as usize
@@ -60,31 +60,30 @@ pub enum StrError {
     NotUtf8,
 }
 
-/// String metadata stored in each rope node.
+/// The size of a string.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Info {
     pub bytes: usize,
     /// Character count (equals `bytes` iff the string is ASCII).
     pub chars: usize,
-    /// Tree height to the deepest flat leaf (`0` for flat strings).
-    pub depth: u8,
 }
 
-pub enum StrView<'a, S> {
-    Flat { units: Units<'a>, chars: usize },
-    /// `flat` holds the cached flattened copy from [`Host::flattened`], if any.
-    Rope { left: S, right: S, info: Info, flat: Option<S> },
+/// The text of a string: its UTF-8 bytes and its number of characters.
+#[derive(Clone, Copy)]
+pub struct StrView<'a> {
+    pub units: Units<'a>,
+    pub chars: usize,
 }
 
-/// Heap interface for reading and allocating strings ([`Host::view`], [`Host::flat`], [`Host::rope`]).
+/// Heap interface for reading and allocating strings ([`Host::view`], [`Host::flat`]).
 pub trait Host {
     /// Handle to a string; equal handles refer to the same string.
     type Str: Copy + Eq;
     type Error: From<StrError>;
 
-    fn view(&self, string: Self::Str) -> StrView<'_, Self::Str>;
+    fn view(&self, string: Self::Str) -> StrView<'_>;
 
-    /// Allocates a zero-initialized flat string of `bytes` bytes (`chars` characters) and runs `init` to write its UTF-8.
+    /// Allocates a zero-initialized string of `bytes` bytes (`chars` characters) and runs `init` to write its UTF-8.
     /// Existing views remain valid during `init`. Interning hosts may return an existing equal string.
     fn flat(&self, bytes: usize, chars: usize, init: impl FnOnce(UnitsMut<'_>)) -> Result<Self::Str, Self::Error>;
 
@@ -101,7 +100,7 @@ pub trait Host {
         Ok(None)
     }
 
-    /// Optionally returns a zero-copy slice of flat string `string[start..end]` (both UTF-8 boundaries).
+    /// Optionally returns a zero-copy slice of `string[start..end]` (both UTF-8 boundaries).
     /// Defaults to `None`, causing the caller to copy the bytes.
     fn slice(&self, string: Self::Str, start: usize, end: usize, chars: Option<usize>) -> Result<Option<Self::Str>, Self::Error> {
         let _ = (string, start, end, chars);
@@ -111,10 +110,8 @@ pub trait Host {
     /// Returns `string`'s [`Info`]. Override if metadata can be read more cheaply than [`Host::view`].
     #[inline]
     fn info(&self, string: Self::Str) -> Info {
-        match self.view(string) {
-            StrView::Flat { units, chars } => Info { bytes: units.len(), chars, depth: 0 },
-            StrView::Rope { info, .. } => info,
-        }
+        let view = self.view(string);
+        Info { bytes: view.units.len(), chars: view.chars }
     }
 
     /// Returns `string`'s [`Info`] if the host knows it without reading the text, such as for text that is read on first use.
@@ -122,20 +119,6 @@ pub trait Host {
     fn known_info(&self, string: Self::Str) -> Option<Info> {
         let _ = string;
         None
-    }
-
-    /// Allocates a rope node joining two non-empty strings `left` and `right` with precomputed `info`.
-    fn rope(&self, left: Self::Str, right: Self::Str, info: Info) -> Result<Self::Str, Self::Error>;
-
-    /// Caches `flat` as the flattened backing of `rope` for future [`StrView::Rope`] views.
-    fn flattened(&self, rope: Self::Str, flat: Self::Str) {
-        let _ = (rope, flat);
-    }
-
-    /// Increments and returns the indexed read count for `rope` to trigger lazy flattening; `0` disables flattening.
-    fn count_read(&self, rope: Self::Str) -> u64 {
-        let _ = rope;
-        0
     }
 
     /// Charges `work` byte-operations against the host's fuel/budget before proceeding.
@@ -153,7 +136,13 @@ pub(crate) fn info<H: Host>(h: &H, string: H::Str) -> Info {
     h.info(string)
 }
 
-/// Charges for finding character `index` in the flat string `units`, which holds `chars` characters. Text that is not ASCII is
+/// Returns the UTF-8 bytes of `string`.
+#[inline]
+pub fn units<H: Host>(h: &H, string: H::Str) -> Units<'_> {
+    h.view(string).units
+}
+
+/// Charges for finding character `index` in the string `units`, which holds `chars` characters. Text that is not ASCII is
 /// scanned from its start, so the cost grows with `index`.
 #[inline]
 pub(crate) fn charge_scan<H: Host>(h: &H, units: Units<'_>, chars: usize, index: usize) -> Result<(), H::Error> {
@@ -163,7 +152,7 @@ pub(crate) fn charge_scan<H: Host>(h: &H, units: Units<'_>, chars: usize, index:
     h.charge(index.min(chars) as u64)
 }
 
-/// Returns the byte offset of character `index` in the flat string `units`, which holds `chars` characters. `index` is at most `chars`.
+/// Returns the byte offset of character `index` in the string `units`, which holds `chars` characters. `index` is at most `chars`.
 #[inline]
 pub(crate) fn offset(units: Units<'_>, chars: usize, index: usize) -> usize {
     if chars == units.len() {
@@ -174,72 +163,31 @@ pub(crate) fn offset(units: Units<'_>, chars: usize, index: usize) -> usize {
 }
 
 /// Returns the byte offset of character `index` of `string`. `index` is at most the number of characters.
-pub(crate) fn byte_offset<H: Host>(h: &H, mut string: H::Str, mut index: usize) -> Result<usize, H::Error> {
-    let mut base = 0;
-    loop {
-        match h.view(string) {
-            StrView::Flat { units, chars } => {
-                charge_scan(h, units, chars, index)?;
-                return Ok(base + offset(units, chars, index));
-            }
-            StrView::Rope { info, .. } if info.chars == info.bytes => return Ok(base + index),
-            StrView::Rope { flat: Some(flat), .. } => string = flat,
-            StrView::Rope { left, right, .. } => {
-                let left_info = info(h, left);
-                if index < left_info.chars {
-                    string = left;
-                } else {
-                    (base, index, string) = (base + left_info.bytes, index - left_info.chars, right);
-                }
-            }
-        }
-    }
-}
-
-/// Returns the flat string of `string` that holds byte `at`, and the offset of that byte in it. `at` is less than the number of bytes.
-fn leaf<H: Host>(h: &H, mut string: H::Str, mut at: usize) -> (Units<'_>, usize) {
-    loop {
-        match h.view(string) {
-            StrView::Flat { units, .. } => return (units, at),
-            StrView::Rope { flat: Some(flat), .. } => string = flat,
-            StrView::Rope { left, right, .. } => {
-                let left_bytes = info(h, left).bytes;
-                (string, at) = if at < left_bytes {
-                    (left, at)
-                } else {
-                    (right, at - left_bytes)
-                };
-            }
-        }
-    }
+pub(crate) fn byte_offset<H: Host>(h: &H, string: H::Str, index: usize) -> Result<usize, H::Error> {
+    let StrView { units, chars } = h.view(string);
+    charge_scan(h, units, chars, index)?;
+    Ok(offset(units, chars, index))
 }
 
 /// Returns whether byte offset `at` is a UTF-8 character boundary in `string` (including `0` and `byte_len`).
 #[inline]
 pub fn is_boundary<H: Host>(h: &H, string: H::Str, at: usize) -> bool {
-    let (units, offset) = match h.view(string) {
-        StrView::Flat { units, .. } => (units, at),
-        StrView::Rope { info, .. } if at < info.bytes => leaf(h, string, at),
-        StrView::Rope { info, .. } => return at == info.bytes,
-    };
-    if offset >= units.len() {
-        return offset == units.len();
+    let units = units(h, string);
+    if at >= units.len() {
+        return at == units.len();
     }
-    units.byte(offset) & 0xC0 != 0x80
+    units.byte(at) & 0xC0 != 0x80
 }
 
 /// Returns `(char, utf8_len)` starting at byte offset `at`, or `OutOfRange` if `at` is not a character start.
 #[inline]
 pub fn char_at_byte<H: Host>(h: &H, string: H::Str, at: usize) -> Result<(char, usize), H::Error> {
-    match h.view(string) {
-        StrView::Flat { units, .. } => flat_char_at_byte(units, at).ok_or_else(|| StrError::OutOfRange.into()),
-        StrView::Rope { info, .. } => rope_char_at_byte(h, string, at, info.bytes),
-    }
+    units_char_at_byte(units(h, string), at).ok_or_else(|| StrError::OutOfRange.into())
 }
 
-/// Returns `(char, utf8_len)` at byte offset `at` of flat string `units`.
+/// Returns `(char, utf8_len)` at byte offset `at` of `units`.
 #[inline]
-fn flat_char_at_byte(units: Units<'_>, at: usize) -> Option<(char, usize)> {
+fn units_char_at_byte(units: Units<'_>, at: usize) -> Option<(char, usize)> {
     if at >= units.len() {
         return None;
     }
@@ -253,63 +201,33 @@ fn flat_char_at_byte(units: Units<'_>, at: usize) -> Option<(char, usize)> {
     Some(units.char_at(at))
 }
 
-/// Out-of-line rope path for [`char_at_byte`].
-#[inline(never)]
-fn rope_char_at_byte<H: Host>(h: &H, string: H::Str, at: usize, bytes: usize) -> Result<(char, usize), H::Error> {
-    if at >= bytes {
-        return Err(StrError::OutOfRange.into());
-    }
-    let (units, offset) = leaf(h, string, at);
-    flat_char_at_byte(units, offset).ok_or_else(|| StrError::OutOfRange.into())
-}
-
 /// Returns the starting byte offset of the character immediately before `at`. Fails if `at == 0` or not a UTF-8 boundary.
 pub fn byte_before<H: Host>(h: &H, string: H::Str, at: usize) -> Result<usize, H::Error> {
     if at == 0 || !is_boundary(h, string, at) {
         return Err(StrError::OutOfRange.into());
     }
-    // UTF-8 characters never span rope leaves, so the whole character lives in the leaf containing `at - 1`.
-    let (units, offset) = leaf(h, string, at - 1);
-    Ok(at - 1 - (offset - units.before(offset + 1)))
+    Ok(units(h, string).before(at))
 }
 
 /// Returns the byte at offset `at`.
 pub fn byte_at<H: Host>(h: &H, string: H::Str, at: usize) -> Result<u8, H::Error> {
-    if at >= byte_len(h, string) {
+    let units = units(h, string);
+    if at >= units.len() {
         return Err(StrError::OutOfRange.into());
     }
-    let (units, offset) = leaf(h, string, at);
-    Ok(units.byte(offset))
+    Ok(units.byte(at))
 }
 
 /// Returns the character index at UTF-8 byte boundary `at`, or `OutOfRange` if `at` is not a boundary.
-pub fn char_index<H: Host>(h: &H, mut string: H::Str, mut at: usize) -> Result<usize, H::Error> {
+pub fn char_index<H: Host>(h: &H, string: H::Str, at: usize) -> Result<usize, H::Error> {
     if !is_boundary(h, string, at) {
         return Err(StrError::OutOfRange.into());
     }
-    let mut before = 0;
-    loop {
-        match h.view(string) {
-            StrView::Flat { units, chars } => {
-                let counted = if chars == units.len() {
-                    at
-                } else {
-                    units.slice(0..at).count_chars()
-                };
-                return Ok(before + counted);
-            }
-            StrView::Rope { info, .. } if info.chars == info.bytes => return Ok(before + at),
-            StrView::Rope { flat: Some(flat), .. } => string = flat,
-            StrView::Rope { left, right, .. } => {
-                let left_info = info(h, left);
-                if at < left_info.bytes {
-                    string = left;
-                } else {
-                    (before, at, string) = (before + left_info.chars, at - left_info.bytes, right);
-                }
-            }
-        }
+    let StrView { units, chars } = h.view(string);
+    if chars == units.len() {
+        return Ok(at);
     }
+    Ok(units.slice(0..at).count_chars())
 }
 
 /// Returns the byte offset at which character `index` of `string` starts. `index` can be the number of characters, which gives the number of bytes.
@@ -377,25 +295,17 @@ pub fn byte_len<H: Host>(h: &H, string: H::Str) -> usize {
     info(h, string).bytes
 }
 
-pub fn is_flat<H: Host>(h: &H, string: H::Str) -> bool {
-    matches!(h.view(string), StrView::Flat { .. })
-}
-
-/// Returns the character at index `i` (O(1) for flat ASCII; lazily flattens frequently-indexed ASCII ropes).
+/// Returns the character at index `i` (O(1) for ASCII).
 #[inline]
 pub fn char_at<H: Host>(h: &H, string: H::Str, i: usize) -> Result<char, H::Error> {
-    match h.view(string) {
-        StrView::Flat { units, chars } => {
-            charge_scan(h, units, chars, i)?;
-            flat_char_at(units, chars, i).ok_or_else(|| StrError::OutOfRange.into())
-        }
-        StrView::Rope { .. } => rope_char_at(h, string, i),
-    }
+    let StrView { units, chars } = h.view(string);
+    charge_scan(h, units, chars, i)?;
+    units_char_at(units, chars, i).ok_or_else(|| StrError::OutOfRange.into())
 }
 
-/// Returns character `i` of flat string `units` (`chars` characters).
+/// Returns character `i` of `units` (`chars` characters).
 #[inline]
-fn flat_char_at(units: Units<'_>, chars: usize, i: usize) -> Option<char> {
+fn units_char_at(units: Units<'_>, chars: usize, i: usize) -> Option<char> {
     if i >= chars {
         return None;
     }
@@ -405,45 +315,8 @@ fn flat_char_at(units: Units<'_>, chars: usize, i: usize) -> Option<char> {
     Some(units.char_at(units.offset_of(i)).0)
 }
 
-/// Out-of-line rope path for [`char_at`] so flat paths stay small when inlined.
-#[inline(never)]
-fn rope_char_at<H: Host>(h: &H, mut string: H::Str, mut i: usize) -> Result<char, H::Error> {
-    match h.view(string) {
-        StrView::Rope { flat: Some(flat), .. } => string = flat,
-        // Only flatten ASCII ropes: flat ASCII gives O(1) indexing, whereas non-ASCII ropes are faster to index by subtree counts than linear scanning.
-        StrView::Rope { info, .. } if info.chars == info.bytes && h.count_read(string).saturating_mul(rope::CHARS_PER_READ) >= info.chars as u64 => {
-            string = flatten(h, string)?;
-        }
-        _ => {}
-    }
-    loop {
-        match h.view(string) {
-            StrView::Flat { units, chars } => {
-                charge_scan(h, units, chars, i)?;
-                return flat_char_at(units, chars, i).ok_or_else(|| StrError::OutOfRange.into());
-            }
-            StrView::Rope { flat: Some(flat), .. } => string = flat,
-            StrView::Rope { left, right, info, .. } => {
-                if i >= info.chars {
-                    return Err(StrError::OutOfRange.into());
-                }
-                let left_chars = len(h, left);
-                (string, i) = if i < left_chars {
-                    (left, i)
-                } else {
-                    (right, i - left_chars)
-                };
-            }
-        }
-    }
-}
-
-pub fn chunks<H: Host>(h: &H, string: H::Str) -> Chunks<'_, H> {
-    Chunks::new(h, string, 0, byte_len(h, string))
-}
-
-pub fn chars<H: Host>(h: &H, string: H::Str) -> Chars<'_, H> {
-    Chars::new(chunks(h, string))
+pub fn chars<H: Host>(h: &H, string: H::Str) -> Chars<'_> {
+    Chars::new(units(h, string))
 }
 
 /// Compares `a` and `b` lexicographically by code point. If one string is a prefix of the other, the shorter string orders first.
@@ -453,48 +326,10 @@ pub fn compare<H: Host>(h: &H, a: H::Str, b: H::Str) -> Result<Ordering, H::Erro
     if a == b {
         return Ok(Ordering::Equal);
     }
-    if let (Some(units_a), Some(units_b)) = (flat(h, a), flat(h, b)) {
-        let n = units_a.len().min(units_b.len());
-        h.charge(n as u64)?;
-        return Ok(units_a.slice(0..n).compare(units_b.slice(0..n)).then(units_a.len().cmp(&units_b.len())));
-    }
-    rope_compare(h, a, b)
-}
-
-#[inline(never)]
-fn rope_compare<H: Host>(h: &H, a: H::Str, b: H::Str) -> Result<Ordering, H::Error> {
-    let ((ia, fa), (ib, fb)) = (summary(h, a), summary(h, b));
-    let n = ia.bytes.min(ib.bytes);
+    let (units_a, units_b) = (units(h, a), units(h, b));
+    let n = units_a.len().min(units_b.len());
     h.charge(n as u64)?;
-    if let (Some(units_a), Some(units_b)) = (fa, fb) {
-        return Ok(units_a.slice(0..n).compare(units_b.slice(0..n)).then(ia.bytes.cmp(&ib.bytes)));
-    }
-    compare_chunks(h, a, b)
-}
-
-#[inline(never)]
-fn compare_chunks<H: Host>(h: &H, a: H::Str, b: H::Str) -> Result<Ordering, H::Error> {
-    Ok(compare_runs(chunks(h, a), chunks(h, b)).then(byte_len(h, a).cmp(&byte_len(h, b))))
-}
-
-/// Compares the bytes of two chunk sequences, up to the length of the shorter sequence. Returns `Equal` if they agree over that length.
-pub(crate) fn compare_runs<'a>(mut ca: impl Iterator<Item = Units<'a>>, mut cb: impl Iterator<Item = Units<'a>>) -> Ordering {
-    let (mut run_a, mut run_b) = (Units::Slice(&[]), Units::Slice(&[]));
-    loop {
-        while run_a.is_empty() {
-            let Some(next) = ca.next() else { return Ordering::Equal };
-            run_a = next;
-        }
-        while run_b.is_empty() {
-            let Some(next) = cb.next() else { return Ordering::Equal };
-            run_b = next;
-        }
-        let n = run_a.len().min(run_b.len());
-        match run_a.slice(0..n).compare(run_b.slice(0..n)) {
-            Ordering::Equal => (run_a, run_b) = (run_a.slice(n..run_a.len()), run_b.slice(n..run_b.len())),
-            order => return order,
-        }
-    }
+    Ok(units_a.slice(0..n).compare(units_b.slice(0..n)).then(units_a.len().cmp(&units_b.len())))
 }
 
 #[inline]
@@ -506,77 +341,35 @@ pub fn equal<H: Host>(h: &H, a: H::Str, b: H::Str) -> Result<bool, H::Error> {
     if let (Some(first), Some(second)) = (h.known(a), h.known(b)) {
         return Ok(first == second);
     }
-    if let (Some(units_a), Some(units_b)) = (flat(h, a), flat(h, b)) {
-        if units_a.len() != units_b.len() {
-            return Ok(false);
-        }
-        h.charge(units_a.len() as u64)?;
-        // A host that interns its strings interns the two. They are compared as handles, now and from now on.
-        if let (Some(first), Some(second)) = (h.canonical(a)?, h.canonical(b)?) {
-            return Ok(first == second);
-        }
-        return Ok(units_a.equal(units_b));
+    let (units_a, units_b) = (units(h, a), units(h, b));
+    if units_a.len() != units_b.len() {
+        return Ok(false);
     }
-    rope_equal(h, a, b, true)
+    h.charge(units_a.len() as u64)?;
+    // A host that interns its strings interns the two. They are compared as handles, now and from now on.
+    if let (Some(first), Some(second)) = (h.canonical(a)?, h.canonical(b)?) {
+        return Ok(first == second);
+    }
+    Ok(units_a.equal(units_b))
 }
 
-/// Compares `a` and `b` by raw characters without interning or mutating ropes (used by intern table lookups).
+/// Compares `a` and `b` by raw characters without interning (used by intern table lookups).
 pub fn same_chars<H: Host>(h: &H, a: H::Str, b: H::Str) -> Result<bool, H::Error> {
     if a == b {
         return Ok(true);
     }
-    rope_equal(h, a, b, false)
-}
-
-/// Equality slow path for ropes or non-interning comparisons.
-#[inline(never)]
-fn rope_equal<H: Host>(h: &H, a: H::Str, b: H::Str, intern: bool) -> Result<bool, H::Error> {
-    let (ia, fa) = summary(h, a);
-    let (ib, fb) = summary(h, b);
-    if ia.bytes != ib.bytes || ia.chars != ib.chars {
+    let (units_a, units_b) = (units(h, a), units(h, b));
+    if units_a.len() != units_b.len() {
         return Ok(false);
     }
-    h.charge(ia.bytes as u64)?;
-    // The two interned strings are compared as handles, now and from now on.
-    if intern
-        && let (Some(first), Some(second)) = (h.canonical(a)?, h.canonical(b)?)
-    {
-        return Ok(first == second);
-    }
-    if let (Some(units_a), Some(units_b)) = (fa, fb) {
-        return Ok(units_a.equal(units_b));
-    }
-    Ok(compare_chunks(h, a, b)? == Ordering::Equal)
+    h.charge(units_a.len() as u64)?;
+    Ok(units_a.equal(units_b))
 }
 
 /// Returns whether `string` has the same characters as `text`.
 #[inline]
 pub fn equal_str<H: Host>(h: &H, string: H::Str, text: &str) -> Result<bool, H::Error> {
-    match flat(h, string) {
-        Some(units) => units_equal_str(h, units, text),
-        None => rope_equal_str(h, string, text),
-    }
-}
-
-#[inline(never)]
-fn rope_equal_str<H: Host>(h: &H, string: H::Str, text: &str) -> Result<bool, H::Error> {
-    let (info, flat) = summary(h, string);
-    if let Some(units) = flat {
-        return units_equal_str(h, units, text);
-    }
-    if info.bytes != text.len() {
-        return Ok(false);
-    }
-    h.charge(info.bytes as u64)?;
-    let mut rest = text.as_bytes();
-    for chunk in chunks(h, string) {
-        let (head, tail) = rest.split_at(chunk.len());
-        if !chunk.equal_bytes(head) {
-            return Ok(false);
-        }
-        rest = tail;
-    }
-    Ok(true)
+    units_equal_str(h, units(h, string), text)
 }
 
 #[inline]
@@ -599,37 +392,6 @@ fn units_equal_str<H: Host>(h: &H, units: Units<'_>, text: &str) -> Result<bool,
     Ok(false)
 }
 
-/// Returns the bytes of `string` if it is flat, or `None` if it is a rope.
-#[inline]
-fn flat<H: Host>(h: &H, string: H::Str) -> Option<Units<'_>> {
-    match h.view(string) {
-        StrView::Flat { units, .. } => Some(units),
-        StrView::Rope { .. } => None,
-    }
-}
-
-/// Returns the bytes of `string` and its number of characters if it is flat, or `None` if it is a rope.
-#[inline]
-fn flat_counted<H: Host>(h: &H, string: H::Str) -> Option<(Units<'_>, usize)> {
-    match h.view(string) {
-        StrView::Flat { units, chars } => Some((units, chars)),
-        StrView::Rope { .. } => None,
-    }
-}
-
-/// Returns the [`Info`] of `string` and, if `string` is flat or is a rope with a flat copy, its bytes.
-/// It views `string` only once.
-fn summary<H: Host>(h: &H, string: H::Str) -> (Info, Option<Units<'_>>) {
-    match h.view(string) {
-        StrView::Flat { units, chars } => (Info { bytes: units.len(), chars, depth: 0 }, Some(units)),
-        StrView::Rope { info, flat: Some(flat), .. } => match h.view(flat) {
-            StrView::Flat { units, .. } => (info, Some(units)),
-            StrView::Rope { .. } => (info, None),
-        },
-        StrView::Rope { info, .. } => (info, None),
-    }
-}
-
 /// Returns the number of bytes that `string` takes as UTF-8. It is kept in the string, so no character is read.
 pub fn utf8_len<H: Host>(h: &H, string: H::Str) -> Result<usize, H::Error> {
     Ok(byte_len(h, string))
@@ -639,34 +401,14 @@ pub fn utf8_len<H: Host>(h: &H, string: H::Str) -> Result<usize, H::Error> {
 ///
 /// This is the cheap way to get a short string as a `&str`: it allocates nothing and uses no formatter.
 pub fn copy_utf8<H: Host>(h: &H, string: H::Str, out: &mut [u8]) -> Option<usize> {
-    let mut written = 0;
-    match flat(h, string) {
-        Some(units) => {
-            units.copy_to(out.get_mut(..units.len())?);
-            written = units.len();
-        }
-        None => {
-            for chunk in chunks(h, string) {
-                chunk.copy_to(out.get_mut(written..written + chunk.len())?);
-                written += chunk.len();
-            }
-        }
-    }
-    Some(written)
+    let units = units(h, string);
+    units.copy_to(out.get_mut(..units.len())?);
+    Some(units.len())
 }
 
 /// Copies `string[start..end]` into `out` (which must have length `end - start`). Valid UTF-8 if both offsets are character boundaries.
 pub fn copy_bytes<H: Host>(h: &H, string: H::Str, start: usize, end: usize, out: &mut [u8]) {
-    match flat(h, string) {
-        Some(units) => units.slice(start..end).copy_to(out),
-        None => {
-            let mut written = 0;
-            for chunk in Chunks::new(h, string, start, end) {
-                chunk.copy_to(&mut out[written..]);
-                written += chunk.len();
-            }
-        }
-    }
+    units(h, string).slice(start..end).copy_to(out);
 }
 
 /// Appends `string`'s raw UTF-8 bytes directly to `out` without re-encoding or validation.
@@ -701,14 +443,7 @@ pub struct Display<'h, H: Host> {
 impl<H: Host> fmt::Display for Display<'_, H> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = Utf8 { f: formatter, buf: [0; 256], n: 0 };
-        match flat(self.h, self.s) {
-            Some(units) => out.units(units)?,
-            None => {
-                for chunk in chunks(self.h, self.s) {
-                    out.units(chunk)?;
-                }
-            }
-        }
+        out.units(units(self.h, self.s))?;
         out.flush()
     }
 }

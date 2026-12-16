@@ -318,7 +318,7 @@ impl<'a> Units<'a> {
         }
     }
 
-    /// Returns the bytes in `range`. This is always inlined. The rope walks call it on their hot path, and LLVM's own
+    /// Returns the bytes in `range`. This is always inlined: searches and comparisons call it on their hot path, and LLVM's own
     /// inlining decision there changes with unrelated code elsewhere in the program.
     #[inline(always)]
     pub fn slice(self, range: Range<usize>) -> Self {

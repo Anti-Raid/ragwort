@@ -9,7 +9,7 @@ use std::char::{ToLowercase, ToUppercase};
 use std::iter::FlatMap;
 
 use crate::word::{HIGH, ONES};
-use crate::{Host, Res, byte_len, chars, flat_counted, from_chars};
+use crate::{Host, Res, StrView, byte_len, chars, from_chars};
 
 #[cfg(test)]
 #[path = "tests/case.rs"]
@@ -55,9 +55,10 @@ pub fn compare_ci<H: Host>(h: &H, a: H::Str, b: H::Str) -> Result<Ordering, H::E
         return Ok(Ordering::Equal);
     }
     h.charge((byte_len(h, a) + byte_len(h, b)) as u64)?;
-    // A flat string is ASCII exactly when it has as many characters as bytes. Two ASCII strings are folded and compared a word at a time, however they are stored.
-    let (ascii_a, ascii_b) = (flat_counted(h, a).filter(|(units, chars)| units.len() == *chars), flat_counted(h, b).filter(|(units, chars)| units.len() == *chars));
-    if let (Some((units_a, _)), Some((units_b, _))) = (ascii_a, ascii_b) {
+    // A string is ASCII exactly when it has as many characters as bytes. Two ASCII strings are folded and compared a word at a time, however they are stored.
+    let (view_a, view_b) = (h.view(a), h.view(b));
+    if view_a.units.len() == view_a.chars && view_b.units.len() == view_b.chars {
+        let (units_a, units_b) = (view_a.units, view_b.units);
         let n = units_a.len().min(units_b.len());
         let (head_a, head_b) = (units_a.slice(0..n), units_b.slice(0..n));
         for index in 0..n.div_ceil(8) {
@@ -132,7 +133,8 @@ impl Case {
 fn map_case<H: Host>(h: &H, string: H::Str, case: Case) -> Res<H> {
     h.charge(byte_len(h, string) as u64)?;
     // ASCII text is mapped a word at a time, however it is stored.
-    if let Some((units, _)) = flat_counted(h, string).filter(|(units, chars)| units.len() == *chars) {
+    let StrView { units, chars: count } = h.view(string);
+    if units.len() == count {
         let n = units.len();
         let words = (0..n.div_ceil(8)).map(move |index| units.byte_chunk(index));
         if words.clone().all(|word| case.ascii(word) == word) {

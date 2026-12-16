@@ -101,7 +101,7 @@ fn each_kind_of_object_gets_its_handle_type() {
     let mut arena = arena();
     let cases = [
         ("\"a string that is longer than a value word\"", "string", "\"a string that is longer than a value word\""),
-        ("(string-append \"one part and \" \"another part of a rope\")", "string", "\"one part and another part of a rope\""),
+        ("(string-append \"one part and \" \"another part of a string\")", "string", "\"one part and another part of a string\""),
         ("'name", "symbol", "name"),
         ("'#:name", "keyword", "#:name"),
         ("(expt 2 100)", "number", "1267650600228229401496703205376"),

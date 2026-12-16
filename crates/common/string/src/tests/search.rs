@@ -61,8 +61,8 @@ fn find_agrees_with_a_naive_search() {
         let pattern = pattern_for(&mut rng, &text);
         let (from, to) = (rng.below(text.len() + 1), rng.below(text.len() + 1));
         let (want, want_last) = (naive(&text, &pattern, from), naive_last(&text, &pattern, to));
-        let patterns = shapes(&h, &pattern, rng.below(pattern.len() + 1));
-        for s in shapes(&h, &text, rng.below(text.len() + 1)) {
+        let patterns = shapes(&h, &pattern);
+        for s in shapes(&h, &text) {
             for &p in &patterns {
                 assert_eq!(find(&h, s, p, from), Ok(want), "{pattern:?} in {text:?} from {from}");
                 assert_eq!(rfind(&h, s, p, to), Ok(want_last), "last {pattern:?} in {text:?} to {to}");
@@ -122,8 +122,8 @@ fn prefixes_and_suffixes() {
         let n = rng.below(40);
         let text = few_letters(&mut rng, n);
         let part = pattern_for(&mut rng, &text);
-        let parts = shapes(&h, &part, rng.below(part.len() + 1));
-        for s in shapes(&h, &text, rng.below(text.len() + 1)) {
+        let parts = shapes(&h, &part);
+        for s in shapes(&h, &text) {
             for &p in &parts {
                 assert_eq!(starts_with(&h, s, p), Ok(text.starts_with(&part)), "{text:?} starts {part:?}");
                 assert_eq!(ends_with(&h, s, p), Ok(text.ends_with(&part)), "{text:?} ends {part:?}");
@@ -174,7 +174,7 @@ fn splits_agree_with_a_model() {
             }
         };
         let sep = from_chars(&h, separator.iter().copied()).unwrap();
-        for s in shapes(&h, &text, rng.below(text.len() + 1)) {
+        for s in shapes(&h, &text) {
             let got: Vec<_> = split(&h, s, sep).map(|piece| text_of(&h, piece.unwrap())).collect();
             assert_eq!(got, want, "{text:?} split by {separator:?}");
             let got: Vec<_> = splitn(&h, s, sep, limit).map(|piece| text_of(&h, piece.unwrap())).collect();
@@ -200,7 +200,7 @@ fn whitespace_splits_and_trims_like_str() {
         let n = rng.below(30);
         let text = spaced(&mut rng, n);
         let chars_: Vec<char> = text.chars().collect();
-        for s in shapes(&h, &chars_, rng.below(chars_.len() + 1)) {
+        for s in shapes(&h, &chars_) {
             let words: Vec<String> = split_whitespace(&h, s).map(|w| text_of(&h, w.unwrap()).into_iter().collect()).collect();
             assert_eq!(words, text.split_whitespace().collect::<Vec<_>>(), "{text:?}");
             assert_eq!(show(&h, trim(&h, s).unwrap()), text.trim());

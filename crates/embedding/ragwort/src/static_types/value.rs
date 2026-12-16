@@ -19,7 +19,7 @@ pub enum Error {
     OutOfMemory,
     /// The handle is of an object of another arena.
     Foreign,
-    /// The fuel of the run cannot pay for the work, such as flattening a long rope.
+    /// The fuel of the run cannot pay for the work, such as copying a long string.
     OutOfFuel,
     /// An operation of the VM stopped with a fault that is none of the above.
     Fault(Fault),

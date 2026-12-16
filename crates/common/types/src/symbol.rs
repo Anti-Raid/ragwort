@@ -203,7 +203,7 @@ impl<'gc> Symbols<'gc> {
     /// Creates an uninterned symbol named `name`, distinct from all other symbols. See the [module docs](self).
     pub fn unique(self, strings: &Strings<'_, 'gc>, name: Str<'gc>) -> Result<Symbol<'gc>, Error> {
         let mc = strings.mutation();
-        let name = string::flatten(strings, name)?;
+        let name = string::Host::known(strings, name).unwrap_or(name);
         let number = self.next_unique(mc);
         self.0.set_uniques(mc, number);
         // Uninterned symbols are never looked up by name, so store their unique ID in the hash slot.

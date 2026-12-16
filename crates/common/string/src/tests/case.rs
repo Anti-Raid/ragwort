@@ -21,7 +21,7 @@ fn case_maps_like_char() {
         };
         let want_up: String = text.iter().flat_map(|c| c.to_uppercase()).collect();
         let want_down: String = text.iter().flat_map(|c| c.to_lowercase()).collect();
-        for s in shapes(&h, &text, rng.below(text.len() + 1)) {
+        for s in shapes(&h, &text) {
             let (up, down, fold) = (upcase(&h, s).unwrap(), downcase(&h, s).unwrap(), foldcase(&h, s).unwrap());
             h.check(up);
             assert_eq!(text_of(&h, up), want_up);
@@ -89,12 +89,7 @@ fn caseless_comparison_orders_by_the_folds() {
             let n = rng.below(5);
             (0..n).map(|_| ['a', 'B', 'c', 'D', 'A'][rng.below(5)]).collect()
         };
-        let shape_count = if text.len() >= 2 {
-            4
-        } else {
-            2
-        };
-        let s = shapes(&h, &text, rng.below(text.len() + 1))[rng.below(shape_count)];
+        let s = shapes(&h, &text)[rng.below(2)];
         let fold = text_of(&h, foldcase(&h, s).unwrap());
         for (t, other) in pool.iter().rev().take(8) {
             assert_eq!(compare_ci(&h, s, *t), Ok(fold.chars().cmp(other.chars())), "{text:?} vs {other:?}");

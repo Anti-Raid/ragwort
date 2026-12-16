@@ -291,7 +291,7 @@ fn equality_goes_as_deep_as_it_should() {
         let long = "a string too long to fit in a value";
         assert!(test(cx, eqv, text(mc, long), text(mc, long)) && test(cx, Intrinsic::Eq, text(mc, long), text(mc, long)));
         assert!(test(cx, equal, text(mc, long), text(mc, long)));
-        // A string that was joined from two long parts is a rope: another object with the same characters as its flat string. It is `equal?` to that string, and not `eqv?`.
+        // A string that was joined from two long parts is another object with the same characters as the string made whole. It is `equal?` to that string, and not `eqv?`.
         let strings = ragwort_common_types::string::Strings::new(mc);
         let (head, tail) = ("x".repeat(600), "y".repeat(40));
         let joined = ragwort_common_types::string::concat(&strings, strings.string(text(mc, &head)).unwrap(), strings.string(text(mc, &tail)).unwrap()).unwrap().value();
